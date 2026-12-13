@@ -26,12 +26,184 @@ def jobs(name):
 
 
 class TestPlatformGraph(unittest.TestCase):
+    def test_loongarch_media_pins_are_explicit_inputs_in_both_release_entry_points(self):
+        release = yaml.safe_load((ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8"))
+        events = release[True]
+        dispatch = events["workflow_dispatch"]["inputs"]
+        reusable = events["workflow_call"]["inputs"]
+        ports, = (step for step in release["jobs"]["prepare"]["steps"] if step.get("id") == "ports")
+        for field in ("iso_sha256", "checksums_sha256", "media_run_id", "media_artifact_id", "media_artifact_digest"):
+            key = "loongarch_" + field
+            with self.subTest(key=key):
+                self.assertEqual(dispatch[key], reusable[key])
+                self.assertEqual(dispatch[key]["type"], "string")
+                self.assertEqual(ports["env"][field.upper()], "${{ inputs." + key + " }}")
+
+    @unittest.skipUnless(BASH, "Bash is required")
+    def test_ports_require_signed_media_before_a_stable_or_full_nightly_run(self):
+        prepare = jobs("release.yml")["prepare"]
+        step, = (step for step in prepare["steps"] if step.get("id") == "ports")
+        self.assertEqual(prepare["outputs"]["port_mode"], "${{ steps.ports.outputs.mode }}")
+        self.assertIn('git -C .ci/candidate fetch --no-tags origin "refs/tags/$STABLE_TAG"', step["run"])
+        defaults = {
+            "VALIDATED_CHANNEL": "stable", "VALIDATED_PUBLISH": "false", "REQUESTED_FULL": "false",
+            "REHEARSE_DISTRIBUTIONS": "false", "GITHUB_REF": "refs/heads/main", "GITHUB_REF_TYPE": "branch",
+            "GITHUB_EVENT_NAME": "workflow_dispatch", "ISO_SHA256": "a" * 64, "CHECKSUMS_SHA256": "b" * 64,
+            "MEDIA_RUN_ID": "", "MEDIA_ARTIFACT_ID": "", "MEDIA_ARTIFACT_DIGEST": "",
+            "APPROVED_SOURCE": "", "SOURCE_SHA": "c" * 40, "STABLE_TAG": "rust-v1.2.3",
+        }
+        cases = (
+            ({}, "full"),
+            ({"ISO_SHA256": ""}, None),
+            ({"GITHUB_REF": "refs/heads/feature"}, None),
+            ({"VALIDATED_PUBLISH": "true"}, None),
+            ({"MEDIA_RUN_ID": "123"}, None),
+            ({"VALIDATED_CHANNEL": "nightly", "VALIDATED_PUBLISH": "true", "REQUESTED_FULL": "true"}, "full"),
+            ({"VALIDATED_CHANNEL": "nightly", "REQUESTED_FULL": "true"}, None),
+            ({"VALIDATED_CHANNEL": "nightly", "REHEARSE_DISTRIBUTIONS": "true",
+              "ISO_SHA256": "", "CHECKSUMS_SHA256": ""}, "rehearsal"),
+            ({"VALIDATED_CHANNEL": "candidate", "ISO_SHA256": "", "CHECKSUMS_SHA256": ""}, "none"),
+        )
+        for overrides, expected in cases:
+            with self.subTest(overrides=overrides), tempfile.TemporaryDirectory() as directory:
+                output = Path(directory) / "outputs"
+                run = subprocess.run([BASH, "-c", step["run"]], text=True, capture_output=True, timeout=20,
+                                     env={**os.environ, **defaults, **overrides, "GITHUB_OUTPUT": str(output)})
+                if expected is None:
+                    self.assertNotEqual(run.returncode, 0)
+                    self.assertFalse(output.exists())
+                else:
+                    self.assertEqual(run.returncode, 0, run.stderr)
+                    self.assertIn(f"mode={expected}", output.read_text().splitlines())
+
+    def test_retained_loongarch_media_preflight_uses_the_same_refs_as_the_guest(self):
+        release = jobs("release.yml")
+        verify_source = release["verify-source"]
+        self.assertIn("prepare", verify_source["needs"])
+        step, = (step for step in verify_source["steps"]
+                 if "check_release_access.py --loongarch-media" in step.get("run", ""))
+        self.assertEqual(step["if"], "${{ needs.prepare.outputs.loongarch_media_artifact_id != '' }}")
+        for field in ("media_run_id", "media_artifact_id", "media_artifact_digest", "iso_sha256", "checksums_sha256"):
+            with self.subTest(field=field):
+                output = "${{ needs.prepare.outputs.loongarch_" + field + " }}"
+                self.assertEqual(step["env"][field.upper()], output)
+                self.assertEqual(release["loongarch-guest"]["with"][field], output)
+
+    @unittest.skipUnless(BASH and shutil.which("git"), "Git and Bash are required")
+    def test_stable_publication_requires_the_exact_remote_tag_commit(self):
+        step, = (step for step in jobs("release.yml")["prepare"]["steps"] if step.get("id") == "ports")
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            origin = root / "origin"
+            candidate = root / ".ci/candidate"
+            subprocess.run(["git", "init", "-q", str(origin)], check=True, timeout=30)
+
+            def git(*args):
+                return subprocess.check_output([
+                    "git", "-C", str(origin), "-c", "user.name=Fixture", "-c", "user.email=fixture@example.com",
+                    "-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false", *args,
+                ], text=True, timeout=30).strip()
+
+            git("commit", "-qm", "candidate", "--allow-empty")
+            source = git("rev-parse", "HEAD")
+            git("tag", "-am", "approved", "rust-v1.2.3")
+            git("commit", "-qm", "different", "--allow-empty")
+            git("tag", "rust-v1.2.4")
+            subprocess.run(["git", "clone", "-q", str(origin), str(candidate)], check=True, timeout=30)
+            output = root / "outputs"
+            env = {
+                **os.environ, "GITHUB_OUTPUT": str(output), "APPROVED_SOURCE": source, "SOURCE_SHA": source,
+                "VALIDATED_CHANNEL": "stable", "VALIDATED_PUBLISH": "true", "REQUESTED_FULL": "false",
+                "REHEARSE_DISTRIBUTIONS": "false", "GITHUB_REF": "refs/heads/main",
+                "GITHUB_EVENT_NAME": "workflow_dispatch", "ISO_SHA256": "a" * 64, "CHECKSUMS_SHA256": "b" * 64,
+                "MEDIA_RUN_ID": "", "MEDIA_ARTIFACT_ID": "", "MEDIA_ARTIFACT_DIGEST": "",
+            }
+            for tag in ("rust-v1.2.3", "rust-v1.2.4", "rust-v1.2.5"):
+                with self.subTest(tag=tag):
+                    output.unlink(missing_ok=True)
+                    run = subprocess.run([BASH, "-c", step["run"]], cwd=root, text=True, capture_output=True,
+                                         timeout=30, env={**env, "STABLE_TAG": tag})
+                    self.assertEqual(run.returncode == 0, tag == "rust-v1.2.3", run.stderr)
+                    self.assertEqual(output.exists(), tag == "rust-v1.2.3")
+
+    def test_stable_windows_zip_must_pass_profile_import_before_retaining_lifecycle_evidence(self):
+        smoke = jobs("release.yml")["native-package-smoke"]
+        steps = {step["name"]: step for step in smoke["steps"]}
+        install = steps["Install pinned Windows profile import test dependency"]
+        fixture = steps["Download and verify the published Windows profile upgrade fixture"]
+        proof = steps["Verify stock and MFC profile imports with the same Windows ZIP"]
+        results = steps["Retain Stable Windows upgrade and import results"]
+        baseline = steps["Checkout the published Windows upgrade baseline source"]
+        upgrade = steps["Resume a verified partial transfer after Windows ZIP replacement"]
+        upgrade_results = steps["Retain Windows ZIP replacement evidence"]
+        guard = "${{ needs.prepare.outputs.channel == 'stable' && matrix.slug == 'windows-x64' }}"
+        upgrade_guard = (
+            "${{ matrix.slug == 'windows-x64' && (needs.prepare.outputs.channel == 'stable' || "
+            "(inputs.windows_profile_upgrade && needs.prepare.outputs.publish == 'false')) }}"
+        )
+        self.assertEqual(install["if"], guard)
+        for step in (fixture, baseline, upgrade, upgrade_results):
+            self.assertEqual(step["if"], upgrade_guard)
+            self.assertNotIn("continue-on-error", step)
+        self.assertEqual(proof["if"], guard)
+        self.assertEqual(results["if"], guard)
+        self.assertEqual(proof["working-directory"], ".ci/emulebb-build-tests")
+        self.assertEqual(
+            proof["env"]["EMULEBB_IMPORT_TEST_WINDOWS_ZIP"],
+            "${{ runner.temp }}/emulebb-rust-out/release/rust-v${{ env.RELEASE_VERSION }}/"
+            "emulebb-rust-v${{ env.RELEASE_VERSION }}-windows-x64.zip",
+        )
+        self.assertIn("test_operator_import_reuses_shareddir_hashes_with_existing_profile", proof["run"])
+        self.assertIn("tools/nightly_release.py profile-upgrade-fixture", fixture["run"])
+        nightly = (ROOT / "tools/nightly_release.py").read_text(encoding="utf-8")
+        self.assertIn(f'PROFILE_UPGRADE_NIGHTLY_WINDOWS_SHA256 = "{upgrade["env"]["UPGRADE_BASELINE_SHA256"]}"', nightly)
+        self.assertIn(f'.g{baseline["with"]["ref"][:8]}"', nightly)
+        self.assertIn("--upgrade-from-rust-repo " + baseline["with"]["path"], upgrade["run"])
+        self.assertIn("--expected-harness-sha $env:EMULEBB_BUILD_TESTS_REF", upgrade["run"])
+        self.assertIn("--expected-source-sha $env:UPGRADE_SOURCE_SHA", upgrade["run"])
+        self.assertEqual(upgrade_results["with"]["if-no-files-found"], "error")
+        self.assertLess(smoke["steps"].index(upgrade), smoke["steps"].index(upgrade_results))
+        self.assertEqual(proof["env"]["EMULEBB_IMPORT_TEST_PREVIOUS_WINDOWS_ZIP"], fixture["env"]["PROFILE_UPGRADE_FIXTURE"])
+        self.assertEqual(proof["env"]["PROFILE_UPGRADE_REPORT"], results["with"]["path"])
+        self.assertEqual(results["with"]["if-no-files-found"], "error")
+        self.assertIn("--junitxml $env:PROFILE_UPGRADE_REPORT", proof["run"])
+        self.assertIn("$report.testsuites.testsuite.skipped -ne 0", proof["run"])
+        self.assertNotIn("continue-on-error", fixture)
+        self.assertNotIn("continue-on-error", proof)
+        self.assertLess(smoke["steps"].index(fixture), smoke["steps"].index(proof))
+        self.assertLess(smoke["steps"].index(proof), smoke["steps"].index(results))
+        self.assertLess(smoke["steps"].index(proof), smoke["steps"].index(steps["Retain package lifecycle evidence"]))
+
+    def test_stable_linux_musl_requires_its_published_upgrade_fixture(self):
+        graph = jobs("release.yml")
+        upgrade = graph["linux-profile-upgrade"]
+        steps = {step["name"]: step for step in upgrade["steps"]}
+        baseline = steps["Checkout the published Linux upgrade baseline source"]
+        proof = steps["Resume a verified partial transfer after Linux musl archive replacement"]
+        retained = steps["Retain Linux musl replacement evidence"]
+        guard = ("${{ needs.prepare.outputs.channel == 'stable' || "
+                 "(inputs.linux_profile_upgrade && needs.prepare.outputs.publish == 'false') }}")
+        self.assertEqual(upgrade["if"], guard)
+        self.assertEqual(upgrade["needs"], ["prepare", "musl-package"])
+        self.assertIn("needs.linux-profile-upgrade.result == 'success'", graph["assemble-candidate"]["if"])
+        self.assertEqual(steps["Download the exact amd64 musl archive"]["with"]["name"], "emulebb-rust-musl-payload-amd64")
+        self.assertIn("tools/requirements-ci.txt", steps["Install pinned package smoke dependencies"]["run"])
+        for step in (baseline, proof, retained):
+            self.assertNotIn("continue-on-error", step)
+        nightly = (ROOT / "tools/nightly_release.py").read_text(encoding="utf-8")
+        self.assertIn(f'PROFILE_UPGRADE_NIGHTLY_LINUX_SHA256 = "{proof["env"]["UPGRADE_BASELINE_SHA256"]}"', nightly)
+        self.assertIn(f'.g{baseline["with"]["ref"][:8]}"', nightly)
+        self.assertIn("--platform linux-amd64-musl", proof["run"])
+        self.assertIn("--upgrade-from-linux-archive", proof["run"])
+        self.assertEqual(retained["with"]["if-no-files-found"], "error")
+        self.assertLess(upgrade["steps"].index(proof), upgrade["steps"].index(retained))
+
     def test_fedora_rehearsal_uses_the_release_control_source_and_pins(self):
         release = yaml.safe_load((ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8"))
         job = jobs("release-fedora.yml")["installed-rpm"]
         self.assertEqual(release["jobs"]["optional-fedora"]["with"], {
             "version": "${{ needs.prepare.outputs.release_version }}",
-            "channel": "${{ inputs.channel || 'candidate' }}",
+            "channel": "${{ needs.prepare.outputs.channel }}",
             "source_sha": "${{ needs.prepare.outputs.source_sha }}",
             "allow_failure": True,
         })
@@ -102,11 +274,24 @@ class TestPlatformGraph(unittest.TestCase):
             "windows-x64", "windows-arm64", "linux-x64", "linux-arm64",
         })
         self.assertEqual(set(release["assemble-candidate"]["needs"]), {
-            "prepare", "native-package-smoke", "musl-package", "image-native-validation", "android-package",
+            "prepare", "native-package-smoke", "musl-package", "linux-profile-upgrade", "native-nas-package", "image-native-validation", "android-package",
             "android-apk-package", "android-apk-admission", "android-apk-qualification",
+            "android-apk-profile-upgrade",
         })
+        nas = release["native-nas-package"]
+        self.assertEqual(nas["needs"], ["prepare", "musl-package"])
+        self.assertEqual(nas["strategy"]["matrix"]["include"], [
+            {"architecture": "amd64", "target": "x64"}, {"architecture": "arm64", "target": "arm64"},
+        ])
+        self.assertIn("needs.prepare.outputs.channel == 'stable'", nas["if"])
+        self.assertIn("inputs.native_nas_packages && needs.prepare.outputs.publish == 'false'", nas["if"])
+        self.assertIn("needs.native-nas-package.result == 'success'", release["assemble-candidate"]["if"])
+        downloads = [step for step in release["assemble-candidate"]["steps"]
+                     if step.get("with", {}).get("pattern") == "emulebb-rust-native-nas-*"]
+        self.assertEqual(len(downloads), 1)
+        self.assertEqual(downloads[0]["if"], "${{ needs.prepare.outputs.channel == 'stable' }}")
         self.assertNotIn("needs.optional-fedora.result", release["assemble-candidate"]["if"])
-        self.assertIn("inputs.channel == 'nightly' && inputs.publish", release["optional-fedora"]["if"])
+        self.assertIn("needs.prepare.outputs.distributions == 'true'", release["optional-fedora"]["if"])
         optional = release["optional-distributions"]
         self.assertEqual(optional["needs"], ["prepare", "assemble-candidate"])
         self.assertEqual(optional["permissions"], {"actions": "read", "contents": "read"})
@@ -121,7 +306,7 @@ class TestPlatformGraph(unittest.TestCase):
         self.assertEqual(set(seal["needs"]), {
             "prepare", "assemble-candidate", "optional-distributions", "optional-fedora",
             "optional-nas", "optional-compose", "optional-scoop", "gluetun-controlled",
-            "windows-x86-guest", "ibm-z-guest", "loongarch-guest",
+            "windows-x86-guest", "ibm-z-guest", "loongarch-guest", "bsd-packages",
         })
         for name in ("optional-nas", "optional-compose", "optional-scoop", "gluetun-controlled"):
             job = release[name]
@@ -134,7 +319,7 @@ class TestPlatformGraph(unittest.TestCase):
                 self.assertNotIn(f"needs.{name}.result", seal["if"])
             self.assertEqual(job["uses"].rpartition("@")[2], job["with"]["builder_ref"])
             self.assertEqual(
-                {k: v for k, v in job["with"].items() if k not in {"builder_ref", "harness_ref", "distribution"}},
+                {k: v for k, v in job["with"].items() if k not in {"builder_ref", "distribution"}},
                 {k: v for k, v in optional["with"].items() if k != "builder_ref"},
             )
         self.assertEqual(release["optional-compose"]["with"]["distribution"], "compose")
@@ -147,7 +332,7 @@ class TestPlatformGraph(unittest.TestCase):
             self.assertTrue(download["with"]["merge-multiple"])
             self.assertTrue(download["with"]["path"].endswith("/qualified-distributions"))
             self.assertNotIn("continue-on-error", download)
-        self.assertIn("inputs.channel == 'nightly' && needs.seal-distributions.result == 'success'",
+        self.assertIn("needs.prepare.outputs.distributions == 'true' && needs.seal-distributions.result == 'success'",
                       release["publish-image"]["if"])
         self.assertEqual(set(release["image-candidate"]["needs"]), {"prepare", "native-package", "musl-package"})
         self.assertEqual(release["native-package-smoke"]["needs"], ["prepare", "native-package"])
@@ -166,8 +351,7 @@ class TestPlatformGraph(unittest.TestCase):
         self.assertEqual(guest["permissions"], {"actions": "read", "contents": "read"})
         self.assertEqual(guest["steps"][0]["with"]["ref"], "${{ github.sha }}")
         for guard in (
-            "inputs.require_phase3_ports", "inputs.publish", "inputs.channel == 'nightly'",
-            "github.event_name == 'workflow_dispatch'", "github.ref == 'refs/heads/main'",
+            "github.repository == 'emulebb/emulebb-rust'", "needs.prepare.outputs.port_mode == 'full'",
             "needs.prepare.outputs.source_sha == github.sha",
         ):
             self.assertIn(guard, guest["if"])
@@ -179,22 +363,23 @@ class TestPlatformGraph(unittest.TestCase):
         self.assertLess(stage, admit)
         self.assertLess(admit, require)
         self.assertLess(require, retain)
-        self.assertEqual(stage_step["if"], require_step["if"])
+        self.assertEqual(stage_step["if"], "${{ needs.prepare.outputs.port_mode == 'full' }}")
+        self.assertEqual(require_step["if"], stage_step["if"])
+        self.assertIn('--channel "$RELEASE_CHANNEL"', stage_step["run"])
         for distribution in ("arch-arm", "windows-x86", "gnu-s390x", "gnu-loong64"):
             self.assertIn(f'has("{distribution}")', require_step["run"])
         for job_name, label in (("ibm-z-guest", "IBM Z"), ("loongarch-guest", "LoongArch64")):
             job = release[job_name]
             self.assertEqual(job["needs"], ["prepare", "verify-source"])
             self.assertEqual(job["permissions"], {"actions": "read", "contents": "read"})
-            for guard in ("!inputs.publish && inputs.rehearse_optional_distributions",
+            for guard in ("needs.prepare.outputs.port_mode != 'none'",
                           "needs.prepare.outputs.source_sha == github.sha"):
                 self.assertIn(guard, job["if"])
-            self.assertIn("inputs.require_phase3_ports && inputs.publish && github.ref == 'refs/heads/main'", job["if"])
             if job_name == "ibm-z-guest":
                 self.assertNotIn("loongarch_iso_sha256", job["if"])
             else:
-                self.assertIn("inputs.loongarch_iso_sha256 != ''", job["if"])
-                self.assertIn("inputs.loongarch_checksums_sha256 != ''", job["if"])
+                self.assertIn("needs.prepare.outputs.loongarch_iso_sha256 != ''", job["if"])
+            self.assertEqual(job["with"]["release_channel"], "${{ needs.prepare.outputs.channel }}")
             self.assertRegex(job["with"]["builder_sha"], r"^[0-9a-f]{40}$")
             self.assertEqual(job["uses"].rpartition("@")[2], job["with"]["builder_sha"])
             self.assertEqual(job["with"]["builder_sha"], workflow["env"]["EMULEBB_RELEASE_VALIDATOR_REF"])
@@ -204,21 +389,22 @@ class TestPlatformGraph(unittest.TestCase):
                 index, step = steps[name]
                 self.assertEqual(step["with"]["artifact-ids"], "${{ needs." + job_name + ".outputs." + output + " }}")
                 self.assertLess(index, admit)
-                self.assertIn("inputs.require_phase3_ports", step["if"])
+                self.assertIn("needs.prepare.outputs.port_mode != 'none'", step["if"])
                 self.assertEqual("loongarch_iso_sha256" in step["if"], job_name == "loongarch-guest")
         bind, bind_step = steps["Bind the requested GNU guest receipts to the exact candidate archives"]
         self.assertLess(bind, admit)
         self.assertIn('if [[ "$LOONG_REQUESTED" == true ]]; then', bind_step["run"])
+        self.assertIn('--channel "$RELEASE_CHANNEL"', bind_step["run"])
         rehearsal, rehearsal_step = steps["Require Arch ARM64 and IBM Z in the unpublished rehearsal"]
         self.assertLess(require, rehearsal)
         self.assertLess(rehearsal, retain)
         self.assertIn('has("arch-arm") and has("gnu-s390x")', rehearsal_step["run"])
-        self.assertEqual(release["loongarch-guest"]["with"]["iso_sha256"], "${{ inputs.loongarch_iso_sha256 }}")
+        self.assertEqual(release["loongarch-guest"]["with"]["iso_sha256"], "${{ needs.prepare.outputs.loongarch_iso_sha256 }}")
         self.assertEqual(release["loongarch-guest"]["with"]["checksums_sha256"],
-                         "${{ inputs.loongarch_checksums_sha256 }}")
+                         "${{ needs.prepare.outputs.loongarch_checksums_sha256 }}")
         for field in ("run_id", "artifact_id", "artifact_digest"):
             self.assertEqual(release["loongarch-guest"]["with"][f"media_{field}"],
-                             "${{ inputs.loongarch_media_" + field + " }}")
+                             "${{ needs.prepare.outputs.loongarch_media_" + field + " }}")
         for name in ("optional-macos-package", "optional-macos-smoke"):
             self.assertIn("platform_profile == 'windows-linux'", release[name]["if"])
             self.assertEqual({row["os"] for row in release[name]["strategy"]["matrix"]["include"]}, {"macos"})
@@ -251,6 +437,23 @@ class TestPlatformGraph(unittest.TestCase):
         for profile in ("unknown", "", "FULL"):
             with self.assertRaises(RuntimeError):
                 PUBLISH.resolve_platform_profile(profile, event_name="workflow_dispatch", channel="candidate", publish="false")
+
+    def test_branch_upgrade_diagnostic_requires_unpublished_nightly_migration_behavior(self):
+        profile = PUBLISH.resolve_platform_profile("windows-linux", event_name="workflow_dispatch",
+                                                   channel="nightly", publish="false", branch_diagnostic=True)
+        self.assertEqual(profile, "windows-linux")
+        for profile, channel, publish in (("full", "nightly", "false"), ("windows-linux", "candidate", "false"),
+                                          ("windows-linux", "nightly", "true")):
+            with self.subTest(profile=profile, channel=channel, publish=publish), self.assertRaises(RuntimeError):
+                PUBLISH.resolve_platform_profile(profile, event_name="workflow_dispatch", channel=channel,
+                                                 publish=publish, branch_diagnostic=True)
+        identity = PUBLISH.resolve_workflow_release(event_name="workflow_dispatch", ref_type="branch",
+            ref_name="feature/upgrade-proof", requested_channel="nightly",
+            requested_version="0.1.0-nightly.20261212.g1234abcd", publish=False,
+            stable_rehearsal=False, rehearse_distributions=False, cargo_version="0.1.0", branch_diagnostic=True)
+        self.assertEqual(identity["channel"], "nightly")
+        self.assertEqual(identity["android"], "false")
+        self.assertEqual(identity["publish"], "false")
 
     def test_optional_workflow_has_independent_concurrency_and_retains_pins(self):
         main = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8"))

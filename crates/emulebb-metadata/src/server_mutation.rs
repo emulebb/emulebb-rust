@@ -15,6 +15,15 @@ pub struct MetadataServerCreate {
 }
 
 impl MetadataServerCreate {
+    /// Ensure the address can be passed to the native resolver.
+    pub fn validate_address_encoding(address: &str) -> Result<()> {
+        ensure!(
+            !address.contains('\0'),
+            "address must not contain NUL characters"
+        );
+        Ok(())
+    }
+
     fn into_server(self) -> MetadataServer {
         MetadataServer {
             address: self.address,
@@ -119,6 +128,7 @@ impl MetadataStore {
         &self,
         input: MetadataServerCreate,
     ) -> Result<MetadataServerRecord> {
+        MetadataServerCreate::validate_address_encoding(&input.address)?;
         let server = input.into_server();
         let mut connection = self.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;

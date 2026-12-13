@@ -1097,6 +1097,7 @@ fn source_search_materializes_stock_source_tag_shape() {
     let mut store = KadLocalStore::new(config());
     let target = NodeId::from_bytes([3; 16]);
     let publisher = NodeId::from_bytes([4; 16]);
+    let first_buddy_hash = Tag::new_short(tag_name::BUDDYHASH, TagValue::String("é".repeat(64)));
     let tags = vec![
         Tag::new_short(tag_name::SOURCETYPE, TagValue::UInt(1)),
         Tag::new_short(tag_name::SOURCEPORT, TagValue::U32(65537)),
@@ -1108,6 +1109,10 @@ fn source_search_materializes_stock_source_tag_shape() {
         Tag::new_short(tag_name::SOURCEPORT, TagValue::UInt(9999)),
         Tag::new_short(tag_name::SOURCEUPORT, TagValue::UInt(9999)),
         Tag::new_short(tag_name::SOURCETYPE, TagValue::UInt(2)),
+        Tag::new_short(tag_name::BUDDYHASH, TagValue::Hash(Ed2kHash([5; 16]))),
+        Tag::new_short(tag_name::BUDDYHASH, TagValue::String("a".repeat(65))),
+        first_buddy_hash.clone(),
+        Tag::new_short(tag_name::BUDDYHASH, TagValue::String("ab".repeat(16))),
     ];
 
     assert_eq!(
@@ -1151,12 +1156,14 @@ fn source_search_materializes_stock_source_tag_shape() {
             tag_name::SOURCETYPE,
             tag_name::SOURCEPORT,
             tag_name::SOURCEUPORT,
+            tag_name::BUDDYHASH,
         ]
     );
     assert!(matches!(
         result_tags[1].value,
         TagValue::U32(value) if value == 0x0101_0101
     ));
+    assert_eq!(result_tags[2].value, TagValue::UInt(1));
     assert!(matches!(
         result_tags[3].value,
         TagValue::U32(value) if value == 4662
@@ -1165,6 +1172,7 @@ fn source_search_materializes_stock_source_tag_shape() {
         result_tags[4].value,
         TagValue::U32(value) if value == 4672
     ));
+    assert_eq!(result_tags[5], first_buddy_hash);
 }
 
 #[test]

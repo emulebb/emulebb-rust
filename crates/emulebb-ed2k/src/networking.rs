@@ -3,12 +3,20 @@
 use std::collections::{HashMap, HashSet};
 #[cfg(any(target_os = "android", test))]
 use std::net::SocketAddrV4;
-#[cfg(any(target_os = "macos", target_os = "freebsd"))]
+#[cfg(any(
+    target_os = "dragonfly",
+    target_os = "freebsd",
+    target_os = "macos",
+    target_os = "netbsd",
+    target_os = "openbsd",
+))]
 use std::process::Command;
 use std::{net::Ipv4Addr, sync::Arc};
 
 use anyhow::{Context, Result};
-use if_addrs::{IfAddr, get_if_addrs};
+use if_addrs::{IfAddr, Interface, get_if_addrs};
+#[cfg(target_os = "dragonfly")]
+use if_addrs_dragonfly as if_addrs;
 use serde::{Deserialize, Serialize};
 
 #[cfg(windows)]
@@ -78,7 +86,7 @@ impl InterfaceRoutingId {
     }
 }
 
-fn native_adapter_key(iface: &if_addrs::Interface) -> &str {
+fn native_adapter_key(iface: &Interface) -> &str {
     #[cfg(windows)]
     {
         &iface.adapter_name
@@ -468,7 +476,12 @@ fn platform_default_route_interfaces() -> HashSet<String> {
         .unwrap_or_default()
 }
 
-#[cfg(target_os = "freebsd")]
+#[cfg(any(
+    target_os = "dragonfly",
+    target_os = "freebsd",
+    target_os = "netbsd",
+    target_os = "openbsd",
+))]
 fn platform_default_route_interfaces() -> HashSet<String> {
     Command::new("/sbin/route")
         .args(["-n", "get", "-inet", "default"])
@@ -479,7 +492,14 @@ fn platform_default_route_interfaces() -> HashSet<String> {
         .unwrap_or_default()
 }
 
-#[cfg(any(target_os = "macos", target_os = "freebsd", test))]
+#[cfg(any(
+    target_os = "dragonfly",
+    target_os = "freebsd",
+    target_os = "macos",
+    target_os = "netbsd",
+    target_os = "openbsd",
+    test,
+))]
 fn parse_bsd_default_route_interface(route: &str) -> HashSet<String> {
     route
         .lines()
@@ -548,6 +568,9 @@ fn android_route_hint_interfaces(
     target_os = "linux",
     target_os = "macos",
     target_os = "freebsd",
+    target_os = "dragonfly",
+    target_os = "netbsd",
+    target_os = "openbsd",
     target_os = "android"
 )))]
 fn platform_default_route_interfaces() -> HashSet<String> {
@@ -556,6 +579,7 @@ fn platform_default_route_interfaces() -> HashSet<String> {
 
 #[cfg(test)]
 mod tests {
+    use super::{IfAddr, get_if_addrs};
     use super::{
         InterfaceAddressFamily, InterfaceSelectionState, NetworkInterface, NetworkInterfaceAddress,
         ResolvedInterfaceBindingReport, android_route_hint_interfaces,
@@ -563,7 +587,6 @@ mod tests {
         parse_linux_default_route_interfaces, recommend_interface, require_bind_if_index,
         resolve_bind_if_index, resolve_bind_ip,
     };
-    use if_addrs::IfAddr;
     use std::net::{Ipv4Addr, SocketAddrV4};
 
     fn iface(name: &str, vpn: bool, default_route: bool, ip: &str) -> NetworkInterface {
@@ -791,7 +814,7 @@ mod tests {
         );
         // Self-consistency: any V4 address the OS reports (with an index) must
         // resolve back to that same index. Skips hosts where no indexed V4 exists.
-        if let Some((ip, index)) = if_addrs::get_if_addrs().ok().and_then(|ifaces| {
+        if let Some((ip, index)) = get_if_addrs().ok().and_then(|ifaces| {
             ifaces.into_iter().find_map(|iface| match iface.addr {
                 IfAddr::V4(ref v4) => iface.index.map(|idx| (v4.ip, idx)),
                 _ => None,

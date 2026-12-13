@@ -416,6 +416,7 @@ mod tests {
                     .parent()
                     .unwrap()
                     .join(format!(".emulebb-delivery-{attempt}.tmp")),
+                target.parent().unwrap(),
             )
             .unwrap();
         token

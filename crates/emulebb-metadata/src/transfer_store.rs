@@ -1,13 +1,14 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, ensure};
-use rusqlite::{OptionalExtension, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use uuid::Uuid;
 
 use crate::{
     DownloadIntent, JobId, JobToken, MetadataDownloadJobPublication, MetadataDownloadRetirement,
     NativeFileFingerprint, NativeFileIdentity, NativePath,
     download_evidence_store::{payload_is_verified, record_download_verification},
+    download_job_store::{MAX_JOB_PATH_BYTES, bounded_row_bytes, validate_job_path},
     native_path::{optional_path_from_row, path_from_row},
     store::{bool_to_i64, decode_fixed_hex, unix_s, upsert_local_path},
     transfer_model::{
@@ -28,6 +29,73 @@ const PENDING_DELIVERY_PAGE_SQL: &str = "SELECT id FROM download_jobs
     AND payload_complete=1 AND final_rehash_pending=0 AND finalized_at_s IS NULL
     AND removed_at_s IS NULL AND delete_requested_at_s IS NULL
     AND intent='started' AND storage_failure_code IS NULL ORDER BY id LIMIT ?2";
+
+#[derive(Debug, Clone)]
+pub struct DownloadDeliveryDestination {
+    pub(crate) token: JobToken,
+    path: PathBuf,
+    incoming_fallback: PathBuf,
+}
+
+impl DownloadDeliveryDestination {
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn incoming_fallback(&self) -> &Path {
+        &self.incoming_fallback
+    }
+}
+
+#[derive(Debug)]
+pub struct DownloadDeliveryDestinationChanged;
+
+impl std::fmt::Display for DownloadDeliveryDestinationChanged {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("download delivery destination changed")
+    }
+}
+
+impl std::error::Error for DownloadDeliveryDestinationChanged {}
+
+pub(crate) fn resolve_download_delivery_destination(
+    conn: &Connection,
+    token: JobToken,
+    incoming_fallback: &Path,
+) -> Result<Option<PathBuf>> {
+    let category_path = conn
+        .query_row(
+            "SELECT p.platform, CASE WHEN length(p.native_path)<=?3 THEN p.native_path END,
+                    length(p.native_path)
+             FROM download_jobs j
+             LEFT JOIN categories c ON c.id=j.category_id
+             LEFT JOIN local_paths p ON p.id=c.destination_path_id
+             WHERE j.id=?1 AND j.execution_generation=?2 AND j.intent='started'
+               AND j.payload_complete=1 AND j.final_rehash_pending=0
+               AND j.delivery_state='pending' AND j.delivered_path_id IS NULL
+               AND j.removed_at_s IS NULL AND j.finalized_at_s IS NULL
+               AND j.delete_requested_at_s IS NULL AND j.storage_failure_code IS NULL",
+            params![
+                token.job_id,
+                i64::try_from(token.generation)?,
+                MAX_JOB_PATH_BYTES as i64
+            ],
+            |row| {
+                bounded_row_bytes(row, &[(2, MAX_JOB_PATH_BYTES, 2)])?;
+                optional_path_from_row(row, 0, 1)
+            },
+        )
+        .optional()?;
+    let Some(category_path) = category_path else {
+        return Ok(None);
+    };
+    let path = category_path.as_deref().unwrap_or(incoming_fallback);
+    validate_job_path(path)?;
+    ensure!(path.is_absolute(), "delivery directory must be absolute");
+    Ok(Some(
+        category_path.unwrap_or_else(|| incoming_fallback.to_owned()),
+    ))
+}
 
 impl super::MetadataStore {
     pub fn upsert_transfer_manifest(&self, manifest: &MetadataTransferManifest) -> Result<()> {
@@ -250,8 +318,8 @@ impl super::MetadataStore {
         }
         if first_delivery {
             if let Some((staging_path_id, destination_path_id)) = attempt_paths {
-                reclaim_unowned_journal_path(&tx, manifest.token.job_id, Some(staging_path_id))?;
-                reclaim_unowned_journal_path(
+                reclaim_unowned_transfer_path(&tx, manifest.token.job_id, Some(staging_path_id))?;
+                reclaim_unowned_transfer_path(
                     &tx,
                     manifest.token.job_id,
                     Some(destination_path_id),
@@ -823,14 +891,35 @@ impl super::MetadataStore {
             .collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
+    pub fn download_delivery_destination(
+        &self,
+        token: JobToken,
+        incoming_fallback: &Path,
+    ) -> Result<Option<DownloadDeliveryDestination>> {
+        validate_job_path(incoming_fallback)?;
+        let conn = self.connection()?;
+        Ok(
+            resolve_download_delivery_destination(&conn, token, incoming_fallback)?.map(|path| {
+                DownloadDeliveryDestination {
+                    token,
+                    path,
+                    incoming_fallback: incoming_fallback.to_owned(),
+                }
+            }),
+        )
+    }
+
     pub fn begin_transfer_delivery_attempt(
         &self,
         token: JobToken,
         attempt_id: Uuid,
         target_path: &Path,
         staging_path: &Path,
+        incoming_fallback: &Path,
     ) -> Result<MetadataTransferDeliveryAttempt> {
         let id = token.job_id;
+        validate_job_path(target_path)?;
+        validate_job_path(staging_path)?;
         ensure!(
             target_path.is_absolute(),
             "delivery target path must be absolute"
@@ -856,25 +945,9 @@ impl super::MetadataStore {
 
         let mut conn = self.connection()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let job_id = tx
-            .query_row(
-                r#"
-                SELECT download_jobs.id
-                FROM known_files
-                JOIN download_jobs ON download_jobs.known_file_id = known_files.id
-                WHERE download_jobs.id = ?1 AND download_jobs.execution_generation=?2
-                  AND download_jobs.intent='started' AND download_jobs.payload_complete != 0
-                  AND download_jobs.final_rehash_pending = 0
-                  AND download_jobs.delivery_state = 'pending'
-                  AND download_jobs.delivered_path_id IS NULL
-                  AND download_jobs.removed_at_s IS NULL
-                  AND download_jobs.delete_requested_at_s IS NULL
-                "#,
-                params![id, i64::try_from(token.generation)?],
-                |row| row.get::<_, i64>(0),
-            )
-            .optional()?;
-        let Some(job_id) = job_id else {
+        let Some(current_destination) =
+            resolve_download_delivery_destination(&tx, token, incoming_fallback)?
+        else {
             anyhow::bail!("transfer {id} is not eligible for delivery");
         };
         if let Some(existing) = delivery_attempt_by_job(&tx, id)? {
@@ -887,6 +960,12 @@ impl super::MetadataStore {
             tx.commit()?;
             return Ok(existing);
         }
+        // A journal binds its output to the category policy at reservation.
+        // The filesystem work needed to choose a leaf runs before this cut.
+        ensure!(
+            current_destination == destination_path,
+            DownloadDeliveryDestinationChanged
+        );
         let target_path_id = upsert_local_path(&tx, target_path)?;
         let staging_path_id = upsert_local_path(&tx, staging_path)?;
         let destination_path_id = upsert_local_path(&tx, destination_path)?;
@@ -904,7 +983,7 @@ impl super::MetadataStore {
             VALUES (?1, ?2, 'prepared', ?3, ?4, ?5, ?6, ?6)
             "#,
             params![
-                job_id,
+                id,
                 attempt_id.hyphenated().to_string(),
                 target_path_id,
                 staging_path_id,
@@ -1154,8 +1233,8 @@ impl super::MetadataStore {
         let Some((staging_path_id, destination_path_id)) = cleared else {
             return Ok(false);
         };
-        reclaim_unowned_journal_path(&tx, token.job_id, Some(staging_path_id))?;
-        reclaim_unowned_journal_path(&tx, token.job_id, Some(destination_path_id))?;
+        reclaim_unowned_transfer_path(&tx, token.job_id, Some(staging_path_id))?;
+        reclaim_unowned_transfer_path(&tx, token.job_id, Some(destination_path_id))?;
         tx.commit()?;
         Ok(true)
     }
@@ -1366,7 +1445,7 @@ impl super::MetadataStore {
         let Some(tombstone_path_id) = cleared else {
             return Ok(false);
         };
-        reclaim_unowned_journal_path(&tx, id, tombstone_path_id)?;
+        reclaim_unowned_transfer_path(&tx, id, tombstone_path_id)?;
         tx.commit()?;
         Ok(true)
     }
@@ -1404,7 +1483,7 @@ impl super::MetadataStore {
         let Some(tombstone_path_id) = cleared else {
             return Ok(false);
         };
-        reclaim_unowned_journal_path(&tx, token.job_id, tombstone_path_id)?;
+        reclaim_unowned_transfer_path(&tx, token.job_id, tombstone_path_id)?;
         tx.commit()?;
         Ok(true)
     }
@@ -1535,7 +1614,7 @@ impl super::MetadataStore {
             params![job_id, crate::store::unix_s()],
         )?;
         reserve_internal_retirement(&tx, token.job_id)?;
-        tx.commit()?;
+        crate::download_job_store::commit_job_write(tx)?;
         Ok(if newly_finalized {
             TransferRetirementRequestOutcome::Finalized
         } else {
@@ -1595,7 +1674,7 @@ impl super::MetadataStore {
         // not require large internal piece/source/hash children after safe cleanup.
         retire_job_children(&tx, id)?;
         tx.execute("DELETE FROM download_retirements WHERE job_id=?1", [id])?;
-        reclaim_unowned_journal_path(&tx, id, target_path_id)?;
+        reclaim_unowned_transfer_path(&tx, id, target_path_id)?;
         tx.execute(
             "UPDATE download_jobs SET internal_storage_retired=1,updated_at_s=?2 WHERE id=?1",
             params![id, crate::store::unix_s()],
@@ -1939,9 +2018,9 @@ fn delivery_attempt_from_row(
     })
 }
 
-// WHY: settled UUID paths can be reclaimed only when the journal no longer
-// owns them. Live job paths, verification markers and other FK owners survive.
-fn reclaim_unowned_journal_path(
+// Reclaim settled UUID paths after removing their original reference. Keep
+// live job paths, session verification markers and all other foreign-key owners.
+fn reclaim_unowned_transfer_path(
     tx: &rusqlite::Transaction<'_>,
     job_id: JobId,
     path_id: Option<i64>,
@@ -1992,8 +2071,15 @@ pub(crate) fn delete_job_row(tx: &rusqlite::Transaction<'_>, id: JobId) -> Resul
         )?,
         "delivery exclusion authority must be settled before job deletion"
     );
-    tx.execute("DELETE FROM download_jobs WHERE id=?1", [id])?;
-    Ok(())
+    let storage_path_id = tx
+        .query_row(
+            "DELETE FROM download_jobs WHERE id=?1 RETURNING storage_path_id",
+            [id],
+            |row| row.get(0),
+        )
+        .optional()?
+        .flatten();
+    reclaim_unowned_transfer_path(tx, id, storage_path_id)
 }
 
 /// One transaction for both removal choices: invalidate callbacks, clear only
@@ -2013,8 +2099,8 @@ pub(crate) fn request_job_removal(
         // WHY: history must commit with removal before cleanup can delete
         // the job. A later output-delete request keeps the original receipt.
         conn.execute(
-            "INSERT INTO download_job_outcomes(job_id,ed2k_hash,expected_size_bytes,outcome,outcome_at_s)
-             SELECT j.id,k.ed2k_hash,j.expected_size_bytes,'cancelled',j.removed_at_s
+            "INSERT INTO download_job_outcomes(job_id,ed2k_hash,expected_size_bytes,outcome,outcome_at_s,cancelled_aich_root)
+             SELECT j.id,k.ed2k_hash,j.expected_size_bytes,'cancelled',j.removed_at_s,j.aich_root
              FROM download_jobs j JOIN known_files k ON k.id=j.known_file_id
              WHERE j.id=?1 AND j.delivery_state='pending'
              ON CONFLICT(job_id) DO NOTHING",

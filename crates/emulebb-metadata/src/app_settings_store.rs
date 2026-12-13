@@ -1,8 +1,41 @@
 //! Typed custom overrides and checked saved-revision CAS.
 use anyhow::{Context, Result, ensure};
-use emulebb_settings::product::{SavedSettings, SettingsEdit, SettingsRevision};
+use emulebb_settings::product::{
+    SavedSettings, SettingKey, SettingsEdit, SettingsError, SettingsRevision, ValidationCode,
+    ValidationIssue,
+};
 use rusqlite::{Connection, TransactionBehavior, params};
-use std::{fmt, sync::Arc};
+use std::{fmt, path::Path, sync::Arc};
+
+use crate::NativePath;
+
+/// Validate the actual native transfer directories without touching the filesystem.
+pub fn validate_settings_storage_paths(
+    profile: &Path,
+    incoming: &Path,
+    temp: &Path,
+) -> Result<(), SettingsError> {
+    let mut issues = Vec::new();
+    for (key, value) in [
+        ("storage.incomingDirectory", incoming),
+        ("storage.tempDirectory", temp),
+    ] {
+        if !NativePath::fits_storage_byte_limit(&NativePath::resolve_profile_relative(
+            profile, value,
+        )) {
+            issues.push(ValidationIssue {
+                key: SettingKey::parse(key)?,
+                code: ValidationCode::InvalidValue,
+                message: "Resolved storage directory exceeds 65,536 native bytes.",
+            });
+        }
+    }
+    if issues.is_empty() {
+        Ok(())
+    } else {
+        Err(SettingsError::Validation(issues))
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MetadataAppSettings {
@@ -91,8 +124,9 @@ impl crate::MetadataStore {
         &self,
         expected: SettingsRevision,
         edit: &SettingsEdit,
+        profile: &Path,
     ) -> Result<MetadataAppSettings> {
-        let prepared = self.prepare_app_settings(expected, edit)?;
+        let prepared = self.prepare_app_settings(expected, edit, profile)?;
         self.commit_app_settings(&prepared)?;
         Ok(prepared.snapshot)
     }
@@ -102,15 +136,20 @@ impl crate::MetadataStore {
         &self,
         expected: SettingsRevision,
         edit: &SettingsEdit,
+        profile: &Path,
     ) -> Result<PreparedAppSettings> {
-        self.prepare_app_settings_edit(Some(expected), edit)
+        self.prepare_app_settings_edit(Some(expected), edit, profile)
     }
 
     /// Offline callers must already own the stopped profile's exclusive lease.
     /// The caller supplies no CAS token; concurrent external changes still fail
     /// explicitly rather than triggering a hidden read/modify/write retry.
-    pub fn edit_app_settings(&self, edit: &SettingsEdit) -> Result<MetadataAppSettings> {
-        let prepared = self.prepare_app_settings_edit(None, edit)?;
+    pub fn edit_app_settings(
+        &self,
+        edit: &SettingsEdit,
+        profile: &Path,
+    ) -> Result<MetadataAppSettings> {
+        let prepared = self.prepare_app_settings_edit(None, edit, profile)?;
         self.commit_app_settings(&prepared)?;
         Ok(prepared.snapshot)
     }
@@ -119,6 +158,7 @@ impl crate::MetadataStore {
         &self,
         expected: Option<SettingsRevision>,
         edit: &SettingsEdit,
+        profile: &Path,
     ) -> Result<PreparedAppSettings> {
         // The overrides must be typed, but the current resolved
         // values need not already validate: an explicit edit can restore them.
@@ -131,6 +171,11 @@ impl crate::MetadataStore {
         }
         let saved = current.saved.edited(edit)?;
         let document = String::from_utf8(saved.to_overrides_json_bytes()?)?;
+        validate_settings_storage_paths(
+            profile,
+            &saved.storage.incoming_directory.value,
+            &saved.storage.temp_directory.value,
+        )?;
         let revision = current.revision.checked_next()?;
         Ok(PreparedAppSettings {
             store: self.clone(),

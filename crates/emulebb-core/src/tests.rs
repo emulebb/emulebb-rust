@@ -16,7 +16,10 @@ fn test_index_with_settings(index: FileIndex, values: serde_json::Value) -> File
         set: serde_json::from_value(values).unwrap(),
         ..Default::default()
     };
-    index.metadata_store().edit_app_settings(&edit).unwrap();
+    index
+        .metadata_store()
+        .edit_app_settings(&edit, Path::new("."))
+        .unwrap();
     index
 }
 

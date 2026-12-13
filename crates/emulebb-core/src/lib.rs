@@ -112,6 +112,7 @@ mod build_identity;
 mod callback_tracker;
 mod categories;
 mod category_api;
+pub use category_api::{CATEGORY_PAGE_MAX_ROWS, CATEGORY_PAGE_WIRE_BYTES, CategoryPage};
 mod core_settings;
 mod settings;
 pub use settings::{SettingsMutationError, SettingsSnapshot, SettingsWriteReply};
@@ -146,15 +147,17 @@ mod library_policy;
 pub use library_locations::{LIBRARY_LOCATION_PAGE_BYTES, LibraryLocation, LibraryLocationPage};
 mod library_roots;
 pub use library_policy::{LibraryReply, parse_canonical_md4};
-pub use library_roots::{LibraryRoot, LibraryRootPage, LibraryRootWatchState, LibraryScan};
+pub use library_roots::{
+    LibraryRoot, LibraryRootPage, LibraryRootWatchState, LibraryRootWriteReply, LibraryScan,
+};
 mod library_sharing;
 pub use library_sharing::{
     LibraryFileChange, LibrarySharingOutcome, LibrarySharingReply, LibrarySharingRequest,
 };
 mod library_tags;
 pub use library_tags::{
-    LibraryTag, LibraryTagAssignment, LibraryTagChange, LibraryTagPage, LibraryTagRequest,
-    LibraryTagValue,
+    LibraryTag, LibraryTagAssignment, LibraryTagChange, LibraryTagPage, LibraryTagReply,
+    LibraryTagRequest, LibraryTagValue,
 };
 mod download_events;
 pub use download_events::{
@@ -245,6 +248,7 @@ pub use peer_browse_api::{
     KnownPeerView, PEER_BROWSE_MAX_OFFSET, SavedBrowseFile, SavedBrowsePage,
 };
 mod transfer_create_api;
+pub use transfer_create_api::DownloadCreateReply;
 mod transfer_state_api;
 mod upload_api;
 pub use emulebb_ed2k::ed2k_transfer::Ed2kUploadQueuePageError;
@@ -355,6 +359,7 @@ pub use shared_directories::{
 use shared_directories::{
     is_shared_file_ignore_rule, load_shared_file_ignore_policy, reload_progress_snapshot,
 };
+pub use shared_file_api::SharedFileIgnoresReply;
 
 mod network_status_defaults;
 mod rest_model;
@@ -365,19 +370,19 @@ pub use build_identity::{
 };
 use download_task_supervisor::DownloadTaskSupervisor;
 pub use emulebb_ed2k::NatStatusSnapshot;
-pub use emulebb_ed2k::normalize_ed2k_file_name;
+pub use emulebb_ed2k::{ed2k_file_extension, normalize_ed2k_file_name};
 pub use rest_model::{
     AppInfo, AppLifecycle, Category, CategoryCreate, CategoryUpdate, DownloadConcurrency,
     DownloadConcurrencyMode, DownloadCreate, DownloadCreateSource, DownloadFileNameObservation,
     DownloadResidentMemory, DownloadResources, DownloadSource, DownloadSourceMetrics,
     DownloadUpdate, Ed2kNetworkConfig, Friend, FriendCreate, HostNameResolution, IndexingStatus,
     IpFilterStatus, KadNode, LibraryFileUpdate, LocalShare, LocalShareCreate, NetworkStatus,
-    NullableStringField, SEARCH_SIZE_VALUE_DESCRIPTION, Search, SearchCreate, SearchProgress,
-    SearchResult, SearchResultDownloadCreate, SearchResultMedia, SearchResultObservation,
-    SearchSpec, ServerInfo, SharedFileKadKeywordPublish, SharedFilePublicationStatus,
-    SharedFilePublishLane, SharedFilePublishState, Status, Transfer, TransferComment,
-    TransferStats, TransferThroughputStats, Upload, UploadPolicyMetrics, UploadScoreBreakdown,
-    VpnGuardConfig, VpnGuardProbeStatus, VpnGuardStatus, normalize_search_input, parse_search_size,
+    SEARCH_SIZE_VALUE_DESCRIPTION, Search, SearchCreate, SearchProgress, SearchResult,
+    SearchResultDownloadCreate, SearchResultMedia, SearchResultObservation, SearchSpec, ServerInfo,
+    SharedFileKadKeywordPublish, SharedFilePublicationStatus, SharedFilePublishLane,
+    SharedFilePublishState, Status, Transfer, TransferComment, TransferStats,
+    TransferThroughputStats, Upload, UploadPolicyMetrics, UploadScoreBreakdown, VpnGuardConfig,
+    VpnGuardProbeStatus, VpnGuardStatus, normalize_search_input, parse_search_size,
     validate_normalized_search_query,
 };
 use views::{
@@ -4132,15 +4137,7 @@ async fn publish_kad_due_shared_files(
     }
 
     let network = &runtime.network;
-    let explicit_udp_port = {
-        let firewall = runtime.kad_firewall.lock().await;
-        kad_hello::kad_explicit_udp_port(
-            &runtime.dht,
-            &runtime.reachability,
-            &firewall,
-            runtime.dht.bind_addr()?.port(),
-        )
-    };
+    let internal_udp_port = runtime.dht.bind_addr()?.port();
     let source_publish_identity = source_publish_client_hash(network.user_hash);
     let source_publish_settings = SourcePublishSettings {
         tcp_port: runtime
@@ -4379,14 +4376,9 @@ async fn publish_kad_due_shared_files(
             } else {
                 source_attempted += 1;
                 attempted_this_file = true;
-                let source_tags = build_source_publish_tags(
-                    explicit_udp_port,
-                    source_publish_settings,
-                    entry.file_size,
-                    source_publish_reachability
-                        .expect("source_due implies a usable publish reachability"),
-                    own_kad_id,
-                );
+                let source_reachability = source_publish_reachability
+                    .expect("source_due implies a usable publish reachability");
+                let file_size = entry.file_size;
                 let dht = runtime.dht.clone();
                 let file_hash_text = entry.file_hash.clone();
                 let fanout = network.kad_publish_contact_fanout;
@@ -4403,29 +4395,29 @@ async fn publish_kad_due_shared_files(
                 available_publish_starts = available_publish_starts.saturating_sub(1);
                 active_counts.started(KadSharedPublishKind::Source);
                 let buddy_lease = buddy_publication_lease.clone();
-                let direct_route = if matches!(
-                    source_publish_reachability,
-                    Some(SourcePublishReachability::DirectUdpCallback),
-                ) {
-                    verified_open.map(|verdict| {
-                        (
-                            verdict,
-                            runtime.reachability.clone(),
-                            Arc::clone(&runtime.kad_firewall),
-                        )
-                    })
-                } else {
-                    None
-                };
+                let reachability = runtime.reachability.clone();
+                let firewall = Arc::clone(&runtime.kad_firewall);
                 publish_tasks.spawn(async move {
-                    let route_is_current =
-                        if let Some((verdict, reachability, firewall)) = direct_route {
-                            let firewall = firewall.lock().await;
-                            kad_hello::current_kad_udp_verdict(&dht, &reachability, &firewall)
-                                == Some(verdict)
-                        } else {
-                            true
-                        };
+                    let (current_verdict, explicit_udp_port) = {
+                        let firewall = firewall.lock().await;
+                        kad_hello::kad_source_udp_advertisement(
+                            &dht,
+                            &reachability,
+                            &firewall,
+                            internal_udp_port,
+                        )
+                    };
+                    let route_is_current = !matches!(
+                        source_reachability,
+                        SourcePublishReachability::DirectUdpCallback,
+                    ) || current_verdict == verified_open;
+                    let source_tags = build_source_publish_tags(
+                        explicit_udp_port,
+                        source_publish_settings,
+                        file_size,
+                        source_reachability,
+                        own_kad_id,
+                    );
                     let publish = dht.publish_source_while_relay_is_live(
                         file_hash,
                         source_publish_identity,
@@ -6326,6 +6318,12 @@ async fn handle_kad_local_store_packet(
             );
         }
         KadPacket::Firewalled2Req(req) => {
+            if !receiver_verify_key_valid {
+                tracing::debug!(
+                    "ignoring Kad FIREWALLED2_REQ from {from}: receiver key is invalid"
+                );
+                return Ok(());
+            }
             spawn_modern_kad_firewalled_response(
                 dht.clone(),
                 ed2k_listener.local_addr().context(

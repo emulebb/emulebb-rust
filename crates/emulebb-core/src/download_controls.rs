@@ -1,9 +1,8 @@
 //! Durable job-ID controls; execution is selected separately by the bounded scheduler.
 use crate::{
-    EmulebbCore, LibraryReply, PersistenceError, core_state::CoreState,
-    download_attempts::DownloadAttemptControl,
+    EmulebbCore, LibraryReply, PersistenceError, download_attempts::DownloadAttemptControl,
 };
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, ensure};
 use emulebb_ed2k::ed2k_transfer::{Ed2kTransferRuntime, LocalMutationError};
 use emulebb_metadata::{DownloadIntent, JobId};
 use std::{path::PathBuf, sync::Arc};
@@ -91,31 +90,12 @@ impl DownloadControlBatch {
 pub(crate) struct DownloadControlContext {
     pub runtime: Arc<Ed2kTransferRuntime>,
     pub attempts: Arc<DownloadAttemptControl>,
-    pub state: Arc<Mutex<CoreState>>,
     pub category_gate: Arc<Mutex<()>>,
     pub transfer_root: PathBuf,
     pub events: Arc<crate::download_events::DownloadEvents>,
 }
 
 impl EmulebbCore {
-    pub(crate) async fn download_temp_selection(
-        &self,
-        job: &emulebb_metadata::DownloadJobRecord,
-    ) -> Result<PathBuf> {
-        Ok(match &job.selected_temp {
-            Some(path) => path.clone(),
-            None => {
-                let state = self.state.lock().await;
-                job.category_id
-                    .map(|id| state.categories.get(&id).context("missing job category"))
-                    .transpose()?
-                    .and_then(|category| category.temp_dir.as_ref())
-                    .map(PathBuf::from)
-                    .unwrap_or_else(|| self.transfer_root.clone())
-            }
-        })
-    }
-
     /// An explicit start retries a storage failure and preserves fixed storage.
     /// It does not allocate a per-queued-job worker or a piece map.
     pub async fn start_download(&self, id: JobId) -> Result<DownloadChange> {
@@ -169,7 +149,6 @@ impl EmulebbCore {
                 DownloadControlContext {
                     runtime: Arc::clone(&self.ed2k_transfers),
                     attempts: Arc::clone(&self.download_attempts),
-                    state: Arc::clone(&self.state),
                     category_gate: Arc::clone(&self.category_mutation_gate),
                     transfer_root: self.transfer_root.clone(),
                     events: Arc::clone(&self.download_events),
@@ -218,23 +197,15 @@ impl DownloadControlContext {
             return Err(DownloadControlError::Completed.into());
         }
         let token = job.token;
-        let temp = match &job.selected_temp {
-            Some(path) => path.clone(),
-            None => {
-                let state = self.state.lock().await;
-                job.category_id
-                    .map(|id| state.categories.get(&id).context("missing job category"))
-                    .transpose()?
-                    .and_then(|category| category.temp_dir.as_ref())
-                    .map(PathBuf::from)
-                    .unwrap_or_else(|| self.transfer_root.clone())
-            }
-        };
         drop(job);
         let events = Arc::clone(&self.events);
         let started = self
             .runtime
-            .start_download_job(token, &temp, Some(Arc::new(move |id| events.changed(id))))
+            .start_download_job(
+                token,
+                &self.transfer_root,
+                Some(Arc::new(move |id| events.changed(id))),
+            )
             .await?;
         let Some(started) = started.as_ref() else {
             return Ok(DownloadChange::NotFound);

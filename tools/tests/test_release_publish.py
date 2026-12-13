@@ -88,6 +88,64 @@ class TestWorkflowSource(unittest.TestCase):
 
 
 class TestReleaseIdentity(unittest.TestCase):
+    def test_workflow_stable_rehearsal_and_publication_on_main_use_the_same_inventory(self) -> None:
+        options = dict(event_name="workflow_dispatch", ref_type="branch", ref_name="main",
+                       requested_channel="", requested_version="", publish=False, stable_rehearsal=True,
+                       rehearse_distributions=False, cargo_version="1.2.3")
+        rehearsal = PUBLISH.resolve_workflow_release(**options)
+        self.assertEqual(rehearsal, {"version": "1.2.3", "channel": "stable", "publish": "false",
+                                     "android": "true", "distributions": "true"})
+        publication = options | {"stable_tag": "rust-v1.2.3", "stable_rehearsal": False}
+        self.assertEqual(PUBLISH.resolve_workflow_release(**publication), rehearsal | {"publish": "true"})
+        for changes in ({"ref_name": "feature/stable"}, {"event_name": "push"}, {"stable_rehearsal": True},
+                        {"stable_tag": "rust-v1.2.4"}, {"stable_tag": "rust-v1.2.3-beta.1"},
+                        {"stable_tag": "", "ref_type": "tag", "ref_name": "rust-v1.2.3"}):
+            with self.subTest(changes=changes), self.assertRaises(RuntimeError):
+                PUBLISH.resolve_workflow_release(**(publication | changes))
+        for changes in ({"publish": True}, {"requested_channel": "nightly"}, {"event_name": "push"},
+                        {"cargo_version": "1.2.3-beta.2"}, {"requested_version": "1.2.4"}):
+            with self.subTest(changes=changes), self.assertRaises(RuntimeError):
+                PUBLISH.resolve_workflow_release(**(options | changes))
+
+    def test_workflow_keeps_nightly_publication_on_main_and_beta_at_its_tag(self) -> None:
+        nightly = dict(event_name="workflow_dispatch", ref_type="branch", ref_name="main",
+                       requested_channel="nightly", requested_version="1.2.3-beta.1.nightly.20261211.g00123456",
+                       publish=True, stable_rehearsal=False, rehearse_distributions=False, cargo_version="1.2.3-beta.1")
+        self.assertEqual(PUBLISH.resolve_workflow_release(**nightly)["distributions"], "true")
+        self.assertEqual(PUBLISH.resolve_workflow_release(**(nightly | {"publish": False}))["distributions"], "false")
+        for changes in ({"ref_name": "feature/nightly"}, {"requested_channel": "stable"},
+                        {"requested_channel": "candidate"}, {"rehearse_distributions": True}):
+            with self.subTest(changes=changes), self.assertRaises(RuntimeError):
+                PUBLISH.resolve_workflow_release(**(nightly | changes))
+        beta = nightly | {"event_name": "push", "ref_type": "tag", "ref_name": "rust-v1.2.3-beta.1",
+                          "requested_channel": "", "requested_version": "", "publish": False}
+        self.assertEqual(PUBLISH.resolve_workflow_release(**beta), {
+            "version": "1.2.3-beta.1", "channel": "beta", "publish": "true",
+            "android": "false", "distributions": "false",
+        })
+
+    def test_stable_version_is_an_exact_numbered_tag(self) -> None:
+        options = dict(requested_version="", channel="stable", ref_name="rust-v1.2.3",
+                       ref_type="tag", cargo_version="1.2.3")
+        self.assertEqual(PUBLISH.resolve_release_version(**options), "1.2.3")
+        for changes in (
+            {"ref_type": "branch"},
+            {"channel": "beta"},
+            {"ref_name": "rust-v1.2.3-beta.2"},
+            {"ref_name": "rust-v1.2.3+other"},
+            {"cargo_version": "1.2.4"},
+            {"requested_version": "1.2.4"},
+        ):
+            with self.subTest(changes=changes), self.assertRaises(RuntimeError):
+                PUBLISH.resolve_release_version(**(options | changes))
+
+    def test_post_stable_nightly_is_derived_from_the_numbered_cargo_version(self) -> None:
+        options = dict(channel="nightly", ref_name="main", ref_type="branch", cargo_version="1.2.4")
+        version = "1.2.4-nightly.20261211.g00123456"
+        self.assertEqual(PUBLISH.resolve_release_version(requested_version=version, **options), version)
+        with self.assertRaisesRegex(RuntimeError, "not derived from Cargo version"):
+            PUBLISH.resolve_release_version(requested_version="1.2.3-nightly.20261211.g00123456", **options)
+
     def test_formal_release_is_derived_from_tag_and_matches_cargo(self) -> None:
         self.assertEqual(
             PUBLISH.resolve_release_version(
@@ -171,7 +229,7 @@ class TestReleaseIdentity(unittest.TestCase):
                 ),
                 0,
             )
-            self.assertEqual(output.read_text(encoding="utf-8"), "version=0.1.0-beta.2\n")
+            self.assertEqual(output.read_text(encoding="utf-8"), f"version={PUBLISH.workspace_version()}\n")
 
     def test_command_reads_candidate_metadata_without_executing_candidate_helpers(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -261,10 +319,17 @@ class TestDraftAssetValidation(unittest.TestCase):
                         "state": "uploaded"} for row in self.expected]
 
     def validate(self, **changes):
-        return PUBLISH.validate_draft_assets(**{
+        return PUBLISH.validate_release_assets(**{
             "release": self.release, "assets": self.assets, "expected": self.expected,
-            "tag": self.tag, "source_sha": self.source, "complete": False, **changes,
+            "tag": self.tag, "source_sha": self.source, "prerelease": True, "complete": False, **changes,
         })
+
+    def test_numbered_draft_must_have_stable_release_metadata(self) -> None:
+        tag = "rust-v1.0.0"
+        numbered = {**self.release, "tag_name": tag, "prerelease": False}
+        self.assertEqual(self.validate(release=numbered, tag=tag, prerelease=False, complete=True), 42)
+        with self.assertRaisesRegex(RuntimeError, "outside the expected source-bound"):
+            self.validate(release={**numbered, "prerelease": True}, tag=tag, prerelease=False)
 
     def test_matching_subset_can_resume_but_cannot_be_finalized(self) -> None:
         self.assertEqual(self.validate(assets=self.assets[:1]), 42)
@@ -318,7 +383,7 @@ class TestDraftAssetValidation(unittest.TestCase):
             args = argparse.Namespace(release_version=self.tag.removeprefix("rust-v"), repository="example/project",
                                       source_sha=self.source, phase="after-upload", release_id="42",
                                       github_output=output)
-            data = {"artifacts": self.expected}
+            data = {"artifacts": self.expected, "channel": "beta"}
             with mock.patch.object(PUBLISH, "gh_rows", side_effect=[[self.release], assets] * 3) as rows, \
                     mock.patch.object(PUBLISH, "require_publication_source",
                                       side_effect=[RuntimeError("source gate interrupted"), None, None]) as gate:
@@ -327,7 +392,7 @@ class TestDraftAssetValidation(unittest.TestCase):
                 self.assertFalse(output.exists())
                 args.phase, args.release_id = "before-upload", None
                 PUBLISH.verify_release_assets(args, data, candidate)
-                self.assertEqual(output.read_text(encoding="utf-8"), "complete_draft_id=42\n")
+                self.assertEqual(output.read_text(encoding="utf-8"), "prerelease=true\ncomplete_draft_id=42\n")
                 args.phase, args.release_id = "after-upload", "42"
                 PUBLISH.verify_release_assets(args, data, candidate)
                 self.assertEqual(gate.call_args_list, [mock.call(args.repository, self.source)] * 3)
@@ -336,12 +401,123 @@ class TestDraftAssetValidation(unittest.TestCase):
             corrupted = {**candidate_asset, "digest": "sha256:" + "0" * 64}
             with mock.patch.object(PUBLISH, "gh_rows", side_effect=[[self.release], [*self.assets, corrupted]]), \
                     mock.patch.object(PUBLISH, "require_publication_source") as gate:
-                with self.assertRaisesRegex(RuntimeError, "Draft asset bytes differ"):
+                with self.assertRaisesRegex(RuntimeError, "Release asset bytes differ"):
                     PUBLISH.verify_release_assets(args, data, candidate)
                 gate.assert_not_called()
 
+    def test_only_highest_published_stable_version_selects_latest(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            candidate = Path(temp_dir) / "candidate.json"
+            candidate.write_bytes(b"candidate")
+            candidate_asset = {"name": candidate.name, "size": candidate.stat().st_size,
+                               "digest": "sha256:" + hashlib.sha256(b"candidate").hexdigest(), "state": "uploaded"}
+            published = [
+                {"tag_name": "rust-v1.2.10", "draft": False, "prerelease": False},
+                {"tag_name": "rust-v1.3.0", "draft": True, "prerelease": False},
+                {"tag_name": "rust-v2.0.0-nightly.20261211.g00123456", "draft": False, "prerelease": True},
+                {"tag_name": "rust-v3.0.0", "draft": False, "prerelease": True},
+                {"tag_name": "v4.0.0", "draft": False, "prerelease": False},
+            ]
+            for channel, version, latest in (
+                ("stable", "1.2.11", True),
+                ("stable", "1.2.9", False),
+                ("beta", "0.1.0-beta.2", False),
+                ("nightly", "1.2.11-nightly.20261211.g00123456", False),
+            ):
+                with self.subTest(channel=channel, version=version):
+                    release = {**self.release, "tag_name": f"rust-v{version}", "prerelease": channel != "stable"}
+                    args = argparse.Namespace(release_version=version, repository="example/project",
+                                              source_sha=self.source, phase="after-upload", release_id="42",
+                                              github_output=Path(temp_dir) / f"{version}-output")
+                    data = {"artifacts": self.expected, "channel": channel}
+                    with (mock.patch.object(PUBLISH, "gh_rows", side_effect=[[release, *published], [*self.assets, candidate_asset]]),
+                          mock.patch.object(PUBLISH, "require_published_tag") as require_tag,
+                          mock.patch.object(PUBLISH, "require_publication_source") as require_source):
+                        PUBLISH.verify_release_assets(args, data, candidate)
+                    if channel == "stable":
+                        require_tag.assert_called_once_with(args.repository, f"rust-v{version}", self.source)
+                    else:
+                        require_tag.assert_not_called()
+                    require_source.assert_called_once_with(args.repository, self.source)
+                    self.assertEqual(args.github_output.read_text(encoding="utf-8"),
+                                     f"verified_release_id=42\nmake_latest={str(latest).lower()}\n")
+
+    def test_retry_accepts_published_release_only_with_exact_assets_and_public_tag(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            candidate = Path(directory) / "candidate.json"
+            candidate.write_bytes(b"candidate")
+            candidate_asset = {"name": candidate.name, "size": candidate.stat().st_size,
+                               "digest": "sha256:" + hashlib.sha256(b"candidate").hexdigest(), "state": "uploaded"}
+            version = "1.2.3"
+            release = {**self.release, "tag_name": f"rust-v{version}", "draft": False,
+                       "prerelease": False, "target_commitish": "main"}
+            args = argparse.Namespace(release_version=version, repository="example/project",
+                                      source_sha=self.source, phase="before-upload", release_id=None,
+                                      github_output=Path(directory) / "github-output")
+            data = {"artifacts": self.expected, "channel": "stable"}
+            assets = [*self.assets, candidate_asset]
+            cases = (
+                (assets, self.source, None),
+                (assets[:-1], self.source, "complete verified candidate"),
+                (assets, "2" * 40, "tag differs from the verified candidate source"),
+            )
+            for uploaded, tag_sha, error in cases:
+                with (self.subTest(error=error),
+                      mock.patch.object(PUBLISH, "gh_rows", side_effect=[[release], uploaded]),
+                      mock.patch.object(PUBLISH, "require_publication_source") as source_gate,
+                      mock.patch.object(PUBLISH.subprocess, "check_output", return_value=tag_sha + "\n") as tag_query):
+                    if error:
+                        with self.assertRaisesRegex(RuntimeError, error):
+                            PUBLISH.verify_release_assets(args, data, candidate)
+                        self.assertFalse(args.github_output.exists())
+                        source_gate.assert_not_called()
+                    else:
+                        PUBLISH.verify_release_assets(args, data, candidate)
+                        self.assertEqual(args.github_output.read_text(encoding="utf-8"),
+                                         "prerelease=false\npublished_release_id=42\n")
+                        args.github_output.unlink()
+                        source_gate.assert_called_once_with(args.repository, self.source)
+                        tag_query.assert_called_once_with(
+                            ["gh", "api", f"repos/{args.repository}/commits/refs/tags/rust-v{version}", "--jq", ".sha"],
+                            text=True, timeout=120,
+                        )
+
 
 class TestGitHubReleaseRows(unittest.TestCase):
+    def test_nightly_aliases_cannot_move_back_to_an_older_public_release_on_retry(self) -> None:
+        older = "1.2.3-beta.2.nightly.20261209.gabcdef10"
+        newer = "1.2.4-nightly.20261210.gabcdef10"
+        nightly = {"draft": False, "prerelease": True}
+        releases = [
+            {**nightly, "tag_name": f"rust-v{older}", "published_at": "2026-12-09T01:00:00Z", "id": 42},
+            {**nightly, "tag_name": f"rust-v{newer}", "published_at": "2026-12-10T01:00:00Z", "id": 43},
+            {**nightly, "tag_name": "rust-v1.2.4-nightly.20261211.gabcdef10", "draft": True},
+            {**nightly, "tag_name": "rust-v1.2.4", "prerelease": False},
+        ]
+        self.assertFalse(PUBLISH.nightly_release_is_latest(older, releases))
+        self.assertTrue(PUBLISH.nightly_release_is_latest(newer, releases))
+        with self.assertRaisesRegex(RuntimeError, "requires a published GitHub release"):
+            PUBLISH.nightly_release_is_latest("1.2.4-nightly.20261211.gabcdef10", releases)
+
+        sha = "abcdef10" * 5
+        environment = {
+            "GITHUB_ACTIONS": "true", "GITHUB_REPOSITORY": "example/project", "GITHUB_WORKFLOW_SHA": sha,
+            "EMULEBB_SOURCE_REVISION": sha, "DEBIAN_DIGEST": "sha256:" + "a" * 64,
+            "ALPINE_DIGEST": "sha256:" + "b" * 64,
+        }
+        with (mock.patch.dict(os.environ, environment),
+              mock.patch.object(PUBLISH, "checked_checkout"),
+              mock.patch.object(PUBLISH, "require_publication_source"),
+              mock.patch.object(PUBLISH, "require_published_tag") as source_tag,
+              mock.patch.object(PUBLISH, "gh_rows", return_value=releases),
+              mock.patch.object(PUBLISH, "promote_nightly") as promote):
+            self.assertEqual(PUBLISH.main(["promote-nightly", "--release-version", older]), 0)
+            promote.assert_not_called()
+            source_tag.assert_not_called()
+            self.assertEqual(PUBLISH.main(["promote-nightly", "--release-version", newer]), 0)
+            source_tag.assert_called_once_with(environment["GITHUB_REPOSITORY"], f"rust-v{newer}", sha)
+            promote.assert_called_once()
+
     def test_all_pages_are_read_and_errors_are_not_interpreted_as_absence(self) -> None:
         pages = [[], [{"id": 1}], [{"id": 2}]]
         with mock.patch.object(PUBLISH.subprocess, "check_output", return_value=json.dumps(pages)) as query:
@@ -570,6 +746,23 @@ class TestReleaseDownloadGuidance(unittest.TestCase):
         self.assertIn("[Build and qualification logs]", rendered)
         self.assertIn("https://github.com/example/project/actions/runs/101#artifacts", rendered)
 
+    def test_stable_download_page_links_import_and_recovery_guides(self) -> None:
+        data = self.inventory(("windows-x64.zip", "android-universal.apk"))
+        data["channel"] = "stable"
+        data["apkUniversalApi28"] = True
+        harness_sha = "a" * 40
+        data["source"] = {"emulebbBuildTests": harness_sha}
+        windows = f"emulebb-rust-v{self.version}-windows-x64.zip"
+        rendered = PUBLISH.release_download_guidance(data, {"windows-x64": (windows,)}, "candidate-manifest.json")
+        downloads = rendered.index("### Quick downloads")
+        self.assertLess(rendered.index("[Import your eMule library]"), downloads)
+        self.assertLess(rendered.index("[Upgrade and recovery]"), downloads)
+        self.assertLess(rendered.index(
+            f"[Matching importer checkout](https://github.com/emulebb/emulebb-build-tests/tree/{harness_sha})"
+        ), downloads)
+        self.assertIn("| Windows x64 | [ZIP]", rendered)
+        self.assertIn("| Android 9+ · ARMv7, ARM64 and x86_64 | [Signed universal APK]", rendered)
+
     def test_nightly_android_api28_and_optional_download_labels_describe_qualified_targets(self) -> None:
         data = self.inventory(("android-universal.apk", "scoop.json", "nas-compose.zip"))
         data.update(channel="nightly", apkUniversalApi28=True, optionalDistributions={"scoop": {}, "nas": {}})
@@ -579,6 +772,18 @@ class TestReleaseDownloadGuidance(unittest.TestCase):
                      "x64 and ARM64 clean install and lifecycle smoke", "phones, Android TV, and compatible Fire TV",
                      "[NVIDIA SHIELD and Fire TV model compatibility]"):
             self.assertIn(text, rendered)
+
+    def test_stable_native_nas_links_describe_static_checks(self) -> None:
+        suffixes = ("synology-dsm-amd64.spk", "synology-dsm-arm64.spk", "qnap-qts-amd64.qpkg", "qnap-qts-arm64.qpkg")
+        data = self.inventory(suffixes)
+        stem = f"emulebb-rust-v{data['releaseVersion']}-"
+        data.update(channel="stable", nativeNasPackages={
+            suffix.rsplit(".", 1)[0]: {"asset": stem + suffix} for suffix in suffixes
+        })
+        rendered = PUBLISH.release_download_guidance(data, {}, "candidate-manifest.json")
+        for vendor in ("Synology DSM", "QNAP QTS"):
+            for cpu in ("x86-64", "ARM64"):
+                self.assertIn(f"| {vendor} {cpu} · static package checks |", rendered)
 
     def test_nightly_lists_each_admitted_package_above_supporting_files(self) -> None:
         packages = {
@@ -786,6 +991,22 @@ class TestReleaseDownloadGuidance(unittest.TestCase):
             self.assertIn("| openwrt | Omitted | No passing bundle was retained.", content)
             self.assertNotIn("| fedora |", content)
 
+    def test_stable_seal_rejects_missing_compose_files_from_verified_inventory(self) -> None:
+        owner, context = mock.Mock(), mock.Mock()
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            manifest = root / "candidate.json"
+            owner.candidate_path.return_value = manifest
+            owner.candidate_manifest.return_value = {"artifacts": [{"name": "SHA256SUMS"}]}
+            (root / "compose.zip").touch()
+            with mock.patch.object(PUBLISH, "stable_inventory", return_value={"candidate.json", "compose.zip"}):
+                with self.assertRaisesRegex(RuntimeError, "missing mandatory public assets: compose.zip"):
+                    PUBLISH._finalize_release_candidate(
+                        owner, release_dir=root, context=context, archives_dir=root / "archives",
+                        archive_identity=object(), sealed_stable=True,
+                    )
+            owner.write_candidate.assert_not_called()
+
     def test_extension_uses_exact_base_and_exposes_only_a_successful_final_candidate(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -797,7 +1018,7 @@ class TestReleaseDownloadGuidance(unittest.TestCase):
             final = root / "release"
             proof = root / "proof"
             owner = mock.Mock()
-            context, archive_identity = object(), object()
+            context, archive_identity = mock.Mock(channel="nightly"), object()
             owner.candidate_path.side_effect = lambda directory, _: directory / manifest
             digest = hashlib.sha256(original).hexdigest()
 

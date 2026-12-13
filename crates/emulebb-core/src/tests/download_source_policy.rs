@@ -100,10 +100,9 @@ async fn solicited_sx2_low_ids_dispatch_to_their_own_servers() {
         .unwrap()
         .unwrap();
     drop(created);
-    let temp = core.download_temp_selection(&job).await.unwrap();
     let resident = core
         .ed2k_transfers
-        .begin_download_job_execution(job.token, Some(&temp))
+        .begin_download_job_execution(job.token, Some(&core.transfer_root))
         .await
         .unwrap();
     let token = resident.as_ref().unwrap().token;
@@ -310,10 +309,9 @@ async fn named_server_callback_refusal_advances_only_the_matching_download() {
             .await
             .unwrap()
             .unwrap();
-        let temp = core.download_temp_selection(&job).await.unwrap();
         let resident = core
             .ed2k_transfers
-            .begin_download_job_execution(job.token, Some(&temp))
+            .begin_download_job_execution(job.token, Some(&core.transfer_root))
             .await
             .unwrap();
         let token = resident.as_ref().unwrap().token;

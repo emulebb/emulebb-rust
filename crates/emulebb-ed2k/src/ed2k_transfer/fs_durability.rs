@@ -500,7 +500,8 @@ pub(super) fn sync_parent_directory_retained(path: &Path) -> Result<()> {
 }
 
 #[cfg(unix)]
-pub(super) fn sync_directory(path: &Path) -> io::Result<()> {
+/// Synchronize persistent entries in an existing directory.
+pub fn sync_directory(path: &Path) -> io::Result<()> {
     use std::os::unix::fs::OpenOptionsExt;
     std::fs::OpenOptions::new()
         .read(true)
@@ -510,12 +511,14 @@ pub(super) fn sync_directory(path: &Path) -> io::Result<()> {
 }
 
 #[cfg(not(any(unix, windows)))]
-pub(super) fn sync_directory(path: &Path) -> io::Result<()> {
+/// Synchronize persistent entries in an existing directory.
+pub fn sync_directory(path: &Path) -> io::Result<()> {
     std::fs::File::open(path)?.sync_all()
 }
 
 #[cfg(windows)]
-pub(super) fn sync_directory(path: &Path) -> io::Result<()> {
+/// Synchronize persistent entries in an existing directory.
+pub fn sync_directory(path: &Path) -> io::Result<()> {
     use std::os::windows::fs::OpenOptionsExt;
 
     use windows_sys::Win32::Storage::FileSystem::{

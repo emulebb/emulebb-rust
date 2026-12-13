@@ -1037,10 +1037,8 @@ async fn delivered_job_finalizes_once_after_category_destination_changes() {
     let category = core
         .create_category(crate::CategoryCreate {
             name: "Media".into(),
-            temp_dir: crate::NullableStringField::Missing,
-            destination_dir: crate::NullableStringField::Value(crate::normal_path_display(
-                &original,
-            )),
+            temp_dir: None,
+            destination_dir: Some(Some(crate::normal_path_display(&original))),
             comment: None,
         })
         .await
@@ -1160,9 +1158,7 @@ async fn delivered_job_finalizes_once_after_category_destination_changes() {
     core.update_category(
         category.id,
         crate::CategoryUpdate {
-            destination_dir: crate::NullableStringField::Value(crate::normal_path_display(
-                &replacement,
-            )),
+            destination_dir: Some(Some(crate::normal_path_display(&replacement))),
             ..Default::default()
         },
     )
@@ -1869,7 +1865,7 @@ async fn update_shared_file_priority_and_comment_do_not_queue_redundant_ed2k_reo
         .edit_library_file_metadata(
             &share.hash,
             &LibraryFileUpdate {
-                upload_priority: Some("high".to_string()),
+                upload_priority: Some(emulebb_metadata::UploadPriority::High),
                 comment: Some("synthetic note".to_string()),
                 rating: Some(0),
             },
@@ -1884,7 +1880,10 @@ async fn update_shared_file_priority_and_comment_do_not_queue_redundant_ed2k_reo
         .unwrap();
 
     // The metadata is still applied over REST.
-    assert_eq!(updated.upload_priority, "high");
+    assert_eq!(
+        updated.upload_priority,
+        emulebb_metadata::UploadPriority::High
+    );
     assert_eq!(updated.comment, "synthetic note");
     assert_eq!(updated.rating, 0);
     // ...but no eD2k re-offer session was queued.
@@ -2032,14 +2031,27 @@ async fn a_worker_refresh_publishes_only_while_the_execution_is_current() {
     assert_eq!(page.downloads[0].state, DownloadState::Stopping);
     drop(page);
     drop(guard);
-    assert_eq!(
-        core.download_page(Default::default())
-            .await
-            .unwrap()
-            .downloads[0]
-            .state,
-        DownloadState::Stopped
-    );
+    // The previous read can return before its mutation worker retires.
+    let stopped_page = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match core.download_page(Default::default()).await {
+                Err(error)
+                    if matches!(
+                        error.downcast_ref::<emulebb_ed2k::ed2k_transfer::LocalMutationError>(),
+                        Some(emulebb_ed2k::ed2k_transfer::LocalMutationError::Busy)
+                    ) =>
+                {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+                result => return result,
+            }
+        }
+    })
+    .await
+    .expect("download status capacity did not recover")
+    .unwrap();
+    assert_eq!(stopped_page.downloads[0].state, DownloadState::Stopped);
+    drop(stopped_page);
     assert_eq!(
         core.remove_download(id, false).await.unwrap(),
         DownloadChange::Changed

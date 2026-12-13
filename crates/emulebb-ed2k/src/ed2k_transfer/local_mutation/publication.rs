@@ -95,16 +95,7 @@ impl ContentPublication {
             .map(transfer::Ed2kSharedEntry::from_partial_share))
     }
     fn local(&self, hash: &str) -> Result<Option<transfer::Ed2kSharedEntry>> {
-        let projection = self
-            .metadata
-            .local_ingest_projections(&[hash.to_owned()])?
-            .pop()
-            .expect("one content projection");
-        drop(projection.partial);
-        projection
-            .complete
-            .map(transfer::transfer_sql::shared_entry_from_catalog_entry)
-            .transpose()
+        transfer::transfer_sql::complete_public_catalog_entry(&self.metadata, hash)
     }
     /// Select under the current content guard. Payload evidence is always
     /// rechecked against its captured token, exclusion barrier and exact row.
@@ -116,10 +107,10 @@ impl ContentPublication {
                 (self.partial(text, partial)?).map(Box::new),
             ));
         }
-        if local {
+        if local && let Some(entry) = self.local(text)? {
             drop(prepared);
             drop(partial);
-            return Ok(Selection::Ready((self.local(text)?).map(Box::new)));
+            return Ok(Selection::Ready(Some(Box::new(entry))));
         }
         if let Some((candidate, proof)) = prepared {
             // Do not overlap a maximum partial with the payload exact-row
@@ -140,9 +131,9 @@ impl ContentPublication {
             }
             drop(candidate);
             let (local, fresh) = self.metadata.shared_path_projection(text)?;
-            if local {
+            if local && let Some(entry) = self.local(text)? {
                 drop(fresh);
-                return Ok(Selection::Ready((self.local(text)?).map(Box::new)));
+                return Ok(Selection::Ready(Some(Box::new(entry))));
             }
             partial = fresh;
         } else if self.metadata.download_payload_candidate(text)?.is_some() {
@@ -389,7 +380,11 @@ impl ContentPublication {
             for text in &texts {
                 let (local, partial) = self.metadata.shared_path_projection(text)?;
                 drop(partial);
-                proofs.push(if local { None } else { self.probe(text)? });
+                proofs.push(if local && self.local(text)?.is_some() {
+                    None
+                } else {
+                    self.probe(text)?
+                });
             }
             let mut guards = Vec::with_capacity(texts.len());
             for text in &texts {

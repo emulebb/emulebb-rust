@@ -2,6 +2,7 @@
 
 use anyhow::Result;
 use emulebb_ed2k::ed2k_transfer::RetainedRead;
+use emulebb_metadata::UploadPriority;
 use serde::Serialize;
 
 use crate::{EmulebbCore, LocalMutationError, PersistenceError};
@@ -64,7 +65,7 @@ pub struct LibraryFilePage {
 pub struct LibraryFileDetail {
     #[serde(flatten)]
     pub file: LibraryFile,
-    pub upload_priority: String,
+    pub upload_priority: UploadPriority,
     pub comment: String,
     pub rating: u8,
     /// A link requires an accepted content size; provisional job sizes do not
@@ -125,11 +126,7 @@ impl EmulebbCore {
                 });
                 Ok(LibraryFileDetail {
                     file: detail.file.into(),
-                    upload_priority: if detail.auto_upload_priority {
-                        "auto".to_owned()
-                    } else {
-                        detail.upload_priority
-                    },
+                    upload_priority: detail.upload_priority,
                     comment: detail.comment,
                     rating: detail.rating,
                     ed2k_link,

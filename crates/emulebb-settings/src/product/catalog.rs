@@ -74,7 +74,7 @@ setting_group!(NetworkNatValues,SavedNetworkNat,NetworkNatPartial,"network.nat",
 
 setting_group!(NetworkP2pValues,SavedNetworkP2p,NetworkP2pPartial,"network.p2p", { leaves {
     bind_ip:Option<Ipv4Addr> = None => ("bindIp",Rule::Ipv4,Restart,"none"),
-    bind_interface:Option<String> = None => ("bindInterface",Rule::Text {min_bytes:1,max_bytes:256,forbid_controls:false},Restart,"none"),
+    bind_interface:Option<String> = None => ("bindInterface",Rule::Text {min_bytes:1,max_bytes:256,forbid_controls:false,require_nonblank:true},Restart,"none"),
     tcp_port:u16 = 20019 => ("tcpPort",Rule::Integer {min:1,max:65535,step:1},Restart,"port"),
     udp_port:u16 = 20020 => ("udpPort",Rule::Integer {min:1,max:65535,step:1},Restart,"port"),
 } branches {
@@ -108,7 +108,7 @@ setting_group!(NetworkValues,SavedNetwork,NetworkPartial,"network", { leaves {
     ed2k_enabled:bool = true => ("ed2kEnabled",Rule::Boolean,Restart,"none"),
     kad_enabled:bool = true => ("kadEnabled",Rule::Boolean,Restart,"none"),
     auto_connect:bool = true => ("autoConnect",Rule::Boolean,Restart,"none"),
-    nickname:String = DEFAULT_NICKNAME.into() => ("nickname",Rule::Text {min_bytes:1,max_bytes:128,forbid_controls:true},Restart,"none"),
+    nickname:String = DEFAULT_NICKNAME.into() => ("nickname",Rule::Text {min_bytes:1,max_bytes:128,forbid_controls:true,require_nonblank:false},Restart,"none"),
     wire_identity:WireIdentity = WireIdentity::default() => ("wireIdentity",Rule::WireIdentity,Restart,"none"),
 } branches {
     p2p:(NetworkP2pValues,SavedNetworkP2p,NetworkP2pPartial) => "p2p",

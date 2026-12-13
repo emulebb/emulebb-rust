@@ -7,6 +7,7 @@ mod aich_recovery_store;
 mod app_settings_store;
 pub use app_settings_store::{
     MetadataAppSettings, MetadataSettingsWriteError, PreparedAppSettings,
+    validate_settings_storage_paths,
 };
 mod content_identity;
 mod content_observation_model;
@@ -57,6 +58,7 @@ mod download_payload_store;
 mod download_peer_store;
 pub use download_payload_store::{MetadataDownloadPayload, MetadataDownloadPayloadPage};
 mod download_progress_store;
+mod download_storage_exclusion;
 pub use download_execution_store::{
     MetadataDownloadExecutionHeader, MetadataDownloadExecutionRow, MetadataDownloadGeometry,
 };
@@ -147,6 +149,7 @@ mod text;
 mod transfer_model;
 mod transfer_store;
 mod transfer_validation;
+mod upload_priority;
 mod upload_wait_store;
 
 pub use aich_recovery_store::MetadataAichRecoverySet;
@@ -220,6 +223,8 @@ pub use transfer_model::{
     MetadataTransferPiece, MetadataTransferPublishEntry, MetadataTransferRange,
     MetadataTransferSource, TransferDeletionRequestOutcome, TransferRetirementRequestOutcome,
 };
+pub use transfer_store::{DownloadDeliveryDestination, DownloadDeliveryDestinationChanged};
 
 pub use download_hash_store::MetadataDownloadAichState;
+pub use upload_priority::UploadPriority;
 pub use upload_wait_store::{MAX_UPLOAD_WAIT_OBSERVATIONS, MetadataUploadWaitObservation};

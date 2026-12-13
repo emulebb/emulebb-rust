@@ -1,4 +1,6 @@
 //! Canonical settings share the profile queue, SQL worker and retained quota.
+use std::path::PathBuf;
+
 use super::*;
 use crate::settings::{
     SETTINGS_WRITE_WIRE_BYTES, SettingsMutationError, SettingsSnapshot, SettingsWriteReply,
@@ -25,6 +27,7 @@ pub(super) enum SqlCommand {
     Prepare {
         expected: SettingsRevision,
         edit: Box<SettingsEdit>,
+        profile: PathBuf,
     },
     Commit(Box<PreparedAppSettings>),
 }
@@ -72,8 +75,12 @@ pub(super) fn execute(
             .load_app_settings()
             .map(|settings| SqlOutcome::Read(Box::new(settings)))
             .map_err(storage),
-        SqlCommand::Prepare { expected, edit } => Ok(SqlOutcome::Prepared(
-            match store.prepare_app_settings(*expected, edit) {
+        SqlCommand::Prepare {
+            expected,
+            edit,
+            profile,
+        } => Ok(SqlOutcome::Prepared(
+            match store.prepare_app_settings(*expected, edit, profile) {
                 Ok(prepared) => Ok(Box::new(prepared)),
                 Err(error) => Err(write_error(error)?),
             },
@@ -207,6 +214,7 @@ pub(super) async fn process(
                 SqlCommand::Prepare {
                     expected,
                     edit: Box::new(edit),
+                    profile: core.profile_dir.clone(),
                 },
             )
             .await?

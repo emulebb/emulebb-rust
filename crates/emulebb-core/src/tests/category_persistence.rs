@@ -3,8 +3,8 @@ use super::*;
 fn category_create(name: &str) -> CategoryCreate {
     CategoryCreate {
         name: name.into(),
-        temp_dir: NullableStringField::Missing,
-        destination_dir: NullableStringField::Missing,
+        temp_dir: None,
+        destination_dir: None,
         comment: None,
     }
 }
@@ -42,8 +42,8 @@ async fn category_root_stays_unavailable_until_a_successful_scan() {
     .unwrap();
     core.create_category(CategoryCreate {
         name: "Media".into(),
-        temp_dir: NullableStringField::Missing,
-        destination_dir: NullableStringField::Value(destination.to_string_lossy().into_owned()),
+        temp_dir: None,
+        destination_dir: Some(Some(destination.to_string_lossy().into_owned())),
         comment: None,
     })
     .await
@@ -98,9 +98,11 @@ async fn category_ids_survive_deletion_and_names_are_ascii_case_insensitive() {
     let next = core.create_category(category_create("Next")).await.unwrap();
     assert!(next.id > third.id);
     assert_eq!(
-        core.categories()
+        core.category_page(0, 100, |_| ())
             .await
             .unwrap()
+            .value()
+            .categories
             .iter()
             .map(|value| value.id)
             .collect::<Vec<_>>(),
@@ -114,8 +116,8 @@ async fn category_path_overrides_resolve_relative_to_profile_and_clear() {
     let category = core
         .create_category(CategoryCreate {
             name: "Offline".into(),
-            temp_dir: NullableStringField::Value("temp-offline".into()),
-            destination_dir: NullableStringField::Missing,
+            temp_dir: Some(Some("temp-offline".into())),
+            destination_dir: None,
             comment: None,
         })
         .await
@@ -133,7 +135,7 @@ async fn category_path_overrides_resolve_relative_to_profile_and_clear() {
         .update_category(
             category.id,
             CategoryUpdate {
-                temp_dir: NullableStringField::Null(()),
+                temp_dir: Some(None),
                 ..CategoryUpdate::default()
             },
         )
@@ -153,7 +155,8 @@ async fn concurrent_case_equivalent_creates_have_one_winner() {
     assert_eq!(usize::from(first.is_ok()) + usize::from(second.is_ok()), 1);
     let failure = first.err().or_else(|| second.err()).unwrap();
     assert!(failure.downcast_ref::<CategoryNameConflict>().is_some());
-    assert_eq!(core.categories().await.unwrap().len(), 1);
+    let page = core.category_page(0, 100, |_| ()).await.unwrap();
+    assert_eq!(page.value().categories.len(), 1);
     core.drain_persistence().await.unwrap();
 }
 
@@ -177,8 +180,8 @@ async fn stopped_monitor_keeps_one_probe_and_final_kad_can_finish() {
     );
     let category = |name: &str, path: &Path| CategoryCreate {
         name: name.into(),
-        temp_dir: NullableStringField::Missing,
-        destination_dir: NullableStringField::Value(path.to_string_lossy().into_owned()),
+        temp_dir: None,
+        destination_dir: Some(Some(path.to_string_lossy().into_owned())),
         comment: None,
     };
     let a = core.create_category(category("A", &old_a)).await.unwrap();

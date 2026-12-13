@@ -1000,13 +1000,26 @@ impl Ed2kTransferRuntime {
         partial_job: Option<emulebb_metadata::JobToken>,
     ) -> Result<Option<Ed2kVerifiedRangeReader>> {
         let hash_hex = file_hash.to_string();
-        let metadata = self.metadata.clone();
-        let lookup_hash = hash_hex.clone();
         let local = if partial_job.is_some() {
             None
         } else {
-            tokio::task::spawn_blocking(move || metadata.active_local_file_by_hash(&lookup_hash))
-                .await??
+            let metadata = self.metadata.clone();
+            let lookup_hash = hash_hex.clone();
+            tokio::task::spawn_blocking(move || -> Result<_> {
+                let Some(preferred) = metadata.active_local_file_by_hash(&lookup_hash)? else {
+                    return Ok(None);
+                };
+                // A changed ordinary path still goes through open-time
+                // withdrawal. Only a private copy needs another candidate.
+                if !super::is_internal_download_file(&metadata, &preferred.path)? {
+                    return Ok(Some((preferred.path, preferred.verified_fingerprint)));
+                }
+                Ok(
+                    super::duplicate::first_verified_shared_source(&metadata, &lookup_hash)?
+                        .map(|source| (source.path, source.fingerprint)),
+                )
+            })
+            .await??
         };
         // Read the manifest geometry (verified-range check + payload path) under
         // the per-file manifest lock, then drop it before touching the payload, so
@@ -1014,83 +1027,83 @@ impl Ed2kTransferRuntime {
         // uploads/downloads against each other (FIX B4b).
         // Declared before the derived path so its backing drops before charge.
         let mut retained_job_path = None;
-        let (payload_path, verified_ranges, authority, incomplete_authority) = if let Some(local) =
-            local
-        {
-            let path = long_path(&local.path);
-            (
-                path.clone(),
-                vec![Ed2kSharedRange {
-                    start: 0,
-                    end: local.file_size,
-                }],
-                VerifiedPayloadAuthority::LocalInstance {
-                    path,
-                    expected: local.verified_fingerprint,
-                },
-                None,
-            )
-        } else {
-            let Some(token) = (match partial_job {
-                Some(token) => Some(token),
-                None => self.resolve_protocol_job(&hash_hex).await?,
-            }) else {
-                return Ok(None);
-            };
-            let _guard = self.lock_manifest(token).await;
-            // A stopped job retains verified partial bytes but has no active
-            // writer session. Read its persisted allocation, never reconstruct
-            // a path or require a resident writer to serve those bytes.
-            let Some(job) = self.download_job(token.job_id).await? else {
-                return Ok(None);
-            };
-            if job.token != token || job.removed_at_s.is_some() || job.internal_storage_retired {
-                return Ok(None);
-            }
-            if !job
-                .storage
-                .as_ref()
-                .is_some_and(|storage| storage.identity.is_some())
-            {
-                return Ok(None);
-            }
-            let Some(manifest) = self.load_manifest_optional_unlocked(token).await? else {
-                return Ok(None);
-            };
-            if partial_job.is_some() && manifest.completed {
-                return Ok(None);
-            }
-            match manifest.verified_ranges.is_empty() {
-                false => {
-                    let (authority, incomplete_authority) = if manifest.completed {
-                        (
-                            VerifiedPayloadAuthority::ManagedCompleted {
-                                token,
-                                expected: manifest.payload_fingerprint.clone(),
-                            },
-                            None,
-                        )
-                    } else {
-                        (
-                            VerifiedPayloadAuthority::ManagedIncomplete { token },
-                            Some(IncompletePayloadAuthority::from_manifest(&manifest)?),
-                        )
-                    };
-                    let path = std::sync::Arc::new(job.map(|job| {
-                        job_payload_path(job.storage.expect("validated job storage").path)
-                    }));
-                    let payload_path = path.to_path_buf();
-                    retained_job_path = Some(path);
-                    (
-                        payload_path,
-                        manifest.verified_ranges.clone(),
-                        authority,
-                        incomplete_authority,
-                    )
+        let (payload_path, verified_ranges, authority, incomplete_authority) =
+            if let Some((path, fingerprint)) = local {
+                let path = long_path(&path);
+                (
+                    path.clone(),
+                    vec![Ed2kSharedRange {
+                        start: 0,
+                        end: fingerprint.size_bytes,
+                    }],
+                    VerifiedPayloadAuthority::LocalInstance {
+                        path,
+                        expected: fingerprint,
+                    },
+                    None,
+                )
+            } else {
+                let Some(token) = (match partial_job {
+                    Some(token) => Some(token),
+                    None => self.resolve_protocol_job(&hash_hex).await?,
+                }) else {
+                    return Ok(None);
+                };
+                let _guard = self.lock_manifest(token).await;
+                // A stopped job retains verified partial bytes but has no active
+                // writer session. Read its persisted allocation, never reconstruct
+                // a path or require a resident writer to serve those bytes.
+                let Some(job) = self.download_job(token.job_id).await? else {
+                    return Ok(None);
+                };
+                if job.token != token || job.removed_at_s.is_some() || job.internal_storage_retired
+                {
+                    return Ok(None);
                 }
-                true => return Ok(None),
-            }
-        };
+                if !job
+                    .storage
+                    .as_ref()
+                    .is_some_and(|storage| storage.identity.is_some())
+                {
+                    return Ok(None);
+                }
+                let Some(manifest) = self.load_manifest_optional_unlocked(token).await? else {
+                    return Ok(None);
+                };
+                if partial_job.is_some() && manifest.completed {
+                    return Ok(None);
+                }
+                match manifest.verified_ranges.is_empty() {
+                    false => {
+                        let (authority, incomplete_authority) = if manifest.completed {
+                            (
+                                VerifiedPayloadAuthority::ManagedCompleted {
+                                    token,
+                                    expected: manifest.payload_fingerprint.clone(),
+                                },
+                                None,
+                            )
+                        } else {
+                            (
+                                VerifiedPayloadAuthority::ManagedIncomplete { token },
+                                Some(IncompletePayloadAuthority::from_manifest(&manifest)?),
+                            )
+                        };
+                        let path = std::sync::Arc::new(job.map(|job| {
+                            job_payload_path(job.storage.expect("validated job storage").path)
+                        }));
+                        let payload_path = path.to_path_buf();
+                        retained_job_path = Some(path);
+                        (
+                            payload_path,
+                            manifest.verified_ranges.clone(),
+                            authority,
+                            incomplete_authority,
+                        )
+                    }
+                    true => return Ok(None),
+                }
+            };
 
         if authority.requires_fingerprint() && authority.expected_fingerprint().is_none() {
             warn!(
@@ -1114,6 +1127,8 @@ impl Ed2kTransferRuntime {
         };
         let expected_fingerprint = authority.expected_fingerprint().cloned();
         let stable_open = authority.requires_fingerprint();
+        let check_public = matches!(authority, VerifiedPayloadAuthority::LocalInstance { .. });
+        let metadata_store = self.metadata.clone();
         let opened = tokio::task::spawn_blocking(move || -> Result<std::fs::File> {
             let open_path = retained_open_path
                 .as_ref()
@@ -1146,6 +1161,10 @@ impl Ed2kTransferRuntime {
                     open_path.display()
                 );
             }
+            anyhow::ensure!(
+                !check_public || !super::is_internal_download_file(&metadata_store, open_path)?,
+                super::InternalDownloadFile
+            );
             Ok(file)
         })
         .await

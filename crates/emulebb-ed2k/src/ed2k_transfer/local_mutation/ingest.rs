@@ -171,6 +171,10 @@ impl LocalMutationRegistry {
                     }
                 });
                 let path = crate::long_path::long_path(&path);
+                ensure!(
+                    !transfer::is_internal_download_file(&metadata, &path)?,
+                    transfer::InternalDownloadFile
+                );
                 let expected = metadata.local_file_instance(&path)?;
                 let prepared = transfer::ingest::prepare_local_ingest(&path, &name, observer)?;
                 let mut hashes = Vec::with_capacity(2);
@@ -222,6 +226,11 @@ impl LocalMutationRegistry {
                         transfer::ingest::native_file_fingerprint(&path).as_ref()
                             == Some(&prepared.content.fingerprint),
                         "local ingest source changed before binding"
+                    );
+                    ensure!(
+                        transfer::DownloadStorageExclusions::new(&metadata)?
+                            .verifies_public_file(&path, &prepared.content.fingerprint)?,
+                        transfer::InternalDownloadFile
                     );
                     for root in sharing.into_iter().flat_map(|sharing| sharing.roots) {
                         ensure!(

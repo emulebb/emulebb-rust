@@ -85,13 +85,6 @@ macro_rules! setting_group {
                 match key { $(concat!($prefix,".",$wire)=>{self.$field=SavedValue::from_default(&defaults.$field);return true;},)* _=>{} }
                 $(if self.$group.reset_key(key,&defaults.$group) {return true;})* false
             }
-            pub(super) fn set_key(&mut self,key:&str,value:&Value,defaults:&$values)->Result<bool,SettingsError> {
-                match key { $(concat!($prefix,".",$wire)=>{
-                    let value:$ty=serde_json::from_value(value.clone()).map_err(|_|SettingsError::InvalidValue)?;
-                    self.$field.set(value,&defaults.$field); return Ok(true);
-                },)* _=>{} }
-                $(if self.$group.set_key(key,value,&defaults.$group)? {return Ok(true);})* Ok(false)
-            }
         }
         impl $partial {
             /// Validate supplied leaves with the same types/rules as persisted values.

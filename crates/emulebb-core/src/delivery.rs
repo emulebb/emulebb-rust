@@ -1,7 +1,9 @@
 //! Job-addressed completed-output delivery and bounded maintenance.
 use crate::EmulebbCore;
 use anyhow::{Result, ensure};
-use emulebb_ed2k::ed2k_transfer::{Ed2kDeliveryOutcome, LocalMutationError};
+use emulebb_ed2k::ed2k_transfer::{
+    DeliveryPreflightError, Ed2kDeliveryOutcome, LocalMutationError,
+};
 use emulebb_kad_proto::Ed2kHash;
 use emulebb_metadata::{JobId, JobToken};
 use std::{
@@ -24,12 +26,9 @@ impl EmulebbCore {
         &self.incoming_dir
     }
 
-    /// Resolve the current category destination before the native owner fixes
-    /// an attempt. Existing attempt journals retain their own selected target.
-    async fn download_delivery_destination(&self, token: JobToken) -> Result<Option<PathBuf>> {
-        let _fence = self.ed2k_transfers.lock_category_publication().await;
+    async fn download_ready_for_delivery(&self, token: JobToken) -> Result<bool> {
         let Some(job) = self.ed2k_transfers.download_job(token.job_id).await? else {
-            return Ok(None);
+            return Ok(false);
         };
         if job.token != token
             || job.removed_at_s.is_some()
@@ -38,37 +37,23 @@ impl EmulebbCore {
             || job.intent != emulebb_metadata::DownloadIntent::Started
             || !job.payload_verified
         {
-            return Ok(None);
+            return Ok(false);
         }
-        let state = self.state.lock().await;
         self.persistence_owner.check_coherent_state()?;
-        let category = job
-            .category_id
-            .map(|id| {
-                state.categories.get(&id).ok_or_else(|| {
-                    anyhow::anyhow!("download category is absent from coherent Core state")
-                })
-            })
-            .transpose()?;
-        Ok(Some(
-            category
-                .and_then(|category| category.destination_dir.as_ref())
-                .map(PathBuf::from)
-                .unwrap_or_else(|| self.incoming_dir.clone()),
-        ))
+        Ok(true)
     }
 
     /// Deliver only this captured execution. Historical completion is never
     /// revisited to recreate a missing output. Native journaling owns recovery
     /// when a delivery attempt was interrupted before terminal completion.
     pub(crate) async fn deliver_completed_download(&self, token: JobToken) -> Result<bool> {
-        let Some(destination) = self.download_delivery_destination(token).await? else {
+        if !self.download_ready_for_delivery(token).await? {
             return Ok(false);
-        };
+        }
         let result: Result<bool> = async {
             match self
                 .ed2k_transfers
-                .materialize_completed_payload(token, &destination)
+                .materialize_completed_payload(token, &self.incoming_dir)
                 .await?
             {
                 Ed2kDeliveryOutcome::Delivered(_) | Ed2kDeliveryOutcome::AlreadyDelivered(_) => {}
@@ -93,6 +78,9 @@ impl EmulebbCore {
                 )
             );
             if !capacity {
+                let destination = error
+                    .downcast_ref::<DeliveryPreflightError>()
+                    .map(DeliveryPreflightError::destination);
                 let mut message = format!("{error:#}");
                 message.truncate(message.floor_char_boundary(1024));
                 let fault = emulebb_metadata::DownloadJobStorageFailure::new(
@@ -102,10 +90,17 @@ impl EmulebbCore {
                 )?;
                 let outcome = self
                     .ed2k_transfers
-                    .fail_download_job_storage(token, &fault, Some(self.download_change_observer()))
+                    .fail_download_job_storage(
+                        token,
+                        &fault,
+                        destination,
+                        Some(self.download_change_observer()),
+                    )
                     .await?;
                 if outcome.applied {
                     self.download_attempts.cancel_execution(token);
+                } else if destination.is_some() {
+                    return Ok(false);
                 }
             }
         }

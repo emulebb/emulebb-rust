@@ -13,7 +13,7 @@ export type SettingsPatch = { expectedRevision: string; set?: SettingsValues; re
 export type SettingRule =
   | { kind: "boolean" | "path" | "ipv4" | "dnsServers" | "natBackends" | "ipv4Cidrs" | "vpnMode" | "sharedFilesVisibility" | "wireIdentity" }
   | { kind: "integer"; min: number; max: number; step: number }
-  | { kind: "text"; minBytes: number; maxBytes: number; forbidControls: boolean };
+  | { kind: "text"; minBytes: number; maxBytes: number; forbidControls: boolean; requireNonblank: boolean };
 export type SettingField = { key: string; nullable: boolean; defaultValue: SettingsValue; application: "live" | "restart"; unit: string; rule: SettingRule };
 export type BootstrapSettingSpec = { path: string; class: "bootstrapOnly"; restartRequired: boolean; uiSection: string; route: string; description: string };
 export type SettingsSectionResourceSpec = { name: string; class: "existingSectionResource"; route: string; uiSection: string; description: string };
@@ -82,6 +82,7 @@ export function parseSetting(field: SettingField, draft: SettingDraft): Settings
       const bytes = new TextEncoder().encode(draft.text).length;
       if (bytes < rule.minBytes || bytes > rule.maxBytes) throw new Error(`Enter ${rule.minBytes}–${rule.maxBytes} UTF-8 bytes.`);
       if (rule.forbidControls && /[\u0000-\u001f\u007f-\u009f]/u.test(draft.text)) throw new Error("Control characters are not allowed.");
+      if (rule.requireNonblank && !/\P{White_Space}/u.test(draft.text)) throw new Error("Enter a value with at least one non-whitespace character.");
       return draft.text;
     }
     case "path":

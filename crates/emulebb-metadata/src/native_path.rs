@@ -15,6 +15,37 @@ use rusqlite::{Row, types::Type};
 pub struct NativePath(PathBuf);
 
 impl NativePath {
+    /// Native byte allowance for download job paths and storage directories.
+    pub const STORAGE_BYTE_LIMIT: usize = 65_536;
+
+    /// Test the SQLite native encoding size without allocating encoded bytes.
+    #[must_use]
+    pub fn fits_storage_byte_limit(path: &Path) -> bool {
+        #[cfg(windows)]
+        {
+            use std::os::windows::ffi::OsStrExt;
+            path.as_os_str()
+                .encode_wide()
+                .nth(Self::STORAGE_BYTE_LIMIT / 2)
+                .is_none()
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            path.as_os_str().as_bytes().len() <= Self::STORAGE_BYTE_LIMIT
+        }
+    }
+
+    /// Resolve a typed profile-relative path without changing its native spelling.
+    #[must_use]
+    pub fn resolve_profile_relative(profile: &Path, path: &Path) -> PathBuf {
+        if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            profile.join(path)
+        }
+    }
+
     #[must_use]
     pub fn new(path: impl Into<PathBuf>) -> Self {
         Self(path.into())

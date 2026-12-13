@@ -4,6 +4,34 @@ use unicode_normalization::UnicodeNormalization;
 const MAX_FILE_NAME_BYTES: usize = 4096;
 const MAX_MOJIBAKE_REPAIR_PASSES: usize = 3;
 
+fn ed2k_file_leaf(name: &str) -> &str {
+    name.rsplit_once(['/', '\\']).map_or(name, |(_, leaf)| leaf)
+}
+
+/// The final extension of a network filename, using both path separators.
+pub fn ed2k_file_extension(name: &str) -> Option<&str> {
+    let leaf = ed2k_file_leaf(name);
+    let (stem, extension) = leaf.rsplit_once('.')?;
+    (!stem.is_empty() && !extension.is_empty()).then_some(extension)
+}
+
+/// Match a single extension or a compound suffix such as `tar.gz`.
+pub fn ed2k_file_matches_extension(name: &str, extension: &str) -> bool {
+    if extension.is_empty() {
+        return false;
+    }
+    let leaf = ed2k_file_leaf(name);
+    let Some((stem, suffix)) = leaf
+        .len()
+        .checked_sub(extension.len())
+        .and_then(|offset| leaf.split_at_checked(offset))
+    else {
+        return false;
+    };
+    stem.strip_suffix('.').is_some_and(|stem| !stem.is_empty())
+        && suffix.eq_ignore_ascii_case(extension)
+}
+
 /// Repair the bounded legacy encodings commonly observed in ED2K file names.
 ///
 /// The order is intentional and shared by every network intake path: HTML
@@ -212,7 +240,39 @@ fn decode_legacy_utf8_sequence(input: &str, lead: u8, width: usize) -> Option<(c
 
 #[cfg(test)]
 mod tests {
-    use super::{WINDOWS_1252, normalize_ed2k_file_name};
+    use super::{
+        WINDOWS_1252, ed2k_file_extension, ed2k_file_matches_extension, normalize_ed2k_file_name,
+    };
+
+    #[test]
+    fn network_extensions_use_the_final_component_on_every_platform() {
+        for (name, expected) in [
+            (r"Folder.v1\Readme", None),
+            ("Folder.v1/Readme", None),
+            (r"Folder.v1\Archive.tar.GZ", Some("GZ")),
+            (r"Folder.v1\Archive.", None),
+            (r"Folder.v1\.profile", None),
+            (".release.txt", Some("txt")),
+        ] {
+            assert_eq!(ed2k_file_extension(name), expected, "{name}");
+        }
+        let repaired = normalize_ed2k_file_name(r" Folder.v1\Readme ");
+        assert_eq!(repaired, r"Folder.v1\Readme");
+        assert_eq!(ed2k_file_extension(&repaired), None);
+        assert!(ed2k_file_matches_extension(
+            r"Folder.v1\Archive.tar.GZ",
+            "tar.gz"
+        ));
+        assert!(ed2k_file_matches_extension(
+            r"Folder.v1\Archive.tar.GZ",
+            "gz"
+        ));
+        assert!(!ed2k_file_matches_extension(
+            r"Folder.v1\.profile",
+            "profile"
+        ));
+        assert!(!ed2k_file_matches_extension(&repaired, r"v1\Readme"));
+    }
 
     #[test]
     fn repairs_entities_percent_encoding_mojibake_and_nfc() {

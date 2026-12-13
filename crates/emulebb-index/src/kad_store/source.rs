@@ -15,6 +15,9 @@ use super::size_tags::{
     is_integer_tag_value, stock_first_keyword_source_file_size, stock_stored_publish_tags,
 };
 
+// aMule's KADEMLIAMAXSOURCESTRLEN applies to the served Buddy ID string.
+const MAX_SOURCE_STRING_CHARS: usize = 64;
+
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct StoredSourcePublish {
     pub(super) position: u64,
@@ -83,6 +86,7 @@ pub(super) fn source_result_tags(entry: &StoredSourcePublish) -> Vec<Tag> {
     let mut saw_source_type = false;
     let mut saw_source_tcp_port = false;
     let mut saw_source_udp_port = false;
+    let mut saw_buddy_hash = false;
     for tag in &entry.tags {
         match tag.name {
             TagName::Short(name) if name == tag_name::SOURCETYPE => {
@@ -104,6 +108,15 @@ pub(super) fn source_result_tags(entry: &StoredSourcePublish) -> Vec<Tag> {
                 if !saw_source_udp_port && source_udp_port_tag_value(tag).is_some() {
                     tags.push(tag.clone());
                     saw_source_udp_port = true;
+                }
+            }
+            TagName::Short(tag_name::BUDDYHASH) => {
+                if !saw_buddy_hash
+                    && let TagValue::String(value) = &tag.value
+                    && value.chars().nth(MAX_SOURCE_STRING_CHARS).is_none()
+                {
+                    tags.push(tag.clone());
+                    saw_buddy_hash = true;
                 }
             }
             _ => tags.push(tag.clone()),

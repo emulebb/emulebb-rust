@@ -228,7 +228,7 @@ async fn ordinary_withdrawal_and_content_updates_select_current_internal_payload
     );
     let stale = runtime.watch_category_catalog_hash(hash.0).await.unwrap();
     runtime
-        .persist_content_metadata(hash, Some(("high", false)), None)
+        .persist_content_metadata(hash, Some(emulebb_metadata::UploadPriority::High), None)
         .await
         .unwrap();
     assert_eq!(
@@ -261,7 +261,7 @@ async fn ordinary_withdrawal_and_content_updates_select_current_internal_payload
     std::fs::remove_file(&payload).unwrap();
     std::fs::write(&payload, vec![0; bytes.len()]).unwrap();
     runtime
-        .persist_content_metadata(hash, Some(("normal", false)), None)
+        .persist_content_metadata(hash, Some(emulebb_metadata::UploadPriority::Normal), None)
         .await
         .unwrap();
     assert!(
@@ -374,7 +374,7 @@ async fn removed_job_cannot_be_republished_by_a_cancelled_waiting_payload_probe(
         let runtime = Arc::clone(&runtime);
         tokio::spawn(async move {
             runtime
-                .persist_content_metadata(hash, Some(("high", false)), None)
+                .persist_content_metadata(hash, Some(emulebb_metadata::UploadPriority::High), None)
                 .await
         })
     };

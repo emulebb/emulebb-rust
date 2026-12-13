@@ -117,6 +117,31 @@ class CiParityTests(unittest.TestCase):
             self.assertIn("needs.preflight.result == 'success'", jobs[name]["if"])
             self.assertIn("needs.change-scope.outputs.docs_validated == 'true'", jobs[name]["if"])
 
+    def test_shared_preflight_checks_pinned_rest_before_native_setup(self):
+        steps = yaml.safe_load((ROOT / ".github/workflows/ci-preflight.yml").read_text(encoding="utf-8"))[
+            "jobs"]["preflight"]["steps"]
+        pins = next(index for index, step in enumerate(steps) if step.get("id") == "rest-pins")
+        check = next(index for index, step in enumerate(steps)
+                     if step.get("run", "").startswith("python -B tools/check_rest_contract.py check "))
+        self.assertEqual(steps[pins]["run"], "python -B tools/check_rest_contract.py pins")
+        for repository, output in (("emulebb-build-tests", "harness_sha"), ("emulebb-tooling", "tooling_sha")):
+            checkout = next(index for index, step in enumerate(steps)
+                            if step.get("with", {}).get("repository") == "emulebb/" + repository)
+            self.assertLess(pins, checkout)
+            self.assertLess(checkout, check)
+            self.assertEqual(steps[checkout]["with"]["ref"], "${{ steps.rest-pins.outputs." + output + " }}")
+            self.assertIs(steps[checkout]["with"]["persist-credentials"], False)
+            self.assertNotIn("if", steps[checkout])
+        self.assertNotIn("if", steps[pins])
+        self.assertNotIn("if", steps[check])
+        self.assertNotIn("continue-on-error", steps[check])
+        for index, step in enumerate(steps):
+            if (step.get("uses", "").startswith(("dtolnay/rust-toolchain@", "actions/setup-node@"))
+                    or step.get("with", {}).get("repository") in {"emulebb/emulebb-miniupnp", "emulebb/emulebb-libpcpnatpmp"}):
+                self.assertLess(check, index)
+        optional = yaml.safe_load((ROOT / ".github/workflows/optional-platforms.yml").read_text(encoding="utf-8"))
+        self.assertEqual(optional["jobs"]["preflight"]["uses"], "./.github/workflows/ci-preflight.yml")
+
     def test_branch_workflow_dispatches_the_shared_light_gate(self):
         jobs = yaml.safe_load((ROOT / ".github/workflows/branch-check.yml").read_text(encoding="utf-8"))["jobs"]
         self.assertTrue(any(step.get("run") == "python tools/rust_quality_gate.py branch-ci" for step in jobs["check"]["steps"]))

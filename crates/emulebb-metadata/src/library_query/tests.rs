@@ -13,7 +13,7 @@ fn hash_detail_has_canonical_local_metadata_and_rejects_oversized_text() {
     store
         .update_shared_content_metadata(
             &file_hash,
-            Some(("high", false)),
+            Some(UploadPriority::High),
             Some(("Explicit note", 4)),
         )
         .unwrap();
@@ -21,12 +21,11 @@ fn hash_detail_has_canonical_local_metadata_and_rejects_oversized_text() {
     assert_eq!(detail.file, store.library_file(&hash(1)).unwrap().unwrap());
     assert_eq!(
         (
-            detail.upload_priority.as_str(),
-            detail.auto_upload_priority,
+            detail.upload_priority,
             detail.comment.as_str(),
             detail.rating
         ),
-        ("high", false, "Explicit note", 4)
+        (UploadPriority::High, "Explicit note", 4)
     );
     assert!(detail.aich_root.is_none());
     assert!(
@@ -502,6 +501,51 @@ fn idle_reads_do_not_rebuild_names_or_touch_the_projections() {
     let changes = store.connection().unwrap().total_changes();
     assert_eq!(page(&store, &request).files, before.files);
     assert_eq!(store.connection().unwrap().total_changes(), changes);
+}
+
+#[test]
+fn numeric_pages_defer_name_index_work_until_a_query_needs_it() {
+    let store = fixture();
+    let pending_names = || {
+        store
+            .connection()
+            .unwrap()
+            .query_row(
+                "SELECT count(*) FROM temp.session_library_files WHERE name_key IS NULL",
+                [],
+                |row| row.get::<_, u32>(0),
+            )
+            .unwrap()
+    };
+    assert_eq!(pending_names(), 4);
+    for sort in [
+        LibraryFileSort::SizeBytes,
+        LibraryFileSort::SessionUploadedBytes,
+    ] {
+        let mut request = LibraryFileQuery {
+            sort,
+            limit: 1,
+            count_total: true,
+            ..query(LibraryFileView::AllKnown)
+        };
+        let first = page(&store, &request);
+        assert_eq!(first.total, Some(4));
+        request.after = Some(first.next_after.unwrap());
+        let second = page(&store, &request);
+        assert_eq!(second.total, Some(4));
+        assert_ne!(ids(&first), ids(&second));
+        assert_eq!(pending_names(), 4);
+    }
+    let matches = page(
+        &store,
+        &LibraryFileQuery {
+            sort: LibraryFileSort::SizeBytes,
+            search: Some("alpha".into()),
+            ..query(LibraryFileView::AllKnown)
+        },
+    );
+    assert_eq!(ids(&matches), [hex::encode(hash(2)), hex::encode(hash(3))]);
+    assert_eq!(pending_names(), 0);
 }
 
 #[test]

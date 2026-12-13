@@ -263,6 +263,126 @@ async fn categories_use_canonical_crud_routes() {
 }
 
 #[tokio::test]
+async fn category_page_defaults_to_100_and_resumes_after_a_deleted_anchor() {
+    let index = FileIndex::in_memory().unwrap();
+    let store = index.metadata_store();
+    for number in (1..=101).rev() {
+        store
+            .create_category(
+                &format!("Category-{number}"),
+                None,
+                None,
+                "",
+                std::path::Path::new("incoming"),
+            )
+            .unwrap();
+    }
+    let core = Arc::new(EmulebbCore::new_in_memory("test", index).unwrap());
+    let app = router(
+        core,
+        RestServerSettings {
+            api_key: "secret".into(),
+            web_root_dir: None,
+        },
+    );
+    let (status, page) = request(&app, "GET", "/api/v1/categories", None).await;
+    assert_eq!(status, StatusCode::OK);
+    let rows = page["data"].as_array().unwrap();
+    assert_eq!(rows.len(), 100);
+    assert_eq!(rows[0]["name"], "Category-101");
+    assert_eq!(rows[99]["name"], "Category-2");
+    assert!(rows[0].get("id").is_none());
+    assert_eq!(page["meta"]["apiVersion"], "v1");
+    assert_eq!(page["meta"]["hasMore"], true);
+    let next = page["meta"]["nextCursor"].as_str().unwrap();
+    assert_eq!(
+        request(&app, "DELETE", "/api/v1/categories/Category-2", None)
+            .await
+            .0,
+        StatusCode::OK
+    );
+    let uri = format!("/api/v1/categories?limit=1&cursor={next}");
+    let (status, page) = request(&app, "GET", &uri, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(page["data"].as_array().unwrap().len(), 1);
+    assert_eq!(page["data"][0]["name"], "Category-1");
+    assert_eq!(page["meta"]["hasMore"], false);
+    assert!(page["meta"]["nextCursor"].is_null());
+
+    let wrong_scope = hex::encode("library-tags|1");
+    for query in [
+        "limit=0".to_owned(),
+        "limit=101".to_owned(),
+        format!("cursor={wrong_scope}"),
+    ] {
+        let uri = format!("/api/v1/categories?{query}");
+        let (status, body) = request(&app, "GET", &uri, None).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body["error"]["code"], "INVALID_ARGUMENT");
+    }
+}
+
+#[tokio::test]
+async fn category_page_shortens_by_escaped_wire_bytes_and_keeps_the_next_row() {
+    let app = test_router();
+    let comment = "\u{0001}".repeat(140_000);
+    for name in ["First", "Second", "Third"] {
+        let (status, _) = request(
+            &app,
+            "POST",
+            "/api/v1/categories",
+            Some(json!({"name": name, "comment": comment})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+    }
+    let (status, page) = request(&app, "GET", "/api/v1/categories", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(page["data"].as_array().unwrap().len(), 2);
+    assert_eq!(page["data"][0]["comment"], comment);
+    assert_eq!(page["data"][1]["name"], "Second");
+    let next = page["meta"]["nextCursor"].as_str().unwrap();
+    assert_eq!(page["meta"]["hasMore"], true);
+    let (status, page) = request(
+        &app,
+        "GET",
+        &format!("/api/v1/categories?cursor={next}"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(page["data"].as_array().unwrap().len(), 1);
+    assert_eq!(page["data"][0]["name"], "Third");
+    assert_eq!(page["meta"]["hasMore"], false);
+}
+
+#[tokio::test]
+async fn category_page_reports_a_row_too_large_for_any_page() {
+    let index = FileIndex::in_memory().unwrap();
+    index
+        .metadata_store()
+        .create_category(
+            "Oversized",
+            None,
+            None,
+            &"a".repeat(emulebb_core::CATEGORY_PAGE_WIRE_BYTES),
+            std::path::Path::new("incoming"),
+        )
+        .unwrap();
+    let core = Arc::new(EmulebbCore::new_in_memory("test", index).unwrap());
+    let app = router(
+        core,
+        RestServerSettings {
+            api_key: "secret".into(),
+            web_root_dir: None,
+        },
+    );
+    let (status, response) = request(&app, "GET", "/api/v1/categories", None).await;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(response["error"]["code"], "PERSISTENCE_TOO_LARGE");
+}
+
+#[tokio::test]
 async fn friends_use_canonical_crud_routes() {
     let app = test_router();
     let user_hash = "00112233445566778899aabbccddeeff";
@@ -462,6 +582,10 @@ async fn search_resources_use_bounded_scoped_cursors_and_all_twelve_global_sorts
         crate::responses::search_summary_response(id, &rated)["rating"],
         0
     );
+    rated.summary.name = r"Folder.v1\Readme".into();
+    let network_name = crate::responses::search_summary_response(id, &rated);
+    assert_eq!(network_name["displayName"], r"Folder.v1\Readme");
+    assert_eq!(network_name["extension"], "");
     let app = router(
         core,
         RestServerSettings {
@@ -771,8 +895,8 @@ async fn search_result_download_checks_aich_without_persisting_search_root() {
         } else {
             assert_eq!(reply["data"]["id"], existing["data"]["id"]);
         }
-        let (status, result) =
-            request(&app, "GET", path.strip_suffix("/download").unwrap(), None).await;
+        let result_path = path.strip_suffix("/download").unwrap();
+        let (status, result) = request(&app, "GET", result_path, None).await;
         assert_eq!(status, StatusCode::OK, "{result}");
         assert_eq!(
             result["data"]["local"].get("downloadId"),
@@ -782,6 +906,27 @@ async fn search_result_download_checks_aich_without_persisting_search_root() {
                 &existing["data"]["id"]
             })
         );
+        let (status, removed) = request(
+            &app,
+            "POST",
+            "/api/v1/downloads/remove",
+            Some(json!({"ids":[existing["data"]["id"]],"deleteData":false})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::MULTI_STATUS, "{removed}");
+        let (status, result) = request(&app, "GET", result_path, None).await;
+        assert_eq!(status, StatusCode::OK, "{result}");
+        let local = &result["data"]["local"];
+        assert_eq!(local["downloadId"], Value::Null);
+        if expected_status == StatusCode::CONFLICT {
+            assert_eq!(local["lastCancellation"], Value::Null);
+        } else {
+            assert_eq!(
+                local["lastCancellation"]["downloadId"],
+                existing["data"]["id"]
+            );
+            assert!(local["lastCancellation"]["cancelledAt"].as_i64().unwrap() > 0);
+        }
     }
 
     let (status, reply) = request(
@@ -804,9 +949,10 @@ async fn search_result_download_checks_aich_without_persisting_search_root() {
 
 #[tokio::test]
 async fn search_result_download_accepts_stopped_intent() {
+    const DISPLAY_NAME: &str = "A&eacute;.iso";
     let core = test_search_core(&[IndexedFile {
         ed2k_hash: "00112233445566778899aabbccddeeff".to_string(),
-        name: "Stopped.Indexed.Result.iso".to_string(),
+        name: "A&amp;amp;eacute;.iso".to_string(),
         size_bytes: 42,
         content_type: "iso".to_string(),
         availability_score: 2,
@@ -844,6 +990,7 @@ async fn search_result_download_accepts_stopped_intent() {
     let value: Value = serde_json::from_slice(&body).unwrap();
     let search_id = &observed_search_id;
     let result_id = value["data"][0]["id"].as_str().unwrap().to_owned();
+    assert_eq!(value["data"][0]["displayName"], DISPLAY_NAME);
     assert_eq!(value["data"][0]["local"]["downloadId"], Value::Null);
     assert_eq!(value["data"][0]["local"]["inLibrary"], false);
     assert_eq!(value["data"][0]["local"]["onDisk"], false);
@@ -863,12 +1010,40 @@ async fn search_result_download_accepts_stopped_intent() {
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::CREATED);
+    let location = response.headers()["location"].clone();
     let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
     let value: Value = serde_json::from_slice(&body).unwrap();
     assert!(value["data"]["id"].is_string());
     assert_eq!(value["data"]["intent"], "stopped");
+    assert_eq!(value["data"]["name"], DISPLAY_NAME);
     assert_eq!(value["data"]["hash"], "00112233445566778899aabbccddeeff");
     let id = value["data"]["id"].as_str().unwrap();
+    assert_eq!(
+        location.to_str().unwrap(),
+        format!("/api/v1/downloads/{id}")
+    );
+    for (uri, field) in [
+        (location.to_str().unwrap(), "name"),
+        (
+            "/api/v1/library/files/00112233445566778899aabbccddeeff",
+            "displayName",
+        ),
+    ] {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::get(uri)
+                    .header("X-API-Key", "secret")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let value: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(value["data"][field], DISPLAY_NAME);
+    }
     let result_uri = format!("/api/v1/searches/{search_id}/results/{result_id}");
     for cancelled in [false, true] {
         if cancelled {

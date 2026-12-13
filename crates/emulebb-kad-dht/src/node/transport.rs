@@ -3,10 +3,27 @@ use crate::error::DhtError;
 use emulebb_kad_net::{KadReplyTarget, RpcWorkClass};
 use emulebb_kad_proto::KadPacket;
 use std::net::{Ipv4Addr, SocketAddr};
+use std::num::NonZeroU32;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 impl DhtNode {
-    /// Reply using the current packet's transport evidence.
+    /// Capture a TCP firewall probe's one-shot reply key under the current public IPv4 binding.
+    pub async fn firewall_udp_reply_target(&self, addr: SocketAddr, key: u32) -> KadReplyTarget {
+        let Some(key) = NonZeroU32::new(key) else {
+            return KadReplyTarget::plaintext(addr);
+        };
+        let _binding = self.inner.key_binding_gate.lock().await;
+        if self.public_ip_for_udp_keys().is_some()
+            && !self.inner.persistence_sealed.load(Ordering::Acquire)
+        {
+            self.inner.rpc.reply_target_with_receiver_key(addr, key)
+        } else {
+            KadReplyTarget::plaintext(addr)
+        }
+    }
+
+    /// Reply using the target's transport evidence.
     pub async fn send_reply(
         &self,
         target: KadReplyTarget,

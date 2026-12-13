@@ -6,24 +6,24 @@ use emulebb_ed2k::{
     ed2k_server::{Ed2kServerState, new_ed2k_server_search_channel},
     ed2k_tcp::{
         Ed2kHelloIdentity, Ed2kListenerOptions, ed2k_callback_session_channel, run_ed2k_listener,
-        send_kad_firewall_tcp_ack,
     },
-    networking::{EgressBinding, EgressRoute},
+    networking::EgressRoute,
     reachability::NatPortGrant,
 };
 use emulebb_index::{FileIndex, KadLocalStoreConfig, SnoopQueueConfig};
 use emulebb_kad_dht::DhtConfig;
 use emulebb_kad_routing::Contact;
-use tokio::sync::RwLock;
+use tokio::{net::UdpSocket, sync::RwLock, task::JoinSet};
 use tokio_util::sync::CancellationToken;
 
 use super::*;
 use crate::{
-    EmulebbCore, buddy_hello_identity, tests::test_network_config_with_store, unique_runtime_dir,
+    EmulebbCore, KadBuddyState, KadLocalStore, KadLocalStoreRuntime, buddy_hello_identity,
+    handle_kad_local_store_packet, tests::test_network_config_with_store, unique_runtime_dir,
 };
 
 #[tokio::test]
-async fn keyed_kad_tcp_firewall_round_advertises_mapped_port_until_expiry() {
+async fn modern_kad_firewall_responder_requires_receiver_proof_and_honors_mapped_port() {
     let requester_ip = Ipv4Addr::LOCALHOST;
     let helper_ip = Ipv4Addr::new(127, 0, 0, 2);
     let requester = DhtNode::new(DhtConfig {
@@ -68,6 +68,7 @@ async fn keyed_kad_tcp_firewall_round_advertises_mapped_port_until_expiry() {
     assert_eq!(requester.tcp_firewall_check_helpers(4).await.len(), 1);
 
     let mut packets = helper.subscribe_packets();
+    let mut responses = requester.subscribe_packets();
     let helper_task = helper.start();
     let requester_task = requester.start();
     let listener = Arc::new(TcpListener::bind((requester_ip, 0)).await.unwrap());
@@ -101,6 +102,60 @@ async fn keyed_kad_tcp_firewall_round_advertises_mapped_port_until_expiry() {
         KadLocalStoreConfig::default(),
         SnoopQueueConfig::default(),
     );
+    let helper_runtime = KadLocalStoreRuntime {
+        dht: helper,
+        local_store: Arc::new(Mutex::new(KadLocalStore::new(
+            KadLocalStoreConfig::default(),
+        ))),
+        publish_cache_checkpoint: Arc::default(),
+        snoop_queue: None,
+        ed2k_listener: Arc::new(TcpListener::bind((helper_ip, 0)).await.unwrap()),
+        server_state: Arc::new(RwLock::new(Ed2kServerState::default())),
+        kad_firewall: Arc::new(Mutex::new(KadFirewallState::default())),
+        reachability: core.ed2k_reachability.clone(),
+        reachability_writer: reachability_lease.writer(),
+        kad_buddy: Arc::new(Mutex::new(KadBuddyState::new())),
+        buddy_registry: BuddySocketRegistry::new(),
+        buddy_link_cancel: Arc::default(),
+        buddy_manager_wake: Arc::default(),
+        transfer_runtime: Arc::clone(&core.ed2k_transfers),
+        callback_sessions: ed2k_callback_session_channel().0,
+        reask_handle: Arc::clone(&core.ed2k_reask_handle),
+        network: crate::Ed2kNetworkConfig {
+            bind_ip: helper_ip,
+            egress_route: EgressRoute::DirectSystemRoute,
+            user_hash: [0x62; 16],
+            ..network.clone()
+        },
+    };
+    let mut links = JoinSet::new();
+    let unkeyed_udp = UdpSocket::bind((requester_ip, 0)).await.unwrap();
+    let unkeyed_tcp = TcpListener::bind((requester_ip, 0)).await.unwrap();
+    let request = KadPacket::Firewalled2Req(Firewalled2Req {
+        tcp_port: unkeyed_tcp.local_addr().unwrap().port(),
+        user_hash: Ed2kHash::from_bytes(network.user_hash),
+        connect_options: 0,
+    });
+    unkeyed_udp
+        .send_to(&request.encode().unwrap(), helper_addr)
+        .await
+        .unwrap();
+    let received = tokio::time::timeout(Duration::from_secs(2), packets.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(received.from, unkeyed_udp.local_addr().unwrap());
+    assert!(!received.receiver_verify_key_valid);
+    handle_kad_local_store_packet(&helper_runtime, received, &mut links)
+        .await
+        .unwrap();
+    let mut datagram = [0; 128];
+    tokio::select! {
+        _ = unkeyed_udp.recv_from(&mut datagram) => panic!("unkeyed request received a UDP reply"),
+        _ = unkeyed_tcp.accept() => panic!("unkeyed request received a TCP callback"),
+        () = tokio::time::sleep(Duration::from_millis(250)) => {}
+    }
+
     let cancel = CancellationToken::new();
     let hello_identity = Ed2kHelloIdentity {
         tcp_port: tcp_addr.port(),
@@ -150,25 +205,19 @@ async fn keyed_kad_tcp_firewall_round_advertises_mapped_port_until_expiry() {
             assert_eq!(received.from, requester.bind_addr().unwrap());
             assert!(received.receiver_verify_key_valid);
             assert_eq!(received.sender_verify_key, Some(sender_key));
-            let KadPacket::Firewalled2Req(request) = received.packet else {
+            let KadPacket::Firewalled2Req(request) = &received.packet else {
                 panic!("expected a TCP firewall request");
             };
             assert_eq!(request.tcp_port, expected_port);
-            send_kad_firewall_tcp_ack(
-                EgressBinding::new(helper_ip, EgressRoute::DirectSystemRoute),
-                SocketAddr::from((requester_ip, request.tcp_port)),
-                Ed2kHelloIdentity {
-                    user_hash: [0x62; 16],
-                    tcp_port: 4662,
-                    ..hello_identity.clone()
-                },
-                request.user_hash.0,
-                request.connect_options,
-                Duration::from_secs(2),
-                None,
-            )
-            .await
-            .unwrap();
+            handle_kad_local_store_packet(&helper_runtime, received, &mut links)
+                .await
+                .unwrap();
+            let response = tokio::time::timeout(Duration::from_secs(2), responses.recv())
+                .await
+                .expect("keyed request should receive a UDP reply")
+                .unwrap();
+            assert_eq!(response.from, helper_addr);
+            assert!(matches!(response.packet, KadPacket::FirewalledRes(_)));
             tokio::time::timeout(Duration::from_secs(2), async {
                 loop {
                     if firewall.lock().await.last_tcp_check_completed_at != completed_at_before {

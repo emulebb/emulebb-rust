@@ -5,6 +5,12 @@ CREATE TABLE metadata_schema (
     created_at_s INTEGER NOT NULL CHECK(created_at_s >= 0)
 ) STRICT;
 
+CREATE TABLE profile_compatibility (
+    id INTEGER PRIMARY KEY CHECK(id = 1),
+    stable_schema INTEGER NOT NULL CHECK(stable_schema > 0),
+    nightly_backup_id TEXT CHECK(length(nightly_backup_id) = 36)
+) STRICT;
+
 CREATE TABLE discovery_initialization (
     domain TEXT PRIMARY KEY CHECK(domain IN ('servers', 'kad')),
     status TEXT NOT NULL CHECK(status IN ('pending', 'initialized'))
@@ -222,6 +228,8 @@ CREATE TABLE download_job_outcomes (
     expected_size_bytes INTEGER CHECK(expected_size_bytes BETWEEN 1 AND (1 << 38)),
     outcome TEXT NOT NULL CHECK(outcome IN ('completed', 'cancelled')),
     outcome_at_s INTEGER NOT NULL CHECK(outcome_at_s >= 0),
+    cancelled_aich_root BLOB CHECK(length(cancelled_aich_root) = 20),
+    CHECK(outcome = 'cancelled' OR cancelled_aich_root IS NULL),
     CHECK(outcome != 'completed' OR expected_size_bytes IS NOT NULL)
 ) STRICT, WITHOUT ROWID;
 
@@ -230,6 +238,14 @@ CREATE INDEX download_job_outcomes_latest_idx
 
 CREATE INDEX download_job_outcomes_cancelled_size_idx
     ON download_job_outcomes(ed2k_hash, expected_size_bytes, job_id DESC)
+    WHERE outcome = 'cancelled';
+
+CREATE INDEX download_job_outcomes_cancelled_aich_idx
+    ON download_job_outcomes(ed2k_hash, cancelled_aich_root, job_id DESC)
+    WHERE outcome = 'cancelled';
+
+CREATE INDEX download_job_outcomes_cancelled_size_aich_idx
+    ON download_job_outcomes(ed2k_hash, expected_size_bytes, cancelled_aich_root, job_id DESC)
     WHERE outcome = 'cancelled';
 
 CREATE TABLE file_names (
@@ -1303,6 +1319,10 @@ CREATE INDEX categories_destination_path_id_idx ON categories(destination_path_i
 CREATE INDEX download_jobs_temp_path_idx ON download_jobs(selected_temp_path_id);
 CREATE INDEX download_jobs_live_temp_path_idx ON download_jobs(selected_temp_path_id)
 WHERE selected_temp_path_id IS NOT NULL AND internal_storage_retired = 0;
+CREATE INDEX download_jobs_live_storage_identity_idx ON download_jobs(storage_directory_identity)
+WHERE storage_directory_identity IS NOT NULL AND internal_storage_retired = 0;
+CREATE INDEX download_jobs_live_storage_marker_idx ON download_jobs(storage_directory_marker_id)
+WHERE storage_directory_marker_id IS NOT NULL AND internal_storage_retired = 0;
 CREATE INDEX download_jobs_category_id_idx ON download_jobs(category_id);
 CREATE INDEX download_jobs_delivered_path_id_idx ON download_jobs(delivered_path_id);
 CREATE INDEX download_delivery_attempts_target_path_id_idx ON download_delivery_attempts(target_path_id);

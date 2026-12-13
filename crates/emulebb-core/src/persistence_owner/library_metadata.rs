@@ -2,11 +2,12 @@
 use super::*;
 use crate::{Ed2kRuntime, EmulebbCore, LibraryFileUpdate};
 use emulebb_ed2k::ed2k_transfer::Ed2kTransferRuntime;
+use emulebb_metadata::UploadPriority;
 use std::collections::HashSet;
 
 pub(super) struct MetadataCommand {
     hash: String,
-    priority: Option<(String, bool)>,
+    priority: Option<UploadPriority>,
     comment_rating: Option<(String, u8)>,
     runtime: MetadataRuntime,
 }
@@ -27,11 +28,7 @@ impl EmulebbCore {
         request: &LibraryFileUpdate,
     ) -> anyhow::Result<bool> {
         crate::library_policy::validate_hash(hash)?;
-        let priority = request
-            .upload_priority
-            .as_deref()
-            .map(crate::views::validate_library_upload_priority)
-            .transpose()?;
+        let priority = request.upload_priority;
         let comment_rating = crate::views::validate_shared_file_comment_rating(request)?;
         anyhow::ensure!(
             priority.is_some() || comment_rating.is_some(),
@@ -39,8 +36,7 @@ impl EmulebbCore {
         );
         let payload = hash
             .len()
-            .checked_add(priority.map_or(0, |value| value.0.len()))
-            .and_then(|bytes| bytes.checked_add(comment_rating.as_ref().map_or(0, |v| v.0.len())))
+            .checked_add(comment_rating.as_ref().map_or(0, |v| v.0.len()))
             .and_then(|bytes| bytes.checked_mul(4))
             .and_then(|bytes| bytes.checked_add(FIXED_CHARGE))
             .ok_or(PersistenceError::TooLarge)?;
@@ -51,7 +47,7 @@ impl EmulebbCore {
             .submit_reserved(payload, || {
                 Ok(Command::LibraryMetadata(MetadataCommand {
                     hash: hash.to_owned(),
-                    priority: priority.map(|(value, auto)| (value.to_owned(), auto)),
+                    priority,
                     comment_rating: comment_rating
                         .map(|(value, rating)| (value.to_owned(), rating)),
                     runtime: MetadataRuntime {
@@ -86,10 +82,7 @@ pub(super) async fn process(
         .transfers
         .update_library_file_metadata(
             &command.hash,
-            command
-                .priority
-                .as_ref()
-                .map(|(value, auto)| (value.as_str(), *auto)),
+            command.priority,
             command
                 .comment_rating
                 .as_ref()

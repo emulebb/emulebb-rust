@@ -1,7 +1,7 @@
 use super::*;
 
 #[tokio::test]
-async fn outbound_download_connection_serves_and_cancels_upload_without_closing() {
+async fn outbound_download_connection_serves_file_description_and_cancels_upload_without_closing() {
     let root = unique_test_dir("ed2k-outbound-duplex-upload");
     let transfer_runtime = Arc::new(Ed2kTransferRuntime::load_or_create(&root).unwrap());
     let standby_server: std::net::SocketAddrV4 = "203.0.113.9:4661".parse().unwrap();
@@ -38,6 +38,15 @@ async fn outbound_download_connection_serves_and_cancels_upload_without_closing(
         .store_piece_data(upload_hash_job.token, 0, &upload_payload)
         .await
         .unwrap();
+    transfer_runtime
+        .update_library_file_metadata(
+            &upload_hash.to_string(),
+            None,
+            Some(("locally verified", 4)),
+        )
+        .await
+        .unwrap()
+        .expect("upload file metadata is present");
 
     let listener = TcpListener::bind((test_bind_ip(), 0)).await.unwrap();
     let peer_addr = listener.local_addr().unwrap();
@@ -101,11 +110,26 @@ async fn outbound_download_connection_serves_and_cancels_upload_without_closing(
 
         let mut saw_upload_accept = false;
         let mut saw_download_start = false;
+        let mut saw_file_description = false;
         while !saw_upload_accept || !saw_download_start {
             let packet = read_packet(&mut stream).await;
             match (packet[0], packet[5]) {
                 (OP_EDONKEYPROT, super::OP_ACCEPTUPLOADREQ) => {
+                    assert!(saw_file_description);
                     saw_upload_accept = true;
+                }
+                (OP_EMULEPROT, OP_FILEDESC) => {
+                    assert!(!saw_file_description);
+                    let description = decode_file_description_payload(
+                        &packet[6..],
+                        crate::ed2k_string::Ed2kStringEncoding::Utf8,
+                    )
+                    .unwrap();
+                    assert_eq!(
+                        (description.rating, description.comment.as_str()),
+                        (4, "locally verified")
+                    );
+                    saw_file_description = true;
                 }
                 (OP_EDONKEYPROT, super::OP_STARTUPLOADREQ) => {
                     assert_eq!(&packet[6..22], &download_hash.0);

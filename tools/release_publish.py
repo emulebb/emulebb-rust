@@ -48,6 +48,7 @@ BETA_VERSION_RE = re.compile(
     r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\."
     r"(?:0|[1-9][0-9]*)-beta\.(?:0|[1-9][0-9]*)"
 )
+STABLE_VERSION_RE = re.compile(r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)")
 NIGHTLY_SUFFIX_RE = re.compile(r"nightly\.[0-9]{8}\.g[0-9a-f]{7,40}")
 MAX_INDEX_BYTES = 1024 * 1024
 
@@ -91,11 +92,15 @@ def resolve_workflow_source(
     return workflow_sha
 
 
-def resolve_platform_profile(profile: str, *, event_name: str, channel: str, publish: str) -> str:
+def resolve_platform_profile(profile: str, *, event_name: str, channel: str, publish: str,
+                             branch_diagnostic: bool = False) -> str:
     """Allow a reduced inventory only for explicitly unpublished manual candidates."""
     if profile not in {"full", "windows-linux"} or publish not in {"true", "false"}:
         raise RuntimeError("Invalid release platform profile or publish assertion")
-    if profile != "full" and (event_name != "workflow_dispatch" or channel != "candidate" or publish != "false"):
+    if branch_diagnostic and (profile != "windows-linux" or channel != "nightly"):
+        raise RuntimeError("Branch diagnostics require the Windows/Linux profile and Nightly migration behavior")
+    reduced_channel = "nightly" if branch_diagnostic else "candidate"
+    if profile != "full" and (event_name != "workflow_dispatch" or channel != reduced_channel or publish != "false"):
         raise RuntimeError("Windows/Linux profile requires an unpublished manual candidate")
     return profile
 
@@ -138,6 +143,7 @@ def resolve_release_version(
     ref_name: str,
     ref_type: str,
     cargo_version: str,
+    stable_rehearsal: bool = False,
 ) -> str:
     """Resolve one release version and bind it to its authoritative source."""
 
@@ -145,12 +151,20 @@ def resolve_release_version(
         raise RuntimeError(f"Cargo workspace version is not valid SemVer: {cargo_version!r}")
     requested = requested_version.strip()
 
-    if channel == "beta":
+    if stable_rehearsal:
+        if channel != "stable" or ref_type != "branch" or STABLE_VERSION_RE.fullmatch(cargo_version) is None:
+            raise RuntimeError("stable rehearsals require a branch with a numbered Cargo version")
+        if requested and requested != cargo_version:
+            raise RuntimeError("stable rehearsal version does not match Cargo version")
+        return cargo_version
+
+    if channel in {"beta", "stable"}:
         if ref_type != "tag":
-            raise RuntimeError("beta releases require a rust-v* tag")
+            raise RuntimeError(f"{channel} releases require a rust-v* tag")
         tag = re.fullmatch(r"rust-v(?P<version>.+)", ref_name)
-        if tag is None or SEMVER_RE.fullmatch(tag.group("version")) is None:
-            raise RuntimeError(f"invalid beta release tag: {ref_name!r}")
+        pattern = STABLE_VERSION_RE if channel == "stable" else BETA_VERSION_RE
+        if tag is None or pattern.fullmatch(tag.group("version")) is None:
+            raise RuntimeError(f"invalid {channel} release tag: {ref_name!r}")
         version = tag.group("version")
         if requested and requested != version:
             raise RuntimeError(
@@ -164,11 +178,14 @@ def resolve_release_version(
         return version
 
     if channel == "nightly":
-        if BETA_VERSION_RE.fullmatch(cargo_version) is None:
+        if BETA_VERSION_RE.fullmatch(cargo_version):
+            prefix = f"{cargo_version}."
+        elif STABLE_VERSION_RE.fullmatch(cargo_version):
+            prefix = f"{cargo_version}-"
+        else:
             raise RuntimeError(
-                f"nightly releases require a beta Cargo version, got {cargo_version!r}"
+                f"nightly releases require a numbered or beta Cargo version, got {cargo_version!r}"
             )
-        prefix = f"{cargo_version}."
         suffix = requested.removeprefix(prefix)
         if not requested.startswith(prefix) or NIGHTLY_SUFFIX_RE.fullmatch(suffix) is None:
             raise RuntimeError(
@@ -179,7 +196,7 @@ def resolve_release_version(
 
     if channel == "candidate":
         if ref_type == "tag":
-            raise RuntimeError("tagged releases must use the beta channel")
+            raise RuntimeError("tagged releases must use the beta or stable channel")
         if requested and requested != cargo_version:
             raise RuntimeError(
                 f"candidate version {requested!r} does not match Cargo version "
@@ -188,6 +205,57 @@ def resolve_release_version(
         return cargo_version
 
     raise RuntimeError(f"unsupported release channel: {channel!r}")
+
+
+def resolve_workflow_release(
+    *, event_name: str, ref_type: str, ref_name: str, requested_channel: str,
+    requested_version: str, publish: bool, stable_rehearsal: bool,
+    rehearse_distributions: bool, cargo_version: str, stable_tag: str = "", branch_diagnostic: bool = False,
+    android_profile_upgrade: bool = False,
+) -> dict[str, str]:
+    """Bind build and publication intent to the trusted workflow event and source."""
+    if stable_tag:
+        if (event_name != "workflow_dispatch" or ref_type != "branch" or ref_name != "main"
+                or publish or stable_rehearsal or rehearse_distributions or requested_channel or requested_version):
+            raise RuntimeError("Stable publication requires a standalone manual run on main")
+        channel = "stable"
+        publish = True
+        ref_name, ref_type = stable_tag, "tag"
+    elif event_name in {"push", "workflow_dispatch"} and ref_type == "tag":
+        if publish or stable_rehearsal or rehearse_distributions or requested_channel:
+            raise RuntimeError("release tags derive their publication mode without workflow inputs")
+        if STABLE_VERSION_RE.fullmatch(ref_name.removeprefix("rust-v")):
+            raise RuntimeError("Stable publication requires publish_stable on main")
+        channel = "beta"
+        publish = event_name == "push"
+    elif event_name == "workflow_dispatch" and ref_type == "branch":
+        if stable_rehearsal and (publish or requested_channel or rehearse_distributions):
+            raise RuntimeError("stable rehearsal is a standalone unpublished mode")
+        channel = "stable" if stable_rehearsal else requested_channel or "candidate"
+        if channel not in {"candidate", "nightly"} and not stable_rehearsal:
+            raise RuntimeError("manual stable builds require explicit rehearsal mode")
+        if publish and (channel != "nightly" or ref_name != "main" or rehearse_distributions):
+            raise RuntimeError("workflow dispatch can only publish a Nightly from main")
+    else:
+        raise RuntimeError("release requires a tag push or a manual run")
+
+    if branch_diagnostic and (event_name != "workflow_dispatch" or ref_type != "branch" or ref_name == "main"
+                              or channel != "nightly" or publish or rehearse_distributions):
+        raise RuntimeError("Branch diagnostics require an unpublished Nightly on a topic branch")
+    if android_profile_upgrade and not branch_diagnostic:
+        raise RuntimeError("An explicit Android profile upgrade requires an unpublished branch diagnostic")
+    version = resolve_release_version(
+        requested_version=requested_version, channel=channel, ref_name=ref_name,
+        ref_type=ref_type, cargo_version=cargo_version, stable_rehearsal=stable_rehearsal,
+    )
+    # The stable rehearsal exercises the same inventory as an approved stable tag.
+    return {
+        "version": version,
+        "channel": channel,
+        "publish": str(publish).lower(),
+        "android": str(android_profile_upgrade or not branch_diagnostic and channel in {"stable", "nightly"}).lower(),
+        "distributions": str(channel == "stable" or (channel == "nightly" and (publish or rehearse_distributions))).lower(),
+    }
 
 
 def _read_unique_regular_member(
@@ -303,11 +371,14 @@ def candidate_owner(args: argparse.Namespace):
 
 def candidate_context(args: argparse.Namespace, owner):
     apk = {}
-    if args.apk_universal_api28 not in {"true", "false"} or (args.apk_universal_api28 == "true" and args.channel != "nightly"):
-        raise RuntimeError("API 28 APK candidate mode requires a Nightly release")
-    if args.channel == "nightly":
+    android = args.channel in {"nightly", "stable"}
+    if args.apk_universal_api28 not in {"true", "false"} or (args.apk_universal_api28 == "true" and not android):
+        raise RuntimeError("API 28 APK candidate mode requires a Nightly or stable release")
+    if args.channel == "stable" and args.apk_universal_api28 != "true":
+        raise RuntimeError("Stable APK validation requires the signed universal APK")
+    if android:
         if not all((args.apk_build_ref, args.apk_harness_ref, args.apk_signer_sha256, args.apk_harness_repo, args.apk_version_code)):
-            raise RuntimeError("Nightly APK validation requires explicit source, signer, version code and Harness authorities")
+            raise RuntimeError(f"{args.channel.capitalize()} APK validation requires explicit source, signer, version code and Harness authorities")
         harness = checked_checkout(args.apk_harness_repo, args.apk_harness_ref, label="APK Harness")
         apk = {"apk_sources": owner.ApkSourceContext(args.apk_build_ref, args.apk_harness_ref),
                "apk_signer_sha256": args.apk_signer_sha256, "apk_harness_root": harness,
@@ -344,7 +415,7 @@ def release_download_guidance(data: dict, layout: dict, candidate_name: str, *,
     stem = f"emulebb-rust-v{version}-"
     names = {artifact["name"] for artifact in data["artifacts"]}
     local = local_asset_urls is not None
-    nightly = not local and data.get("channel") == "nightly"
+    public_release = not local and data.get("channel") in {"nightly", "stable"}
     docs = "https://emulebb.org/emulebb-tooling/products/emulebb-rust/reference/"
     if local:
         if (data.get("origin") != "local-development" or "workflow" not in data or data["workflow"] is not None
@@ -359,7 +430,7 @@ def release_download_guidance(data: dict, layout: dict, candidate_name: str, *,
         target = local_asset_urls[name] if local else f"{base}/{quote(name, safe='')}"
         return f"[{label or name.removeprefix(stem)}]({target})"
 
-    native_heading = "Quick downloads" if nightly else "Native packages"
+    native_heading = "Quick downloads" if public_release else "Native packages"
     groups = {native_heading: [], "Portable Linux musl": []}
     quick_labels = {".zip": "ZIP", ".deb": "DEB (Debian/Ubuntu)", ".appimage": "AppImage", ".dmg": "DMG"}
     platforms = {"windows-x64": "Windows x64", "windows-arm64": "Windows ARM64",
@@ -372,14 +443,14 @@ def release_download_guidance(data: dict, layout: dict, candidate_name: str, *,
         if present:
             heading = "Portable Linux musl" if platform.endswith("-musl") else native_heading
             downloads = (link(name, quick_labels.get(Path(name).suffix.lower(), ""))
-                         if nightly and heading == native_heading else link(name) for name in present)
+                         if public_release and heading == native_heading else link(name) for name in present)
             groups[heading].append((platforms.get(platform, platform), " · ".join(downloads)))
             payloads.update(present)
     # WHY: Builder has already validated the candidate manifest and package
     # proofs. Render its verified public filenames independently of evidence keys.
     apk = stem + "android-universal.apk"
     if apk in names:
-        apk_heading = native_heading if nightly else "Android application"
+        apk_heading = native_heading if public_release else "Android application"
         apk_platform = ("Android 9+ · ARMv7, ARM64 and x86_64" if data.get("apkUniversalApi28") is True
                         else "Android 12+ · ARM64 and x86_64")
         groups.setdefault(apk_heading, []).append((apk_platform, link(apk, "Signed universal APK")))
@@ -389,6 +460,35 @@ def release_download_guidance(data: dict, layout: dict, candidate_name: str, *,
     if android:
         groups["Android native shell archives"] = [(abi, link(name)) for abi, name in android]
         payloads.update(name for _, name in android)
+
+    native_nas = data.get("nativeNasPackages", {})
+    for vendor, label, extension in (("synology-dsm", "Synology DSM", "spk"), ("qnap-qts", "QNAP QTS", "qpkg")):
+        for cpu, cpu_label in (("amd64", "x86-64"), ("arm64", "ARM64")):
+            lane = f"{vendor}-{cpu}"
+            if lane not in native_nas:
+                continue
+            name = f"{stem}{lane}.{extension}"
+            if name not in names or native_nas[lane].get("asset") != name:
+                raise RuntimeError(f"Verified native NAS lane is missing its download: {name}")
+            groups.setdefault("Additional packages", []).append(
+                (f"{label} {cpu_label} · static package checks", link(name))
+            )
+            payloads.add(name)
+
+    native_bsd = data.get("nativeBsdPackages", {}).get("packages", {})
+    for (family, family_label, suffix) in (
+        ("freebsd", "FreeBSD", "pkg"), ("openbsd", "OpenBSD", "tgz"),
+        ("netbsd", "NetBSD", "tgz"), ("dragonfly", "DragonFly BSD", "pkg"),
+    ):
+        for cpu, cpu_label in (("x64", "x86-64"), ("arm64", "ARM64")):
+            lane = f"{family}-{cpu}"
+            if lane not in native_bsd:
+                continue
+            name = f"{stem}{lane}.{suffix}"
+            if name not in names or native_bsd[lane]["asset"]["name"] != name:
+                raise RuntimeError(f"Verified native BSD lane is missing its download: {name}")
+            groups.setdefault("BSD packages", []).append((f"{family_label} {cpu_label}", link(name)))
+            payloads.add(name)
 
     distributions = data.get("optionalDistributions", {})
     optional_downloads = {
@@ -429,12 +529,22 @@ def release_download_guidance(data: dict, layout: dict, candidate_name: str, *,
     lines = ["<!-- emulebb-release-downloads:start -->", "## Downloads", ""]
     if local:
         lines.extend(("Unpublished release candidate.", ""))
-    if nightly:
+    if public_release:
         links = [f"[First launch]({docs}GUIDE-GETTING-STARTED/)",
                  f"[Platform and installation guide]({docs}GUIDE-DOWNLOADS-PLATFORMS/)"]
+        if data.get("channel") == "stable":
+            links.extend((f"[Import your eMule library]({docs}GUIDE-PROFILE-IMPORT/)",
+                          f"[Upgrade and recovery]({docs}GUIDE-GETTING-STARTED/#shutdown-updates-and-rollback)"))
+            importer_revision = data.get("source", {}).get("emulebbBuildTests")
+            if isinstance(importer_revision, str) and COMMIT_SHA_RE.fullmatch(importer_revision):
+                links.append(
+                    "[Matching importer checkout](https://github.com/emulebb/emulebb-build-tests/tree/"
+                    f"{importer_revision})"
+                )
         for heading, title, anchor in (
             ("Portable Linux musl", "Portable Linux archives", "portable-linux-musl"),
             ("Android native shell archives", "Android shell archives", "android-native-shell-archives"),
+            ("BSD packages", "BSD packages", "bsd-packages"),
             ("Additional packages", "Additional packages", "additional-packages"),
         ):
             if groups.get(heading):
@@ -462,7 +572,7 @@ def release_download_guidance(data: dict, layout: dict, candidate_name: str, *,
             lines.extend(("| Platform | Download |", "|---|---|"))
             lines.extend(f"| {platform} | {downloads} |" for platform, downloads in rows)
             lines.append("")
-            if nightly and heading == native_heading and apk in names:
+            if public_release and heading == native_heading and apk in names:
                 if data.get("apkUniversalApi28") is True:
                     lines.append("Use the same APK on phones, Android TV, and compatible Fire TV devices. See "
                                  f"[NVIDIA SHIELD and Fire TV model compatibility]({docs}GUIDE-DOWNLOADS-PLATFORMS/#android-9-and-tv).")
@@ -488,7 +598,7 @@ def release_download_guidance(data: dict, layout: dict, candidate_name: str, *,
             label = {"debian": "Debian 13 (default)", "ubuntu": "Ubuntu", "alpine": "Alpine"}[variant]
             lines.append(f"| {label} | {', '.join(sorted(image['platforms']))} | {reference} |")
         lines.append("")
-    if nightly:
+    if public_release:
         build_run = f"https://github.com/{repository}/actions/runs/{workflow['runId']}#artifacts"
         lines.extend((
             f"[Build and qualification logs]({build_run})", "",
@@ -550,9 +660,42 @@ def release_finalization_lock(release_dir: Path):
             release()
 
 
+def stable_inventory(owner, context) -> set[str]:
+    """Compute the mandatory inventory from the pinned producer's package layouts."""
+    bsd = importlib.import_module("emule_workspace.bsd_candidate")
+    required = owner.public_names(context) | {bsd._receipt_name(context), owner.candidate_path(Path("."), context).name}
+    for lane, (_, _, _, suffix) in bsd._LANES.items():
+        name = f"{context.stem}-{lane}.{suffix}"
+        required.update((name, name + ".manifest.json"))
+    for lane in ("arch-arm", "gnu-loong64", "gnu-s390x", "windows-x86"):
+        receipt, _, names = owner._distribution_files(context, lane)
+        required.update(names | {receipt})
+    if context.version == "0.1.0":
+        # The Goal 1 handoff approved these 130 canonical names. Check the full
+        # name set since a same-count substitution would also drop an asset.
+        digest = hashlib.sha256(("\n".join(sorted(required)) + "\n").encode("utf-8")).hexdigest()
+        if len(required) != 130 or digest != "ac638c01c7b3820f82f8ad48b0d0b48b57075d49a51c65e9a5cf6c849763987b":
+            raise RuntimeError("Stable 0.1.0 inventory differs from the 130 approved release filenames")
+    # Controlled Gluetun checks gate the release separately. Public Gluetun
+    # bundles require independent real-provider proof.
+    for lane in ("nas", "compose"):
+        receipt, inputs, names = owner._distribution_files(context, lane)
+        names.update(owner._distribution_smoke_name(context, lane, cpu) for cpu in inputs)
+        required.update(names | {receipt})
+    return required
+
+
+def require_stable_inventory(owner, context, names: set[str]) -> None:
+    """Reject omissions before the final candidate can be sealed."""
+    missing = stable_inventory(owner, context) - names
+    if missing:
+        raise RuntimeError("Stable candidate is missing mandatory public assets: " + ", ".join(sorted(missing)))
+
+
 def finalize_release_candidate(owner, *, release_dir: Path, context, archives_dir: Path, archive_identity,
                                qualified_distributions_dir: Path | None = None,
-                               base_manifest_sha256: str | None = None) -> dict[str, str]:
+                               base_manifest_sha256: str | None = None,
+                               native_bsd_artifacts: Path | None = None) -> dict[str, str]:
     """Serialize validation, final public-byte changes, candidate creation and recovery."""
     result = {}
     with release_finalization_lock(release_dir):
@@ -564,18 +707,26 @@ def finalize_release_candidate(owner, *, release_dir: Path, context, archives_di
             options = {} if base_manifest_sha256 is None else {"base_manifest_sha256": base_manifest_sha256}
             result = owner.admit_optional_distributions(release_dir, qualified_distributions_dir, context, **options)
             print(json.dumps({"optionalDistributions": result}, sort_keys=True))
+        if native_bsd_artifacts is not None:
+            if base_manifest_sha256 is None or native_bsd_artifacts.is_relative_to(release_dir):
+                raise RuntimeError("Native BSD admission requires a separate proof directory and a trusted base")
+            owner.admit_native_bsd(release_dir, native_bsd_artifacts, context, base_manifest_sha256)
         _finalize_release_candidate(
             owner, release_dir=release_dir, context=context, archives_dir=archives_dir, archive_identity=archive_identity,
+            sealed_stable=native_bsd_artifacts is not None,
         )
     return result
 
 
 def extend_release_candidate(owner, *, base_release_dir: Path, base_manifest_sha256: str,
                              qualified_distributions_dir: Path, release_dir: Path, context,
-                             archives_dir: Path, archive_identity) -> dict[str, str]:
+                             archives_dir: Path, archive_identity,
+                             native_bsd_artifacts: Path | None = None) -> dict[str, str]:
     """Verify and extend a private copy of the base candidate before publication."""
     if SHA256_RE.fullmatch(base_manifest_sha256) is None:
         raise RuntimeError("Release extension requires the exact base candidate manifest SHA-256")
+    if (context.channel == "stable") != (native_bsd_artifacts is not None):
+        raise RuntimeError("Stable release finalization requires the same-run native BSD artifacts")
     if base_release_dir.is_symlink() or not base_release_dir.is_dir():
         raise RuntimeError("Release extension requires a real base candidate directory")
     base_release_dir = base_release_dir.resolve()
@@ -598,6 +749,7 @@ def extend_release_candidate(owner, *, base_release_dir: Path, base_manifest_sha
                 owner, release_dir=staged, context=context, archives_dir=archives_dir,
                 archive_identity=archive_identity, qualified_distributions_dir=qualified_distributions_dir,
                 base_manifest_sha256=base_manifest_sha256,
+                native_bsd_artifacts=native_bsd_artifacts,
             )
             staged.rename(release_dir)
     return result
@@ -624,7 +776,8 @@ def write_distribution_summary(path: Path, results: dict[str, str]) -> None:
         stream.write("\n".join(lines) + "\n")
 
 
-def _finalize_release_candidate(owner, *, release_dir: Path, context, archives_dir: Path, archive_identity) -> None:
+def _finalize_release_candidate(owner, *, release_dir: Path, context, archives_dir: Path, archive_identity,
+                                sealed_stable: bool) -> None:
     """Commit final public bytes while the caller holds their per-release OS lock."""
     candidate = owner.candidate_path(release_dir, context)
     if candidate.exists() or candidate.is_symlink():
@@ -632,6 +785,8 @@ def _finalize_release_candidate(owner, *, release_dir: Path, context, archives_d
     data = owner.candidate_manifest(
         release_dir=release_dir, context=context, archives_dir=archives_dir, archive_identity=archive_identity,
     )
+    if sealed_stable:
+        require_stable_inventory(owner, context, {item["name"] for item in data["artifacts"]} | {candidate.name})
     notes = release_dir / f"RELEASE-{context.version}-NOTES.md"
     original = re.sub(
         r"(?ms)^<!-- emulebb-release-downloads:start -->\n.*?^<!-- emulebb-release-downloads:end -->\n?",
@@ -767,18 +922,21 @@ def gh_rows(endpoint: str) -> list[dict]:
     return [row for page in pages for row in page]
 
 
-def validate_draft_assets(*, release: dict | None, assets: list[dict], expected: list[dict],
-                          tag: str, source_sha: str, complete: bool, release_id: str | None = None) -> int | None:
-    """Allow a draft retry only when existing uploaded bytes match the candidate."""
+def validate_release_assets(*, release: dict | None, assets: list[dict], expected: list[dict],
+                            tag: str, source_sha: str, prerelease: bool, complete: bool,
+                            release_id: str | None = None, published: bool = False) -> int | None:
+    """Verify draft bytes before mutation and require a complete match for published bytes."""
     if release is None:
-        if complete:
+        if complete or published:
             raise RuntimeError("The uploaded draft release is missing")
         return None
     identifier = release.get("id")
+    expected_draft = not published
     if (type(identifier) is not int or identifier <= 0
-            or release.get("draft") is not True or release.get("prerelease") is not True
-            or release.get("tag_name") != tag or release.get("target_commitish") != source_sha):
-        raise RuntimeError("Release version already exists outside the expected source-bound prerelease draft")
+            or release.get("draft") is not expected_draft or release.get("prerelease") is not prerelease
+            or release.get("tag_name") != tag
+            or (expected_draft and release.get("target_commitish") != source_sha)):
+        raise RuntimeError("Release version already exists outside the expected source-bound state and channel")
     if release_id is not None and (re.fullmatch(r"[1-9][0-9]*", release_id) is None or int(release_id) != identifier):
         raise RuntimeError("Uploaded draft identity changed during publication")
     expected_by_name = {item["name"]: item for item in expected}
@@ -788,26 +946,42 @@ def validate_draft_assets(*, release: dict | None, assets: list[dict], expected:
     for asset in assets:
         name = asset.get("name")
         if not isinstance(name, str) or name not in expected_by_name or name in seen:
-            raise RuntimeError("Draft contains an unexpected or repeated asset")
+            raise RuntimeError("Release contains an unexpected or repeated asset")
         seen.add(name)
         record = expected_by_name[name]
         if (type(asset.get("size")) is not int or asset["size"] != record["sizeBytes"]
                 or asset.get("state") != "uploaded"
                 or asset.get("digest") != "sha256:" + record["sha256"]):
-            raise RuntimeError(f"Draft asset bytes differ from the verified candidate: {name}")
-    if complete and seen != set(expected_by_name):
-        raise RuntimeError("Uploaded draft does not contain the complete verified candidate")
+            raise RuntimeError(f"Release asset bytes differ from the verified candidate: {name}")
+    if (complete or published) and seen != set(expected_by_name):
+        raise RuntimeError("Release does not contain the complete verified candidate")
     return identifier
 
 
+def require_published_tag(repository: str, tag: str, source_sha: str) -> None:
+    """Verify the public tag's commit independently of release target_commitish."""
+    if (re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repository) is None
+            or not tag.startswith("rust-v") or SEMVER_RE.fullmatch(tag.removeprefix("rust-v")) is None):
+        raise RuntimeError("Published release requires a valid repository and version tag")
+    actual = subprocess.check_output(
+        ["gh", "api", f"repos/{repository}/commits/refs/tags/{tag}", "--jq", ".sha"],
+        text=True, timeout=120,
+    ).strip()
+    if actual != source_sha:
+        raise RuntimeError("Published release tag differs from the verified candidate source")
+
+
 def verify_release_assets(args: argparse.Namespace, data: dict, candidate: Path) -> None:
-    """Check existing draft assets before upload and the full set before finalizing."""
+    """Check drafts before mutation, or validate an already-published exact candidate."""
+    channel = data.get("channel")
+    if channel not in ("beta", "nightly", "stable"):
+        raise RuntimeError("release assets require a verified publishing channel")
     tag = "rust-v" + args.release_version
-    releases = [row for row in gh_rows(f"repos/{args.repository}/releases?per_page=100")
-                if row.get("tag_name") == tag]
-    if len(releases) > 1:
+    releases = gh_rows(f"repos/{args.repository}/releases?per_page=100")
+    matching = [row for row in releases if row.get("tag_name") == tag]
+    if len(matching) > 1:
         raise RuntimeError("GitHub returned more than one release for the candidate tag")
-    release = releases[0] if releases else None
+    release = matching[0] if matching else None
     assets = []
     if release is not None:
         identifier = release.get("id")
@@ -818,16 +992,67 @@ def verify_release_assets(args: argparse.Namespace, data: dict, candidate: Path)
         raise RuntimeError("Final draft verification requires the uploader's release ID")
     expected = [*data["artifacts"], {"name": candidate.name, "sha256": _sha256(candidate),
                                     "sizeBytes": candidate.stat().st_size}]
-    identifier = validate_draft_assets(
+    published = args.phase == "before-upload" and release is not None and release.get("draft") is False
+    identifier = validate_release_assets(
         release=release, assets=assets, expected=expected, tag=tag,
-        source_sha=args.source_sha, complete=args.phase == "after-upload", release_id=args.release_id,
+        source_sha=args.source_sha, prerelease=channel != "stable",
+        complete=args.phase == "after-upload", release_id=args.release_id, published=published,
     )
+    if channel == "stable" or published:
+        require_published_tag(args.repository, tag, args.source_sha)
     require_publication_source(args.repository, args.source_sha)
-    if args.phase == "before-upload" and args.github_output is not None:
+    if args.github_output is not None:
         with args.github_output.open("a", encoding="utf-8", newline="\n") as stream:
-            if identifier is not None and len(assets) == len(expected):
-                stream.write(f"complete_draft_id={identifier}\n")
-    print(json.dumps({"phase": args.phase, "releaseId": identifier, "verifiedAssets": len(assets)}, sort_keys=True))
+            if args.phase == "before-upload":
+                stream.write(f"prerelease={str(channel != 'stable').lower()}\n")
+                if published:
+                    stream.write(f"published_release_id={identifier}\n")
+                elif identifier is not None and len(assets) == len(expected):
+                    stream.write(f"complete_draft_id={identifier}\n")
+            else:
+                make_latest = channel == "stable" and stable_release_is_newest(args.release_version, releases)
+                stream.write(f"verified_release_id={identifier}\nmake_latest={str(make_latest).lower()}\n")
+    print(json.dumps({"phase": args.phase, "releaseId": identifier, "published": published,
+                      "verifiedAssets": len(assets)}, sort_keys=True))
+
+
+def stable_release_is_newest(version: str, releases: list[dict]) -> bool:
+    """Keep the default download on the highest published numbered Rust release."""
+    if STABLE_VERSION_RE.fullmatch(version) is None:
+        raise RuntimeError("Latest selection requires a numbered stable release")
+    candidate = tuple(int(part) for part in version.split("."))
+    for release in releases:
+        if release.get("draft") is not False or release.get("prerelease") is not False:
+            continue
+        tag = release.get("tag_name")
+        if not isinstance(tag, str) or not tag.startswith("rust-v"):
+            continue
+        published = tag.removeprefix("rust-v")
+        if STABLE_VERSION_RE.fullmatch(published) and tuple(int(part) for part in published.split(".")) > candidate:
+            return False
+    return True
+
+
+def nightly_release_is_latest(version: str, releases: list[dict]) -> bool:
+    """Keep Nightly aliases on the newest published Nightly across Cargo versions."""
+    pattern = re.compile(
+        rf"rust-v(?:{BETA_VERSION_RE.pattern}\.|{STABLE_VERSION_RE.pattern}-){NIGHTLY_SUFFIX_RE.pattern}"
+    )
+    published: dict[str, tuple[str, int]] = {}
+    for release in releases:
+        tag = release.get("tag_name")
+        if (release.get("draft") is not False or release.get("prerelease") is not True
+                or not isinstance(tag, str) or pattern.fullmatch(tag) is None):
+            continue
+        timestamp, identifier = release.get("published_at"), release.get("id")
+        if (not isinstance(timestamp, str) or re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z", timestamp) is None
+                or type(identifier) is not int or identifier <= 0 or tag in published):
+            raise RuntimeError(f"GitHub returned invalid published Nightly metadata for {tag}")
+        published[tag] = (timestamp, identifier)
+    tag = "rust-v" + version
+    if tag not in published:
+        raise RuntimeError("Nightly alias promotion requires a published GitHub release")
+    return published[tag] == max(published.values())
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -853,6 +1078,7 @@ def build_parser() -> argparse.ArgumentParser:
     profile.add_argument("--event-name", required=True)
     profile.add_argument("--channel", required=True)
     profile.add_argument("--publish", required=True)
+    profile.add_argument("--branch-diagnostic", choices=("true", "false"), default="false")
     profile.add_argument("--github-output", type=Path, required=True)
     identity = subparsers.add_parser(
         "release-identity",
@@ -865,6 +1091,17 @@ def build_parser() -> argparse.ArgumentParser:
     identity.add_argument("--github-output", required=True, type=Path)
     identity.add_argument("--source-root", type=Path, default=ROOT,
                          help="Read Cargo metadata from this candidate directory as data.")
+    intent = subparsers.add_parser("workflow-identity", help="validate release workflow mode before starting producers")
+    intent.add_argument("--event-name", required=True)
+    intent.add_argument("--ref-type", required=True)
+    intent.add_argument("--ref-name", required=True)
+    intent.add_argument("--requested-channel", default="")
+    intent.add_argument("--requested-version", default="")
+    intent.add_argument("--stable-tag", default="")
+    for flag in ("publish", "stable-rehearsal", "rehearse-distributions", "branch-diagnostic", "android-profile-upgrade"):
+        intent.add_argument(f"--{flag}", choices=("true", "false"), default="false")
+    intent.add_argument("--source-root", type=Path, default=ROOT)
+    intent.add_argument("--github-output", required=True, type=Path)
     for command in ("candidate-manifest", "extend-candidate", "verify-candidate", "verify-public-candidate",
                     "release-assets", "publish-images"):
         candidate = subparsers.add_parser(command, help="strict source-bound release evidence control")
@@ -907,6 +1144,7 @@ def build_parser() -> argparse.ArgumentParser:
             candidate.add_argument("--base-release-dir", required=True, type=Path)
             candidate.add_argument("--base-manifest-sha256", required=True)
             candidate.add_argument("--qualified-distributions-dir", required=True, type=Path)
+            candidate.add_argument("--native-bsd-artifacts", type=Path)
             candidate.add_argument("--summary-output", type=Path)
         if command == "publish-images":
             candidate.add_argument("--assembled-candidate-sha256", required=True)
@@ -933,9 +1171,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0
     if args.command == "platform-profile":
         profile = resolve_platform_profile(args.profile, event_name=args.event_name,
-                                           channel=args.channel, publish=args.publish)
+                                           channel=args.channel, publish=args.publish,
+                                           branch_diagnostic=args.branch_diagnostic == "true")
         with args.github_output.open("a", encoding="utf-8") as stream:
             stream.write(f"platform_profile={profile}\n")
+            stream.write(f"branch_diagnostic={args.branch_diagnostic}\n")
             stream.write("native_matrix=" + json.dumps(native_matrix(profile), separators=(",", ":")) + "\n")
         return 0
     if args.command == "workflow-source":
@@ -964,6 +1204,19 @@ def main(argv: Sequence[str] | None = None) -> int:
             stream.write(f"version={version}\n")
         print(version)
         return 0
+    if args.command == "workflow-identity":
+        outputs = resolve_workflow_release(
+            event_name=args.event_name, ref_type=args.ref_type, ref_name=args.ref_name,
+            requested_channel=args.requested_channel, requested_version=args.requested_version,
+            publish=args.publish == "true", stable_rehearsal=args.stable_rehearsal == "true",
+            rehearse_distributions=args.rehearse_distributions == "true", cargo_version=workspace_version(args.source_root),
+            stable_tag=args.stable_tag, branch_diagnostic=args.branch_diagnostic == "true",
+            android_profile_upgrade=args.android_profile_upgrade == "true",
+        )
+        with args.github_output.open("a", encoding="utf-8", newline="\n") as stream:
+            for key, value in outputs.items():
+                stream.write(f"{key}={value}\n")
+        return 0
     if args.command in {"candidate-manifest", "extend-candidate", "verify-candidate", "verify-public-candidate",
                         "release-assets", "publish-images"}:
         if args.command in {"release-assets", "publish-images"} and args.platform_profile != "full":
@@ -987,6 +1240,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     owner, **common, base_release_dir=args.base_release_dir,
                     base_manifest_sha256=args.base_manifest_sha256,
                     qualified_distributions_dir=args.qualified_distributions_dir.resolve(),
+                    native_bsd_artifacts=args.native_bsd_artifacts.absolute() if args.native_bsd_artifacts else None,
                 )
                 data = json.loads(path.read_text(encoding="utf-8"))
                 if args.summary_output is not None:
@@ -1005,6 +1259,10 @@ def main(argv: Sequence[str] | None = None) -> int:
                         or _sha256(path) != args.assembled_candidate_sha256):
                     raise RuntimeError("Image publisher candidate differs from the assembled candidate")
                 require_publication_source(args.repository, args.source_sha)
+                if data.get("channel") == "stable":
+                    if not data.get("nativeBsdPackages"):
+                        raise RuntimeError("Stable publication requires the verified native BSD seal")
+                    require_published_tag(args.repository, "rust-v" + args.release_version, args.source_sha)
                 publish_verified_images(
                     repository="ghcr.io/emulebb/emulebb-rust", version=args.release_version,
                     digests={variant: data["images"][variant]["ociManifestDigest"] for variant in ("debian", "alpine")},
@@ -1022,6 +1280,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         digests = {"debian": args.debian_digest, "alpine": args.alpine_digest}
         _image_targets(args.release_version, digests)
         require_publication_source(args.repository, args.source_sha)
+        releases = gh_rows(f"repos/{args.repository}/releases?per_page=100")
+        if not nightly_release_is_latest(args.release_version, releases):
+            print("A newer Nightly is already public. Keeping the current registry aliases.")
+            return 0
+        require_published_tag(args.repository, "rust-v" + args.release_version, args.source_sha)
         promote_nightly(repository="ghcr.io/emulebb/emulebb-rust", version=args.release_version, digests=digests)
         return 0
     raise AssertionError(f"unhandled command: {args.command}")

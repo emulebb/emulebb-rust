@@ -3,6 +3,37 @@ use crate::persistence_owner::ignore_rules::IgnoreRuleRequest;
 use crate::shared_file_publication::TrackedPublishPhase;
 use emulebb_ed2k::ed2k_server::{Ed2kOfferFilePublishPhase, Ed2kOfferFilesPublication};
 
+// A retained snapshot bounds rule count and UTF-8 text. JSON may use up to
+// six bytes per text byte, and the per-rule allowance covers its envelope.
+pub(crate) const IGNORE_WIRE_BYTES: usize = 6 * crate::library_policy::RESULT_BYTES;
+
+/// Sharing ignore rules with enough admitted capacity for the HTTP reply.
+pub struct SharedFileIgnoresReply {
+    pub(crate) reply: LibraryReply<SharedFileIgnores>,
+    pub(crate) changed: bool,
+}
+
+impl SharedFileIgnoresReply {
+    pub fn value(&self) -> &SharedFileIgnores {
+        self.reply.value()
+    }
+
+    pub fn into_json<T: serde::Serialize>(
+        self,
+        project: impl FnOnce(SharedFileIgnores) -> T,
+    ) -> std::result::Result<bytes::Bytes, PersistenceError> {
+        self.reply
+            .into_reserved_json(IGNORE_WIRE_BYTES, project)
+            .map_err(|error| {
+                if self.changed {
+                    PersistenceError::CommittedReplyTooLarge
+                } else {
+                    error
+                }
+            })
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct SharePathIgnored;
 
@@ -130,7 +161,14 @@ impl EmulebbCore {
                     ignore_revision,
                 }),
             )
-            .await?;
+            .await
+            .map_err(|error| {
+                if error.is::<emulebb_ed2k::ed2k_transfer::InternalDownloadFile>() {
+                    anyhow::Error::new(SharePathIgnored)
+                } else {
+                    error
+                }
+            })?;
         self.queue_ed2k_shared_catalog_publish();
         Ok(local_share_from_summary(summary))
     }
@@ -378,14 +416,14 @@ impl EmulebbCore {
         reload_progress_snapshot(self)
     }
 
-    pub async fn shared_file_ignores(&self) -> Result<LibraryReply<SharedFileIgnores>> {
+    pub async fn shared_file_ignores(&self) -> Result<SharedFileIgnoresReply> {
         self.apply_shared_ignore_rule(IgnoreRuleRequest::List).await
     }
 
     pub async fn add_shared_file_ignore_pattern(
         &self,
         pattern: &str,
-    ) -> Result<LibraryReply<SharedFileIgnores>> {
+    ) -> Result<SharedFileIgnoresReply> {
         crate::shared_directories::validate_shared_file_ignore_pattern(pattern)?;
         self.apply_shared_ignore_rule(IgnoreRuleRequest::Add(pattern.into()))
             .await
@@ -394,7 +432,7 @@ impl EmulebbCore {
     pub async fn remove_shared_file_ignore_pattern(
         &self,
         pattern: &str,
-    ) -> Result<LibraryReply<SharedFileIgnores>> {
+    ) -> Result<SharedFileIgnoresReply> {
         crate::shared_directories::validate_shared_file_ignore_pattern(pattern)?;
         self.apply_shared_ignore_rule(IgnoreRuleRequest::Remove(pattern.into()))
             .await
@@ -404,7 +442,7 @@ impl EmulebbCore {
         &self,
         rule_key: &str,
         enabled: bool,
-    ) -> Result<LibraryReply<SharedFileIgnores>> {
+    ) -> Result<SharedFileIgnoresReply> {
         ensure!(
             is_shared_file_ignore_rule(rule_key),
             "unknown shared-file ignore rule"
@@ -419,7 +457,7 @@ impl EmulebbCore {
     async fn apply_shared_ignore_rule(
         &self,
         request: IgnoreRuleRequest,
-    ) -> Result<LibraryReply<SharedFileIgnores>> {
+    ) -> Result<SharedFileIgnoresReply> {
         Ok(self
             .persistence_owner
             .owner(&self.metadata_store, &self.state)?
@@ -433,7 +471,7 @@ impl EmulebbCore {
         &self,
         path: &str,
         watch_enabled: bool,
-    ) -> Result<Option<emulebb_metadata::MetadataLibraryRoot>> {
+    ) -> Result<Option<LibraryRootWriteReply>> {
         shared_directories::sync_implicit_shared_directory_roots(self).await?;
         let crate::shared_dir_monitor::RootIoResult::Canonical(mut paths) =
             crate::shared_dir_monitor::run_root_io(
@@ -472,7 +510,7 @@ impl EmulebbCore {
         &self,
         id: i64,
         enabled: bool,
-    ) -> Result<Option<emulebb_metadata::MetadataLibraryRoot>> {
+    ) -> Result<Option<LibraryRootWriteReply>> {
         ensure!(id > 0, "root id must be positive");
         let owner = self
             .persistence_owner

@@ -1,4 +1,5 @@
 use std::net::{Ipv4Addr, SocketAddr};
+use std::num::NonZeroU32;
 
 use tokio::sync::broadcast;
 
@@ -62,6 +63,21 @@ impl RpcManager {
     #[must_use]
     pub fn known_peer_key(&self, addr: SocketAddr) -> Option<u32> {
         self.inner.obfuscation.receiver_verify_key_for_addr(addr)
+    }
+
+    /// Use a one-shot receiver key within the current binding epoch.
+    #[must_use]
+    pub fn reply_target_with_receiver_key(
+        &self,
+        addr: SocketAddr,
+        key: NonZeroU32,
+    ) -> KadReplyTarget {
+        KadReplyTarget {
+            addr,
+            receiver_key: Some(key.get()),
+            node_id: None,
+            key_epoch: Some(self.inner.obfuscation.peer_key_epoch()),
+        }
     }
 
     /// Whether this datagram's key evidence still belongs to the live binding.

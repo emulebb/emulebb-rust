@@ -25,9 +25,9 @@ use super::{
         PeerHelloStateRefs, apply_peer_hello_profile,
         shared_file::{
             PeerFileRequestCapabilities, SourceExchangeRequester, SourceExchangeResponseThrottle,
-            handle_aich_file_hash_request, handle_hashset_request, handle_hashset_request2,
-            handle_multipacket_ext2_request, handle_multipacket_request, handle_request_filename,
-            handle_set_req_file_id, handle_source_request,
+            UploadFileDescription, handle_aich_file_hash_request, handle_hashset_request,
+            handle_hashset_request2, handle_multipacket_ext2_request, handle_multipacket_request,
+            handle_request_filename, handle_set_req_file_id, handle_source_request,
         },
         upload_firewall_context,
         upload_payload::{UploadPayloadOutcome, UploadPayloadRequest, serve_upload_payload},
@@ -61,6 +61,7 @@ pub(in crate::ed2k_tcp) enum PeerUploadDispatch {
 /// answer upload requests arriving on an outbound-established download socket.
 pub(in crate::ed2k_tcp) struct PeerUploadFacet {
     requested_file_hash: Option<Ed2kHash>,
+    file_description: UploadFileDescription,
     source_exchange_throttle: SourceExchangeResponseThrottle,
     peer_supports_aich: bool,
     peer_supports_secure_ident: bool,
@@ -80,6 +81,7 @@ impl PeerUploadFacet {
     pub(in crate::ed2k_tcp) fn new(peer_addr: SocketAddr) -> Self {
         Self {
             requested_file_hash: None,
+            file_description: UploadFileDescription::default(),
             source_exchange_throttle: SourceExchangeResponseThrottle::default(),
             peer_supports_aich: false,
             peer_supports_secure_ident: false,
@@ -241,6 +243,8 @@ impl PeerUploadFacet {
             string_encoding,
             supports_large_files: self.peer_supports_large_files,
             extended_requests_version: self.extended_requests_version,
+            accepts_file_descriptions: self.peer_upload_identity.is_emule_client
+                && self.peer_accept_comment_version != 0,
         };
         match (packet.protocol, packet.opcode) {
             (OP_EMULEPROT, OP_MULTIPACKET | OP_MULTIPACKET_EXT) => {
@@ -259,6 +263,7 @@ impl PeerUploadFacet {
                 .await?
                 {
                     self.requested_file_hash = Some(requested);
+                    self.file_description.select_file(requested);
                     self.upload_queue
                         .sync_requester_file_state(transfer_runtime, false)
                         .await;
@@ -277,6 +282,7 @@ impl PeerUploadFacet {
                 .await?
                 {
                     self.requested_file_hash = Some(requested);
+                    self.file_description.select_file(requested);
                     self.upload_queue
                         .sync_requester_file_state(transfer_runtime, false)
                         .await;
@@ -288,9 +294,9 @@ impl PeerUploadFacet {
                     transport,
                     peer_addr,
                     &packet.payload,
-                    self.peer_accept_comment_version,
                     file_request_capabilities,
                     &mut self.upload_queue.requester_file_state,
+                    &mut self.file_description,
                 )
                 .await?
                 {
@@ -311,6 +317,7 @@ impl PeerUploadFacet {
                 .await?
                 {
                     self.requested_file_hash = Some(requested);
+                    self.file_description.select_file(requested);
                 }
             }
             (OP_EDONKEYPROT, OP_STARTUPLOADREQ) => {
@@ -318,11 +325,16 @@ impl PeerUploadFacet {
                     decode_exact_file_hash_payload(&packet.payload, "OP_STARTUPLOADREQ")?;
                 self.upload_queue.clear_pending_tcp_ask();
                 self.requested_file_hash = Some(requested);
-                if transfer_runtime
-                    .local_servable_entry(&requested)
-                    .await?
-                    .is_some()
-                {
+                if let Some(shared) = transfer_runtime.local_servable_entry(&requested).await? {
+                    self.file_description
+                        .send_if_dirty(
+                            transport,
+                            peer_addr,
+                            requested,
+                            &shared,
+                            file_request_capabilities,
+                        )
+                        .await?;
                     let peer_identity = self.peer_identity_for_admission(upload_context).await;
                     if let Some(reply) = self
                         .upload_queue

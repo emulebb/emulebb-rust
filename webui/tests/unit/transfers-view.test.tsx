@@ -185,10 +185,7 @@ describe("DownloadsView", () => {
     const patch = vi.spyOn(client, "patch").mockResolvedValue({});
     render(<DownloadsView
       refreshGeneration={0}
-      categories={[
-        { name: "Sample-Category", tempDir: null, destinationDir: null, comment: "" },
-        { name: "Other-Category", tempDir: null, destinationDir: null, comment: "" }
-      ]}
+      categories={["Sample-Category", "Other-Category"]}
       client={client}
       run={async (operation) => { await operation(); }}
     />);

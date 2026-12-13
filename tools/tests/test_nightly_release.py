@@ -38,6 +38,30 @@ class TestNightlyMetadata(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "invalid source commit"):
             NIGHTLY.nightly_version("0.1.0-beta.2", "20261003", "123")
 
+    def test_version_derived_from_numbered_base_keeps_numeric_hashes_semver_safe(self) -> None:
+        version = NIGHTLY.nightly_version("1.2.4", "20261211", "00123456")
+        self.assertEqual(version, "1.2.4-nightly.20261211.g00123456")
+        valid = f"rust-v{version}"
+        tags = ["rust-v1.2.4.nightly.20261211.g00123456", "rust-v1.2.4", valid,
+                "rust-v1.2.4-beta.1.nightly.20261211.g00123456"]
+        self.assertEqual(NIGHTLY.latest_nightly_tag("1.2.4", tags), valid)
+        self.assertTrue(NIGHTLY.published_nightly_for_date("1.2.4", "20261211", [{
+            "tagName": valid, "publishedAt": "2026-12-11T12:00:00Z", "isPrerelease": True, "isDraft": False,
+        }]))
+
+    def test_first_nightly_for_next_version_uses_an_existing_release_ancestor(self) -> None:
+        source, ancestor = "a" * 40, "b" * 40
+        no_such_tag = subprocess.CalledProcessError(1, ["git", "merge-base"])
+        with (mock.patch.object(NIGHTLY, "workspace_version_at_ref", return_value="1.2.4"),
+              mock.patch.object(NIGHTLY, "github_releases", return_value=[]),
+              mock.patch.object(NIGHTLY, "run", side_effect=no_such_tag),
+              mock.patch.object(NIGHTLY, "git_output", side_effect=[source, "", ancestor]),
+              mock.patch.object(NIGHTLY, "metadata_schema_version_at_ref", return_value=150),
+              mock.patch.object(NIGHTLY, "release_notes_baseline", return_value=("rust-v1.2.3", ancestor))):
+            result = NIGHTLY.metadata(date="20261211", force=True)
+        self.assertEqual(result["previous_ref"], "rust-v1.2.3")
+        self.assertEqual(result["version"], "1.2.4-nightly.20261211.gaaaaaaaa")
+
     def test_latest_tag_is_scoped_to_beta_and_uses_newest_first_order(self) -> None:
         tags = [
             "rust-v0.1.0-beta.2.nightly.20261003.g2222222",
@@ -145,7 +169,7 @@ class TestScheduledWorkflowSource(unittest.TestCase):
         self.assertEqual(values["should_build"], "true")
         self.assertEqual(values["skip_reason"], "")
         verify.assert_called_once_with(
-            "emulebb/emulebb-rust", "a" * 40, platform_profile="full", allow_pr_platform_checks=False, deadline=mock.ANY,
+            "emulebb/emulebb-rust", "a" * 40, platform_profile="full", allow_pr_platform_checks=False, branch_diagnostic=False, deadline=mock.ANY,
         )
         version.assert_called_once_with("a" * 40)
 
@@ -163,7 +187,7 @@ class TestScheduledWorkflowSource(unittest.TestCase):
         self.assertEqual(values["should_build"], "false")
         self.assertEqual(values["skip_reason"], reason)
         verify.assert_called_once_with(
-            "emulebb/emulebb-rust", "a" * 40, platform_profile="full", allow_pr_platform_checks=False, deadline=mock.ANY,
+            "emulebb/emulebb-rust", "a" * 40, platform_profile="full", allow_pr_platform_checks=False, branch_diagnostic=False, deadline=mock.ANY,
         )
         version.assert_called_once_with("a" * 40)
 
@@ -291,6 +315,17 @@ class TestNightlyNotes(unittest.TestCase):
 
 
 class TestReleaseDocuments(unittest.TestCase):
+    def test_upgrade_floor_comes_from_the_immutable_source(self):
+        revision = "a" * 40
+        root = Path("candidate")
+        with mock.patch.object(NIGHTLY, "git_output", side_effect=[
+            NIGHTLY.PROFILE_MIGRATION_PATH, "pub(super) const MIN_SUPPORTED_SCHEMA: i64 = 149;",
+        ]) as git:
+            self.assertEqual(NIGHTLY.minimum_upgrade_schema_at_ref(revision, root=root), 149)
+            self.assertEqual(git.call_args_list[-1], mock.call(
+                "show", f"{revision}:{NIGHTLY.PROFILE_MIGRATION_PATH}", root=root,
+            ))
+
     def test_default_baseline_ignores_nightlies_and_resolves_a_tag_only_once(self):
         source, baseline = "a" * 40, "b" * 40
         root = Path("candidate-history")
@@ -305,7 +340,7 @@ class TestReleaseDocuments(unittest.TestCase):
 
     def test_no_formal_ancestor_fails_instead_of_inventing_release_notes(self):
         with mock.patch.object(NIGHTLY, "git_output", return_value=""):
-            with self.assertRaisesRegex(RuntimeError, "earlier promoted beta ancestor"):
+            with self.assertRaisesRegex(RuntimeError, "earlier numbered or beta release ancestor"):
                 NIGHTLY.release_notes_baseline("a" * 40, "", root=Path("candidate"))
 
     def test_non_ancestor_baseline_is_rejected(self):
@@ -324,20 +359,34 @@ class TestReleaseDocuments(unittest.TestCase):
     def test_each_channel_has_truthful_documents_from_immutable_candidate_objects(self):
         source, baseline = "a" * 40, "b" * 40
         candidate = Path("candidate-history")
-        for channel in ("candidate", "beta", "nightly"):
+        for channel in ("candidate", "beta", "nightly", "stable"):
             with self.subTest(channel=channel), tempfile.TemporaryDirectory() as directory:
                 output = Path(directory) / "documents"
                 version = "0.1.0-beta.2" + (".nightly.20261109.gaaaaaaaa" if channel == "nightly" else "")
+                if channel == "stable":
+                    version = "1.0.0"
                 responses = [source, "c" * 40 + "\tfix: preserve verified data",
                              "pub const SCHEMA_VERSION: i64 = 25;", "pub const SCHEMA_VERSION: i64 = 24;"]
                 with (mock.patch.object(NIGHTLY, "release_notes_baseline", return_value=("rust-v0.1.0-beta.1", baseline)),
+                      mock.patch.object(NIGHTLY, "minimum_upgrade_schema_at_ref",
+                                        return_value=24 if channel in {"stable", "nightly"} else None),
                       mock.patch.object(NIGHTLY, "git_output", side_effect=responses) as git):
                     NIGHTLY.write_release_documents(version=version, channel=channel, source_sha=source,
                                                     source_root=candidate, previous_ref="rust-v0.1.0-beta.1", output_dir=output)
                 notes = (output / f"RELEASE-{version}-NOTES.md").read_text()
                 self.assertIn("Preserve verified data", notes)
                 self.assertIn(f"compare/{baseline}...{source}", notes)
-                self.assertIn("does not migrate, repair, or reset", notes)
+                if channel == "stable":
+                    self.assertIn("uses metadata schema `25`", notes)
+                    self.assertIn("Supported profile schemas range from `24` to `25`", notes)
+                    self.assertIn("backs up the database and any existing bootstrap TOML", notes)
+                elif channel == "nightly":
+                    self.assertIn("upgrades the previous profile after taking a backup", notes)
+                    self.assertIn("Supported source schemas start at `24`", notes)
+                else:
+                    self.assertIn("does not migrate, repair, or reset", notes)
+                if channel == "nightly":
+                    self.assertIn("manual recovery requires direct access to private app storage", notes)
                 self.assertEqual(len(list(output.iterdir())), 1 if channel == "nightly" else 2)
                 if channel == "candidate":
                     self.assertIn("Validation candidate", notes)
@@ -345,6 +394,16 @@ class TestReleaseDocuments(unittest.TestCase):
                 self.assertTrue(all(call.kwargs.get("root") == candidate for call in git.call_args_list))
                 self.assertEqual(git.call_args_list[1].args[-1], f"{baseline}..{source}")
                 self.assertEqual(git.call_args_list[-1].args[-1], f"{baseline}:{NIGHTLY.METADATA_SCHEMA_PATH}")
+
+    def test_stable_note_uses_the_upgrade_floor_even_with_an_earlier_comparison_baseline(self):
+        notes = NIGHTLY.render_notes(
+            version="0.0.0", channel="stable", previous_ref="rust-v0.1.0-beta.2", source_sha="a" * 40,
+            schema_version=150, previous_schema_version=22, minimum_upgrade_schema=147, changes=(),
+        )
+        self.assertIn("Comparison baseline: `rust-v0.1.0-beta.2`", notes)
+        self.assertIn("Supported profile schemas range from `147` to `150`", notes)
+        self.assertIn("For profiles older than schema `147`, start with a fresh profile", notes)
+        self.assertNotIn("incompatible with the previous build", notes)
 
     def test_nightly_cannot_silently_pick_a_different_baseline(self):
         with mock.patch.object(NIGHTLY, "git_output", return_value="a" * 40):
@@ -372,6 +431,8 @@ class TestNightlyGatesAndRetention(unittest.TestCase):
         ]
         releases.extend(
             (
+                {"tagName": NIGHTLY.PROFILE_UPGRADE_NIGHTLY_TAG, "createdAt": "2026-09-30T00:00:00Z",
+                 "isPrerelease": True},
                 {"tagName": "rust-v0.1.0-beta.2", "createdAt": "2026-10-05T00:00:00Z", "isPrerelease": True},
                 {
                     "tagName": "rust-v0.1.0-beta.2.nightly.20261006.gabcdef0",
@@ -387,6 +448,17 @@ class TestNightlyGatesAndRetention(unittest.TestCase):
                 "rust-v0.1.0-beta.2.nightly.20261001.g0000001",
             ],
         )
+
+    def test_profile_upgrade_fixture_rejects_substituted_bytes(self) -> None:
+        def download(command, **kwargs):
+            self.assertIn(NIGHTLY.PROFILE_UPGRADE_NIGHTLY_TAG, command)
+            Path(command[-1]).write_bytes(b"different zip bytes")
+
+        with tempfile.TemporaryDirectory() as directory, mock.patch.object(NIGHTLY, "run", side_effect=download):
+            output = Path(directory) / "fixture.zip"
+            with self.assertRaisesRegex(RuntimeError, "pinned SHA-256"):
+                NIGHTLY.download_profile_upgrade_fixture(output)
+            self.assertFalse(output.exists())
 
 
 class TestSourceWorkflowEligibility(unittest.TestCase):
@@ -436,6 +508,21 @@ class TestSourceWorkflowEligibility(unittest.TestCase):
             "Optional Platform CI": {"runId": 40, "runNumber": 4, "runAttempt": 1, "jobId": 400},
         })
         self.assertEqual(len(self.calls), 6)
+
+    def test_branch_diagnostic_requires_the_exact_full_dispatch_and_cannot_qualify_a_release(self):
+        self.runs["ci.yml"] = [{**self.ci, "event": "workflow_dispatch"}]
+        self.jobs["ci.yml"][0]["name"] = "Ad-hoc CI (full)"
+        evidence = NIGHTLY.verify_source_checks("example/project", self.sha, platform_profile="windows-linux",
+                                              branch_diagnostic=True)
+        self.assertEqual(set(evidence), {"Ad-hoc CI (full)", "Required CodeQL"})
+        with self.assertRaises(NIGHTLY.SourceChecksPending):
+            NIGHTLY.verify_source_checks("example/project", self.sha, platform_profile="windows-linux")
+        with self.assertRaisesRegex(RuntimeError, "unpublished Windows and Linux profile"):
+            NIGHTLY.verify_source_checks("example/project", self.sha, branch_diagnostic=True)
+        self.jobs["ci.yml"][0]["name"] = "Ad-hoc CI (preflight)"
+        with self.assertRaisesRegex(RuntimeError, r"Ad-hoc CI \(full\).*aggregate job"):
+            NIGHTLY.verify_source_checks("example/project", self.sha, platform_profile="windows-linux",
+                                         branch_diagnostic=True)
 
     def test_optional_platform_failure_blocks_full_but_not_explicit_scoped_qualification(self):
         self.runs["optional-platforms.yml"] = [{**self.optional, "conclusion": "failure"}]
@@ -620,7 +707,7 @@ class TestSourceQualificationWait(unittest.TestCase):
                 mock.patch.object(NIGHTLY.time, "sleep") as sleep:
             self.assertEqual(NIGHTLY.wait_for_source_checks("example/project", "a" * 40), expected)
         self.assertEqual(verify.call_args_list, [mock.call(
-            "example/project", "a" * 40, platform_profile="full", allow_pr_platform_checks=False, deadline=480,
+            "example/project", "a" * 40, platform_profile="full", allow_pr_platform_checks=False, branch_diagnostic=False, deadline=480,
         )] * 2)
         sleep.assert_called_once_with(30)
 

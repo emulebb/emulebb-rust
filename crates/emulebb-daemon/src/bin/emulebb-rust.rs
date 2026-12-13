@@ -20,7 +20,7 @@ use emulebb_daemon::{PersistenceQualification, run_with_persistence_qualificatio
 struct Cli {
     #[arg(
         long,
-        help = "Profile directory; defaults to the executable directory. Relative paths use the caller's working directory."
+        help = "Profile directory. Startup defaults to the executable directory. Required before settings or import. Relative paths use the caller's working directory."
     )]
     profile: Option<PathBuf>,
     #[command(subcommand)]
@@ -31,12 +31,18 @@ struct Cli {
 enum CliCommand {
     #[command(hide = true)]
     BuildInfo,
-    #[command(about = "Read or prepare one saved application setting while the daemon is stopped")]
+    #[command(
+        about = "Read or edit one saved application setting while the daemon is stopped",
+        after_help = "  emulebb-rust --profile PATH settings get network.nickname"
+    )]
     Settings {
         #[command(subcommand)]
         operation: SettingsCommand,
     },
-    #[command(about = "Import supported external profile data while the daemon is stopped")]
+    #[command(
+        about = "Import supported external profile data while the daemon is stopped",
+        after_help = "  emulebb-rust --profile PATH import profile EXPORT"
+    )]
     Import {
         #[command(subcommand)]
         operation: ImportCommand,
@@ -45,9 +51,14 @@ enum CliCommand {
 
 #[derive(Debug, Subcommand)]
 enum ImportCommand {
-    #[command(about = "Import a portable MFC profile export (SQLite)")]
+    #[command(hide = true)]
+    PrepareProfile,
+    #[command(
+        about = "Import a portable stock eMule or eMuleBB MFC library archive (SQLite)",
+        after_help = "  emulebb-rust --profile PATH import profile EXPORT"
+    )]
     Profile {
-        #[arg(value_name = "EXPORT")]
+        #[arg(value_name = "EXPORT", help = "Path to the portable SQLite archive")]
         manifest: PathBuf,
         #[arg(
             long,
@@ -59,8 +70,14 @@ enum ImportCommand {
 
 #[derive(Debug, Subcommand)]
 enum SettingsCommand {
+    #[command(about = "Print the resolved value of one saved setting")]
     Get { key: String },
+    #[command(
+        about = "Save one setting from text or a JSON array",
+        after_help = "  emulebb-rust --profile PATH settings set network.nickname \"Sample Client\""
+    )]
     Set { key: String, value: String },
+    #[command(about = "Restore the default for one setting")]
     Reset { key: String },
 }
 
@@ -94,19 +111,24 @@ async fn main() -> Result<()> {
         }
         return Ok(());
     }
-    if let Some(CliCommand::Import {
-        operation: ImportCommand::Profile {
-            manifest,
-            hashes_only,
-        },
-    }) = cli.command
-    {
+    if let Some(CliCommand::Import { operation }) = cli.command {
         let profile_dir = cli
             .profile
             .context("--profile is required for offline profile operations")?;
         let profile = DaemonProfile::load_for_import(profile_dir)?;
-        let summary = apply_profile_import(&profile, &manifest, hashes_only)?;
-        println!("{}", serde_json::to_string_pretty(&summary)?);
+        match operation {
+            ImportCommand::PrepareProfile => println!(
+                "{}",
+                serde_json::json!({ "metadataSchemaVersion": emulebb_metadata::SCHEMA_VERSION })
+            ),
+            ImportCommand::Profile {
+                manifest,
+                hashes_only,
+            } => {
+                let summary = apply_profile_import(&profile, &manifest, hashes_only)?;
+                println!("{}", serde_json::to_string_pretty(&summary)?);
+            }
+        }
         return Ok(());
     }
     #[cfg(feature = "persistence-qualification")]
@@ -156,6 +178,16 @@ mod tests {
                 .profile
                 .is_none()
         );
+    }
+
+    #[test]
+    fn public_cli_import_help_names_both_sources() {
+        let help = Cli::try_parse_from(["emulebb-rust", "import", "--help"])
+            .unwrap_err()
+            .to_string();
+        assert!(help.contains("stock eMule or eMuleBB MFC"));
+        assert!(help.contains("--profile PATH import profile EXPORT"));
+        assert!(!help.contains("prepare-profile"));
     }
 
     #[test]

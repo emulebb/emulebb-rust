@@ -53,6 +53,7 @@ impl LocalMutationRegistry {
         let source_exchange = runtime.source_exchange.clone();
         let dirty = Arc::clone(&runtime.category_root_dirty);
         let failed = Arc::clone(&runtime.share_publication_failed);
+        let mutations = Arc::clone(&runtime.local_mutations);
         let observer = observer.cloned();
         let (sender, receipt) = oneshot::channel();
         #[cfg(test)]
@@ -75,12 +76,15 @@ impl LocalMutationRegistry {
                         // Invalidate cached authority before the stripe is released.
                         dirty.store(true, Ordering::Release);
                         failed.store(true, Ordering::Release);
+                        mutations.record_uncertain_commit();
                     }
                 };
                 let mut observe_commit = true;
                 let changed = match change {
                     LifecycleChange::Complete(token) => {
-                        let outcome = metadata.request_transfer_retirement(token)?;
+                        let outcome = metadata
+                            .request_transfer_retirement(token)
+                            .inspect_err(invalidate_uncertain_commit)?;
                         observe_commit = outcome == TransferRetirementRequestOutcome::Finalized;
                         outcome.accepted()
                     }

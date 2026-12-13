@@ -35,17 +35,21 @@ async fn case_distinct_library_roots_keep_independent_memberships() {
     fs::write(lower.join("lower.bin"), b"lower branch bytes").unwrap();
 
     let core = EmulebbCore::new_in_memory("test", FileIndex::in_memory().unwrap()).unwrap();
-    let first = core
+    let first_id = core
         .create_library_root(upper.to_str().unwrap(), false)
         .await
         .unwrap()
-        .unwrap();
-    let second = core
+        .unwrap()
+        .value()
+        .id;
+    let second_id = core
         .create_library_root(lower.to_str().unwrap(), false)
         .await
         .unwrap()
-        .unwrap();
-    assert_ne!(first.id, second.id);
+        .unwrap()
+        .value()
+        .id;
+    assert_ne!(first_id, second_id);
     let mut shares = core.reload_shared_directories().await.unwrap();
     shares.sort_by(|left, right| left.name.cmp(&right.name));
     assert_eq!(
@@ -56,7 +60,7 @@ async fn case_distinct_library_roots_keep_independent_memberships() {
         ["lower.bin", "upper.bin"]
     );
     assert!(matches!(
-        core.delete_library_root(first.id).await.unwrap(),
+        core.delete_library_root(first_id).await.unwrap(),
         emulebb_metadata::MetadataLibraryRootDelete::Deleted(_)
     ));
     let shares = core.shares().await;

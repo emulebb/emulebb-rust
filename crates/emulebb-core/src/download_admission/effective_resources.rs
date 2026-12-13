@@ -22,9 +22,15 @@ pub(super) fn detect(system: &sysinfo::System) -> Option<Resources> {
 
 #[cfg(unix)]
 fn process_memory_limit(ram: u64) -> Option<u64> {
+    // OpenBSD caps the data segment and provides no address-space rlimit.
+    #[cfg(target_os = "openbsd")]
+    let resource = libc::RLIMIT_DATA;
+    #[cfg(not(target_os = "openbsd"))]
+    let resource = libc::RLIMIT_AS;
+
     let mut limit = std::mem::MaybeUninit::<libc::rlimit>::uninit();
     // SAFETY: limit supplies writable storage for one rlimit.
-    if unsafe { libc::getrlimit(libc::RLIMIT_AS, limit.as_mut_ptr()) } != 0 {
+    if unsafe { libc::getrlimit(resource, limit.as_mut_ptr()) } != 0 {
         return None;
     }
     // SAFETY: The successful getrlimit call initialized limit.
