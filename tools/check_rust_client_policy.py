@@ -563,8 +563,9 @@ def check_security_policy(policy_text: str | None = None) -> list[str]:
     if policy_text is None and not path.is_file():
         return ["SECURITY.md is missing"]
     text = path.read_text(encoding="utf-8") if policy_text is None else policy_text
+    version = read_toml(ROOT / "Cargo.toml")["workspace"]["package"]["version"]
     required = {
-        "0.1.0-beta.2": "current supported beta",
+        f"| `{version}` | Supported |": "current supported release",
         "0.1.0-beta.1` and older": "unsupported older-release boundary",
         "https://github.com/emulebb/emulebb-rust/security/advisories/new":
             "private vulnerability reporting link",

@@ -2,14 +2,15 @@
 
 ## Supported versions
 
-Security fixes are made against the current beta line rather than backported
-across older profiles or releases.
+Security fixes land on the current release line. Report issues on a supported
+release or include the exact Nightly build and source revision.
 
 | Version | Security support |
 | --- | --- |
+| `0.1.0` | Supported |
 | `0.1.0-beta.2` | Supported |
 | Nightly builds from `main` | Best effort; report the exact version and source revision |
-| `0.1.0-beta.1` and older | Not supported; reproduce on the current beta or nightly |
+| `0.1.0-beta.1` and older | Not supported; reproduce on Stable or a current Nightly |
 
 The metadata schema is current-only. A security fix that changes the schema may
 require a fresh profile instead of migrating, repairing, or resetting an older
