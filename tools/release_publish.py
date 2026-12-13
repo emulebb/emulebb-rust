@@ -676,7 +676,9 @@ def stable_inventory(owner, context) -> set[str]:
         digest = hashlib.sha256(("\n".join(sorted(required)) + "\n").encode("utf-8")).hexdigest()
         if len(required) != 130 or digest != "ac638c01c7b3820f82f8ad48b0d0b48b57075d49a51c65e9a5cf6c849763987b":
             raise RuntimeError("Stable 0.1.0 inventory differs from the 130 approved release filenames")
-    for lane in ("nas", "compose", "gluetun"):
+    # Controlled Gluetun checks gate the release separately. Public Gluetun
+    # bundles require independent real-provider proof.
+    for lane in ("nas", "compose"):
         receipt, inputs, names = owner._distribution_files(context, lane)
         names.update(owner._distribution_smoke_name(context, lane, cpu) for cpu in inputs)
         required.update(names | {receipt})
