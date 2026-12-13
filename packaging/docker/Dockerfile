@@ -1,5 +1,5 @@
 # syntax=docker/dockerfile:1@sha256:4edf897a3ffa55b89f906fc8cc78afdb3f1834cc9c7083565e611a8a7d5fe99e
-ARG VERSION=0.1.0-beta.2
+ARG VERSION=0.1.0
 FROM ghcr.io/linuxserver/baseimage-debian:trixie@sha256:547d1ef705ff067de9202852f51a0a7613f8cf7d9c4bc7a7049524610285a706
 
 ARG VERSION

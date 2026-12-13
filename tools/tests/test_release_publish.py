@@ -229,7 +229,7 @@ class TestReleaseIdentity(unittest.TestCase):
                 ),
                 0,
             )
-            self.assertEqual(output.read_text(encoding="utf-8"), "version=0.1.0-beta.2\n")
+            self.assertEqual(output.read_text(encoding="utf-8"), f"version={PUBLISH.workspace_version()}\n")
 
     def test_command_reads_candidate_metadata_without_executing_candidate_helpers(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:

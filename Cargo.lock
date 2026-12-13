@@ -584,7 +584,7 @@ checksum = "ba92c8f4591bf29f89716b45e5f5f56577adbb81426e5620c6e994da7c88bb7a"
 
 [[package]]
 name = "emulebb-android"
-version = "0.1.0-beta.2"
+version = "0.1.0"
 dependencies = [
  "anyhow",
  "emulebb-daemon",
@@ -597,7 +597,7 @@ dependencies = [
 
 [[package]]
 name = "emulebb-core"
-version = "0.1.0-beta.2"
+version = "0.1.0"
 dependencies = [
  "anyhow",
  "bytes",
@@ -645,7 +645,7 @@ dependencies = [
 
 [[package]]
 name = "emulebb-daemon"
-version = "0.1.0-beta.2"
+version = "0.1.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -681,7 +681,7 @@ dependencies = [
 
 [[package]]
 name = "emulebb-diagnostics"
-version = "0.1.0-beta.2"
+version = "0.1.0"
 dependencies = [
  "fs4",
  "serde",
@@ -694,7 +694,7 @@ dependencies = [
 
 [[package]]
 name = "emulebb-ed2k"
-version = "0.1.0-beta.2"
+version = "0.1.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -744,7 +744,7 @@ dependencies = [
 
 [[package]]
 name = "emulebb-index"
-version = "0.1.0-beta.2"
+version = "0.1.0"
 dependencies = [
  "anyhow",
  "binrw",
@@ -759,7 +759,7 @@ dependencies = [
 
 [[package]]
 name = "emulebb-kad-dht"
-version = "0.1.0-beta.2"
+version = "0.1.0"
 dependencies = [
  "binrw",
  "emulebb-kad-net",
@@ -776,7 +776,7 @@ dependencies = [
 
 [[package]]
 name = "emulebb-kad-net"
-version = "0.1.0-beta.2"
+version = "0.1.0"
 dependencies = [
  "async-trait",
  "bytes",
@@ -798,7 +798,7 @@ dependencies = [
 
 [[package]]
 name = "emulebb-kad-proto"
-version = "0.1.0-beta.2"
+version = "0.1.0"
 dependencies = [
  "binrw",
  "encoding_rs",
@@ -809,7 +809,7 @@ dependencies = [
 
 [[package]]
 name = "emulebb-kad-routing"
-version = "0.1.0-beta.2"
+version = "0.1.0"
 dependencies = [
  "emulebb-kad-proto",
  "thiserror",
@@ -818,7 +818,7 @@ dependencies = [
 
 [[package]]
 name = "emulebb-metadata"
-version = "0.1.0-beta.2"
+version = "0.1.0"
 dependencies = [
  "anyhow",
  "data-encoding",
@@ -838,7 +838,7 @@ dependencies = [
 
 [[package]]
 name = "emulebb-miniupnpc"
-version = "0.1.0-beta.2"
+version = "0.1.0"
 dependencies = [
  "anyhow",
  "emulebb-miniupnpc-sys",
@@ -848,14 +848,14 @@ dependencies = [
 
 [[package]]
 name = "emulebb-miniupnpc-sys"
-version = "0.1.0-beta.2"
+version = "0.1.0"
 dependencies = [
  "cc",
 ]
 
 [[package]]
 name = "emulebb-pcpnatpmp"
-version = "0.1.0-beta.2"
+version = "0.1.0"
 dependencies = [
  "anyhow",
  "emulebb-pcpnatpmp-sys",
@@ -863,14 +863,14 @@ dependencies = [
 
 [[package]]
 name = "emulebb-pcpnatpmp-sys"
-version = "0.1.0-beta.2"
+version = "0.1.0"
 dependencies = [
  "cc",
 ]
 
 [[package]]
 name = "emulebb-rest"
-version = "0.1.0-beta.2"
+version = "0.1.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -901,7 +901,7 @@ dependencies = [
 
 [[package]]
 name = "emulebb-settings"
-version = "0.1.0-beta.2"
+version = "0.1.0"
 dependencies = [
  "ipnet",
  "serde",
@@ -910,7 +910,7 @@ dependencies = [
 
 [[package]]
 name = "emulebb-tools"
-version = "0.1.0-beta.2"
+version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
