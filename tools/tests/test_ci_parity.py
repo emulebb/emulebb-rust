@@ -1,5 +1,6 @@
 """Verify workflow dispatch covers exactly the locally required Rust checks."""
 import importlib.util
+import json
 from pathlib import Path
 import shlex
 import unittest
@@ -120,19 +121,17 @@ class CiParityTests(unittest.TestCase):
     def test_shared_preflight_checks_pinned_rest_before_native_setup(self):
         steps = yaml.safe_load((ROOT / ".github/workflows/ci-preflight.yml").read_text(encoding="utf-8"))[
             "jobs"]["preflight"]["steps"]
-        pins = next(index for index, step in enumerate(steps) if step.get("id") == "rest-pins")
+        pins = json.loads((ROOT / "tools/ci-toolchain.json").read_text(encoding="utf-8"))["inputs"]
         check = next(index for index, step in enumerate(steps)
                      if step.get("run", "").startswith("python -B tools/check_rest_contract.py check "))
-        self.assertEqual(steps[pins]["run"], "python -B tools/check_rest_contract.py pins")
-        for repository, output in (("emulebb-build-tests", "harness_sha"), ("emulebb-tooling", "tooling_sha")):
+        for repository in ("emulebb-build-tests", "emulebb-tooling"):
             checkout = next(index for index, step in enumerate(steps)
                             if step.get("with", {}).get("repository") == "emulebb/" + repository)
-            self.assertLess(pins, checkout)
             self.assertLess(checkout, check)
-            self.assertEqual(steps[checkout]["with"]["ref"], "${{ steps.rest-pins.outputs." + output + " }}")
+            self.assertEqual(steps[checkout]["with"]["ref"], pins[repository])
+            self.assertRegex(steps[checkout]["with"]["ref"], r"^[0-9a-f]{40}$")
             self.assertIs(steps[checkout]["with"]["persist-credentials"], False)
             self.assertNotIn("if", steps[checkout])
-        self.assertNotIn("if", steps[pins])
         self.assertNotIn("if", steps[check])
         self.assertNotIn("continue-on-error", steps[check])
         for index, step in enumerate(steps):

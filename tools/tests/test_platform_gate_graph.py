@@ -280,6 +280,8 @@ class TestPlatformGraph(unittest.TestCase):
         })
         nas = release["native-nas-package"]
         self.assertEqual(nas["needs"], ["prepare", "musl-package"])
+        source, = (step for step in nas["steps"] if step.get("with", {}).get("path") == ".ci/candidate")
+        self.assertEqual(source["with"]["ref"], "${{ github.workflow_sha }}")
         self.assertEqual(nas["strategy"]["matrix"]["include"], [
             {"architecture": "amd64", "target": "x64"}, {"architecture": "arm64", "target": "arm64"},
         ])
