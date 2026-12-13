@@ -135,13 +135,13 @@ env:
   # WHY: the prepared image attestation binds this Builder source to this digest.
   EMULEBB_BUILD_REF: 8f8f88b7050aec3484874480a78ec87e2de3a9ca
   EMULEBB_LINUX_PREPARED_IMAGE: ghcr.io/emulebb/emulebb-build-ci/ubuntu-rust@sha256:b5f9ea9f78ce7d023131f54ecceb3b26c85bc99ad6e3a5a806112350dc8f1a79
-  EMULEBB_BUILD_TESTS_REF: e4f3e2997043a7d03fd59dbd9c94def02991f8fb
+  EMULEBB_BUILD_TESTS_REF: 2a1c8339245d23234c1d2984cb428f749fa1f962
   EMULEBB_TOOLING_REF: 3d7833660e07a87775fd1c32b8ad4aba1fd0c4d2
   # OCI production and native proof assembly share their own immutable Builder.
   EMULEBB_OCI_BUILD_REF: eaac0b5bea068b71ebd35a8660cc2cb734a95ecb
   EMULEBB_RELEASE_VALIDATOR_REF: b9d3f85c9e5aced4235f6410b16c654a793b4f31
   EMULEBB_APK_BUILD_REF: b9d3f85c9e5aced4235f6410b16c654a793b4f31
-  EMULEBB_APK_BUILD_TESTS_REF: e4f3e2997043a7d03fd59dbd9c94def02991f8fb
+  EMULEBB_APK_BUILD_TESTS_REF: 2a1c8339245d23234c1d2984cb428f749fa1f962
   EMULEBB_ANDROID_SIGNER_SHA256: 9edc742d7230a714a0149c20eb2afb235b8ad5237166090f10e7ac69e2bb359f
   MINIUPNP_REF: 4e7a10948004ca2085ac8103e14fc77edb898b4c
   PCPNATPMP_REF: a1fda411db51caf281af9a299124a869f3f32b7f
@@ -2204,7 +2204,7 @@ jobs:
       release_channel: ${{ needs.prepare.outputs.channel }}
       exclusive: false
       builder_sha: b9d3f85c9e5aced4235f6410b16c654a793b4f31
-      harness_sha: e4f3e2997043a7d03fd59dbd9c94def02991f8fb
+      harness_sha: 2a1c8339245d23234c1d2984cb428f749fa1f962
 
   loongarch-guest:
     name: Build and independently qualify the LoongArch64 archive
@@ -2223,7 +2223,7 @@ jobs:
       release_channel: ${{ needs.prepare.outputs.channel }}
       exclusive: false
       builder_sha: b9d3f85c9e5aced4235f6410b16c654a793b4f31
-      harness_sha: e4f3e2997043a7d03fd59dbd9c94def02991f8fb
+      harness_sha: 2a1c8339245d23234c1d2984cb428f749fa1f962
       iso_sha256: ${{ needs.prepare.outputs.loongarch_iso_sha256 }}
       checksums_sha256: ${{ needs.prepare.outputs.loongarch_checksums_sha256 }}
       media_run_id: ${{ needs.prepare.outputs.loongarch_media_run_id }}
@@ -2244,7 +2244,7 @@ jobs:
       source_sha: ${{ needs.prepare.outputs.source_sha }}
       release_version: ${{ needs.prepare.outputs.release_version }}
       builder_sha: b9d3f85c9e5aced4235f6410b16c654a793b4f31
-      harness_sha: e4f3e2997043a7d03fd59dbd9c94def02991f8fb
+      harness_sha: 2a1c8339245d23234c1d2984cb428f749fa1f962
 
   seal-distributions:
     name: Seal base candidate and qualified optional packages
