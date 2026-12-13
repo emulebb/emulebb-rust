@@ -88,6 +88,21 @@ fn complete_schemas_match_actual_serde_shapes_and_all_canonical_keys() {
 }
 
 #[test]
+fn bind_interface_schema_requires_a_nonblank_nullable_selector() {
+    let schemas = settings_schemas();
+    let expected = r"^(?=[^\u0000]*[^\u0000\u0009-\u000D\u0020\u0085\u00A0\u1680\u2000-\u200A\u2028\u2029\u202F\u205F\u3000])[^\u0000]*$";
+    for schema in ["SettingsPartial", "SettingsValues"] {
+        let interface = leaf(&schemas[schema], "network.p2p.bindInterface");
+        assert_eq!(interface["anyOf"][0]["pattern"], expected);
+        assert_eq!(interface["anyOf"][1]["type"], "null");
+        assert_eq!(
+            leaf(&schemas[schema], "network.nickname")["pattern"],
+            r"^[^\u0000-\u001F\u007F-\u009F]*$"
+        );
+    }
+}
+
+#[test]
 fn read_schema_matches_the_bounded_snapshot_and_application_catalog() {
     let schemas = settings_schemas();
     let key = SettingKey::parse("network.nickname").unwrap();

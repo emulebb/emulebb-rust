@@ -117,14 +117,14 @@ async fn unicode_alias_to_native_root_survives_restart_without_merging_display_s
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(native_root.path, native.canonicalize().unwrap());
-        assert_eq!(literal_root.path, literal.canonicalize().unwrap());
+        assert_eq!(native_root.value().path, native.canonicalize().unwrap());
+        assert_eq!(literal_root.value().path, literal.canonicalize().unwrap());
         let shared = core.shared_directories().await;
         assert_eq!(shared.roots.len(), 2);
         assert_eq!(shared.roots[0].path, shared.roots[1].path);
         wait_for_detached_reload(&core).await;
         core.drain_persistence().await.unwrap();
-        (native_root.id, literal_root.id)
+        (native_root.value().id, literal_root.value().id)
     };
 
     // A restart must use the saved target, even after the alias is removed.

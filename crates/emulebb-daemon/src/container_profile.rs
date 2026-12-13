@@ -10,7 +10,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
-use emulebb_metadata::MetadataStore;
+use emulebb_metadata::{MetadataStore, validate_settings_storage_paths};
 use emulebb_settings::product::{ValueMode, VpnMode};
 use rustix::fs::{CWD, OFlags, RenameFlags, renameat_with};
 use serde::{Deserialize, Serialize};
@@ -57,6 +57,7 @@ pub fn initialize(
     let Some(installation) = Installation::begin(profile)? else {
         return Ok(());
     };
+    validate_settings_storage_paths(&installation.destination, incoming, temporary)?;
     let gluetun_dns = gluetun_dns.map(parse_gluetun_dns).transpose()?;
     let gluetun_guard = match gluetun_guard.map(OsStr::to_str) {
         None | Some(Some("off")) => VpnMode::Off,
@@ -65,7 +66,14 @@ pub fn initialize(
     };
     installation.create_stage()?;
     let lease = ProfileLease::acquire(&installation.stage, false)?;
-    prepare_stage(&lease, incoming, temporary, gluetun_dns, gluetun_guard)?;
+    prepare_stage(
+        &lease,
+        &installation.destination,
+        incoming,
+        temporary,
+        gluetun_dns,
+        gluetun_guard,
+    )?;
     sync_stage(lease.directory())?;
     // WHY: keeping the profile lease across rename prevents another offline
     // writer from changing the prepared database between close and publication.
@@ -231,6 +239,7 @@ fn parse_gluetun_dns(value: &OsStr) -> Result<SocketAddrV4> {
 
 fn prepare_stage(
     lease: &ProfileLease,
+    final_profile: &Path,
     incoming: &Path,
     temporary: &Path,
     gluetun_dns: Option<SocketAddrV4>,
@@ -267,6 +276,7 @@ fn prepare_stage(
         if mode == ValueMode::Default {
             set_offline(
                 &store,
+                final_profile,
                 key,
                 value
                     .to_str()
@@ -280,15 +290,21 @@ fn prepare_stage(
         if lookup.dns_servers.value.as_slice() != [dns] {
             set_offline(
                 &store,
+                final_profile,
                 "network.hostnameLookup.dnsServers",
                 &serde_json::to_string(&[dns])?,
             )?;
         }
         if !lookup.enabled.value {
-            set_offline(&store, "network.hostnameLookup.enabled", "true")?;
+            set_offline(
+                &store,
+                final_profile,
+                "network.hostnameLookup.enabled",
+                "true",
+            )?;
         }
         if saved.network.p2p.bind_interface.value.as_deref() != Some("tun0") {
-            set_offline(&store, "network.p2p.bindInterface", "tun0")?;
+            set_offline(&store, final_profile, "network.p2p.bindInterface", "tun0")?;
         }
         if saved.security.vpn_guard.mode.value != gluetun_guard {
             // WHY: the shared namespace uses Gluetun's firewall even when
@@ -298,22 +314,27 @@ fn prepare_stage(
             } else {
                 "off"
             };
-            set_offline(&store, "security.vpnGuard.mode", mode)?;
+            set_offline(&store, final_profile, "security.vpnGuard.mode", mode)?;
         }
     }
-    store.load_app_settings()?;
+    let saved = store.load_app_settings()?.saved;
+    validate_settings_storage_paths(
+        final_profile,
+        &saved.storage.incoming_directory.value,
+        &saved.storage.temp_directory.value,
+    )?;
     // The only connection closes before sync and directory publication. No
     // runtime projection creates roots or resolves relative values in staging.
     drop(store);
     Ok(())
 }
 
-fn set_offline(store: &MetadataStore, key: &str, value: &str) -> Result<()> {
+fn set_offline(store: &MetadataStore, profile: &Path, key: &str, value: &str) -> Result<()> {
     PreparedOperation::parse(&OfflineSettingsOperation::Set {
         key: key.to_owned(),
         value: value.to_owned(),
     })?
-    .execute(store)?;
+    .execute(store, profile)?;
     Ok(())
 }
 

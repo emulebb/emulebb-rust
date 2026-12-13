@@ -36,10 +36,10 @@ fn main() {
             .define("MINIUPNPC_GET_SRC_ADDR", None)
             .define("_BSD_SOURCE", None)
             .define("_DEFAULT_SOURCE", None);
-        // FreeBSD hides BSD networking declarations when X/Open mode is set.
+        // FreeBSD and DragonFly hide BSD networking declarations in X/Open mode.
         if !matches!(
             env::var("CARGO_CFG_TARGET_OS").as_deref(),
-            Ok("macos" | "freebsd")
+            Ok("macos" | "freebsd" | "dragonfly")
         ) {
             build.define("_XOPEN_SOURCE", Some("600"));
         }

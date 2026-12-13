@@ -130,6 +130,7 @@ pub(in crate::ed2k_tcp) struct PeerFileRequestCapabilities {
     pub(in crate::ed2k_tcp) string_encoding: Ed2kStringEncoding,
     pub(in crate::ed2k_tcp) supports_large_files: bool,
     pub(in crate::ed2k_tcp) extended_requests_version: u8,
+    pub(in crate::ed2k_tcp) accepts_file_descriptions: bool,
 }
 
 impl PeerFileRequestCapabilities {
@@ -414,17 +415,61 @@ pub(in crate::ed2k_tcp) async fn handle_multipacket_request(
     Ok(Some(requested))
 }
 
-/// Whether to send an `OP_FILEDESC` (comment/rating) for a served file. Mirrors
-/// the oracle `UploadClient.cpp:SendCommentInfo` gate: only when the peer
-/// advertised comment acceptance (`m_byAcceptCommentVer >= 1`) AND the served
-/// file has a non-empty rating OR comment. Pure so the gating is unit-testable.
-#[must_use]
-pub(in crate::ed2k_tcp) fn should_send_file_desc(
-    peer_accept_comment_version: u8,
-    rating: u8,
-    comment: &str,
-) -> bool {
-    peer_accept_comment_version >= 1 && (rating != 0 || !comment.is_empty())
+/// Stock keeps one dirty description for the current upload file per peer.
+#[derive(Default)]
+pub(in crate::ed2k_tcp) struct UploadFileDescription {
+    file_hash: Option<Ed2kHash>,
+    last_description: Option<(u8, String)>,
+}
+
+impl UploadFileDescription {
+    pub(in crate::ed2k_tcp) fn select_file(&mut self, file_hash: Ed2kHash) {
+        if self.file_hash != Some(file_hash) {
+            self.file_hash = Some(file_hash);
+            self.last_description = None;
+        }
+    }
+
+    fn dirty_frame(
+        &mut self,
+        file_hash: Ed2kHash,
+        shared: &Ed2kSharedEntry,
+        peer: PeerFileRequestCapabilities,
+    ) -> Option<Vec<u8>> {
+        self.select_file(file_hash);
+        if !peer.accepts_file_descriptions || !shared.is_servable() {
+            return None;
+        }
+        if self
+            .last_description
+            .as_ref()
+            .is_some_and(|(rating, comment)| *rating == shared.rating && *comment == shared.comment)
+        {
+            return None;
+        }
+        // WHY: Clearing the description consumes the dirty state without a
+        // packet, so restoring the same nonempty value can be sent again.
+        self.last_description = Some((shared.rating, shared.comment.clone()));
+        (shared.rating != 0 || !shared.comment.is_empty())
+            .then(|| encode_file_desc(shared.rating, &shared.comment, peer.string_encoding))
+    }
+
+    pub(in crate::ed2k_tcp) async fn send_if_dirty(
+        &mut self,
+        transport: &mut Ed2kTransport,
+        peer_addr: SocketAddr,
+        file_hash: Ed2kHash,
+        shared: &Ed2kSharedEntry,
+        peer: PeerFileRequestCapabilities,
+    ) -> Result<()> {
+        if let Some(frame) = self.dirty_frame(file_hash, shared, peer) {
+            transport
+                .write_all_diagnostic("listener", peer_addr, "file_desc", &frame)
+                .await
+                .with_context(|| format!("failed to send OP_FILEDESC to {peer_addr}"))?;
+        }
+        Ok(())
+    }
 }
 
 pub(in crate::ed2k_tcp) async fn handle_request_filename(
@@ -432,9 +477,9 @@ pub(in crate::ed2k_tcp) async fn handle_request_filename(
     transport: &mut Ed2kTransport,
     peer_addr: SocketAddr,
     payload: &[u8],
-    peer_accept_comment_version: u8,
     peer: PeerFileRequestCapabilities,
     requester_file_state: &mut Option<RequesterFileState>,
+    description: &mut UploadFileDescription,
 ) -> Result<Option<Ed2kHash>> {
     let requested = decode_file_hash_payload(payload)?;
     let Some(shared) = transfer_runtime
@@ -480,23 +525,9 @@ pub(in crate::ed2k_tcp) async fn handle_request_filename(
         .write_all_diagnostic("listener", peer_addr, "request_filename", &reply)
         .await
         .with_context(|| format!("failed to send OP_REQFILENAMEANSWER to {peer_addr}"))?;
-    // Propagate the user-set comment/rating right after the filename answer, like
-    // the oracle (ListenSocket.cpp OP_REQUESTFILENAME -> SendCommentInfo). Only
-    // for a file we actually serve, when the peer accepts comments and we have a
-    // non-empty rating/comment to send.
-    if let Ok(manifest) = transfer_runtime.serving_view(&requested.to_string()).await
-        && should_send_file_desc(
-            peer_accept_comment_version,
-            manifest.rating,
-            &manifest.comment,
-        )
-    {
-        let desc = encode_file_desc(manifest.rating, &manifest.comment, peer.string_encoding);
-        transport
-            .write_all_diagnostic("listener", peer_addr, "file_desc", &desc)
-            .await
-            .with_context(|| format!("failed to send OP_FILEDESC to {peer_addr}"))?;
-    }
+    description
+        .send_if_dirty(transport, peer_addr, requested, &shared, peer)
+        .await?;
     Ok(Some(requested))
 }
 
@@ -1520,15 +1551,49 @@ mod tests {
 
     #[test]
     fn file_desc_send_gate_matches_oracle() {
-        // Oracle SendCommentInfo gate: only when the peer accepts comments
-        // (m_byAcceptCommentVer >= 1) AND there is a non-empty rating OR comment.
-        assert!(should_send_file_desc(1, 3, "great file"));
-        assert!(should_send_file_desc(1, 0, "comment only"));
-        assert!(should_send_file_desc(2, 4, ""));
-        // Peer does not accept comments -> never send.
-        assert!(!should_send_file_desc(0, 5, "rated"));
-        // Nothing to share (no rating, no comment) -> never send.
-        assert!(!should_send_file_desc(1, 0, ""));
+        let hash = Ed2kHash([0x41; 16]);
+        let mut peer = PeerFileRequestCapabilities {
+            string_encoding: Ed2kStringEncoding::Utf8,
+            supports_large_files: true,
+            extended_requests_version: 2,
+            accepts_file_descriptions: false,
+        };
+        let mut shared = Ed2kSharedEntry {
+            file_hash: hash.to_string(),
+            display_name: "example.bin".into(),
+            file_size: 100,
+            verified_complete: false,
+            verified_ranges: Vec::new(),
+            compatibility_hint: false,
+            source_count_hint: None,
+            aich_root: None,
+            upload_priority: "auto".into(),
+            auto_upload_priority: true,
+            comment: "comment only".into(),
+            rating: 0,
+            media: Default::default(),
+            all_time_uploaded_bytes: 0,
+            complete_parts: Vec::new(),
+            publish: Default::default(),
+        };
+        let mut state = UploadFileDescription::default();
+        assert!(state.dirty_frame(hash, &shared, peer).is_none());
+        peer.accepts_file_descriptions = true;
+        assert!(state.dirty_frame(hash, &shared, peer).is_none());
+        shared.verified_complete = true;
+        assert!(state.dirty_frame(hash, &shared, peer).is_some());
+        assert!(state.dirty_frame(hash, &shared, peer).is_none());
+
+        shared.comment.clear();
+        shared.rating = 4;
+        assert!(state.dirty_frame(hash, &shared, peer).is_some());
+        shared.rating = 0;
+        assert!(state.dirty_frame(hash, &shared, peer).is_none());
+        shared.rating = 4;
+        assert!(state.dirty_frame(hash, &shared, peer).is_some());
+
+        state.select_file(Ed2kHash([0x42; 16]));
+        assert!(state.dirty_frame(hash, &shared, peer).is_some());
     }
 
     #[test]

@@ -435,20 +435,6 @@ pub struct SourceResult {
     pub buddy_port: u16,
 }
 
-/// Parse an `FT_BUDDYHASH` 32-char hex string into a 16-byte MD4 buddy id,
-/// mirroring oracle `strmd4`. Returns `None` on a malformed/short string.
-fn parse_buddy_hash(value: &str) -> Option<[u8; 16]> {
-    if value.len() != 32 {
-        return None;
-    }
-    let mut out = [0u8; 16];
-    for (index, byte) in out.iter_mut().enumerate() {
-        let hex = value.get(index * 2..index * 2 + 2)?;
-        *byte = u8::from_str_radix(hex, 16).ok()?;
-    }
-    Some(out)
-}
-
 impl SourceResult {
     /// Whether this Kad source is a firewalled LowID peer reachable only through
     /// its Kad buddy (oracle source types 3 and 5).
@@ -534,7 +520,7 @@ impl SourceResult {
                     if buddy_id.is_none()
                         && let TagValue::String(s) = &tag.value =>
                 {
-                    buddy_id = parse_buddy_hash(s);
+                    buddy_id = s.parse::<Ed2kHash>().ok().map(|hash| hash.0);
                 }
                 _ => {}
             }
@@ -1046,9 +1032,10 @@ mod tests {
             Tag::new_short(tag_name::SERVERPORT, TagValue::U32(65537)),
             Tag::new_short(tag_name::SERVERPORT, TagValue::U64(5000)),
             Tag::new_short(tag_name::SERVERPORT, TagValue::U16(5001)),
+            Tag::new_short(tag_name::BUDDYHASH, TagValue::String("+1".repeat(16))),
             Tag::new_short(
                 tag_name::BUDDYHASH,
-                TagValue::String("0123456789abcdef0123456789abcdef".to_string()),
+                TagValue::String("0123456789ABCDEF0123456789abcdef".to_string()),
             ),
         ];
         let result = SourceResult::from_tags(hash, source_id, tags).expect("buddy source result");

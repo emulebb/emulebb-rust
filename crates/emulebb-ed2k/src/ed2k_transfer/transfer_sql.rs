@@ -396,41 +396,37 @@ pub(super) fn completed_catalog_page_from_metadata_store(
     let mut session_verify = Duration::ZERO;
     let mut stale_copy_fallbacks = 0;
     let mut entries = Vec::with_capacity(candidate_count);
-    for entry in candidates {
+    let mut storage = super::DownloadStorageExclusions::new(metadata)?;
+    for mut entry in candidates {
         let Some(candidate) = sources.remove(&entry.file_hash) else {
             continue;
         };
         let verify_started = Instant::now();
-        let preferred = super::duplicate::present_source(
-            candidate.source_path,
-            candidate.file_size,
-            candidate.source_fingerprint,
-        );
+        let preferred = super::duplicate::verify_shared_candidate(&mut storage, candidate)?;
         native_verify += verify_started.elapsed();
-        let source = match preferred {
-            Some(source) => Some(source),
-            None => {
-                // WHY: native-path order selects the preferred copy. A stale
-                // path must not hide a later copy whose fingerprint still matches.
-                stale_copy_fallbacks += 1;
-                let read_started = Instant::now();
-                let copies = metadata.current_shared_files_by_hash(&entry.file_hash)?;
-                metadata_read += read_started.elapsed();
-                let verify_started = Instant::now();
-                let source = super::duplicate::first_present_source(copies);
-                native_verify += verify_started.elapsed();
-                source
-            }
-        };
-        let Some(source) = source else {
-            continue;
-        };
         let verify_started = Instant::now();
-        let entry = admit_catalog_source(metadata, entry, source)?;
+        let preferred = if let Some(source) = preferred
+            && metadata
+                .mark_session_verified_local_path(&source.metadata_path, &source.fingerprint)?
+        {
+            Some(source)
+        } else {
+            None
+        };
         session_verify += verify_started.elapsed();
-        if let Some(entry) = entry {
-            entries.push(entry);
-        }
+        let source = if let Some(source) = preferred {
+            source
+        } else {
+            // A stale or private first path cannot hide another eligible copy.
+            stale_copy_fallbacks += 1;
+            let verify_started = Instant::now();
+            let found = super::duplicate::first_verified_shared_source(metadata, &entry.file_hash)?;
+            native_verify += verify_started.elapsed();
+            let Some(source) = found else { continue };
+            source
+        };
+        select_catalog_display_name(&mut entry, &source.path);
+        entries.push(entry);
     }
     Ok(CompletedCatalogPage {
         entries,
@@ -444,19 +440,35 @@ pub(super) fn completed_catalog_page_from_metadata_store(
     })
 }
 
-fn admit_catalog_source(
-    metadata: &MetadataStore,
-    mut entry: Ed2kSharedEntry,
-    source: super::duplicate::PresentSharedSource,
-) -> Result<Option<Ed2kSharedEntry>> {
-    if !metadata.mark_session_verified_local_path(&source.metadata_path, &source.fingerprint)? {
-        return Ok(None);
-    }
-    if let Some(name) =
-        emulebb_metadata::NativePath::from(source.path.as_path()).display_file_name()
-    {
+fn select_catalog_display_name(entry: &mut Ed2kSharedEntry, path: &std::path::Path) {
+    if let Some(name) = emulebb_metadata::NativePath::from(path).display_file_name() {
         entry.display_name = name;
     }
+}
+
+pub(super) fn complete_public_catalog_entry(
+    metadata: &MetadataStore,
+    hash: &str,
+) -> Result<Option<Ed2kSharedEntry>> {
+    let Some(entry) = metadata.active_local_catalog_entry(hash)? else {
+        return Ok(None);
+    };
+    let mut storage = super::DownloadStorageExclusions::new(metadata)?;
+    let preferred = metadata
+        .first_catalog_rebuild_sources(&[hash])?
+        .remove(hash);
+    let source = if let Some(candidate) = preferred
+        && let Some(source) = super::duplicate::verify_shared_candidate(&mut storage, candidate)?
+        && metadata.mark_session_verified_local_path(&source.metadata_path, &source.fingerprint)?
+    {
+        source
+    } else if let Some(source) = super::duplicate::first_verified_shared_source(metadata, hash)? {
+        source
+    } else {
+        return Ok(None);
+    };
+    let mut entry = shared_entry_from_catalog_entry(entry)?;
+    select_catalog_display_name(&mut entry, &source.path);
     Ok(Some(entry))
 }
 
@@ -473,13 +485,7 @@ pub(super) fn reproject_catalog_hash(
 ) -> Result<CatalogHashProjection> {
     let text = hash.to_string();
     if metadata.library_sharing_enabled(&text)? == Some(true) {
-        if let Some(entry) = metadata.active_local_catalog_entry(&text)?
-            && let Some(source) = super::duplicate::first_present_source(
-                metadata.current_shared_files_by_hash(&text)?,
-            )
-            && let Some(entry) =
-                admit_catalog_source(metadata, shared_entry_from_catalog_entry(entry)?, source)?
-        {
+        if let Some(entry) = complete_public_catalog_entry(metadata, &text)? {
             return Ok(CatalogHashProjection::Entry(Some(Box::new(entry))));
         }
         if metadata.download_payload_candidate(&text)?.is_some() {

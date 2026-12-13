@@ -52,7 +52,7 @@ async fn detail_matches_summary_and_exposes_bounded_storage_failure_without_reco
         DownloadJobStorageFailure::new("STORAGE_UNAVAILABLE", "Storage is unavailable", 123)
             .unwrap();
     core.metadata_store
-        .fail_download_job_storage(job.token, &failure)
+        .fail_download_job_storage(job.token, &failure, None)
         .unwrap();
     let detail = core
         .download_detail(job.token.job_id)

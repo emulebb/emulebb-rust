@@ -21,6 +21,13 @@ class AndroidReleaseWorkflowTests(unittest.TestCase):
     def test_current_android_release_graph_passes_policy(self):
         self.assertEqual(POLICY.check_release_android_packages(self.text), [])
 
+    def test_admission_must_use_the_selected_release_channel(self):
+        workflow = self.text.replace('--channel "$RELEASE_CHANNEL" --universal-api28',
+                                     '--channel nightly --universal-api28', 1)
+        self.assertNotEqual(workflow, self.text)
+        self.assertIn("tools/check_release_apk.py must bind all trusted APK authorities",
+                      POLICY.check_release_android_packages(workflow))
+
     def test_api28_child_permissions_remain_read_only_under_the_caller_ceiling(self):
         for job in ("prepare", "verify-source", "android-package", "android-apk-package", "android-apk-admission",
                     "android-apk-qualification", "assemble-android-api28-candidate"):
@@ -34,14 +41,14 @@ class AndroidReleaseWorkflowTests(unittest.TestCase):
         errors = POLICY.check_release_android_packages(yaml.safe_dump(workflow))
         self.assertTrue(any("API 28 release job android-apk-package" in error for error in errors))
 
-    def test_each_failed_prerequisite_remains_blocking_and_nightly_skip_is_not_success(self):
+    def test_each_failed_prerequisite_remains_blocking_when_android_is_required(self):
         # Mutate the actual workflow condition, rather than simulate an Actions runner.
         condition = self.jobs["assemble-candidate"]["if"]
         mutations = [condition.replace(f"needs.{job}.result == 'success'", "true", 1)
                      for job in ("prepare", "native-package-smoke", "musl-package",
                                  "image-native-validation", "android-package", "android-apk-package",
                                  "android-apk-admission", "android-apk-qualification")]
-        mutations.extend((condition.replace("inputs.channel != 'nightly' && ", ""),
+        mutations.extend((condition.replace("needs.prepare.outputs.android == 'false' && ", ""),
                           condition.replace("!cancelled()", "always()"),
                           condition.replace("'skipped'", "'failure'")))
         for mutated in mutations:
@@ -65,7 +72,7 @@ class AndroidReleaseWorkflowTests(unittest.TestCase):
                     admission["steps"][-2]["with"]["run-id"] = 321
                 elif fault == "peer-check-removed":
                     admission["steps"][-1]["run"] = admission["steps"][-1]["run"].replace(
-                        '--peer-payload "$PEER_PAYLOAD" --peer-builder-sha "$EMULEBB_BUILD_REF"', "")
+                        '--peer-payload "$PEER_PAYLOAD" --peer-builder-sha "$PEER_BUILD_REF"', "")
                 elif fault == "wrong-harness":
                     admission["steps"][1]["with"]["ref"] = "${{ env.EMULEBB_BUILD_TESTS_REF }}"
                 elif fault == "wrong-archive":
@@ -196,9 +203,9 @@ class AndroidReleaseWorkflowTests(unittest.TestCase):
         images = self.jobs["image-native-validation"]["strategy"]["matrix"]
         self.assertEqual(images["variant"], ["debian", "alpine"])
         self.assertEqual({row["architecture"] for row in images["include"]}, {"amd64", "arm64"})
-        self.assertEqual(self.text.count("smoke-rust-release-package.py"), 1)
-        smoke = next(step["run"] for step in self.jobs["native-package-smoke"]["steps"]
-                     if "smoke-rust-release-package.py" in step.get("run", ""))
+        smoke, = (step["run"] for step in self.jobs["native-package-smoke"]["steps"]
+                  if "smoke-rust-release-package.py" in step.get("run", "")
+                  and "--upgrade-from-windows-zip" not in step["run"])
         self.assertIn('--expected-channel "${{ env.RELEASE_CHANNEL }}"', smoke)
         self.assertIn('--expected-source-sha "${{ needs.prepare.outputs.source_sha }}"', smoke)
         self.assertIs(self.jobs["native-package-smoke"]["steps"], self.jobs["optional-macos-smoke"]["steps"])
@@ -224,7 +231,9 @@ class AndroidReleaseWorkflowTests(unittest.TestCase):
         self.assertTrue(any(step.get("run") == "npm install --global npm@11.20.0" for step in steps))
         checkout = {step["with"]["repository"]: step["with"]["ref"] for step in steps
                     if "repository" in step.get("with", {})}
-        self.assertEqual(checkout["emulebb/emulebb-build"], "${{ env.EMULEBB_BUILD_REF }}")
+        self.assertEqual(checkout["emulebb/emulebb-build"],
+                         "${{ needs.prepare.outputs.channel == 'stable' && needs.prepare.outputs.apk_build_ref "
+                         "|| env.EMULEBB_BUILD_REF }}")
         self.assertEqual(checkout["emulebb/emulebb-tooling"], "${{ env.EMULEBB_TOOLING_REF }}")
         self.assertEqual(checkout["emulebb/emulebb-miniupnp"], "${{ env.MINIUPNP_REF }}")
         self.assertEqual(checkout["emulebb/emulebb-libpcpnatpmp"], "${{ env.PCPNATPMP_REF }}")

@@ -59,6 +59,124 @@ fn request(hash: u8, size: Option<u64>) -> DownloadJobRequest {
 }
 
 #[test]
+fn first_temp_allocation_resolves_persisted_category_and_preserves_fixed_paths() {
+    use crate::MetadataDownloadPatch;
+
+    let profile = tempfile::tempdir().unwrap();
+    let database = profile.path().join("profile.sqlite");
+    let incoming = profile.path().join("incoming");
+    let global_temp = profile.path().join("effective-temp");
+    let edited_temp = profile.path().join("edited-category-temp");
+    let other_temp = profile.path().join("other-category-temp");
+    let store = MetadataStore::open(&database).unwrap();
+    let mut category = store
+        .create_category(
+            "Media",
+            Some(profile.path().join("old-category-temp").to_str().unwrap()),
+            None,
+            "",
+            &incoming,
+        )
+        .unwrap();
+    let other = store
+        .create_category(
+            "Other",
+            Some(other_temp.to_str().unwrap()),
+            None,
+            "",
+            &incoming,
+        )
+        .unwrap();
+
+    let mut started_request = request(0xa1, Some(100));
+    started_request.category_id = Some(category.id);
+    let job = store.admit_download_job(&started_request).unwrap().job;
+    let discovery = store
+        .begin_download_job_execution(job.token, None)
+        .unwrap()
+        .unwrap();
+    assert!(discovery.selected_temp.is_none());
+    assert!(discovery.storage.is_none());
+    category.temp_dir = Some(edited_temp.to_str().unwrap().to_owned());
+    assert!(store.update_category(&category, &incoming).unwrap());
+    let selected = store
+        .begin_download_job_execution(discovery.token, Some(&global_temp))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        selected.selected_temp.as_deref(),
+        Some(edited_temp.as_path())
+    );
+    let fixed = selected.storage.unwrap();
+    assert_eq!(fixed.path.parent(), Some(edited_temp.as_path()));
+
+    let mut stopped_request = request(0xa2, Some(100));
+    stopped_request.category_id = Some(category.id);
+    stopped_request.intent = DownloadIntent::Stopped;
+    let stopped = store.admit_download_job(&stopped_request).unwrap().job;
+    store
+        .patch_download_job(
+            stopped.token,
+            &MetadataDownloadPatch {
+                category_id: Some(Some(other.id)),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .unwrap();
+    let restarted = store
+        .start_download_job(stopped.token, &global_temp)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        restarted.selected_temp.as_deref(),
+        Some(other_temp.as_path())
+    );
+
+    assert!(store.stop_download_job(selected.token).unwrap());
+    let stopped = store.download_job(selected.token.job_id).unwrap().unwrap();
+    store
+        .patch_download_job(
+            stopped.token,
+            &MetadataDownloadPatch {
+                category_id: Some(Some(other.id)),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .unwrap();
+    store
+        .start_download_job(stopped.token, &global_temp)
+        .unwrap()
+        .unwrap();
+
+    category.temp_dir = None;
+    assert!(store.update_category(&category, &incoming).unwrap());
+    stopped_request.file_hash = hex::encode([0xa3; 16]);
+    let inherited = store.admit_download_job(&stopped_request).unwrap().job;
+    let inherited = store
+        .start_download_job(inherited.token, &global_temp)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        inherited.selected_temp.as_deref(),
+        Some(global_temp.as_path())
+    );
+    drop(store);
+
+    let reopened = MetadataStore::open(database).unwrap();
+    let job = reopened
+        .download_job(selected.token.job_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(job.category_id, Some(other.id));
+    assert_eq!(job.selected_temp.as_deref(), Some(edited_temp.as_path()));
+    let current = job.storage.unwrap();
+    assert_eq!(current.path, fixed.path);
+    assert_eq!(current.marker_id, fixed.marker_id);
+}
+
+#[test]
 fn explicit_cancellation_survives_job_retirement_and_allows_readding() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("profile.db");
@@ -276,7 +394,7 @@ fn ending_selection_preserves_started_intent_backing_and_manual_faults() {
         crate::DownloadJobStorageFailure::new("TEMP_UNAVAILABLE", "Sample storage offline", 1)
             .unwrap();
     let failed = store
-        .fail_download_job_storage(ended.token, &fault)
+        .fail_download_job_storage(ended.token, &fault, None)
         .unwrap()
         .job
         .unwrap();
@@ -340,7 +458,7 @@ fn selections_issue_distinct_fences_without_allocating_discovery_backing_or_retr
         crate::DownloadJobStorageFailure::new("TEMP_UNAVAILABLE", "Sample storage offline", 1)
             .unwrap();
     let failed = store
-        .fail_download_job_storage(reselected.token, &fault)
+        .fail_download_job_storage(reselected.token, &fault, None)
         .unwrap()
         .job
         .unwrap();
@@ -480,7 +598,7 @@ fn repeated_start_and_stop_preserve_tokens_and_do_not_write_unchanged_jobs() {
         crate::DownloadJobStorageFailure::new("TEMP_UNAVAILABLE", "Sample storage offline", 1)
             .unwrap();
     let failed = store
-        .fail_download_job_storage(resumed.token, &fault)
+        .fail_download_job_storage(resumed.token, &fault, None)
         .unwrap()
         .job
         .unwrap();
@@ -806,7 +924,7 @@ fn retained_temp_paths_deduplicate_jobs_and_exclude_retired_storage() {
     let faulted = allocate(10, &faulted_root);
     assert!(
         store
-            .fail_download_job_storage(faulted, &storage_failure())
+            .fail_download_job_storage(faulted, &storage_failure(), None)
             .unwrap()
             .applied
     );
@@ -1190,7 +1308,7 @@ fn storage_failure_survives_reopen_stop_and_reopen_until_admitted_start() {
         .unwrap()
         .unwrap();
     let outcome = store
-        .fail_download_job_storage(running.token, &storage_failure())
+        .fail_download_job_storage(running.token, &storage_failure(), None)
         .unwrap();
     assert!(outcome.applied);
     let failed = outcome.job.unwrap();
@@ -1257,7 +1375,7 @@ fn storage_failure_survives_reopen_stop_and_reopen_until_admitted_start() {
     );
     assert!(
         !store
-            .fail_download_job_storage(running.token, &storage_failure())
+            .fail_download_job_storage(running.token, &storage_failure(), None)
             .unwrap()
             .applied
     );
@@ -1284,7 +1402,7 @@ fn failure_and_start_race_obeys_the_captured_generation() {
         let thread = std::thread::spawn(move || {
             ready.wait();
             other
-                .fail_download_job_storage(job.token, &storage_failure())
+                .fail_download_job_storage(job.token, &storage_failure(), None)
                 .unwrap()
         });
         barrier.wait();
@@ -1327,7 +1445,7 @@ fn verified_preterminal_failure_is_eligible_but_terminal_and_removed_cleanup_are
         vec![job.token.job_id]
     );
     let failed = store
-        .fail_download_job_storage(job.token, &storage_failure())
+        .fail_download_job_storage(job.token, &storage_failure(), None)
         .unwrap();
     assert!(failed.applied);
     assert!(failed.job.as_ref().unwrap().payload_verified);
@@ -1339,7 +1457,8 @@ fn verified_preterminal_failure_is_eligible_but_terminal_and_removed_cleanup_are
                 job.token,
                 attempt,
                 &temp.join("sample-output.bin"),
-                &temp.join(format!(".emulebb-delivery-{attempt}.tmp"))
+                &temp.join(format!(".emulebb-delivery-{attempt}.tmp")),
+                &temp
             )
             .is_err()
     );
@@ -1373,7 +1492,7 @@ fn verified_preterminal_failure_is_eligible_but_terminal_and_removed_cleanup_are
     }
     let terminal = store.download_job(job.token.job_id).unwrap().unwrap();
     let refused = store
-        .fail_download_job_storage(resumed.token, &storage_failure())
+        .fail_download_job_storage(resumed.token, &storage_failure(), None)
         .unwrap();
     assert!(!refused.applied);
     assert_eq!(refused.job, Some(terminal.clone()));
@@ -1403,7 +1522,7 @@ fn verified_preterminal_failure_is_eligible_but_terminal_and_removed_cleanup_are
     let removed = store.download_job(job.token.job_id).unwrap().unwrap();
     for token in [job.token, removed.token] {
         let refused = store
-            .fail_download_job_storage(token, &storage_failure())
+            .fail_download_job_storage(token, &storage_failure(), None)
             .unwrap();
         assert!(!refused.applied);
         assert_eq!(refused.job, Some(removed.clone()));
@@ -1416,7 +1535,7 @@ fn verified_preterminal_failure_is_eligible_but_terminal_and_removed_cleanup_are
     );
     assert!(store.delete_transfer_manifest(job.token.job_id).unwrap());
     let missing = store
-        .fail_download_job_storage(removed.token, &storage_failure())
+        .fail_download_job_storage(removed.token, &storage_failure(), None)
         .unwrap();
     assert!(!missing.applied);
     assert!(missing.job.is_none());
@@ -1470,7 +1589,7 @@ fn failure_byte_nul_and_timestamp_bounds_are_enforced_by_api_and_schema() {
     }
     let maximum = Failure::new(&"\u{e9}".repeat(32), &"\u{e9}".repeat(2048), i64::MAX).unwrap();
     let failed = store
-        .fail_download_job_storage(job.token, &maximum)
+        .fail_download_job_storage(job.token, &maximum, None)
         .unwrap()
         .job
         .unwrap();
@@ -1489,7 +1608,7 @@ fn failed_start_transaction_rolls_back_failure_and_path_assignment() {
         .unwrap()
         .job;
     let failed = store
-        .fail_download_job_storage(job.token, &storage_failure())
+        .fail_download_job_storage(job.token, &storage_failure(), None)
         .unwrap()
         .job
         .unwrap();
@@ -1515,7 +1634,7 @@ fn compact_failure_pages_charge_maximum_utf8_diagnostics_and_resume() {
         let job = store.admit_download_job(&input).unwrap().job;
         assert!(
             store
-                .fail_download_job_storage(job.token, &failure)
+                .fail_download_job_storage(job.token, &failure, None)
                 .unwrap()
                 .applied
         );

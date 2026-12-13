@@ -1,8 +1,8 @@
 //! Category mutations serialized with the profile persistence owner.
-use super::*;
-use crate::Category;
+use super::{library_roots::RESULT_BYTES as ROOT_RESULT_BYTES, *};
+use crate::{Category, LibraryReply, LibraryRootWriteReply};
 use emulebb_ed2k::ed2k_transfer::CategoryCacheMutation;
-use emulebb_metadata::{MetadataCategory, MetadataSharedDirectoryRoot};
+use emulebb_metadata::{DownloadJobCommitUncertain, MetadataCategory, MetadataSharedDirectoryRoot};
 use std::path::PathBuf;
 
 pub(super) const CATEGORY_PROBE_BYTES: usize = 256 * 1024;
@@ -176,6 +176,10 @@ pub(super) fn execute(
         } => {
             let outcome = match store.patch_download_job(publication.token(), &patch) {
                 Ok(outcome) => outcome,
+                Err(error) if error.is::<DownloadJobCommitUncertain>() => {
+                    runtime.record_uncertain_download_patch(publication);
+                    return Err(error.context(PersistenceError::CommitUnknown));
+                }
                 Err(error) => {
                     return match error.downcast::<emulebb_metadata::DownloadPatchError>() {
                         Ok(error) => Ok(CategoryWrite::DownloadPatched(Err(error))),
@@ -241,9 +245,12 @@ pub(super) fn execute(
             .next_shared_copy(&hex::encode(hash), after, 65_536)
             .map(CategoryWrite::Copy),
         CategoryDbCommand::MarkCopy(candidate) => match candidate.source_fingerprint {
-            Some(fingerprint) => store
-                .mark_session_verified_local_path(&candidate.source_path, &fingerprint)
-                .map(CategoryWrite::Marked),
+            Some(fingerprint) => Ok(CategoryWrite::Marked(
+                emulebb_ed2k::ed2k_transfer::DownloadStorageExclusions::new(store)?
+                    .verifies_public_file(&candidate.source_path, &fingerprint)?
+                    && store
+                        .mark_session_verified_local_path(&candidate.source_path, &fingerprint)?,
+            )),
             None => Ok(CategoryWrite::Marked(false)),
         },
         CategoryDbCommand::Partial(hash) => store
@@ -297,16 +304,50 @@ impl CategoryCommand {
 }
 
 impl PersistenceOwner {
+    pub(crate) fn reserve_category_page(
+        &self,
+        bytes: usize,
+    ) -> Result<ByteLease, PersistenceError> {
+        if bytes > MAX_BYTES {
+            return Err(PersistenceError::TooLarge);
+        }
+        let admission = self
+            .admission
+            .lock()
+            .map_err(|_| PersistenceError::Worker)?;
+        let mut quota = admission
+            .quota
+            .lock()
+            .map_err(|_| PersistenceError::Worker)?;
+        if quota.faulted {
+            return Err(PersistenceError::CommitUnknown);
+        }
+        if admission.stopping || admission.sender.is_none() {
+            return Err(PersistenceError::Closing);
+        }
+        quota.bytes = quota
+            .bytes
+            .checked_add(bytes)
+            .filter(|total| *total <= MAX_BYTES)
+            .ok_or(PersistenceError::Busy)?;
+        Ok(ByteLease {
+            bytes,
+            quota: Arc::clone(&admission.quota),
+        })
+    }
+
     pub(crate) async fn create_root(
         &self,
         path: PathBuf,
         watch_enabled: bool,
         core: &crate::EmulebbCore,
-    ) -> Result<Option<emulebb_metadata::MetadataLibraryRoot>, PersistenceError> {
+    ) -> Result<Option<LibraryRootWriteReply>, PersistenceError> {
         let charge = path
             .capacity()
             .checked_mul(4)
-            .and_then(|bytes| bytes.checked_add(FIXED_CHARGE + CATEGORY_PROBE_BYTES))
+            .and_then(|bytes| {
+                bytes.checked_add(FIXED_CHARGE + CATEGORY_PROBE_BYTES + ROOT_RESULT_BYTES)
+            })
             .ok_or(PersistenceError::TooLarge)?;
         match self
             .submit_reserved(charge, || {
@@ -349,9 +390,9 @@ impl PersistenceOwner {
         id: i64,
         enabled: bool,
         sharing: CategorySharingContext,
-    ) -> Result<Option<emulebb_metadata::MetadataLibraryRoot>, PersistenceError> {
-        // Reserve native path and publication workspace before committing the edit.
-        let charge = FIXED_CHARGE + CATEGORY_PROBE_BYTES;
+    ) -> Result<Option<LibraryRootWriteReply>, PersistenceError> {
+        // Reserve the reply as well as the publication workspace before SQL.
+        let charge = FIXED_CHARGE + CATEGORY_PROBE_BYTES + ROOT_RESULT_BYTES;
         match self
             .submit_reserved(charge, || {
                 Ok(Command::Category(CategoryCommand::PatchRootWatch {
@@ -419,6 +460,7 @@ pub(super) async fn process(
             sharing,
             reload,
         } => {
+            let lease = request.permit.transfer_bytes(ROOT_RESULT_BYTES)?;
             let mutation = sharing
                 .runtime
                 .begin_category_root_mutation()
@@ -464,7 +506,9 @@ pub(super) async fn process(
             if let Some(epoch) = mutation.finish() {
                 sharing.runtime.finish_scoped_root_publication(epoch).await;
             }
-            return Ok(Response::RootCreated(root));
+            return Ok(Response::RootCreated(root.map(|value| {
+                LibraryRootWriteReply(LibraryReply { value, lease })
+            })));
         }
         CategoryCommand::DeleteRoot { id, sharing } => {
             let mutation = sharing
@@ -520,6 +564,7 @@ pub(super) async fn process(
             enabled,
             sharing,
         } => {
+            let lease = request.permit.transfer_bytes(ROOT_RESULT_BYTES)?;
             let mutation = sharing
                 .runtime
                 .begin_category_root_mutation()
@@ -558,13 +603,16 @@ pub(super) async fn process(
             if let Some(epoch) = mutation.finish() {
                 sharing.runtime.finish_scoped_root_publication(epoch).await;
             }
-            return Ok(Response::RootWatch(root));
+            return Ok(Response::RootWatch(root.map(|value| {
+                LibraryRootWriteReply(LibraryReply { value, lease })
+            })));
         }
         CategoryCommand::CreateDownload(command) => {
             return Ok(Response::DownloadCreated(
                 super::download_create::process(
                     state,
                     command,
+                    &mut request.permit,
                     #[cfg(test)]
                     publication_gate,
                 )

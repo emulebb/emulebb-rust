@@ -55,16 +55,19 @@ pub(crate) async fn reply_with_firewall_udp(
     let external_port = (request.external_udp_port != 0
         && request.external_udp_port != request.internal_udp_port)
         .then_some(request.external_udp_port);
+    let reply_target = dht
+        .firewall_udp_reply_target(
+            SocketAddr::from((peer_ip, request.internal_udp_port)),
+            request.sender_udp_key,
+        )
+        .await;
     for port in [Some(request.internal_udp_port), external_port]
         .into_iter()
         .flatten()
     {
-        let target = SocketAddr::from((peer_ip, port));
-        if request.sender_udp_key != 0 {
-            dht.register_peer_key(target, request.sender_udp_key);
-        }
+        let target = reply_target.with_port(Some(port));
         if let Err(error) = dht
-            .send_packet(
+            .send_reply(
                 target,
                 &KadPacket::FirewallUdp(FirewallUdp {
                     error_code: u8::from(biased),
@@ -73,7 +76,7 @@ pub(crate) async fn reply_with_firewall_udp(
             )
             .await
         {
-            tracing::debug!(%target, %error, "could not send Kad UDP firewall reply");
+            tracing::debug!(target = %target.addr(), %error, "could not send Kad UDP firewall reply");
         }
     }
 }

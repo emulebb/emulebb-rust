@@ -78,9 +78,9 @@ pub(in crate::ed2k_tcp) mod upload_queue;
 
 use shared_file::{
     PeerFileRequestCapabilities, SourceExchangeRequester, SourceExchangeResponseThrottle,
-    handle_aich_file_hash_request, handle_hashset_request, handle_hashset_request2,
-    handle_multipacket_ext2_request, handle_multipacket_request, handle_request_filename,
-    handle_set_req_file_id, handle_source_request,
+    UploadFileDescription, handle_aich_file_hash_request, handle_hashset_request,
+    handle_hashset_request2, handle_multipacket_ext2_request, handle_multipacket_request,
+    handle_request_filename, handle_set_req_file_id, handle_source_request,
 };
 use upload_payload::{UploadPayloadOutcome, UploadPayloadRequest, serve_upload_payload};
 use upload_queue::{ListenerQueuePoll, ListenerUploadQueue};
@@ -314,6 +314,7 @@ pub(in crate::ed2k_tcp) async fn handle_connection(
     peer_secure_ident.server_state = Some(Arc::clone(server_state));
     let mut browse_peer = None;
     let mut requested_file_hash: Option<Ed2kHash> = None;
+    let mut file_description = UploadFileDescription::default();
     let mut source_exchange_throttle = SourceExchangeResponseThrottle::default();
     let mut peer_supports_aich = false;
     // Whether the peer advertised secure-ident support in its hello. Gates the
@@ -534,6 +535,8 @@ pub(in crate::ed2k_tcp) async fn handle_connection(
             string_encoding: Ed2kStringEncoding::from_unicode_support(peer_supports_unicode),
             supports_large_files: peer_supports_large_files,
             extended_requests_version: peer_extended_requests.version,
+            accepts_file_descriptions: peer_upload_identity.is_emule_client
+                && peer_accept_comment_version != 0,
         };
         // WHY: upload idle time tracks framing, but a buddy lease is renewed
         // only by recognized input that made it through its packet handler.
@@ -925,6 +928,7 @@ pub(in crate::ed2k_tcp) async fn handle_connection(
                 .await?
                 {
                     requested_file_hash = Some(requested);
+                    file_description.select_file(requested);
                     upload_queue.sync_requester_file_state(transfer_runtime, false).await;
                 }
             }
@@ -941,6 +945,7 @@ pub(in crate::ed2k_tcp) async fn handle_connection(
                 .await?
                 {
                     requested_file_hash = Some(requested);
+                    file_description.select_file(requested);
                     upload_queue.sync_requester_file_state(transfer_runtime, false).await;
                 }
             }
@@ -950,9 +955,9 @@ pub(in crate::ed2k_tcp) async fn handle_connection(
                     &mut transport,
                     peer_addr,
                     &packet.payload,
-                    peer_accept_comment_version,
                     file_request_capabilities,
                     &mut upload_queue.requester_file_state,
+                    &mut file_description,
                 )
                 .await?
                 {
@@ -971,6 +976,7 @@ pub(in crate::ed2k_tcp) async fn handle_connection(
                 .await?
                 {
                     requested_file_hash = Some(requested);
+                    file_description.select_file(requested);
                 }
             }
             (OP_EDONKEYPROT, OP_STARTUPLOADREQ) => {
@@ -978,7 +984,16 @@ pub(in crate::ed2k_tcp) async fn handle_connection(
                     decode_exact_file_hash_payload(&packet.payload, "OP_STARTUPLOADREQ")?;
                 upload_queue.clear_pending_tcp_ask();
                 requested_file_hash = Some(requested);
-                if transfer_runtime.local_servable_entry(&requested).await?.is_some() {
+                if let Some(shared) = transfer_runtime.local_servable_entry(&requested).await? {
+                    file_description
+                        .send_if_dirty(
+                            &mut transport,
+                            peer_addr,
+                            requested,
+                            &shared,
+                            file_request_capabilities,
+                        )
+                        .await?;
                     let mut peer_identity = peer_upload_identity.clone();
                     peer_identity.firewall_context = upload_firewall_context(
                         server_state,

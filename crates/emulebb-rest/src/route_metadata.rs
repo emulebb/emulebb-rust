@@ -587,7 +587,6 @@ fn route_query_fields(
         | ("POST", "/api/v1/nat/operations/refresh")
         | ("GET", "/api/v1/vpn-guard")
         | ("POST", "/api/v1/vpn-guard/operations/probe")
-        | ("GET", "/api/v1/categories")
         | ("POST", "/api/v1/categories")
         | ("GET", "/api/v1/friends")
         | ("POST", "/api/v1/peers/{peerId}/operations/browse")
@@ -633,6 +632,7 @@ fn route_query_fields(
         ("POST", "/api/v1/library/files/sharing") => Some(NONE),
         ("GET", "/api/v1/library/tags") => Some(LIBRARY_TAGS),
         ("GET", "/api/v1/library/roots") => Some(LIBRARY_TAGS),
+        ("GET", "/api/v1/categories") => Some(LIBRARY_TAGS),
         ("POST", "/api/v1/library/tags") => Some(NONE),
         ("GET", "/api/v1/downloads") => Some(DOWNLOADS),
         ("GET", "/api/v1/logs") => Some(SNAPSHOT),

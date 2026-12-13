@@ -1,16 +1,16 @@
 //! Admission, explicit latest-job ownership, and bounded job pages.
 use crate::{
     DownloadIntent, DownloadJobAdmission, DownloadJobRecord, DownloadJobRequest,
-    ED2K_MAX_FILE_SIZE, JobId, JobToken, MetadataContentConflict, MetadataStore,
+    ED2K_MAX_FILE_SIZE, JobId, JobToken, MetadataContentConflict, MetadataStore, NativePath,
     native_path::{optional_path_from_row, path_from_row},
     store::{decode_fixed_hex, unix_s, upsert_local_path},
 };
 use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, OptionalExtension, params};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 pub(crate) const MAX_JOB_TEXT_BYTES: usize = 65_536;
-pub(crate) const MAX_JOB_PATH_BYTES: usize = 65_536;
+pub(crate) const MAX_JOB_PATH_BYTES: usize = NativePath::STORAGE_BYTE_LIMIT;
 pub(crate) const JOB_PAGE_BYTES: usize = 2 * 1024 * 1024;
 
 /// A job mutation reached commit without a definite receipt.
@@ -89,22 +89,17 @@ impl std::fmt::Display for MetadataStorageInventoryTooLarge {
 
 impl std::error::Error for MetadataStorageInventoryTooLarge {}
 
-pub(crate) fn validate_job_path(path: &std::path::Path) -> Result<()> {
-    #[cfg(windows)]
-    let bytes = {
-        use std::os::windows::ffi::OsStrExt;
-        path.as_os_str()
-            .encode_wide()
-            .take(MAX_JOB_PATH_BYTES / 2 + 1)
-            .count()
-            * 2
-    };
-    #[cfg(not(windows))]
-    let bytes = path.as_os_str().as_encoded_bytes().len();
+pub(crate) fn validate_job_path(path: &Path) -> Result<()> {
     ensure!(
-        bytes <= MAX_JOB_PATH_BYTES,
+        NativePath::fits_storage_byte_limit(path),
         "download path exceeds metadata byte allowance"
     );
+    Ok(())
+}
+
+fn validate_job_temp_path(path: &Path) -> Result<()> {
+    validate_job_path(path)?;
+    ensure!(path.is_absolute(), "download temp path must be absolute");
     Ok(())
 }
 
@@ -592,16 +587,16 @@ impl MetadataStore {
         Ok(changed)
     }
 
-    /// The caller chooses category/global temp before first filesystem work.
+    /// Select the persisted category temp or running default before filesystem work.
     /// Starting an already healthy allocated job is unchanged. A first start,
     /// restart after stop, or explicit storage retry issues a new generation;
     /// the job's first selected path remains fixed.
     pub fn start_download_job(
         &self,
         token: JobToken,
-        selected_temp: &std::path::Path,
+        global_temp: &Path,
     ) -> Result<Option<DownloadJobRecord>> {
-        self.activate_download_job(token, Some(selected_temp), false)
+        self.activate_download_job(token, Some(global_temp), false)
     }
 
     /// Begin a distinct selected execution without retrying a storage fault or
@@ -610,9 +605,9 @@ impl MetadataStore {
     pub fn begin_download_job_execution(
         &self,
         token: JobToken,
-        selected_temp: Option<&std::path::Path>,
+        global_temp: Option<&Path>,
     ) -> Result<Option<DownloadJobRecord>> {
-        self.activate_download_job(token, selected_temp, true)
+        self.activate_download_job(token, global_temp, true)
     }
 
     /// Fence a quiesced selection while leaving its desired intent, progress
@@ -649,12 +644,11 @@ impl MetadataStore {
     fn activate_download_job(
         &self,
         token: JobToken,
-        selected_temp: Option<&std::path::Path>,
+        global_temp: Option<&Path>,
         selecting: bool,
     ) -> Result<Option<DownloadJobRecord>> {
-        if let Some(path) = selected_temp {
-            validate_job_path(path)?;
-            ensure!(path.is_absolute(), "download temp path must be absolute");
+        if let Some(path) = global_temp {
+            validate_job_temp_path(path)?;
         }
         let mut conn = self.connection()?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -678,20 +672,41 @@ impl MetadataStore {
             tx.commit()?;
             return Ok(Some(current));
         }
-        let selected = current.selected_temp.as_deref().or(selected_temp);
+        let category_temp = match (
+            current.selected_temp.as_ref(),
+            global_temp,
+            current.category_id,
+        ) {
+            (None, Some(_), Some(category_id)) => tx
+                .query_row(
+                    "SELECT p.platform, CASE WHEN length(p.native_path)<=?2 THEN p.native_path END,
+                        length(p.native_path)
+                 FROM categories c JOIN local_paths p ON p.id=c.temp_path_id WHERE c.id=?1",
+                    params![category_id, i64::try_from(MAX_JOB_PATH_BYTES)?],
+                    |row| {
+                        bounded_row_bytes(row, &[(2, MAX_JOB_PATH_BYTES, 2)])?;
+                        path_from_row(row, 0, 1)
+                    },
+                )
+                .optional()?,
+            _ => None,
+        };
+        if let Some(path) = category_temp.as_deref() {
+            validate_job_temp_path(path)?;
+        }
+        let selected = current
+            .selected_temp
+            .as_deref()
+            .or(category_temp.as_deref())
+            .or(global_temp);
         let path_id = selected
             .map(|path| upsert_local_path(&tx, path))
             .transpose()?;
-        let storage = match (&current.storage, selected_temp) {
+        let storage = match (&current.storage, selected) {
             (Some(storage), _) => Some((storage.path.clone(), storage.marker_id)),
-            (None, Some(_)) => {
+            (None, Some(path)) => {
                 let marker = uuid::Uuid::new_v4();
-                Some((
-                    selected
-                        .expect("selected temp")
-                        .join(format!("{}-{marker}", token.job_id)),
-                    marker,
-                ))
+                Some((path.join(format!("{}-{marker}", token.job_id)), marker))
             }
             (None, None) => None,
         };
@@ -739,9 +754,34 @@ impl MetadataStore {
         &self,
         token: JobToken,
         failure: &crate::DownloadJobStorageFailure,
+        delivery_preflight: Option<&crate::DownloadDeliveryDestination>,
     ) -> Result<crate::DownloadJobStorageFailureOutcome> {
         let mut conn = self.connection()?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        if let Some(destination) = delivery_preflight {
+            ensure!(
+                destination.token == token,
+                "delivery preflight belongs to a different execution"
+            );
+            let current = crate::transfer_store::resolve_download_delivery_destination(
+                &tx,
+                token,
+                destination.incoming_fallback(),
+            )?;
+            let reserved: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM download_delivery_attempts WHERE job_id=?1)",
+                [token.job_id],
+                |row| row.get(0),
+            )?;
+            // A path failure can fence the job only while the same directory
+            // still owns the next delivery and no journal supersedes the probe.
+            if current.as_deref() != Some(destination.path()) || reserved {
+                return Ok(crate::DownloadJobStorageFailureOutcome {
+                    applied: false,
+                    job: read_job(&tx, token.job_id)?,
+                });
+            }
+        }
         let generation = i64::try_from(token.generation)?;
         // WHY: advancing the existing callback fence prevents a late success from
         // erasing the fault or completing delivery from the failed attempt.

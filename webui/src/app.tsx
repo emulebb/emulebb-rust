@@ -2,6 +2,7 @@ import { LibraryView } from "./libraryFiles";
 import type { ComponentChildren } from "preact";
 import { AppIdentity } from "./AppIdentity";
 import { useSearchDownloads } from "./searchDownloads";
+import { readCategoryNames } from "./categoryPages";
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
 import { type Appearance } from "./appearance";
 import {
@@ -29,7 +30,6 @@ import {
 import {
   AppInfo,
   SettingsSnapshot,
-  Category,
   Friend,
   IpFilterStatus,
   KadStatus,
@@ -228,7 +228,7 @@ export function App({ appearance }: { appearance: Appearance }) {
   const [settingsSurface, setSettingsSurface] = useState<SettingsSurface | null>(null);
   const [settingsReadError, setSettingsReadError] = useState("");
   const [settingsSectionTarget, setSettingsSectionTarget] = useState<string | null>(null);
-  const [categories, setCategories] = useState<Category[]>([]);
+  const [categories, setCategories] = useState<string[]>([]);
   const [friends, setFriends] = useState<Friend[]>([]);
   const [libraryScan, setLibraryScan] = useState<LibraryScan | null>(null);
   const [libraryScanError, setLibraryScanError] = useState("");
@@ -426,29 +426,19 @@ export function App({ appearance }: { appearance: Appearance }) {
     return () => window.clearInterval(timer);
   }, [authState, refresh]);
 
-  useEffect(() => {
-    if (authState !== "authenticated" || !["downloads", "search", "categories"].includes(tab)) {
-      return;
-    }
-    let cancelled = false;
-    const loadCategories = async () => {
-      try {
-        const nextCategories = await client.get<Page<Category>>("categories");
-        if (!cancelled) {
-          setSupportingReadError("");
-          setCategories(nextCategories.items ?? []);
-        }
-      } catch (caught) {
-        if (!cancelled) {
-          setSupportingReadError(errorMessage(caught));
-        }
+  const readCategories = useCallback(async (signal: AbortSignal) => {
+    try {
+      const names = await readCategoryNames(client, signal);
+      if (!signal.aborted) {
+        setCategories(names);
+        setSupportingReadError("");
       }
-    };
-    void loadCategories();
-    return () => {
-      cancelled = true;
-    };
-  }, [tab, refreshGeneration, authState]);
+    } catch (caught) {
+      if (!signal.aborted) setSupportingReadError(errorMessage(caught));
+    }
+  }, []);
+  const showsCategorySelectors = tab === "downloads" || tab === "search";
+  useRefreshRead(authState === "authenticated" && showsCategorySelectors ? readCategories : null, refreshGeneration);
 
   useEffect(() => {
     if (authState !== "authenticated" || tab !== "friends") {
@@ -1094,7 +1084,7 @@ export function App({ appearance }: { appearance: Appearance }) {
             )}
             {tab === "servers" && <ServersView status={snapshot?.status ?? {}} client={client} run={run} />}
             {tab === "kad" && <KadView kad={kad} client={client} run={run} />}
-            {tab === "categories" && <CategoriesView categories={categories} client={client} run={run} />}
+            {tab === "categories" && <CategoriesView client={client} run={run} refreshGeneration={refreshGeneration} />}
             {tab === "friends" && <FriendsView friends={friends} client={client} run={run} />}
             {tab === "settings" && (
               <SettingsView

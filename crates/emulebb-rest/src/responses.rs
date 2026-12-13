@@ -5,8 +5,7 @@
 //! from `lib.rs` during the maintainability restructuring; behavior is unchanged.
 
 use anyhow::Result;
-use std::path::Path as FsPath;
-
+use emulebb_core::ed2k_file_extension;
 use emulebb_core::{
     AppInfo, AppLifecycle, BUILD_ARCHITECTURE, BUILD_CHANNEL, BUILD_FLAVOR, BUILD_SOURCE_REVISION,
     EmulebbCore, NatStatusSnapshot, NetworkBindingStatus, NetworkDiagnostics, NetworkStatus,
@@ -453,7 +452,7 @@ pub(crate) fn search_summary_response(
         "fileType":s.file_type,"media":{"artist":s.media_artist,"album":s.media_album,"title":s.media_title,
             "lengthSeconds":s.media_length_seconds,"bitrateKbps":s.media_bitrate_kbps,"codec":s.media_codec},
         "rating":s.rating,"aichHash":(!s.aich_hash.is_empty()).then_some(&s.aich_hash),"complete":s.complete,"directory":s.directory,
-        "extension":FsPath::new(&s.name).extension().and_then(|v|v.to_str()).unwrap_or_default(),
+        "extension":ed2k_file_extension(&s.name).unwrap_or_default(),
         "local":{"inLibrary":row.local.in_library,"onDisk":row.local.on_disk,"shared":row.local.shared,
             "downloadId":row.local.download_id.map(|id|id.to_string()),
             "lastCompletedAt":row.local.last_completed_at_s,

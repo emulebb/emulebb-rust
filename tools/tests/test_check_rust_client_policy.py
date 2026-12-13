@@ -421,7 +421,7 @@ class TestWorkflowJobTimeouts(unittest.TestCase):
 
         errors = CHECKER.check_workflow_job_timeouts(incomplete)
 
-        self.assertEqual(len(errors), 39)
+        self.assertEqual(len(errors), 40)
         self.assertTrue(any("ci.yml job build-test" in error for error in errors))
         self.assertTrue(any("release.yml job publish-native" in error for error in errors))
 
@@ -587,7 +587,7 @@ class TestReleaseControlTrust(unittest.TestCase):
     def test_candidate_checkout_cannot_supply_control_helpers(self) -> None:
         for filename, keyword, jobs in (
             ("release.yml", "workflow_text", ("prepare", "verify-source", "native-package", "musl-package", "android-package",
-                                             "image-candidate", "native-package-smoke",
+                                             "image-candidate", "native-package-smoke", "linux-profile-upgrade",
                                              "image-native-validation", "assemble-candidate", "seal-distributions", "publish-image",
                                              "publish-native", "publish-nightly-channel", "cleanup-nightlies")),
             ("nightly.yml", "nightly_text", ("prepare", "verify-source")),
@@ -719,6 +719,17 @@ class TestReleaseImagePromotion(unittest.TestCase):
 
         self.assertTrue(any("draft-first" in error for error in errors))
         self.assertTrue(any("write-once" in error for error in errors))
+
+    def test_rejects_concurrent_latest_selection_by_numbered_releases(self) -> None:
+        workflow = (CHECKER.ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
+        workflow = workflow.replace(
+            "group: rust-native-release-${{ needs.prepare.outputs.channel == 'stable' && 'stable' "
+            "|| needs.prepare.outputs.release_version }}",
+            "group: rust-native-release-${{ needs.prepare.outputs.release_version }}",
+        )
+
+        errors = CHECKER.check_release_image_promotion(workflow)
+        self.assertTrue(any("serialization of stable Latest updates" in error for error in errors))
 
     def test_rejects_advancing_channel_before_release(self) -> None:
         workflow = (CHECKER.ROOT / ".github" / "workflows" / "release.yml").read_text(
@@ -954,8 +965,10 @@ package-emulebb-rust-ci --release-version 0.1.0-beta.2 --target-os ${{ matrix.os
 validate-emulebb-rust-image-ci
 path: ${{ runner.temp }}/emulebb-rust-out/release/rust-v0.1.0-beta.2
 assemble-emulebb-rust-release-ci
-needs: [prepare, native-package-smoke, musl-package, image-native-validation, android-package, android-apk-package, android-apk-admission, android-apk-qualification]
-needs: [prepare, assemble-candidate, gluetun-controlled, optional-distributions, optional-fedora, optional-nas, optional-compose, optional-scoop, windows-x86-guest, ibm-z-guest, loongarch-guest]
+needs: [prepare, native-package-smoke, musl-package, linux-profile-upgrade, native-nas-package, image-native-validation, android-package, android-apk-package, android-apk-admission, android-apk-qualification, android-apk-profile-upgrade]
+needs: [prepare, assemble-candidate, gluetun-controlled, optional-distributions, optional-fedora, optional-nas, optional-compose, optional-scoop, windows-x86-guest, ibm-z-guest, loongarch-guest, bsd-packages]
+needs.prepare.outputs.channel != 'stable' || needs.bsd-packages.result == 'success'
+--native-bsd-artifacts
 stage-rust-gnu-port-distribution-ci
 needs.gluetun-controlled.result == 'success'
 stage-rust-windows-x86-distribution-ci
@@ -970,6 +983,12 @@ name: emulebb-rust-release-documents
 --source-root .ci/candidate
 """
         self.assertEqual(CHECKER.check_release_output_paths(workflow), [])
+
+    def test_requires_native_bsd_qualification_for_stable_sealing(self) -> None:
+        workflow = (CHECKER.ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
+        weakened = workflow.replace("needs.bsd-packages.result == 'success'", "true")
+        errors = CHECKER.check_release_output_paths(weakened)
+        self.assertTrue(any("Stable sealing requires successful native BSD qualification" in error for error in errors))
 
     def test_rejects_duplicate_package_smoke_runs(self) -> None:
         workflow = (CHECKER.ROOT / ".github" / "workflows" / "release.yml").read_text(

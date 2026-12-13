@@ -6,7 +6,7 @@ use std::{
 
 use emulebb_core::{
     CategoryCreate, DownloadCreate, DownloadCreateSource, EmulebbCore, FriendCreate,
-    LocalShareCreate, NullableStringField,
+    LocalShareCreate,
 };
 use emulebb_index::FileIndex;
 use emulebb_metadata::{MetadataServerCreate, MetadataServerUpdate};
@@ -34,8 +34,8 @@ async fn profile_state_survives_core_restart() {
         let category = core
             .create_category(CategoryCreate {
                 name: "Samples".to_string(),
-                temp_dir: NullableStringField::Missing,
-                destination_dir: NullableStringField::Missing,
+                temp_dir: None,
+                destination_dir: None,
                 comment: Some("Synthetic category".to_string()),
             })
             .await
@@ -65,9 +65,11 @@ async fn profile_state_survives_core_restart() {
     assert_eq!(values.transfers.download_limit_bytes_per_second, 2097152);
     assert!(!values.network.kad_enabled);
 
-    let categories = reloaded.categories().await.unwrap();
+    let page = reloaded.category_page(0, 100, |_| ()).await.unwrap();
+    let categories = &page.value().categories;
     assert_eq!(categories.len(), 1);
     assert_eq!(categories[0].name, "Samples");
+    drop(page);
 
     let friends = reloaded.friends().await.unwrap();
     assert_eq!(friends.len(), 1);
@@ -106,7 +108,15 @@ async fn profile_state_survives_core_restart() {
         .unwrap();
 
     let reloaded_again = open_core(&metadata_path, &transfer_root);
-    assert!(reloaded_again.categories().await.unwrap().is_empty());
+    assert!(
+        reloaded_again
+            .category_page(0, 100, |_| ())
+            .await
+            .unwrap()
+            .value()
+            .categories
+            .is_empty()
+    );
     assert!(reloaded_again.friends().await.unwrap().is_empty());
     let disabled_server = reloaded_again.server("192.0.2.10:4661").await.unwrap();
     assert!(!disabled_server.enabled);
@@ -204,7 +214,7 @@ async fn removed_shared_root_survives_core_restart() {
             .await
             .unwrap();
         let file_hash = share.hash.clone();
-        core.delete_library_root(root.id).await.unwrap();
+        core.delete_library_root(root.value().id).await.unwrap();
         file_hash
     };
 
@@ -221,8 +231,8 @@ async fn delete_category_resets_referencing_downloads_to_uncategorized() {
     let category = core
         .create_category(CategoryCreate {
             name: "Movies".to_string(),
-            temp_dir: NullableStringField::Missing,
-            destination_dir: NullableStringField::Missing,
+            temp_dir: None,
+            destination_dir: None,
             comment: None,
         })
         .await

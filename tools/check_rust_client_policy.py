@@ -783,10 +783,15 @@ def check_required_ci_gates(
             errors.append("CI must call the shared preflight without passing checkout inputs")
     preflight = (yaml.safe_load(preflight_source) or {}).get("jobs", {}).get("preflight", {})
     steps = preflight.get("steps", [])
-    native_refs = {
+    checkout_refs = {
         step.get("with", {}).get("repository"): step.get("with", {}).get("ref")
         for step in steps if step.get("uses", "").startswith("actions/checkout@") and step.get("with", {}).get("repository")
     }
+    rest_inputs = {"emulebb/emulebb-build-tests": "${{ steps.rest-pins.outputs.harness_sha }}",
+                   "emulebb/emulebb-tooling": "${{ steps.rest-pins.outputs.tooling_sha }}"}
+    if {repository: checkout_refs.pop(repository, None) for repository in rest_inputs} != rest_inputs:
+        errors.append("shared preflight must check out the REST inputs from Rust manifest pins")
+    native_refs = checkout_refs
     native_inputs = {"emulebb/emulebb-miniupnp": "MINIUPNP_REF",
                      "emulebb/emulebb-libpcpnatpmp": "PCPNATPMP_REF"}
     if (native_refs.keys() != native_inputs.keys()
@@ -798,11 +803,14 @@ def check_required_ci_gates(
         errors.append("preflight must not waive failed checks")
     source_check = "python tools/ci_environment.py --scope quality --require-native-inputs"
     commands = [step.get("run") for step in steps if step.get("if") is None]
-    checks = ("python tools/check_rust_client_policy.py", source_check, "python tools/test_webui.py --typecheck-only",
-              "python tools/rust_quality_gate.py clippy", source_check)
+    checks = ("python tools/check_rust_client_policy.py", "python -B tools/check_rest_contract.py pins",
+              "python -B tools/check_rest_contract.py check --harness .ci/emulebb-build-tests --tooling .ci/emulebb-tooling",
+              source_check, "python tools/test_webui.py --typecheck-only", "python tools/rust_quality_gate.py clippy",
+              source_check)
     selected = [command for command in commands if command in checks]
     if selected != list(checks):
-        errors.append("preflight must retain unconditional source fences, locked WebUI typecheck and workspace Clippy")
+        errors.append("preflight must retain unconditional source fences, pinned REST validation, "
+                      "locked WebUI typecheck and workspace Clippy")
     aggregate_steps = jobs.get("required-ci", {}).get("steps", [])
     aggregate = aggregate_steps[0] if aggregate_steps else {}
     if aggregate.get("env", {}).get("PREFLIGHT_RESULT") != "${{ needs.preflight.result }}":
@@ -1018,7 +1026,7 @@ def check_workflow_job_timeouts(
             "change-scope": 5,
             "workflow-lint": 10,
             "build-test": "${{ matrix.runner == 'windows-latest' && 60 || 45 }}",
-            "build-musl": 45,
+            "build-musl": 60,
             "rest-openapi": 15,
             "quality": 30,
             "supply-chain": 10,
@@ -1037,11 +1045,15 @@ def check_workflow_job_timeouts(
             "prepare": 10,
             "verify-source": 15,
             "native-package": 45,
-            "native-package-smoke": "${{ matrix.os == 'linux' && 50 || 30 }}",
+            "native-package-smoke": (
+                "${{ (matrix.os == 'linux' || (matrix.slug == 'windows-x64' && "
+                "(needs.prepare.outputs.channel == 'stable' || inputs.windows_profile_upgrade))) && 50 || 30 }}"
+            ),
             "optional-macos-package": 45,
             "optional-macos-smoke": 30,
             "optional-release-platforms": 5,
             "musl-package": 60,
+            "native-nas-package": 15,
             "android-package": 60,
             "android-apk-admission": 5,
             "image-candidate": 45,
@@ -1275,7 +1287,7 @@ def check_release_control_trust(
     errors = []
     for filename, supplied, jobs in (
         ("release.yml", workflow_text, ("prepare", "verify-source", "native-package", "musl-package", "android-package",
-                                       "image-candidate", "native-package-smoke",
+                                       "image-candidate", "native-package-smoke", "linux-profile-upgrade",
                                        "image-native-validation", "assemble-candidate", "seal-distributions", "publish-image",
                                        "publish-native", "publish-nightly-channel", "cleanup-nightlies")),
         ("nightly.yml", nightly_text, ("prepare", "verify-source")),
@@ -1295,6 +1307,13 @@ def check_release_control_trust(
                 checkout.group("options") for checkout in checkouts
                 if not re.search(r"(?m)^\s+repository:", checkout.group("options"))
             ]
+            if job == "linux-profile-upgrade":
+                baseline = [options for options in own_checkouts if re.search(
+                    r"(?m)^\s+path: \.ci/linux-upgrade-baseline\s*$", options)]
+                if (len(baseline) != 1 or not re.search(r"(?m)^\s+ref: [0-9a-f]{40}\s*$", baseline[0])
+                        or "persist-credentials: false" not in baseline[0]):
+                    errors.append("release.yml Linux profile baseline must be an immutable checkout without credentials")
+                own_checkouts = [options for options in own_checkouts if options not in baseline]
             if not own_checkouts or any(
                 not all(fragment in options for fragment in (
                     "ref: ${{ github.workflow_sha }}", "persist-credentials: false",
@@ -1315,11 +1334,11 @@ def check_release_input_preflight(workflow_text: str | None = None) -> list[str]
             or gate.get("permissions") != {"contents": "read", "actions": "read"}):
         errors.append("Release input preflight must be unconditional and read-only after release preparation")
     producers = {
-        "native-package": "${{ !inputs.android_api28_candidate }}",
+        "native-package": "${{ !inputs.android_api28_candidate && !inputs.android_profile_upgrade }}",
         "optional-macos-package": "${{ needs.prepare.outputs.platform_profile == 'windows-linux' }}",
-        "musl-package": "${{ !inputs.android_api28_candidate }}",
-        "android-package": "${{ inputs.channel == 'nightly' }}",
-        "android-apk-package": "${{ inputs.channel == 'nightly' }}",
+        "musl-package": "${{ !inputs.android_api28_candidate && !inputs.android_profile_upgrade }}",
+        "android-package": "${{ needs.prepare.outputs.android == 'true' }}",
+        "android-apk-package": "${{ needs.prepare.outputs.android == 'true' }}",
     }
     for job, condition in producers.items():
         producer = jobs.get(job, {})
@@ -1349,15 +1368,18 @@ def check_release_input_preflight(workflow_text: str | None = None) -> list[str]
     commands = [step.get("run", "") for step in steps]
     preflight = next((step for step in steps if "tools/check_release_preflight.py" in step.get("run", "")), {})
     media = [step for step in steps if "tools/check_release_access.py" in step.get("run", "")]
-    if (len(media) != 1 or media[0].get("if") != "${{ inputs.loongarch_media_artifact_id != '' }}"
+    if (len(media) != 1 or media[0].get("if") != "${{ needs.prepare.outputs.loongarch_media_artifact_id != '' }}"
             or media[0].get("env") != {
                 "GH_TOKEN": "${{ secrets.EMULEBB_LOONGARCH_MEDIA_READ_TOKEN || github.token }}",
-                "MEDIA_RUN_ID": "${{ inputs.loongarch_media_run_id }}",
-                "MEDIA_ARTIFACT_ID": "${{ inputs.loongarch_media_artifact_id }}",
-                "MEDIA_ARTIFACT_DIGEST": "${{ inputs.loongarch_media_artifact_digest }}",
+                "MEDIA_RUN_ID": "${{ needs.prepare.outputs.loongarch_media_run_id }}",
+                "MEDIA_ARTIFACT_ID": "${{ needs.prepare.outputs.loongarch_media_artifact_id }}",
+                "MEDIA_ARTIFACT_DIGEST": "${{ needs.prepare.outputs.loongarch_media_artifact_digest }}",
+                "ISO_SHA256": "${{ needs.prepare.outputs.loongarch_iso_sha256 }}",
+                "CHECKSUMS_SHA256": "${{ needs.prepare.outputs.loongarch_checksums_sha256 }}",
             } or " ".join(media[0].get("run", "").split()) !=
             'python -B tools/check_release_access.py --loongarch-media '
-            '"$MEDIA_RUN_ID" "$MEDIA_ARTIFACT_ID" "$MEDIA_ARTIFACT_DIGEST"'):
+            '"$MEDIA_RUN_ID" "$MEDIA_ARTIFACT_ID" "$MEDIA_ARTIFACT_DIGEST" '
+            '--loongarch-selectors "$ISO_SHA256" "$CHECKSUMS_SHA256"'):
         errors.append("Release media access preflight must use the exact retained artifact and read secret")
     sequence = (
         "tools/check_release_access.py", "pip install -r tools/requirements-ci.txt", "tools/check_rust_client_policy.py",
@@ -1374,6 +1396,7 @@ def check_release_input_preflight(workflow_text: str | None = None) -> list[str]
                 '--apk-builder-repo .ci/emulebb-apk-builder --apk-builder-sha "$APK_BUILD_REF"',
                 '--apk-harness-repo .ci/emulebb-apk-harness --apk-harness-sha "$APK_HARNESS_REF"',
                 '--validator-repo .ci/emulebb-release-validator --validator-sha "$EMULEBB_RELEASE_VALIDATOR_REF"',
+                '--channel "$RELEASE_CHANNEL"',
             )) or preflight.get("env") != {
                 "EXPECTED_SOURCE_SHA": "${{ needs.prepare.outputs.source_sha }}",
                 "EMULEBB_WORKSPACE_ROOT": "${{ github.workspace }}",
@@ -1476,8 +1499,9 @@ def check_release_image_promotion(workflow_text: str | None = None) -> list[str]
         },
         "publish-image": {
             "needs: [prepare, image-candidate, assemble-candidate, seal-distributions]": "complete-candidate-before-image-publication ordering",
-            "inputs.channel == 'nightly' && needs.seal-distributions.result == 'success'": "Nightly publication requires sealing",
-            "needs.seal-distributions.outputs.candidate_sha256": "image publication binds the sealed Nightly manifest",
+            "needs.prepare.outputs.distributions == 'true' && needs.seal-distributions.result == 'success'": "publication requires sealing for the selected distribution inventory",
+            "needs.seal-distributions.outputs.candidate_sha256": "image publication binds the sealed release manifest",
+            "needs.prepare.outputs.publish == 'true'": "validated publication intent",
             "name: emulebb-rust-release-candidate": "final public candidate download",
             "pattern: emulebb-rust-image-archive-*": "both tested OCI archives",
             "release_publish.py publish-images": "exact OCI archive import through the verified publication helper",
@@ -1493,18 +1517,28 @@ def check_release_image_promotion(workflow_text: str | None = None) -> list[str]
         },
         "publish-native": {
             "needs: [prepare, assemble-candidate, publish-image]": "candidate-and-image-before-release ordering",
+            "group: rust-native-release-${{ needs.prepare.outputs.channel == 'stable' && 'stable' || needs.prepare.outputs.release_version }}":
+                "serialization of stable Latest updates",
             "VERIFIED_CANDIDATE_SHA: ${{ needs.publish-image.outputs.candidate_sha256 }}": "image-publisher candidate binding",
+            "needs.prepare.outputs.publish == 'true'": "validated publication intent",
             "release_publish.py release-assets": "verified draft asset preflight",
             "--phase before-upload": "existing draft byte comparison before upload",
             "id: draft-preflight": "verified draft recovery preflight output",
-            "if: steps.draft-preflight.outputs.complete_draft_id == ''": "skip upload only for a fully verified draft",
+            "if: steps.draft-preflight.outputs.published_release_id == '' && steps.draft-preflight.outputs.complete_draft_id == ''":
+                "skip upload for a fully verified public release or draft",
+            "name: Finalize the verified release\n        if: steps.draft-preflight.outputs.published_release_id == ''":
+                "skip publication changes after exact public release readback",
             "RELEASE_ID: ${{ steps.draft-preflight.outputs.complete_draft_id || steps.draft-release.outputs.id }}": "finalize the same verified release ID",
             "--phase after-upload --release-id": "complete uploaded byte comparison before finalization",
             "id: draft-release": "draft release output",
             "draft: true": "draft-first release creation",
+            "prerelease: ${{ steps.draft-preflight.outputs.prerelease == 'true' }}": "verified candidate release channel",
             "overwrite_files: false": "write-once release assets",
+            "RELEASE_ID: ${{ steps.verified-draft.outputs.verified_release_id }}": "uploaded-byte verified release ID",
+            "MAKE_LATEST: ${{ steps.verified-draft.outputs.make_latest }}": "verified Latest selection",
             "gh api --method PATCH": "explicit release finalization",
             "-F draft=false": "draft finalization after asset upload",
+            '-f "make_latest=$MAKE_LATEST"': "Latest selection in the verified finalization request",
         },
         "publish-nightly-channel": {
             "needs: [prepare, publish-image, publish-native]": "release-before-channel ordering",
@@ -1687,7 +1721,7 @@ def check_release_build_identity(workflow_text: str | None = None) -> list[str]:
         "name: Prepare release identity": "release identity preparation job",
         "source_sha: ${{ steps.source.outputs.sha }}": "resolved source output",
         "release_version: ${{ steps.identity.outputs.version }}": "prepared version output",
-        "release_publish.py release-identity": "Cargo-backed version validation",
+        "release_publish.py workflow-identity": "Cargo-backed release mode and version validation",
         "RELEASE_VERSION: ${{ needs.prepare.outputs.release_version }}":
             "prepared version propagation",
         "EMULEBB_RELEASE_VERSION: ${{ env.RELEASE_VERSION }}": "runtime distribution version",
@@ -1743,7 +1777,7 @@ def toolchain_versions_match(channel: str, rust_version: str) -> bool:
 
 
 def check_release_android_packages(workflow_text: str | None = None) -> list[str]:
-    """Keep compile-only developer bundles source-bound and nightly-required."""
+    """Require source-bound Android packages for both full release channels."""
     text = (ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8") \
         if workflow_text is None else workflow_text
     workflow = yaml.safe_load(text)
@@ -1751,8 +1785,9 @@ def check_release_android_packages(workflow_text: str | None = None) -> list[str
     android = jobs.get("android-package", {})
     assemble = jobs.get("assemble-candidate", {})
     errors = []
-    if android.get("if") != "${{ inputs.channel == 'nightly' }}":
-        errors.append("Android developer packaging must run only for the nightly channel")
+    android_required = "${{ needs.prepare.outputs.android == 'true' }}"
+    if android.get("if") != android_required:
+        errors.append("Android developer packaging must follow the validated Android inventory")
     if android.get("needs") != ["prepare", "verify-source"]:
         errors.append("Android developer packaging must require exact-source qualification")
     if android.get("strategy", {}).get("matrix") != {"abi": ["arm64-v8a", "x86_64"]}:
@@ -1764,7 +1799,7 @@ def check_release_android_packages(workflow_text: str | None = None) -> list[str
     else:
         command = commands[0]
         for fragment in ("--abi ${{ matrix.abi }}", '--release-version "$RELEASE_VERSION"',
-                         "--channel nightly", '--expected-source-sha "$EXPECTED_SOURCE_SHA"'):
+                         '--channel "$RELEASE_CHANNEL"', '--expected-source-sha "$EXPECTED_SOURCE_SHA"'):
             if fragment not in command["run"]:
                 errors.append(f"Android developer packaging is missing {fragment}")
         if command.get("env", {}).get("EXPECTED_SOURCE_SHA") != "${{ needs.prepare.outputs.source_sha }}":
@@ -1773,33 +1808,43 @@ def check_release_android_packages(workflow_text: str | None = None) -> list[str
         errors.append("Android developer packaging must not waive failures")
     if any("continue-on-error" in step for step in steps):
         errors.append("Android developer packaging steps must not waive failures")
-    expected_needs = ["prepare", "native-package-smoke", "musl-package", "image-native-validation", "android-package",
-                      "android-apk-package", "android-apk-admission", "android-apk-qualification"]
+    shell_authority = "${{ needs.prepare.outputs.channel == 'stable' && needs.prepare.outputs.apk_build_ref || env.EMULEBB_BUILD_REF }}"
+    if not any(step.get("with", {}).get("path") == ".ci/emulebb-build"
+               and step["with"].get("ref") == shell_authority for step in steps):
+        errors.append("Android shell packaging must preserve the selected channel's Builder authority")
+    expected_needs = ["prepare", "native-package-smoke", "musl-package", "linux-profile-upgrade", "native-nas-package", "image-native-validation", "android-package",
+                      "android-apk-package", "android-apk-admission", "android-apk-qualification", "android-apk-profile-upgrade"]
     if assemble.get("needs") != expected_needs:
         errors.append("Candidate assembly must retain every native/image/Android prerequisite")
     expected_condition = """${{ !cancelled() && !inputs.android_api28_candidate && needs.prepare.result == 'success' &&
+        needs.prepare.outputs.branch_diagnostic != 'true' &&
         needs.native-package-smoke.result == 'success' && needs.musl-package.result == 'success' &&
+        (needs.prepare.outputs.channel != 'stable' || needs.linux-profile-upgrade.result == 'success') &&
+        (needs.prepare.outputs.channel != 'stable' || needs.native-nas-package.result == 'success') &&
         needs.image-native-validation.result == 'success' &&
         (needs.android-package.result == 'success' ||
-         (inputs.channel != 'nightly' && needs.android-package.result == 'skipped')) &&
+         (needs.prepare.outputs.android == 'false' && needs.android-package.result == 'skipped')) &&
         (needs.android-apk-package.result == 'success' ||
-         (inputs.channel != 'nightly' && needs.android-apk-package.result == 'skipped')) &&
+         (needs.prepare.outputs.android == 'false' && needs.android-apk-package.result == 'skipped')) &&
         (needs.android-apk-admission.result == 'success' ||
-         (inputs.channel != 'nightly' && needs.android-apk-admission.result == 'skipped')) &&
+         (needs.prepare.outputs.android == 'false' && needs.android-apk-admission.result == 'skipped')) &&
         (needs.android-apk-qualification.result == 'success' ||
-         (inputs.channel != 'nightly' && needs.android-apk-qualification.result == 'skipped')) }}"""
+         (needs.prepare.outputs.android == 'false' && needs.android-apk-qualification.result == 'skipped')) &&
+        (needs.android-apk-profile-upgrade.result == 'success' ||
+         (needs.prepare.outputs.channel != 'stable' && needs.android-apk-profile-upgrade.result == 'skipped')) }}"""
     if " ".join(assemble.get("if", "").split()) != " ".join(expected_condition.split()):
-        errors.append("Candidate assembly must require Android success at nightly and allow skipped Android only outside nightly")
+        errors.append("Candidate assembly must require its release proofs and exclude branch diagnostics")
     downloads = [step for step in assemble.get("steps", [])
                  if step.get("with", {}).get("pattern") == "emulebb-rust-android-developer-payload-*"]
-    if len(downloads) != 1 or downloads[0].get("if") != "${{ inputs.channel == 'nightly' }}":
-        errors.append("Candidate assembly must download Android developer bundles exactly for nightly")
+    if len(downloads) != 1 or downloads[0].get("if") != android_required:
+        errors.append("Candidate assembly must download Android developer bundles for the validated Android inventory")
     authorities = workflow.get("env", {})
     for key in ("EMULEBB_RELEASE_VALIDATOR_REF", "EMULEBB_APK_BUILD_REF", "EMULEBB_APK_BUILD_TESTS_REF"):
         if re.fullmatch(r"[0-9a-f]{40}", str(authorities.get(key, ""))) is None:
             errors.append(f"APK release requires explicit immutable {key}")
-    if authorities.get("EMULEBB_APK_UNIVERSAL_API28") != "${{ inputs.channel == 'nightly' && 'true' || 'false' }}":
-        errors.append("Candidate readers must require the API 28 APK contract for ordinary Nightly")
+    if authorities.get("EMULEBB_APK_UNIVERSAL_API28") != (
+            "${{ (inputs.channel == 'nightly' || inputs.stable_rehearsal || inputs.publish_stable) && 'true' || 'false' }}"):
+        errors.append("Candidate readers must require the API 28 APK contract for Nightly and stable")
     if re.fullmatch(r"[0-9a-f]{64}", str(authorities.get("EMULEBB_ANDROID_SIGNER_SHA256", ""))) is None:
         errors.append("APK release requires explicit trusted signer identity")
     package = jobs.get("android-apk-package", {})
@@ -1864,12 +1909,13 @@ def check_release_android_packages(workflow_text: str | None = None) -> list[str
         "EMULEBB_ANDROID_VERSION_CODE": "${{ needs.prepare.outputs.apk_version_code }}",
         "APK_BUILD_REF": "${{ needs.prepare.outputs.apk_build_ref }}",
         "APK_HARNESS_REF": "${{ needs.prepare.outputs.apk_harness_ref }}",
+        "PEER_BUILD_REF": shell_authority,
     }
     if (len(admission_commands) != 1 or admission_commands[0].get("if")
             or any(admission_commands[0].get("env", {}).get(name) != value for name, value in expected_admission_env.items())):
         errors.append("APK admission must verify independent producer and prepared release inputs")
     if qualify.get("strategy", {}).get("matrix") != {"image": [f"apk{api}" for api in range(28, 38)]}:
-        errors.append("Nightly APK runtime qualification must cover exactly APIs 28–37")
+        errors.append("APK runtime qualification must cover exactly APIs 28–37")
     authorities_step = next((step for step in jobs.get("prepare", {}).get("steps", []) if step.get("id") == "apk-authority"), {})
     prepared = jobs.get("prepare", {}).get("outputs", {})
     if (authorities_step.get("env") != {
@@ -1906,46 +1952,57 @@ def check_release_android_packages(workflow_text: str | None = None) -> list[str
                       "emulebb-rust-android-developer-payload-x86_64"]
     if len(peer_downloads) != 1 or peer_downloads[0].get("if") != "${{ !contains(fromJSON('[\"apk28\",\"apk29\",\"apk30\"]'), matrix.image) }}":
         errors.append("Only modern APK guests may consume the same-source x86_64 peer")
-    for job in (package, admission, qualify):
-        if job.get("if") != "${{ inputs.channel == 'nightly' }}" or "continue-on-error" in job:
-            errors.append("APK jobs must be nightly-required without failure waivers")
+    profile_upgrade = jobs.get("android-apk-profile-upgrade", {})
+    for job, condition in ((package, android_required), (admission, android_required),
+                           (qualify, "${{ needs.prepare.outputs.android == 'true' && !inputs.android_profile_upgrade }}"),
+                           (profile_upgrade, "${{ needs.prepare.outputs.android == 'true' && (inputs.android_profile_upgrade || needs.prepare.outputs.channel == 'stable') }}")):
+        if job.get("if") != condition or "continue-on-error" in job:
+            errors.append("APK jobs must follow validated Android inventory without failure waivers")
         if any("continue-on-error" in step for step in job.get("steps", [])):
             errors.append("APK steps must not waive failures")
     for job, command, fragments in (
+        (profile_upgrade, "qualify-rust-android-apk-ci --image apk34 --universal-api28 --profile-upgrade", (
+            '--apk-manifest-sha256 "$APK_MANIFEST_SHA256" --apk-source-sha "$EXPECTED_SOURCE_SHA"',
+            '--expected-cert-sha256 "$EMULEBB_ANDROID_SIGNER_SHA256" --apk-version-code "$EMULEBB_ANDROID_VERSION_CODE"',
+            '--apk-build-ref "$APK_BUILD_REF" --apk-harness-ref "$APK_HARNESS_REF"',
+        )),
         (package, "package-rust-android-apk-ci", ('--expected-source-sha "$EXPECTED_SOURCE_SHA"',
             '--expected-cert-sha256 "$EMULEBB_ANDROID_SIGNER_SHA256"',
-            '--version-code "$EMULEBB_ANDROID_VERSION_CODE"',
+            '--version-code "$EMULEBB_ANDROID_VERSION_CODE"', '--channel "$RELEASE_CHANNEL"',
             '"$GITHUB_OUTPUT" --universal-api28',
             'printf \'producer_attempt=%s\\n\' "$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"')),
         (admission, "tools/check_release_apk.py", ('--source-sha "$EXPECTED_SOURCE_SHA"',
             '--payload "$APK_PAYLOAD"', '--harness-repo .ci/emulebb-build-tests',
-            '--peer-payload "$PEER_PAYLOAD" --peer-builder-sha "$EMULEBB_BUILD_REF"',
+            '--peer-payload "$PEER_PAYLOAD" --peer-builder-sha "$PEER_BUILD_REF"',
             '--harness-sha "$APK_HARNESS_REF"', '--signer-sha256 "$EMULEBB_ANDROID_SIGNER_SHA256"',
             '--builder-sha "$APK_BUILD_REF"', '--tooling-sha "$EMULEBB_TOOLING_REF"',
             '--miniupnp-sha "$MINIUPNP_REF"', '--pcpnatpmp-sha "$PCPNATPMP_REF"',
             '--manifest-sha256 "$APK_MANIFEST_SHA256"', '--apk-sha256 "$APK_SHA256"',
             '--version-code "$EMULEBB_ANDROID_VERSION_CODE"', '--release-version "$RELEASE_VERSION"',
-            '--producer-attempt "$APK_PRODUCER_ATTEMPT" --universal-api28')),
+            '--producer-attempt "$APK_PRODUCER_ATTEMPT"',
+            '--channel "$RELEASE_CHANNEL" --universal-api28')),
         (qualify, "qualify-rust-android-apk-ci", ('--apk-source-sha "$EXPECTED_SOURCE_SHA"',
             '--apk-manifest-sha256 "$APK_MANIFEST_SHA256"',
             '--expected-cert-sha256 "$EMULEBB_ANDROID_SIGNER_SHA256"',
             '--apk-version-code "$EMULEBB_ANDROID_VERSION_CODE"',
             '--apk-build-ref "$APK_BUILD_REF"', '--apk-harness-ref "$APK_HARNESS_REF"',
             'options=(--universal-api28)',
+            'options+=(--channel stable)',
             'apk28|apk29|apk30) ;;',
-            '--peer-artifacts "$EMULEBB_WORKSPACE_OUTPUT_ROOT/peer-input" --peer-build-ref "$EMULEBB_BUILD_REF" --soak-seconds 60')),
+            '--peer-artifacts "$EMULEBB_WORKSPACE_OUTPUT_ROOT/peer-input" --peer-build-ref "$PEER_BUILD_REF" --soak-seconds 60')),
     ):
         commands = [step for step in job.get("steps", []) if command in step.get("run", "")]
         if len(commands) != 1 or any(fragment not in commands[0]["run"] for fragment in fragments):
             errors.append(f"{command} must bind all trusted APK authorities")
         elif commands[0].get("env", {}).get("EXPECTED_SOURCE_SHA") != "${{ needs.prepare.outputs.source_sha }}":
             errors.append(f"{command} must use the qualified source")
+        elif job is qualify and commands[0].get("env", {}).get("PEER_BUILD_REF") != shell_authority:
+            errors.append("APK qualification must use the selected shell peer Builder")
     if qualify.get("env", {}).get("EMULEBB_ANDROID_VERSION_CODE") != "${{ needs.prepare.outputs.apk_version_code }}":
         errors.append("APK runtime qualification must use the single prepared version code")
     assembly_steps = assemble.get("steps", [])
     apk_assembly = [step for step in assembly_steps if "assemble-rust-android-apk-evidence-ci" in step.get("run", "")]
     apk_producer = [step for step in assembly_steps if step.get("with", {}).get("path") == "emulebb-apk-build"]
-    nightly_only = "${{ inputs.channel == 'nightly' }}"
     # WHY: runtime receipt assembly verifies the executing Builder against the
     # signed APK producer. Candidate validation has its own pinned reader.
     if (len(apk_producer) != 1 or len(apk_assembly) != 1
@@ -1954,10 +2011,11 @@ def check_release_android_packages(workflow_text: str | None = None) -> list[str
                 "repository": "emulebb/emulebb-build", "ref": "${{ env.EMULEBB_APK_BUILD_REF }}",
                 "path": "emulebb-apk-build", "persist-credentials": False,
             }
-            or apk_producer[0].get("if") != nightly_only
-            or apk_assembly[0].get("if") != nightly_only
+            or apk_producer[0].get("if") != android_required
+            or apk_assembly[0].get("if") != android_required
             or apk_assembly[0].get("working-directory") != "emulebb-apk-build"
             or "assemble-rust-android-apk-evidence-ci --universal-api28" not in apk_assembly[0].get("run", "")
+            or "needs.prepare.outputs.channel == 'stable' && '--channel stable'" not in apk_assembly[0].get("run", "")
             or assembly_steps.index(apk_producer[0]) >= assembly_steps.index(apk_assembly[0])):
         errors.append("APK runtime evidence assembly must run from the exact signed APK producer revision")
     for name in ("assemble-candidate", "seal-distributions", "publish-image", "publish-native"):
@@ -1994,8 +2052,10 @@ def check_release_output_paths(workflow_text: str | None = None) -> list[str]:
         "${{ runner.temp }}/emulebb-rust-out/release/": "external release assets",
         "assemble-emulebb-rust-release-ci": "verified release assembly",
         "native-package-smoke:": "isolated package lifecycle job",
-        "needs: [prepare, native-package-smoke, musl-package, image-native-validation, android-package, android-apk-package, android-apk-admission, android-apk-qualification]": "base candidate dependency on native lifecycle and nightly Android evidence",
-        "needs: [prepare, assemble-candidate, gluetun-controlled, optional-distributions, optional-fedora, optional-nas, optional-compose, optional-scoop, windows-x86-guest, ibm-z-guest, loongarch-guest]": "sealing waits for Gluetun recovery and optional qualification",
+        "needs: [prepare, native-package-smoke, musl-package, linux-profile-upgrade, native-nas-package, image-native-validation, android-package, android-apk-package, android-apk-admission, android-apk-qualification, android-apk-profile-upgrade]": "base candidate dependency on native lifecycle, Stable profile upgrades, NAS and Android evidence",
+        "needs: [prepare, assemble-candidate, gluetun-controlled, optional-distributions, optional-fedora, optional-nas, optional-compose, optional-scoop, windows-x86-guest, ibm-z-guest, loongarch-guest, bsd-packages]": "sealing waits for Gluetun recovery, distribution qualification and native BSD evidence",
+        "needs.prepare.outputs.channel != 'stable' || needs.bsd-packages.result == 'success'": "Stable sealing requires successful native BSD qualification",
+        "--native-bsd-artifacts": "exact native BSD packages and guest evidence must reach the seal",
         "stage-rust-windows-x86-distribution-ci": "sealed x86 package requires its native guest receipt",
         "stage-rust-gnu-port-distribution-ci": "sealed GNU ports require independently verified guest receipts",
         "needs.gluetun-controlled.result == 'success'": "successful Gluetun recovery before sealing",
@@ -2014,8 +2074,10 @@ def check_release_output_paths(workflow_text: str | None = None) -> list[str]:
         for fragment, description in required.items()
         if fragment not in text
     ]
-    # Each job expands the same anchored recipe once for every selected CPU.
-    if text.count("smoke-rust-release-package.py") != 1:
+    script = "smoke-rust-release-package.py"
+    # The matrix still expands the regular package smoke once per selected CPU.
+    upgrade_calls = [text.count(option) for option in ("--upgrade-from-windows-zip", "--upgrade-from-linux-archive")]
+    if any(count > 1 for count in upgrade_calls) or text.count(script) - sum(upgrade_calls) != 1:
         errors.append(
             ".github/workflows/release.yml must run smoke-rust-release-package.py "
             "exactly once per native matrix target"
@@ -2032,6 +2094,16 @@ def check_release_output_paths(workflow_text: str | None = None) -> list[str]:
         )
     else:
         smoke_body = smoke_job.group("body")
+        if workflow_text is None:
+            steps = yaml.safe_load(text)["jobs"]["native-package-smoke"]["steps"]
+            upgrades = [step for step in steps if script in step.get("run", "")
+                        and "--upgrade-from-windows-zip" in step["run"]]
+            upgrade_guard = (
+                "${{ matrix.slug == 'windows-x64' && (needs.prepare.outputs.channel == 'stable' || "
+                "(inputs.windows_profile_upgrade && needs.prepare.outputs.publish == 'false')) }}"
+            )
+            if (len(upgrades) != 1 or upgrades[0].get("if") != upgrade_guard or "continue-on-error" in upgrades[0]):
+                errors.append(".github/workflows/release.yml must require one Windows x64 ZIP upgrade witness for Stable")
         smoke_requirements = {
             "needs: [prepare, native-package]": "depend only on completed native packages",
             "ref: ${{ github.workflow_sha }}": "use trusted release-control source",

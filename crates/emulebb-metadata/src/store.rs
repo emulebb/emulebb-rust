@@ -1162,7 +1162,7 @@ mod tests {
         edit.set.storage.incoming_directory = emulebb_settings::product::PartialValue::Set(
             wanted.with_extension("operator-incoming"),
         );
-        let edited = store.edit_app_settings(&edit).unwrap();
+        let edited = store.edit_app_settings(&edit, Path::new(".")).unwrap();
         store.replace_shared_directory_roots(&[]).unwrap();
         drop(store);
         let store = MetadataStore::from_connection_with_profile_lease(

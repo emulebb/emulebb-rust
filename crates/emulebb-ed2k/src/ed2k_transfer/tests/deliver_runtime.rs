@@ -446,7 +446,13 @@ async fn direct_recovery_rejects_replaced_parent_then_resumes_on_restore() {
     let staging = incoming.join(format!(".emulebb-delivery-{attempt}.tmp"));
     runtime
         .metadata
-        .begin_transfer_delivery_attempt(job.token, attempt, &target, &staging)
+        .begin_transfer_delivery_attempt(
+            job.token,
+            attempt,
+            &target,
+            &staging,
+            target.parent().unwrap(),
+        )
         .unwrap();
     fs::write(&staging, &payload).unwrap();
     runtime
@@ -568,7 +574,13 @@ async fn interrupted_direct_copy_preserves_and_excludes_partial() {
     let staging = incoming.join(format!(".emulebb-delivery-{attempt}.tmp"));
     runtime
         .metadata
-        .begin_transfer_delivery_attempt(hash.token, attempt, &target, &staging)
+        .begin_transfer_delivery_attempt(
+            hash.token,
+            attempt,
+            &target,
+            &staging,
+            target.parent().unwrap(),
+        )
         .unwrap();
     fs::write(&staging, &payload).unwrap();
     let fingerprint = native_file_fingerprint(&staging).unwrap();
@@ -867,7 +879,13 @@ async fn staged_attempt_is_installed_after_selected_execution_retires() {
     let staging_path = incoming.join(format!(".emulebb-delivery-{attempt_id}.tmp"));
     runtime
         .metadata
-        .begin_transfer_delivery_attempt(hash.token, attempt_id, &target_path, &staging_path)
+        .begin_transfer_delivery_attempt(
+            hash.token,
+            attempt_id,
+            &target_path,
+            &staging_path,
+            target_path.parent().unwrap(),
+        )
         .unwrap();
     fs::write(&staging_path, &payload).unwrap();
     let staging_fingerprint = native_file_fingerprint(&staging_path).unwrap();
@@ -929,7 +947,13 @@ async fn staged_attempt_does_not_adopt_byte_identical_foreign_target() {
     let staging_path = incoming.join(format!(".emulebb-delivery-{attempt_id}.tmp"));
     runtime
         .metadata
-        .begin_transfer_delivery_attempt(hash.token, attempt_id, &target_path, &staging_path)
+        .begin_transfer_delivery_attempt(
+            hash.token,
+            attempt_id,
+            &target_path,
+            &staging_path,
+            target_path.parent().unwrap(),
+        )
         .unwrap();
     fs::write(&staging_path, &payload).unwrap();
     let staging_fingerprint = native_file_fingerprint(&staging_path).unwrap();
@@ -1014,7 +1038,13 @@ async fn interrupted_publication_is_adopted_without_delete_ownership() {
     let staging_path = incoming.join(format!(".emulebb-delivery-{attempt_id}.tmp"));
     runtime
         .metadata
-        .begin_transfer_delivery_attempt(hash.token, attempt_id, &target_path, &staging_path)
+        .begin_transfer_delivery_attempt(
+            hash.token,
+            attempt_id,
+            &target_path,
+            &staging_path,
+            target_path.parent().unwrap(),
+        )
         .unwrap();
     fs::write(&staging_path, &payload).unwrap();
     let staging_fingerprint = native_file_fingerprint(&staging_path).unwrap();
@@ -1051,7 +1081,13 @@ async fn published_attempt_recovers_with_delete_ownership() {
     let staging_path = incoming.join(format!(".emulebb-delivery-{attempt_id}.tmp"));
     runtime
         .metadata
-        .begin_transfer_delivery_attempt(hash.token, attempt_id, &target_path, &staging_path)
+        .begin_transfer_delivery_attempt(
+            hash.token,
+            attempt_id,
+            &target_path,
+            &staging_path,
+            target_path.parent().unwrap(),
+        )
         .unwrap();
     fs::write(&staging_path, &payload).unwrap();
     let staging_fingerprint = native_file_fingerprint(&staging_path).unwrap();
@@ -1095,7 +1131,13 @@ async fn prepared_attempt_preserves_unproven_staging_occupant() {
     let staging_path = incoming.join(format!(".emulebb-delivery-{attempt_id}.tmp"));
     runtime
         .metadata
-        .begin_transfer_delivery_attempt(hash.token, attempt_id, &target_path, &staging_path)
+        .begin_transfer_delivery_attempt(
+            hash.token,
+            attempt_id,
+            &target_path,
+            &staging_path,
+            target_path.parent().unwrap(),
+        )
         .unwrap();
     fs::write(&staging_path, b"partial").unwrap();
     let legacy_temp = incoming.join(".Prepared.mkv.ed2k-delivering-legacy");
@@ -1127,7 +1169,13 @@ async fn destructive_delete_preserves_prepared_staging_occupant() {
     let staging_path = incoming.join(format!(".emulebb-delivery-{attempt_id}.tmp"));
     runtime
         .metadata
-        .begin_transfer_delivery_attempt(hash.token, attempt_id, &target_path, &staging_path)
+        .begin_transfer_delivery_attempt(
+            hash.token,
+            attempt_id,
+            &target_path,
+            &staging_path,
+            target_path.parent().unwrap(),
+        )
         .unwrap();
     fs::write(&staging_path, b"unproven occupant").unwrap();
 
@@ -1169,7 +1217,13 @@ async fn destructive_delete_hides_transfer_when_attempt_cleanup_retries() {
     let staging_path = incoming.join(format!(".emulebb-delivery-{attempt_id}.tmp"));
     runtime
         .metadata
-        .begin_transfer_delivery_attempt(hash.token, attempt_id, &target_path, &staging_path)
+        .begin_transfer_delivery_attempt(
+            hash.token,
+            attempt_id,
+            &target_path,
+            &staging_path,
+            target_path.parent().unwrap(),
+        )
         .unwrap();
     fs::write(&staging_path, &payload).unwrap();
     let staging_fingerprint = native_file_fingerprint(&staging_path).unwrap();
@@ -1436,6 +1490,78 @@ async fn materialize_verifies_identical_replacement_without_ownership() {
         Some(delivered.as_path())
     );
     assert_ne!(refreshed.source_fingerprint, recorded_fingerprint);
+}
+
+#[tokio::test]
+async fn uncertain_finalization_preserves_delivery_and_closes_publication() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let root = unique_test_dir("ed2k-finalization-uncertain");
+    let runtime = Ed2kTransferRuntime::load_or_create(&root).unwrap();
+    let payload = b"Verified finished file";
+    let job = ingest_completed_bytes(&runtime, "Delivered.bin", payload).await;
+    runtime
+        .materialize_completed_payload(job.token, &root.join("incoming"))
+        .await
+        .unwrap();
+    let (delivered, _) = runtime
+        .register_delivered_local_content(job.token)
+        .await
+        .unwrap();
+    assert!(!runtime.share_eligibility.publication_is_faulted());
+
+    let sql = rusqlite::Connection::open(root.join("metadata.sqlite")).unwrap();
+    sql.execute_batch(
+        "CREATE TABLE fixture_parent(id INTEGER PRIMARY KEY);
+         CREATE TABLE fixture_child(id INTEGER REFERENCES fixture_parent(id) DEFERRABLE INITIALLY DEFERRED);
+         CREATE TRIGGER refuse_finalization_commit AFTER UPDATE OF finalized_at_s ON download_jobs
+         BEGIN INSERT INTO fixture_child VALUES(1); END;",
+    )
+    .unwrap();
+    drop(sql);
+
+    let notified = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&notified);
+    let error = runtime
+        .complete_download_job(
+            job.token,
+            Some(Arc::new(move |_| flag.store(true, Ordering::SeqCst))),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        error.downcast_ref::<super::super::LocalMutationError>(),
+        Some(super::super::LocalMutationError::Unknown)
+    ));
+    assert!(!notified.load(Ordering::SeqCst));
+    assert!(runtime.share_eligibility.publication_is_faulted());
+    assert!(runtime.share_eligibility.requires_revalidation());
+    let follower = runtime
+        .stop_download_job(job.token, None)
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        follower.downcast_ref::<super::super::LocalMutationError>(),
+        Some(super::super::LocalMutationError::Unknown)
+    ));
+    assert!(runtime.drain_local_mutations().await.is_err());
+    let persisted = runtime
+        .metadata
+        .download_job(job.token.job_id)
+        .unwrap()
+        .unwrap();
+    assert!(persisted.finalized_at_s.is_none());
+    assert!(
+        !runtime
+            .metadata
+            .transfer_retirement_pending(job.token.job_id)
+            .unwrap()
+    );
+    assert_eq!(
+        persisted.delivery_state,
+        emulebb_metadata::MetadataTransferDeliveryState::Delivered
+    );
+    assert_eq!(fs::read(delivered).unwrap(), payload);
 }
 
 #[tokio::test]
@@ -1936,7 +2062,13 @@ async fn destructive_delete_preserves_unowned_recovered_output() {
     let staging_path = incoming.join(format!(".emulebb-delivery-{attempt_id}.tmp"));
     runtime
         .metadata
-        .begin_transfer_delivery_attempt(hash.token, attempt_id, &target_path, &staging_path)
+        .begin_transfer_delivery_attempt(
+            hash.token,
+            attempt_id,
+            &target_path,
+            &staging_path,
+            target_path.parent().unwrap(),
+        )
         .unwrap();
     fs::write(&staging_path, &payload).unwrap();
     let staging_fingerprint = native_file_fingerprint(&staging_path).unwrap();
@@ -2393,7 +2525,13 @@ async fn destructive_delete_preserves_ambiguous_staged_delivery_target() {
         let staging_path = incoming.join(format!(".emulebb-delivery-{attempt_id}.tmp"));
         runtime
             .metadata
-            .begin_transfer_delivery_attempt(hash.token, attempt_id, &target_path, &staging_path)
+            .begin_transfer_delivery_attempt(
+                hash.token,
+                attempt_id,
+                &target_path,
+                &staging_path,
+                target_path.parent().unwrap(),
+            )
             .unwrap();
         assert!(
             runtime
@@ -2449,7 +2587,13 @@ async fn destructive_delete_reclaims_preexisting_published_delivery_attempt() {
         let staging_path = incoming.join(format!(".emulebb-delivery-{attempt_id}.tmp"));
         runtime
             .metadata
-            .begin_transfer_delivery_attempt(hash.token, attempt_id, &target_path, &staging_path)
+            .begin_transfer_delivery_attempt(
+                hash.token,
+                attempt_id,
+                &target_path,
+                &staging_path,
+                target_path.parent().unwrap(),
+            )
             .unwrap();
         fs::copy(
             runtime.payload_path(hash.token.job_id).unwrap(),

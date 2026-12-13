@@ -55,7 +55,7 @@ pub mod fuzzing;
 pub use file_link_source::{
     Ed2kFileLinkSourceHint, Ed2kFileLinkSourceHost, parse_ed2k_file_link_source_hint,
 };
-pub use file_name::normalize_ed2k_file_name;
+pub use file_name::{ed2k_file_extension, ed2k_file_matches_extension, normalize_ed2k_file_name};
 pub use nat::{
     MappedEndpoint, MappedEndpointSnapshot, MappingExposure, MappingLease, MappingLeaseKind,
     MappingSpec, MiniupnpcPortMappingProvider, NatBackend, NatCapableAgent, NatConfig, NatManager,

@@ -105,6 +105,14 @@ impl Ed2kTransferRuntime {
         }))
     }
 
+    /// Fence native publication and mutation before releasing the prepared cut.
+    pub fn record_uncertain_download_patch(&self, prepared: PreparedDownloadPatch) {
+        self.category_root_dirty.store(true, Ordering::Release);
+        self.share_publication_failed.store(true, Ordering::Release);
+        self.local_mutations.record_uncertain_commit();
+        drop(prepared);
+    }
+
     /// Called synchronously by the existing blocking owner after its atomic SQL
     /// commit. Reader-pinned replacements use credits admitted before commit.
     pub fn publish_download_patch(

@@ -1,6 +1,7 @@
 //! Shared-content presentation updates use the existing retained publication owner.
 use super::*;
 use crate::ed2k_transfer as transfer;
+use emulebb_metadata::UploadPriority;
 use std::sync::atomic::Ordering;
 const WORKSPACE: usize = PUBLICATION_WORKSPACE + 768 * 1024;
 struct ContentMetadataOutcome {
@@ -13,19 +14,18 @@ impl LocalMutationRegistry {
         &self,
         runtime: &transfer::Ed2kTransferRuntime,
         hash: emulebb_kad_proto::Ed2kHash,
-        priority: Option<(&str, bool)>,
+        priority: Option<UploadPriority>,
         comment: Option<(&str, u8)>,
         watch: Option<(u64, u64)>,
         sharing: Option<bool>,
     ) -> Result<oneshot::Receiver<Result<ContentMetadataOutcome>>> {
         ensure!(
-            priority.is_none_or(|v| v.0.len() <= 64) && comment.is_none_or(|v| v.0.len() <= 65_536),
+            comment.is_none_or(|(value, _)| value.len() <= 65_536),
             LocalMutationError::TooLarge
         );
         let mut state = self.state.lock().map_err(|_| LocalMutationError::Unknown)?;
         Self::reap(&mut state);
         let lease = Self::reserve_unit(&mut state, WORKSPACE, true, false)?;
-        let priority = priority.map(|(s, b)| (s.to_owned(), b));
         let comment = comment.map(|(s, b)| (s.to_owned(), b));
         let metadata = runtime.metadata.clone();
         let cache = Arc::clone(&runtime.manifest_cache);
@@ -35,6 +35,7 @@ impl LocalMutationRegistry {
         let queue = Arc::clone(&runtime.upload_queue);
         let failed = Arc::clone(&runtime.share_publication_failed);
         let dirty = Arc::clone(&runtime.category_root_dirty);
+        let mutations = Arc::clone(&runtime.local_mutations);
         let publication =
             super::publication::ContentPublication::new(runtime).with_watch(hash.0, watch);
         let (sender, receipt) = oneshot::channel();
@@ -47,17 +48,18 @@ impl LocalMutationRegistry {
                 let _content =
                     transfer::store::scoped_lock(&locks, hash_text.clone()).blocking_lock_owned();
                 let _stripe = eligibility.begin_mutation(&[hash.0])?;
+                let invalidate_uncertain_commit = |error: &anyhow::Error| {
+                    if error.is::<emulebb_metadata::LibraryPolicyCommitUncertain>() {
+                        // Hold the stripe until cached authority and admission are invalidated.
+                        dirty.store(true, Ordering::Release);
+                        failed.store(true, Ordering::Release);
+                        mutations.record_uncertain_commit();
+                    }
+                };
                 let sharing_change = sharing
                     .map(|enabled| metadata.set_library_sharing_enabled(&hash_text, enabled))
                     .transpose()
-                    .inspect_err(|error| {
-                        if error.is::<emulebb_metadata::LibraryPolicyCommitUncertain>() {
-                            // WHY: invalidate cached authorization before the
-                            // affected stripe is released to other readers.
-                            dirty.store(true, Ordering::Release);
-                            failed.store(true, Ordering::Release);
-                        }
-                    })?
+                    .inspect_err(invalidate_uncertain_commit)?
                     .flatten();
                 if sharing.is_some() && sharing_change.is_none() {
                     return Ok(ContentMetadataOutcome {
@@ -84,11 +86,13 @@ impl LocalMutationRegistry {
                     None
                 };
                 let edit = if mutation {
-                    let updated = metadata.update_shared_content_metadata(
-                        &hash_text,
-                        priority.as_ref().map(|v| (v.0.as_str(), v.1)),
-                        comment.as_ref().map(|v| (v.0.as_str(), v.1)),
-                    )?;
+                    let updated = metadata
+                        .update_shared_content_metadata(
+                            &hash_text,
+                            priority,
+                            comment.as_ref().map(|v| (v.0.as_str(), v.1)),
+                        )
+                        .inspect_err(invalidate_uncertain_commit)?;
                     let Some(edit) = updated else {
                         return Ok(ContentMetadataOutcome {
                             accepted: false,
@@ -117,9 +121,9 @@ impl LocalMutationRegistry {
                         .take()
                         .ok_or_else(|| anyhow!("content cache lacks preadmitted write credit"))?;
                     current.write_with(permit, |current| {
-                        if let Some((value, auto)) = &priority {
-                            current.upload_priority = value.clone();
-                            current.auto_upload_priority = *auto;
+                        if let Some(mode) = priority {
+                            current.upload_priority = mode.as_str().to_owned();
+                            current.auto_upload_priority = mode.is_automatic();
                         }
                         if let Some((value, rating)) = &comment {
                             current.comment = value.clone();
@@ -128,15 +132,18 @@ impl LocalMutationRegistry {
                         Ok(())
                     })?;
                 }
-                if let Some((value, auto)) = &priority {
+                if let Some(mode) = priority {
                     let mut queue = queue.blocking_lock();
                     let count = queue.upload_client_count_for_file(&hash_text);
                     queue.update_file_priority(
                         &hash_text,
-                        transfer::upload_queue::upload_priority_score(value, *auto, count),
+                        transfer::upload_queue::upload_priority_score(
+                            mode.as_str(),
+                            mode.is_automatic(),
+                            count,
+                        ),
                     );
                 }
-                drop(priority);
                 drop(comment);
                 publication.publish(
                     hash,
@@ -156,13 +163,13 @@ impl LocalMutationRegistry {
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work));
             let (result, outcome) = match result {
                 Ok(Ok(accepted)) => (Ok(accepted), 0),
+                Ok(Err(error)) if error.is::<emulebb_metadata::LibraryPolicyCommitUncertain>() => {
+                    tracing::error!(%error, "library policy commit outcome is uncertain");
+                    (Err(LocalMutationError::Unknown.into()), 2)
+                }
                 Ok(Err(error)) if committed => {
                     tracing::error!(%error,"shared metadata committed but publication failed");
                     (Err(LocalMutationError::Committed.into()), 1)
-                }
-                Ok(Err(error)) if error.is::<emulebb_metadata::LibraryPolicyCommitUncertain>() => {
-                    tracing::error!(%error, "library sharing commit outcome is uncertain");
-                    (Err(LocalMutationError::Unknown.into()), 2)
                 }
                 Ok(Err(error)) => (Err(error), 0),
                 Err(_) => (Err(LocalMutationError::Unknown.into()), 2),
@@ -183,7 +190,7 @@ impl transfer::Ed2kTransferRuntime {
     pub async fn update_library_file_metadata(
         &self,
         file_hash: &str,
-        priority: Option<(&str, bool)>,
+        priority: Option<UploadPriority>,
         comment: Option<(&str, u8)>,
     ) -> Result<Option<emulebb_metadata::MetadataContentEdit>> {
         ensure!(
@@ -198,7 +205,7 @@ impl transfer::Ed2kTransferRuntime {
     pub(in crate::ed2k_transfer) async fn persist_content_metadata(
         &self,
         hash: emulebb_kad_proto::Ed2kHash,
-        priority: Option<(&str, bool)>,
+        priority: Option<UploadPriority>,
         comment: Option<(&str, u8)>,
     ) -> Result<()> {
         let outcome = self
@@ -234,7 +241,7 @@ impl transfer::Ed2kTransferRuntime {
     async fn publish_content_command(
         &self,
         hash: emulebb_kad_proto::Ed2kHash,
-        priority: Option<(&str, bool)>,
+        priority: Option<UploadPriority>,
         comment: Option<(&str, u8)>,
         watch: Option<(u64, u64)>,
         sharing: Option<bool>,

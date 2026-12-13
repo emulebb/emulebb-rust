@@ -1,5 +1,6 @@
 //! Search-result construction and request-side filtering for the `/api/v1/searches` surface.
 
+use emulebb_ed2k::ed2k_file_matches_extension;
 use emulebb_ed2k::ed2k_server::{Ed2kSearchFile, SearchCriteria};
 use emulebb_kad_dht::SearchResult as KadSearchResult;
 use std::net::SocketAddr;
@@ -56,11 +57,7 @@ pub(crate) enum SearchNetworkMethod {
 /// encoded on the wire.
 pub(crate) fn apply_search_filters(results: &mut Vec<SearchResult>, request: &SearchCreate) {
     let file_type = Ed2kFileType::from_public_token(&request.r#type);
-    let extension = request
-        .extension
-        .trim()
-        .trim_start_matches('.')
-        .to_ascii_lowercase();
+    let extension = request.extension.trim().trim_start_matches('.');
     let codec = normalized_media_filter(&request.codec);
     let title = normalized_media_filter(&request.title);
     let album = normalized_media_filter(&request.album);
@@ -71,11 +68,8 @@ pub(crate) fn apply_search_filters(results: &mut Vec<SearchResult>, request: &Se
         {
             return false;
         }
-        if !extension.is_empty() {
-            let suffix = format!(".{extension}");
-            if !result.name.to_ascii_lowercase().ends_with(&suffix) {
-                return false;
-            }
+        if !extension.is_empty() && !ed2k_file_matches_extension(&result.name, extension) {
+            return false;
         }
         if let Some(min) = request.min_size_bytes
             && result.size_bytes.is_none_or(|size| size < min)

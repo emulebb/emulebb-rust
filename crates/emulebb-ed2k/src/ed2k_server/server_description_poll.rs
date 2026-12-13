@@ -30,6 +30,7 @@ use super::{
         ServerStatusResponse, ServerUdpPollSchedule, UDP_SERV_STAT_REASK_TIME,
         decode_server_status_response,
     },
+    udp::matches_detached_server_udp_peer,
     udp_runtime::{
         bind_server_udp_socket, read_server_udp_packet_with_key,
         send_server_udp_crypt_status_request, send_server_udp_description_request,
@@ -505,7 +506,7 @@ async fn receive_response<T>(
             if let Some(packet) =
                 read_server_udp_packet_with_key(socket, server, decryption_key).await?
                 && packet.opcode == expected_opcode
-                && packet.evidence.peer().ip() == std::net::IpAddr::V4(server.ip)
+                && matches_detached_server_udp_peer(server, packet.evidence.peer())
                 && let Some(response) = decode(&packet.payload)?
             {
                 return Ok((response, packet.evidence));
@@ -595,15 +596,20 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn detached_poll_ignores_stale_status_and_tagged_description_replies() {
+    async fn detached_poll_ignores_stale_and_unrelated_udp_replies() {
         let (base_port, plain, _crypt) = bind_plain_and_crypt_ports().await;
         let mut server = plain_server(base_port);
         let responder = tokio::spawn(async move {
+            let unrelated = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
             let mut buffer = [0u8; 256];
             let (len, client) = plain.recv_from(&mut buffer).await.unwrap();
             assert_eq!(len, 6);
             assert_eq!(buffer[..2], [OP_EDONKEYPROT, OP_GLOBSERVSTATREQ]);
             let status_challenge = u32::from_le_bytes(buffer[2..6].try_into().unwrap());
+            unrelated
+                .send_to(&status_reply(status_challenge, 999), client)
+                .await
+                .unwrap();
             plain
                 .send_to(&status_reply(status_challenge ^ 1, 999), client)
                 .await
@@ -617,6 +623,13 @@ mod tests {
             assert_eq!(len, 6);
             assert_eq!(buffer[..2], [OP_EDONKEYPROT, OP_SERVER_DESC_REQ]);
             let description_challenge = u32::from_le_bytes(buffer[2..6].try_into().unwrap());
+            unrelated
+                .send_to(
+                    &tagged_description_reply(description_challenge, "Unrelated server"),
+                    client,
+                )
+                .await
+                .unwrap();
             plain
                 .send_to(
                     &tagged_description_reply(description_challenge ^ (1 << 16), "Old Server"),

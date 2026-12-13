@@ -72,9 +72,14 @@ mod download_coordinator;
 mod download_pick;
 mod download_scheduling;
 pub use download_scheduling::DownloadSchedulingState;
+mod download_storage_exclusion;
+pub use download_storage_exclusion::{
+    DownloadStorageExclusions, InternalDownloadFile, is_internal_download_file,
+};
 mod download_throttle;
 mod duplicate;
 mod fs_durability;
+pub use fs_durability::sync_directory;
 mod hashset;
 mod ich_salvage;
 mod inbound_admission;
@@ -98,8 +103,8 @@ impl std::fmt::Debug for DownloadProgressObserver {
 pub use local_mutation::StorageSpaceReservation;
 pub use local_mutation::capacity::{TransferPersistenceLimits, UploadReadPermit};
 pub use local_mutation::{
-    LocalMutationError,
-    read_result::{RetainedRead, encode_bounded_json},
+    LocalMutationError, MAX_DOWNLOAD_NAME_BYTES,
+    read_result::{RetainedRead, bounded_json_len, encode_bounded_json},
 };
 mod manifest;
 mod media_metadata;
@@ -143,7 +148,7 @@ pub use catalog::{
     SharedFileMutation,
 };
 pub(crate) use completion_rehash::mark_final_rehash_pending;
-pub use deliver::Ed2kDeliveryOutcome;
+pub use deliver::{DeliveryPreflightError, Ed2kDeliveryOutcome};
 use download_activity::{Ed2kDownloadActivity, Ed2kSourceActivity};
 pub use download_activity::{Ed2kLiveSource, Ed2kLiveSourceStats, Ed2kObservedSourceCounts};
 mod download_route;

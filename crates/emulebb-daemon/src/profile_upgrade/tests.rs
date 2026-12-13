@@ -1,0 +1,389 @@
+use super::*;
+
+const ADD_IDENTITY_INDEX: &str = "CREATE INDEX download_jobs_live_storage_identity_idx
+    ON download_jobs(storage_directory_identity)
+    WHERE storage_directory_identity IS NOT NULL AND internal_storage_retired = 0;";
+const ENSURE_COMPATIBILITY_TABLE: &str = "CREATE TABLE IF NOT EXISTS profile_compatibility (
+    id INTEGER PRIMARY KEY CHECK(id = 1),
+    stable_schema INTEGER NOT NULL CHECK(stable_schema > 0),
+    nightly_backup_id TEXT CHECK(length(nightly_backup_id) = 36)
+) STRICT;";
+const BOOTSTRAP: &str =
+    "[rest]\napi_key = '0123456789abcdef0123456789abcdef'\nbind_addr = '127.0.0.1:20018'\n";
+
+fn upgrade_index_and_settings(transaction: &Transaction<'_>) -> Result<()> {
+    transaction.execute_batch(ENSURE_COMPATIBILITY_TABLE)?;
+    transaction.execute(
+        "UPDATE app_settings SET overrides_json = json_set(json_remove(overrides_json, '$.network.oldNickname'),
+         '$.network.nickname', json_extract(overrides_json, '$.network.oldNickname'))
+         WHERE id = 1 AND json_type(overrides_json, '$.network.oldNickname') IS NOT NULL",
+        [],
+    )?;
+    Ok(())
+}
+
+fn migrations() -> [Migration; 2] {
+    [
+        Migration {
+            from: SCHEMA_VERSION - 2,
+            database: |transaction| Ok(transaction.execute_batch(ADD_IDENTITY_INDEX)?),
+        },
+        Migration {
+            from: SCHEMA_VERSION - 1,
+            database: upgrade_index_and_settings,
+        },
+    ]
+}
+
+fn old_profile(profile: &Path, version: i64) -> Connection {
+    let loaded = crate::DaemonProfile::load(Some(profile.to_owned())).unwrap();
+    drop(loaded);
+    host_bootstrap::publish(profile, BOOTSTRAP, host_bootstrap::Publication::Replace).unwrap();
+    let database = Connection::open(profile.join(PROFILE_METADATA_FILE)).unwrap();
+    database
+        .pragma_update(None, "wal_autocheckpoint", 0)
+        .unwrap();
+    if version == SCHEMA_VERSION - 2 {
+        database
+            .execute_batch("DROP INDEX download_jobs_live_storage_identity_idx")
+            .unwrap();
+    }
+    database
+        .execute_batch("DROP TABLE profile_compatibility")
+        .unwrap();
+    database
+        .execute("UPDATE metadata_schema SET schema_version = ?", [version])
+        .unwrap();
+    database
+        .execute(
+            "UPDATE app_settings SET overrides_json = ? WHERE id=1",
+            [r#"{"network":{"oldNickname":"Example Client"}}"#],
+        )
+        .unwrap();
+    database
+}
+
+#[test]
+fn backup_reads_wal_and_applying_a_skipped_version_preserves_settings_and_identity() {
+    let temp = tempfile::tempdir().unwrap();
+    let profile = temp.path();
+    let source = SCHEMA_VERSION - 2;
+    let database = old_profile(profile, source);
+    let identity = |connection: &Connection| -> String {
+        connection
+            .query_row("SELECT uuid FROM profile", [], |row| row.get(0))
+            .unwrap()
+    };
+    let expected_identity = identity(&database);
+    let prepared = prepare_owned(profile, "stable", source, &migrations()).unwrap();
+    let id = prepared.pending.as_ref().unwrap().id;
+    prepared.finish(profile).unwrap();
+
+    let backup = backup_directory(profile, id);
+    let saved = connect_read_only(&backup.join(PROFILE_METADATA_FILE)).unwrap();
+    assert_eq!(schema_version(&saved).unwrap(), source);
+    assert_eq!(identity(&saved), expected_identity);
+    let stored: String = saved
+        .query_row(
+            "SELECT json_extract(overrides_json, '$.network.oldNickname') FROM app_settings",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(stored, "Example Client");
+    assert_eq!(
+        fs::read_to_string(backup.join(PROFILE_SETTINGS_FILE)).unwrap(),
+        BOOTSTRAP,
+    );
+    assert_eq!(
+        fs::read_to_string(profile.join(PROFILE_SETTINGS_FILE)).unwrap(),
+        BOOTSTRAP
+    );
+
+    let loaded = crate::DaemonProfile::load_for_import(profile.to_owned()).unwrap();
+    assert_eq!(loaded.rest.bind_addr.unwrap().port(), 20018);
+    let metadata = loaded.open_metadata_store().unwrap();
+    assert_eq!(
+        metadata
+            .load_app_settings()
+            .unwrap()
+            .saved
+            .values()
+            .network
+            .nickname,
+        "Example Client"
+    );
+    assert_eq!(identity(&database), expected_identity);
+    assert_eq!(
+        read_compatibility(&database)
+            .unwrap()
+            .unwrap()
+            .stable_schema,
+        SCHEMA_VERSION
+    );
+    assert!(!profile.join(PENDING).exists());
+}
+
+#[test]
+fn interrupted_nightly_is_replayed_and_stable_requires_its_original_backup() {
+    let temp = tempfile::tempdir().unwrap();
+    let profile = temp.path();
+    let source = SCHEMA_VERSION - 1;
+    let database = old_profile(profile, source);
+    database.execute_batch(ENSURE_COMPATIBILITY_TABLE).unwrap();
+    database
+        .execute(
+            "INSERT INTO profile_compatibility (id, stable_schema) VALUES (1, ?)",
+            [source],
+        )
+        .unwrap();
+    drop(database);
+    let first = prepare_owned(profile, "nightly", source, &migrations()).unwrap();
+    let id = first.pending.unwrap().id;
+    // Simulate the bootstrap being unavailable until pending activation replays.
+    let backup_toml =
+        fs::read_to_string(backup_directory(profile, id).join(PROFILE_SETTINGS_FILE)).unwrap();
+    fs::remove_file(profile.join(PROFILE_SETTINGS_FILE)).unwrap();
+    assert!(
+        prepare_owned(profile, "stable", source, &migrations())
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("restore the pre-nightly stable backup")
+    );
+    let retry = prepare_owned(profile, "nightly", source, &migrations()).unwrap();
+    assert_eq!(retry.pending.as_ref().unwrap().id, id);
+    retry.finish(profile).unwrap();
+    assert_eq!(
+        fs::read_to_string(profile.join(PROFILE_SETTINGS_FILE)).unwrap(),
+        backup_toml,
+    );
+    let compatibility = read_compatibility(&existing_database(profile).unwrap().unwrap())
+        .unwrap()
+        .unwrap();
+    assert_eq!(compatibility.stable_backup, Some(id));
+    assert_eq!(compatibility.stable_schema, source);
+    assert!(prepare_owned(profile, "stable", source, &migrations()).is_err());
+}
+
+#[test]
+fn nightly_only_profile_can_enter_stable_after_a_nightly_upgrade() {
+    let temp = tempfile::tempdir().unwrap();
+    let profile = temp.path();
+    let source = SCHEMA_VERSION - 1;
+    drop(old_profile(profile, source));
+
+    let nightly = prepare_owned(profile, "nightly", source, &migrations()).unwrap();
+    let pending = nightly.pending.as_ref().unwrap();
+    let backup = backup_directory(profile, pending.id);
+    assert!(pending.stable_backup.is_none());
+    nightly.finish(profile).unwrap();
+    assert_eq!(
+        schema_version(&connect_read_only(&backup.join(PROFILE_METADATA_FILE)).unwrap()).unwrap(),
+        source
+    );
+
+    let database = existing_database(profile).unwrap().unwrap();
+    assert!(read_compatibility(&database).unwrap().is_none());
+    let stable = prepare_owned(profile, "stable", source, &migrations()).unwrap();
+    assert!(stable.pending.is_none());
+    stable.finish(profile).unwrap();
+    let enrolled = read_compatibility(&database).unwrap().unwrap();
+    assert_eq!(enrolled.stable_schema, SCHEMA_VERSION);
+    assert!(enrolled.stable_backup.is_none());
+}
+
+#[test]
+fn database_only_profile_upgrades_with_current_bootstrap_defaults() {
+    let temp = tempfile::tempdir().unwrap();
+    let profile = temp.path();
+    let source = SCHEMA_VERSION - 1;
+    let database = old_profile(profile, source);
+    // Leave the renamed setting unset and keep an explicit nullable override.
+    let overrides = r#"{"transfers":{"maxConcurrentDownloads":null}}"#;
+    database
+        .execute(
+            "UPDATE app_settings SET overrides_json = ? WHERE id = 1",
+            [overrides],
+        )
+        .unwrap();
+    drop(database);
+    let bootstrap = profile.join(PROFILE_SETTINGS_FILE);
+    fs::remove_file(&bootstrap).unwrap();
+
+    let prepared = prepare_owned(profile, "stable", source, &migrations()).unwrap();
+    let backup = backup_directory(profile, prepared.pending.as_ref().unwrap().id);
+    prepared.finish(profile).unwrap();
+
+    let original = connect_read_only(&backup.join(PROFILE_METADATA_FILE)).unwrap();
+    assert_eq!(schema_version(&original).unwrap(), source);
+    assert!(!backup.join(PROFILE_SETTINGS_FILE).exists());
+    assert_eq!(
+        fs::read_to_string(bootstrap).unwrap(),
+        crate::DEFAULT_BOOTSTRAP_SETTINGS
+    );
+    let current = existing_database(profile).unwrap().unwrap();
+    let migrated: String = current
+        .query_row("SELECT overrides_json FROM app_settings", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(migrated, overrides);
+    let settings = emulebb_settings::product::SavedSettings::decode_overrides(migrated.as_bytes())
+        .unwrap()
+        .resolved()
+        .unwrap();
+    assert_eq!(
+        settings.network.nickname,
+        emulebb_settings::product::SavedSettings::default()
+            .network
+            .nickname
+    );
+    assert_eq!(
+        settings.transfers.max_concurrent_downloads.mode,
+        emulebb_settings::product::ValueMode::Custom
+    );
+    assert_eq!(settings.transfers.max_concurrent_downloads.value, None);
+}
+
+#[test]
+fn offline_settings_leave_incompatible_sqlite_files_in_their_original_journal_mode() {
+    if !matches!(BUILD_CHANNEL, "stable" | "nightly") {
+        return;
+    }
+    for version in [SCHEMA_VERSION - 1, SCHEMA_VERSION + 1] {
+        let temp = tempfile::tempdir().unwrap();
+        let profile = temp.path();
+        let database = old_profile(profile, version);
+        database
+            .pragma_update(None, "journal_mode", "DELETE")
+            .unwrap();
+        drop(database);
+        let before = fs::read(profile.join(PROFILE_METADATA_FILE)).unwrap();
+
+        let error = crate::run_offline_settings(
+            profile.to_owned(),
+            crate::OfflineSettingsOperation::Set {
+                key: "network.nickname".into(),
+                value: "Changed".into(),
+            },
+        )
+        .unwrap_err();
+        let expected = if (migrations::MIN_SUPPORTED_SCHEMA..SCHEMA_VERSION).contains(&version) {
+            "needs an upgrade"
+        } else {
+            "no supported profile upgrade"
+        };
+        assert!(error.to_string().contains(expected), "{error:#}");
+        assert_eq!(
+            fs::read(profile.join(PROFILE_METADATA_FILE)).unwrap(),
+            before
+        );
+    }
+}
+
+#[test]
+fn unsupported_and_failed_upgrade_leave_the_profile_in_its_source_format() {
+    let temp = tempfile::tempdir().unwrap();
+    let profile = temp.path();
+    let source = SCHEMA_VERSION - 1;
+    let database = old_profile(profile, source);
+    let original = fs::read(profile.join(PROFILE_SETTINGS_FILE)).unwrap();
+    let before = fs::read_dir(profile).unwrap().count();
+    let unsupported = prepare_owned(profile, "stable", SCHEMA_VERSION, &migrations())
+        .err()
+        .unwrap();
+    assert!(
+        unsupported
+            .to_string()
+            .contains("no supported profile upgrade")
+    );
+    assert_eq!(fs::read_dir(profile).unwrap().count(), before);
+    let mut failing = migrations();
+    failing[1].database = |transaction| {
+        upgrade_index_and_settings(transaction)?;
+        bail!("injected migration failure")
+    };
+    assert!(prepare_owned(profile, "stable", source, &failing).is_err());
+    assert_eq!(schema_version(&database).unwrap(), source);
+    assert_eq!(
+        fs::read(profile.join(PROFILE_SETTINGS_FILE)).unwrap(),
+        original
+    );
+    assert_eq!(fs::read_dir(profile).unwrap().count(), before);
+}
+
+#[test]
+fn schema_149_upgrade_preserves_current_settings_and_leaves_a_restorable_backup() {
+    let temp = tempfile::tempdir().unwrap();
+    let profile = temp.path().join("current");
+    let database = old_profile(&profile, 149);
+    database
+        .execute(
+            "UPDATE app_settings SET overrides_json = ? WHERE id=1",
+            [r#"{"network":{"nickname":"Example Client"}}"#],
+        )
+        .unwrap();
+    let original_toml = "# Keep this comment\n[rest]\napi_key = '0123456789abcdef0123456789abcdef'\nbind_addr = '127.0.0.1:20017'\n";
+    host_bootstrap::publish(
+        &profile,
+        original_toml,
+        host_bootstrap::Publication::Replace,
+    )
+    .unwrap();
+    drop(database);
+
+    let prepared = prepare_owned(
+        &profile,
+        "stable",
+        migrations::MIN_SUPPORTED_SCHEMA,
+        migrations::STEPS,
+    )
+    .unwrap();
+    let backup = backup_directory(&profile, prepared.pending.as_ref().unwrap().id);
+    prepared.finish(&profile).unwrap();
+    assert_eq!(
+        fs::read_to_string(profile.join(PROFILE_SETTINGS_FILE)).unwrap(),
+        original_toml
+    );
+    let current = existing_database(&profile).unwrap().unwrap();
+    assert_eq!(schema_version(&current).unwrap(), SCHEMA_VERSION);
+    assert!(
+        read_compatibility(&current)
+            .unwrap()
+            .unwrap()
+            .stable_backup
+            .is_none()
+    );
+    let restored = temp.path().join("restored");
+    crate::create_private_profile_dir(&restored).unwrap();
+    for name in [PROFILE_METADATA_FILE, PROFILE_SETTINGS_FILE] {
+        fs::copy(backup.join(name), restored.join(name)).unwrap();
+    }
+    assert_eq!(
+        schema_version(&existing_database(&restored).unwrap().unwrap()).unwrap(),
+        149
+    );
+    assert_eq!(
+        fs::read_to_string(restored.join(PROFILE_SETTINGS_FILE)).unwrap(),
+        original_toml
+    );
+    let current_only = prepare_owned(&profile, "stable", SCHEMA_VERSION, &[]).unwrap();
+    assert!(current_only.pending.is_none());
+    assert!(
+        prepare_owned(&restored, "stable", SCHEMA_VERSION, &[])
+            .err()
+            .unwrap()
+            .to_string()
+            .contains(&format!(
+                "supported schemas are {SCHEMA_VERSION} through {SCHEMA_VERSION}"
+            ))
+    );
+}
+
+#[test]
+fn retained_production_steps_cover_the_support_floor_exactly() {
+    let available: Vec<_> = migrations::STEPS.iter().map(|step| step.from).collect();
+    let expected: Vec<_> = (migrations::MIN_SUPPORTED_SCHEMA..SCHEMA_VERSION).collect();
+    assert_eq!(available, expected);
+}

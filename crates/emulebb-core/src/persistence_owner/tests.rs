@@ -32,6 +32,53 @@ pub(super) async fn wait_for_slots(owner: &PersistenceOwner, expected: usize) {
 }
 
 #[tokio::test]
+async fn category_page_reserves_clone_bytes_and_keeps_wire_bytes_for_the_last_slice() {
+    let core =
+        crate::EmulebbCore::new_in_memory("test", crate::FileIndex::in_memory().unwrap()).unwrap();
+    core.create_category(crate::CategoryCreate {
+        name: "Media".into(),
+        temp_dir: None,
+        destination_dir: None,
+        comment: Some("queue".into()),
+    })
+    .await
+    .unwrap();
+    let owner = core
+        .persistence_owner
+        .owner(&core.metadata_store, &core.state)
+        .unwrap();
+    let page = core.category_page(0, 100, |_| ()).await.unwrap();
+    let cloned_bytes = std::mem::size_of::<crate::Category>() + "Mediaqueue".len();
+    assert_eq!(usage(&owner), (0, cloned_bytes));
+    let wire = page
+        .serialize_json_ref_with_limit(&page.value().categories, crate::CATEGORY_PAGE_WIRE_BYTES)
+        .unwrap();
+    let wire_bytes = wire.len();
+    assert_eq!(usage(&owner), (0, cloned_bytes + wire_bytes));
+    drop(page);
+    let fragment = wire.slice(..1);
+    drop(wire);
+    assert_eq!(usage(&owner), (0, wire_bytes));
+
+    let pressure = owner
+        .reserve_category_page(MAX_BYTES - cloned_bytes.max(wire_bytes))
+        .unwrap();
+    let blocked = core.category_page(0, 100, |_| ()).await;
+    assert!(matches!(
+        blocked
+            .err()
+            .and_then(|error| error.downcast::<PersistenceError>().ok()),
+        Some(PersistenceError::Busy)
+    ));
+    drop(fragment);
+    let page = core.category_page(0, 100, |_| ()).await.unwrap();
+    assert_eq!(page.value().categories[0].name, "Media");
+    drop(page);
+    drop(pressure);
+    assert_eq!(usage(&owner), (0, 0));
+}
+
+#[tokio::test]
 async fn root_sql_failure_keeps_state_and_serving_then_retry_succeeds() {
     let uri = format!(
         "file:root-failure-{}?mode=memory&cache=shared",
@@ -307,7 +354,7 @@ async fn managed_root_watch_edit_preserves_ownership_and_missing_id_is_absent() 
         .await
         .unwrap()
         .unwrap();
-    assert!(result.managed && result.watch_enabled);
+    assert!(result.value().managed && result.value().watch_enabled);
     assert_eq!(
         core.delete_library_root(id).await.unwrap(),
         emulebb_metadata::MetadataLibraryRootDelete::Managed
@@ -316,7 +363,10 @@ async fn managed_root_watch_edit_preserves_ownership_and_missing_id_is_absent() 
         core.delete_library_root(i64::MAX).await.unwrap(),
         emulebb_metadata::MetadataLibraryRootDelete::Missing
     );
-    assert_eq!(core.metadata_store.library_root(id).unwrap(), Some(result));
+    assert_eq!(
+        core.metadata_store.library_root(id).unwrap().as_ref(),
+        Some(result.value())
+    );
     assert!(
         core.patch_library_root_watch(i64::MAX, true)
             .await
@@ -364,8 +414,11 @@ async fn canonical_root_creation_rejects_overlap_without_changing_existing_resou
     }
     assert_eq!(core.state.lock().await.shared_directories, before);
     assert_eq!(
-        core.metadata_store.library_root(created.id).unwrap(),
-        Some(created)
+        core.metadata_store
+            .library_root(created.value().id)
+            .unwrap()
+            .as_ref(),
+        Some(created.value())
     );
     assert_eq!(
         core.metadata_store.library_root_page(0, 100).unwrap().total,
@@ -472,7 +525,8 @@ async fn sealed_reload_handoff_reports_committed_root_without_scan() {
         .await
         .unwrap()
         .unwrap()
-        .unwrap_err();
+        .err()
+        .expect("sealed reload must fail the committed reply");
     assert!(matches!(
         error.downcast_ref::<PersistenceError>(),
         Some(PersistenceError::CommittedPublicationFailed)
@@ -1429,8 +1483,8 @@ async fn cancelled_queued_category_create_is_committed_and_published_before_drai
         tokio::spawn(async move {
             core.create_category(crate::CategoryCreate {
                 name: "Queued".into(),
-                temp_dir: crate::NullableStringField::Missing,
-                destination_dir: crate::NullableStringField::Missing,
+                temp_dir: None,
+                destination_dir: None,
                 comment: None,
             })
             .await
@@ -1472,8 +1526,8 @@ async fn cancelled_queued_category_delete_publishes_one_bulk_reset_before_drain(
     let category = core
         .create_category(crate::CategoryCreate {
             name: "Assigned".into(),
-            temp_dir: crate::NullableStringField::Missing,
-            destination_dir: crate::NullableStringField::Missing,
+            temp_dir: None,
+            destination_dir: None,
             comment: None,
         })
         .await

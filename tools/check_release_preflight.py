@@ -13,7 +13,7 @@ import re
 import subprocess
 import sys
 
-from release_publish import ROOT, SHA256_RE, checked_checkout
+from release_publish import ROOT, SHA256_RE, checked_checkout, workspace_version
 
 
 OPENAPI_CONTRACT = Path("docs/products/emulebb-rust/api/REST-API-OPENAPI.yaml")
@@ -148,6 +148,30 @@ def check_prepared_builder(builder: Path, builder_sha: str, image: str) -> dict:
     return attestation
 
 
+def check_stable_inventory(source: Path, validator: Path, version: str, apk_builder: str, apk_harness: str) -> list[str]:
+    """Read the pinned validator layout in isolation from the prepared-image Builder."""
+    script = """
+import json
+import sys
+sys.path[:0] = sys.argv[1:3]
+from emule_workspace import release_candidate as owner
+from release_publish import stable_inventory
+
+apk = owner.ApkSourceContext(*sys.argv[4:6])
+context = owner.CandidateContext(sys.argv[3], "stable", {}, {}, apk_sources=apk)
+print(json.dumps(sorted(stable_inventory(owner, context))))
+"""
+    result = subprocess.run(
+        [sys.executable, "-I", "-B", "-c", script, str(validator), str(source / "tools"),
+         version, apk_builder, apk_harness],
+        check=False, capture_output=True, text=True, timeout=30,
+    )
+    if result.returncode:
+        detail = result.stderr.strip().splitlines()
+        raise RuntimeError(f"Stable inventory preflight failed: {detail[-1] if detail else 'no inventory returned'}")
+    return json.loads(result.stdout)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--source-sha", required=True)
@@ -164,7 +188,10 @@ def main() -> None:
     parser.add_argument("--apk-harness-sha", required=True)
     parser.add_argument("--validator-repo", type=Path, required=True)
     parser.add_argument("--validator-sha", required=True)
+    parser.add_argument("--channel", choices=("beta", "candidate", "nightly", "stable"), default="candidate")
     args = parser.parse_args()
+    if args.channel == "stable" and args.apk_builder_sha != args.validator_sha:
+        raise RuntimeError("Stable Android shell packages require the same pinned APK Builder and release validator")
     source = checked_checkout(ROOT, args.source_sha, label="Release preflight control")
     builder = checked_checkout(args.builder_repo, args.builder_sha, label="Prepared image Builder")
     tooling = checked_checkout(args.tooling_repo, args.tooling_sha, label="Release OpenAPI Tooling")
@@ -172,9 +199,12 @@ def main() -> None:
     apk_builder = checked_checkout(args.apk_builder_repo, args.apk_builder_sha, label="Signed APK Builder")
     apk_harness = checked_checkout(args.apk_harness_repo, args.apk_harness_sha, label="Signed APK Harness")
     validator = checked_checkout(args.validator_repo, args.validator_sha, label="Package release validator")
+    stable_names = (check_stable_inventory(source, validator, workspace_version(source), args.apk_builder_sha, args.apk_harness_sha)
+                    if args.channel == "stable" else [])
     apk_schema = check_apk_schema(builder, producer=(apk_builder, args.apk_builder_sha),
                                  harness=(apk_harness, args.apk_harness_sha), validator=(validator, args.validator_sha))
-    shell_schema = check_android_shell_schema(builder, validator)
+    shell_builder, shell_sha = (apk_builder, args.apk_builder_sha) if args.channel == "stable" else (builder, args.builder_sha)
+    shell_schema = check_android_shell_schema(shell_builder, validator)
     contract, openapi_sha256 = check_openapi_digest(source, tooling)
     check_openapi_routes(source, harness, contract)
     check_apk_peer_profile(source, apk_harness, contract)
@@ -184,9 +214,11 @@ def main() -> None:
         "openapiSha256": openapi_sha256,
         "apkSchema": apk_schema, "apkBuilderSha": args.apk_builder_sha, "apkHarnessSha": args.apk_harness_sha,
         "androidShellSchema": shell_schema,
+        "androidShellBuilderSha": shell_sha,
         "apkPeerProfileSeed": "passed",
         "validatorSha": args.validator_sha,
         "preparedImage": args.prepared_image, "preparedImageAttestation": attestation,
+        "requiredStableAssets": stable_names,
     }, sort_keys=True))
 
 

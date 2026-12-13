@@ -20,24 +20,36 @@ fn known(store: &mut MetadataStore, byte: u8) -> String {
 }
 
 #[tokio::test]
-async fn tag_response_retains_shared_charge_through_projection_and_serialization() {
+async fn tag_response_retains_wire_charge_under_shared_pressure() {
     let (_store, _state, owner) = setup();
     let reply = owner
         .library_tags(&LibraryTagRequest::Create("Media".into()))
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(usage(&owner), (0, RESULT_BYTES));
-    let reply = reply.map(|value| match value {
-        LibraryTagValue::Tag(Some(tag)) => tag,
-        _ => panic!("expected created tag"),
-    });
+    assert_eq!(usage(&owner), (0, REPLY_BYTES));
+    let pressure = reply
+        .reply
+        .lease
+        .reserve_output(reply.reply.lease.output_limit())
+        .unwrap();
+    assert_eq!(usage(&owner), (0, MAX_BYTES));
+    let body = reply
+        .into_json(|value| match value {
+            LibraryTagValue::Tag(Some(tag)) => tag,
+            _ => panic!("expected created tag"),
+        })
+        .unwrap();
     assert_eq!(
-        serde_json::to_value(&reply).unwrap(),
+        serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
         serde_json::json!({"name":"Media"})
     );
-    assert_eq!(usage(&owner).1, RESULT_BYTES);
-    drop(reply);
+    let body_size = body.len();
+    let frame = body.slice(0..1);
+    drop(body);
+    drop(pressure);
+    assert_eq!(usage(&owner), (0, body_size));
+    drop(frame);
     assert_eq!(usage(&owner), (0, 0));
     owner.close_and_drain().await.unwrap();
 }

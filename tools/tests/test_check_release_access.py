@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import base64
 import copy
 import sys
 import unittest
@@ -40,6 +41,26 @@ class TestMediaAccess(unittest.TestCase):
                     verify_media("1", "2", "2" * 64,
                                  Mock(side_effect=[self.run, {**self.artifact, **change}]), download)
                 download.assert_not_called()
+
+    def test_selectors_must_match_the_exact_intake_before_download(self):
+        iso, checksums = "3" * 64, "4" * 64
+        source = f"    'debian-testing-loong64-netinst.iso' = '{iso}'\n    'SHA256SUMS' = '{checksums}'\n"
+        workflow = {"path": MEDIA_WORKFLOW, "encoding": "base64",
+                    "content": base64.b64encode(source.encode()).decode()}
+        for selectors, mismatch in (((iso, checksums), ""), (("5" * 64, checksums), "netinst.iso"),
+                                    ((iso, "6" * 64), "SHA256SUMS")):
+            with self.subTest(mismatch=mismatch):
+                get_json = Mock(side_effect=[self.run, self.artifact, workflow])
+                download = Mock()
+                if mismatch:
+                    with self.assertRaisesRegex(RuntimeError, mismatch):
+                        verify_media("1", "2", "2" * 64, get_json, download, selectors=selectors)
+                    download.assert_not_called()
+                else:
+                    verify_media("1", "2", "2" * 64, get_json, download, selectors=selectors)
+                    download.assert_called_once()
+                get_json.assert_called_with(
+                    f"repos/emulebb/emulebb-build/contents/{MEDIA_WORKFLOW}?ref={self.run['head_sha']}")
 
     def test_fails_clearly_without_secret_or_download_access(self):
         with self.assertRaisesRegex(RuntimeError, "EMULEBB_LOONGARCH_MEDIA_READ_TOKEN"):

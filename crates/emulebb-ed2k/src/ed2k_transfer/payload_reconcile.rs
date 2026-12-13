@@ -1092,7 +1092,13 @@ mod tests {
         let staging_path = incoming.join(format!(".emulebb-delivery-{attempt_id}.tmp"));
         runtime
             .metadata
-            .begin_transfer_delivery_attempt(job.token, attempt_id, &delivered_path, &staging_path)
+            .begin_transfer_delivery_attempt(
+                job.token,
+                attempt_id,
+                &delivered_path,
+                &staging_path,
+                delivered_path.parent().unwrap(),
+            )
             .unwrap();
         assert!(
             runtime
@@ -1143,7 +1149,13 @@ mod tests {
         let staging = incoming.join(format!(".emulebb-delivery-{attempt_id}.tmp"));
         runtime
             .metadata
-            .begin_transfer_delivery_attempt(job.token, attempt_id, &target, &staging)
+            .begin_transfer_delivery_attempt(
+                job.token,
+                attempt_id,
+                &target,
+                &staging,
+                target.parent().unwrap(),
+            )
             .unwrap();
         fs::write(&staging, payload).unwrap();
         let proof = super::super::ingest::native_file_fingerprint(&staging).unwrap();

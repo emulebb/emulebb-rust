@@ -37,7 +37,15 @@ fn interrupted_final_publication_is_preserved_without_replaying_its_journal() {
     let installation = Installation::begin(&profile).unwrap().unwrap();
     installation.create_stage().unwrap();
     let lease = ProfileLease::acquire(&installation.stage, false).unwrap();
-    prepare_stage(&lease, &incoming, &temporary, None, VpnMode::Off).unwrap();
+    prepare_stage(
+        &lease,
+        lease.directory(),
+        &incoming,
+        &temporary,
+        None,
+        VpnMode::Off,
+    )
+    .unwrap();
     sync_stage(lease.directory()).unwrap();
     renameat_with(
         CWD,
@@ -291,7 +299,15 @@ fn already_committed_staging_steps_are_not_replayed() {
     let installation = Installation::begin(&profile).unwrap().unwrap();
     installation.create_stage().unwrap();
     let lease = ProfileLease::acquire(&installation.stage, false).unwrap();
-    prepare_stage(&lease, &incoming, &temporary, None, VpnMode::Off).unwrap();
+    prepare_stage(
+        &lease,
+        lease.directory(),
+        &incoming,
+        &temporary,
+        None,
+        VpnMode::Off,
+    )
+    .unwrap();
     let before = open_owned_settings(&lease)
         .unwrap()
         .load_app_settings()
@@ -375,7 +391,15 @@ fn no_replace_publication_preserves_a_competing_final_profile() {
     let installation = Installation::begin(&profile).unwrap().unwrap();
     installation.create_stage().unwrap();
     let lease = ProfileLease::acquire(&installation.stage, false).unwrap();
-    prepare_stage(&lease, &incoming, &temporary, None, VpnMode::Off).unwrap();
+    prepare_stage(
+        &lease,
+        lease.directory(),
+        &incoming,
+        &temporary,
+        None,
+        VpnMode::Off,
+    )
+    .unwrap();
     sync_stage(lease.directory()).unwrap();
     fs::create_dir(&profile).unwrap();
     fs::write(profile.join("sentinel"), "winner").unwrap();
@@ -401,7 +425,15 @@ fn cross_filesystem_publication_has_no_copy_or_overwrite_fallback() {
     let mut installation = Installation::begin(&profile).unwrap().unwrap();
     installation.create_stage().unwrap();
     let lease = ProfileLease::acquire(&installation.stage, false).unwrap();
-    prepare_stage(&lease, &incoming, &temporary, None, VpnMode::Off).unwrap();
+    prepare_stage(
+        &lease,
+        lease.directory(),
+        &incoming,
+        &temporary,
+        None,
+        VpnMode::Off,
+    )
+    .unwrap();
     installation.destination = shared_memory.path().join("profile");
     assert!(installation.publish().is_err());
     assert!(!installation.destination.exists());

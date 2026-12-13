@@ -38,7 +38,7 @@ impl std::fmt::Display for LibraryPolicyCommitUncertain {
 
 impl std::error::Error for LibraryPolicyCommitUncertain {}
 
-fn commit_policy_write(tx: rusqlite::Transaction<'_>) -> Result<()> {
+pub(crate) fn commit_policy_write(tx: rusqlite::Transaction<'_>) -> Result<()> {
     tx.commit()
         .map_err(|error| anyhow::Error::new(error).context(LibraryPolicyCommitUncertain))
 }

@@ -3,7 +3,7 @@ import { useState } from "preact/hooks";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { RestClient, RestError, type NatStatus, type NetworkStatus, type SettingsSnapshot, type VpnGuardStatus } from "../../src/api";
 import { SettingsView } from "../../src/settings";
-import { savedSetting, setSetting } from "../../src/settingsModel";
+import { parseSetting, savedSetting, setSetting } from "../../src/settingsModel";
 import { applySettingsFixture, settingsFixture, settingsSurfaceFixture } from "../fixtures/settings";
 
 afterEach(() => vi.restoreAllMocks());
@@ -83,6 +83,16 @@ describe("NAT status", () => {
 });
 
 describe("canonical settings", () => {
+  it("uses Unicode whitespace for required interface text and preserves its spelling", () => {
+    const field = settingsSurfaceFixture.fields.find((item) => item.key === "network.p2p.bindInterface")!;
+    const draft = { mode: "custom" as const, text: "\u0085", unset: false };
+    expect(() => parseSetting(field, draft)).toThrow("at least one non-whitespace character");
+    const text = "\u00a0eth0\u3000";
+    expect(parseSetting(field, { ...draft, text })).toBe(text);
+    expect(parseSetting(field, { ...draft, text: "\ufeff" })).toBe("\ufeff");
+    expect(parseSetting(field, { ...draft, unset: true })).toBeNull();
+  });
+
   it("selects the stock client identity and shows it is pending restart", async () => {
     const { patch, session } = mount();
     const identity = screen.getByLabelText("Client identity", { exact: true });

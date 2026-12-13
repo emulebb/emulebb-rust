@@ -3,7 +3,7 @@ use crate::{PROFILE_METADATA_FILE, ProfileLease};
 use anyhow::{Context, Result};
 use emulebb_metadata::MetadataStore;
 use emulebb_settings::product::{SettingKey, SettingsEdit};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone)]
 pub enum OfflineSettingsOperation {
@@ -24,11 +24,12 @@ pub fn run_offline_settings(
     // settings or parsing the control-service bootstrap.
     let lease = ProfileLease::acquire(&profile_dir, true)?;
     let store = open_owned_settings(&lease)?;
-    operation.execute(&store)
+    operation.execute(&store, lease.directory())
 }
 
 /// Open the canonical service under an existing stopped-profile ownership scope.
 pub(super) fn open_owned_settings(lease: &ProfileLease) -> Result<MetadataStore> {
+    crate::profile_upgrade::check_offline(lease)?;
     MetadataStore::open_with_profile_lease(
         lease.directory().join(PROFILE_METADATA_FILE),
         lease.guard(),
@@ -70,9 +71,9 @@ impl PreparedOperation {
     }
 
     /// Execute one validated operation without opening a second profile writer.
-    pub(super) fn execute(self, store: &MetadataStore) -> Result<Option<String>> {
+    pub(super) fn execute(self, store: &MetadataStore, profile: &Path) -> Result<Option<String>> {
         if let Some(edit) = self.edit {
-            store.edit_app_settings(&edit)?;
+            store.edit_app_settings(&edit, profile)?;
             Ok(None)
         } else {
             Ok(Some(

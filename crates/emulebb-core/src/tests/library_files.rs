@@ -1,28 +1,35 @@
 use super::*;
 use crate::{LIBRARY_FILE_PAGE_BYTES, LibraryFileQuery, LibraryFileView};
+use emulebb_metadata::UploadPriority;
 
 #[tokio::test]
 async fn automatic_upload_priority_roundtrips_through_the_one_public_mode() {
     let (core, hash) = core_with_copyless_library();
     core.ed2k_transfers
-        .update_library_file_metadata(&hash, Some(("high", true)), None)
+        .update_library_file_metadata(&hash, Some(UploadPriority::Auto), None)
         .await
         .unwrap()
         .unwrap();
     let detail = core.library_file_detail(&hash).await.unwrap().unwrap();
-    assert_eq!(detail.upload_priority, "auto");
+    assert_eq!(detail.upload_priority, UploadPriority::Auto);
     let request = LibraryFileUpdate {
-        upload_priority: Some(detail.upload_priority.clone()),
+        upload_priority: Some(detail.upload_priority),
         ..Default::default()
     };
-    drop(detail);
+    let encoded = detail.serialize_json().unwrap();
+    let wire_detail: serde_json::Value = serde_json::from_slice(encoded.as_ref()).unwrap();
+    assert_eq!(wire_detail["uploadPriority"], "auto");
+    drop(encoded);
+    let serialized = serde_json::to_value(request).unwrap();
+    assert_eq!(serialized, serde_json::json!({"uploadPriority": "auto"}));
+    let request = serde_json::from_value(serialized).unwrap();
     assert!(
         core.edit_library_file_metadata(&hash, &request)
             .await
             .unwrap()
     );
     let detail = core.library_file_detail(&hash).await.unwrap().unwrap();
-    assert_eq!(detail.upload_priority, "auto");
+    assert_eq!(detail.upload_priority, UploadPriority::Auto);
     drop(detail);
     core.persistence_owner.close_and_drain().await.unwrap();
     core.ed2k_transfers.drain_local_mutations().await.unwrap();
@@ -68,7 +75,7 @@ async fn copyless_detail_keeps_explicit_metadata_and_charges_conversion_until_dr
         core.edit_library_file_metadata(
             &hash,
             &LibraryFileUpdate {
-                upload_priority: Some("high".into()),
+                upload_priority: Some(UploadPriority::High),
                 comment: Some("Explicit note".into()),
                 rating: Some(4),
             }
@@ -83,11 +90,11 @@ async fn copyless_detail_keeps_explicit_metadata_and_charges_conversion_until_dr
     let detail = core.library_file_detail(&hash).await.unwrap().unwrap();
     assert_eq!(
         (
-            detail.upload_priority.as_str(),
+            detail.upload_priority,
             detail.comment.as_str(),
             detail.rating
         ),
-        ("high", "Explicit note", 4)
+        (UploadPriority::High, "Explicit note", 4)
     );
     assert!(
         detail.ed2k_link.is_none(),
