@@ -788,10 +788,11 @@ def check_required_ci_gates(
         step.get("with", {}).get("repository"): step.get("with", {}).get("ref")
         for step in steps if step.get("uses", "").startswith("actions/checkout@") and step.get("with", {}).get("repository")
     }
-    rest_inputs = {"emulebb/emulebb-build-tests": "${{ steps.rest-pins.outputs.harness_sha }}",
-                   "emulebb/emulebb-tooling": "${{ steps.rest-pins.outputs.tooling_sha }}"}
-    if {repository: checkout_refs.pop(repository, None) for repository in rest_inputs} != rest_inputs:
-        errors.append("shared preflight must check out the REST inputs from Rust manifest pins")
+    manifest_inputs = json.loads((ROOT / "tools/ci-toolchain.json").read_text(encoding="utf-8"))["inputs"]
+    rest_inputs = {f"emulebb/{repo}": manifest_inputs[repo] for repo in ("emulebb-build-tests", "emulebb-tooling")}
+    if (any(not isinstance(ref, str) or not re.fullmatch(r"[0-9a-f]{40}", ref) for ref in rest_inputs.values())
+            or {repository: checkout_refs.pop(repository, None) for repository in rest_inputs} != rest_inputs):
+        errors.append("shared preflight must use literal checkout refs matching the Rust REST manifest pins")
     native_refs = checkout_refs
     native_inputs = {"emulebb/emulebb-miniupnp": "MINIUPNP_REF",
                      "emulebb/emulebb-libpcpnatpmp": "PCPNATPMP_REF"}
@@ -804,7 +805,7 @@ def check_required_ci_gates(
         errors.append("preflight must not waive failed checks")
     source_check = "python tools/ci_environment.py --scope quality --require-native-inputs"
     commands = [step.get("run") for step in steps if step.get("if") is None]
-    checks = ("python tools/check_rust_client_policy.py", "python -B tools/check_rest_contract.py pins",
+    checks = ("python tools/check_rust_client_policy.py",
               "python -B tools/check_rest_contract.py check --harness .ci/emulebb-build-tests --tooling .ci/emulebb-tooling",
               source_check, "python tools/test_webui.py --typecheck-only", "python tools/rust_quality_gate.py clippy",
               source_check)
