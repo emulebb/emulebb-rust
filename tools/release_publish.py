@@ -660,6 +660,36 @@ def release_finalization_lock(release_dir: Path):
             release()
 
 
+def stable_inventory(owner, context) -> set[str]:
+    """Compute the mandatory inventory from the pinned producer's package layouts."""
+    bsd = importlib.import_module("emule_workspace.bsd_candidate")
+    required = owner.public_names(context) | {bsd._receipt_name(context), owner.candidate_path(Path("."), context).name}
+    for lane, (_, _, _, suffix) in bsd._LANES.items():
+        name = f"{context.stem}-{lane}.{suffix}"
+        required.update((name, name + ".manifest.json"))
+    for lane in ("arch-arm", "gnu-loong64", "gnu-s390x", "windows-x86"):
+        receipt, _, names = owner._distribution_files(context, lane)
+        required.update(names | {receipt})
+    if context.version == "0.1.0":
+        # The Goal 1 handoff approved these 130 canonical names. Check the full
+        # name set since a same-count substitution would also drop an asset.
+        digest = hashlib.sha256(("\n".join(sorted(required)) + "\n").encode("utf-8")).hexdigest()
+        if len(required) != 130 or digest != "ac638c01c7b3820f82f8ad48b0d0b48b57075d49a51c65e9a5cf6c849763987b":
+            raise RuntimeError("Stable 0.1.0 inventory differs from the 130 approved release filenames")
+    for lane in ("nas", "compose", "gluetun"):
+        receipt, inputs, names = owner._distribution_files(context, lane)
+        names.update(owner._distribution_smoke_name(context, lane, cpu) for cpu in inputs)
+        required.update(names | {receipt})
+    return required
+
+
+def require_stable_inventory(owner, context, names: set[str]) -> None:
+    """Reject omissions before the final candidate can be sealed."""
+    missing = stable_inventory(owner, context) - names
+    if missing:
+        raise RuntimeError("Stable candidate is missing mandatory public assets: " + ", ".join(sorted(missing)))
+
+
 def finalize_release_candidate(owner, *, release_dir: Path, context, archives_dir: Path, archive_identity,
                                qualified_distributions_dir: Path | None = None,
                                base_manifest_sha256: str | None = None,
@@ -681,6 +711,7 @@ def finalize_release_candidate(owner, *, release_dir: Path, context, archives_di
             owner.admit_native_bsd(release_dir, native_bsd_artifacts, context, base_manifest_sha256)
         _finalize_release_candidate(
             owner, release_dir=release_dir, context=context, archives_dir=archives_dir, archive_identity=archive_identity,
+            sealed_stable=native_bsd_artifacts is not None,
         )
     return result
 
@@ -743,7 +774,8 @@ def write_distribution_summary(path: Path, results: dict[str, str]) -> None:
         stream.write("\n".join(lines) + "\n")
 
 
-def _finalize_release_candidate(owner, *, release_dir: Path, context, archives_dir: Path, archive_identity) -> None:
+def _finalize_release_candidate(owner, *, release_dir: Path, context, archives_dir: Path, archive_identity,
+                                sealed_stable: bool) -> None:
     """Commit final public bytes while the caller holds their per-release OS lock."""
     candidate = owner.candidate_path(release_dir, context)
     if candidate.exists() or candidate.is_symlink():
@@ -751,6 +783,8 @@ def _finalize_release_candidate(owner, *, release_dir: Path, context, archives_d
     data = owner.candidate_manifest(
         release_dir=release_dir, context=context, archives_dir=archives_dir, archive_identity=archive_identity,
     )
+    if sealed_stable:
+        require_stable_inventory(owner, context, {item["name"] for item in data["artifacts"]} | {candidate.name})
     notes = release_dir / f"RELEASE-{context.version}-NOTES.md"
     original = re.sub(
         r"(?ms)^<!-- emulebb-release-downloads:start -->\n.*?^<!-- emulebb-release-downloads:end -->\n?",

@@ -1374,9 +1374,12 @@ def check_release_input_preflight(workflow_text: str | None = None) -> list[str]
                 "MEDIA_RUN_ID": "${{ needs.prepare.outputs.loongarch_media_run_id }}",
                 "MEDIA_ARTIFACT_ID": "${{ needs.prepare.outputs.loongarch_media_artifact_id }}",
                 "MEDIA_ARTIFACT_DIGEST": "${{ needs.prepare.outputs.loongarch_media_artifact_digest }}",
+                "ISO_SHA256": "${{ needs.prepare.outputs.loongarch_iso_sha256 }}",
+                "CHECKSUMS_SHA256": "${{ needs.prepare.outputs.loongarch_checksums_sha256 }}",
             } or " ".join(media[0].get("run", "").split()) !=
             'python -B tools/check_release_access.py --loongarch-media '
-            '"$MEDIA_RUN_ID" "$MEDIA_ARTIFACT_ID" "$MEDIA_ARTIFACT_DIGEST"'):
+            '"$MEDIA_RUN_ID" "$MEDIA_ARTIFACT_ID" "$MEDIA_ARTIFACT_DIGEST" '
+            '--loongarch-selectors "$ISO_SHA256" "$CHECKSUMS_SHA256"'):
         errors.append("Release media access preflight must use the exact retained artifact and read secret")
     sequence = (
         "tools/check_release_access.py", "pip install -r tools/requirements-ci.txt", "tools/check_rust_client_policy.py",

@@ -83,7 +83,7 @@ class TestPlatformGraph(unittest.TestCase):
         step, = (step for step in verify_source["steps"]
                  if "check_release_access.py --loongarch-media" in step.get("run", ""))
         self.assertEqual(step["if"], "${{ needs.prepare.outputs.loongarch_media_artifact_id != '' }}")
-        for field in ("media_run_id", "media_artifact_id", "media_artifact_digest"):
+        for field in ("media_run_id", "media_artifact_id", "media_artifact_digest", "iso_sha256", "checksums_sha256"):
             with self.subTest(field=field):
                 output = "${{ needs.prepare.outputs.loongarch_" + field + " }}"
                 self.assertEqual(step["env"][field.upper()], output)

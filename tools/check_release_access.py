@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import base64
 import json
 import os
 import re
@@ -28,7 +29,8 @@ class NoRedirect(HTTPRedirectHandler):
         return None
 
 
-def verify_media(run_id: str, artifact_id: str, digest: str, get_json, allows_download) -> None:
+def verify_media(run_id: str, artifact_id: str, digest: str, get_json, allows_download, *,
+                 selectors: tuple[str, str] | None = None) -> None:
     """Require a retained artifact from a successful, exact Builder intake."""
     if (not all(re.fullmatch(r"[1-9][0-9]*", value) for value in (run_id, artifact_id))
             or not re.fullmatch(r"[0-9a-f]{64}", digest)):
@@ -53,10 +55,29 @@ def verify_media(run_id: str, artifact_id: str, digest: str, get_json, allows_do
             or origin.get("head_sha") != head or origin.get("head_branch") != "main"
             or not isinstance(size, int) or not 0 < size <= 1024**3):
         raise RuntimeError("LoongArch media artifact identity, digest or size did not match the intake")
+    if selectors is not None:
+        verify_intake_selectors(head, selectors, get_json)
     allows_download(f"{endpoint}/zip")
 
 
-def verify_media_access(run_id: str, artifact_id: str, digest: str, token: str) -> None:
+def verify_intake_selectors(head: str, selectors: tuple[str, str], get_json) -> None:
+    """Bind the requested media hashes to the workflow that admitted the ZIP."""
+    workflow = get_json(f"{BUILDER}/contents/{MEDIA_WORKFLOW}?ref={head}")
+    contents = workflow.get("content")
+    if (workflow.get("path") != MEDIA_WORKFLOW or workflow.get("encoding") != "base64"
+            or not isinstance(contents, str)):
+        raise RuntimeError("Could not read the exact LoongArch intake workflow")
+    source = base64.b64decode("".join(contents.split()), validate=True).decode("utf-8")
+    # WHY: an authentic archive can still be paired with stale ISO or checksum
+    # selectors. Read the protected intake's literal pins before any build.
+    for name, selector in zip(("debian-testing-loong64-netinst.iso", "SHA256SUMS"), selectors, strict=True):
+        pattern = rf"(?m)^\s*'{re.escape(name)}'\s*=\s*'([0-9a-f]{{64}})'[ \t]*$"
+        if re.findall(pattern, source) != [selector]:
+            raise RuntimeError(f"LoongArch selector for {name} differs from the protected intake")
+
+
+def verify_media_access(run_id: str, artifact_id: str, digest: str, token: str, *,
+                        selectors: tuple[str, str] | None = None) -> None:
     if not token:
         raise RuntimeError("LoongArch media needs the Rust Actions secret EMULEBB_LOONGARCH_MEDIA_READ_TOKEN")
     opener = build_opener(NoRedirect())
@@ -84,7 +105,7 @@ def verify_media_access(run_id: str, artifact_id: str, digest: str, token: str) 
                 raise RuntimeError("LoongArch media download did not return an HTTPS destination") from None
 
     try:
-        verify_media(run_id, artifact_id, digest, get_json, verify_download)
+        verify_media(run_id, artifact_id, digest, get_json, verify_download, selectors=selectors)
     except HTTPError as error:
         raise RuntimeError(f"LoongArch media access returned HTTP {error.code}; check intake expiry and "
                            "EMULEBB_LOONGARCH_MEDIA_READ_TOKEN Builder Actions read access") from None
@@ -129,10 +150,14 @@ def main() -> None:
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--loongarch-media", nargs=3, metavar=("RUN_ID", "ARTIFACT_ID", "DIGEST"))
     mode.add_argument("--windows-x86-runner", action="store_true")
+    parser.add_argument("--loongarch-selectors", nargs=2, metavar=("ISO_SHA256", "CHECKSUMS_SHA256"))
     args = parser.parse_args()
+    if args.loongarch_selectors and not args.loongarch_media:
+        parser.error("--loongarch-selectors requires --loongarch-media")
     try:
         if args.loongarch_media:
-            verify_media_access(*args.loongarch_media, os.environ.get("GH_TOKEN", ""))
+            selectors = tuple(args.loongarch_selectors) if args.loongarch_selectors else None
+            verify_media_access(*args.loongarch_media, os.environ.get("GH_TOKEN", ""), selectors=selectors)
             print("LoongArch retained media download access verified")
         else:
             verify_windows_runner()

@@ -381,9 +381,12 @@ jobs:
           MEDIA_RUN_ID: ${{ needs.prepare.outputs.loongarch_media_run_id }}
           MEDIA_ARTIFACT_ID: ${{ needs.prepare.outputs.loongarch_media_artifact_id }}
           MEDIA_ARTIFACT_DIGEST: ${{ needs.prepare.outputs.loongarch_media_artifact_digest }}
+          ISO_SHA256: ${{ needs.prepare.outputs.loongarch_iso_sha256 }}
+          CHECKSUMS_SHA256: ${{ needs.prepare.outputs.loongarch_checksums_sha256 }}
         run: >-
           python -B tools/check_release_access.py --loongarch-media
           "$MEDIA_RUN_ID" "$MEDIA_ARTIFACT_ID" "$MEDIA_ARTIFACT_DIGEST"
+          --loongarch-selectors "$ISO_SHA256" "$CHECKSUMS_SHA256"
       - name: Install pinned release preflight dependencies
         run: python -m pip install -r tools/requirements-ci.txt click==8.4.1 pydantic==2.14.3
       - name: Check Rust release policy before packaging fan-out

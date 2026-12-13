@@ -991,6 +991,22 @@ class TestReleaseDownloadGuidance(unittest.TestCase):
             self.assertIn("| openwrt | Omitted | No passing bundle was retained.", content)
             self.assertNotIn("| fedora |", content)
 
+    def test_stable_seal_rejects_missing_compose_files_from_verified_inventory(self) -> None:
+        owner, context = mock.Mock(), mock.Mock()
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            manifest = root / "candidate.json"
+            owner.candidate_path.return_value = manifest
+            owner.candidate_manifest.return_value = {"artifacts": [{"name": "SHA256SUMS"}]}
+            (root / "compose.zip").touch()
+            with mock.patch.object(PUBLISH, "stable_inventory", return_value={"candidate.json", "compose.zip"}):
+                with self.assertRaisesRegex(RuntimeError, "missing mandatory public assets: compose.zip"):
+                    PUBLISH._finalize_release_candidate(
+                        owner, release_dir=root, context=context, archives_dir=root / "archives",
+                        archive_identity=object(), sealed_stable=True,
+                    )
+            owner.write_candidate.assert_not_called()
+
     def test_extension_uses_exact_base_and_exposes_only_a_successful_final_candidate(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
