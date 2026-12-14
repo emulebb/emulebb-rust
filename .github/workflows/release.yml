@@ -137,8 +137,8 @@ env:
   EMULEBB_LINUX_PREPARED_IMAGE: ghcr.io/emulebb/emulebb-build-ci/ubuntu-rust@sha256:6bc5cba1f3276430ac9f5adc0e546a70030b76059012ea057c3369b15bdc5860
   EMULEBB_BUILD_TESTS_REF: dd7cb71e5cb4a3007e068da7e6193cd068b1cad7
   EMULEBB_TOOLING_REF: d086eeab1fe9077f0920e55a10c8fa9104268592
-  # OCI production and native proof assembly share their own immutable Builder.
-  EMULEBB_OCI_BUILD_REF: eaac0b5bea068b71ebd35a8660cc2cb734a95ecb
+  # OCI evidence assembly checks that its Builder also produced the native package inputs.
+  EMULEBB_OCI_BUILD_REF: 5f38d34c5a77717ee412964fc2567f600bd8ca05
   EMULEBB_RELEASE_VALIDATOR_REF: 5f38d34c5a77717ee412964fc2567f600bd8ca05
   EMULEBB_APK_BUILD_REF: 5f38d34c5a77717ee412964fc2567f600bd8ca05
   EMULEBB_APK_BUILD_TESTS_REF: dd7cb71e5cb4a3007e068da7e6193cd068b1cad7
