@@ -1,17 +1,23 @@
 use super::*;
 use crate::{
-    DownloadCreate, DownloadCreateSource, DownloadWaitingReason, download_admission::MemorySampler,
-    tests::download_preparation::local_preparation_core,
+    DownloadCreate, DownloadCreateSource, DownloadWaitingReason,
+    download_admission::MemorySampler,
+    tests::download_preparation::{local_preparation_core, local_preparation_core_with_port},
 };
 use emulebb_ed2k::ed2k_transfer::Ed2kSourceHint;
 use emulebb_metadata::DownloadIntent;
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, TcpListener};
 use std::sync::atomic::Ordering;
 
 #[tokio::test]
 async fn live_pressure_preserves_payload_owner_and_gradually_readmits_ready_work() {
     let root = crate::unique_runtime_dir("scheduler-live-memory-pressure");
-    let (core, _) = local_preparation_core(&root.join("receiver"), [0x71; 16], None);
+    // Keep the disconnected receiver's advertised endpoint distinct from both seeds.
+    // A seed at that same address would be rejected by self-source filtering.
+    let receiver_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let receiver_port = receiver_listener.local_addr().unwrap().port();
+    let (core, _) =
+        local_preparation_core_with_port(&root.join("receiver"), [0x71; 16], None, receiver_port);
     core.ed2k_transfers.apply_download_limit(128 * 1024).await;
     let shutdown = CancellationToken::new();
     let mut seeds = Vec::new();
@@ -80,10 +86,14 @@ async fn live_pressure_preserves_payload_owner_and_gradually_readmits_ready_work
             .prepare_download_sources(&guard, &shutdown, false)
             .await
             .unwrap();
-        assert!(matches!(
-            source,
-            crate::download_preparation::DownloadPreparation::Direct(_)
-        ));
+        assert!(
+            matches!(
+                source,
+                crate::download_preparation::DownloadPreparation::Direct(_)
+            ),
+            "seed {index} at 127.0.0.1:{} did not prepare a direct source for receiver port {receiver_port}",
+            network.listen_port
+        );
         let mut entry = ReadyDownload {
             guard,
             source,

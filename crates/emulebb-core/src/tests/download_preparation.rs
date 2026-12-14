@@ -6,12 +6,21 @@ pub(crate) fn local_preparation_core(
     user_hash: [u8; 16],
     max_concurrent: Option<u32>,
 ) -> (EmulebbCore, Ed2kNetworkConfig) {
-    std::fs::create_dir_all(root).unwrap();
     let port = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
         .unwrap()
         .local_addr()
         .unwrap()
         .port();
+    local_preparation_core_with_port(root, user_hash, max_concurrent, port)
+}
+
+pub(crate) fn local_preparation_core_with_port(
+    root: &Path,
+    user_hash: [u8; 16],
+    max_concurrent: Option<u32>,
+    port: u16,
+) -> (EmulebbCore, Ed2kNetworkConfig) {
+    std::fs::create_dir_all(root).unwrap();
     let mut network = test_network_config_with_store(
         root,
         KadLocalStoreConfig::default(),
