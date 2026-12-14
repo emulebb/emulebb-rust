@@ -483,7 +483,8 @@ class TestReleaseCiGate(unittest.TestCase):
         text = (CHECKER.ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
         self.assertEqual(CHECKER.check_release_input_preflight(text), [])
         for mutation in ("wrong-checkout", "wrong-image", "missing-edge", "waived-policy", "inputs-after-source",
-                         "media-disabled", "media-wrong-token", "media-after-checks"):
+                         "media-disabled", "media-wrong-token", "media-after-checks", "appstream-disabled",
+                         "appstream-after-inputs"):
             with self.subTest(mutation=mutation):
                 workflow = yaml.safe_load(text)
                 steps = workflow["jobs"]["verify-source"]["steps"]
@@ -506,6 +507,13 @@ class TestReleaseCiGate(unittest.TestCase):
                 elif mutation == "media-after-checks":
                     steps.remove(media)
                     steps.append(media)
+                elif mutation in {"appstream-disabled", "appstream-after-inputs"}:
+                    appstream = next(step for step in steps if step.get("name") == "Provide the AppStream validator for Stable preflight")
+                    if mutation == "appstream-disabled":
+                        appstream["if"] = False
+                    else:
+                        steps.remove(appstream)
+                        steps.append(appstream)
                 else:
                     steps.remove(gate)
                     steps.append(gate)

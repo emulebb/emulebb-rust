@@ -440,7 +440,16 @@ jobs:
         with:
           name: emulebb-rust-release-documents
           path: ${{ runner.temp }}/emulebb-rust-out/page-preflight
-      - name: Verify release page, APK schema, prepared image and OpenAPI inputs
+      - name: Provide the AppStream validator for Stable preflight
+        if: ${{ env.RELEASE_CHANNEL == 'stable' }}
+        run: |
+          set -euo pipefail
+          if command -v appstreamcli >/dev/null; then exit 0; fi
+          test -s /etc/apt/sources.list.d/ubuntu.sources
+          apt_sources=(-o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources -o Dir::Etc::sourceparts=-)
+          sudo apt-get "${apt_sources[@]}" -o APT::Update::Error-Mode=any update
+          sudo apt-get "${apt_sources[@]}" install -y --no-install-recommends appstream
+      - name: Verify release page, Linux metadata, APK schema, prepared image and OpenAPI inputs
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           EMULEBB_WORKSPACE_ROOT: ${{ github.workspace }}

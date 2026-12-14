@@ -18,6 +18,24 @@ import check_release_preflight as PREFLIGHT
 
 
 class ReleasePreflightTests(unittest.TestCase):
+    def test_stable_appstream_validates_the_pinned_built_tree(self) -> None:
+        source, builder = Path("reviewed-rust"), Path("pinned-builder")
+        failure = SimpleNamespace(returncode=3, stdout="W: releases-not-in-order", stderr="")
+        with (
+            patch.dict(os.environ, {"GH_TOKEN": "fixture-token"}),
+            patch.object(PREFLIGHT.subprocess, "run", side_effect=[None, failure]) as run,
+            self.assertRaisesRegex(RuntimeError, "releases-not-in-order"),
+        ):
+            PREFLIGHT.check_linux_appstream(source, builder, "0.1.0")
+        render, validate = run.call_args_list
+        self.assertIn("stage_linux_appstream(", render.args[0][4])
+        self.assertEqual(render.args[0][-4], str(builder))
+        self.assertEqual(render.args[0][-2:], [str(source), "0.1.0"])
+        self.assertEqual(Path(render.args[0][-3]), Path(validate.args[0][-1]) / "usr")
+        self.assertEqual(validate.args[0][:-1], ["appstreamcli", "validate-tree", "--no-net"])
+        self.assertNotIn("GH_TOKEN", render.kwargs["env"])
+        self.assertNotIn("GH_TOKEN", validate.kwargs["env"])
+
     def test_freebsd_preflight_uses_the_exact_builder_for_both_architectures(self) -> None:
         builder = Path("exact-builder")
         verifier = Mock()
