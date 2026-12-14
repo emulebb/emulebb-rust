@@ -2118,7 +2118,7 @@ jobs:
     if: &prepublication-optional-condition >-
       ${{ !cancelled() && needs.assemble-candidate.result == 'success' &&
           needs.prepare.outputs.distributions == 'true' }}
-    uses: emulebb/emulebb-build/.github/workflows/rust-distribution-qualification.yml@f7b8b2e9f50ee2f52e0e52888b8b225109f89afa
+    uses: emulebb/emulebb-build/.github/workflows/rust-distribution-qualification.yml@2edf312d8d405dbbb52cdbc68a1ef5b0d5a28be0
     permissions:
       contents: read
       actions: read
@@ -2207,7 +2207,7 @@ jobs:
     if: >-
       ${{ needs.prepare.outputs.port_mode != 'none' &&
           needs.prepare.outputs.source_sha == github.sha }}
-    uses: emulebb/emulebb-build/.github/workflows/rust-ibm-z-diagnostic.yml@f7b8b2e9f50ee2f52e0e52888b8b225109f89afa
+    uses: emulebb/emulebb-build/.github/workflows/rust-ibm-z-diagnostic.yml@2edf312d8d405dbbb52cdbc68a1ef5b0d5a28be0
     permissions:
       actions: read
       contents: read
@@ -2226,7 +2226,7 @@ jobs:
       ${{ needs.prepare.outputs.port_mode != 'none' &&
           needs.prepare.outputs.loongarch_iso_sha256 != '' &&
           needs.prepare.outputs.source_sha == github.sha }}
-    uses: emulebb/emulebb-build/.github/workflows/rust-loongarch-install.yml@f7b8b2e9f50ee2f52e0e52888b8b225109f89afa
+    uses: emulebb/emulebb-build/.github/workflows/rust-loongarch-install.yml@2edf312d8d405dbbb52cdbc68a1ef5b0d5a28be0
     permissions:
       actions: read
       contents: read
@@ -2252,7 +2252,7 @@ jobs:
     permissions:
       contents: read
       actions: read
-    uses: emulebb/emulebb-build/.github/workflows/rust-bsd-stable-candidates.yml@f7b8b2e9f50ee2f52e0e52888b8b225109f89afa
+    uses: emulebb/emulebb-build/.github/workflows/rust-bsd-stable-candidates.yml@2edf312d8d405dbbb52cdbc68a1ef5b0d5a28be0
     with:
       source_sha: ${{ needs.prepare.outputs.source_sha }}
       release_version: ${{ needs.prepare.outputs.release_version }}
