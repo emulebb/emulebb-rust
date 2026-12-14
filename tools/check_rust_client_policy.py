@@ -1037,7 +1037,7 @@ def check_workflow_job_timeouts(
         "ci-preflight.yml": {"preflight": 30},
         "optional-platforms.yml": {
             "single-active-pr": 5, "workflow-lint": 10, "change-scope": 5,
-            "build-macos": "${{ matrix.runner == 'macos-15-intel' && 120 || 45 }}",
+            "build-macos": "${{ matrix.runner == 'macos-15-intel' && 180 || 45 }}",
             "build-android": 60, "optional-platform-ci": 5,
         },
         "codeql.yml": {"change-scope": 5, "analyze": 30, "required-codeql": 5},
@@ -1046,12 +1046,12 @@ def check_workflow_job_timeouts(
         "release.yml": {
             "prepare": 10,
             "verify-source": 15,
-            "native-package": 45,
+            "native-package": "${{ matrix.runner == 'macos-15-intel' && 75 || 45 }}",
             "native-package-smoke": (
                 "${{ (matrix.os == 'linux' || (matrix.slug == 'windows-x64' && "
                 "(needs.prepare.outputs.channel == 'stable' || inputs.windows_profile_upgrade))) && 50 || 30 }}"
             ),
-            "optional-macos-package": 45,
+            "optional-macos-package": "${{ matrix.runner == 'macos-15-intel' && 75 || 45 }}",
             "optional-macos-smoke": 30,
             "optional-release-platforms": 5,
             "musl-package": 60,
