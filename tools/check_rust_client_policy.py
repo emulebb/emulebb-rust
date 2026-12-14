@@ -1381,6 +1381,7 @@ def check_release_input_preflight(workflow_text: str | None = None) -> list[str]
     preflight = next((step for step in steps if "tools/check_release_preflight.py" in step.get("run", "")), {})
     media = [step for step in steps if "tools/check_release_access.py" in step.get("run", "")]
     documents = [step for step in steps if step.get("name") == "Download the release documents for page preflight"]
+    appstream = [step for step in steps if step.get("name") == "Provide the AppStream validator for Stable preflight"]
     docs_condition = "!inputs.android_api28_candidate && needs.prepare.outputs.branch_diagnostic != 'true'"
     if (len(documents) != 1 or documents[0].get("if") != "${{ " + docs_condition + " }}"
             or not re.fullmatch(r"actions/download-artifact@[0-9a-f]{40}", documents[0].get("uses", ""))
@@ -1388,6 +1389,10 @@ def check_release_input_preflight(workflow_text: str | None = None) -> list[str]
                                            "path": "${{ runner.temp }}/emulebb-rust-out/page-preflight"}
             or preflight not in steps or steps.index(documents[0]) >= steps.index(preflight)):
         errors.append("Release page preflight must use the immutable documents from this run before packaging")
+    if (len(appstream) != 1 or appstream[0].get("if") != "${{ env.RELEASE_CHANNEL == 'stable' }}"
+            or "sudo apt-get \"${apt_sources[@]}\" install -y --no-install-recommends appstream" not in appstream[0].get("run", "")
+            or preflight not in steps or steps.index(appstream[0]) >= steps.index(preflight)):
+        errors.append("Stable release input preflight must prepare the AppStream validator before packaging")
     if (len(media) != 1 or media[0].get("if") != "${{ needs.prepare.outputs.loongarch_media_artifact_id != '' }}"
             or media[0].get("env") != {
                 "GH_TOKEN": "${{ secrets.EMULEBB_LOONGARCH_MEDIA_READ_TOKEN || github.token }}",
@@ -1406,7 +1411,7 @@ def check_release_input_preflight(workflow_text: str | None = None) -> list[str]
         "tools/check_release_preflight.py", "tools/nightly_release.py verify-source",
     )
     actual = [marker for command in commands for marker in sequence if marker in command]
-    if (actual != list(sequence) or any("continue-on-error" in step or ("if" in step and step not in media + documents)
+    if (actual != list(sequence) or any("continue-on-error" in step or ("if" in step and step not in media + documents + appstream)
                                        for step in steps)
             or any(fragment not in preflight.get("run", "") for fragment in (
                 '--source-sha "$EXPECTED_SOURCE_SHA"', '--builder-repo .ci/emulebb-build --builder-sha "$EMULEBB_BUILD_REF"',

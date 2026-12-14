@@ -133,15 +133,15 @@ env:
   RELEASE_CHANNEL: ${{ inputs.channel || (inputs.branch_diagnostic_version && 'nightly') || ((inputs.stable_rehearsal || inputs.publish_stable) && 'stable') || (github.ref_type == 'tag' && 'beta') || 'candidate' }}
   EMULEBB_APK_UNIVERSAL_API28: ${{ (inputs.channel == 'nightly' || inputs.stable_rehearsal || inputs.publish_stable) && 'true' || 'false' }}
   # WHY: the prepared image attestation binds this Builder source to this digest.
-  EMULEBB_BUILD_REF: f7b8b2e9f50ee2f52e0e52888b8b225109f89afa
-  EMULEBB_LINUX_PREPARED_IMAGE: ghcr.io/emulebb/emulebb-build-ci/ubuntu-rust@sha256:b3ed10d5f1b684b7ca61f44ae59fc4635c1d619b719d20293f70f043cae6700d
-  EMULEBB_BUILD_TESTS_REF: dd7cb71e5cb4a3007e068da7e6193cd068b1cad7
+  EMULEBB_BUILD_REF: 86f67453767cf2c1c5f44c42f92e498b3aa4a66a
+  EMULEBB_LINUX_PREPARED_IMAGE: ghcr.io/emulebb/emulebb-build-ci/ubuntu-rust@sha256:ed010daced05b88eefa74287f2f8eac17e4fae3319db5991cdbe2e615934ae8b
+  EMULEBB_BUILD_TESTS_REF: 046b86edae6e4316084f315f910b32254f2f625f
   EMULEBB_TOOLING_REF: d086eeab1fe9077f0920e55a10c8fa9104268592
   # OCI evidence assembly checks that its Builder also produced the native package inputs.
-  EMULEBB_OCI_BUILD_REF: f7b8b2e9f50ee2f52e0e52888b8b225109f89afa
-  EMULEBB_RELEASE_VALIDATOR_REF: f7b8b2e9f50ee2f52e0e52888b8b225109f89afa
-  EMULEBB_APK_BUILD_REF: f7b8b2e9f50ee2f52e0e52888b8b225109f89afa
-  EMULEBB_APK_BUILD_TESTS_REF: dd7cb71e5cb4a3007e068da7e6193cd068b1cad7
+  EMULEBB_OCI_BUILD_REF: 86f67453767cf2c1c5f44c42f92e498b3aa4a66a
+  EMULEBB_RELEASE_VALIDATOR_REF: 86f67453767cf2c1c5f44c42f92e498b3aa4a66a
+  EMULEBB_APK_BUILD_REF: 86f67453767cf2c1c5f44c42f92e498b3aa4a66a
+  EMULEBB_APK_BUILD_TESTS_REF: 046b86edae6e4316084f315f910b32254f2f625f
   EMULEBB_ANDROID_SIGNER_SHA256: 9edc742d7230a714a0149c20eb2afb235b8ad5237166090f10e7ac69e2bb359f
   MINIUPNP_REF: 4e7a10948004ca2085ac8103e14fc77edb898b4c
   PCPNATPMP_REF: fc441bde5ecb3eb960be93e1cc6a880aff704cfc
@@ -440,7 +440,16 @@ jobs:
         with:
           name: emulebb-rust-release-documents
           path: ${{ runner.temp }}/emulebb-rust-out/page-preflight
-      - name: Verify release page, APK schema, prepared image and OpenAPI inputs
+      - name: Provide the AppStream validator for Stable preflight
+        if: ${{ env.RELEASE_CHANNEL == 'stable' }}
+        run: |
+          set -euo pipefail
+          if command -v appstreamcli >/dev/null; then exit 0; fi
+          test -s /etc/apt/sources.list.d/ubuntu.sources
+          apt_sources=(-o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources -o Dir::Etc::sourceparts=-)
+          sudo apt-get "${apt_sources[@]}" -o APT::Update::Error-Mode=any update
+          sudo apt-get "${apt_sources[@]}" install -y --no-install-recommends appstream
+      - name: Verify release page, Linux metadata, APK schema, prepared image and OpenAPI inputs
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           EMULEBB_WORKSPACE_ROOT: ${{ github.workspace }}
@@ -783,7 +792,7 @@ jobs:
           - {os: windows, arch: x86, slug: windows-x86, runner: windows-2025}
     env:
       NATIVE_PAYLOAD_PREFIX: emulebb-rust-port-candidate
-      EMULEBB_BUILD_REF: f7b8b2e9f50ee2f52e0e52888b8b225109f89afa
+      EMULEBB_BUILD_REF: 86f67453767cf2c1c5f44c42f92e498b3aa4a66a
       RELEASE_VERSION: ${{ needs.prepare.outputs.release_version }}
       EMULEBB_WORKSPACE_ROOT: ${{ github.workspace }}
       EMULEBB_RUST_REPO: ${{ github.workspace }}
@@ -2118,7 +2127,7 @@ jobs:
     if: &prepublication-optional-condition >-
       ${{ !cancelled() && needs.assemble-candidate.result == 'success' &&
           needs.prepare.outputs.distributions == 'true' }}
-    uses: emulebb/emulebb-build/.github/workflows/rust-distribution-qualification.yml@f7b8b2e9f50ee2f52e0e52888b8b225109f89afa
+    uses: emulebb/emulebb-build/.github/workflows/rust-distribution-qualification.yml@86f67453767cf2c1c5f44c42f92e498b3aa4a66a
     permissions:
       contents: read
       actions: read
@@ -2126,7 +2135,7 @@ jobs:
       release_version: ${{ needs.prepare.outputs.release_version }}
       channel: ${{ needs.prepare.outputs.channel }}
       harness_ref: ${{ needs.prepare.outputs.harness_ref }}
-      builder_ref: f7b8b2e9f50ee2f52e0e52888b8b225109f89afa
+      builder_ref: 86f67453767cf2c1c5f44c42f92e498b3aa4a66a
       base_candidate_artifact_id: ${{ needs.assemble-candidate.outputs.artifact_id }}
       base_candidate_manifest_sha256: ${{ needs.assemble-candidate.outputs.candidate_sha256 }}
       base_candidate_source_sha: ${{ needs.prepare.outputs.source_sha }}
@@ -2207,7 +2216,7 @@ jobs:
     if: >-
       ${{ needs.prepare.outputs.port_mode != 'none' &&
           needs.prepare.outputs.source_sha == github.sha }}
-    uses: emulebb/emulebb-build/.github/workflows/rust-ibm-z-diagnostic.yml@f7b8b2e9f50ee2f52e0e52888b8b225109f89afa
+    uses: emulebb/emulebb-build/.github/workflows/rust-ibm-z-diagnostic.yml@86f67453767cf2c1c5f44c42f92e498b3aa4a66a
     permissions:
       actions: read
       contents: read
@@ -2216,8 +2225,8 @@ jobs:
       release_version: ${{ needs.prepare.outputs.release_version }}
       release_channel: ${{ needs.prepare.outputs.channel }}
       exclusive: false
-      builder_sha: f7b8b2e9f50ee2f52e0e52888b8b225109f89afa
-      harness_sha: dd7cb71e5cb4a3007e068da7e6193cd068b1cad7
+      builder_sha: 86f67453767cf2c1c5f44c42f92e498b3aa4a66a
+      harness_sha: 046b86edae6e4316084f315f910b32254f2f625f
 
   loongarch-guest:
     name: Build and independently qualify the LoongArch64 archive
@@ -2226,7 +2235,7 @@ jobs:
       ${{ needs.prepare.outputs.port_mode != 'none' &&
           needs.prepare.outputs.loongarch_iso_sha256 != '' &&
           needs.prepare.outputs.source_sha == github.sha }}
-    uses: emulebb/emulebb-build/.github/workflows/rust-loongarch-install.yml@f7b8b2e9f50ee2f52e0e52888b8b225109f89afa
+    uses: emulebb/emulebb-build/.github/workflows/rust-loongarch-install.yml@86f67453767cf2c1c5f44c42f92e498b3aa4a66a
     permissions:
       actions: read
       contents: read
@@ -2235,8 +2244,8 @@ jobs:
       release_version: ${{ needs.prepare.outputs.release_version }}
       release_channel: ${{ needs.prepare.outputs.channel }}
       exclusive: false
-      builder_sha: f7b8b2e9f50ee2f52e0e52888b8b225109f89afa
-      harness_sha: dd7cb71e5cb4a3007e068da7e6193cd068b1cad7
+      builder_sha: 86f67453767cf2c1c5f44c42f92e498b3aa4a66a
+      harness_sha: 046b86edae6e4316084f315f910b32254f2f625f
       iso_sha256: ${{ needs.prepare.outputs.loongarch_iso_sha256 }}
       checksums_sha256: ${{ needs.prepare.outputs.loongarch_checksums_sha256 }}
       media_run_id: ${{ needs.prepare.outputs.loongarch_media_run_id }}
@@ -2252,12 +2261,12 @@ jobs:
     permissions:
       contents: read
       actions: read
-    uses: emulebb/emulebb-build/.github/workflows/rust-bsd-stable-candidates.yml@f7b8b2e9f50ee2f52e0e52888b8b225109f89afa
+    uses: emulebb/emulebb-build/.github/workflows/rust-bsd-stable-candidates.yml@86f67453767cf2c1c5f44c42f92e498b3aa4a66a
     with:
       source_sha: ${{ needs.prepare.outputs.source_sha }}
       release_version: ${{ needs.prepare.outputs.release_version }}
-      builder_sha: f7b8b2e9f50ee2f52e0e52888b8b225109f89afa
-      harness_sha: dd7cb71e5cb4a3007e068da7e6193cd068b1cad7
+      builder_sha: 86f67453767cf2c1c5f44c42f92e498b3aa4a66a
+      harness_sha: 046b86edae6e4316084f315f910b32254f2f625f
 
   seal-distributions:
     name: Seal base candidate and qualified optional packages
