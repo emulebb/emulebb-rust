@@ -1473,5 +1473,14 @@ class TestCandidateControl(unittest.TestCase):
         load.assert_not_called()
 
 
+class ReleasePageBudgetTests(unittest.TestCase):
+    def test_downloads_can_take_an_otherwise_valid_body_past_github_limit(self) -> None:
+        notes = "# Release\n\n## Changes\n" + "x" * (PUBLISH.GITHUB_RELEASE_BODY_CHAR_LIMIT - 100)
+        self.assertLess(len(notes), PUBLISH.GITHUB_RELEASE_BODY_CHAR_LIMIT)
+        rendered = PUBLISH.render_release_page(notes, "## Downloads\n" + "x" * 200)
+        with self.assertRaisesRegex(RuntimeError, "exceeding GitHub's release body limit"):
+            PUBLISH.require_release_page_limit(rendered)
+
+
 if __name__ == "__main__":
     unittest.main()

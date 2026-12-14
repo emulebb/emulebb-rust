@@ -1378,6 +1378,14 @@ def check_release_input_preflight(workflow_text: str | None = None) -> list[str]
     commands = [step.get("run", "") for step in steps]
     preflight = next((step for step in steps if "tools/check_release_preflight.py" in step.get("run", "")), {})
     media = [step for step in steps if "tools/check_release_access.py" in step.get("run", "")]
+    documents = [step for step in steps if step.get("name") == "Download the release documents for page preflight"]
+    docs_condition = "!inputs.android_api28_candidate && needs.prepare.outputs.branch_diagnostic != 'true'"
+    if (len(documents) != 1 or documents[0].get("if") != "${{ " + docs_condition + " }}"
+            or not re.fullmatch(r"actions/download-artifact@[0-9a-f]{40}", documents[0].get("uses", ""))
+            or documents[0].get("with") != {"name": "emulebb-rust-release-documents",
+                                           "path": "${{ runner.temp }}/emulebb-rust-out/page-preflight"}
+            or preflight not in steps or steps.index(documents[0]) >= steps.index(preflight)):
+        errors.append("Release page preflight must use the immutable documents from this run before packaging")
     if (len(media) != 1 or media[0].get("if") != "${{ needs.prepare.outputs.loongarch_media_artifact_id != '' }}"
             or media[0].get("env") != {
                 "GH_TOKEN": "${{ secrets.EMULEBB_LOONGARCH_MEDIA_READ_TOKEN || github.token }}",
@@ -1396,7 +1404,7 @@ def check_release_input_preflight(workflow_text: str | None = None) -> list[str]
         "tools/check_release_preflight.py", "tools/nightly_release.py verify-source",
     )
     actual = [marker for command in commands for marker in sequence if marker in command]
-    if (actual != list(sequence) or any("continue-on-error" in step or ("if" in step and step not in media)
+    if (actual != list(sequence) or any("continue-on-error" in step or ("if" in step and step not in media + documents)
                                        for step in steps)
             or any(fragment not in preflight.get("run", "") for fragment in (
                 '--source-sha "$EXPECTED_SOURCE_SHA"', '--builder-repo .ci/emulebb-build --builder-sha "$EMULEBB_BUILD_REF"',
@@ -1413,6 +1421,10 @@ def check_release_input_preflight(workflow_text: str | None = None) -> list[str]
                 "GH_TOKEN": "${{ secrets.GITHUB_TOKEN }}",
                 "APK_BUILD_REF": "${{ needs.prepare.outputs.apk_build_ref }}",
                 "APK_HARNESS_REF": "${{ needs.prepare.outputs.apk_harness_ref }}",
+                "RELEASE_VERSION": "${{ needs.prepare.outputs.release_version }}",
+                "PLATFORM_PROFILE": "${{ needs.prepare.outputs.platform_profile }}",
+                "DISTRIBUTIONS": "${{ needs.prepare.outputs.distributions }}",
+                "RELEASE_DOCS": "${{ (" + docs_condition + ") && format('{0}/emulebb-rust-out/page-preflight', runner.temp) || '' }}",
             }):
         errors.append("Release input preflight must verify policy and pinned inputs before waiting for source checks")
     return errors
