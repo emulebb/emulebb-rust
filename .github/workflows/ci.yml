@@ -743,12 +743,13 @@ jobs:
         if: ${{ needs.change-scope.outputs.scope == 'full' }}
         run: |
           set -euo pipefail
-          # Playwright installs native Chromium and WebKit dependencies through apt.
+          # Chromium and WebKit system libraries come from the signed Ubuntu archives.
+          # APT also updates unrelated feeds on the hosted image unless scoped here.
           ubuntu_sources=/etc/apt/sources.list.d/ubuntu.sources
-          if [[ -f "$ubuntu_sources" ]]; then
-            sudo sed -i 's|^URIs:.*$|URIs: https://azure.archive.ubuntu.com/ubuntu/|' "$ubuntu_sources"
-          fi
-          printf '%s\n' 'Acquire::Retries "2";' 'Acquire::http::Timeout "20";' \
+          test -s "$ubuntu_sources"
+          sudo sed -i 's|^URIs:.*$|URIs: https://azure.archive.ubuntu.com/ubuntu/|' "$ubuntu_sources"
+          printf '%s\n' "Dir::Etc::sourcelist \"$ubuntu_sources\";" 'Dir::Etc::sourceparts "-";' \
+            'Acquire::Retries "2";' 'Acquire::http::Timeout "20";' \
             'Acquire::https::Timeout "20";' | sudo tee /etc/apt/apt.conf.d/99emulebb-webui > /dev/null
 
       - name: Install Playwright system dependencies
