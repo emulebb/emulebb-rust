@@ -426,6 +426,19 @@ class TestReleaseDocuments(unittest.TestCase):
         self.assertEqual(changelog.count("Keep transfer "), 1500)
         self.assertIn("Keep transfer 1 after an upgrade", changelog)
 
+    def test_nightly_from_a_numbered_baseline_keeps_its_release_body_compact(self):
+        history = "\n".join(f"{index:040x}\tfix: keep transfer {index} after an upgrade" for index in range(1, 1501))
+        notes = NIGHTLY.render_notes(
+            version="0.1.0-nightly.20261214.gaaaaaaaa", channel="nightly", previous_ref="rust-v0.1.0-beta.2",
+            source_sha="a" * 40, previous_sha="b" * 40, schema_version=150, previous_schema_version=147,
+            minimum_upgrade_schema=147, changes=NIGHTLY.changes_from_log(history),
+        )
+        self.assertEqual(notes.count("- Keep transfer "), 12)
+        self.assertIn("Latest 12 of 1500 changes.", notes)
+        self.assertIn("Keep transfer 1500 after an upgrade", notes)
+        self.assertIn(f"compare/{'b' * 40}...{'a' * 40}", notes)
+        self.assertLess(len(notes), 125_000)
+
     def test_nightly_cannot_silently_pick_a_different_baseline(self):
         with mock.patch.object(NIGHTLY, "git_output", return_value="a" * 40):
             with self.assertRaisesRegex(RuntimeError, "selected previous release ref"):
