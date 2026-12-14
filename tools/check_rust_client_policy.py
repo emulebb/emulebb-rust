@@ -1069,6 +1069,7 @@ def check_workflow_job_timeouts(
             "assemble-candidate": 360,
             "seal-distributions": 360,
             "assemble-android-api28-candidate": 360,
+            "verify-publication-release": 360,
             "publish-image": 360,
             "publish-native": 360,
             "publish-nightly-channel": 10,
@@ -1298,7 +1299,8 @@ def check_release_control_trust(
     for filename, supplied, jobs in (
         ("release.yml", workflow_text, ("prepare", "verify-source", "native-package", "musl-package", "android-package",
                                        "image-candidate", "native-package-smoke", "linux-profile-upgrade",
-                                       "image-native-validation", "assemble-candidate", "seal-distributions", "publish-image",
+                                       "image-native-validation", "assemble-candidate", "seal-distributions",
+                                       "verify-publication-release", "publish-image",
                                        "publish-native", "publish-nightly-channel", "cleanup-nightlies")),
         ("nightly.yml", nightly_text, ("prepare", "verify-source")),
     ):
@@ -1519,8 +1521,21 @@ def check_release_image_promotion(workflow_text: str | None = None) -> list[str]
             "--control-rust-repo": "trusted OCI reader",
             "name: emulebb-rust-image-archive-": "separate exact OCI archive retention",
         },
+        "verify-publication-release": {
+            "needs: [prepare, assemble-candidate, seal-distributions]": "preflight of the complete sealed candidate",
+            "needs.prepare.outputs.publish == 'true'": "validated publication intent",
+            "needs.prepare.outputs.distributions == 'true' && needs.seal-distributions.result == 'success'":
+                "preflight of the required distribution seal",
+            "needs.seal-distributions.outputs.candidate_sha256": "readback of the sealed manifest",
+            "name: emulebb-rust-release-candidate": "final public candidate download",
+            "release_publish.py release-assets": "readback against the verified candidate",
+            '--verified-candidate-sha256 "$ASSEMBLED_CANDIDATE_SHA" --phase before-upload':
+                "exact verified release readback before registry publication",
+        },
         "publish-image": {
-            "needs: [prepare, image-candidate, assemble-candidate, seal-distributions]": "complete-candidate-before-image-publication ordering",
+            "needs: [prepare, image-candidate, assemble-candidate, seal-distributions, verify-publication-release]":
+                "complete-candidate-before-image-publication ordering",
+            "needs.verify-publication-release.result == 'success'": "successful GitHub release readback before registry writes",
             "needs.prepare.outputs.distributions == 'true' && needs.seal-distributions.result == 'success'": "publication requires sealing for the selected distribution inventory",
             "needs.seal-distributions.outputs.candidate_sha256": "image publication binds the sealed release manifest",
             "needs.prepare.outputs.publish == 'true'": "validated publication intent",
@@ -2043,7 +2058,7 @@ def check_release_android_packages(workflow_text: str | None = None) -> list[str
             or "needs.prepare.outputs.channel == 'stable' && '--channel stable'" not in apk_assembly[0].get("run", "")
             or assembly_steps.index(apk_producer[0]) >= assembly_steps.index(apk_assembly[0])):
         errors.append("APK runtime evidence assembly must run from the exact signed APK producer revision")
-    for name in ("assemble-candidate", "seal-distributions", "publish-image", "publish-native"):
+    for name in ("assemble-candidate", "seal-distributions", "verify-publication-release", "publish-image", "publish-native"):
         steps = jobs.get(name, {}).get("steps", [])
         readers = [step for step in steps if step.get("with", {}).get("path") == "emulebb-build"]
         if len(readers) != 1 or readers[0]["with"].get("ref") != "${{ env.EMULEBB_RELEASE_VALIDATOR_REF }}":
