@@ -1020,25 +1020,26 @@ def check_default_branch_policy(
 def check_workflow_job_timeouts(
     workflow_texts: dict[str, str] | None = None,
 ) -> list[str]:
-    """Require explicit workload-sized time budgets for every runnable job."""
+    """Use the hosted allowance for long work and guard finite preflight checks."""
 
     expected = {
         "ci.yml": {
             "single-active-pr": 5,
             "change-scope": 5,
             "workflow-lint": 10,
-            "build-test": "${{ matrix.runner == 'windows-latest' && 60 || 45 }}",
-            "build-musl": 60,
+            "build-linux": 360,
+            "build-test": 360,
+            "build-musl": 360,
             "rest-openapi": 15,
-            "quality": 30,
+            "quality": 360,
             "supply-chain": 10,
             "required-ci": 5,
         },
-        "ci-preflight.yml": {"preflight": 30},
+        "ci-preflight.yml": {"preflight": 360},
         "optional-platforms.yml": {
             "single-active-pr": 5, "workflow-lint": 10, "change-scope": 5,
-            "build-macos": "${{ matrix.runner == 'macos-15-intel' && 360 || 45 }}",
-            "build-android": 60, "optional-platform-ci": 5,
+            "build-macos": 360,
+            "build-android": 360, "optional-platform-ci": 5,
         },
         "codeql.yml": {"change-scope": 5, "analyze": 30, "required-codeql": 5},
         "fuzz.yml": {"parser-fuzz": 30},
@@ -1046,23 +1047,30 @@ def check_workflow_job_timeouts(
         "release.yml": {
             "prepare": 10,
             "verify-source": 15,
-            "native-package": "${{ matrix.runner == 'macos-15-intel' && 360 || 45 }}",
+            "native-package": 360,
             "native-package-smoke": (
                 "${{ (matrix.os == 'linux' || (matrix.slug == 'windows-x64' && "
                 "(needs.prepare.outputs.channel == 'stable' || inputs.windows_profile_upgrade))) && 50 || 30 }}"
             ),
-            "optional-macos-package": "${{ matrix.runner == 'macos-15-intel' && 360 || 45 }}",
+            "optional-windows-x86-package": 360,
+            "windows-x86-guest": 360,
+            "optional-macos-package": 360,
             "optional-macos-smoke": 30,
             "optional-release-platforms": 5,
-            "musl-package": 60,
+            "musl-package": 360,
             "native-nas-package": 15,
-            "android-package": 60,
+            "android-package": 360,
+            "android-apk-package": 360,
             "android-apk-admission": 5,
-            "image-candidate": 45,
-            "image-native-validation": 30,
-            "assemble-candidate": 15,
-            "publish-image": 15,
-            "publish-native": 20,
+            "android-apk-qualification": 360,
+            "android-apk-profile-upgrade": 360,
+            "image-candidate": 360,
+            "image-native-validation": 360,
+            "assemble-candidate": 360,
+            "seal-distributions": 360,
+            "assemble-android-api28-candidate": 360,
+            "publish-image": 360,
+            "publish-native": 360,
             "publish-nightly-channel": 10,
             "cleanup-nightlies": 10,
         },
