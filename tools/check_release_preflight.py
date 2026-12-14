@@ -12,6 +12,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import tempfile
 
 from release_publish import ROOT, SEMVER_RE, SHA256_RE, checked_checkout, workspace_version
 
@@ -177,6 +178,29 @@ def check_freebsd_catalogs(builder: Path) -> list[dict]:
     return [verifier.check_catalog(architecture=architecture) for architecture in ("x64", "arm64")]
 
 
+def check_linux_appstream(source: Path, builder: Path, version: str) -> None:
+    """Validate the same AppStream tree as the native package before building it."""
+    script = """
+from pathlib import Path
+import sys
+sys.path.insert(0, sys.argv[1])
+from emule_workspace.release import stage_linux_appstream
+stage_linux_appstream(Path(sys.argv[2]), Path(sys.argv[3]), sys.argv[4])
+"""
+    environment = {key: value for key, value in os.environ.items() if key not in {"GH_TOKEN", "GITHUB_TOKEN"}}
+    with tempfile.TemporaryDirectory(prefix="emulebb-appstream-") as directory:
+        subprocess.run(
+            [sys.executable, "-I", "-B", "-c", script, str(builder), str(Path(directory) / "usr"), str(source), version],
+            check=True, env=environment, timeout=30,
+        )
+        result = subprocess.run(
+            ["appstreamcli", "validate-tree", "--no-net", directory],
+            check=False, capture_output=True, text=True, env=environment, timeout=30,
+        )
+        if result.returncode:
+            raise RuntimeError(f"Stable AppStream validation failed:\n{(result.stdout + result.stderr).strip()}")
+
+
 def check_release_page(validator: Path, notes: Path, *, settings: dict[str, str]) -> dict[str, int]:
     """Run the publication renderer against the pinned validator's projected inventory."""
     script = """
@@ -258,9 +282,12 @@ def main() -> None:
             "repository": os.environ["GITHUB_REPOSITORY"], "runId": os.environ["GITHUB_RUN_ID"],
             "runAttempt": os.environ["GITHUB_RUN_ATTEMPT"],
         })
-    stable_names = (check_stable_inventory(source, validator, workspace_version(source), args.apk_builder_sha, args.apk_harness_sha)
-                    if args.channel == "stable" else [])
-    freebsd_catalogs = check_freebsd_catalogs(builder) if args.channel == "stable" else []
+    stable_names, freebsd_catalogs = [], []
+    if args.channel == "stable":
+        version = workspace_version(source)
+        check_linux_appstream(source, builder, version)
+        stable_names = check_stable_inventory(source, validator, version, args.apk_builder_sha, args.apk_harness_sha)
+        freebsd_catalogs = check_freebsd_catalogs(builder)
     apk_schema = check_apk_schema(builder, producer=(apk_builder, args.apk_builder_sha),
                                  harness=(apk_harness, args.apk_harness_sha), validator=(validator, args.validator_sha))
     shell_builder, shell_sha = (apk_builder, args.apk_builder_sha) if args.channel == "stable" else (builder, args.builder_sha)
@@ -279,6 +306,7 @@ def main() -> None:
         "validatorSha": args.validator_sha,
         "preparedImage": args.prepared_image, "preparedImageAttestation": attestation,
         "requiredStableAssets": stable_names,
+        "linuxAppStream": "passed" if args.channel == "stable" else None,
         "freebsdCatalogs": freebsd_catalogs,
         "releasePage": page,
     }, sort_keys=True))
