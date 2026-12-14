@@ -693,6 +693,40 @@ def require_stable_inventory(owner, context, names: set[str]) -> None:
         raise RuntimeError("Stable candidate is missing mandatory public assets: " + ", ".join(sorted(missing)))
 
 
+def planned_release_guidance(owner, context, *, distributions: bool) -> tuple[str, int]:
+    """Project the selected inventory for a size check before any packages exist."""
+    from emule_workspace import bsd_candidate
+
+    candidate = owner.candidate_path(Path("."), context).name
+    stable = context.channel == "stable"
+    names = stable_inventory(owner, context) if stable else owner.public_names(context)
+    names.discard(candidate)
+    lanes = {"arch-arm", "gnu-loong64", "gnu-s390x", "windows-x86", "nas", "compose"} if stable else set()
+    if distributions:
+        lanes.update(("alpine-x86_64", "alpine-aarch64", "arch", "arch-arm", "fedora", "macos-universal2",
+                      "openwrt", "openwrt-arm64", "nas", "compose", "windows-x86", "scoop",
+                      "gnu-s390x", "gnu-loong64"))
+    for lane in lanes:
+        receipt, inputs, assets = owner._distribution_files(context, lane)
+        names.update(assets | {receipt})
+        names.update(owner._distribution_smoke_name(context, lane, cpu) for cpu in inputs)
+    native_bsd = {lane: {"asset": {"name": f"{context.stem}-{lane}.{suffix}"}}
+                  for lane, (_, _, _, suffix) in bsd_candidate._LANES.items()} if stable else {}
+    native_nas = {name.removeprefix(context.stem + "-").rsplit(".", 1)[0]: {"asset": name}
+                  for name in names if name.endswith((".spk", ".qpkg"))} if stable else {}
+    data = {
+        "releaseVersion": context.version, "channel": context.channel, "source": context.source,
+        "workflow": context.workflow, "apkUniversalApi28": context.apk_universal_api28,
+        "artifacts": [{"name": name} for name in names],
+        "images": {name: {"ociManifestDigest": "sha256:" + "0" * 64, "platforms": ("amd64", "arm64")}
+                   for name in owner.IMAGE_VARIANTS},
+        "nativeNasPackages": native_nas,
+        "nativeBsdPackages": {"packages": native_bsd},
+        "optionalDistributions": dict.fromkeys(lanes, {}),
+    }
+    return release_download_guidance(data, owner.package_layout(context), candidate), len(names) + 1
+
+
 def finalize_release_candidate(owner, *, release_dir: Path, context, archives_dir: Path, archive_identity,
                                qualified_distributions_dir: Path | None = None,
                                base_manifest_sha256: str | None = None,
@@ -777,6 +811,23 @@ def write_distribution_summary(path: Path, results: dict[str, str]) -> None:
         stream.write("\n".join(lines) + "\n")
 
 
+def render_release_page(notes: str, guidance: str) -> str:
+    original = re.sub(
+        r"(?ms)^<!-- emulebb-release-downloads:start -->\n.*?^<!-- emulebb-release-downloads:end -->\n?",
+        "", notes,
+    )
+    introduction, separator, remainder = original.partition("\n## ")
+    if not separator:
+        raise RuntimeError("Release notes require the preflighted section structure")
+    return f"{introduction.rstrip()}\n\n{guidance}\n\n## {remainder}"
+
+
+def require_release_page_limit(rendered: str) -> None:
+    if len(rendered) > GITHUB_RELEASE_BODY_CHAR_LIMIT:
+        raise RuntimeError(f"Rendered release notes contain {len(rendered)} characters, exceeding GitHub's "
+                           f"release body limit of {GITHUB_RELEASE_BODY_CHAR_LIMIT}")
+
+
 def _finalize_release_candidate(owner, *, release_dir: Path, context, archives_dir: Path, archive_identity,
                                 sealed_stable: bool) -> None:
     """Commit final public bytes while the caller holds their per-release OS lock."""
@@ -789,18 +840,9 @@ def _finalize_release_candidate(owner, *, release_dir: Path, context, archives_d
     if sealed_stable:
         require_stable_inventory(owner, context, {item["name"] for item in data["artifacts"]} | {candidate.name})
     notes = release_dir / f"RELEASE-{context.version}-NOTES.md"
-    original = re.sub(
-        r"(?ms)^<!-- emulebb-release-downloads:start -->\n.*?^<!-- emulebb-release-downloads:end -->\n?",
-        "", notes.read_text(encoding="utf-8"),
-    )
-    introduction, separator, remainder = original.partition("\n## ")
-    if not separator:
-        raise RuntimeError("Release notes require the preflighted section structure")
     guidance = release_download_guidance(data, owner.package_layout(context), candidate.name)
-    rendered = f"{introduction.rstrip()}\n\n{guidance}\n\n## {remainder}"
-    if len(rendered) > GITHUB_RELEASE_BODY_CHAR_LIMIT:
-        raise RuntimeError(f"Rendered release notes contain {len(rendered)} characters, exceeding GitHub's "
-                           f"release body limit of {GITHUB_RELEASE_BODY_CHAR_LIMIT}")
+    rendered = render_release_page(notes.read_text(encoding="utf-8"), guidance)
+    require_release_page_limit(rendered)
     # WHY: notes become public candidate bytes. Verify original assembly first,
     # then refresh their checksums before the final candidate revalidates them.
     members = tuple(release_dir / name for name in sorted(

@@ -434,13 +434,23 @@ jobs:
           ref: ${{ env.EMULEBB_RELEASE_VALIDATOR_REF }}
           path: .ci/emulebb-release-validator
           persist-credentials: false
-      - name: Verify APK schema, prepared image attestation and OpenAPI release inputs
+      - name: Download the release documents for page preflight
+        if: ${{ !inputs.android_api28_candidate && needs.prepare.outputs.branch_diagnostic != 'true' }}
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: emulebb-rust-release-documents
+          path: ${{ runner.temp }}/emulebb-rust-out/page-preflight
+      - name: Verify release page, APK schema, prepared image and OpenAPI inputs
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           EMULEBB_WORKSPACE_ROOT: ${{ github.workspace }}
           EXPECTED_SOURCE_SHA: ${{ needs.prepare.outputs.source_sha }}
           APK_BUILD_REF: ${{ needs.prepare.outputs.apk_build_ref }}
           APK_HARNESS_REF: ${{ needs.prepare.outputs.apk_harness_ref }}
+          RELEASE_VERSION: ${{ needs.prepare.outputs.release_version }}
+          PLATFORM_PROFILE: ${{ needs.prepare.outputs.platform_profile }}
+          DISTRIBUTIONS: ${{ needs.prepare.outputs.distributions }}
+          RELEASE_DOCS: ${{ (!inputs.android_api28_candidate && needs.prepare.outputs.branch_diagnostic != 'true') && format('{0}/emulebb-rust-out/page-preflight', runner.temp) || '' }}
         run: >-
           python -B tools/check_release_preflight.py --source-sha "$EXPECTED_SOURCE_SHA"
           --builder-repo .ci/emulebb-build --builder-sha "$EMULEBB_BUILD_REF"

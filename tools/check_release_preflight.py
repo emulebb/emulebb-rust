@@ -13,7 +13,7 @@ import re
 import subprocess
 import sys
 
-from release_publish import ROOT, SHA256_RE, checked_checkout, workspace_version
+from release_publish import ROOT, SEMVER_RE, SHA256_RE, checked_checkout, workspace_version
 
 
 OPENAPI_CONTRACT = Path("docs/products/emulebb-rust/api/REST-API-OPENAPI.yaml")
@@ -177,6 +177,47 @@ def check_freebsd_catalogs(builder: Path) -> list[dict]:
     return [verifier.check_catalog(architecture=architecture) for architecture in ("x64", "arm64")]
 
 
+def check_release_page(validator: Path, notes: Path, *, settings: dict[str, str]) -> dict[str, int]:
+    """Run the publication renderer against the pinned validator's projected inventory."""
+    script = """
+import json
+from pathlib import Path
+import sys
+sys.path[:0] = sys.argv[1:3]
+from emule_workspace import release_candidate as owner
+from release_publish import GITHUB_RELEASE_BODY_CHAR_LIMIT, planned_release_guidance, render_release_page, require_release_page_limit
+
+settings = json.loads(sys.argv[3])
+version, channel = settings["version"], settings["channel"]
+apk = owner.ApkSourceContext(settings["apkBuilder"], settings["apkHarness"]) if channel in {"nightly", "stable"} else None
+context = owner.CandidateContext(version, channel, {"emulebbBuildTests": settings["harness"]},
+    {"repository": settings["repository"], "runId": settings["runId"], "runAttempt": settings["runAttempt"]},
+    platform_profile=settings["profile"], apk_sources=apk, apk_universal_api28=True)
+notes = Path(sys.argv[4]).read_text(encoding="utf-8")
+guidance, count = planned_release_guidance(owner, context, distributions=False)
+required_page = render_release_page(notes, guidance)
+require_release_page_limit(required_page)
+result = {"requiredAssets": count, "requiredCharacters": len(required_page)}
+if settings["distributions"] == "true":
+    guidance, count = planned_release_guidance(owner, context, distributions=True)
+    size = len(render_release_page(notes, guidance))
+    result.update(projectedAssets=count, projectedCharacters=size)
+    if size > GITHUB_RELEASE_BODY_CHAR_LIMIT:
+        print("::warning::The release page may exceed GitHub's limit if every optional package is admitted.", file=sys.stderr)
+print(json.dumps(result))
+"""
+    result = subprocess.run(
+        [sys.executable, "-I", "-B", "-c", script, str(validator), str(ROOT / "tools"), json.dumps(settings), str(notes)],
+        capture_output=True, text=True, timeout=30,
+    )
+    if result.returncode:
+        detail = result.stderr.strip().splitlines()
+        raise RuntimeError(f"Release page preflight failed: {detail[-1] if detail else 'no rendered page'}")
+    if result.stderr:
+        print(result.stderr.strip(), file=sys.stderr)
+    return json.loads(result.stdout)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--source-sha", required=True)
@@ -204,6 +245,19 @@ def main() -> None:
     apk_builder = checked_checkout(args.apk_builder_repo, args.apk_builder_sha, label="Signed APK Builder")
     apk_harness = checked_checkout(args.apk_harness_repo, args.apk_harness_sha, label="Signed APK Harness")
     validator = checked_checkout(args.validator_repo, args.validator_sha, label="Package release validator")
+    page = None
+    if docs := os.environ.get("RELEASE_DOCS"):
+        version = os.environ["RELEASE_VERSION"]
+        if not SEMVER_RE.fullmatch(version):
+            raise RuntimeError("Release page preflight requires the exact release version")
+        notes = Path(docs) / f"RELEASE-{version}-NOTES.md"
+        page = check_release_page(validator, notes, settings={
+            "version": version, "channel": args.channel, "profile": os.environ["PLATFORM_PROFILE"],
+            "distributions": os.environ["DISTRIBUTIONS"], "harness": args.harness_sha,
+            "apkBuilder": args.apk_builder_sha, "apkHarness": args.apk_harness_sha,
+            "repository": os.environ["GITHUB_REPOSITORY"], "runId": os.environ["GITHUB_RUN_ID"],
+            "runAttempt": os.environ["GITHUB_RUN_ATTEMPT"],
+        })
     stable_names = (check_stable_inventory(source, validator, workspace_version(source), args.apk_builder_sha, args.apk_harness_sha)
                     if args.channel == "stable" else [])
     freebsd_catalogs = check_freebsd_catalogs(builder) if args.channel == "stable" else []
@@ -226,6 +280,7 @@ def main() -> None:
         "preparedImage": args.prepared_image, "preparedImageAttestation": attestation,
         "requiredStableAssets": stable_names,
         "freebsdCatalogs": freebsd_catalogs,
+        "releasePage": page,
     }, sort_keys=True))
 
 
