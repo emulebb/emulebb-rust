@@ -18,6 +18,15 @@ import check_release_preflight as PREFLIGHT
 
 
 class ReleasePreflightTests(unittest.TestCase):
+    def test_freebsd_preflight_uses_the_exact_builder_for_both_architectures(self) -> None:
+        builder = Path("exact-builder")
+        verifier = Mock()
+        verifier.check_catalog.side_effect = lambda architecture: {"platform": f"freebsd-{architecture}"}
+        with patch.object(PREFLIGHT, "builder_module", return_value=verifier) as loader:
+            self.assertEqual(PREFLIGHT.check_freebsd_catalogs(builder),
+                             [{"platform": "freebsd-x64"}, {"platform": "freebsd-arm64"}])
+        loader.assert_called_once_with(builder, "freebsd_arm64_diagnostic")
+
     def test_cli_checks_distinct_apk_producer_and_release_validator(self) -> None:
         builder, tooling, harness, apk_builder, apk_harness, validator = (
             Path(name) for name in ("builder", "tooling", "harness", "apk-builder", "apk-harness", "validator")

@@ -172,6 +172,11 @@ print(json.dumps(sorted(stable_inventory(owner, context))))
     return json.loads(result.stdout)
 
 
+def check_freebsd_catalogs(builder: Path) -> list[dict]:
+    verifier = builder_module(builder, "freebsd_arm64_diagnostic")
+    return [verifier.check_catalog(architecture=architecture) for architecture in ("x64", "arm64")]
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--source-sha", required=True)
@@ -201,6 +206,7 @@ def main() -> None:
     validator = checked_checkout(args.validator_repo, args.validator_sha, label="Package release validator")
     stable_names = (check_stable_inventory(source, validator, workspace_version(source), args.apk_builder_sha, args.apk_harness_sha)
                     if args.channel == "stable" else [])
+    freebsd_catalogs = check_freebsd_catalogs(builder) if args.channel == "stable" else []
     apk_schema = check_apk_schema(builder, producer=(apk_builder, args.apk_builder_sha),
                                  harness=(apk_harness, args.apk_harness_sha), validator=(validator, args.validator_sha))
     shell_builder, shell_sha = (apk_builder, args.apk_builder_sha) if args.channel == "stable" else (builder, args.builder_sha)
@@ -219,6 +225,7 @@ def main() -> None:
         "validatorSha": args.validator_sha,
         "preparedImage": args.prepared_image, "preparedImageAttestation": attestation,
         "requiredStableAssets": stable_names,
+        "freebsdCatalogs": freebsd_catalogs,
     }, sort_keys=True))
 
 
