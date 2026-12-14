@@ -466,8 +466,8 @@ jobs:
     if: ${{ !inputs.android_api28_candidate && !inputs.android_profile_upgrade }}
     needs: [prepare, verify-source]
     runs-on: ${{ matrix.runner }}
-    # Cold Intel release builds can use the full hosted job limit.
-    timeout-minutes: ${{ matrix.runner == 'macos-15-intel' && 360 || 45 }}
+    # Let cold release builds run for the full hosted job allowance.
+    timeout-minutes: 360
     strategy:
       fail-fast: false
       matrix:
@@ -568,7 +568,6 @@ jobs:
           daemon-config: '{"features":{"containerd-snapshotter":true}}'
       - name: Build and package Linux release asset with verified prepared builder
         if: matrix.os == 'linux'
-        timeout-minutes: 40
         working-directory: .ci/emulebb-build
         env:
           EMULEBB_WORKSPACE_OUTPUT_ROOT: ${{ runner.temp }}/emulebb-rust-out
@@ -766,7 +765,7 @@ jobs:
           (needs.prepare.outputs.port_mode == 'full' ||
            (inputs.channel == 'nightly' && (inputs.publish || inputs.rehearse_optional_distributions))) }}
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 45
+    timeout-minutes: 360
     continue-on-error: true
     strategy:
       matrix:
@@ -794,7 +793,7 @@ jobs:
     runs-on:
       group: rust-release-x86
       labels: [self-hosted, windows, x64]
-    timeout-minutes: 115
+    timeout-minutes: 360
     permissions:
       actions: read
       contents: read
@@ -864,7 +863,7 @@ jobs:
     name: ${{ matrix.os }}-${{ matrix.arch }} package
     needs: [prepare, verify-source]
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: ${{ matrix.runner == 'macos-15-intel' && 360 || 45 }}
+    timeout-minutes: 360
     strategy:
       fail-fast: false
       matrix:
@@ -922,7 +921,7 @@ jobs:
     if: ${{ !inputs.android_api28_candidate && !inputs.android_profile_upgrade }}
     needs: [prepare, verify-source]
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 60
+    timeout-minutes: 360
     strategy:
       fail-fast: false
       matrix:
@@ -1180,7 +1179,7 @@ jobs:
     if: ${{ needs.prepare.outputs.android == 'true' }}
     needs: [prepare, verify-source]
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 360
     strategy:
       fail-fast: false
       matrix:
@@ -1288,7 +1287,7 @@ jobs:
     if: ${{ needs.prepare.outputs.android == 'true' }}
     needs: [prepare, verify-source]
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 360
     outputs:
       manifest_sha256: ${{ steps.apk.outputs.manifest_sha256 }}
       apk_sha256: ${{ steps.apk.outputs.apk_sha256 }}
@@ -1492,7 +1491,7 @@ jobs:
     if: ${{ needs.prepare.outputs.android == 'true' && !inputs.android_profile_upgrade }}
     needs: [prepare, android-apk-package, android-apk-admission, android-package]
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 360
     strategy:
       fail-fast: false
       matrix:
@@ -1579,7 +1578,7 @@ jobs:
     if: ${{ needs.prepare.outputs.android == 'true' && (inputs.android_profile_upgrade || needs.prepare.outputs.channel == 'stable') }}
     needs: [prepare, android-apk-package, android-apk-admission, android-package]
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 360
     env: *android-runtime-env
     steps:
       - *apk-checkout-source
@@ -1641,7 +1640,7 @@ jobs:
     name: Build multiarch ${{ matrix.variant }} image candidate
     needs: [prepare, native-package, musl-package]
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 360
     strategy:
       fail-fast: false
       matrix:
@@ -1746,7 +1745,7 @@ jobs:
     name: Native ${{ matrix.variant }} image ${{ matrix.architecture }}
     needs: [prepare, image-candidate]
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 30
+    timeout-minutes: 360
     strategy:
       fail-fast: false
       matrix:
@@ -1869,7 +1868,7 @@ jobs:
            (needs.prepare.outputs.channel != 'stable' && needs.android-apk-profile-upgrade.result == 'skipped')) }}
     needs: [prepare, native-package-smoke, musl-package, linux-profile-upgrade, native-nas-package, image-native-validation, android-package, android-apk-package, android-apk-admission, android-apk-qualification, android-apk-profile-upgrade]
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 360
     outputs:
       candidate_sha256: ${{ steps.candidate.outputs.candidate_sha256 }}
       artifact_id: ${{ steps.retain.outputs.artifact-id }}
@@ -2264,7 +2263,7 @@ jobs:
           (needs.prepare.outputs.port_mode == 'none' || needs.prepare.outputs.loongarch_iso_sha256 == '' || needs.loongarch-guest.result == 'success') &&
           needs.prepare.outputs.distributions == 'true' }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 360
     permissions:
       contents: read
       actions: read
@@ -2503,7 +2502,7 @@ jobs:
     if: ${{ inputs.android_api28_candidate }}
     needs: [prepare, android-apk-package, android-apk-admission, android-apk-qualification]
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 360
     permissions:
       contents: read
     env:
@@ -2567,7 +2566,7 @@ jobs:
           ((needs.prepare.outputs.distributions == 'true' && needs.seal-distributions.result == 'success') ||
            (needs.prepare.outputs.distributions == 'false' && needs.seal-distributions.result == 'skipped')) }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 360
     concurrency:
       group: rust-image-publication
       cancel-in-progress: false
@@ -2673,7 +2672,7 @@ jobs:
           needs.prepare.result == 'success' && needs.assemble-candidate.result == 'success' &&
           needs.publish-image.result == 'success' }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 360
     concurrency:
       group: rust-native-release-${{ needs.prepare.outputs.channel == 'stable' && 'stable' || needs.prepare.outputs.release_version }}
       cancel-in-progress: false

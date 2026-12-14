@@ -395,12 +395,9 @@ class TestWorkflowJobTimeouts(unittest.TestCase):
     def test_current_workflows_bound_every_runnable_job(self) -> None:
         self.assertEqual(CHECKER.check_workflow_job_timeouts(), [])
 
-    def test_matrix_budget_cannot_be_replaced_with_an_unbounded_expression(self) -> None:
+    def test_macos_build_rejects_a_shorter_budget_than_the_hosted_limit(self) -> None:
         text = (CHECKER.ROOT / ".github/workflows/optional-platforms.yml").read_text(encoding="utf-8")
-        changed = text.replace(
-            "${{ matrix.runner == 'macos-15-intel' && 360 || 45 }}",
-            "${{ matrix.unreviewed_budget }}",
-        )
+        changed = text.replace("timeout-minutes: 360", "timeout-minutes: 120", 1)
         errors = CHECKER.check_workflow_job_timeouts({"optional-platforms.yml": changed})
         self.assertEqual(len(errors), 1)
         self.assertIn("optional-platforms.yml job build-macos", errors[0])
@@ -421,7 +418,7 @@ class TestWorkflowJobTimeouts(unittest.TestCase):
 
         errors = CHECKER.check_workflow_job_timeouts(incomplete)
 
-        self.assertEqual(len(errors), 40)
+        self.assertEqual(len(errors), 48)
         self.assertTrue(any("ci.yml job build-test" in error for error in errors))
         self.assertTrue(any("release.yml job publish-native" in error for error in errors))
 

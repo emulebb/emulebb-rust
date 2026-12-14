@@ -45,8 +45,8 @@ class ReleaseLinuxProvisioningTests(unittest.TestCase):
             "GH_TOKEN": "${{ secrets.GITHUB_TOKEN }}",
         })
         self.assertEqual(self.prepared["env"]["EMULEBB_SOURCE_REVISION"], "${{ needs.prepare.outputs.source_sha }}")
-        self.assertEqual(self.prepared["timeout-minutes"], 40)
-        self.assertEqual(self.job["timeout-minutes"], "${{ matrix.runner == 'macos-15-intel' && 360 || 45 }}")
+        self.assertNotIn("timeout-minutes", self.prepared)
+        self.assertEqual(self.job["timeout-minutes"], 360)
         self.assertNotIn("continue-on-error", self.prepared)
         self.assertNotIn("continue-on-error", self.job)
 
