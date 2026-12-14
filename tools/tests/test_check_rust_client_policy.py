@@ -398,7 +398,7 @@ class TestWorkflowJobTimeouts(unittest.TestCase):
     def test_matrix_budget_cannot_be_replaced_with_an_unbounded_expression(self) -> None:
         text = (CHECKER.ROOT / ".github/workflows/optional-platforms.yml").read_text(encoding="utf-8")
         changed = text.replace(
-            "${{ matrix.runner == 'macos-15-intel' && 120 || 45 }}",
+            "${{ matrix.runner == 'macos-15-intel' && 180 || 45 }}",
             "${{ matrix.unreviewed_budget }}",
         )
         errors = CHECKER.check_workflow_job_timeouts({"optional-platforms.yml": changed})

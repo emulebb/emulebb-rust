@@ -466,7 +466,8 @@ jobs:
     if: ${{ !inputs.android_api28_candidate && !inputs.android_profile_upgrade }}
     needs: [prepare, verify-source]
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 45
+    # Allow for a cold release build and packaging on an Intel macOS host.
+    timeout-minutes: ${{ matrix.runner == 'macos-15-intel' && 75 || 45 }}
     strategy:
       fail-fast: false
       matrix:
@@ -863,7 +864,7 @@ jobs:
     name: ${{ matrix.os }}-${{ matrix.arch }} package
     needs: [prepare, verify-source]
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 45
+    timeout-minutes: ${{ matrix.runner == 'macos-15-intel' && 75 || 45 }}
     strategy:
       fail-fast: false
       matrix:
