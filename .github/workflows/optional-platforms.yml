@@ -225,8 +225,8 @@ jobs:
     runs-on: ${{ matrix.runner }}
     # WHY: the cold Intel macOS build reached the old deadline while tests
     # were still passing; retain the full suite with a bounded larger budget.
-    # On slow Intel hosts the builds and test compilation can exceed two hours.
-    timeout-minutes: ${{ matrix.runner == 'macos-15-intel' && 180 || 45 }}
+    # Use the hosted limit for Intel builds and test compilation.
+    timeout-minutes: ${{ matrix.runner == 'macos-15-intel' && 360 || 45 }}
     env:
       EMULEBB_WORKSPACE_ROOT: ${{ github.workspace }}
     strategy:
