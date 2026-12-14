@@ -976,6 +976,26 @@ class TestReleaseDownloadGuidance(unittest.TestCase):
             self.assertEqual((notes.read_bytes(), (root / "SHA256SUMS").read_bytes()), finalized)
             self.assertEqual(notes.read_text(encoding="utf-8").count("## Downloads\n"), 1)
 
+    def test_oversized_final_notes_leave_verified_inputs_intact(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            notes = root / f"RELEASE-{self.version}-NOTES.md"
+            original = "# Release\n\n## Profile compatibility\n\nUse a fresh test profile.\n"
+            notes.write_text(original, encoding="utf-8")
+            sums = root / "SHA256SUMS"
+            sums.write_bytes(b"verified checksums\n")
+            owner = mock.Mock()
+            owner.candidate_path.return_value = root / "candidate.json"
+            with mock.patch.object(PUBLISH, "release_download_guidance", return_value="x" * 125_000):
+                with self.assertRaisesRegex(RuntimeError, "release body limit of 125000"):
+                    PUBLISH._finalize_release_candidate(
+                        owner, release_dir=root, context=mock.Mock(version=self.version),
+                        archives_dir=root / "archives", archive_identity=object(), sealed_stable=False,
+                    )
+            self.assertEqual(notes.read_text(encoding="utf-8"), original)
+            self.assertEqual(sums.read_bytes(), b"verified checksums\n")
+            owner.write_candidate.assert_not_called()
+
     def test_summary_reports_included_and_omitted_optional_packages(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             summary = Path(temporary) / "summary.md"
