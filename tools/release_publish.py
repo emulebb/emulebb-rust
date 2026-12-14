@@ -901,7 +901,15 @@ def candidate_outputs(path: Path, data: dict, output: Path | None) -> None:
 
 def registry(*arguments: str) -> str:
     """Use the pinned registry client; transport errors never mean a missing tag."""
-    return subprocess.check_output(["regctl", *arguments], text=True, timeout=600).strip()
+    command = ["regctl", *arguments]
+    if arguments[:2] in {("image", "import"), ("image", "copy")}:
+        # The hosted job governs bulk transfers. Inherit the client's output for live logs.
+        operation = arguments[1]
+        print(f"Starting registry image {operation}", flush=True)
+        subprocess.run(command, check=True)
+        print(f"Finished registry image {operation}", flush=True)
+        return ""
+    return subprocess.check_output(command, text=True, timeout=600).strip()
 
 
 def _image_targets(version: str, digests: dict[str, str]) -> dict[str, str]:
@@ -971,7 +979,7 @@ def gh_rows(endpoint: str) -> list[dict]:
 
 def validate_release_assets(*, release: dict | None, assets: list[dict], expected: list[dict],
                             tag: str, source_sha: str, prerelease: bool, complete: bool,
-                            release_id: str | None = None, published: bool = False) -> int | None:
+                            notes_body: str, release_id: str | None = None, published: bool = False) -> int | None:
     """Verify draft bytes before mutation and require a complete match for published bytes."""
     if release is None:
         if complete or published:
@@ -1002,6 +1010,8 @@ def validate_release_assets(*, release: dict | None, assets: list[dict], expecte
             raise RuntimeError(f"Release asset bytes differ from the verified candidate: {name}")
     if (complete or published) and seen != set(expected_by_name):
         raise RuntimeError("Release does not contain the complete verified candidate")
+    if (complete or published) and release.get("body") != notes_body:
+        raise RuntimeError("Release body differs from the verified candidate notes")
     return identifier
 
 
@@ -1024,6 +1034,8 @@ def verify_release_assets(args: argparse.Namespace, data: dict, candidate: Path)
     if channel not in ("beta", "nightly", "stable"):
         raise RuntimeError("release assets require a verified publishing channel")
     tag = "rust-v" + args.release_version
+    notes_file = candidate.with_name(f"RELEASE-{args.release_version}-NOTES.md")
+    notes_body = notes_file.read_bytes().decode("utf-8")
     releases = gh_rows(f"repos/{args.repository}/releases?per_page=100")
     matching = [row for row in releases if row.get("tag_name") == tag]
     if len(matching) > 1:
@@ -1043,7 +1055,7 @@ def verify_release_assets(args: argparse.Namespace, data: dict, candidate: Path)
     identifier = validate_release_assets(
         release=release, assets=assets, expected=expected, tag=tag,
         source_sha=args.source_sha, prerelease=channel != "stable",
-        complete=args.phase == "after-upload", release_id=args.release_id, published=published,
+        complete=args.phase == "after-upload", notes_body=notes_body, release_id=args.release_id, published=published,
     )
     if channel == "stable" or published:
         require_published_tag(args.repository, tag, args.source_sha)
@@ -1054,7 +1066,7 @@ def verify_release_assets(args: argparse.Namespace, data: dict, candidate: Path)
                 stream.write(f"prerelease={str(channel != 'stable').lower()}\n")
                 if published:
                     stream.write(f"published_release_id={identifier}\n")
-                elif identifier is not None and len(assets) == len(expected):
+                elif release is not None and len(assets) == len(expected) and release.get("body") == notes_body:
                     stream.write(f"complete_draft_id={identifier}\n")
             else:
                 make_latest = channel == "stable" and stable_release_is_newest(args.release_version, releases)

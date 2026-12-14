@@ -418,7 +418,7 @@ class TestWorkflowJobTimeouts(unittest.TestCase):
 
         errors = CHECKER.check_workflow_job_timeouts(incomplete)
 
-        self.assertEqual(len(errors), 48)
+        self.assertEqual(len(errors), 49)
         self.assertTrue(any("ci.yml job build-test" in error for error in errors))
         self.assertTrue(any("release.yml job publish-native" in error for error in errors))
 
@@ -657,10 +657,16 @@ class TestReleaseImagePromotion(unittest.TestCase):
 
     def test_rejects_image_publication_before_complete_candidate_validation(self) -> None:
         workflow = (CHECKER.ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
-        workflow = workflow.replace("needs: [prepare, image-candidate, assemble-candidate, seal-distributions]",
+        workflow = workflow.replace("needs: [prepare, image-candidate, assemble-candidate, seal-distributions, verify-publication-release]",
                                     "needs: [prepare, image-candidate]", 1)
         errors = CHECKER.check_release_image_promotion(workflow)
         self.assertTrue(any("complete-candidate-before-image-publication" in error for error in errors))
+
+    def test_rejects_image_publication_after_failed_release_readback(self) -> None:
+        workflow = (CHECKER.ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
+        workflow = workflow.replace(" && needs.verify-publication-release.result == 'success'", "", 1)
+        errors = CHECKER.check_release_image_promotion(workflow)
+        self.assertTrue(any("successful GitHub release readback" in error for error in errors))
 
     def test_rejects_rebuilding_the_image_for_publication(self) -> None:
         workflow = f"""

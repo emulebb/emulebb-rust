@@ -2566,13 +2566,71 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
+  verify-publication-release:
+    name: Verify GitHub release state before registry publication
+    needs: [prepare, assemble-candidate, seal-distributions]
+    if: >-
+      ${{ !cancelled() && needs.prepare.outputs.publish == 'true' &&
+          needs.prepare.result == 'success' && needs.assemble-candidate.result == 'success' &&
+          ((needs.prepare.outputs.distributions == 'true' && needs.seal-distributions.result == 'success') ||
+           (needs.prepare.outputs.distributions == 'false' && needs.seal-distributions.result == 'skipped')) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    permissions:
+      # The release-list API only includes drafts for callers with push access.
+      contents: write
+      actions: read
+    env:
+      RELEASE_VERSION: ${{ needs.prepare.outputs.release_version }}
+      EMULEBB_ANDROID_VERSION_CODE: ${{ needs.prepare.outputs.apk_version_code }}
+      EMULEBB_SOURCE_REVISION: ${{ needs.prepare.outputs.source_sha }}
+    steps:
+      - name: Checkout trusted publication helpers
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: emulebb-rust
+          persist-credentials: false
+      - name: Checkout pinned public candidate verifier
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: emulebb/emulebb-build
+          ref: ${{ env.EMULEBB_RELEASE_VALIDATOR_REF }}
+          path: emulebb-build
+          persist-credentials: false
+      - *release-producer-checkout
+      - name: Checkout independently pinned APK evidence reader
+        if: ${{ needs.prepare.outputs.android == 'true' }}
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: emulebb/emulebb-build-tests
+          ref: ${{ env.EMULEBB_APK_BUILD_TESTS_REF }}
+          path: emulebb-apk-tests
+          persist-credentials: false
+      - *candidate-python
+      - *candidate-python-deps
+      - name: Download the final public candidate
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: emulebb-rust-release-candidate
+          path: ${{ runner.temp }}/emulebb-rust-out/release/rust-v${{ env.RELEASE_VERSION }}
+      - name: Verify source eligibility and existing release bytes
+        env:
+          RELEASE_DIR: ${{ runner.temp }}/emulebb-rust-out/release/rust-v${{ env.RELEASE_VERSION }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ASSEMBLED_CANDIDATE_SHA: ${{ (needs.prepare.outputs.distributions == 'false' && needs.assemble-candidate.outputs.candidate_sha256) || needs.seal-distributions.outputs.candidate_sha256 }}
+        run: >-
+          python -B emulebb-rust/tools/release_publish.py release-assets
+          --release-dir "$RELEASE_DIR" --build-repo emulebb-build --producer-build-repo emulebb-native-build --apk-harness-repo emulebb-apk-tests
+          --verified-candidate-sha256 "$ASSEMBLED_CANDIDATE_SHA" --phase before-upload
+
   publish-image:
     name: Publish both verified container variants
-    needs: [prepare, image-candidate, assemble-candidate, seal-distributions]
+    needs: [prepare, image-candidate, assemble-candidate, seal-distributions, verify-publication-release]
     if: >-
       ${{ !cancelled() && needs.prepare.outputs.publish == 'true' &&
           needs.prepare.result == 'success' && needs.image-candidate.result == 'success' &&
-          needs.assemble-candidate.result == 'success' &&
+          needs.assemble-candidate.result == 'success' && needs.verify-publication-release.result == 'success' &&
           ((needs.prepare.outputs.distributions == 'true' && needs.seal-distributions.result == 'success') ||
            (needs.prepare.outputs.distributions == 'false' && needs.seal-distributions.result == 'skipped')) }}
     runs-on: ubuntu-24.04
