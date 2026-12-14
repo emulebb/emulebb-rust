@@ -405,6 +405,27 @@ class TestReleaseDocuments(unittest.TestCase):
         self.assertIn("For profiles older than schema `147`, start with a fresh profile", notes)
         self.assertNotIn("incompatible with the previous build", notes)
 
+    def test_large_stable_history_keeps_the_page_compact_and_retains_every_commit(self):
+        source, baseline = "a" * 40, "b" * 40
+        history = "\n".join(f"{index:040x}\tfix: keep transfer {index} after an upgrade" for index in range(1, 1501))
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "documents"
+            responses = [source, history, "pub const SCHEMA_VERSION: i64 = 150;", "pub const SCHEMA_VERSION: i64 = 147;"]
+            with (mock.patch.object(NIGHTLY, "release_notes_baseline", return_value=("rust-v0.1.0-beta.2", baseline)),
+                  mock.patch.object(NIGHTLY, "minimum_upgrade_schema_at_ref", return_value=147),
+                  mock.patch.object(NIGHTLY, "git_output", side_effect=responses)):
+                NIGHTLY.write_release_documents(version="0.1.0", channel="stable", source_sha=source,
+                                                source_root=Path("candidate"), previous_ref="", output_dir=output)
+            notes = (output / "RELEASE-0.1.0-NOTES.md").read_text(encoding="utf-8")
+            changelog = (output / "RELEASE-0.1.0-CHANGELOG.md").read_text(encoding="utf-8")
+        self.assertEqual(notes.count("- Keep transfer "), 12)
+        self.assertIn("Latest 12 of 1500 changes.", notes)
+        self.assertIn("Keep transfer 1500 after an upgrade", notes)
+        self.assertIn("releases/download/rust-v0.1.0/RELEASE-0.1.0-CHANGELOG.md", notes)
+        self.assertNotIn("Keep transfer 1 after an upgrade", notes)
+        self.assertEqual(changelog.count("Keep transfer "), 1500)
+        self.assertIn("Keep transfer 1 after an upgrade", changelog)
+
     def test_nightly_cannot_silently_pick_a_different_baseline(self):
         with mock.patch.object(NIGHTLY, "git_output", return_value="a" * 40):
             with self.assertRaisesRegex(RuntimeError, "selected previous release ref"):

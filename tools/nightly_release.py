@@ -21,6 +21,7 @@ from typing import Sequence
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_REPOSITORY = "emulebb/emulebb-rust"
 SCHEDULED_CHECK_WAIT_SECONDS = 25 * 60
+STABLE_NOTES_ENTRIES_PER_CATEGORY = 12
 VERSION_NUMBER = r"(?:0|[1-9][0-9]*)"
 NUMBERED_VERSION = rf"{VERSION_NUMBER}\.{VERSION_NUMBER}\.{VERSION_NUMBER}"
 NUMBERED_VERSION_RE = re.compile(NUMBERED_VERSION)
@@ -531,11 +532,17 @@ def render_notes(
         if not entries:
             continue
         lines.extend((f"## {category}", ""))
+        if channel == "stable" and len(entries) > STABLE_NOTES_ENTRIES_PER_CATEGORY:
+            lines.extend((f"Latest {STABLE_NOTES_ENTRIES_PER_CATEGORY} of {len(entries)} changes.", ""))
+            entries = entries[-STABLE_NOTES_ENTRIES_PER_CATEGORY:]
         for change in entries:
             lines.append(
                 f"- {change.subject} ([`{change.sha[:8]}`](https://github.com/{repository}/commit/{change.sha}))"
             )
         lines.append("")
+    if channel == "stable":
+        changelog = f"https://github.com/{repository}/releases/download/rust-v{version}/RELEASE-{version}-CHANGELOG.md"
+        lines.extend((f"[Download the full commit changelog]({changelog})", ""))
     compare_url = f"https://github.com/{repository}/compare/{previous_sha or previous_ref}...{source_sha}"
     lines.extend((f"[Full source comparison]({compare_url})", ""))
     return "\n".join(lines)

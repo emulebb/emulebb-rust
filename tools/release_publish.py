@@ -28,6 +28,7 @@ from urllib.parse import quote
 sys.dont_write_bytecode = True
 
 ROOT = Path(__file__).resolve().parents[1]
+GITHUB_RELEASE_BODY_CHAR_LIMIT = 125_000
 OCI_DIGEST_RE = re.compile(r"sha256:[0-9a-f]{64}")
 COMMIT_SHA_RE = re.compile(r"[0-9a-f]{40}")
 SHA256_RE = re.compile(r"[0-9a-f]{64}")
@@ -796,6 +797,10 @@ def _finalize_release_candidate(owner, *, release_dir: Path, context, archives_d
     if not separator:
         raise RuntimeError("Release notes require the preflighted section structure")
     guidance = release_download_guidance(data, owner.package_layout(context), candidate.name)
+    rendered = f"{introduction.rstrip()}\n\n{guidance}\n\n## {remainder}"
+    if len(rendered) > GITHUB_RELEASE_BODY_CHAR_LIMIT:
+        raise RuntimeError(f"Rendered release notes contain {len(rendered)} characters, exceeding GitHub's "
+                           f"release body limit of {GITHUB_RELEASE_BODY_CHAR_LIMIT}")
     # WHY: notes become public candidate bytes. Verify original assembly first,
     # then refresh their checksums before the final candidate revalidates them.
     members = tuple(release_dir / name for name in sorted(
@@ -809,7 +814,7 @@ def _finalize_release_candidate(owner, *, release_dir: Path, context, archives_d
         for path in (notes, sums):
             shutil.copyfile(path, staging / path.name)
         staged_notes = staging / "updated-notes"
-        staged_notes.write_text(f"{introduction.rstrip()}\n\n{guidance}\n\n## {remainder}", encoding="utf-8", newline="\n")
+        staged_notes.write_text(rendered, encoding="utf-8", newline="\n")
         # WHY: cancellation can arrive just after a successful rename, so its
         # backed-up destination must already belong to rollback before mutation.
         replaced.append(notes)
