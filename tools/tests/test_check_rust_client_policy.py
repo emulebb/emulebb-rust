@@ -786,6 +786,18 @@ class TestReleaseImageSecurity(unittest.TestCase):
         self.assertEqual(len(errors), 1)
         self.assertIn("full commit SHA", errors[0])
 
+    def test_rejects_different_oci_and_native_package_builder_revisions(self) -> None:
+        workflow = (CHECKER.ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
+        workflow, count = re.subn(
+            r"(?m)^  EMULEBB_OCI_BUILD_REF: [0-9a-f]{40}$",
+            "  EMULEBB_OCI_BUILD_REF: " + "a" * 40,
+            workflow,
+        )
+        self.assertEqual(count, 1)
+        errors = CHECKER.check_release_image_security(workflow)
+        self.assertEqual(len(errors), 1)
+        self.assertIn("same Builder revision for OCI and native packages", errors[0])
+
     def test_native_proof_cannot_enable_cpu_emulation(self) -> None:
         workflow = (CHECKER.ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
         before, body = workflow.split("  image-native-validation:\n", 1)

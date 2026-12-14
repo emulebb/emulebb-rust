@@ -1629,9 +1629,12 @@ def check_release_image_security(
                   for fragment, description in required.items() if fragment not in native)
     if "setup-qemu-action" in native:
         errors.append(".github/workflows/release.yml image-native-validation must not install CPU emulation")
-    build_ref = re.search(r"(?m)^  EMULEBB_OCI_BUILD_REF:\s*([^\s]+)\s*$", text)
-    if build_ref is None or not action_ref_is_immutable(build_ref.group(1)):
+    oci_ref = re.search(r"(?m)^  EMULEBB_OCI_BUILD_REF:\s*([^\s]+)\s*$", text)
+    package_ref = re.search(r"(?m)^  EMULEBB_BUILD_REF:\s*([^\s]+)\s*$", text)
+    if oci_ref is None or not action_ref_is_immutable(oci_ref.group(1)):
         errors.append(".github/workflows/release.yml must pin the image security owner by full commit SHA")
+    elif package_ref is None or package_ref.group(1) != oci_ref.group(1):
+        errors.append(".github/workflows/release.yml must use the same Builder revision for OCI and native packages")
     musl = job_body("musl-package")
     for fragment, description in {
         "architecture: amd64, slug: linux-x64-musl, runner: ubuntu-24.04}": "native AMD64 musl producer",
