@@ -21,7 +21,7 @@ from typing import Sequence
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_REPOSITORY = "emulebb/emulebb-rust"
 SCHEDULED_CHECK_WAIT_SECONDS = 25 * 60
-STABLE_NOTES_ENTRIES_PER_CATEGORY = 12
+RELEASE_NOTES_ENTRIES_PER_CATEGORY = 12
 VERSION_NUMBER = r"(?:0|[1-9][0-9]*)"
 NUMBERED_VERSION = rf"{VERSION_NUMBER}\.{VERSION_NUMBER}\.{VERSION_NUMBER}"
 NUMBERED_VERSION_RE = re.compile(NUMBERED_VERSION)
@@ -532,9 +532,9 @@ def render_notes(
         if not entries:
             continue
         lines.extend((f"## {category}", ""))
-        if channel == "stable" and len(entries) > STABLE_NOTES_ENTRIES_PER_CATEGORY:
-            lines.extend((f"Latest {STABLE_NOTES_ENTRIES_PER_CATEGORY} of {len(entries)} changes.", ""))
-            entries = entries[-STABLE_NOTES_ENTRIES_PER_CATEGORY:]
+        if len(entries) > RELEASE_NOTES_ENTRIES_PER_CATEGORY:
+            lines.extend((f"Latest {RELEASE_NOTES_ENTRIES_PER_CATEGORY} of {len(entries)} changes.", ""))
+            entries = entries[-RELEASE_NOTES_ENTRIES_PER_CATEGORY:]
         for change in entries:
             lines.append(
                 f"- {change.subject} ([`{change.sha[:8]}`](https://github.com/{repository}/commit/{change.sha}))"
