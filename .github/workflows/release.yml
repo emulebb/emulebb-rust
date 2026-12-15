@@ -388,7 +388,7 @@ jobs:
           "$MEDIA_RUN_ID" "$MEDIA_ARTIFACT_ID" "$MEDIA_ARTIFACT_DIGEST"
           --loongarch-selectors "$ISO_SHA256" "$CHECKSUMS_SHA256"
       - name: Install pinned release preflight dependencies
-        run: python -m pip install -r tools/requirements-ci.txt click==8.4.1 pydantic==2.14.3
+        run: python -m pip install -r tools/requirements-ci.txt click==8.4.1 pydantic==2.14.3 pytest==9.1.1
       - name: Check Rust release policy before packaging fan-out
         run: python tools/check_rust_client_policy.py
       - name: Checkout the prepared image Builder authority

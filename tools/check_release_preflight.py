@@ -14,6 +14,7 @@ import subprocess
 import sys
 import tempfile
 
+from check_rust_client_policy import WINDOWS_PROFILE_IMPORT_TEST
 from release_publish import ROOT, SEMVER_RE, SHA256_RE, checked_checkout, workspace_version
 
 
@@ -85,6 +86,16 @@ with TemporaryDirectory() as directory:
     environment["EMULEBB_REST_OPENAPI_CONTRACT_PATH"] = str(contract)
     subprocess.run([sys.executable, "-I", "-B", "-c", script, str(harness), str(source)],
                    check=True, env=environment, timeout=60)
+
+
+def check_windows_profile_import_collection(harness: Path, contract: Path) -> None:
+    """Collect the exact Windows profile tests before building any packages."""
+    environment = {key: value for key, value in os.environ.items() if key not in {"GH_TOKEN", "GITHUB_TOKEN"}}
+    environment["EMULEBB_REST_OPENAPI_CONTRACT_PATH"] = str(contract)
+    subprocess.run([
+        sys.executable, "-I", "-B", "-m", "pytest", "-p", "no:cacheprovider", "--collect-only", "-m", "native",
+        WINDOWS_PROFILE_IMPORT_TEST,
+    ], cwd=harness, check=True, env=environment)
 
 
 def builder_module(builder: Path, name: str):
@@ -294,6 +305,8 @@ def main() -> None:
     shell_schema = check_android_shell_schema(shell_builder, validator)
     contract, openapi_sha256 = check_openapi_digest(source, tooling)
     check_openapi_routes(source, harness, contract)
+    if args.channel == "stable":
+        check_windows_profile_import_collection(harness, contract)
     check_apk_peer_profile(source, apk_harness, contract)
     attestation = check_prepared_builder(builder, args.builder_sha, args.prepared_image)
     print(json.dumps({

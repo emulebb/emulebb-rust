@@ -18,6 +18,9 @@ POLICY_PATH = ROOT / "policy" / "rust-client.toml"
 OMISSIONS_PATH = ROOT / "policy" / "rust-client-omissions.toml"
 OMISSIONS_HISTORY_PATH = ROOT / "policy" / "rust-client-omissions-history.toml"
 TOOLCHAIN_PATH = ROOT / "rust-toolchain.toml"
+WINDOWS_PROFILE_IMPORT_TEST = (
+    "tests/python/test_profile_import_job.py::test_operator_import_reuses_shareddir_hashes_with_existing_profile"
+)
 OMISSION_DISPOSITIONS = {
     "protocol_defer",
     "protocol_drop_approved",
@@ -107,7 +110,7 @@ def main() -> int:
     errors.extend(check_container_health_contract())
     errors.extend(check_lint_suppressions())
     errors.extend(check_release_output_paths())
-    errors.extend(check_stable_windows_import_contract())
+    errors.extend(check_hosted_package_smoke_inputs())
     errors.extend(check_release_android_packages())
     errors.extend(check_ipv4_only(policy))
     errors.extend(check_p2p_bind_fail_closed_boundaries())
@@ -2172,16 +2175,56 @@ def check_release_output_paths(workflow_text: str | None = None) -> list[str]:
     return errors
 
 
-def check_stable_windows_import_contract(workflow_text: str | None = None) -> list[str]:
-    """Require the standalone Windows collector to use the pinned OpenAPI contract."""
+def check_hosted_package_smoke_inputs(workflow_text: str | None = None) -> list[str]:
+    """Check the actual consumers, after expanding shared release steps."""
     workflow = ROOT / ".github/workflows/release.yml"
     text = workflow.read_text(encoding="utf-8") if workflow_text is None else workflow_text
-    steps = yaml.safe_load(text)["jobs"].get("native-package-smoke", {}).get("steps", [])
-    imports = [step for step in steps if "test_operator_import_reuses_shareddir_hashes_with_existing_profile" in step.get("run", "")]
+    workflow_data = yaml.safe_load(text)
+    jobs = workflow_data["jobs"]
+    package_smoke = ".ci/emulebb-build-tests/scripts/smoke-rust-release-package.py"
     contract = "${{ github.workspace }}/.ci/emulebb-tooling/docs/products/emulebb-rust/api/REST-API-OPENAPI.yaml"
-    if len(imports) != 1 or imports[0].get("env", {}).get("EMULEBB_REST_OPENAPI_CONTRACT_PATH") != contract:
-        return [".github/workflows/release.yml Stable Windows profile imports must use the pinned OpenAPI contract"]
-    return []
+    checkout_pins = {
+        "emulebb/emulebb-build-tests": (".ci/emulebb-build-tests", "${{ env.EMULEBB_BUILD_TESTS_REF }}"),
+        "emulebb/emulebb-tooling": (".ci/emulebb-tooling", "${{ env.EMULEBB_TOOLING_REF }}"),
+    }
+    errors = []
+    for job_name in ("native-package-smoke", "optional-macos-smoke", "linux-profile-upgrade"):
+        job = jobs.get(job_name, {})
+        steps = job.get("steps", [])
+        consumers = [(index, step) for index, step in enumerate(steps)
+                     if any(command in step.get("run", "") for command in (package_smoke, WINDOWS_PROFILE_IMPORT_TEST))]
+        if not any(package_smoke in step["run"] for _, step in consumers):
+            errors.append(f"release.yml {job_name} must run the pinned package smoke script")
+        if job_name == "native-package-smoke" and not any(WINDOWS_PROFILE_IMPORT_TEST in step["run"] for _, step in consumers):
+            errors.append(f"release.yml {job_name} must run the Stable Windows profile imports")
+        if consumers:
+            for repository, (path, ref) in checkout_pins.items():
+                checkouts = [(index, step) for index, step in enumerate(steps)
+                             if step.get("uses", "").startswith("actions/checkout@")
+                             and step.get("with", {}).get("path") == path]
+                if len(checkouts) != 1:
+                    errors.append(f"release.yml {job_name} must check out pinned {repository} exactly once")
+                    continue
+                checkout_index, checkout = checkouts[0]
+                checkout_inputs = checkout["with"]
+                if (checkout_index >= consumers[0][0] or checkout.get("if") or checkout.get("continue-on-error")
+                        or checkout_inputs.get("repository") != repository or checkout_inputs.get("ref") != ref
+                        or checkout_inputs.get("persist-credentials") is not False):
+                    errors.append(f"release.yml {job_name} must check out pinned {repository} before package smoke")
+        defaults = {**workflow_data.get("defaults", {}).get("run", {}), **job.get("defaults", {}).get("run", {})}
+        for _, step in consumers:
+            label = f"release.yml {job_name} step {step.get('name', 'package smoke')}"
+            environment = {**job.get("env", {}), **step.get("env", {})}
+            if environment.get("EMULEBB_REST_OPENAPI_CONTRACT_PATH") != contract:
+                errors.append(f"{label} must use the pinned OpenAPI contract")
+            directory = step.get("working-directory", defaults.get("working-directory", "."))
+            permitted = ({".ci/emulebb-build-tests"} if WINDOWS_PROFILE_IMPORT_TEST in step["run"]
+                         else {".", "${{ github.workspace }}"})
+            if directory not in permitted:
+                errors.append(f"{label} must run from the directory that resolves its pinned Harness command")
+            if step.get("continue-on-error") or job.get("continue-on-error"):
+                errors.append(f"{label} must fail the release job when qualification fails")
+    return errors
 
 
 def maintainability_advisories(
