@@ -107,6 +107,7 @@ def main() -> int:
     errors.extend(check_container_health_contract())
     errors.extend(check_lint_suppressions())
     errors.extend(check_release_output_paths())
+    errors.extend(check_stable_windows_import_contract())
     errors.extend(check_release_android_packages())
     errors.extend(check_ipv4_only(policy))
     errors.extend(check_p2p_bind_fail_closed_boundaries())
@@ -2169,6 +2170,18 @@ def check_release_output_paths(workflow_text: str | None = None) -> list[str]:
             "after the selectable candidate checkout"
         )
     return errors
+
+
+def check_stable_windows_import_contract(workflow_text: str | None = None) -> list[str]:
+    """Require the standalone Windows collector to use the pinned OpenAPI contract."""
+    workflow = ROOT / ".github/workflows/release.yml"
+    text = workflow.read_text(encoding="utf-8") if workflow_text is None else workflow_text
+    steps = yaml.safe_load(text)["jobs"].get("native-package-smoke", {}).get("steps", [])
+    imports = [step for step in steps if "test_operator_import_reuses_shareddir_hashes_with_existing_profile" in step.get("run", "")]
+    contract = "${{ github.workspace }}/.ci/emulebb-tooling/docs/products/emulebb-rust/api/REST-API-OPENAPI.yaml"
+    if len(imports) != 1 or imports[0].get("env", {}).get("EMULEBB_REST_OPENAPI_CONTRACT_PATH") != contract:
+        return [".github/workflows/release.yml Stable Windows profile imports must use the pinned OpenAPI contract"]
+    return []
 
 
 def maintainability_advisories(

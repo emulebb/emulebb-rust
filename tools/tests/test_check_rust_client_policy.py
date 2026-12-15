@@ -966,6 +966,18 @@ class TestReleaseOutputPaths(unittest.TestCase):
     def test_current_workflow_keeps_release_outputs_external(self) -> None:
         self.assertEqual(CHECKER.check_release_output_paths(), [])
 
+    def test_requires_pinned_openapi_for_hosted_stable_windows_imports(self) -> None:
+        workflow = (CHECKER.ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
+        self.assertEqual(CHECKER.check_stable_windows_import_contract(workflow), [])
+        prefix, proof = workflow.split("      - name: Verify stock and MFC profile imports with the same Windows ZIP\n")
+        missing_contract = prefix + "      - name: Verify stock and MFC profile imports with the same Windows ZIP\n" + proof.replace(
+            "          EMULEBB_REST_OPENAPI_CONTRACT_PATH: ${{ github.workspace }}/.ci/emulebb-tooling/docs/products/emulebb-rust/api/REST-API-OPENAPI.yaml\n",
+            "",
+            1,
+        )
+        self.assertTrue(any("Stable Windows profile imports must use the pinned OpenAPI contract" in error
+                            for error in CHECKER.check_stable_windows_import_contract(missing_contract)))
+
     def test_accepts_external_release_paths(self) -> None:
         workflow = """
 EMULEBB_WORKSPACE_ROOT: ${{ github.workspace }}
