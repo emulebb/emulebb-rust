@@ -1408,6 +1408,7 @@ def check_release_input_preflight(workflow_text: str | None = None) -> list[str]
     commands = [step.get("run", "") for step in steps]
     preflight = next((step for step in steps if "tools/check_release_preflight.py" in step.get("run", "")), {})
     media = [step for step in steps if "tools/check_release_access.py" in step.get("run", "")]
+    fixtures = [step for step in steps if "tools/nightly_release.py verify-profile-upgrade-fixtures" in step.get("run", "")]
     documents = [step for step in steps if step.get("name") == "Download the release documents for page preflight"]
     appstream = [step for step in steps if step.get("name") == "Provide the AppStream validator for Stable preflight"]
     docs_condition = "!inputs.android_api28_candidate && needs.prepare.outputs.branch_diagnostic != 'true'"
@@ -1421,6 +1422,16 @@ def check_release_input_preflight(workflow_text: str | None = None) -> list[str]
             or "sudo apt-get \"${apt_sources[@]}\" install -y --no-install-recommends appstream" not in appstream[0].get("run", "")
             or preflight not in steps or steps.index(appstream[0]) >= steps.index(preflight)):
         errors.append("Stable release input preflight must prepare the AppStream validator before packaging")
+    if (len(fixtures) != 1 or fixtures[0].get("if") != "${{ env.RELEASE_CHANNEL == 'stable' }}"
+            or not any(step.get("with", {}).get("path") == ".ci/emulebb-apk-builder"
+                       for step in steps[:steps.index(fixtures[0])])
+            or fixtures[0].get("env") != {
+                "GH_TOKEN": "${{ secrets.GITHUB_TOKEN }}",
+                "APK_BUILD_REF": "${{ needs.prepare.outputs.apk_build_ref }}",
+            } or " ".join(fixtures[0].get("run", "").split()) !=
+            'python -B tools/nightly_release.py verify-profile-upgrade-fixtures '
+            '--builder-repo .ci/emulebb-apk-builder --builder-sha "$APK_BUILD_REF"'):
+        errors.append("Stable must verify the published upgrade fixtures against the exact APK Builder before packaging")
     if (len(media) != 1 or media[0].get("if") != "${{ needs.prepare.outputs.loongarch_media_artifact_id != '' }}"
             or media[0].get("env") != {
                 "GH_TOKEN": "${{ secrets.EMULEBB_LOONGARCH_MEDIA_READ_TOKEN || github.token }}",
@@ -1436,10 +1447,12 @@ def check_release_input_preflight(workflow_text: str | None = None) -> list[str]
         errors.append("Release media access preflight must use the exact retained artifact and read secret")
     sequence = (
         "tools/check_release_access.py", "pip install -r tools/requirements-ci.txt", "tools/check_rust_client_policy.py",
+        "tools/nightly_release.py verify-profile-upgrade-fixtures",
         "tools/check_release_preflight.py", "tools/nightly_release.py verify-source",
     )
     actual = [marker for command in commands for marker in sequence if marker in command]
-    if (actual != list(sequence) or any("continue-on-error" in step or ("if" in step and step not in media + documents + appstream)
+    conditional_steps = media + documents + appstream + fixtures
+    if (actual != list(sequence) or any("continue-on-error" in step or ("if" in step and step not in conditional_steps)
                                        for step in steps)
             or any(fragment not in preflight.get("run", "") for fragment in (
                 '--source-sha "$EXPECTED_SOURCE_SHA"', '--builder-repo .ci/emulebb-build --builder-sha "$EMULEBB_BUILD_REF"',

@@ -420,6 +420,14 @@ jobs:
           ref: ${{ env.EMULEBB_APK_BUILD_REF }}
           path: .ci/emulebb-apk-builder
           persist-credentials: false
+      - name: Verify published upgrade fixtures before packaging
+        if: ${{ env.RELEASE_CHANNEL == 'stable' }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          APK_BUILD_REF: ${{ needs.prepare.outputs.apk_build_ref }}
+        run: >-
+          python -B tools/nightly_release.py verify-profile-upgrade-fixtures
+          --builder-repo .ci/emulebb-apk-builder --builder-sha "$APK_BUILD_REF"
       - name: Checkout the signed APK Harness
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
