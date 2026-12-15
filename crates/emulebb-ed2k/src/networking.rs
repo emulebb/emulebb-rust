@@ -194,11 +194,16 @@ pub fn detect_interfaces() -> Result<Vec<NetworkInterface>> {
     let mut interfaces = by_adapter.into_values().collect::<Vec<_>>();
     interfaces.sort_by(|left, right| left.name.cmp(&right.name));
     #[cfg(target_os = "android")]
-    {
-        let routes = android_route_hint_interfaces(&interfaces, android_route_source);
-        for interface in &mut interfaces {
-            interface.has_default_route = routes.contains(&interface.name);
+    match android_route_hint_interface(&interfaces, android_route_source) {
+        Ok((owner, source)) => {
+            if source.is_link_local() {
+                log_android_route_observation("link_local_source", [("selected", "none"); 2]);
+            }
+            for interface in &mut interfaces {
+                interface.has_default_route = interface.name == owner;
+            }
         }
+        Err(failure) => failure.log(),
     }
     Ok(interfaces)
 }
@@ -514,38 +519,132 @@ fn parse_bsd_default_route_interface(route: &str) -> HashSet<String> {
 }
 
 #[cfg(target_os = "android")]
-fn android_route_source(destination: SocketAddrV4) -> std::io::Result<Ipv4Addr> {
+fn android_route_source(destination: SocketAddrV4) -> Result<Ipv4Addr, AndroidRouteProbeError> {
+    use AndroidRouteProbeError::*;
     // WHY: Android restricts route-table access. UDP connect selects the native
     // per-UID kernel route without sending a datagram, DNS query or handshake.
-    let socket = std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))?;
-    socket.connect(destination)?;
-    if let std::net::IpAddr::V4(source) = socket.local_addr()?.ip() {
+    let socket = std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))
+        .map_err(|error| Bind(error.kind()))?;
+    socket
+        .connect(destination)
+        .map_err(|error| Connect(error.kind()))?;
+    if let std::net::IpAddr::V4(source) = socket
+        .local_addr()
+        .map_err(|error| LocalAddress(error.kind()))?
+        .ip()
+    {
         Ok(source)
     } else {
-        Err(std::io::Error::other("route source is not IPv4"))
+        Err(NonIpv4)
     }
 }
 
 #[cfg(any(target_os = "android", test))]
-fn android_route_hint_interfaces(
+#[derive(Debug, PartialEq, Eq)]
+enum AndroidRouteProbeError {
+    Bind(std::io::ErrorKind),
+    Connect(std::io::ErrorKind),
+    LocalAddress(std::io::ErrorKind),
+    NonIpv4,
+}
+
+#[cfg(any(target_os = "android", test))]
+impl AndroidRouteProbeError {
+    fn summary(&self) -> (&'static str, &'static str) {
+        use std::io::ErrorKind;
+        let (stage, kind) = match *self {
+            Self::Bind(kind) => ("bind", kind),
+            Self::Connect(kind) => ("connect", kind),
+            Self::LocalAddress(kind) => ("local_address", kind),
+            Self::NonIpv4 => return ("local_address", "non_ipv4"),
+        };
+        let kind = match kind {
+            ErrorKind::PermissionDenied => "permission_denied",
+            ErrorKind::NetworkUnreachable => "network_unreachable",
+            ErrorKind::HostUnreachable => "host_unreachable",
+            ErrorKind::AddrNotAvailable => "address_unavailable",
+            ErrorKind::AddrInUse => "address_in_use",
+            _ => "other",
+        };
+        (stage, kind)
+    }
+}
+
+#[cfg(any(target_os = "android", test))]
+#[derive(Debug, PartialEq, Eq)]
+enum AndroidRouteHintError {
+    Probe([Option<AndroidRouteProbeError>; 2]),
+    SourcesDiffer,
+    UnusableSource,
+    NoOwner,
+    MultipleOwners,
+}
+
+#[cfg(target_os = "android")]
+impl AndroidRouteHintError {
+    fn log(&self) {
+        let reason = match self {
+            Self::Probe(_) => "probe_failed",
+            Self::SourcesDiffer => "sources_differ",
+            Self::UnusableSource => "unusable_source",
+            Self::NoOwner => "no_owner",
+            Self::MultipleOwners => "multiple_owners",
+        };
+        let outcomes = match self {
+            Self::Probe(failures) => failures.each_ref().map(|error| {
+                error
+                    .as_ref()
+                    .map_or(("selected", "none"), AndroidRouteProbeError::summary)
+            }),
+            _ => [("selected", "none"); 2],
+        };
+        log_android_route_observation(reason, outcomes);
+    }
+}
+
+#[cfg(target_os = "android")]
+fn log_android_route_observation(
+    reason: &'static str,
+    [(first_stage, first_error), (second_stage, second_error)]: [(&'static str, &'static str); 2],
+) {
+    // Preserve only closed outcomes from the app's own socket operations.
+    tracing::warn!(
+        reason,
+        first_stage,
+        first_error,
+        second_stage,
+        second_error,
+        "Android IPv4 route hint observation"
+    );
+}
+
+#[cfg(any(target_os = "android", test))]
+fn android_route_hint_interface(
     interfaces: &[NetworkInterface],
-    mut lookup: impl FnMut(SocketAddrV4) -> std::io::Result<Ipv4Addr>,
-) -> HashSet<String> {
+    mut lookup: impl FnMut(SocketAddrV4) -> Result<Ipv4Addr, AndroidRouteProbeError>,
+) -> Result<(String, Ipv4Addr), AndroidRouteHintError> {
     // These global references are never contacted. Agreement is a conservative
     // route hint, not Internet reachability or VPN verification. Split routing,
     // unavailable routes and ambiguous inventory must retain explicit binding.
     let sources = [Ipv4Addr::new(1, 1, 1, 1), Ipv4Addr::new(8, 8, 8, 8)]
         .map(|reference| lookup(SocketAddrV4::new(reference, 9)));
-    let [Ok(source), Ok(other)] = sources else {
-        return HashSet::new();
+    let (source, other) = match sources {
+        [Ok(source), Ok(other)] => (source, other),
+        failures => {
+            return Err(AndroidRouteHintError::Probe(
+                failures.map(|outcome| outcome.err()),
+            ));
+        }
     };
-    if source != other
-        || source.is_unspecified()
+    if source != other {
+        return Err(AndroidRouteHintError::SourcesDiffer);
+    }
+    if source.is_unspecified()
         || source.is_loopback()
         || source.is_multicast()
         || source.is_broadcast()
     {
-        return HashSet::new();
+        return Err(AndroidRouteHintError::UnusableSource);
     }
     let mut owners = interfaces.iter().filter(|interface| {
         !interface.is_loopback
@@ -555,12 +654,12 @@ fn android_route_hint_interfaces(
             })
     });
     let Some(owner) = owners.next() else {
-        return HashSet::new();
+        return Err(AndroidRouteHintError::NoOwner);
     };
     if owners.next().is_some() {
-        return HashSet::new();
+        return Err(AndroidRouteHintError::MultipleOwners);
     }
-    [owner.name.clone()].into()
+    Ok((owner.name.clone(), source))
 }
 
 #[cfg(not(any(
@@ -579,14 +678,15 @@ fn platform_default_route_interfaces() -> HashSet<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{IfAddr, get_if_addrs};
     use super::{
-        InterfaceAddressFamily, InterfaceSelectionState, NetworkInterface, NetworkInterfaceAddress,
-        ResolvedInterfaceBindingReport, android_route_hint_interfaces,
+        AndroidRouteHintError, AndroidRouteProbeError, InterfaceAddressFamily,
+        InterfaceSelectionState, NetworkInterface, NetworkInterfaceAddress,
+        ResolvedInterfaceBindingReport, android_route_hint_interface,
         build_interface_binding_report, parse_bsd_default_route_interface,
         parse_linux_default_route_interfaces, recommend_interface, require_bind_if_index,
         resolve_bind_if_index, resolve_bind_ip,
     };
+    use super::{IfAddr, get_if_addrs};
     use std::net::{Ipv4Addr, SocketAddrV4};
 
     fn iface(name: &str, vpn: bool, default_route: bool, ip: &str) -> NetworkInterface {
@@ -645,11 +745,11 @@ mod tests {
             iface("wlan0", false, false, "192.0.2.15"),
         ];
         let mut queried = Vec::new();
-        let routes = android_route_hint_interfaces(&interfaces, |destination| {
+        let routes = android_route_hint_interface(&interfaces, |destination| {
             queried.push(destination);
             Ok(source)
         });
-        assert_eq!(routes, ["wlan0".to_string()].into());
+        assert_eq!(routes, Ok(("wlan0".to_owned(), source)));
         assert_eq!(
             queried,
             [
@@ -666,11 +766,14 @@ mod tests {
 
     #[test]
     fn android_route_hint_accepts_private_kernel_selected_sources() {
-        let interfaces = [iface("tun0", true, false, "10.10.10.2")];
-        assert_eq!(
-            android_route_hint_interfaces(&interfaces, |_| Ok(Ipv4Addr::new(10, 10, 10, 2))),
-            ["tun0".to_string()].into()
-        );
+        for source in [Ipv4Addr::new(10, 10, 10, 2), Ipv4Addr::new(169, 254, 1, 2)] {
+            // Link-local remains a hint. Daemon bind admission has its own filter.
+            let interfaces = [iface("tun0", true, false, &source.to_string())];
+            assert_eq!(
+                android_route_hint_interface(&interfaces, |_| Ok(source)),
+                Ok(("tun0".to_owned(), source))
+            );
+        }
     }
 
     #[test]
@@ -678,18 +781,49 @@ mod tests {
         let interfaces = [iface("wlan0", false, false, "192.0.2.15")];
         for failing_lookup in [0, 1] {
             let mut calls = 0;
-            let routes = android_route_hint_interfaces(&interfaces, |_| {
+            let routes = android_route_hint_interface(&interfaces, |_| {
                 let current = calls;
                 calls += 1;
                 if current == failing_lookup {
-                    Err(std::io::ErrorKind::NetworkUnreachable.into())
+                    Err(AndroidRouteProbeError::Connect(
+                        std::io::ErrorKind::NetworkUnreachable,
+                    ))
                 } else {
                     Ok(Ipv4Addr::new(192, 0, 2, 15))
                 }
             });
-            assert!(routes.is_empty());
+            let mut expected = [None, None];
+            expected[failing_lookup] = Some(AndroidRouteProbeError::Connect(
+                std::io::ErrorKind::NetworkUnreachable,
+            ));
+            assert_eq!(routes, Err(AndroidRouteHintError::Probe(expected)));
             assert_eq!(calls, 2);
         }
+    }
+
+    #[test]
+    fn android_route_probe_reports_only_closed_stage_and_error_codes() {
+        use std::io::{Error, ErrorKind};
+        let private = Error::new(
+            ErrorKind::PermissionDenied,
+            "private interface 192.0.2.1:9876",
+        );
+        assert_eq!(
+            AndroidRouteProbeError::Bind(private.kind()).summary(),
+            ("bind", "permission_denied")
+        );
+        assert_eq!(
+            AndroidRouteProbeError::Connect(ErrorKind::NetworkUnreachable).summary(),
+            ("connect", "network_unreachable")
+        );
+        assert_eq!(
+            AndroidRouteProbeError::LocalAddress(ErrorKind::Other).summary(),
+            ("local_address", "other")
+        );
+        assert_eq!(
+            AndroidRouteProbeError::NonIpv4.summary(),
+            ("local_address", "non_ipv4")
+        );
     }
 
     #[test]
@@ -698,15 +832,15 @@ mod tests {
             iface("wlan0", false, false, "192.0.2.15"),
             iface("tun0", true, false, "10.10.10.2"),
         ];
-        assert!(
-            android_route_hint_interfaces(&interfaces, |destination| {
+        assert_eq!(
+            android_route_hint_interface(&interfaces, |destination| {
                 Ok(if *destination.ip() == Ipv4Addr::new(1, 1, 1, 1) {
                     Ipv4Addr::new(192, 0, 2, 15)
                 } else {
                     Ipv4Addr::new(10, 10, 10, 2)
                 })
-            })
-            .is_empty()
+            }),
+            Err(AndroidRouteHintError::SourcesDiffer)
         );
     }
 
@@ -719,15 +853,21 @@ mod tests {
             Ipv4Addr::new(224, 0, 0, 1),
         ] {
             let interfaces = [iface("invalid", false, false, &source.to_string())];
-            assert!(android_route_hint_interfaces(&interfaces, |_| Ok(source)).is_empty());
+            assert_eq!(
+                android_route_hint_interface(&interfaces, |_| Ok(source)),
+                Err(AndroidRouteHintError::UnusableSource)
+            );
         }
         let source = Ipv4Addr::new(192, 0, 2, 15);
-        assert!(android_route_hint_interfaces(&[], |_| Ok(source)).is_empty());
-        assert!(
-            android_route_hint_interfaces(&[iface("wlan0", false, false, "192.0.2.16")], |_| Ok(
+        assert_eq!(
+            android_route_hint_interface(&[], |_| Ok(source)),
+            Err(AndroidRouteHintError::NoOwner)
+        );
+        assert_eq!(
+            android_route_hint_interface(&[iface("wlan0", false, false, "192.0.2.16")], |_| Ok(
                 source
-            ))
-            .is_empty()
+            )),
+            Err(AndroidRouteHintError::NoOwner)
         );
     }
 
@@ -738,10 +878,16 @@ mod tests {
             iface("wlan0", false, false, "192.0.2.15"),
             iface("tun0", true, false, "192.0.2.15"),
         ];
-        assert!(android_route_hint_interfaces(&interfaces, |_| Ok(source)).is_empty());
+        assert_eq!(
+            android_route_hint_interface(&interfaces, |_| Ok(source)),
+            Err(AndroidRouteHintError::MultipleOwners)
+        );
         let mut loopback = iface("lo", false, false, "192.0.2.15");
         loopback.is_loopback = true;
-        assert!(android_route_hint_interfaces(&[loopback], |_| Ok(source)).is_empty());
+        assert_eq!(
+            android_route_hint_interface(&[loopback], |_| Ok(source)),
+            Err(AndroidRouteHintError::NoOwner)
+        );
     }
 
     #[test]
@@ -753,10 +899,10 @@ mod tests {
         });
         let before = interface.clone();
         assert_eq!(
-            android_route_hint_interfaces(std::slice::from_ref(&interface), |_| {
+            android_route_hint_interface(std::slice::from_ref(&interface), |_| {
                 Ok(Ipv4Addr::new(192, 0, 2, 15))
             }),
-            ["wlan0".to_string()].into()
+            Ok(("wlan0".to_owned(), Ipv4Addr::new(192, 0, 2, 15)))
         );
         assert_eq!(interface, before);
     }
