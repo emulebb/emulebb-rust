@@ -21,6 +21,16 @@ TOOLCHAIN_PATH = ROOT / "rust-toolchain.toml"
 WINDOWS_PROFILE_IMPORT_TEST = (
     "tests/python/test_profile_import_job.py::test_operator_import_reuses_shareddir_hashes_with_existing_profile"
 )
+RELEASE_BUILDER_LAUNCHES = {
+    "optional-distributions": ("rust-distribution-qualification.yml", "builder_ref"),
+    "optional-nas": ("rust-nas-candidate.yml", "builder_ref"),
+    "optional-compose": ("rust-nas-candidate.yml", "builder_ref"),
+    "gluetun-controlled": ("rust-nas-candidate.yml", "builder_ref"),
+    "optional-scoop": ("release-scoop.yml", "builder_ref"),
+    "ibm-z-guest": ("rust-ibm-z-diagnostic.yml", "builder_sha"),
+    "loongarch-guest": ("rust-loongarch-install.yml", "builder_sha"),
+    "bsd-packages": ("rust-bsd-stable-candidates.yml", "builder_sha"),
+}
 OMISSION_DISPOSITIONS = {
     "protocol_defer",
     "protocol_drop_approved",
@@ -1343,9 +1353,22 @@ def check_release_input_preflight(workflow_text: str | None = None) -> list[str]
     """Keep deterministic input checks on the common, fail-closed producer edge."""
     workflow = ROOT / ".github/workflows/release.yml"
     text = workflow.read_text(encoding="utf-8") if workflow_text is None else workflow_text
-    jobs = (yaml.safe_load(text) or {}).get("jobs", {})
+    release = yaml.safe_load(text) or {}
+    jobs = release.get("jobs", {})
     gate = jobs.get("verify-source", {})
     errors = []
+    validator = release.get("env", {}).get("EMULEBB_RELEASE_VALIDATOR_REF", "")
+    builder_prefix = "emulebb/emulebb-build/.github/workflows/"
+    managed_launches = {name for name, job in jobs.items()
+                        if job.get("uses", "").startswith(builder_prefix)}
+    if managed_launches != RELEASE_BUILDER_LAUNCHES.keys():
+        errors.append("Release must declare the exact managed Builder workflow launches")
+    for name, (filename, argument) in RELEASE_BUILDER_LAUNCHES.items():
+        job = jobs.get(name, {})
+        if (not re.fullmatch(r"[0-9a-f]{40}", str(validator))
+                or job.get("uses") != f"{builder_prefix}{filename}@{validator}"
+                or job.get("with", {}).get(argument) != validator):
+            errors.append(f"{name} must launch and check out the pinned release validator revision")
     if (gate.get("needs") != "prepare" or gate.get("if") or gate.get("continue-on-error")
             or gate.get("permissions") != {"contents": "read", "actions": "read"}):
         errors.append("Release input preflight must be unconditional and read-only after release preparation")
@@ -1379,6 +1402,7 @@ def check_release_input_preflight(workflow_text: str | None = None) -> list[str]
                "path": path, "persist-credentials": False}
         for path, (repo, pin) in repositories.items()
     }
+    expected_checkouts[".ci/emulebb-release-validator"]["fetch-depth"] = 0
     if checkout_refs != expected_checkouts:
         errors.append("Release input preflight must check out the exact native and signed APK source roles")
     commands = [step.get("run", "") for step in steps]
@@ -1435,6 +1459,7 @@ def check_release_input_preflight(workflow_text: str | None = None) -> list[str]
                 "RELEASE_VERSION": "${{ needs.prepare.outputs.release_version }}",
                 "PLATFORM_PROFILE": "${{ needs.prepare.outputs.platform_profile }}",
                 "DISTRIBUTIONS": "${{ needs.prepare.outputs.distributions }}",
+                "PORT_MODE": "${{ needs.prepare.outputs.port_mode }}",
                 "RELEASE_DOCS": "${{ (" + docs_condition + ") && format('{0}/emulebb-rust-out/page-preflight', runner.temp) || '' }}",
             }):
         errors.append("Release input preflight must verify policy and pinned inputs before waiting for source checks")
