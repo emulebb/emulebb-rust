@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import ast
 import hashlib
 import json
 import re
@@ -837,6 +838,56 @@ def download_profile_upgrade_fixture(output: Path, platform: str = "windows-x64"
         download.replace(output)
 
 
+def verify_profile_upgrade_fixtures(builder: Path, builder_sha: str) -> dict[str, object]:
+    """Check the published upgrade fixture inventory without transferring package bytes."""
+    from release_publish import checked_checkout, gh_rows
+
+    builder = checked_checkout(builder, builder_sha, label="Android profile-upgrade Builder")
+    authority = builder / "emule_workspace/android_apk_qualification.py"
+    if authority.is_symlink() or not authority.is_file() or not authority.resolve().is_relative_to(builder):
+        raise RuntimeError("Android profile baseline pins must belong to the exact Builder checkout")
+    syntax = ast.parse(authority.read_bytes(), filename=str(authority))
+    assignments = [node.value for node in syntax.body if isinstance(node, ast.Assign)
+                   and any(isinstance(target, ast.Name) and target.id == "PROFILE_BASELINE" for target in node.targets)]
+    if len(assignments) != 1:
+        raise RuntimeError("Expected one immutable Android profile baseline in the pinned Builder")
+    baseline = ast.literal_eval(assignments[0])
+    tag = PROFILE_UPGRADE_NIGHTLY_TAG
+    tag_match = NIGHTLY_TAG_RE.fullmatch(tag)
+    if not isinstance(baseline, dict) or tag_match is None or baseline.get("version") != tag_match["version"]:
+        raise RuntimeError("Android and desktop profile upgrade fixtures must select the same published release")
+    source = baseline.get("sourceSha")
+    if not isinstance(source, str) or not re.fullmatch(r"[a-f0-9]{40}", source) or not source.startswith(tag_match["sha"]):
+        raise RuntimeError("Profile upgrade baseline requires the pinned source commit")
+    expected = dict(PROFILE_UPGRADE_FIXTURES.values())
+    expected["android-universal.apk"] = baseline.get("apkSha256")
+    expected["android-universal.apk.manifest.json"] = baseline.get("manifestSha256")
+    if any(not isinstance(digest, str) or not re.fullmatch(r"[a-f0-9]{64}", digest) for digest in expected.values()):
+        raise RuntimeError("Profile upgrade baseline requires pinned SHA-256 digests")
+
+    repository = f"repos/{DEFAULT_REPOSITORY}"
+    actual = run(("gh", "api", f"{repository}/commits/refs/tags/{tag}", "--jq", ".sha"), timeout=60).stdout.strip()
+    if actual != source:
+        raise RuntimeError("Published profile upgrade tag differs from its pinned source")
+    release = json.loads(run(("gh", "api", f"{repository}/releases/tags/{tag}"), timeout=60).stdout)
+    if (not isinstance(release, dict) or release.get("tag_name") != tag or release.get("draft") is not False
+            or release.get("prerelease") is not True or type(release.get("id")) is not int or release["id"] <= 0):
+        raise RuntimeError("Profile upgrade requires the exact published Nightly release")
+    assets = gh_rows(f"{repository}/releases/{release['id']}/assets?per_page=100")
+    verified = []
+    for suffix, digest in expected.items():
+        name = f"emulebb-{tag}-{suffix}"
+        matches = [row for row in assets if row.get("name") == name]
+        if len(matches) != 1:
+            raise RuntimeError(f"Missing or repeated published profile upgrade asset: {name}")
+        asset = matches[0]
+        if (asset.get("state") != "uploaded" or type(asset.get("size")) is not int or asset["size"] <= 0
+                or asset.get("digest") != f"sha256:{digest}"):
+            raise RuntimeError(f"Published profile upgrade asset metadata differs from its pin: {name}")
+        verified.append({"name": name, "sizeBytes": asset["size"], "sha256": digest})
+    return {"tag": tag, "sourceSha": source, "releaseId": release["id"], "builderSha": builder_sha, "assets": verified}
+
+
 def prune(repository: str, keep: int, *, dry_run: bool) -> list[str]:
     """Deletes old nightly releases and their matching tags after strict filtering."""
 
@@ -906,6 +957,10 @@ def build_parser() -> argparse.ArgumentParser:
     fixture_parser = subparsers.add_parser("profile-upgrade-fixture", help="Download a verified published upgrade fixture.")
     fixture_parser.add_argument("--output", type=Path, required=True)
     fixture_parser.add_argument("--platform", choices=PROFILE_UPGRADE_FIXTURES, default="windows-x64")
+    fixture_check = subparsers.add_parser("verify-profile-upgrade-fixtures",
+                                         help="Check the exact published Stable upgrade fixtures without downloading them.")
+    fixture_check.add_argument("--builder-repo", type=Path, required=True)
+    fixture_check.add_argument("--builder-sha", required=True)
 
     prune_parser = subparsers.add_parser("prune", help="Keep only the newest immutable nightly releases.")
     prune_parser.add_argument("--repository", default=DEFAULT_REPOSITORY)
@@ -969,6 +1024,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.command == "profile-upgrade-fixture":
         download_profile_upgrade_fixture(args.output, args.platform)
         print(args.output)
+        return 0
+    if args.command == "verify-profile-upgrade-fixtures":
+        print(json.dumps(verify_profile_upgrade_fixtures(args.builder_repo, args.builder_sha), indent=2))
         return 0
     if args.command == "prune":
         selected = prune(args.repository, args.keep, dry_run=args.dry_run)
