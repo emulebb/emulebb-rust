@@ -1503,6 +1503,12 @@ def check_nightly_coordination(
     triggers = nightly.get(True, nightly.get("on", {}))
     if not isinstance(triggers, dict) or set(triggers) != {"workflow_dispatch"}:
         errors.append("Nightly must run only on manual workflow_dispatch")
+    concurrency = nightly.get("concurrency")
+    group = concurrency.get("group") if isinstance(concurrency, dict) else None
+    if (not isinstance(group, str) or concurrency.get("cancel-in-progress") is not False
+            or not " ".join(group.split()).endswith(
+                "|| inputs.publish && 'rust-nightly' || format('rust-nightly-build-{0}', github.sha) }}")):
+        errors.append("Nightly build-only runs must have source-specific concurrency without cancelling active work")
     jobs = nightly.get("jobs", {})
     package = jobs.get("package", {})
     steps = jobs.get("prepare", {}).get("steps", [])
