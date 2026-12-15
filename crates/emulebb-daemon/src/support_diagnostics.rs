@@ -140,6 +140,9 @@ fn project_record(record: &Value) -> Option<Value> {
     // Emit closed categories, never copied message/error/span/config values.
     let event = match fields.get("message").and_then(Value::as_str) {
         Some("starting emulebb-rust") => "daemon_starting",
+        Some("Android IPv4 route hint observation") if component == "ed2k" => {
+            "android_ipv4_route_hint"
+        }
         Some("persistent logging is unavailable; continuing with console and REST logging") => {
             "persistent_logging_unavailable"
         }
@@ -197,12 +200,82 @@ fn project_record(record: &Value) -> Option<Value> {
     {
         summary["deferredJobs"] = json!(deferred);
     }
+    if event == "android_ipv4_route_hint"
+        && let Some(
+            reason @ ("probe_failed" | "sources_differ" | "unusable_source" | "no_owner"
+            | "multiple_owners" | "link_local_source"),
+        ) = fields.get("reason").and_then(Value::as_str)
+    {
+        let mut route_hint = json!({"reason": reason});
+        if reason == "probe_failed" {
+            for (name, stage, error) in [
+                ("first", "first_stage", "first_error"),
+                ("second", "second_stage", "second_error"),
+            ] {
+                match (
+                    fields.get(stage).and_then(Value::as_str),
+                    fields.get(error).and_then(Value::as_str),
+                ) {
+                    (Some("selected"), Some("none")) => {
+                        route_hint[name] = json!({"stage": "selected"})
+                    }
+                    (
+                        Some(stage @ ("bind" | "connect" | "local_address")),
+                        Some(
+                            error @ ("permission_denied"
+                            | "network_unreachable"
+                            | "host_unreachable"
+                            | "address_unavailable"
+                            | "address_in_use"
+                            | "non_ipv4"
+                            | "other"),
+                        ),
+                    ) => {
+                        route_hint[name] = json!({"stage": stage, "kind": error});
+                    }
+                    _ => {}
+                }
+            }
+        }
+        summary["routeHint"] = route_hint;
+    }
     Some(summary)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn android_route_hint_share_accepts_only_closed_probe_facts() {
+        let mut record = json!({"timestamp":"2026-11-13T12:00:00Z", "level":"WARN", "target":"emulebb_ed2k::networking",
+            "fields":{"message":"Android IPv4 route hint observation", "reason":"probe_failed",
+                "first_stage":"connect", "first_error":"network_unreachable",
+                "second_stage":"selected", "second_error":"none",
+                "source":"192.0.2.42:9876", "interface":"private WLAN"}});
+        let projected = project_record(&record).unwrap();
+        assert_eq!(projected["eventCode"], "android_ipv4_route_hint");
+        assert_eq!(
+            projected["routeHint"],
+            json!({"reason":"probe_failed",
+            "first":{"stage":"connect","kind":"network_unreachable"}, "second":{"stage":"selected"}})
+        );
+        assert!(!projected.to_string().contains("192.0.2.42:9876"));
+        assert!(!projected.to_string().contains("private WLAN"));
+
+        record["fields"]["first_error"] = json!("192.0.2.42:9876");
+        let projected = project_record(&record).unwrap();
+        assert!(projected["routeHint"].get("first").is_none());
+        assert!(!projected.to_string().contains("192.0.2.42:9876"));
+
+        record["fields"]["reason"] = json!("private WLAN");
+        assert!(project_record(&record).unwrap().get("routeHint").is_none());
+        record["fields"]["reason"] = json!("link_local_source");
+        assert_eq!(
+            project_record(&record).unwrap()["routeHint"],
+            json!({"reason":"link_local_source"})
+        );
+    }
 
     #[test]
     fn sharing_omits_credentials_config_paths_and_peer_content_from_all_fields() {
