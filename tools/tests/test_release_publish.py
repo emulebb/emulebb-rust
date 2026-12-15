@@ -873,6 +873,22 @@ class TestReleaseDownloadGuidance(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, "missing its download"):
                     PUBLISH.release_download_guidance(data, {}, "candidate-manifest.json")
 
+    def test_stable_openbsd_arm64_deferral_is_disclosed_and_version_bound(self) -> None:
+        name = "emulebb-rust-v0.1.0-openbsd-x64.tgz"
+        data = self.inventory(())
+        data.update(releaseVersion="0.1.0", channel="stable", artifacts=[{"name": name}],
+                    nativeBsdPackages={
+                        "packages": {"openbsd-x64": {"asset": {"name": name}}},
+                        "deferred": {"openbsd-arm64": "native-build-hosted-runtime-limit"},
+                    })
+        rendered = PUBLISH.release_download_guidance(data, {}, "candidate-manifest.json")
+        self.assertIn("OpenBSD ARM64 is deferred for 0.1.0", rendered)
+        self.assertIn(name, rendered)
+        self.assertNotIn("openbsd-arm64.tgz", rendered)
+        for scope in ({"releaseVersion": "0.1.1"}, {"channel": "nightly"}):
+            with self.subTest(scope=scope), self.assertRaisesRegex(RuntimeError, "Unexpected native BSD"):
+                PUBLISH.release_download_guidance({**data, **scope}, {}, "candidate-manifest.json")
+
     def test_qualified_extra_packages_are_direct_release_downloads(self) -> None:
         suffixes = ("linux-x86_64.rpm", "linux-aarch64.rpm", "linux-x86_64-arch.pkg.tar.zst",
                     "linux-aarch64-alpine.apk", "macos-universal2.dmg", "linux-aarch64-openwrt.apk", "scoop.json")

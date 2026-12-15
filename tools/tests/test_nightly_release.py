@@ -494,6 +494,52 @@ class TestNightlyGatesAndRetention(unittest.TestCase):
                 NIGHTLY.download_profile_upgrade_fixture(output)
             self.assertFalse(output.exists())
 
+    def test_profile_upgrade_inventory_rejects_changed_published_inputs_before_download(self) -> None:
+        tag = NIGHTLY.PROFILE_UPGRADE_NIGHTLY_TAG
+        source = "808e0c0191e73ca32bcb9abedbdd37c747152968"
+        builder_sha = "b" * 40
+        baseline = {"version": tag.removeprefix("rust-v"), "sourceSha": source,
+                    "apkSha256": "a" * 64, "manifestSha256": "c" * 64}
+        release = {"tag_name": tag, "draft": False, "prerelease": True, "id": 10}
+        suffixes = [*NIGHTLY.PROFILE_UPGRADE_FIXTURES.values(),
+                    ("android-universal.apk", baseline["apkSha256"]),
+                    ("android-universal.apk.manifest.json", baseline["manifestSha256"])]
+        assets = [{"name": f"emulebb-{tag}-{suffix}", "state": "uploaded", "size": 10,
+                   "digest": f"sha256:{digest}"} for suffix, digest in suffixes]
+        with tempfile.TemporaryDirectory() as directory:
+            builder = Path(directory)
+            authority = builder / "emule_workspace/android_apk_qualification.py"
+            authority.parent.mkdir()
+            # The probe reads this literal without importing the APK package producer.
+            authority.write_text(f"raise RuntimeError('must not execute')\nPROFILE_BASELINE = {baseline!r}\n", encoding="utf-8")
+            publisher = mock.Mock()
+            publisher.checked_checkout.return_value = builder
+            with mock.patch.dict(sys.modules, {"release_publish": publisher}):
+                for rows, github_release, commit, error in (
+                    (assets, release, source, None),
+                    (assets[1:], release, source, "Missing or repeated"),
+                    ([*assets, assets[0]], release, source, "Missing or repeated"),
+                    ([{**assets[0], "digest": "sha256:" + "d" * 64}, *assets[1:]], release, source, "metadata differs"),
+                    ([{**assets[0], "state": "starter"}, *assets[1:]], release, source, "metadata differs"),
+                    (assets, {**release, "draft": True}, source, "exact published"),
+                    (assets, release, "d" * 40, "tag differs"),
+                ):
+                    responses = [subprocess.CompletedProcess("gh api", 0, stdout=value)
+                                 for value in (commit, json.dumps(github_release))]
+                    with (self.subTest(error=error, asset_count=len(rows)),
+                          mock.patch.object(publisher, "gh_rows", return_value=rows) as list_assets,
+                          mock.patch.object(NIGHTLY, "run", side_effect=responses) as query):
+                        if error:
+                            with self.assertRaisesRegex(RuntimeError, error):
+                                NIGHTLY.verify_profile_upgrade_fixtures(builder, builder_sha)
+                        else:
+                            receipt = NIGHTLY.verify_profile_upgrade_fixtures(builder, builder_sha)
+                            self.assertEqual((receipt["tag"], receipt["sourceSha"]), (tag, source))
+                            self.assertEqual(len(receipt["assets"]), 4)
+                            list_assets.assert_called_once_with("repos/emulebb/emulebb-rust/releases/10/assets?per_page=100")
+                        self.assertTrue(all(call.args[0][:2] == ("gh", "api") for call in query.call_args_list))
+            publisher.checked_checkout.assert_called_with(builder, builder_sha, label="Android profile-upgrade Builder")
+
 
 class TestSourceWorkflowEligibility(unittest.TestCase):
     def setUp(self) -> None:

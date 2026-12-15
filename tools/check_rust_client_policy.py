@@ -21,6 +21,16 @@ TOOLCHAIN_PATH = ROOT / "rust-toolchain.toml"
 WINDOWS_PROFILE_IMPORT_TEST = (
     "tests/python/test_profile_import_job.py::test_operator_import_reuses_shareddir_hashes_with_existing_profile"
 )
+RELEASE_BUILDER_LAUNCHES = {
+    "optional-distributions": ("rust-distribution-qualification.yml", "builder_ref"),
+    "optional-nas": ("rust-nas-candidate.yml", "builder_ref"),
+    "optional-compose": ("rust-nas-candidate.yml", "builder_ref"),
+    "gluetun-controlled": ("rust-nas-candidate.yml", "builder_ref"),
+    "optional-scoop": ("release-scoop.yml", "builder_ref"),
+    "ibm-z-guest": ("rust-ibm-z-diagnostic.yml", "builder_sha"),
+    "loongarch-guest": ("rust-loongarch-install.yml", "builder_sha"),
+    "bsd-packages": ("rust-bsd-stable-candidates.yml", "builder_sha"),
+}
 OMISSION_DISPOSITIONS = {
     "protocol_defer",
     "protocol_drop_approved",
@@ -1343,9 +1353,22 @@ def check_release_input_preflight(workflow_text: str | None = None) -> list[str]
     """Keep deterministic input checks on the common, fail-closed producer edge."""
     workflow = ROOT / ".github/workflows/release.yml"
     text = workflow.read_text(encoding="utf-8") if workflow_text is None else workflow_text
-    jobs = (yaml.safe_load(text) or {}).get("jobs", {})
+    release = yaml.safe_load(text) or {}
+    jobs = release.get("jobs", {})
     gate = jobs.get("verify-source", {})
     errors = []
+    validator = release.get("env", {}).get("EMULEBB_RELEASE_VALIDATOR_REF", "")
+    builder_prefix = "emulebb/emulebb-build/.github/workflows/"
+    managed_launches = {name for name, job in jobs.items()
+                        if job.get("uses", "").startswith(builder_prefix)}
+    if managed_launches != RELEASE_BUILDER_LAUNCHES.keys():
+        errors.append("Release must declare the exact managed Builder workflow launches")
+    for name, (filename, argument) in RELEASE_BUILDER_LAUNCHES.items():
+        job = jobs.get(name, {})
+        if (not re.fullmatch(r"[0-9a-f]{40}", str(validator))
+                or job.get("uses") != f"{builder_prefix}{filename}@{validator}"
+                or job.get("with", {}).get(argument) != validator):
+            errors.append(f"{name} must launch and check out the pinned release validator revision")
     if (gate.get("needs") != "prepare" or gate.get("if") or gate.get("continue-on-error")
             or gate.get("permissions") != {"contents": "read", "actions": "read"}):
         errors.append("Release input preflight must be unconditional and read-only after release preparation")
@@ -1379,11 +1402,13 @@ def check_release_input_preflight(workflow_text: str | None = None) -> list[str]
                "path": path, "persist-credentials": False}
         for path, (repo, pin) in repositories.items()
     }
+    expected_checkouts[".ci/emulebb-release-validator"]["fetch-depth"] = 0
     if checkout_refs != expected_checkouts:
         errors.append("Release input preflight must check out the exact native and signed APK source roles")
     commands = [step.get("run", "") for step in steps]
     preflight = next((step for step in steps if "tools/check_release_preflight.py" in step.get("run", "")), {})
     media = [step for step in steps if "tools/check_release_access.py" in step.get("run", "")]
+    fixtures = [step for step in steps if "tools/nightly_release.py verify-profile-upgrade-fixtures" in step.get("run", "")]
     documents = [step for step in steps if step.get("name") == "Download the release documents for page preflight"]
     appstream = [step for step in steps if step.get("name") == "Provide the AppStream validator for Stable preflight"]
     docs_condition = "!inputs.android_api28_candidate && needs.prepare.outputs.branch_diagnostic != 'true'"
@@ -1397,6 +1422,16 @@ def check_release_input_preflight(workflow_text: str | None = None) -> list[str]
             or "sudo apt-get \"${apt_sources[@]}\" install -y --no-install-recommends appstream" not in appstream[0].get("run", "")
             or preflight not in steps or steps.index(appstream[0]) >= steps.index(preflight)):
         errors.append("Stable release input preflight must prepare the AppStream validator before packaging")
+    if (len(fixtures) != 1 or fixtures[0].get("if") != "${{ env.RELEASE_CHANNEL == 'stable' }}"
+            or not any(step.get("with", {}).get("path") == ".ci/emulebb-apk-builder"
+                       for step in steps[:steps.index(fixtures[0])])
+            or fixtures[0].get("env") != {
+                "GH_TOKEN": "${{ secrets.GITHUB_TOKEN }}",
+                "APK_BUILD_REF": "${{ needs.prepare.outputs.apk_build_ref }}",
+            } or " ".join(fixtures[0].get("run", "").split()) !=
+            'python -B tools/nightly_release.py verify-profile-upgrade-fixtures '
+            '--builder-repo .ci/emulebb-apk-builder --builder-sha "$APK_BUILD_REF"'):
+        errors.append("Stable must verify the published upgrade fixtures against the exact APK Builder before packaging")
     if (len(media) != 1 or media[0].get("if") != "${{ needs.prepare.outputs.loongarch_media_artifact_id != '' }}"
             or media[0].get("env") != {
                 "GH_TOKEN": "${{ secrets.EMULEBB_LOONGARCH_MEDIA_READ_TOKEN || github.token }}",
@@ -1412,10 +1447,12 @@ def check_release_input_preflight(workflow_text: str | None = None) -> list[str]
         errors.append("Release media access preflight must use the exact retained artifact and read secret")
     sequence = (
         "tools/check_release_access.py", "pip install -r tools/requirements-ci.txt", "tools/check_rust_client_policy.py",
+        "tools/nightly_release.py verify-profile-upgrade-fixtures",
         "tools/check_release_preflight.py", "tools/nightly_release.py verify-source",
     )
     actual = [marker for command in commands for marker in sequence if marker in command]
-    if (actual != list(sequence) or any("continue-on-error" in step or ("if" in step and step not in media + documents + appstream)
+    conditional_steps = media + documents + appstream + fixtures
+    if (actual != list(sequence) or any("continue-on-error" in step or ("if" in step and step not in conditional_steps)
                                        for step in steps)
             or any(fragment not in preflight.get("run", "") for fragment in (
                 '--source-sha "$EXPECTED_SOURCE_SHA"', '--builder-repo .ci/emulebb-build --builder-sha "$EMULEBB_BUILD_REF"',
@@ -1435,6 +1472,7 @@ def check_release_input_preflight(workflow_text: str | None = None) -> list[str]
                 "RELEASE_VERSION": "${{ needs.prepare.outputs.release_version }}",
                 "PLATFORM_PROFILE": "${{ needs.prepare.outputs.platform_profile }}",
                 "DISTRIBUTIONS": "${{ needs.prepare.outputs.distributions }}",
+                "PORT_MODE": "${{ needs.prepare.outputs.port_mode }}",
                 "RELEASE_DOCS": "${{ (" + docs_condition + ") && format('{0}/emulebb-rust-out/page-preflight', runner.temp) || '' }}",
             }):
         errors.append("Release input preflight must verify policy and pinned inputs before waiting for source checks")
@@ -2104,6 +2142,9 @@ def check_release_output_paths(workflow_text: str | None = None) -> list[str]:
         "needs: [prepare, native-package-smoke, musl-package, linux-profile-upgrade, native-nas-package, image-native-validation, android-package, android-apk-package, android-apk-admission, android-apk-qualification, android-apk-profile-upgrade]": "base candidate dependency on native lifecycle, Stable profile upgrades, NAS and Android evidence",
         "needs: [prepare, assemble-candidate, gluetun-controlled, optional-distributions, optional-fedora, optional-nas, optional-compose, optional-scoop, windows-x86-guest, ibm-z-guest, loongarch-guest, bsd-packages]": "sealing waits for Gluetun recovery, distribution qualification and native BSD evidence",
         "needs.prepare.outputs.channel != 'stable' || needs.bsd-packages.result == 'success'": "Stable sealing requires successful native BSD qualification",
+        "needs.prepare.outputs.channel == 'stable' && needs.prepare.outputs.release_version != '0.1.0'": "OpenBSD ARM64 deferral limited to Stable 0.1.0",
+        "Stable 0.1.0 must not supply a deferred OpenBSD ARM64 artifact.": "rejection of unexpected deferred BSD artifacts",
+        "test \"$(printf '%s\\n' \"${ids[@]}\" | sort -u | wc -l)\" -eq \"${#ids[@]}\"": "distinct artifact identifiers for every required BSD lane",
         "--native-bsd-artifacts": "exact native BSD packages and guest evidence must reach the seal",
         "stage-rust-windows-x86-distribution-ci": "sealed x86 package requires its native guest receipt",
         "stage-rust-gnu-port-distribution-ci": "sealed GNU ports require independently verified guest receipts",
