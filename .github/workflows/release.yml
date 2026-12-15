@@ -2256,7 +2256,7 @@ jobs:
       retained_media_read_token: ${{ secrets.EMULEBB_LOONGARCH_MEDIA_READ_TOKEN }}
 
   bsd-packages:
-    name: Qualify seven native BSD packages
+    name: Qualify required native BSD packages
     needs: [prepare, verify-source]
     if: ${{ needs.prepare.outputs.channel == 'stable' }}
     permissions:
@@ -2416,9 +2416,10 @@ jobs:
           if [[ "$LOONG_REQUESTED" == true ]]; then
             stage gnu-loong64 "$LOONG_VERIFIED_SHA"
           fi
-      - name: Require the seven distinct native BSD artifact IDs
+      - name: Require distinct artifact IDs for the exact native BSD release lanes
         if: ${{ needs.prepare.outputs.channel == 'stable' }}
         env:
+          RELEASE_VERSION: ${{ needs.prepare.outputs.release_version }}
           FREEBSD_X64_ID: ${{ needs.bsd-packages.outputs.freebsd-x64_artifact_id }}
           FREEBSD_ARM64_ID: ${{ needs.bsd-packages.outputs.freebsd-arm64_artifact_id }}
           OPENBSD_X64_ID: ${{ needs.bsd-packages.outputs.openbsd-x64_artifact_id }}
@@ -2428,11 +2429,19 @@ jobs:
           DRAGONFLY_X64_ID: ${{ needs.bsd-packages.outputs.dragonfly-x64_artifact_id }}
         run: |
           set -euo pipefail
-          ids=("$FREEBSD_X64_ID" "$FREEBSD_ARM64_ID" "$OPENBSD_X64_ID" "$OPENBSD_ARM64_ID" "$NETBSD_X64_ID" "$NETBSD_ARM64_ID" "$DRAGONFLY_X64_ID")
+          ids=("$FREEBSD_X64_ID" "$FREEBSD_ARM64_ID" "$OPENBSD_X64_ID" "$NETBSD_X64_ID" "$NETBSD_ARM64_ID" "$DRAGONFLY_X64_ID")
+          if [[ "$RELEASE_VERSION" == '0.1.0' ]]; then
+            if [[ -n "$OPENBSD_ARM64_ID" ]]; then
+              echo '::error::Stable 0.1.0 must not supply a deferred OpenBSD ARM64 artifact.'
+              exit 1
+            fi
+          else
+            ids+=("$OPENBSD_ARM64_ID")
+          fi
           for id in "${ids[@]}"; do
             [[ "$id" =~ ^[1-9][0-9]*$ ]]
           done
-          test "$(printf '%s\n' "${ids[@]}" | sort -u | wc -l)" -eq 7
+          test "$(printf '%s\n' "${ids[@]}" | sort -u | wc -l)" -eq "${#ids[@]}"
       - name: Download the exact freebsd-x64 package and guest evidence
         if: ${{ needs.prepare.outputs.channel == 'stable' }}
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -2452,7 +2461,7 @@ jobs:
           artifact-ids: ${{ needs.bsd-packages.outputs.openbsd-x64_artifact_id }}
           path: ${{ runner.temp }}/emulebb-rust-out/native-bsd/openbsd-x64
       - name: Download the exact openbsd-arm64 package and guest evidence
-        if: ${{ needs.prepare.outputs.channel == 'stable' }}
+        if: ${{ needs.prepare.outputs.channel == 'stable' && needs.prepare.outputs.release_version != '0.1.0' }}
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           artifact-ids: ${{ needs.bsd-packages.outputs.openbsd-arm64_artifact_id }}
