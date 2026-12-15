@@ -664,6 +664,16 @@ class TestNightlyCoordination(unittest.TestCase):
     def test_current_workflow_requires_manual_green_main_publication(self) -> None:
         self.assertEqual(CHECKER.check_nightly_coordination(), [])
 
+    def test_rejects_reusing_a_global_queue_for_build_only_runs_or_cancelling_progress(self) -> None:
+        workflow = (CHECKER.ROOT / ".github/workflows/nightly.yml").read_text(encoding="utf-8")
+        expected = "Nightly build-only runs must have source-specific concurrency without cancelling active work"
+        for original, replacement in (("format('rust-nightly-build-{0}', github.sha)", "'rust-nightly'"),
+                                      ("cancel-in-progress: false", "cancel-in-progress: true")):
+            with self.subTest(replacement=replacement):
+                self.assertIn(expected, CHECKER.check_nightly_coordination(
+                    workflow_text=workflow.replace(original, replacement, 1),
+                ))
+
     def test_rejects_scheduled_or_implicitly_published_nightlies(self) -> None:
         workflow = (CHECKER.ROOT / ".github/workflows/nightly.yml").read_text(encoding="utf-8")
         scheduled = workflow.replace("  workflow_dispatch:\n", "  schedule:\n    - cron: '0 0 * * *'\n  workflow_dispatch:\n", 1)
