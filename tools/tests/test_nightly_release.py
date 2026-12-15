@@ -777,6 +777,64 @@ class TestSourceWorkflowEligibility(unittest.TestCase):
             NIGHTLY.verify_source_checks("example/project", "main")
         self.assertFalse(self.calls)
 
+    def pr_nightly_command(self, *snapshots, branch_sha=None):
+        """Run the real CLI using only exact read-only GitHub responses."""
+        repository = NIGHTLY.DEFAULT_REPOSITORY
+        pr = {"number": 528, "state": "open", "draft": False,
+              "base": {"ref": "main", "repo": {"full_name": repository}},
+              "head": {"ref": "fix/release", "sha": self.sha, "repo": {"full_name": repository}}}
+        pr_rows = iter(snapshots or (pr, pr))
+
+        def respond(command, **kwargs):
+            if command[:4] != ("gh", "api", "--method", "GET"):
+                return self.respond(command, **kwargs)
+            self.calls.append(command)
+            endpoint = command[-1]
+            if endpoint == f"repos/{repository}/pulls/528":
+                response = next(pr_rows)
+                row = {**pr, **response}
+            elif endpoint == f"repos/{repository}/git/ref/heads/fix/release":
+                row = {"ref": "refs/heads/fix/release", "object": {"type": "commit", "sha": branch_sha or self.sha}}
+            else:
+                self.fail(f"Unexpected PR preflight request: {endpoint}")
+            return subprocess.CompletedProcess(command, 0, json.dumps(row))
+
+        with mock.patch.object(NIGHTLY, "run", side_effect=respond):
+            return NIGHTLY.main(["verify-pr-nightly-dispatch", "--pr", "528", "--sha", self.sha])
+
+    def test_pr_nightly_preflight_emits_only_the_exact_unpublished_payload(self) -> None:
+        self.ci["event"] = "pull_request"
+        self.jobs["ci.yml"].append({**self.jobs["ci.yml"][0], "id": 201, "name": "extra-platforms / Optional Platform CI"})
+        with mock.patch("sys.stdout", new_callable=io.StringIO) as stdout:
+            self.assertEqual(self.pr_nightly_command(), 0)
+        evidence = json.loads(stdout.getvalue())
+        self.assertEqual(evidence["sourceSha"], self.sha)
+        self.assertEqual(evidence["dispatchPayload"], {"ref": "fix/release", "inputs": {"publish": False, "force": True}})
+        self.assertEqual(evidence["sourceChecks"]["Optional Platform CI"]["jobId"], 201)
+        self.assertTrue(self.calls[-2][-1].endswith("/pulls/528"))
+        self.assertTrue(self.calls[-1][-1].endswith("/git/ref/heads/fix/release"))
+
+    def test_pr_nightly_preflight_emits_nothing_when_newer_ci_is_pending_or_failed(self) -> None:
+        for state, conclusion, error in (("queued", None, NIGHTLY.SourceChecksPending),
+                                         ("completed", "failure", NIGHTLY.SourceChecksNotReady)):
+            with self.subTest(state=state):
+                self.calls.clear()
+                self.runs["ci.yml"] = [self.ci, {**self.ci, "id": 21, "run_number": 9,
+                                                 "status": state, "conclusion": conclusion}]
+                with mock.patch("sys.stdout", new_callable=io.StringIO) as stdout, self.assertRaises(error):
+                    self.pr_nightly_command()
+                self.assertEqual(stdout.getvalue(), "")
+                self.assertEqual(len(self.calls), 2)
+
+    def test_pr_nightly_preflight_rejects_draft_fork_and_changed_head(self) -> None:
+        fork = {"head": {"ref": "fix/release", "sha": self.sha, "repo": {"full_name": "someone/emulebb-rust"}}}
+        changed = {"head": {"ref": "fix/release", "sha": "b" * 40, "repo": {"full_name": NIGHTLY.DEFAULT_REPOSITORY}}}
+        for snapshots in (({"draft": True},), (fork,), ({}, changed)):
+            with self.subTest(snapshots=snapshots), self.assertRaisesRegex(RuntimeError, "open and ready"):
+                self.pr_nightly_command(*snapshots)
+        with self.assertRaisesRegex(RuntimeError, "branch no longer points"):
+            self.pr_nightly_command(branch_sha="b" * 40)
+
 
 class TestSourceQualificationWait(unittest.TestCase):
     def test_pending_then_success_rechecks_the_same_source_without_real_sleep(self):
