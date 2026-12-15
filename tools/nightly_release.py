@@ -17,6 +17,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Sequence
+from urllib.parse import quote
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -806,6 +807,53 @@ def wait_for_source_checks(repository: str, sha: str, *, platform_profile: str =
             time.sleep(min(interval_seconds, remaining))
 
 
+def _pr_nightly_read(endpoint: str) -> dict:
+    """Read one GitHub object for the operator's build-only preflight."""
+    try:
+        response = run(("gh", "api", "--method", "GET", endpoint), timeout=15)
+    except subprocess.TimeoutExpired as error:
+        raise RuntimeError("GitHub timed out reading PR Nightly preflight metadata") from error
+    payload = json.loads(response.stdout)
+    if not isinstance(payload, dict):
+        raise RuntimeError("PR Nightly preflight requires a GitHub object")
+    return payload
+
+
+def _ready_pr_nightly_head(number: int, sha: str) -> str:
+    """Check the explicit source against the open, ready, same-repository PR."""
+    pr = _pr_nightly_read(f"repos/{DEFAULT_REPOSITORY}/pulls/{number}")
+    message = f"PR #{number} must be open and ready with the exact same-repository head {sha}"
+    try:
+        head, base = pr["head"], pr["base"]
+        if (pr["number"] != number or pr["state"] != "open" or pr["draft"] is not False
+                or base["ref"] != "main" or base["repo"]["full_name"] != DEFAULT_REPOSITORY
+                or head["repo"]["full_name"] != DEFAULT_REPOSITORY or head["sha"] != sha):
+            raise RuntimeError(message)
+        ref = head["ref"]
+    except (KeyError, TypeError) as error:
+        raise RuntimeError(message) from error
+    if not isinstance(ref, str) or not ref or ref == "main":
+        raise RuntimeError(message)
+    return ref
+
+
+def verify_pr_nightly_dispatch(number: int, sha: str) -> dict:
+    """Create the build-only dispatch payload after checking the exact ready PR and source CI."""
+    if number < 1 or re.fullmatch(r"[0-9a-f]{40}", sha) is None:
+        raise RuntimeError("PR Nightly preflight requires a positive PR number and a full lowercase source SHA")
+    ref = _ready_pr_nightly_head(number, sha)
+    checks = verify_source_checks(DEFAULT_REPOSITORY, sha, allow_pr_platform_checks=True)
+    if _ready_pr_nightly_head(number, sha) != ref:
+        raise RuntimeError(f"PR #{number} changed branches during the Nightly preflight")
+    branch = _pr_nightly_read(f"repos/{DEFAULT_REPOSITORY}/git/ref/heads/{quote(ref, safe='/')}")
+    target = branch.get("object")
+    if (branch.get("ref") != f"refs/heads/{ref}" or not isinstance(target, dict)
+            or target.get("type") != "commit" or target.get("sha") != sha):
+        raise RuntimeError(f"PR #{number} branch no longer points to {sha}")
+    return {"repository": DEFAULT_REPOSITORY, "pullRequest": number, "sourceSha": sha, "workflow": "nightly.yml",
+            "dispatchPayload": {"ref": ref, "inputs": {"publish": False, "force": True}}, "sourceChecks": checks}
+
+
 def nightly_tags_to_prune(releases: Sequence[dict[str, object]], keep: int) -> list[str]:
     """Selects only old immutable nightly prereleases for deletion."""
 
@@ -954,6 +1002,13 @@ def build_parser() -> argparse.ArgumentParser:
     verify_parser.add_argument("--sha", required=True)
     verify_parser.add_argument("--platform-profile", choices=("full", "windows-linux"), default="full")
 
+    pr_nightly_parser = subparsers.add_parser(
+        "verify-pr-nightly-dispatch",
+        help="Read-only preflight for a build-only Nightly on a ready PR's exact head.",
+    )
+    pr_nightly_parser.add_argument("--pr", type=int, required=True)
+    pr_nightly_parser.add_argument("--sha", required=True)
+
     fixture_parser = subparsers.add_parser("profile-upgrade-fixture", help="Download a verified published upgrade fixture.")
     fixture_parser.add_argument("--output", type=Path, required=True)
     fixture_parser.add_argument("--platform", choices=PROFILE_UPGRADE_FIXTURES, default="windows-x64")
@@ -1020,6 +1075,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         wait_for_source_checks(args.repository, args.sha, platform_profile=args.platform_profile,
                                allow_pr_platform_checks=args.allow_pr_platform_checks, branch_diagnostic=args.branch_diagnostic)
         print(f"required source checks passed for {args.sha}")
+        return 0
+    if args.command == "verify-pr-nightly-dispatch":
+        print(json.dumps(verify_pr_nightly_dispatch(args.pr, args.sha), indent=2))
         return 0
     if args.command == "profile-upgrade-fixture":
         download_profile_upgrade_fixture(args.output, args.platform)
