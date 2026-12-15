@@ -14,11 +14,32 @@ import subprocess
 import sys
 import tempfile
 
-from check_rust_client_policy import WINDOWS_PROFILE_IMPORT_TEST
+from check_rust_client_policy import RELEASE_BUILDER_LAUNCHES, WINDOWS_PROFILE_IMPORT_TEST
 from release_publish import ROOT, SEMVER_RE, SHA256_RE, checked_checkout, workspace_version
 
 
 OPENAPI_CONTRACT = Path("docs/products/emulebb-rust/api/REST-API-OPENAPI.yaml")
+
+
+def check_canonical_builder_workflows(validator: Path, revision: str) -> str:
+    """Check managed reusable workflow provenance using the existing Builder checkout."""
+    git = ["git", "-C", str(validator)]
+    main = subprocess.run([*git, "rev-parse", "--verify", "refs/remotes/origin/main^{commit}"],
+                          capture_output=True, text=True, timeout=30)
+    if main.returncode:
+        raise RuntimeError("Managed release workflows require the fetched Builder origin/main history")
+    main_sha = main.stdout.strip()
+    # WHY: GitHub can retain a topic commit after a squash merge. A resolvable
+    # ref alone does not establish that it landed in the provider's main.
+    ancestor = subprocess.run([*git, "merge-base", "--is-ancestor", revision, main_sha],
+                              capture_output=True, text=True, timeout=30)
+    if ancestor.returncode:
+        raise RuntimeError(f"Managed release workflow revision {revision} is not reachable from Builder main {main_sha}")
+    for filename in sorted({filename for filename, _ in RELEASE_BUILDER_LAUNCHES.values()}):
+        workflow = validator / ".github/workflows" / filename
+        if workflow.is_symlink() or not workflow.is_file():
+            raise RuntimeError(f"Canonical release Builder revision {revision} lacks {filename}")
+    return main_sha
 
 
 def check_openapi_digest(source: Path, tooling: Path) -> tuple[Path, str]:
@@ -280,6 +301,9 @@ def main() -> None:
     apk_builder = checked_checkout(args.apk_builder_repo, args.apk_builder_sha, label="Signed APK Builder")
     apk_harness = checked_checkout(args.apk_harness_repo, args.apk_harness_sha, label="Signed APK Harness")
     validator = checked_checkout(args.validator_repo, args.validator_sha, label="Package release validator")
+    builder_main = None
+    if os.environ.get("DISTRIBUTIONS") == "true" or os.environ.get("PORT_MODE") in {"full", "rehearsal"}:
+        builder_main = check_canonical_builder_workflows(validator, args.validator_sha)
     page = None
     if docs := os.environ.get("RELEASE_DOCS"):
         version = os.environ["RELEASE_VERSION"]
@@ -317,6 +341,7 @@ def main() -> None:
         "androidShellBuilderSha": shell_sha,
         "apkPeerProfileSeed": "passed",
         "validatorSha": args.validator_sha,
+        "managedWorkflowBuilderMain": builder_main,
         "preparedImage": args.prepared_image, "preparedImageAttestation": attestation,
         "requiredStableAssets": stable_names,
         "linuxAppStream": "passed" if args.channel == "stable" else None,

@@ -476,7 +476,13 @@ def release_download_guidance(data: dict, layout: dict, candidate_name: str, *,
             )
             payloads.add(name)
 
-    native_bsd = data.get("nativeBsdPackages", {}).get("packages", {})
+    bsd_receipt = data.get("nativeBsdPackages", {})
+    native_bsd = bsd_receipt.get("packages", {})
+    deferred_bsd = bsd_receipt.get("deferred", {})
+    if deferred_bsd and (data["releaseVersion"] != "0.1.0" or data["channel"] != "stable"
+                         or deferred_bsd != {"openbsd-arm64": "native-build-hosted-runtime-limit"}
+                         or "openbsd-arm64" in native_bsd):
+        raise RuntimeError("Unexpected native BSD release deferral")
     for (family, family_label, suffix) in (
         ("freebsd", "FreeBSD", "pkg"), ("openbsd", "OpenBSD", "tgz"),
         ("netbsd", "NetBSD", "tgz"), ("dragonfly", "DragonFly BSD", "pkg"),
@@ -530,6 +536,9 @@ def release_download_guidance(data: dict, layout: dict, candidate_name: str, *,
     lines = ["<!-- emulebb-release-downloads:start -->", "## Downloads", ""]
     if local:
         lines.extend(("Unpublished release candidate.", ""))
+    if deferred_bsd:
+        lines.extend(("OpenBSD ARM64 is deferred for 0.1.0 because native qualification exceeded the hosted runtime limit. "
+                      "The OpenBSD x86-64 package is available below.", ""))
     if public_release:
         links = [f"[First launch]({docs}GUIDE-GETTING-STARTED/)",
                  f"[Platform and installation guide]({docs}GUIDE-DOWNLOADS-PLATFORMS/)"]
@@ -665,25 +674,41 @@ def stable_inventory(owner, context) -> set[str]:
     """Compute the mandatory inventory from the pinned producer's package layouts."""
     bsd = importlib.import_module("emule_workspace.bsd_candidate")
     required = owner.public_names(context) | {bsd._receipt_name(context), owner.candidate_path(Path("."), context).name}
-    for lane, (_, _, _, suffix) in bsd._LANES.items():
+    for lane, (_, _, _, suffix) in bsd.native_bsd_release_lanes(context.version).items():
         name = f"{context.stem}-{lane}.{suffix}"
         required.update((name, name + ".manifest.json"))
     for lane in ("arch-arm", "gnu-loong64", "gnu-s390x", "windows-x86"):
         receipt, _, names = owner._distribution_files(context, lane)
         required.update(names | {receipt})
+    deferred = bsd.native_bsd_deferred(context.version)
+    if deferred and (context.version != "0.1.0" or deferred != {"openbsd-arm64": "native-build-hosted-runtime-limit"}):
+        raise RuntimeError("Unexpected native BSD release deferral")
     if context.version == "0.1.0":
-        # The Goal 1 handoff approved these 130 canonical names. Check the full
-        # name set since a same-count substitution would also drop an asset.
-        digest = hashlib.sha256(("\n".join(sorted(required)) + "\n").encode("utf-8")).hexdigest()
-        if len(required) != 130 or digest != "ac638c01c7b3820f82f8ad48b0d0b48b57075d49a51c65e9a5cf6c849763987b":
-            raise RuntimeError("Stable 0.1.0 inventory differs from the 130 approved release filenames")
+        require_v010_asset_names(
+            required, deferred, 130, "ac638c01c7b3820f82f8ad48b0d0b48b57075d49a51c65e9a5cf6c849763987b",
+            128, "59c35e83955297859a49a1d1abfa2fcaab75da079e228bb80020a2d60d5bb55c",
+        )
     # Controlled Gluetun checks gate the release separately. Public Gluetun
     # bundles require independent real-provider proof.
     for lane in ("nas", "compose"):
         receipt, inputs, names = owner._distribution_files(context, lane)
         names.update(owner._distribution_smoke_name(context, lane, cpu) for cpu in inputs)
         required.update(names | {receipt})
+    if context.version == "0.1.0":
+        require_v010_asset_names(
+            required, deferred, 138, "3dba55b4e20d1b4bed339fbbc29fc6c8056cef36e23feb8082a50210cbdcf562",
+            136, "ce65aa4cb7faa23e36516ee9c2c2bcbdb4284c323174fb84047d3a56d62905bf",
+        )
     return required
+
+
+def require_v010_asset_names(names: set[str], deferred: dict[str, str], full_count: int, full_digest: str,
+                            deferred_count: int, deferred_digest: str) -> None:
+    """Require an exact approved 0.1.0 filename manifest, including the single authorized revision."""
+    count, digest = (deferred_count, deferred_digest) if deferred else (full_count, full_digest)
+    observed = hashlib.sha256(("\n".join(sorted(names)) + "\n").encode("utf-8")).hexdigest()
+    if len(names) != count or observed != digest:
+        raise RuntimeError(f"Stable 0.1.0 inventory differs from the {count} approved release filenames")
 
 
 def require_stable_inventory(owner, context, names: set[str]) -> None:
@@ -691,6 +716,12 @@ def require_stable_inventory(owner, context, names: set[str]) -> None:
     missing = stable_inventory(owner, context) - names
     if missing:
         raise RuntimeError("Stable candidate is missing mandatory public assets: " + ", ".join(sorted(missing)))
+    if context.version == "0.1.0":
+        from emule_workspace import bsd_candidate
+
+        package = f"{context.stem}-openbsd-arm64.tgz"
+        if names & {package, package + ".manifest.json"} and bsd_candidate.native_bsd_deferred(context.version):
+            raise RuntimeError("Stable candidate contains a deferred OpenBSD ARM64 asset")
 
 
 def planned_release_guidance(owner, context, *, distributions: bool) -> tuple[str, int]:
@@ -711,7 +742,9 @@ def planned_release_guidance(owner, context, *, distributions: bool) -> tuple[st
         names.update(assets | {receipt})
         names.update(owner._distribution_smoke_name(context, lane, cpu) for cpu in inputs)
     native_bsd = {lane: {"asset": {"name": f"{context.stem}-{lane}.{suffix}"}}
-                  for lane, (_, _, _, suffix) in bsd_candidate._LANES.items()} if stable else {}
+                  for lane, (_, _, _, suffix) in bsd_candidate.native_bsd_release_lanes(context.version).items()
+                  } if stable else {}
+    deferred_bsd = bsd_candidate.native_bsd_deferred(context.version) if stable else {}
     native_nas = {name.removeprefix(context.stem + "-").rsplit(".", 1)[0]: {"asset": name}
                   for name in names if name.endswith((".spk", ".qpkg"))} if stable else {}
     data = {
@@ -721,7 +754,7 @@ def planned_release_guidance(owner, context, *, distributions: bool) -> tuple[st
         "images": {name: {"ociManifestDigest": "sha256:" + "0" * 64, "platforms": ("amd64", "arm64")}
                    for name in owner.IMAGE_VARIANTS},
         "nativeNasPackages": native_nas,
-        "nativeBsdPackages": {"packages": native_bsd},
+        "nativeBsdPackages": {"packages": native_bsd, "deferred": deferred_bsd},
         "optionalDistributions": dict.fromkeys(lanes, {}),
     }
     return release_download_guidance(data, owner.package_layout(context), candidate), len(names) + 1

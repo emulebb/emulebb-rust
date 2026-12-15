@@ -478,13 +478,31 @@ ref: main
 
 
 class TestReleaseCiGate(unittest.TestCase):
+    def test_managed_release_workflow_launch_and_checkout_must_match_the_validator(self) -> None:
+        import yaml
+        text = (CHECKER.ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
+        self.assertEqual(CHECKER.check_release_input_preflight(text), [])
+        for name, (filename, argument) in CHECKER.RELEASE_BUILDER_LAUNCHES.items():
+            for mutation in ("workflow", "checkout", "both"):
+                with self.subTest(job=name, mutation=mutation):
+                    workflow = yaml.safe_load(text)
+                    job = workflow["jobs"][name]
+                    other = "a" * 40
+                    if mutation in {"workflow", "both"}:
+                        job["uses"] = f"emulebb/emulebb-build/.github/workflows/{filename}@{other}"
+                    if mutation in {"checkout", "both"}:
+                        job["with"][argument] = other
+                    self.assertIn(f"{name} must launch and check out the pinned release validator revision",
+                                  CHECKER.check_release_input_preflight(yaml.safe_dump(workflow)))
+
     def test_release_inputs_cannot_use_the_wrong_roles_or_bypass_preflight(self) -> None:
         import yaml
         text = (CHECKER.ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
         self.assertEqual(CHECKER.check_release_input_preflight(text), [])
         for mutation in ("wrong-checkout", "wrong-image", "missing-edge", "waived-policy", "inputs-after-source",
                          "media-disabled", "media-wrong-token", "media-after-checks", "appstream-disabled",
-                         "appstream-after-inputs"):
+                         "appstream-after-inputs", "shallow-validator", "missing-port-mode", "fixtures-disabled",
+                         "fixtures-wrong-builder", "fixtures-before-checkout", "fixtures-after-checks"):
             with self.subTest(mutation=mutation):
                 workflow = yaml.safe_load(text)
                 steps = workflow["jobs"]["verify-source"]["steps"]
@@ -500,6 +518,12 @@ class TestReleaseCiGate(unittest.TestCase):
                 elif mutation == "waived-policy":
                     policy = next(step for step in steps if "tools/check_rust_client_policy.py" in step.get("run", ""))
                     policy["continue-on-error"] = True
+                elif mutation == "shallow-validator":
+                    checkout = next(step for step in steps
+                                    if step.get("with", {}).get("path") == ".ci/emulebb-release-validator")
+                    checkout["with"].pop("fetch-depth")
+                elif mutation == "missing-port-mode":
+                    gate["env"].pop("PORT_MODE")
                 elif mutation == "media-disabled":
                     media["if"] = False
                 elif mutation == "media-wrong-token":
@@ -514,6 +538,20 @@ class TestReleaseCiGate(unittest.TestCase):
                     else:
                         steps.remove(appstream)
                         steps.append(appstream)
+                elif mutation.startswith("fixtures-"):
+                    fixtures = next(step for step in steps if "verify-profile-upgrade-fixtures" in step.get("run", ""))
+                    if mutation == "fixtures-disabled":
+                        fixtures["if"] = False
+                    elif mutation == "fixtures-wrong-builder":
+                        fixtures["run"] = fixtures["run"].replace(".ci/emulebb-apk-builder", ".ci/emulebb-build")
+                    elif mutation == "fixtures-before-checkout":
+                        checkout = next(step for step in steps
+                                        if step.get("with", {}).get("path") == ".ci/emulebb-apk-builder")
+                        steps.remove(fixtures)
+                        steps.insert(steps.index(checkout), fixtures)
+                    else:
+                        steps.remove(fixtures)
+                        steps.append(fixtures)
                 else:
                     steps.remove(gate)
                     steps.append(gate)
@@ -1025,6 +1063,9 @@ assemble-emulebb-rust-release-ci
 needs: [prepare, native-package-smoke, musl-package, linux-profile-upgrade, native-nas-package, image-native-validation, android-package, android-apk-package, android-apk-admission, android-apk-qualification, android-apk-profile-upgrade]
 needs: [prepare, assemble-candidate, gluetun-controlled, optional-distributions, optional-fedora, optional-nas, optional-compose, optional-scoop, windows-x86-guest, ibm-z-guest, loongarch-guest, bsd-packages]
 needs.prepare.outputs.channel != 'stable' || needs.bsd-packages.result == 'success'
+needs.prepare.outputs.channel == 'stable' && needs.prepare.outputs.release_version != '0.1.0'
+Stable 0.1.0 must not supply a deferred OpenBSD ARM64 artifact.
+test "$(printf '%s\\n' "${ids[@]}" | sort -u | wc -l)" -eq "${#ids[@]}"
 --native-bsd-artifacts
 stage-rust-gnu-port-distribution-ci
 needs.gluetun-controlled.result == 'success'
