@@ -1,6 +1,8 @@
 //! Local network interface inventory and bind selection helpers.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
+#[cfg(any(not(target_os = "android"), test))]
+use std::collections::HashSet;
 #[cfg(any(target_os = "android", test))]
 use std::net::SocketAddrV4;
 #[cfg(any(
