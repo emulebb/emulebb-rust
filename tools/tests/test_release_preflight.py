@@ -126,6 +126,24 @@ class ReleasePreflightTests(unittest.TestCase):
             self.assertNotIn("GH_TOKEN", options["env"])
             self.assertNotIn("GITHUB_TOKEN", options["env"])
 
+    def test_windows_collection_uses_the_release_selector_and_pinned_contract(self) -> None:
+        harness = Path("pinned-harness")
+        contract = Path("pinned-tooling/openapi.yaml")
+        with (patch.dict(os.environ, {"GH_TOKEN": "fixture-token", "GITHUB_TOKEN": "fixture-token"}),
+              patch.object(PREFLIGHT.subprocess, "run") as process):
+            PREFLIGHT.check_windows_profile_import_collection(harness, contract)
+
+        self.assertEqual(process.call_args.args[0], [
+            sys.executable, "-I", "-B", "-m", "pytest", "-p", "no:cacheprovider", "--collect-only", "-m", "native",
+            PREFLIGHT.WINDOWS_PROFILE_IMPORT_TEST,
+        ])
+        self.assertEqual(process.call_args.kwargs["cwd"], harness)
+        self.assertTrue(process.call_args.kwargs["check"])
+        environment = process.call_args.kwargs["env"]
+        self.assertEqual(environment["EMULEBB_REST_OPENAPI_CONTRACT_PATH"], str(contract))
+        self.assertNotIn("GH_TOKEN", environment)
+        self.assertNotIn("GITHUB_TOKEN", environment)
+
     def test_apk_preflight_reads_each_exact_role_through_the_pinned_checker(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve()
