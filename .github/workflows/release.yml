@@ -432,6 +432,8 @@ jobs:
         with:
           repository: emulebb/emulebb-build
           ref: ${{ env.EMULEBB_RELEASE_VALIDATOR_REF }}
+          # The managed workflow pins must be reachable from origin/main.
+          fetch-depth: 0
           path: .ci/emulebb-release-validator
           persist-credentials: false
       - name: Download the release documents for page preflight
@@ -459,6 +461,7 @@ jobs:
           RELEASE_VERSION: ${{ needs.prepare.outputs.release_version }}
           PLATFORM_PROFILE: ${{ needs.prepare.outputs.platform_profile }}
           DISTRIBUTIONS: ${{ needs.prepare.outputs.distributions }}
+          PORT_MODE: ${{ needs.prepare.outputs.port_mode }}
           RELEASE_DOCS: ${{ (!inputs.android_api28_candidate && needs.prepare.outputs.branch_diagnostic != 'true') && format('{0}/emulebb-rust-out/page-preflight', runner.temp) || '' }}
         run: >-
           python -B tools/check_release_preflight.py --source-sha "$EXPECTED_SOURCE_SHA"
@@ -2145,14 +2148,14 @@ jobs:
     name: Qualify NAS Compose on native amd64 and arm64
     needs: [prepare, assemble-candidate]
     if: *prepublication-optional-condition
-    uses: emulebb/emulebb-build/.github/workflows/rust-nas-candidate.yml@eaac0b5bea068b71ebd35a8660cc2cb734a95ecb
+    uses: emulebb/emulebb-build/.github/workflows/rust-nas-candidate.yml@56357027997405393214df3ecf413e8fc1a6ff11
     permissions:
       contents: read
       actions: read
     with:
       release_version: ${{ needs.prepare.outputs.release_version }}
       channel: ${{ needs.prepare.outputs.channel }}
-      builder_ref: eaac0b5bea068b71ebd35a8660cc2cb734a95ecb
+      builder_ref: 56357027997405393214df3ecf413e8fc1a6ff11
       harness_ref: ${{ needs.prepare.outputs.harness_ref }}
       base_candidate_artifact_id: ${{ needs.assemble-candidate.outputs.artifact_id }}
       base_candidate_manifest_sha256: ${{ needs.assemble-candidate.outputs.candidate_sha256 }}
@@ -2162,7 +2165,7 @@ jobs:
     name: Qualify direct Compose on native amd64 and arm64
     needs: [prepare, assemble-candidate]
     if: *prepublication-optional-condition
-    uses: emulebb/emulebb-build/.github/workflows/rust-nas-candidate.yml@eaac0b5bea068b71ebd35a8660cc2cb734a95ecb
+    uses: emulebb/emulebb-build/.github/workflows/rust-nas-candidate.yml@56357027997405393214df3ecf413e8fc1a6ff11
     permissions:
       contents: read
       actions: read
@@ -2170,7 +2173,7 @@ jobs:
       distribution: compose
       release_version: ${{ needs.prepare.outputs.release_version }}
       channel: ${{ needs.prepare.outputs.channel }}
-      builder_ref: eaac0b5bea068b71ebd35a8660cc2cb734a95ecb
+      builder_ref: 56357027997405393214df3ecf413e8fc1a6ff11
       harness_ref: ${{ needs.prepare.outputs.harness_ref }}
       base_candidate_artifact_id: ${{ needs.assemble-candidate.outputs.artifact_id }}
       base_candidate_manifest_sha256: ${{ needs.assemble-candidate.outputs.candidate_sha256 }}
@@ -2180,7 +2183,7 @@ jobs:
     name: Exercise the controlled Gluetun tunnel on both native CPUs
     needs: [prepare, assemble-candidate]
     if: *prepublication-optional-condition
-    uses: emulebb/emulebb-build/.github/workflows/rust-nas-candidate.yml@eaac0b5bea068b71ebd35a8660cc2cb734a95ecb
+    uses: emulebb/emulebb-build/.github/workflows/rust-nas-candidate.yml@56357027997405393214df3ecf413e8fc1a6ff11
     permissions:
       contents: read
       actions: read
@@ -2188,7 +2191,7 @@ jobs:
       distribution: gluetun
       release_version: ${{ needs.prepare.outputs.release_version }}
       channel: ${{ needs.prepare.outputs.channel }}
-      builder_ref: eaac0b5bea068b71ebd35a8660cc2cb734a95ecb
+      builder_ref: 56357027997405393214df3ecf413e8fc1a6ff11
       harness_ref: ${{ needs.prepare.outputs.harness_ref }}
       base_candidate_artifact_id: ${{ needs.assemble-candidate.outputs.artifact_id }}
       base_candidate_manifest_sha256: ${{ needs.assemble-candidate.outputs.candidate_sha256 }}
@@ -2198,14 +2201,14 @@ jobs:
     name: Qualify Scoop on native Windows x64 and ARM64
     needs: [prepare, assemble-candidate]
     if: *prepublication-optional-condition
-    uses: emulebb/emulebb-build/.github/workflows/release-scoop.yml@eaac0b5bea068b71ebd35a8660cc2cb734a95ecb
+    uses: emulebb/emulebb-build/.github/workflows/release-scoop.yml@56357027997405393214df3ecf413e8fc1a6ff11
     permissions:
       contents: read
       actions: read
     with:
       release_version: ${{ needs.prepare.outputs.release_version }}
       channel: ${{ needs.prepare.outputs.channel }}
-      builder_ref: eaac0b5bea068b71ebd35a8660cc2cb734a95ecb
+      builder_ref: 56357027997405393214df3ecf413e8fc1a6ff11
       harness_ref: ${{ needs.prepare.outputs.harness_ref }}
       base_candidate_artifact_id: ${{ needs.assemble-candidate.outputs.artifact_id }}
       base_candidate_manifest_sha256: ${{ needs.assemble-candidate.outputs.candidate_sha256 }}
