@@ -962,6 +962,40 @@ class TestOmissionRegistry(unittest.TestCase):
         self.assertTrue(any("also appears in active registry" in error for error in errors))
 
 
+class TestHostedPackageSmokeInputs(unittest.TestCase):
+    def setUp(self) -> None:
+        path = CHECKER.ROOT / ".github/workflows/release.yml"
+        self.workflow = CHECKER.yaml.safe_load(path.read_text(encoding="utf-8"))
+
+    def errors(self) -> list[str]:
+        return CHECKER.check_hosted_package_smoke_inputs(CHECKER.yaml.safe_dump(self.workflow))
+
+    def test_current_release_binds_the_actual_smoke_inputs(self) -> None:
+        self.assertEqual(self.errors(), [])
+
+    def test_missing_openapi_binding_fails_every_shared_consumer(self) -> None:
+        steps = self.workflow["jobs"]["native-package-smoke"]["steps"]
+        collect = next(step for step in steps if "pytest" in step.get("run", "") and "--junitxml" in step["run"])
+        del collect["env"]["EMULEBB_REST_OPENAPI_CONTRACT_PATH"]
+        errors = self.errors()
+        for job in ("native-package-smoke", "optional-macos-smoke"):
+            self.assertTrue(any(job in error and "must use the pinned OpenAPI contract" in error for error in errors))
+
+    def test_linux_smoke_rejects_late_or_moving_checkout_and_wrong_directory(self) -> None:
+        steps = self.workflow["jobs"]["linux-profile-upgrade"]["steps"]
+        harness = next(step for step in steps if step.get("with", {}).get("path") == ".ci/emulebb-build-tests")
+        steps.remove(harness)
+        steps.append(harness)
+        tooling = next(step for step in steps if step.get("with", {}).get("path") == ".ci/emulebb-tooling")
+        tooling["with"]["ref"] = "main"
+        smoke = next(step for step in steps if "smoke-rust-release-package.py" in step.get("run", ""))
+        smoke["working-directory"] = ".ci/candidate"
+        errors = self.errors()
+        self.assertTrue(any("linux-profile-upgrade must check out pinned emulebb/emulebb-build-tests" in error for error in errors))
+        self.assertTrue(any("linux-profile-upgrade must check out pinned emulebb/emulebb-tooling" in error for error in errors))
+        self.assertTrue(any("linux-profile-upgrade" in error and "must run from the directory" in error for error in errors))
+
+
 class TestReleaseOutputPaths(unittest.TestCase):
     def test_current_workflow_keeps_release_outputs_external(self) -> None:
         self.assertEqual(CHECKER.check_release_output_paths(), [])
