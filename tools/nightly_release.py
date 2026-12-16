@@ -813,6 +813,9 @@ def _pr_nightly_read(endpoint: str) -> dict:
         response = run(("gh", "api", "--method", "GET", endpoint), timeout=15)
     except subprocess.TimeoutExpired as error:
         raise RuntimeError("GitHub timed out reading PR Nightly preflight metadata") from error
+    except subprocess.CalledProcessError as error:
+        detail, _, _ = _github_api_failure(error)
+        raise RuntimeError(f"GitHub PR Nightly preflight read failed ({detail})") from error
     payload = json.loads(response.stdout)
     if not isinstance(payload, dict):
         raise RuntimeError("PR Nightly preflight requires a GitHub object")
@@ -837,20 +840,35 @@ def _ready_pr_nightly_head(number: int, sha: str) -> str:
     return ref
 
 
+def _pr_nightly_branch_sha(ref: str) -> str:
+    """Read the live commit for a branch in the release repository."""
+    branch = _pr_nightly_read(f"repos/{DEFAULT_REPOSITORY}/git/ref/heads/{quote(ref, safe='/')}")
+    target = branch.get("object")
+    sha = target.get("sha") if isinstance(target, dict) and target.get("type") == "commit" else None
+    if branch.get("ref") != f"refs/heads/{ref}" or not isinstance(sha, str) or re.fullmatch(r"[0-9a-f]{40}", sha) is None:
+        raise RuntimeError(f"PR Nightly preflight requires an exact commit for branch {ref}")
+    return sha
+
+
 def verify_pr_nightly_dispatch(number: int, sha: str) -> dict:
     """Create the build-only dispatch payload after checking the exact ready PR and source CI."""
     if number < 1 or re.fullmatch(r"[0-9a-f]{40}", sha) is None:
         raise RuntimeError("PR Nightly preflight requires a positive PR number and a full lowercase source SHA")
     ref = _ready_pr_nightly_head(number, sha)
+    base_sha = _pr_nightly_branch_sha("main")
+    comparison = _pr_nightly_read(f"repos/{DEFAULT_REPOSITORY}/compare/{base_sha}...{sha}?per_page=1")
+    merge_base = comparison.get("merge_base_commit")
+    if not isinstance(merge_base, dict) or merge_base.get("sha") != base_sha:
+        raise RuntimeError(f"PR #{number} head must contain the current main commit {base_sha}")
     checks = verify_source_checks(DEFAULT_REPOSITORY, sha, allow_pr_platform_checks=True)
     if _ready_pr_nightly_head(number, sha) != ref:
         raise RuntimeError(f"PR #{number} changed branches during the Nightly preflight")
-    branch = _pr_nightly_read(f"repos/{DEFAULT_REPOSITORY}/git/ref/heads/{quote(ref, safe='/')}")
-    target = branch.get("object")
-    if (branch.get("ref") != f"refs/heads/{ref}" or not isinstance(target, dict)
-            or target.get("type") != "commit" or target.get("sha") != sha):
+    if _pr_nightly_branch_sha("main") != base_sha:
+        raise RuntimeError("Canonical main moved during the PR Nightly preflight")
+    if _pr_nightly_branch_sha(ref) != sha:
         raise RuntimeError(f"PR #{number} branch no longer points to {sha}")
-    return {"repository": DEFAULT_REPOSITORY, "pullRequest": number, "sourceSha": sha, "workflow": "nightly.yml",
+    return {"repository": DEFAULT_REPOSITORY, "pullRequest": number, "sourceSha": sha, "baseSha": base_sha,
+            "workflow": "nightly.yml",
             "dispatchPayload": {"ref": ref, "inputs": {"publish": False, "force": True}}, "sourceChecks": checks}
 
 
