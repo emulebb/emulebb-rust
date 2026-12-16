@@ -31,11 +31,12 @@ class TestRetainedArm64SourceTrust(unittest.TestCase):
                              for step in replay["steps"]), 2)
 
 
-def evaluate(expression, values, event="workflow_dispatch"):
+def evaluate(expression, values, event="workflow_dispatch", sha="1" * 40):
     """Evaluate only the boolean/string subset used by the actual routing guards."""
     source = expression.removeprefix("${{").removesuffix("}}").strip()
     source = source.replace("github.event_name", repr(event))
     source = source.replace("github.ref", repr("refs/heads/fix/android-delivery-diagnostics"))
+    source = source.replace("github.sha", repr(sha))
     source = re.sub(r"inputs\.([a-z0-9_]+)", lambda match: repr(values.get(match[1], "")), source)
     source = re.sub(r"!(?!=)", " not ", source).replace("&&", " and ").replace("||", " or ")
 
@@ -92,14 +93,21 @@ class ApkDiagnosticWorkflowTests(unittest.TestCase):
         concurrency = self.workflow["concurrency"]
         self.assertIs(concurrency["cancel-in-progress"], False)
         for event in ("schedule", "workflow_dispatch"):
-            for values in ({}, {"diagnostic_image": "none"}, {"publish": True}):
-                self.assertEqual(evaluate(concurrency["group"], values, event), "rust-nightly")
+            self.assertEqual(evaluate(concurrency["group"], {"publish": True}, event), "rust-nightly")
         for field in FIELDS:
             self.assertEqual(evaluate(concurrency["group"], {field: VALID[field]}),
                              "rust-nightly-android-diagnostic-refs/heads/fix/android-delivery-diagnostics-" +
                              (VALID[field] if field == "diagnostic_image" else ""))
         self.assertNotEqual(evaluate(concurrency["group"], {**VALID, "diagnostic_image": "apk35"}),
                             evaluate(concurrency["group"], {**VALID, "diagnostic_image": "apk36"}))
+
+    def test_a_new_build_only_source_uses_a_distinct_pending_queue(self):
+        group = self.workflow["concurrency"]["group"]
+        for sha in ("1" * 40, "2" * 40):
+            with self.subTest(sha=sha):
+                for values in ({}, {"diagnostic_image": "none"}, {"publish": False}):
+                    self.assertEqual(evaluate(group, values, sha=sha), f"rust-nightly-build-{sha}")
+                self.assertEqual(evaluate(group, {"publish": True}, sha=sha), "rust-nightly")
 
     def test_every_diagnostic_field_routes_partial_requests_away_from_publication(self):
         for field in FIELDS:
