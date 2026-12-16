@@ -57,6 +57,9 @@ class CiParityTests(unittest.TestCase):
         package = next(step for step in musl["steps"]
                        if "package-emulebb-rust-linux-ci" in step.get("run", ""))
         self.assertIn("--test-scope full --smoke", package["run"])
+        self.assertIn("--use-ci-image-mirrors", package["run"])
+        self.assertNotIn("permissions", musl)
+        self.assertFalse(any(step.get("uses", "").startswith("docker/login-action@") for step in musl["steps"]))
         self.assertIn('mkdir -p "$CARGO_TARGET_DIR"', package["run"])
         self.assertLess(package["run"].index('mkdir -p "$CARGO_TARGET_DIR"'),
                         package["run"].index("python -B -m emule_workspace"))
