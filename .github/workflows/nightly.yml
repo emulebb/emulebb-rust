@@ -72,13 +72,16 @@ on:
         default: none
 
 concurrency:
+  # GitHub replaces a pending run when another run enters the same group.
+  # Keep independent build-only revisions out of the publication queue.
   group: >-
     ${{ inputs.fedora_retained_diagnostic && format('rust-nightly-fedora-retained-{0}', github.ref) ||
         inputs.android_api28_candidate && format('rust-nightly-android-api28-{0}', github.ref) ||
         (inputs.diagnostic_run_id || inputs.diagnostic_source_sha ||
          inputs.diagnostic_manifest_sha256 ||
          (inputs.diagnostic_image && inputs.diagnostic_image != 'none')) &&
-        format('rust-nightly-android-diagnostic-{0}-{1}', github.ref, inputs.diagnostic_image) || 'rust-nightly' }}
+        format('rust-nightly-android-diagnostic-{0}-{1}', github.ref, inputs.diagnostic_image) ||
+        inputs.publish && 'rust-nightly' || format('rust-nightly-build-{0}', github.sha) }}
   cancel-in-progress: false
 
 permissions:

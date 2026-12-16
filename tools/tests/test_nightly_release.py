@@ -777,6 +777,94 @@ class TestSourceWorkflowEligibility(unittest.TestCase):
             NIGHTLY.verify_source_checks("example/project", "main")
         self.assertFalse(self.calls)
 
+    def pr_nightly_command(self, *snapshots, branch_sha=None, merge_base_sha=None, compare_error=None,
+                           main_moves=False):
+        """Run the real CLI using only exact read-only GitHub responses."""
+        repository = NIGHTLY.DEFAULT_REPOSITORY
+        main_sha = "c" * 40
+        pr = {"number": 528, "state": "open", "draft": False,
+              "base": {"ref": "main", "sha": "d" * 40, "repo": {"full_name": repository}},
+              "head": {"ref": "fix/release", "sha": self.sha, "repo": {"full_name": repository}}}
+        pr_rows = iter(snapshots or (pr, pr))
+        main_rows = iter((main_sha, "e" * 40 if main_moves else main_sha))
+
+        def respond(command, **kwargs):
+            if command[:4] != ("gh", "api", "--method", "GET"):
+                return self.respond(command, **kwargs)
+            self.calls.append(command)
+            endpoint = command[-1]
+            if endpoint == f"repos/{repository}/pulls/528":
+                response = next(pr_rows)
+                row = {**pr, **response}
+            elif endpoint == f"repos/{repository}/git/ref/heads/main":
+                row = {"ref": "refs/heads/main", "object": {"type": "commit", "sha": next(main_rows)}}
+            elif endpoint == f"repos/{repository}/compare/{main_sha}...{self.sha}?per_page=1":
+                if compare_error is not None:
+                    raise subprocess.CalledProcessError(1, command, stderr=f"gh: request failed (HTTP {compare_error})")
+                row = {"merge_base_commit": {"sha": merge_base_sha or main_sha}}
+            elif endpoint == f"repos/{repository}/git/ref/heads/fix/release":
+                row = {"ref": "refs/heads/fix/release", "object": {"type": "commit", "sha": branch_sha or self.sha}}
+            else:
+                self.fail(f"Unexpected PR preflight request: {endpoint}")
+            return subprocess.CompletedProcess(command, 0, json.dumps(row))
+
+        with mock.patch.object(NIGHTLY, "run", side_effect=respond):
+            return NIGHTLY.main(["verify-pr-nightly-dispatch", "--pr", "528", "--sha", self.sha])
+
+    def test_pr_nightly_preflight_emits_only_the_exact_unpublished_payload(self) -> None:
+        self.ci["event"] = "pull_request"
+        self.jobs["ci.yml"].append({**self.jobs["ci.yml"][0], "id": 201, "name": "extra-platforms / Optional Platform CI"})
+        with mock.patch("sys.stdout", new_callable=io.StringIO) as stdout:
+            self.assertEqual(self.pr_nightly_command(), 0)
+        evidence = json.loads(stdout.getvalue())
+        self.assertEqual(evidence["sourceSha"], self.sha)
+        self.assertEqual(evidence["baseSha"], "c" * 40)
+        self.assertEqual(evidence["dispatchPayload"], {"ref": "fix/release", "inputs": {"publish": False, "force": True}})
+        self.assertEqual(evidence["sourceChecks"]["Optional Platform CI"]["jobId"], 201)
+        self.assertTrue(self.calls[1][-1].endswith("/git/ref/heads/main"))
+        self.assertIn(f"/compare/{'c' * 40}...{self.sha}", self.calls[2][-1])
+        self.assertTrue(self.calls[-3][-1].endswith("/pulls/528"))
+        self.assertTrue(self.calls[-2][-1].endswith("/git/ref/heads/main"))
+        self.assertTrue(self.calls[-1][-1].endswith("/git/ref/heads/fix/release"))
+
+    def test_pr_nightly_preflight_emits_nothing_when_newer_ci_is_pending_or_failed(self) -> None:
+        for state, conclusion, error in (("queued", None, NIGHTLY.SourceChecksPending),
+                                         ("completed", "failure", NIGHTLY.SourceChecksNotReady)):
+            with self.subTest(state=state):
+                self.calls.clear()
+                self.runs["ci.yml"] = [self.ci, {**self.ci, "id": 21, "run_number": 9,
+                                                 "status": state, "conclusion": conclusion}]
+                with mock.patch("sys.stdout", new_callable=io.StringIO) as stdout, self.assertRaises(error):
+                    self.pr_nightly_command()
+                self.assertEqual(stdout.getvalue(), "")
+                self.assertEqual(len(self.calls), 4)
+
+    def test_pr_nightly_preflight_rejects_stale_pr_base_or_failed_comparison_before_waiting_for_ci(self) -> None:
+        for options, message in (({"merge_base_sha": "d" * 40}, "must contain the current main commit"),
+                                 ({"compare_error": 502}, "HTTP 502")):
+            with self.subTest(options=options), mock.patch("sys.stdout", new_callable=io.StringIO) as stdout:
+                self.calls.clear()
+                with self.assertRaisesRegex(RuntimeError, message):
+                    self.pr_nightly_command(**options)
+                self.assertEqual(len(self.calls), 3)
+                self.assertEqual(stdout.getvalue(), "")
+
+    def test_pr_nightly_preflight_rejects_main_advancing_during_source_checks(self) -> None:
+        with mock.patch("sys.stdout", new_callable=io.StringIO) as stdout:
+            with self.assertRaisesRegex(RuntimeError, "Canonical main moved"):
+                self.pr_nightly_command(main_moves=True)
+        self.assertEqual(stdout.getvalue(), "")
+        self.assertTrue(self.calls[-1][-1].endswith("/git/ref/heads/main"))
+
+    def test_pr_nightly_preflight_rejects_draft_fork_and_changed_head(self) -> None:
+        fork = {"head": {"ref": "fix/release", "sha": self.sha, "repo": {"full_name": "someone/emulebb-rust"}}}
+        changed = {"head": {"ref": "fix/release", "sha": "b" * 40, "repo": {"full_name": NIGHTLY.DEFAULT_REPOSITORY}}}
+        for snapshots in (({"draft": True},), (fork,), ({}, changed)):
+            with self.subTest(snapshots=snapshots), self.assertRaisesRegex(RuntimeError, "open and ready"):
+                self.pr_nightly_command(*snapshots)
+        with self.assertRaisesRegex(RuntimeError, "branch no longer points"):
+            self.pr_nightly_command(branch_sha="b" * 40)
+
 
 class TestSourceQualificationWait(unittest.TestCase):
     def test_pending_then_success_rechecks_the_same_source_without_real_sleep(self):
