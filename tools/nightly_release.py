@@ -555,12 +555,17 @@ def render_notes(
     return "\n".join(lines)
 
 
-def release_notes_baseline(source_sha: str, previous_ref: str, *, root: Path) -> tuple[str, str]:
+def release_notes_baseline(source_sha: str, previous_ref: str, *, root: Path,
+                           prefer_stable: bool = False) -> tuple[str, str]:
     """Resolve one ancestor once so moving tags cannot change the documented range."""
     previous_sha = None
     if not previous_ref:
-        tags = git_output("tag", "--merged", source_sha, "--sort=-version:refname", "--list", "rust-v*", root=root)
-        for tag in tags.splitlines():
+        tags = git_output("tag", "--merged", source_sha, "--sort=-version:refname", "--list", "rust-v*",
+                          root=root).splitlines()
+        if prefer_stable:
+            # Git can sort a same-version beta ahead of the numbered release.
+            tags.sort(key=lambda tag: NUMBERED_VERSION_RE.fullmatch(tag.removeprefix("rust-v")) is None)
+        for tag in tags:
             if tag.startswith("rust-v") and (NUMBERED_VERSION_RE.fullmatch(tag.removeprefix("rust-v"))
                                               or PROMOTED_BETA_RE.fullmatch(tag.removeprefix("rust-v"))):
                 commit = git_output("rev-parse", "--verify", f"{tag}^{{commit}}", root=root).lower()
@@ -596,7 +601,8 @@ def write_release_documents(*, version: str, channel: str, source_sha: str, sour
         raise RuntimeError("Release document source checkout does not match the selected commit")
     if channel == "nightly" and not previous_ref:
         raise RuntimeError("Nightly documents require the selected previous release ref")
-    baseline_ref, baseline_sha = release_notes_baseline(source_sha, previous_ref, root=source_root)
+    baseline_ref, baseline_sha = release_notes_baseline(source_sha, previous_ref, root=source_root,
+                                                        prefer_stable=channel == "stable")
     # WHY: tooling no longer stores versioned release notes. Read immutable Git
     # objects before building packages, including schemas and the entire range.
     raw_log = git_output("log", "--reverse", "--format=%H%x09%s", f"{baseline_sha}..{source_sha}", root=source_root)

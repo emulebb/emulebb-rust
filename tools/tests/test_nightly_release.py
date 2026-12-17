@@ -343,6 +343,27 @@ class TestReleaseDocuments(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "earlier numbered or beta release ancestor"):
                 NIGHTLY.release_notes_baseline("a" * 40, "", root=Path("candidate"))
 
+    def test_stable_baseline_prefers_a_numbered_ancestor_and_keeps_the_launch_fallback(self):
+        source, baseline = "a" * 40, "b" * 40
+        stable, beta = "rust-v0.1.0", "rust-v0.1.0-beta.2"
+        tags = f"{beta}\n{stable}\nrust-v0.0.9"
+        root = Path("candidate-history")
+        for previous_ref, tag_list, resolutions, selected in (
+            ("", tags, [baseline], stable),
+            ("", f"{beta}\n{stable}", [source, baseline], beta),
+            (beta, None, [baseline], beta),
+        ):
+            with self.subTest(previous_ref=previous_ref, selected=selected):
+                responses = [] if tag_list is None else [tag_list]
+                responses += [*resolutions, ""]
+                with mock.patch.object(NIGHTLY, "git_output", side_effect=responses) as git:
+                    self.assertEqual(NIGHTLY.release_notes_baseline(source, previous_ref, root=root,
+                                                                    prefer_stable=True),
+                                     (selected, baseline))
+                if previous_ref:
+                    self.assertEqual(git.call_args_list[0],
+                                     mock.call("rev-parse", "--verify", f"{previous_ref}^{{commit}}", root=root))
+
     def test_non_ancestor_baseline_is_rejected(self):
         failure = subprocess.CalledProcessError(1, ["git", "merge-base"])
         with mock.patch.object(NIGHTLY, "git_output", side_effect=["b" * 40, failure]):
@@ -367,12 +388,15 @@ class TestReleaseDocuments(unittest.TestCase):
                     version = "1.0.0"
                 responses = [source, "c" * 40 + "\tfix: preserve verified data",
                              "pub const SCHEMA_VERSION: i64 = 25;", "pub const SCHEMA_VERSION: i64 = 24;"]
-                with (mock.patch.object(NIGHTLY, "release_notes_baseline", return_value=("rust-v0.1.0-beta.1", baseline)),
+                with (mock.patch.object(NIGHTLY, "release_notes_baseline",
+                                        return_value=("rust-v0.1.0-beta.1", baseline)) as select_baseline,
                       mock.patch.object(NIGHTLY, "minimum_upgrade_schema_at_ref",
                                         return_value=24 if channel in {"stable", "nightly"} else None),
                       mock.patch.object(NIGHTLY, "git_output", side_effect=responses) as git):
                     NIGHTLY.write_release_documents(version=version, channel=channel, source_sha=source,
                                                     source_root=candidate, previous_ref="rust-v0.1.0-beta.1", output_dir=output)
+                select_baseline.assert_called_once_with(source, "rust-v0.1.0-beta.1", root=candidate,
+                                                        prefer_stable=channel == "stable")
                 notes = (output / f"RELEASE-{version}-NOTES.md").read_text()
                 changelog = (output / f"RELEASE-{version}-CHANGELOG.md").read_text()
                 self.assertIn("Preserve verified data", changelog)
