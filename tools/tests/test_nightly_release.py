@@ -580,6 +580,25 @@ class TestNightlyGatesAndRetention(unittest.TestCase):
                             self.assertEqual(len(receipt["assets"]), 4)
                             list_assets.assert_called_once_with("repos/emulebb/emulebb-rust/releases/10/assets?per_page=100")
                         self.assertTrue(all(call.args[0][:2] == ("gh", "api") for call in query.call_args_list))
+                # Stable continuity uses its own Windows and Linux packages, but
+                # still exercises the older Nightly Windows import and Android upgrade.
+                legacy_expected = {
+                    "windows-x64.zip": NIGHTLY.PROFILE_UPGRADE_NIGHTLY_WINDOWS_SHA256,
+                    "android-universal.apk": baseline["apkSha256"],
+                    "android-universal.apk.manifest.json": baseline["manifestSha256"],
+                }
+                stable_expected = dict(NIGHTLY.PROFILE_CONTINUITY_FIXTURES.values())
+                legacy_receipt, stable_receipt = {"tag": tag}, {"tag": NIGHTLY.PROFILE_CONTINUITY_TAG}
+                with mock.patch.object(NIGHTLY, "verify_published_profile_assets",
+                                       side_effect=(legacy_receipt, stable_receipt)) as verify_assets:
+                    receipt = NIGHTLY.verify_profile_upgrade_fixtures(builder, builder_sha,
+                                                                      desktop_baseline="stable-0.1.0")
+                self.assertEqual(verify_assets.call_args_list, [
+                    mock.call(tag, source, legacy_expected, prerelease=True),
+                    mock.call(NIGHTLY.PROFILE_CONTINUITY_TAG, NIGHTLY.PROFILE_CONTINUITY_SOURCE,
+                              stable_expected, prerelease=False),
+                ])
+                self.assertIs(receipt["desktopContinuity"], stable_receipt)
             publisher.checked_checkout.assert_called_with(builder, builder_sha, label="Android profile-upgrade Builder")
 
 

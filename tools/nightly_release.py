@@ -952,7 +952,10 @@ def verify_profile_upgrade_fixtures(builder: Path, builder_sha: str, *, desktop_
         raise RuntimeError("Profile upgrade baseline requires the pinned source commit")
     if desktop_baseline not in DESKTOP_BASELINES:
         raise ValueError("Unknown desktop profile baseline")
-    expected = dict(PROFILE_UPGRADE_FIXTURES.values()) if desktop_baseline == "nightly" else {}
+    # The Windows legacy import still uses this ZIP beside the Stable continuity baseline.
+    expected = dict([PROFILE_UPGRADE_FIXTURES["windows-x64"]])
+    if desktop_baseline == "nightly":
+        expected.update(PROFILE_UPGRADE_FIXTURES.values())
     expected["android-universal.apk"] = baseline.get("apkSha256")
     expected["android-universal.apk.manifest.json"] = baseline.get("manifestSha256")
     if any(not isinstance(digest, str) or not re.fullmatch(r"[a-f0-9]{64}", digest) for digest in expected.values()):
