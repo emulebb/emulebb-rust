@@ -5,10 +5,10 @@ use std::{
 };
 
 use emulebb_index::{KadLocalStore, KadLocalStoreConfig};
-use emulebb_kad_dht::{DhtConfig, DhtNode};
+use emulebb_kad_dht::{DhtConfig, DhtNode, SourceResult};
 use emulebb_kad_proto::{
-    BootstrapRes, ContactEntry, KAD_VERSION, KadPacket, NodeId, Pong, PublishEntry, PublishRes,
-    Res, constants::K,
+    BootstrapRes, ContactEntry, Ed2kHash, KAD_VERSION, KadPacket, NodeId, Pong, PublishEntry,
+    PublishRes, Res, SearchSourceReq, constants::K,
 };
 use emulebb_kad_routing::Contact;
 use time::OffsetDateTime;
@@ -138,6 +138,32 @@ impl LocalKadNode {
             publisher_ip,
             OffsetDateTime::now_utc(),
         );
+    }
+
+    pub async fn has_published_source(
+        &self,
+        hash: Ed2kHash,
+        size: u64,
+        endpoint: SocketAddr,
+    ) -> bool {
+        let request = SearchSourceReq {
+            target: NodeId::from_be_bytes(hash.0),
+            start_position: 0,
+            size,
+        };
+        let response = self.store.lock().await.source_search_response(
+            self.dht.own_id(),
+            &request,
+            SEARCH_RESPONSE_LIMIT,
+            OffsetDateTime::now_utc(),
+        );
+        response.is_some_and(|response| {
+            response
+                .results
+                .into_iter()
+                .filter_map(|entry| SourceResult::from_tags(hash, entry.entry_id, entry.tags))
+                .any(|source| SocketAddr::new(source.ip.into(), source.tcp_port) == endpoint)
+        })
     }
 
     fn contact(&self) -> Contact {

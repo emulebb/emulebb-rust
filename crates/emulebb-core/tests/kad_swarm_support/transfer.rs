@@ -6,7 +6,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use emulebb_core::{Ed2kNetworkConfig, EmulebbCore};
+use emulebb_core::{Ed2kNetworkConfig, EmulebbCore, LocalShare};
 use emulebb_ed2k::{
     NatConfig,
     config::{Ed2kRuntimeConfig, Ed2kUploadQueueRuntimeConfig},
@@ -14,6 +14,8 @@ use emulebb_ed2k::{
 };
 use emulebb_index::{FileIndex, KadLocalStoreConfig, SnoopQueueConfig};
 use emulebb_metadata::{JobId, LIBRARY_READ_MAX_BYTES, MetadataStore};
+
+use super::node::LocalKadNode;
 
 const TRANSFER_TIMEOUT: Duration = Duration::from_secs(120);
 
@@ -48,6 +50,15 @@ pub fn open_network_core(
 pub async fn wait_for_kad_connected(core: &EmulebbCore) {
     wait_until("Kad runtime did not bootstrap", || async {
         core.status().await.kad.connected
+    })
+    .await;
+}
+
+pub async fn wait_for_published_source(node: &LocalKadNode, share: &LocalShare, seed: SocketAddr) {
+    let hash = share.hash.parse().expect("parse shared file hash");
+    let message = format!("Kad did not advertise {} from {seed}", share.name);
+    wait_until(&message, || {
+        node.has_published_source(hash, share.size_bytes, seed)
     })
     .await;
 }
