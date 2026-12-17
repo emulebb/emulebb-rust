@@ -241,7 +241,7 @@ from pathlib import Path
 import sys
 sys.path[:0] = sys.argv[1:3]
 from emule_workspace import release_candidate as owner
-from release_publish import GITHUB_RELEASE_BODY_CHAR_LIMIT, planned_release_guidance, render_release_page, require_release_page_limit
+from release_publish import check_planned_release_pages
 
 settings = json.loads(sys.argv[3])
 version, channel = settings["version"], settings["channel"]
@@ -250,17 +250,7 @@ context = owner.CandidateContext(version, channel, {"emulebbBuildTests": setting
     {"repository": settings["repository"], "runId": settings["runId"], "runAttempt": settings["runAttempt"]},
     platform_profile=settings["profile"], apk_sources=apk, apk_universal_api28=True)
 notes = Path(sys.argv[4]).read_text(encoding="utf-8")
-guidance, count = planned_release_guidance(owner, context, distributions=False)
-required_page = render_release_page(notes, guidance)
-require_release_page_limit(required_page)
-result = {"requiredAssets": count, "requiredCharacters": len(required_page)}
-if settings["distributions"] == "true":
-    guidance, count = planned_release_guidance(owner, context, distributions=True)
-    size = len(render_release_page(notes, guidance))
-    result.update(projectedAssets=count, projectedCharacters=size)
-    if size > GITHUB_RELEASE_BODY_CHAR_LIMIT:
-        print("::warning::The release page may exceed GitHub's limit if every optional package is admitted.", file=sys.stderr)
-print(json.dumps(result))
+print(json.dumps(check_planned_release_pages(owner, context, notes, distributions=settings["distributions"] == "true")))
 """
     result = subprocess.run(
         [sys.executable, "-I", "-B", "-c", script, str(validator), str(ROOT / "tools"), json.dumps(settings), str(notes)],

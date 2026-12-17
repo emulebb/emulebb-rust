@@ -861,6 +861,21 @@ def require_release_page_limit(rendered: str) -> None:
                            f"release body limit of {GITHUB_RELEASE_BODY_CHAR_LIMIT}")
 
 
+def check_planned_release_pages(owner, context, notes: str, *, distributions: bool) -> dict[str, int]:
+    """Check the required and selected optional download inventories before builds."""
+    guidance, count = planned_release_guidance(owner, context, distributions=False)
+    required_page = render_release_page(notes, guidance)
+    require_release_page_limit(required_page)
+    result = {"requiredAssets": count, "requiredCharacters": len(required_page)}
+    if distributions:
+        guidance, count = planned_release_guidance(owner, context, distributions=True)
+        projected_page = render_release_page(notes, guidance)
+        # WHY: every selected lane can pass, so the preflight must budget for all its links.
+        require_release_page_limit(projected_page)
+        result.update(projectedAssets=count, projectedCharacters=len(projected_page))
+    return result
+
+
 def _finalize_release_candidate(owner, *, release_dir: Path, context, archives_dir: Path, archive_identity,
                                 sealed_stable: bool) -> None:
     """Commit final public bytes while the caller holds their per-release OS lock."""

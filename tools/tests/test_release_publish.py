@@ -1539,6 +1539,31 @@ class TestCandidateControl(unittest.TestCase):
 
 
 class ReleasePageBudgetTests(unittest.TestCase):
+    def test_optional_downloads_must_fit_before_packages_build(self) -> None:
+        notes = "# Release\n\n## Changes\n[Full changelog](RELEASE-0.1.0-CHANGELOG.md)\n"
+        required = "## Downloads\n[Required archive](required.tar.gz)"
+        optional = "\n[Optional archive](optional.tar.gz)"
+        limit = PUBLISH.GITHUB_RELEASE_BODY_CHAR_LIMIT
+        projected = required + optional
+        projected += "x" * (limit - len(PUBLISH.render_release_page(notes, projected)))
+        owner, context = object(), object()
+
+        with mock.patch.object(PUBLISH, "planned_release_guidance", side_effect=[
+            (required, 136), (projected, 177),
+            (required, 136), (projected + "x", 177),
+            (required, 136),
+        ]) as plan:
+            result = PUBLISH.check_planned_release_pages(owner, context, notes, distributions=True)
+            self.assertEqual(result, {
+                "requiredAssets": 136, "requiredCharacters": len(PUBLISH.render_release_page(notes, required)),
+                "projectedAssets": 177, "projectedCharacters": limit,
+            })
+            with self.assertRaisesRegex(RuntimeError, "125001 characters"):
+                PUBLISH.check_planned_release_pages(owner, context, notes, distributions=True)
+            result = PUBLISH.check_planned_release_pages(owner, context, notes, distributions=False)
+            self.assertNotIn("projectedCharacters", result)
+        self.assertEqual(plan.call_args_list[-1], mock.call(owner, context, distributions=False))
+
     def test_downloads_can_take_an_otherwise_valid_body_past_github_limit(self) -> None:
         notes = "# Release\n\n## Changes\n" + "x" * (PUBLISH.GITHUB_RELEASE_BODY_CHAR_LIMIT - 100)
         self.assertLess(len(notes), PUBLISH.GITHUB_RELEASE_BODY_CHAR_LIMIT)
