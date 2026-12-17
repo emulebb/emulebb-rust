@@ -15,7 +15,7 @@ import sys
 import tempfile
 
 from check_rust_client_policy import RELEASE_BUILDER_LAUNCHES, WINDOWS_PROFILE_IMPORT_TEST
-from release_publish import ROOT, SEMVER_RE, SHA256_RE, checked_checkout, workspace_version
+from release_publish import PUBLIC_RELEASE_CHANNELS, ROOT, SEMVER_RE, SHA256_RE, checked_checkout, workspace_version
 
 
 OPENAPI_CONTRACT = Path("docs/products/emulebb-rust/api/REST-API-OPENAPI.yaml")
@@ -235,7 +235,7 @@ stage_linux_appstream(Path(sys.argv[2]), Path(sys.argv[3]), sys.argv[4])
 
 def check_release_page(validator: Path, notes: Path, *, settings: dict[str, str]) -> dict[str, int]:
     """Run the publication renderer against the pinned validator's projected inventory."""
-    if settings["channel"] in {"nightly", "stable"}:
+    if settings["channel"] in PUBLIC_RELEASE_CHANNELS:
         changelog = notes.with_name(f"RELEASE-{settings['version']}-CHANGELOG.md")
         if changelog.is_symlink() or not changelog.is_file() or changelog.stat().st_size == 0:
             raise RuntimeError(f"Release page preflight requires a nonempty changelog: {changelog.name}")

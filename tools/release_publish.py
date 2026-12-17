@@ -29,6 +29,7 @@ sys.dont_write_bytecode = True
 
 ROOT = Path(__file__).resolve().parents[1]
 GITHUB_RELEASE_BODY_CHAR_LIMIT = 125_000
+PUBLIC_RELEASE_CHANNELS = frozenset({"beta", "nightly", "stable"})
 OCI_DIGEST_RE = re.compile(r"sha256:[0-9a-f]{64}")
 COMMIT_SHA_RE = re.compile(r"[0-9a-f]{40}")
 SHA256_RE = re.compile(r"[0-9a-f]{64}")
@@ -416,7 +417,7 @@ def release_download_guidance(data: dict, layout: dict, candidate_name: str, *,
     stem = f"emulebb-rust-v{version}-"
     names = {artifact["name"] for artifact in data["artifacts"]}
     local = local_asset_urls is not None
-    public_release = not local and data.get("channel") in {"nightly", "stable"}
+    public_release = not local and data.get("channel") in PUBLIC_RELEASE_CHANNELS
     if local:
         if (data.get("origin") != "local-development" or "workflow" not in data or data["workflow"] is not None
                 or data.get("publicationEligible") is not False or set(local_asset_urls) != names | {candidate_name}):
@@ -838,7 +839,7 @@ def require_release_page_limit(rendered: str) -> None:
 
 def check_planned_release_pages(owner, context, notes: str, *, distributions: bool) -> dict[str, int]:
     """Check the required and selected optional download inventories before builds."""
-    downloads_only = context.channel in {"nightly", "stable"}
+    downloads_only = context.channel in PUBLIC_RELEASE_CHANNELS
     guidance, count = planned_release_guidance(owner, context, distributions=False)
     required_page = render_release_page(notes, guidance, downloads_only=downloads_only)
     require_release_page_limit(required_page)
@@ -866,7 +867,7 @@ def _finalize_release_candidate(owner, *, release_dir: Path, context, archives_d
     notes = release_dir / f"RELEASE-{context.version}-NOTES.md"
     guidance = release_download_guidance(data, owner.package_layout(context), candidate.name)
     rendered = render_release_page(notes.read_text(encoding="utf-8"), guidance,
-                                   downloads_only=context.channel in {"nightly", "stable"})
+                                   downloads_only=context.channel in PUBLIC_RELEASE_CHANNELS)
     require_release_page_limit(rendered)
     # WHY: notes become public candidate bytes. Verify original assembly first,
     # then refresh their checksums before the final candidate revalidates them.
@@ -1056,7 +1057,7 @@ def require_published_tag(repository: str, tag: str, source_sha: str) -> None:
 def verify_release_assets(args: argparse.Namespace, data: dict, candidate: Path) -> None:
     """Check drafts before mutation, or validate an already-published exact candidate."""
     channel = data.get("channel")
-    if channel not in ("beta", "nightly", "stable"):
+    if channel not in PUBLIC_RELEASE_CHANNELS:
         raise RuntimeError("release assets require a verified publishing channel")
     tag = "rust-v" + args.release_version
     notes_file = candidate.with_name(f"RELEASE-{args.release_version}-NOTES.md")

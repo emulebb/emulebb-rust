@@ -578,6 +578,8 @@ def release_notes_baseline(source_sha: str, previous_ref: str, *, root: Path) ->
 def write_release_documents(*, version: str, channel: str, source_sha: str, source_root: Path,
                             previous_ref: str, output_dir: Path, repository: str = DEFAULT_REPOSITORY) -> None:
     """Generate versioned release documents from candidate objects without executing candidate code."""
+    from release_publish import PUBLIC_RELEASE_CHANNELS
+
     if re.fullmatch(r"[0-9a-f]{40}", source_sha) is None:
         raise ValueError("Release documents require a full source commit")
     if re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repository) is None:
@@ -595,7 +597,7 @@ def write_release_documents(*, version: str, channel: str, source_sha: str, sour
                               if channel in {"nightly", "stable"} else None)
     if channel == "stable" and minimum_upgrade_schema is None:
         raise RuntimeError("stable release notes require the supported profile upgrade baseline")
-    public_download_page = channel in {"nightly", "stable"}
+    public_download_page = channel in PUBLIC_RELEASE_CHANNELS
     notes = render_notes(version=version, channel=channel, previous_ref=baseline_ref, previous_sha=baseline_sha,
                          source_sha=source_sha, schema_version=metadata_schema_version_at_ref(source_sha, root=source_root),
                          previous_schema_version=metadata_schema_version_at_ref(baseline_sha, root=source_root),

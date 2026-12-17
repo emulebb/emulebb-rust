@@ -389,7 +389,7 @@ class TestReleaseDocuments(unittest.TestCase):
                 if channel == "nightly":
                     self.assertIn("manual recovery requires direct access to private app storage", notes)
                 self.assertEqual(len(list(output.iterdir())), 2)
-                if channel in {"nightly", "stable"}:
+                if channel in {"beta", "nightly", "stable"}:
                     self.assertNotIn("Preserve verified data", notes)
                     self.assertIn("## Profile compatibility", changelog)
                 if channel == "candidate":
