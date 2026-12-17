@@ -218,7 +218,7 @@ jobs:
       - name: Set up Python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: "3.15.2"
+          python-version: "3.15.3"
       # WHY: default-branch jobs must not execute an independently selected
       # checkout with access to the default branch's cache scope.
       - name: Bind source and workflow revision
@@ -379,7 +379,7 @@ jobs:
       - name: Set up Python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: "3.15.2"
+          python-version: "3.15.3"
       - name: Check retained LoongArch media access before packaging
         if: ${{ needs.prepare.outputs.loongarch_media_artifact_id != '' }}
         env:
@@ -570,18 +570,18 @@ jobs:
       - name: Set up Python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: "3.15.2"
+          python-version: "3.15.3"
       - name: Install pinned workspace CLI dependencies
         run: python -m pip install -r tools/requirements-ci.txt click==8.4.1 pydantic==2.14.3
       - name: Set up Node.js
         if: matrix.os != 'linux'
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: "26.13.0"
+          node-version: "26.15.0"
           package-manager-cache: false
       - name: Install pinned npm
         if: matrix.os != 'linux'
-        run: npm install --global npm@11.20.0
+        run: npm install --global npm@12.2.3
 
       - name: Prepare inherited build output directory
         env:
@@ -682,7 +682,7 @@ jobs:
       - name: Set up Python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: "3.15.2"
+          python-version: "3.15.3"
       - name: Install pinned package smoke dependencies
         run: python -m pip install -r tools/requirements-ci.txt psutil==7.2.2
       - name: Install pinned rendered WebUI smoke dependency
@@ -884,7 +884,7 @@ jobs:
       - name: Prepare the release runner Python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: "3.15.2"
+          python-version: "3.15.3"
       - name: Prove install, transfers, restart and shutdown in Windows 10 x86
         shell: pwsh
         env:
@@ -1032,16 +1032,16 @@ jobs:
       - name: Set up Python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: "3.15.2"
+          python-version: "3.15.3"
       - name: Install pinned workspace CLI dependencies
         run: python -m pip install click==8.4.1 pydantic==2.14.3
       - name: Set up Node
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: "26.13.0"
+          node-version: "26.15.0"
           package-manager-cache: false
       - name: Install pinned npm
-        run: npm install --global npm@11.20.0
+        run: npm install --global npm@12.2.3
       - name: Set up pinned native Docker
         uses: docker/setup-docker-action@3f1ab1ab0e29231562e4db4ca600c1a49653bac6 # v5.7.0
         with:
@@ -1114,7 +1114,7 @@ jobs:
       - name: Set up Python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: "3.15.2"
+          python-version: "3.15.3"
       - name: Install pinned package smoke dependencies
         run: python -m pip install -r tools/requirements-ci.txt psutil==7.2.2
       - name: Download the exact amd64 musl archive
@@ -1206,7 +1206,7 @@ jobs:
       - name: Set up Python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: "3.15.2"
+          python-version: "3.15.3"
       - name: Install packaging dependencies
         run: python -m pip install click==8.4.1 pydantic==2.14.3
       - name: Build and read back both native package formats
@@ -1285,16 +1285,16 @@ jobs:
       - name: Set up Python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: "3.15.2"
+          python-version: "3.15.3"
       - name: Install pinned workspace CLI dependencies
         run: python -m pip install click==8.4.1 pydantic==2.14.3
       - name: Set up Node
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: "26.13.0"
+          node-version: "26.15.0"
           package-manager-cache: false
       - name: Install pinned npm
-        run: npm install --global npm@11.20.0
+        run: npm install --global npm@12.2.3
       - name: Set up pinned Docker
         uses: docker/setup-docker-action@3f1ab1ab0e29231562e4db4ca600c1a49653bac6 # v5.7.0
         with:
@@ -1401,17 +1401,17 @@ jobs:
         name: Set up pinned APK Python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: "3.15.2"
+          python-version: "3.15.3"
       - &apk-python-dependencies
         name: Install pinned APK owner dependencies
         run: python -m pip install click==8.4.1 pydantic==2.14.3
       - name: Set up pinned APK Node
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: "26.13.0"
+          node-version: "26.15.0"
           package-manager-cache: false
       - name: Install pinned APK npm
-        run: npm install --global npm@11.20.0
+        run: npm install --global npm@12.2.3
       - &apk-docker
         name: Set up pinned APK Docker
         uses: docker/setup-docker-action@3f1ab1ab0e29231562e4db4ca600c1a49653bac6 # v5.7.0
@@ -1730,7 +1730,7 @@ jobs:
       - name: Set up Python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: "3.15.2"
+          python-version: "3.15.3"
       - name: Install pinned workspace CLI dependencies
         run: python -m pip install click==8.4.1 pydantic==2.14.3
       - name: Set up pinned Docker with multi-platform image store
@@ -1844,7 +1844,7 @@ jobs:
       - name: Set up Python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: "3.15.2"
+          python-version: "3.15.3"
       - name: Install pinned workspace CLI dependencies
         run: python -m pip install click==8.4.1 pydantic==2.14.3
       - name: Set up pinned native Docker with multi-platform image store
@@ -2007,7 +2007,7 @@ jobs:
         name: Set up Python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: "3.15.2"
+          python-version: "3.15.3"
       - &candidate-python-deps
         name: Install pinned workspace CLI dependencies
         run: python -m pip install -r emulebb-rust/tools/requirements-ci.txt click==8.4.1 pydantic==2.14.3
@@ -2919,7 +2919,7 @@ jobs:
       - name: Set up Python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: "3.15.2"
+          python-version: "3.15.3"
       - name: Install pinned channel registry client
         uses: regclient/actions/regctl-installer@dd58ad94f76adb73d8ac1bf75ed25f01545d5b32 # v0.2.0
         with:
@@ -2955,7 +2955,7 @@ jobs:
       - name: Set up Python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: "3.15.2"
+          python-version: "3.15.3"
       - name: Prune superseded nightly releases
         continue-on-error: true
         working-directory: emulebb-rust

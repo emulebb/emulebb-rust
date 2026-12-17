@@ -110,7 +110,7 @@ class ReleaseLinuxProvisioningTests(unittest.TestCase):
     def test_linux_image_owns_toolchains_while_host_keeps_python_control(self):
         setup = [step for step in self.steps
                  if step.get("uses", "").startswith(("dtolnay/rust-toolchain@", "actions/setup-node@"))
-                 or step.get("run") == "npm install --global npm@11.20.0"]
+                 or step.get("run") == "npm install --global npm@12.2.3"]
         self.assertEqual(len(setup), 3)
         for step in setup:
             self.assertEqual(step["if"], "matrix.os != 'linux'")

@@ -273,7 +273,7 @@ class TestWorkflowLintCi(unittest.TestCase):
 workflow-lint:
   name: GitHub Actions workflow lint
   uses: actions/setup-go@{'a' * 40}
-  go-version: "1.27.3"
+  go-version: "1.27.5"
   cache: false
   run: python tools/rust_quality_gate.py workflow-lint
 """
