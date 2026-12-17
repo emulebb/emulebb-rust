@@ -107,6 +107,7 @@ the release table for the Gluetun Compose bundle.
 ## Built to run unattended
 
 - **Large libraries.** The Linux stress tests exercised **50,000 shared files at 512 MiB** and **100,000 at 1 GiB**, each with one CPU, no swap, and 100,000 retained download jobs. Both runs completed a verified transfer and restored state after a restart. [Stress-test results](https://github.com/emulebb/emulebb-rust/issues/351)
+- **Constrained Linux hosts.** A 0.1.1 development build passed a 30-minute test at **256 MiB**, with one CPU, no swap, 1,000 shared files, and 1,000 retained jobs. It resumed a verified partial after restart and recovered a delivery after the destination ran out of inodes. [256 MiB test results](https://github.com/emulebb/emulebb-rust/issues/351#issuecomment-7824488628)
 - **Repeatable releases.** [GitHub Actions](https://github.com/emulebb/emulebb-rust/actions) runs CI, builds packages, and checks release candidates. GitHub Releases provides checksums, SBOMs, and qualification reports alongside supported packages.
 - **Dependency maintenance.** [Dependabot](.github/dependabot.yml) opens update PRs. CI and [CodeQL](.github/workflows/codeql.yml) help review them before release.
 
