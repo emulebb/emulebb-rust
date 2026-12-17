@@ -199,7 +199,7 @@ class ReleaseLinuxProvisioningTests(unittest.TestCase):
             self.assertNotIn("continue-on-error", package)
         recipe = (ROOT / "packaging/docker/Dockerfile.alpine").read_text(encoding="utf-8").splitlines()
         self.assertIn("ARG ALPINE_UNPACK_IMAGE=docker.io/library/alpine:3.24@sha256:"
-                      "3f4d6b32e26703c6082839234f43769d5046b3ac7c910033911d1e71d8cd630a", recipe)
+                      "f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf", recipe)
         self.assertEqual([line for line in recipe if line.startswith("FROM ")], [
             "FROM ${ALPINE_UNPACK_IMAGE} AS unpack",
             "FROM ghcr.io/linuxserver/baseimage-alpine:3.25@sha256:"
