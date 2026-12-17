@@ -890,8 +890,11 @@ fn collect_shared_directory_files_with_policy(
                 skipped_intake_count.set(skipped_intake_count.get() + 1);
                 continue;
             }
-            let file =
-                ScannedSharedFile::from_scan(entry.into_path(), &metadata, disk_key(&metadata));
+            let file = ScannedSharedFile::from_scan(
+                entry.into_path(),
+                metadata.len(),
+                disk_key(&metadata),
+            );
             anyhow::ensure!(
                 !strict || file.source_fingerprint.is_some(),
                 "failed to identify watched-root candidate"
@@ -969,7 +972,7 @@ fn collect_initial_publish_candidates(
         }
         output.push(ScannedSharedFile::from_scan(
             entry.into_path(),
-            &metadata,
+            metadata.len(),
             disk_key(&metadata),
         ));
         if output.len().saturating_sub(starting_candidates) >= INITIAL_PUBLISH_CANDIDATE_LIMIT {
@@ -1314,9 +1317,9 @@ pub(crate) struct ScannedSharedFile {
 }
 
 impl ScannedSharedFile {
-    fn from_scan(path: PathBuf, metadata: &walkdir::Metadata, disk_key: Arc<str>) -> Self {
+    fn from_scan(path: PathBuf, observed_size: u64, disk_key: Arc<str>) -> Self {
         let (key, file_size, source_fingerprint) =
-            Ed2kTransferRuntime::scanned_source_identity_with_size(&path, metadata.len());
+            Ed2kTransferRuntime::scanned_source_identity_with_size(&path, observed_size);
         Self {
             path,
             key,
