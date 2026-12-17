@@ -245,10 +245,11 @@ def check_release_page(validator: Path, notes: Path, *, settings: dict[str, str]
             raise RuntimeError("Release notes and changelog must each fit GitHub's under-2-GiB asset limit")
     script = """
 import json
+from pathlib import Path
 import sys
 sys.path[:0] = sys.argv[1:3]
 from emule_workspace import release_candidate as owner
-from release_publish import check_planned_release_pages
+from release_publish import PUBLIC_RELEASE_CHANNELS, check_planned_release_pages
 
 settings = json.loads(sys.argv[3])
 version, channel = settings["version"], settings["channel"]
@@ -256,10 +257,12 @@ apk = owner.ApkSourceContext(settings["apkBuilder"], settings["apkHarness"]) if 
 context = owner.CandidateContext(version, channel, {"emulebbBuildTests": settings["harness"]},
     {"repository": settings["repository"], "runId": settings["runId"], "runAttempt": settings["runAttempt"]},
     platform_profile=settings["profile"], apk_sources=apk, apk_universal_api28=True)
-print(json.dumps(check_planned_release_pages(owner, context, distributions=settings["distributions"] == "true")))
+notes = None if channel in PUBLIC_RELEASE_CHANNELS else Path(sys.argv[4]).read_text(encoding="utf-8")
+print(json.dumps(check_planned_release_pages(owner, context,
+    distributions=settings["distributions"] == "true", notes=notes)))
 """
     result = subprocess.run(
-        [sys.executable, "-I", "-B", "-c", script, str(validator), str(ROOT / "tools"), json.dumps(settings)],
+        [sys.executable, "-I", "-B", "-c", script, str(validator), str(ROOT / "tools"), json.dumps(settings), str(notes)],
         capture_output=True, text=True, timeout=30,
     )
     if result.returncode:

@@ -762,14 +762,11 @@ def require_stable_inventory(owner, context, names: set[str]) -> None:
 
 def planned_release_guidance(owner, context, *, distributions: bool) -> tuple[str, int]:
     """Project the selected inventory for a size check before any packages exist."""
-    from emule_workspace import bsd_candidate
-
     candidate = owner.candidate_path(Path("."), context).name
     stable = context.channel == "stable"
+    public_page = context.channel in PUBLIC_RELEASE_CHANNELS
     names = stable_inventory(owner, context) if stable else owner.public_names(context)
     names.discard(candidate)
-    index = owner.package_index_name(context.version)
-    names.add(index)
     lanes = {"arch-arm", "gnu-loong64", "gnu-s390x", "windows-x86", "nas", "compose"} if stable else set()
     if distributions:
         # The current workflows publish independent Fedora architecture receipts.
@@ -780,25 +777,33 @@ def planned_release_guidance(owner, context, *, distributions: bool) -> tuple[st
         # Fedora's architecture-specific receipts already supply their exact smoke sidecars.
         if lane not in owner._FEDORA_LANES:
             names.update(owner._distribution_smoke_name(context, lane, cpu) for cpu in inputs)
-    native_bsd = {lane: {"asset": {"name": f"{context.stem}-{lane}.{suffix}"}}
-                  for lane, (_, _, _, suffix) in bsd_candidate.native_bsd_release_lanes(context.version).items()
-                  } if stable else {}
-    deferred_bsd = bsd_candidate.native_bsd_deferred(context.version) if stable else {}
+    native_bsd, deferred_bsd = {}, {}
+    if stable:
+        from emule_workspace import bsd_candidate
+
+        native_bsd = {lane: {"asset": {"name": f"{context.stem}-{lane}.{suffix}"}}
+                      for lane, (_, _, _, suffix) in bsd_candidate.native_bsd_release_lanes(context.version).items()}
+        deferred_bsd = bsd_candidate.native_bsd_deferred(context.version)
     native_nas = {name.removeprefix(context.stem + "-").rsplit(".", 1)[0]: {"asset": name}
                   for name in names if name.endswith((".spk", ".qpkg"))} if stable else {}
     data = {
         "releaseVersion": context.version, "channel": context.channel, "source": context.source,
         "workflow": context.workflow, "apkUniversalApi28": context.apk_universal_api28,
         "artifacts": [{"name": name} for name in names],
-        "packageIndex": index,
         "images": {name: {"ociManifestDigest": "sha256:" + "0" * 64, "platforms": ("amd64", "arm64")}
                    for name in owner.IMAGE_VARIANTS},
         "nativeNasPackages": native_nas,
         "nativeBsdPackages": {"packages": native_bsd, "deferred": deferred_bsd},
         "optionalDistributions": dict.fromkeys(lanes, {}),
     }
-    owner.check_release_asset_limits(len(names) + 1)
-    return render_indexed_release_page(data, owner.package_layout(context), candidate), len(names) + 1
+    layout = owner.package_layout(context)
+    if public_page:
+        index = owner.package_index_name(context.version)
+        data["packageIndex"] = index
+        data["artifacts"].append({"name": index})
+        owner.check_release_asset_limits(len(names) + 2)
+        return render_indexed_release_page(data, layout, candidate), len(names) + 2
+    return release_download_guidance(data, layout, candidate), len(names) + 1
 
 
 def finalize_release_candidate(owner, *, release_dir: Path, context, archives_dir: Path, archive_identity,
@@ -900,6 +905,18 @@ def require_release_page_limit(rendered: str) -> None:
                            f"release body limit of {GITHUB_RELEASE_BODY_CHAR_LIMIT}")
 
 
+def render_candidate_notes(notes: str, guidance: str) -> str:
+    """Keep the unpublished candidate's download guidance in its notes artifact."""
+    original = re.sub(
+        r"(?ms)^<!-- emulebb-release-downloads:start -->\n.*?^<!-- emulebb-release-downloads:end -->\n?",
+        "", notes,
+    )
+    introduction, separator, remainder = original.partition("\n## ")
+    if not separator:
+        raise RuntimeError("Release notes require the preflighted section structure")
+    return f"{introduction.rstrip()}\n\n{guidance}\n\n## {remainder}"
+
+
 def render_indexed_release_page(data: dict, layout: dict, candidate_name: str) -> str:
     """Render and verify the public body independently from the attached notes."""
     full = release_download_guidance(data, layout, candidate_name)
@@ -920,15 +937,22 @@ def render_indexed_release_page(data: dict, layout: dict, candidate_name: str) -
     return rendered
 
 
-def check_planned_release_pages(owner, context, *, distributions: bool) -> dict[str, int]:
+def check_planned_release_pages(owner, context, *, distributions: bool, notes: str | None = None) -> dict[str, int]:
     """Check the required and selected optional download inventories before builds."""
-    guidance, count = planned_release_guidance(owner, context, distributions=False)
-    require_release_page_limit(guidance)
+    def project(include_distributions: bool) -> tuple[str, int]:
+        guidance, count = planned_release_guidance(owner, context, distributions=include_distributions)
+        if context.channel not in PUBLIC_RELEASE_CHANNELS:
+            if notes is None:
+                raise RuntimeError("Unpublished candidate projection requires its notes source")
+            guidance = render_candidate_notes(notes, guidance)
+        require_release_page_limit(guidance)
+        return guidance, count
+
+    guidance, count = project(False)
     result = {"requiredAssets": count, "requiredCharacters": len(guidance)}
     if distributions:
-        guidance, count = planned_release_guidance(owner, context, distributions=True)
         # WHY: every selected lane can pass, so the preflight must budget for all its links.
-        require_release_page_limit(guidance)
+        guidance, count = project(True)
         result.update(projectedAssets=count, projectedCharacters=len(guidance))
     return result
 
@@ -946,41 +970,54 @@ def _finalize_release_candidate(owner, *, release_dir: Path, context, archives_d
         if data.get("nativeBsdPackages", {}).get("deferred", {}) != expected_native_bsd_deferral(context.version):
             raise RuntimeError("Unexpected native BSD release deferral")
         require_stable_inventory(owner, context, {item["name"] for item in data["artifacts"]} | {candidate.name})
-    index = release_dir / owner.package_index_name(context.version)
-    indexed = {**data, "packageIndex": index.name, "artifacts": [*data["artifacts"], {"name": index.name}]}
-    owner.check_release_asset_limits(len(indexed["artifacts"]) + 1)
-    render_indexed_release_page(indexed, owner.package_layout(context), candidate.name)
-    # Verify original assembly first, then seal the new index alongside the
-    # unchanged notes and changelog. Excluding the index and SHA256SUMS from its
-    # digest table removes the circular dependency.
-    members = tuple(release_dir / name for name in sorted(
-        item["name"] for item in data["artifacts"] if item["name"] != "SHA256SUMS"
-    ))
+    public_page = data["channel"] in PUBLIC_RELEASE_CHANNELS
+    layout = owner.package_layout(context)
+    members = {item["name"] for item in data["artifacts"] if item["name"] != "SHA256SUMS"}
+    if public_page:
+        asset = release_dir / owner.package_index_name(context.version)
+        indexed = {**data, "packageIndex": asset.name, "artifacts": [*data["artifacts"], {"name": asset.name}]}
+        owner.check_release_asset_limits(len(indexed["artifacts"]) + 1)
+        render_indexed_release_page(indexed, layout, candidate.name)
+        # The checksum file then seals the index. The index excludes its own
+        # checksum and the checksum file's digest to avoid a circular dependency.
+        text = owner.render_package_index(data, candidate.name)
+    else:
+        asset = release_dir / f"RELEASE-{context.version}-NOTES.md"
+        guidance = release_download_guidance(data, layout, candidate.name)
+        text = render_candidate_notes(asset.read_text(encoding="utf-8"), guidance)
+        require_release_page_limit(text)
+    members.add(asset.name)
+    sorted_members = tuple(release_dir / name for name in sorted(members))
     sums = release_dir / "SHA256SUMS"
     staging = Path(tempfile.mkdtemp(prefix=f".{release_dir.name}-index-", dir=release_dir.parent))
-    index_write_started = sums_write_started = False
+    asset_write_started = sums_write_started = False
     candidate_write_started = False
     try:
         shutil.copyfile(sums, staging / sums.name)
-        staged_index = staging / "package-index"
-        staged_index.write_text(owner.render_package_index(data, candidate.name), encoding="utf-8", newline="\n")
-        index_write_started = True
-        staged_index.replace(index)
+        if not public_page:
+            shutil.copyfile(asset, staging / asset.name)
+        staged_asset = staging / ("package-index" if public_page else "updated-notes")
+        staged_asset.write_text(text, encoding="utf-8", newline="\n")
+        asset_write_started = True
+        staged_asset.replace(asset)
         staged_sums = staging / "updated-checksums"
-        sorted_members = tuple(sorted((*members, index), key=lambda path: path.name))
         staged_sums.write_text(owner._sha256sums_text(release_dir, sorted_members), encoding="ascii", newline="\n")
         sums_write_started = True
         staged_sums.replace(sums)
         candidate_write_started = True
         owner.write_candidate(
-            release_dir=release_dir, context=context, archives_dir=archives_dir, archive_identity=archive_identity, indexed=True,
+            release_dir=release_dir, context=context, archives_dir=archives_dir,
+            archive_identity=archive_identity, indexed=public_page,
         )
     except BaseException as failure:
         try:
             if sums_write_started:
                 (staging / sums.name).replace(sums)
-            if index_write_started:
-                index.unlink(missing_ok=True)
+            if asset_write_started:
+                if public_page:
+                    asset.unlink(missing_ok=True)
+                else:
+                    (staging / asset.name).replace(asset)
             if candidate_write_started and not isinstance(failure, FileExistsError):
                 candidate.unlink(missing_ok=True)
         except OSError as error:

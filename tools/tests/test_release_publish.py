@@ -1125,6 +1125,36 @@ class TestReleaseDownloadGuidance(unittest.TestCase):
                 self.assertIn(f"{hashlib.sha256(member.read_bytes()).hexdigest()}  {member.name}\n", sums.read_text())
             self.assertTrue(owner.write_candidate.call_args.kwargs["indexed"])
 
+    def test_candidate_seals_its_original_downloads_and_notes_without_a_public_index(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            notes = root / f"RELEASE-{self.version}-NOTES.md"
+            notes.write_text("# Candidate\n\n## Compatibility\n\nUse a disposable profile.\n", encoding="utf-8")
+            sums = root / "SHA256SUMS"
+            sums.write_bytes(b"original checksums\n")
+            owner = self.indexed_owner(root, ("windows-x64.zip",))
+            data = owner.candidate_manifest.return_value
+            data["channel"] = "candidate"
+            asset = root / f"emulebb-rust-v{self.version}-windows-x64.zip"
+            asset.write_bytes(b"synthetic candidate")
+            owner.package_layout.return_value = {"windows-x64": (asset.name,)}
+            owner._sha256sums_text.side_effect = lambda _, members: "".join(
+                f"{hashlib.sha256(path.read_bytes()).hexdigest()}  {path.name}\n" for path in members
+            )
+            PUBLISH.finalize_release_candidate(
+                owner, release_dir=root, context=SimpleNamespace(version=self.version, channel="candidate"),
+                archives_dir=root / "archives", archive_identity=object(),
+            )
+            rendered = notes.read_text(encoding="utf-8")
+            self.assertIn("<!-- emulebb-release-downloads:start -->", rendered)
+            self.assertLess(rendered.index("## Downloads"), rendered.index("## Compatibility"))
+            self.assertIn(asset.name, rendered)
+            self.assertIn("https://github.com/example/project/actions/runs/101/attempts/2", rendered)
+            self.assertIn(f"{hashlib.sha256(notes.read_bytes()).hexdigest()}  {notes.name}\n", sums.read_text())
+            self.assertFalse(owner.write_candidate.call_args.kwargs["indexed"])
+            self.assertFalse((root / owner.package_index_name.return_value).exists())
+            owner.render_package_index.assert_not_called()
+
     def test_oversized_compact_page_leaves_verified_inputs_intact(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -1615,6 +1645,30 @@ class TestCandidateControl(unittest.TestCase):
 
 
 class ReleasePageBudgetTests(unittest.TestCase):
+    def test_candidate_preflight_keeps_legacy_notes_and_skips_public_index_links(self) -> None:
+        version = "1.0.0"
+        stem = f"emulebb-rust-v{version}"
+        asset = f"{stem}-windows-x64.zip"
+        layout = {"windows-x64": (asset,)}
+        names = {asset, f"RELEASE-{version}-NOTES.md", f"RELEASE-{version}-CHANGELOG.md", "SHA256SUMS"}
+        context = SimpleNamespace(
+            channel="candidate", version=version, stem=stem, source={},
+            workflow={"repository": "example/project", "runId": "101", "runAttempt": "2"},
+            apk_universal_api28=False,
+        )
+        owner = SimpleNamespace(
+            candidate_path=lambda root, _context: root / f"{stem}-candidate-manifest.json",
+            package_layout=lambda _: layout, public_names=lambda _: set(names), IMAGE_VARIANTS=("debian",),
+        )
+        notes = "# Candidate\n\n## Compatibility\n\nUse a disposable profile.\n"
+        guidance, count = PUBLISH.planned_release_guidance(owner, context, distributions=False)
+        self.assertIn("## Downloads", guidance)
+        self.assertIn("actions/runs/101/attempts/2", guidance)
+        self.assertNotIn("PACKAGE-INDEX.md", guidance)
+        result = PUBLISH.check_planned_release_pages(owner, context, distributions=False, notes=notes)
+        self.assertEqual(result, {"requiredAssets": count,
+                                  "requiredCharacters": len(PUBLISH.render_candidate_notes(notes, guidance))})
+
     def test_optional_downloads_must_fit_before_packages_build(self) -> None:
         required = "## Downloads\n[Required archive](required.tar.gz)\n[Full changelog](RELEASE-0.1.0-CHANGELOG.md)"
         optional = "\n[Optional archive](optional.tar.gz)"
