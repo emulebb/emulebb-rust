@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/emulebb/emulebb-rust/releases/latest"><strong>📦 Downloads</strong></a> &nbsp;&middot;&nbsp;
+  <a href="https://github.com/emulebb/emulebb-rust/releases"><strong>📦 Downloads</strong></a> &nbsp;&middot;&nbsp;
   <a href="https://emulebb.org/emulebb-tooling/products/emulebb-rust/reference/GUIDE-GETTING-STARTED/"><strong>▶ First launch</strong></a>
 </p>
 <p align="center">
@@ -36,7 +36,7 @@ are available for public testing. Prebuilt packages need no Rust toolchain.
 Run the same eD2K/Kad daemon on a desktop, Linux server, Raspberry Pi, NAS,
 Android phone or TV. Release notes list the packages included in each build by
 platform and CPU. Check your download against the release's `SHA256SUMS` before
-installing. [Release notes](https://github.com/emulebb/emulebb-rust/releases/latest)
+installing. [GitHub Releases](https://github.com/emulebb/emulebb-rust/releases)
 
 | Where you run it | CPU | What to download |
 | --- | --- | --- |
@@ -53,6 +53,7 @@ installing. [Release notes](https://github.com/emulebb/emulebb-rust/releases/lat
 | **macOS** | Intel, Apple Silicon | Thin DMG for either CPU, or one Universal2 DMG |
 | **📱 Android phones, Android TV, and compatible Fire TV** | ARMv7, ARM64, x86_64 | One signed universal APK for Android 9 and newer, including compatible NVIDIA SHIELD and Fire OS devices |
 | **Android command line** | ARM64, x86_64 | Native shell tar/zstd archive |
+| **Chromebook** | x64, ARM64 | Crostini DEB or static musl archive, or the signed APK on eligible ChromeOS devices. Check the setup guide for current testing coverage. |
 | **Docker on Linux** | amd64, arm64 | Debian 13 or Alpine OCI image on GitHub Container Registry |
 | **Docker Compose on Linux** | amd64, arm64 | Plain Compose bundle pinned to the Debian image |
 | **🗄 NAS with Docker Compose** | amd64, arm64 | NAS Compose bundle pinned to the Alpine image |
@@ -62,6 +63,8 @@ installing. [Release notes](https://github.com/emulebb/emulebb-rust/releases/lat
 for profile paths, storage access, and 24/7 operation. The macOS DMGs are
 unsigned and unnotarized. On Android, open the app and start its foreground
 service after installation or reboot.
+[Chromebook setup and storage](https://emulebb.org/emulebb-tooling/products/emulebb-rust/reference/GUIDE-DOWNLOADS-PLATFORMS/#chromebook)
+covers Crostini and ChromeOS Android, with separate profiles for each runtime.
 
 **Choose by evidence.** The Android APK passed on x86_64 emulators across
 API 28–37. The release notes identify qualification for each asset, including
