@@ -124,8 +124,8 @@ impl Ed2kAichRootOrigin {
 }
 
 impl rusqlite::ToSql for Ed2kAichRootOrigin {
-    fn to_sql(&self) -> rusqlite::Result<rusqlite::types::ToSqlOutput<'_>> {
-        Ok(self.sql_token().into())
+    fn to_sql(&self, assignment: rusqlite::types::Assign<'_>) -> rusqlite::Result<()> {
+        assignment.assign_transient_text(self.sql_token())
     }
 }
 
@@ -156,8 +156,8 @@ impl From<AcceptedAichRootOrigin> for Ed2kAichRootOrigin {
 }
 
 impl rusqlite::ToSql for AcceptedAichRootOrigin {
-    fn to_sql(&self) -> rusqlite::Result<rusqlite::types::ToSqlOutput<'_>> {
-        Ok(Ed2kAichRootOrigin::from(*self).sql_token().into())
+    fn to_sql(&self, assignment: rusqlite::types::Assign<'_>) -> rusqlite::Result<()> {
+        Ed2kAichRootOrigin::from(*self).to_sql(assignment)
     }
 }
 
