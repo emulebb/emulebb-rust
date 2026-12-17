@@ -157,6 +157,10 @@ jobs:
       release_version: ${{ steps.identity.outputs.version }}
       release_title: ${{ steps.identity.outputs.title }}
       openbsd_arm64: ${{ steps.identity.outputs.openbsd_arm64 }}
+      desktop_baseline: ${{ steps.identity.outputs.desktop_baseline }}
+      desktop_baseline_source: ${{ steps.identity.outputs.desktop_baseline_source }}
+      desktop_baseline_windows_sha256: ${{ steps.identity.outputs.desktop_baseline_windows_sha256 }}
+      desktop_baseline_linux_sha256: ${{ steps.identity.outputs.desktop_baseline_linux_sha256 }}
       channel: ${{ steps.identity.outputs.channel }}
       publish: ${{ steps.identity.outputs.publish }}
       branch_diagnostic: ${{ steps.profile.outputs.branch_diagnostic }}
@@ -427,9 +431,11 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           APK_BUILD_REF: ${{ needs.prepare.outputs.apk_build_ref }}
+          DESKTOP_BASELINE: ${{ needs.prepare.outputs.desktop_baseline }}
         run: >-
           python -B tools/nightly_release.py verify-profile-upgrade-fixtures
           --builder-repo .ci/emulebb-apk-builder --builder-sha "$APK_BUILD_REF"
+          --desktop-baseline "$DESKTOP_BASELINE"
       - name: Checkout the signed APK Harness
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -701,14 +707,21 @@ jobs:
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
-          PROFILE_UPGRADE_FIXTURE: ${{ runner.temp }}/emulebb-rust-out/fixtures/published-nightly-windows-x64.zip
-        run: python -B tools/nightly_release.py profile-upgrade-fixture --output "$env:PROFILE_UPGRADE_FIXTURE"
+          DESKTOP_BASELINE: ${{ needs.prepare.outputs.desktop_baseline }}
+          PROFILE_UPGRADE_FIXTURE: ${{ runner.temp }}/emulebb-rust-out/fixtures/published-baseline-windows-x64.zip
+        run: |
+          python -B tools/nightly_release.py profile-upgrade-fixture --desktop-baseline $env:DESKTOP_BASELINE --output "$env:PROFILE_UPGRADE_FIXTURE"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ($env:DESKTOP_BASELINE -eq 'stable-0.1.0') {
+            python -B tools/nightly_release.py profile-upgrade-fixture --output (Join-Path (Split-Path $env:PROFILE_UPGRADE_FIXTURE) 'published-nightly-windows-x64.zip')
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
       - name: Checkout the published Windows upgrade baseline source
         if: *windows-profile-upgrade
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          ref: 808e0c0191e73ca32bcb9abedbdd37c747152968
+          ref: ${{ needs.prepare.outputs.desktop_baseline_source }}
           path: .ci/windows-upgrade-baseline
       - name: Resume a verified partial transfer after Windows ZIP replacement
         if: *windows-profile-upgrade
@@ -719,15 +732,21 @@ jobs:
           EMULEBB_WORKSPACE_OUTPUT_ROOT: ${{ runner.temp }}/emulebb-rust-out
           UPGRADE_SOURCE_SHA: ${{ needs.prepare.outputs.source_sha }}
           UPGRADE_CHANNEL: ${{ needs.prepare.outputs.channel }}
-          UPGRADE_BASELINE_SHA256: 6f18e29887bf850e260698fdddba3da4c7c01977f119ed95e37490b0ae234b8c
+          DESKTOP_BASELINE: ${{ needs.prepare.outputs.desktop_baseline }}
+          UPGRADE_BASELINE_SHA256: ${{ needs.prepare.outputs.desktop_baseline_windows_sha256 }}
         run: |
+          $continuity = @()
+          if ($env:DESKTOP_BASELINE -eq 'stable-0.1.0') {
+            $continuity = @('--upgrade-from-stable-version', '0.1.0')
+          }
           python -B .ci/emulebb-build-tests/scripts/smoke-rust-release-package.py `
             --release-dir (Join-Path $env:EMULEBB_WORKSPACE_OUTPUT_ROOT "release/rust-v$env:RELEASE_VERSION") `
             --release-version $env:RELEASE_VERSION --target-os windows --platform x64 `
             --rust-repo .ci/candidate --expected-source-sha $env:UPGRADE_SOURCE_SHA `
             --expected-channel $env:UPGRADE_CHANNEL --expected-harness-sha $env:EMULEBB_BUILD_TESTS_REF `
-            --upgrade-from-windows-zip (Join-Path $env:EMULEBB_WORKSPACE_OUTPUT_ROOT 'fixtures/published-nightly-windows-x64.zip') `
+            --upgrade-from-windows-zip (Join-Path $env:EMULEBB_WORKSPACE_OUTPUT_ROOT 'fixtures/published-baseline-windows-x64.zip') `
             --upgrade-from-sha256 $env:UPGRADE_BASELINE_SHA256 --upgrade-from-rust-repo .ci/windows-upgrade-baseline `
+            @continuity `
             --report-path (Join-Path $env:EMULEBB_WORKSPACE_OUTPUT_ROOT 'evidence/windows-x64-partial-upgrade.json') `
             --failure-report-path (Join-Path $env:EMULEBB_WORKSPACE_OUTPUT_ROOT 'evidence/windows-x64-partial-upgrade-failure.json')
       - name: Retain Windows ZIP replacement evidence
@@ -747,7 +766,7 @@ jobs:
           EMULEBB_WORKSPACE_ROOT: ${{ github.workspace }}
           EMULEBB_WORKSPACE_OUTPUT_ROOT: ${{ runner.temp }}/emulebb-rust-out
           EMULEBB_IMPORT_TEST_WINDOWS_ZIP: ${{ runner.temp }}/emulebb-rust-out/release/rust-v${{ env.RELEASE_VERSION }}/emulebb-rust-v${{ env.RELEASE_VERSION }}-windows-x64.zip
-          EMULEBB_IMPORT_TEST_PREVIOUS_WINDOWS_ZIP: ${{ runner.temp }}/emulebb-rust-out/fixtures/published-nightly-windows-x64.zip
+          EMULEBB_IMPORT_TEST_PREVIOUS_WINDOWS_ZIP: ${{ format('{0}/emulebb-rust-out/fixtures/published-{1}-windows-x64.zip', runner.temp, needs.prepare.outputs.desktop_baseline == 'stable-0.1.0' && 'nightly' || 'baseline') }}
           PROFILE_UPGRADE_REPORT: ${{ runner.temp }}/emulebb-rust-out/evidence/windows-x64-profile-upgrade.xml
         run: |
           python -B -m pytest -p no:cacheprovider -m native `
@@ -1089,7 +1108,7 @@ jobs:
       - name: Checkout the published Linux upgrade baseline source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: 808e0c0191e73ca32bcb9abedbdd37c747152968
+          ref: ${{ needs.prepare.outputs.desktop_baseline_source }}
           path: .ci/linux-upgrade-baseline
           persist-credentials: false
       - name: Set up Python
@@ -1110,18 +1129,23 @@ jobs:
           EMULEBB_REST_OPENAPI_CONTRACT_PATH: ${{ github.workspace }}/.ci/emulebb-tooling/docs/products/emulebb-rust/api/REST-API-OPENAPI.yaml
           UPGRADE_SOURCE_SHA: ${{ needs.prepare.outputs.source_sha }}
           UPGRADE_CHANNEL: ${{ needs.prepare.outputs.channel }}
-          UPGRADE_BASELINE_SHA256: aa06c3d81d91d29f7eeee7812cdc8006016b9cfe4c2db4b68063b3fc8cf6f2c6
+          DESKTOP_BASELINE: ${{ needs.prepare.outputs.desktop_baseline }}
+          UPGRADE_BASELINE_SHA256: ${{ needs.prepare.outputs.desktop_baseline_linux_sha256 }}
         run: |
           set -euo pipefail
-          fixture="$EMULEBB_WORKSPACE_OUTPUT_ROOT/fixtures/published-nightly-linux-amd64-musl.tar.zst"
-          python -B tools/nightly_release.py profile-upgrade-fixture --platform linux-amd64-musl --output "$fixture"
+          fixture="$EMULEBB_WORKSPACE_OUTPUT_ROOT/fixtures/published-baseline-linux-amd64-musl.tar.zst"
+          python -B tools/nightly_release.py profile-upgrade-fixture --platform linux-amd64-musl --desktop-baseline "$DESKTOP_BASELINE" --output "$fixture"
+          continuity=()
+          if [[ "$DESKTOP_BASELINE" == stable-0.1.0 ]]; then
+            continuity=(--upgrade-from-stable-version 0.1.0)
+          fi
           python -B .ci/emulebb-build-tests/scripts/smoke-rust-release-package.py \
             --release-dir "$EMULEBB_WORKSPACE_OUTPUT_ROOT/upgrade-candidate" \
             --release-version "$RELEASE_VERSION" --target-os linux --platform x64 --linux-libc musl \
             --rust-repo "$EMULEBB_RUST_REPO" --expected-source-sha "$UPGRADE_SOURCE_SHA" \
             --expected-channel "$UPGRADE_CHANNEL" --expected-harness-sha "$EMULEBB_BUILD_TESTS_REF" \
             --upgrade-from-linux-archive "$fixture" --upgrade-from-sha256 "$UPGRADE_BASELINE_SHA256" \
-            --upgrade-from-rust-repo .ci/linux-upgrade-baseline \
+            --upgrade-from-rust-repo .ci/linux-upgrade-baseline "${continuity[@]}" \
             --report-path "$EMULEBB_WORKSPACE_OUTPUT_ROOT/evidence/linux-amd64-partial-upgrade.json" \
             --failure-report-path "$EMULEBB_WORKSPACE_OUTPUT_ROOT/evidence/linux-amd64-partial-upgrade-failure.json"
       - name: Retain Linux musl replacement evidence

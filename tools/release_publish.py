@@ -1305,6 +1305,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(version)
         return 0
     if args.command == "workflow-identity":
+        from nightly_release import desktop_baseline_outputs
+
         outputs = resolve_workflow_release(
             event_name=args.event_name, ref_type=args.ref_type, ref_name=args.ref_name,
             requested_channel=args.requested_channel, requested_version=args.requested_version,
@@ -1313,6 +1315,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             stable_tag=args.stable_tag, branch_diagnostic=args.branch_diagnostic == "true",
             android_profile_upgrade=args.android_profile_upgrade == "true",
         )
+        outputs.update(desktop_baseline_outputs(outputs["channel"], outputs["version"]))
         include_openbsd_arm64 = outputs["channel"] == "stable" and not expected_native_bsd_deferral(outputs["version"])
         with args.github_output.open("a", encoding="utf-8", newline="\n") as stream:
             for key, value in outputs.items():

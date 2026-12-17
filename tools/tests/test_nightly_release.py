@@ -485,6 +485,46 @@ class TestNightlyGatesAndRetention(unittest.TestCase):
             ],
         )
 
+    def test_desktop_profile_continuity_is_scoped_to_stable_011(self) -> None:
+        stable = NIGHTLY.desktop_baseline_outputs("stable", "0.1.1")
+        self.assertEqual(stable["desktop_baseline"], "stable-0.1.0")
+        self.assertEqual(stable["desktop_baseline_source"], NIGHTLY.PROFILE_CONTINUITY_SOURCE)
+        self.assertEqual(stable["desktop_baseline_windows_sha256"],
+                         NIGHTLY.PROFILE_CONTINUITY_FIXTURES["windows-x64"][1])
+        self.assertEqual(stable["desktop_baseline_linux_sha256"],
+                         NIGHTLY.PROFILE_CONTINUITY_FIXTURES["linux-amd64-musl"][1])
+        for channel, version in (("stable", "0.1.0"), ("stable", "0.1.2"), ("nightly", "0.1.1")):
+            with self.subTest(channel=channel, version=version):
+                baseline = NIGHTLY.desktop_baseline_outputs(channel, version)
+                self.assertEqual(baseline["desktop_baseline"], "nightly")
+                self.assertEqual(baseline["desktop_baseline_source"], NIGHTLY.PROFILE_UPGRADE_NIGHTLY_SOURCE)
+
+    def test_published_stable_profile_assets_require_owner_version_and_byte_identity(self) -> None:
+        tag = NIGHTLY.PROFILE_CONTINUITY_TAG
+        source = NIGHTLY.PROFILE_CONTINUITY_SOURCE
+        expected = dict(NIGHTLY.PROFILE_CONTINUITY_FIXTURES.values())
+        release = {"tag_name": tag, "draft": False, "prerelease": False, "id": 11}
+        assets = [{"name": f"emulebb-{tag}-{suffix}", "state": "uploaded", "size": 10,
+                   "digest": f"sha256:{digest}"} for suffix, digest in expected.items()]
+        for rows, metadata, commit, error in (
+            (assets, release, source, None),
+            (assets, release, "b" * 40, "tag differs"),
+            (assets, {**release, "prerelease": True}, source, "exact published release"),
+            ([{**assets[0], "digest": "sha256:" + "d" * 64}, assets[1]], release, source, "metadata differs"),
+        ):
+            with self.subTest(error=error):
+                responses = [subprocess.CompletedProcess("gh api", 0, stdout=value)
+                             for value in (commit, json.dumps(metadata))]
+                publisher = mock.Mock(gh_rows=mock.Mock(return_value=rows))
+                with (mock.patch.dict(sys.modules, {"release_publish": publisher}),
+                      mock.patch.object(NIGHTLY, "run", side_effect=responses)):
+                    if error:
+                        with self.assertRaisesRegex(RuntimeError, error):
+                            NIGHTLY.verify_published_profile_assets(tag, source, expected, prerelease=False)
+                    else:
+                        receipt = NIGHTLY.verify_published_profile_assets(tag, source, expected, prerelease=False)
+                        self.assertEqual(len(receipt["assets"]), 2)
+
     def test_profile_upgrade_fixture_rejects_substituted_bytes(self) -> None:
         def download(command, **kwargs):
             self.assertIn(NIGHTLY.PROFILE_UPGRADE_NIGHTLY_TAG, command)

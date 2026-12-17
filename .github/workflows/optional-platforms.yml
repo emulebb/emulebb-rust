@@ -478,8 +478,8 @@ jobs:
             *) exit 1 ;;
           esac
           test "$ANDROID_RESULT" = "$expected"
-          if [[ "$ANDROID_ONLY" = true ]]; then
-            test "$MACOS_RESULT" = skipped
-          else
-            test "$MACOS_RESULT" = "$expected"
-          fi
+          case "$ANDROID_ONLY" in
+            true) test "$MACOS_RESULT" = skipped ;;
+            false) test "$MACOS_RESULT" = "$expected" ;;
+            *) exit 1 ;;
+          esac

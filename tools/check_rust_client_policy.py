@@ -1346,7 +1346,7 @@ def check_release_control_trust(
             if job == "linux-profile-upgrade":
                 baseline = [options for options in own_checkouts if re.search(
                     r"(?m)^\s+path: \.ci/linux-upgrade-baseline\s*$", options)]
-                if (len(baseline) != 1 or not re.search(r"(?m)^\s+ref: [0-9a-f]{40}\s*$", baseline[0])
+                if (len(baseline) != 1 or "ref: ${{ needs.prepare.outputs.desktop_baseline_source }}" not in baseline[0]
                         or "persist-credentials: false" not in baseline[0]):
                     errors.append("release.yml Linux profile baseline must be an immutable checkout without credentials")
                 own_checkouts = [options for options in own_checkouts if options not in baseline]
@@ -1438,9 +1438,11 @@ def check_release_input_preflight(workflow_text: str | None = None) -> list[str]
             or fixtures[0].get("env") != {
                 "GH_TOKEN": "${{ secrets.GITHUB_TOKEN }}",
                 "APK_BUILD_REF": "${{ needs.prepare.outputs.apk_build_ref }}",
+                "DESKTOP_BASELINE": "${{ needs.prepare.outputs.desktop_baseline }}",
             } or " ".join(fixtures[0].get("run", "").split()) !=
             'python -B tools/nightly_release.py verify-profile-upgrade-fixtures '
-            '--builder-repo .ci/emulebb-apk-builder --builder-sha "$APK_BUILD_REF"'):
+            '--builder-repo .ci/emulebb-apk-builder --builder-sha "$APK_BUILD_REF" '
+            '--desktop-baseline "$DESKTOP_BASELINE"'):
         errors.append("Stable must verify the published upgrade fixtures against the exact APK Builder before packaging")
     if (len(media) != 1 or media[0].get("if") != "${{ needs.prepare.outputs.loongarch_media_artifact_id != '' }}"
             or media[0].get("env") != {

@@ -41,12 +41,20 @@ PROFILE_MIGRATION_PATH = "crates/emulebb-daemon/src/profile_upgrade/migrations.r
 UPGRADE_FLOOR_RE = re.compile(r"^pub\(super\) const MIN_SUPPORTED_SCHEMA: i64 = (?P<version>\d+);$", re.MULTILINE)
 # Keep the last published schema-147 Windows build while that upgrade path is supported.
 PROFILE_UPGRADE_NIGHTLY_TAG = "rust-v0.1.0-beta.2.nightly.20261210.g808e0c01"
+PROFILE_UPGRADE_NIGHTLY_SOURCE = "808e0c0191e73ca32bcb9abedbdd37c747152968"
+PROFILE_CONTINUITY_TAG = "rust-v0.1.0"
+PROFILE_CONTINUITY_SOURCE = "9604c770b010a95cebc90a3b7a083ab62f69fb23"
 PROFILE_UPGRADE_NIGHTLY_WINDOWS_SHA256 = "6f18e29887bf850e260698fdddba3da4c7c01977f119ed95e37490b0ae234b8c"
 PROFILE_UPGRADE_NIGHTLY_LINUX_SHA256 = "aa06c3d81d91d29f7eeee7812cdc8006016b9cfe4c2db4b68063b3fc8cf6f2c6"
 PROFILE_UPGRADE_FIXTURES = {
     "windows-x64": ("windows-x64.zip", PROFILE_UPGRADE_NIGHTLY_WINDOWS_SHA256),
     "linux-amd64-musl": ("linux-amd64-musl.tar.zst", PROFILE_UPGRADE_NIGHTLY_LINUX_SHA256),
 }
+PROFILE_CONTINUITY_FIXTURES = {
+    "windows-x64": ("windows-x64.zip", "22389c04ef2c783fd601595a2a3df55540d2002172c409a0390a6bc527661fd2"),
+    "linux-amd64-musl": ("linux-amd64-musl.tar.zst", "1cfd7e5571d0f36a54a401604e7d57ade06369ec683ffdea7faba367dafe0ecc"),
+}
+DESKTOP_BASELINES = ("nightly", "stable-0.1.0")
 REQUIRED_SOURCE_WORKFLOWS = {"Required CI": "ci.yml", "Required CodeQL": "codeql.yml"}
 REQUIRED_SOURCE_CHECKS = tuple(REQUIRED_SOURCE_WORKFLOWS)
 OPTIONAL_PLATFORM_WORKFLOW = {"Optional Platform CI": "optional-platforms.yml"}
@@ -889,14 +897,31 @@ def nightly_tags_to_prune(releases: Sequence[dict[str, object]], keep: int) -> l
     return [str(release["tagName"]) for release in candidates[keep:]]
 
 
-def download_profile_upgrade_fixture(output: Path, platform: str = "windows-x64") -> None:
+def desktop_baseline_outputs(channel: str, version: str) -> dict[str, str]:
+    """Select the trusted baseline and exact desktop package pins for the workflow."""
+    continuity = channel == "stable" and version == "0.1.1"
+    fixtures = PROFILE_CONTINUITY_FIXTURES if continuity else PROFILE_UPGRADE_FIXTURES
+    return {
+        "desktop_baseline": "stable-0.1.0" if continuity else "nightly",
+        "desktop_baseline_source": PROFILE_CONTINUITY_SOURCE if continuity else PROFILE_UPGRADE_NIGHTLY_SOURCE,
+        "desktop_baseline_windows_sha256": fixtures["windows-x64"][1],
+        "desktop_baseline_linux_sha256": fixtures["linux-amd64-musl"][1],
+    }
+
+
+def download_profile_upgrade_fixture(output: Path, platform: str = "windows-x64", *, baseline: str = "nightly") -> None:
     """Download the selected published fixture and hand off only verified bytes."""
-    suffix, digest = PROFILE_UPGRADE_FIXTURES[platform]
+    if baseline not in DESKTOP_BASELINES:
+        raise ValueError("Unknown desktop profile baseline")
+    continuity = baseline == "stable-0.1.0"
+    tag = PROFILE_CONTINUITY_TAG if continuity else PROFILE_UPGRADE_NIGHTLY_TAG
+    fixtures = PROFILE_CONTINUITY_FIXTURES if continuity else PROFILE_UPGRADE_FIXTURES
+    suffix, digest = fixtures[platform]
     output.parent.mkdir(parents=True, exist_ok=True)
-    asset = f"emulebb-{PROFILE_UPGRADE_NIGHTLY_TAG}-{suffix}"
+    asset = f"emulebb-{tag}-{suffix}"
     with tempfile.TemporaryDirectory(dir=output.parent) as directory:
         download = Path(directory) / asset
-        run(("gh", "release", "download", PROFILE_UPGRADE_NIGHTLY_TAG, "--repo", DEFAULT_REPOSITORY,
+        run(("gh", "release", "download", tag, "--repo", DEFAULT_REPOSITORY,
              "--pattern", asset, "--output", str(download.resolve())), timeout=120)
         with download.open("rb") as stream:
             if hashlib.file_digest(stream, "sha256").hexdigest() != digest:
@@ -904,9 +929,9 @@ def download_profile_upgrade_fixture(output: Path, platform: str = "windows-x64"
         download.replace(output)
 
 
-def verify_profile_upgrade_fixtures(builder: Path, builder_sha: str) -> dict[str, object]:
+def verify_profile_upgrade_fixtures(builder: Path, builder_sha: str, *, desktop_baseline: str = "nightly") -> dict[str, object]:
     """Check the published upgrade fixture inventory without transferring package bytes."""
-    from release_publish import checked_checkout, gh_rows
+    from release_publish import checked_checkout
 
     builder = checked_checkout(builder, builder_sha, label="Android profile-upgrade Builder")
     authority = builder / "emule_workspace/android_apk_qualification.py"
@@ -925,11 +950,27 @@ def verify_profile_upgrade_fixtures(builder: Path, builder_sha: str) -> dict[str
     source = baseline.get("sourceSha")
     if not isinstance(source, str) or not re.fullmatch(r"[a-f0-9]{40}", source) or not source.startswith(tag_match["sha"]):
         raise RuntimeError("Profile upgrade baseline requires the pinned source commit")
-    expected = dict(PROFILE_UPGRADE_FIXTURES.values())
+    if desktop_baseline not in DESKTOP_BASELINES:
+        raise ValueError("Unknown desktop profile baseline")
+    expected = dict(PROFILE_UPGRADE_FIXTURES.values()) if desktop_baseline == "nightly" else {}
     expected["android-universal.apk"] = baseline.get("apkSha256")
     expected["android-universal.apk.manifest.json"] = baseline.get("manifestSha256")
     if any(not isinstance(digest, str) or not re.fullmatch(r"[a-f0-9]{64}", digest) for digest in expected.values()):
         raise RuntimeError("Profile upgrade baseline requires pinned SHA-256 digests")
+
+    result = verify_published_profile_assets(tag, source, expected, prerelease=True)
+    result["builderSha"] = builder_sha
+    if desktop_baseline == "stable-0.1.0":
+        result["desktopContinuity"] = verify_published_profile_assets(
+            PROFILE_CONTINUITY_TAG, PROFILE_CONTINUITY_SOURCE, dict(PROFILE_CONTINUITY_FIXTURES.values()),
+            prerelease=False,
+        )
+    return result
+
+
+def verify_published_profile_assets(tag: str, source: str, expected: dict[str, str], *, prerelease: bool) -> dict[str, object]:
+    """Verify published baseline metadata against source and digest pins before packaging."""
+    from release_publish import gh_rows
 
     repository = f"repos/{DEFAULT_REPOSITORY}"
     actual = run(("gh", "api", f"{repository}/commits/refs/tags/{tag}", "--jq", ".sha"), timeout=60).stdout.strip()
@@ -937,8 +978,8 @@ def verify_profile_upgrade_fixtures(builder: Path, builder_sha: str) -> dict[str
         raise RuntimeError("Published profile upgrade tag differs from its pinned source")
     release = json.loads(run(("gh", "api", f"{repository}/releases/tags/{tag}"), timeout=60).stdout)
     if (not isinstance(release, dict) or release.get("tag_name") != tag or release.get("draft") is not False
-            or release.get("prerelease") is not True or type(release.get("id")) is not int or release["id"] <= 0):
-        raise RuntimeError("Profile upgrade requires the exact published Nightly release")
+            or release.get("prerelease") is not prerelease or type(release.get("id")) is not int or release["id"] <= 0):
+        raise RuntimeError("Profile upgrade requires the exact published release")
     assets = gh_rows(f"{repository}/releases/{release['id']}/assets?per_page=100")
     verified = []
     for suffix, digest in expected.items():
@@ -951,7 +992,7 @@ def verify_profile_upgrade_fixtures(builder: Path, builder_sha: str) -> dict[str
                 or asset.get("digest") != f"sha256:{digest}"):
             raise RuntimeError(f"Published profile upgrade asset metadata differs from its pin: {name}")
         verified.append({"name": name, "sizeBytes": asset["size"], "sha256": digest})
-    return {"tag": tag, "sourceSha": source, "releaseId": release["id"], "builderSha": builder_sha, "assets": verified}
+    return {"tag": tag, "sourceSha": source, "releaseId": release["id"], "assets": verified}
 
 
 def prune(repository: str, keep: int, *, dry_run: bool) -> list[str]:
@@ -1030,10 +1071,12 @@ def build_parser() -> argparse.ArgumentParser:
     fixture_parser = subparsers.add_parser("profile-upgrade-fixture", help="Download a verified published upgrade fixture.")
     fixture_parser.add_argument("--output", type=Path, required=True)
     fixture_parser.add_argument("--platform", choices=PROFILE_UPGRADE_FIXTURES, default="windows-x64")
+    fixture_parser.add_argument("--desktop-baseline", choices=DESKTOP_BASELINES, default="nightly")
     fixture_check = subparsers.add_parser("verify-profile-upgrade-fixtures",
                                          help="Check the exact published Stable upgrade fixtures without downloading them.")
     fixture_check.add_argument("--builder-repo", type=Path, required=True)
     fixture_check.add_argument("--builder-sha", required=True)
+    fixture_check.add_argument("--desktop-baseline", choices=DESKTOP_BASELINES, default="nightly")
 
     prune_parser = subparsers.add_parser("prune", help="Keep only the newest immutable nightly releases.")
     prune_parser.add_argument("--repository", default=DEFAULT_REPOSITORY)
@@ -1098,11 +1141,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(json.dumps(verify_pr_nightly_dispatch(args.pr, args.sha), indent=2))
         return 0
     if args.command == "profile-upgrade-fixture":
-        download_profile_upgrade_fixture(args.output, args.platform)
+        download_profile_upgrade_fixture(args.output, args.platform, baseline=args.desktop_baseline)
         print(args.output)
         return 0
     if args.command == "verify-profile-upgrade-fixtures":
-        print(json.dumps(verify_profile_upgrade_fixtures(args.builder_repo, args.builder_sha), indent=2))
+        fixtures = verify_profile_upgrade_fixtures(
+            args.builder_repo, args.builder_sha, desktop_baseline=args.desktop_baseline
+        )
+        print(json.dumps(fixtures, indent=2))
         return 0
     if args.command == "prune":
         selected = prune(args.repository, args.keep, dry_run=args.dry_run)
