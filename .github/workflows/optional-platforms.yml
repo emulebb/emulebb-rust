@@ -5,10 +5,19 @@ on:
     branches: [main]
   workflow_call:
   workflow_dispatch:
+    inputs:
+      lane:
+        description: Optional platforms to check
+        type: choice
+        options: [full, android]
+        default: full
+      expected_source_sha:
+        description: Exact pushed Rust SHA, required for the Android-only lane
+        type: string
 
 concurrency:
-  group: optional-platform-ci-${{ github.ref }}
-  cancel-in-progress: true
+  group: optional-platform-ci-${{ github.ref }}${{ github.event_name == 'workflow_dispatch' && format('-manual-{0}', github.run_id) || '' }}
+  cancel-in-progress: ${{ github.event_name != 'workflow_dispatch' }}
 
 permissions:
   contents: read
@@ -37,6 +46,14 @@ jobs:
       tested_sha: ${{ steps.classify.outputs.tested_sha }}
       classifier_blob: ${{ steps.classify.outputs.classifier_blob }}
     steps:
+      - name: Verify optional platform dispatch source
+        if: ${{ github.event_name == 'workflow_dispatch' && (inputs.lane == 'android' || inputs.expected_source_sha != '') }}
+        shell: bash
+        env:
+          EXPECTED_SOURCE_SHA: ${{ inputs.expected_source_sha }}
+        run: |
+          [[ "$EXPECTED_SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]
+          test "$EXPECTED_SOURCE_SHA" = "$GITHUB_SHA"
       - name: Checkout immutable tested source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -221,7 +238,7 @@ jobs:
   build-macos:
     name: build+test (${{ matrix.runner }})
     needs: [single-active-pr, workflow-lint, change-scope, preflight]
-    if: ${{ !cancelled() && needs.single-active-pr.result == 'success' && needs.workflow-lint.result == 'success' && needs.change-scope.result == 'success' && needs.change-scope.outputs.scope == 'full' && (needs.preflight.result == 'success' || (github.event_name == 'pull_request' && needs.preflight.result == 'skipped')) }}
+    if: ${{ !cancelled() && !(github.event_name == 'workflow_dispatch' && inputs.lane == 'android') && needs.single-active-pr.result == 'success' && needs.workflow-lint.result == 'success' && needs.change-scope.result == 'success' && needs.change-scope.outputs.scope == 'full' && (needs.preflight.result == 'success' || (github.event_name == 'pull_request' && needs.preflight.result == 'skipped')) }}
     runs-on: ${{ matrix.runner }}
     # A cold Intel runner spent the old two-hour budget compiling test binaries.
     timeout-minutes: 360
@@ -416,7 +433,7 @@ jobs:
           retention-days: 14
 
   optional-platform-ci:
-    name: Optional Platform CI
+    name: ${{ github.event_name == 'workflow_dispatch' && inputs.lane == 'android' && 'Ad-hoc Android CI' || 'Optional Platform CI' }}
     if: ${{ always() }}
     needs: [change-scope, single-active-pr, workflow-lint, preflight, build-macos, build-android]
     runs-on: ubuntu-24.04
@@ -437,6 +454,7 @@ jobs:
           ANDROID_RESULT: ${{ needs.build-android.result }}
           PREFLIGHT_RESULT: ${{ needs.preflight.result }}
           PR_EVENT: ${{ github.event_name == 'pull_request' }}
+          ANDROID_ONLY: ${{ github.event_name == 'workflow_dispatch' && inputs.lane == 'android' }}
         run: |
           set -euo pipefail
           test "$SCOPE_RESULT" = success
@@ -459,6 +477,9 @@ jobs:
             false) test "$PREFLIGHT_RESULT" = "$expected" ;;
             *) exit 1 ;;
           esac
-          for result in "$MACOS_RESULT" "$ANDROID_RESULT"; do
-            test "$result" = "$expected"
-          done
+          test "$ANDROID_RESULT" = "$expected"
+          if [[ "$ANDROID_ONLY" = true ]]; then
+            test "$MACOS_RESULT" = skipped
+          else
+            test "$MACOS_RESULT" = "$expected"
+          fi

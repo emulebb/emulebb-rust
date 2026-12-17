@@ -155,3 +155,31 @@ class CiParityTests(unittest.TestCase):
     def test_branch_workflow_dispatches_the_shared_light_gate(self):
         jobs = yaml.safe_load((ROOT / ".github/workflows/branch-check.yml").read_text(encoding="utf-8"))["jobs"]
         self.assertTrue(any(step.get("run") == "python tools/rust_quality_gate.py branch-ci" for step in jobs["check"]["steps"]))
+
+    def test_optional_android_dispatch_keeps_full_results_separate(self):
+        workflow = yaml.safe_load((ROOT / ".github/workflows/optional-platforms.yml").read_text(encoding="utf-8"))
+        dispatch = workflow[True]["workflow_dispatch"]["inputs"]
+        self.assertEqual(dispatch["lane"]["options"], ["full", "android"])
+        self.assertEqual(dispatch["lane"]["default"], "full")
+        jobs = workflow["jobs"]
+        android_only = "github.event_name == 'workflow_dispatch' && inputs.lane == 'android'"
+        self.assertIn(f"!({android_only})", jobs["build-macos"]["if"])
+        self.assertNotIn("inputs.lane", jobs["build-android"]["if"])
+        report = jobs["optional-platform-ci"]
+        self.assertIn("Ad-hoc Android CI", report["name"])
+        self.assertIn(android_only, report["steps"][0]["env"]["ANDROID_ONLY"])
+        self.assertIn('test "$MACOS_RESULT" = skipped', report["steps"][0]["run"])
+
+    def test_persistence_harness_override_is_direct_dispatch_only(self):
+        workflow = yaml.safe_load((ROOT / ".github/workflows/persistence-qualification.yml").read_text(encoding="utf-8"))
+        self.assertIn("harness_sha", workflow[True]["workflow_dispatch"]["inputs"])
+        self.assertNotIn("harness_sha", workflow[True]["workflow_call"]["inputs"])
+        package = workflow["jobs"]["package"]
+        self.assertEqual(package["outputs"]["harness_sha"], "${{ steps.source.outputs.harness_sha }}")
+        self.assertEqual(package["steps"][0]["env"]["PROPOSED_HARNESS_SHA"],
+                         "${{ github.event_name == 'workflow_dispatch' && inputs.harness_sha || '' }}")
+        self.assertIn('[[ "$selected_harness" =~ ^[0-9a-f]{40}$ ]]', package["steps"][0]["run"])
+        self.assertEqual(package["steps"][1]["with"]["ref"], "${{ steps.source.outputs.harness_sha }}")
+        campaign = workflow["jobs"]["campaign"]
+        checkout = next(step for step in campaign["steps"] if step["name"] == "Checkout pinned Harness")
+        self.assertEqual(checkout["with"]["ref"], "${{ needs.package.outputs.harness_sha }}")

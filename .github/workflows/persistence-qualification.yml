@@ -8,13 +8,16 @@ on:
         description: Exact pushed Rust commit
         required: true
         type: string
+      harness_sha:
+        description: Optional exact pushed Harness commit for a direct branch qualification
+        type: string
       library_files:
         description: Synthetic library size
         type: choice
         options: ['50000', '100000']
         default: '50000'
       package_only:
-        description: Validate archive production without starting the overnight campaigns
+        description: Validate archive production without starting the campaigns
         type: boolean
         default: false
   workflow_call:
@@ -60,16 +63,30 @@ jobs:
     timeout-minutes: 90
     outputs:
       artifact_id: ${{ steps.archive.outputs.artifact-id }}
+      harness_sha: ${{ steps.source.outputs.harness_sha }}
     steps:
       - name: Verify dispatch source
+        id: source
         env:
           EXPECTED_SHA: ${{ inputs.expected_source_sha || github.sha }}
+          PROPOSED_HARNESS_SHA: ${{ github.event_name == 'workflow_dispatch' && inputs.harness_sha || '' }}
         run: |
           [[ "$EXPECTED_SHA" =~ ^[0-9a-f]{40}$ ]]
           test "$EXPECTED_SHA" = "$GITHUB_SHA"
           [[ "$LIBRARY_FILES" = 50000 || "$LIBRARY_FILES" = 100000 ]]
+          selected_harness="${PROPOSED_HARNESS_SHA:-$HARNESS_REF}"
+          [[ "$selected_harness" =~ ^[0-9a-f]{40}$ ]]
+          printf 'harness_sha=%s\n' "$selected_harness" >> "$GITHUB_OUTPUT"
           mkdir -p "$RUNNER_TEMP/emulebb-rust-persistence"
           echo "EMULEBB_WORKSPACE_OUTPUT_ROOT=$RUNNER_TEMP/emulebb-rust-persistence" >> "$GITHUB_ENV"
+      - name: Confirm proposed Harness commit before building
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.harness_sha != '' && !inputs.package_only }}
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: emulebb/emulebb-build-tests
+          ref: ${{ steps.source.outputs.harness_sha }}
+          path: repos/emulebb-build-tests
+          persist-credentials: false
       - name: Checkout exact Rust source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -179,9 +196,13 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: emulebb/emulebb-build-tests
-          ref: ${{ env.HARNESS_REF }}
+          ref: ${{ needs.package.outputs.harness_sha }}
           path: repos/emulebb-build-tests
           persist-credentials: false
+      - name: Verify the selected Harness checkout
+        env:
+          EXPECTED_HARNESS_SHA: ${{ needs.package.outputs.harness_sha }}
+        run: test "$(git -C repos/emulebb-build-tests rev-parse HEAD)" = "$EXPECTED_HARNESS_SHA"
       - name: Fetch the exact producer archive
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
