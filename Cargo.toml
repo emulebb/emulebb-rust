@@ -107,6 +107,6 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 unicode-normalization = "0.1"
 url = "2.5"
 uuid = { version = "1", features = ["serde", "v4"] }
-walkdir = "2"
+walkdir = "3.1"
 webpki-root-certs = "1.0.10"
 windows-sys = "0.101"
