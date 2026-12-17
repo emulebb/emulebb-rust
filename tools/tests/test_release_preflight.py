@@ -23,6 +23,7 @@ class ReleasePreflightTests(unittest.TestCase):
             root = Path(directory)
             notes = root / "RELEASE-1.0.0-NOTES.md"
             changelog = root / "RELEASE-1.0.0-CHANGELOG.md"
+            notes.write_text("# Notes\n", encoding="utf-8")
             for channel in ("beta", "nightly", "stable"):
                 with self.subTest(channel=channel), patch.object(PREFLIGHT.subprocess, "run") as renderer:
                     settings = {"channel": channel, "version": "1.0.0"}

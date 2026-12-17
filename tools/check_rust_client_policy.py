@@ -1834,8 +1834,8 @@ def check_release_build_identity(workflow_text: str | None = None) -> list[str]:
         "EMULEBB_RELEASE_CHANNEL: ${{ env.RELEASE_CHANNEL }}": "runtime release channel",
         "EMULEBB_SOURCE_REVISION: ${{ needs.prepare.outputs.source_sha }}":
             "runtime source revision",
-        "body_path: ${{ runner.temp }}/emulebb-rust-out/release/rust-v${{ env.RELEASE_VERSION }}/RELEASE-${{ env.RELEASE_VERSION }}-NOTES.md":
-            "prepared version release notes selection",
+        '--body-output "$RUNNER_TEMP/emulebb-rust-release-body.md"': "candidate-verified release body",
+        "body_path: ${{ runner.temp }}/emulebb-rust-release-body.md": "standalone GitHub release body",
         "tag_name: rust-v${{ env.RELEASE_VERSION }}": "immutable release tag convention",
         "name: ${{ needs.prepare.outputs.release_title }}": "prepared display title propagation",
     }

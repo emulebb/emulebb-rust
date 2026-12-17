@@ -22,13 +22,14 @@ from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Sequence
-from urllib.parse import quote
+from urllib.parse import quote, unquote
 
 
 sys.dont_write_bytecode = True
 
 ROOT = Path(__file__).resolve().parents[1]
 GITHUB_RELEASE_BODY_CHAR_LIMIT = 125_000
+GITHUB_RELEASE_BODY_SOFT_LIMIT = 110_000
 PUBLIC_RELEASE_CHANNELS = frozenset({"beta", "nightly", "stable"})
 OCI_DIGEST_RE = re.compile(r"sha256:[0-9a-f]{64}")
 COMMIT_SHA_RE = re.compile(r"[0-9a-f]{40}")
@@ -427,7 +428,7 @@ def archive_identity_reader(args: argparse.Namespace):
 
 
 def release_download_guidance(data: dict, layout: dict, candidate_name: str, *,
-                              local_asset_urls: dict[str, str] | None = None) -> str:
+                              local_asset_urls: dict[str, str] | None = None, quick_only: bool = False) -> str:
     """Render downloads from the verified inventory and exact OCI identities."""
     version = data["releaseVersion"]
     stem = f"emulebb-rust-v{version}-"
@@ -556,13 +557,31 @@ def release_download_guidance(data: dict, layout: dict, candidate_name: str, *,
         changelog = f"RELEASE-{version}-CHANGELOG.md"
         if changelog not in names:
             raise RuntimeError(f"Verified release inventory is missing its changelog: {changelog}")
+        index = data.get("packageIndex")
+        if index is not None:
+            notes = f"RELEASE-{version}-NOTES.md"
+            if index != f"RELEASE-{version}-PACKAGE-INDEX.md" or not {notes, index} <= names:
+                raise RuntimeError("Verified release inventory is missing its notes or package index")
+            if quick_only:
+                groups = {native_heading: groups[native_heading]}
+            else:
+                groups = group_public_packages(groups)
+                # New qualified formats can be linked before adding curated labels.
+                extra = sorted(name for name in names - payloads if runnable_release_asset(name, stem))
+                for name in extra:
+                    variant = name.removeprefix(stem)
+                    groups.setdefault(package_os_group(variant), []).append((variant, link(name)))
         lines = ["## Downloads", ""]
         for heading, rows in groups.items():
             if rows:
                 lines.extend((f"### {heading}", "", "| Platform | Download |", "|---|---|"))
                 lines.extend(f"| {platform} | {downloads} |" for platform, downloads in rows)
                 lines.append("")
-        lines.extend((link(changelog, "Full changelog"), ""))
+        if index is None:
+            lines.extend((link(changelog, "Full changelog"), ""))
+        else:
+            lines.extend((" · ".join((link(index, "Complete package index"), link(notes, "Release notes"),
+                                       link(changelog, "Full changelog"))), ""))
         return "\n".join(lines)
 
     lines = ["<!-- emulebb-release-downloads:start -->", "## Downloads", ""]
@@ -619,6 +638,34 @@ def release_download_guidance(data: dict, layout: dict, candidate_name: str, *,
         lines.extend(("", "</details>", ""))
     lines.append("<!-- emulebb-release-downloads:end -->")
     return "\n".join(lines).rstrip()
+
+
+def package_os_group(label: str) -> str:
+    label = label.lower()
+    for group in ("Windows", "macOS", "Android"):
+        if label.startswith(group.lower()):
+            return group
+    if label.startswith(("freebsd", "openbsd", "netbsd", "dragonfly")):
+        return "BSD"
+    if label.startswith(("synology", "qnap", "nas", "docker")):
+        return "NAS and containers"
+    return "Linux"
+
+
+def group_public_packages(groups: dict) -> dict:
+    by_os = {name: [] for name in ("Windows", "macOS", "Linux", "Android", "BSD", "NAS and containers")}
+    for heading, rows in groups.items():
+        for label, downloads in rows:
+            group = "Android" if heading.startswith("Android") else package_os_group(label)
+            by_os[group].append((label, downloads))
+    return by_os
+
+
+def runnable_release_asset(name: str, stem: str) -> bool:
+    return name.startswith(stem) and name.lower().endswith((
+        ".zip", ".tar.zst", ".tgz", ".apk", ".appimage", ".deb", ".rpm", ".dmg", ".spk", ".qpkg",
+        ".pkg", "-scoop.json",
+    ))
 
 
 @contextmanager
@@ -721,6 +768,8 @@ def planned_release_guidance(owner, context, *, distributions: bool) -> tuple[st
     stable = context.channel == "stable"
     names = stable_inventory(owner, context) if stable else owner.public_names(context)
     names.discard(candidate)
+    index = owner.package_index_name(context.version)
+    names.add(index)
     lanes = {"arch-arm", "gnu-loong64", "gnu-s390x", "windows-x86", "nas", "compose"} if stable else set()
     if distributions:
         # The current workflows publish independent Fedora architecture receipts.
@@ -741,13 +790,15 @@ def planned_release_guidance(owner, context, *, distributions: bool) -> tuple[st
         "releaseVersion": context.version, "channel": context.channel, "source": context.source,
         "workflow": context.workflow, "apkUniversalApi28": context.apk_universal_api28,
         "artifacts": [{"name": name} for name in names],
+        "packageIndex": index,
         "images": {name: {"ociManifestDigest": "sha256:" + "0" * 64, "platforms": ("amd64", "arm64")}
                    for name in owner.IMAGE_VARIANTS},
         "nativeNasPackages": native_nas,
         "nativeBsdPackages": {"packages": native_bsd, "deferred": deferred_bsd},
         "optionalDistributions": dict.fromkeys(lanes, {}),
     }
-    return release_download_guidance(data, owner.package_layout(context), candidate), len(names) + 1
+    owner.check_release_asset_limits(len(names) + 1)
+    return render_indexed_release_page(data, owner.package_layout(context), candidate), len(names) + 1
 
 
 def finalize_release_candidate(owner, *, release_dir: Path, context, archives_dir: Path, archive_identity,
@@ -800,9 +851,18 @@ def extend_release_candidate(owner, *, base_release_dir: Path, base_manifest_sha
             manifest = owner.candidate_path(staged, context)
             if manifest.is_symlink() or not manifest.is_file() or _sha256(manifest) != base_manifest_sha256:
                 raise RuntimeError("Base candidate differs from the assembled manifest")
-            owner.verify_candidate(release_dir=staged, context=context, archives_dir=archives_dir,
-                                   archive_identity=archive_identity)
+            base = owner.verify_candidate(release_dir=staged, context=context, archives_dir=archives_dir,
+                                          archive_identity=archive_identity)
             manifest.unlink()
+            if "packageIndex" in base:
+                index = owner.package_index_name(context.version)
+                (staged / index).unlink()
+                members = tuple(staged / name for name in sorted(
+                    item["name"] for item in base["artifacts"] if item["name"] not in {"SHA256SUMS", index}
+                ))
+                # The receipt still binds the original base digest. Only the
+                # private staging copy returns to core inventory for admission.
+                (staged / "SHA256SUMS").write_text(owner._sha256sums_text(staged, members), encoding="ascii", newline="\n")
             result = finalize_release_candidate(
                 owner, release_dir=staged, context=context, archives_dir=archives_dir,
                 archive_identity=archive_identity, qualified_distributions_dir=qualified_distributions_dir,
@@ -834,38 +894,42 @@ def write_distribution_summary(path: Path, results: dict[str, str]) -> None:
         stream.write("\n".join(lines) + "\n")
 
 
-def render_release_page(notes: str, guidance: str, *, downloads_only: bool = False) -> str:
-    if downloads_only:
-        return guidance
-    original = re.sub(
-        r"(?ms)^<!-- emulebb-release-downloads:start -->\n.*?^<!-- emulebb-release-downloads:end -->\n?",
-        "", notes,
-    )
-    introduction, separator, remainder = original.partition("\n## ")
-    if not separator:
-        raise RuntimeError("Release notes require the preflighted section structure")
-    return f"{introduction.rstrip()}\n\n{guidance}\n\n## {remainder}"
-
-
 def require_release_page_limit(rendered: str) -> None:
     if len(rendered) > GITHUB_RELEASE_BODY_CHAR_LIMIT:
         raise RuntimeError(f"Rendered release notes contain {len(rendered)} characters, exceeding GitHub's "
                            f"release body limit of {GITHUB_RELEASE_BODY_CHAR_LIMIT}")
 
 
-def check_planned_release_pages(owner, context, notes: str, *, distributions: bool) -> dict[str, int]:
+def render_indexed_release_page(data: dict, layout: dict, candidate_name: str) -> str:
+    """Render and verify the public body independently from the attached notes."""
+    full = release_download_guidance(data, layout, candidate_name)
+    compact = len(full) >= GITHUB_RELEASE_BODY_SOFT_LIMIT
+    rendered = release_download_guidance(data, layout, candidate_name, quick_only=True) if compact else full
+    require_release_page_limit(rendered)
+    version = data["releaseVersion"]
+    repository = data["workflow"]["repository"]
+    base = f"https://github.com/{repository}/releases/download/rust-v{quote(version, safe='')}/"
+    targets = re.findall(r"\]\(([^)]+)\)", rendered)
+    links = {unquote(target.removeprefix(base)) for target in targets if target.startswith(base)}
+    names = {item["name"] for item in data["artifacts"]}
+    required = {f"RELEASE-{version}-{suffix}.md" for suffix in ("NOTES", "CHANGELOG", "PACKAGE-INDEX")}
+    if not compact:
+        required.update(name for name in names if runnable_release_asset(name, f"emulebb-rust-v{version}-"))
+    if any(not target.startswith(base) for target in targets) or not required <= links <= names:
+        raise RuntimeError("Release body contains missing or unverified asset links")
+    return rendered
+
+
+def check_planned_release_pages(owner, context, *, distributions: bool) -> dict[str, int]:
     """Check the required and selected optional download inventories before builds."""
-    downloads_only = context.channel in PUBLIC_RELEASE_CHANNELS
     guidance, count = planned_release_guidance(owner, context, distributions=False)
-    required_page = render_release_page(notes, guidance, downloads_only=downloads_only)
-    require_release_page_limit(required_page)
-    result = {"requiredAssets": count, "requiredCharacters": len(required_page)}
+    require_release_page_limit(guidance)
+    result = {"requiredAssets": count, "requiredCharacters": len(guidance)}
     if distributions:
         guidance, count = planned_release_guidance(owner, context, distributions=True)
-        projected_page = render_release_page(notes, guidance, downloads_only=downloads_only)
         # WHY: every selected lane can pass, so the preflight must budget for all its links.
-        require_release_page_limit(projected_page)
-        result.update(projectedAssets=count, projectedCharacters=len(projected_page))
+        require_release_page_limit(guidance)
+        result.update(projectedAssets=count, projectedCharacters=len(guidance))
     return result
 
 
@@ -882,48 +946,48 @@ def _finalize_release_candidate(owner, *, release_dir: Path, context, archives_d
         if data.get("nativeBsdPackages", {}).get("deferred", {}) != expected_native_bsd_deferral(context.version):
             raise RuntimeError("Unexpected native BSD release deferral")
         require_stable_inventory(owner, context, {item["name"] for item in data["artifacts"]} | {candidate.name})
-    notes = release_dir / f"RELEASE-{context.version}-NOTES.md"
-    guidance = release_download_guidance(data, owner.package_layout(context), candidate.name)
-    rendered = render_release_page(notes.read_text(encoding="utf-8"), guidance,
-                                   downloads_only=context.channel in PUBLIC_RELEASE_CHANNELS)
-    require_release_page_limit(rendered)
-    # WHY: notes become public candidate bytes. Verify original assembly first,
-    # then refresh their checksums before the final candidate revalidates them.
+    index = release_dir / owner.package_index_name(context.version)
+    indexed = {**data, "packageIndex": index.name, "artifacts": [*data["artifacts"], {"name": index.name}]}
+    owner.check_release_asset_limits(len(indexed["artifacts"]) + 1)
+    render_indexed_release_page(indexed, owner.package_layout(context), candidate.name)
+    # Verify original assembly first, then seal the new index alongside the
+    # unchanged notes and changelog. Excluding the index and SHA256SUMS from its
+    # digest table removes the circular dependency.
     members = tuple(release_dir / name for name in sorted(
         item["name"] for item in data["artifacts"] if item["name"] != "SHA256SUMS"
     ))
     sums = release_dir / "SHA256SUMS"
-    staging = Path(tempfile.mkdtemp(prefix=f".{release_dir.name}-notes-", dir=release_dir.parent))
-    replaced = []
+    staging = Path(tempfile.mkdtemp(prefix=f".{release_dir.name}-index-", dir=release_dir.parent))
+    index_write_started = sums_write_started = False
     candidate_write_started = False
     try:
-        for path in (notes, sums):
-            shutil.copyfile(path, staging / path.name)
-        staged_notes = staging / "updated-notes"
-        staged_notes.write_text(rendered, encoding="utf-8", newline="\n")
-        # WHY: cancellation can arrive just after a successful rename, so its
-        # backed-up destination must already belong to rollback before mutation.
-        replaced.append(notes)
-        staged_notes.replace(notes)
+        shutil.copyfile(sums, staging / sums.name)
+        staged_index = staging / "package-index"
+        staged_index.write_text(owner.render_package_index(data, candidate.name), encoding="utf-8", newline="\n")
+        index_write_started = True
+        staged_index.replace(index)
         staged_sums = staging / "updated-checksums"
-        staged_sums.write_text(owner._sha256sums_text(release_dir, members), encoding="ascii", newline="\n")
-        replaced.append(sums)
+        sorted_members = tuple(sorted((*members, index), key=lambda path: path.name))
+        staged_sums.write_text(owner._sha256sums_text(release_dir, sorted_members), encoding="ascii", newline="\n")
+        sums_write_started = True
         staged_sums.replace(sums)
         candidate_write_started = True
         owner.write_candidate(
-            release_dir=release_dir, context=context, archives_dir=archives_dir, archive_identity=archive_identity,
+            release_dir=release_dir, context=context, archives_dir=archives_dir, archive_identity=archive_identity, indexed=True,
         )
     except BaseException as failure:
         try:
-            for path in reversed(replaced):
-                (staging / path.name).replace(path)
+            if sums_write_started:
+                (staging / sums.name).replace(sums)
+            if index_write_started:
+                index.unlink(missing_ok=True)
             if candidate_write_started and not isinstance(failure, FileExistsError):
                 candidate.unlink(missing_ok=True)
         except OSError as error:
             raise RuntimeError(f"Release recovery requires retained original files in {staging}") from error
         shutil.rmtree(staging)
         raise
-    # WHY: the candidate now binds the committed notes/checksum bytes. Optional
+    # WHY: the candidate now binds the committed index and checksum bytes. Optional
     # backup cleanup must not report a failed operation that cannot be retried.
     try:
         shutil.rmtree(staging)
@@ -1072,14 +1136,21 @@ def require_published_tag(repository: str, tag: str, source_sha: str) -> None:
         raise RuntimeError("Published release tag differs from the verified candidate source")
 
 
-def verify_release_assets(args: argparse.Namespace, data: dict, candidate: Path) -> None:
+def verify_release_assets(args: argparse.Namespace, data: dict, candidate: Path, *, layout: dict | None = None) -> None:
     """Check drafts before mutation, or validate an already-published exact candidate."""
     channel = data.get("channel")
     if channel not in PUBLIC_RELEASE_CHANNELS:
         raise RuntimeError("release assets require a verified publishing channel")
     tag = "rust-v" + args.release_version
-    notes_file = candidate.with_name(f"RELEASE-{args.release_version}-NOTES.md")
-    notes_body = notes_file.read_bytes().decode("utf-8")
+    if "packageIndex" in data:
+        if layout is None:
+            raise RuntimeError("Indexed release body requires the admitted platform layout")
+        notes_body = render_indexed_release_page(data, layout, candidate.name)
+    else:
+        # Older sealed candidates used their notes asset as the published body.
+        notes_file = candidate.with_name(f"RELEASE-{args.release_version}-NOTES.md")
+        notes_body = notes_file.read_bytes().decode("utf-8")
+        require_release_page_limit(notes_body)
     releases = gh_rows(f"repos/{args.repository}/releases?per_page=100")
     matching = [row for row in releases if row.get("tag_name") == tag]
     if len(matching) > 1:
@@ -1104,6 +1175,12 @@ def verify_release_assets(args: argparse.Namespace, data: dict, candidate: Path)
     if channel == "stable" or published:
         require_published_tag(args.repository, tag, args.source_sha)
     require_publication_source(args.repository, args.source_sha)
+    body_output = getattr(args, "body_output", None)
+    if body_output is not None:
+        if args.phase != "before-upload" or body_output.resolve().is_relative_to(candidate.parent.resolve()):
+            raise RuntimeError("Release body output must be outside the uploaded candidate directory")
+        with body_output.open("x", encoding="utf-8", newline="\n") as stream:
+            stream.write(notes_body)
     if args.github_output is not None:
         with args.github_output.open("a", encoding="utf-8", newline="\n") as stream:
             if args.phase == "before-upload":
@@ -1254,6 +1331,7 @@ def build_parser() -> argparse.ArgumentParser:
         if command == "release-assets":
             candidate.add_argument("--phase", required=True, choices=("before-upload", "after-upload"))
             candidate.add_argument("--release-id")
+            candidate.add_argument("--body-output", type=Path)
     channel = subparsers.add_parser("promote-nightly", help="advance only verified nightly image digests")
     for flag, environment in {
         "release-version": "RELEASE_VERSION", "source-sha": "EMULEBB_SOURCE_REVISION",
@@ -1360,7 +1438,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 **common, verified_candidate_sha256=args.verified_candidate_sha256,
             )
         if args.command == "release-assets":
-            verify_release_assets(args, data, path)
+            verify_release_assets(args, data, path, layout=owner.package_layout(context))
         else:
             if args.command == "publish-images":
                 if (SHA256_RE.fullmatch(args.assembled_candidate_sha256) is None

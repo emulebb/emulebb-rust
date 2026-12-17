@@ -912,9 +912,11 @@ class TestReleaseBuildIdentity(unittest.TestCase):
     def test_rejects_release_without_runtime_identity(self) -> None:
         errors = CHECKER.check_release_build_identity("jobs: {}\n")
 
-        self.assertEqual(len(errors), 13)
+        self.assertEqual(len(errors), 14)
         self.assertTrue(any("distribution version" in error for error in errors))
         self.assertTrue(any("source revision" in error for error in errors))
+        self.assertTrue(any("candidate-verified release body" in error for error in errors))
+        self.assertTrue(any("standalone GitHub release body" in error for error in errors))
         self.assertTrue(any("immutable release tag convention" in error for error in errors))
         self.assertTrue(any("display title propagation" in error for error in errors))
 

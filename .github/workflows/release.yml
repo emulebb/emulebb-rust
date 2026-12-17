@@ -2847,7 +2847,8 @@ jobs:
           set -euo pipefail
           python -B emulebb-rust/tools/release_publish.py release-assets \
             --release-dir "$RELEASE_DIR" --build-repo emulebb-build --producer-build-repo emulebb-native-build --apk-harness-repo emulebb-apk-tests \
-            --verified-candidate-sha256 "$VERIFIED_CANDIDATE_SHA" --phase before-upload --github-output "$GITHUB_OUTPUT"
+            --verified-candidate-sha256 "$VERIFIED_CANDIDATE_SHA" --phase before-upload \
+            --body-output "$RUNNER_TEMP/emulebb-rust-release-body.md" --github-output "$GITHUB_OUTPUT"
       - name: Attest the exact native release candidate
         if: steps.draft-preflight.outputs.published_release_id == ''
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
@@ -2865,7 +2866,7 @@ jobs:
           prerelease: ${{ steps.draft-preflight.outputs.prerelease == 'true' }}
           make_latest: false
           overwrite_files: false
-          body_path: ${{ runner.temp }}/emulebb-rust-out/release/rust-v${{ env.RELEASE_VERSION }}/RELEASE-${{ env.RELEASE_VERSION }}-NOTES.md
+          body_path: ${{ runner.temp }}/emulebb-rust-release-body.md
           files: ${{ runner.temp }}/emulebb-rust-out/release/rust-v${{ env.RELEASE_VERSION }}/*
       - name: Verify every uploaded asset before finalizing the draft
         if: steps.draft-preflight.outputs.published_release_id == ''
