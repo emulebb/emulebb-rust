@@ -89,7 +89,7 @@ permissions:
   contents: read
 
 env:
-  EMULEBB_APK_DIAGNOSTIC_BUILD_REF: 6977278bd2da11fdaea016ceb94406a63c385736
+  EMULEBB_APK_DIAGNOSTIC_BUILD_REF: 6b92cc9ab2d07ad9ad453a5c9c7d9def129ccf97
   EMULEBB_APK_DIAGNOSTIC_HARNESS_REF: 2444b3b294e72e984f2f1cfe5acd5d56f3017439
   EMULEBB_APK_DIAGNOSTIC_TOOLING_REF: 556d1c2f99ec5e2881d6f35fbf60e7288b0c99e1
   EMULEBB_APK_DIAGNOSTIC_MINIUPNP_REF: 4e7a10948004ca2085ac8103e14fc77edb898b4c
@@ -273,7 +273,6 @@ jobs:
       contents: read
     env:
       EMULEBB_WORKSPACE_ROOT: ${{ github.workspace }}
-      EMULEBB_RUST_REPO: ${{ github.workspace }}/.ci/original-rust
       EMULEBB_TESTS_REPO: ${{ github.workspace }}/.ci/emulebb-build-tests
       EMULEBB_TOOLING_REPO: ${{ github.workspace }}/.ci/emulebb-tooling
       MINIUPNP_ROOT: ${{ github.workspace }}/.ci/emulebb-miniupnp
@@ -357,14 +356,8 @@ jobs:
         run: |
           test -c /dev/kvm
           sudo setfacl -m "u:$(id -un):rw" /dev/kvm
-      # WHY: finish host setup/cache actions before admitting the user-selected
-      # tree. Only the pinned executor may then read it for original-byte replay.
-      - name: Checkout the exact original producer source
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ inputs.diagnostic_source_sha }}
-          path: .ci/original-rust
-          persist-credentials: false
+      # WHY: the producer commit is data. The pinned Builder verifies the
+      # official run and reads only the Git blobs required for replay.
       - name: Replay admitted original APK bytes without publication eligibility
         id: replay
         working-directory: .ci/emulebb-build
