@@ -183,3 +183,13 @@ class CiParityTests(unittest.TestCase):
         campaign = workflow["jobs"]["campaign"]
         checkout = next(step for step in campaign["steps"] if step["name"] == "Checkout pinned Harness")
         self.assertEqual(checkout["with"]["ref"], "${{ needs.package.outputs.harness_sha }}")
+
+    def test_persistence_campaign_uses_hosted_runtime_ceiling_and_retains_evidence(self):
+        workflow = yaml.safe_load((ROOT / ".github/workflows/persistence-qualification.yml").read_text(encoding="utf-8"))
+        campaign = workflow["jobs"]["campaign"]
+        self.assertNotIn("timeout-minutes", campaign)
+        self.assertFalse(campaign["strategy"]["fail-fast"])
+        run = next(step for step in campaign["steps"] if step["name"] == "Check the measured envelope and exercise the library")
+        self.assertNotIn("timeout-minutes", run)
+        upload = next(step for step in campaign["steps"] if step["name"] == "Retain campaign evidence")
+        self.assertEqual(upload["if"], "always()")

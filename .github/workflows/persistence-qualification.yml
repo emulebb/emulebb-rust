@@ -50,8 +50,8 @@ env:
   MINIUPNP_ROOT: ${{ github.workspace }}/repos/emulebb-miniupnp
   PCPNATPMP_ROOT: ${{ github.workspace }}/repos/emulebb-libpcpnatpmp
   LIBRARY_FILES: ${{ inputs.library_files || '50000' }}
-  BUILDER_REF: 0d704d0b65d569d7f444123a6f437ebd76257a3b
-  HARNESS_REF: d48af152e7f3caa744ccb157a5c2c7ba48060c96
+  BUILDER_REF: f110f9d3033c3be74195a0166674470578b9e28c
+  HARNESS_REF: 7fce8fc40090f2e692f3b60480f5a5e3651be22c
   TOOLING_REF: d086eeab1fe9077f0920e55a10c8fa9104268592
   MINIUPNP_REF: 4e7a10948004ca2085ac8103e14fc77edb898b4c
   PCPNATPMP_REF: fc441bde5ecb3eb960be93e1cc6a880aff704cfc
@@ -162,7 +162,6 @@ jobs:
     needs: package
     if: ${{ !inputs.package_only }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 290
     strategy:
       fail-fast: false
       matrix:
