@@ -860,7 +860,28 @@ async fn download_source_ids_round_trip_routes_and_never_reuse_retired_rows() {
     let stale_path = route_path(shared);
     let remove = format!("{stale_path}/operations/remove");
     let stale_id: emulebb_core::DownloadSourceId = shared["id"].as_str().unwrap().parse().unwrap();
-    assert_eq!(request(&app, "POST", &remove, None).await.0, StatusCode::OK);
+    let remove_source = || async {
+        use std::time::Duration;
+        use tokio::time::{Instant, sleep};
+
+        // WHY: the removal's initial job read can be refused before admission
+        // while the in-memory fixture's previous workers finish. Retry only
+        // that typed outcome, which cannot have removed the source.
+        let deadline = Instant::now() + Duration::from_secs(1);
+        loop {
+            let response = request(&app, "POST", &remove, None).await;
+            if response.0 != StatusCode::SERVICE_UNAVAILABLE
+                || response.1["error"]["code"] != "PERSISTENCE_BUSY"
+                || Instant::now() >= deadline
+            {
+                break response;
+            }
+            sleep(Duration::from_millis(50)).await;
+        }
+    };
+    let (status, body) = remove_source().await;
+    assert_eq!(status, StatusCode::OK, "remove source response: {body}");
+    assert_eq!(body["data"]["ok"], true);
     assert_eq!(
         request(&app, "GET", &direct_path, None).await.0,
         StatusCode::OK
@@ -880,10 +901,13 @@ async fn download_source_ids_round_trip_routes_and_never_reuse_retired_rows() {
         request(&app, "GET", &stale_path, None).await.0,
         StatusCode::NOT_FOUND
     );
+    let (status, body) = remove_source().await;
     assert_eq!(
-        request(&app, "POST", &remove, None).await.0,
-        StatusCode::NOT_FOUND
+        status,
+        StatusCode::NOT_FOUND,
+        "stale remove response: {body}"
     );
+    assert_eq!(body["error"]["code"], "NOT_FOUND");
     assert_eq!(
         request(&app, "GET", &route_path(replacement), None).await.0,
         StatusCode::OK

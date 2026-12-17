@@ -6,7 +6,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use emulebb_core::{Ed2kNetworkConfig, EmulebbCore};
+use emulebb_core::{Ed2kNetworkConfig, EmulebbCore, LocalShare};
 use emulebb_ed2k::{
     NatConfig,
     config::{Ed2kRuntimeConfig, Ed2kUploadQueueRuntimeConfig},
@@ -14,6 +14,8 @@ use emulebb_ed2k::{
 };
 use emulebb_index::{FileIndex, KadLocalStoreConfig, SnoopQueueConfig};
 use emulebb_metadata::{JobId, LIBRARY_READ_MAX_BYTES, MetadataStore};
+
+use super::node::LocalKadNode;
 
 const TRANSFER_TIMEOUT: Duration = Duration::from_secs(120);
 
@@ -48,6 +50,15 @@ pub fn open_network_core(
 pub async fn wait_for_kad_connected(core: &EmulebbCore) {
     wait_until("Kad runtime did not bootstrap", || async {
         core.status().await.kad.connected
+    })
+    .await;
+}
+
+pub async fn wait_for_published_source(node: &LocalKadNode, share: &LocalShare, seed: SocketAddr) {
+    let hash = share.hash.parse().expect("parse shared file hash");
+    let message = format!("Kad did not advertise {} from {seed}", share.name);
+    wait_until(&message, || {
+        node.has_published_source(hash, share.size_bytes, seed)
     })
     .await;
 }
@@ -135,6 +146,23 @@ async fn delivery_failure_facts(
         Ok(None) => "missing download detail".to_owned(),
         Err(error) => format!("download detail error: {error:#}"),
     };
+    let sources = core.download_sources_page(job, 0, 4).await.map(|page| {
+        page.map(|page| {
+            page.sources
+                .iter()
+                .map(|source| {
+                    format!(
+                        "endpoint={}, mechanism={:?}, route={:?}, state={}, banned={}",
+                        source.endpoint,
+                        source.discovery_source,
+                        source.connection_route,
+                        source.download_state,
+                        source.banned,
+                    )
+                })
+                .collect::<Vec<_>>()
+        })
+    });
     let metadata = metadata.clone();
     let hash = hash.to_owned();
     // The clone shares the original connection's TEMP verification state.
@@ -167,7 +195,7 @@ async fn delivery_failure_facts(
     })
     .await
     .unwrap_or_else(|_| "library worker failed".to_owned());
-    format!("delivered={delivered}, {library}")
+    format!("delivered={delivered}, persisted_sources={sources:?}, {library}")
 }
 
 pub fn free_lan_tcp_port(bind_ip: Ipv4Addr) -> u16 {
