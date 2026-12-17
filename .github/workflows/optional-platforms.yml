@@ -295,13 +295,13 @@ jobs:
         env: *macos-build-environment
         run: python tools/rust_quality_gate.py diagnostics
 
-      - name: Build the debug and release workspace
-        env: *macos-build-environment
-        run: python tools/rust_quality_gate.py build
-
       - name: Compile and run the workspace tests
         env: *macos-build-environment
         run: python tools/rust_quality_gate.py test-workspace
+
+      - name: Build the debug and release workspace
+        env: *macos-build-environment
+        run: python tools/rust_quality_gate.py build
 
       - name: Test VPN leak protection
         env: *macos-build-environment
