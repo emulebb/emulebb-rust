@@ -27,7 +27,8 @@ TOOLCHAIN = json.loads((ROOT / "tools/ci-toolchain.json").read_text(encoding="ut
 STATIC_CHECKS = ("policy", "policy-tests", "fmt")
 COMPILE_CHECKS = ("clippy", "diagnostics", "webui-test")
 QUICK_CHECKS = ("environment",) + STATIC_CHECKS + COMPILE_CHECKS
-TEST_CHECKS = ("build", "test-workspace", "test-vpn-leak")
+# Workspace tests build their own fixtures. Skip release staging when they fail.
+TEST_CHECKS = ("test-workspace", "build", "test-vpn-leak")
 GATES = {name: (name,) for name in (
     "fmt", "clippy", "diagnostics", "webui-test", "build", "test-workspace",
     "test-kad-swarm", "test-vpn-leak", "workflow-lint", "supply-chain", "rest-openapi", "environment", "release-docs",
@@ -58,7 +59,7 @@ def main(argv: list[str] | None = None) -> int:
         help=(
             "quick=policy+fmt+clippy+diagnostics+webui-test; ci=quick+build+tests; "
             "ci-quality=environment+policy+fmt+webui-test; "
-            "ci-test=clippy+diagnostics+build+full workspace tests+VPN leak test; "
+            "ci-test=clippy+diagnostics+full workspace tests+build+VPN leak test; "
             "test-kad-swarm=focused serialized Kad diagnostics"
         ),
     )
