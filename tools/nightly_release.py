@@ -542,9 +542,6 @@ def render_notes(
                 f"- {change.subject} ([`{change.sha[:8]}`](https://github.com/{repository}/commit/{change.sha}))"
             )
         lines.append("")
-    if channel == "stable":
-        changelog = f"https://github.com/{repository}/releases/download/rust-v{version}/RELEASE-{version}-CHANGELOG.md"
-        lines.extend((f"[Download the full commit changelog]({changelog})", ""))
     compare_url = f"https://github.com/{repository}/compare/{previous_sha or previous_ref}...{source_sha}"
     lines.extend((f"[Full source comparison]({compare_url})", ""))
     return "\n".join(lines)
@@ -598,19 +595,20 @@ def write_release_documents(*, version: str, channel: str, source_sha: str, sour
                               if channel in {"nightly", "stable"} else None)
     if channel == "stable" and minimum_upgrade_schema is None:
         raise RuntimeError("stable release notes require the supported profile upgrade baseline")
+    public_download_page = channel in {"nightly", "stable"}
     notes = render_notes(version=version, channel=channel, previous_ref=baseline_ref, previous_sha=baseline_sha,
                          source_sha=source_sha, schema_version=metadata_schema_version_at_ref(source_sha, root=source_root),
                          previous_schema_version=metadata_schema_version_at_ref(baseline_sha, root=source_root),
-                         changes=changes, repository=repository, minimum_upgrade_schema=minimum_upgrade_schema)
-    documents = {f"RELEASE-{version}-NOTES.md": notes}
-    if channel != "nightly":
-        lines = [f"# eMuleBB Rust {version} commit changelog", "", f"Source: `{source_sha}`",
-                 f"Baseline: `{baseline_sha}` (`{baseline_ref}`)", "", "## Commits", ""]
-        lines.extend(f"- [`{change.sha[:8]}`](https://github.com/{repository}/commit/{change.sha}) {change.subject}"
-                     for change in changes)
-        if not changes:
-            lines.append("No commits differ from the comparison baseline.")
-        documents[f"RELEASE-{version}-CHANGELOG.md"] = "\n".join(lines) + "\n"
+                         changes=() if public_download_page else changes, repository=repository,
+                         minimum_upgrade_schema=minimum_upgrade_schema)
+    lines = ([notes.rstrip(), "", "## Commits", ""] if public_download_page else
+             [f"# eMuleBB Rust {version} commit changelog", "", f"Source: `{source_sha}`",
+              f"Baseline: `{baseline_sha}` (`{baseline_ref}`)", "", "## Commits", ""])
+    lines.extend(f"- [`{change.sha[:8]}`](https://github.com/{repository}/commit/{change.sha}) {change.subject}"
+                 for change in changes)
+    if not changes:
+        lines.append("No commits differ from the comparison baseline.")
+    documents = {f"RELEASE-{version}-NOTES.md": notes, f"RELEASE-{version}-CHANGELOG.md": "\n".join(lines) + "\n"}
     # A failed preflight must not replace previously retained release evidence.
     output_dir.mkdir(parents=True, exist_ok=False)
     for name, content in documents.items():

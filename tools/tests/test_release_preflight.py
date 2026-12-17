@@ -18,6 +18,22 @@ import check_release_preflight as PREFLIGHT
 
 
 class ReleasePreflightTests(unittest.TestCase):
+    def test_public_page_preflight_rejects_missing_or_empty_changelog_before_rendering(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            notes = root / "RELEASE-1.0.0-NOTES.md"
+            changelog = root / "RELEASE-1.0.0-CHANGELOG.md"
+            for channel in ("nightly", "stable"):
+                with self.subTest(channel=channel), patch.object(PREFLIGHT.subprocess, "run") as renderer:
+                    settings = {"channel": channel, "version": "1.0.0"}
+                    for empty in (False, True):
+                        if empty:
+                            changelog.touch()
+                        with self.assertRaisesRegex(RuntimeError, "requires a nonempty changelog"):
+                            PREFLIGHT.check_release_page(root, notes, settings=settings)
+                    renderer.assert_not_called()
+                    changelog.unlink()
+
     def test_managed_builder_workflows_require_fetched_main_and_exact_paths(self) -> None:
         revision, main = "a" * 40, "b" * 40
         verified_main = SimpleNamespace(returncode=0, stdout=main + "\n")

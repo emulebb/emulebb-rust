@@ -235,6 +235,10 @@ stage_linux_appstream(Path(sys.argv[2]), Path(sys.argv[3]), sys.argv[4])
 
 def check_release_page(validator: Path, notes: Path, *, settings: dict[str, str]) -> dict[str, int]:
     """Run the publication renderer against the pinned validator's projected inventory."""
+    if settings["channel"] in {"nightly", "stable"}:
+        changelog = notes.with_name(f"RELEASE-{settings['version']}-CHANGELOG.md")
+        if changelog.is_symlink() or not changelog.is_file() or changelog.stat().st_size == 0:
+            raise RuntimeError(f"Release page preflight requires a nonempty changelog: {changelog.name}")
     script = """
 import json
 from pathlib import Path

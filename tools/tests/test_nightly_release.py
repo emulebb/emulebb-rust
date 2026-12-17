@@ -374,7 +374,8 @@ class TestReleaseDocuments(unittest.TestCase):
                     NIGHTLY.write_release_documents(version=version, channel=channel, source_sha=source,
                                                     source_root=candidate, previous_ref="rust-v0.1.0-beta.1", output_dir=output)
                 notes = (output / f"RELEASE-{version}-NOTES.md").read_text()
-                self.assertIn("Preserve verified data", notes)
+                changelog = (output / f"RELEASE-{version}-CHANGELOG.md").read_text()
+                self.assertIn("Preserve verified data", changelog)
                 self.assertIn(f"compare/{baseline}...{source}", notes)
                 if channel == "stable":
                     self.assertIn("uses metadata schema `25`", notes)
@@ -387,7 +388,10 @@ class TestReleaseDocuments(unittest.TestCase):
                     self.assertIn("does not migrate, repair, or reset", notes)
                 if channel == "nightly":
                     self.assertIn("manual recovery requires direct access to private app storage", notes)
-                self.assertEqual(len(list(output.iterdir())), 1 if channel == "nightly" else 2)
+                self.assertEqual(len(list(output.iterdir())), 2)
+                if channel in {"nightly", "stable"}:
+                    self.assertNotIn("Preserve verified data", notes)
+                    self.assertIn("## Profile compatibility", changelog)
                 if channel == "candidate":
                     self.assertIn("Validation candidate", notes)
                     self.assertNotIn("from `main`", notes)
@@ -418,11 +422,9 @@ class TestReleaseDocuments(unittest.TestCase):
                                                 source_root=Path("candidate"), previous_ref="", output_dir=output)
             notes = (output / "RELEASE-0.1.0-NOTES.md").read_text(encoding="utf-8")
             changelog = (output / "RELEASE-0.1.0-CHANGELOG.md").read_text(encoding="utf-8")
-        self.assertEqual(notes.count("- Keep transfer "), 12)
-        self.assertIn("Latest 12 of 1500 changes.", notes)
-        self.assertIn("Keep transfer 1500 after an upgrade", notes)
-        self.assertIn("releases/download/rust-v0.1.0/RELEASE-0.1.0-CHANGELOG.md", notes)
-        self.assertNotIn("Keep transfer 1 after an upgrade", notes)
+        self.assertNotIn("Keep transfer ", notes)
+        self.assertIn("## Profile compatibility", changelog)
+        self.assertIn("Keep transfer 1500 after an upgrade", changelog)
         self.assertEqual(changelog.count("Keep transfer "), 1500)
         self.assertIn("Keep transfer 1 after an upgrade", changelog)
 

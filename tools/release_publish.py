@@ -417,7 +417,6 @@ def release_download_guidance(data: dict, layout: dict, candidate_name: str, *,
     names = {artifact["name"] for artifact in data["artifacts"]}
     local = local_asset_urls is not None
     public_release = not local and data.get("channel") in {"nightly", "stable"}
-    docs = "https://emulebb.org/emulebb-tooling/products/emulebb-rust/reference/"
     if local:
         if (data.get("origin") != "local-development" or "workflow" not in data or data["workflow"] is not None
                 or data.get("publicationEligible") is not False or set(local_asset_urls) != names | {candidate_name}):
@@ -471,9 +470,7 @@ def release_download_guidance(data: dict, layout: dict, candidate_name: str, *,
             name = f"{stem}{lane}.{extension}"
             if name not in names or native_nas[lane].get("asset") != name:
                 raise RuntimeError(f"Verified native NAS lane is missing its download: {name}")
-            groups.setdefault("Additional packages", []).append(
-                (f"{label} {cpu_label} · static package checks", link(name))
-            )
+            groups.setdefault("Additional packages", []).append((f"{label} {cpu_label}", link(name)))
             payloads.add(name)
 
     bsd_receipt = data.get("nativeBsdPackages", {})
@@ -528,10 +525,28 @@ def release_download_guidance(data: dict, layout: dict, candidate_name: str, *,
                     key = f"emulebb-rust-{lane}.rsa.pub"
                     if key not in names:
                         raise RuntimeError(f"Verified optional distribution is missing its signing key: {key}")
-                    download += " · " + link(key, "APK signing key")
+                    if not public_release:
+                        download += " · " + link(key, "APK signing key")
                     payloads.add(key)
-                groups.setdefault("Additional packages", []).append((label, download))
+                platform = label.partition(" · ")[0] if public_release else label
+                if public_release and lane in {"nas", "compose", "gluetun", "scoop"}:
+                    platform = {"nas": "NAS Docker Compose", "compose": "Docker Compose",
+                                "gluetun": "Docker Compose with Gluetun", "scoop": "Windows Scoop"}[lane]
+                groups.setdefault("Additional packages", []).append((platform, download))
                 payloads.add(name)
+
+    if public_release:
+        changelog = f"RELEASE-{version}-CHANGELOG.md"
+        if changelog not in names:
+            raise RuntimeError(f"Verified release inventory is missing its changelog: {changelog}")
+        lines = ["## Downloads", ""]
+        for heading, rows in groups.items():
+            if rows:
+                lines.extend((f"### {heading}", "", "| Platform | Download |", "|---|---|"))
+                lines.extend(f"| {platform} | {downloads} |" for platform, downloads in rows)
+                lines.append("")
+        lines.extend((link(changelog, "Full changelog"), ""))
+        return "\n".join(lines)
 
     lines = ["<!-- emulebb-release-downloads:start -->", "## Downloads", ""]
     if local:
@@ -539,29 +554,6 @@ def release_download_guidance(data: dict, layout: dict, candidate_name: str, *,
     if deferred_bsd:
         lines.extend(("OpenBSD ARM64 is deferred for 0.1.0 because native qualification exceeded the hosted runtime limit. "
                       "The OpenBSD x86-64 package is available below.", ""))
-    if public_release:
-        links = [f"[First launch]({docs}GUIDE-GETTING-STARTED/)",
-                 f"[Platform and installation guide]({docs}GUIDE-DOWNLOADS-PLATFORMS/)"]
-        if data.get("channel") == "stable":
-            links.extend((f"[Import your eMule library]({docs}GUIDE-PROFILE-IMPORT/)",
-                          f"[Upgrade and recovery]({docs}GUIDE-GETTING-STARTED/#shutdown-updates-and-rollback)"))
-            importer_revision = data.get("source", {}).get("emulebbBuildTests")
-            if isinstance(importer_revision, str) and COMMIT_SHA_RE.fullmatch(importer_revision):
-                links.append(
-                    "[Matching importer checkout](https://github.com/emulebb/emulebb-build-tests/tree/"
-                    f"{importer_revision})"
-                )
-        for heading, title, anchor in (
-            ("Portable Linux musl", "Portable Linux archives", "portable-linux-musl"),
-            ("Android native shell archives", "Android shell archives", "android-native-shell-archives"),
-            ("BSD packages", "BSD packages", "bsd-packages"),
-            ("Additional packages", "Additional packages", "additional-packages"),
-        ):
-            if groups.get(heading):
-                links.append(f"[{title}](#{anchor})")
-        if data["images"]:
-            links.append("[Docker / OCI](#container-images)")
-        lines.extend((" · ".join(links), ""))
     for heading, rows in groups.items():
         if rows:
             lines.extend((f"### {heading}", ""))
@@ -570,8 +562,7 @@ def release_download_guidance(data: dict, layout: dict, candidate_name: str, *,
                 if local:
                     lines.append("The candidate APK passed local emulator runtime qualification.")
                 else:
-                    lines.extend(("The published APK passed emulator runtime qualification.",
-                        f"See the [Android installation guide]({docs}GUIDE-DOWNLOADS-PLATFORMS/#android-application)."))
+                    lines.append("The published APK passed emulator runtime qualification.")
                 lines.append("")
             if heading == "Android native shell archives":
                 lines.extend((
@@ -582,19 +573,6 @@ def release_download_guidance(data: dict, layout: dict, candidate_name: str, *,
             lines.extend(("| Platform | Download |", "|---|---|"))
             lines.extend(f"| {platform} | {downloads} |" for platform, downloads in rows)
             lines.append("")
-            if public_release and heading == native_heading and apk in names:
-                if data.get("apkUniversalApi28") is True:
-                    lines.append("Use the same APK on phones, Android TV, and compatible Fire TV devices. See "
-                                 f"[NVIDIA SHIELD and Fire TV model compatibility]({docs}GUIDE-DOWNLOADS-PLATFORMS/#android-9-and-tv).")
-                    lines.append("The signed APK passed fresh-profile x86_64 emulator qualification on APIs 28–37. "
-                                 "ARMv7 and ARM64 libraries passed static checks.")
-                else:
-                    lines.append("The Android APK passed emulator runtime qualification.")
-                lines.extend((
-                    "Start its foreground service manually, including after reboot. "
-                    f"See the [Android installation guide]({docs}GUIDE-DOWNLOADS-PLATFORMS/#android-application).",
-                    "",
-                ))
     if data["images"]:
         lines.extend(("### Container images", "", "| Variant | Platforms | Immutable image |", "|---|---|---|"))
         for variant, image in sorted(data["images"].items(), key=lambda item: (item[0] != "debian", item[0])):
@@ -608,12 +586,6 @@ def release_download_guidance(data: dict, layout: dict, candidate_name: str, *,
             label = {"debian": "Debian 13 (default)", "ubuntu": "Ubuntu", "alpine": "Alpine"}[variant]
             lines.append(f"| {label} | {', '.join(sorted(image['platforms']))} | {reference} |")
         lines.append("")
-    if public_release:
-        build_run = f"https://github.com/{repository}/actions/runs/{workflow['runId']}#artifacts"
-        lines.extend((
-            f"[Build and qualification logs]({build_run})", "",
-        ))
-
     lines.extend(("### Verification and supporting files", ""))
     if "SHA256SUMS" in names:
         lines.append(f"- {link('SHA256SUMS')}")
@@ -734,9 +706,8 @@ def planned_release_guidance(owner, context, *, distributions: bool) -> tuple[st
     names.discard(candidate)
     lanes = {"arch-arm", "gnu-loong64", "gnu-s390x", "windows-x86", "nas", "compose"} if stable else set()
     if distributions:
-        lanes.update(("alpine-x86_64", "alpine-aarch64", "arch", "arch-arm", *owner._FEDORA_LANES, "macos-universal2",
-                      "openwrt", "openwrt-arm64", "nas", "compose", "windows-x86", "scoop",
-                      "gnu-s390x", "gnu-loong64"))
+        # The current workflows publish independent Fedora architecture receipts.
+        lanes.update(owner.OPTIONAL_DISTRIBUTION_CHECKS.keys() - {"fedora"})
     for lane in lanes:
         receipt, inputs, assets = owner._distribution_files(context, lane)
         names.update(assets | {receipt})
@@ -846,7 +817,9 @@ def write_distribution_summary(path: Path, results: dict[str, str]) -> None:
         stream.write("\n".join(lines) + "\n")
 
 
-def render_release_page(notes: str, guidance: str) -> str:
+def render_release_page(notes: str, guidance: str, *, downloads_only: bool = False) -> str:
+    if downloads_only:
+        return guidance
     original = re.sub(
         r"(?ms)^<!-- emulebb-release-downloads:start -->\n.*?^<!-- emulebb-release-downloads:end -->\n?",
         "", notes,
@@ -865,13 +838,14 @@ def require_release_page_limit(rendered: str) -> None:
 
 def check_planned_release_pages(owner, context, notes: str, *, distributions: bool) -> dict[str, int]:
     """Check the required and selected optional download inventories before builds."""
+    downloads_only = context.channel in {"nightly", "stable"}
     guidance, count = planned_release_guidance(owner, context, distributions=False)
-    required_page = render_release_page(notes, guidance)
+    required_page = render_release_page(notes, guidance, downloads_only=downloads_only)
     require_release_page_limit(required_page)
     result = {"requiredAssets": count, "requiredCharacters": len(required_page)}
     if distributions:
         guidance, count = planned_release_guidance(owner, context, distributions=True)
-        projected_page = render_release_page(notes, guidance)
+        projected_page = render_release_page(notes, guidance, downloads_only=downloads_only)
         # WHY: every selected lane can pass, so the preflight must budget for all its links.
         require_release_page_limit(projected_page)
         result.update(projectedAssets=count, projectedCharacters=len(projected_page))
@@ -891,7 +865,8 @@ def _finalize_release_candidate(owner, *, release_dir: Path, context, archives_d
         require_stable_inventory(owner, context, {item["name"] for item in data["artifacts"]} | {candidate.name})
     notes = release_dir / f"RELEASE-{context.version}-NOTES.md"
     guidance = release_download_guidance(data, owner.package_layout(context), candidate.name)
-    rendered = render_release_page(notes.read_text(encoding="utf-8"), guidance)
+    rendered = render_release_page(notes.read_text(encoding="utf-8"), guidance,
+                                   downloads_only=context.channel in {"nightly", "stable"})
     require_release_page_limit(rendered)
     # WHY: notes become public candidate bytes. Verify original assembly first,
     # then refresh their checksums before the final candidate revalidates them.
