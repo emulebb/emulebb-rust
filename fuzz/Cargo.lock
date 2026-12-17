@@ -385,7 +385,7 @@ dependencies = [
  "tracing",
  "unicode-normalization",
  "uuid",
- "windows-sys 0.61.2",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]
@@ -424,7 +424,7 @@ dependencies = [
  "time",
  "tokio",
  "tracing",
- "windows-sys 0.61.2",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]
@@ -435,7 +435,7 @@ dependencies = [
  "encoding_rs",
  "flate2",
  "thiserror",
- "windows-sys 0.61.2",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]
@@ -472,7 +472,7 @@ dependencies = [
  "anyhow",
  "emulebb-miniupnpc-sys",
  "tracing",
- "windows-sys 0.61.2",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]
