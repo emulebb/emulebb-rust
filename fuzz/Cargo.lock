@@ -330,7 +330,7 @@ checksum = "252afb9ae5eaa683babdc6a068b3f5726eb19e05070c731f9b2a23a7c3e8ed34"
 
 [[package]]
 name = "emulebb-diagnostics"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "fs4",
  "serde",
@@ -342,7 +342,7 @@ dependencies = [
 
 [[package]]
 name = "emulebb-ed2k"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -390,7 +390,7 @@ dependencies = [
 
 [[package]]
 name = "emulebb-kad-dht"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "binrw",
  "emulebb-kad-net",
@@ -407,7 +407,7 @@ dependencies = [
 
 [[package]]
 name = "emulebb-kad-net"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "bytes",
@@ -429,7 +429,7 @@ dependencies = [
 
 [[package]]
 name = "emulebb-kad-proto"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "binrw",
  "encoding_rs",
@@ -440,7 +440,7 @@ dependencies = [
 
 [[package]]
 name = "emulebb-kad-routing"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "emulebb-kad-proto",
  "thiserror",
@@ -449,7 +449,7 @@ dependencies = [
 
 [[package]]
 name = "emulebb-metadata"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "data-encoding",
@@ -467,7 +467,7 @@ dependencies = [
 
 [[package]]
 name = "emulebb-miniupnpc"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "emulebb-miniupnpc-sys",
@@ -477,14 +477,14 @@ dependencies = [
 
 [[package]]
 name = "emulebb-miniupnpc-sys"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "cc",
 ]
 
 [[package]]
 name = "emulebb-pcpnatpmp"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "emulebb-pcpnatpmp-sys",
@@ -492,7 +492,7 @@ dependencies = [
 
 [[package]]
 name = "emulebb-pcpnatpmp-sys"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "cc",
 ]
@@ -508,7 +508,7 @@ dependencies = [
 
 [[package]]
 name = "emulebb-settings"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "ipnet",
  "serde",
