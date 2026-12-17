@@ -162,6 +162,7 @@ class CiEnvironmentTests(unittest.TestCase):
         compile_step = next(step for step in android["steps"]
                             if "validate-rust-android-ci" in step.get("run", ""))
         self.assertIn("--abi ${{ matrix.abi }}", compile_step["run"])
+        self.assertIn("--use-ci-image-mirrors", compile_step["run"].split())
         self.assertEqual(compile_step["working-directory"], checkout["with"]["path"])
         self.assertIn('mkdir -p "$CARGO_TARGET_DIR"', compile_step["run"])
         self.assertEqual(compile_step["env"]["EMULEBB_WORKSPACE_OUTPUT_ROOT"],

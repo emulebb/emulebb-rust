@@ -468,7 +468,11 @@ class TestPlatformGraph(unittest.TestCase):
         optional = yaml.safe_load((ROOT / ".github/workflows/optional-platforms.yml").read_text(encoding="utf-8"))
         self.assertNotEqual(main["concurrency"]["group"], optional["concurrency"]["group"])
         self.assertEqual(main["permissions"], optional["permissions"])
-        self.assertEqual(main["env"], optional["env"])
+        self.assertEqual(main["env"].keys(), optional["env"].keys())
+        # Only the optional workflow consumes this independently pinned Builder.
+        android_ref = "EMULEBB_ANDROID_BUILD_REF"
+        self.assertEqual({key: value for key, value in main["env"].items() if key != android_ref},
+                         {key: value for key, value in optional["env"].items() if key != android_ref})
         self.assertEqual(optional["jobs"]["optional-platform-ci"]["needs"],
                          ["change-scope", "single-active-pr", "workflow-lint", "preflight", "build-macos", "build-android"])
         self.assertIn("extra-platforms", main["jobs"]["required-ci"]["needs"])
