@@ -1954,6 +1954,8 @@ impl EmulebbCore {
                 // drop. The MFC oracle emits source_dropped only on genuine srclist
                 // removal, so these skips are not surfaced (they inflated the count).
                 deferred = deferred.saturating_add(1);
+                #[cfg(feature = "packet-diagnostics")]
+                crate::diag_sched::peer_lease(token, endpoint, "busy");
                 continue;
             }
             let file_source_count = state
@@ -1984,6 +1986,8 @@ impl EmulebbCore {
             {
                 acquired.push(source.clone());
                 crate::diag_sched::source_engaged(file_hash, source);
+                #[cfg(feature = "packet-diagnostics")]
+                crate::diag_sched::peer_lease(token, endpoint, "acquired");
             } else {
                 if let Some(delay) = state.download_source_registry.endpoint_retry_delay(
                     now,
@@ -2058,6 +2062,8 @@ impl EmulebbCore {
                 .finish_probe_lease(source, hash, lease, not_started)
         {
             state.active_download_peer_endpoints.remove(&endpoint);
+            #[cfg(feature = "packet-diagnostics")]
+            crate::diag_sched::peer_lease(token, endpoint, "released-preparation");
         }
     }
 
@@ -2071,6 +2077,8 @@ impl EmulebbCore {
             if state.active_download_peer_endpoints.get(endpoint) == Some(&token) {
                 state.active_download_peer_endpoints.remove(endpoint);
                 state.download_source_registry.release_endpoint(*endpoint);
+                #[cfg(feature = "packet-diagnostics")]
+                crate::diag_sched::peer_lease(token, *endpoint, "released-round");
             }
         }
     }
@@ -2090,6 +2098,8 @@ impl EmulebbCore {
         for endpoint in endpoints {
             state.active_download_peer_endpoints.remove(&endpoint);
             state.download_source_registry.release_endpoint(endpoint);
+            #[cfg(feature = "packet-diagnostics")]
+            crate::diag_sched::peer_lease(token, endpoint, "released-file");
         }
         state.download_source_registry.release_file(hash);
     }
@@ -2760,8 +2770,16 @@ impl EmulebbCore {
                 timeout_seconds = timeout.as_secs(),
                 "Kad source supplement started"
             );
+            #[cfg(feature = "packet-diagnostics")]
+            crate::diag_sched::kad_download_lookup(transfer.token, file_hash, None);
             let kad_sources = collect_kad_ed2k_sources(&dht, file_hash, file_size, timeout).await;
             let kad_source_count = kad_sources.len();
+            #[cfg(feature = "packet-diagnostics")]
+            crate::diag_sched::kad_download_lookup(
+                transfer.token,
+                file_hash,
+                Some(kad_source_count),
+            );
             tracing::debug!(
                 target: "emulebb_core::download_source_preparation",
                 job_id = transfer.token.job_id.get(),

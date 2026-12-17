@@ -17,6 +17,22 @@ use serde_json::{Map, Value, json};
 
 use super::dump::Ed2kTcpDiagnosticRecord;
 
+#[cfg(feature = "packet-diagnostics")]
+pub(super) fn emit_download_tcp_dial(
+    flow: &'static str,
+    peer: std::net::SocketAddr,
+    outcome: &'static str,
+) {
+    if matches!(flow, "source_probe" | "native_download") {
+        emulebb_diagnostics::emit_kad_overlap_fixture("ed2k_tcp", "download_tcp_dial", || {
+            (
+                json!({"peer": peer}),
+                json!({"flow": flow, "outcome": outcome}),
+            )
+        });
+    }
+}
+
 /// Emit one converged `ed2k_tcp` `diag_event_v2` record. Optional `keys`/`body`
 /// fields are omitted when absent rather than faked.
 pub(super) fn emit_ed2k_tcp_diag_event(record: &Ed2kTcpDiagnosticRecord<'_>) {

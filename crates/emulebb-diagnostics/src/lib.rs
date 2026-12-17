@@ -44,6 +44,28 @@ pub const DIAG_EVENT_FILE_PREFIX: &str = "emulebb-rust-diag-";
 pub const PROFILE_LOG_DIRECTORY_NAME: &str = "logs";
 
 #[cfg(feature = "enabled")]
+static KAD_OVERLAP_FIXTURE_EVENTS: OnceLock<()> = OnceLock::new();
+
+/// Enable extra events inside the standalone, explicitly selected Kad overlap test process.
+#[cfg(feature = "enabled")]
+pub fn enable_kad_overlap_fixture_events() {
+    KAD_OVERLAP_FIXTURE_EVENTS.get_or_init(|| ());
+}
+
+/// Emit from the isolated Kad overlap fixture only, without allocating fields in other processes.
+#[cfg(feature = "enabled")]
+pub fn emit_kad_overlap_fixture(
+    family: &'static str,
+    event: &'static str,
+    fields: impl FnOnce() -> (Value, Value),
+) {
+    if KAD_OVERLAP_FIXTURE_EVENTS.get().is_some() {
+        let (keys, body) = fields();
+        emit(family, event, "info", keys, body);
+    }
+}
+
+#[cfg(feature = "enabled")]
 const LOG_DIR_ENV: &str = "EMULEBB_RUST_LOG_DIR";
 #[cfg(feature = "enabled")]
 const SEGMENT_BYTES_ENV: &str = "EMULEBB_RUST_DIAG_SEGMENT_BYTES";
