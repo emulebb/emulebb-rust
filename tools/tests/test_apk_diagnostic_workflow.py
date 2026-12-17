@@ -225,10 +225,20 @@ class ApkDiagnosticWorkflowTests(unittest.TestCase):
         self.assertRegex(constants["EMULEBB_APK_DIAGNOSTIC_SIGNER_SHA256"], r"^[0-9a-f]{64}$")
         checkouts = {step["with"]["path"]: step["with"] for step in self.diagnostic["steps"]
                      if step.get("uses", "").startswith("actions/checkout@")}
-        self.assertEqual(checkouts[".ci/original-rust"]["ref"], "${{ inputs.diagnostic_source_sha }}")
-        self.assertEqual(checkouts[".ci/emulebb-build"]["ref"], "${{ env.EMULEBB_APK_DIAGNOSTIC_BUILD_REF }}")
-        self.assertEqual(checkouts[".ci/emulebb-build-tests"]["ref"], "${{ env.EMULEBB_APK_DIAGNOSTIC_HARNESS_REF }}")
-        self.assertTrue(all(value["persist-credentials"] is False for value in checkouts.values()))
+        expected = {
+            ".ci/emulebb-build": ("emulebb/emulebb-build", "${{ env.EMULEBB_APK_DIAGNOSTIC_BUILD_REF }}"),
+            ".ci/emulebb-build-tests": ("emulebb/emulebb-build-tests", "${{ env.EMULEBB_APK_DIAGNOSTIC_HARNESS_REF }}"),
+            ".ci/emulebb-tooling": ("emulebb/emulebb-tooling",
+                "${{ inputs.diagnostic_image == 'apk34-rollback-preflight' && "
+                "'8e558bbfd773a78c4f2d644088bff5aa9ec07d3f' || env.EMULEBB_APK_DIAGNOSTIC_TOOLING_REF }}"),
+            ".ci/emulebb-miniupnp": ("emulebb/emulebb-miniupnp", "${{ env.EMULEBB_APK_DIAGNOSTIC_MINIUPNP_REF }}"),
+            ".ci/emulebb-libpcpnatpmp": ("emulebb/emulebb-libpcpnatpmp", "${{ env.EMULEBB_APK_DIAGNOSTIC_PCPNATPMP_REF }}"),
+        }
+        self.assertEqual(len(checkouts), sum(step.get("uses", "").startswith("actions/checkout@")
+                                             for step in self.diagnostic["steps"]))
+        self.assertEqual(checkouts, {path: {"path": path, "repository": repo, "ref": ref, "persist-credentials": False}
+                                     for path, (repo, ref) in expected.items()})
+        self.assertNotIn("EMULEBB_RUST_REPO", self.diagnostic["env"])
         replay = next(step for step in self.diagnostic["steps"] if step.get("id") == "replay")
         self.assertIn("diagnose-rust-android-apk-ci", replay["run"])
         for flag in ("--producer-run-id", "--producer-source-sha", "--apk-manifest-sha256", "--image",
@@ -236,25 +246,18 @@ class ApkDiagnosticWorkflowTests(unittest.TestCase):
             self.assertIn(flag, replay["run"])
         self.assertEqual(replay["env"]["GH_TOKEN"], "${{ github.token }}")
 
-    def test_user_selected_source_is_admitted_only_after_host_setup(self):
+    def test_producer_commit_is_only_data_for_the_pinned_executor(self):
         steps = self.diagnostic["steps"]
-        checkout_index = next(index for index, step in enumerate(steps)
-                              if step.get("with", {}).get("ref") == "${{ inputs.diagnostic_source_sha }}")
-        setup_prefixes = ("actions/setup-python@", "docker/setup-docker-action@", "docker/setup-buildx-action@")
-        for prefix in setup_prefixes:
-            setup_index = next(index for index, step in enumerate(steps)
-                               if step.get("uses", "").startswith(prefix))
-            self.assertLess(setup_index, checkout_index)
-        for index, step in enumerate(steps):
-            if "pip install" in step.get("run", "") or "setfacl" in step.get("run", ""):
-                self.assertLess(index, checkout_index)
-        # WHY: no host setup/cache action may execute after the untrusted tree
-        # appears; only the pinned replay owner and its sanitized upload remain.
-        remaining = steps[checkout_index + 1:]
-        self.assertEqual(len(remaining), 2)
-        self.assertEqual(remaining[0]["id"], "replay")
-        self.assertEqual(remaining[0]["working-directory"], ".ci/emulebb-build")
-        self.assertTrue(remaining[1]["uses"].startswith("actions/upload-artifact@"))
+        replay = next(step for step in steps if step.get("id") == "replay")
+        self.assertEqual(steps[-2], replay)
+        self.assertEqual(replay["working-directory"], ".ci/emulebb-build")
+        self.assertNotIn("uses", replay)
+        self.assertIn('--producer-source-sha "$PRODUCER_SOURCE_SHA"', replay["run"])
+        self.assertEqual(replay["env"]["PRODUCER_SOURCE_SHA"], "${{ inputs.diagnostic_source_sha }}")
+        self.assertTrue(steps[-1]["uses"].startswith("actions/upload-artifact@"))
+        for step in steps[1:-2]:
+            self.assertNotIn("diagnostic_source_sha", str(step))
+            self.assertNotIn("PRODUCER_SOURCE_SHA", str(step))
 
     def test_retained_evidence_is_only_the_ineligible_outer_public_projection(self):
         upload = self.diagnostic["steps"][-1]
