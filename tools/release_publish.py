@@ -250,9 +250,15 @@ def resolve_workflow_release(
         requested_version=requested_version, channel=channel, ref_name=ref_name,
         ref_type=ref_type, cargo_version=cargo_version, stable_rehearsal=stable_rehearsal,
     )
+    title = f"eMuleBB Rust {version}"
+    if channel == "nightly":
+        _, date, commit_ref = version.rsplit(".", 2)
+        release_date = datetime.strptime(date, "%Y%m%d").date().isoformat()
+        title = f"eMuleBB Rust Nightly · {release_date} · {commit_ref[1:9]}"
     # The stable rehearsal exercises the same inventory as an approved stable tag.
     return {
         "version": version,
+        "title": title,
         "channel": channel,
         "publish": str(publish).lower(),
         "android": str(android_profile_upgrade or not branch_diagnostic and channel in {"stable", "nightly"}).lower(),

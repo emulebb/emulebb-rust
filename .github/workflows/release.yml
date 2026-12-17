@@ -155,6 +155,7 @@ jobs:
       platform_profile: ${{ steps.profile.outputs.platform_profile }}
       native_matrix: ${{ steps.profile.outputs.native_matrix }}
       release_version: ${{ steps.identity.outputs.version }}
+      release_title: ${{ steps.identity.outputs.title }}
       channel: ${{ steps.identity.outputs.channel }}
       publish: ${{ steps.identity.outputs.publish }}
       branch_diagnostic: ${{ steps.profile.outputs.branch_diagnostic }}
@@ -2835,6 +2836,7 @@ jobs:
         uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
         with:
           tag_name: rust-v${{ env.RELEASE_VERSION }}
+          name: ${{ needs.prepare.outputs.release_title }}
           target_commitish: ${{ needs.prepare.outputs.source_sha }}
           draft: true
           prerelease: ${{ steps.draft-preflight.outputs.prerelease == 'true' }}

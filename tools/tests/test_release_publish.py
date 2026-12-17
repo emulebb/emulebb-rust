@@ -94,7 +94,8 @@ class TestReleaseIdentity(unittest.TestCase):
                        requested_channel="", requested_version="", publish=False, stable_rehearsal=True,
                        rehearse_distributions=False, cargo_version="1.2.3")
         rehearsal = PUBLISH.resolve_workflow_release(**options)
-        self.assertEqual(rehearsal, {"version": "1.2.3", "channel": "stable", "publish": "false",
+        self.assertEqual(rehearsal, {"version": "1.2.3", "title": "eMuleBB Rust 1.2.3",
+                                     "channel": "stable", "publish": "false",
                                      "android": "true", "distributions": "true"})
         publication = options | {"stable_tag": "rust-v1.2.3", "stable_rehearsal": False}
         self.assertEqual(PUBLISH.resolve_workflow_release(**publication), rehearsal | {"publish": "true"})
@@ -113,6 +114,11 @@ class TestReleaseIdentity(unittest.TestCase):
                        requested_channel="nightly", requested_version="1.2.3-beta.1.nightly.20261211.g00123456",
                        publish=True, stable_rehearsal=False, rehearse_distributions=False, cargo_version="1.2.3-beta.1")
         self.assertEqual(PUBLISH.resolve_workflow_release(**nightly)["distributions"], "true")
+        self.assertEqual(PUBLISH.resolve_workflow_release(**nightly)["title"],
+                         "eMuleBB Rust Nightly · 2026-12-11 · 00123456")
+        numbered = nightly | {"cargo_version": "1.2.3", "requested_version": "1.2.3-nightly.20261211.g00123456"}
+        self.assertEqual(PUBLISH.resolve_workflow_release(**numbered)["title"],
+                         "eMuleBB Rust Nightly · 2026-12-11 · 00123456")
         self.assertEqual(PUBLISH.resolve_workflow_release(**(nightly | {"publish": False}))["distributions"], "false")
         for changes in ({"ref_name": "feature/nightly"}, {"requested_channel": "stable"},
                         {"requested_channel": "candidate"}, {"rehearse_distributions": True}):
@@ -121,7 +127,7 @@ class TestReleaseIdentity(unittest.TestCase):
         beta = nightly | {"event_name": "push", "ref_type": "tag", "ref_name": "rust-v1.2.3-beta.1",
                           "requested_channel": "", "requested_version": "", "publish": False}
         self.assertEqual(PUBLISH.resolve_workflow_release(**beta), {
-            "version": "1.2.3-beta.1", "channel": "beta", "publish": "true",
+            "version": "1.2.3-beta.1", "title": "eMuleBB Rust 1.2.3-beta.1", "channel": "beta", "publish": "true",
             "android": "false", "distributions": "false",
         })
 

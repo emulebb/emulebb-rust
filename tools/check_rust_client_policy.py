@@ -1824,6 +1824,7 @@ def check_release_build_identity(workflow_text: str | None = None) -> list[str]:
         "name: Prepare release identity": "release identity preparation job",
         "source_sha: ${{ steps.source.outputs.sha }}": "resolved source output",
         "release_version: ${{ steps.identity.outputs.version }}": "prepared version output",
+        "release_title: ${{ steps.identity.outputs.title }}": "prepared display title output",
         "release_publish.py workflow-identity": "Cargo-backed release mode and version validation",
         "RELEASE_VERSION: ${{ needs.prepare.outputs.release_version }}":
             "prepared version propagation",
@@ -1833,6 +1834,8 @@ def check_release_build_identity(workflow_text: str | None = None) -> list[str]:
             "runtime source revision",
         "body_path: ${{ runner.temp }}/emulebb-rust-out/release/rust-v${{ env.RELEASE_VERSION }}/RELEASE-${{ env.RELEASE_VERSION }}-NOTES.md":
             "prepared version release notes selection",
+        "tag_name: rust-v${{ env.RELEASE_VERSION }}": "immutable release tag convention",
+        "name: ${{ needs.prepare.outputs.release_title }}": "prepared display title propagation",
     }
     errors = [
         f".github/workflows/release.yml is missing {description} configuration"
