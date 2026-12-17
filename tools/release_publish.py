@@ -53,6 +53,16 @@ BETA_VERSION_RE = re.compile(
 STABLE_VERSION_RE = re.compile(r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)")
 NIGHTLY_SUFFIX_RE = re.compile(r"nightly\.[0-9]{8}\.g[0-9a-f]{7,40}")
 MAX_INDEX_BYTES = 1024 * 1024
+OPENBSD_ARM64_DEFERRALS = {
+    "0.1.0": "native-build-hosted-runtime-limit",
+    "0.1.1": "pending-independent-native-qualification",
+}
+
+
+def expected_native_bsd_deferral(version: str) -> dict[str, str]:
+    """Select only the OpenBSD ARM64 exceptions approved for a specific release."""
+    reason = OPENBSD_ARM64_DEFERRALS.get(version)
+    return {"openbsd-arm64": reason} if reason else {}
 
 
 def android_version_code(now: datetime | None = None) -> int:
@@ -483,9 +493,8 @@ def release_download_guidance(data: dict, layout: dict, candidate_name: str, *,
     bsd_receipt = data.get("nativeBsdPackages", {})
     native_bsd = bsd_receipt.get("packages", {})
     deferred_bsd = bsd_receipt.get("deferred", {})
-    if deferred_bsd and (data["releaseVersion"] != "0.1.0" or data["channel"] != "stable"
-                         or deferred_bsd != {"openbsd-arm64": "native-build-hosted-runtime-limit"}
-                         or "openbsd-arm64" in native_bsd):
+    expected_deferral = expected_native_bsd_deferral(version) if data.get("channel") == "stable" else {}
+    if deferred_bsd != expected_deferral or (deferred_bsd and "openbsd-arm64" in native_bsd):
         raise RuntimeError("Unexpected native BSD release deferral")
     for (family, family_label, suffix) in (
         ("freebsd", "FreeBSD", "pkg"), ("openbsd", "OpenBSD", "tgz"),
@@ -559,7 +568,9 @@ def release_download_guidance(data: dict, layout: dict, candidate_name: str, *,
     if local:
         lines.extend(("Unpublished release candidate.", ""))
     if deferred_bsd:
-        lines.extend(("OpenBSD ARM64 is deferred for 0.1.0 because native qualification exceeded the hosted runtime limit. "
+        reason = ("native qualification exceeded the hosted runtime limit" if version == "0.1.0"
+                  else "independent native qualification is pending")
+        lines.extend((f"OpenBSD ARM64 is deferred for {version} because {reason}. "
                       "The OpenBSD x86-64 package is available below.", ""))
     for heading, rows in groups.items():
         if rows:
@@ -660,8 +671,8 @@ def stable_inventory(owner, context) -> set[str]:
         receipt, _, names = owner._distribution_files(context, lane)
         required.update(names | {receipt})
     deferred = bsd.native_bsd_deferred(context.version)
-    if deferred and (context.version != "0.1.0" or deferred != {"openbsd-arm64": "native-build-hosted-runtime-limit"}):
-        raise RuntimeError("Unexpected native BSD release deferral")
+    if deferred != expected_native_bsd_deferral(context.version):
+        raise RuntimeError("Native BSD release deferral differs between the release source and the pinned Builder")
     if context.version == "0.1.0":
         require_v010_asset_names(
             required, deferred, 130, "ac638c01c7b3820f82f8ad48b0d0b48b57075d49a51c65e9a5cf6c849763987b",
@@ -695,11 +706,9 @@ def require_stable_inventory(owner, context, names: set[str]) -> None:
     missing = stable_inventory(owner, context) - names
     if missing:
         raise RuntimeError("Stable candidate is missing mandatory public assets: " + ", ".join(sorted(missing)))
-    if context.version == "0.1.0":
-        from emule_workspace import bsd_candidate
-
+    if expected_native_bsd_deferral(context.version):
         package = f"{context.stem}-openbsd-arm64.tgz"
-        if names & {package, package + ".manifest.json"} and bsd_candidate.native_bsd_deferred(context.version):
+        if names & {package, package + ".manifest.json"}:
             raise RuntimeError("Stable candidate contains a deferred OpenBSD ARM64 asset")
 
 
@@ -1304,9 +1313,11 @@ def main(argv: Sequence[str] | None = None) -> int:
             stable_tag=args.stable_tag, branch_diagnostic=args.branch_diagnostic == "true",
             android_profile_upgrade=args.android_profile_upgrade == "true",
         )
+        include_openbsd_arm64 = outputs["channel"] == "stable" and not expected_native_bsd_deferral(outputs["version"])
         with args.github_output.open("a", encoding="utf-8", newline="\n") as stream:
             for key, value in outputs.items():
                 stream.write(f"{key}={value}\n")
+            stream.write(f"openbsd_arm64={str(include_openbsd_arm64).lower()}\n")
         return 0
     if args.command in {"candidate-manifest", "extend-candidate", "verify-candidate", "verify-public-candidate",
                         "release-assets", "publish-images"}:

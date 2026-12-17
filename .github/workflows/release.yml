@@ -156,6 +156,7 @@ jobs:
       native_matrix: ${{ steps.profile.outputs.native_matrix }}
       release_version: ${{ steps.identity.outputs.version }}
       release_title: ${{ steps.identity.outputs.title }}
+      openbsd_arm64: ${{ steps.identity.outputs.openbsd_arm64 }}
       channel: ${{ steps.identity.outputs.channel }}
       publish: ${{ steps.identity.outputs.publish }}
       branch_diagnostic: ${{ steps.profile.outputs.branch_diagnostic }}
@@ -2431,7 +2432,7 @@ jobs:
       - name: Require distinct artifact IDs for the exact native BSD release lanes
         if: ${{ needs.prepare.outputs.channel == 'stable' }}
         env:
-          RELEASE_VERSION: ${{ needs.prepare.outputs.release_version }}
+          INCLUDE_OPENBSD_ARM64: ${{ needs.prepare.outputs.openbsd_arm64 }}
           FREEBSD_X64_ID: ${{ needs.bsd-packages.outputs.freebsd-x64_artifact_id }}
           FREEBSD_ARM64_ID: ${{ needs.bsd-packages.outputs.freebsd-arm64_artifact_id }}
           OPENBSD_X64_ID: ${{ needs.bsd-packages.outputs.openbsd-x64_artifact_id }}
@@ -2442,13 +2443,11 @@ jobs:
         run: |
           set -euo pipefail
           ids=("$FREEBSD_X64_ID" "$FREEBSD_ARM64_ID" "$OPENBSD_X64_ID" "$NETBSD_X64_ID" "$NETBSD_ARM64_ID" "$DRAGONFLY_X64_ID")
-          if [[ "$RELEASE_VERSION" == '0.1.0' ]]; then
-            if [[ -n "$OPENBSD_ARM64_ID" ]]; then
-              echo '::error::Stable 0.1.0 must not supply a deferred OpenBSD ARM64 artifact.'
-              exit 1
-            fi
-          else
+          if [[ "$INCLUDE_OPENBSD_ARM64" == true ]]; then
             ids+=("$OPENBSD_ARM64_ID")
+          elif [[ "$INCLUDE_OPENBSD_ARM64" != false || -n "$OPENBSD_ARM64_ID" ]]; then
+            echo '::error::Unexpected OpenBSD ARM64 artifact or invalid release selection.'
+            exit 1
           fi
           for id in "${ids[@]}"; do
             [[ "$id" =~ ^[1-9][0-9]*$ ]]
@@ -2473,7 +2472,7 @@ jobs:
           artifact-ids: ${{ needs.bsd-packages.outputs.openbsd-x64_artifact_id }}
           path: ${{ runner.temp }}/emulebb-rust-out/native-bsd/openbsd-x64
       - name: Download the exact openbsd-arm64 package and guest evidence
-        if: ${{ needs.prepare.outputs.channel == 'stable' && needs.prepare.outputs.release_version != '0.1.0' }}
+        if: ${{ needs.prepare.outputs.channel == 'stable' && needs.prepare.outputs.openbsd_arm64 == 'true' }}
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           artifact-ids: ${{ needs.bsd-packages.outputs.openbsd-arm64_artifact_id }}

@@ -896,6 +896,31 @@ class TestReleaseDownloadGuidance(unittest.TestCase):
             with self.subTest(scope=scope), self.assertRaisesRegex(RuntimeError, "Unexpected native BSD"):
                 PUBLISH.release_download_guidance({**data, **scope}, {}, "candidate-manifest.json")
 
+    def test_stable_011_deferral_preserves_other_bsd_downloads(self) -> None:
+        version = "0.1.1"
+        name = f"emulebb-rust-v{version}-openbsd-x64.tgz"
+        data = self.inventory(())
+        data.update(
+            releaseVersion=version, channel="stable",
+            artifacts=[{"name": name}, {"name": f"RELEASE-{version}-CHANGELOG.md"}],
+            nativeBsdPackages={
+                "packages": {"openbsd-x64": {"asset": {"name": name}}},
+                "deferred": {"openbsd-arm64": "pending-independent-native-qualification"},
+            },
+        )
+        rendered = PUBLISH.release_download_guidance(data, {}, "candidate-manifest.json")
+        self.assertIn(name, rendered)
+        self.assertNotIn("openbsd-arm64.tgz", rendered)
+        self.assertIn("[Full changelog]", rendered)
+        for version, channel in (("0.1.0", "stable"), ("0.1.1", "nightly"), ("0.1.2", "stable")):
+            with self.subTest(version=version, channel=channel), self.assertRaisesRegex(RuntimeError, "Unexpected native BSD"):
+                PUBLISH.release_download_guidance(
+                    {**data, "releaseVersion": version, "channel": channel}, {}, "candidate-manifest.json"
+                )
+        data["nativeBsdPackages"]["packages"]["openbsd-arm64"] = {}
+        with self.assertRaisesRegex(RuntimeError, "Unexpected native BSD"):
+            PUBLISH.release_download_guidance(data, {}, "candidate-manifest.json")
+
     def test_qualified_extra_packages_are_direct_release_downloads(self) -> None:
         suffixes = ("linux-x86_64.rpm", "linux-aarch64.rpm", "linux-x86_64-arch.pkg.tar.zst",
                     "linux-aarch64-alpine.apk", "macos-universal2.dmg", "linux-aarch64-openwrt.apk", "scoop.json")

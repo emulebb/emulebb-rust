@@ -1075,8 +1075,8 @@ assemble-emulebb-rust-release-ci
 needs: [prepare, native-package-smoke, musl-package, linux-profile-upgrade, native-nas-package, image-native-validation, android-package, android-apk-package, android-apk-admission, android-apk-qualification, android-apk-profile-upgrade]
 needs: [prepare, assemble-candidate, gluetun-controlled, optional-distributions, optional-fedora, optional-nas, optional-compose, optional-scoop, windows-x86-guest, ibm-z-guest, loongarch-guest, bsd-packages]
 needs.prepare.outputs.channel != 'stable' || needs.bsd-packages.result == 'success'
-needs.prepare.outputs.channel == 'stable' && needs.prepare.outputs.release_version != '0.1.0'
-Stable 0.1.0 must not supply a deferred OpenBSD ARM64 artifact.
+needs.prepare.outputs.channel == 'stable' && needs.prepare.outputs.openbsd_arm64 == 'true'
+Unexpected OpenBSD ARM64 artifact or invalid release selection.
 test "$(printf '%s\\n' "${ids[@]}" | sort -u | wc -l)" -eq "${#ids[@]}"
 --native-bsd-artifacts
 stage-rust-gnu-port-distribution-ci
