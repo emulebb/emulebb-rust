@@ -494,7 +494,8 @@ def release_download_guidance(data: dict, layout: dict, candidate_name: str, *,
     native_bsd = bsd_receipt.get("packages", {})
     deferred_bsd = bsd_receipt.get("deferred", {})
     expected_deferral = expected_native_bsd_deferral(version) if data.get("channel") == "stable" else {}
-    if deferred_bsd != expected_deferral or (deferred_bsd and "openbsd-arm64" in native_bsd):
+    if ((deferred_bsd and deferred_bsd != expected_deferral)
+            or (expected_deferral and "openbsd-arm64" in native_bsd)):
         raise RuntimeError("Unexpected native BSD release deferral")
     for (family, family_label, suffix) in (
         ("freebsd", "FreeBSD", "pkg"), ("openbsd", "OpenBSD", "tgz"),
@@ -878,6 +879,8 @@ def _finalize_release_candidate(owner, *, release_dir: Path, context, archives_d
         release_dir=release_dir, context=context, archives_dir=archives_dir, archive_identity=archive_identity,
     )
     if sealed_stable:
+        if data.get("nativeBsdPackages", {}).get("deferred", {}) != expected_native_bsd_deferral(context.version):
+            raise RuntimeError("Unexpected native BSD release deferral")
         require_stable_inventory(owner, context, {item["name"] for item in data["artifacts"]} | {candidate.name})
     notes = release_dir / f"RELEASE-{context.version}-NOTES.md"
     guidance = release_download_guidance(data, owner.package_layout(context), candidate.name)

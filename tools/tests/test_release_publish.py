@@ -921,6 +921,31 @@ class TestReleaseDownloadGuidance(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "Unexpected native BSD"):
             PUBLISH.release_download_guidance(data, {}, "candidate-manifest.json")
 
+    def test_stable_011_private_base_renders_without_the_later_bsd_receipt(self) -> None:
+        version = "0.1.1"
+        windows = f"emulebb-rust-v{version}-windows-x64.zip"
+        changelog = f"RELEASE-{version}-CHANGELOG.md"
+        data = self.inventory(())
+        data.update(releaseVersion=version, channel="stable",
+                    artifacts=[{"name": windows}, {"name": changelog}])
+        rendered = PUBLISH.release_download_guidance(data, {"windows-x64": (windows,)}, "candidate.json")
+        self.assertIn(windows, rendered)
+        self.assertIn(changelog, rendered)
+        owner = mock.Mock()
+        owner.candidate_manifest.return_value = data
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            owner.candidate_path.return_value = root / "candidate.json"
+            with self.assertRaisesRegex(RuntimeError, "Unexpected native BSD release deferral"):
+                PUBLISH._finalize_release_candidate(
+                    owner, release_dir=root, context=mock.Mock(version=version), archives_dir=root / "archives",
+                    archive_identity=object(), sealed_stable=True,
+                )
+        owner.write_candidate.assert_not_called()
+        data["nativeBsdPackages"] = {"packages": {"openbsd-arm64": {}}}
+        with self.assertRaisesRegex(RuntimeError, "Unexpected native BSD release deferral"):
+            PUBLISH.release_download_guidance(data, {}, "candidate.json")
+
     def test_qualified_extra_packages_are_direct_release_downloads(self) -> None:
         suffixes = ("linux-x86_64.rpm", "linux-aarch64.rpm", "linux-x86_64-arch.pkg.tar.zst",
                     "linux-aarch64-alpine.apk", "macos-universal2.dmg", "linux-aarch64-openwrt.apk", "scoop.json")
