@@ -734,13 +734,15 @@ def planned_release_guidance(owner, context, *, distributions: bool) -> tuple[st
     names.discard(candidate)
     lanes = {"arch-arm", "gnu-loong64", "gnu-s390x", "windows-x86", "nas", "compose"} if stable else set()
     if distributions:
-        lanes.update(("alpine-x86_64", "alpine-aarch64", "arch", "arch-arm", "fedora", "macos-universal2",
+        lanes.update(("alpine-x86_64", "alpine-aarch64", "arch", "arch-arm", *owner._FEDORA_LANES, "macos-universal2",
                       "openwrt", "openwrt-arm64", "nas", "compose", "windows-x86", "scoop",
                       "gnu-s390x", "gnu-loong64"))
     for lane in lanes:
         receipt, inputs, assets = owner._distribution_files(context, lane)
         names.update(assets | {receipt})
-        names.update(owner._distribution_smoke_name(context, lane, cpu) for cpu in inputs)
+        # Fedora's architecture-specific receipts already supply their exact smoke sidecars.
+        if lane not in owner._FEDORA_LANES:
+            names.update(owner._distribution_smoke_name(context, lane, cpu) for cpu in inputs)
     native_bsd = {lane: {"asset": {"name": f"{context.stem}-{lane}.{suffix}"}}
                   for lane, (_, _, _, suffix) in bsd_candidate.native_bsd_release_lanes(context.version).items()
                   } if stable else {}
