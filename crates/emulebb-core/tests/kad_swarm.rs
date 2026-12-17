@@ -1,12 +1,13 @@
 mod kad_swarm_support;
 
-use std::time::Duration;
+use std::{net::SocketAddr, time::Duration};
 
 use emulebb_core::{DownloadCreate, DownloadCreateSource, LocalShare};
 use emulebb_kad_proto::{Ed2kHash, PublishEntry, Tag, TagValue, tag_name};
 use kad_swarm_support::{
     LocalKadSwarm, deterministic_payload, file_hash, free_lan_tcp_port, node_id, open_network_core,
     unique_test_dir, wait_for_completed_download, wait_for_kad_connected,
+    wait_for_published_source,
 };
 use tokio_stream::StreamExt;
 use tokio_util::sync::CancellationToken;
@@ -330,11 +331,12 @@ async fn local_kad_swarm_discovers_shared_tree_sources_and_completes_ed2k_transf
     std::fs::write(shared_root.join(second_payload_name), &second_payload)
         .expect("write second shared payload");
 
+    let seed_port = free_lan_tcp_port(bind_ip);
     let (seed_core, _) = open_network_core(
         &runtime_dir.join("seed"),
         bind_ip,
         bootstrap,
-        free_lan_tcp_port(bind_ip),
+        seed_port,
         [0x31; 16],
         true,
     );
@@ -370,6 +372,14 @@ async fn local_kad_swarm_discovers_shared_tree_sources_and_completes_ed2k_transf
         .await
         .expect("start downloader Kad");
     wait_for_kad_connected(&download_core).await;
+
+    // Bootstrap can finish before the background publisher advertises both
+    // files. Let both jobs start their real lookups against published sources.
+    let seed_endpoint = SocketAddr::new(bind_ip.into(), seed_port);
+    let ((), ()) = tokio::join!(
+        wait_for_published_source(&swarm.nodes[0], &share, seed_endpoint),
+        wait_for_published_source(&swarm.nodes[0], &second_share, seed_endpoint),
+    );
 
     let mut jobs = Vec::with_capacity(2);
     for link in [&share.ed2k_link, &second_share.ed2k_link] {
