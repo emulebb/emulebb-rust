@@ -159,11 +159,10 @@ class TestDiagnosticsGate(unittest.TestCase):
                 self.assertEqual(labels.count("workspace tests"), 1)
                 self.assertNotIn("focused kad_swarm tests", labels)
 
-    def test_workspace_tests_gate_release_staging_in_composite_checks(self) -> None:
-        for gate in ("ci", "ci-test", "pre-push"):
-            with self.subTest(gate=gate):
-                labels = [label for label, _ in QUALITY_GATE.commands_for_gate(gate, self.build_env_fixture())]
-                self.assertLess(labels.index("workspace tests"), labels.index("fresh debug/release workspace builds"))
+    def test_hosted_workspace_tests_gate_release_staging(self) -> None:
+        steps = QUALITY_GATE.commands_for_gate("ci-test", self.build_env_fixture())
+        labels = [label for label, _ in steps]
+        self.assertLess(labels.index("workspace tests"), labels.index("fresh debug/release workspace builds"))
 
     def test_kad_swarm_gate_remains_individually_addressable(self) -> None:
         labels = [label for label, _ in QUALITY_GATE.commands_for_gate("test-kad-swarm")]

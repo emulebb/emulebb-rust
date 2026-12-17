@@ -27,8 +27,7 @@ TOOLCHAIN = json.loads((ROOT / "tools/ci-toolchain.json").read_text(encoding="ut
 STATIC_CHECKS = ("policy", "policy-tests", "fmt")
 COMPILE_CHECKS = ("clippy", "diagnostics", "webui-test")
 QUICK_CHECKS = ("environment",) + STATIC_CHECKS + COMPILE_CHECKS
-# Workspace tests build their own fixtures. Skip release staging when they fail.
-TEST_CHECKS = ("test-workspace", "build", "test-vpn-leak")
+TEST_CHECKS = ("build", "test-workspace", "test-vpn-leak")
 GATES = {name: (name,) for name in (
     "fmt", "clippy", "diagnostics", "webui-test", "build", "test-workspace",
     "test-kad-swarm", "test-vpn-leak", "workflow-lint", "supply-chain", "rest-openapi", "environment", "release-docs",
@@ -40,7 +39,8 @@ GATES.update({
     "quick": QUICK_CHECKS,
     "ci-quality": ("environment", "release-docs") + STATIC_CHECKS + ("webui-test",),
     "ci-docs": ("environment", "release-docs") + STATIC_CHECKS,
-    "ci-test": ("clippy", "diagnostics") + TEST_CHECKS,
+    # Hosted workspace tests build their own fixtures, so run them before staging.
+    "ci-test": ("clippy", "diagnostics", "test-workspace", "build", "test-vpn-leak"),
     "ci": ("release-docs",) + QUICK_CHECKS + TEST_CHECKS,
     "pre-push": ("environment", "workflow-lint", "release-docs") + STATIC_CHECKS + ("supply-chain",) + COMPILE_CHECKS + TEST_CHECKS + ("rest-openapi",),
 })
