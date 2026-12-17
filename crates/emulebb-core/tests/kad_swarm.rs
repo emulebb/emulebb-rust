@@ -373,25 +373,19 @@ async fn local_kad_swarm_discovers_shared_tree_sources_and_completes_ed2k_transf
         .expect("start downloader Kad");
     wait_for_kad_connected(&download_core).await;
 
-    // Bootstrap can finish before the background publisher advertises both
-    // files. Let both jobs start their real lookups against published sources.
+    // Bootstrap can finish before the background publisher advertises a file.
+    // Prove discovery and byte delivery for each file through the same seeder.
+    // The scheduler tests exercise contention for one peer separately.
     let seed_endpoint = SocketAddr::new(bind_ip.into(), seed_port);
-    let ((), ()) = tokio::join!(
-        wait_for_published_source(&swarm.nodes[0], &share, seed_endpoint),
-        wait_for_published_source(&swarm.nodes[0], &second_share, seed_endpoint),
-    );
-
-    let mut jobs = Vec::with_capacity(2);
-    for link in [&share.ed2k_link, &second_share.ed2k_link] {
-        // WHY: execution preparation for the prior started job shares the
-        // bounded mutation workspace with creation. This test caller retries
-        // only explicit transient capacity refusal; other errors fail at once.
-        // The deadline and new-job assertion preserve the admission contract.
+    for (file, expected) in [(&share, payload), (&second_share, second_payload)] {
+        wait_for_published_source(&swarm.nodes[0], file, seed_endpoint).await;
         let (created, job) = tokio::time::timeout(SEARCH_TIMEOUT, async {
             loop {
                 let result = download_core
                     .create_download(DownloadCreate {
-                        source: DownloadCreateSource::Ed2kLink { link: link.clone() },
+                        source: DownloadCreateSource::Ed2kLink {
+                            link: file.ed2k_link.clone(),
+                        },
                         category: None,
                         intent: emulebb_metadata::DownloadIntent::Started,
                         redownload: false,
@@ -414,15 +408,15 @@ async fn local_kad_swarm_discovers_shared_tree_sources_and_completes_ed2k_transf
         .await
         .expect("download admission capacity becomes available");
         assert!(created);
-        jobs.push(job.id);
+        let completed =
+            wait_for_completed_download(&download_core, &download_metadata, job.id, &file.hash)
+                .await;
+        assert_eq!(completed.size_bytes, expected.len() as u64);
+        assert_eq!(
+            std::fs::read(&completed.path).expect("read completed Kad transfer payload"),
+            expected
+        );
     }
-    let completed =
-        wait_for_completed_download(&download_core, &download_metadata, jobs[0], &share.hash).await;
-    assert_eq!(completed.size_bytes, payload.len() as u64);
-    assert_eq!(
-        std::fs::read(&completed.path).expect("read completed Kad transfer payload"),
-        payload
-    );
     let completed_page = tokio::time::timeout(SEARCH_TIMEOUT, async {
         loop {
             match download_core
@@ -447,26 +441,14 @@ async fn local_kad_swarm_discovers_shared_tree_sources_and_completes_ed2k_transf
     })
     .await
     .expect("completed page capacity becomes available");
-    assert!(
-        completed_page
-            .downloads
-            .iter()
-            .any(|download| download.hash == share.hash)
-    );
-    drop(completed_page);
-
-    let second_completed = wait_for_completed_download(
-        &download_core,
-        &download_metadata,
-        jobs[1],
-        &second_share.hash,
-    )
-    .await;
-    assert_eq!(second_completed.size_bytes, second_payload.len() as u64);
-    assert_eq!(
-        std::fs::read(&second_completed.path).expect("read second completed Kad transfer payload"),
-        second_payload
-    );
+    for file in [&share, &second_share] {
+        assert!(
+            completed_page
+                .downloads
+                .iter()
+                .any(|download| download.hash == file.hash)
+        );
+    }
 }
 
 fn require_share_by_name(shares: &[LocalShare], name: &str) -> LocalShare {

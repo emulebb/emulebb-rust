@@ -146,6 +146,23 @@ async fn delivery_failure_facts(
         Ok(None) => "missing download detail".to_owned(),
         Err(error) => format!("download detail error: {error:#}"),
     };
+    let sources = core.download_sources_page(job, 0, 4).await.map(|page| {
+        page.map(|page| {
+            page.sources
+                .iter()
+                .map(|source| {
+                    format!(
+                        "endpoint={}, mechanism={:?}, route={:?}, state={}, banned={}",
+                        source.endpoint,
+                        source.discovery_source,
+                        source.connection_route,
+                        source.download_state,
+                        source.banned,
+                    )
+                })
+                .collect::<Vec<_>>()
+        })
+    });
     let metadata = metadata.clone();
     let hash = hash.to_owned();
     // The clone shares the original connection's TEMP verification state.
@@ -178,7 +195,7 @@ async fn delivery_failure_facts(
     })
     .await
     .unwrap_or_else(|_| "library worker failed".to_owned());
-    format!("delivered={delivered}, {library}")
+    format!("delivered={delivered}, persisted_sources={sources:?}, {library}")
 }
 
 pub fn free_lan_tcp_port(bind_ip: Ipv4Addr) -> u16 {
