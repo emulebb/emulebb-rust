@@ -279,7 +279,7 @@ async fn explicit_bootstrap_contacts_the_requested_endpoint() {
         &root,
         bind_ip,
         unavailable,
-        free_lan_tcp_port(bind_ip),
+        0, // Let Core bind an ephemeral port without releasing a probe socket first.
         [0x41; 16],
         false,
     );
