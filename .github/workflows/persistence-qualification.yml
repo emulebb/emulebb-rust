@@ -1,5 +1,5 @@
 name: Persistence qualification
-run-name: Persistence qualification ${{ inputs.library_files || '50000' }} files · ${{ github.sha }}
+run-name: Persistence qualification ${{ inputs.library_files || '50000' }} · ${{ github.sha }}
 
 on:
   workflow_dispatch:
@@ -12,9 +12,9 @@ on:
         description: Optional exact pushed Harness commit for a direct branch qualification
         type: string
       library_files:
-        description: Synthetic library size, or both capacities using one archive
+        description: Synthetic library size, both large capacities, or the 256 MiB ARM64 regression
         type: choice
-        options: ['50000', '100000', 'both']
+        options: ['50000', '100000', 'both', 'arm64-256']
         default: '50000'
       package_only:
         description: Validate archive production without starting the campaigns
@@ -54,16 +54,16 @@ env:
   MINIUPNP_ROOT: ${{ github.workspace }}/repos/emulebb-miniupnp
   PCPNATPMP_ROOT: ${{ github.workspace }}/repos/emulebb-libpcpnatpmp
   LIBRARY_FILES: ${{ inputs.library_files || '50000' }}
-  BUILDER_REF: 5a7d067b72a90909ef513cca29096455bff376d8
-  HARNESS_REF: e2a5fc048ff01ae19160aed512ece7024af5a69c
+  BUILDER_REF: ${{ inputs.library_files == 'arm64-256' && 'c4ff2bfa72a3a00e2bfab732ef7cd91d0f69a721' || '5a7d067b72a90909ef513cca29096455bff376d8' }}
+  HARNESS_REF: ${{ inputs.library_files == 'arm64-256' && 'bdeb63c38813e8246daf3b1a1e82e03afc4fee64' || 'e2a5fc048ff01ae19160aed512ece7024af5a69c' }}
   TOOLING_REF: d086eeab1fe9077f0920e55a10c8fa9104268592
   MINIUPNP_REF: 4e7a10948004ca2085ac8103e14fc77edb898b4c
   PCPNATPMP_REF: fc441bde5ecb3eb960be93e1cc6a880aff704cfc
 
 jobs:
   package:
-    name: Produce exact GNU AMD64 qualification archive
-    runs-on: ubuntu-24.04
+    name: ${{ inputs.library_files == 'arm64-256' && 'Native ARM64 256 MiB regression' || 'Produce exact GNU AMD64 qualification archive' }}
+    runs-on: ${{ inputs.library_files == 'arm64-256' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
     outputs:
       artifact_id: ${{ steps.archive.outputs.artifact-id }}
       harness_sha: ${{ steps.source.outputs.harness_sha }}
@@ -73,10 +73,20 @@ jobs:
         env:
           EXPECTED_SHA: ${{ inputs.expected_source_sha || github.sha }}
           PROPOSED_HARNESS_SHA: ${{ github.event_name == 'workflow_dispatch' && inputs.harness_sha || '' }}
+          ADAPTIVE_ONLY: ${{ inputs.adaptive_only == true }}
         run: |
           [[ "$EXPECTED_SHA" =~ ^[0-9a-f]{40}$ ]]
           test "$EXPECTED_SHA" = "$GITHUB_SHA"
-          [[ "$LIBRARY_FILES" = 50000 || "$LIBRARY_FILES" = 100000 || "$LIBRARY_FILES" = both ]]
+          if [[ "$LIBRARY_FILES" = arm64-256 ]]; then
+            test "$GITHUB_EVENT_NAME" = workflow_dispatch
+            [[ "$GITHUB_REF" == refs/heads/* ]]
+            test "$RUNNER_ARCH" = ARM64
+            test "$(uname -m)" = aarch64
+            test "$ADAPTIVE_ONLY" = false
+            [[ -z "$PROPOSED_HARNESS_SHA" || "$PROPOSED_HARNESS_SHA" = "$HARNESS_REF" ]]
+          else
+            [[ "$LIBRARY_FILES" = 50000 || "$LIBRARY_FILES" = 100000 || "$LIBRARY_FILES" = both ]]
+          fi
           selected_harness="${PROPOSED_HARNESS_SHA:-$HARNESS_REF}"
           [[ "$selected_harness" =~ ^[0-9a-f]{40}$ ]]
           printf 'harness_sha=%s\n' "$selected_harness" >> "$GITHUB_OUTPUT"
@@ -155,6 +165,7 @@ jobs:
       - name: Install pinned npm
         run: npm install --global npm@12.2.3
       - name: Build private qualification archive
+        if: inputs.library_files != 'arm64-256'
         working-directory: repos/emulebb-build
         env:
           CARGO_TARGET_DIR: ${{ runner.temp }}/emulebb-rust-persistence/builds/rust/target
@@ -162,6 +173,7 @@ jobs:
           mkdir -p "$CARGO_TARGET_DIR"
           python -B -m emule_workspace package-emulebb-rust-linux-ci --libc gnu --architecture amd64 --persistence-qualification
       - name: Retain qualification archive for this attempt
+        if: inputs.library_files != 'arm64-256'
         id: archive
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -172,11 +184,79 @@ jobs:
             ${{ env.EMULEBB_WORKSPACE_OUTPUT_ROOT }}/packages/rust-linux-persistence-qualification/${{ github.sha }}/*.sbom.spdx.json
           if-no-files-found: error
           retention-days: 7
+      - name: Build exact GNU ARM64 package for regression
+        if: inputs.library_files == 'arm64-256'
+        working-directory: repos/emulebb-build
+        shell: bash
+        env:
+          CARGO_TARGET_DIR: ${{ runner.temp }}/emulebb-rust-persistence/builds/rust/target
+          RELEASE_CHANNEL: development
+        run: |
+          test "$(docker version --format '{{.Server.Arch}}')" = arm64
+          runner_options="$(python -B -m emule_workspace test rust-library-container-ci --help)"
+          [[ "$runner_options" == *--resource-profile* ]]
+          mkdir -p "$CARGO_TARGET_DIR"
+          version="$(python -B - <<'PY'
+          import os
+          from pathlib import Path
+          import tomllib
+
+          manifest = Path(os.environ["EMULEBB_RUST_REPO"]) / "Cargo.toml"
+          with manifest.open("rb") as source:
+              print(tomllib.load(source)["workspace"]["package"]["version"])
+          PY
+          )"
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          archive_dir="$EMULEBB_WORKSPACE_OUTPUT_ROOT/packages/rust-linux/$version/gnu-arm64"
+          python -B -m emule_workspace package-emulebb-rust-linux-ci \
+            --libc gnu --architecture arm64 --release-version "$version" --test-scope portable
+          archive="$archive_dir/emulebb-rust-v$version-linux-arm64-gnu.tar.zst"
+          test -s "$archive"
+          test -s "$archive.manifest.json"
+          sbom="${archive%.tar.zst}.sbom.spdx.json"
+          test -s "$sbom"
+          printf 'ARM64_ARCHIVE=%s\n' "$archive" >> "$GITHUB_ENV"
+          printf 'ARM64_SBOM=%s\n' "$sbom" >> "$GITHUB_ENV"
+      - name: Retain ARM64 regression package for this attempt
+        if: inputs.library_files == 'arm64-256'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: persistence-arm64-256-archive-${{ github.sha }}-${{ github.run_attempt }}
+          path: |
+            ${{ env.ARM64_ARCHIVE }}
+            ${{ env.ARM64_ARCHIVE }}.manifest.json
+            ${{ env.ARM64_SBOM }}
+          if-no-files-found: error
+          retention-days: 7
+      - name: Measure the native ARM64 256 MiB workload and low-disk recovery
+        if: ${{ inputs.library_files == 'arm64-256' && !inputs.package_only }}
+        working-directory: repos/emulebb-build
+        run: |
+          python -B -m emule_workspace test rust-library-container-ci \
+            --archive "$ARM64_ARCHIVE" --resource-profile regression-256
+      - name: Retain the ARM64 regression and package diagnostics
+        if: ${{ always() && inputs.library_files == 'arm64-256' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: persistence-arm64-256-${{ github.sha }}-${{ github.run_attempt }}
+          path: |
+            ${{ env.EMULEBB_WORKSPACE_OUTPUT_ROOT }}/reports/rust-linux/gnu-arm64/**/*.log
+            ${{ env.EMULEBB_WORKSPACE_OUTPUT_ROOT }}/reports/linux-containers/library/**/report.json
+            ${{ env.EMULEBB_WORKSPACE_OUTPUT_ROOT }}/reports/linux-containers/library/**/container-result.json
+            ${{ env.EMULEBB_WORKSPACE_OUTPUT_ROOT }}/reports/linux-containers/library/**/container-admission.json
+            ${{ env.EMULEBB_WORKSPACE_OUTPUT_ROOT }}/reports/linux-containers/library/**/hosted-disk-admission.json
+            ${{ env.EMULEBB_WORKSPACE_OUTPUT_ROOT }}/reports/linux-containers/library/**/image.log
+            ${{ env.EMULEBB_WORKSPACE_OUTPUT_ROOT }}/reports/linux-containers/library/**/initialize.log
+            ${{ env.EMULEBB_WORKSPACE_OUTPUT_ROOT }}/reports/linux-containers/library/**/runtime-inputs.log
+            ${{ env.EMULEBB_WORKSPACE_OUTPUT_ROOT }}/reports/linux-containers/library/**/campaign.log
+            ${{ env.EMULEBB_WORKSPACE_OUTPUT_ROOT }}/reports/linux-containers/library/**/campaign/**/*.json
+          if-no-files-found: warn
+          retention-days: 14
 
   campaign:
     name: One-CPU ${{ matrix.policy }} persistence campaign (${{ matrix.library_files }} files)
     needs: package
-    if: ${{ !inputs.package_only }}
+    if: ${{ !inputs.package_only && inputs.library_files != 'arm64-256' }}
     runs-on: ubuntu-24.04
     env:
       LIBRARY_FILES: ${{ matrix.library_files }}

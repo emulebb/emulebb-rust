@@ -213,7 +213,7 @@ class CiParityTests(unittest.TestCase):
     def test_persistence_can_share_one_producer_across_both_capacities(self):
         workflow = yaml.safe_load((ROOT / ".github/workflows/persistence-qualification.yml").read_text(encoding="utf-8"))
         sizes = workflow[True]["workflow_dispatch"]["inputs"]["library_files"]
-        self.assertEqual(sizes["options"], ["50000", "100000", "both"])
+        self.assertEqual(sizes["options"], ["50000", "100000", "both", "arm64-256"])
         self.assertEqual(sizes["default"], "50000")
         producer = workflow["jobs"]["package"]
         self.assertNotIn("strategy", producer)
@@ -226,6 +226,22 @@ class CiParityTests(unittest.TestCase):
             "${{ fromJSON(inputs.library_files == 'both' && '[\"50000\",\"100000\"]'"
             " || inputs.library_files == '100000' && '[\"100000\"]' || '[\"50000\"]') }}",
         )
+
+    def test_arm64_regression_runs_on_the_native_package_worker(self):
+        workflow = yaml.safe_load((ROOT / ".github/workflows/persistence-qualification.yml").read_text(encoding="utf-8"))
+        package = workflow["jobs"]["package"]
+        self.assertIn("'arm64-256' && 'ubuntu-24.04-arm'", package["runs-on"])
+        self.assertIn('test "$RUNNER_ARCH" = ARM64', package["steps"][0]["run"])
+        self.assertIn('test "$GITHUB_EVENT_NAME" = workflow_dispatch', package["steps"][0]["run"])
+        steps = {step["name"]: step for step in package["steps"]}
+        build = steps["Build exact GNU ARM64 package for regression"]
+        self.assertEqual(build["env"]["RELEASE_CHANNEL"], "development")
+        self.assertIn('--libc gnu --architecture arm64 --release-version "$version"', build["run"])
+        self.assertIn('sbom="${archive%.tar.zst}.sbom.spdx.json"', build["run"])
+        run = steps["Measure the native ARM64 256 MiB workload and low-disk recovery"]
+        self.assertIn("!inputs.package_only", run["if"])
+        self.assertIn('--archive "$ARM64_ARCHIVE" --resource-profile regression-256', run["run"])
+        self.assertIn("inputs.library_files != 'arm64-256'", workflow["jobs"]["campaign"]["if"])
 
     def test_persistence_verifies_provider_checkouts_before_expensive_work(self):
         workflow = yaml.safe_load((ROOT / ".github/workflows/persistence-qualification.yml").read_text(encoding="utf-8"))
