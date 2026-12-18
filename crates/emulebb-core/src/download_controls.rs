@@ -2,7 +2,7 @@
 use crate::{
     EmulebbCore, LibraryReply, PersistenceError, download_attempts::DownloadAttemptControl,
 };
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use emulebb_ed2k::ed2k_transfer::{Ed2kTransferRuntime, LocalMutationError};
 use emulebb_metadata::{DownloadIntent, JobId};
 use std::{path::PathBuf, sync::Arc};
@@ -179,7 +179,7 @@ impl DownloadControlContext {
                     _ => DownloadControlError::Failed,
                 }
             };
-            tracing::warn!(job_id = %id, %error, "download control item failed");
+            tracing::warn!(job_id = %id, error = %format_args!("{error:#}"), "download control item failed");
             kind
         });
         DownloadControlResult { id, outcome }
@@ -231,7 +231,8 @@ impl DownloadControlContext {
         let Some(job) = self
             .runtime
             .retry_persistence_status_read(|| self.runtime.download_job(id))
-            .await?
+            .await
+            .context("read download before verification admission")?
         else {
             return Ok(DownloadChange::NotFound);
         };
@@ -241,7 +242,10 @@ impl DownloadControlContext {
         let guard = match self.attempts.try_verify(job.token, job.file_hash.parse()?) {
             Ok(guard) => guard,
             Err(AdmissionDenied::Duplicate) => return Ok(DownloadChange::Unchanged),
-            Err(AdmissionDenied::Busy) => return Err(DownloadControlError::Unavailable.into()),
+            Err(AdmissionDenied::Busy) => {
+                return Err(anyhow::Error::new(DownloadControlError::Unavailable)
+                    .context("reserve download verification attempt"));
+            }
             Err(AdmissionDenied::Exhausted) => anyhow::bail!("download admission nonce exhausted"),
         };
         drop(job);
@@ -253,7 +257,8 @@ impl DownloadControlContext {
         let Some(job) = self
             .runtime
             .retry_persistence_status_read(|| self.runtime.download_job(id))
-            .await?
+            .await
+            .context("refresh download after draining its execution")?
         else {
             return Ok(DownloadChange::NotFound);
         };
@@ -264,7 +269,12 @@ impl DownloadControlContext {
         let token = job.token;
         if job.delivery_state == MetadataTransferDeliveryState::Delivered {
             drop(job);
-            return match self.runtime.verify_delivered_output(token).await? {
+            return match self
+                .runtime
+                .verify_delivered_output(token)
+                .await
+                .context("verify delivered download output")?
+            {
                 None => Ok(DownloadChange::NotFound),
                 Some(DeliveredOutputVerification::Verified) => Ok(DownloadChange::Changed),
                 Some(DeliveredOutputVerification::Missing) => {
@@ -286,8 +296,12 @@ impl DownloadControlContext {
         let checked = async {
             self.runtime
                 .reopen_download_job_storage_for_verification(token)
-                .await?;
-            self.runtime.recheck_transfer(token).await
+                .await
+                .context("reopen established download storage for verification")?;
+            self.runtime
+                .recheck_transfer(token)
+                .await
+                .context("rehash internal download payload")
         }
         .await;
         let persistence_fault = |error: &anyhow::Error| {
@@ -301,7 +315,10 @@ impl DownloadControlContext {
         let released = if checked.as_ref().is_err_and(persistence_fault) {
             Ok(None)
         } else {
-            self.runtime.release_download_job_execution(token).await
+            self.runtime
+                .release_download_job_execution(token)
+                .await
+                .context("retire verified download execution")
         };
         drop(guard);
         self.events.changed(id);
