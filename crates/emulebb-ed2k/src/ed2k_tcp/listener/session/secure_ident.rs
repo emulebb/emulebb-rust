@@ -122,108 +122,6 @@ pub(super) enum SignatureDisposition {
     VerdictChanged,
 }
 
-#[cfg(test)]
-mod tests {
-    use tokio::net::{TcpListener, TcpStream};
-
-    use super::*;
-    use crate::ed2k_tcp::Ed2kTransportMode;
-
-    #[tokio::test]
-    async fn secure_ident_queue_distinguishes_ignored_failure_and_conflict() {
-        let root = tempfile::tempdir().unwrap();
-        let runtime = Ed2kTransferRuntime::load_or_create(root.path()).unwrap();
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let _peer = TcpStream::connect(listener.local_addr().unwrap())
-            .await
-            .unwrap();
-        let (socket, addr) = listener.accept().await.unwrap();
-        let transport = Ed2kTransport::from_parts(
-            socket,
-            Default::default(),
-            None,
-            None,
-            Ed2kTransportMode::Plaintext,
-        );
-        let us = Arc::new(Ed2kSecureIdent::generate().unwrap());
-        let peer = Ed2kSecureIdent::generate().unwrap();
-        let mut upload = super::super::upload_peer_identity_from_socket(addr);
-        let user_hash = [0x49; 16];
-        upload.user_hash = Some(user_hash);
-        upload.ident_verified = true;
-        let mut state = Ed2kPeerSecureIdentState::default();
-        state.peer_ident_verified = true;
-        let mut signature = [0; 65];
-        signature[0] = 64;
-
-        assert_eq!(
-            handle_signature(
-                &transport,
-                addr,
-                &us,
-                &mut state,
-                &mut upload,
-                &runtime,
-                &signature
-            )
-            .await,
-            SignatureDisposition::Ignored
-        );
-        assert!(upload.ident_verified && !upload.ident_bad_guy);
-        assert!(!state.peer_signature_received);
-
-        state.challenge_for = Some(1);
-        state.peer_public_key = Some(peer.public_key_der().to_vec());
-        assert_eq!(
-            handle_signature(
-                &transport,
-                addr,
-                &us,
-                &mut state,
-                &mut upload,
-                &runtime,
-                &signature
-            )
-            .await,
-            SignatureDisposition::VerdictChanged
-        );
-        assert!(!upload.ident_verified && !upload.ident_bad_guy);
-
-        runtime
-            .bind_verified_secure_ident(user_hash, us.public_key_der())
-            .unwrap();
-        state.challenge_for = Some(2);
-        assert_eq!(
-            handle_signature(
-                &transport,
-                addr,
-                &us,
-                &mut state,
-                &mut upload,
-                &runtime,
-                &signature
-            )
-            .await,
-            SignatureDisposition::VerdictChanged
-        );
-        assert!(!upload.ident_verified && upload.ident_bad_guy);
-        assert_eq!(
-            handle_signature(
-                &transport,
-                addr,
-                &us,
-                &mut state,
-                &mut upload,
-                &runtime,
-                &signature
-            )
-            .await,
-            SignatureDisposition::Ignored
-        );
-        assert!(upload.ident_bad_guy);
-    }
-}
-
 /// Verify an admitted signature and return whether it changed upload queue state.
 /// A decoded frame may still count as Buddy activity without affecting the queue.
 pub(super) async fn handle_signature(
@@ -333,5 +231,107 @@ pub(super) async fn handle_signature(
             );
             SignatureDisposition::Malformed
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use tokio::net::{TcpListener, TcpStream};
+
+    use super::*;
+    use crate::ed2k_tcp::Ed2kTransportMode;
+
+    #[tokio::test]
+    async fn secure_ident_queue_distinguishes_ignored_failure_and_conflict() {
+        let root = tempfile::tempdir().unwrap();
+        let runtime = Ed2kTransferRuntime::load_or_create(root.path()).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let _peer = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (socket, addr) = listener.accept().await.unwrap();
+        let transport = Ed2kTransport::from_parts(
+            socket,
+            Default::default(),
+            None,
+            None,
+            Ed2kTransportMode::Plaintext,
+        );
+        let us = Arc::new(Ed2kSecureIdent::generate().unwrap());
+        let peer = Ed2kSecureIdent::generate().unwrap();
+        let mut upload = super::super::upload_peer_identity_from_socket(addr);
+        let user_hash = [0x49; 16];
+        upload.user_hash = Some(user_hash);
+        upload.ident_verified = true;
+        let mut state = Ed2kPeerSecureIdentState::default();
+        state.peer_ident_verified = true;
+        let mut signature = [0; 65];
+        signature[0] = 64;
+
+        assert_eq!(
+            handle_signature(
+                &transport,
+                addr,
+                &us,
+                &mut state,
+                &mut upload,
+                &runtime,
+                &signature
+            )
+            .await,
+            SignatureDisposition::Ignored
+        );
+        assert!(upload.ident_verified && !upload.ident_bad_guy);
+        assert!(!state.peer_signature_received);
+
+        state.challenge_for = Some(1);
+        state.peer_public_key = Some(peer.public_key_der().to_vec());
+        assert_eq!(
+            handle_signature(
+                &transport,
+                addr,
+                &us,
+                &mut state,
+                &mut upload,
+                &runtime,
+                &signature
+            )
+            .await,
+            SignatureDisposition::VerdictChanged
+        );
+        assert!(!upload.ident_verified && !upload.ident_bad_guy);
+
+        runtime
+            .bind_verified_secure_ident(user_hash, us.public_key_der())
+            .unwrap();
+        state.challenge_for = Some(2);
+        assert_eq!(
+            handle_signature(
+                &transport,
+                addr,
+                &us,
+                &mut state,
+                &mut upload,
+                &runtime,
+                &signature
+            )
+            .await,
+            SignatureDisposition::VerdictChanged
+        );
+        assert!(!upload.ident_verified && upload.ident_bad_guy);
+        assert_eq!(
+            handle_signature(
+                &transport,
+                addr,
+                &us,
+                &mut state,
+                &mut upload,
+                &runtime,
+                &signature
+            )
+            .await,
+            SignatureDisposition::Ignored
+        );
+        assert!(upload.ident_bad_guy);
     }
 }
