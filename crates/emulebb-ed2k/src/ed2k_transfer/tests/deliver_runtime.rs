@@ -11,7 +11,7 @@ use md4::{Digest, Md4};
 use uuid::Uuid;
 
 use super::super::deliver::pause_after_direct_create;
-#[cfg(all(unix, not(target_os = "freebsd")))]
+#[cfg(any(windows, all(unix, not(target_os = "freebsd"))))]
 use super::super::deliver::set_after_publish_move_hook;
 use super::super::deliver::set_before_fingerprint_remove_hook;
 use super::super::delivery_tombstone::set_before_move_hook;
@@ -1023,6 +1023,100 @@ async fn publication_rehash_rejects_equal_length_mutation_after_move() {
     );
     assert_eq!(fs::read(&target_path).unwrap(), replacement);
     assert_eq!(fs::read(&delivered).unwrap(), payload);
+}
+
+#[cfg(any(target_os = "linux", windows))]
+#[tokio::test]
+async fn publication_retains_ownership_under_post_move_filesystem_pressure() {
+    let root = unique_test_dir("ed2k-deliver-post-move-pressure");
+    let runtime = Arc::new(Ed2kTransferRuntime::load_or_create(&root).unwrap());
+    let job = ingest_completed(&runtime, &root, "Pressure.After.Move.bin").await;
+    let payload = fs::read(runtime.payload_path(job.token.job_id).unwrap()).unwrap();
+    let incoming = root.join("incoming");
+    let target = incoming.join("Pressure.After.Move.bin");
+    runtime.local_mutations.wait_until_idle().await.unwrap();
+
+    let mut guards = Vec::new();
+    for offset in 1..=4 {
+        let id = emulebb_metadata::JobId::new(job.token.job_id.get() + offset).unwrap();
+        guards.push(runtime.lock_lifecycle(id).await);
+    }
+    let (occupied, competitors) = std::sync::mpsc::channel();
+    let hook_runtime = Arc::clone(&runtime);
+    set_after_publish_move_hook(
+        &target,
+        Box::new(move |_| {
+            let mut held = Vec::new();
+            for guard in guards {
+                let (release, wait) = std::sync::mpsc::channel();
+                match hook_runtime
+                    .local_mutations
+                    .submit_delivery_io(guard, move || {
+                        wait.recv_timeout(Duration::from_secs(10))?;
+                        Ok(())
+                    }) {
+                    Ok(receipt) => held.push((release, receipt)),
+                    Err(error) => {
+                        assert!(matches!(
+                            error.downcast_ref::<super::super::LocalMutationError>(),
+                            Some(super::super::LocalMutationError::Busy)
+                        ));
+                        break;
+                    }
+                }
+            }
+            occupied.send(held).unwrap();
+        }),
+    );
+
+    let result = runtime
+        .materialize_completed_payload(job.token, &incoming)
+        .await;
+    let held = competitors
+        .try_recv()
+        .expect("the no-replace move must run");
+    assert!(
+        !held.is_empty(),
+        "the hook must introduce competing filesystem work"
+    );
+    for (release, receipt) in held {
+        release.send(()).unwrap();
+        receipt.await.unwrap().unwrap();
+    }
+    if let Err(error) = &result {
+        assert!(matches!(
+            error.downcast_ref::<super::super::LocalMutationError>(),
+            Some(super::super::LocalMutationError::Busy)
+        ));
+        let attempt = runtime
+            .metadata
+            .download_job_delivery_attempt(job.token.job_id)
+            .unwrap()
+            .expect("a failed post-move admission leaves the delivery attempt");
+        assert_eq!(
+            attempt.phase,
+            emulebb_metadata::MetadataTransferDeliveryAttemptPhase::Staged
+        );
+        assert!(!attempt.staging_path.exists());
+        assert_eq!(attempt.target_path, target);
+        assert_eq!(
+            runtime
+                .materialize_completed_payload(job.token, &incoming)
+                .await
+                .unwrap(),
+            Ed2kDeliveryOutcome::AlreadyDelivered(target.clone())
+        );
+    }
+    assert_eq!(fs::read(&target).unwrap(), payload);
+    assert_eq!(
+        runtime
+            .manifest(job.token)
+            .await
+            .unwrap()
+            .delivery_ownership,
+        Ed2kDeliveryOwnership::Owned
+    );
+    assert_eq!(result.unwrap(), Ed2kDeliveryOutcome::Delivered(target));
 }
 
 #[tokio::test]
