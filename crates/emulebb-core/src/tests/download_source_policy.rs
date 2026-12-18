@@ -1356,29 +1356,76 @@ async fn a4af_nnp_swap_skips_terminal_best_candidate_for_live_fallback() {
 }
 
 #[tokio::test]
-async fn completed_file_releases_peer_for_next_wanted_file() {
+async fn remembered_kad_source_survives_same_seeder_lease_handoff() {
     let core = EmulebbCore::new_in_memory("test", FileIndex::in_memory().unwrap()).unwrap();
     let completed = Ed2kHash::from_bytes([0x79; 16]);
     let completed_owner = a4af_test_owner(&core, completed);
     let wanted = Ed2kHash::from_bytes([0x7A; 16]);
     let wanted_owner = a4af_test_owner(&core, wanted);
     let peer = Ipv4Addr::new(192, 0, 2, 36);
-    let completed_source = direct_test_source(completed, peer, 41015);
-    let wanted_source = direct_test_source(wanted, peer, 41015);
+    let source_id = Ed2kHash::from_bytes([0x7B; 16]);
+    for owner in [&completed_owner, &wanted_owner] {
+        let source = kad_source_result_to_ed2k_found_source(SourceResult {
+            file_hash: owner.hash(),
+            source_id,
+            ip: peer,
+            tcp_port: 41015,
+            udp_port: 41016,
+            obfuscation_options: Some(0x03),
+            source_type: 1,
+            buddy_id: None,
+            buddy_ip: None,
+            buddy_port: 0,
+        })
+        .expect("map a direct Kad result for each file");
+        core.ed2k_transfers
+            .remember_discovered_source(
+                owner.token(),
+                &source,
+                Some(emulebb_metadata::DownloadDiscoverySource::Kad),
+            )
+            .await
+            .unwrap();
+    }
+    let read_source = async |owner: &DownloadAttemptGuard| {
+        let token = owner.token();
+        let rows = core
+            .ed2k_transfers
+            .download_sources_after(token, 0, 2)
+            .await
+            .unwrap();
+        assert_eq!(rows.sources.len(), 1);
+        assert_eq!(
+            rows.sources[0].discovery_source,
+            Some(emulebb_metadata::DownloadDiscoverySource::Kad),
+        );
+        let id = rows.sources[0].id;
+        drop(rows);
+
+        // Reconstruct the same direct endpoint that preparation reads before leasing.
+        let endpoints = core
+            .ed2k_transfers
+            .download_source_endpoints_after(token, 0, 2)
+            .await
+            .unwrap();
+        assert_eq!(endpoints.len(), 1);
+        assert_eq!(endpoints[0].ip, peer);
+        assert_eq!(endpoints[0].tcp_port, 41015);
+        assert_eq!(endpoints[0].user_hash, Some(source_id.0));
+        let source = found_source_from_endpoint(owner.hash(), &endpoints[0]);
+        assert!(source.is_direct_dialable());
+        (id, source)
+    };
+    let (completed_row, completed_source) = read_source(&completed_owner).await;
+    let (wanted_row, wanted_source) = read_source(&wanted_owner).await;
+    assert_ne!(
+        completed_row, wanted_row,
+        "each job owns its own source row"
+    );
     let endpoint = source_endpoint_key(&completed_source);
-    let now = Instant::now();
-    {
-        let mut state = core.state.lock().await;
-        for source in [&completed_source, &wanted_source] {
-            state.download_source_registry.add_candidate(
-                now,
-                DownloadSourceCandidate {
-                    file_hash: source.file_hash,
-                    source: source.clone(),
-                    last_seen: now,
-                },
-            );
-        }
+    for source in [&completed_source, &wanted_source] {
+        core.register_download_source_candidates(source.file_hash, std::slice::from_ref(source))
+            .await;
     }
 
     // Hold the first job's lease through the second acquisition attempt. This
@@ -1425,11 +1472,16 @@ async fn completed_file_releases_peer_for_next_wanted_file() {
         "completing the first file must release the peer",
     );
 
+    let (remembered_row, remembered_source) = read_source(&wanted_owner).await;
+    assert_eq!(remembered_row, wanted_row);
+    assert_eq!(remembered_source, wanted_source);
+    core.register_download_source_candidates(wanted, std::slice::from_ref(&remembered_source))
+        .await;
     let (acquired, deferred, retry) = core
         .acquire_direct_download_source_leases(
             wanted_owner.token(),
             wanted,
-            std::slice::from_ref(&wanted_source),
+            std::slice::from_ref(&remembered_source),
         )
         .await;
     assert_eq!(acquired, vec![wanted_source.clone()]);
