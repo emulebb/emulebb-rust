@@ -376,7 +376,8 @@ jobs:
         with:
           ref: ${{ github.workflow_sha }}
           persist-credentials: false
-      - name: Set up Python
+      - &rust-tooling-python
+        name: Set up Rust tooling Python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.15.3"
@@ -570,7 +571,7 @@ jobs:
       - name: Set up Python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: "3.15.3"
+          python-version-file: .ci/emulebb-build/.python-version
       - name: Install pinned workspace CLI dependencies
         run: python -m pip install -r tools/requirements-ci.txt click==8.4.1 pydantic==2.14.3
       - name: Set up Node.js
@@ -1032,7 +1033,7 @@ jobs:
       - name: Set up Python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: "3.15.3"
+          python-version-file: .ci/emulebb-build/.python-version
       - name: Install pinned workspace CLI dependencies
         run: python -m pip install click==8.4.1 pydantic==2.14.3
       - name: Set up Node
@@ -1206,7 +1207,7 @@ jobs:
       - name: Set up Python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: "3.15.3"
+          python-version-file: .ci/nas-builder/.python-version
       - name: Install packaging dependencies
         run: python -m pip install click==8.4.1 pydantic==2.14.3
       - name: Build and read back both native package formats
@@ -1285,7 +1286,7 @@ jobs:
       - name: Set up Python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: "3.15.3"
+          python-version-file: .ci/emulebb-build/.python-version
       - name: Install pinned workspace CLI dependencies
         run: python -m pip install click==8.4.1 pydantic==2.14.3
       - name: Set up Node
@@ -1401,7 +1402,7 @@ jobs:
         name: Set up pinned APK Python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: "3.15.3"
+          python-version-file: .ci/emulebb-build/.python-version
       - &apk-python-dependencies
         name: Install pinned APK owner dependencies
         run: python -m pip install click==8.4.1 pydantic==2.14.3
@@ -1505,7 +1506,7 @@ jobs:
           ref: ${{ env.EMULEBB_APK_BUILD_TESTS_REF }}
           path: .ci/emulebb-build-tests
           persist-credentials: false
-      - *apk-python
+      - *rust-tooling-python
       - &apk-download
         name: Download the single signed APK payload
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -1730,7 +1731,7 @@ jobs:
       - name: Set up Python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: "3.15.3"
+          python-version-file: .ci/emulebb-build/.python-version
       - name: Install pinned workspace CLI dependencies
         run: python -m pip install click==8.4.1 pydantic==2.14.3
       - name: Set up pinned Docker with multi-platform image store
@@ -1844,7 +1845,7 @@ jobs:
       - name: Set up Python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: "3.15.3"
+          python-version-file: .ci/emulebb-build/.python-version
       - name: Install pinned workspace CLI dependencies
         run: python -m pip install click==8.4.1 pydantic==2.14.3
       - name: Set up pinned native Docker with multi-platform image store
@@ -2004,13 +2005,37 @@ jobs:
       - *apk-checkout-miniupnp
       - *apk-checkout-pcp
       - &candidate-python
-        name: Set up Python
+        name: Set up Builder Python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: "3.15.3"
+          python-version-file: emulebb-build/.python-version
       - &candidate-python-deps
         name: Install pinned workspace CLI dependencies
         run: python -m pip install -r emulebb-rust/tools/requirements-ci.txt click==8.4.1 pydantic==2.14.3
+      - name: Set up OCI Builder Python
+        id: candidate-oci-python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version-file: emulebb-oci-build/.python-version
+          update-environment: false
+      - name: Set up APK Builder Python
+        if: ${{ needs.prepare.outputs.android == 'true' }}
+        id: candidate-apk-python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version-file: emulebb-apk-build/.python-version
+          update-environment: false
+      - name: Install pinned evidence assembly dependencies
+        shell: bash
+        env:
+          OCI_PYTHON: ${{ steps.candidate-oci-python.outputs.python-path }}
+          APK_PYTHON: ${{ steps.candidate-apk-python.outputs.python-path }}
+        run: |
+          set -euo pipefail
+          "$OCI_PYTHON" -m pip install -r emulebb-rust/tools/requirements-ci.txt click==8.4.1 pydantic==2.14.3
+          if [[ -n "$APK_PYTHON" ]]; then
+            "$APK_PYTHON" -m pip install -r emulebb-rust/tools/requirements-ci.txt click==8.4.1 pydantic==2.14.3
+          fi
       - name: Download native payloads
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -2092,12 +2117,13 @@ jobs:
         working-directory: emulebb-oci-build
         shell: bash
         env:
+          OCI_PYTHON: ${{ steps.candidate-oci-python.outputs.python-path }}
           EMULEBB_WORKSPACE_OUTPUT_ROOT: ${{ runner.temp }}/emulebb-rust-out
           RELEASE_DIR: ${{ runner.temp }}/emulebb-rust-out/release/rust-v${{ env.RELEASE_VERSION }}
         run: |
           set -euo pipefail
           for variant in debian alpine; do
-            python -B -m emule_workspace assemble-emulebb-rust-image-evidence-ci \
+            "$OCI_PYTHON" -B -m emule_workspace assemble-emulebb-rust-image-evidence-ci \
               --archive "$EMULEBB_WORKSPACE_OUTPUT_ROOT/artifacts/emulebb-rust-v$RELEASE_VERSION-$variant-multiarch.oci.tar" \
               --evidence-dir "$EMULEBB_WORKSPACE_OUTPUT_ROOT/image-evidence/$variant" \
               --release-dir "$RELEASE_DIR" --release-version "$RELEASE_VERSION" \
@@ -2114,12 +2140,13 @@ jobs:
         if: ${{ needs.prepare.outputs.android == 'true' }}
         working-directory: emulebb-apk-build
         env:
+          APK_PYTHON: ${{ steps.candidate-apk-python.outputs.python-path }}
           APK_MANIFEST_SHA256: ${{ needs.android-apk-package.outputs.manifest_sha256 }}
           EMULEBB_WORKSPACE_OUTPUT_ROOT: ${{ runner.temp }}/emulebb-rust-out
           CARGO_TARGET_DIR: ${{ runner.temp }}/emulebb-rust-out/builds/rust/target
           RELEASE_DIR: ${{ runner.temp }}/emulebb-rust-out/release/rust-v${{ env.RELEASE_VERSION }}
         run: >-
-          python -B -m emule_workspace assemble-rust-android-apk-evidence-ci --universal-api28
+          "$APK_PYTHON" -B -m emule_workspace assemble-rust-android-apk-evidence-ci --universal-api28
           --apk-payload "$RELEASE_DIR"
           --apk-manifest-name "emulebb-rust-v$RELEASE_VERSION-android-universal.apk.manifest.json"
           --apk-manifest-sha256 "$APK_MANIFEST_SHA256" --apk-source-sha "$EMULEBB_SOURCE_REVISION"
@@ -2661,7 +2688,7 @@ jobs:
           ref: ${{ env.EMULEBB_APK_BUILD_TESTS_REF }}
           path: emulebb-apk-tests
           persist-credentials: false
-      - *candidate-python
+      - *rust-tooling-python
       - *candidate-python-deps
       - name: Download the final public candidate
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -2736,7 +2763,7 @@ jobs:
           ref: ${{ env.EMULEBB_APK_BUILD_TESTS_REF }}
           path: emulebb-apk-tests
           persist-credentials: false
-      - *candidate-python
+      - *rust-tooling-python
       - *candidate-python-deps
       - name: Download the final public candidate
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -2831,7 +2858,7 @@ jobs:
           ref: ${{ env.EMULEBB_APK_BUILD_TESTS_REF }}
           path: emulebb-apk-tests
           persist-credentials: false
-      - *candidate-python
+      - *rust-tooling-python
       - *candidate-python-deps
       - name: Download the exact image-publisher-verified public candidate
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
