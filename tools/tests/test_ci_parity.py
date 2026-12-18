@@ -193,6 +193,39 @@ class CiParityTests(unittest.TestCase):
             with self.subTest(changes=changes):
                 self.assertEqual(LOCK_SCOPE.lock_scope(changes), expected)
 
+    def test_fuzz_compile_selects_only_an_existing_regular_lockfile_modified_in_the_complete_push(self):
+        def record(path, status="M", old_mode="100644", new_mode="100644"):
+            return f":{old_mode} {new_mode} {'a' * 40} {'b' * 40} {status}\0{path}\0".encode()
+
+        lock = record("fuzz/Cargo.lock")
+        cases = (
+            (lock, True),
+            (lock + record("Cargo.toml"), False),
+            (lock + record("README.md"), False),
+            (record("fuzz/Cargo.lock", "A", old_mode="000000"), False),
+            (record("fuzz/Cargo.lock", "D", new_mode="000000"), False),
+            (record("fuzz/Cargo.lock", "T", new_mode="120000"), False),
+            (record("fuzz/Cargo.lock", new_mode="100755"), False),
+            (record("fuzz/other.lock"), False),
+            (b"", False),
+            (lock[:-1], False),
+            (None, False),
+        )
+        for raw, expected in cases:
+            with self.subTest(raw=raw):
+                changes = None if raw is None else LOCK_SCOPE.parse_push_diff(raw)
+                self.assertEqual(LOCK_SCOPE.is_fuzz_lock_only(changes), expected)
+
+    def test_branch_push_invokes_only_the_reusable_compile_for_its_exact_fuzz_selection(self):
+        workflow = yaml.safe_load((ROOT / ".github/workflows/branch-check.yml").read_text(encoding="utf-8"))
+        self.assertEqual(workflow[True], {"push": {"branches": ["feature/**", "fix/**", "chore/**"]}})
+        check, compile_ = (workflow["jobs"][name] for name in ("check", "fuzz-compile"))
+        self.assertEqual(check["outputs"]["fuzz_lock_only"], "${{ steps.cargo-locks.outputs.fuzz_lock_only }}")
+        self.assertEqual(compile_["needs"], "check")
+        self.assertEqual(compile_["if"], "${{ !github.event.deleted && needs.check.outputs.fuzz_lock_only == 'true' }}")
+        self.assertEqual(compile_["uses"], "./.github/workflows/fuzz.yml")
+        self.assertEqual(compile_["with"], {"compile_only": True})
+
     def test_optional_android_dispatch_keeps_full_results_separate(self):
         workflow = yaml.safe_load((ROOT / ".github/workflows/optional-platforms.yml").read_text(encoding="utf-8"))
         dispatch = workflow[True]["workflow_dispatch"]["inputs"]
@@ -283,14 +316,23 @@ class CiParityTests(unittest.TestCase):
     def test_fuzz_source_override_only_qualifies_the_exact_compile_input(self):
         workflow = yaml.safe_load((ROOT / ".github/workflows/fuzz.yml").read_text(encoding="utf-8"))
         self.assertEqual(workflow[True]["workflow_dispatch"]["inputs"]["source_sha"]["type"], "string")
+        self.assertEqual(workflow[True]["workflow_call"]["inputs"]["compile_only"], {"type": "boolean", "required": True})
+        self.assertIn("schedule", workflow[True])
         steps = {step["name"]: step for step in workflow["jobs"]["parser-fuzz"]["steps"]}
         guard = steps["Admit exact Rust source"]["run"]
+        push_guard = guard.split("push)", 1)[1].split(";;", 1)[0]
+        self.assertIn('test "$GITHUB_WORKFLOW_REF" = "$GITHUB_REPOSITORY/.github/workflows/branch-check.yml@$GITHUB_REF"', push_guard)
+        self.assertIn('test "$COMPILE_ONLY" = true', push_guard)
+        self.assertIn('test -z "$SOURCE_SHA"', push_guard)
         self.assertIn('test "$GITHUB_EVENT_NAME" = workflow_dispatch', guard)
         self.assertIn('test "$COMPILE_ONLY" = true', guard)
         self.assertIn('[[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]', guard)
         checkout = steps["Checkout emulebb-rust"]["with"]
         self.assertEqual(checkout["ref"], "${{ steps.source.outputs.sha }}")
         self.assertFalse(checkout["persist-credentials"])
+        compile_step = steps["Check the standalone fuzz workspace"]
+        self.assertEqual(compile_step["if"], "inputs.compile_only")
+        self.assertIn("check --manifest-path fuzz/Cargo.toml --locked --bins", compile_step["run"])
         self.assertEqual(steps["Run bounded parser fuzz targets"]["if"], "${{ !inputs.compile_only }}")
 
     def test_persistence_verifies_provider_checkouts_before_expensive_work(self):

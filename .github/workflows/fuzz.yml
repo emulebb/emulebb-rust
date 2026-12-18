@@ -3,6 +3,11 @@ name: Parser fuzz
 on:
   schedule:
     - cron: "23 3 * * 3"
+  workflow_call:
+    inputs:
+      compile_only:
+        type: boolean
+        required: true
   workflow_dispatch:
     inputs:
       compile_only:
@@ -41,6 +46,19 @@ jobs:
           COMPILE_ONLY: ${{ inputs.compile_only == true }}
           SOURCE_SHA: ${{ inputs.source_sha }}
         run: |
+          case "$GITHUB_EVENT_NAME" in
+            push)
+              test "$GITHUB_WORKFLOW_REF" = "$GITHUB_REPOSITORY/.github/workflows/branch-check.yml@$GITHUB_REF"
+              [[ "$GITHUB_REF" == refs/heads/feature/* || "$GITHUB_REF" == refs/heads/fix/* ||
+                 "$GITHUB_REF" == refs/heads/chore/* ]]
+              test "$COMPILE_ONLY" = true
+              test -z "$SOURCE_SHA"
+              ;;
+            schedule|workflow_dispatch)
+              test "$GITHUB_WORKFLOW_REF" = "$GITHUB_REPOSITORY/.github/workflows/fuzz.yml@$GITHUB_REF"
+              ;;
+            *) exit 1 ;;
+          esac
           if [[ -n "$SOURCE_SHA" ]]; then
             test "$GITHUB_EVENT_NAME" = workflow_dispatch
             test "$COMPILE_ONLY" = true

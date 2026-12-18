@@ -11,6 +11,8 @@ jobs:
   check:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
+    outputs:
+      fuzz_lock_only: ${{ steps.cargo-locks.outputs.fuzz_lock_only }}
     env:
       EMULEBB_WORKSPACE_ROOT: ${{ github.workspace }}
     steps:
@@ -64,3 +66,10 @@ jobs:
             ${{ runner.temp }}/emulebb-rust-out/reports/ci-environment/
           if-no-files-found: warn
           retention-days: 14
+  fuzz-compile:
+    name: Compile fuzz targets after an exact lockfile-only push
+    needs: check
+    if: ${{ !github.event.deleted && needs.check.outputs.fuzz_lock_only == 'true' }}
+    uses: ./.github/workflows/fuzz.yml
+    with:
+      compile_only: true
