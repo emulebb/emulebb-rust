@@ -232,6 +232,13 @@ impl Ed2kTransferRuntime {
         &self,
         epoch: u64,
     ) -> anyhow::Result<Option<CategoryRootMutation>> {
+        if !self.root_observation_is_current(epoch) {
+            return Ok(None);
+        }
+        // Wait before taking the catalog lock: an already admitted selection
+        // needs that lock to publish. Release this transition guard before the
+        // root owner can await its SQL slot.
+        let _selection = self.category_root_selection.write().await;
         // Serialize the transition with the final epoch check and catalog write.
         let _catalog = self.shared_catalog.write().await;
         if !self.root_observation_is_current(epoch) {
