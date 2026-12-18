@@ -20,6 +20,10 @@ on:
         description: Validate archive production without starting the campaigns
         type: boolean
         default: false
+      adaptive_only:
+        description: Run only the adaptive campaign
+        type: boolean
+        default: false
   workflow_call:
     inputs:
       expected_source_sha:
@@ -50,8 +54,8 @@ env:
   MINIUPNP_ROOT: ${{ github.workspace }}/repos/emulebb-miniupnp
   PCPNATPMP_ROOT: ${{ github.workspace }}/repos/emulebb-libpcpnatpmp
   LIBRARY_FILES: ${{ inputs.library_files || '50000' }}
-  BUILDER_REF: f110f9d3033c3be74195a0166674470578b9e28c
-  HARNESS_REF: 7fce8fc40090f2e692f3b60480f5a5e3651be22c
+  BUILDER_REF: 5a7d067b72a90909ef513cca29096455bff376d8
+  HARNESS_REF: 82d10a1605a3dab8f00c4e528804b4e0af2763f7
   TOOLING_REF: d086eeab1fe9077f0920e55a10c8fa9104268592
   MINIUPNP_REF: 4e7a10948004ca2085ac8103e14fc77edb898b4c
   PCPNATPMP_REF: fc441bde5ecb3eb960be93e1cc6a880aff704cfc
@@ -60,7 +64,6 @@ jobs:
   package:
     name: Produce exact GNU AMD64 qualification archive
     runs-on: ubuntu-24.04
-    timeout-minutes: 90
     outputs:
       artifact_id: ${{ steps.archive.outputs.artifact-id }}
       harness_sha: ${{ steps.source.outputs.harness_sha }}
@@ -79,8 +82,8 @@ jobs:
           printf 'harness_sha=%s\n' "$selected_harness" >> "$GITHUB_OUTPUT"
           mkdir -p "$RUNNER_TEMP/emulebb-rust-persistence"
           echo "EMULEBB_WORKSPACE_OUTPUT_ROOT=$RUNNER_TEMP/emulebb-rust-persistence" >> "$GITHUB_ENV"
-      - name: Confirm proposed Harness commit before building
-        if: ${{ github.event_name == 'workflow_dispatch' && inputs.harness_sha != '' && !inputs.package_only }}
+      - name: Checkout selected Harness before building
+        if: ${{ !inputs.package_only }}
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: emulebb/emulebb-build-tests
@@ -121,6 +124,19 @@ jobs:
           ref: ${{ env.PCPNATPMP_REF }}
           path: repos/emulebb-libpcpnatpmp
           persist-credentials: false
+      - name: Verify producer checkouts before provisioning tools
+        env:
+          SELECTED_HARNESS: ${{ steps.source.outputs.harness_sha }}
+          PACKAGE_ONLY: ${{ inputs.package_only == true }}
+        run: |
+          test "$(git -C repos/emulebb-rust rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git -C repos/emulebb-build rev-parse HEAD)" = "$BUILDER_REF"
+          test "$(git -C repos/emulebb-tooling rev-parse HEAD)" = "$TOOLING_REF"
+          test "$(git -C repos/emulebb-miniupnp rev-parse HEAD)" = "$MINIUPNP_REF"
+          test "$(git -C repos/emulebb-libpcpnatpmp rev-parse HEAD)" = "$PCPNATPMP_REF"
+          if [[ "$PACKAGE_ONLY" != true ]]; then
+            test "$(git -C repos/emulebb-build-tests rev-parse HEAD)" = "$SELECTED_HARNESS"
+          fi
       - name: Set up Python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
@@ -165,7 +181,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        policy: [fixed, adaptive]
+        policy: ${{ fromJSON(github.event_name == 'workflow_dispatch' && inputs.adaptive_only && '["adaptive"]' || '["fixed","adaptive"]') }}
     steps:
       - name: Prepare evidence directory
         run: |
@@ -198,10 +214,14 @@ jobs:
           ref: ${{ needs.package.outputs.harness_sha }}
           path: repos/emulebb-build-tests
           persist-credentials: false
-      - name: Verify the selected Harness checkout
+      - name: Verify campaign checkouts before downloading the archive
         env:
           EXPECTED_HARNESS_SHA: ${{ needs.package.outputs.harness_sha }}
-        run: test "$(git -C repos/emulebb-build-tests rev-parse HEAD)" = "$EXPECTED_HARNESS_SHA"
+        run: |
+          test "$(git -C repos/emulebb-rust rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git -C repos/emulebb-build rev-parse HEAD)" = "$BUILDER_REF"
+          test "$(git -C repos/emulebb-tooling rev-parse HEAD)" = "$TOOLING_REF"
+          test "$(git -C repos/emulebb-build-tests rev-parse HEAD)" = "$EXPECTED_HARNESS_SHA"
       - name: Fetch the exact producer archive
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -237,6 +257,9 @@ jobs:
           path: |
             ${{ env.EMULEBB_WORKSPACE_OUTPUT_ROOT }}/reports/linux-containers/library/**/report.json
             ${{ env.EMULEBB_WORKSPACE_OUTPUT_ROOT }}/reports/linux-containers/library/**/container-result.json
+            ${{ env.EMULEBB_WORKSPACE_OUTPUT_ROOT }}/reports/linux-containers/library/**/image.log
+            ${{ env.EMULEBB_WORKSPACE_OUTPUT_ROOT }}/reports/linux-containers/library/**/initialize.log
+            ${{ env.EMULEBB_WORKSPACE_OUTPUT_ROOT }}/reports/linux-containers/library/**/runtime-inputs.log
             ${{ env.EMULEBB_WORKSPACE_OUTPUT_ROOT }}/reports/linux-containers/library/**/campaign.log
             ${{ env.EMULEBB_WORKSPACE_OUTPUT_ROOT }}/reports/linux-containers/library/**/campaign/**/*.json
           if-no-files-found: warn

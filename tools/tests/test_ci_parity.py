@@ -186,6 +186,7 @@ class CiParityTests(unittest.TestCase):
 
     def test_persistence_campaign_uses_hosted_runtime_ceiling_and_retains_evidence(self):
         workflow = yaml.safe_load((ROOT / ".github/workflows/persistence-qualification.yml").read_text(encoding="utf-8"))
+        self.assertNotIn("timeout-minutes", workflow["jobs"]["package"])
         campaign = workflow["jobs"]["campaign"]
         self.assertNotIn("timeout-minutes", campaign)
         self.assertFalse(campaign["strategy"]["fail-fast"])
@@ -193,3 +194,30 @@ class CiParityTests(unittest.TestCase):
         self.assertNotIn("timeout-minutes", run)
         upload = next(step for step in campaign["steps"] if step["name"] == "Retain campaign evidence")
         self.assertEqual(upload["if"], "always()")
+        for name in ("image.log", "initialize.log", "runtime-inputs.log"):
+            self.assertIn(f"/reports/linux-containers/library/**/{name}", upload["with"]["path"])
+
+    def test_persistence_adaptive_only_is_an_explicit_direct_dispatch(self):
+        workflow = yaml.safe_load((ROOT / ".github/workflows/persistence-qualification.yml").read_text(encoding="utf-8"))
+        dispatch = workflow[True]["workflow_dispatch"]["inputs"]
+        self.assertEqual(dispatch["adaptive_only"]["type"], "boolean")
+        self.assertFalse(dispatch["adaptive_only"]["default"])
+        self.assertNotIn("adaptive_only", workflow[True]["workflow_call"]["inputs"])
+        campaign = workflow["jobs"]["campaign"]
+        self.assertEqual(
+            campaign["strategy"]["matrix"]["policy"],
+            "${{ fromJSON(github.event_name == 'workflow_dispatch' && inputs.adaptive_only"
+            " && '[\"adaptive\"]' || '[\"fixed\",\"adaptive\"]') }}",
+        )
+
+    def test_persistence_verifies_provider_checkouts_before_expensive_work(self):
+        workflow = yaml.safe_load((ROOT / ".github/workflows/persistence-qualification.yml").read_text(encoding="utf-8"))
+        for name, guard, subsequent in (
+            ("package", "Verify producer checkouts before provisioning tools", "Set up Python"),
+            ("campaign", "Verify campaign checkouts before downloading the archive", "Fetch the exact producer archive"),
+        ):
+            steps = {step["name"]: step for step in workflow["jobs"][name]["steps"]}
+            self.assertLess(list(steps).index(guard), list(steps).index(subsequent))
+            for repo, pin in (("emulebb-rust", "GITHUB_SHA"), ("emulebb-build", "BUILDER_REF"),
+                              ("emulebb-tooling", "TOOLING_REF")):
+                self.assertIn(f'test "$(git -C repos/{repo} rev-parse HEAD)" = "${pin}"', steps[guard]["run"])
