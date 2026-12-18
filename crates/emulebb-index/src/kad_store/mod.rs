@@ -701,6 +701,10 @@ impl KadLocalStore {
                 continue;
             }
             let position = self.allocate_publish_position();
+            let tags = stock_stored_source_publish_tags(&entry.tags);
+            if tags != entry.tags {
+                self.publish_journal.request_reconciliation();
+            }
             upsert_source_entry(
                 &mut self.source_entries,
                 self.config.source_per_file_capacity,
@@ -713,7 +717,7 @@ impl KadLocalStore {
                     source_ip: entry.source_ip,
                     source_tcp_port: entry.source_tcp_port,
                     source_udp_port,
-                    tags: entry.tags,
+                    tags,
                 },
                 |_, _| {},
             );

@@ -8,6 +8,7 @@ fn source_publish_relay_addresses_use_stock_ipv4_byte_order() {
     let tags = [
         Tag::new_short(tag_name::SOURCEIP, TagValue::U32(0xC000_020A)),
         Tag::new_short(tag_name::SERVERIP, TagValue::String("ignored".into())),
+        Tag::new_short(tag_name::SERVERIP, TagValue::U64(1 << 40)),
         Tag::new_short(tag_name::SERVERIP, TagValue::U32(0x8864_33C6)),
     ];
     assert_eq!(
@@ -656,6 +657,13 @@ async fn source_publish_relay_admission_controls_ack_search_and_persistence() {
                     let source_type = tags.remove(source_type);
                     tags.push(source_type);
                 }
+                if id == 1 {
+                    tags.extend([
+                        Tag::new_short(tag_name::SERVERIP, TagValue::U32(0x8B64_33C6)),
+                        Tag::new_short(tag_name::SERVERPORT, TagValue::U16(4673)),
+                        Tag::new_short(tag_name::ENCRYPTION, TagValue::U8(3)),
+                    ]);
+                }
                 let publish = KadPacket::PublishSourceReq(PublishSourceReq { target, publisher_id, tags });
                 let publisher = if id == 5 { &translated_peer } else { &peer };
                 publisher.send_to(&publish.encode().unwrap(), dht_addr).await.unwrap();
@@ -778,7 +786,13 @@ async fn source_publish_relay_admission_controls_ack_search_and_persistence() {
                 }
                 let source = SourceResult::from_tags(file_hash, source_id, entry.tags.clone()).unwrap();
                 assert_eq!(source.buddy_ip, Some(allowed_relay));
+                assert_eq!(source.buddy_port, 4672);
+                assert_eq!(source.obfuscation_options, Some(0));
                 assert_eq!(source.udp_port, expected_port);
+
+                for name in [tag_name::SERVERIP, tag_name::SERVERPORT, tag_name::ENCRYPTION] {
+                    assert_eq!(entry.tags.iter().filter(|tag| tag.name == TagName::Short(name)).count(), 1);
+                }
 
                 let record = cache.source_publishes.iter()
                     .find(|row| row.publisher_id == publisher_id.to_string()).unwrap();
