@@ -12,9 +12,9 @@ on:
         description: Optional exact pushed Harness commit for a direct branch qualification
         type: string
       library_files:
-        description: Synthetic library size
+        description: Synthetic library size, or both capacities using one archive
         type: choice
-        options: ['50000', '100000']
+        options: ['50000', '100000', 'both']
         default: '50000'
       package_only:
         description: Validate archive production without starting the campaigns
@@ -76,7 +76,7 @@ jobs:
         run: |
           [[ "$EXPECTED_SHA" =~ ^[0-9a-f]{40}$ ]]
           test "$EXPECTED_SHA" = "$GITHUB_SHA"
-          [[ "$LIBRARY_FILES" = 50000 || "$LIBRARY_FILES" = 100000 ]]
+          [[ "$LIBRARY_FILES" = 50000 || "$LIBRARY_FILES" = 100000 || "$LIBRARY_FILES" = both ]]
           selected_harness="${PROPOSED_HARNESS_SHA:-$HARNESS_REF}"
           [[ "$selected_harness" =~ ^[0-9a-f]{40}$ ]]
           printf 'harness_sha=%s\n' "$selected_harness" >> "$GITHUB_OUTPUT"
@@ -174,13 +174,16 @@ jobs:
           retention-days: 7
 
   campaign:
-    name: One-CPU ${{ matrix.policy }} persistence campaign
+    name: One-CPU ${{ matrix.policy }} persistence campaign (${{ matrix.library_files }} files)
     needs: package
     if: ${{ !inputs.package_only }}
     runs-on: ubuntu-24.04
+    env:
+      LIBRARY_FILES: ${{ matrix.library_files }}
     strategy:
       fail-fast: false
       matrix:
+        library_files: ${{ fromJSON(inputs.library_files == 'both' && '["50000","100000"]' || inputs.library_files == '100000' && '["100000"]' || '["50000"]') }}
         policy: ${{ fromJSON(github.event_name == 'workflow_dispatch' && inputs.adaptive_only && '["adaptive"]' || '["fixed","adaptive"]') }}
     steps:
       - name: Prepare evidence directory

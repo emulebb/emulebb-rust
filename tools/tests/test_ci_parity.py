@@ -210,6 +210,23 @@ class CiParityTests(unittest.TestCase):
             " && '[\"adaptive\"]' || '[\"fixed\",\"adaptive\"]') }}",
         )
 
+    def test_persistence_can_share_one_producer_across_both_capacities(self):
+        workflow = yaml.safe_load((ROOT / ".github/workflows/persistence-qualification.yml").read_text(encoding="utf-8"))
+        sizes = workflow[True]["workflow_dispatch"]["inputs"]["library_files"]
+        self.assertEqual(sizes["options"], ["50000", "100000", "both"])
+        self.assertEqual(sizes["default"], "50000")
+        producer = workflow["jobs"]["package"]
+        self.assertNotIn("strategy", producer)
+        self.assertIn('"$LIBRARY_FILES" = both', producer["steps"][0]["run"])
+        campaign = workflow["jobs"]["campaign"]
+        self.assertEqual(campaign["needs"], "package")
+        self.assertEqual(campaign["env"]["LIBRARY_FILES"], "${{ matrix.library_files }}")
+        self.assertEqual(
+            campaign["strategy"]["matrix"]["library_files"],
+            "${{ fromJSON(inputs.library_files == 'both' && '[\"50000\",\"100000\"]'"
+            " || inputs.library_files == '100000' && '[\"100000\"]' || '[\"50000\"]') }}",
+        )
+
     def test_persistence_verifies_provider_checkouts_before_expensive_work(self):
         workflow = yaml.safe_load((ROOT / ".github/workflows/persistence-qualification.yml").read_text(encoding="utf-8"))
         for name, guard, subsequent in (
