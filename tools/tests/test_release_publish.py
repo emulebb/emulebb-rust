@@ -932,28 +932,23 @@ class TestReleaseDownloadGuidance(unittest.TestCase):
             with self.subTest(scope=scope), self.assertRaisesRegex(RuntimeError, "Unexpected native BSD"):
                 PUBLISH.release_download_guidance({**data, **scope}, {}, "candidate-manifest.json")
 
-    def test_stable_011_deferral_preserves_other_bsd_downloads(self) -> None:
+    def test_stable_011_links_both_verified_openbsd_packages(self) -> None:
         version = "0.1.1"
-        name = f"emulebb-rust-v{version}-openbsd-x64.tgz"
+        names = {f"openbsd-{cpu}": f"emulebb-rust-v{version}-openbsd-{cpu}.tgz"
+                 for cpu in ("x64", "arm64")}
         data = self.inventory(())
         data.update(
             releaseVersion=version, channel="stable",
-            artifacts=[{"name": name}, {"name": f"RELEASE-{version}-CHANGELOG.md"}],
+            artifacts=[{"name": name} for name in names.values()] + [{"name": f"RELEASE-{version}-CHANGELOG.md"}],
             nativeBsdPackages={
-                "packages": {"openbsd-x64": {"asset": {"name": name}}},
-                "deferred": {"openbsd-arm64": "pending-independent-native-qualification"},
+                "packages": {lane: {"asset": {"name": name}} for lane, name in names.items()},
             },
         )
         rendered = PUBLISH.release_download_guidance(data, {}, "candidate-manifest.json")
-        self.assertIn(name, rendered)
-        self.assertNotIn("openbsd-arm64.tgz", rendered)
+        for name in names.values():
+            self.assertIn(name, rendered)
         self.assertIn("[Full changelog]", rendered)
-        for version, channel in (("0.1.0", "stable"), ("0.1.1", "nightly"), ("0.1.2", "stable")):
-            with self.subTest(version=version, channel=channel), self.assertRaisesRegex(RuntimeError, "Unexpected native BSD"):
-                PUBLISH.release_download_guidance(
-                    {**data, "releaseVersion": version, "channel": channel}, {}, "candidate-manifest.json"
-                )
-        data["nativeBsdPackages"]["packages"]["openbsd-arm64"] = {}
+        data["nativeBsdPackages"]["deferred"] = {"openbsd-arm64": "pending-independent-native-qualification"}
         with self.assertRaisesRegex(RuntimeError, "Unexpected native BSD"):
             PUBLISH.release_download_guidance(data, {}, "candidate-manifest.json")
 
@@ -969,17 +964,18 @@ class TestReleaseDownloadGuidance(unittest.TestCase):
         self.assertIn(changelog, rendered)
         owner = mock.Mock()
         owner.candidate_manifest.return_value = data
-        with tempfile.TemporaryDirectory() as temporary:
+        arm64 = f"emulebb-rust-v{version}-openbsd-arm64.tgz"
+        with tempfile.TemporaryDirectory() as temporary, mock.patch.object(PUBLISH, "stable_inventory", return_value={arm64}):
             root = Path(temporary)
             owner.candidate_path.return_value = root / "candidate.json"
-            with self.assertRaisesRegex(RuntimeError, "Unexpected native BSD release deferral"):
+            with self.assertRaisesRegex(RuntimeError, "missing mandatory public assets: .*openbsd-arm64"):
                 PUBLISH._finalize_release_candidate(
                     owner, release_dir=root, context=mock.Mock(version=version), archives_dir=root / "archives",
                     archive_identity=object(), sealed_stable=True,
                 )
         owner.write_candidate.assert_not_called()
-        data["nativeBsdPackages"] = {"packages": {"openbsd-arm64": {}}}
-        with self.assertRaisesRegex(RuntimeError, "Unexpected native BSD release deferral"):
+        data["nativeBsdPackages"] = {"packages": {"openbsd-arm64": {"asset": {"name": arm64}}}}
+        with self.assertRaisesRegex(RuntimeError, "missing its download: .*openbsd-arm64"):
             PUBLISH.release_download_guidance(data, {}, "candidate.json")
 
     def test_qualified_extra_packages_are_direct_release_downloads(self) -> None:

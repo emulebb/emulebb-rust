@@ -56,7 +56,6 @@ NIGHTLY_SUFFIX_RE = re.compile(r"nightly\.[0-9]{8}\.g[0-9a-f]{7,40}")
 MAX_INDEX_BYTES = 1024 * 1024
 OPENBSD_ARM64_DEFERRALS = {
     "0.1.0": "native-build-hosted-runtime-limit",
-    "0.1.1": "pending-independent-native-qualification",
 }
 
 
