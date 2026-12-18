@@ -133,15 +133,15 @@ env:
   RELEASE_CHANNEL: ${{ inputs.channel || (inputs.branch_diagnostic_version && 'nightly') || ((inputs.stable_rehearsal || inputs.publish_stable) && 'stable') || (github.ref_type == 'tag' && 'beta') || 'candidate' }}
   EMULEBB_APK_UNIVERSAL_API28: ${{ (inputs.channel == 'nightly' || inputs.stable_rehearsal || inputs.publish_stable) && 'true' || 'false' }}
   # WHY: the prepared image attestation binds this Builder source to this digest.
-  EMULEBB_BUILD_REF: 5f38d34c5a77717ee412964fc2567f600bd8ca05
-  EMULEBB_LINUX_PREPARED_IMAGE: ghcr.io/emulebb/emulebb-build-ci/ubuntu-rust@sha256:6bc5cba1f3276430ac9f5adc0e546a70030b76059012ea057c3369b15bdc5860
-  EMULEBB_BUILD_TESTS_REF: dd7cb71e5cb4a3007e068da7e6193cd068b1cad7
+  EMULEBB_BUILD_REF: 87f5bfd81bd16b91312e88aaf9047620cd3d7ff1
+  EMULEBB_LINUX_PREPARED_IMAGE: ghcr.io/emulebb/emulebb-build-ci/ubuntu-rust@sha256:8ffb7a00d33a7bbe4269962e6cc2b2e19d11d688a28b2dad8b848e9050671710
+  EMULEBB_BUILD_TESTS_REF: 51d8e3cbc0a37577a79e1dc26c027ad0878ec2ce
   EMULEBB_TOOLING_REF: d086eeab1fe9077f0920e55a10c8fa9104268592
   # OCI evidence assembly checks that its Builder also produced the native package inputs.
-  EMULEBB_OCI_BUILD_REF: 5f38d34c5a77717ee412964fc2567f600bd8ca05
-  EMULEBB_RELEASE_VALIDATOR_REF: 5f38d34c5a77717ee412964fc2567f600bd8ca05
-  EMULEBB_APK_BUILD_REF: 5f38d34c5a77717ee412964fc2567f600bd8ca05
-  EMULEBB_APK_BUILD_TESTS_REF: dd7cb71e5cb4a3007e068da7e6193cd068b1cad7
+  EMULEBB_OCI_BUILD_REF: 87f5bfd81bd16b91312e88aaf9047620cd3d7ff1
+  EMULEBB_RELEASE_VALIDATOR_REF: 87f5bfd81bd16b91312e88aaf9047620cd3d7ff1
+  EMULEBB_APK_BUILD_REF: 87f5bfd81bd16b91312e88aaf9047620cd3d7ff1
+  EMULEBB_APK_BUILD_TESTS_REF: 51d8e3cbc0a37577a79e1dc26c027ad0878ec2ce
   EMULEBB_ANDROID_SIGNER_SHA256: 9edc742d7230a714a0149c20eb2afb235b8ad5237166090f10e7ac69e2bb359f
   MINIUPNP_REF: 4e7a10948004ca2085ac8103e14fc77edb898b4c
   PCPNATPMP_REF: fc441bde5ecb3eb960be93e1cc6a880aff704cfc
@@ -388,7 +388,7 @@ jobs:
           "$MEDIA_RUN_ID" "$MEDIA_ARTIFACT_ID" "$MEDIA_ARTIFACT_DIGEST"
           --loongarch-selectors "$ISO_SHA256" "$CHECKSUMS_SHA256"
       - name: Install pinned release preflight dependencies
-        run: python -m pip install -r tools/requirements-ci.txt click==8.4.1 pydantic==2.14.3
+        run: python -m pip install -r tools/requirements-ci.txt click==8.4.1 pydantic==2.14.3 pytest==9.1.1
       - name: Check Rust release policy before packaging fan-out
         run: python tools/check_rust_client_policy.py
       - name: Checkout the prepared image Builder authority
@@ -420,6 +420,14 @@ jobs:
           ref: ${{ env.EMULEBB_APK_BUILD_REF }}
           path: .ci/emulebb-apk-builder
           persist-credentials: false
+      - name: Verify published upgrade fixtures before packaging
+        if: ${{ env.RELEASE_CHANNEL == 'stable' }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          APK_BUILD_REF: ${{ needs.prepare.outputs.apk_build_ref }}
+        run: >-
+          python -B tools/nightly_release.py verify-profile-upgrade-fixtures
+          --builder-repo .ci/emulebb-apk-builder --builder-sha "$APK_BUILD_REF"
       - name: Checkout the signed APK Harness
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -432,15 +440,37 @@ jobs:
         with:
           repository: emulebb/emulebb-build
           ref: ${{ env.EMULEBB_RELEASE_VALIDATOR_REF }}
+          # The managed workflow pins must be reachable from origin/main.
+          fetch-depth: 0
           path: .ci/emulebb-release-validator
           persist-credentials: false
-      - name: Verify APK schema, prepared image attestation and OpenAPI release inputs
+      - name: Download the release documents for page preflight
+        if: ${{ !inputs.android_api28_candidate && needs.prepare.outputs.branch_diagnostic != 'true' }}
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: emulebb-rust-release-documents
+          path: ${{ runner.temp }}/emulebb-rust-out/page-preflight
+      - name: Provide the AppStream validator for Stable preflight
+        if: ${{ env.RELEASE_CHANNEL == 'stable' }}
+        run: |
+          set -euo pipefail
+          if command -v appstreamcli >/dev/null; then exit 0; fi
+          test -s /etc/apt/sources.list.d/ubuntu.sources
+          apt_sources=(-o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources -o Dir::Etc::sourceparts=-)
+          sudo apt-get "${apt_sources[@]}" -o APT::Update::Error-Mode=any update
+          sudo apt-get "${apt_sources[@]}" install -y --no-install-recommends appstream
+      - name: Verify release page, Linux metadata, APK schema, prepared image and OpenAPI inputs
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           EMULEBB_WORKSPACE_ROOT: ${{ github.workspace }}
           EXPECTED_SOURCE_SHA: ${{ needs.prepare.outputs.source_sha }}
           APK_BUILD_REF: ${{ needs.prepare.outputs.apk_build_ref }}
           APK_HARNESS_REF: ${{ needs.prepare.outputs.apk_harness_ref }}
+          RELEASE_VERSION: ${{ needs.prepare.outputs.release_version }}
+          PLATFORM_PROFILE: ${{ needs.prepare.outputs.platform_profile }}
+          DISTRIBUTIONS: ${{ needs.prepare.outputs.distributions }}
+          PORT_MODE: ${{ needs.prepare.outputs.port_mode }}
+          RELEASE_DOCS: ${{ (!inputs.android_api28_candidate && needs.prepare.outputs.branch_diagnostic != 'true') && format('{0}/emulebb-rust-out/page-preflight', runner.temp) || '' }}
         run: >-
           python -B tools/check_release_preflight.py --source-sha "$EXPECTED_SOURCE_SHA"
           --builder-repo .ci/emulebb-build --builder-sha "$EMULEBB_BUILD_REF"
@@ -466,7 +496,8 @@ jobs:
     if: ${{ !inputs.android_api28_candidate && !inputs.android_profile_upgrade }}
     needs: [prepare, verify-source]
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 45
+    # Let cold release builds run for the full hosted job allowance.
+    timeout-minutes: 360
     strategy:
       fail-fast: false
       matrix:
@@ -567,7 +598,6 @@ jobs:
           daemon-config: '{"features":{"containerd-snapshotter":true}}'
       - name: Build and package Linux release asset with verified prepared builder
         if: matrix.os == 'linux'
-        timeout-minutes: 40
         working-directory: .ci/emulebb-build
         env:
           EMULEBB_WORKSPACE_OUTPUT_ROOT: ${{ runner.temp }}/emulebb-rust-out
@@ -711,6 +741,7 @@ jobs:
         shell: pwsh
         working-directory: .ci/emulebb-build-tests
         env:
+          EMULEBB_REST_OPENAPI_CONTRACT_PATH: ${{ github.workspace }}/.ci/emulebb-tooling/docs/products/emulebb-rust/api/REST-API-OPENAPI.yaml
           EMULEBB_WORKSPACE_ROOT: ${{ github.workspace }}
           EMULEBB_WORKSPACE_OUTPUT_ROOT: ${{ runner.temp }}/emulebb-rust-out
           EMULEBB_IMPORT_TEST_WINDOWS_ZIP: ${{ runner.temp }}/emulebb-rust-out/release/rust-v${{ env.RELEASE_VERSION }}/emulebb-rust-v${{ env.RELEASE_VERSION }}-windows-x64.zip
@@ -765,7 +796,7 @@ jobs:
           (needs.prepare.outputs.port_mode == 'full' ||
            (inputs.channel == 'nightly' && (inputs.publish || inputs.rehearse_optional_distributions))) }}
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 45
+    timeout-minutes: 360
     continue-on-error: true
     strategy:
       matrix:
@@ -773,7 +804,7 @@ jobs:
           - {os: windows, arch: x86, slug: windows-x86, runner: windows-2025}
     env:
       NATIVE_PAYLOAD_PREFIX: emulebb-rust-port-candidate
-      EMULEBB_BUILD_REF: 5f38d34c5a77717ee412964fc2567f600bd8ca05
+      EMULEBB_BUILD_REF: 87f5bfd81bd16b91312e88aaf9047620cd3d7ff1
       RELEASE_VERSION: ${{ needs.prepare.outputs.release_version }}
       EMULEBB_WORKSPACE_ROOT: ${{ github.workspace }}
       EMULEBB_RUST_REPO: ${{ github.workspace }}
@@ -793,7 +824,7 @@ jobs:
     runs-on:
       group: rust-release-x86
       labels: [self-hosted, windows, x64]
-    timeout-minutes: 115
+    timeout-minutes: 360
     permissions:
       actions: read
       contents: read
@@ -863,7 +894,7 @@ jobs:
     name: ${{ matrix.os }}-${{ matrix.arch }} package
     needs: [prepare, verify-source]
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 45
+    timeout-minutes: 360
     strategy:
       fail-fast: false
       matrix:
@@ -921,7 +952,7 @@ jobs:
     if: ${{ !inputs.android_api28_candidate && !inputs.android_profile_upgrade }}
     needs: [prepare, verify-source]
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 60
+    timeout-minutes: 360
     strategy:
       fail-fast: false
       matrix:
@@ -1179,7 +1210,7 @@ jobs:
     if: ${{ needs.prepare.outputs.android == 'true' }}
     needs: [prepare, verify-source]
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 360
     strategy:
       fail-fast: false
       matrix:
@@ -1287,7 +1318,7 @@ jobs:
     if: ${{ needs.prepare.outputs.android == 'true' }}
     needs: [prepare, verify-source]
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 360
     outputs:
       manifest_sha256: ${{ steps.apk.outputs.manifest_sha256 }}
       apk_sha256: ${{ steps.apk.outputs.apk_sha256 }}
@@ -1491,7 +1522,7 @@ jobs:
     if: ${{ needs.prepare.outputs.android == 'true' && !inputs.android_profile_upgrade }}
     needs: [prepare, android-apk-package, android-apk-admission, android-package]
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 360
     strategy:
       fail-fast: false
       matrix:
@@ -1578,7 +1609,7 @@ jobs:
     if: ${{ needs.prepare.outputs.android == 'true' && (inputs.android_profile_upgrade || needs.prepare.outputs.channel == 'stable') }}
     needs: [prepare, android-apk-package, android-apk-admission, android-package]
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 360
     env: *android-runtime-env
     steps:
       - *apk-checkout-source
@@ -1640,7 +1671,7 @@ jobs:
     name: Build multiarch ${{ matrix.variant }} image candidate
     needs: [prepare, native-package, musl-package]
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 360
     strategy:
       fail-fast: false
       matrix:
@@ -1745,7 +1776,7 @@ jobs:
     name: Native ${{ matrix.variant }} image ${{ matrix.architecture }}
     needs: [prepare, image-candidate]
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 30
+    timeout-minutes: 360
     strategy:
       fail-fast: false
       matrix:
@@ -1868,7 +1899,7 @@ jobs:
            (needs.prepare.outputs.channel != 'stable' && needs.android-apk-profile-upgrade.result == 'skipped')) }}
     needs: [prepare, native-package-smoke, musl-package, linux-profile-upgrade, native-nas-package, image-native-validation, android-package, android-apk-package, android-apk-admission, android-apk-qualification, android-apk-profile-upgrade]
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 360
     outputs:
       candidate_sha256: ${{ steps.candidate.outputs.candidate_sha256 }}
       artifact_id: ${{ steps.retain.outputs.artifact-id }}
@@ -2108,7 +2139,7 @@ jobs:
     if: &prepublication-optional-condition >-
       ${{ !cancelled() && needs.assemble-candidate.result == 'success' &&
           needs.prepare.outputs.distributions == 'true' }}
-    uses: emulebb/emulebb-build/.github/workflows/rust-distribution-qualification.yml@5f38d34c5a77717ee412964fc2567f600bd8ca05
+    uses: emulebb/emulebb-build/.github/workflows/rust-distribution-qualification.yml@87f5bfd81bd16b91312e88aaf9047620cd3d7ff1
     permissions:
       contents: read
       actions: read
@@ -2116,7 +2147,7 @@ jobs:
       release_version: ${{ needs.prepare.outputs.release_version }}
       channel: ${{ needs.prepare.outputs.channel }}
       harness_ref: ${{ needs.prepare.outputs.harness_ref }}
-      builder_ref: 5f38d34c5a77717ee412964fc2567f600bd8ca05
+      builder_ref: 87f5bfd81bd16b91312e88aaf9047620cd3d7ff1
       base_candidate_artifact_id: ${{ needs.assemble-candidate.outputs.artifact_id }}
       base_candidate_manifest_sha256: ${{ needs.assemble-candidate.outputs.candidate_sha256 }}
       base_candidate_source_sha: ${{ needs.prepare.outputs.source_sha }}
@@ -2125,14 +2156,14 @@ jobs:
     name: Qualify NAS Compose on native amd64 and arm64
     needs: [prepare, assemble-candidate]
     if: *prepublication-optional-condition
-    uses: emulebb/emulebb-build/.github/workflows/rust-nas-candidate.yml@eaac0b5bea068b71ebd35a8660cc2cb734a95ecb
+    uses: emulebb/emulebb-build/.github/workflows/rust-nas-candidate.yml@87f5bfd81bd16b91312e88aaf9047620cd3d7ff1
     permissions:
       contents: read
       actions: read
     with:
       release_version: ${{ needs.prepare.outputs.release_version }}
       channel: ${{ needs.prepare.outputs.channel }}
-      builder_ref: eaac0b5bea068b71ebd35a8660cc2cb734a95ecb
+      builder_ref: 87f5bfd81bd16b91312e88aaf9047620cd3d7ff1
       harness_ref: ${{ needs.prepare.outputs.harness_ref }}
       base_candidate_artifact_id: ${{ needs.assemble-candidate.outputs.artifact_id }}
       base_candidate_manifest_sha256: ${{ needs.assemble-candidate.outputs.candidate_sha256 }}
@@ -2142,7 +2173,7 @@ jobs:
     name: Qualify direct Compose on native amd64 and arm64
     needs: [prepare, assemble-candidate]
     if: *prepublication-optional-condition
-    uses: emulebb/emulebb-build/.github/workflows/rust-nas-candidate.yml@eaac0b5bea068b71ebd35a8660cc2cb734a95ecb
+    uses: emulebb/emulebb-build/.github/workflows/rust-nas-candidate.yml@87f5bfd81bd16b91312e88aaf9047620cd3d7ff1
     permissions:
       contents: read
       actions: read
@@ -2150,7 +2181,7 @@ jobs:
       distribution: compose
       release_version: ${{ needs.prepare.outputs.release_version }}
       channel: ${{ needs.prepare.outputs.channel }}
-      builder_ref: eaac0b5bea068b71ebd35a8660cc2cb734a95ecb
+      builder_ref: 87f5bfd81bd16b91312e88aaf9047620cd3d7ff1
       harness_ref: ${{ needs.prepare.outputs.harness_ref }}
       base_candidate_artifact_id: ${{ needs.assemble-candidate.outputs.artifact_id }}
       base_candidate_manifest_sha256: ${{ needs.assemble-candidate.outputs.candidate_sha256 }}
@@ -2160,7 +2191,7 @@ jobs:
     name: Exercise the controlled Gluetun tunnel on both native CPUs
     needs: [prepare, assemble-candidate]
     if: *prepublication-optional-condition
-    uses: emulebb/emulebb-build/.github/workflows/rust-nas-candidate.yml@eaac0b5bea068b71ebd35a8660cc2cb734a95ecb
+    uses: emulebb/emulebb-build/.github/workflows/rust-nas-candidate.yml@87f5bfd81bd16b91312e88aaf9047620cd3d7ff1
     permissions:
       contents: read
       actions: read
@@ -2168,7 +2199,7 @@ jobs:
       distribution: gluetun
       release_version: ${{ needs.prepare.outputs.release_version }}
       channel: ${{ needs.prepare.outputs.channel }}
-      builder_ref: eaac0b5bea068b71ebd35a8660cc2cb734a95ecb
+      builder_ref: 87f5bfd81bd16b91312e88aaf9047620cd3d7ff1
       harness_ref: ${{ needs.prepare.outputs.harness_ref }}
       base_candidate_artifact_id: ${{ needs.assemble-candidate.outputs.artifact_id }}
       base_candidate_manifest_sha256: ${{ needs.assemble-candidate.outputs.candidate_sha256 }}
@@ -2178,14 +2209,14 @@ jobs:
     name: Qualify Scoop on native Windows x64 and ARM64
     needs: [prepare, assemble-candidate]
     if: *prepublication-optional-condition
-    uses: emulebb/emulebb-build/.github/workflows/release-scoop.yml@eaac0b5bea068b71ebd35a8660cc2cb734a95ecb
+    uses: emulebb/emulebb-build/.github/workflows/release-scoop.yml@87f5bfd81bd16b91312e88aaf9047620cd3d7ff1
     permissions:
       contents: read
       actions: read
     with:
       release_version: ${{ needs.prepare.outputs.release_version }}
       channel: ${{ needs.prepare.outputs.channel }}
-      builder_ref: eaac0b5bea068b71ebd35a8660cc2cb734a95ecb
+      builder_ref: 87f5bfd81bd16b91312e88aaf9047620cd3d7ff1
       harness_ref: ${{ needs.prepare.outputs.harness_ref }}
       base_candidate_artifact_id: ${{ needs.assemble-candidate.outputs.artifact_id }}
       base_candidate_manifest_sha256: ${{ needs.assemble-candidate.outputs.candidate_sha256 }}
@@ -2197,7 +2228,7 @@ jobs:
     if: >-
       ${{ needs.prepare.outputs.port_mode != 'none' &&
           needs.prepare.outputs.source_sha == github.sha }}
-    uses: emulebb/emulebb-build/.github/workflows/rust-ibm-z-diagnostic.yml@5f38d34c5a77717ee412964fc2567f600bd8ca05
+    uses: emulebb/emulebb-build/.github/workflows/rust-ibm-z-diagnostic.yml@87f5bfd81bd16b91312e88aaf9047620cd3d7ff1
     permissions:
       actions: read
       contents: read
@@ -2206,8 +2237,8 @@ jobs:
       release_version: ${{ needs.prepare.outputs.release_version }}
       release_channel: ${{ needs.prepare.outputs.channel }}
       exclusive: false
-      builder_sha: 5f38d34c5a77717ee412964fc2567f600bd8ca05
-      harness_sha: dd7cb71e5cb4a3007e068da7e6193cd068b1cad7
+      builder_sha: 87f5bfd81bd16b91312e88aaf9047620cd3d7ff1
+      harness_sha: 51d8e3cbc0a37577a79e1dc26c027ad0878ec2ce
 
   loongarch-guest:
     name: Build and independently qualify the LoongArch64 archive
@@ -2216,7 +2247,7 @@ jobs:
       ${{ needs.prepare.outputs.port_mode != 'none' &&
           needs.prepare.outputs.loongarch_iso_sha256 != '' &&
           needs.prepare.outputs.source_sha == github.sha }}
-    uses: emulebb/emulebb-build/.github/workflows/rust-loongarch-install.yml@5f38d34c5a77717ee412964fc2567f600bd8ca05
+    uses: emulebb/emulebb-build/.github/workflows/rust-loongarch-install.yml@87f5bfd81bd16b91312e88aaf9047620cd3d7ff1
     permissions:
       actions: read
       contents: read
@@ -2225,8 +2256,8 @@ jobs:
       release_version: ${{ needs.prepare.outputs.release_version }}
       release_channel: ${{ needs.prepare.outputs.channel }}
       exclusive: false
-      builder_sha: 5f38d34c5a77717ee412964fc2567f600bd8ca05
-      harness_sha: dd7cb71e5cb4a3007e068da7e6193cd068b1cad7
+      builder_sha: 87f5bfd81bd16b91312e88aaf9047620cd3d7ff1
+      harness_sha: 51d8e3cbc0a37577a79e1dc26c027ad0878ec2ce
       iso_sha256: ${{ needs.prepare.outputs.loongarch_iso_sha256 }}
       checksums_sha256: ${{ needs.prepare.outputs.loongarch_checksums_sha256 }}
       media_run_id: ${{ needs.prepare.outputs.loongarch_media_run_id }}
@@ -2236,18 +2267,18 @@ jobs:
       retained_media_read_token: ${{ secrets.EMULEBB_LOONGARCH_MEDIA_READ_TOKEN }}
 
   bsd-packages:
-    name: Qualify seven native BSD packages
+    name: Qualify required native BSD packages
     needs: [prepare, verify-source]
     if: ${{ needs.prepare.outputs.channel == 'stable' }}
     permissions:
       contents: read
       actions: read
-    uses: emulebb/emulebb-build/.github/workflows/rust-bsd-stable-candidates.yml@5f38d34c5a77717ee412964fc2567f600bd8ca05
+    uses: emulebb/emulebb-build/.github/workflows/rust-bsd-stable-candidates.yml@87f5bfd81bd16b91312e88aaf9047620cd3d7ff1
     with:
       source_sha: ${{ needs.prepare.outputs.source_sha }}
       release_version: ${{ needs.prepare.outputs.release_version }}
-      builder_sha: 5f38d34c5a77717ee412964fc2567f600bd8ca05
-      harness_sha: dd7cb71e5cb4a3007e068da7e6193cd068b1cad7
+      builder_sha: 87f5bfd81bd16b91312e88aaf9047620cd3d7ff1
+      harness_sha: 51d8e3cbc0a37577a79e1dc26c027ad0878ec2ce
 
   seal-distributions:
     name: Seal base candidate and qualified optional packages
@@ -2263,7 +2294,7 @@ jobs:
           (needs.prepare.outputs.port_mode == 'none' || needs.prepare.outputs.loongarch_iso_sha256 == '' || needs.loongarch-guest.result == 'success') &&
           needs.prepare.outputs.distributions == 'true' }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 360
     permissions:
       contents: read
       actions: read
@@ -2396,9 +2427,10 @@ jobs:
           if [[ "$LOONG_REQUESTED" == true ]]; then
             stage gnu-loong64 "$LOONG_VERIFIED_SHA"
           fi
-      - name: Require the seven distinct native BSD artifact IDs
+      - name: Require distinct artifact IDs for the exact native BSD release lanes
         if: ${{ needs.prepare.outputs.channel == 'stable' }}
         env:
+          RELEASE_VERSION: ${{ needs.prepare.outputs.release_version }}
           FREEBSD_X64_ID: ${{ needs.bsd-packages.outputs.freebsd-x64_artifact_id }}
           FREEBSD_ARM64_ID: ${{ needs.bsd-packages.outputs.freebsd-arm64_artifact_id }}
           OPENBSD_X64_ID: ${{ needs.bsd-packages.outputs.openbsd-x64_artifact_id }}
@@ -2408,11 +2440,19 @@ jobs:
           DRAGONFLY_X64_ID: ${{ needs.bsd-packages.outputs.dragonfly-x64_artifact_id }}
         run: |
           set -euo pipefail
-          ids=("$FREEBSD_X64_ID" "$FREEBSD_ARM64_ID" "$OPENBSD_X64_ID" "$OPENBSD_ARM64_ID" "$NETBSD_X64_ID" "$NETBSD_ARM64_ID" "$DRAGONFLY_X64_ID")
+          ids=("$FREEBSD_X64_ID" "$FREEBSD_ARM64_ID" "$OPENBSD_X64_ID" "$NETBSD_X64_ID" "$NETBSD_ARM64_ID" "$DRAGONFLY_X64_ID")
+          if [[ "$RELEASE_VERSION" == '0.1.0' ]]; then
+            if [[ -n "$OPENBSD_ARM64_ID" ]]; then
+              echo '::error::Stable 0.1.0 must not supply a deferred OpenBSD ARM64 artifact.'
+              exit 1
+            fi
+          else
+            ids+=("$OPENBSD_ARM64_ID")
+          fi
           for id in "${ids[@]}"; do
             [[ "$id" =~ ^[1-9][0-9]*$ ]]
           done
-          test "$(printf '%s\n' "${ids[@]}" | sort -u | wc -l)" -eq 7
+          test "$(printf '%s\n' "${ids[@]}" | sort -u | wc -l)" -eq "${#ids[@]}"
       - name: Download the exact freebsd-x64 package and guest evidence
         if: ${{ needs.prepare.outputs.channel == 'stable' }}
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -2432,7 +2472,7 @@ jobs:
           artifact-ids: ${{ needs.bsd-packages.outputs.openbsd-x64_artifact_id }}
           path: ${{ runner.temp }}/emulebb-rust-out/native-bsd/openbsd-x64
       - name: Download the exact openbsd-arm64 package and guest evidence
-        if: ${{ needs.prepare.outputs.channel == 'stable' }}
+        if: ${{ needs.prepare.outputs.channel == 'stable' && needs.prepare.outputs.release_version != '0.1.0' }}
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           artifact-ids: ${{ needs.bsd-packages.outputs.openbsd-arm64_artifact_id }}
@@ -2502,7 +2542,7 @@ jobs:
     if: ${{ inputs.android_api28_candidate }}
     needs: [prepare, android-apk-package, android-apk-admission, android-apk-qualification]
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 360
     permissions:
       contents: read
     env:
@@ -2556,17 +2596,75 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
-  publish-image:
-    name: Publish both verified container variants
-    needs: [prepare, image-candidate, assemble-candidate, seal-distributions]
+  verify-publication-release:
+    name: Verify GitHub release state before registry publication
+    needs: [prepare, assemble-candidate, seal-distributions]
     if: >-
       ${{ !cancelled() && needs.prepare.outputs.publish == 'true' &&
-          needs.prepare.result == 'success' && needs.image-candidate.result == 'success' &&
-          needs.assemble-candidate.result == 'success' &&
+          needs.prepare.result == 'success' && needs.assemble-candidate.result == 'success' &&
           ((needs.prepare.outputs.distributions == 'true' && needs.seal-distributions.result == 'success') ||
            (needs.prepare.outputs.distributions == 'false' && needs.seal-distributions.result == 'skipped')) }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 360
+    permissions:
+      # The release-list API only includes drafts for callers with push access.
+      contents: write
+      actions: read
+    env:
+      RELEASE_VERSION: ${{ needs.prepare.outputs.release_version }}
+      EMULEBB_ANDROID_VERSION_CODE: ${{ needs.prepare.outputs.apk_version_code }}
+      EMULEBB_SOURCE_REVISION: ${{ needs.prepare.outputs.source_sha }}
+    steps:
+      - name: Checkout trusted publication helpers
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: emulebb-rust
+          persist-credentials: false
+      - name: Checkout pinned public candidate verifier
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: emulebb/emulebb-build
+          ref: ${{ env.EMULEBB_RELEASE_VALIDATOR_REF }}
+          path: emulebb-build
+          persist-credentials: false
+      - *release-producer-checkout
+      - name: Checkout independently pinned APK evidence reader
+        if: ${{ needs.prepare.outputs.android == 'true' }}
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: emulebb/emulebb-build-tests
+          ref: ${{ env.EMULEBB_APK_BUILD_TESTS_REF }}
+          path: emulebb-apk-tests
+          persist-credentials: false
+      - *candidate-python
+      - *candidate-python-deps
+      - name: Download the final public candidate
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: emulebb-rust-release-candidate
+          path: ${{ runner.temp }}/emulebb-rust-out/release/rust-v${{ env.RELEASE_VERSION }}
+      - name: Verify source eligibility and existing release bytes
+        env:
+          RELEASE_DIR: ${{ runner.temp }}/emulebb-rust-out/release/rust-v${{ env.RELEASE_VERSION }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ASSEMBLED_CANDIDATE_SHA: ${{ (needs.prepare.outputs.distributions == 'false' && needs.assemble-candidate.outputs.candidate_sha256) || needs.seal-distributions.outputs.candidate_sha256 }}
+        run: >-
+          python -B emulebb-rust/tools/release_publish.py release-assets
+          --release-dir "$RELEASE_DIR" --build-repo emulebb-build --producer-build-repo emulebb-native-build --apk-harness-repo emulebb-apk-tests
+          --verified-candidate-sha256 "$ASSEMBLED_CANDIDATE_SHA" --phase before-upload
+
+  publish-image:
+    name: Publish both verified container variants
+    needs: [prepare, image-candidate, assemble-candidate, seal-distributions, verify-publication-release]
+    if: >-
+      ${{ !cancelled() && needs.prepare.outputs.publish == 'true' &&
+          needs.prepare.result == 'success' && needs.image-candidate.result == 'success' &&
+          needs.assemble-candidate.result == 'success' && needs.verify-publication-release.result == 'success' &&
+          ((needs.prepare.outputs.distributions == 'true' && needs.seal-distributions.result == 'success') ||
+           (needs.prepare.outputs.distributions == 'false' && needs.seal-distributions.result == 'skipped')) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
     concurrency:
       group: rust-image-publication
       cancel-in-progress: false
@@ -2672,7 +2770,7 @@ jobs:
           needs.prepare.result == 'success' && needs.assemble-candidate.result == 'success' &&
           needs.publish-image.result == 'success' }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 360
     concurrency:
       group: rust-native-release-${{ needs.prepare.outputs.channel == 'stable' && 'stable' || needs.prepare.outputs.release_version }}
       cancel-in-progress: false

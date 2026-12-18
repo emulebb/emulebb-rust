@@ -18,6 +18,60 @@ import check_release_preflight as PREFLIGHT
 
 
 class ReleasePreflightTests(unittest.TestCase):
+    def test_managed_builder_workflows_require_fetched_main_and_exact_paths(self) -> None:
+        revision, main = "a" * 40, "b" * 40
+        verified_main = SimpleNamespace(returncode=0, stdout=main + "\n")
+        with tempfile.TemporaryDirectory() as directory:
+            validator = Path(directory)
+            workflows = validator / ".github/workflows"
+            workflows.mkdir(parents=True)
+            for filename, _ in PREFLIGHT.RELEASE_BUILDER_LAUNCHES.values():
+                (workflows / filename).touch()
+            with patch.object(PREFLIGHT.subprocess, "run", side_effect=[
+                verified_main, SimpleNamespace(returncode=0),
+            ]) as git:
+                self.assertEqual(PREFLIGHT.check_canonical_builder_workflows(validator, revision), main)
+            self.assertEqual(git.call_args_list[0].args[0][-3:],
+                             ["rev-parse", "--verify", "refs/remotes/origin/main^{commit}"])
+            self.assertEqual(git.call_args_list[1].args[0][-4:], ["merge-base", "--is-ancestor", revision, main])
+            with (patch.object(PREFLIGHT.subprocess, "run", return_value=SimpleNamespace(returncode=128)),
+                  self.assertRaisesRegex(RuntimeError, "fetched Builder origin/main")):
+                PREFLIGHT.check_canonical_builder_workflows(validator, revision)
+            with (patch.object(PREFLIGHT.subprocess, "run", side_effect=[verified_main, SimpleNamespace(returncode=1)]),
+                  self.assertRaisesRegex(RuntimeError, "is not reachable from Builder main")):
+                PREFLIGHT.check_canonical_builder_workflows(validator, revision)
+            (workflows / "release-scoop.yml").unlink()
+            with (patch.object(PREFLIGHT.subprocess, "run", return_value=verified_main),
+                  self.assertRaisesRegex(RuntimeError, "lacks release-scoop.yml")):
+                PREFLIGHT.check_canonical_builder_workflows(validator, revision)
+
+    def test_stable_appstream_validates_the_pinned_built_tree(self) -> None:
+        source, builder = Path("reviewed-rust"), Path("pinned-builder")
+        failure = SimpleNamespace(returncode=3, stdout="W: releases-not-in-order", stderr="")
+        with (
+            patch.dict(os.environ, {"GH_TOKEN": "fixture-token"}),
+            patch.object(PREFLIGHT.subprocess, "run", side_effect=[None, failure]) as run,
+            self.assertRaisesRegex(RuntimeError, "releases-not-in-order"),
+        ):
+            PREFLIGHT.check_linux_appstream(source, builder, "0.1.0")
+        render, validate = run.call_args_list
+        self.assertIn("stage_linux_appstream(", render.args[0][4])
+        self.assertEqual(render.args[0][-4], str(builder))
+        self.assertEqual(render.args[0][-2:], [str(source), "0.1.0"])
+        self.assertEqual(Path(render.args[0][-3]), Path(validate.args[0][-1]) / "usr")
+        self.assertEqual(validate.args[0][:-1], ["appstreamcli", "validate-tree", "--no-net"])
+        self.assertNotIn("GH_TOKEN", render.kwargs["env"])
+        self.assertNotIn("GH_TOKEN", validate.kwargs["env"])
+
+    def test_freebsd_preflight_uses_the_exact_builder_for_both_architectures(self) -> None:
+        builder = Path("exact-builder")
+        verifier = Mock()
+        verifier.check_catalog.side_effect = lambda architecture: {"platform": f"freebsd-{architecture}"}
+        with patch.object(PREFLIGHT, "builder_module", return_value=verifier) as loader:
+            self.assertEqual(PREFLIGHT.check_freebsd_catalogs(builder),
+                             [{"platform": "freebsd-x64"}, {"platform": "freebsd-arm64"}])
+        loader.assert_called_once_with(builder, "freebsd_arm64_diagnostic")
+
     def test_cli_checks_distinct_apk_producer_and_release_validator(self) -> None:
         builder, tooling, harness, apk_builder, apk_harness, validator = (
             Path(name) for name in ("builder", "tooling", "harness", "apk-builder", "apk-harness", "validator")
@@ -33,8 +87,10 @@ class ReleasePreflightTests(unittest.TestCase):
 
         with (
             patch.object(sys, "argv", args),
+            patch.dict(os.environ, {"DISTRIBUTIONS": "false", "PORT_MODE": "none"}),
             patch.object(sys, "stdout", new_callable=StringIO) as output,
             patch.object(PREFLIGHT, "checked_checkout", side_effect=lambda path, sha, label: path) as checkout,
+            patch.object(PREFLIGHT, "check_canonical_builder_workflows", return_value="7" * 40) as canonical,
             patch.object(PREFLIGHT, "check_apk_schema", return_value="emulebb.android.apk-package/1") as apk,
             patch.object(PREFLIGHT, "check_android_shell_schema", return_value="emulebb.android.native-package/1") as shell,
             patch.object(PREFLIGHT, "check_openapi_digest", return_value=(Path("openapi.yaml"), "a" * 64)),
@@ -43,15 +99,23 @@ class ReleasePreflightTests(unittest.TestCase):
             patch.object(PREFLIGHT, "check_prepared_builder", return_value={"cryptographicallyVerified": True}) as native,
         ):
             PREFLIGHT.main()
+            canonical.assert_not_called()
             shell.assert_called_once_with(builder, validator)
-        native.assert_called_once_with(builder, "1" * 40, "pinned-image")
+            with patch.dict(os.environ, {"PORT_MODE": "full"}):
+                PREFLIGHT.main()
+            canonical.assert_called_once_with(validator, "6" * 40)
+        self.assertEqual(native.call_count, 2)
+        native.assert_called_with(builder, "1" * 40, "pinned-image")
 
         checkout.assert_any_call(apk_builder, "4" * 40, label="Signed APK Builder")
         checkout.assert_any_call(validator, "6" * 40, label="Package release validator")
-        apk.assert_called_once_with(builder, producer=(apk_builder, "4" * 40), harness=(apk_harness, "5" * 40),
-                                    validator=(validator, "6" * 40))
-        seed_peer.assert_called_once_with(PREFLIGHT.ROOT, apk_harness, Path("openapi.yaml"))
-        receipt = json.loads(output.getvalue())
+        self.assertEqual(apk.call_count, 2)
+        apk.assert_called_with(builder, producer=(apk_builder, "4" * 40), harness=(apk_harness, "5" * 40),
+                               validator=(validator, "6" * 40))
+        seed_peer.assert_called_with(PREFLIGHT.ROOT, apk_harness, Path("openapi.yaml"))
+        first, receipt = map(json.loads, output.getvalue().splitlines())
+        self.assertIsNone(first["managedWorkflowBuilderMain"])
+        self.assertEqual(receipt["managedWorkflowBuilderMain"], "7" * 40)
         self.assertEqual(receipt["apkPeerProfileSeed"], "passed")
         self.assertEqual(receipt["apkBuilderSha"], "4" * 40)
         self.assertEqual(receipt["validatorSha"], "6" * 40)
@@ -98,6 +162,24 @@ class ReleasePreflightTests(unittest.TestCase):
             self.assertTrue(options["check"])
             self.assertNotIn("GH_TOKEN", options["env"])
             self.assertNotIn("GITHUB_TOKEN", options["env"])
+
+    def test_windows_collection_uses_the_release_selector_and_pinned_contract(self) -> None:
+        harness = Path("pinned-harness")
+        contract = Path("pinned-tooling/openapi.yaml")
+        with (patch.dict(os.environ, {"GH_TOKEN": "fixture-token", "GITHUB_TOKEN": "fixture-token"}),
+              patch.object(PREFLIGHT.subprocess, "run") as process):
+            PREFLIGHT.check_windows_profile_import_collection(harness, contract)
+
+        self.assertEqual(process.call_args.args[0], [
+            sys.executable, "-I", "-B", "-m", "pytest", "-p", "no:cacheprovider", "--collect-only", "-m", "native",
+            PREFLIGHT.WINDOWS_PROFILE_IMPORT_TEST,
+        ])
+        self.assertEqual(process.call_args.kwargs["cwd"], harness)
+        self.assertTrue(process.call_args.kwargs["check"])
+        environment = process.call_args.kwargs["env"]
+        self.assertEqual(environment["EMULEBB_REST_OPENAPI_CONTRACT_PATH"], str(contract))
+        self.assertNotIn("GH_TOKEN", environment)
+        self.assertNotIn("GITHUB_TOKEN", environment)
 
     def test_apk_preflight_reads_each_exact_role_through_the_pinned_checker(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

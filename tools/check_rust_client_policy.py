@@ -18,6 +18,19 @@ POLICY_PATH = ROOT / "policy" / "rust-client.toml"
 OMISSIONS_PATH = ROOT / "policy" / "rust-client-omissions.toml"
 OMISSIONS_HISTORY_PATH = ROOT / "policy" / "rust-client-omissions-history.toml"
 TOOLCHAIN_PATH = ROOT / "rust-toolchain.toml"
+WINDOWS_PROFILE_IMPORT_TEST = (
+    "tests/python/test_profile_import_job.py::test_operator_import_reuses_shareddir_hashes_with_existing_profile"
+)
+RELEASE_BUILDER_LAUNCHES = {
+    "optional-distributions": ("rust-distribution-qualification.yml", "builder_ref"),
+    "optional-nas": ("rust-nas-candidate.yml", "builder_ref"),
+    "optional-compose": ("rust-nas-candidate.yml", "builder_ref"),
+    "gluetun-controlled": ("rust-nas-candidate.yml", "builder_ref"),
+    "optional-scoop": ("release-scoop.yml", "builder_ref"),
+    "ibm-z-guest": ("rust-ibm-z-diagnostic.yml", "builder_sha"),
+    "loongarch-guest": ("rust-loongarch-install.yml", "builder_sha"),
+    "bsd-packages": ("rust-bsd-stable-candidates.yml", "builder_sha"),
+}
 OMISSION_DISPOSITIONS = {
     "protocol_defer",
     "protocol_drop_approved",
@@ -107,6 +120,7 @@ def main() -> int:
     errors.extend(check_container_health_contract())
     errors.extend(check_lint_suppressions())
     errors.extend(check_release_output_paths())
+    errors.extend(check_hosted_package_smoke_inputs())
     errors.extend(check_release_android_packages())
     errors.extend(check_ipv4_only(policy))
     errors.extend(check_p2p_bind_fail_closed_boundaries())
@@ -1020,25 +1034,26 @@ def check_default_branch_policy(
 def check_workflow_job_timeouts(
     workflow_texts: dict[str, str] | None = None,
 ) -> list[str]:
-    """Require explicit workload-sized time budgets for every runnable job."""
+    """Use the hosted allowance for long work and guard finite preflight checks."""
 
     expected = {
         "ci.yml": {
             "single-active-pr": 5,
             "change-scope": 5,
             "workflow-lint": 10,
-            "build-test": "${{ matrix.runner == 'windows-latest' && 60 || 45 }}",
-            "build-musl": 60,
+            "build-linux": 360,
+            "build-test": 360,
+            "build-musl": 360,
             "rest-openapi": 15,
-            "quality": 30,
+            "quality": 360,
             "supply-chain": 10,
             "required-ci": 5,
         },
-        "ci-preflight.yml": {"preflight": 30},
+        "ci-preflight.yml": {"preflight": 360},
         "optional-platforms.yml": {
             "single-active-pr": 5, "workflow-lint": 10, "change-scope": 5,
-            "build-macos": "${{ matrix.runner == 'macos-15-intel' && 120 || 45 }}",
-            "build-android": 60, "optional-platform-ci": 5,
+            "build-macos": 360,
+            "build-android": 360, "optional-platform-ci": 5,
         },
         "codeql.yml": {"change-scope": 5, "analyze": 30, "required-codeql": 5},
         "fuzz.yml": {"parser-fuzz": 30},
@@ -1046,23 +1061,31 @@ def check_workflow_job_timeouts(
         "release.yml": {
             "prepare": 10,
             "verify-source": 15,
-            "native-package": 45,
+            "native-package": 360,
             "native-package-smoke": (
                 "${{ (matrix.os == 'linux' || (matrix.slug == 'windows-x64' && "
                 "(needs.prepare.outputs.channel == 'stable' || inputs.windows_profile_upgrade))) && 50 || 30 }}"
             ),
-            "optional-macos-package": 45,
+            "optional-windows-x86-package": 360,
+            "windows-x86-guest": 360,
+            "optional-macos-package": 360,
             "optional-macos-smoke": 30,
             "optional-release-platforms": 5,
-            "musl-package": 60,
+            "musl-package": 360,
             "native-nas-package": 15,
-            "android-package": 60,
+            "android-package": 360,
+            "android-apk-package": 360,
             "android-apk-admission": 5,
-            "image-candidate": 45,
-            "image-native-validation": 30,
-            "assemble-candidate": 15,
-            "publish-image": 15,
-            "publish-native": 20,
+            "android-apk-qualification": 360,
+            "android-apk-profile-upgrade": 360,
+            "image-candidate": 360,
+            "image-native-validation": 360,
+            "assemble-candidate": 360,
+            "seal-distributions": 360,
+            "assemble-android-api28-candidate": 360,
+            "verify-publication-release": 360,
+            "publish-image": 360,
+            "publish-native": 360,
             "publish-nightly-channel": 10,
             "cleanup-nightlies": 10,
         },
@@ -1290,7 +1313,8 @@ def check_release_control_trust(
     for filename, supplied, jobs in (
         ("release.yml", workflow_text, ("prepare", "verify-source", "native-package", "musl-package", "android-package",
                                        "image-candidate", "native-package-smoke", "linux-profile-upgrade",
-                                       "image-native-validation", "assemble-candidate", "seal-distributions", "publish-image",
+                                       "image-native-validation", "assemble-candidate", "seal-distributions",
+                                       "verify-publication-release", "publish-image",
                                        "publish-native", "publish-nightly-channel", "cleanup-nightlies")),
         ("nightly.yml", nightly_text, ("prepare", "verify-source")),
     ):
@@ -1329,9 +1353,22 @@ def check_release_input_preflight(workflow_text: str | None = None) -> list[str]
     """Keep deterministic input checks on the common, fail-closed producer edge."""
     workflow = ROOT / ".github/workflows/release.yml"
     text = workflow.read_text(encoding="utf-8") if workflow_text is None else workflow_text
-    jobs = (yaml.safe_load(text) or {}).get("jobs", {})
+    release = yaml.safe_load(text) or {}
+    jobs = release.get("jobs", {})
     gate = jobs.get("verify-source", {})
     errors = []
+    validator = release.get("env", {}).get("EMULEBB_RELEASE_VALIDATOR_REF", "")
+    builder_prefix = "emulebb/emulebb-build/.github/workflows/"
+    managed_launches = {name for name, job in jobs.items()
+                        if job.get("uses", "").startswith(builder_prefix)}
+    if managed_launches != RELEASE_BUILDER_LAUNCHES.keys():
+        errors.append("Release must declare the exact managed Builder workflow launches")
+    for name, (filename, argument) in RELEASE_BUILDER_LAUNCHES.items():
+        job = jobs.get(name, {})
+        if (not re.fullmatch(r"[0-9a-f]{40}", str(validator))
+                or job.get("uses") != f"{builder_prefix}{filename}@{validator}"
+                or job.get("with", {}).get(argument) != validator):
+            errors.append(f"{name} must launch and check out the pinned release validator revision")
     if (gate.get("needs") != "prepare" or gate.get("if") or gate.get("continue-on-error")
             or gate.get("permissions") != {"contents": "read", "actions": "read"}):
         errors.append("Release input preflight must be unconditional and read-only after release preparation")
@@ -1365,11 +1402,36 @@ def check_release_input_preflight(workflow_text: str | None = None) -> list[str]
                "path": path, "persist-credentials": False}
         for path, (repo, pin) in repositories.items()
     }
+    expected_checkouts[".ci/emulebb-release-validator"]["fetch-depth"] = 0
     if checkout_refs != expected_checkouts:
         errors.append("Release input preflight must check out the exact native and signed APK source roles")
     commands = [step.get("run", "") for step in steps]
     preflight = next((step for step in steps if "tools/check_release_preflight.py" in step.get("run", "")), {})
     media = [step for step in steps if "tools/check_release_access.py" in step.get("run", "")]
+    fixtures = [step for step in steps if "tools/nightly_release.py verify-profile-upgrade-fixtures" in step.get("run", "")]
+    documents = [step for step in steps if step.get("name") == "Download the release documents for page preflight"]
+    appstream = [step for step in steps if step.get("name") == "Provide the AppStream validator for Stable preflight"]
+    docs_condition = "!inputs.android_api28_candidate && needs.prepare.outputs.branch_diagnostic != 'true'"
+    if (len(documents) != 1 or documents[0].get("if") != "${{ " + docs_condition + " }}"
+            or not re.fullmatch(r"actions/download-artifact@[0-9a-f]{40}", documents[0].get("uses", ""))
+            or documents[0].get("with") != {"name": "emulebb-rust-release-documents",
+                                           "path": "${{ runner.temp }}/emulebb-rust-out/page-preflight"}
+            or preflight not in steps or steps.index(documents[0]) >= steps.index(preflight)):
+        errors.append("Release page preflight must use the immutable documents from this run before packaging")
+    if (len(appstream) != 1 or appstream[0].get("if") != "${{ env.RELEASE_CHANNEL == 'stable' }}"
+            or "sudo apt-get \"${apt_sources[@]}\" install -y --no-install-recommends appstream" not in appstream[0].get("run", "")
+            or preflight not in steps or steps.index(appstream[0]) >= steps.index(preflight)):
+        errors.append("Stable release input preflight must prepare the AppStream validator before packaging")
+    if (len(fixtures) != 1 or fixtures[0].get("if") != "${{ env.RELEASE_CHANNEL == 'stable' }}"
+            or not any(step.get("with", {}).get("path") == ".ci/emulebb-apk-builder"
+                       for step in steps[:steps.index(fixtures[0])])
+            or fixtures[0].get("env") != {
+                "GH_TOKEN": "${{ secrets.GITHUB_TOKEN }}",
+                "APK_BUILD_REF": "${{ needs.prepare.outputs.apk_build_ref }}",
+            } or " ".join(fixtures[0].get("run", "").split()) !=
+            'python -B tools/nightly_release.py verify-profile-upgrade-fixtures '
+            '--builder-repo .ci/emulebb-apk-builder --builder-sha "$APK_BUILD_REF"'):
+        errors.append("Stable must verify the published upgrade fixtures against the exact APK Builder before packaging")
     if (len(media) != 1 or media[0].get("if") != "${{ needs.prepare.outputs.loongarch_media_artifact_id != '' }}"
             or media[0].get("env") != {
                 "GH_TOKEN": "${{ secrets.EMULEBB_LOONGARCH_MEDIA_READ_TOKEN || github.token }}",
@@ -1385,10 +1447,12 @@ def check_release_input_preflight(workflow_text: str | None = None) -> list[str]
         errors.append("Release media access preflight must use the exact retained artifact and read secret")
     sequence = (
         "tools/check_release_access.py", "pip install -r tools/requirements-ci.txt", "tools/check_rust_client_policy.py",
+        "tools/nightly_release.py verify-profile-upgrade-fixtures",
         "tools/check_release_preflight.py", "tools/nightly_release.py verify-source",
     )
     actual = [marker for command in commands for marker in sequence if marker in command]
-    if (actual != list(sequence) or any("continue-on-error" in step or ("if" in step and step not in media)
+    conditional_steps = media + documents + appstream + fixtures
+    if (actual != list(sequence) or any("continue-on-error" in step or ("if" in step and step not in conditional_steps)
                                        for step in steps)
             or any(fragment not in preflight.get("run", "") for fragment in (
                 '--source-sha "$EXPECTED_SOURCE_SHA"', '--builder-repo .ci/emulebb-build --builder-sha "$EMULEBB_BUILD_REF"',
@@ -1405,6 +1469,11 @@ def check_release_input_preflight(workflow_text: str | None = None) -> list[str]
                 "GH_TOKEN": "${{ secrets.GITHUB_TOKEN }}",
                 "APK_BUILD_REF": "${{ needs.prepare.outputs.apk_build_ref }}",
                 "APK_HARNESS_REF": "${{ needs.prepare.outputs.apk_harness_ref }}",
+                "RELEASE_VERSION": "${{ needs.prepare.outputs.release_version }}",
+                "PLATFORM_PROFILE": "${{ needs.prepare.outputs.platform_profile }}",
+                "DISTRIBUTIONS": "${{ needs.prepare.outputs.distributions }}",
+                "PORT_MODE": "${{ needs.prepare.outputs.port_mode }}",
+                "RELEASE_DOCS": "${{ (" + docs_condition + ") && format('{0}/emulebb-rust-out/page-preflight', runner.temp) || '' }}",
             }):
         errors.append("Release input preflight must verify policy and pinned inputs before waiting for source checks")
     return errors
@@ -1447,6 +1516,12 @@ def check_nightly_coordination(
     triggers = nightly.get(True, nightly.get("on", {}))
     if not isinstance(triggers, dict) or set(triggers) != {"workflow_dispatch"}:
         errors.append("Nightly must run only on manual workflow_dispatch")
+    concurrency = nightly.get("concurrency")
+    group = concurrency.get("group") if isinstance(concurrency, dict) else None
+    if (not isinstance(group, str) or concurrency.get("cancel-in-progress") is not False
+            or not " ".join(group.split()).endswith(
+                "|| inputs.publish && 'rust-nightly' || format('rust-nightly-build-{0}', github.sha) }}")):
+        errors.append("Nightly build-only runs must have source-specific concurrency without cancelling active work")
     jobs = nightly.get("jobs", {})
     package = jobs.get("package", {})
     steps = jobs.get("prepare", {}).get("steps", [])
@@ -1499,8 +1574,21 @@ def check_release_image_promotion(workflow_text: str | None = None) -> list[str]
             "--control-rust-repo": "trusted OCI reader",
             "name: emulebb-rust-image-archive-": "separate exact OCI archive retention",
         },
+        "verify-publication-release": {
+            "needs: [prepare, assemble-candidate, seal-distributions]": "preflight of the complete sealed candidate",
+            "needs.prepare.outputs.publish == 'true'": "validated publication intent",
+            "needs.prepare.outputs.distributions == 'true' && needs.seal-distributions.result == 'success'":
+                "preflight of the required distribution seal",
+            "needs.seal-distributions.outputs.candidate_sha256": "readback of the sealed manifest",
+            "name: emulebb-rust-release-candidate": "final public candidate download",
+            "release_publish.py release-assets": "readback against the verified candidate",
+            '--verified-candidate-sha256 "$ASSEMBLED_CANDIDATE_SHA" --phase before-upload':
+                "exact verified release readback before registry publication",
+        },
         "publish-image": {
-            "needs: [prepare, image-candidate, assemble-candidate, seal-distributions]": "complete-candidate-before-image-publication ordering",
+            "needs: [prepare, image-candidate, assemble-candidate, seal-distributions, verify-publication-release]":
+                "complete-candidate-before-image-publication ordering",
+            "needs.verify-publication-release.result == 'success'": "successful GitHub release readback before registry writes",
             "needs.prepare.outputs.distributions == 'true' && needs.seal-distributions.result == 'success'": "publication requires sealing for the selected distribution inventory",
             "needs.seal-distributions.outputs.candidate_sha256": "image publication binds the sealed release manifest",
             "needs.prepare.outputs.publish == 'true'": "validated publication intent",
@@ -2023,7 +2111,7 @@ def check_release_android_packages(workflow_text: str | None = None) -> list[str
             or "needs.prepare.outputs.channel == 'stable' && '--channel stable'" not in apk_assembly[0].get("run", "")
             or assembly_steps.index(apk_producer[0]) >= assembly_steps.index(apk_assembly[0])):
         errors.append("APK runtime evidence assembly must run from the exact signed APK producer revision")
-    for name in ("assemble-candidate", "seal-distributions", "publish-image", "publish-native"):
+    for name in ("assemble-candidate", "seal-distributions", "verify-publication-release", "publish-image", "publish-native"):
         steps = jobs.get(name, {}).get("steps", [])
         readers = [step for step in steps if step.get("with", {}).get("path") == "emulebb-build"]
         if len(readers) != 1 or readers[0]["with"].get("ref") != "${{ env.EMULEBB_RELEASE_VALIDATOR_REF }}":
@@ -2060,6 +2148,9 @@ def check_release_output_paths(workflow_text: str | None = None) -> list[str]:
         "needs: [prepare, native-package-smoke, musl-package, linux-profile-upgrade, native-nas-package, image-native-validation, android-package, android-apk-package, android-apk-admission, android-apk-qualification, android-apk-profile-upgrade]": "base candidate dependency on native lifecycle, Stable profile upgrades, NAS and Android evidence",
         "needs: [prepare, assemble-candidate, gluetun-controlled, optional-distributions, optional-fedora, optional-nas, optional-compose, optional-scoop, windows-x86-guest, ibm-z-guest, loongarch-guest, bsd-packages]": "sealing waits for Gluetun recovery, distribution qualification and native BSD evidence",
         "needs.prepare.outputs.channel != 'stable' || needs.bsd-packages.result == 'success'": "Stable sealing requires successful native BSD qualification",
+        "needs.prepare.outputs.channel == 'stable' && needs.prepare.outputs.release_version != '0.1.0'": "OpenBSD ARM64 deferral limited to Stable 0.1.0",
+        "Stable 0.1.0 must not supply a deferred OpenBSD ARM64 artifact.": "rejection of unexpected deferred BSD artifacts",
+        "test \"$(printf '%s\\n' \"${ids[@]}\" | sort -u | wc -l)\" -eq \"${#ids[@]}\"": "distinct artifact identifiers for every required BSD lane",
         "--native-bsd-artifacts": "exact native BSD packages and guest evidence must reach the seal",
         "stage-rust-windows-x86-distribution-ci": "sealed x86 package requires its native guest receipt",
         "stage-rust-gnu-port-distribution-ci": "sealed GNU ports require independently verified guest receipts",
@@ -2128,6 +2219,58 @@ def check_release_output_paths(workflow_text: str | None = None) -> list[str]:
             ".github/workflows/release.yml must not execute packaged lifecycle smoke "
             "after the selectable candidate checkout"
         )
+    return errors
+
+
+def check_hosted_package_smoke_inputs(workflow_text: str | None = None) -> list[str]:
+    """Check the actual consumers, after expanding shared release steps."""
+    workflow = ROOT / ".github/workflows/release.yml"
+    text = workflow.read_text(encoding="utf-8") if workflow_text is None else workflow_text
+    workflow_data = yaml.safe_load(text)
+    jobs = workflow_data["jobs"]
+    package_smoke = ".ci/emulebb-build-tests/scripts/smoke-rust-release-package.py"
+    contract = "${{ github.workspace }}/.ci/emulebb-tooling/docs/products/emulebb-rust/api/REST-API-OPENAPI.yaml"
+    checkout_pins = {
+        "emulebb/emulebb-build-tests": (".ci/emulebb-build-tests", "${{ env.EMULEBB_BUILD_TESTS_REF }}"),
+        "emulebb/emulebb-tooling": (".ci/emulebb-tooling", "${{ env.EMULEBB_TOOLING_REF }}"),
+    }
+    errors = []
+    for job_name in ("native-package-smoke", "optional-macos-smoke", "linux-profile-upgrade"):
+        job = jobs.get(job_name, {})
+        steps = job.get("steps", [])
+        consumers = [(index, step) for index, step in enumerate(steps)
+                     if any(command in step.get("run", "") for command in (package_smoke, WINDOWS_PROFILE_IMPORT_TEST))]
+        if not any(package_smoke in step["run"] for _, step in consumers):
+            errors.append(f"release.yml {job_name} must run the pinned package smoke script")
+        if job_name == "native-package-smoke" and not any(WINDOWS_PROFILE_IMPORT_TEST in step["run"] for _, step in consumers):
+            errors.append(f"release.yml {job_name} must run the Stable Windows profile imports")
+        if consumers:
+            for repository, (path, ref) in checkout_pins.items():
+                checkouts = [(index, step) for index, step in enumerate(steps)
+                             if step.get("uses", "").startswith("actions/checkout@")
+                             and step.get("with", {}).get("path") == path]
+                if len(checkouts) != 1:
+                    errors.append(f"release.yml {job_name} must check out pinned {repository} exactly once")
+                    continue
+                checkout_index, checkout = checkouts[0]
+                checkout_inputs = checkout["with"]
+                if (checkout_index >= consumers[0][0] or checkout.get("if") or checkout.get("continue-on-error")
+                        or checkout_inputs.get("repository") != repository or checkout_inputs.get("ref") != ref
+                        or checkout_inputs.get("persist-credentials") is not False):
+                    errors.append(f"release.yml {job_name} must check out pinned {repository} before package smoke")
+        defaults = {**workflow_data.get("defaults", {}).get("run", {}), **job.get("defaults", {}).get("run", {})}
+        for _, step in consumers:
+            label = f"release.yml {job_name} step {step.get('name', 'package smoke')}"
+            environment = {**job.get("env", {}), **step.get("env", {})}
+            if environment.get("EMULEBB_REST_OPENAPI_CONTRACT_PATH") != contract:
+                errors.append(f"{label} must use the pinned OpenAPI contract")
+            directory = step.get("working-directory", defaults.get("working-directory", "."))
+            permitted = ({".ci/emulebb-build-tests"} if WINDOWS_PROFILE_IMPORT_TEST in step["run"]
+                         else {".", "${{ github.workspace }}"})
+            if directory not in permitted:
+                errors.append(f"{label} must run from the directory that resolves its pinned Harness command")
+            if step.get("continue-on-error") or job.get("continue-on-error"):
+                errors.append(f"{label} must fail the release job when qualification fails")
     return errors
 
 

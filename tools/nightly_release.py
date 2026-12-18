@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import ast
 import hashlib
 import json
 import re
@@ -16,11 +17,13 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Sequence
+from urllib.parse import quote
 
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_REPOSITORY = "emulebb/emulebb-rust"
 SCHEDULED_CHECK_WAIT_SECONDS = 25 * 60
+RELEASE_NOTES_ENTRIES_PER_CATEGORY = 12
 VERSION_NUMBER = r"(?:0|[1-9][0-9]*)"
 NUMBERED_VERSION = rf"{VERSION_NUMBER}\.{VERSION_NUMBER}\.{VERSION_NUMBER}"
 NUMBERED_VERSION_RE = re.compile(NUMBERED_VERSION)
@@ -531,11 +534,17 @@ def render_notes(
         if not entries:
             continue
         lines.extend((f"## {category}", ""))
+        if len(entries) > RELEASE_NOTES_ENTRIES_PER_CATEGORY:
+            lines.extend((f"Latest {RELEASE_NOTES_ENTRIES_PER_CATEGORY} of {len(entries)} changes.", ""))
+            entries = entries[-RELEASE_NOTES_ENTRIES_PER_CATEGORY:]
         for change in entries:
             lines.append(
                 f"- {change.subject} ([`{change.sha[:8]}`](https://github.com/{repository}/commit/{change.sha}))"
             )
         lines.append("")
+    if channel == "stable":
+        changelog = f"https://github.com/{repository}/releases/download/rust-v{version}/RELEASE-{version}-CHANGELOG.md"
+        lines.extend((f"[Download the full commit changelog]({changelog})", ""))
     compare_url = f"https://github.com/{repository}/compare/{previous_sha or previous_ref}...{source_sha}"
     lines.extend((f"[Full source comparison]({compare_url})", ""))
     return "\n".join(lines)
@@ -798,6 +807,71 @@ def wait_for_source_checks(repository: str, sha: str, *, platform_profile: str =
             time.sleep(min(interval_seconds, remaining))
 
 
+def _pr_nightly_read(endpoint: str) -> dict:
+    """Read one GitHub object for the operator's build-only preflight."""
+    try:
+        response = run(("gh", "api", "--method", "GET", endpoint), timeout=15)
+    except subprocess.TimeoutExpired as error:
+        raise RuntimeError("GitHub timed out reading PR Nightly preflight metadata") from error
+    except subprocess.CalledProcessError as error:
+        detail, _, _ = _github_api_failure(error)
+        raise RuntimeError(f"GitHub PR Nightly preflight read failed ({detail})") from error
+    payload = json.loads(response.stdout)
+    if not isinstance(payload, dict):
+        raise RuntimeError("PR Nightly preflight requires a GitHub object")
+    return payload
+
+
+def _ready_pr_nightly_head(number: int, sha: str) -> str:
+    """Check the explicit source against the open, ready, same-repository PR."""
+    pr = _pr_nightly_read(f"repos/{DEFAULT_REPOSITORY}/pulls/{number}")
+    message = f"PR #{number} must be open and ready with the exact same-repository head {sha}"
+    try:
+        head, base = pr["head"], pr["base"]
+        if (pr["number"] != number or pr["state"] != "open" or pr["draft"] is not False
+                or base["ref"] != "main" or base["repo"]["full_name"] != DEFAULT_REPOSITORY
+                or head["repo"]["full_name"] != DEFAULT_REPOSITORY or head["sha"] != sha):
+            raise RuntimeError(message)
+        ref = head["ref"]
+    except (KeyError, TypeError) as error:
+        raise RuntimeError(message) from error
+    if not isinstance(ref, str) or not ref or ref == "main":
+        raise RuntimeError(message)
+    return ref
+
+
+def _pr_nightly_branch_sha(ref: str) -> str:
+    """Read the live commit for a branch in the release repository."""
+    branch = _pr_nightly_read(f"repos/{DEFAULT_REPOSITORY}/git/ref/heads/{quote(ref, safe='/')}")
+    target = branch.get("object")
+    sha = target.get("sha") if isinstance(target, dict) and target.get("type") == "commit" else None
+    if branch.get("ref") != f"refs/heads/{ref}" or not isinstance(sha, str) or re.fullmatch(r"[0-9a-f]{40}", sha) is None:
+        raise RuntimeError(f"PR Nightly preflight requires an exact commit for branch {ref}")
+    return sha
+
+
+def verify_pr_nightly_dispatch(number: int, sha: str) -> dict:
+    """Create the build-only dispatch payload after checking the exact ready PR and source CI."""
+    if number < 1 or re.fullmatch(r"[0-9a-f]{40}", sha) is None:
+        raise RuntimeError("PR Nightly preflight requires a positive PR number and a full lowercase source SHA")
+    ref = _ready_pr_nightly_head(number, sha)
+    base_sha = _pr_nightly_branch_sha("main")
+    comparison = _pr_nightly_read(f"repos/{DEFAULT_REPOSITORY}/compare/{base_sha}...{sha}?per_page=1")
+    merge_base = comparison.get("merge_base_commit")
+    if not isinstance(merge_base, dict) or merge_base.get("sha") != base_sha:
+        raise RuntimeError(f"PR #{number} head must contain the current main commit {base_sha}")
+    checks = verify_source_checks(DEFAULT_REPOSITORY, sha, allow_pr_platform_checks=True)
+    if _ready_pr_nightly_head(number, sha) != ref:
+        raise RuntimeError(f"PR #{number} changed branches during the Nightly preflight")
+    if _pr_nightly_branch_sha("main") != base_sha:
+        raise RuntimeError("Canonical main moved during the PR Nightly preflight")
+    if _pr_nightly_branch_sha(ref) != sha:
+        raise RuntimeError(f"PR #{number} branch no longer points to {sha}")
+    return {"repository": DEFAULT_REPOSITORY, "pullRequest": number, "sourceSha": sha, "baseSha": base_sha,
+            "workflow": "nightly.yml",
+            "dispatchPayload": {"ref": ref, "inputs": {"publish": False, "force": True}}, "sourceChecks": checks}
+
+
 def nightly_tags_to_prune(releases: Sequence[dict[str, object]], keep: int) -> list[str]:
     """Selects only old immutable nightly prereleases for deletion."""
 
@@ -828,6 +902,56 @@ def download_profile_upgrade_fixture(output: Path, platform: str = "windows-x64"
             if hashlib.file_digest(stream, "sha256").hexdigest() != digest:
                 raise RuntimeError("Published profile upgrade fixture does not match the pinned SHA-256")
         download.replace(output)
+
+
+def verify_profile_upgrade_fixtures(builder: Path, builder_sha: str) -> dict[str, object]:
+    """Check the published upgrade fixture inventory without transferring package bytes."""
+    from release_publish import checked_checkout, gh_rows
+
+    builder = checked_checkout(builder, builder_sha, label="Android profile-upgrade Builder")
+    authority = builder / "emule_workspace/android_apk_qualification.py"
+    if authority.is_symlink() or not authority.is_file() or not authority.resolve().is_relative_to(builder):
+        raise RuntimeError("Android profile baseline pins must belong to the exact Builder checkout")
+    syntax = ast.parse(authority.read_bytes(), filename=str(authority))
+    assignments = [node.value for node in syntax.body if isinstance(node, ast.Assign)
+                   and any(isinstance(target, ast.Name) and target.id == "PROFILE_BASELINE" for target in node.targets)]
+    if len(assignments) != 1:
+        raise RuntimeError("Expected one immutable Android profile baseline in the pinned Builder")
+    baseline = ast.literal_eval(assignments[0])
+    tag = PROFILE_UPGRADE_NIGHTLY_TAG
+    tag_match = NIGHTLY_TAG_RE.fullmatch(tag)
+    if not isinstance(baseline, dict) or tag_match is None or baseline.get("version") != tag_match["version"]:
+        raise RuntimeError("Android and desktop profile upgrade fixtures must select the same published release")
+    source = baseline.get("sourceSha")
+    if not isinstance(source, str) or not re.fullmatch(r"[a-f0-9]{40}", source) or not source.startswith(tag_match["sha"]):
+        raise RuntimeError("Profile upgrade baseline requires the pinned source commit")
+    expected = dict(PROFILE_UPGRADE_FIXTURES.values())
+    expected["android-universal.apk"] = baseline.get("apkSha256")
+    expected["android-universal.apk.manifest.json"] = baseline.get("manifestSha256")
+    if any(not isinstance(digest, str) or not re.fullmatch(r"[a-f0-9]{64}", digest) for digest in expected.values()):
+        raise RuntimeError("Profile upgrade baseline requires pinned SHA-256 digests")
+
+    repository = f"repos/{DEFAULT_REPOSITORY}"
+    actual = run(("gh", "api", f"{repository}/commits/refs/tags/{tag}", "--jq", ".sha"), timeout=60).stdout.strip()
+    if actual != source:
+        raise RuntimeError("Published profile upgrade tag differs from its pinned source")
+    release = json.loads(run(("gh", "api", f"{repository}/releases/tags/{tag}"), timeout=60).stdout)
+    if (not isinstance(release, dict) or release.get("tag_name") != tag or release.get("draft") is not False
+            or release.get("prerelease") is not True or type(release.get("id")) is not int or release["id"] <= 0):
+        raise RuntimeError("Profile upgrade requires the exact published Nightly release")
+    assets = gh_rows(f"{repository}/releases/{release['id']}/assets?per_page=100")
+    verified = []
+    for suffix, digest in expected.items():
+        name = f"emulebb-{tag}-{suffix}"
+        matches = [row for row in assets if row.get("name") == name]
+        if len(matches) != 1:
+            raise RuntimeError(f"Missing or repeated published profile upgrade asset: {name}")
+        asset = matches[0]
+        if (asset.get("state") != "uploaded" or type(asset.get("size")) is not int or asset["size"] <= 0
+                or asset.get("digest") != f"sha256:{digest}"):
+            raise RuntimeError(f"Published profile upgrade asset metadata differs from its pin: {name}")
+        verified.append({"name": name, "sizeBytes": asset["size"], "sha256": digest})
+    return {"tag": tag, "sourceSha": source, "releaseId": release["id"], "builderSha": builder_sha, "assets": verified}
 
 
 def prune(repository: str, keep: int, *, dry_run: bool) -> list[str]:
@@ -896,9 +1020,20 @@ def build_parser() -> argparse.ArgumentParser:
     verify_parser.add_argument("--sha", required=True)
     verify_parser.add_argument("--platform-profile", choices=("full", "windows-linux"), default="full")
 
+    pr_nightly_parser = subparsers.add_parser(
+        "verify-pr-nightly-dispatch",
+        help="Read-only preflight for a build-only Nightly on a ready PR's exact head.",
+    )
+    pr_nightly_parser.add_argument("--pr", type=int, required=True)
+    pr_nightly_parser.add_argument("--sha", required=True)
+
     fixture_parser = subparsers.add_parser("profile-upgrade-fixture", help="Download a verified published upgrade fixture.")
     fixture_parser.add_argument("--output", type=Path, required=True)
     fixture_parser.add_argument("--platform", choices=PROFILE_UPGRADE_FIXTURES, default="windows-x64")
+    fixture_check = subparsers.add_parser("verify-profile-upgrade-fixtures",
+                                         help="Check the exact published Stable upgrade fixtures without downloading them.")
+    fixture_check.add_argument("--builder-repo", type=Path, required=True)
+    fixture_check.add_argument("--builder-sha", required=True)
 
     prune_parser = subparsers.add_parser("prune", help="Keep only the newest immutable nightly releases.")
     prune_parser.add_argument("--repository", default=DEFAULT_REPOSITORY)
@@ -959,9 +1094,15 @@ def main(argv: Sequence[str] | None = None) -> int:
                                allow_pr_platform_checks=args.allow_pr_platform_checks, branch_diagnostic=args.branch_diagnostic)
         print(f"required source checks passed for {args.sha}")
         return 0
+    if args.command == "verify-pr-nightly-dispatch":
+        print(json.dumps(verify_pr_nightly_dispatch(args.pr, args.sha), indent=2))
+        return 0
     if args.command == "profile-upgrade-fixture":
         download_profile_upgrade_fixture(args.output, args.platform)
         print(args.output)
+        return 0
+    if args.command == "verify-profile-upgrade-fixtures":
+        print(json.dumps(verify_profile_upgrade_fixtures(args.builder_repo, args.builder_sha), indent=2))
         return 0
     if args.command == "prune":
         selected = prune(args.repository, args.keep, dry_run=args.dry_run)

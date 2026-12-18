@@ -39,7 +39,8 @@ GATES.update({
     "quick": QUICK_CHECKS,
     "ci-quality": ("environment", "release-docs") + STATIC_CHECKS + ("webui-test",),
     "ci-docs": ("environment", "release-docs") + STATIC_CHECKS,
-    "ci-test": ("clippy", "diagnostics") + TEST_CHECKS,
+    # Hosted workspace tests build their own fixtures, so run them before staging.
+    "ci-test": ("clippy", "diagnostics", "test-workspace", "build", "test-vpn-leak"),
     "ci": ("release-docs",) + QUICK_CHECKS + TEST_CHECKS,
     "pre-push": ("environment", "workflow-lint", "release-docs") + STATIC_CHECKS + ("supply-chain",) + COMPILE_CHECKS + TEST_CHECKS + ("rest-openapi",),
 })
@@ -58,7 +59,7 @@ def main(argv: list[str] | None = None) -> int:
         help=(
             "quick=policy+fmt+clippy+diagnostics+webui-test; ci=quick+build+tests; "
             "ci-quality=environment+policy+fmt+webui-test; "
-            "ci-test=clippy+diagnostics+build+full workspace tests+VPN leak test; "
+            "ci-test=clippy+diagnostics+full workspace tests+build+VPN leak test; "
             "test-kad-swarm=focused serialized Kad diagnostics"
         ),
     )

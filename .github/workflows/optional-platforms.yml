@@ -223,9 +223,8 @@ jobs:
     needs: [single-active-pr, workflow-lint, change-scope, preflight]
     if: ${{ !cancelled() && needs.single-active-pr.result == 'success' && needs.workflow-lint.result == 'success' && needs.change-scope.result == 'success' && needs.change-scope.outputs.scope == 'full' && (needs.preflight.result == 'success' || (github.event_name == 'pull_request' && needs.preflight.result == 'skipped')) }}
     runs-on: ${{ matrix.runner }}
-    # WHY: the cold Intel macOS build reached the old deadline while tests
-    # were still passing; retain the full suite with a bounded larger budget.
-    timeout-minutes: ${{ matrix.runner == 'macos-15-intel' && 120 || 45 }}
+    # A cold Intel runner spent the old two-hour budget compiling test binaries.
+    timeout-minutes: 360
     env:
       EMULEBB_WORKSPACE_ROOT: ${{ github.workspace }}
     strategy:
@@ -284,13 +283,29 @@ jobs:
         # macOS requires an assigned address for both peers' real socket binds.
         run: sudo /sbin/ifconfig lo0 inet 127.0.0.2 netmask 255.255.255.255 alias
 
-      - name: Rust build/test gate
-        env:
+      - name: Check Rust with Clippy
+        env: &macos-build-environment
           EMULEBB_WORKSPACE_OUTPUT_ROOT: ${{ runner.temp }}/emulebb-rust-out
           CARGO_TARGET_DIR: ${{ runner.temp }}/emulebb-rust-out/builds/rust/target
           MINIUPNP_ROOT: ${{ github.workspace }}/.ci/emulebb-miniupnp
           PCPNATPMP_ROOT: ${{ github.workspace }}/.ci/emulebb-libpcpnatpmp
-        run: python tools/rust_quality_gate.py ci-test
+        run: python tools/rust_quality_gate.py clippy
+
+      - name: Check the packet diagnostics binary
+        env: *macos-build-environment
+        run: python tools/rust_quality_gate.py diagnostics
+
+      - name: Compile and run the workspace tests
+        env: *macos-build-environment
+        run: python tools/rust_quality_gate.py test-workspace
+
+      - name: Build the debug and release workspace
+        env: *macos-build-environment
+        run: python tools/rust_quality_gate.py build
+
+      - name: Test VPN leak protection
+        env: *macos-build-environment
+        run: python tools/rust_quality_gate.py test-vpn-leak
 
       - name: Retain tested beta build
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -320,7 +335,7 @@ jobs:
     needs: [single-active-pr, workflow-lint, change-scope, preflight]
     if: ${{ !cancelled() && needs.single-active-pr.result == 'success' && needs.workflow-lint.result == 'success' && needs.change-scope.result == 'success' && needs.change-scope.outputs.scope == 'full' && (needs.preflight.result == 'success' || (github.event_name == 'pull_request' && needs.preflight.result == 'skipped')) }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 360
     strategy:
       fail-fast: false
       matrix:

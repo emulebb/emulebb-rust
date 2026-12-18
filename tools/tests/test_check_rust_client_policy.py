@@ -395,12 +395,9 @@ class TestWorkflowJobTimeouts(unittest.TestCase):
     def test_current_workflows_bound_every_runnable_job(self) -> None:
         self.assertEqual(CHECKER.check_workflow_job_timeouts(), [])
 
-    def test_matrix_budget_cannot_be_replaced_with_an_unbounded_expression(self) -> None:
+    def test_macos_build_rejects_a_shorter_budget_than_the_hosted_limit(self) -> None:
         text = (CHECKER.ROOT / ".github/workflows/optional-platforms.yml").read_text(encoding="utf-8")
-        changed = text.replace(
-            "${{ matrix.runner == 'macos-15-intel' && 120 || 45 }}",
-            "${{ matrix.unreviewed_budget }}",
-        )
+        changed = text.replace("timeout-minutes: 360", "timeout-minutes: 120", 1)
         errors = CHECKER.check_workflow_job_timeouts({"optional-platforms.yml": changed})
         self.assertEqual(len(errors), 1)
         self.assertIn("optional-platforms.yml job build-macos", errors[0])
@@ -421,7 +418,7 @@ class TestWorkflowJobTimeouts(unittest.TestCase):
 
         errors = CHECKER.check_workflow_job_timeouts(incomplete)
 
-        self.assertEqual(len(errors), 40)
+        self.assertEqual(len(errors), 49)
         self.assertTrue(any("ci.yml job build-test" in error for error in errors))
         self.assertTrue(any("release.yml job publish-native" in error for error in errors))
 
@@ -481,12 +478,31 @@ ref: main
 
 
 class TestReleaseCiGate(unittest.TestCase):
+    def test_managed_release_workflow_launch_and_checkout_must_match_the_validator(self) -> None:
+        import yaml
+        text = (CHECKER.ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
+        self.assertEqual(CHECKER.check_release_input_preflight(text), [])
+        for name, (filename, argument) in CHECKER.RELEASE_BUILDER_LAUNCHES.items():
+            for mutation in ("workflow", "checkout", "both"):
+                with self.subTest(job=name, mutation=mutation):
+                    workflow = yaml.safe_load(text)
+                    job = workflow["jobs"][name]
+                    other = "a" * 40
+                    if mutation in {"workflow", "both"}:
+                        job["uses"] = f"emulebb/emulebb-build/.github/workflows/{filename}@{other}"
+                    if mutation in {"checkout", "both"}:
+                        job["with"][argument] = other
+                    self.assertIn(f"{name} must launch and check out the pinned release validator revision",
+                                  CHECKER.check_release_input_preflight(yaml.safe_dump(workflow)))
+
     def test_release_inputs_cannot_use_the_wrong_roles_or_bypass_preflight(self) -> None:
         import yaml
         text = (CHECKER.ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
         self.assertEqual(CHECKER.check_release_input_preflight(text), [])
         for mutation in ("wrong-checkout", "wrong-image", "missing-edge", "waived-policy", "inputs-after-source",
-                         "media-disabled", "media-wrong-token", "media-after-checks"):
+                         "media-disabled", "media-wrong-token", "media-after-checks", "appstream-disabled",
+                         "appstream-after-inputs", "shallow-validator", "missing-port-mode", "fixtures-disabled",
+                         "fixtures-wrong-builder", "fixtures-before-checkout", "fixtures-after-checks"):
             with self.subTest(mutation=mutation):
                 workflow = yaml.safe_load(text)
                 steps = workflow["jobs"]["verify-source"]["steps"]
@@ -502,6 +518,12 @@ class TestReleaseCiGate(unittest.TestCase):
                 elif mutation == "waived-policy":
                     policy = next(step for step in steps if "tools/check_rust_client_policy.py" in step.get("run", ""))
                     policy["continue-on-error"] = True
+                elif mutation == "shallow-validator":
+                    checkout = next(step for step in steps
+                                    if step.get("with", {}).get("path") == ".ci/emulebb-release-validator")
+                    checkout["with"].pop("fetch-depth")
+                elif mutation == "missing-port-mode":
+                    gate["env"].pop("PORT_MODE")
                 elif mutation == "media-disabled":
                     media["if"] = False
                 elif mutation == "media-wrong-token":
@@ -509,6 +531,27 @@ class TestReleaseCiGate(unittest.TestCase):
                 elif mutation == "media-after-checks":
                     steps.remove(media)
                     steps.append(media)
+                elif mutation in {"appstream-disabled", "appstream-after-inputs"}:
+                    appstream = next(step for step in steps if step.get("name") == "Provide the AppStream validator for Stable preflight")
+                    if mutation == "appstream-disabled":
+                        appstream["if"] = False
+                    else:
+                        steps.remove(appstream)
+                        steps.append(appstream)
+                elif mutation.startswith("fixtures-"):
+                    fixtures = next(step for step in steps if "verify-profile-upgrade-fixtures" in step.get("run", ""))
+                    if mutation == "fixtures-disabled":
+                        fixtures["if"] = False
+                    elif mutation == "fixtures-wrong-builder":
+                        fixtures["run"] = fixtures["run"].replace(".ci/emulebb-apk-builder", ".ci/emulebb-build")
+                    elif mutation == "fixtures-before-checkout":
+                        checkout = next(step for step in steps
+                                        if step.get("with", {}).get("path") == ".ci/emulebb-apk-builder")
+                        steps.remove(fixtures)
+                        steps.insert(steps.index(checkout), fixtures)
+                    else:
+                        steps.remove(fixtures)
+                        steps.append(fixtures)
                 else:
                     steps.remove(gate)
                     steps.append(gate)
@@ -621,6 +664,16 @@ class TestNightlyCoordination(unittest.TestCase):
     def test_current_workflow_requires_manual_green_main_publication(self) -> None:
         self.assertEqual(CHECKER.check_nightly_coordination(), [])
 
+    def test_rejects_reusing_a_global_queue_for_build_only_runs_or_cancelling_progress(self) -> None:
+        workflow = (CHECKER.ROOT / ".github/workflows/nightly.yml").read_text(encoding="utf-8")
+        expected = "Nightly build-only runs must have source-specific concurrency without cancelling active work"
+        for original, replacement in (("format('rust-nightly-build-{0}', github.sha)", "'rust-nightly'"),
+                                      ("cancel-in-progress: false", "cancel-in-progress: true")):
+            with self.subTest(replacement=replacement):
+                self.assertIn(expected, CHECKER.check_nightly_coordination(
+                    workflow_text=workflow.replace(original, replacement, 1),
+                ))
+
     def test_rejects_scheduled_or_implicitly_published_nightlies(self) -> None:
         workflow = (CHECKER.ROOT / ".github/workflows/nightly.yml").read_text(encoding="utf-8")
         scheduled = workflow.replace("  workflow_dispatch:\n", "  schedule:\n    - cron: '0 0 * * *'\n  workflow_dispatch:\n", 1)
@@ -660,10 +713,16 @@ class TestReleaseImagePromotion(unittest.TestCase):
 
     def test_rejects_image_publication_before_complete_candidate_validation(self) -> None:
         workflow = (CHECKER.ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
-        workflow = workflow.replace("needs: [prepare, image-candidate, assemble-candidate, seal-distributions]",
+        workflow = workflow.replace("needs: [prepare, image-candidate, assemble-candidate, seal-distributions, verify-publication-release]",
                                     "needs: [prepare, image-candidate]", 1)
         errors = CHECKER.check_release_image_promotion(workflow)
         self.assertTrue(any("complete-candidate-before-image-publication" in error for error in errors))
+
+    def test_rejects_image_publication_after_failed_release_readback(self) -> None:
+        workflow = (CHECKER.ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
+        workflow = workflow.replace(" && needs.verify-publication-release.result == 'success'", "", 1)
+        errors = CHECKER.check_release_image_promotion(workflow)
+        self.assertTrue(any("successful GitHub release readback" in error for error in errors))
 
     def test_rejects_rebuilding_the_image_for_publication(self) -> None:
         workflow = f"""
@@ -951,6 +1010,40 @@ class TestOmissionRegistry(unittest.TestCase):
         self.assertTrue(any("also appears in active registry" in error for error in errors))
 
 
+class TestHostedPackageSmokeInputs(unittest.TestCase):
+    def setUp(self) -> None:
+        path = CHECKER.ROOT / ".github/workflows/release.yml"
+        self.workflow = CHECKER.yaml.safe_load(path.read_text(encoding="utf-8"))
+
+    def errors(self) -> list[str]:
+        return CHECKER.check_hosted_package_smoke_inputs(CHECKER.yaml.safe_dump(self.workflow))
+
+    def test_current_release_binds_the_actual_smoke_inputs(self) -> None:
+        self.assertEqual(self.errors(), [])
+
+    def test_missing_openapi_binding_fails_every_shared_consumer(self) -> None:
+        steps = self.workflow["jobs"]["native-package-smoke"]["steps"]
+        collect = next(step for step in steps if "pytest" in step.get("run", "") and "--junitxml" in step["run"])
+        del collect["env"]["EMULEBB_REST_OPENAPI_CONTRACT_PATH"]
+        errors = self.errors()
+        for job in ("native-package-smoke", "optional-macos-smoke"):
+            self.assertTrue(any(job in error and "must use the pinned OpenAPI contract" in error for error in errors))
+
+    def test_linux_smoke_rejects_late_or_moving_checkout_and_wrong_directory(self) -> None:
+        steps = self.workflow["jobs"]["linux-profile-upgrade"]["steps"]
+        harness = next(step for step in steps if step.get("with", {}).get("path") == ".ci/emulebb-build-tests")
+        steps.remove(harness)
+        steps.append(harness)
+        tooling = next(step for step in steps if step.get("with", {}).get("path") == ".ci/emulebb-tooling")
+        tooling["with"]["ref"] = "main"
+        smoke = next(step for step in steps if "smoke-rust-release-package.py" in step.get("run", ""))
+        smoke["working-directory"] = ".ci/candidate"
+        errors = self.errors()
+        self.assertTrue(any("linux-profile-upgrade must check out pinned emulebb/emulebb-build-tests" in error for error in errors))
+        self.assertTrue(any("linux-profile-upgrade must check out pinned emulebb/emulebb-tooling" in error for error in errors))
+        self.assertTrue(any("linux-profile-upgrade" in error and "must run from the directory" in error for error in errors))
+
+
 class TestReleaseOutputPaths(unittest.TestCase):
     def test_current_workflow_keeps_release_outputs_external(self) -> None:
         self.assertEqual(CHECKER.check_release_output_paths(), [])
@@ -980,6 +1073,9 @@ assemble-emulebb-rust-release-ci
 needs: [prepare, native-package-smoke, musl-package, linux-profile-upgrade, native-nas-package, image-native-validation, android-package, android-apk-package, android-apk-admission, android-apk-qualification, android-apk-profile-upgrade]
 needs: [prepare, assemble-candidate, gluetun-controlled, optional-distributions, optional-fedora, optional-nas, optional-compose, optional-scoop, windows-x86-guest, ibm-z-guest, loongarch-guest, bsd-packages]
 needs.prepare.outputs.channel != 'stable' || needs.bsd-packages.result == 'success'
+needs.prepare.outputs.channel == 'stable' && needs.prepare.outputs.release_version != '0.1.0'
+Stable 0.1.0 must not supply a deferred OpenBSD ARM64 artifact.
+test "$(printf '%s\\n' "${ids[@]}" | sort -u | wc -l)" -eq "${#ids[@]}"
 --native-bsd-artifacts
 stage-rust-gnu-port-distribution-ci
 needs.gluetun-controlled.result == 'success'

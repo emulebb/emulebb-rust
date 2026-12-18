@@ -72,6 +72,14 @@ class CiParityTests(unittest.TestCase):
                 if step.get("uses", "").startswith("actions/checkout@"):
                     self.assertIs(step.get("with", {}).get("persist-credentials"), False, name)
 
+    def test_macos_build_reports_each_native_check_as_its_own_step(self):
+        workflow = yaml.safe_load((ROOT / ".github/workflows/optional-platforms.yml").read_bytes())
+        steps = workflow["jobs"]["build-macos"]["steps"]
+        gates = [step for step in steps if "rust_quality_gate.py" in step.get("run", "")]
+        self.assertEqual(tuple(shlex.split(step["run"])[-1] for step in gates), QUALITY.GATES["ci-test"])
+        self.assertTrue(all("if" not in step and "continue-on-error" not in step for step in gates))
+        self.assertTrue(all(step["env"] == gates[0]["env"] for step in gates))
+
     def test_preflight_reuses_pinned_native_quality_inputs_and_gates_fanout(self):
         workflow = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8"))
         jobs = workflow["jobs"]
@@ -82,7 +90,7 @@ class CiParityTests(unittest.TestCase):
         self.assertIn("github.event.pull_request.draft == false", caller["if"])
         preflight = yaml.safe_load((ROOT / caller["uses"]).read_text(encoding="utf-8"))["jobs"]["preflight"]
         self.assertEqual(preflight["runs-on"], "ubuntu-24.04")
-        self.assertEqual(preflight["timeout-minutes"], 30)
+        self.assertEqual(preflight["timeout-minutes"], 360)
         self.assertNotIn("with", caller)
         self.assertNotIn("EMULEBB_WORKSPACE_OUTPUT_ROOT", preflight["env"])
         policy = next(step for step in preflight["steps"] if step.get("run") == "python tools/check_rust_client_policy.py")

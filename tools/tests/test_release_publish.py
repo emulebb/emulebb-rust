@@ -311,8 +311,9 @@ class TestDraftAssetValidation(unittest.TestCase):
     def setUp(self) -> None:
         self.source = "1" * 40
         self.tag = "rust-v0.1.0-beta.2"
+        self.notes_body = "## Release notes\n\nCafé\n"
         self.release = {"id": 42, "draft": True, "prerelease": True,
-                        "tag_name": self.tag, "target_commitish": self.source}
+                        "tag_name": self.tag, "target_commitish": self.source, "body": self.notes_body}
         self.expected = [{"name": "alpha.zip", "sha256": "a" * 64, "sizeBytes": 1},
                          {"name": "beta.json", "sha256": "b" * 64, "sizeBytes": 5}]
         self.assets = [{"name": row["name"], "size": row["sizeBytes"], "digest": "sha256:" + row["sha256"],
@@ -321,8 +322,12 @@ class TestDraftAssetValidation(unittest.TestCase):
     def validate(self, **changes):
         return PUBLISH.validate_release_assets(**{
             "release": self.release, "assets": self.assets, "expected": self.expected,
-            "tag": self.tag, "source_sha": self.source, "prerelease": True, "complete": False, **changes,
+            "tag": self.tag, "source_sha": self.source, "prerelease": True, "complete": False,
+            "notes_body": self.notes_body, **changes,
         })
+
+    def write_notes(self, candidate: Path, version: str) -> None:
+        candidate.with_name(f"RELEASE-{version}-NOTES.md").write_bytes(self.notes_body.encode("utf-8"))
 
     def test_numbered_draft_must_have_stable_release_metadata(self) -> None:
         tag = "rust-v1.0.0"
@@ -383,6 +388,7 @@ class TestDraftAssetValidation(unittest.TestCase):
             args = argparse.Namespace(release_version=self.tag.removeprefix("rust-v"), repository="example/project",
                                       source_sha=self.source, phase="after-upload", release_id="42",
                                       github_output=output)
+            self.write_notes(candidate, args.release_version)
             data = {"artifacts": self.expected, "channel": "beta"}
             with mock.patch.object(PUBLISH, "gh_rows", side_effect=[[self.release], assets] * 3) as rows, \
                     mock.patch.object(PUBLISH, "require_publication_source",
@@ -405,6 +411,29 @@ class TestDraftAssetValidation(unittest.TestCase):
                     PUBLISH.verify_release_assets(args, data, candidate)
                 gate.assert_not_called()
 
+    def test_complete_draft_with_stale_notes_must_reenter_uploader_and_recheck(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            candidate = Path(directory) / "candidate.json"
+            candidate.write_bytes(b"candidate")
+            version = self.tag.removeprefix("rust-v")
+            self.write_notes(candidate, version)
+            candidate_asset = {"name": candidate.name, "size": candidate.stat().st_size,
+                               "digest": "sha256:" + hashlib.sha256(b"candidate").hexdigest(), "state": "uploaded"}
+            args = argparse.Namespace(release_version=version, repository="example/project",
+                                      source_sha=self.source, phase="before-upload", release_id=None,
+                                      github_output=Path(directory) / "github-output")
+            data = {"artifacts": self.expected, "channel": "beta"}
+            stale_release = {**self.release, "body": self.notes_body.rstrip()}
+            assets = [*self.assets, candidate_asset]
+            with (mock.patch.object(PUBLISH, "gh_rows", side_effect=[[stale_release], assets] * 2),
+                  mock.patch.object(PUBLISH, "require_publication_source") as source_gate):
+                PUBLISH.verify_release_assets(args, data, candidate)
+                self.assertEqual(args.github_output.read_text(encoding="utf-8"), "prerelease=true\n")
+                args.phase, args.release_id = "after-upload", "42"
+                with self.assertRaisesRegex(RuntimeError, "body differs from the verified candidate notes"):
+                    PUBLISH.verify_release_assets(args, data, candidate)
+                source_gate.assert_called_once_with(args.repository, self.source)
+
     def test_only_highest_published_stable_version_selects_latest(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             candidate = Path(temp_dir) / "candidate.json"
@@ -425,6 +454,7 @@ class TestDraftAssetValidation(unittest.TestCase):
                 ("nightly", "1.2.11-nightly.20261211.g00123456", False),
             ):
                 with self.subTest(channel=channel, version=version):
+                    self.write_notes(candidate, version)
                     release = {**self.release, "tag_name": f"rust-v{version}", "prerelease": channel != "stable"}
                     args = argparse.Namespace(release_version=version, repository="example/project",
                                               source_sha=self.source, phase="after-upload", release_id="42",
@@ -449,6 +479,7 @@ class TestDraftAssetValidation(unittest.TestCase):
             candidate_asset = {"name": candidate.name, "size": candidate.stat().st_size,
                                "digest": "sha256:" + hashlib.sha256(b"candidate").hexdigest(), "state": "uploaded"}
             version = "1.2.3"
+            self.write_notes(candidate, version)
             release = {**self.release, "tag_name": f"rust-v{version}", "draft": False,
                        "prerelease": False, "target_commitish": "main"}
             args = argparse.Namespace(release_version=version, repository="example/project",
@@ -457,13 +488,14 @@ class TestDraftAssetValidation(unittest.TestCase):
             data = {"artifacts": self.expected, "channel": "stable"}
             assets = [*self.assets, candidate_asset]
             cases = (
-                (assets, self.source, None),
-                (assets[:-1], self.source, "complete verified candidate"),
-                (assets, "2" * 40, "tag differs from the verified candidate source"),
+                (release, assets, self.source, None),
+                (release, assets[:-1], self.source, "complete verified candidate"),
+                (release, assets, "2" * 40, "tag differs from the verified candidate source"),
+                ({**release, "body": "Stale notes"}, assets, self.source, "body differs from the verified candidate notes"),
             )
-            for uploaded, tag_sha, error in cases:
+            for existing, uploaded, tag_sha, error in cases:
                 with (self.subTest(error=error),
-                      mock.patch.object(PUBLISH, "gh_rows", side_effect=[[release], uploaded]),
+                      mock.patch.object(PUBLISH, "gh_rows", side_effect=[[existing], uploaded]),
                       mock.patch.object(PUBLISH, "require_publication_source") as source_gate,
                       mock.patch.object(PUBLISH.subprocess, "check_output", return_value=tag_sha + "\n") as tag_query):
                     if error:
@@ -584,6 +616,23 @@ class TestRegistryPublication(unittest.TestCase):
             "repository": self.repository, "version": self.version, "digests": self.digests,
             "client": self.client, **changes,
         })
+
+    def test_only_metadata_requests_use_a_local_timeout(self) -> None:
+        operations = (
+            ("image", "import", self.repository + ":test", str(self.archives["debian"])),
+            ("image", "copy", self.repository + "@" + self.digests["debian"], self.repository + ":test"),
+        )
+        with (mock.patch.object(PUBLISH.subprocess, "run") as transfer,
+              mock.patch.object(PUBLISH.subprocess, "check_output", side_effect=["test\n", self.digests["debian"] + "\n"]) as metadata):
+            for operation in operations:
+                self.assertEqual(PUBLISH.registry(*operation), "")
+            self.assertEqual(PUBLISH.registry("tag", "ls", self.repository), "test")
+            self.assertEqual(PUBLISH.registry("image", "digest", self.repository + ":test"), self.digests["debian"])
+        self.assertEqual(transfer.call_args_list, [mock.call(["regctl", *operation], check=True) for operation in operations])
+        self.assertEqual(metadata.call_args_list, [
+            mock.call(["regctl", "tag", "ls", self.repository], text=True, timeout=600),
+            mock.call(["regctl", "image", "digest", self.repository + ":test"], text=True, timeout=600),
+        ])
 
     def test_both_imports_and_default_alias_use_only_bound_digests(self) -> None:
         self.publish()
@@ -824,6 +873,22 @@ class TestReleaseDownloadGuidance(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, "missing its download"):
                     PUBLISH.release_download_guidance(data, {}, "candidate-manifest.json")
 
+    def test_stable_openbsd_arm64_deferral_is_disclosed_and_version_bound(self) -> None:
+        name = "emulebb-rust-v0.1.0-openbsd-x64.tgz"
+        data = self.inventory(())
+        data.update(releaseVersion="0.1.0", channel="stable", artifacts=[{"name": name}],
+                    nativeBsdPackages={
+                        "packages": {"openbsd-x64": {"asset": {"name": name}}},
+                        "deferred": {"openbsd-arm64": "native-build-hosted-runtime-limit"},
+                    })
+        rendered = PUBLISH.release_download_guidance(data, {}, "candidate-manifest.json")
+        self.assertIn("OpenBSD ARM64 is deferred for 0.1.0", rendered)
+        self.assertIn(name, rendered)
+        self.assertNotIn("openbsd-arm64.tgz", rendered)
+        for scope in ({"releaseVersion": "0.1.1"}, {"channel": "nightly"}):
+            with self.subTest(scope=scope), self.assertRaisesRegex(RuntimeError, "Unexpected native BSD"):
+                PUBLISH.release_download_guidance({**data, **scope}, {}, "candidate-manifest.json")
+
     def test_qualified_extra_packages_are_direct_release_downloads(self) -> None:
         suffixes = ("linux-x86_64.rpm", "linux-aarch64.rpm", "linux-x86_64-arch.pkg.tar.zst",
                     "linux-aarch64-alpine.apk", "macos-universal2.dmg", "linux-aarch64-openwrt.apk", "scoop.json")
@@ -975,6 +1040,26 @@ class TestReleaseDownloadGuidance(unittest.TestCase):
             )
             self.assertEqual((notes.read_bytes(), (root / "SHA256SUMS").read_bytes()), finalized)
             self.assertEqual(notes.read_text(encoding="utf-8").count("## Downloads\n"), 1)
+
+    def test_oversized_final_notes_leave_verified_inputs_intact(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            notes = root / f"RELEASE-{self.version}-NOTES.md"
+            original = "# Release\n\n## Profile compatibility\n\nUse a fresh test profile.\n"
+            notes.write_text(original, encoding="utf-8")
+            sums = root / "SHA256SUMS"
+            sums.write_bytes(b"verified checksums\n")
+            owner = mock.Mock()
+            owner.candidate_path.return_value = root / "candidate.json"
+            with mock.patch.object(PUBLISH, "release_download_guidance", return_value="x" * 125_000):
+                with self.assertRaisesRegex(RuntimeError, "release body limit of 125000"):
+                    PUBLISH._finalize_release_candidate(
+                        owner, release_dir=root, context=mock.Mock(version=self.version),
+                        archives_dir=root / "archives", archive_identity=object(), sealed_stable=False,
+                    )
+            self.assertEqual(notes.read_text(encoding="utf-8"), original)
+            self.assertEqual(sums.read_bytes(), b"verified checksums\n")
+            owner.write_candidate.assert_not_called()
 
     def test_summary_reports_included_and_omitted_optional_packages(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
@@ -1451,6 +1536,15 @@ class TestCandidateControl(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "dirty owner"):
                 PUBLISH.candidate_owner(args)
         load.assert_not_called()
+
+
+class ReleasePageBudgetTests(unittest.TestCase):
+    def test_downloads_can_take_an_otherwise_valid_body_past_github_limit(self) -> None:
+        notes = "# Release\n\n## Changes\n" + "x" * (PUBLISH.GITHUB_RELEASE_BODY_CHAR_LIMIT - 100)
+        self.assertLess(len(notes), PUBLISH.GITHUB_RELEASE_BODY_CHAR_LIMIT)
+        rendered = PUBLISH.render_release_page(notes, "## Downloads\n" + "x" * 200)
+        with self.assertRaisesRegex(RuntimeError, "exceeding GitHub's release body limit"):
+            PUBLISH.require_release_page_limit(rendered)
 
 
 if __name__ == "__main__":
