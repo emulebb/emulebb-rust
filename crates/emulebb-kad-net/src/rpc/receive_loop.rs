@@ -265,11 +265,13 @@ impl RpcManager {
                         }
 
                         if let Some(bucket) = inbound.tracker_bucket.filter(|_| !flood_exempt) {
-                            let decision =
-                                inner.tracker.lock().record_and_check(PacketTrackerKey {
+                            let decision = inner.tracker.lock().record_with_attribution(
+                                PacketTrackerKey {
                                     ip: from.ip(),
                                     bucket,
-                                });
+                                },
+                                receiver_verify_key_valid,
+                            );
                             inner
                                 .observability
                                 .lock()
