@@ -395,15 +395,27 @@ impl Ed2kTransport {
         .with_context(|| {
             format!("failed to pin eD2k egress to the bind interface for {bind_ip}")
         })?;
-        let mut stream = match tokio::time::timeout(timeout, socket.connect(peer_addr))
-            .await
-            .with_context(|| format!("timed out connecting to eD2k peer {peer_addr}"))?
-        {
-            Err(error) if error.kind() == io::ErrorKind::ConnectionRefused => {
-                return Err(error).context(PeerTcpConnectRefused(peer_addr));
-            }
-            result => result?,
-        };
+        #[cfg(feature = "packet-diagnostics")]
+        super::diag_event::emit_download_tcp_dial(flow, peer_addr, "started");
+        let dial = tokio::time::timeout(timeout, socket.connect(peer_addr)).await;
+        #[cfg(feature = "packet-diagnostics")]
+        super::diag_event::emit_download_tcp_dial(
+            flow,
+            peer_addr,
+            match &dial {
+                Ok(Ok(_)) => "connected",
+                Ok(Err(error)) if error.kind() == io::ErrorKind::ConnectionRefused => "refused",
+                Ok(Err(_)) => "failed",
+                Err(_) => "timed-out",
+            },
+        );
+        let mut stream =
+            match dial.with_context(|| format!("timed out connecting to eD2k peer {peer_addr}"))? {
+                Err(error) if error.kind() == io::ErrorKind::ConnectionRefused => {
+                    return Err(error).context(PeerTcpConnectRefused(peer_addr));
+                }
+                result => result?,
+            };
         stream
             .set_nodelay(true)
             .with_context(|| format!("failed to enable TCP_NODELAY for peer {peer_addr}"))?;

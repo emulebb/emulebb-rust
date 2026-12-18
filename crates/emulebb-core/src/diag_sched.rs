@@ -19,6 +19,40 @@ use serde_json::{Map, Value, json};
 
 const FAMILY: &str = "sched";
 
+#[cfg(feature = "packet-diagnostics")]
+pub(crate) fn kad_download_lookup(
+    token: emulebb_metadata::JobToken,
+    file_hash: Ed2kHash,
+    count: Option<usize>,
+) {
+    emulebb_diagnostics::emit_kad_overlap_fixture(FAMILY, "kad_download_lookup", || {
+        let body = match count {
+            Some(count) => {
+                json!({"generation": token.generation, "outcome": "completed", "sourceCount": count})
+            }
+            None => json!({"generation": token.generation, "outcome": "started"}),
+        };
+        (
+            json!({"downloadId": token.job_id.to_string(), "fileHash": file_hash.to_string()}),
+            body,
+        )
+    });
+}
+
+#[cfg(feature = "packet-diagnostics")]
+pub(crate) fn peer_lease(
+    token: emulebb_metadata::JobToken,
+    endpoint: (std::net::Ipv4Addr, u16),
+    outcome: &'static str,
+) {
+    emulebb_diagnostics::emit_kad_overlap_fixture(FAMILY, "peer_lease", || {
+        (
+            json!({"downloadId": token.job_id.to_string(), "peer": std::net::SocketAddr::from(endpoint)}),
+            json!({"generation": token.generation, "outcome": outcome}),
+        )
+    });
+}
+
 /// Observe an actual hello on the captured job session before delivery can
 /// retire its source children. Attribution is supplied by the existing writer.
 pub(crate) fn source_identity(

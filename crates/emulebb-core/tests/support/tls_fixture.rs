@@ -32,7 +32,10 @@ pub async fn serve(certificate: &[u8]) -> (SocketAddr, JoinHandle<Outcome>) {
 
 /// Serve a controlled response after the same verified TLS exchange.
 pub async fn serve_response(certificate: &[u8], response: Vec<u8>) -> (SocketAddr, JoinHandle<Outcome>) {
-    let config = rustls::ServerConfig::builder()
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let config = rustls::ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .expect("valid fixture TLS protocol versions")
         .with_no_client_auth()
         .with_single_cert(
             vec![CertificateDer::from(certificate.to_vec())],

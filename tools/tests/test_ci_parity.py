@@ -186,6 +186,7 @@ class CiParityTests(unittest.TestCase):
 
     def test_persistence_campaign_uses_hosted_runtime_ceiling_and_retains_evidence(self):
         workflow = yaml.safe_load((ROOT / ".github/workflows/persistence-qualification.yml").read_text(encoding="utf-8"))
+        self.assertNotIn("timeout-minutes", workflow["jobs"]["package"])
         campaign = workflow["jobs"]["campaign"]
         self.assertNotIn("timeout-minutes", campaign)
         self.assertFalse(campaign["strategy"]["fail-fast"])
@@ -193,3 +194,76 @@ class CiParityTests(unittest.TestCase):
         self.assertNotIn("timeout-minutes", run)
         upload = next(step for step in campaign["steps"] if step["name"] == "Retain campaign evidence")
         self.assertEqual(upload["if"], "always()")
+        for name in ("hosted-disk-admission.json", "image.log", "initialize.log", "runtime-inputs.log"):
+            self.assertIn(f"/reports/linux-containers/library/**/{name}", upload["with"]["path"])
+
+    def test_persistence_adaptive_only_is_an_explicit_direct_dispatch(self):
+        workflow = yaml.safe_load((ROOT / ".github/workflows/persistence-qualification.yml").read_text(encoding="utf-8"))
+        dispatch = workflow[True]["workflow_dispatch"]["inputs"]
+        self.assertEqual(dispatch["adaptive_only"]["type"], "boolean")
+        self.assertFalse(dispatch["adaptive_only"]["default"])
+        self.assertNotIn("adaptive_only", workflow[True]["workflow_call"]["inputs"])
+        campaign = workflow["jobs"]["campaign"]
+        self.assertEqual(
+            campaign["strategy"]["matrix"]["policy"],
+            "${{ fromJSON(github.event_name == 'workflow_dispatch' && inputs.adaptive_only"
+            " && '[\"adaptive\"]' || '[\"fixed\",\"adaptive\"]') }}",
+        )
+
+    def test_persistence_can_share_one_producer_across_both_capacities(self):
+        workflow = yaml.safe_load((ROOT / ".github/workflows/persistence-qualification.yml").read_text(encoding="utf-8"))
+        sizes = workflow[True]["workflow_dispatch"]["inputs"]["library_files"]
+        self.assertEqual(sizes["options"], ["50000", "100000", "both", "arm64-256"])
+        self.assertEqual(sizes["default"], "50000")
+        producer = workflow["jobs"]["package"]
+        self.assertNotIn("strategy", producer)
+        self.assertIn('"$LIBRARY_FILES" = both', producer["steps"][0]["run"])
+        campaign = workflow["jobs"]["campaign"]
+        self.assertEqual(campaign["needs"], "package")
+        self.assertEqual(campaign["env"]["LIBRARY_FILES"], "${{ matrix.library_files }}")
+        self.assertEqual(
+            campaign["strategy"]["matrix"]["library_files"],
+            "${{ fromJSON(inputs.library_files == 'both' && '[\"50000\",\"100000\"]'"
+            " || inputs.library_files == '100000' && '[\"100000\"]' || '[\"50000\"]') }}",
+        )
+
+    def test_arm64_regression_runs_on_the_native_package_worker(self):
+        workflow = yaml.safe_load((ROOT / ".github/workflows/persistence-qualification.yml").read_text(encoding="utf-8"))
+        package = workflow["jobs"]["package"]
+        self.assertIn("'arm64-256' && 'ubuntu-24.04-arm'", package["runs-on"])
+        self.assertIn('test "$RUNNER_ARCH" = ARM64', package["steps"][0]["run"])
+        self.assertIn('test "$GITHUB_EVENT_NAME" = workflow_dispatch', package["steps"][0]["run"])
+        steps = {step["name"]: step for step in package["steps"]}
+        build = steps["Build exact GNU ARM64 package for regression"]
+        self.assertEqual(build["env"]["RELEASE_CHANNEL"], "development")
+        self.assertIn('--libc gnu --architecture arm64 --release-version "$version"', build["run"])
+        self.assertIn('sbom="${archive%.tar.zst}.sbom.spdx.json"', build["run"])
+        run = steps["Measure the native ARM64 256 MiB workload and low-disk recovery"]
+        self.assertIn("!inputs.package_only", run["if"])
+        self.assertIn('--archive "$ARM64_ARCHIVE" --resource-profile regression-256', run["run"])
+        self.assertIn("inputs.library_files != 'arm64-256'", workflow["jobs"]["campaign"]["if"])
+
+    def test_fuzz_source_override_only_qualifies_the_exact_compile_input(self):
+        workflow = yaml.safe_load((ROOT / ".github/workflows/fuzz.yml").read_text(encoding="utf-8"))
+        self.assertEqual(workflow[True]["workflow_dispatch"]["inputs"]["source_sha"]["type"], "string")
+        steps = {step["name"]: step for step in workflow["jobs"]["parser-fuzz"]["steps"]}
+        guard = steps["Admit exact Rust source"]["run"]
+        self.assertIn('test "$GITHUB_EVENT_NAME" = workflow_dispatch', guard)
+        self.assertIn('test "$COMPILE_ONLY" = true', guard)
+        self.assertIn('[[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]', guard)
+        checkout = steps["Checkout emulebb-rust"]["with"]
+        self.assertEqual(checkout["ref"], "${{ steps.source.outputs.sha }}")
+        self.assertFalse(checkout["persist-credentials"])
+        self.assertEqual(steps["Run bounded parser fuzz targets"]["if"], "${{ !inputs.compile_only }}")
+
+    def test_persistence_verifies_provider_checkouts_before_expensive_work(self):
+        workflow = yaml.safe_load((ROOT / ".github/workflows/persistence-qualification.yml").read_text(encoding="utf-8"))
+        for name, guard, subsequent in (
+            ("package", "Verify producer checkouts before provisioning tools", "Set up Python"),
+            ("campaign", "Verify campaign checkouts before downloading the archive", "Fetch the exact producer archive"),
+        ):
+            steps = {step["name"]: step for step in workflow["jobs"][name]["steps"]}
+            self.assertLess(list(steps).index(guard), list(steps).index(subsequent))
+            for repo, pin in (("emulebb-rust", "GITHUB_SHA"), ("emulebb-build", "BUILDER_REF"),
+                              ("emulebb-tooling", "TOOLING_REF")):
+                self.assertIn(f'test "$(git -C repos/{repo} rev-parse HEAD)" = "${pin}"', steps[guard]["run"])
