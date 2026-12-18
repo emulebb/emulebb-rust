@@ -1,10 +1,13 @@
 //! Retained structural hash deltas with content publication in the same unit.
+use super::publication::{ContentPublication, Md4PublicationDeferred, PublicationGuards};
 use super::*;
 use crate::ed2k_transfer as transfer;
+use emulebb_kad_proto::Ed2kHash;
 use emulebb_metadata::{JobId, JobToken};
 use std::sync::atomic::Ordering;
 
 const HASH_WORKSPACE: usize = PUBLICATION_WORKSPACE + 512 * 1024;
+const PARKED_WORKSPACE: usize = 128 * 1024;
 impl LocalMutationRegistry {
     fn submit_md4_hashes(
         &self,
@@ -30,14 +33,17 @@ impl LocalMutationRegistry {
         let cache = Arc::clone(&runtime.manifest_cache);
         let failed = Arc::clone(&runtime.share_publication_failed);
         let dirty = Arc::clone(&runtime.category_root_dirty);
-        let publication = super::publication::ContentPublication::new(runtime);
+        let publication = ContentPublication::new(runtime);
         let (sender, receipt) = oneshot::channel();
         #[cfg(test)]
         let publication_gate = state.publication_gate.take();
-        Self::spawn_unit_reply(&mut state, lease, sender, move |lease| {
-            let _guard = guard;
-            let mut committed = false;
-            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        #[cfg(test)]
+        let root_parked = state.md4_root_parked.take();
+        state.tasks.spawn(async move {
+            let worker = tokio::task::spawn_blocking(move || {
+                let mut lease = lease;
+                let mut committed = false;
+                let result = (|| {
                 let job = metadata
                     .download_job(token.job_id)?
                     .ok_or_else(|| anyhow!("missing MD4 callback job"))?;
@@ -82,33 +88,130 @@ impl LocalMutationRegistry {
                 // replacement is the selected job's cache, not a second DTO.
                 drop(hashes);
                 drop(job);
-                publication.publish(
+                let result = publication.publish_md4(
                     hash,
-                    lease,
-                    super::publication::PublicationGuards {
+                    &mut lease,
+                    PublicationGuards {
                         content: _content,
                         stripe: _stripe,
-                        job: Some((token, _guard)),
+                        job: Some((token, guard)),
                     },
-                )?;
-                Ok(())
-            }));
-            let (result, outcome) = match result {
-                Ok(Ok(())) => (Ok(()), 0),
-                Ok(Err(error)) if committed => {
-                    tracing::error!(%error,"MD4 activation committed but publication failed");
-                    (Err(LocalMutationError::Committed.into()), 1)
+                );
+                Ok((hash, result))
+                })();
+                (publication, lease, committed, result)
+            });
+            let (result, outcome) = match worker.await {
+                Ok((publication, lease, committed, result)) => {
+                    let result = match result {
+                        Ok((hash, result)) => finish_md4_publication(
+                            publication, lease, token, hash, result,
+                            #[cfg(test)]
+                            root_parked,
+                        ).await,
+                        Err(error) => Err(error),
+                    };
+                    match result {
+                        Err(error) if committed => {
+                            tracing::error!(%error, "MD4 activation committed but publication failed");
+                            (Err(LocalMutationError::Committed.into()), 1)
+                        }
+                        result => (result, 0),
+                    }
                 }
-                Ok(Err(error)) => (Err(error), 0),
                 Err(_) => (Err(LocalMutationError::Unknown.into()), 2),
             };
             if outcome != 0 {
                 failed.store(true, Ordering::Release);
                 dirty.store(true, Ordering::Release);
             }
-            (result, outcome)
+            let _ = sender.send(result);
+            outcome
         });
         Ok(receipt)
+    }
+}
+
+async fn finish_md4_publication(
+    mut publication: ContentPublication,
+    mut lease: CapacityLease,
+    token: JobToken,
+    hash: Ed2kHash,
+    mut result: Result<Option<u64>>,
+    #[cfg(test)] mut root_parked: Option<oneshot::Sender<()>>,
+) -> Result<()> {
+    let mut overlap = None;
+    let mut contention_retries = 0;
+    loop {
+        match result {
+            Ok(published) => {
+                if let (Some(overlap_root_epoch), Some(published_root_epoch)) = (overlap, published)
+                {
+                    tracing::info!(
+                        event = "md4_activation_publication_completed",
+                        job_id = token.job_id.get(),
+                        generation = token.generation,
+                        file_hash = %hash,
+                        overlap_root_epoch,
+                        published_root_epoch,
+                        "MD4 activation publication completed after root overlap"
+                    );
+                }
+                return Ok(());
+            }
+            Err(error) => {
+                let Some(deferred) = error.downcast_ref() else {
+                    return Err(error);
+                };
+                match *deferred {
+                    Md4PublicationDeferred::RootInProgress(root_epoch) => {
+                        if overlap.is_none() {
+                            overlap = Some(root_epoch);
+                            tracing::info!(
+                                event = "md4_activation_catalog_overlap",
+                                job_id = token.job_id.get(),
+                                generation = token.generation,
+                                file_hash = %hash,
+                                root_epoch,
+                                "MD4 activation waiting for catalog root publication"
+                            );
+                        }
+                    }
+                    Md4PublicationDeferred::Contended => {
+                        contention_retries += 1;
+                        ensure!(
+                            contention_retries < 100,
+                            "content publication could not stabilize"
+                        );
+                    }
+                }
+            }
+        }
+        // WHY: SQLite already owns the MD4 identity. A root writer may take
+        // seconds to settle and must progress without our job/content locks,
+        // filesystem allowance or blocking-pool thread. Retry projection only.
+        lease.park_publication(PARKED_WORKSPACE)?;
+        #[cfg(test)]
+        if let Some(parked) = root_parked.take() {
+            let _ = parked.send(());
+        }
+        let locks = loop {
+            publication.wait_for_root_publication().await;
+            let locks = publication.lock_md4_publication(hash, token).await;
+            if lease.try_resume_publication(PUBLICATION_WORKSPACE)? {
+                break locks;
+            }
+            drop(locks);
+            lease
+                .wait_for_publication_capacity(PUBLICATION_WORKSPACE)
+                .await?;
+        };
+        (publication, lease, result) = tokio::task::spawn_blocking(move || {
+            let result = publication.resume_md4(hash, token, &mut lease, locks);
+            (publication, lease, result)
+        })
+        .await
+        .map_err(|_| LocalMutationError::Unknown)?;
     }
 }
 impl transfer::Ed2kTransferRuntime {
@@ -151,6 +254,245 @@ impl transfer::Ed2kTransferRuntime {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use md4::{Digest, Md4};
+    use std::time::Duration;
+
+    #[test]
+    fn md4_overlap_releases_publication_resources_and_resumes_the_same_job() {
+        // The root transaction needs the only available blocking thread.
+        // Polling an odd epoch in the original worker would block it.
+        tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(assert_md4_overlap_recovers());
+    }
+
+    async fn assert_md4_overlap_recovers() {
+        let profile = crate::paths::unique_test_dir("job-md4-root-overlap");
+        let runtime = Arc::new(transfer::Ed2kTransferRuntime::load_or_create(&profile).unwrap());
+        let database = rusqlite::Connection::open(profile.join("metadata.sqlite")).unwrap();
+        database
+            .execute_batch(
+                "CREATE TABLE md4_test_activations (job_id INTEGER NOT NULL);
+             CREATE TRIGGER md4_test_commit AFTER UPDATE OF md4_hashset_acquired ON download_jobs
+             WHEN NEW.md4_hashset_acquired=1
+             BEGIN INSERT INTO md4_test_activations VALUES (NEW.id); END;",
+            )
+            .unwrap();
+        let body = b"verified after the same download resumes";
+        let hash = Ed2kHash::from_bytes(Md4::digest(body).into());
+        let job = transfer::test_support::admit_download_job(
+            &runtime,
+            hash,
+            "md4-overlap.bin".into(),
+            body.len() as u64,
+        );
+        drop(runtime.ensure_job(&job).await.unwrap());
+        let token = job.token;
+        let root = profile.join("library");
+        std::fs::create_dir(&root).unwrap();
+        runtime
+            .metadata
+            .clone()
+            .replace_shared_directory_roots(&[emulebb_metadata::MetadataSharedDirectoryRoot {
+                path: root.clone(),
+                watch_enabled: false,
+                monitor_owned: false,
+                shareable: true,
+                accessible: true,
+            }])
+            .unwrap();
+        let (reached, committed) = oneshot::channel();
+        let (release, resume) = std::sync::mpsc::channel();
+        runtime
+            .local_mutations
+            .install_publication_gate(reached, resume);
+        let (parked, waiting) = oneshot::channel();
+        runtime
+            .local_mutations
+            .state
+            .lock()
+            .unwrap()
+            .md4_root_parked = Some(parked);
+        let caller = {
+            let runtime = Arc::clone(&runtime);
+            tokio::spawn(async move {
+                runtime
+                    .store_md4_hashset(token, Vec::new())
+                    .await
+                    .map(|manifest| manifest.md4_hashset_acquired)
+            })
+        };
+        tokio::time::timeout(Duration::from_secs(5), committed)
+            .await
+            .unwrap()
+            .unwrap();
+        let root_change = runtime.begin_category_root_mutation().await.unwrap();
+        assert!(
+            runtime
+                .metadata
+                .download_job_manifest(token.job_id)
+                .unwrap()
+                .unwrap()
+                .md4_hashset_acquired
+        );
+        release.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), waiting)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!caller.is_finished());
+        let job_guard = transfer::store::scoped_lock(&runtime.manifest_locks, token.job_id)
+            .try_lock_owned()
+            .expect("parked publisher must release its job guard");
+        let content_guard = transfer::store::scoped_lock(&runtime.content_locks, hash.to_string())
+            .try_lock_owned()
+            .expect("parked publisher must release its content guard");
+        assert!(
+            runtime
+                .share_eligibility
+                .stripe_snapshot(&[hash.0])
+                .is_some()
+        );
+        drop((job_guard, content_guard));
+
+        let capacity = Arc::clone(&runtime.local_mutations.state.lock().unwrap().capacity);
+        assert_eq!(capacity.usage().bytes, PARKED_WORKSPACE);
+        let bytes = capacity.limits.transient_bytes() - PARKED_WORKSPACE;
+        let pressure = capacity.reserve(bytes, false, false).unwrap();
+        let capacity_waiting = capacity.phase_wait_signal();
+        let metadata = runtime.metadata.clone();
+        let root_commit = tokio::task::spawn_blocking(move || {
+            assert!(metadata.set_shared_root_accessible(&root, false).unwrap());
+            drop(root_change);
+        });
+        tokio::time::timeout(Duration::from_secs(5), root_commit)
+            .await
+            .unwrap()
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), capacity_waiting)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            !caller.is_finished(),
+            "publication must wait for scratch admission"
+        );
+        let contender = transfer::store::scoped_lock(&runtime.manifest_locks, token.job_id)
+            .try_lock_owned()
+            .expect("a capacity wait must leave the job unlocked");
+        drop(pressure);
+        tokio::task::yield_now().await;
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            tokio::task::spawn_blocking(move || drop(contender)),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_secs(5), caller)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap()
+        );
+        let count: i64 = database
+            .query_row(
+                "SELECT count(*) FROM md4_test_activations WHERE job_id=?1",
+                [token.job_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 1);
+        database
+            .execute_batch("DROP TRIGGER md4_test_commit; DROP TABLE md4_test_activations;")
+            .unwrap();
+        assert!(!runtime.share_publication_failed.load(Ordering::Acquire));
+        runtime
+            .store_piece_data_unfinalized(token, 0, body)
+            .await
+            .unwrap();
+        runtime.drain_local_mutations().await.unwrap();
+        drop(runtime);
+        drop(database);
+
+        let restarted = transfer::Ed2kTransferRuntime::load_or_create(&profile).unwrap();
+        let manifest = restarted.manifest(token).await.unwrap();
+        assert_eq!(manifest.token, token);
+        assert!(manifest.md4_hashset_acquired);
+        assert_eq!(manifest.pieces[0].bytes_written, body.len() as u64);
+        drop(manifest);
+        drop(restarted);
+        std::fs::remove_dir_all(profile).unwrap();
+    }
+
+    #[tokio::test]
+    async fn md4_waiter_wakes_after_abandoned_root_without_publishing_a_superseded_job() {
+        let profile = crate::paths::unique_test_dir("job-md4-abandoned-root");
+        let runtime = Arc::new(transfer::Ed2kTransferRuntime::load_or_create(&profile).unwrap());
+        let hash = Ed2kHash::from_bytes([0x62; 16]);
+        let job = transfer::test_support::admit_download_job(
+            &runtime,
+            hash,
+            "superseded-md4.bin".into(),
+            16,
+        );
+        drop(runtime.ensure_job(&job).await.unwrap());
+        let token = job.token;
+        let (reached, committed) = oneshot::channel();
+        let (release, resume) = std::sync::mpsc::channel();
+        runtime
+            .local_mutations
+            .install_publication_gate(reached, resume);
+        let (parked, waiting) = oneshot::channel();
+        runtime
+            .local_mutations
+            .state
+            .lock()
+            .unwrap()
+            .md4_root_parked = Some(parked);
+        let caller = {
+            let runtime = Arc::clone(&runtime);
+            tokio::spawn(async move { runtime.activate_md4_hashes(token, Vec::new()).await })
+        };
+        tokio::time::timeout(Duration::from_secs(5), committed)
+            .await
+            .unwrap()
+            .unwrap();
+        let root_change = runtime.begin_category_root_mutation().await.unwrap();
+        release.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), waiting)
+            .await
+            .unwrap()
+            .unwrap();
+        let catalog_generation = runtime.shared_catalog_generation.load(Ordering::Acquire);
+        assert!(runtime.metadata.stop_download_job(token).unwrap());
+        drop(root_change);
+        tokio::time::timeout(Duration::from_secs(5), caller)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let stopped = runtime
+            .metadata
+            .download_job(token.job_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(stopped.token.generation, token.generation + 1);
+        assert_eq!(stopped.intent, emulebb_metadata::DownloadIntent::Stopped);
+        assert_eq!(
+            runtime.shared_catalog_generation.load(Ordering::Acquire),
+            catalog_generation
+        );
+        assert!(!runtime.share_publication_failed.load(Ordering::Acquire));
+        runtime.drain_local_mutations().await.unwrap();
+        drop(runtime);
+        std::fs::remove_dir_all(profile).unwrap();
+    }
+
     #[tokio::test]
     async fn md4_activation_caller_and_first_drain_cancel_after_sql_keep_publication_owned() {
         let root = crate::paths::unique_test_dir("job-md4-cancel");

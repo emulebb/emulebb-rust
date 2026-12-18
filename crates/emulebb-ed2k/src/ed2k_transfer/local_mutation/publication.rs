@@ -11,6 +11,34 @@ type PayloadProof = (
     emulebb_metadata::MetadataDownloadPayload,
     Option<super::job_payload::PhysicalProof>,
 );
+type JobGuard = transfer::store::ScopedLockGuard<emulebb_metadata::JobId>;
+type ContentGuard = transfer::store::ScopedLockGuard<String>;
+
+#[derive(Debug)]
+pub(super) enum Md4PublicationDeferred {
+    RootInProgress(u64),
+    Contended,
+}
+
+impl std::fmt::Display for Md4PublicationDeferred {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::RootInProgress(epoch) => write!(
+                formatter,
+                "catalog root publication at epoch {epoch} is still in progress"
+            ),
+            Self::Contended => formatter.write_str("MD4 catalog projection changed"),
+        }
+    }
+}
+
+impl std::error::Error for Md4PublicationDeferred {}
+
+pub(super) struct Md4PublicationLocks {
+    job: JobGuard,
+    content: ContentGuard,
+}
+
 pub(super) struct PublicationGuards {
     pub content: transfer::store::ScopedLockGuard<String>,
     pub stripe: transfer::SharedFileMutation,
@@ -26,6 +54,7 @@ pub(super) struct ContentPublication {
     cache: Arc<tokio::sync::Mutex<transfer::resident_table::ResidentCache>>,
     catalog: transfer::Ed2kSharedCatalog,
     epoch: Arc<AtomicU64>,
+    root_ready: Arc<tokio::sync::Notify>,
     generation: Arc<AtomicU64>,
     hashes: Arc<std::sync::Mutex<transfer::ServableSharedHashCache>>,
     demand: Arc<AtomicU64>,
@@ -55,6 +84,7 @@ impl ContentPublication {
             cache: Arc::clone(&runtime.manifest_cache),
             catalog: Arc::clone(&runtime.shared_catalog),
             epoch: Arc::clone(&runtime.category_root_epoch),
+            root_ready: Arc::clone(&runtime.category_root_epoch_ready),
             generation: Arc::clone(&runtime.shared_catalog_generation),
             hashes: Arc::clone(&runtime.servable_shared_hash_cache),
             demand: Arc::clone(&runtime.shared_publish_demand_revision),
@@ -235,7 +265,95 @@ impl ContentPublication {
         hash: emulebb_kad_proto::Ed2kHash,
         lease: &mut CapacityLease,
         guards: PublicationGuards,
-    ) -> Result<Option<transfer::store::ScopedLockGuard<emulebb_metadata::JobId>>> {
+    ) -> Result<Option<JobGuard>> {
+        self.publish_inner(hash, lease, guards, false)
+            .map(|(guard, _)| guard)
+    }
+
+    pub(super) fn publish_md4(
+        &self,
+        hash: emulebb_kad_proto::Ed2kHash,
+        lease: &mut CapacityLease,
+        guards: PublicationGuards,
+    ) -> Result<Option<u64>> {
+        self.publish_inner(hash, lease, guards, true)
+            .map(|(_, epoch)| epoch)
+    }
+
+    pub(super) fn wait_for_root_publication(&self) -> impl Future<Output = ()> + use<> {
+        let epoch = Arc::clone(&self.epoch);
+        let ready = Arc::clone(&self.root_ready);
+        async move {
+            transfer::shared_catalog::wait_for_stable_root_epoch(&epoch, &ready).await;
+        }
+    }
+
+    pub(super) fn lock_md4_publication(
+        &self,
+        hash: emulebb_kad_proto::Ed2kHash,
+        token: emulebb_metadata::JobToken,
+    ) -> impl Future<Output = Md4PublicationLocks> + use<> {
+        let jobs = Arc::clone(&self.job_locks);
+        let contents = Arc::clone(&self.locks);
+        async move {
+            let text = hash.to_string();
+            loop {
+                let job = transfer::store::scoped_lock(&jobs, token.job_id)
+                    .lock_owned()
+                    .await;
+                if let Some(content) =
+                    transfer::store::scoped_lock(&contents, text.clone()).try_lock_owned()
+                {
+                    return Md4PublicationLocks { job, content };
+                }
+                drop(job);
+                drop(
+                    transfer::store::scoped_lock(&contents, text.clone())
+                        .lock_owned()
+                        .await,
+                );
+            }
+        }
+    }
+
+    pub(super) fn resume_md4(
+        &self,
+        hash: emulebb_kad_proto::Ed2kHash,
+        token: emulebb_metadata::JobToken,
+        lease: &mut CapacityLease,
+        locks: Md4PublicationLocks,
+    ) -> Result<Option<u64>> {
+        // A command may have retired or replaced this execution while parked.
+        // Its own publisher owns that newer projection.
+        if !self.md4_token_is_current(token)? {
+            return Ok(None);
+        }
+        let stripe = self.eligibility.begin_mutation(&[hash.0])?;
+        self.publish_md4(
+            hash,
+            lease,
+            PublicationGuards {
+                content: locks.content,
+                stripe,
+                job: Some((token, locks.job)),
+            },
+        )
+    }
+
+    fn md4_token_is_current(&self, token: emulebb_metadata::JobToken) -> Result<bool> {
+        Ok(self
+            .metadata
+            .download_job(token.job_id)?
+            .is_some_and(|row| row.token == token))
+    }
+
+    fn publish_inner(
+        &self,
+        hash: emulebb_kad_proto::Ed2kHash,
+        lease: &mut CapacityLease,
+        guards: PublicationGuards,
+        defer_md4: bool,
+    ) -> Result<(Option<JobGuard>, Option<u64>)> {
         let PublicationGuards {
             content,
             stripe,
@@ -263,6 +381,9 @@ impl ContentPublication {
             };
             let mut cut = self.epoch.load(Ordering::Acquire);
             if !cut.is_multiple_of(2) {
+                if defer_md4 {
+                    return Err(Md4PublicationDeferred::RootInProgress(cut).into());
+                }
                 drop(stripe);
                 drop(content);
                 std::thread::sleep(std::time::Duration::from_millis(5));
@@ -287,21 +408,36 @@ impl ContentPublication {
                             transfer::store::scoped_lock(&self.job_locks, token.job_id)
                                 .try_lock_owned()
                         else {
+                            if defer_md4 {
+                                return Err(Md4PublicationDeferred::Contended.into());
+                            }
                             continue;
                         };
+                        if defer_md4 && !self.md4_token_is_current(token)? {
+                            return Ok((None, None));
+                        }
                         job_guard = Some(guard);
                     }
                     let Some(content) =
                         transfer::store::scoped_lock(&self.locks, text.clone()).try_lock_owned()
                     else {
+                        if defer_md4 {
+                            return Err(Md4PublicationDeferred::Contended.into());
+                        }
                         continue;
                     };
                     let stripe = self.eligibility.begin_mutation(&[hash.0])?;
                     cut = self.epoch.load(Ordering::Acquire);
                     if !cut.is_multiple_of(2) {
+                        if defer_md4 {
+                            return Err(Md4PublicationDeferred::RootInProgress(cut).into());
+                        }
                         continue;
                     }
                     let Selection::Ready(next) = self.select(&text, prepared)? else {
+                        if defer_md4 {
+                            return Err(Md4PublicationDeferred::Contended.into());
+                        }
                         continue;
                     };
                     (next.map(|entry| *entry), content, stripe)
@@ -312,7 +448,15 @@ impl ContentPublication {
             drop(content);
             if published {
                 self.notify();
-                return Ok(job_guard);
+                return Ok((job_guard, Some(cut)));
+            }
+            if defer_md4 {
+                let current = self.epoch.load(Ordering::Acquire);
+                return Err(if current.is_multiple_of(2) {
+                    Md4PublicationDeferred::Contended.into()
+                } else {
+                    Md4PublicationDeferred::RootInProgress(current).into()
+                });
             }
         }
         Err(anyhow!("content publication could not stabilize"))
