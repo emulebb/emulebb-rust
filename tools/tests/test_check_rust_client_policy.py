@@ -324,7 +324,7 @@ class TestRequiredCiGates(unittest.TestCase):
         import yaml
         path = CHECKER.ROOT / ".github/workflows/ci.yml"
         preflight_path = CHECKER.ROOT / ".github/workflows/ci-preflight.yml"
-        for fault in ("missing-needs", "always-fanout", "waived-check", "conditional-check", "missing-aggregate",
+        for fault in ("missing-needs", "always-fanout", "waived-check", "conditional-check", "late-lock", "missing-aggregate",
                       "wrong-pin", "dynamic-pin", "caller-input", "missing-optional-edge", "draft-protected-name"):
             with self.subTest(fault=fault):
                 ci = yaml.safe_load(path.read_text(encoding="utf-8"))
@@ -341,6 +341,13 @@ class TestRequiredCiGates(unittest.TestCase):
                                   if step.get("run") == "python tools/rust_quality_gate.py clippy")
                     clippy["continue-on-error" if fault == "waived-check" else "if"] = True
                     expected = "must not waive" if fault == "waived-check" else "unconditional source fences"
+                elif fault == "late-lock":
+                    steps = preflight["jobs"]["preflight"]["steps"]
+                    lock = next(step for step in steps if step["name"] == "Verify locked workspace resolution before WebUI setup")
+                    steps.remove(lock)
+                    node = next(index for index, step in enumerate(steps) if step["name"] == "Set up Node.js")
+                    steps.insert(node + 1, lock)
+                    expected = "locked workspace before Node setup"
                 elif fault == "missing-aggregate":
                     jobs["required-ci"]["steps"][0]["env"]["PREFLIGHT_RESULT"] = "success"
                     expected = "actual preflight result"

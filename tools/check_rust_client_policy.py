@@ -818,15 +818,21 @@ def check_required_ci_gates(
     if preflight.get("continue-on-error") or any(step.get("continue-on-error") for step in steps):
         errors.append("preflight must not waive failed checks")
     source_check = "python tools/ci_environment.py --scope quality --require-native-inputs"
+    lock_check = "cargo metadata --locked --format-version 1 --filter-platform x86_64-unknown-linux-gnu > /dev/null"
     commands = [step.get("run") for step in steps if step.get("if") is None]
     checks = ("python tools/check_rust_client_policy.py",
               "python -B tools/check_rest_contract.py check --harness .ci/emulebb-build-tests --tooling .ci/emulebb-tooling",
+              lock_check,
               source_check, "python tools/test_webui.py --typecheck-only", "python tools/rust_quality_gate.py clippy",
               source_check)
     selected = [command for command in commands if command in checks]
     if selected != list(checks):
-        errors.append("preflight must retain unconditional source fences, pinned REST validation, "
+        errors.append("preflight must retain unconditional source fences, pinned REST validation, locked workspace resolution, "
                       "locked WebUI typecheck and workspace Clippy")
+    node_setup = next((index for index, step in enumerate(steps)
+                       if step.get("uses", "").startswith("actions/setup-node@")), len(steps))
+    if not any(step.get("run") == lock_check for step in steps[:node_setup]):
+        errors.append("preflight must check the locked workspace before Node setup")
     aggregate_steps = jobs.get("required-ci", {}).get("steps", [])
     aggregate = aggregate_steps[0] if aggregate_steps else {}
     if aggregate.get("env", {}).get("PREFLIGHT_RESULT") != "${{ needs.preflight.result }}":
