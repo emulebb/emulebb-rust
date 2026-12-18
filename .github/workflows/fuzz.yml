@@ -4,10 +4,15 @@ on:
   schedule:
     - cron: "23 3 * * 3"
   workflow_dispatch:
+    inputs:
+      compile_only:
+        description: Check the standalone fuzz lockfile and compile all parser targets
+        type: boolean
+        default: false
 
 concurrency:
-  group: parser-fuzz-${{ github.ref }}
-  cancel-in-progress: true
+  group: parser-fuzz-${{ github.ref }}-${{ inputs.compile_only && 'compile' || 'campaign' }}
+  cancel-in-progress: false
 
 permissions:
   contents: read
@@ -44,13 +49,26 @@ jobs:
           path: .ci/emulebb-libpcpnatpmp
 
       - name: Install pinned fuzz toolchain
+        run: rustup toolchain install "$FUZZ_TOOLCHAIN" --profile minimal --no-self-update
+
+      - name: Check the standalone fuzz workspace
+        if: inputs.compile_only
         shell: bash
+        env:
+          CARGO_TARGET_DIR: ${{ runner.temp }}/emulebb-rust-out/builds/rust/fuzz-target
+          FUZZ_OUTPUT: ${{ runner.temp }}/emulebb-rust-out/fuzz
         run: |
-          set -euo pipefail
-          rustup toolchain install "$FUZZ_TOOLCHAIN" --profile minimal --no-self-update
-          cargo +"$FUZZ_TOOLCHAIN" install cargo-fuzz --version 0.13.2 --locked
+          mkdir -p "$FUZZ_OUTPUT/reports"
+          cargo +"$FUZZ_TOOLCHAIN" check --manifest-path fuzz/Cargo.toml --locked --bins \
+            2>&1 | tee "$FUZZ_OUTPUT/reports/compile.log"
+
+      - name: Install pinned cargo-fuzz
+        if: ${{ !inputs.compile_only }}
+        shell: bash
+        run: cargo +"$FUZZ_TOOLCHAIN" install cargo-fuzz --version 0.13.2 --locked
 
       - name: Run bounded parser fuzz targets
+        if: ${{ !inputs.compile_only }}
         shell: bash
         env:
           CARGO_TARGET_DIR: ${{ runner.temp }}/emulebb-rust-out/builds/rust/fuzz-target
