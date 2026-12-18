@@ -326,10 +326,6 @@ pub async fn search_keyword_udp_servers(
 /// server connection pool exists. The function prefers the currently connected
 /// background server when one is available, caps how many configured servers it
 /// will probe, and returns the first non-empty result page it receives.
-#[expect(
-    clippy::cognitive_complexity,
-    reason = "linear protocol orchestration flow"
-)]
 pub async fn search_keyword_servers(
     options: Ed2kKeywordSearchOptions<'_>,
 ) -> Result<Vec<Ed2kSearchFile>> {
