@@ -9,10 +9,10 @@ on:
       lane:
         description: Optional platforms to check
         type: choice
-        options: [full, android]
+        options: [full, android, macos-shutdown]
         default: full
       expected_source_sha:
-        description: Exact pushed Rust SHA, required for the Android-only lane
+        description: Exact pushed Rust SHA, required for Android-only and macOS shutdown
         type: string
 
 concurrency:
@@ -36,6 +36,7 @@ env:
 jobs:
   change-scope:
     name: Trusted change scope + documentation validation
+    if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.lane == 'macos-shutdown') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
@@ -126,6 +127,7 @@ jobs:
 
   single-active-pr:
     name: Optional platform PR coordination
+    if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.lane == 'macos-shutdown') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
@@ -347,6 +349,119 @@ jobs:
           if-no-files-found: warn
           retention-days: 14
 
+  macos-shutdown:
+    name: Standalone shutdown (macOS ARM64)
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.lane == 'macos-shutdown' }}
+    runs-on: macos-15
+    timeout-minutes: 360
+    env:
+      EXPECTED_SOURCE_SHA: ${{ inputs.expected_source_sha }}
+      EMULEBB_WORKSPACE_ROOT: ${{ github.workspace }}
+      EMULEBB_SOURCE_REVISION: ${{ github.sha }}
+      MINIUPNP_ROOT: ${{ github.workspace }}/.ci/emulebb-miniupnp
+      PCPNATPMP_ROOT: ${{ github.workspace }}/.ci/emulebb-libpcpnatpmp
+      SHUTDOWN_HARNESS_REF: fd3532c3aa559e6c45aa2cdbd20dc6fd40aa795d
+      SHUTDOWN_TOOLING_REF: 0c7105e07fb2c84a38ebf720761d377b2c848c20
+      SHUTDOWN_CONTRACT_SHA256: 30e5a7df9639d2d9749ff4b9ed67fd47485d873b89ead32cb9d59cd5b1b01d5d
+    steps:
+      - name: Verify the requested immutable ARM64 candidate
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$EXPECTED_SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]
+          test "$EXPECTED_SOURCE_SHA" = "$GITHUB_SHA"
+          test "$(uname -m)" = arm64
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: emulebb/emulebb-miniupnp
+          ref: ${{ env.MINIUPNP_REF }}
+          path: .ci/emulebb-miniupnp
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: emulebb/emulebb-libpcpnatpmp
+          ref: ${{ env.PCPNATPMP_REF }}
+          path: .ci/emulebb-libpcpnatpmp
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: emulebb/emulebb-build-tests
+          ref: ${{ env.SHUTDOWN_HARNESS_REF }}
+          path: .ci/shutdown-harness
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: emulebb/emulebb-tooling
+          ref: ${{ env.SHUTDOWN_TOOLING_REF }}
+          path: .ci/shutdown-tooling
+          persist-credentials: false
+
+      - name: Verify exact checked-out inputs
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$EXPECTED_SOURCE_SHA"
+          test "$(git -C "$MINIUPNP_ROOT" rev-parse HEAD)" = "$MINIUPNP_REF"
+          test "$(git -C "$PCPNATPMP_ROOT" rev-parse HEAD)" = "$PCPNATPMP_REF"
+          test "$(git -C .ci/shutdown-harness rev-parse HEAD)" = "$SHUTDOWN_HARNESS_REF"
+          test "$(git -C .ci/shutdown-tooling rev-parse HEAD)" = "$SHUTDOWN_TOOLING_REF"
+          contract=".ci/shutdown-tooling/docs/products/emulebb-rust/api/REST-API-OPENAPI.yaml"
+          printf '%s  %s\n' "$SHUTDOWN_CONTRACT_SHA256" "$contract" | shasum -a 256 -c
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.15.3"
+      - run: python -m pip install -r tools/requirements-ci.txt
+      - uses: dtolnay/rust-toolchain@ce678459e9fc7500d337468f904b95f1b5c10b5e # 1.98.1
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        env:
+          CARGO_TARGET_DIR: ${{ runner.temp }}/emulebb-shutdown/builds/rust/target
+        with:
+          cache-workspace-crates: false
+          shared-key: macos-arm64-standalone-shutdown
+
+      - name: Build and stop the exact standalone daemon
+        shell: bash
+        env:
+          EMULEBB_WORKSPACE_OUTPUT_ROOT: ${{ runner.temp }}/emulebb-shutdown
+          CARGO_TARGET_DIR: ${{ runner.temp }}/emulebb-shutdown/builds/rust/target
+        run: |
+          set -euo pipefail
+          mkdir -p "$EMULEBB_WORKSPACE_OUTPUT_ROOT"
+          cargo build --locked -p emulebb-daemon --bin emulebb-rust
+          binary="$CARGO_TARGET_DIR/debug/emulebb-rust"
+          digest="$(shasum -a 256 "$binary" | cut -d ' ' -f 1)"
+          contract=".ci/shutdown-tooling/docs/products/emulebb-rust/api/REST-API-OPENAPI.yaml"
+          python -B .ci/shutdown-harness/scripts/smoke-rust-process-shutdown.py \
+            --binary "$binary" --sha256 "$digest" --rust-repo "$GITHUB_WORKSPACE" \
+            --openapi-contract "$contract" "$SHUTDOWN_CONTRACT_SHA256" \
+            --output-dir "$EMULEBB_WORKSPACE_OUTPUT_ROOT/runtime"
+          python -B - "$EMULEBB_WORKSPACE_OUTPUT_ROOT/runtime/result.json" <<'PY'
+          import json
+          import os
+          import sys
+          from pathlib import Path
+
+          result = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+          if ([case["route"] for case in result["cases"]] != ["SIGTERM", "SIGINT"]
+                  or any(case["appSourceRevision"] != os.environ["GITHUB_SHA"] for case in result["cases"])):
+              raise SystemExit("The standalone receipt does not prove both signals on the exact Rust SHA")
+          PY
+
+      - name: Retain standalone shutdown summary
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: standalone-shutdown-macos-arm64-${{ github.sha }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/emulebb-shutdown/runtime/result.json
+          if-no-files-found: ignore
+          retention-days: 14
+
   build-android:
     name: Android compile+ELF (${{ matrix.abi }})
     needs: [single-active-pr, workflow-lint, change-scope, preflight]
@@ -434,7 +549,7 @@ jobs:
 
   optional-platform-ci:
     name: ${{ github.event_name == 'workflow_dispatch' && inputs.lane == 'android' && 'Ad-hoc Android CI' || 'Optional Platform CI' }}
-    if: ${{ always() }}
+    if: ${{ always() && !(github.event_name == 'workflow_dispatch' && inputs.lane == 'macos-shutdown') }}
     needs: [change-scope, single-active-pr, workflow-lint, preflight, build-macos, build-android]
     runs-on: ubuntu-24.04
     timeout-minutes: 5

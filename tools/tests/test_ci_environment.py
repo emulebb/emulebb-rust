@@ -74,7 +74,7 @@ class CiEnvironmentTests(unittest.TestCase):
         self.assertLess(len(str(failure.exception).encode("utf-8")), ENV.VERSION_PROBE_DIAGNOSTIC_BYTES + 100)
 
     def test_hosted_cargo_cache_explicitly_excludes_workspace_crates(self):
-        for filename, expected in (("ci.yml", 2), ("optional-platforms.yml", 1)):
+        for filename, expected in (("ci.yml", 2), ("optional-platforms.yml", 2)):
             with self.subTest(workflow=filename):
                 workflow = yaml.safe_load((ROOT / ".github/workflows" / filename).read_text(encoding="utf-8"))
                 caches = [step for job in workflow["jobs"].values() for step in job.get("steps", [])

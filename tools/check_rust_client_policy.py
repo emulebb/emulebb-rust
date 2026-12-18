@@ -883,6 +883,13 @@ def check_required_ci_gates(
     optional_native = set(optional_jobs.get("build-macos", {}).get("strategy", {}).get("matrix", {}).get("runner", []))
     if optional_native != {"macos-15-intel", "macos-15"}:
         errors.append("optional CI must preserve both native macOS targets")
+    macos_shutdown_dispatch = "github.event_name == 'workflow_dispatch' && inputs.lane == 'macos-shutdown'"
+    normal_optional = f"!({macos_shutdown_dispatch})"
+    shutdown = optional_jobs.get("macos-shutdown", {})
+    if (shutdown.get("if") != f"${{{{ {macos_shutdown_dispatch} }}}}" or shutdown.get("runs-on") != "macos-15"
+            or shutdown.get("needs") or shutdown.get("strategy")
+            or optional_jobs.get("single-active-pr", {}).get("if") != f"${{{{ {normal_optional} }}}}"):
+        errors.append("manual macOS shutdown must use one isolated native ARM64 job and preserve ordinary CI")
     bootstrap_commands = []
     codeql_jobs = (yaml.safe_load(codeql) or {}).get("jobs", {})
     full_condition = "${{ needs.change-scope.outputs.scope == 'full' }}"
@@ -892,7 +899,8 @@ def check_required_ci_gates(
         ("optional-platforms.yml", optional_jobs, "optional-platform-ci", ("build-macos", "build-android")),
     ):
         scope = workflow_jobs.get("change-scope", {})
-        scope_selection = f"${{{{ {normal_ci} }}}}" if filename == "ci.yml" else None
+        normal_selection = {"ci.yml": normal_ci, "optional-platforms.yml": normal_optional}.get(filename)
+        scope_selection = f"${{{{ {normal_selection} }}}}" if normal_selection is not None else None
         if (scope.get("permissions") != {"contents": "read"} or scope.get("if") != scope_selection
                 or scope.get("continue-on-error")):
             errors.append(f"{filename} must retain read-only trusted classification for protected and ordinary CI")
@@ -920,7 +928,10 @@ def check_required_ci_gates(
                 errors.append(f"{filename} must keep draft feedback out of the {protected_name} context")
         needs = aggregate.get("needs", [])
         needs = [needs] if isinstance(needs, str) else needs
-        aggregate_selection = f"${{{{ always() && ({normal_ci}) }}}}" if filename == "ci.yml" else "${{ always() }}"
+        aggregate_conditions = {"ci.yml": f"({normal_ci})", "optional-platforms.yml": normal_optional}
+        aggregate_condition = aggregate_conditions.get(filename)
+        aggregate_selection = (f"${{{{ always() && {aggregate_condition} }}}}"
+                               if aggregate_condition is not None else "${{ always() }}")
         if aggregate.get("if") != aggregate_selection or "change-scope" not in needs:
             errors.append(f"{filename} aggregate must always evaluate trusted classification")
         steps = aggregate.get("steps", [])
@@ -1068,7 +1079,7 @@ def check_workflow_job_timeouts(
         "ci-preflight.yml": {"preflight": 360},
         "optional-platforms.yml": {
             "single-active-pr": 5, "workflow-lint": 10, "change-scope": 5,
-            "build-macos": 360,
+            "build-macos": 360, "macos-shutdown": 360,
             "build-android": 360, "optional-platform-ci": 5,
         },
         "codeql.yml": {"change-scope": 5, "analyze": 30, "required-codeql": 5},

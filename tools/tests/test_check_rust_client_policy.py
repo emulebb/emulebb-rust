@@ -373,6 +373,18 @@ class TestRequiredCiGates(unittest.TestCase):
         errors = CHECKER.check_required_ci_gates(optional_text=optional.replace('"$ANDROID_RESULT"', '"success"'))
         self.assertTrue(any("Android build result verification" in error for error in errors))
 
+    def test_manual_macos_shutdown_cannot_replace_ordinary_platform_checks(self) -> None:
+        import yaml
+        optional = yaml.safe_load((CHECKER.ROOT / ".github/workflows/optional-platforms.yml").read_text(encoding="utf-8"))
+        jobs = optional["jobs"]
+        jobs["macos-shutdown"]["if"] = "${{ inputs.lane == 'macos-shutdown' }}"
+        jobs["change-scope"]["if"] = "${{ false }}"
+        jobs["optional-platform-ci"]["if"] = "${{ false }}"
+        errors = CHECKER.check_required_ci_gates(optional_text=yaml.safe_dump(optional))
+        self.assertTrue(any("one isolated native ARM64 job" in error for error in errors), errors)
+        self.assertTrue(any("retain read-only trusted classification" in error for error in errors), errors)
+        self.assertTrue(any("aggregate must always evaluate trusted classification" in error for error in errors), errors)
+
     def test_native_arm64_cannot_move_from_mandatory_to_optional_ci(self) -> None:
         import yaml
         ci = yaml.safe_load((CHECKER.ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8"))
@@ -425,7 +437,7 @@ class TestWorkflowJobTimeouts(unittest.TestCase):
 
         errors = CHECKER.check_workflow_job_timeouts(incomplete)
 
-        self.assertEqual(len(errors), 49)
+        self.assertEqual(len(errors), 50)
         self.assertTrue(any("ci.yml job build-test" in error for error in errors))
         self.assertTrue(any("release.yml job publish-native" in error for error in errors))
 

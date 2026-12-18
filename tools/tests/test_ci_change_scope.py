@@ -266,6 +266,8 @@ class TestChangeScope(unittest.TestCase):
                     "${{ github.event_name != 'workflow_dispatch' || "
                     "(inputs.lane != 'rest-replay' && inputs.lane != 'persistence-qualification') }}"
                 ))
+            elif name == "optional-platforms.yml":
+                self.assertEqual(job["if"], "${{ !(github.event_name == 'workflow_dispatch' && inputs.lane == 'macos-shutdown') }}")
             else:
                 self.assertNotIn("if", job)
             commands.append(next(step["run"] for step in job["steps"] if step.get("id") == "classify"))

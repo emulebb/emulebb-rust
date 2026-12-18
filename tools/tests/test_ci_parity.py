@@ -229,7 +229,7 @@ class CiParityTests(unittest.TestCase):
     def test_optional_android_dispatch_keeps_full_results_separate(self):
         workflow = yaml.safe_load((ROOT / ".github/workflows/optional-platforms.yml").read_text(encoding="utf-8"))
         dispatch = workflow[True]["workflow_dispatch"]["inputs"]
-        self.assertEqual(dispatch["lane"]["options"], ["full", "android"])
+        self.assertEqual(dispatch["lane"]["options"], ["full", "android", "macos-shutdown"])
         self.assertEqual(dispatch["lane"]["default"], "full")
         jobs = workflow["jobs"]
         android_only = "github.event_name == 'workflow_dispatch' && inputs.lane == 'android'"
@@ -239,6 +239,26 @@ class CiParityTests(unittest.TestCase):
         self.assertIn("Ad-hoc Android CI", report["name"])
         self.assertIn(android_only, report["steps"][0]["env"]["ANDROID_ONLY"])
         self.assertIn('test "$MACOS_RESULT" = skipped', report["steps"][0]["run"])
+
+    def test_macos_shutdown_dispatch_is_exact_and_has_no_other_platform_jobs(self):
+        workflow = yaml.safe_load((ROOT / ".github/workflows/optional-platforms.yml").read_text(encoding="utf-8"))
+        jobs = workflow["jobs"]
+        lane = "github.event_name == 'workflow_dispatch' && inputs.lane == 'macos-shutdown'"
+        shutdown = jobs["macos-shutdown"]
+        self.assertIn(lane, shutdown["if"])
+        self.assertEqual(shutdown["runs-on"], "macos-15")
+        self.assertNotIn("strategy", shutdown)
+        self.assertNotIn("needs", shutdown)
+        for name in ("change-scope", "single-active-pr", "optional-platform-ci"):
+            self.assertIn(f"!({lane})", jobs[name]["if"])
+        for pin in ("SHUTDOWN_HARNESS_REF", "SHUTDOWN_TOOLING_REF"):
+            self.assertRegex(shutdown["env"][pin], r"^[a-f0-9]{40}$")
+        self.assertRegex(shutdown["env"]["SHUTDOWN_CONTRACT_SHA256"], r"^[a-f0-9]{64}$")
+        script = "\n".join(step.get("run", "") for step in shutdown["steps"])
+        self.assertIn('test "$EXPECTED_SOURCE_SHA" = "$GITHUB_SHA"', script)
+        self.assertIn("cargo build --locked -p emulebb-daemon --bin emulebb-rust", script)
+        self.assertIn('["SIGTERM", "SIGINT"]', script)
+        self.assertEqual(shutdown["steps"][-1]["with"]["path"], "${{ runner.temp }}/emulebb-shutdown/runtime/result.json")
 
     def test_persistence_harness_override_is_direct_dispatch_only(self):
         workflow = yaml.safe_load((ROOT / ".github/workflows/persistence-qualification.yml").read_text(encoding="utf-8"))
