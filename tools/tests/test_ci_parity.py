@@ -11,6 +11,9 @@ ROOT = Path(__file__).resolve().parents[2]
 SPEC = importlib.util.spec_from_file_location("quality_parity", ROOT / "tools/rust_quality_gate.py")
 QUALITY = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(QUALITY)
+LOCK_SPEC = importlib.util.spec_from_file_location("branch_lock_scope", ROOT / "tools/branch_cargo_lock_scope.py")
+LOCK_SCOPE = importlib.util.module_from_spec(LOCK_SPEC)
+LOCK_SPEC.loader.exec_module(LOCK_SCOPE)
 
 
 class CiParityTests(unittest.TestCase):
@@ -155,6 +158,40 @@ class CiParityTests(unittest.TestCase):
     def test_branch_workflow_dispatches_the_shared_light_gate(self):
         jobs = yaml.safe_load((ROOT / ".github/workflows/branch-check.yml").read_text(encoding="utf-8"))["jobs"]
         self.assertTrue(any(step.get("run") == "python tools/rust_quality_gate.py branch-ci" for step in jobs["check"]["steps"]))
+
+    def test_branch_lock_checks_run_before_other_toolchain_setup(self):
+        steps = yaml.safe_load((ROOT / ".github/workflows/branch-check.yml").read_text(encoding="utf-8"))["jobs"]["check"]["steps"]
+        scope = next(i for i, step in enumerate(steps) if step.get("id") == "cargo-locks")
+        rust = next(i for i, step in enumerate(steps) if step.get("uses", "").startswith("dtolnay/rust-toolchain@"))
+        other_tools = next(i for i, step in enumerate(steps) if step.get("uses", "").startswith("actions/setup-go@"))
+        commands = (
+            ("workspace", "cargo metadata --locked --format-version 1 --filter-platform x86_64-unknown-linux-gnu > /dev/null"),
+            ("fuzz", "cargo metadata --manifest-path fuzz/Cargo.toml --locked --format-version 1 --filter-platform x86_64-unknown-linux-gnu > /dev/null"),
+        )
+        self.assertLess(scope, rust)
+        self.assertEqual(steps[scope]["env"]["BEFORE_SHA"], "${{ github.event.before }}")
+        for key, command in commands:
+            with self.subTest(key=key):
+                index = next(i for i, step in enumerate(steps) if step.get("run") == command)
+                self.assertLess(rust, index)
+                self.assertLess(index, other_tools)
+                self.assertEqual(steps[index]["if"], f"steps.cargo-locks.outputs.{key} == 'true'")
+                self.assertNotIn("continue-on-error", steps[index])
+
+    def test_branch_lock_scope_checks_both_workspaces_for_shared_manifest_changes(self):
+        cases = (
+            (["README.md", "crates/emulebb-daemon/src/main.rs"], (False, False)),
+            (["Cargo.lock"], (True, False)),
+            (["fuzz/Cargo.lock"], (False, True)),
+            (["fuzz/Cargo.toml"], (False, True)),
+            (["Cargo.toml", "fuzz/Cargo.lock"], (True, True)),
+            (["crates/emulebb-ed2k/Cargo.toml"], (True, True)),
+            ([".cargo/config.toml"], (True, True)),
+            (["rust-toolchain.toml"], (True, True)),
+        )
+        for changes, expected in cases:
+            with self.subTest(changes=changes):
+                self.assertEqual(LOCK_SCOPE.lock_scope(changes), expected)
 
     def test_optional_android_dispatch_keeps_full_results_separate(self):
         workflow = yaml.safe_load((ROOT / ".github/workflows/optional-platforms.yml").read_text(encoding="utf-8"))
