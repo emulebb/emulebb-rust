@@ -15,9 +15,10 @@ pub use client_udp_version::{
 #[cfg(feature = "packet-diagnostics")]
 pub use ed2k_client_udp::DiagnosticQueuedSourceReask;
 pub use ed2k_client_udp::{
-    DirectCallbackArgs, DirectCallbackDispatchOutcome, DirectCallbackSender, ReaskCommand,
-    ReaskCommandReceiver, ReaskDetachArgs, ReaskEvent, ReaskEventReceiver, ReaskEventSender,
-    ReaskSourceHandle, reask_command_channel, reask_event_channel, run_ed2k_udp_reask_loop,
+    DirectCallbackArgs, DirectCallbackDispatchOutcome, DirectCallbackObfuscation,
+    DirectCallbackSender, ReaskCommand, ReaskCommandReceiver, ReaskDetachArgs, ReaskEvent,
+    ReaskEventReceiver, ReaskEventSender, ReaskSourceHandle, reask_command_channel,
+    reask_event_channel, run_ed2k_udp_reask_loop,
 };
 pub mod bound_dns;
 #[expect(

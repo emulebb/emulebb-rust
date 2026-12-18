@@ -25,8 +25,8 @@ pub use emulebb_ed2k::ed2k_transfer::LocalMutationError;
 pub use emulebb_ed2k::ed2k_transfer::RetainedRead;
 pub use emulebb_ed2k::long_path::{long_path, normal_path_display};
 use emulebb_ed2k::{
-    DirectCallbackArgs, DirectCallbackDispatchOutcome, DirectCallbackSender, NatManager,
-    NatManagerBuilder, PortTestRegistry, ReaskSourceHandle,
+    DirectCallbackArgs, DirectCallbackDispatchOutcome, DirectCallbackObfuscation,
+    DirectCallbackSender, NatManager, NatManagerBuilder, PortTestRegistry, ReaskSourceHandle,
     buddy_socket::{BuddySocketRegistry, ExpectedInboundBuddy},
     built_in_port_mapping_providers,
     config::{Ed2kRuntimeConfig, parse_server_endpoint},
@@ -3183,12 +3183,6 @@ impl EmulebbCore {
                 continue;
             };
             let callback_deadline = callback_dispatch_guard.expires_at();
-            // Obfuscate toward the source when it advertised crypt support and we
-            // hold its user hash (oracle `ShouldReceiveCryptUDPPackets`).
-            let obfuscate = source
-                .obfuscation_options
-                .is_some_and(|options| options & 0x01 != 0)
-                && source_user_hash != [0; 16];
             let dispatch = direct_callback
                 .dispatch(
                     DirectCallbackArgs {
@@ -3197,7 +3191,9 @@ impl EmulebbCore {
                         our_user_hash,
                         connect_options: our_connect_options,
                         dest_user_hash: Some(source_user_hash),
-                        obfuscate,
+                        obfuscation: DirectCallbackObfuscation::Negotiated(
+                            source.obfuscation_options.unwrap_or_default(),
+                        ),
                     },
                     callback_deadline,
                     cancel,

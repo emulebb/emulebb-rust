@@ -473,7 +473,7 @@ async fn named_server_callback_refusal_advances_only_the_matching_download() {
 }
 
 #[tokio::test]
-async fn callback_preparation_dispatches_udp_routes_without_hydration_or_udp_reask() {
+async fn direct_callback_preparation_dispatches_udp_routes_without_hydration_or_udp_reask() {
     let transfer_root = unique_runtime_dir("emulebb-core-direct-callback-without-reask");
     let mut network = test_network_config_with_store(
         &transfer_root,
@@ -568,7 +568,7 @@ async fn callback_preparation_dispatches_udp_routes_without_hydration_or_udp_rea
         client_id: 0x1234,
         low_id: true,
         obfuscated: true,
-        obfuscation_options: Some(0x08),
+        obfuscation_options: Some(0x0B),
         user_hash: Some([0x53; 16]),
         source_server: None,
         buddy_id: None,

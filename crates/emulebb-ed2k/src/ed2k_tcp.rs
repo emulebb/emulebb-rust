@@ -56,6 +56,7 @@ mod hello_miscoptions;
 mod identity;
 mod listener;
 mod obfuscation;
+pub(crate) use obfuscation::should_obfuscate_client_udp;
 mod peer_dispatcher;
 mod peer_upload;
 mod transport;
