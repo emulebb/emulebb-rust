@@ -243,6 +243,19 @@ class CiParityTests(unittest.TestCase):
         self.assertIn('--archive "$ARM64_ARCHIVE" --resource-profile regression-256', run["run"])
         self.assertIn("inputs.library_files != 'arm64-256'", workflow["jobs"]["campaign"]["if"])
 
+    def test_fuzz_source_override_only_qualifies_the_exact_compile_input(self):
+        workflow = yaml.safe_load((ROOT / ".github/workflows/fuzz.yml").read_text(encoding="utf-8"))
+        self.assertEqual(workflow[True]["workflow_dispatch"]["inputs"]["source_sha"]["type"], "string")
+        steps = {step["name"]: step for step in workflow["jobs"]["parser-fuzz"]["steps"]}
+        guard = steps["Admit exact Rust source"]["run"]
+        self.assertIn('test "$GITHUB_EVENT_NAME" = workflow_dispatch', guard)
+        self.assertIn('test "$COMPILE_ONLY" = true', guard)
+        self.assertIn('[[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]', guard)
+        checkout = steps["Checkout emulebb-rust"]["with"]
+        self.assertEqual(checkout["ref"], "${{ steps.source.outputs.sha }}")
+        self.assertFalse(checkout["persist-credentials"])
+        self.assertEqual(steps["Run bounded parser fuzz targets"]["if"], "${{ !inputs.compile_only }}")
+
     def test_persistence_verifies_provider_checkouts_before_expensive_work(self):
         workflow = yaml.safe_load((ROOT / ".github/workflows/persistence-qualification.yml").read_text(encoding="utf-8"))
         for name, guard, subsequent in (

@@ -9,9 +9,12 @@ on:
         description: Check the standalone fuzz lockfile and compile all parser targets
         type: boolean
         default: false
+      source_sha:
+        description: Exact Rust revision for a compile-only check, defaulting to this branch head
+        type: string
 
 concurrency:
-  group: parser-fuzz-${{ github.ref }}-${{ inputs.compile_only && 'compile' || 'campaign' }}
+  group: parser-fuzz-${{ github.ref }}-${{ inputs.compile_only && (inputs.source_sha || github.sha) || 'campaign' }}
   cancel-in-progress: false
 
 permissions:
@@ -31,8 +34,25 @@ jobs:
       MINIUPNP_ROOT: ${{ github.workspace }}/.ci/emulebb-miniupnp
       PCPNATPMP_ROOT: ${{ github.workspace }}/.ci/emulebb-libpcpnatpmp
     steps:
+      - name: Admit exact Rust source
+        id: source
+        shell: bash
+        env:
+          COMPILE_ONLY: ${{ inputs.compile_only == true }}
+          SOURCE_SHA: ${{ inputs.source_sha }}
+        run: |
+          if [[ -n "$SOURCE_SHA" ]]; then
+            test "$GITHUB_EVENT_NAME" = workflow_dispatch
+            test "$COMPILE_ONLY" = true
+            [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]
+          fi
+          printf 'sha=%s\n' "${SOURCE_SHA:-$GITHUB_SHA}" >> "$GITHUB_OUTPUT"
+
       - name: Checkout emulebb-rust
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ steps.source.outputs.sha }}
+          persist-credentials: false
 
       - name: Checkout emulebb-miniupnp (native C source)
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -40,6 +60,7 @@ jobs:
           repository: emulebb/emulebb-miniupnp
           ref: ${{ env.MINIUPNP_REF }}
           path: .ci/emulebb-miniupnp
+          persist-credentials: false
 
       - name: Checkout emulebb-libpcpnatpmp (native C source)
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -47,6 +68,17 @@ jobs:
           repository: emulebb/emulebb-libpcpnatpmp
           ref: ${{ env.PCPNATPMP_REF }}
           path: .ci/emulebb-libpcpnatpmp
+          persist-credentials: false
+
+      - name: Verify Rust and native source checkouts before compiling
+        shell: bash
+        env:
+          EXPECTED_SHA: ${{ steps.source.outputs.sha }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
+          test "$(git -C .ci/emulebb-miniupnp rev-parse HEAD)" = "$MINIUPNP_REF"
+          test "$(git -C .ci/emulebb-libpcpnatpmp rev-parse HEAD)" = "$PCPNATPMP_REF"
+          printf 'Source %s under workflow %s\n' "$EXPECTED_SHA" "$GITHUB_WORKFLOW_SHA"
 
       - name: Install pinned fuzz toolchain
         run: rustup toolchain install "$FUZZ_TOOLCHAIN" --profile minimal --no-self-update
@@ -95,7 +127,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: parser-fuzz-${{ github.sha }}
+          name: parser-fuzz-${{ github.sha }}${{ inputs.source_sha && format('-{0}', steps.source.outputs.sha) || '' }}
           path: |
             ${{ runner.temp }}/emulebb-rust-out/fuzz/reports/
             ${{ runner.temp }}/emulebb-rust-out/fuzz/artifacts/
