@@ -1362,19 +1362,18 @@ async fn completed_file_releases_peer_for_next_wanted_file() {
     let completed_owner = a4af_test_owner(&core, completed);
     let wanted = Ed2kHash::from_bytes([0x7A; 16]);
     let wanted_owner = a4af_test_owner(&core, wanted);
-    let source = direct_test_source(
-        Ed2kHash::from_bytes([0x79; 16]),
-        Ipv4Addr::new(192, 0, 2, 36),
-        41015,
-    );
+    let peer = Ipv4Addr::new(192, 0, 2, 36);
+    let completed_source = direct_test_source(completed, peer, 41015);
+    let wanted_source = direct_test_source(wanted, peer, 41015);
+    let endpoint = source_endpoint_key(&completed_source);
     let now = Instant::now();
     {
         let mut state = core.state.lock().await;
-        for hash in [completed, wanted] {
+        for source in [&completed_source, &wanted_source] {
             state.download_source_registry.add_candidate(
                 now,
                 DownloadSourceCandidate {
-                    file_hash: hash,
+                    file_hash: source.file_hash,
                     source: source.clone(),
                     last_seen: now,
                 },
@@ -1382,18 +1381,65 @@ async fn completed_file_releases_peer_for_next_wanted_file() {
         }
     }
 
-    core.release_download_source_file(completed_owner.token(), completed)
+    // Hold the first job's lease through the second acquisition attempt. This
+    // exercises the #538 contention order without timing two socket transfers.
+    let (acquired, deferred, retry) = core
+        .acquire_direct_download_source_leases(
+            completed_owner.token(),
+            completed,
+            std::slice::from_ref(&completed_source),
+        )
         .await;
+    assert_eq!(acquired, vec![completed_source.clone()]);
+    assert_eq!((deferred, retry), (0, None));
+    let first_lease = core
+        .capture_download_probe_lease(completed_owner.token(), &completed_source, completed)
+        .await
+        .expect("the first job holds a lease for its exact file");
 
-    let (acquired, deferred, _) = core
+    let (acquired, deferred, retry) = core
         .acquire_direct_download_source_leases(
             wanted_owner.token(),
             wanted,
-            std::slice::from_ref(&source),
+            std::slice::from_ref(&wanted_source),
         )
         .await;
-    assert_eq!(acquired.len(), 1);
-    assert_eq!(deferred, 0);
+    assert!(acquired.is_empty());
+    assert_eq!((deferred, retry), (1, None));
+    assert_eq!(
+        core.capture_download_probe_lease(completed_owner.token(), &completed_source, completed)
+            .await,
+        Some(first_lease),
+        "the deferred job must leave the first lease intact",
+    );
+
+    core.release_download_source_file(completed_owner.token(), completed)
+        .await;
+    assert!(
+        !core
+            .state
+            .lock()
+            .await
+            .active_download_peer_endpoints
+            .contains_key(&endpoint),
+        "completing the first file must release the peer",
+    );
+
+    let (acquired, deferred, retry) = core
+        .acquire_direct_download_source_leases(
+            wanted_owner.token(),
+            wanted,
+            std::slice::from_ref(&wanted_source),
+        )
+        .await;
+    assert_eq!(acquired, vec![wanted_source.clone()]);
+    assert_eq!((deferred, retry), (0, None));
+    assert!(
+        core.capture_download_probe_lease(wanted_owner.token(), &wanted_source, wanted)
+            .await
+            .is_some_and(|lease| lease != first_lease),
+        "the second job must hold a new lease for its own file",
+    );
 }
 
 #[tokio::test]
