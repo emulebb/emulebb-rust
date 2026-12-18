@@ -28,6 +28,85 @@ async fn receive_kad_response(peer: &UdpSocket, from: SocketAddr) -> KadPacket {
 }
 
 #[tokio::test]
+async fn kad_verification_envelopes_survive_disabled_ed2k_obfuscation() {
+    let root = unique_runtime_dir("kad-keyed-ed2k-obfuscation-disabled");
+    let bind_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
+    let mut network = test_network_config_with_store(
+        &root,
+        KadLocalStoreConfig::default(),
+        SnoopQueueConfig::default(),
+    );
+    network.egress_route = emulebb_ed2k::networking::EgressRoute::DirectSystemRoute;
+    network.vpn_guard.mode = emulebb_settings::product::VpnMode::Off;
+    network.bind_ip = Ipv4Addr::LOCALHOST;
+    network.kad_bind_addr = bind_addr;
+    network.listen_port = 0;
+    network.p2p_bind_ip = None;
+    network.nat_config.enabled = false;
+    network.ed2k.enable_udp_reask = false;
+    network.ed2k.obfuscation_enabled = false;
+    network.ed2k.server_endpoints = vec!["127.0.0.1:1".into()];
+    let index = test_index_with_settings(
+        FileIndex::in_memory().unwrap(),
+        serde_json::json!({
+            "network": {"kadEnabled": false},
+            "security": {"obfuscationEnabled": false},
+        }),
+    );
+    let core = EmulebbCore::new_with_network("test", index, &root, Some(network)).unwrap();
+    core.connect_ed2k().await.unwrap();
+    let dht = core.ed2k_runtime.lock().await.as_ref().unwrap().dht.clone();
+    // Only enable the fixture's loopback socket, without starting discovery.
+    dht.set_running(true);
+    let from = dht.bind_addr().unwrap();
+    let peer = DhtNode::new(DhtConfig {
+        bind_addr: Some(bind_addr),
+        node_id: NodeId::from_bytes([0x77; 16]),
+        udp_key: 0x4455_6677,
+        ..DhtConfig::default()
+    })
+    .await
+    .unwrap();
+    let mut inbox = peer.subscribe_packets();
+    let peer_task = peer.start();
+    let destination = peer.bind_addr().unwrap();
+    let key = peer.verify_key_for_ip(Ipv4Addr::LOCALHOST);
+
+    dht.send_packet(destination, &KadPacket::BootstrapReq)
+        .await
+        .unwrap();
+    let clear = tokio::time::timeout(Duration::from_secs(3), inbox.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(clear.from, from);
+    assert!(matches!(clear.packet, KadPacket::BootstrapReq));
+    assert!(!clear.was_obfuscated);
+
+    dht.set_public_ip_for_udp_keys(Some(Ipv4Addr::LOCALHOST))
+        .await;
+    dht.register_peer_key(destination, key);
+    let reply = dht.firewall_udp_reply_target(destination, key).await;
+    dht.send_packet(destination, &KadPacket::Ping)
+        .await
+        .unwrap();
+    dht.send_reply(reply, &KadPacket::Ping).await.unwrap();
+    for _ in 0..2 {
+        let keyed = tokio::time::timeout(Duration::from_secs(3), inbox.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(keyed.from, from);
+        assert!(keyed.was_obfuscated && keyed.receiver_verify_key_valid);
+        assert!(matches!(keyed.packet, KadPacket::Ping));
+    }
+    peer_task.abort();
+    dht.set_running(false);
+    core.disconnect_ed2k().await.unwrap();
+    core.drain_persistence().await.unwrap();
+}
+
+#[tokio::test]
 async fn kad_bootstrap_hello_and_buddy_advertise_reachable_ports() {
     let root = unique_runtime_dir("kad-bootstrap-peer-tcp");
     let config = KadLocalStoreConfig::default();
