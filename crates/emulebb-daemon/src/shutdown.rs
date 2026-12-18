@@ -1,7 +1,14 @@
 //! Shutdown ownership for a process or an embedded application host.
 
+use std::{future::Future, io};
+
 use tokio::sync::watch;
-use tracing::info;
+use tracing::{info, warn};
+
+#[cfg(unix)]
+use tokio::signal::unix::{Signal as SignalStream, SignalKind, signal};
+#[cfg(windows)]
+use tokio::signal::windows::{CtrlC as SignalStream, ctrl_c};
 
 /// A monotonic shutdown request. Dropping every request handle also stops its observers.
 #[derive(Debug, Clone)]
@@ -39,16 +46,89 @@ impl ShutdownSignal {
     }
 }
 
-async fn wait_for_request(mut receiver: watch::Receiver<bool>) {
+/// Standalone daemon signal registrations, retained across profile startup.
+pub struct ProcessSignals {
+    interrupt: io::Result<SignalStream>,
+    #[cfg(unix)]
+    terminate: io::Result<SignalStream>,
+}
+
+impl ProcessSignals {
+    /// Register process signals in the current Tokio runtime before loading the profile.
+    /// A registration failure disables only that signal and is logged when waiting starts.
+    pub fn register() -> Self {
+        #[cfg(unix)]
+        let interrupt = signal(SignalKind::interrupt());
+        #[cfg(windows)]
+        let interrupt = ctrl_c();
+        Self {
+            interrupt,
+            #[cfg(unix)]
+            terminate: signal(SignalKind::terminate()),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn unavailable_for_test() -> Self {
+        Self {
+            interrupt: Err(io::Error::other(
+                "injected process signal registration failure",
+            )),
+            #[cfg(unix)]
+            terminate: Err(io::Error::other(
+                "injected process signal registration failure",
+            )),
+        }
+    }
+
+    pub(crate) async fn wait(self) {
+        let mut interrupt = available_signal("Ctrl-C", self.interrupt);
+        let interrupt = wait_for_signal("Ctrl-C", interrupt.as_mut().map(SignalStream::recv));
+        #[cfg(unix)]
+        {
+            let mut terminate = available_signal("SIGTERM", self.terminate);
+            tokio::select! {
+                () = interrupt => {}
+                () = wait_for_signal("SIGTERM", terminate.as_mut().map(SignalStream::recv)) => {}
+            }
+        }
+        #[cfg(windows)]
+        interrupt.await;
+    }
+}
+
+fn available_signal<T>(name: &'static str, registration: io::Result<T>) -> Option<T> {
+    match registration {
+        Ok(stream) => Some(stream),
+        Err(error) => {
+            warn!(signal = name, %error, "failed to register process shutdown signal");
+            None
+        }
+    }
+}
+
+async fn wait_for_signal(name: &'static str, receive: Option<impl Future<Output = Option<()>>>) {
+    // WHY: failed registration or stream closure is not an operator request.
+    if let Some(receive) = receive {
+        if receive.await.is_some() {
+            info!(signal = name, "shutdown requested via process signal");
+            return;
+        }
+        warn!(signal = name, "process shutdown signal stream closed");
+    }
+    std::future::pending().await
+}
+
+async fn wait_for_request(mut receiver: watch::Receiver<bool>) -> bool {
     // WHY: changed() alone misses Stop already present before startup or the
     // first poll. Inspect the retained value before waiting for another update.
     loop {
         let requested = *receiver.borrow_and_update();
         if requested {
-            break;
+            return true;
         }
         if receiver.changed().await.is_err() {
-            break;
+            return false;
         }
     }
 }
@@ -56,8 +136,13 @@ async fn wait_for_request(mut receiver: watch::Receiver<bool>) {
 pub(crate) async fn wait_for_shutdown(
     receiver: watch::Receiver<bool>,
     host: Option<ShutdownSignal>,
+    process: impl Future<Output = ()>,
 ) {
-    let rest_shutdown = wait_for_request(receiver);
+    let rest_shutdown = async {
+        if !wait_for_request(receiver).await {
+            std::future::pending().await
+        }
+    };
     if let Some(host) = host {
         // Embedded hosts own process signals. In particular, never replace an
         // Android VM's process handlers with the command-line daemon's handlers.
@@ -65,44 +150,10 @@ pub(crate) async fn wait_for_shutdown(
             _ = rest_shutdown => info!("shutdown requested via REST"),
             _ = wait_for_request(host.0) => info!("shutdown requested by host"),
         }
-        return;
-    }
-
-    #[cfg(unix)]
-    {
-        use tokio::signal::unix::{SignalKind, signal};
-        let mut sigterm = match signal(SignalKind::terminate()) {
-            Ok(stream) => stream,
-            Err(error) => {
-                tracing::warn!(%error, "failed to install SIGTERM handler");
-                tokio::select! {
-                    _ = rest_shutdown => info!("shutdown requested via REST"),
-                    result = tokio::signal::ctrl_c() => match result {
-                        Ok(()) => info!("shutdown requested via Ctrl-C"),
-                        Err(error) => tracing::warn!(%error, "ctrl_c handler error"),
-                    },
-                }
-                return;
-            }
-        };
+    } else {
         tokio::select! {
             _ = rest_shutdown => info!("shutdown requested via REST"),
-            result = tokio::signal::ctrl_c() => match result {
-                Ok(()) => info!("shutdown requested via Ctrl-C"),
-                Err(error) => tracing::warn!(%error, "ctrl_c handler error"),
-            },
-            _ = sigterm.recv() => info!("shutdown requested via SIGTERM"),
-        }
-    }
-
-    #[cfg(not(unix))]
-    {
-        tokio::select! {
-            _ = rest_shutdown => info!("shutdown requested via REST"),
-            result = tokio::signal::ctrl_c() => match result {
-                Ok(()) => info!("shutdown requested via Ctrl-C"),
-                Err(error) => tracing::warn!(%error, "ctrl_c handler error"),
-            },
+            () = process => {}
         }
     }
 }
@@ -110,6 +161,8 @@ pub(crate) async fn wait_for_shutdown(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use futures_util::FutureExt;
+    use std::future::{pending, ready};
     use std::time::Duration;
 
     #[tokio::test]
@@ -141,10 +194,61 @@ mod tests {
         let (rest, receiver) = watch::channel(true);
         tokio::time::timeout(
             Duration::from_secs(1),
-            wait_for_shutdown(receiver, Some(request.subscribe())),
+            wait_for_shutdown(receiver, Some(request.subscribe()), pending()),
         )
         .await
         .unwrap();
         drop(rest);
+    }
+
+    #[tokio::test]
+    async fn unavailable_or_closed_signal_leaves_rest_shutdown_available() {
+        for receive in [
+            available_signal("test signal", Err(io::Error::other("registration failed"))),
+            Some(ready(None)),
+        ] {
+            let (rest, receiver) = watch::channel(false);
+            let mut stopping = std::pin::pin!(wait_for_shutdown(
+                receiver,
+                None,
+                wait_for_signal("test signal", receive),
+            ));
+            assert!(stopping.as_mut().now_or_never().is_none());
+            rest.send_replace(true);
+            assert!(stopping.now_or_never().is_some());
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_signal_registration_leaves_another_signal_available() {
+        let (send, mut receive) = tokio::sync::mpsc::channel(1);
+        let unavailable = available_signal::<std::future::Ready<Option<()>>>(
+            "test signal",
+            Err(io::Error::other("registration failed")),
+        );
+        let mut stopping = std::pin::pin!(async {
+            tokio::select! {
+                () = wait_for_signal("test signal", unavailable) => {}
+                () = wait_for_signal("other signal", Some(receive.recv())) => {}
+            }
+        });
+        assert!(stopping.as_mut().now_or_never().is_none());
+        send.try_send(()).unwrap();
+        assert!(stopping.now_or_never().is_some());
+    }
+
+    #[tokio::test]
+    async fn closed_rest_channel_waits_for_a_process_signal() {
+        let (rest, receiver) = watch::channel(false);
+        drop(rest);
+        let (signal, mut received) = tokio::sync::mpsc::channel(1);
+        let mut stopping = std::pin::pin!(wait_for_shutdown(
+            receiver,
+            None,
+            wait_for_signal("test signal", Some(received.recv())),
+        ));
+        assert!(stopping.as_mut().now_or_never().is_none());
+        signal.try_send(()).unwrap();
+        assert!(stopping.now_or_never().is_some());
     }
 }
