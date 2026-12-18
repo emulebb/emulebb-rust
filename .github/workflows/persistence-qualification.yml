@@ -55,7 +55,7 @@ env:
   PCPNATPMP_ROOT: ${{ github.workspace }}/repos/emulebb-libpcpnatpmp
   LIBRARY_FILES: ${{ inputs.library_files || '50000' }}
   BUILDER_REF: 5a7d067b72a90909ef513cca29096455bff376d8
-  HARNESS_REF: 82d10a1605a3dab8f00c4e528804b4e0af2763f7
+  HARNESS_REF: e2a5fc048ff01ae19160aed512ece7024af5a69c
   TOOLING_REF: d086eeab1fe9077f0920e55a10c8fa9104268592
   MINIUPNP_REF: 4e7a10948004ca2085ac8103e14fc77edb898b4c
   PCPNATPMP_REF: fc441bde5ecb3eb960be93e1cc6a880aff704cfc
@@ -260,6 +260,7 @@ jobs:
           path: |
             ${{ env.EMULEBB_WORKSPACE_OUTPUT_ROOT }}/reports/linux-containers/library/**/report.json
             ${{ env.EMULEBB_WORKSPACE_OUTPUT_ROOT }}/reports/linux-containers/library/**/container-result.json
+            ${{ env.EMULEBB_WORKSPACE_OUTPUT_ROOT }}/reports/linux-containers/library/**/hosted-disk-admission.json
             ${{ env.EMULEBB_WORKSPACE_OUTPUT_ROOT }}/reports/linux-containers/library/**/image.log
             ${{ env.EMULEBB_WORKSPACE_OUTPUT_ROOT }}/reports/linux-containers/library/**/initialize.log
             ${{ env.EMULEBB_WORKSPACE_OUTPUT_ROOT }}/reports/linux-containers/library/**/runtime-inputs.log

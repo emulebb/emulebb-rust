@@ -194,7 +194,7 @@ class CiParityTests(unittest.TestCase):
         self.assertNotIn("timeout-minutes", run)
         upload = next(step for step in campaign["steps"] if step["name"] == "Retain campaign evidence")
         self.assertEqual(upload["if"], "always()")
-        for name in ("image.log", "initialize.log", "runtime-inputs.log"):
+        for name in ("hosted-disk-admission.json", "image.log", "initialize.log", "runtime-inputs.log"):
             self.assertIn(f"/reports/linux-containers/library/**/{name}", upload["with"]["path"])
 
     def test_persistence_adaptive_only_is_an_explicit_direct_dispatch(self):
