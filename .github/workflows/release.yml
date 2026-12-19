@@ -2139,7 +2139,7 @@ jobs:
     if: &prepublication-optional-condition >-
       ${{ !cancelled() && needs.assemble-candidate.result == 'success' &&
           needs.prepare.outputs.distributions == 'true' }}
-    uses: emulebb/emulebb-build/.github/workflows/rust-distribution-qualification.yml@87f5bfd81bd16b91312e88aaf9047620cd3d7ff1
+    uses: emulebb/emulebb-build/.github/workflows/rust-distribution-qualification.yml@e71e2965cea8c5ad8d3b7c82e0070bbf6a28a2ea
     permissions:
       contents: read
       actions: read
@@ -2156,7 +2156,7 @@ jobs:
     name: Qualify NAS Compose on native amd64 and arm64
     needs: [prepare, assemble-candidate]
     if: *prepublication-optional-condition
-    uses: emulebb/emulebb-build/.github/workflows/rust-nas-candidate.yml@87f5bfd81bd16b91312e88aaf9047620cd3d7ff1
+    uses: emulebb/emulebb-build/.github/workflows/rust-nas-candidate.yml@e71e2965cea8c5ad8d3b7c82e0070bbf6a28a2ea
     permissions:
       contents: read
       actions: read
@@ -2173,7 +2173,7 @@ jobs:
     name: Qualify direct Compose on native amd64 and arm64
     needs: [prepare, assemble-candidate]
     if: *prepublication-optional-condition
-    uses: emulebb/emulebb-build/.github/workflows/rust-nas-candidate.yml@87f5bfd81bd16b91312e88aaf9047620cd3d7ff1
+    uses: emulebb/emulebb-build/.github/workflows/rust-nas-candidate.yml@e71e2965cea8c5ad8d3b7c82e0070bbf6a28a2ea
     permissions:
       contents: read
       actions: read
@@ -2191,7 +2191,7 @@ jobs:
     name: Exercise the controlled Gluetun tunnel on both native CPUs
     needs: [prepare, assemble-candidate]
     if: *prepublication-optional-condition
-    uses: emulebb/emulebb-build/.github/workflows/rust-nas-candidate.yml@87f5bfd81bd16b91312e88aaf9047620cd3d7ff1
+    uses: emulebb/emulebb-build/.github/workflows/rust-nas-candidate.yml@e71e2965cea8c5ad8d3b7c82e0070bbf6a28a2ea
     permissions:
       contents: read
       actions: read
@@ -2209,7 +2209,7 @@ jobs:
     name: Qualify Scoop on native Windows x64 and ARM64
     needs: [prepare, assemble-candidate]
     if: *prepublication-optional-condition
-    uses: emulebb/emulebb-build/.github/workflows/release-scoop.yml@87f5bfd81bd16b91312e88aaf9047620cd3d7ff1
+    uses: emulebb/emulebb-build/.github/workflows/release-scoop.yml@e71e2965cea8c5ad8d3b7c82e0070bbf6a28a2ea
     permissions:
       contents: read
       actions: read
@@ -2228,7 +2228,7 @@ jobs:
     if: >-
       ${{ needs.prepare.outputs.port_mode != 'none' &&
           needs.prepare.outputs.source_sha == github.sha }}
-    uses: emulebb/emulebb-build/.github/workflows/rust-ibm-z-diagnostic.yml@87f5bfd81bd16b91312e88aaf9047620cd3d7ff1
+    uses: emulebb/emulebb-build/.github/workflows/rust-ibm-z-diagnostic.yml@e71e2965cea8c5ad8d3b7c82e0070bbf6a28a2ea
     permissions:
       actions: read
       contents: read
@@ -2247,7 +2247,7 @@ jobs:
       ${{ needs.prepare.outputs.port_mode != 'none' &&
           needs.prepare.outputs.loongarch_iso_sha256 != '' &&
           needs.prepare.outputs.source_sha == github.sha }}
-    uses: emulebb/emulebb-build/.github/workflows/rust-loongarch-install.yml@87f5bfd81bd16b91312e88aaf9047620cd3d7ff1
+    uses: emulebb/emulebb-build/.github/workflows/rust-loongarch-install.yml@e71e2965cea8c5ad8d3b7c82e0070bbf6a28a2ea
     permissions:
       actions: read
       contents: read
@@ -2273,7 +2273,7 @@ jobs:
     permissions:
       contents: read
       actions: read
-    uses: emulebb/emulebb-build/.github/workflows/rust-bsd-stable-candidates.yml@87f5bfd81bd16b91312e88aaf9047620cd3d7ff1
+    uses: emulebb/emulebb-build/.github/workflows/rust-bsd-stable-candidates.yml@e71e2965cea8c5ad8d3b7c82e0070bbf6a28a2ea
     with:
       source_sha: ${{ needs.prepare.outputs.source_sha }}
       release_version: ${{ needs.prepare.outputs.release_version }}
@@ -2832,7 +2832,7 @@ jobs:
       - name: Upload immutable assets to a draft release
         id: draft-release
         if: steps.draft-preflight.outputs.published_release_id == '' && steps.draft-preflight.outputs.complete_draft_id == ''
-        uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
+        uses: softprops/action-gh-release@76df9a0d4636bcedaa4271df5a97749b18adabf5 # v3.0.6
         with:
           tag_name: rust-v${{ env.RELEASE_VERSION }}
           target_commitish: ${{ needs.prepare.outputs.source_sha }}
