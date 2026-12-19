@@ -258,6 +258,7 @@ export function DownloadEvidence<T>(props: {
   label: string;
   client: RestClient;
   refreshGeneration: number;
+  inline?: boolean;
   render: (items: T[]) => ComponentChildren;
   children?: ComponentChildren;
 }) {
@@ -281,17 +282,22 @@ export function DownloadEvidence<T>(props: {
       if (!signal.aborted) setLoading(false);
     }
   }, [props.client, props.path, cursor]);
-  useRefreshRead(open ? readEvidence : null, props.refreshGeneration);
+  useRefreshRead(open || props.inline ? readEvidence : null, props.refreshGeneration);
   const change = (value: string | null) => { setPage(null); setError(""); setCursor(value); };
-  return <details class="workflow-disclosure" onToggle={(event) => setOpen(event.currentTarget.open)}>
-    <summary>{props.label}<UpdateWarning message={page ? error : ""} /></summary>
-    <div class="workflow-disclosure-content">
+  const content = <div class="workflow-disclosure-content">
       {page ? props.render(page.data)
         : error ? <p role="alert">{error}</p> : <p role="status">Loading…</p>}
       {(cursor || page?.meta.nextCursor) &&
         <CursorControls cursor={cursor} nextCursor={page?.meta.nextCursor ?? null} loading={loading && !page} change={change} />}
       {props.children}
-    </div>
+    </div>;
+  if (props.inline) return <section class="download-evidence-section" aria-label={props.label}>
+    <h3>{props.label}<UpdateWarning message={page ? error : ""} /></h3>
+    {content}
+  </section>;
+  return <details class="workflow-disclosure" open={open} onToggle={(event) => setOpen(event.currentTarget.open)}>
+    <summary>{props.label}<UpdateWarning message={page ? error : ""} /></summary>
+    {content}
   </details>;
 }
 
@@ -475,16 +481,34 @@ export function useDownloads(props: DownloadsViewProps, options?: {
   };
 }
 
+const downloadDetailSections = [
+  ["info", "Info"], ["sources", "Sources"], ["parts", "Parts"], ["comments", "Comments"]
+] as const;
+type DownloadDetailSection = (typeof downloadDetailSections)[number][0];
+const phoneDownloadDetailQuery = "(max-width: 639px)";
+
 export function DownloadsView(props: DownloadsViewProps) {
   const [browse, setBrowse] = useState<{ path: string; peer: string; request: number } | null>(null);
   const [columns, setColumns] = useState(readDownloadColumns);
   const detailHeading = useRef<HTMLHeadingElement>(null);
   const focusDetail = useRef(false);
+  const [detailSelection, setDetailSelection] = useState<{ id: string; section: DownloadDetailSection }>();
+  const [phoneLayout, setPhoneLayout] = useState(() => window.matchMedia?.(phoneDownloadDetailQuery).matches ?? false);
+  useEffect(() => {
+    const query = window.matchMedia?.(phoneDownloadDetailQuery);
+    if (!query) return;
+    const sync = () => setPhoneLayout(query.matches);
+    query.addEventListener("change", sync);
+    sync();
+    return () => query.removeEventListener("change", sync);
+  }, []);
   const {
     view, setView, category, setCategory, cursor, page, loading, listError,
     handoff, ed2kLinks, setEd2kLinks, stoppedCreate, setStoppedCreate, selectedId,
     details, detailError, selectDownload, linksError, consumeHandoff, changePage, createDownloads, remove
   } = useDownloads(props, { initialView: "all", onSelectionChange: () => setBrowse(null) });
+  const detailSection = detailSelection?.id === selectedId ? detailSelection.section : "info";
+  const showsDetailSection = (section: DownloadDetailSection) => !phoneLayout || detailSection === section;
   const [linksOpen, setLinksOpen] = useState(Boolean(handoff));
   useLayoutEffect(() => {
     if (handoff) setLinksOpen(true);
@@ -602,41 +626,59 @@ export function DownloadsView(props: DownloadsViewProps) {
             <Ban size={16} />Stop download
           </button>}
         </div>}
-      {details ? <dl class="workflow-facts">
+      {phoneLayout && <div class="download-detail-tabs" role="group" aria-label="Download detail sections">
+        {downloadDetailSections.map(([section, label]) => <button type="button" key={section}
+          class="btn" aria-pressed={detailSection === section}
+          onClick={() => setDetailSelection({ id: selectedId, section })}>{label}</button>)}
+      </div>}
+      {showsDetailSection("info") && (details ? <dl class="workflow-facts">
         <div><dt>State</dt><dd><DownloadStateLabel download={details} /></dd></div>
-        <div><dt>Progress</dt><dd>{formatProgress(details)}</dd></div>
+        <div><dt>Progress</dt><dd>{phoneLayout && details.progress !== null &&
+          <progress class="download-detail-progress" aria-label="Download progress" value={details.progress} max={1} />}
+          {formatProgress(details)}</dd></div>
         <div><dt>Size</dt><dd>{details.sizeBytes === null ? "Unknown" : formatBytes(details.sizeBytes)}</dd></div>
         <div><dt>Category</dt><dd>{details.category ?? "Uncategorized"}</dd></div>
+        {phoneLayout && <>
+          <div><dt>Download speed</dt><dd>{formatRate(details.downloadRateBytesPerSecond)}</dd></div>
+          <div><dt>Seeds / Peers</dt><dd><SourceCountPair counts={details.observedSourceCounts} /></dd></div>
+          <div><dt>Added</dt><dd>{transferDate(details.createdAt)}</dd></div>
+          <div><dt>Updated</dt><dd>{transferDate(details.updatedAt)}</dd></div>
+          {details.completedAt !== null && <div><dt>Completed</dt><dd>{transferDate(details.completedAt)}</dd></div>}
+          <div><dt>Payload</dt><dd>{details.payloadVerified ? "Verified" : "Not verified"}</dd></div>
+          <div><dt>eD2K hash</dt><dd><code>{details.hash}</code></dd></div>
+        </>}
         <div><dt>Delivery</dt><dd>{details.delivery.state === "delivered" ? "Delivered" : "Pending"}
           {details.delivery.displayPath && <span class="download-delivery-path">{details.delivery.displayPath}</span>}</dd></div>
         {details.failure && <div><dt>Failure</dt><dd>{details.failure.message}</dd></div>}
       </dl> : detailError ? <div class="notice alert alert-danger" role="alert">{detailError}</div>
-        : <p role="status">Loading download details…</p>}
+        : <p role="status">Loading download details…</p>)}
       <div class="workflow-sections">
-        <DownloadEvidence<DownloadSource> path={`downloads/${selectedId}/sources`} label="Sources" client={props.client} refreshGeneration={props.refreshGeneration} render={(sources) => <TableScroll label="Download sources" pinFirstColumn><table class="table table-vcenter card-table"><thead><tr><th>Source</th><th>Discovered via</th><th>Connection route</th><th>State</th><th>Rate</th><th>Client software</th><th>Address</th><th>Client ID type</th><th>Reported names</th><th>Actions</th></tr></thead><tbody>
+        {showsDetailSection("sources") && <DownloadEvidence<DownloadSource> path={`downloads/${selectedId}/sources`} label="Sources" inline={phoneLayout} client={props.client} refreshGeneration={props.refreshGeneration} render={(sources) => <TableScroll label="Download sources" pinFirstColumn><table class="table table-vcenter card-table"><thead><tr><th>Source</th><th>Discovered via</th><th>Connection route</th><th>State</th><th>Rate</th><th>Client software</th><th>Address</th><th>Client ID type</th><th>Reported names</th><th>Actions</th></tr></thead><tbody>
           {sources.map((source) => {
             const peer = source.id;
             const path = `downloads/${selectedId}/sources/${encodeSegment(peer)}/operations`;
             const reachableRememberedSource = source.downloadState === "remembered" && !source.lowId && Boolean(source.port);
             const canBrowse = !source.lowId && Boolean(peer && (source.viewSharedFiles || source.sharedFilesRequestPending || reachableRememberedSource));
             const browseTitle = !canBrowse ? "Shared-file browsing unavailable" : source.sharedFilesRequestPending ? "View browse progress" : "Browse shared files";
+            const peerName = source.userName || source.address || peer;
+            const browseSource = () => setBrowse((previous) => ({
+              path: `${path}/browse`, peer: peerName, request: (previous?.request ?? 0) + 1,
+            }));
             return <tr key={peer}>
-            <td>{source.userName || source.address || peer}</td><td>{downloadDiscoveryLabel(source)}</td><td>{downloadConnectionLabel(source)}</td><td><StatusPill value={source.downloadState ?? "unknown"} /></td><td>{source.downloadRateBytesPerSecond == null ? "—" : formatRate(source.downloadRateBytesPerSecond)}</td>
+            <td>{canBrowse ? <button type="button" class="table-item-link" title={browseTitle} onClick={browseSource}>{peerName}</button> : peerName}</td><td>{downloadDiscoveryLabel(source)}</td><td>{downloadConnectionLabel(source)}</td><td><StatusPill value={source.downloadState ?? "unknown"} /></td><td>{source.downloadRateBytesPerSecond == null ? "—" : formatRate(source.downloadRateBytesPerSecond)}</td>
             <td>{source.clientSoftware || "—"}</td>
             <td>{source.address ? (source.port ? peerAddress(source.address, source.port) : source.address) : "—"}</td>
             <td>{clientIdType(source.lowId)}</td>
             <td>{(source.reportedFileNames ?? []).map((name) => name.normalizedName).join(", ")}{source.reportedFileNamesHasMore ? " …" : ""}</td>
-            <td><div class="row-actions"><Action title={browseTitle} icon={<Search size={15} />} disabled={!canBrowse} onClick={() => setBrowse((previous) => ({
-              path: `${path}/browse`, peer: source.userName || source.address || peer, request: (previous?.request ?? 0) + 1,
-            }))} />
+            <td><div class="row-actions"><Action title={browseTitle} icon={<Search size={15} />} disabled={!canBrowse} onClick={browseSource} />
               <Action title="Add friend" icon={<UserPlus size={15} />} disabled={!source.userHash} onClick={() => void props.run(() => props.client.post(`${path}/add-friend`), "Friend added")} />
               <Action title="Remove source" icon={<Trash2 size={15} />} onClick={() => void props.run(() => props.client.post(`${path}/remove`), "Source removed")} />
               <Action title="Ban" icon={<Ban size={15} />} disabled={source.lowId && !source.userHash} onClick={() => void props.run(() => props.client.post(`${path}/ban`), "Source banned")} /></div></td>
           </tr>; })}{sources.length === 0 && <EmptyRow colSpan={10} text="No sources for this download." />}
         </tbody></table></TableScroll>}>
           {browse && <SourceBrowsePanel key={`${browse.path}:${browse.request}`} path={browse.path} peer={browse.peer} client={props.client} close={() => setBrowse(null)} />}
-        </DownloadEvidence>
-        <DownloadEvidence<DownloadPart> path={`downloads/${selectedId}/parts`} label="Parts" client={props.client} refreshGeneration={props.refreshGeneration} render={(parts) => (
+        </DownloadEvidence>}
+        {showsDetailSection("parts") && <DownloadEvidence<DownloadPart> path={`downloads/${selectedId}/parts`} label="Parts" inline={phoneLayout} client={props.client} refreshGeneration={props.refreshGeneration} render={(parts) => (
           <TableScroll label="Download parts"><table class="table table-vcenter card-table">
             <thead><tr><th>Part index</th><th>Start byte</th><th>End byte</th><th>Size</th><th>Present</th><th>State</th></tr></thead>
             <tbody>{parts.map((part) => <tr key={part.index}>
@@ -644,18 +686,18 @@ export function DownloadsView(props: DownloadsViewProps) {
               <td>{formatBytes(part.presentBytes)}</td><td>{part.corrupted ? "Corrupted" : part.complete ? "Complete" : "Incomplete"}</td>
             </tr>)}{parts.length === 0 && <EmptyRow colSpan={6} text="No parts for this download." />}</tbody>
           </table></TableScroll>
-        )} />
-        <DownloadEvidence<DownloadComment> path={`downloads/${selectedId}/comments`} label="Comments" client={props.client} refreshGeneration={props.refreshGeneration} render={(comments) => (
+        )} />}
+        {showsDetailSection("comments") && <DownloadEvidence<DownloadComment> path={`downloads/${selectedId}/comments`} label="Comments" inline={phoneLayout} client={props.client} refreshGeneration={props.refreshGeneration} render={(comments) => (
           <TableScroll label="Download comments"><table class="table table-vcenter card-table">
             <thead><tr><th>User</th><th>Source</th><th>File name</th><th>Rating</th><th>Comment</th></tr></thead>
             <tbody>{comments.map((entry, index) => <tr key={index}>
               <td>{entry.userName || "—"}</td><td>{entry.source}</td><td>{entry.fileName}</td><td>{entry.rating}</td><td>{entry.comment}</td>
             </tr>)}{comments.length === 0 && <EmptyRow colSpan={5} text="No comments for this download." />}</tbody>
           </table></TableScroll>
-        )} />
-        <details class="workflow-disclosure"><summary>Raw data</summary>
+        )} />}
+        {showsDetailSection("info") && <details class="workflow-disclosure"><summary>Raw data</summary>
           <div class="workflow-disclosure-content">{details ? <JsonPanel value={details} /> : <p>Download data is unavailable.</p>}</div>
-        </details>
+        </details>}
       </div>
     </section>}
   </section>;
@@ -1959,7 +2001,7 @@ function UploadTable(props: {
               return (
                 <tr key={row.key} class={props.selectedKey === row.key ? "selected-row" : ""} onClick={() => props.onSelect(row.key)}>
                   <td>
-                    <button type="button" class="link-button" onClick={() => props.onSelect(row.key)}>
+                    <button type="button" class="table-item-link" onClick={() => props.onSelect(row.key)}>
                       {uploadEndpoint(upload)}
                     </button>
                   </td>

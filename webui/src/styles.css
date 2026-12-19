@@ -1316,14 +1316,31 @@ td {
   text-decoration: underline;
 }
 
-.download-name-button {
+.download-name-button,
+.table-item-link {
   background: transparent;
   border: 0;
   color: inherit;
+  cursor: pointer;
   font-weight: 600;
   overflow-wrap: anywhere;
   padding: 0;
   text-align: start;
+  text-decoration: none;
+}
+
+.table-item-link:is(:visited, :hover, :active, :focus-visible) {
+  color: inherit;
+  text-decoration: none;
+}
+
+.table-item-link:hover {
+  background: var(--tblr-bg-surface-secondary);
+}
+
+.table-item-link:focus-visible {
+  outline: 2px solid currentColor;
+  outline-offset: 2px;
 }
 
 .transfers-table tbody tr:has(.download-name-button) > td {
@@ -1880,6 +1897,13 @@ td {
     min-width: 44px;
   }
 
+  .table-item-link {
+    display: inline-flex;
+    align-items: center;
+    max-inline-size: 100%;
+    min-block-size: 44px;
+  }
+
   .table-wrap td.path-cell {
     /* WHY: auto table layout otherwise reduces breakable paths to a few characters. */
     min-width: 12rem;
@@ -1939,7 +1963,63 @@ td {
 
   .download-detail-actions {
     display: flex;
+    margin-block-end: 0.6rem;
+  }
+
+  .download-detail-panel > .section-title {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    row-gap: 0.35rem;
+  }
+
+  .download-detail-panel .download-details-name {
+    grid-column: 1 / -1;
+    font-size: 1rem;
+    font-weight: 600;
+  }
+
+  .download-detail-panel > .section-title > button {
+    grid-row: 1;
+    grid-column: 2;
+  }
+
+  .download-detail-tabs {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    border-block-end: 1px solid var(--tblr-border-color);
     margin-block-end: 0.75rem;
+  }
+
+  .download-detail-tabs > button {
+    border: 0;
+    border-radius: 0;
+    box-shadow: inset 0 -2px transparent;
+    font-size: 0.8rem;
+    padding-inline: 0.25rem;
+  }
+
+  .download-detail-tabs > button[aria-pressed="true"] {
+    box-shadow: inset 0 -2px var(--tblr-primary);
+    color: var(--tblr-primary);
+    font-weight: 600;
+  }
+
+  .download-detail-panel > .workflow-facts {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .download-detail-progress {
+    display: block;
+    inline-size: 100%;
+    margin-block: 0.15rem;
+  }
+
+  .download-evidence-section > h3 {
+    margin-block-end: 0.35rem;
+  }
+
+  .download-evidence-section > .workflow-disclosure-content {
+    padding: 0;
   }
 
   .library-selected > .library-list-panel,
