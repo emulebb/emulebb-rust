@@ -1183,6 +1183,28 @@ class TestReleaseDownloadGuidance(unittest.TestCase):
                     )
             owner.write_candidate.assert_not_called()
 
+    def test_branch_stable_inventory_defers_only_the_restricted_guest_and_unrequested_loongarch(self) -> None:
+        owner = mock.Mock()
+        context = SimpleNamespace(version="0.1.1")
+        names = {"base.zip", "bsd.tgz", "ibm-z.tgz"}
+        x86 = {"windows-x86.zip", "windows-x86.json"}
+        loong = {"loongarch.tgz", "loongarch.json"}
+        owner._distribution_files.side_effect = lambda _, lane: (
+            ("windows-x86.json", (), {"windows-x86.zip"}) if lane == "windows-x86" else
+            ("loongarch.json", (), {"loongarch.tgz"})
+        )
+        with mock.patch.object(PUBLISH, "stable_inventory", return_value=names | x86 | loong):
+            PUBLISH.require_stable_inventory(owner, context, names, branch_rehearsal="without-loongarch")
+            PUBLISH.require_stable_inventory(owner, context, names | loong, branch_rehearsal="with-loongarch")
+            PUBLISH.require_stable_inventory(owner, context, names | x86 | loong)
+            with self.assertRaisesRegex(RuntimeError, "loongarch.tgz"):
+                PUBLISH.require_stable_inventory(owner, context, names, branch_rehearsal="with-loongarch")
+            with self.assertRaisesRegex(RuntimeError, "windows-x86.zip"):
+                PUBLISH.require_stable_inventory(owner, context, names | loong)
+            with self.assertRaisesRegex(RuntimeError, "bsd.tgz"):
+                PUBLISH.require_stable_inventory(owner, context, names - {"bsd.tgz"},
+                                                 branch_rehearsal="without-loongarch")
+
     def test_extension_uses_exact_base_and_exposes_only_a_successful_final_candidate(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

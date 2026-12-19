@@ -47,6 +47,7 @@ class TestPlatformGraph(unittest.TestCase):
         self.assertIn('git -C .ci/candidate fetch --no-tags origin "refs/tags/$STABLE_TAG"', step["run"])
         defaults = {
             "VALIDATED_CHANNEL": "stable", "VALIDATED_PUBLISH": "false", "REQUESTED_FULL": "false",
+            "STABLE_REHEARSAL": "false",
             "REHEARSE_DISTRIBUTIONS": "false", "GITHUB_REF": "refs/heads/main", "GITHUB_REF_TYPE": "branch",
             "GITHUB_EVENT_NAME": "workflow_dispatch", "ISO_SHA256": "a" * 64, "CHECKSUMS_SHA256": "b" * 64,
             "MEDIA_RUN_ID": "", "MEDIA_ARTIFACT_ID": "", "MEDIA_ARTIFACT_DIGEST": "",
@@ -56,6 +57,13 @@ class TestPlatformGraph(unittest.TestCase):
             ({}, "full"),
             ({"ISO_SHA256": ""}, None),
             ({"GITHUB_REF": "refs/heads/feature"}, None),
+            ({"GITHUB_REF": "refs/heads/feature", "STABLE_REHEARSAL": "true",
+              "APPROVED_SOURCE": "c" * 40}, "rehearsal"),
+            ({"GITHUB_REF": "refs/heads/feature", "STABLE_REHEARSAL": "true",
+              "APPROVED_SOURCE": "c" * 40, "ISO_SHA256": "", "CHECKSUMS_SHA256": ""}, "rehearsal"),
+            ({"GITHUB_REF": "refs/heads/feature", "STABLE_REHEARSAL": "true"}, None),
+            ({"GITHUB_REF": "refs/heads/feature", "STABLE_REHEARSAL": "true",
+              "APPROVED_SOURCE": "c" * 40, "VALIDATED_PUBLISH": "true"}, None),
             ({"VALIDATED_PUBLISH": "true"}, None),
             ({"MEDIA_RUN_ID": "123"}, None),
             ({"VALIDATED_CHANNEL": "nightly", "VALIDATED_PUBLISH": "true", "REQUESTED_FULL": "true"}, "full"),
@@ -127,7 +135,7 @@ class TestPlatformGraph(unittest.TestCase):
             env = {
                 **os.environ, "GITHUB_OUTPUT": str(output), "APPROVED_SOURCE": source, "SOURCE_SHA": source,
                 "VALIDATED_CHANNEL": "stable", "VALIDATED_PUBLISH": "true", "REQUESTED_FULL": "false",
-                "REHEARSE_DISTRIBUTIONS": "false", "GITHUB_REF": "refs/heads/main",
+                "REHEARSE_DISTRIBUTIONS": "false", "GITHUB_REF": "refs/heads/main", "GITHUB_REF_TYPE": "branch",
                 "GITHUB_EVENT_NAME": "workflow_dispatch", "ISO_SHA256": "a" * 64, "CHECKSUMS_SHA256": "b" * 64,
                 "MEDIA_RUN_ID": "", "MEDIA_ARTIFACT_ID": "", "MEDIA_ARTIFACT_DIGEST": "",
             }
@@ -327,7 +335,7 @@ class TestPlatformGraph(unittest.TestCase):
         self.assertEqual(set(seal["needs"]), {
             "prepare", "assemble-candidate", "optional-distributions", "optional-fedora",
             "optional-nas", "optional-compose", "optional-scoop", "gluetun-controlled",
-            "windows-x86-guest", "ibm-z-guest", "loongarch-guest", "bsd-packages",
+            "optional-windows-x86-package", "windows-x86-guest", "ibm-z-guest", "loongarch-guest", "bsd-packages",
         })
         for name in ("optional-nas", "optional-compose", "optional-scoop", "gluetun-controlled"):
             job = release[name]
@@ -365,7 +373,10 @@ class TestPlatformGraph(unittest.TestCase):
         self.assertRegex(x86["env"]["EMULEBB_BUILD_REF"], r"^[0-9a-f]{40}$")
         self.assertEqual(x86["env"]["EMULEBB_BUILD_REF"], workflow["env"]["EMULEBB_RELEASE_VALIDATOR_REF"])
         self.assertEqual(x86["steps"], release["native-package"]["steps"])
-        self.assertNotIn("optional-windows-x86-package", seal["needs"])
+        self.assertIn("optional-windows-x86-package", seal["needs"])
+        self.assertIn("needs.optional-windows-x86-package.result == 'success'", seal["if"])
+        self.assertIn("needs.prepare.outputs.port_mode == 'rehearsal'", x86["if"])
+        self.assertEqual(x86["continue-on-error"], "${{ needs.prepare.outputs.channel != 'stable' }}")
         guest = release["windows-x86-guest"]
         self.assertEqual(guest["runs-on"], {"group": "rust-release-x86", "labels": ["self-hosted", "windows", "x64"]})
         self.assertEqual(set(guest["needs"]), {"prepare", "verify-source", "optional-windows-x86-package"})
@@ -373,6 +384,7 @@ class TestPlatformGraph(unittest.TestCase):
         self.assertEqual(guest["steps"][0]["with"]["ref"], "${{ github.sha }}")
         for guard in (
             "github.repository == 'emulebb/emulebb-rust'", "needs.prepare.outputs.port_mode == 'full'",
+            "github.workflow_ref == 'emulebb/emulebb-rust/.github/workflows/release.yml@refs/heads/main'",
             "needs.prepare.outputs.source_sha == github.sha",
         ):
             self.assertIn(guard, guest["if"])

@@ -57,7 +57,7 @@ env:
   LIBRARY_FILES: ${{ inputs.library_files || '50000' }}
   BUILDER_REF: ${{ inputs.library_files == 'arm64-256' && 'c4ff2bfa72a3a00e2bfab732ef7cd91d0f69a721' || '5a7d067b72a90909ef513cca29096455bff376d8' }}
   HARNESS_REF: ${{ inputs.library_files == 'arm64-256' && 'bdeb63c38813e8246daf3b1a1e82e03afc4fee64' || 'e2a5fc048ff01ae19160aed512ece7024af5a69c' }}
-  TOOLING_REF: 0f8d4d7123d116cc6c350dc1fa11ccae5ff6ad0e
+  TOOLING_REF: fc27317d37ab3bf7121e04e8be098d6b252324af
   MINIUPNP_REF: 4e7a10948004ca2085ac8103e14fc77edb898b4c
   PCPNATPMP_REF: fc441bde5ecb3eb960be93e1cc6a880aff704cfc
 

@@ -755,9 +755,16 @@ def require_v010_asset_names(names: set[str], deferred: dict[str, str], full_cou
         raise RuntimeError(f"Stable 0.1.0 inventory differs from the {count} approved release filenames")
 
 
-def require_stable_inventory(owner, context, names: set[str]) -> None:
+def require_stable_inventory(owner, context, names: set[str], *, branch_rehearsal: str | None = None) -> None:
     """Reject omissions before the final candidate can be sealed."""
     missing = stable_inventory(owner, context) - names
+    if branch_rehearsal is not None:
+        deferred_lanes = ["windows-x86"]
+        if branch_rehearsal == "without-loongarch":
+            deferred_lanes.append("gnu-loong64")
+        for lane in deferred_lanes:
+            receipt, _, assets = owner._distribution_files(context, lane)
+            missing.difference_update(assets | {receipt})
     if missing:
         raise RuntimeError("Stable candidate is missing mandatory public assets: " + ", ".join(sorted(missing)))
     if expected_native_bsd_deferral(context.version):
@@ -815,7 +822,8 @@ def planned_release_guidance(owner, context, *, distributions: bool) -> tuple[st
 def finalize_release_candidate(owner, *, release_dir: Path, context, archives_dir: Path, archive_identity,
                                qualified_distributions_dir: Path | None = None,
                                base_manifest_sha256: str | None = None,
-                               native_bsd_artifacts: Path | None = None) -> dict[str, str]:
+                               native_bsd_artifacts: Path | None = None,
+                               branch_rehearsal: str | None = None) -> dict[str, str]:
     """Serialize validation, final public-byte changes, candidate creation and recovery."""
     result = {}
     with release_finalization_lock(release_dir):
@@ -833,7 +841,7 @@ def finalize_release_candidate(owner, *, release_dir: Path, context, archives_di
             owner.admit_native_bsd(release_dir, native_bsd_artifacts, context, base_manifest_sha256)
         _finalize_release_candidate(
             owner, release_dir=release_dir, context=context, archives_dir=archives_dir, archive_identity=archive_identity,
-            sealed_stable=native_bsd_artifacts is not None,
+            sealed_stable=native_bsd_artifacts is not None, branch_rehearsal=branch_rehearsal,
         )
     return result
 
@@ -841,7 +849,8 @@ def finalize_release_candidate(owner, *, release_dir: Path, context, archives_di
 def extend_release_candidate(owner, *, base_release_dir: Path, base_manifest_sha256: str,
                              qualified_distributions_dir: Path, release_dir: Path, context,
                              archives_dir: Path, archive_identity,
-                             native_bsd_artifacts: Path | None = None) -> dict[str, str]:
+                             native_bsd_artifacts: Path | None = None,
+                             branch_rehearsal: str | None = None) -> dict[str, str]:
     """Verify and extend a private copy of the base candidate before publication."""
     if SHA256_RE.fullmatch(base_manifest_sha256) is None:
         raise RuntimeError("Release extension requires the exact base candidate manifest SHA-256")
@@ -878,7 +887,7 @@ def extend_release_candidate(owner, *, base_release_dir: Path, base_manifest_sha
                 owner, release_dir=staged, context=context, archives_dir=archives_dir,
                 archive_identity=archive_identity, qualified_distributions_dir=qualified_distributions_dir,
                 base_manifest_sha256=base_manifest_sha256,
-                native_bsd_artifacts=native_bsd_artifacts,
+                native_bsd_artifacts=native_bsd_artifacts, branch_rehearsal=branch_rehearsal,
             )
             staged.rename(release_dir)
     return result
@@ -964,7 +973,7 @@ def check_planned_release_pages(owner, context, *, distributions: bool, notes: s
 
 
 def _finalize_release_candidate(owner, *, release_dir: Path, context, archives_dir: Path, archive_identity,
-                                sealed_stable: bool) -> None:
+                                sealed_stable: bool, branch_rehearsal: str | None = None) -> None:
     """Commit final public bytes while the caller holds their per-release OS lock."""
     candidate = owner.candidate_path(release_dir, context)
     if candidate.exists() or candidate.is_symlink():
@@ -975,7 +984,8 @@ def _finalize_release_candidate(owner, *, release_dir: Path, context, archives_d
     if sealed_stable:
         if data.get("nativeBsdPackages", {}).get("deferred", {}) != expected_native_bsd_deferral(context.version):
             raise RuntimeError("Unexpected native BSD release deferral")
-        require_stable_inventory(owner, context, {item["name"] for item in data["artifacts"]} | {candidate.name})
+        require_stable_inventory(owner, context, {item["name"] for item in data["artifacts"]} | {candidate.name},
+                                 branch_rehearsal=branch_rehearsal)
     public_page = data["channel"] in PUBLIC_RELEASE_CHANNELS
     layout = owner.package_layout(context)
     members = {item["name"] for item in data["artifacts"] if item["name"] != "SHA256SUMS"}
@@ -1368,6 +1378,7 @@ def build_parser() -> argparse.ArgumentParser:
             candidate.add_argument("--base-manifest-sha256", required=True)
             candidate.add_argument("--qualified-distributions-dir", required=True, type=Path)
             candidate.add_argument("--native-bsd-artifacts", type=Path)
+            candidate.add_argument("--branch-stable-rehearsal", choices=("with-loongarch", "without-loongarch"))
             candidate.add_argument("--summary-output", type=Path)
         if command == "publish-images":
             candidate.add_argument("--assembled-candidate-sha256", required=True)
@@ -1465,11 +1476,22 @@ def main(argv: Sequence[str] | None = None) -> int:
                 finalize_release_candidate(owner, **common)
                 data = json.loads(path.read_text(encoding="utf-8"))
             elif args.command == "extend-candidate":
+                if args.branch_stable_rehearsal:
+                    ref = os.environ.get("GITHUB_REF", "")
+                    if (args.channel != "stable" or args.platform_profile != "full"
+                            or os.environ.get("GITHUB_ACTIONS") != "true"
+                            or os.environ.get("GITHUB_EVENT_NAME") != "workflow_dispatch"
+                            or not ref.startswith("refs/heads/") or ref == "refs/heads/main"
+                            or os.environ.get("GITHUB_WORKFLOW_REF") != f"{args.repository}/.github/workflows/release.yml@{ref}"
+                            or args.source_sha != os.environ.get("GITHUB_SHA")
+                            or args.workflow_sha != args.source_sha):
+                        raise RuntimeError("The branch Stable inventory requires an exact unpublished branch rehearsal")
                 results = extend_release_candidate(
                     owner, **common, base_release_dir=args.base_release_dir,
                     base_manifest_sha256=args.base_manifest_sha256,
                     qualified_distributions_dir=args.qualified_distributions_dir.resolve(),
                     native_bsd_artifacts=args.native_bsd_artifacts.absolute() if args.native_bsd_artifacts else None,
+                    branch_rehearsal=args.branch_stable_rehearsal,
                 )
                 data = json.loads(path.read_text(encoding="utf-8"))
                 if args.summary_output is not None:
@@ -1480,6 +1502,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             data = owner.verify_public_candidate(
                 **common, verified_candidate_sha256=args.verified_candidate_sha256,
             )
+        if args.command in {"release-assets", "publish-images"} and data.get("channel") == "stable":
+            require_stable_inventory(owner, context, {item["name"] for item in data["artifacts"]} | {path.name})
         if args.command == "release-assets":
             verify_release_assets(args, data, path, layout=owner.package_layout(context))
         else:
