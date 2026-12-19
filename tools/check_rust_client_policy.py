@@ -1456,6 +1456,7 @@ def check_release_input_preflight(workflow_text: str | None = None) -> list[str]
                 "GH_TOKEN": "${{ secrets.GITHUB_TOKEN }}",
                 "APK_BUILD_REF": "${{ needs.prepare.outputs.apk_build_ref }}",
                 "DESKTOP_BASELINE": "${{ needs.prepare.outputs.desktop_baseline }}",
+                "RELEASE_VERSION": "${{ needs.prepare.outputs.release_version }}",
             } or " ".join(fixtures[0].get("run", "").split()) !=
             'python -B tools/nightly_release.py verify-profile-upgrade-fixtures '
             '--builder-repo .ci/emulebb-apk-builder --builder-sha "$APK_BUILD_REF" '

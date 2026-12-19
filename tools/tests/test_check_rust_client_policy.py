@@ -521,7 +521,8 @@ class TestReleaseCiGate(unittest.TestCase):
         for mutation in ("wrong-checkout", "wrong-image", "missing-edge", "waived-policy", "inputs-after-source",
                          "media-disabled", "media-wrong-token", "media-after-checks", "appstream-disabled",
                          "appstream-after-inputs", "shallow-validator", "missing-port-mode", "fixtures-disabled",
-                         "fixtures-wrong-builder", "fixtures-before-checkout", "fixtures-after-checks"):
+                         "fixtures-wrong-builder", "fixtures-before-checkout", "fixtures-after-checks",
+                         "fixtures-missing-version"):
             with self.subTest(mutation=mutation):
                 workflow = yaml.safe_load(text)
                 steps = workflow["jobs"]["verify-source"]["steps"]
@@ -563,6 +564,8 @@ class TestReleaseCiGate(unittest.TestCase):
                         fixtures["if"] = False
                     elif mutation == "fixtures-wrong-builder":
                         fixtures["run"] = fixtures["run"].replace(".ci/emulebb-apk-builder", ".ci/emulebb-build")
+                    elif mutation == "fixtures-missing-version":
+                        del fixtures["env"]["RELEASE_VERSION"]
                     elif mutation == "fixtures-before-checkout":
                         checkout = next(step for step in steps
                                         if step.get("with", {}).get("path") == ".ci/emulebb-apk-builder")
