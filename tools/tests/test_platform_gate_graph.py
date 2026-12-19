@@ -179,7 +179,7 @@ class TestPlatformGraph(unittest.TestCase):
         self.assertEqual(upgrade_results["with"]["if-no-files-found"], "error")
         self.assertLess(smoke["steps"].index(upgrade), smoke["steps"].index(upgrade_results))
         legacy_import_path = proof["env"]["EMULEBB_IMPORT_TEST_PREVIOUS_WINDOWS_ZIP"]
-        self.assertIn("'stable-0.1.0' && 'nightly' || 'baseline'", legacy_import_path)
+        self.assertIn("'stable' && 'nightly' || 'baseline'", legacy_import_path)
         self.assertIn("published-nightly-windows-x64.zip", fixture["run"])
         self.assertEqual(proof["env"]["PROFILE_UPGRADE_REPORT"], results["with"]["path"])
         self.assertEqual(results["with"]["if-no-files-found"], "error")

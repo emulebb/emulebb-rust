@@ -109,7 +109,7 @@ class TestReleaseIdentity(unittest.TestCase):
             with self.subTest(changes=changes), self.assertRaises(RuntimeError):
                 PUBLISH.resolve_workflow_release(**(options | changes))
 
-    def test_workflow_keeps_nightly_publication_on_main_and_beta_at_its_tag(self) -> None:
+    def test_workflow_allows_nightly_publication_from_main_and_rejects_beta_tags(self) -> None:
         nightly = dict(event_name="workflow_dispatch", ref_type="branch", ref_name="main",
                        requested_channel="nightly", requested_version="1.2.3-beta.1.nightly.20261211.g00123456",
                        publish=True, stable_rehearsal=False, rehearse_distributions=False, cargo_version="1.2.3-beta.1")
@@ -126,10 +126,8 @@ class TestReleaseIdentity(unittest.TestCase):
                 PUBLISH.resolve_workflow_release(**(nightly | changes))
         beta = nightly | {"event_name": "push", "ref_type": "tag", "ref_name": "rust-v1.2.3-beta.1",
                           "requested_channel": "", "requested_version": "", "publish": False}
-        self.assertEqual(PUBLISH.resolve_workflow_release(**beta), {
-            "version": "1.2.3-beta.1", "title": "eMuleBB Rust 1.2.3-beta.1", "channel": "beta", "publish": "true",
-            "android": "false", "distributions": "false",
-        })
+        with self.assertRaisesRegex(RuntimeError, "Historical Beta"):
+            PUBLISH.resolve_workflow_release(**beta)
 
     def test_stable_version_is_an_exact_numbered_tag(self) -> None:
         options = dict(requested_version="", channel="stable", ref_name="rust-v1.2.3",

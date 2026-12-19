@@ -238,8 +238,7 @@ def resolve_workflow_release(
             raise RuntimeError("release tags derive their publication mode without workflow inputs")
         if STABLE_VERSION_RE.fullmatch(ref_name.removeprefix("rust-v")):
             raise RuntimeError("Stable publication requires publish_stable on main")
-        channel = "beta"
-        publish = event_name == "push"
+        raise RuntimeError("Historical Beta tags are not publishable by this workflow")
     elif event_name == "workflow_dispatch" and ref_type == "branch":
         if stable_rehearsal and (publish or requested_channel or rehearse_distributions):
             raise RuntimeError("stable rehearsal is a standalone unpublished mode")
@@ -401,6 +400,14 @@ def candidate_context(args: argparse.Namespace, owner):
         apk = {"apk_sources": owner.ApkSourceContext(args.apk_build_ref, args.apk_harness_ref),
                "apk_signer_sha256": args.apk_signer_sha256, "apk_harness_root": harness,
                "apk_version_code": args.apk_version_code, "apk_universal_api28": args.apk_universal_api28 == "true"}
+    profile = {}
+    if args.channel == "stable":
+        from nightly_release import metadata_schema_version_at_ref, stable_profile_baseline
+
+        profile = {
+            "stable_profile_baseline": stable_profile_baseline(),
+            "profile_target_schema": metadata_schema_version_at_ref(args.source_sha, root=ROOT),
+        }
     return owner.CandidateContext(
         version=args.release_version, channel=args.channel,
         source={"emulebbRust": args.source_sha, "emulebbBuild": args.emulebb_build_ref,
@@ -412,7 +419,7 @@ def candidate_context(args: argparse.Namespace, owner):
         release_validator_build_sha=args.release_validator_build_ref,
         oci_builder_sha=args.oci_builder_ref,
         producer_build_root=getattr(args, "producer_build_repo", None),
-        **apk,
+        **apk, **profile,
     ).checked()
 
 

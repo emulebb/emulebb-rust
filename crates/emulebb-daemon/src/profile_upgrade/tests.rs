@@ -382,6 +382,96 @@ fn schema_149_upgrade_preserves_current_settings_and_leaves_a_restorable_backup(
 }
 
 #[test]
+fn retained_schema_147_and_148_profiles_preserve_bootstrap_overrides_and_outcomes() {
+    for version in [147, 148] {
+        let temp = tempfile::tempdir().unwrap();
+        let profile = temp.path();
+        let database = old_profile(profile, version);
+        // The synthetic fixture removes one index for its own injected step.
+        database
+            .execute_batch(
+                "DROP INDEX IF EXISTS download_jobs_live_storage_identity_idx;
+                 DROP INDEX download_jobs_live_storage_marker_idx;",
+            )
+            .unwrap();
+        if version == 147 {
+            // Recreate the schema-147 table before it stored cancellation AICH evidence.
+            database
+                .execute_batch(
+                    "DROP TABLE download_job_outcomes;
+                     CREATE TABLE download_job_outcomes (
+                         job_id INTEGER PRIMARY KEY CHECK(job_id > 0),
+                         ed2k_hash BLOB NOT NULL CHECK(length(ed2k_hash) = 16),
+                         expected_size_bytes INTEGER CHECK(expected_size_bytes BETWEEN 1 AND (1 << 38)),
+                         outcome TEXT NOT NULL CHECK(outcome IN ('completed', 'cancelled')),
+                         outcome_at_s INTEGER NOT NULL CHECK(outcome_at_s >= 0),
+                         CHECK(outcome != 'completed' OR expected_size_bytes IS NOT NULL)
+                     ) STRICT, WITHOUT ROWID;
+                     CREATE INDEX download_job_outcomes_latest_idx
+                         ON download_job_outcomes(ed2k_hash, outcome, job_id DESC);
+                     CREATE INDEX download_job_outcomes_cancelled_size_idx
+                         ON download_job_outcomes(ed2k_hash, expected_size_bytes, job_id DESC)
+                         WHERE outcome = 'cancelled';",
+                )
+                .unwrap();
+        }
+        let overrides = r#"{"network":{"nickname":"Saved Client"},"transfers":{"maxConcurrentDownloads":null}}"#;
+        database
+            .execute(
+                "UPDATE app_settings SET overrides_json = ? WHERE id=1",
+                [overrides],
+            )
+            .unwrap();
+        database
+            .execute(
+                "INSERT INTO download_job_outcomes (job_id, ed2k_hash, outcome, outcome_at_s)
+                 VALUES (1, zeroblob(16), 'cancelled', 5)",
+                [],
+            )
+            .unwrap();
+        let identity = profile_identity(&database).unwrap();
+        drop(database);
+
+        let prepared = prepare_owned(
+            profile,
+            "stable",
+            migrations::MIN_SUPPORTED_SCHEMA,
+            migrations::STEPS,
+        )
+        .unwrap();
+        let backup = backup_directory(profile, prepared.pending.as_ref().unwrap().id);
+        prepared.finish(profile).unwrap();
+        let current = existing_database(profile).unwrap().unwrap();
+        let original = connect_read_only(&backup.join(PROFILE_METADATA_FILE)).unwrap();
+        assert_eq!(schema_version(&original).unwrap(), version);
+        assert_eq!(schema_version(&current).unwrap(), SCHEMA_VERSION);
+        assert_eq!(profile_identity(&current).unwrap(), identity);
+        assert_eq!(
+            fs::read_to_string(profile.join(PROFILE_SETTINGS_FILE)).unwrap(),
+            BOOTSTRAP
+        );
+        assert_eq!(
+            current
+                .query_row("SELECT overrides_json FROM app_settings", [], |row| row
+                    .get::<_, String>(
+                    0
+                ))
+                .unwrap(),
+            overrides
+        );
+        let outcome = current
+            .query_row(
+                "SELECT outcome, outcome_at_s, cancelled_aich_root FROM download_job_outcomes WHERE job_id = 1",
+                [],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?, row.get::<_, Option<Vec<u8>>>(2)?)),
+            )
+            .unwrap();
+        assert_eq!(outcome, ("cancelled".to_owned(), 5, None));
+        assert!(!profile.join(PENDING).exists());
+    }
+}
+
+#[test]
 fn retained_production_steps_cover_the_support_floor_exactly() {
     let available: Vec<_> = migrations::STEPS.iter().map(|step| step.from).collect();
     let expected: Vec<_> = (migrations::MIN_SUPPORTED_SCHEMA..SCHEMA_VERSION).collect();

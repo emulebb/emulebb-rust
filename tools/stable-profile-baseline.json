@@ -1,0 +1,15 @@
+{
+  "version": "0.1.0",
+  "sourceSha": "9604c770b010a95cebc90a3b7a083ab62f69fb23",
+  "schema": 150,
+  "desktop": {
+    "windows-x64": "22389c04ef2c783fd601595a2a3df55540d2002172c409a0390a6bc527661fd2",
+    "linux-amd64-musl": "1cfd7e5571d0f36a54a401604e7d57ade06369ec683ffdea7faba367dafe0ecc"
+  },
+  "android": {
+    "versionCode": 219641168,
+    "apkSha256": "db75aeddcd6f9faafc6045a2ca8aadc4adc0633d9f6847cd44347beded00cee2",
+    "manifestSha256": "ba596da743731b38056f786c0358c34e4e7f9b06fbe65ccf79a512f0b4358606",
+    "signerSha256": "9edc742d7230a714a0149c20eb2afb235b8ad5237166090f10e7ac69e2bb359f"
+  }
+}
