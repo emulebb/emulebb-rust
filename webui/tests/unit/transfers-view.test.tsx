@@ -6,6 +6,7 @@ import { DownloadsView, FriendsView } from "../../src/views";
 
 afterEach(() => {
   window.history.replaceState(null, "", "/");
+  window.localStorage.removeItem("emulebb.download.columns");
 });
 
 it("reads and filters an offline peer's stored browse before queueing a file", async () => {
@@ -46,6 +47,54 @@ it("reads and filters an offline peer's stored browse before queueing a file", a
 });
 
 describe("DownloadsView", () => {
+  it("keeps an optional technical column across visits", async () => {
+    const client = new RestClient();
+    const download = job("1", "Sample.bin");
+    vi.spyOn(client, "getPage").mockResolvedValue({
+      data: [download],
+      meta: { apiVersion: "v1", nextCursor: null, hasMore: false },
+    });
+    const view = <DownloadsView categories={[]} client={client} refreshGeneration={0} run={async (operation) => { await operation(); }} />;
+    const first = render(view);
+    expect(await screen.findByRole("columnheader", { name: "Size" })).toBeInTheDocument();
+    fireEvent.click(screen.getByText("Columns"));
+    fireEvent.click(screen.getByRole("checkbox", { name: "File hash" }));
+    expect(await screen.findByRole("columnheader", { name: "File hash" })).toBeVisible();
+    expect(await screen.findByText(download.hash)).toBeVisible();
+    first.unmount();
+    render(view);
+    expect(await screen.findByRole("columnheader", { name: "File hash" })).toBeVisible();
+  });
+
+  it("uses job URLs and respects the route selection", async () => {
+    const client = new RestClient();
+    const download = job("1", "Sample.bin");
+    vi.spyOn(client, "getPage").mockImplementation(async (path) => ({
+      data: path.startsWith("downloads?") ? [download] : [],
+      meta: { apiVersion: "v1", nextCursor: null, hasMore: false },
+    }));
+    const get = vi.spyOn(client, "get").mockResolvedValue({
+      ...download, payloadVerified: false, failure: null,
+      delivery: { path: null, displayPath: null, state: "pending", ownership: "none" },
+    });
+    const select = vi.fn();
+    const view = (id?: string) => <DownloadsView categories={[]} client={client} refreshGeneration={0}
+      run={async (operation) => { await operation(); }} downloadId={id} onSelectDownload={select} />;
+    const mounted = render(view());
+    const link = await screen.findByRole("link", { name: "Sample.bin" });
+    expect(link).toHaveAttribute("href", "/downloads/1");
+    fireEvent.click(link);
+    expect(select).toHaveBeenCalledWith("1");
+    expect(get).not.toHaveBeenCalled();
+    mounted.rerender(view("1"));
+    await waitFor(() => expect(get).toHaveBeenCalledWith("downloads/1", expect.any(AbortSignal)));
+    expect(screen.getByRole("heading", { name: "Download details" })).toHaveFocus();
+    fireEvent.click(screen.getByRole("button", { name: "Back to downloads" }));
+    expect(select).toHaveBeenLastCalledWith(null);
+    mounted.rerender(view());
+    expect(screen.queryByRole("heading", { name: "Download details" })).not.toBeInTheDocument();
+  });
+
   it("distinguishes unknown source counts from an observed zero", async () => {
     const client = new RestClient();
     vi.spyOn(client, "getPage").mockResolvedValue({

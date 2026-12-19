@@ -24,7 +24,7 @@ export function LibraryLocations(props: { client: RestClient; hash: string; refr
     <div class="section-title"><h2>Locations</h2><span>{page?.data.length ?? 0} on this page</span></div>
     <p class="hint">Cached copy paths. Scans update their presence; sharing permission is separate.</p>
     {error && <p class="field-error">{error}</p>}
-    <TableScroll label="Library locations"><table class="table table-vcenter card-table">
+    <TableScroll label="Library locations" pinFirstColumn><table class="table table-vcenter card-table">
       <thead><tr><th>Path</th><th>Presence</th></tr></thead>
       <tbody>{page?.data.map((location, index) => <tr key={index}>
         <td class="path-cell">

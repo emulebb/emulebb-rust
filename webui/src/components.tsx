@@ -19,7 +19,7 @@ export function CursorControls(props: { cursor: string | null; nextCursor: strin
 }
 
 /** Retain every table column while keeping overflow local and keyboard reachable. */
-export function TableScroll(props: { children: ComponentChildren; label?: string }) {
+export function TableScroll(props: { children: ComponentChildren; label?: string; pinFirstColumn?: boolean }) {
   const container = useRef<HTMLDivElement>(null);
   const hintId = useId();
   const [overflow, setOverflow] = useState(false);
@@ -39,7 +39,7 @@ export function TableScroll(props: { children: ComponentChildren; label?: string
     };
   }, []);
   return (
-    <div class="table-region">
+    <div class={props.pinFirstColumn ? "table-region pin-first-column" : "table-region"}>
       <div class="table-wrap" ref={container} tabIndex={overflow ? 0 : undefined}
         role={overflow ? "region" : undefined} aria-label={overflow ? props.label ?? "Table columns" : undefined}
         aria-describedby={overflow ? hintId : undefined} onFocusCapture={(event) => {
@@ -51,7 +51,7 @@ export function TableScroll(props: { children: ComponentChildren; label?: string
         }}>
         {props.children}
       </div>
-      <p id={hintId} class="table-scroll-hint hint" hidden={!overflow}>Swipe horizontally for more columns</p>
+      <p id={hintId} class="table-scroll-hint hint" hidden={!overflow}>Scroll horizontally for more columns</p>
     </div>
   );
 }
