@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
-import { Clipboard, Save, Search, SlidersHorizontal } from "lucide-preact";
+import { Clipboard, Info, Save, Search, SlidersHorizontal } from "lucide-preact";
 import { CURSOR_EXPIRED, RestError, type CursorPage, type LibraryFile, type LibraryFileDetail, type LibraryRoot, type RestClient } from "./api";
-import { EmptyRow, StatusPill, TableScroll } from "./components";
+import { EmptyRow, PhoneRowActionButton, PhoneRowActions, StatusPill, TableScroll } from "./components";
 import { errorMessage, formatBytes } from "./format";
 import { FileTags } from "./libraryTags";
 import { LibraryLocations } from "./libraryLocations";
@@ -28,6 +28,50 @@ type LibraryPageRead = {
   loading: boolean;
   error: string;
 };
+
+function LibraryRowActions(props: {
+  client: RestClient;
+  file: LibraryFile;
+  trigger: HTMLButtonElement;
+  onDismiss: () => void;
+  onDetails: () => void;
+}) {
+  const { client, file } = props;
+  const [link, setLink] = useState("");
+  const [message, setMessage] = useState("");
+  const [manualCopy, setManualCopy] = useState(false);
+  useEffect(() => {
+    const controller = new AbortController();
+    // WHY: WebKit needs the link before the copy tap to preserve transient activation.
+    void client.get<LibraryFileDetail>(`library/files/${file.hash}`, controller.signal).then((detail) => {
+      if (controller.signal.aborted) return;
+      setLink(detail.ed2kLink ?? "");
+      if (!detail.ed2kLink) setMessage("No eD2K link is available for this file.");
+    }).catch((caught) => {
+      if (!controller.signal.aborted) setMessage(errorMessage(caught));
+    });
+    return () => controller.abort();
+  }, [client, file.hash]);
+  const copy = async () => {
+    try {
+      if (navigator.clipboard) {
+        await navigator.clipboard.writeText(link);
+        setMessage("eD2K link copied.");
+        return;
+      }
+    } catch {
+      // Keep the link available for manual copying if the browser denies clipboard access.
+    }
+    setManualCopy(true);
+    setMessage("Select the link below to copy it.");
+  };
+  return <PhoneRowActions name={file.displayName} trigger={props.trigger} onDismiss={props.onDismiss}>
+    <button type="button" class="btn" onClick={props.onDetails}><Info size={16} />File details</button>
+    <button type="button" class="btn" disabled={!link} onClick={() => void copy()}><Clipboard size={16} />Copy eD2K link</button>
+    {message && <p role="status" class="hint">{message}</p>}
+    {manualCopy && <input class="form-control" aria-label="eD2K link" readOnly value={link} onFocus={(event) => event.currentTarget.select()} />}
+  </PhoneRowActions>;
+}
 
 function LibraryMatchingCount({ client, path }: { client: RestClient; path: string }) {
   const [read, setRead] = useState<{
@@ -100,6 +144,7 @@ export function LibraryView(props: {
   const [pageSize, setPageSize] = useState(100);
   const [generation, setGeneration] = useState(0);
   const [selectedHash, setSelectedHash] = useState("");
+  const [rowActions, setRowActions] = useState<{ hash: string; trigger: HTMLButtonElement } | null>(null);
   const [detail, setDetail] = useState<LibraryFileDetail | null>(null);
   const [detailError, setDetailError] = useState("");
   const [priority, setPriority] = useState("normal");
@@ -125,6 +170,7 @@ export function LibraryView(props: {
   const countPath = `library/files?${countParams}`;
   const currentPage = pageRead?.client === props.client && pageRead.path === pagePath ? pageRead : null;
   const page = currentPage?.page;
+  const actionFile = page?.data.find((file) => file.hash === rowActions?.hash);
   const loading = currentPage?.loading ?? true;
   const error = currentPage?.error ?? "";
   const selectedFromPage = page?.data.find((file) => file.hash.toLowerCase() === (props.fileHash ?? selectedHash))
@@ -135,6 +181,13 @@ export function LibraryView(props: {
   const ratingError = parseRating(rating) === null ? "Library file rating must be an integer between 0 and 5." : "";
   const tagError = tagDraft && !/^[A-Za-z0-9-]{1,64}$/.test(tagDraft) ? "Tag names use ASCII letters, digits and hyphens." : "";
   const reset = useCallback(() => { setCursor(null); setHistory([]); setSelectedHash(""); }, []);
+  useEffect(() => setRowActions(null), [props.fileHash, pagePath]);
+
+  const openFile = (file: LibraryFile) => {
+    const normalizedHash = file.hash.toLowerCase();
+    if (props.onSelectFile) props.onSelectFile(normalizedHash);
+    else setSelectedHash(normalizedHash);
+  };
 
   useEffect(() => {
     const controller = new AbortController();
@@ -276,13 +329,15 @@ export function LibraryView(props: {
         {" "}Showing the last successful page from{" "}
         <time dateTime={currentPage.updatedAt.toISOString()}>{currentPage.updatedAt.toLocaleTimeString()}</time>.
       </>}</p>}
-      <TableScroll label="Library files" pinFirstColumn><table class="table table-vcenter card-table" aria-label="Library files"><thead><tr><th scope="col">Name</th><th scope="col">Size</th><th scope="col">Presence</th><th scope="col">Sharing</th><th scope="col">Session uploaded</th><th scope="col">Lifetime uploaded</th><th scope="col">Lifetime requests</th><th scope="col">Accepted uploads</th><th scope="col">Last uploaded</th><th scope="col">eD2K hash</th></tr></thead>
+      <TableScroll label="Library files" pinFirstColumn><table class="table table-vcenter card-table library-files-table" aria-label="Library files"><thead><tr><th scope="col">Name</th><th scope="col">Size</th><th scope="col">Presence</th><th scope="col">Sharing</th><th scope="col">Session uploaded</th><th scope="col">Lifetime uploaded</th><th scope="col">Lifetime requests</th><th scope="col">Accepted uploads</th><th scope="col">Last uploaded</th><th scope="col">eD2K hash</th></tr></thead>
         <tbody>{page?.data.map((file) => <tr key={file.hash} class={hash.toLowerCase() === file.hash.toLowerCase() ? "selected-row" : ""}>
-          <td>{props.onSelectFile ? <a class="table-item-link" href={pathForLibraryFile(file.hash)} onClick={(event) => {
+          <td><div class="table-row-identity">{props.onSelectFile ? <a class="table-item-link" href={pathForLibraryFile(file.hash)} onClick={(event) => {
             if (event.button !== 0 || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
             event.preventDefault();
-            props.onSelectFile?.(file.hash.toLowerCase());
-          }}>{file.displayName}</a> : <button type="button" class="table-item-link" onClick={() => setSelectedHash(file.hash.toLowerCase())}>{file.displayName}</button>}</td>
+            openFile(file);
+          }}><span>{file.displayName}</span></a> : <button type="button" class="table-item-link" onClick={() => openFile(file)}><span>{file.displayName}</span></button>}
+          <PhoneRowActionButton name={file.displayName} onOpen={(trigger) => setRowActions({ hash: file.hash, trigger })} />
+          </div></td>
           <td>{formatBytes(file.sizeBytes ?? undefined)}</td>
           <td>{file.present ? "Present" : "Unavailable"}</td><td>{file.sharingEnabled ? "Enabled" : "Disabled"}</td><td>{formatBytes(file.sessionUploadedBytes)}</td><td>{formatBytes(file.lifetimeUploadedBytes)}</td><td>{file.lifetimeUploadRequests}</td>
           <td>{file.lifetimeAcceptedUploads}</td><td>{file.lastUploadedAt == null ? "—" : new Date(file.lastUploadedAt * 1000).toLocaleString()}</td><td><code>{file.hash}</code></td>
@@ -290,6 +345,8 @@ export function LibraryView(props: {
       <div class="library-files-pagination"><button class="btn" type="button" disabled={!history.length || loading} onClick={() => { const previous = [...history]; setSelectedHash(""); setCursor(previous.pop() ?? null); setHistory(previous); }}>Previous</button>
         <button class="btn" type="button" disabled={!page?.meta.nextCursor || loading} onClick={() => { setSelectedHash(""); setHistory((value) => [...value,cursor]); setCursor(page?.meta.nextCursor ?? null); }}>Next</button></div>
     </section>
+    {actionFile && rowActions && !props.fileHash && <LibraryRowActions client={props.client} file={actionFile} trigger={rowActions.trigger}
+      onDismiss={() => setRowActions(null)} onDetails={() => { setRowActions(null); openFile(actionFile); }} />}
     <section class="panel card library-detail-panel"><div class="section-title"><h2>Metadata</h2><span>{selected?.displayName ?? "No selection"}</span>
       {props.fileHash && <button type="button" class="btn" onClick={() => props.onSelectFile?.(null)}>Back to library</button>}</div>
       {detailError && <p class="field-error">{detailError}</p>}

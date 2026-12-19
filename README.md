@@ -31,6 +31,19 @@ Choose a numbered Stable release when available. Dated Nightly prereleases
 are available for public testing. Prebuilt packages need no Rust toolchain.
 [All releases](https://github.com/emulebb/emulebb-rust/releases) · [GPL-2.0-only](LICENSE)
 
+## WebUI on desktop and phone
+
+Manage the same download queue in a desktop browser or on a phone. Both use
+the same links for downloads, searches, and library files. These screenshots
+show the 0.1.1 WebUI with example data. Follow the
+[Getting Started guide](https://emulebb.org/emulebb-tooling/products/emulebb-rust/reference/GUIDE-GETTING-STARTED/)
+for setup and the WebUI walkthrough.
+
+<p align="center">
+  <a href="resources/readme/desktop-downloads.png"><img src="resources/readme/desktop-downloads.png" width="670" alt="eMuleBB Rust desktop WebUI showing the Downloads table with transfer progress, rates, and sources" /></a>
+  <a href="resources/readme/phone-downloads.png"><img src="resources/readme/phone-downloads.png" width="215" alt="eMuleBB Rust phone WebUI showing the same Downloads table and compact navigation" /></a>
+</p>
+
 ## Downloads and platforms
 
 Run the same eD2K/Kad daemon on a desktop, Linux server, Raspberry Pi, NAS,

@@ -181,7 +181,9 @@ test("mobile forms, row actions and direct diagnostic buttons preserve request m
   await table.focus();
   await page.keyboard.press("ArrowRight");
   await expect.poll(() => table.evaluate((element) => element.scrollLeft)).toBeGreaterThan(0);
-  await page.getByTitle("Stop", { exact: true }).click();
+  await table.getByRole("button", { name: "Actions for Sample Transfer.bin", exact: true }).click();
+  await page.getByRole("dialog", { name: "Sample Transfer.bin", exact: true })
+    .getByRole("button", { name: "Stop download", exact: true }).click();
   await expect.poll(() => requests.some((request) => request.method === "POST" && request.path === "downloads/stop")).toBe(true);
   await page.goto(pathForRoute({ tab: "search" }));
   await page.getByPlaceholder("Search query", { exact: true }).fill("Sample phone query");
