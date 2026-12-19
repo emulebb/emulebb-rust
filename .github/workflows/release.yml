@@ -1876,6 +1876,7 @@ jobs:
           name: emulebb-rust-image-archive-${{ matrix.variant }}
           path: ${{ runner.temp }}/emulebb-rust-out/artifacts
       - name: Prove native lifecycle, CPU-specific SPDX and fixable vulnerability gate
+        id: validate
         working-directory: .ci/emulebb-build
         env:
           EMULEBB_WORKSPACE_OUTPUT_ROOT: ${{ runner.temp }}/emulebb-rust-out
@@ -1903,6 +1904,16 @@ jobs:
         with:
           name: emulebb-rust-image-validation-logs-${{ matrix.variant }}-${{ matrix.architecture }}
           path: ${{ runner.temp }}/emulebb-rust-out/evidence/${{ matrix.variant }}-${{ matrix.architecture }}/*.log
+          if-no-files-found: warn
+          retention-days: 30
+      - name: Retain failed native image security reports
+        if: failure() && steps.validate.outcome == 'failure'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: emulebb-rust-image-security-failure-${{ matrix.variant }}-${{ matrix.architecture }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/emulebb-rust-out/evidence/${{ matrix.variant }}-${{ matrix.architecture }}/*-security.json
+            ${{ runner.temp }}/emulebb-rust-out/evidence/${{ matrix.variant }}-${{ matrix.architecture }}/*.vulnerabilities.txt
           if-no-files-found: warn
           retention-days: 30
 
