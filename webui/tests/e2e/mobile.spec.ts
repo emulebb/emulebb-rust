@@ -281,7 +281,9 @@ test("phone workflow opens a library file from its table and retains its resourc
     .toHaveValue("ed2k://|file|Shared%20Sample.bin|4096|ffeeddccbbaa99887766554433221100|/");
   await actions.getByRole("button", { name: "File details", exact: true }).click();
   await expect(page).toHaveURL(detailPath);
-  const metadata = page.locator("section.panel").filter({ has: page.getByRole("heading", { name: "Metadata", exact: true }) });
+  const detailHeading = page.getByRole("heading", { name: "Metadata", exact: true });
+  const metadata = page.locator("section.panel").filter({ has: detailHeading });
+  await expect(detailHeading).toBeFocused();
   await expect(metadata.getByText("Shared Sample.bin", { exact: true })).toBeVisible();
   await page.reload();
   await expect(page).toHaveURL(detailPath);
@@ -289,4 +291,8 @@ test("phone workflow opens a library file from its table and retains its resourc
   await page.goBack();
   await expect(page).toHaveURL("/library");
   await expect(file).toBeVisible();
+  await file.focus();
+  await file.press("Enter");
+  await expect(page).toHaveURL(detailPath);
+  await expect(detailHeading).toBeFocused();
 });

@@ -57,6 +57,35 @@ for (const [width, theme] of [[1280, "light"], [1280, "dark"], [1440, "light"], 
   });
 }
 
+test("a delayed download removal leaves the newer resource open", async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 900 });
+  const mock = installMockApi([]);
+  let finishRemoval!: () => void;
+  const removalPending = new Promise<void>((resolve) => { finishRemoval = resolve; });
+  await page.route("**/api/v1/**", async (route) => {
+    if (new URL(route.request().url()).pathname !== "/api/v1/downloads/remove") return mock(route);
+    await removalPending;
+    return route.fulfill({ status: 207, json: { data: [{ id: "1", status: "accepted", httpStatus: 200 }] } });
+  });
+  await page.goto("/downloads/1");
+  const row = page.getByRole("table", { name: "Downloads", exact: true }).getByRole("row").filter({
+    hasText: mockDownloadFixture()[0].name
+  });
+  page.once("dialog", (dialog) => dialog.accept());
+  const removing = page.waitForRequest((request) => new URL(request.url()).pathname === "/api/v1/downloads/remove");
+  try {
+    await row.getByRole("button", { name: "Remove from list" }).click();
+    await removing;
+    const navigation = page.getByRole("navigation", { name: "Primary views" });
+    await navigation.getByRole("link", { name: "Library", exact: true }).click();
+    await expect(page).toHaveURL("/library");
+  } finally {
+    finishRemoval();
+  }
+  await expect(page.getByText("Download removed", { exact: true })).toBeVisible();
+  await expect(page).toHaveURL("/library");
+});
+
 test("Search refreshes download state on the exact claim and offers it again after removal", async ({ page }) => {
   const job = mockDownloadFixture()[0];
   const search = { id: "1", query: "Sample", status: "completed", resultCount: 2 };

@@ -182,11 +182,24 @@ export function LibraryView(props: {
   const tagError = tagDraft && !/^[A-Za-z0-9-]{1,64}$/.test(tagDraft) ? "Tag names use ASCII letters, digits and hyphens." : "";
   const reset = useCallback(() => { setCursor(null); setHistory([]); setSelectedHash(""); }, []);
   useEffect(() => setRowActions(null), [props.fileHash, pagePath]);
+  const detailHeading = useRef<HTMLHeadingElement>(null);
+  const focusDetail = useRef(false);
+  useLayoutEffect(() => {
+    if (props.fileHash && focusDetail.current) {
+      detailHeading.current?.focus();
+      focusDetail.current = false;
+    }
+  }, [props.fileHash]);
 
   const openFile = (file: LibraryFile) => {
     const normalizedHash = file.hash.toLowerCase();
-    if (props.onSelectFile) props.onSelectFile(normalizedHash);
-    else setSelectedHash(normalizedHash);
+    if (props.onSelectFile) {
+      if (props.fileHash === normalizedHash) detailHeading.current?.focus();
+      else {
+        focusDetail.current = true;
+        props.onSelectFile(normalizedHash);
+      }
+    } else setSelectedHash(normalizedHash);
   };
 
   useEffect(() => {
@@ -347,7 +360,7 @@ export function LibraryView(props: {
     </section>
     {actionFile && rowActions && !props.fileHash && <LibraryRowActions client={props.client} file={actionFile} trigger={rowActions.trigger}
       onDismiss={() => setRowActions(null)} onDetails={() => { setRowActions(null); openFile(actionFile); }} />}
-    <section class="panel card library-detail-panel"><div class="section-title"><h2>Metadata</h2><span>{selected?.displayName ?? "No selection"}</span>
+    <section class="panel card library-detail-panel"><div class="section-title"><h2 ref={detailHeading} tabIndex={-1}>Metadata</h2><span>{selected?.displayName ?? "No selection"}</span>
       {props.fileHash && <button type="button" class="btn" onClick={() => props.onSelectFile?.(null)}>Back to library</button>}</div>
       {detailError && <p class="field-error">{detailError}</p>}
       {props.fileHash && !detail && !detailError && <p role="status">Loading file details…</p>}

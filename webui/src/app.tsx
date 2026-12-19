@@ -900,6 +900,11 @@ export function App({ appearance }: { appearance: Appearance }) {
   const downloadsProps = {
     categories, client, run, refreshGeneration, downloadId: route.downloadId,
     onSelectDownload: (id: string | null) => navigate({ tab: "downloads", downloadId: id ?? undefined }),
+    onDownloadRemoved: (id: string) => {
+      if (sessionSignal.aborted) return;
+      const current = routeFromPathname(window.location.pathname);
+      if (current?.tab === "downloads" && current.downloadId === id) navigate({ tab: "downloads" }, true);
+    },
   };
   const authForm = (
     <section class="auth-card card" aria-labelledby="auth-title">
