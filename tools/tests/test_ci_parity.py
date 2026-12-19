@@ -269,10 +269,24 @@ class CiParityTests(unittest.TestCase):
         self.assertEqual(package["steps"][0]["env"]["PROPOSED_HARNESS_SHA"],
                          "${{ github.event_name == 'workflow_dispatch' && inputs.harness_sha || '' }}")
         self.assertIn('[[ "$selected_harness" =~ ^[0-9a-f]{40}$ ]]', package["steps"][0]["run"])
-        self.assertEqual(package["steps"][1]["with"]["ref"], "${{ steps.source.outputs.harness_sha }}")
+        guard = package["steps"][0]["run"]
+        self.assertIn('test "$GITHUB_REF" != "refs/heads/$DEFAULT_BRANCH"', guard)
+        self.assertIn('compare/$selected_harness...$harness_head?per_page=1', guard)
+        self.assertIn('test "$ancestor" = "$selected_harness"', guard)
+        producer_steps = {step["name"]: step for step in package["steps"]}
+        self.assertEqual(producer_steps["Checkout selected Harness before building"]["with"]["ref"],
+                         "${{ env.HARNESS_REF }}")
+        producer_override = producer_steps["Checkout admitted topic Harness before building"]
+        self.assertEqual(producer_override["with"]["ref"], "${{ steps.source.outputs.harness_sha }}")
+        self.assertIn("github.ref != format('refs/heads/{0}', github.event.repository.default_branch)",
+                      producer_override["if"])
         campaign = workflow["jobs"]["campaign"]
         checkout = next(step for step in campaign["steps"] if step["name"] == "Checkout pinned Harness")
-        self.assertEqual(checkout["with"]["ref"], "${{ needs.package.outputs.harness_sha }}")
+        self.assertEqual(checkout["with"]["ref"], "${{ env.HARNESS_REF }}")
+        campaign_override = next(step for step in campaign["steps"] if step["name"] == "Checkout admitted topic Harness")
+        self.assertEqual(campaign_override["with"]["ref"], "${{ needs.package.outputs.harness_sha }}")
+        self.assertIn("github.ref != format('refs/heads/{0}', github.event.repository.default_branch)",
+                      campaign_override["if"])
 
     def test_persistence_campaign_uses_hosted_runtime_ceiling_and_retains_evidence(self):
         workflow = yaml.safe_load((ROOT / ".github/workflows/persistence-qualification.yml").read_text(encoding="utf-8"))
@@ -347,9 +361,17 @@ class CiParityTests(unittest.TestCase):
         self.assertIn('test "$GITHUB_EVENT_NAME" = workflow_dispatch', guard)
         self.assertIn('test "$COMPILE_ONLY" = true', guard)
         self.assertIn('[[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]', guard)
+        self.assertIn('test "$GITHUB_REF" != "refs/heads/$DEFAULT_BRANCH"', guard)
+        self.assertIn('compare/$SOURCE_SHA...$GITHUB_SHA?per_page=1', guard)
+        self.assertIn('test "$ancestor" = "$SOURCE_SHA"', guard)
+        self.assertIn('"$RUNNER_TEMP" >> "$GITHUB_ENV"', guard)
         checkout = steps["Checkout emulebb-rust"]["with"]
-        self.assertEqual(checkout["ref"], "${{ steps.source.outputs.sha }}")
+        self.assertEqual(checkout["ref"], "${{ github.sha }}")
         self.assertFalse(checkout["persist-credentials"])
+        override = steps["Checkout admitted topic Rust revision"]
+        self.assertEqual(override["with"]["ref"], "${{ steps.source.outputs.sha }}")
+        self.assertIn("github.ref != format('refs/heads/{0}', github.event.repository.default_branch)",
+                      override["if"])
         compile_step = steps["Check the standalone fuzz workspace"]
         self.assertEqual(compile_step["if"], "inputs.compile_only")
         self.assertIn("check --manifest-path fuzz/Cargo.toml --locked --bins", compile_step["run"])

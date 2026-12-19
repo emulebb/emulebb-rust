@@ -246,6 +246,24 @@ class ReleasePreflightTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "different Builder checkout"):
                 PREFLIGHT.check_prepared_builder(builder, revision, image)
 
+    def test_prepared_frontend_admission_compares_exact_rust_and_builder_pins(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source, builder = root / "rust", root / "builder"
+            rust_pins = source / "tools/ci-toolchain.json"
+            recipe = builder / "emule_workspace/release_assets/ci_linux/toolchain.json"
+            for path in (rust_pins, recipe):
+                path.parent.mkdir(parents=True)
+            rust_pins.write_text(json.dumps({"node": "26.15.0", "npm": "12.2.3"}), encoding="utf-8")
+            recipe.write_text(json.dumps({"node": {"version": "26.13.0"}, "npm": {"version": "11.20.0"}}),
+                              encoding="utf-8")
+            self.assertEqual(PREFLIGHT.prepared_frontend_mismatch(source, builder),
+                             "node: Rust requires 26.15.0, Builder supplies 26.13.0, "
+                             "npm: Rust requires 12.2.3, Builder supplies 11.20.0")
+            recipe.write_text(json.dumps({"node": {"version": "26.15.0"}, "npm": {"version": "12.2.3"}}),
+                              encoding="utf-8")
+            self.assertEqual(PREFLIGHT.prepared_frontend_mismatch(source, builder), "")
+
     def test_shell_preflight_requires_the_pinned_validator_to_confirm_the_producer(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             builder = Path(directory).resolve() / "builder"

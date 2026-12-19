@@ -134,6 +134,19 @@ class ReleaseLinuxProvisioningTests(unittest.TestCase):
         for producer in ("native-package", "optional-macos-package", "musl-package", "android-package", "android-apk-package"):
             self.assertIn("verify-source", jobs[producer]["needs"])
 
+    def test_frontend_mismatch_stops_gnu_only_and_preserves_same_run_smoke(self):
+        jobs = self.workflow["jobs"]
+        self.assertEqual(jobs["verify-source"]["outputs"]["gnu_admitted"],
+                         "${{ steps.release-preflight.outputs.gnu_admitted }}")
+        guard = jobs["native-package"]["steps"][0]
+        self.assertEqual(guard["if"], "matrix.os == 'linux'")
+        self.assertIn("needs.verify-source.outputs.gnu_admitted", guard["env"]["GNU_ADMITTED"])
+        smoke = jobs["native-package-smoke"]
+        self.assertIn("needs.native-package.result == 'failure'", smoke["if"])
+        download = next(step for step in smoke["steps"] if step["name"] == "Download native package")
+        self.assertNotIn("run-id", download["with"])
+        self.assertEqual(download["with"]["name"], "${{ env.NATIVE_PAYLOAD_PREFIX }}-${{ matrix.slug }}")
+
     def test_native_smoke_proves_identity_and_owns_profile_contention_scratch(self):
         for name in ("native-package-smoke", "optional-macos-smoke"):
             steps = self.workflow["jobs"][name]["steps"]

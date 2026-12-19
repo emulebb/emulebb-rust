@@ -367,6 +367,8 @@ jobs:
     needs: prepare
     runs-on: ubuntu-24.04
     timeout-minutes: 15
+    outputs:
+      gnu_admitted: ${{ steps.release-preflight.outputs.gnu_admitted }}
     permissions:
       contents: read
       actions: read
@@ -469,6 +471,7 @@ jobs:
           sudo apt-get "${apt_sources[@]}" -o APT::Update::Error-Mode=any update
           sudo apt-get "${apt_sources[@]}" install -y --no-install-recommends appstream
       - name: Verify release page, Linux metadata, APK schema, prepared image and OpenAPI inputs
+        id: release-preflight
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           EMULEBB_WORKSPACE_ROOT: ${{ github.workspace }}
@@ -490,6 +493,7 @@ jobs:
           --apk-harness-repo .ci/emulebb-apk-harness --apk-harness-sha "$APK_HARNESS_REF"
           --validator-repo .ci/emulebb-release-validator --validator-sha "$EMULEBB_RELEASE_VALIDATOR_REF"
           --channel "$RELEASE_CHANNEL"
+          ${{ !inputs.android_api28_candidate && !inputs.android_profile_upgrade && '--report-gnu-admission' || '' }}
       - name: Verify required checks on the exact source commit
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -520,6 +524,15 @@ jobs:
       MINIUPNP_ROOT: ${{ github.workspace }}/.ci/emulebb-miniupnp
       PCPNATPMP_ROOT: ${{ github.workspace }}/.ci/emulebb-libpcpnatpmp
     steps: &native-package-steps
+      - name: Require a compatible verified GNU Builder recipe
+        if: matrix.os == 'linux'
+        env:
+          GNU_ADMITTED: ${{ needs.verify-source.outputs.gnu_admitted }}
+        run: |
+          if [[ "$GNU_ADMITTED" != true ]]; then
+            echo '::error::The GNU package lane did not pass release preflight. See Require green source checks for the selected tool versions.'
+            exit 1
+          fi
       - name: Checkout candidate
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -647,6 +660,9 @@ jobs:
   native-package-smoke:
     name: ${{ matrix.slug }} packaged lifecycle
     needs: [prepare, native-package]
+    # Each smoke job still requires its exact same-run artifact. A failed sibling
+    # must not prevent qualification of packages that were successfully produced.
+    if: ${{ !cancelled() && needs.prepare.result == 'success' && (needs.native-package.result == 'success' || needs.native-package.result == 'failure') }}
     runs-on: ${{ matrix.runner }}
     # The harness can spend 19m on one parallel-transfer proof. Linux runs it
     # independently for the .deb and AppImage before retaining diagnostics.

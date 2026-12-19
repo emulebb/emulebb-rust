@@ -45,7 +45,11 @@ jobs:
         env:
           COMPILE_ONLY: ${{ inputs.compile_only == true }}
           SOURCE_SHA: ${{ inputs.source_sha }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          GH_TOKEN: ${{ github.token }}
         run: |
+          set -euo pipefail
+          [[ -n "$DEFAULT_BRANCH" && "$GITHUB_REF" == refs/heads/* ]]
           case "$GITHUB_EVENT_NAME" in
             push)
               test "$GITHUB_WORKFLOW_REF" = "$GITHUB_REPOSITORY/.github/workflows/branch-check.yml@$GITHUB_REF"
@@ -54,7 +58,12 @@ jobs:
               test "$COMPILE_ONLY" = true
               test -z "$SOURCE_SHA"
               ;;
-            schedule|workflow_dispatch)
+            schedule)
+              test "$GITHUB_REF" = "refs/heads/$DEFAULT_BRANCH"
+              test -z "$SOURCE_SHA"
+              test "$GITHUB_WORKFLOW_REF" = "$GITHUB_REPOSITORY/.github/workflows/fuzz.yml@$GITHUB_REF"
+              ;;
+            workflow_dispatch)
               test "$GITHUB_WORKFLOW_REF" = "$GITHUB_REPOSITORY/.github/workflows/fuzz.yml@$GITHUB_REF"
               ;;
             *) exit 1 ;;
@@ -63,10 +72,30 @@ jobs:
             test "$GITHUB_EVENT_NAME" = workflow_dispatch
             test "$COMPILE_ONLY" = true
             [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]
+            if [[ "$SOURCE_SHA" != "$GITHUB_SHA" ]]; then
+              # WHY: diagnostics can look back only within their admitted topic history.
+              test "$GITHUB_REF" != "refs/heads/$DEFAULT_BRANCH"
+              [[ "$GITHUB_REF" == refs/heads/feature/* || "$GITHUB_REF" == refs/heads/fix/* ||
+                 "$GITHUB_REF" == refs/heads/chore/* ]]
+              ancestor=$(gh api "repos/$GITHUB_REPOSITORY/compare/$SOURCE_SHA...$GITHUB_SHA?per_page=1" --jq '.merge_base_commit.sha')
+              test "$ancestor" = "$SOURCE_SHA"
+            fi
           fi
           printf 'sha=%s\n' "${SOURCE_SHA:-$GITHUB_SHA}" >> "$GITHUB_OUTPUT"
+          printf 'CARGO_HOME=%s/emulebb-fuzz-cargo-home\n' "$RUNNER_TEMP" >> "$GITHUB_ENV"
 
       - name: Checkout emulebb-rust
+        if: steps.source.outputs.sha == github.sha
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Checkout admitted topic Rust revision
+        if: >-
+          github.event_name == 'workflow_dispatch' &&
+          github.ref != format('refs/heads/{0}', github.event.repository.default_branch) &&
+          steps.source.outputs.sha != github.sha
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ steps.source.outputs.sha }}
@@ -115,7 +144,9 @@ jobs:
       - name: Install pinned cargo-fuzz
         if: ${{ !inputs.compile_only }}
         shell: bash
-        run: cargo +"$FUZZ_TOOLCHAIN" install cargo-fuzz --version 0.13.2 --locked
+        run: |
+          cargo +"$FUZZ_TOOLCHAIN" install cargo-fuzz --version 0.13.2 --locked
+          printf '%s\n' "$CARGO_HOME/bin" >> "$GITHUB_PATH"
 
       - name: Run bounded parser fuzz targets
         if: ${{ !inputs.compile_only }}

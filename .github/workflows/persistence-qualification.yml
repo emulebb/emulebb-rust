@@ -47,6 +47,7 @@ concurrency:
   cancel-in-progress: false
 
 env:
+  PIP_NO_CACHE_DIR: '1'
   EMULEBB_WORKSPACE_ROOT: ${{ github.workspace }}
   EMULEBB_RUST_REPO: ${{ github.workspace }}/repos/emulebb-rust
   EMULEBB_TOOLING_REPO: ${{ github.workspace }}/repos/emulebb-tooling
@@ -74,7 +75,11 @@ jobs:
           EXPECTED_SHA: ${{ inputs.expected_source_sha || github.sha }}
           PROPOSED_HARNESS_SHA: ${{ github.event_name == 'workflow_dispatch' && inputs.harness_sha || '' }}
           ADAPTIVE_ONLY: ${{ inputs.adaptive_only == true }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          GH_TOKEN: ${{ github.token }}
         run: |
+          set -euo pipefail
+          [[ -n "$DEFAULT_BRANCH" && "$GITHUB_REF" == refs/heads/* ]]
           [[ "$EXPECTED_SHA" =~ ^[0-9a-f]{40}$ ]]
           test "$EXPECTED_SHA" = "$GITHUB_SHA"
           if [[ "$LIBRARY_FILES" = arm64-256 ]]; then
@@ -89,11 +94,37 @@ jobs:
           fi
           selected_harness="${PROPOSED_HARNESS_SHA:-$HARNESS_REF}"
           [[ "$selected_harness" =~ ^[0-9a-f]{40}$ ]]
+          if [[ "$selected_harness" != "$HARNESS_REF" ]]; then
+            # WHY: proposal code may run only in its matching topic's cache scope.
+            test "$GITHUB_EVENT_NAME" = workflow_dispatch
+            test "$GITHUB_WORKFLOW_REF" = "$GITHUB_REPOSITORY/.github/workflows/persistence-qualification.yml@$GITHUB_REF"
+            test "$GITHUB_REF" != "refs/heads/$DEFAULT_BRANCH"
+            [[ "$GITHUB_REF" == refs/heads/feature/* || "$GITHUB_REF" == refs/heads/fix/* ||
+               "$GITHUB_REF" == refs/heads/chore/* ]]
+            harness_repo=emulebb/emulebb-build-tests
+            topic=$(jq -rn --arg ref "${GITHUB_REF#refs/heads/}" '$ref | @uri')
+            harness_head=$(gh api "repos/$harness_repo/git/ref/heads/$topic" --jq '.object.sha')
+            [[ "$harness_head" =~ ^[0-9a-f]{40}$ ]]
+            ancestor=$(gh api "repos/$harness_repo/compare/$selected_harness...$harness_head?per_page=1" --jq '.merge_base_commit.sha')
+            test "$ancestor" = "$selected_harness"
+          fi
           printf 'harness_sha=%s\n' "$selected_harness" >> "$GITHUB_OUTPUT"
           mkdir -p "$RUNNER_TEMP/emulebb-rust-persistence"
           echo "EMULEBB_WORKSPACE_OUTPUT_ROOT=$RUNNER_TEMP/emulebb-rust-persistence" >> "$GITHUB_ENV"
+          printf 'NPM_CONFIG_CACHE=%s/emulebb-persistence-npm-cache\n' "$RUNNER_TEMP" >> "$GITHUB_ENV"
       - name: Checkout selected Harness before building
-        if: ${{ !inputs.package_only }}
+        if: ${{ !inputs.package_only && steps.source.outputs.harness_sha == env.HARNESS_REF }}
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: emulebb/emulebb-build-tests
+          ref: ${{ env.HARNESS_REF }}
+          path: repos/emulebb-build-tests
+          persist-credentials: false
+      - name: Checkout admitted topic Harness before building
+        if: >-
+          !inputs.package_only && github.event_name == 'workflow_dispatch' &&
+          github.ref != format('refs/heads/{0}', github.event.repository.default_branch) &&
+          steps.source.outputs.harness_sha != env.HARNESS_REF
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: emulebb/emulebb-build-tests
@@ -270,6 +301,7 @@ jobs:
         run: |
           mkdir -p "$RUNNER_TEMP/emulebb-rust-persistence"
           echo "EMULEBB_WORKSPACE_OUTPUT_ROOT=$RUNNER_TEMP/emulebb-rust-persistence" >> "$GITHUB_ENV"
+          printf 'NPM_CONFIG_CACHE=%s/emulebb-persistence-npm-cache\n' "$RUNNER_TEMP" >> "$GITHUB_ENV"
       - name: Checkout exact Rust source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -291,6 +323,18 @@ jobs:
           path: repos/emulebb-tooling
           persist-credentials: false
       - name: Checkout pinned Harness
+        if: needs.package.outputs.harness_sha == env.HARNESS_REF
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: emulebb/emulebb-build-tests
+          ref: ${{ env.HARNESS_REF }}
+          path: repos/emulebb-build-tests
+          persist-credentials: false
+      - name: Checkout admitted topic Harness
+        if: >-
+          github.event_name == 'workflow_dispatch' &&
+          github.ref != format('refs/heads/{0}', github.event.repository.default_branch) &&
+          needs.package.outputs.harness_sha != env.HARNESS_REF
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: emulebb/emulebb-build-tests

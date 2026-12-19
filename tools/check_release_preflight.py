@@ -181,6 +181,15 @@ def check_prepared_builder(builder: Path, builder_sha: str, image: str) -> dict:
     return attestation
 
 
+def prepared_frontend_mismatch(source: Path, builder: Path) -> str:
+    """Compare the Rust requirements with the recipe bound to the verified image."""
+    required = json.loads((source / "tools/ci-toolchain.json").read_bytes())
+    supplied = json.loads((builder / "emule_workspace/release_assets/ci_linux/toolchain.json").read_bytes())
+    mismatches = [f"{tool}: Rust requires {required[tool]}, Builder supplies {supplied[tool]['version']}"
+                  for tool in ("node", "npm") if required[tool] != supplied[tool]["version"]]
+    return ", ".join(mismatches)
+
+
 def check_stable_inventory(source: Path, validator: Path, version: str, apk_builder: str, apk_harness: str) -> list[str]:
     """Read the pinned validator layout in isolation from the prepared-image Builder."""
     script = """
@@ -290,6 +299,7 @@ def main() -> None:
     parser.add_argument("--validator-repo", type=Path, required=True)
     parser.add_argument("--validator-sha", required=True)
     parser.add_argument("--channel", choices=("beta", "candidate", "nightly", "stable"), default="candidate")
+    parser.add_argument("--report-gnu-admission", action="store_true")
     args = parser.parse_args()
     if args.channel == "stable" and args.apk_builder_sha != args.validator_sha:
         raise RuntimeError("Stable Android shell packages require the same pinned APK Builder and release validator")
@@ -332,6 +342,12 @@ def main() -> None:
         check_windows_profile_import_collection(harness, contract)
     check_apk_peer_profile(source, apk_harness, contract)
     attestation = check_prepared_builder(builder, args.builder_sha, args.prepared_image)
+    if args.report_gnu_admission:
+        mismatch = prepared_frontend_mismatch(source, builder)
+        if mismatch:
+            print(f"GNU package admission failed: {mismatch}", file=sys.stderr)
+        with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as output:
+            output.write(f"gnu_admitted={'false' if mismatch else 'true'}\n")
     print(json.dumps({
         "sourceSha": args.source_sha, "toolingSha": args.tooling_sha, "harnessSha": args.harness_sha,
         "openapiSha256": openapi_sha256,
