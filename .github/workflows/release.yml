@@ -136,7 +136,7 @@ env:
   EMULEBB_BUILD_REF: e7672f60cad4afbb86c8a2b5a5214ac1ddb38a1a
   EMULEBB_LINUX_PREPARED_IMAGE: ghcr.io/emulebb/emulebb-build-ci/ubuntu-rust@sha256:997d9e06dbed9ebafd42544a64e1936242c1cd4d081abf55783d02795349f75f
   EMULEBB_BUILD_TESTS_REF: b6bb5ce03e82cb8b7253629b7cf8be5030183da5
-  EMULEBB_TOOLING_REF: d086eeab1fe9077f0920e55a10c8fa9104268592
+  EMULEBB_TOOLING_REF: 85948b3b3b2131eb9c612c40d2c9f0406a2099b8
   # OCI evidence assembly checks that its Builder also produced the native package inputs.
   EMULEBB_OCI_BUILD_REF: e7672f60cad4afbb86c8a2b5a5214ac1ddb38a1a
   EMULEBB_RELEASE_VALIDATOR_REF: e7672f60cad4afbb86c8a2b5a5214ac1ddb38a1a
