@@ -308,6 +308,7 @@ export type DownloadsViewProps = {
   refreshGeneration: number;
   downloadId?: string;
   onSelectDownload?: (id: string | null) => void;
+  onDownloadRemoved?: (id: string) => void;
 };
 
 const downloadColumnLabels = {
@@ -471,7 +472,8 @@ export function useDownloads(props: DownloadsViewProps, options?: {
       : `Remove "${job.name}" from the list? This keeps completed files and discards any partial download data.`)) return;
     void props.run(async () => {
       await props.client.controlDownloads("remove", [job.id], deleteData);
-      if (selectedId === job.id) selectDownload("");
+      if (props.onDownloadRemoved) props.onDownloadRemoved(job.id);
+      else setLocalSelectedId((current) => current === job.id ? "" : current);
     }, "Download removed");
   };
   return {
