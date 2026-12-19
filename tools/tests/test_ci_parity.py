@@ -277,14 +277,17 @@ class CiParityTests(unittest.TestCase):
         self.assertEqual(producer_steps["Checkout selected Harness before building"]["with"]["ref"],
                          "${{ env.HARNESS_REF }}")
         producer_override = producer_steps["Checkout admitted topic Harness before building"]
-        self.assertEqual(producer_override["with"]["ref"], "${{ steps.source.outputs.harness_sha }}")
+        self.assertEqual(producer_override["env"]["EXPECTED_HARNESS_SHA"], "${{ steps.source.outputs.harness_sha }}")
+        self.assertNotIn("uses", producer_override)
+        self.assertIn('git merge-base --is-ancestor "$EXPECTED_HARNESS_SHA" FETCH_HEAD', producer_override["run"])
         self.assertIn("github.ref != format('refs/heads/{0}', github.event.repository.default_branch)",
                       producer_override["if"])
         campaign = workflow["jobs"]["campaign"]
         checkout = next(step for step in campaign["steps"] if step["name"] == "Checkout pinned Harness")
         self.assertEqual(checkout["with"]["ref"], "${{ env.HARNESS_REF }}")
         campaign_override = next(step for step in campaign["steps"] if step["name"] == "Checkout admitted topic Harness")
-        self.assertEqual(campaign_override["with"]["ref"], "${{ needs.package.outputs.harness_sha }}")
+        self.assertEqual(campaign_override["env"]["EXPECTED_HARNESS_SHA"], "${{ needs.package.outputs.harness_sha }}")
+        self.assertEqual(campaign_override["run"], producer_override["run"])
         self.assertIn("github.ref != format('refs/heads/{0}', github.event.repository.default_branch)",
                       campaign_override["if"])
 
@@ -369,7 +372,9 @@ class CiParityTests(unittest.TestCase):
         self.assertEqual(checkout["ref"], "${{ github.sha }}")
         self.assertFalse(checkout["persist-credentials"])
         override = steps["Checkout admitted topic Rust revision"]
-        self.assertEqual(override["with"]["ref"], "${{ steps.source.outputs.sha }}")
+        self.assertEqual(override["env"]["EXPECTED_SHA"], "${{ steps.source.outputs.sha }}")
+        self.assertNotIn("uses", override)
+        self.assertIn('git merge-base --is-ancestor "$EXPECTED_SHA" "$GITHUB_SHA"', override["run"])
         self.assertIn("github.ref != format('refs/heads/{0}', github.event.repository.default_branch)",
                       override["if"])
         compile_step = steps["Check the standalone fuzz workspace"]
