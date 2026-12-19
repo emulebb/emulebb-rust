@@ -9,6 +9,18 @@ use emulebb_metadata::DownloadIntent;
 use std::net::{Ipv4Addr, TcpListener};
 use std::sync::atomic::Ordering;
 
+async fn connect_seed(seed: &EmulebbCore) -> u16 {
+    seed.connect_ed2k().await.unwrap();
+    let runtime = seed.ed2k_runtime.lock().await;
+    runtime
+        .as_ref()
+        .unwrap()
+        .local_endpoints
+        .unwrap()
+        .ed2k_peer_tcp
+        .port()
+}
+
 #[tokio::test]
 async fn live_pressure_preserves_payload_owner_and_gradually_readmits_ready_work() {
     let root = crate::unique_runtime_dir("scheduler-live-memory-pressure");
@@ -28,10 +40,11 @@ async fn live_pressure_preserves_payload_owner_and_gradually_readmits_ready_work
         std::fs::create_dir_all(&library).unwrap();
         let payload = vec![0x72 + index; 512 * 1024];
         std::fs::write(library.join("Payload.bin"), &payload).unwrap();
-        let (seed, network) = local_preparation_core(
+        let (seed, network) = local_preparation_core_with_port(
             &root.join(format!("seed-{index}")),
             [0x72 + index; 16],
             None,
+            0,
         );
         seed.create_library_root(&library.to_string_lossy(), false)
             .await
@@ -45,7 +58,7 @@ async fn live_pressure_preserves_payload_owner_and_gradually_readmits_ready_work
             .hash
             .clone();
         drop(shares);
-        seed.connect_ed2k().await.unwrap();
+        let seed_port = connect_seed(&seed).await;
         let (_, created) = core
             .create_download(DownloadCreate {
                 source: DownloadCreateSource::Content {
@@ -69,7 +82,7 @@ async fn live_pressure_preserves_payload_owner_and_gradually_readmits_ready_work
                 token,
                 Ed2kSourceHint {
                     ip: Ipv4Addr::LOCALHOST.to_string(),
-                    tcp_port: network.listen_port,
+                    tcp_port: seed_port,
                     user_hash: Some(hex::encode(network.user_hash)),
                     connect_options: None,
                     file_comment: String::new(),
@@ -91,8 +104,7 @@ async fn live_pressure_preserves_payload_owner_and_gradually_readmits_ready_work
                 source,
                 crate::download_preparation::DownloadPreparation::Direct(_)
             ),
-            "seed {index} at 127.0.0.1:{} did not prepare a direct source for receiver port {receiver_port}",
-            network.listen_port
+            "seed {index} at 127.0.0.1:{seed_port} did not prepare a direct source for receiver port {receiver_port}"
         );
         let mut entry = ReadyDownload {
             guard,
@@ -334,7 +346,7 @@ async fn storage_pressure_releases_ready_source_and_retries_without_start() {
     std::fs::create_dir_all(&profile_probe).unwrap();
     let payload = [0xac; 2048];
     std::fs::write(library.join("Payload.bin"), payload).unwrap();
-    let (seed, network) = local_preparation_core(&root.join("seed"), [0xac; 16], None);
+    let (seed, _) = local_preparation_core_with_port(&root.join("seed"), [0xac; 16], None, 0);
     seed.create_library_root(&library.to_string_lossy(), false)
         .await
         .unwrap()
@@ -347,7 +359,7 @@ async fn storage_pressure_releases_ready_source_and_retries_without_start() {
         .hash
         .clone();
     drop(shares);
-    seed.connect_ed2k().await.unwrap();
+    let seed_port = connect_seed(&seed).await;
 
     let (receiver, _) = local_preparation_core(&root.join("receiver"), [0xad; 16], None);
     let receiver = receiver.with_profile_dir(profile_probe.clone());
@@ -355,9 +367,8 @@ async fn storage_pressure_releases_ready_source_and_retries_without_start() {
         .create_download(DownloadCreate {
             source: DownloadCreateSource::Ed2kLink {
                 link: format!(
-                    "ed2k://|file|Payload.bin|{}|{hash}|sources,127.0.0.1:{}|/",
-                    payload.len(),
-                    network.listen_port
+                    "ed2k://|file|Payload.bin|{}|{hash}|sources,127.0.0.1:{seed_port}|/",
+                    payload.len()
                 ),
             },
             category: None,
