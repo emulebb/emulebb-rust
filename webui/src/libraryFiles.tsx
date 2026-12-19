@@ -278,11 +278,11 @@ export function LibraryView(props: {
       </>}</p>}
       <TableScroll label="Library files" pinFirstColumn><table class="table table-vcenter card-table" aria-label="Library files"><thead><tr><th scope="col">Name</th><th scope="col">Size</th><th scope="col">Presence</th><th scope="col">Sharing</th><th scope="col">Session uploaded</th><th scope="col">Lifetime uploaded</th><th scope="col">Lifetime requests</th><th scope="col">Accepted uploads</th><th scope="col">Last uploaded</th><th scope="col">eD2K hash</th></tr></thead>
         <tbody>{page?.data.map((file) => <tr key={file.hash} class={hash.toLowerCase() === file.hash.toLowerCase() ? "selected-row" : ""}>
-          <td>{props.onSelectFile ? <a href={pathForLibraryFile(file.hash)} onClick={(event) => {
+          <td>{props.onSelectFile ? <a class="table-item-link" href={pathForLibraryFile(file.hash)} onClick={(event) => {
             if (event.button !== 0 || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
             event.preventDefault();
             props.onSelectFile?.(file.hash.toLowerCase());
-          }}>{file.displayName}</a> : <button type="button" class="link-button" onClick={() => setSelectedHash(file.hash.toLowerCase())}>{file.displayName}</button>}</td>
+          }}>{file.displayName}</a> : <button type="button" class="table-item-link" onClick={() => setSelectedHash(file.hash.toLowerCase())}>{file.displayName}</button>}</td>
           <td>{formatBytes(file.sizeBytes ?? undefined)}</td>
           <td>{file.present ? "Present" : "Unavailable"}</td><td>{file.sharingEnabled ? "Enabled" : "Disabled"}</td><td>{formatBytes(file.sessionUploadedBytes)}</td><td>{formatBytes(file.lifetimeUploadedBytes)}</td><td>{file.lifetimeUploadRequests}</td>
           <td>{file.lifetimeAcceptedUploads}</td><td>{file.lastUploadedAt == null ? "—" : new Date(file.lastUploadedAt * 1000).toLocaleString()}</td><td><code>{file.hash}</code></td>
