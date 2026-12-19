@@ -402,7 +402,7 @@ fn pinned_key_mismatch_is_rejected_before_identity_verification() {
             peer_addr,
             None,
         ),
-        PeerSecureIdentVerificationOutcome::Unverified
+        PeerSecureIdentVerificationOutcome::KeyConflict
     );
     assert!(!state.peer_ident_verified);
 }
@@ -429,7 +429,7 @@ fn oversized_restored_pin_cannot_replace_an_admitted_wire_key() {
             "198.51.100.7:4662".parse().unwrap(),
             None,
         ),
-        PeerSecureIdentVerificationOutcome::Unverified
+        PeerSecureIdentVerificationOutcome::KeyConflict
     );
     assert!(!state.peer_ident_verified);
     assert_eq!(state.peer_public_key.as_deref(), Some(wire_key.as_slice()));

@@ -1,40 +1,40 @@
 {
-  "python": "3.15.2",
-  "go": "1.27.3",
-  "cargo_deny": "0.20.2",
+  "python": "3.15.3",
+  "go": "1.27.5",
+  "cargo_deny": "0.22.3",
   "actionlint": "914e7df21a07ef503a81201c76d2b11c789d3fca",
   "shellcheck": {
-    "version": "0.11.0",
+    "version": "0.12.0",
     "assets": {
       "windows-x86_64": [
-        "shellcheck-v0.11.0.zip",
-        "8a4e35ab0b331c85d73567b12f2a444df187f483e5079ceffa6bda1faa2e740e"
+        "shellcheck-v0.12.0.zip",
+        "42c9b96f4fe8a066c2895af28eb6ddfc95cc90ec17d0b7ddb8ced40237418507"
       ],
       "linux-x86_64": [
-        "shellcheck-v0.11.0.linux.x86_64.tar.gz",
-        "b7af85e41cc99489dcc21d66c6d5f3685138f06d34651e6d34b42ec6d54fe6f6"
+        "shellcheck-v0.12.0.linux.x86_64.tar.gz",
+        "11b3672390576d2dc9d7172d52d51a90f917100b07e0f840a1a96bcc6bc9294e"
       ],
       "linux-aarch64": [
-        "shellcheck-v0.11.0.linux.aarch64.tar.gz",
-        "68a8133197a50beb8803f8d42f9908d1af1c5540d4bb05fdfca8c1fa47decefc"
+        "shellcheck-v0.12.0.linux.aarch64.tar.gz",
+        "67c620344c90f87fe229844d537bc45499c9e6bb93efeb136d0ccf05b6f51aed"
       ],
       "darwin-x86_64": [
-        "shellcheck-v0.11.0.darwin.x86_64.tar.gz",
-        "c2c15e08df0e8fbc374c335b230a7ee958c313fa5714817a59aa59f1aa594f51"
+        "shellcheck-v0.12.0.darwin.x86_64.tar.gz",
+        "5d7d970bb3b1f4bbc085bb832931732628969873df9e13678cd0204ab540fc65"
       ],
       "darwin-aarch64": [
-        "shellcheck-v0.11.0.darwin.aarch64.tar.gz",
-        "339b930feb1ea764467013cc1f72d09cd6b869ebf1013296ba9055ab2ffbd26f"
+        "shellcheck-v0.12.0.darwin.aarch64.tar.gz",
+        "c014f7e5f766d68c9ce6f2cd322f8c2b7e531dc7ad7f008b30ec76b6d606a307"
       ]
     }
   },
   "inputs": {
     "emulebb-miniupnp": "4e7a10948004ca2085ac8103e14fc77edb898b4c",
     "emulebb-libpcpnatpmp": "fc441bde5ecb3eb960be93e1cc6a880aff704cfc",
-    "emulebb-build-tests": "d48af152e7f3caa744ccb157a5c2c7ba48060c96",
+    "emulebb-build-tests": "4bcc7ef82a41c6a7ca8577faf08623d38c6d573d",
     "emulebb-tooling": "d086eeab1fe9077f0920e55a10c8fa9104268592"
   },
-  "node": "26.13.0",
-  "npm": "11.20.0",
+  "node": "26.15.0",
+  "npm": "12.2.3",
   "openapi_sha256": "30e5a7df9639d2d9749ff4b9ed67fd47485d873b89ead32cb9d59cd5b1b01d5d"
 }

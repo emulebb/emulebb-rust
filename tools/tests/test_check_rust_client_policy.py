@@ -273,7 +273,7 @@ class TestWorkflowLintCi(unittest.TestCase):
 workflow-lint:
   name: GitHub Actions workflow lint
   uses: actions/setup-go@{'a' * 40}
-  go-version: "1.27.3"
+  go-version: "1.27.5"
   cache: false
   run: python tools/rust_quality_gate.py workflow-lint
 """
@@ -324,7 +324,7 @@ class TestRequiredCiGates(unittest.TestCase):
         import yaml
         path = CHECKER.ROOT / ".github/workflows/ci.yml"
         preflight_path = CHECKER.ROOT / ".github/workflows/ci-preflight.yml"
-        for fault in ("missing-needs", "always-fanout", "waived-check", "conditional-check", "missing-aggregate",
+        for fault in ("missing-needs", "always-fanout", "waived-check", "conditional-check", "late-lock", "missing-aggregate",
                       "wrong-pin", "dynamic-pin", "caller-input", "missing-optional-edge", "draft-protected-name"):
             with self.subTest(fault=fault):
                 ci = yaml.safe_load(path.read_text(encoding="utf-8"))
@@ -341,6 +341,13 @@ class TestRequiredCiGates(unittest.TestCase):
                                   if step.get("run") == "python tools/rust_quality_gate.py clippy")
                     clippy["continue-on-error" if fault == "waived-check" else "if"] = True
                     expected = "must not waive" if fault == "waived-check" else "unconditional source fences"
+                elif fault == "late-lock":
+                    steps = preflight["jobs"]["preflight"]["steps"]
+                    lock = next(step for step in steps if step["name"] == "Verify locked workspace resolution before WebUI setup")
+                    steps.remove(lock)
+                    node = next(index for index, step in enumerate(steps) if step["name"] == "Set up Node.js")
+                    steps.insert(node + 1, lock)
+                    expected = "locked workspace before Node setup"
                 elif fault == "missing-aggregate":
                     jobs["required-ci"]["steps"][0]["env"]["PREFLIGHT_RESULT"] = "success"
                     expected = "actual preflight result"
@@ -365,6 +372,18 @@ class TestRequiredCiGates(unittest.TestCase):
         optional = (CHECKER.ROOT / ".github/workflows/optional-platforms.yml").read_text(encoding="utf-8")
         errors = CHECKER.check_required_ci_gates(optional_text=optional.replace('"$ANDROID_RESULT"', '"success"'))
         self.assertTrue(any("Android build result verification" in error for error in errors))
+
+    def test_manual_macos_shutdown_cannot_replace_ordinary_platform_checks(self) -> None:
+        import yaml
+        optional = yaml.safe_load((CHECKER.ROOT / ".github/workflows/optional-platforms.yml").read_text(encoding="utf-8"))
+        jobs = optional["jobs"]
+        jobs["macos-shutdown"]["if"] = "${{ inputs.lane == 'macos-shutdown' }}"
+        jobs["change-scope"]["if"] = "${{ false }}"
+        jobs["optional-platform-ci"]["if"] = "${{ false }}"
+        errors = CHECKER.check_required_ci_gates(optional_text=yaml.safe_dump(optional))
+        self.assertTrue(any("one isolated native ARM64 job" in error for error in errors), errors)
+        self.assertTrue(any("retain read-only trusted classification" in error for error in errors), errors)
+        self.assertTrue(any("aggregate must always evaluate trusted classification" in error for error in errors), errors)
 
     def test_native_arm64_cannot_move_from_mandatory_to_optional_ci(self) -> None:
         import yaml
@@ -418,7 +437,7 @@ class TestWorkflowJobTimeouts(unittest.TestCase):
 
         errors = CHECKER.check_workflow_job_timeouts(incomplete)
 
-        self.assertEqual(len(errors), 49)
+        self.assertEqual(len(errors), 50)
         self.assertTrue(any("ci.yml job build-test" in error for error in errors))
         self.assertTrue(any("release.yml job publish-native" in error for error in errors))
 
@@ -912,9 +931,13 @@ class TestReleaseBuildIdentity(unittest.TestCase):
     def test_rejects_release_without_runtime_identity(self) -> None:
         errors = CHECKER.check_release_build_identity("jobs: {}\n")
 
-        self.assertEqual(len(errors), 10)
+        self.assertEqual(len(errors), 14)
         self.assertTrue(any("distribution version" in error for error in errors))
         self.assertTrue(any("source revision" in error for error in errors))
+        self.assertTrue(any("candidate-verified release body" in error for error in errors))
+        self.assertTrue(any("standalone GitHub release body" in error for error in errors))
+        self.assertTrue(any("immutable release tag convention" in error for error in errors))
+        self.assertTrue(any("display title propagation" in error for error in errors))
 
     def test_rejects_hardcoded_release_version_fallback(self) -> None:
         workflow = (CHECKER.ROOT / ".github" / "workflows" / "release.yml").read_text(
@@ -1073,8 +1096,8 @@ assemble-emulebb-rust-release-ci
 needs: [prepare, native-package-smoke, musl-package, linux-profile-upgrade, native-nas-package, image-native-validation, android-package, android-apk-package, android-apk-admission, android-apk-qualification, android-apk-profile-upgrade]
 needs: [prepare, assemble-candidate, gluetun-controlled, optional-distributions, optional-fedora, optional-nas, optional-compose, optional-scoop, windows-x86-guest, ibm-z-guest, loongarch-guest, bsd-packages]
 needs.prepare.outputs.channel != 'stable' || needs.bsd-packages.result == 'success'
-needs.prepare.outputs.channel == 'stable' && needs.prepare.outputs.release_version != '0.1.0'
-Stable 0.1.0 must not supply a deferred OpenBSD ARM64 artifact.
+needs.prepare.outputs.channel == 'stable' && needs.prepare.outputs.openbsd_arm64 == 'true'
+Unexpected OpenBSD ARM64 artifact or invalid release selection.
 test "$(printf '%s\\n' "${ids[@]}" | sort -u | wc -l)" -eq "${#ids[@]}"
 --native-bsd-artifacts
 stage-rust-gnu-port-distribution-ci

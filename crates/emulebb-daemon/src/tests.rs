@@ -1011,6 +1011,145 @@ async fn hosted_health_instance(address: SocketAddr) -> String {
     .unwrap()
 }
 
+const PROCESS_SHUTDOWN_TEST_KEY: &str = "synthetic-process-shutdown-fixture-key";
+
+fn process_shutdown_profile(path: &Path, address: SocketAddr) -> DaemonProfile {
+    let mut profile = DaemonProfile {
+        profile_dir: path.to_path_buf(),
+        rest: RestBootstrapSettings {
+            bind_addr: Some(address),
+            api_key: PROCESS_SHUTDOWN_TEST_KEY.to_owned(),
+            web_root_dir: None,
+        },
+        ..DaemonProfile::default()
+    };
+    profile.ed2k.listen_port = None;
+    profile.kad.listen_port = None;
+    profile
+}
+
+#[tokio::test]
+async fn process_shutdown_during_core_startup_skips_rest_and_releases_profile() {
+    use std::time::Duration;
+
+    let root = tempfile::tempdir().unwrap();
+    // A buffered stop must reach the finalizer before attempting this occupied bind.
+    let occupied = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let profile = process_shutdown_profile(root.path(), occupied.local_addr().unwrap());
+    let (stop, received) = oneshot::channel();
+    run_inner(
+        profile,
+        None,
+        async move { received.await.unwrap() },
+        || Ok(Vec::new()),
+        Duration::from_millis(10),
+        |version, index, transfer_root, network| {
+            let core = EmulebbCore::new_with_network_progressive_catalog(
+                version,
+                index,
+                transfer_root,
+                network,
+            )?;
+            stop.send(()).unwrap();
+            Ok(core)
+        },
+    )
+    .await
+    .unwrap();
+    ProfileLease::acquire(root.path(), true).unwrap();
+}
+
+#[tokio::test]
+async fn process_signal_registration_failure_leaves_authenticated_rest_and_shutdown_working() {
+    use std::time::Duration;
+
+    let root = tempfile::tempdir().unwrap();
+    let profile = process_shutdown_profile(root.path(), (Ipv4Addr::LOCALHOST, 0).into());
+    let receipt = profile.profile_io_dir().join(".emulebb-rest-listener.json");
+    let (finished, completion) = oneshot::channel();
+    let daemon = std::thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let result = runtime.block_on(run_inner(
+            profile,
+            None,
+            ProcessSignals::unavailable_for_test().wait(),
+            || Ok(Vec::new()),
+            Duration::from_millis(10),
+            EmulebbCore::new_with_network_progressive_catalog,
+        ));
+        // Match process exit by releasing background workers before checking profile ownership.
+        drop(runtime);
+        let _ = finished.send(result);
+    });
+    let deadline = Duration::from_secs(10);
+    let address = tokio::time::timeout(deadline, async {
+        loop {
+            assert!(
+                !daemon.is_finished(),
+                "daemon stopped without a shutdown request"
+            );
+            match fs::read(&receipt) {
+                Ok(bytes) => {
+                    let receipt: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                    break receipt["boundAddress"].as_str().unwrap().to_owned();
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                Err(error) => panic!("failed to read listener receipt: {error}"),
+            }
+        }
+    })
+    .await
+    .unwrap();
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(deadline)
+        .build()
+        .unwrap();
+    let app = format!("http://{address}/api/v1/app");
+    assert_eq!(
+        client.get(&app).send().await.unwrap().status(),
+        reqwest::StatusCode::UNAUTHORIZED,
+    );
+    assert_eq!(
+        client
+            .get(&app)
+            .header("X-API-Key", PROCESS_SHUTDOWN_TEST_KEY)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        reqwest::StatusCode::OK,
+    );
+    assert!(
+        client
+            .post(format!("{app}/shutdown"))
+            .header("X-API-Key", PROCESS_SHUTDOWN_TEST_KEY)
+            .header("Content-Type", "application/json")
+            .body(r#"{"confirmShutdown":true}"#)
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .is_success(),
+    );
+    tokio::time::timeout(deadline, completion)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    daemon.join().unwrap();
+    assert!(!receipt.exists());
+    ProfileLease::acquire(root.path(), true).unwrap();
+}
+
 #[tokio::test]
 async fn hosted_rest_survives_selected_adapter_wait_and_recovery_after_manual_disconnect() {
     check_hosted_selected_binding_recovery(emulebb_settings::product::VpnMode::Block).await;
@@ -1052,6 +1191,7 @@ async fn check_hosted_selected_binding_recovery(mode: emulebb_settings::product:
             shutdown: stop.subscribe(),
             ready,
         }),
+        std::future::pending(),
         inventory,
         Duration::from_millis(10),
         EmulebbCore::new_with_network_progressive_catalog,
@@ -1141,6 +1281,7 @@ async fn hosted_default_route_recovers_without_restarting_rest_or_overriding_dis
             shutdown: stop.subscribe(),
             ready,
         }),
+        std::future::pending(),
         inventory,
         Duration::from_millis(10),
         EmulebbCore::new_with_network_progressive_catalog,

@@ -25,6 +25,7 @@ use emulebb_metadata::{
 };
 use emulebb_rest::{RestServerSettings, router_with_shutdown};
 use emulebb_settings::product::{SecurityIpFilterValues, SettingsValues};
+use futures_util::FutureExt;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{oneshot, watch};
 use tokio::time::MissedTickBehavior;
@@ -56,7 +57,7 @@ mod vpn_guard_monitor;
 pub use emulebb_core::PersistenceQualification;
 pub use profile_import::{ProfileImportApplySummary, apply_profile_import};
 pub use profile_ownership::ProfileLease;
-pub use shutdown::{ShutdownRequest, ShutdownSignal};
+pub use shutdown::{ProcessSignals, ShutdownRequest, ShutdownSignal};
 
 pub const PROFILE_SETTINGS_FILE: &str = "emulebb-rust-settings.toml";
 pub const PROFILE_METADATA_FILE: &str = "emulebb-rust-metadata.db";
@@ -673,9 +674,18 @@ async fn finalize_daemon(core: &Arc<EmulebbCore>) -> Result<()> {
 }
 
 pub async fn run(profile: DaemonProfile) -> Result<()> {
+    run_with_process_signals(profile, ProcessSignals::register()).await
+}
+
+/// Run a standalone daemon with process signals already registered by the caller.
+pub async fn run_with_process_signals(
+    profile: DaemonProfile,
+    signals: ProcessSignals,
+) -> Result<()> {
     run_inner(
         profile,
         None,
+        signals.wait(),
         detect_interfaces,
         vpn_guard_monitor::BINDING_INTERVAL,
         EmulebbCore::new_with_network_progressive_catalog,
@@ -689,9 +699,21 @@ pub async fn run_with_persistence_qualification(
     profile: DaemonProfile,
     policy: PersistenceQualification,
 ) -> Result<()> {
+    run_with_persistence_qualification_and_signals(profile, policy, ProcessSignals::register())
+        .await
+}
+
+#[cfg(feature = "persistence-qualification")]
+#[doc(hidden)]
+pub async fn run_with_persistence_qualification_and_signals(
+    profile: DaemonProfile,
+    policy: PersistenceQualification,
+    signals: ProcessSignals,
+) -> Result<()> {
     run_inner(
         profile,
         None,
+        signals.wait(),
         detect_interfaces,
         vpn_guard_monitor::BINDING_INTERVAL,
         |version, index, transfer_root, network| {
@@ -720,6 +742,7 @@ pub async fn run_hosted(
     run_inner(
         profile,
         Some(HostedLifecycle { shutdown, ready }),
+        std::future::pending(),
         detect_interfaces,
         vpn_guard_monitor::BINDING_INTERVAL,
         EmulebbCore::new_with_network_progressive_catalog,
@@ -747,6 +770,7 @@ struct HostedLifecycle {
 async fn run_inner(
     mut profile: DaemonProfile,
     host: Option<HostedLifecycle>,
+    process_shutdown: impl Future<Output = ()> + Send + 'static,
     inventory: impl Fn() -> Result<Vec<emulebb_ed2k::NetworkInterface>> + Send + Sync + 'static,
     binding_interval: std::time::Duration,
     start_core: impl FnOnce(
@@ -763,6 +787,10 @@ async fn run_inner(
         if host.ready.is_closed() {
             bail!("embedded host readiness receiver closed before startup");
         }
+    }
+    let mut process_shutdown = Box::pin(process_shutdown);
+    if process_shutdown.as_mut().now_or_never().is_some() {
+        return Ok(());
     }
     let rest_bind_addr = profile.rest_bind_addr()?;
     profile.validate_rest_api_key()?;
@@ -804,9 +832,17 @@ async fn run_inner(
     let initial_generation = core.initial_p2p_generation();
     let shutdown_error = Arc::new(std::sync::Mutex::new(None));
     let run_result: Result<()> = async {
+    // WHY: keep synchronous profile/core startup intact, then honor a buffered
+    // process stop without publishing readiness. The existing finalizer owns the core.
+    if process_shutdown.as_mut().now_or_never().is_some() {
+        return Ok(());
+    }
     // Download storage is reconciled only when selected. Durable cleanup runs
     // in bounded pages after listener startup; history is never hydrated here.
     let initial_shared_catalog_entries = core.hydrate_initial_shared_catalog().await?;
+    if process_shutdown.as_mut().now_or_never().is_some() {
+        return Ok(());
+    }
     info!(
         initial_shared_catalog_entries,
         "hydrated validated initial shared catalog before REST startup"
@@ -959,7 +995,7 @@ async fn run_inner(
     let callback_error = Arc::clone(&shutdown_error);
     let serve_result = axum::serve(listener, app)
         .with_graceful_shutdown(async move {
-            shutdown::wait_for_shutdown(shutdown_rx, host_shutdown).await;
+            shutdown::wait_for_shutdown(shutdown_rx, host_shutdown, process_shutdown).await;
             // WHY: event streams must close for every shutdown source, and P2P
             // teardown must not wait behind HTTP response draining.
             shutdown_tx.send_replace(true);

@@ -7,6 +7,7 @@ release or include the exact Nightly build and source revision.
 
 | Version | Security support |
 | --- | --- |
+| `0.1.1` | Supported |
 | `0.1.0` | Supported |
 | `0.1.0-beta.2` | Supported |
 | Nightly builds from `main` | Best effort; report the exact version and source revision |

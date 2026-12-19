@@ -51,7 +51,7 @@ fn reclaim_category_temp_path(tx: &rusqlite::Transaction<'_>, id: i64) -> Result
     ) {
         Ok(_) => Ok(()),
         Err(rusqlite::Error::SqliteFailure(error, _))
-            if error.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_FOREIGNKEY =>
+            if error.extended_code.get() == rusqlite::ffi::SQLITE_CONSTRAINT_FOREIGNKEY =>
         {
             Ok(())
         }

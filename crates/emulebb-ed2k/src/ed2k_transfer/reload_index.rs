@@ -10,18 +10,27 @@ use emulebb_metadata::NativeFileFingerprint;
 use super::Ed2kTransferRuntime;
 
 impl Ed2kTransferRuntime {
-    /// Use the directory walk's size when the file cannot be opened. A usable
-    /// fingerprint and its size both describe the same opened file.
+    /// Use the observed metadata as a fallback when the file cannot be opened.
     #[must_use]
     pub fn scanned_source_identity_from_metadata(
         source_path: &Path,
         metadata: &Metadata,
     ) -> (PathBuf, u64, Option<NativeFileFingerprint>) {
+        Self::scanned_source_identity_with_size(source_path, metadata.len())
+    }
+
+    /// Use the directory walk's size when the file cannot be opened. A usable
+    /// fingerprint and its size both describe the same opened file.
+    #[must_use]
+    pub fn scanned_source_identity_with_size(
+        source_path: &Path,
+        observed_size: u64,
+    ) -> (PathBuf, u64, Option<NativeFileFingerprint>) {
         let normalized = crate::long_path::long_path(source_path);
         let fingerprint = super::ingest::native_file_fingerprint(&normalized);
         let size = fingerprint
             .as_ref()
-            .map_or_else(|| metadata.len(), |fingerprint| fingerprint.size_bytes);
+            .map_or(observed_size, |fingerprint| fingerprint.size_bytes);
         (normalized, size, fingerprint)
     }
 

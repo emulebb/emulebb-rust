@@ -25,7 +25,7 @@ jobs:
       - name: Set up Python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: "3.15.2"
+          python-version: "3.15.3"
       - name: Install CI test dependencies
         run: python -m pip install -r tools/requirements-ci.txt
       - name: Check cross-repository CI and release policy before compiling
@@ -34,7 +34,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: emulebb/emulebb-build-tests
-          ref: d48af152e7f3caa744ccb157a5c2c7ba48060c96
+          ref: 4bcc7ef82a41c6a7ca8577faf08623d38c6d573d
           path: .ci/emulebb-build-tests
           persist-credentials: false
           sparse-checkout-cone-mode: false
@@ -72,13 +72,15 @@ jobs:
         uses: dtolnay/rust-toolchain@ce678459e9fc7500d337468f904b95f1b5c10b5e # 1.98.1
         with:
           components: rustfmt, clippy
+      - name: Verify locked workspace resolution before WebUI setup
+        run: cargo metadata --locked --format-version 1 --filter-platform x86_64-unknown-linux-gnu > /dev/null
       - name: Set up Node.js
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: "26.13.0"
+          node-version: "26.15.0"
           package-manager-cache: false
       - name: Install pinned npm
-        run: npm install --global npm@11.20.0
+        run: npm install --global npm@12.2.3
       - name: Verify pinned tools and actual source/native inputs
         env:
           EMULEBB_WORKSPACE_OUTPUT_ROOT: ${{ runner.temp }}/emulebb-rust-out

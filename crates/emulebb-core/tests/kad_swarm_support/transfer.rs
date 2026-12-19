@@ -195,7 +195,7 @@ async fn delivery_failure_facts(
     })
     .await
     .unwrap_or_else(|_| "library worker failed".to_owned());
-    format!("delivered={delivered}, persisted_sources={sources:?}, {library}")
+    format!("delivered={delivered}, source_page={sources:?}, {library}")
 }
 
 pub fn free_lan_tcp_port(bind_ip: Ipv4Addr) -> u16 {

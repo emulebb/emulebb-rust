@@ -18,6 +18,23 @@ import check_release_preflight as PREFLIGHT
 
 
 class ReleasePreflightTests(unittest.TestCase):
+    def test_public_page_preflight_rejects_missing_or_empty_changelog_before_rendering(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            notes = root / "RELEASE-1.0.0-NOTES.md"
+            changelog = root / "RELEASE-1.0.0-CHANGELOG.md"
+            notes.write_text("# Notes\n", encoding="utf-8")
+            for channel in ("beta", "nightly", "stable"):
+                with self.subTest(channel=channel), patch.object(PREFLIGHT.subprocess, "run") as renderer:
+                    settings = {"channel": channel, "version": "1.0.0"}
+                    for empty in (False, True):
+                        if empty:
+                            changelog.touch()
+                        with self.assertRaisesRegex(RuntimeError, "requires a nonempty changelog"):
+                            PREFLIGHT.check_release_page(root, notes, settings=settings)
+                    renderer.assert_not_called()
+                    changelog.unlink()
+
     def test_managed_builder_workflows_require_fetched_main_and_exact_paths(self) -> None:
         revision, main = "a" * 40, "b" * 40
         verified_main = SimpleNamespace(returncode=0, stdout=main + "\n")
@@ -228,6 +245,24 @@ class ReleasePreflightTests(unittest.TestCase):
             producer.__file__ = str(module_path.with_name("other.py"))
             with self.assertRaisesRegex(RuntimeError, "different Builder checkout"):
                 PREFLIGHT.check_prepared_builder(builder, revision, image)
+
+    def test_prepared_frontend_admission_compares_exact_rust_and_builder_pins(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source, builder = root / "rust", root / "builder"
+            rust_pins = source / "tools/ci-toolchain.json"
+            recipe = builder / "emule_workspace/release_assets/ci_linux/toolchain.json"
+            for path in (rust_pins, recipe):
+                path.parent.mkdir(parents=True)
+            rust_pins.write_text(json.dumps({"node": "26.15.0", "npm": "12.2.3"}), encoding="utf-8")
+            recipe.write_text(json.dumps({"node": {"version": "26.13.0"}, "npm": {"version": "11.20.0"}}),
+                              encoding="utf-8")
+            self.assertEqual(PREFLIGHT.prepared_frontend_mismatch(source, builder),
+                             "node: Rust requires 26.15.0, Builder supplies 26.13.0, "
+                             "npm: Rust requires 12.2.3, Builder supplies 11.20.0")
+            recipe.write_text(json.dumps({"node": {"version": "26.15.0"}, "npm": {"version": "12.2.3"}}),
+                              encoding="utf-8")
+            self.assertEqual(PREFLIGHT.prepared_frontend_mismatch(source, builder), "")
 
     def test_shell_preflight_requires_the_pinned_validator_to_confirm_the_producer(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

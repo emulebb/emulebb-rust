@@ -1251,14 +1251,22 @@ fn advertised_source_udp_port_survives_restore_and_keys_refresh() {
 }
 
 #[test]
-fn source_publish_drops_non_integer_server_ip_tag_like_stock() {
+fn source_publish_normalizes_relay_fields_on_intake_and_restore() {
     let mut store = KadLocalStore::new(config());
     let target = NodeId::from_bytes([3; 16]);
     let tags = vec![
         Tag::new_short(tag_name::SOURCETYPE, TagValue::UInt(1)),
         Tag::new_short(tag_name::SOURCEPORT, TagValue::UInt(4662)),
         Tag::new_short(tag_name::SERVERIP, TagValue::String("bad".into())),
+        Tag::new_short(tag_name::SERVERIP, TagValue::U64(1 << 40)),
         Tag::new_short(tag_name::SERVERIP, TagValue::U32(0x0202_0202)),
+        Tag::new_short(tag_name::SERVERIP, TagValue::U32(0x0303_0303)),
+        Tag::new_short(tag_name::SERVERPORT, TagValue::U64(65_537)),
+        Tag::new_short(tag_name::SERVERPORT, TagValue::U64(4672)),
+        Tag::new_short(tag_name::SERVERPORT, TagValue::U16(4673)),
+        Tag::new_short(tag_name::ENCRYPTION, TagValue::U32(256)),
+        Tag::new_short(tag_name::ENCRYPTION, TagValue::U64(3)),
+        Tag::new_short(tag_name::ENCRYPTION, TagValue::U8(4)),
         Tag::filesize(456),
     ];
 
@@ -1270,29 +1278,39 @@ fn source_publish_drops_non_integer_server_ip_tag_like_stock() {
         &tags,
         ts(1),
     );
-    let response = store
-        .source_search_response(
-            NodeId::from_bytes([9; 16]),
-            &SearchSourceReq {
-                target,
-                start_position: 0,
-                size: 456,
-            },
-            10,
-            ts(1),
-        )
-        .expect("source response");
-
-    let server_ip_tags = response.results[0]
-        .tags
-        .iter()
-        .filter(|tag| matches!(&tag.name, TagName::Short(name) if *name == tag_name::SERVERIP))
-        .collect::<Vec<_>>();
-    assert_eq!(server_ip_tags.len(), 1);
-    assert!(matches!(
-        &server_ip_tags[0].value,
-        TagValue::U32(value) if *value == 0x0202_0202
-    ));
+    let mut snapshot = store.publish_snapshot(ts(1));
+    // Simulate the ambiguous tags written by older versions.
+    snapshot.source_publishes[0].tags = tags;
+    let persisted = crate::metadata_from_publish_snapshot(&snapshot).unwrap();
+    let snapshot = crate::publish_snapshot_from_metadata(persisted).unwrap();
+    let mut restored = KadLocalStore::new(config());
+    restored.merge_publish_snapshot(snapshot, ts(1));
+    assert!(restored.take_publish_cache_reconciliation_request());
+    for source in [&mut store, &mut restored] {
+        let response = source
+            .source_search_response(
+                NodeId::from_bytes([9; 16]),
+                &SearchSourceReq {
+                    target,
+                    start_position: 0,
+                    size: 456,
+                },
+                10,
+                ts(1),
+            )
+            .expect("source response");
+        let relay_tags = response.results[0].tags.iter().filter(|tag| {
+            matches!(
+                tag.name,
+                TagName::Short(tag_name::SERVERIP | tag_name::SERVERPORT | tag_name::ENCRYPTION)
+            )
+        });
+        assert!(relay_tags.eq([
+            &Tag::new_short(tag_name::SERVERIP, TagValue::U32(0x0202_0202)),
+            &Tag::new_short(tag_name::SERVERPORT, TagValue::U16(4672)),
+            &Tag::new_short(tag_name::ENCRYPTION, TagValue::U8(3)),
+        ]));
+    }
 }
 
 #[test]

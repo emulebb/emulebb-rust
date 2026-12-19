@@ -431,6 +431,16 @@ async fn verification_checks_recorded_delivery_before_job_finalization() {
 
 #[tokio::test]
 async fn verification_batch_larger_than_resident_cohort_releases_each_stopped_view() {
+    // The persistence owner runs on this test's current-thread Tokio runtime.
+    // Keep its stage warnings in libtest's output without a global subscriber.
+    let _tracing = tracing::subscriber::set_default(
+        tracing_subscriber::fmt()
+            .with_env_filter("emulebb_core::download_controls=warn")
+            .without_time()
+            .with_ansi(false)
+            .with_test_writer()
+            .finish(),
+    );
     let (core, owner) = setup();
     let mut ids = Vec::new();
     for index in 0..20 {

@@ -3,12 +3,13 @@ use std::path::PathBuf;
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 #[cfg(not(feature = "persistence-qualification"))]
-use emulebb_daemon::run;
+use emulebb_daemon::run_with_process_signals;
 use emulebb_daemon::{
-    BUILD_VERSION, DaemonProfile, apply_profile_import, build_version_description, logging,
+    BUILD_VERSION, DaemonProfile, ProcessSignals, apply_profile_import, build_version_description,
+    logging,
 };
 #[cfg(feature = "persistence-qualification")]
-use emulebb_daemon::{PersistenceQualification, run_with_persistence_qualification};
+use emulebb_daemon::{PersistenceQualification, run_with_persistence_qualification_and_signals};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -133,16 +134,21 @@ async fn main() -> Result<()> {
     }
     #[cfg(feature = "persistence-qualification")]
     let persistence_qualification = persistence_qualification_from_environment()?;
+    let signals = ProcessSignals::register();
     let profile = DaemonProfile::load(cli.profile)?;
     // Keep profile ownership until the final diagnostic writer has drained too.
     let profile_lease = profile.profile_lease.clone();
     let logging_guard = logging::init(profile.profile_io_dir())?;
     #[cfg(not(feature = "persistence-qualification"))]
-    let result = run(profile).await;
+    let result = run_with_process_signals(profile, signals).await;
     #[cfg(feature = "persistence-qualification")]
-    let result = run_with_persistence_qualification(profile, persistence_qualification).await;
+    let result =
+        run_with_persistence_qualification_and_signals(profile, persistence_qualification, signals)
+            .await;
     if let Err(error) = result.as_ref() {
         tracing::error!(error = ?error, "daemon terminated with an error");
+    } else {
+        tracing::info!("daemon shutdown completed");
     }
     logging_guard.shutdown().await;
     drop(profile_lease);

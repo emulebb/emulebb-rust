@@ -11,9 +11,7 @@ use time::OffsetDateTime;
 use super::entry_store::{
     AdmissionDisposition, TargetedEntry, TimedEntry, oldest_target_entry_index,
 };
-use super::size_tags::{
-    is_integer_tag_value, stock_first_keyword_source_file_size, stock_stored_publish_tags,
-};
+use super::size_tags::{stock_first_keyword_source_file_size, stock_stored_publish_tags};
 
 // aMule's KADEMLIAMAXSOURCESTRLEN applies to the served Buddy ID string.
 const MAX_SOURCE_STRING_CHARS: usize = 64;
@@ -43,16 +41,38 @@ impl TargetedEntry for StoredSourcePublish {
 }
 
 pub(super) fn stock_stored_source_publish_tags(tags: &[Tag]) -> Vec<Tag> {
+    let (mut relay_ip, mut relay_port, mut encryption) = (false, false, false);
     stock_stored_publish_tags(tags)
         .into_iter()
-        .filter(|tag| {
-            !matches!(
-                (&tag.name, &tag.value),
-                (TagName::Short(tag_name::SOURCEIP), _)
-            ) && !matches!(
-                (&tag.name, &tag.value),
-                (TagName::Short(tag_name::SERVERIP), value) if !is_integer_tag_value(value)
-            )
+        .filter_map(|mut tag| {
+            // WHY: Prefer the first usable value so first- and last-tag
+            // readers reconstruct the same relay and crypt capabilities.
+            let (seen, value) = match tag.name {
+                TagName::Short(tag_name::SOURCEIP) => return None,
+                TagName::Short(tag_name::SERVERIP) => (
+                    &mut relay_ip,
+                    TagValue::U32(
+                        u32::try_from(source_integer_value(&tag.value)?)
+                            .ok()
+                            .filter(|ip| *ip != 0)?,
+                    ),
+                ),
+                TagName::Short(tag_name::SERVERPORT) => (
+                    &mut relay_port,
+                    TagValue::U16(source_port_tag_value(&tag.value)?),
+                ),
+                TagName::Short(tag_name::ENCRYPTION) => (
+                    &mut encryption,
+                    TagValue::U8(u8::try_from(source_integer_value(&tag.value)?).ok()?),
+                ),
+                _ => return Some(tag),
+            };
+            if *seen {
+                return None;
+            }
+            *seen = true;
+            tag.value = value;
+            Some(tag)
         })
         .collect()
 }
@@ -156,15 +176,20 @@ fn source_udp_port_tag_value(tag: &Tag) -> Option<u16> {
 }
 
 fn source_port_tag_value(value: &TagValue) -> Option<u16> {
-    let value = match value {
+    // Do not turn an out-of-range advertised value into a different endpoint.
+    u16::try_from(source_integer_value(value)?)
+        .ok()
+        .filter(|port| *port != 0)
+}
+
+fn source_integer_value(value: &TagValue) -> Option<u64> {
+    Some(match value {
         TagValue::UInt(value) | TagValue::U64(value) => *value,
         TagValue::U32(value) => u64::from(*value),
         TagValue::U16(value) => u64::from(*value),
         TagValue::U8(value) => u64::from(*value),
         _ => return None,
-    };
-    // Do not turn an out-of-range advertised value into a different endpoint.
-    u16::try_from(value).ok().filter(|port| *port != 0)
+    })
 }
 
 pub(super) fn source_entry_id(publisher_id: NodeId) -> Ed2kHash {

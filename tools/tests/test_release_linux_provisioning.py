@@ -110,7 +110,7 @@ class ReleaseLinuxProvisioningTests(unittest.TestCase):
     def test_linux_image_owns_toolchains_while_host_keeps_python_control(self):
         setup = [step for step in self.steps
                  if step.get("uses", "").startswith(("dtolnay/rust-toolchain@", "actions/setup-node@"))
-                 or step.get("run") == "npm install --global npm@11.20.0"]
+                 or step.get("run") == "npm install --global npm@12.2.3"]
         self.assertEqual(len(setup), 3)
         for step in setup:
             self.assertEqual(step["if"], "matrix.os != 'linux'")
@@ -133,6 +133,19 @@ class ReleaseLinuxProvisioningTests(unittest.TestCase):
         self.assertLess(inputs, source)
         for producer in ("native-package", "optional-macos-package", "musl-package", "android-package", "android-apk-package"):
             self.assertIn("verify-source", jobs[producer]["needs"])
+
+    def test_frontend_mismatch_stops_gnu_only_and_preserves_same_run_smoke(self):
+        jobs = self.workflow["jobs"]
+        self.assertEqual(jobs["verify-source"]["outputs"]["gnu_admitted"],
+                         "${{ steps.release-preflight.outputs.gnu_admitted }}")
+        guard = jobs["native-package"]["steps"][0]
+        self.assertEqual(guard["if"], "matrix.os == 'linux'")
+        self.assertIn("needs.verify-source.outputs.gnu_admitted", guard["env"]["GNU_ADMITTED"])
+        smoke = jobs["native-package-smoke"]
+        self.assertIn("needs.native-package.result == 'failure'", smoke["if"])
+        download = next(step for step in smoke["steps"] if step["name"] == "Download native package")
+        self.assertNotIn("run-id", download["with"])
+        self.assertEqual(download["with"]["name"], "${{ env.NATIVE_PAYLOAD_PREFIX }}-${{ matrix.slug }}")
 
     def test_native_smoke_proves_identity_and_owns_profile_contention_scratch(self):
         for name in ("native-package-smoke", "optional-macos-smoke"):
@@ -199,11 +212,11 @@ class ReleaseLinuxProvisioningTests(unittest.TestCase):
             self.assertNotIn("continue-on-error", package)
         recipe = (ROOT / "packaging/docker/Dockerfile.alpine").read_text(encoding="utf-8").splitlines()
         self.assertIn("ARG ALPINE_UNPACK_IMAGE=docker.io/library/alpine:3.24@sha256:"
-                      "3f4d6b32e26703c6082839234f43769d5046b3ac7c910033911d1e71d8cd630a", recipe)
+                      "f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf", recipe)
         self.assertEqual([line for line in recipe if line.startswith("FROM ")], [
             "FROM ${ALPINE_UNPACK_IMAGE} AS unpack",
             "FROM ghcr.io/linuxserver/baseimage-alpine:3.25@sha256:"
-            "76d42714c745a8f4c6592ca6f714bb82978488f57801219d264ff060b2a137c7",
+            "75fb495be405060eed0ce213616ed584540ccef08d3f386e48720b8c9a1a1ded",
         ])
 
     def test_musl_host_cache_preflight_inherits_an_existing_owned_target(self):

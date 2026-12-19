@@ -11,30 +11,46 @@ jobs:
   check:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
+    outputs:
+      fuzz_lock_only: ${{ steps.cargo-locks.outputs.fuzz_lock_only }}
     env:
       EMULEBB_WORKSPACE_ROOT: ${{ github.workspace }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: "3.15.2"
+          python-version: "3.15.3"
+      - name: Select affected Cargo lockfiles
+        id: cargo-locks
+        env:
+          BEFORE_SHA: ${{ github.event.before }}
+        run: python -B tools/branch_cargo_lock_scope.py
       - uses: dtolnay/rust-toolchain@ce678459e9fc7500d337468f904b95f1b5c10b5e # 1.98.1
         with:
           components: rustfmt, clippy
+      - name: Verify locked workspace resolution
+        if: steps.cargo-locks.outputs.workspace == 'true'
+        run: cargo metadata --locked --format-version 1 --filter-platform x86_64-unknown-linux-gnu > /dev/null
+      - name: Verify locked standalone fuzz resolution
+        if: steps.cargo-locks.outputs.fuzz == 'true'
+        run: cargo metadata --manifest-path fuzz/Cargo.toml --locked --format-version 1 --filter-platform x86_64-unknown-linux-gnu > /dev/null
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
-          go-version: '1.27.3'
+          go-version: '1.27.5'
           cache: false
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: '26.13.0'
+          node-version: '26.15.0'
           package-manager-cache: false
       - name: Install pinned npm
-        run: npm install --global npm@11.20.0
+        run: npm install --global npm@12.2.3
       - name: Install pinned cargo-deny
-        uses: taiki-e/install-action@b5eb9569a29786d1a546d194cfecdb4cb75a3814 # v2
+        uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2
         with:
-          tool: cargo-deny@0.20.2
+          tool: cargo-deny@0.22.3
       - run: python -m pip install -r tools/requirements-ci.txt
       - run: python tools/rust_quality_gate.py branch-ci
         env:
@@ -50,3 +66,10 @@ jobs:
             ${{ runner.temp }}/emulebb-rust-out/reports/ci-environment/
           if-no-files-found: warn
           retention-days: 14
+  fuzz-compile:
+    name: Compile fuzz targets after an exact lockfile-only push
+    needs: check
+    if: ${{ !github.event.deleted && needs.check.outputs.fuzz_lock_only == 'true' }}
+    uses: ./.github/workflows/fuzz.yml
+    with:
+      compile_only: true

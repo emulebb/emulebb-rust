@@ -499,6 +499,8 @@ impl Ed2kTransferRuntime {
             }
             server.map(MetadataDownloadSourceRoute::DirectWithServer)
         };
+        #[cfg(feature = "packet-diagnostics")]
+        let endpoint = std::net::SocketAddr::from((source.ip, source.tcp_port));
         let source = Ed2kSourceHint {
             ip: source.ip.to_string(),
             tcp_port: source.tcp_port,
@@ -507,15 +509,23 @@ impl Ed2kTransferRuntime {
             file_comment: String::new(),
             file_rating: 0,
         };
-        self.apply_peer_delta(
-            token,
-            MetadataDownloadPeerDelta::DiscoveredSource {
-                source: source_to_metadata(source),
-                route,
-                discovery_source,
-            },
-        )
-        .await?;
+        let _changed = self
+            .apply_peer_delta(
+                token,
+                MetadataDownloadPeerDelta::DiscoveredSource {
+                    source: source_to_metadata(source),
+                    route,
+                    discovery_source,
+                },
+            )
+            .await?;
+        #[cfg(feature = "packet-diagnostics")]
+        emulebb_diagnostics::emit_kad_overlap_fixture("sched", "discovered_source_write", || {
+            (
+                serde_json::json!({"downloadId": token.job_id.to_string(), "peer": endpoint}),
+                serde_json::json!({"generation": token.generation, "changed": _changed, "discoverySource": discovery_source.map(|value| value as u8)}),
+            )
+        });
         Ok(())
     }
 

@@ -523,10 +523,10 @@ impl Ed2kTransferRuntime {
                 .await?;
 
             match self
-                .install_delivery_payload(&staging_path, &target_path, guard)
+                .publish_delivery_by_rename(token, &attempt, verified_staging, expected, guard)
                 .await?
             {
-                InstallOutcome::DirectCopyRequired => {
+                InstallOutcome::DirectCopyRequired(verified_staging) => {
                     let direct = self
                         .publish_direct_copy(token, &attempt, verified_staging, expected, guard)
                         .await?;
@@ -536,30 +536,14 @@ impl Ed2kTransferRuntime {
                     self.clear_delivery_attempt(token, &attempt).await?;
                     continue;
                 }
-                InstallOutcome::Installed => {
-                    #[cfg(test)]
-                    run_after_publish_move_hook(&target_path);
-                    let installed_fingerprint = self
-                        .verify_installed_delivery(
-                            verified_staging.file,
-                            &target_path,
-                            expected,
-                            guard,
-                        )
-                        .await?;
-                    return self
-                        .mark_delivery_attempt_published(token, attempt_id, &installed_fingerprint)
-                        .await?
-                        .context("delivery attempt disappeared before publication committed");
-                }
+                InstallOutcome::Published(published) => return Ok(*published),
                 InstallOutcome::AlreadyExists => {
-                    drop(verified_staging.file);
+                    let staging_fingerprint = attempt
+                        .staging_fingerprint
+                        .as_ref()
+                        .context("delivery attempt has no verified staging identity")?;
                     if !self
-                        .remove_delivery_staging(
-                            &staging_path,
-                            &verified_staging.fingerprint,
-                            guard,
-                        )
+                        .remove_delivery_staging(&staging_path, staging_fingerprint, guard)
                         .await?
                     {
                         tracing::warn!(
@@ -745,23 +729,6 @@ impl Ed2kTransferRuntime {
         .await
     }
 
-    async fn verify_installed_delivery(
-        &self,
-        mut file: File,
-        path: &Path,
-        expected: DeliveryPayloadIdentity,
-        guard: &ScopedLockGuard<JobId>,
-    ) -> Result<NativeFileFingerprint> {
-        let path = long_path(path);
-        tracing::debug!("verifying published delivery");
-        self.run_delivery_io(guard, move || {
-            verify_delivery_handle(&mut file, &path, expected, "published-target")?.with_context(
-                || format!("published delivery failed verification: {}", path.display()),
-            )
-        })
-        .await
-    }
-
     async fn remove_delivery_staging(
         &self,
         path: &Path,
@@ -776,10 +743,12 @@ impl Ed2kTransferRuntime {
         .await
     }
 
-    async fn install_delivery_payload(
+    async fn publish_delivery_by_rename(
         &self,
-        staging: &Path,
-        target: &Path,
+        token: JobToken,
+        attempt: &MetadataTransferDeliveryAttempt,
+        mut verified: VerifiedStagingFile,
+        expected: DeliveryPayloadIdentity,
         guard: &ScopedLockGuard<JobId>,
     ) -> Result<InstallOutcome> {
         // UFS can update the renamed inode's ctime when soft updates retire
@@ -787,17 +756,42 @@ impl Ed2kTransferRuntime {
         // Publish to an exclusively created inode so that staging cleanup
         // cannot invalidate the final file's verified identity.
         if cfg!(target_os = "freebsd") {
-            return Ok(InstallOutcome::DirectCopyRequired);
+            return Ok(InstallOutcome::DirectCopyRequired(verified));
         }
-        let staging = long_path(staging);
-        let target = long_path(target);
+        let staging = long_path(&attempt.staging_path);
+        let target = long_path(&attempt.target_path);
+        let attempt_id = attempt.attempt_id;
+        let metadata = self.metadata.clone();
         tracing::info!("publishing delivery payload");
         self.run_delivery_io(guard, move || {
             match move_path_no_replace_retained(&staging, &target) {
-                Ok(NoReplaceMoveOutcome::Moved) => Ok(InstallOutcome::Installed),
+                Ok(NoReplaceMoveOutcome::Moved) => {
+                    #[cfg(test)]
+                    run_after_publish_move_hook(&target);
+                    // WHY: Once the staging name moves, keep this I/O owner
+                    // through the durable Published record. A second capacity
+                    // refusal would leave ordinary delivery indistinguishable
+                    // from an interrupted publication on the next pass.
+                    let fingerprint = verify_delivery_handle(
+                        &mut verified.file,
+                        &target,
+                        expected,
+                        "published-target",
+                    )?
+                    .with_context(|| {
+                        format!(
+                            "published delivery failed verification: {}",
+                            target.display()
+                        )
+                    })?;
+                    let published = metadata
+                        .mark_transfer_delivery_attempt_published(token, attempt_id, &fingerprint)?
+                        .context("delivery attempt disappeared before publication committed")?;
+                    Ok(InstallOutcome::Published(Box::new(published)))
+                }
                 Ok(NoReplaceMoveOutcome::AlreadyExists) => Ok(InstallOutcome::AlreadyExists),
                 Err(error) if error.downcast_ref::<AtomicMoveUnsupported>().is_some() => {
-                    Ok(InstallOutcome::DirectCopyRequired)
+                    Ok(InstallOutcome::DirectCopyRequired(verified))
                 }
                 Err(error) => Err(error),
             }
@@ -828,25 +822,6 @@ impl Ed2kTransferRuntime {
         })
         .await
         .context("ED2K delivery-attempt prepare task panicked")?
-    }
-
-    async fn mark_delivery_attempt_published(
-        &self,
-        token: JobToken,
-        attempt_id: Uuid,
-        published_fingerprint: &NativeFileFingerprint,
-    ) -> Result<Option<MetadataTransferDeliveryAttempt>> {
-        let metadata = self.metadata.clone();
-        let published_fingerprint = published_fingerprint.clone();
-        tokio::task::spawn_blocking(move || {
-            metadata.mark_transfer_delivery_attempt_published(
-                token,
-                attempt_id,
-                &published_fingerprint,
-            )
-        })
-        .await
-        .context("ED2K delivery-attempt publish task panicked")?
     }
 
     async fn clear_delivery_attempt(
@@ -1012,10 +987,10 @@ impl Ed2kTransferRuntime {
                     attempt.attempt_id
                 );
                 match self
-                    .install_delivery_payload(&attempt.staging_path, &attempt.target_path, guard)
+                    .publish_delivery_by_rename(token, &attempt, verified_staging, expected, guard)
                     .await?
                 {
-                    InstallOutcome::DirectCopyRequired => {
+                    InstallOutcome::DirectCopyRequired(verified_staging) => {
                         if let Some(published) = self
                             .publish_direct_copy(token, &attempt, verified_staging, expected, guard)
                             .await?
@@ -1035,36 +1010,20 @@ impl Ed2kTransferRuntime {
                         self.clear_delivery_attempt(token, &attempt).await?;
                         Ok(())
                     }
-                    InstallOutcome::Installed => {
-                        #[cfg(test)]
-                        run_after_publish_move_hook(&attempt.target_path);
-                        let published_fingerprint = self
-                            .verify_installed_delivery(
-                                verified_staging.file,
-                                &attempt.target_path,
-                                expected,
-                                guard,
-                            )
-                            .await?;
-                        let published = self
-                            .mark_delivery_attempt_published(
-                                token,
-                                attempt.attempt_id,
-                                &published_fingerprint,
-                            )
-                            .await?
-                            .context("delivery attempt disappeared before publication committed")?;
+                    InstallOutcome::Published(published) => {
                         return self
                             .commit_recovered_delivery(
                                 token,
                                 &published,
-                                &published_fingerprint,
+                                published
+                                    .published_fingerprint
+                                    .as_ref()
+                                    .context("published attempt lacks fingerprint")?,
                                 super::Ed2kDeliveryOwnership::Owned,
                             )
                             .await;
                     }
                     InstallOutcome::AlreadyExists => {
-                        drop(verified_staging.file);
                         if !self
                             .remove_delivery_staging(
                                 &attempt.staging_path,
@@ -1509,7 +1468,7 @@ fn after_publish_move_hooks() -> &'static Mutex<HashMap<PathBuf, AfterPublishMov
     HOOKS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-#[cfg(all(test, unix, not(target_os = "freebsd")))]
+#[cfg(all(test, any(windows, all(unix, not(target_os = "freebsd")))))]
 pub(super) fn set_after_publish_move_hook(target_path: &Path, hook: AfterPublishMoveHook) {
     after_publish_move_hooks()
         .lock()
@@ -1548,11 +1507,10 @@ fn open_staging_file_without_follow(path: &Path) -> std::io::Result<File> {
     super::ingest::open_regular_file_without_follow(path)
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum InstallOutcome {
-    Installed,
+    Published(Box<MetadataTransferDeliveryAttempt>),
     AlreadyExists,
-    DirectCopyRequired,
+    DirectCopyRequired(VerifiedStagingFile),
 }
 
 fn stage_delivery_payload_blocking(source: &Path, staging_path: &Path, size: u64) -> Result<()> {

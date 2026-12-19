@@ -169,6 +169,8 @@ struct State {
     #[cfg(test)]
     publication_gate: Option<(oneshot::Sender<()>, std::sync::mpsc::Receiver<()>)>,
     #[cfg(test)]
+    md4_root_parked: Option<oneshot::Sender<()>>,
+    #[cfg(test)]
     media_gate: Option<(oneshot::Sender<()>, std::sync::mpsc::Receiver<()>)>,
     #[cfg(test)]
     drain_pending: Option<oneshot::Sender<()>>,
