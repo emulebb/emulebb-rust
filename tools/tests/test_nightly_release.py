@@ -343,6 +343,27 @@ class TestReleaseDocuments(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "earlier numbered or beta release ancestor"):
                 NIGHTLY.release_notes_baseline("a" * 40, "", root=Path("candidate"))
 
+    def test_stable_baseline_prefers_a_numbered_ancestor_and_keeps_the_launch_fallback(self):
+        source, baseline = "a" * 40, "b" * 40
+        stable, beta = "rust-v0.1.0", "rust-v0.1.0-beta.2"
+        tags = f"{beta}\n{stable}\nrust-v0.0.9"
+        root = Path("candidate-history")
+        for previous_ref, tag_list, resolutions, selected in (
+            ("", tags, [baseline], stable),
+            ("", f"{beta}\n{stable}", [source, baseline], beta),
+            (beta, None, [baseline], beta),
+        ):
+            with self.subTest(previous_ref=previous_ref, selected=selected):
+                responses = [] if tag_list is None else [tag_list]
+                responses += [*resolutions, ""]
+                with mock.patch.object(NIGHTLY, "git_output", side_effect=responses) as git:
+                    self.assertEqual(NIGHTLY.release_notes_baseline(source, previous_ref, root=root,
+                                                                    prefer_stable=True),
+                                     (selected, baseline))
+                if previous_ref:
+                    self.assertEqual(git.call_args_list[0],
+                                     mock.call("rev-parse", "--verify", f"{previous_ref}^{{commit}}", root=root))
+
     def test_non_ancestor_baseline_is_rejected(self):
         failure = subprocess.CalledProcessError(1, ["git", "merge-base"])
         with mock.patch.object(NIGHTLY, "git_output", side_effect=["b" * 40, failure]):
@@ -367,14 +388,18 @@ class TestReleaseDocuments(unittest.TestCase):
                     version = "1.0.0"
                 responses = [source, "c" * 40 + "\tfix: preserve verified data",
                              "pub const SCHEMA_VERSION: i64 = 25;", "pub const SCHEMA_VERSION: i64 = 24;"]
-                with (mock.patch.object(NIGHTLY, "release_notes_baseline", return_value=("rust-v0.1.0-beta.1", baseline)),
+                with (mock.patch.object(NIGHTLY, "release_notes_baseline",
+                                        return_value=("rust-v0.1.0-beta.1", baseline)) as select_baseline,
                       mock.patch.object(NIGHTLY, "minimum_upgrade_schema_at_ref",
                                         return_value=24 if channel in {"stable", "nightly"} else None),
                       mock.patch.object(NIGHTLY, "git_output", side_effect=responses) as git):
                     NIGHTLY.write_release_documents(version=version, channel=channel, source_sha=source,
                                                     source_root=candidate, previous_ref="rust-v0.1.0-beta.1", output_dir=output)
+                select_baseline.assert_called_once_with(source, "rust-v0.1.0-beta.1", root=candidate,
+                                                        prefer_stable=channel == "stable")
                 notes = (output / f"RELEASE-{version}-NOTES.md").read_text()
-                self.assertIn("Preserve verified data", notes)
+                changelog = (output / f"RELEASE-{version}-CHANGELOG.md").read_text()
+                self.assertIn("Preserve verified data", changelog)
                 self.assertIn(f"compare/{baseline}...{source}", notes)
                 if channel == "stable":
                     self.assertIn("uses metadata schema `25`", notes)
@@ -387,7 +412,10 @@ class TestReleaseDocuments(unittest.TestCase):
                     self.assertIn("does not migrate, repair, or reset", notes)
                 if channel == "nightly":
                     self.assertIn("manual recovery requires direct access to private app storage", notes)
-                self.assertEqual(len(list(output.iterdir())), 1 if channel == "nightly" else 2)
+                self.assertEqual(len(list(output.iterdir())), 2)
+                if channel in {"beta", "nightly", "stable"}:
+                    self.assertNotIn("Preserve verified data", notes)
+                    self.assertIn("## Profile compatibility", changelog)
                 if channel == "candidate":
                     self.assertIn("Validation candidate", notes)
                     self.assertNotIn("from `main`", notes)
@@ -418,11 +446,9 @@ class TestReleaseDocuments(unittest.TestCase):
                                                 source_root=Path("candidate"), previous_ref="", output_dir=output)
             notes = (output / "RELEASE-0.1.0-NOTES.md").read_text(encoding="utf-8")
             changelog = (output / "RELEASE-0.1.0-CHANGELOG.md").read_text(encoding="utf-8")
-        self.assertEqual(notes.count("- Keep transfer "), 12)
-        self.assertIn("Latest 12 of 1500 changes.", notes)
-        self.assertIn("Keep transfer 1500 after an upgrade", notes)
-        self.assertIn("releases/download/rust-v0.1.0/RELEASE-0.1.0-CHANGELOG.md", notes)
-        self.assertNotIn("Keep transfer 1 after an upgrade", notes)
+        self.assertNotIn("Keep transfer ", notes)
+        self.assertIn("## Profile compatibility", changelog)
+        self.assertIn("Keep transfer 1500 after an upgrade", changelog)
         self.assertEqual(changelog.count("Keep transfer "), 1500)
         self.assertIn("Keep transfer 1 after an upgrade", changelog)
 
@@ -483,6 +509,46 @@ class TestNightlyGatesAndRetention(unittest.TestCase):
             ],
         )
 
+    def test_desktop_profile_continuity_is_scoped_to_stable_011(self) -> None:
+        stable = NIGHTLY.desktop_baseline_outputs("stable", "0.1.1")
+        self.assertEqual(stable["desktop_baseline"], "stable-0.1.0")
+        self.assertEqual(stable["desktop_baseline_source"], NIGHTLY.PROFILE_CONTINUITY_SOURCE)
+        self.assertEqual(stable["desktop_baseline_windows_sha256"],
+                         NIGHTLY.PROFILE_CONTINUITY_FIXTURES["windows-x64"][1])
+        self.assertEqual(stable["desktop_baseline_linux_sha256"],
+                         NIGHTLY.PROFILE_CONTINUITY_FIXTURES["linux-amd64-musl"][1])
+        for channel, version in (("stable", "0.1.0"), ("stable", "0.1.2"), ("nightly", "0.1.1")):
+            with self.subTest(channel=channel, version=version):
+                baseline = NIGHTLY.desktop_baseline_outputs(channel, version)
+                self.assertEqual(baseline["desktop_baseline"], "nightly")
+                self.assertEqual(baseline["desktop_baseline_source"], NIGHTLY.PROFILE_UPGRADE_NIGHTLY_SOURCE)
+
+    def test_published_stable_profile_assets_require_owner_version_and_byte_identity(self) -> None:
+        tag = NIGHTLY.PROFILE_CONTINUITY_TAG
+        source = NIGHTLY.PROFILE_CONTINUITY_SOURCE
+        expected = dict(NIGHTLY.PROFILE_CONTINUITY_FIXTURES.values())
+        release = {"tag_name": tag, "draft": False, "prerelease": False, "id": 11}
+        assets = [{"name": f"emulebb-{tag}-{suffix}", "state": "uploaded", "size": 10,
+                   "digest": f"sha256:{digest}"} for suffix, digest in expected.items()]
+        for rows, metadata, commit, error in (
+            (assets, release, source, None),
+            (assets, release, "b" * 40, "tag differs"),
+            (assets, {**release, "prerelease": True}, source, "exact published release"),
+            ([{**assets[0], "digest": "sha256:" + "d" * 64}, assets[1]], release, source, "metadata differs"),
+        ):
+            with self.subTest(error=error):
+                responses = [subprocess.CompletedProcess("gh api", 0, stdout=value)
+                             for value in (commit, json.dumps(metadata))]
+                publisher = mock.Mock(gh_rows=mock.Mock(return_value=rows))
+                with (mock.patch.dict(sys.modules, {"release_publish": publisher}),
+                      mock.patch.object(NIGHTLY, "run", side_effect=responses)):
+                    if error:
+                        with self.assertRaisesRegex(RuntimeError, error):
+                            NIGHTLY.verify_published_profile_assets(tag, source, expected, prerelease=False)
+                    else:
+                        receipt = NIGHTLY.verify_published_profile_assets(tag, source, expected, prerelease=False)
+                        self.assertEqual(len(receipt["assets"]), 2)
+
     def test_profile_upgrade_fixture_rejects_substituted_bytes(self) -> None:
         def download(command, **kwargs):
             self.assertIn(NIGHTLY.PROFILE_UPGRADE_NIGHTLY_TAG, command)
@@ -538,6 +604,25 @@ class TestNightlyGatesAndRetention(unittest.TestCase):
                             self.assertEqual(len(receipt["assets"]), 4)
                             list_assets.assert_called_once_with("repos/emulebb/emulebb-rust/releases/10/assets?per_page=100")
                         self.assertTrue(all(call.args[0][:2] == ("gh", "api") for call in query.call_args_list))
+                # Stable continuity uses its own Windows and Linux packages, but
+                # still exercises the older Nightly Windows import and Android upgrade.
+                legacy_expected = {
+                    "windows-x64.zip": NIGHTLY.PROFILE_UPGRADE_NIGHTLY_WINDOWS_SHA256,
+                    "android-universal.apk": baseline["apkSha256"],
+                    "android-universal.apk.manifest.json": baseline["manifestSha256"],
+                }
+                stable_expected = dict(NIGHTLY.PROFILE_CONTINUITY_FIXTURES.values())
+                legacy_receipt, stable_receipt = {"tag": tag}, {"tag": NIGHTLY.PROFILE_CONTINUITY_TAG}
+                with mock.patch.object(NIGHTLY, "verify_published_profile_assets",
+                                       side_effect=(legacy_receipt, stable_receipt)) as verify_assets:
+                    receipt = NIGHTLY.verify_profile_upgrade_fixtures(builder, builder_sha,
+                                                                      desktop_baseline="stable-0.1.0")
+                self.assertEqual(verify_assets.call_args_list, [
+                    mock.call(tag, source, legacy_expected, prerelease=True),
+                    mock.call(NIGHTLY.PROFILE_CONTINUITY_TAG, NIGHTLY.PROFILE_CONTINUITY_SOURCE,
+                              stable_expected, prerelease=False),
+                ])
+                self.assertIs(receipt["desktopContinuity"], stable_receipt)
             publisher.checked_checkout.assert_called_with(builder, builder_sha, label="Android profile-upgrade Builder")
 
 

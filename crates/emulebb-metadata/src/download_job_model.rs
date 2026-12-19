@@ -31,8 +31,8 @@ impl FromStr for JobId {
     }
 }
 impl rusqlite::ToSql for JobId {
-    fn to_sql(&self) -> rusqlite::Result<rusqlite::types::ToSqlOutput<'_>> {
-        Ok(self.0.into())
+    fn to_sql(&self, assignment: rusqlite::types::Assign<'_>) -> rusqlite::Result<()> {
+        assignment.assign_int(self.0)
     }
 }
 impl rusqlite::types::FromSql for JobId {
@@ -94,8 +94,8 @@ impl<'de> serde::Deserialize<'de> for DownloadSourceId {
 }
 
 impl rusqlite::ToSql for DownloadSourceId {
-    fn to_sql(&self) -> rusqlite::Result<rusqlite::types::ToSqlOutput<'_>> {
-        Ok(self.0.into())
+    fn to_sql(&self, assignment: rusqlite::types::Assign<'_>) -> rusqlite::Result<()> {
+        assignment.assign_int(self.0)
     }
 }
 

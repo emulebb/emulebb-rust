@@ -425,6 +425,8 @@ pub(crate) async fn sync_implicit_shared_directory_roots(core: &EmulebbCore) -> 
 }
 
 const MAX_EMULE_FILE_SIZE: u64 = 0x4000000000;
+// Preserve the former walkdir default bound for deep directory trees.
+const SHARED_SCAN_MAX_OPEN_DIRECTORIES: usize = 10;
 /// Bound the metadata work used to find a useful cold-start publish cohort.
 /// The exhaustive scan still follows; this pass exists only so a first-time
 /// 100k-file profile can hash and advertise files before that walk completes.
@@ -658,10 +660,21 @@ impl SharedFileIgnorePolicy {
     }
 
     pub(crate) fn should_ignore(&self, path: &Path, metadata: &Metadata) -> bool {
+        #[cfg(windows)]
+        let ignored_attributes = {
+            use std::os::windows::fs::MetadataExt;
+            has_windows_ignored_file_attributes(metadata.file_attributes())
+        };
+        #[cfg(not(windows))]
+        let ignored_attributes = false;
+        self.should_ignore_candidate(path, metadata.len(), ignored_attributes)
+    }
+
+    fn should_ignore_candidate(&self, path: &Path, size: u64, ignored_attributes: bool) -> bool {
         let file_name = path.file_name().unwrap_or_default();
-        metadata.len() == 0
-            || metadata.len() > MAX_EMULE_FILE_SIZE
-            || has_windows_ignored_file_attributes(metadata)
+        size == 0
+            || size > MAX_EMULE_FILE_SIZE
+            || ignored_attributes
             // On Unix, GlobSet can distinguish native bytes from literal U+FFFD.
             || self.custom_patterns.is_match(Path::new(file_name))
             || self.should_ignore_file_name(&file_name.to_string_lossy())
@@ -732,10 +745,17 @@ pub(crate) fn is_shared_file_ignore_rule(rule_key: &str) -> bool {
 
 fn should_ignore_shared_file_candidate_with_policy(
     path: &Path,
-    metadata: &Metadata,
+    metadata: &walkdir::Metadata,
     policy: &SharedFileIgnorePolicy,
 ) -> bool {
-    policy.should_ignore(path, metadata)
+    #[cfg(windows)]
+    let ignored_attributes = {
+        use walkdir::os::windows::MetadataExt;
+        has_windows_ignored_file_attributes(metadata.file_attributes())
+    };
+    #[cfg(not(windows))]
+    let ignored_attributes = false;
+    policy.should_ignore_candidate(path, metadata.len(), ignored_attributes)
 }
 
 #[cfg(test)]
@@ -744,17 +764,10 @@ fn should_ignore_shared_file_name(file_name: &str) -> bool {
 }
 
 #[cfg(windows)]
-fn has_windows_ignored_file_attributes(metadata: &Metadata) -> bool {
-    use std::os::windows::fs::MetadataExt;
-
+fn has_windows_ignored_file_attributes(attributes: u32) -> bool {
     const FILE_ATTRIBUTE_SYSTEM: u32 = 0x0000_0004;
     const FILE_ATTRIBUTE_TEMPORARY: u32 = 0x0000_0100;
-    metadata.file_attributes() & (FILE_ATTRIBUTE_SYSTEM | FILE_ATTRIBUTE_TEMPORARY) != 0
-}
-
-#[cfg(not(windows))]
-fn has_windows_ignored_file_attributes(_: &Metadata) -> bool {
-    false
+    attributes & (FILE_ATTRIBUTE_SYSTEM | FILE_ATTRIBUTE_TEMPORARY) != 0
 }
 
 fn should_ignore_shared_directory_name(directory_name: &str) -> bool {
@@ -830,6 +843,7 @@ fn collect_shared_directory_files_with_policy(
     let root = root.as_path();
     let skipped_intake_count = Cell::new(0usize);
     for entry in WalkDir::new(root)
+        .max_open(SHARED_SCAN_MAX_OPEN_DIRECTORIES)
         .follow_links(false)
         .into_iter()
         .filter_entry(|entry| {
@@ -876,8 +890,11 @@ fn collect_shared_directory_files_with_policy(
                 skipped_intake_count.set(skipped_intake_count.get() + 1);
                 continue;
             }
-            let file =
-                ScannedSharedFile::from_scan(entry.into_path(), &metadata, disk_key(&metadata));
+            let file = ScannedSharedFile::from_scan(
+                entry.into_path(),
+                metadata.len(),
+                disk_key(&metadata),
+            );
             anyhow::ensure!(
                 !strict || file.source_fingerprint.is_some(),
                 "failed to identify watched-root candidate"
@@ -903,6 +920,7 @@ fn collect_initial_publish_candidates(
     let skipped_intake_count = Cell::new(0usize);
     let starting_candidates = output.len();
     for entry in WalkDir::new(root)
+        .max_open(SHARED_SCAN_MAX_OPEN_DIRECTORIES)
         .follow_links(false)
         .into_iter()
         .filter_entry(|entry| {
@@ -954,7 +972,7 @@ fn collect_initial_publish_candidates(
         }
         output.push(ScannedSharedFile::from_scan(
             entry.into_path(),
-            &metadata,
+            metadata.len(),
             disk_key(&metadata),
         ));
         if output.len().saturating_sub(starting_candidates) >= INITIAL_PUBLISH_CANDIDATE_LIMIT {
@@ -1299,9 +1317,9 @@ pub(crate) struct ScannedSharedFile {
 }
 
 impl ScannedSharedFile {
-    fn from_scan(path: PathBuf, metadata: &std::fs::Metadata, disk_key: Arc<str>) -> Self {
+    fn from_scan(path: PathBuf, observed_size: u64, disk_key: Arc<str>) -> Self {
         let (key, file_size, source_fingerprint) =
-            Ed2kTransferRuntime::scanned_source_identity_from_metadata(&path, metadata);
+            Ed2kTransferRuntime::scanned_source_identity_with_size(&path, observed_size);
         Self {
             path,
             key,

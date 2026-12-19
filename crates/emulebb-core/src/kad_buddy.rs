@@ -53,7 +53,7 @@ pub(crate) fn source_publish_buddy_ips(tags: &[Tag]) -> impl Iterator<Item = Ipv
             return None;
         }
         let value = match tag.value {
-            TagValue::UInt(value) | TagValue::U64(value) => (value & u64::from(u32::MAX)) as u32,
+            TagValue::UInt(value) | TagValue::U64(value) => u32::try_from(value).ok()?,
             TagValue::U32(value) => value,
             TagValue::U16(value) => u32::from(value),
             TagValue::U8(value) => u32::from(value),

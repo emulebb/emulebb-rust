@@ -74,7 +74,7 @@ class CiEnvironmentTests(unittest.TestCase):
         self.assertLess(len(str(failure.exception).encode("utf-8")), ENV.VERSION_PROBE_DIAGNOSTIC_BYTES + 100)
 
     def test_hosted_cargo_cache_explicitly_excludes_workspace_crates(self):
-        for filename, expected in (("ci.yml", 2), ("optional-platforms.yml", 1)):
+        for filename, expected in (("ci.yml", 2), ("optional-platforms.yml", 2)):
             with self.subTest(workflow=filename):
                 workflow = yaml.safe_load((ROOT / ".github/workflows" / filename).read_text(encoding="utf-8"))
                 caches = [step for job in workflow["jobs"].values() for step in job.get("steps", [])
@@ -162,6 +162,7 @@ class CiEnvironmentTests(unittest.TestCase):
         compile_step = next(step for step in android["steps"]
                             if "validate-rust-android-ci" in step.get("run", ""))
         self.assertIn("--abi ${{ matrix.abi }}", compile_step["run"])
+        self.assertIn("--use-ci-image-mirrors", compile_step["run"].split())
         self.assertEqual(compile_step["working-directory"], checkout["with"]["path"])
         self.assertIn('mkdir -p "$CARGO_TARGET_DIR"', compile_step["run"])
         self.assertEqual(compile_step["env"]["EMULEBB_WORKSPACE_OUTPUT_ROOT"],
@@ -368,17 +369,51 @@ class CiEnvironmentTests(unittest.TestCase):
                 self.assertEqual(ENV.report_inputs(env, ("emulebb-tooling",))["REST-API-OPENAPI.yaml"]["status"], "different")
 
     def test_setup_versions_match_the_declared_toolchain(self):
+        builder_jobs = {
+            "ci.yml": {"build-musl": (".ci/emulebb-build",)},
+            "nightly.yml": {"apk-diagnostic": (".ci/emulebb-build",)},
+            "optional-platforms.yml": {"build-android": (".ci/emulebb-build",)},
+            "release.yml": {
+                "native-package": (".ci/emulebb-build",),
+                "optional-windows-x86-package": (".ci/emulebb-build",),
+                "optional-macos-package": (".ci/emulebb-build",),
+                "musl-package": (".ci/emulebb-build",),
+                "native-nas-package": (".ci/nas-builder",),
+                "android-package": (".ci/emulebb-build",),
+                "android-apk-package": (".ci/emulebb-build",),
+                "android-apk-qualification": (".ci/emulebb-build",),
+                "android-apk-profile-upgrade": (".ci/emulebb-build",),
+                "assemble-android-api28-candidate": (".ci/emulebb-build",),
+                "image-candidate": (".ci/emulebb-build",),
+                "image-native-validation": (".ci/emulebb-build",),
+                "assemble-candidate": ("emulebb-build", "emulebb-oci-build", "emulebb-apk-build"),
+                "seal-distributions": ("emulebb-build",),
+            },
+        }
         for path in (ROOT / ".github/workflows").glob("*.yml"):
             workflow = yaml.safe_load(path.read_text(encoding="utf-8"))
             for variable, name in (("MINIUPNP_REF", "emulebb-miniupnp"), ("PCPNATPMP_REF", "emulebb-libpcpnatpmp")):
                 if variable in workflow.get("env", {}):
                     self.assertEqual(workflow["env"][variable], ENV.TOOLCHAIN["inputs"][name])
-            for job in workflow["jobs"].values():
+            for job_name, job in workflow["jobs"].items():
+                builder_paths = builder_jobs.get(path.name, {}).get(job_name, ())
+                label = f"{path.name}: {job_name}"
+                builder_checkouts = set()
+                selected_version_files = []
                 for step in job.get("steps", []):
                     action = step.get("uses", "")
                     inputs = step.get("with", {})
+                    if action.startswith("actions/checkout@") and inputs.get("repository") == "emulebb/emulebb-build":
+                        builder_checkouts.add(inputs.get("path"))
                     if action.startswith("actions/setup-python@"):
-                        self.assertEqual(str(inputs["python-version"]), ENV.TOOLCHAIN["python"], str(path))
+                        if not builder_paths:
+                            self.assertNotIn("python-version-file", inputs, label)
+                            self.assertEqual(str(inputs["python-version"]), ENV.TOOLCHAIN["python"], label)
+                        else:
+                            self.assertNotIn("python-version", inputs, label)
+                            version_file = inputs["python-version-file"]
+                            self.assertIn(version_file, {f"{checkout}/.python-version" for checkout in builder_checkouts}, label)
+                            selected_version_files.append(version_file)
                     if action.startswith("actions/setup-go@"):
                         self.assertEqual(str(inputs["go-version"]), ENV.TOOLCHAIN["go"], str(path))
                     if action.startswith("actions/setup-node@"):
@@ -386,6 +421,7 @@ class CiEnvironmentTests(unittest.TestCase):
                         self.assertTrue(any(step.get("run") == f"npm install --global npm@{ENV.TOOLCHAIN['npm']}" for step in job["steps"]))
                     if action.startswith("taiki-e/install-action@"):
                         self.assertEqual(inputs["tool"], f"cargo-deny@{ENV.TOOLCHAIN['cargo_deny']}")
+                self.assertEqual(selected_version_files, [f"{checkout}/.python-version" for checkout in builder_paths], label)
 
     def test_conformance_inputs_match_the_workflow_checkouts(self):
         workflow = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8"))

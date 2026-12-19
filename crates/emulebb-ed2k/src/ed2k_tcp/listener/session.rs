@@ -1264,7 +1264,7 @@ pub(in crate::ed2k_tcp) async fn handle_connection(
                 .await?;
             }
             (OP_EMULEPROT, OP_SIGNATURE) => {
-                valid_buddy_activity = secure_ident::handle_signature(
+                let disposition = secure_ident::handle_signature(
                     &transport,
                     peer_addr,
                     secure_ident,
@@ -1273,7 +1273,9 @@ pub(in crate::ed2k_tcp) async fn handle_connection(
                     transfer_runtime,
                     &packet.payload,
                 ).await;
-                if !upload_queue
+                valid_buddy_activity = disposition != secure_ident::SignatureDisposition::Malformed;
+                if disposition == secure_ident::SignatureDisposition::VerdictChanged
+                    && !upload_queue
                     .complete_pending_tcp_ask(
                         transfer_runtime,
                         peer_upload_identity.clone(),

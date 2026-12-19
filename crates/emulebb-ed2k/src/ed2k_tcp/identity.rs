@@ -223,6 +223,7 @@ pub(super) enum PeerSecureIdentVerificationOutcome {
     Ignored,
     Verified,
     Unverified,
+    KeyConflict,
     AlreadyAttempted { verified: bool },
 }
 
@@ -489,16 +490,14 @@ pub(super) fn verify_peer_secure_ident_signature(
         // first valid verification attempt available.
         return PeerSecureIdentVerificationOutcome::Ignored;
     }
-    peer_state.peer_signature_received = true;
-
     let Some(peer_public_key) = peer_state.peer_public_key.as_deref() else {
-        return PeerSecureIdentVerificationOutcome::Unverified;
+        return PeerSecureIdentVerificationOutcome::Ignored;
     };
-    let Some(challenge) = peer_state.challenge_for else {
-        return PeerSecureIdentVerificationOutcome::Unverified;
+    let Some(challenge) = peer_state.challenge_for.filter(|challenge| *challenge != 0) else {
+        return PeerSecureIdentVerificationOutcome::Ignored;
     };
     let SocketAddr::V4(peer_v4) = peer_addr else {
-        return PeerSecureIdentVerificationOutcome::Unverified;
+        return PeerSecureIdentVerificationOutcome::Ignored;
     };
     let attempt = SecureIdentVerificationAttempt {
         challenge,
@@ -509,12 +508,13 @@ pub(super) fn verify_peer_secure_ident_signature(
             verified: peer_state.peer_ident_verified,
         };
     }
+    peer_state.peer_signature_received = true;
     peer_state.signature_verification_attempt = Some(attempt);
     peer_state.peer_ident_verified = false;
 
     let verification_key = match peer_state.pinned_public_key.as_deref() {
         Some(pinned_public_key) if pinned_public_key != peer_public_key => {
-            return PeerSecureIdentVerificationOutcome::Unverified;
+            return PeerSecureIdentVerificationOutcome::KeyConflict;
         }
         Some(pinned_public_key) => pinned_public_key,
         None => peer_public_key,

@@ -54,7 +54,7 @@ fn indices_from_rows(rows: &[MIB_IPFORWARD_ROW2]) -> HashSet<u32> {
             family == AF_INET
                 && row.DestinationPrefix.PrefixLength == 0
                 && row.ValidLifetime != 0
-                && !row.Loopback
+                && row.Loopback == 0
                 && row.InterfaceIndex != 0
         })
         .map(|row| row.InterfaceIndex)

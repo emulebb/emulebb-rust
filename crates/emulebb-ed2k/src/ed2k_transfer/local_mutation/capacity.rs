@@ -338,6 +338,62 @@ impl CapacityLease {
     pub(super) fn is_filesystem(&self) -> bool {
         self.fs_bytes != 0
     }
+    /// Keep the already admitted worker and small control state while an
+    /// independent root writer settles. No physical proof survives that cut.
+    pub(super) fn park_publication(&mut self, retained: usize) -> Result<()> {
+        if self.is_filesystem() {
+            self.try_enter_publication(retained)
+        } else {
+            self.shrink(retained)
+        }
+    }
+
+    /// Re-admit scratch for an owned continuation, including during drain.
+    /// This never waits while the caller owns job or content guards.
+    pub(super) fn try_resume_publication(&mut self, workspace: usize) -> Result<bool> {
+        ensure!(
+            self.fs_bytes == 0 && self.bytes <= workspace && workspace <= self.control.limits.bytes,
+            "invalid parked publication workspace"
+        );
+        let mut usage = self
+            .control
+            .state
+            .lock()
+            .map_err(|_| LocalMutationError::Unknown)?;
+        let bytes = usage.bytes - self.bytes + workspace;
+        if bytes > self.control.limits.bytes {
+            return Ok(false);
+        }
+        usage.bytes = bytes;
+        usage.peak_bytes = usage.peak_bytes.max(bytes);
+        self.bytes = workspace;
+        Ok(true)
+    }
+
+    pub(super) async fn wait_for_publication_capacity(&self, workspace: usize) -> Result<()> {
+        let _priority = self.control.durable_waiter()?;
+        loop {
+            let changed = self.control.changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            {
+                let usage = self
+                    .control
+                    .state
+                    .lock()
+                    .map_err(|_| LocalMutationError::Unknown)?;
+                if usage.bytes - self.bytes + workspace <= self.control.limits.bytes {
+                    return Ok(());
+                }
+            }
+            #[cfg(test)]
+            if let Some(sender) = self.control.phase_waiting.lock().unwrap().take() {
+                let _ = sender.send(());
+            }
+            changed.await;
+        }
+    }
+
     /// Caller must first drop the buffers represented by the released charge.
     /// This control contains no store, runtime, task handles or join gate.
     pub(super) fn shrink(&mut self, bytes: usize) -> Result<()> {

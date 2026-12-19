@@ -279,7 +279,8 @@ async fn live_ip_policy_rejects_correlated_replies_before_udp_state_changes() {
 
 #[tokio::test]
 async fn flood_banned_response_cannot_learn_metadata_or_consume_pending() {
-    let transport = MockTransport::new(make_local_addr());
+    let local_addr = make_local_addr();
+    let transport = MockTransport::new(local_addr);
     let inject_tx = transport.injector();
     let rpc = RpcManager::new(
         transport,
@@ -311,14 +312,21 @@ async fn flood_banned_response_cannot_learn_metadata_or_consume_pending() {
     });
     wait_for_pending(&rpc, 1).await;
 
+    let peer = ObfuscationLayer::new(NodeId::from_bytes([0x55; 16]), 0x3344_5566, true);
+    peer.register_peer_key(local_addr, rpc.verify_key_for_ip(v4(peer_addr.ip())));
+    let keyed_ping = peer.encrypt(local_addr, opcode::PING, &KadPacket::Ping.encode().unwrap());
     for _ in 0..9 {
         inject_tx
-            .send((KadPacket::Ping.encode().unwrap(), peer_addr))
+            .send((keyed_ping.clone(), peer_addr))
             .await
             .unwrap();
     }
     wait_for_massive_ping_drop(&rpc).await;
 
+    let before = rpc
+        .inner
+        .obfuscation
+        .inspect_outbound(peer_addr, opcode::PING);
     let mut subscriber = rpc.subscribe();
     let rejected_id = NodeId::from_bytes([0x66; 16]);
     let response = KadPacket::HelloRes(emulebb_kad_proto::HelloRes {
@@ -355,9 +363,7 @@ async fn flood_banned_response_cannot_learn_metadata_or_consume_pending() {
         .inner
         .obfuscation
         .inspect_outbound(peer_addr, opcode::PING);
-    assert_eq!(state.peer_node_id, None);
-    assert_eq!(state.peer_kad_version, None);
-    assert_eq!(state.receiver_verify_key, None);
+    assert_eq!(state, before, "banned reply changed peer metadata");
 
     request.abort();
     let _ = request.await;

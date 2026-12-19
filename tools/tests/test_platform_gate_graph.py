@@ -89,6 +89,19 @@ class TestPlatformGraph(unittest.TestCase):
                 self.assertEqual(step["env"][field.upper()], output)
                 self.assertEqual(release["loongarch-guest"]["with"][field], output)
 
+    def test_gnu_admission_preserves_the_exact_release_preflight_command(self):
+        release = jobs("release.yml")
+        verify_source = release["verify-source"]
+        step, = (step for step in verify_source["steps"] if step.get("id") == "release-preflight")
+        self.assertEqual(step["env"]["REPORT_GNU_ADMISSION"],
+                         "${{ !inputs.android_api28_candidate && !inputs.android_profile_upgrade }}")
+        self.assertTrue(step["run"].rstrip().endswith('--channel "$RELEASE_CHANNEL"'))
+        self.assertEqual(verify_source["outputs"]["gnu_admitted"],
+                         "${{ steps.release-preflight.outputs.gnu_admitted }}")
+        gate = release["native-package"]["steps"][0]
+        self.assertEqual(gate["if"], "matrix.os == 'linux'")
+        self.assertEqual(gate["env"]["GNU_ADMITTED"], "${{ needs.verify-source.outputs.gnu_admitted }}")
+
     @unittest.skipUnless(BASH and shutil.which("git"), "Git and Bash are required")
     def test_stable_publication_requires_the_exact_remote_tag_commit(self):
         step, = (step for step in jobs("release.yml")["prepare"]["steps"] if step.get("id") == "ports")
@@ -155,15 +168,19 @@ class TestPlatformGraph(unittest.TestCase):
         )
         self.assertIn("test_operator_import_reuses_shareddir_hashes_with_existing_profile", proof["run"])
         self.assertIn("tools/nightly_release.py profile-upgrade-fixture", fixture["run"])
-        nightly = (ROOT / "tools/nightly_release.py").read_text(encoding="utf-8")
-        self.assertIn(f'PROFILE_UPGRADE_NIGHTLY_WINDOWS_SHA256 = "{upgrade["env"]["UPGRADE_BASELINE_SHA256"]}"', nightly)
-        self.assertIn(f'.g{baseline["with"]["ref"][:8]}"', nightly)
+        self.assertEqual(baseline["with"]["ref"], "${{ needs.prepare.outputs.desktop_baseline_source }}")
+        self.assertEqual(upgrade["env"]["UPGRADE_BASELINE_SHA256"],
+                         "${{ needs.prepare.outputs.desktop_baseline_windows_sha256 }}")
+        self.assertIn('--desktop-baseline $env:DESKTOP_BASELINE', fixture["run"])
+        self.assertIn("--upgrade-from-stable-version", upgrade["run"])
         self.assertIn("--upgrade-from-rust-repo " + baseline["with"]["path"], upgrade["run"])
         self.assertIn("--expected-harness-sha $env:EMULEBB_BUILD_TESTS_REF", upgrade["run"])
         self.assertIn("--expected-source-sha $env:UPGRADE_SOURCE_SHA", upgrade["run"])
         self.assertEqual(upgrade_results["with"]["if-no-files-found"], "error")
         self.assertLess(smoke["steps"].index(upgrade), smoke["steps"].index(upgrade_results))
-        self.assertEqual(proof["env"]["EMULEBB_IMPORT_TEST_PREVIOUS_WINDOWS_ZIP"], fixture["env"]["PROFILE_UPGRADE_FIXTURE"])
+        legacy_import_path = proof["env"]["EMULEBB_IMPORT_TEST_PREVIOUS_WINDOWS_ZIP"]
+        self.assertIn("'stable-0.1.0' && 'nightly' || 'baseline'", legacy_import_path)
+        self.assertIn("published-nightly-windows-x64.zip", fixture["run"])
         self.assertEqual(proof["env"]["PROFILE_UPGRADE_REPORT"], results["with"]["path"])
         self.assertEqual(results["with"]["if-no-files-found"], "error")
         self.assertIn("--junitxml $env:PROFILE_UPGRADE_REPORT", proof["run"])
@@ -190,9 +207,11 @@ class TestPlatformGraph(unittest.TestCase):
         self.assertIn("tools/requirements-ci.txt", steps["Install pinned package smoke dependencies"]["run"])
         for step in (baseline, proof, retained):
             self.assertNotIn("continue-on-error", step)
-        nightly = (ROOT / "tools/nightly_release.py").read_text(encoding="utf-8")
-        self.assertIn(f'PROFILE_UPGRADE_NIGHTLY_LINUX_SHA256 = "{proof["env"]["UPGRADE_BASELINE_SHA256"]}"', nightly)
-        self.assertIn(f'.g{baseline["with"]["ref"][:8]}"', nightly)
+        self.assertEqual(baseline["with"]["ref"], "${{ needs.prepare.outputs.desktop_baseline_source }}")
+        self.assertEqual(proof["env"]["UPGRADE_BASELINE_SHA256"],
+                         "${{ needs.prepare.outputs.desktop_baseline_linux_sha256 }}")
+        self.assertIn('--desktop-baseline "$DESKTOP_BASELINE"', proof["run"])
+        self.assertIn("--upgrade-from-stable-version", proof["run"])
         self.assertIn("--platform linux-amd64-musl", proof["run"])
         self.assertIn("--upgrade-from-linux-archive", proof["run"])
         self.assertEqual(retained["with"]["if-no-files-found"], "error")
@@ -462,7 +481,11 @@ class TestPlatformGraph(unittest.TestCase):
         optional = yaml.safe_load((ROOT / ".github/workflows/optional-platforms.yml").read_text(encoding="utf-8"))
         self.assertNotEqual(main["concurrency"]["group"], optional["concurrency"]["group"])
         self.assertEqual(main["permissions"], optional["permissions"])
-        self.assertEqual(main["env"], optional["env"])
+        self.assertEqual(main["env"].keys(), optional["env"].keys())
+        # Only the optional workflow consumes this independently pinned Builder.
+        android_ref = "EMULEBB_ANDROID_BUILD_REF"
+        self.assertEqual({key: value for key, value in main["env"].items() if key != android_ref},
+                         {key: value for key, value in optional["env"].items() if key != android_ref})
         self.assertEqual(optional["jobs"]["optional-platform-ci"]["needs"],
                          ["change-scope", "single-active-pr", "workflow-lint", "preflight", "build-macos", "build-android"])
         self.assertIn("extra-platforms", main["jobs"]["required-ci"]["needs"])
@@ -531,6 +554,8 @@ class TestPlatformGraph(unittest.TestCase):
                 environment["DRAFT_PR"] = "false"
             if "MANUAL_LANE" in step["env"]:
                 environment["MANUAL_LANE"] = ""
+            if "ANDROID_ONLY" in step["env"]:
+                environment["ANDROID_ONLY"] = "false"
             def execute():
                 return subprocess.run([BASH, "-c", step["run"]], env=environment,
                                       capture_output=True, text=True, timeout=5).returncode
@@ -546,6 +571,12 @@ class TestPlatformGraph(unittest.TestCase):
                     environment.update(PR_EVENT="true", EXTRA_PLATFORMS_RESULT="skipped")
                     self.assertNotEqual(execute(), 0, (workflow, scope, "unqualified PR"))
                     environment["EXTRA_PLATFORMS_RESULT"] = "success"
+                if "ANDROID_ONLY" in step["env"] and scope == "full":
+                    environment.update(ANDROID_ONLY="true", MACOS_RESULT="skipped")
+                    self.assertEqual(execute(), 0, (workflow, "Android-only"))
+                    environment["MACOS_RESULT"] = "success"
+                    self.assertNotEqual(execute(), 0, (workflow, "unexpected macOS result"))
+                    environment["ANDROID_ONLY"] = "false"
                 for key in set(step["env"]) - (scope_keys - {"SCOPE_RESULT"}):
                     original = environment[key]
                     for failed in ({"success", "failure", "cancelled", "skipped", ""} - {original}):
@@ -611,6 +642,7 @@ class TestPlatformGraph(unittest.TestCase):
                     environment = {
                         **os.environ, **dict.fromkeys(step["env"], "success"),
                         "PR_EVENT": event, "DRAFT_PR": draft, "SCOPE": scope,
+                        "ANDROID_ONLY": "false",
                         "DOCS_VALIDATED": "true" if scope == "docs" else "false",
                         "CLASSIFIED_TESTED_SHA": "a" * 40, "EXPECTED_TESTED_SHA": "a" * 40,
                         "CLASSIFIER_BLOB": "b" * 40,

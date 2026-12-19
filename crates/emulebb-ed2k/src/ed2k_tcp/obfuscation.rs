@@ -56,7 +56,7 @@ pub(super) fn is_plain_ed2k_protocol_marker(marker: u8) -> bool {
 
 /// Select client UDP obfuscation independently of the TCP transport.
 /// The UDP sender also needs a usable peer hash and a current public IP.
-pub(super) fn should_obfuscate_client_udp(local_options: u8, peer_options: u8) -> bool {
+pub(crate) fn should_obfuscate_client_udp(local_options: u8, peer_options: u8) -> bool {
     local_options & peer_options & EMULE_CRYPT_SUPPORTS != 0
         && (local_options | peer_options) & EMULE_CRYPT_REQUESTS != 0
 }

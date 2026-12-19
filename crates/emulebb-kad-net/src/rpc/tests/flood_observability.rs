@@ -163,8 +163,9 @@ async fn test_search_res_uses_higher_flood_budget() {
 }
 
 #[tokio::test]
-async fn test_massive_flood_invokes_handler_and_counts_tracker_actions() {
-    let transport = MockTransport::new(make_local_addr());
+async fn test_massive_flood_requires_attribution_and_counts_tracker_actions() {
+    let local_addr = make_local_addr();
+    let transport = MockTransport::new(local_addr);
     let inject_tx = transport.injector();
     let massive_flood_hits = Arc::new(AtomicU64::new(0));
     let massive_flood_hits_for_handler = Arc::clone(&massive_flood_hits);
@@ -189,12 +190,46 @@ async fn test_massive_flood_invokes_handler_and_counts_tracker_actions() {
         tags: Vec::new(),
     });
     let encoded = hello.encode().unwrap();
+    let peer = ObfuscationLayer::new(NodeId::from_bytes([0x44; 16]), 0x3344_5566, true);
+    let std::net::IpAddr::V4(peer_ip) = peer_addr.ip() else {
+        unreachable!();
+    };
+    peer.register_peer_key(local_addr, rpc.verify_key_for_ip(peer_ip));
+    let keyed = peer.encrypt(local_addr, hello.opcode(), &encoded);
 
     for _ in 0..13usize {
-        let _ = inject_tx.send((encoded.clone(), peer_addr)).await;
+        inject_tx.send((encoded.clone(), peer_addr)).await.unwrap();
     }
+    // The first keyed request must not inherit debt from the clear burst.
+    inject_tx.send((keyed.clone(), peer_addr)).await.unwrap();
+    let sentinel: SocketAddr = "192.0.2.7:4672".parse().unwrap();
+    let mut received = rpc.subscribe();
+    let ping = KadPacket::Ping.encode().unwrap();
+    inject_tx.send((ping.clone(), sentinel)).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while received.recv().await.unwrap().from != sentinel {}
+    })
+    .await
+    .unwrap();
+    let snapshot = rpc.observability();
+    let hello_bucket = snapshot
+        .tracker_buckets
+        .iter()
+        .find(|bucket| bucket.bucket == "hello_req")
+        .unwrap();
+    assert_eq!(hello_bucket.accepted_requests, 3);
+    assert_eq!(hello_bucket.tracker_drops, 11);
+    assert_eq!(massive_flood_hits.load(AtomicOrdering::Relaxed), 0);
 
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    for _ in 0..12 {
+        inject_tx.send((keyed.clone(), peer_addr)).await.unwrap();
+    }
+    inject_tx.send((ping, sentinel)).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while received.recv().await.unwrap().from != sentinel {}
+    })
+    .await
+    .unwrap();
 
     let snapshot = rpc.observability();
     let hello_bucket = snapshot
@@ -203,7 +238,7 @@ async fn test_massive_flood_invokes_handler_and_counts_tracker_actions() {
         .find(|bucket| bucket.bucket == "hello_req")
         .expect("hello bucket present");
     assert_eq!(hello_bucket.accepted_requests, 3);
-    assert_eq!(hello_bucket.tracker_drops, 9);
+    assert_eq!(hello_bucket.tracker_drops, 22);
     assert_eq!(hello_bucket.tracker_massive_drops, 1);
     assert_eq!(massive_flood_hits.load(AtomicOrdering::Relaxed), 1);
 }

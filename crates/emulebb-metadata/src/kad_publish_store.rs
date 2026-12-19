@@ -996,7 +996,7 @@ mod tests {
                         matches!(
                             result,
                             Err(rusqlite::Error::SqliteFailure(error, _))
-                                if error.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_CHECK
+                                if error.extended_code.get() == rusqlite::ffi::SQLITE_CONSTRAINT_CHECK
                         ),
                         "{kind} with {text:?}"
                     );

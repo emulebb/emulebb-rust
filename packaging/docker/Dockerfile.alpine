@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1@sha256:4edf897a3ffa55b89f906fc8cc78afdb3f1834cc9c7083565e611a8a7d5fe99e
 ARG VERSION=0.1.0
-ARG ALPINE_UNPACK_IMAGE=docker.io/library/alpine:3.24@sha256:3f4d6b32e26703c6082839234f43769d5046b3ac7c910033911d1e71d8cd630a
+ARG ALPINE_UNPACK_IMAGE=docker.io/library/alpine:3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf
 FROM ${ALPINE_UNPACK_IMAGE} AS unpack
 ARG VERSION
 ARG TARGETARCH
@@ -10,7 +10,7 @@ COPY dist/emulebb-rust-v${VERSION}-linux-${TARGETARCH}-musl.tar.zst /tmp/package
 RUN mkdir /payload \
     && zstd -dc /tmp/package.tar.zst | tar -x -C /payload --strip-components=1
 
-FROM ghcr.io/linuxserver/baseimage-alpine:3.25@sha256:76d42714c745a8f4c6592ca6f714bb82978488f57801219d264ff060b2a137c7
+FROM ghcr.io/linuxserver/baseimage-alpine:3.25@sha256:75fb495be405060eed0ce213616ed584540ccef08d3f386e48720b8c9a1a1ded
 ARG VERSION
 LABEL org.opencontainers.image.title="eMuleBB Rust" \
       org.opencontainers.image.source="https://github.com/emulebb/emulebb-rust" \

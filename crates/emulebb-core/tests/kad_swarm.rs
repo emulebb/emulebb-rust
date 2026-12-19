@@ -279,7 +279,7 @@ async fn explicit_bootstrap_contacts_the_requested_endpoint() {
         &root,
         bind_ip,
         unavailable,
-        free_lan_tcp_port(bind_ip),
+        0, // Let Core bind an ephemeral port without releasing a probe socket first.
         [0x41; 16],
         false,
     );
@@ -315,6 +315,43 @@ async fn explicit_bootstrap_contacts_the_requested_endpoint() {
 
 #[tokio::test]
 async fn local_kad_swarm_discovers_shared_tree_sources_and_completes_ed2k_transfers() {
+    exercise_same_seeder(false).await;
+}
+
+#[cfg(feature = "packet-diagnostics")]
+#[tokio::test]
+#[ignore = "opt-in #538 overlapping download diagnostics; requires EMULEBB_RUST_LOG_DIR"]
+async fn diagnose_overlapping_kad_downloads_from_one_seeder() {
+    assert_ne!(std::env::var("GITHUB_ACTIONS").as_deref(), Ok("true"));
+    let output = std::path::PathBuf::from(
+        std::env::var_os("EMULEBB_WORKSPACE_OUTPUT_ROOT")
+            .expect("inherit the workspace output root"),
+    )
+    .canonicalize()
+    .expect("workspace output root is available");
+    let logs = emulebb_diagnostics::configured_writer_directory()
+        .expect("select an isolated EMULEBB_RUST_LOG_DIR under workspace output")
+        .canonicalize()
+        .expect("create the isolated diagnostic directory before the fixture");
+    assert!(
+        logs != output && logs.starts_with(output) && logs.read_dir().unwrap().next().is_none(),
+        "use a fresh private diagnostic directory under workspace output"
+    );
+    emulebb_diagnostics::enable_kad_overlap_fixture_events();
+    assert!(
+        emulebb_diagnostics::emit(
+            "sched",
+            "fixture_overlap_started",
+            "info",
+            serde_json::json!({}),
+            serde_json::json!({"jobCount": 2, "seederCount": 1}),
+        ),
+        "initialize the private diagnostic writer before running the fixture"
+    );
+    exercise_same_seeder(true).await;
+}
+
+async fn exercise_same_seeder(overlap: bool) {
     let swarm = LocalKadSwarm::with_star_topology(4).await;
     let bootstrap = swarm.nodes[0].addr;
     let bind_ip = swarm.bind_ip();
@@ -377,45 +414,36 @@ async fn local_kad_swarm_discovers_shared_tree_sources_and_completes_ed2k_transf
     // Prove discovery and byte delivery for each file through the same seeder.
     // The scheduler tests exercise contention for one peer separately.
     let seed_endpoint = SocketAddr::new(bind_ip.into(), seed_port);
-    for (file, expected) in [(&share, payload), (&second_share, second_payload)] {
-        wait_for_published_source(&swarm.nodes[0], file, seed_endpoint).await;
-        let (created, job) = tokio::time::timeout(SEARCH_TIMEOUT, async {
-            loop {
-                let result = download_core
-                    .create_download(DownloadCreate {
-                        source: DownloadCreateSource::Ed2kLink {
-                            link: file.ed2k_link.clone(),
-                        },
-                        category: None,
-                        intent: emulebb_metadata::DownloadIntent::Started,
-                        redownload: false,
-                    })
-                    .await;
-                match result {
-                    Ok(value) => break value,
-                    Err(error)
-                        if matches!(
-                            error.downcast_ref::<emulebb_ed2k::ed2k_transfer::LocalMutationError>(),
-                            Some(emulebb_ed2k::ed2k_transfer::LocalMutationError::Busy)
-                        ) =>
-                    {
-                        tokio::time::sleep(Duration::from_millis(10)).await;
-                    }
-                    Err(error) => panic!("queue one Kad-discovered download: {error:#}"),
-                }
+    if overlap {
+        #[cfg(feature = "packet-diagnostics")]
+        {
+            let ((), ()) = tokio::join!(
+                wait_for_published_source(&swarm.nodes[0], &share, seed_endpoint),
+                wait_for_published_source(&swarm.nodes[0], &second_share, seed_endpoint),
+            );
+            let first = queue_kad_download(&download_core, &share).await;
+            let second = queue_kad_download(&download_core, &second_share).await;
+            let jobs = [
+                (first, share.hash.as_str()),
+                (second, second_share.hash.as_str()),
+            ];
+            let db = runtime_dir.join("download/metadata.sqlite");
+            tokio::select! {
+                () = async {
+                    verify_kad_download(&download_core, &download_metadata, first, &share, &payload).await;
+                    verify_kad_download(&download_core, &download_metadata, second, &second_share, &second_payload).await;
+                } => {}
+                () = kad_swarm_support::watch_persisted_sources(&db, jobs, seed_endpoint) => unreachable!(),
             }
-        })
-        .await
-        .expect("download admission capacity becomes available");
-        assert!(created);
-        let completed =
-            wait_for_completed_download(&download_core, &download_metadata, job.id, &file.hash)
-                .await;
-        assert_eq!(completed.size_bytes, expected.len() as u64);
-        assert_eq!(
-            std::fs::read(&completed.path).expect("read completed Kad transfer payload"),
-            expected
-        );
+        }
+        #[cfg(not(feature = "packet-diagnostics"))]
+        unreachable!("overlap requires packet diagnostics");
+    } else {
+        for (file, expected) in [(&share, &payload), (&second_share, &second_payload)] {
+            wait_for_published_source(&swarm.nodes[0], file, seed_endpoint).await;
+            let job = queue_kad_download(&download_core, file).await;
+            verify_kad_download(&download_core, &download_metadata, job, file, expected).await;
+        }
     }
     let completed_page = tokio::time::timeout(SEARCH_TIMEOUT, async {
         loop {
@@ -449,6 +477,57 @@ async fn local_kad_swarm_discovers_shared_tree_sources_and_completes_ed2k_transf
                 .any(|download| download.hash == file.hash)
         );
     }
+}
+
+async fn queue_kad_download(
+    core: &emulebb_core::EmulebbCore,
+    file: &LocalShare,
+) -> emulebb_metadata::JobId {
+    let (created, job) = tokio::time::timeout(SEARCH_TIMEOUT, async {
+        loop {
+            let result = core
+                .create_download(DownloadCreate {
+                    source: DownloadCreateSource::Ed2kLink {
+                        link: file.ed2k_link.clone(),
+                    },
+                    category: None,
+                    intent: emulebb_metadata::DownloadIntent::Started,
+                    redownload: false,
+                })
+                .await;
+            match result {
+                Ok(value) => break value,
+                Err(error)
+                    if matches!(
+                        error.downcast_ref::<emulebb_ed2k::ed2k_transfer::LocalMutationError>(),
+                        Some(emulebb_ed2k::ed2k_transfer::LocalMutationError::Busy)
+                    ) =>
+                {
+                    tokio::time::sleep(Duration::from_millis(10)).await
+                }
+                Err(error) => panic!("queue one Kad-discovered download: {error:#}"),
+            }
+        }
+    })
+    .await
+    .expect("download admission capacity becomes available");
+    assert!(created);
+    job.id
+}
+
+async fn verify_kad_download(
+    core: &emulebb_core::EmulebbCore,
+    metadata: &emulebb_metadata::MetadataStore,
+    job: emulebb_metadata::JobId,
+    file: &LocalShare,
+    expected: &[u8],
+) {
+    let completed = wait_for_completed_download(core, metadata, job, &file.hash).await;
+    assert_eq!(completed.size_bytes, expected.len() as u64);
+    assert_eq!(
+        std::fs::read(&completed.path).expect("read completed Kad transfer payload"),
+        expected
+    );
 }
 
 fn require_share_by_name(shares: &[LocalShare], name: &str) -> LocalShare {

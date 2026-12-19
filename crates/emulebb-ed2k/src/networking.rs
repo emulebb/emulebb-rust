@@ -15,8 +15,6 @@ use std::{net::Ipv4Addr, sync::Arc};
 
 use anyhow::{Context, Result};
 use if_addrs::{IfAddr, Interface, get_if_addrs};
-#[cfg(target_os = "dragonfly")]
-use if_addrs_dragonfly as if_addrs;
 use serde::{Deserialize, Serialize};
 
 #[cfg(windows)]

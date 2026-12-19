@@ -47,8 +47,30 @@ impl CategoryRootMutation {
 }
 impl Drop for CategoryRootMutation {
     fn drop(&mut self) {
+        tracing::info!(
+            event = "catalog_root_publication_settled",
+            root_epoch = self.completion_epoch - 1,
+            settled_root_epoch = self.completion_epoch,
+            "catalog root publication fence settled"
+        );
         self.epoch.fetch_add(1, Ordering::AcqRel);
         self.ready.notify_waiters();
+    }
+}
+
+pub(super) async fn wait_for_stable_root_epoch(
+    epoch: &std::sync::atomic::AtomicU64,
+    ready: &tokio::sync::Notify,
+) -> u64 {
+    loop {
+        let notified = ready.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        let observed = epoch.load(Ordering::Acquire);
+        if observed.is_multiple_of(2) {
+            return observed;
+        }
+        notified.await;
     }
 }
 
@@ -210,6 +232,13 @@ impl Ed2kTransferRuntime {
         &self,
         epoch: u64,
     ) -> anyhow::Result<Option<CategoryRootMutation>> {
+        if !self.root_observation_is_current(epoch) {
+            return Ok(None);
+        }
+        // Wait before taking the catalog lock: an already admitted selection
+        // needs that lock to publish. Release this transition guard before the
+        // root owner can await its SQL slot.
+        let _selection = self.category_root_selection.write().await;
         // Serialize the transition with the final epoch check and catalog write.
         let _catalog = self.shared_catalog.write().await;
         if !self.root_observation_is_current(epoch) {
@@ -221,6 +250,11 @@ impl Ed2kTransferRuntime {
         self.category_root_epoch
             .store(completion_epoch - 1, Ordering::Release);
         let previously_dirty = self.category_root_dirty.swap(true, Ordering::AcqRel);
+        tracing::info!(
+            event = "catalog_root_publication_started",
+            root_epoch = completion_epoch - 1,
+            "catalog root publication fence acquired"
+        );
         Ok(Some(CategoryRootMutation {
             epoch: Arc::clone(&self.category_root_epoch),
             ready: Arc::clone(&self.category_root_epoch_ready),
@@ -241,16 +275,7 @@ impl Ed2kTransferRuntime {
     }
 
     async fn stable_category_root_epoch(&self) -> u64 {
-        loop {
-            let notified = self.category_root_epoch_ready.notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
-            let epoch = self.category_root_epoch.load(Ordering::Acquire);
-            if epoch.is_multiple_of(2) {
-                return epoch;
-            }
-            notified.await;
-        }
+        wait_for_stable_root_epoch(&self.category_root_epoch, &self.category_root_epoch_ready).await
     }
 
     /// Watch one root-affected hash while its replacement is resolved.

@@ -108,6 +108,24 @@ impl LocalMutationRegistry {
             }
             Control::End(..) | Control::Learn(..) | Control::Fail(..) => {}
         }
+        // WHY: selection's caller cannot rebind its prepared peer until it
+        // receives the committed successor. Reject a competing root writer
+        // before SQL or keep the same stable cut through that publication.
+        let selection = if matches!(&change, Control::Begin(..)) {
+            let guard = Arc::clone(&runtime.category_root_selection)
+                .try_read_owned()
+                .map_err(|_| LocalMutationError::Busy)?;
+            ensure!(
+                runtime
+                    .category_root_epoch
+                    .load(Ordering::Acquire)
+                    .is_multiple_of(2),
+                LocalMutationError::Busy
+            );
+            Some(guard)
+        } else {
+            None
+        };
         let mut state = self.state.lock().map_err(|_| LocalMutationError::Unknown)?;
         Self::reap(&mut state);
         let lease = Self::reserve_unit(&mut state, CONTROL_WORKSPACE, true, false)?;
@@ -153,6 +171,7 @@ impl LocalMutationRegistry {
         #[cfg(test)]
         let gate = state.publication_gate.take();
         Self::spawn_unit_reply(&mut state, lease, sender, move |lease| {
+            let _selection = selection;
             let mut committed = false;
             let work = || -> Result<RetainedRead<ControlResult>> {
                 let (hash, old_token) = match &change {
@@ -834,6 +853,120 @@ mod tests {
                 > token.generation
         );
     }
+    #[tokio::test]
+    async fn selection_defers_before_commit_then_publishes_before_the_next_root_writer() {
+        let root = tempfile::tempdir().unwrap();
+        let runtime = Arc::new(transfer::Ed2kTransferRuntime::load_or_create(root.path()).unwrap());
+        let token = runtime
+            .metadata
+            .admit_download_job(&request())
+            .unwrap()
+            .job
+            .token;
+        let first_root = runtime.begin_category_root_mutation().await.unwrap();
+        // A conditional root attempt may already hold the SQL slot needed by
+        // this active root. Its stale observation must be refused immediately.
+        assert!(
+            tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                runtime.begin_observed_root_mutation(first_root.completion_epoch() - 2),
+            )
+            .await
+            .unwrap()
+            .unwrap()
+            .is_none()
+        );
+
+        for path in [None, Some(root.path())] {
+            let result = runtime.begin_download_job_execution(token, path).await;
+            assert!(matches!(
+                result
+                    .err()
+                    .as_ref()
+                    .and_then(|error| error.downcast_ref::<LocalMutationError>()),
+                Some(LocalMutationError::Busy)
+            ));
+            let row = runtime
+                .metadata
+                .download_job(token.job_id)
+                .unwrap()
+                .unwrap();
+            assert_eq!(row.token, token);
+            assert!(row.storage.is_none());
+        }
+        drop(first_root);
+
+        let (reached, committed) = oneshot::channel();
+        let (release, resume) = std::sync::mpsc::channel();
+        runtime
+            .local_mutations
+            .install_publication_gate(reached, resume);
+        let caller = {
+            let runtime = Arc::clone(&runtime);
+            let path = root.path().to_owned();
+            tokio::spawn(async move {
+                runtime
+                    .begin_download_job_execution(token, Some(&path))
+                    .await
+            })
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(5), committed)
+            .await
+            .unwrap()
+            .unwrap();
+        let successor = runtime
+            .metadata
+            .download_job(token.job_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(successor.token.generation, token.generation + 1);
+        assert!(successor.storage.is_some());
+        let cut = runtime.category_root_epoch.load(Ordering::Acquire);
+        assert!(cut.is_multiple_of(2));
+
+        let next_root = runtime.begin_category_root_mutation();
+        tokio::pin!(next_root);
+        std::future::poll_fn(|cx| {
+            assert!(next_root.as_mut().poll(cx).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+        assert_eq!(runtime.category_root_epoch.load(Ordering::Acquire), cut);
+        let behind_writer = runtime
+            .begin_download_job_execution(successor.token, None)
+            .await;
+        assert!(matches!(
+            behind_writer
+                .err()
+                .as_ref()
+                .and_then(|error| error.downcast_ref::<LocalMutationError>()),
+            Some(LocalMutationError::Busy)
+        ));
+
+        release.send(()).unwrap();
+        let selected = tokio::time::timeout(std::time::Duration::from_secs(5), caller)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(selected.as_ref().unwrap().token, successor.token);
+        let next_root = tokio::time::timeout(std::time::Duration::from_secs(5), next_root)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(next_root.completion_epoch(), cut + 2);
+        drop(next_root);
+        drop(selected);
+        assert!(!runtime.share_publication_failed.load(Ordering::Acquire));
+        let latest = runtime
+            .metadata
+            .latest_download_job(&request().file_hash)
+            .unwrap()
+            .unwrap();
+        assert_eq!(latest.token, successor.token);
+        runtime.drain_local_mutations().await.unwrap();
+    }
+
     #[tokio::test]
     async fn selection_fences_old_callbacks_and_discovery_does_not_create_storage() {
         let root = tempfile::tempdir().unwrap();

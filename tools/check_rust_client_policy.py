@@ -721,7 +721,7 @@ def check_required_ci_gates(
         '"$BUILD_LINUX_RESULT"': (ci, "Linux build result verification"),
         '"$PREFLIGHT_RESULT"': (ci, "preflight result verification"),
         '"$BUILD_MUSL_RESULT"': (ci, "musl build result verification"),
-        "name: Optional Platform CI": (optional, "independent optional platform aggregate"),
+        "optional-platform-ci:": (optional, "independent optional platform aggregate"),
         "needs: [change-scope, single-active-pr, workflow-lint, preflight, build-macos, build-android]": (optional, "complete optional platform dependency set"),
         '"$ANDROID_RESULT"': (optional, "Android build result verification"),
         '"$MACOS_RESULT"': (optional, "macOS build result verification"),
@@ -818,15 +818,21 @@ def check_required_ci_gates(
     if preflight.get("continue-on-error") or any(step.get("continue-on-error") for step in steps):
         errors.append("preflight must not waive failed checks")
     source_check = "python tools/ci_environment.py --scope quality --require-native-inputs"
+    lock_check = "cargo metadata --locked --format-version 1 --filter-platform x86_64-unknown-linux-gnu > /dev/null"
     commands = [step.get("run") for step in steps if step.get("if") is None]
     checks = ("python tools/check_rust_client_policy.py",
               "python -B tools/check_rest_contract.py check --harness .ci/emulebb-build-tests --tooling .ci/emulebb-tooling",
+              lock_check,
               source_check, "python tools/test_webui.py --typecheck-only", "python tools/rust_quality_gate.py clippy",
               source_check)
     selected = [command for command in commands if command in checks]
     if selected != list(checks):
-        errors.append("preflight must retain unconditional source fences, pinned REST validation, "
+        errors.append("preflight must retain unconditional source fences, pinned REST validation, locked workspace resolution, "
                       "locked WebUI typecheck and workspace Clippy")
+    node_setup = next((index for index, step in enumerate(steps)
+                       if step.get("uses", "").startswith("actions/setup-node@")), len(steps))
+    if not any(step.get("run") == lock_check for step in steps[:node_setup]):
+        errors.append("preflight must check the locked workspace before Node setup")
     aggregate_steps = jobs.get("required-ci", {}).get("steps", [])
     aggregate = aggregate_steps[0] if aggregate_steps else {}
     if aggregate.get("env", {}).get("PREFLIGHT_RESULT") != "${{ needs.preflight.result }}":
@@ -839,10 +845,16 @@ def check_required_ci_gates(
         f"${{{{ {prerequisites} && needs.change-scope.outputs.scope == 'full' && (needs.preflight.result == 'success'"
         " || (github.event_name == 'pull_request' && needs.preflight.result == 'skipped')) }}"
     )
+    android_only = "github.event_name == 'workflow_dispatch' && inputs.lane == 'android'"
+    optional_macos_condition = optional_condition.replace("!cancelled() && ", f"!cancelled() && !({android_only}) && ", 1)
+    expected_optional_name = f"${{{{ {android_only} && 'Ad-hoc Android CI' || 'Optional Platform CI' }}}}"
+    if optional_jobs.get("optional-platform-ci", {}).get("name") != expected_optional_name:
+        errors.append("optional Android dispatch must keep its result out of the full optional platform aggregate")
     for name in ("build-macos", "build-android"):
         job = optional_jobs.get(name, {})
+        condition = optional_macos_condition if name == "build-macos" else optional_condition
         if (set(job.get("needs", [])) != {"single-active-pr", "workflow-lint", "change-scope", "preflight"}
-                or job.get("if") != optional_condition):
+                or job.get("if") != condition):
             errors.append(f"optional {name} must require scope, coordination, lint and successful standalone preflight")
         if job.get("continue-on-error") or any(step.get("continue-on-error") for step in job.get("steps", [])):
             errors.append(f"optional {name} must report failures without continue-on-error")
@@ -871,6 +883,13 @@ def check_required_ci_gates(
     optional_native = set(optional_jobs.get("build-macos", {}).get("strategy", {}).get("matrix", {}).get("runner", []))
     if optional_native != {"macos-15-intel", "macos-15"}:
         errors.append("optional CI must preserve both native macOS targets")
+    macos_shutdown_dispatch = "github.event_name == 'workflow_dispatch' && inputs.lane == 'macos-shutdown'"
+    normal_optional = f"!({macos_shutdown_dispatch})"
+    shutdown = optional_jobs.get("macos-shutdown", {})
+    if (shutdown.get("if") != f"${{{{ {macos_shutdown_dispatch} }}}}" or shutdown.get("runs-on") != "macos-15"
+            or shutdown.get("needs") or shutdown.get("strategy")
+            or optional_jobs.get("single-active-pr", {}).get("if") != f"${{{{ {normal_optional} }}}}"):
+        errors.append("manual macOS shutdown must use one isolated native ARM64 job and preserve ordinary CI")
     bootstrap_commands = []
     codeql_jobs = (yaml.safe_load(codeql) or {}).get("jobs", {})
     full_condition = "${{ needs.change-scope.outputs.scope == 'full' }}"
@@ -880,7 +899,8 @@ def check_required_ci_gates(
         ("optional-platforms.yml", optional_jobs, "optional-platform-ci", ("build-macos", "build-android")),
     ):
         scope = workflow_jobs.get("change-scope", {})
-        scope_selection = f"${{{{ {normal_ci} }}}}" if filename == "ci.yml" else None
+        normal_selection = {"ci.yml": normal_ci, "optional-platforms.yml": normal_optional}.get(filename)
+        scope_selection = f"${{{{ {normal_selection} }}}}" if normal_selection is not None else None
         if (scope.get("permissions") != {"contents": "read"} or scope.get("if") != scope_selection
                 or scope.get("continue-on-error")):
             errors.append(f"{filename} must retain read-only trusted classification for protected and ordinary CI")
@@ -908,7 +928,10 @@ def check_required_ci_gates(
                 errors.append(f"{filename} must keep draft feedback out of the {protected_name} context")
         needs = aggregate.get("needs", [])
         needs = [needs] if isinstance(needs, str) else needs
-        aggregate_selection = f"${{{{ always() && ({normal_ci}) }}}}" if filename == "ci.yml" else "${{ always() }}"
+        aggregate_conditions = {"ci.yml": f"({normal_ci})", "optional-platforms.yml": normal_optional}
+        aggregate_condition = aggregate_conditions.get(filename)
+        aggregate_selection = (f"${{{{ always() && {aggregate_condition} }}}}"
+                               if aggregate_condition is not None else "${{ always() }}")
         if aggregate.get("if") != aggregate_selection or "change-scope" not in needs:
             errors.append(f"{filename} aggregate must always evaluate trusted classification")
         steps = aggregate.get("steps", [])
@@ -919,7 +942,8 @@ def check_required_ci_gates(
         result_checks = {
             "ci.yml": ('test "$BUILD_TEST_RESULT" = "$expected"', 'test "$result" = "$main_result"'),
             "codeql.yml": ('test "$ANALYZE_RESULT" = "$expected"',),
-            "optional-platforms.yml": ('test "$result" = "$expected"',),
+            "optional-platforms.yml": ('test "$ANDROID_RESULT" = "$expected"', 'test "$MACOS_RESULT" = "$expected"',
+                                       'test "$MACOS_RESULT" = skipped'),
         }
         for fragment in ('test "$SCOPE_RESULT" = success', 'test "$CLASSIFIED_TESTED_SHA" = "$EXPECTED_TESTED_SHA"',
                          'full) test "$DOCS_VALIDATED" = false; expected=success',
@@ -932,7 +956,10 @@ def check_required_ci_gates(
             job = workflow_jobs.get(name, {})
             job_needs = job.get("needs", [])
             job_needs = [job_needs] if isinstance(job_needs, str) else job_needs
-            condition = optional_condition if filename == "optional-platforms.yml" else full_condition[:-3] + " && " + ready + " }}"
+            if filename == "optional-platforms.yml":
+                condition = optional_macos_condition if name == "build-macos" else optional_condition
+            else:
+                condition = full_condition[:-3] + " && " + ready + " }}"
             if "change-scope" not in job_needs or job.get("if") != condition:
                 errors.append(f"{filename} {name} must require full trusted scope")
     optional_preflight = optional_jobs.get("preflight", {})
@@ -1052,7 +1079,7 @@ def check_workflow_job_timeouts(
         "ci-preflight.yml": {"preflight": 360},
         "optional-platforms.yml": {
             "single-active-pr": 5, "workflow-lint": 10, "change-scope": 5,
-            "build-macos": 360,
+            "build-macos": 360, "macos-shutdown": 360,
             "build-android": 360, "optional-platform-ci": 5,
         },
         "codeql.yml": {"change-scope": 5, "analyze": 30, "required-codeql": 5},
@@ -1336,7 +1363,7 @@ def check_release_control_trust(
             if job == "linux-profile-upgrade":
                 baseline = [options for options in own_checkouts if re.search(
                     r"(?m)^\s+path: \.ci/linux-upgrade-baseline\s*$", options)]
-                if (len(baseline) != 1 or not re.search(r"(?m)^\s+ref: [0-9a-f]{40}\s*$", baseline[0])
+                if (len(baseline) != 1 or "ref: ${{ needs.prepare.outputs.desktop_baseline_source }}" not in baseline[0]
                         or "persist-credentials: false" not in baseline[0]):
                     errors.append("release.yml Linux profile baseline must be an immutable checkout without credentials")
                 own_checkouts = [options for options in own_checkouts if options not in baseline]
@@ -1428,9 +1455,11 @@ def check_release_input_preflight(workflow_text: str | None = None) -> list[str]
             or fixtures[0].get("env") != {
                 "GH_TOKEN": "${{ secrets.GITHUB_TOKEN }}",
                 "APK_BUILD_REF": "${{ needs.prepare.outputs.apk_build_ref }}",
+                "DESKTOP_BASELINE": "${{ needs.prepare.outputs.desktop_baseline }}",
             } or " ".join(fixtures[0].get("run", "").split()) !=
             'python -B tools/nightly_release.py verify-profile-upgrade-fixtures '
-            '--builder-repo .ci/emulebb-apk-builder --builder-sha "$APK_BUILD_REF"'):
+            '--builder-repo .ci/emulebb-apk-builder --builder-sha "$APK_BUILD_REF" '
+            '--desktop-baseline "$DESKTOP_BASELINE"'):
         errors.append("Stable must verify the published upgrade fixtures against the exact APK Builder before packaging")
     if (len(media) != 1 or media[0].get("if") != "${{ needs.prepare.outputs.loongarch_media_artifact_id != '' }}"
             or media[0].get("env") != {
@@ -1473,6 +1502,7 @@ def check_release_input_preflight(workflow_text: str | None = None) -> list[str]
                 "PLATFORM_PROFILE": "${{ needs.prepare.outputs.platform_profile }}",
                 "DISTRIBUTIONS": "${{ needs.prepare.outputs.distributions }}",
                 "PORT_MODE": "${{ needs.prepare.outputs.port_mode }}",
+                "REPORT_GNU_ADMISSION": "${{ !inputs.android_api28_candidate && !inputs.android_profile_upgrade }}",
                 "RELEASE_DOCS": "${{ (" + docs_condition + ") && format('{0}/emulebb-rust-out/page-preflight', runner.temp) || '' }}",
             }):
         errors.append("Release input preflight must verify policy and pinned inputs before waiting for source checks")
@@ -1814,6 +1844,7 @@ def check_release_build_identity(workflow_text: str | None = None) -> list[str]:
         "name: Prepare release identity": "release identity preparation job",
         "source_sha: ${{ steps.source.outputs.sha }}": "resolved source output",
         "release_version: ${{ steps.identity.outputs.version }}": "prepared version output",
+        "release_title: ${{ steps.identity.outputs.title }}": "prepared display title output",
         "release_publish.py workflow-identity": "Cargo-backed release mode and version validation",
         "RELEASE_VERSION: ${{ needs.prepare.outputs.release_version }}":
             "prepared version propagation",
@@ -1821,8 +1852,10 @@ def check_release_build_identity(workflow_text: str | None = None) -> list[str]:
         "EMULEBB_RELEASE_CHANNEL: ${{ env.RELEASE_CHANNEL }}": "runtime release channel",
         "EMULEBB_SOURCE_REVISION: ${{ needs.prepare.outputs.source_sha }}":
             "runtime source revision",
-        "body_path: ${{ runner.temp }}/emulebb-rust-out/release/rust-v${{ env.RELEASE_VERSION }}/RELEASE-${{ env.RELEASE_VERSION }}-NOTES.md":
-            "prepared version release notes selection",
+        '--body-output "$RUNNER_TEMP/emulebb-rust-release-body.md"': "candidate-verified release body",
+        "body_path: ${{ runner.temp }}/emulebb-rust-release-body.md": "standalone GitHub release body",
+        "tag_name: rust-v${{ env.RELEASE_VERSION }}": "immutable release tag convention",
+        "name: ${{ needs.prepare.outputs.release_title }}": "prepared display title propagation",
     }
     errors = [
         f".github/workflows/release.yml is missing {description} configuration"
@@ -2148,8 +2181,8 @@ def check_release_output_paths(workflow_text: str | None = None) -> list[str]:
         "needs: [prepare, native-package-smoke, musl-package, linux-profile-upgrade, native-nas-package, image-native-validation, android-package, android-apk-package, android-apk-admission, android-apk-qualification, android-apk-profile-upgrade]": "base candidate dependency on native lifecycle, Stable profile upgrades, NAS and Android evidence",
         "needs: [prepare, assemble-candidate, gluetun-controlled, optional-distributions, optional-fedora, optional-nas, optional-compose, optional-scoop, windows-x86-guest, ibm-z-guest, loongarch-guest, bsd-packages]": "sealing waits for Gluetun recovery, distribution qualification and native BSD evidence",
         "needs.prepare.outputs.channel != 'stable' || needs.bsd-packages.result == 'success'": "Stable sealing requires successful native BSD qualification",
-        "needs.prepare.outputs.channel == 'stable' && needs.prepare.outputs.release_version != '0.1.0'": "OpenBSD ARM64 deferral limited to Stable 0.1.0",
-        "Stable 0.1.0 must not supply a deferred OpenBSD ARM64 artifact.": "rejection of unexpected deferred BSD artifacts",
+        "needs.prepare.outputs.channel == 'stable' && needs.prepare.outputs.openbsd_arm64 == 'true'": "the exact Stable inventory owns OpenBSD ARM64 downloads",
+        "Unexpected OpenBSD ARM64 artifact or invalid release selection.": "rejection of unexpected deferred BSD artifacts",
         "test \"$(printf '%s\\n' \"${ids[@]}\" | sort -u | wc -l)\" -eq \"${#ids[@]}\"": "distinct artifact identifiers for every required BSD lane",
         "--native-bsd-artifacts": "exact native BSD packages and guest evidence must reach the seal",
         "stage-rust-windows-x86-distribution-ci": "sealed x86 package requires its native guest receipt",

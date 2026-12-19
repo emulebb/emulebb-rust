@@ -8,6 +8,7 @@ fn source_publish_relay_addresses_use_stock_ipv4_byte_order() {
     let tags = [
         Tag::new_short(tag_name::SOURCEIP, TagValue::U32(0xC000_020A)),
         Tag::new_short(tag_name::SERVERIP, TagValue::String("ignored".into())),
+        Tag::new_short(tag_name::SERVERIP, TagValue::U64(1 << 40)),
         Tag::new_short(tag_name::SERVERIP, TagValue::U32(0x8864_33C6)),
     ];
     assert_eq!(
@@ -25,6 +26,85 @@ async fn receive_kad_response(peer: &UdpSocket, from: SocketAddr) -> KadPacket {
             .unwrap();
     assert_eq!(sender, from);
     KadPacket::decode(&buffer[..length]).unwrap()
+}
+
+#[tokio::test]
+async fn kad_verification_envelopes_survive_disabled_ed2k_obfuscation() {
+    let root = unique_runtime_dir("kad-keyed-ed2k-obfuscation-disabled");
+    let bind_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
+    let mut network = test_network_config_with_store(
+        &root,
+        KadLocalStoreConfig::default(),
+        SnoopQueueConfig::default(),
+    );
+    network.egress_route = emulebb_ed2k::networking::EgressRoute::DirectSystemRoute;
+    network.vpn_guard.mode = emulebb_settings::product::VpnMode::Off;
+    network.bind_ip = Ipv4Addr::LOCALHOST;
+    network.kad_bind_addr = bind_addr;
+    network.listen_port = 0;
+    network.p2p_bind_ip = None;
+    network.nat_config.enabled = false;
+    network.ed2k.enable_udp_reask = false;
+    network.ed2k.obfuscation_enabled = false;
+    network.ed2k.server_endpoints = vec!["127.0.0.1:1".into()];
+    let index = test_index_with_settings(
+        FileIndex::in_memory().unwrap(),
+        serde_json::json!({
+            "network": {"kadEnabled": false},
+            "security": {"obfuscationEnabled": false},
+        }),
+    );
+    let core = EmulebbCore::new_with_network("test", index, &root, Some(network)).unwrap();
+    core.connect_ed2k().await.unwrap();
+    let dht = core.ed2k_runtime.lock().await.as_ref().unwrap().dht.clone();
+    // Only enable the fixture's loopback socket, without starting discovery.
+    dht.set_running(true);
+    let from = dht.bind_addr().unwrap();
+    let peer = DhtNode::new(DhtConfig {
+        bind_addr: Some(bind_addr),
+        node_id: NodeId::from_bytes([0x77; 16]),
+        udp_key: 0x4455_6677,
+        ..DhtConfig::default()
+    })
+    .await
+    .unwrap();
+    let mut inbox = peer.subscribe_packets();
+    let peer_task = peer.start();
+    let destination = peer.bind_addr().unwrap();
+    let key = peer.verify_key_for_ip(Ipv4Addr::LOCALHOST);
+
+    dht.send_packet(destination, &KadPacket::BootstrapReq)
+        .await
+        .unwrap();
+    let clear = tokio::time::timeout(Duration::from_secs(3), inbox.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(clear.from, from);
+    assert!(matches!(clear.packet, KadPacket::BootstrapReq));
+    assert!(!clear.was_obfuscated);
+
+    dht.set_public_ip_for_udp_keys(Some(Ipv4Addr::LOCALHOST))
+        .await;
+    dht.register_peer_key(destination, key);
+    let reply = dht.firewall_udp_reply_target(destination, key).await;
+    dht.send_packet(destination, &KadPacket::Ping)
+        .await
+        .unwrap();
+    dht.send_reply(reply, &KadPacket::Ping).await.unwrap();
+    for _ in 0..2 {
+        let keyed = tokio::time::timeout(Duration::from_secs(3), inbox.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(keyed.from, from);
+        assert!(keyed.was_obfuscated && keyed.receiver_verify_key_valid);
+        assert!(matches!(keyed.packet, KadPacket::Ping));
+    }
+    peer_task.abort();
+    dht.set_running(false);
+    core.disconnect_ed2k().await.unwrap();
+    core.drain_persistence().await.unwrap();
 }
 
 #[tokio::test]
@@ -577,6 +657,13 @@ async fn source_publish_relay_admission_controls_ack_search_and_persistence() {
                     let source_type = tags.remove(source_type);
                     tags.push(source_type);
                 }
+                if id == 1 {
+                    tags.extend([
+                        Tag::new_short(tag_name::SERVERIP, TagValue::U32(0x8B64_33C6)),
+                        Tag::new_short(tag_name::SERVERPORT, TagValue::U16(4673)),
+                        Tag::new_short(tag_name::ENCRYPTION, TagValue::U8(3)),
+                    ]);
+                }
                 let publish = KadPacket::PublishSourceReq(PublishSourceReq { target, publisher_id, tags });
                 let publisher = if id == 5 { &translated_peer } else { &peer };
                 publisher.send_to(&publish.encode().unwrap(), dht_addr).await.unwrap();
@@ -699,7 +786,13 @@ async fn source_publish_relay_admission_controls_ack_search_and_persistence() {
                 }
                 let source = SourceResult::from_tags(file_hash, source_id, entry.tags.clone()).unwrap();
                 assert_eq!(source.buddy_ip, Some(allowed_relay));
+                assert_eq!(source.buddy_port, 4672);
+                assert_eq!(source.obfuscation_options, Some(0));
                 assert_eq!(source.udp_port, expected_port);
+
+                for name in [tag_name::SERVERIP, tag_name::SERVERPORT, tag_name::ENCRYPTION] {
+                    assert_eq!(entry.tags.iter().filter(|tag| tag.name == TagName::Short(name)).count(), 1);
+                }
 
                 let record = cache.source_publishes.iter()
                     .find(|row| row.publisher_id == publisher_id.to_string()).unwrap();
