@@ -4,17 +4,6 @@
 
 use emulebb_kad_proto::{NodeId, SearchRes, SearchResultEntry, Tag, TagName, TagValue, tag_name};
 
-pub(super) fn is_integer_tag_value(value: &TagValue) -> bool {
-    matches!(
-        value,
-        TagValue::UInt(_)
-            | TagValue::U64(_)
-            | TagValue::U32(_)
-            | TagValue::U16(_)
-            | TagValue::U8(_)
-    )
-}
-
 pub(super) fn stock_stored_publish_tags(tags: &[Tag]) -> Vec<Tag> {
     tags.iter()
         .filter(|tag| {

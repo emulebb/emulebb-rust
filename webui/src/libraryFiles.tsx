@@ -1,10 +1,11 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
-import { Clipboard, Save, Search } from "lucide-preact";
+import { Clipboard, Save, Search, SlidersHorizontal } from "lucide-preact";
 import { CURSOR_EXPIRED, RestError, type CursorPage, type LibraryFile, type LibraryFileDetail, type LibraryRoot, type RestClient } from "./api";
 import { EmptyRow, StatusPill, TableScroll } from "./components";
 import { errorMessage, formatBytes } from "./format";
 import { FileTags } from "./libraryTags";
 import { LibraryLocations } from "./libraryLocations";
+import { pathForLibraryFile } from "./routes";
 import { useRefreshRead } from "./useRefreshRead";
 import type { RunFunction } from "./views";
 
@@ -73,12 +74,18 @@ function LibraryMatchingCount({ client, path }: { client: RestClient; path: stri
   </div>;
 }
 
-export function LibraryView(props: { client: RestClient; run: RunFunction }) {
+export function LibraryView(props: {
+  client: RestClient;
+  run: RunFunction;
+  fileHash?: string;
+  onSelectFile?: (hash: string | null) => void;
+}) {
   const [pageRead, setPageRead] = useState<LibraryPageRead | null>(null);
   const [cursor, setCursor] = useState<string | null>(null);
   const [history, setHistory] = useState<Array<string | null>>([]);
   const [searchDraft, setSearchDraft] = useState("");
   const [search, setSearch] = useState("");
+  const [filtersOpen, setFiltersOpen] = useState(false);
   const [view, setView] = useState("present");
   const [sort, setSort] = useState("displayName");
   const [order, setOrder] = useState("asc");
@@ -120,8 +127,10 @@ export function LibraryView(props: { client: RestClient; run: RunFunction }) {
   const page = currentPage?.page;
   const loading = currentPage?.loading ?? true;
   const error = currentPage?.error ?? "";
-  const selected = page?.data.find((file) => file.hash === selectedHash) ?? page?.data[0];
-  const hash = selected?.hash ?? "";
+  const selectedFromPage = page?.data.find((file) => file.hash.toLowerCase() === (props.fileHash ?? selectedHash))
+    ?? (props.fileHash ? undefined : page?.data[0]);
+  const hash = props.fileHash ?? selectedFromPage?.hash ?? "";
+  const selected = selectedFromPage ?? (detail?.hash.toLowerCase() === hash ? detail : null);
   const searchError = searchDraft.trim() && [...searchDraft.trim()].length < 3 ? "Enter at least 3 characters to search filenames." : "";
   const ratingError = parseRating(rating) === null ? "Library file rating must be an integer between 0 and 5." : "";
   const tagError = tagDraft && !/^[A-Za-z0-9-]{1,64}$/.test(tagDraft) ? "Tag names use ASCII letters, digits and hyphens." : "";
@@ -147,7 +156,7 @@ export function LibraryView(props: { client: RestClient; run: RunFunction }) {
       const value = await client.getPage<LibraryFile>(pagePath, signal);
       if (signal.aborted) return;
       setPageRead({ client, path: pagePath, page: value, updatedAt: new Date(), loading: false, error: "" });
-      setSelectedHash((previous) => value.data.some((file) => file.hash === previous) ? previous : "");
+      setSelectedHash((previous) => value.data.some((file) => file.hash.toLowerCase() === previous) ? previous : "");
     } catch (caught) {
       if (signal.aborted) return;
       if (caught instanceof RestError && caught.code === CURSOR_EXPIRED && cursor) {
@@ -166,7 +175,7 @@ export function LibraryView(props: { client: RestClient; run: RunFunction }) {
     editor.current = { hash, revision: 0, dirty: false };
     setDetail(null);
     setDetailError("");
-  }, [props.client, pagePath, hash]);
+  }, [props.client, hash]);
 
   const readDetail = useCallback(async (signal: AbortSignal) => {
     setDetailError("");
@@ -193,7 +202,7 @@ export function LibraryView(props: { client: RestClient; run: RunFunction }) {
   };
   const save = () => {
     const parsed = parseRating(rating);
-    if (!selected || detail?.hash !== hash || parsed === null || pendingSaves.current.has(hash)) return;
+    if (!selected || detail?.hash.toLowerCase() !== hash.toLowerCase() || parsed === null || pendingSaves.current.has(hash)) return;
     const draft = editor.current;
     const revision = draft.revision;
     const name = selected.displayName;
@@ -226,12 +235,21 @@ export function LibraryView(props: { client: RestClient; run: RunFunction }) {
     setGeneration((value) => value + 1);
   };
 
-  return <section class="view-stack">
-    <section class="panel card">
+  return <section class={`view-stack library-view${props.fileHash ? " library-selected" : ""}`}>
+    <section class="panel card library-list-panel">
       <div class="section-title"><h2>Library</h2><span>{page ? `${page.data.length} on this page · ` : ""}Page {history.length + 1}</span></div>
       <form class="library-files-toolbar" onSubmit={(event) => { event.preventDefault(); if (searchError || tagError) return; setSearch(searchDraft.trim()); setTag(tagDraft); reset(); }}>
-        <label class="library-files-search">Search filename<div class="copy-row"><input class="form-control" value={searchDraft} onInput={(event) => setSearchDraft(event.currentTarget.value)} />
-          <button class="btn" type="submit" disabled={Boolean(searchError || tagError)}><Search size={15} />Search</button></div>{searchError && <span class="field-error">{searchError}</span>}</label>
+        <div class="library-files-search">
+          <label class="library-search-caption" htmlFor="library-filename">Search filename</label>
+          <div class="copy-row">
+            <input id="library-filename" class="form-control" value={searchDraft} placeholder="Filename" onInput={(event) => setSearchDraft(event.currentTarget.value)} />
+            <button class="btn" type="submit" disabled={Boolean(searchError || tagError)}><Search size={15} />Search</button>
+            <button class="btn library-filter-toggle" type="button" aria-expanded={filtersOpen} aria-controls="library-file-filters"
+              onClick={() => setFiltersOpen((open) => !open)}><SlidersHorizontal size={15} />Filters</button>
+          </div>
+          {searchError && <span class="field-error">{searchError}</span>}
+        </div>
+        <div id="library-file-filters" class={`library-file-filters${filtersOpen ? " is-expanded" : ""}`}>
         <label>View<select class="form-select" value={view} onInput={(event) => { setView(event.currentTarget.value); reset(); }}>
           {[ ["present", "Present"], ["shared", "Shared"], ["unavailable", "Unavailable"], ["allKnown", "All known"] ].map(([value, label]) => <option value={value}>{label}</option>)}</select></label>
         <label>Sort<select class="form-select" value={sort} onInput={(event) => { setSort(event.currentTarget.value); reset(); }}>{sorts.map((value) => <option value={value}>{value.replace(/([A-Z])/g, " $1").replace(/^./, (letter) => letter.toUpperCase())}</option>)}</select></label>
@@ -245,6 +263,7 @@ export function LibraryView(props: { client: RestClient; run: RunFunction }) {
           {rootsError && <span class="field-error">{rootsError}</span>}</label>
         <label>Sharing<select class="form-select" value={sharing} onInput={(event) => { setSharing(event.currentTarget.value); reset(); }}><option value="">All</option><option value="true">Enabled</option><option value="false">Disabled</option></select></label>
         <label>Page size<select class="form-select" value={String(pageSize)} onInput={(event) => { setPageSize(Number(event.currentTarget.value)); reset(); }}>{[50,100,200].map((value) => <option value={value}>{value}</option>)}</select></label>
+        </div>
       </form>
       <div class="row-actions">
         <button class="btn" type="button" disabled={loading} onClick={() => setGeneration((value) => value + 1)}>
@@ -257,17 +276,25 @@ export function LibraryView(props: { client: RestClient; run: RunFunction }) {
         {" "}Showing the last successful page from{" "}
         <time dateTime={currentPage.updatedAt.toISOString()}>{currentPage.updatedAt.toLocaleTimeString()}</time>.
       </>}</p>}
-      <TableScroll label="Library files"><table class="table table-vcenter card-table"><thead><tr><th>Name</th><th>Size</th><th>Presence</th><th>Sharing</th><th>Session uploaded</th><th>Lifetime uploaded</th><th>Lifetime requests</th></tr></thead>
-        <tbody>{page?.data.map((file) => <tr key={file.hash} class={hash === file.hash ? "selected-row" : ""}>
-          <td><button type="button" class="link-button" onClick={() => setSelectedHash(file.hash)}>{file.displayName}</button></td><td>{formatBytes(file.sizeBytes ?? undefined)}</td>
+      <TableScroll label="Library files" pinFirstColumn><table class="table table-vcenter card-table" aria-label="Library files"><thead><tr><th scope="col">Name</th><th scope="col">Size</th><th scope="col">Presence</th><th scope="col">Sharing</th><th scope="col">Session uploaded</th><th scope="col">Lifetime uploaded</th><th scope="col">Lifetime requests</th><th scope="col">Accepted uploads</th><th scope="col">Last uploaded</th><th scope="col">eD2K hash</th></tr></thead>
+        <tbody>{page?.data.map((file) => <tr key={file.hash} class={hash.toLowerCase() === file.hash.toLowerCase() ? "selected-row" : ""}>
+          <td>{props.onSelectFile ? <a class="table-item-link" href={pathForLibraryFile(file.hash)} onClick={(event) => {
+            if (event.button !== 0 || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+            event.preventDefault();
+            props.onSelectFile?.(file.hash.toLowerCase());
+          }}>{file.displayName}</a> : <button type="button" class="table-item-link" onClick={() => setSelectedHash(file.hash.toLowerCase())}>{file.displayName}</button>}</td>
+          <td>{formatBytes(file.sizeBytes ?? undefined)}</td>
           <td>{file.present ? "Present" : "Unavailable"}</td><td>{file.sharingEnabled ? "Enabled" : "Disabled"}</td><td>{formatBytes(file.sessionUploadedBytes)}</td><td>{formatBytes(file.lifetimeUploadedBytes)}</td><td>{file.lifetimeUploadRequests}</td>
-        </tr>)}{!page?.data.length && <EmptyRow colSpan={7} text={loading ? "Loading library…" : error && !page ? "Library page unavailable." : "No library files match the current filters."} />}</tbody></table></TableScroll>
+          <td>{file.lifetimeAcceptedUploads}</td><td>{file.lastUploadedAt == null ? "—" : new Date(file.lastUploadedAt * 1000).toLocaleString()}</td><td><code>{file.hash}</code></td>
+        </tr>)}{!page?.data.length && <EmptyRow colSpan={10} text={loading ? "Loading library…" : error && !page ? "Library page unavailable." : "No library files match the current filters."} />}</tbody></table></TableScroll>
       <div class="library-files-pagination"><button class="btn" type="button" disabled={!history.length || loading} onClick={() => { const previous = [...history]; setSelectedHash(""); setCursor(previous.pop() ?? null); setHistory(previous); }}>Previous</button>
         <button class="btn" type="button" disabled={!page?.meta.nextCursor || loading} onClick={() => { setSelectedHash(""); setHistory((value) => [...value,cursor]); setCursor(page?.meta.nextCursor ?? null); }}>Next</button></div>
     </section>
-    <section class="panel card"><div class="section-title"><h2>Metadata</h2><span>{selected?.displayName ?? "No selection"}</span></div>
+    <section class="panel card library-detail-panel"><div class="section-title"><h2>Metadata</h2><span>{selected?.displayName ?? "No selection"}</span>
+      {props.fileHash && <button type="button" class="btn" onClick={() => props.onSelectFile?.(null)}>Back to library</button>}</div>
       {detailError && <p class="field-error">{detailError}</p>}
-      {selected && detail?.hash === hash && <><button class="btn" type="button" onClick={() => void props.run(toggleSharing, "Sharing policy saved", { refresh: false })}>{selected.sharingEnabled ? "Disable sharing" : "Enable sharing"}</button>
+      {props.fileHash && !detail && !detailError && <p role="status">Loading file details…</p>}
+      {selected && detail?.hash.toLowerCase() === hash.toLowerCase() && <><button class="btn" type="button" onClick={() => void props.run(toggleSharing, "Sharing policy saved", { refresh: false })}>{selected.sharingEnabled ? "Disable sharing" : "Enable sharing"}</button>
         <form class="editor-grid" onSubmit={(event) => { event.preventDefault(); save(); }}>
           <label>Upload priority<select class="form-select" value={priority} onInput={(event) => { markEdited(); setPriority(event.currentTarget.value); }}>{priorities.map(([value,label]) => <option value={value}>{label}</option>)}</select></label>
           <label>Rating<input class="form-control" value={rating} inputMode="numeric" aria-invalid={ratingError ? "true" : "false"} onInput={(event) => { markEdited(); setRating(event.currentTarget.value); }} /></label>
@@ -286,6 +313,6 @@ export function LibraryView(props: { client: RestClient; run: RunFunction }) {
       </>}
       {selected && <FileTags key={hash} client={props.client} hash={hash} />}
     </section>
-    {selected && <LibraryLocations key={hash} client={props.client} hash={hash} refreshGeneration={generation} />}
+    {selected && <div class="library-detail-panel"><LibraryLocations key={hash} client={props.client} hash={hash} refreshGeneration={generation} /></div>}
   </section>;
 }

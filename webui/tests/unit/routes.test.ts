@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { defaultMobileRoute, pathForRoute, pathForSearch, pathForTab, routeFromPathname } from "../../src/routes";
+import { pathForRoute, pathForSearch, pathForTab, routeFromPathname } from "../../src/routes";
 
 describe("WebUI routes", () => {
   it("maps primary views to stable paths", () => {
@@ -25,14 +25,26 @@ describe("WebUI routes", () => {
     expect(() => pathForSearch("not-a-number")).toThrow("Invalid search session id");
   });
 
-  it("chooses phone routes only for supported views and round-trips mobile search links", () => {
-    expect(pathForRoute(defaultMobileRoute({ tab: "overview" }))).toBe("/mobile");
-    expect(pathForRoute(defaultMobileRoute({ tab: "downloads" }))).toBe("/mobile");
-    expect(pathForRoute(defaultMobileRoute({ tab: "settings" }))).toBe("/settings");
-    expect(defaultMobileRoute({ tab: "overview", mobile: true })).toEqual({ tab: "overview", mobile: true });
-    expect(pathForRoute(routeFromPathname("/mobile/more")!)).toBe("/mobile/more");
-    expect(pathForRoute(defaultMobileRoute({ tab: "search", searchId: "17" }))).toBe("/mobile/searches/17");
-    expect(routeFromPathname("/mobile/searches/17")).toEqual({ tab: "search", searchId: "17", mobile: true });
-    expect(routeFromPathname("/mobile/searches/01")).toBeNull();
+  it("round-trips a download detail independently of layout", () => {
+    const route = routeFromPathname("/downloads/17");
+    expect(route).toEqual({ tab: "downloads", downloadId: "17" });
+    expect(pathForRoute(route!)).toBe("/downloads/17");
+    expect(routeFromPathname("/downloads/0")).toBeNull();
+    expect(routeFromPathname("/downloads/01")).toBeNull();
+  });
+
+  it("round-trips a library file by its hash", () => {
+    const fileHash = "ffeeddccbbaa99887766554433221100";
+    const route = routeFromPathname(`/library/${fileHash}`);
+    expect(route).toEqual({ tab: "library", fileHash });
+    expect(pathForRoute(route!)).toBe(`/library/${fileHash}`);
+    expect(pathForRoute(routeFromPathname(`/library/${fileHash.toUpperCase()}`)!)).toBe(`/library/${fileHash}`);
+    expect(routeFromPathname("/library/ffee")).toBeNull();
+  });
+
+  it("rejects removed mobile routes", () => {
+    for (const path of ["/mobile", "/mobile/more", "/mobile/searches", "/mobile/searches/17"]) {
+      expect(routeFromPathname(path)).toBeNull();
+    }
   });
 });

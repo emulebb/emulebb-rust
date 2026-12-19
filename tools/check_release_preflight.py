@@ -15,7 +15,7 @@ import sys
 import tempfile
 
 from check_rust_client_policy import RELEASE_BUILDER_LAUNCHES, WINDOWS_PROFILE_IMPORT_TEST
-from release_publish import ROOT, SEMVER_RE, SHA256_RE, checked_checkout, workspace_version
+from release_publish import PUBLIC_RELEASE_CHANNELS, ROOT, SEMVER_RE, SHA256_RE, checked_checkout, workspace_version
 
 
 OPENAPI_CONTRACT = Path("docs/products/emulebb-rust/api/REST-API-OPENAPI.yaml")
@@ -181,6 +181,15 @@ def check_prepared_builder(builder: Path, builder_sha: str, image: str) -> dict:
     return attestation
 
 
+def prepared_frontend_mismatch(source: Path, builder: Path) -> str:
+    """Compare the Rust requirements with the recipe bound to the verified image."""
+    required = json.loads((source / "tools/ci-toolchain.json").read_bytes())
+    supplied = json.loads((builder / "emule_workspace/release_assets/ci_linux/toolchain.json").read_bytes())
+    mismatches = [f"{tool}: Rust requires {required[tool]}, Builder supplies {supplied[tool]['version']}"
+                  for tool in ("node", "npm") if required[tool] != supplied[tool]["version"]]
+    return ", ".join(mismatches)
+
+
 def check_stable_inventory(source: Path, validator: Path, version: str, apk_builder: str, apk_harness: str) -> list[str]:
     """Read the pinned validator layout in isolation from the prepared-image Builder."""
     script = """
@@ -235,13 +244,21 @@ stage_linux_appstream(Path(sys.argv[2]), Path(sys.argv[3]), sys.argv[4])
 
 def check_release_page(validator: Path, notes: Path, *, settings: dict[str, str]) -> dict[str, int]:
     """Run the publication renderer against the pinned validator's projected inventory."""
+    if settings["channel"] in PUBLIC_RELEASE_CHANNELS:
+        changelog = notes.with_name(f"RELEASE-{settings['version']}-CHANGELOG.md")
+        if notes.is_symlink() or not notes.is_file() or notes.stat().st_size == 0:
+            raise RuntimeError(f"Release page preflight requires nonempty notes: {notes.name}")
+        if changelog.is_symlink() or not changelog.is_file() or changelog.stat().st_size == 0:
+            raise RuntimeError(f"Release page preflight requires a nonempty changelog: {changelog.name}")
+        if any(path.stat().st_size >= 2 * 1024 ** 3 for path in (notes, changelog)):
+            raise RuntimeError("Release notes and changelog must each fit GitHub's under-2-GiB asset limit")
     script = """
 import json
 from pathlib import Path
 import sys
 sys.path[:0] = sys.argv[1:3]
 from emule_workspace import release_candidate as owner
-from release_publish import GITHUB_RELEASE_BODY_CHAR_LIMIT, planned_release_guidance, render_release_page, require_release_page_limit
+from release_publish import PUBLIC_RELEASE_CHANNELS, check_planned_release_pages
 
 settings = json.loads(sys.argv[3])
 version, channel = settings["version"], settings["channel"]
@@ -249,18 +266,9 @@ apk = owner.ApkSourceContext(settings["apkBuilder"], settings["apkHarness"]) if 
 context = owner.CandidateContext(version, channel, {"emulebbBuildTests": settings["harness"]},
     {"repository": settings["repository"], "runId": settings["runId"], "runAttempt": settings["runAttempt"]},
     platform_profile=settings["profile"], apk_sources=apk, apk_universal_api28=True)
-notes = Path(sys.argv[4]).read_text(encoding="utf-8")
-guidance, count = planned_release_guidance(owner, context, distributions=False)
-required_page = render_release_page(notes, guidance)
-require_release_page_limit(required_page)
-result = {"requiredAssets": count, "requiredCharacters": len(required_page)}
-if settings["distributions"] == "true":
-    guidance, count = planned_release_guidance(owner, context, distributions=True)
-    size = len(render_release_page(notes, guidance))
-    result.update(projectedAssets=count, projectedCharacters=size)
-    if size > GITHUB_RELEASE_BODY_CHAR_LIMIT:
-        print("::warning::The release page may exceed GitHub's limit if every optional package is admitted.", file=sys.stderr)
-print(json.dumps(result))
+notes = None if channel in PUBLIC_RELEASE_CHANNELS else Path(sys.argv[4]).read_text(encoding="utf-8")
+print(json.dumps(check_planned_release_pages(owner, context,
+    distributions=settings["distributions"] == "true", notes=notes)))
 """
     result = subprocess.run(
         [sys.executable, "-I", "-B", "-c", script, str(validator), str(ROOT / "tools"), json.dumps(settings), str(notes)],
@@ -333,6 +341,12 @@ def main() -> None:
         check_windows_profile_import_collection(harness, contract)
     check_apk_peer_profile(source, apk_harness, contract)
     attestation = check_prepared_builder(builder, args.builder_sha, args.prepared_image)
+    if os.environ.get("REPORT_GNU_ADMISSION") == "true":
+        mismatch = prepared_frontend_mismatch(source, builder)
+        if mismatch:
+            print(f"GNU package admission failed: {mismatch}", file=sys.stderr)
+        with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as output:
+            output.write(f"gnu_admitted={'false' if mismatch else 'true'}\n")
     print(json.dumps({
         "sourceSha": args.source_sha, "toolingSha": args.tooling_sha, "harnessSha": args.harness_sha,
         "openapiSha256": openapi_sha256,

@@ -610,7 +610,7 @@ fn names(mut files: Vec<ScannedSharedFile>) -> Vec<String> {
 
 fn scanned_file(path: &Path) -> ScannedSharedFile {
     let metadata = fs::metadata(path).expect("stat scanned test file");
-    ScannedSharedFile::from_scan(path.to_path_buf(), &metadata, "disk:test".into())
+    ScannedSharedFile::from_scan(path.to_path_buf(), metadata.len(), "disk:test".into())
 }
 
 #[tokio::test]
@@ -631,7 +631,7 @@ async fn nested_unix_device_gets_its_own_hash_progress_under_one_root() {
         .into_iter()
         .map(|(path, device)| {
             let metadata = fs::metadata(&path).unwrap();
-            ScannedSharedFile::from_scan(path, &metadata, unix_device_key(device).into())
+            ScannedSharedFile::from_scan(path, metadata.len(), unix_device_key(device).into())
         })
         .collect();
     let core = EmulebbCore::new_in_memory("test", FileIndex::in_memory().unwrap()).unwrap();

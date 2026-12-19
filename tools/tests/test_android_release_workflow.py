@@ -227,8 +227,8 @@ class AndroidReleaseWorkflowTests(unittest.TestCase):
         steps = job["steps"]
         self.assertEqual(steps[0]["with"]["ref"], "${{ github.workflow_sha }}")
         node = next(step for step in steps if step.get("uses", "").startswith("actions/setup-node@"))
-        self.assertEqual(node["with"]["node-version"], "26.13.0")
-        self.assertTrue(any(step.get("run") == "npm install --global npm@11.20.0" for step in steps))
+        self.assertEqual(node["with"]["node-version"], "26.15.0")
+        self.assertTrue(any(step.get("run") == "npm install --global npm@12.2.3" for step in steps))
         checkout = {step["with"]["repository"]: step["with"]["ref"] for step in steps
                     if "repository" in step.get("with", {})}
         self.assertEqual(checkout["emulebb/emulebb-build"],

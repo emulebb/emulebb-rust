@@ -10,6 +10,7 @@ import sys
 import subprocess
 import tarfile
 import tempfile
+from types import SimpleNamespace
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -93,7 +94,8 @@ class TestReleaseIdentity(unittest.TestCase):
                        requested_channel="", requested_version="", publish=False, stable_rehearsal=True,
                        rehearse_distributions=False, cargo_version="1.2.3")
         rehearsal = PUBLISH.resolve_workflow_release(**options)
-        self.assertEqual(rehearsal, {"version": "1.2.3", "channel": "stable", "publish": "false",
+        self.assertEqual(rehearsal, {"version": "1.2.3", "title": "eMuleBB Rust 1.2.3",
+                                     "channel": "stable", "publish": "false",
                                      "android": "true", "distributions": "true"})
         publication = options | {"stable_tag": "rust-v1.2.3", "stable_rehearsal": False}
         self.assertEqual(PUBLISH.resolve_workflow_release(**publication), rehearsal | {"publish": "true"})
@@ -112,6 +114,11 @@ class TestReleaseIdentity(unittest.TestCase):
                        requested_channel="nightly", requested_version="1.2.3-beta.1.nightly.20261211.g00123456",
                        publish=True, stable_rehearsal=False, rehearse_distributions=False, cargo_version="1.2.3-beta.1")
         self.assertEqual(PUBLISH.resolve_workflow_release(**nightly)["distributions"], "true")
+        self.assertEqual(PUBLISH.resolve_workflow_release(**nightly)["title"],
+                         "eMuleBB Rust Nightly · 2026-12-11 · 00123456")
+        numbered = nightly | {"cargo_version": "1.2.3", "requested_version": "1.2.3-nightly.20261211.g00123456"}
+        self.assertEqual(PUBLISH.resolve_workflow_release(**numbered)["title"],
+                         "eMuleBB Rust Nightly · 2026-12-11 · 00123456")
         self.assertEqual(PUBLISH.resolve_workflow_release(**(nightly | {"publish": False}))["distributions"], "false")
         for changes in ({"ref_name": "feature/nightly"}, {"requested_channel": "stable"},
                         {"requested_channel": "candidate"}, {"rehearse_distributions": True}):
@@ -120,7 +127,7 @@ class TestReleaseIdentity(unittest.TestCase):
         beta = nightly | {"event_name": "push", "ref_type": "tag", "ref_name": "rust-v1.2.3-beta.1",
                           "requested_channel": "", "requested_version": "", "publish": False}
         self.assertEqual(PUBLISH.resolve_workflow_release(**beta), {
-            "version": "1.2.3-beta.1", "channel": "beta", "publish": "true",
+            "version": "1.2.3-beta.1", "title": "eMuleBB Rust 1.2.3-beta.1", "channel": "beta", "publish": "true",
             "android": "false", "distributions": "false",
         })
 
@@ -410,6 +417,42 @@ class TestDraftAssetValidation(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, "Release asset bytes differ"):
                     PUBLISH.verify_release_assets(args, data, candidate)
                 gate.assert_not_called()
+
+    def test_indexed_candidate_uses_a_separate_body_for_upload_and_draft_readback(self) -> None:
+        version = self.tag.removeprefix("rust-v")
+        names = [f"RELEASE-{version}-{kind}.md" for kind in ("NOTES", "CHANGELOG", "PACKAGE-INDEX")]
+        data = {"channel": "beta", "releaseVersion": version, "workflow": {"repository": "example/project"},
+                "packageIndex": names[-1], "artifacts": [
+                    {"name": name, "sha256": "a" * 64, "sizeBytes": 1} for name in names
+                ]}
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            release_dir = root / "uploaded"
+            release_dir.mkdir()
+            candidate = release_dir / "candidate.json"
+            candidate.write_bytes(b"candidate")
+            self.write_notes(candidate, version)
+            args = argparse.Namespace(
+                release_version=version, repository="example/project", source_sha=self.source,
+                phase="before-upload", release_id=None, github_output=None, body_output=root / "body.md",
+            )
+            with mock.patch.object(PUBLISH, "gh_rows", return_value=[]), \
+                    mock.patch.object(PUBLISH, "require_publication_source"):
+                PUBLISH.verify_release_assets(args, data, candidate, layout={})
+            body = args.body_output.read_bytes().decode("utf-8")
+            self.assertIn("Complete package index", body)
+            self.assertIn("Full changelog", body)
+            self.assertNotIn(self.notes_body, body)
+            self.assertEqual(candidate.with_name(names[0]).read_bytes(), self.notes_body.encode("utf-8"))
+            self.assertFalse((release_dir / "body.md").exists())
+            assets = [{"name": item["name"], "size": item["sizeBytes"], "digest": "sha256:" + item["sha256"],
+                       "state": "uploaded"} for item in data["artifacts"]]
+            assets.append({"name": candidate.name, "size": candidate.stat().st_size,
+                           "digest": "sha256:" + hashlib.sha256(b"candidate").hexdigest(), "state": "uploaded"})
+            args.phase, args.release_id, args.body_output = "after-upload", "42", None
+            with mock.patch.object(PUBLISH, "gh_rows", side_effect=[[{**self.release, "body": body}], assets]), \
+                    mock.patch.object(PUBLISH, "require_publication_source"):
+                PUBLISH.verify_release_assets(args, data, candidate, layout={})
 
     def test_complete_draft_with_stale_notes_must_reenter_uploader_and_recheck(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -722,6 +765,12 @@ class TestReleaseDownloadGuidance(unittest.TestCase):
             "images": {},
         }
 
+    def public_inventory(self, suffixes: tuple[str, ...], channel: str = "nightly") -> dict:
+        data = self.inventory(suffixes)
+        data["channel"] = channel
+        data["artifacts"].append({"name": f"RELEASE-{self.version}-CHANGELOG.md"})
+        return data
+
     def test_downloads_and_supporting_links_use_present_inventory_and_actual_digests(self) -> None:
         data = self.inventory(("windows-x64.zip", "linux-amd64-musl.tar.zst",
                                "android-arm64-v8a.tar.zst", "android-universal.apk", "windows-x64.sbom.spdx.json"))
@@ -756,7 +805,7 @@ class TestReleaseDownloadGuidance(unittest.TestCase):
         self.assertNotIn("Alpine", rendered)
 
     def test_pinned_builder_inventory_links_android_from_verified_artifact_names(self) -> None:
-        data = self.inventory(("android-universal.apk", "android-arm64-v8a.tar.zst"))
+        data = self.public_inventory(("android-universal.apk", "android-arm64-v8a.tar.zst"))
         data["formatVersion"] = 4
         data["channel"] = "nightly"
         rendered = PUBLISH.release_download_guidance(data, {}, "candidate-manifest.json")
@@ -764,19 +813,18 @@ class TestReleaseDownloadGuidance(unittest.TestCase):
         self.assertIn("Signed universal APK", rendered)
         self.assertIn("### Android native shell archives", rendered)
         self.assertIn("| arm64-v8a |", rendered)
-        self.assertIn("https://github.com/example/project/actions/runs/101#artifacts", rendered)
+        self.assertIn(f"/RELEASE-{self.version}-CHANGELOG.md)", rendered)
 
     def test_nightly_quick_downloads_label_formats_and_only_link_present_sections(self) -> None:
         suffixes = ("windows-x64.zip", "linux-amd64.deb", "linux-x86_64.AppImage",
                     "macos-arm64.dmg", "android-universal.apk")
-        data = self.inventory(suffixes)
-        data["channel"] = "nightly"
+        data = self.public_inventory(suffixes)
         stem = f"emulebb-rust-v{self.version}-"
         layout = {"windows-x64": (stem + suffixes[0],),
                   "linux-x64": (stem + suffixes[1], stem + suffixes[2]),
                   "macos-arm64": (stem + suffixes[3],)}
         rendered = PUBLISH.release_download_guidance(data, layout, "candidate-manifest.json")
-        self.assertLess(rendered.index("[First launch]"), rendered.index("### Quick downloads"))
+        self.assertTrue(rendered.startswith("## Downloads\n"))
         for platform, label in (("Windows x64", "ZIP"), ("Linux x64 GNU", "DEB (Debian/Ubuntu)"),
                                 ("macOS Apple Silicon", "DMG"), ("Android 12+", "Signed universal APK")):
             row = next(line for line in rendered.splitlines() if line.startswith(f"| {platform}"))
@@ -788,43 +836,39 @@ class TestReleaseDownloadGuidance(unittest.TestCase):
                             "#additional-packages", "Windows ARM64"):
             self.assertNotIn(unavailable, rendered)
 
-    def test_nightly_links_to_qualification_from_the_same_run(self) -> None:
-        data = self.inventory(("windows-x64.zip",))
-        data["channel"] = "nightly"
-        rendered = PUBLISH.release_download_guidance(data, {}, "candidate-manifest.json")
-        self.assertIn("[Build and qualification logs]", rendered)
-        self.assertIn("https://github.com/example/project/actions/runs/101#artifacts", rendered)
+    def test_nightly_excludes_supporting_files_and_requires_the_changelog(self) -> None:
+        data = self.public_inventory(("windows-x64.zip", "windows-x64.sbom.spdx.json"))
+        windows = f"emulebb-rust-v{self.version}-windows-x64.zip"
+        layout = {"windows-x64": (windows,)}
+        rendered = PUBLISH.release_download_guidance(data, layout, "candidate-manifest.json")
+        self.assertIn(f"/{windows})", rendered)
+        self.assertIn(f"/RELEASE-{self.version}-CHANGELOG.md)", rendered)
+        for value in ("sbom", "candidate-manifest", "/actions/runs/", "SHA256SUMS"):
+            self.assertNotIn(value, rendered)
+        data["artifacts"].pop()
+        with self.assertRaisesRegex(RuntimeError, "missing its changelog"):
+            PUBLISH.release_download_guidance(data, layout, "candidate-manifest.json")
 
-    def test_stable_download_page_links_import_and_recovery_guides(self) -> None:
-        data = self.inventory(("windows-x64.zip", "android-universal.apk"))
-        data["channel"] = "stable"
+    def test_stable_download_page_contains_packages_and_changelog(self) -> None:
+        data = self.public_inventory(("windows-x64.zip", "android-universal.apk"), "stable")
         data["apkUniversalApi28"] = True
-        harness_sha = "a" * 40
-        data["source"] = {"emulebbBuildTests": harness_sha}
         windows = f"emulebb-rust-v{self.version}-windows-x64.zip"
         rendered = PUBLISH.release_download_guidance(data, {"windows-x64": (windows,)}, "candidate-manifest.json")
-        downloads = rendered.index("### Quick downloads")
-        self.assertLess(rendered.index("[Import your eMule library]"), downloads)
-        self.assertLess(rendered.index("[Upgrade and recovery]"), downloads)
-        self.assertLess(rendered.index(
-            f"[Matching importer checkout](https://github.com/emulebb/emulebb-build-tests/tree/{harness_sha})"
-        ), downloads)
         self.assertIn("| Windows x64 | [ZIP]", rendered)
         self.assertIn("| Android 9+ · ARMv7, ARM64 and x86_64 | [Signed universal APK]", rendered)
+        self.assertIn("[Full changelog]", rendered)
+        self.assertEqual(rendered.count("](https://"), 3)
 
     def test_nightly_android_api28_and_optional_download_labels_describe_qualified_targets(self) -> None:
-        data = self.inventory(("android-universal.apk", "scoop.json", "nas-compose.zip"))
+        data = self.public_inventory(("android-universal.apk", "scoop.json", "nas-compose.zip"))
         data.update(channel="nightly", apkUniversalApi28=True, optionalDistributions={"scoop": {}, "nas": {}})
         rendered = PUBLISH.release_download_guidance(data, {}, "candidate-manifest.json")
-        for text in ("Android 9+ · ARMv7, ARM64 and x86_64", "fresh-profile x86_64 emulator qualification on APIs 28–37",
-                     "ARMv7 and ARM64 libraries passed static checks", "native amd64 and arm64 smoke",
-                     "x64 and ARM64 clean install and lifecycle smoke", "phones, Android TV, and compatible Fire TV",
-                     "[NVIDIA SHIELD and Fire TV model compatibility]"):
+        for text in ("Android 9+ · ARMv7, ARM64 and x86_64", "Windows Scoop", "NAS Docker Compose"):
             self.assertIn(text, rendered)
 
-    def test_stable_native_nas_links_describe_static_checks(self) -> None:
+    def test_stable_native_nas_links_identify_vendor_and_cpu(self) -> None:
         suffixes = ("synology-dsm-amd64.spk", "synology-dsm-arm64.spk", "qnap-qts-amd64.qpkg", "qnap-qts-arm64.qpkg")
-        data = self.inventory(suffixes)
+        data = self.public_inventory(suffixes, "stable")
         stem = f"emulebb-rust-v{data['releaseVersion']}-"
         data.update(channel="stable", nativeNasPackages={
             suffix.rsplit(".", 1)[0]: {"asset": stem + suffix} for suffix in suffixes
@@ -832,7 +876,7 @@ class TestReleaseDownloadGuidance(unittest.TestCase):
         rendered = PUBLISH.release_download_guidance(data, {}, "candidate-manifest.json")
         for vendor in ("Synology DSM", "QNAP QTS"):
             for cpu in ("x86-64", "ARM64"):
-                self.assertIn(f"| {vendor} {cpu} · static package checks |", rendered)
+                self.assertIn(f"| {vendor} {cpu} |", rendered)
 
     def test_nightly_lists_each_admitted_package_above_supporting_files(self) -> None:
         packages = {
@@ -847,23 +891,22 @@ class TestReleaseDownloadGuidance(unittest.TestCase):
             "gnu-loong64": ("linux-loong64-gnu.tar.zst",),
         }
         suffixes = tuple(name for names in packages.values() for name in names)
-        data = self.inventory(suffixes)
+        data = self.public_inventory(suffixes)
         data.update(channel="nightly", optionalDistributions=dict.fromkeys(packages, {}))
         data["artifacts"].extend({"name": f"emulebb-rust-{lane}.rsa.pub"} for lane in ("alpine-x86_64", "alpine-aarch64"))
         rendered = PUBLISH.release_download_guidance(data, {}, "candidate-manifest.json")
-        downloads, _ = rendered.split("### Verification and supporting files", 1)
+        downloads = rendered
         rows = {line for line in downloads.splitlines() if line.startswith("| ")}
         for suffix in suffixes:
             with self.subTest(suffix=suffix):
                 self.assertEqual(sum(f"/emulebb-rust-v{self.version}-{suffix})" in row for row in rows), 1)
-        self.assertIn("Windows 10 32-bit (x86) · native guest smoke", downloads)
-        self.assertIn("IBM Z (s390x) · GNU/Linux portable archive", downloads)
-        self.assertIn("LoongArch64 · GNU/Linux portable archive", downloads)
-        self.assertIn("Docker Compose with Gluetun · amd64 and arm64 tunnel smoke", downloads)
+        self.assertIn("Windows 10 32-bit (x86)", downloads)
+        self.assertIn("IBM Z (s390x)", downloads)
+        self.assertIn("LoongArch64", downloads)
+        self.assertIn("Docker Compose with Gluetun", downloads)
 
     def test_nightly_omits_windows_x86_and_gluetun_until_their_proofs_are_admitted(self) -> None:
-        data = self.inventory(("windows-x64.zip",))
-        data["channel"] = "nightly"
+        data = self.public_inventory(("windows-x64.zip",))
         rendered = PUBLISH.release_download_guidance(data, {}, "candidate-manifest.json")
         self.assertNotIn("Windows 10 32-bit", rendered)
         self.assertNotIn("Gluetun", rendered)
@@ -876,46 +919,91 @@ class TestReleaseDownloadGuidance(unittest.TestCase):
     def test_stable_openbsd_arm64_deferral_is_disclosed_and_version_bound(self) -> None:
         name = "emulebb-rust-v0.1.0-openbsd-x64.tgz"
         data = self.inventory(())
-        data.update(releaseVersion="0.1.0", channel="stable", artifacts=[{"name": name}],
+        data.update(releaseVersion="0.1.0", channel="stable",
+                    artifacts=[{"name": name}, {"name": "RELEASE-0.1.0-CHANGELOG.md"}],
                     nativeBsdPackages={
                         "packages": {"openbsd-x64": {"asset": {"name": name}}},
                         "deferred": {"openbsd-arm64": "native-build-hosted-runtime-limit"},
                     })
         rendered = PUBLISH.release_download_guidance(data, {}, "candidate-manifest.json")
-        self.assertIn("OpenBSD ARM64 is deferred for 0.1.0", rendered)
         self.assertIn(name, rendered)
         self.assertNotIn("openbsd-arm64.tgz", rendered)
         for scope in ({"releaseVersion": "0.1.1"}, {"channel": "nightly"}):
             with self.subTest(scope=scope), self.assertRaisesRegex(RuntimeError, "Unexpected native BSD"):
                 PUBLISH.release_download_guidance({**data, **scope}, {}, "candidate-manifest.json")
 
+    def test_stable_011_links_both_verified_openbsd_packages(self) -> None:
+        version = "0.1.1"
+        names = {f"openbsd-{cpu}": f"emulebb-rust-v{version}-openbsd-{cpu}.tgz"
+                 for cpu in ("x64", "arm64")}
+        data = self.inventory(())
+        data.update(
+            releaseVersion=version, channel="stable",
+            artifacts=[{"name": name} for name in names.values()] + [{"name": f"RELEASE-{version}-CHANGELOG.md"}],
+            nativeBsdPackages={
+                "packages": {lane: {"asset": {"name": name}} for lane, name in names.items()},
+            },
+        )
+        rendered = PUBLISH.release_download_guidance(data, {}, "candidate-manifest.json")
+        for name in names.values():
+            self.assertIn(name, rendered)
+        self.assertIn("[Full changelog]", rendered)
+        data["nativeBsdPackages"]["deferred"] = {"openbsd-arm64": "pending-independent-native-qualification"}
+        with self.assertRaisesRegex(RuntimeError, "Unexpected native BSD"):
+            PUBLISH.release_download_guidance(data, {}, "candidate-manifest.json")
+
+    def test_stable_011_private_base_renders_without_the_later_bsd_receipt(self) -> None:
+        version = "0.1.1"
+        windows = f"emulebb-rust-v{version}-windows-x64.zip"
+        changelog = f"RELEASE-{version}-CHANGELOG.md"
+        data = self.inventory(())
+        data.update(releaseVersion=version, channel="stable",
+                    artifacts=[{"name": windows}, {"name": changelog}])
+        rendered = PUBLISH.release_download_guidance(data, {"windows-x64": (windows,)}, "candidate.json")
+        self.assertIn(windows, rendered)
+        self.assertIn(changelog, rendered)
+        owner = mock.Mock()
+        owner.candidate_manifest.return_value = data
+        arm64 = f"emulebb-rust-v{version}-openbsd-arm64.tgz"
+        with tempfile.TemporaryDirectory() as temporary, mock.patch.object(PUBLISH, "stable_inventory", return_value={arm64}):
+            root = Path(temporary)
+            owner.candidate_path.return_value = root / "candidate.json"
+            with self.assertRaisesRegex(RuntimeError, "missing mandatory public assets: .*openbsd-arm64"):
+                PUBLISH._finalize_release_candidate(
+                    owner, release_dir=root, context=mock.Mock(version=version), archives_dir=root / "archives",
+                    archive_identity=object(), sealed_stable=True,
+                )
+        owner.write_candidate.assert_not_called()
+        data["nativeBsdPackages"] = {"packages": {"openbsd-arm64": {"asset": {"name": arm64}}}}
+        with self.assertRaisesRegex(RuntimeError, "missing its download: .*openbsd-arm64"):
+            PUBLISH.release_download_guidance(data, {}, "candidate.json")
+
     def test_qualified_extra_packages_are_direct_release_downloads(self) -> None:
         suffixes = ("linux-x86_64.rpm", "linux-aarch64.rpm", "linux-x86_64-arch.pkg.tar.zst",
                     "linux-aarch64-alpine.apk", "macos-universal2.dmg", "linux-aarch64-openwrt.apk", "scoop.json")
-        data = self.inventory(suffixes)
+        data = self.public_inventory(suffixes)
         data.update(channel="nightly", optionalDistributions={
             "alpine-aarch64": {}, "arch": {}, "fedora": {}, "macos-universal2": {}, "openwrt-arm64": {}, "scoop": {},
         })
         data["artifacts"].append({"name": "emulebb-rust-alpine-aarch64.rsa.pub"})
         rendered = PUBLISH.release_download_guidance(data, {}, "candidate-manifest.json")
         self.assertIn("### Additional packages", rendered)
-        self.assertIn("[Additional packages](#additional-packages)", rendered)
-        self.assertIn("OpenWrt aarch64 · guest smoke", rendered)
+        self.assertIn("| OpenWrt aarch64 |", rendered)
         self.assertNotIn("OpenWrt x86_64", rendered)
         for suffix in suffixes:
             self.assertEqual(rendered.count(f"/emulebb-rust-v{self.version}-{suffix})"), 1)
         self.assertNotIn("nas-compose.zip", rendered)
-        self.assertEqual(rendered.count("/emulebb-rust-alpine-aarch64.rsa.pub)"), 1)
+        self.assertNotIn("/emulebb-rust-alpine-aarch64.rsa.pub)", rendered)
         data["artifacts"].pop()
         with self.assertRaisesRegex(RuntimeError, "missing its signing key"):
             PUBLISH.release_download_guidance(data, {}, "candidate-manifest.json")
         data["artifacts"].append({"name": "emulebb-rust-alpine-aarch64.rsa.pub"})
-        data["artifacts"].pop(-2)
+        data["artifacts"] = [asset for asset in data["artifacts"] if not asset["name"].endswith("-scoop.json")]
         with self.assertRaisesRegex(RuntimeError, "missing its download"):
             PUBLISH.release_download_guidance(data, {}, "candidate-manifest.json")
 
     def test_one_qualified_fedora_architecture_can_publish_independently(self) -> None:
-        data = self.inventory(("linux-aarch64.rpm",))
+        data = self.public_inventory(("linux-aarch64.rpm",))
         data.update(channel="nightly", optionalDistributions={"fedora-aarch64": {}})
         rendered = PUBLISH.release_download_guidance(data, {}, "candidate-manifest.json")
         self.assertIn("Fedora aarch64", rendered)
@@ -976,6 +1064,7 @@ class TestReleaseDownloadGuidance(unittest.TestCase):
                             channel="nightly" if profile == "full" else "candidate")
                 data["artifacts"] = [{"name": name} for names in layout.values() for name in names]
                 if profile == "full":
+                    data["artifacts"].append({"name": f"RELEASE-{version}-CHANGELOG.md"})
                     data["androidNativePackages"] = [
                         {"abi": abi, "asset": stem + f"android-{abi}.tar.zst"}
                         for abi in ("arm64-v8a", "x86_64")
@@ -991,90 +1080,94 @@ class TestReleaseDownloadGuidance(unittest.TestCase):
                     for absent in ("macOS", "macos-", "Android", "android-", "APK"):
                         self.assertNotIn(absent, rendered)
 
-    def test_finalization_verifies_original_inputs_and_rehashes_final_notes(self) -> None:
+    def indexed_owner(self, root: Path, suffixes: tuple[str, ...] = ()) -> mock.Mock:
+        owner = mock.Mock()
+        owner.package_index_name.return_value = f"RELEASE-{self.version}-PACKAGE-INDEX.md"
+        owner.render_package_index.return_value = "# Verified package index\n"
+        owner.candidate_path.return_value = root / f"emulebb-rust-v{self.version}-candidate-manifest.json"
+        owner.package_layout.return_value = {}
+        data = self.public_inventory(suffixes)
+        for name in (f"RELEASE-{self.version}-NOTES.md", "SHA256SUMS"):
+            data["artifacts"].append({"name": name})
+        changelog = root / f"RELEASE-{self.version}-CHANGELOG.md"
+        changelog.write_bytes(b"# Complete changelog\n")
+        owner.candidate_manifest.return_value = data
+        return owner
+
+    def test_finalization_preserves_full_notes_and_checksums_the_index(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             notes = root / f"RELEASE-{self.version}-NOTES.md"
-            original = f"# eMuleBB Rust {self.version}\n\nCurrent nightly.\n\n## Profile compatibility\n\nUse a fresh test profile.\n"
-            notes.write_text(original, encoding="utf-8")
-            (root / "SHA256SUMS").write_text("original checksum\n", encoding="ascii")
+            original = ("# Full notes\n" + "Details\n" * 20000).encode("utf-8")
+            notes.write_bytes(original)
+            sums = root / "SHA256SUMS"
+            sums.write_bytes(b"original checksums\n")
+            owner = self.indexed_owner(root, ("windows-x64.zip",))
             asset = root / f"emulebb-rust-v{self.version}-windows-x64.zip"
             asset.write_bytes(b"synthetic package")
-            data = self.inventory(("windows-x64.zip",))
-            data["artifacts"].extend(({"name": notes.name}, {"name": "SHA256SUMS"}))
-            owner = mock.Mock()
-            context = mock.Mock(version=self.version)
-            candidate = root / f"emulebb-rust-v{self.version}-candidate-manifest.json"
-            owner.candidate_path.return_value = candidate
             owner.package_layout.return_value = {"windows-x64": (asset.name,)}
-
-            def verify_original(**_kwargs):
-                self.assertEqual(notes.read_text(encoding="utf-8"), original)
-                self.assertEqual((root / "SHA256SUMS").read_text(), "original checksum\n")
-                return data
-
-            def format_sums(directory, members):
-                self.assertEqual(directory, root)
-                self.assertIn("## Downloads", notes.read_text(encoding="utf-8"))
-                return "".join(f"{hashlib.sha256(path.read_bytes()).hexdigest()}  {path.name}\n" for path in members)
-
-            owner.candidate_manifest.side_effect = verify_original
-            owner._sha256sums_text.side_effect = format_sums
-            owner.write_candidate.side_effect = lambda **_kwargs: candidate.write_text("{}\n", encoding="utf-8")
-            PUBLISH.finalize_release_candidate(
-                owner, release_dir=root, context=context, archives_dir=root / "archives", archive_identity=object(),
+            owner._sha256sums_text.side_effect = lambda _, members: "".join(
+                f"{hashlib.sha256(path.read_bytes()).hexdigest()}  {path.name}\n" for path in members
             )
-            result = notes.read_text(encoding="utf-8")
-            self.assertLess(result.index("## Downloads"), result.index("## Profile compatibility"))
-            self.assertIn(f"{hashlib.sha256(notes.read_bytes()).hexdigest()}  {notes.name}\n",
-                          (root / "SHA256SUMS").read_text())
-            owner.candidate_manifest.assert_called_once()
-            owner._sha256sums_text.assert_called_once()
-            owner.write_candidate.assert_called_once()
-            finalized = notes.read_bytes(), (root / "SHA256SUMS").read_bytes()
-            candidate.unlink()
-            owner.candidate_manifest.side_effect = None
-            owner.candidate_manifest.return_value = data
+            owner.write_candidate.side_effect = lambda **kwargs: owner.candidate_path.return_value.write_bytes(b"sealed")
             PUBLISH.finalize_release_candidate(
-                owner, release_dir=root, context=context, archives_dir=root / "archives", archive_identity=object(),
+                owner, release_dir=root, context=mock.Mock(version=self.version), archives_dir=root / "archives",
+                archive_identity=object(),
             )
-            self.assertEqual((notes.read_bytes(), (root / "SHA256SUMS").read_bytes()), finalized)
-            self.assertEqual(notes.read_text(encoding="utf-8").count("## Downloads\n"), 1)
+            self.assertEqual(notes.read_bytes(), original)
+            index = root / owner.package_index_name.return_value
+            self.assertEqual(index.read_text(encoding="utf-8"), owner.render_package_index.return_value)
+            for member in (index, notes, root / f"RELEASE-{self.version}-CHANGELOG.md"):
+                self.assertIn(f"{hashlib.sha256(member.read_bytes()).hexdigest()}  {member.name}\n", sums.read_text())
+            self.assertTrue(owner.write_candidate.call_args.kwargs["indexed"])
 
-    def test_oversized_final_notes_leave_verified_inputs_intact(self) -> None:
+    def test_candidate_seals_its_original_downloads_and_notes_without_a_public_index(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             notes = root / f"RELEASE-{self.version}-NOTES.md"
-            original = "# Release\n\n## Profile compatibility\n\nUse a fresh test profile.\n"
-            notes.write_text(original, encoding="utf-8")
+            notes.write_text("# Candidate\n\n## Compatibility\n\nUse a disposable profile.\n", encoding="utf-8")
+            sums = root / "SHA256SUMS"
+            sums.write_bytes(b"original checksums\n")
+            owner = self.indexed_owner(root, ("windows-x64.zip",))
+            data = owner.candidate_manifest.return_value
+            data["channel"] = "candidate"
+            asset = root / f"emulebb-rust-v{self.version}-windows-x64.zip"
+            asset.write_bytes(b"synthetic candidate")
+            owner.package_layout.return_value = {"windows-x64": (asset.name,)}
+            owner._sha256sums_text.side_effect = lambda _, members: "".join(
+                f"{hashlib.sha256(path.read_bytes()).hexdigest()}  {path.name}\n" for path in members
+            )
+            PUBLISH.finalize_release_candidate(
+                owner, release_dir=root, context=SimpleNamespace(version=self.version, channel="candidate"),
+                archives_dir=root / "archives", archive_identity=object(),
+            )
+            rendered = notes.read_text(encoding="utf-8")
+            self.assertIn("<!-- emulebb-release-downloads:start -->", rendered)
+            self.assertLess(rendered.index("## Downloads"), rendered.index("## Compatibility"))
+            self.assertIn(asset.name, rendered)
+            self.assertIn("https://github.com/example/project/actions/runs/101/attempts/2", rendered)
+            self.assertIn(f"{hashlib.sha256(notes.read_bytes()).hexdigest()}  {notes.name}\n", sums.read_text())
+            self.assertFalse(owner.write_candidate.call_args.kwargs["indexed"])
+            self.assertFalse((root / owner.package_index_name.return_value).exists())
+            owner.render_package_index.assert_not_called()
+
+    def test_oversized_compact_page_leaves_verified_inputs_intact(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            notes = root / f"RELEASE-{self.version}-NOTES.md"
+            notes.write_bytes(b"full notes\n")
             sums = root / "SHA256SUMS"
             sums.write_bytes(b"verified checksums\n")
-            owner = mock.Mock()
-            owner.candidate_path.return_value = root / "candidate.json"
-            with mock.patch.object(PUBLISH, "release_download_guidance", return_value="x" * 125_000):
+            owner = self.indexed_owner(root)
+            with mock.patch.object(PUBLISH, "release_download_guidance", return_value="x" * 125_001):
                 with self.assertRaisesRegex(RuntimeError, "release body limit of 125000"):
                     PUBLISH._finalize_release_candidate(
                         owner, release_dir=root, context=mock.Mock(version=self.version),
                         archives_dir=root / "archives", archive_identity=object(), sealed_stable=False,
                     )
-            self.assertEqual(notes.read_text(encoding="utf-8"), original)
+            self.assertEqual(notes.read_bytes(), b"full notes\n")
             self.assertEqual(sums.read_bytes(), b"verified checksums\n")
             owner.write_candidate.assert_not_called()
-
-    def test_summary_reports_included_and_omitted_optional_packages(self) -> None:
-        with tempfile.TemporaryDirectory() as temporary:
-            summary = Path(temporary) / "summary.md"
-            PUBLISH.write_distribution_summary(summary, {
-                "nas": "admitted",
-                "scoop": "Wrong file <digest>|ABI\nAdditional detail",
-                "openwrt": "no qualified artifacts",
-                "fedora": "no qualified artifacts",
-            })
-            content = summary.read_text(encoding="utf-8")
-            self.assertIn("| nas | Included |", content)
-            self.assertIn("| scoop | Omitted | Wrong file &lt;digest&gt;&#124;ABI Additional detail |", content)
-            self.assertIn("| openwrt | Omitted | No passing bundle was retained.", content)
-            self.assertNotIn("| fedora |", content)
 
     def test_stable_seal_rejects_missing_compose_files_from_verified_inventory(self) -> None:
         owner, context = mock.Mock(), mock.Mock()
@@ -1100,11 +1193,16 @@ class TestReleaseDownloadGuidance(unittest.TestCase):
             original = b'{"base":true}\n'
             manifest = "candidate.json"
             (base / manifest).write_bytes(original)
+            index = f"RELEASE-{self.version}-PACKAGE-INDEX.md"
+            (base / index).write_bytes(b"base index\n")
+            (base / "SHA256SUMS").write_bytes(b"base checksums\n")
             final = root / "release"
             proof = root / "proof"
             owner = mock.Mock()
             context, archive_identity = mock.Mock(channel="nightly"), object()
             owner.candidate_path.side_effect = lambda directory, _: directory / manifest
+            owner.package_index_name.return_value = index
+            owner._sha256sums_text.return_value = "core checksums\n"
             digest = hashlib.sha256(original).hexdigest()
 
             def verify(**arguments):
@@ -1112,14 +1210,18 @@ class TestReleaseDownloadGuidance(unittest.TestCase):
                 self.assertNotEqual(staged, base)
                 self.assertEqual((staged / manifest).read_bytes(), original)
                 self.assertFalse(final.exists())
+                return {"packageIndex": index, "artifacts": [{"name": index}, {"name": "SHA256SUMS"}]}
 
             def seal(_owner, **arguments):
                 staged = arguments["release_dir"]
                 self.assertFalse((staged / manifest).exists())
+                self.assertFalse((staged / index).exists())
+                self.assertEqual((staged / "SHA256SUMS").read_bytes(), b"core checksums\n")
                 self.assertEqual(arguments["base_manifest_sha256"], digest)
                 self.assertEqual(arguments["qualified_distributions_dir"], proof)
                 self.assertFalse(final.exists())
                 (staged / manifest).write_bytes(b'{"final":true}\n')
+                (staged / index).write_bytes(b"extended index\n")
 
             owner.verify_candidate.side_effect = verify
             arguments = dict(owner=owner, base_release_dir=base, qualified_distributions_dir=proof, release_dir=final,
@@ -1135,11 +1237,14 @@ class TestReleaseDownloadGuidance(unittest.TestCase):
                 finalize.side_effect = seal
                 PUBLISH.extend_release_candidate(**arguments, base_manifest_sha256=digest)
             self.assertEqual((base / manifest).read_bytes(), original)
+            self.assertEqual((base / index).read_bytes(), b"base index\n")
+            self.assertEqual((base / "SHA256SUMS").read_bytes(), b"base checksums\n")
             self.assertEqual((final / manifest).read_bytes(), b'{"final":true}\n')
+            self.assertEqual((final / index).read_bytes(), b"extended index\n")
 
     def test_write_and_pre_candidate_failures_restore_original_pair_for_retry(self) -> None:
-        for fault in ("notes-replace", "checksum-write", "checksum-replace", "pre-candidate", "partial-candidate",
-                      "notes-post-replace-cancel", "checksum-post-replace-cancel"):
+        for fault in ("index-replace", "checksum-write", "checksum-replace", "pre-candidate", "partial-candidate",
+                      "index-post-replace-cancel", "checksum-post-replace-cancel"):
             with self.subTest(fault=fault), tempfile.TemporaryDirectory() as temporary:
                 root = Path(temporary)
                 notes = root / f"RELEASE-{self.version}-NOTES.md"
@@ -1147,12 +1252,12 @@ class TestReleaseDownloadGuidance(unittest.TestCase):
                 notes.write_text("# Current nightly\n\n## Profile compatibility\n\nUse a test profile.\n", encoding="utf-8")
                 sums.write_bytes(b"original sums\n")
                 original = notes.read_bytes(), sums.read_bytes()
-                owner = mock.Mock()
+                owner = self.indexed_owner(root)
                 candidate = root / f"emulebb-rust-v{self.version}-candidate-manifest.json"
                 owner.candidate_path.return_value = candidate
                 owner.package_layout.return_value = {}
-                data = self.inventory(())
-                data["artifacts"] = [{"name": notes.name}, {"name": sums.name}]
+                data = owner.candidate_manifest.return_value
+                index = root / owner.package_index_name.return_value
 
                 def verify_original(**_kwargs):
                     self.assertEqual((notes.read_bytes(), sums.read_bytes()), original)
@@ -1164,11 +1269,11 @@ class TestReleaseDownloadGuidance(unittest.TestCase):
                 replace, write_text = Path.replace, Path.write_text
 
                 def replace_with_failure(path, target):
-                    if ((fault == "notes-replace" and path.name == "updated-notes")
+                    if ((fault == "index-replace" and path.name == "package-index")
                             or (fault == "checksum-replace" and path.name == "updated-checksums")):
                         raise OSError("synthetic replacement failure")
                     result = replace(path, target)
-                    if ((fault == "notes-post-replace-cancel" and path.name == "updated-notes")
+                    if ((fault == "index-post-replace-cancel" and path.name == "package-index")
                             or (fault == "checksum-post-replace-cancel" and path.name == "updated-checksums")):
                         raise KeyboardInterrupt("synthetic cancellation after successful replacement")
                     return result
@@ -1195,9 +1300,11 @@ class TestReleaseDownloadGuidance(unittest.TestCase):
                         PUBLISH.finalize_release_candidate(owner, **common)
                 self.assertEqual((notes.read_bytes(), sums.read_bytes()), original)
                 self.assertFalse(candidate.exists())
+                self.assertFalse(index.exists())
                 owner.write_candidate.side_effect = lambda **_kwargs: candidate.write_bytes(b"complete candidate")
                 PUBLISH.finalize_release_candidate(owner, **common)
-                self.assertEqual(notes.read_text(encoding="utf-8").count("## Downloads\n"), 1)
+                self.assertEqual(notes.read_bytes(), original[0])
+                self.assertTrue(index.exists())
                 self.assertIn(hashlib.sha256(notes.read_bytes()).hexdigest(), sums.read_text())
                 self.assertEqual(candidate.read_bytes(), b"complete candidate")
 
@@ -1230,12 +1337,8 @@ class TestReleaseDownloadGuidance(unittest.TestCase):
                 sums.write_bytes(b"original sums\n")
                 originals = notes.read_bytes(), sums.read_bytes()
                 candidate = root / f"emulebb-rust-v{self.version}-candidate-manifest.json"
-                data = self.inventory(())
-                data.update(formatVersion=5, platformProfile="full", channel="nightly")
-                data["artifacts"] = [{"name": notes.name}, {"name": sums.name}]
-                owner = mock.Mock()
+                owner = self.indexed_owner(root)
                 owner.candidate_path.return_value = candidate
-                owner.candidate_manifest.return_value = data
                 owner.package_layout.return_value = {}
                 owner._sha256sums_text.side_effect = lambda _directory, members: "".join(
                     f"{hashlib.sha256(path.read_bytes()).hexdigest()}  {path.name}\n" for path in members)
@@ -1250,7 +1353,7 @@ class TestReleaseDownloadGuidance(unittest.TestCase):
                 stderr = io.StringIO()
                 with (mock.patch.object(PUBLISH.shutil, "rmtree", side_effect=fault) as cleanup,
                       mock.patch.object(PUBLISH.sys, "stderr", stderr)):
-                    arguments = {"release_dir": root, "context": mock.Mock(version=self.version),
+                    arguments = {"release_dir": root, "context": mock.Mock(version=self.version, channel="nightly"),
                                  "archives_dir": root / "archives", "archive_identity": object()}
                     if isinstance(fault, KeyboardInterrupt):
                         with self.assertRaises(KeyboardInterrupt):
@@ -1258,11 +1361,11 @@ class TestReleaseDownloadGuidance(unittest.TestCase):
                     else:
                         PUBLISH.finalize_release_candidate(owner, **arguments)
                 backup = cleanup.call_args.args[0]
-                self.assertEqual(((backup / notes.name).read_bytes(), (backup / sums.name).read_bytes()), originals)
+                self.assertEqual((notes.read_bytes(), (backup / sums.name).read_bytes()), originals)
                 committed = json.loads(candidate.read_text(encoding="utf-8"))
                 self.assertEqual(committed["notesSha256"], hashlib.sha256(notes.read_bytes()).hexdigest())
                 self.assertEqual(committed["checksumsSha256"], hashlib.sha256(sums.read_bytes()).hexdigest())
-                self.assertIn("## Downloads\n", notes.read_text(encoding="utf-8"))
+                self.assertEqual(notes.read_bytes(), originals[0])
                 self.assertIn(hashlib.sha256(notes.read_bytes()).hexdigest(), sums.read_text(encoding="ascii"))
                 if isinstance(fault, OSError):
                     self.assertIn("Warning: Release candidate committed", stderr.getvalue())
@@ -1278,12 +1381,11 @@ class TestReleaseDownloadGuidance(unittest.TestCase):
             notes.write_text("# Current nightly\n\n## Profile compatibility\n\nUse a test profile.\n", encoding="utf-8")
             sums.write_bytes(b"original sums\n")
             original = notes.read_bytes(), sums.read_bytes()
-            owner = mock.Mock()
+            owner = self.indexed_owner(root)
             candidate = root / f"emulebb-rust-v{self.version}-candidate-manifest.json"
             owner.candidate_path.return_value = candidate
             owner.package_layout.return_value = {}
-            data = self.inventory(())
-            data["artifacts"] = [{"name": notes.name}, {"name": sums.name}]
+            data = owner.candidate_manifest.return_value
             contender = (
                 "import runpy,sys; from pathlib import Path; "
                 "runpy.run_path(sys.argv[1])['finalize_release_candidate']("
@@ -1539,12 +1641,80 @@ class TestCandidateControl(unittest.TestCase):
 
 
 class ReleasePageBudgetTests(unittest.TestCase):
-    def test_downloads_can_take_an_otherwise_valid_body_past_github_limit(self) -> None:
-        notes = "# Release\n\n## Changes\n" + "x" * (PUBLISH.GITHUB_RELEASE_BODY_CHAR_LIMIT - 100)
-        self.assertLess(len(notes), PUBLISH.GITHUB_RELEASE_BODY_CHAR_LIMIT)
-        rendered = PUBLISH.render_release_page(notes, "## Downloads\n" + "x" * 200)
-        with self.assertRaisesRegex(RuntimeError, "exceeding GitHub's release body limit"):
-            PUBLISH.require_release_page_limit(rendered)
+    def test_candidate_preflight_keeps_legacy_notes_and_skips_public_index_links(self) -> None:
+        version = "1.0.0"
+        stem = f"emulebb-rust-v{version}"
+        asset = f"{stem}-windows-x64.zip"
+        layout = {"windows-x64": (asset,)}
+        names = {asset, f"RELEASE-{version}-NOTES.md", f"RELEASE-{version}-CHANGELOG.md", "SHA256SUMS"}
+        context = SimpleNamespace(
+            channel="candidate", version=version, stem=stem, source={},
+            workflow={"repository": "example/project", "runId": "101", "runAttempt": "2"},
+            apk_universal_api28=False,
+        )
+        owner = SimpleNamespace(
+            candidate_path=lambda root, _context: root / f"{stem}-candidate-manifest.json",
+            package_layout=lambda _: layout, public_names=lambda _: set(names), IMAGE_VARIANTS=("debian",),
+        )
+        notes = "# Candidate\n\n## Compatibility\n\nUse a disposable profile.\n"
+        guidance, count = PUBLISH.planned_release_guidance(owner, context, distributions=False)
+        self.assertIn("## Downloads", guidance)
+        self.assertIn("actions/runs/101/attempts/2", guidance)
+        self.assertNotIn("PACKAGE-INDEX.md", guidance)
+        result = PUBLISH.check_planned_release_pages(owner, context, distributions=False, notes=notes)
+        self.assertEqual(result, {"requiredAssets": count,
+                                  "requiredCharacters": len(PUBLISH.render_candidate_notes(notes, guidance))})
+
+    def test_optional_downloads_must_fit_before_packages_build(self) -> None:
+        required = "## Downloads\n[Required archive](required.tar.gz)\n[Full changelog](RELEASE-0.1.0-CHANGELOG.md)"
+        optional = "\n[Optional archive](optional.tar.gz)"
+        limit = PUBLISH.GITHUB_RELEASE_BODY_CHAR_LIMIT
+        projected = required + optional
+        projected += "x" * (limit - len(projected))
+        owner, context = object(), SimpleNamespace(channel="stable")
+
+        with mock.patch.object(PUBLISH, "planned_release_guidance", side_effect=[
+            (required, 136), (projected, 177),
+            (required, 136), (projected + "x", 177),
+            (required, 136),
+        ]) as plan:
+            result = PUBLISH.check_planned_release_pages(owner, context, distributions=True)
+            self.assertEqual(result, {
+                "requiredAssets": 136, "requiredCharacters": len(required),
+                "projectedAssets": 177, "projectedCharacters": limit,
+            })
+            with self.assertRaisesRegex(RuntimeError, "125001 characters"):
+                PUBLISH.check_planned_release_pages(owner, context, distributions=True)
+            result = PUBLISH.check_planned_release_pages(owner, context, distributions=False)
+            self.assertNotIn("projectedCharacters", result)
+        self.assertEqual(plan.call_args_list[-1], mock.call(owner, context, distributions=False))
+
+    def test_full_page_switches_to_quick_links_at_the_soft_boundary(self) -> None:
+        version = "1.0.0"
+        stem = f"emulebb-rust-v{version}-"
+        index = f"RELEASE-{version}-PACKAGE-INDEX.md"
+        names = [f"RELEASE-{version}-{kind}.md" for kind in ("NOTES", "CHANGELOG", "PACKAGE-INDEX")]
+        names.extend((stem + "windows-x64.zip", stem + "linux-riscv64-gnu.tar.zst", stem + "windows-x64.zip.manifest.json"))
+        data = {"channel": "stable", "releaseVersion": version, "workflow": {"repository": "example/project"},
+                "packageIndex": index, "artifacts": [{"name": name} for name in names]}
+        layout = {"windows-x64": (stem + "windows-x64.zip",)}
+        page = PUBLISH.render_indexed_release_page(data, layout, stem + "candidate-manifest.json")
+        self.assertIn("### Windows", page)
+        self.assertIn(stem + "linux-riscv64-gnu.tar.zst", page)
+        self.assertNotIn(".manifest.json", page)
+        with mock.patch.object(PUBLISH, "GITHUB_RELEASE_BODY_SOFT_LIMIT", len(page)):
+            compact = PUBLISH.render_indexed_release_page(data, layout, stem + "candidate-manifest.json")
+        self.assertIn("### Quick downloads", compact)
+        self.assertNotIn("riscv64", compact)
+        self.assertIn(index, compact)
+        for omitted in names[:3]:
+            invalid = {**data, "artifacts": [item for item in data["artifacts"] if item["name"] != omitted]}
+            with self.assertRaisesRegex(RuntimeError, "missing"):
+                PUBLISH.render_indexed_release_page(invalid, layout, "candidate.json")
+        broken = page.replace("linux-riscv64-gnu.tar.zst)", "omitted.tar.zst)")
+        with mock.patch.object(PUBLISH, "release_download_guidance", return_value=broken):
+            with self.assertRaisesRegex(RuntimeError, "unverified asset links"):
+                PUBLISH.render_indexed_release_page(data, layout, "candidate.json")
 
 
 if __name__ == "__main__":

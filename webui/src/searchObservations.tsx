@@ -1,6 +1,7 @@
 import { createPortal } from "preact/compat";
 import { useEffect, useId, useRef, useState } from "preact/hooks";
 import { type CursorPage, type RestClient, type SearchObservation, type SearchResult } from "./api";
+import { TableScroll } from "./components";
 import { SearchLocalDetails } from "./searchLocalEvidence";
 import { corroboratedNameDisagreement } from "./searchNameAdvisory";
 
@@ -155,7 +156,7 @@ export function SearchObservations(props: {
     {loading && <p role="status">{isNotes ? "Loading Kad notes…" : "Loading observations…"}</p>}
     {error && <p role="alert">{error} <button class="btn" type="button" onClick={() => setRetry((value) => value + 1)}>Retry observations</button></p>}
     {page && <>
-      <table class="table table-vcenter card-table">
+      <TableScroll label={isNotes ? "Kad notes" : "Search observations"}><table class="table table-vcenter card-table">
         <thead><tr><th>Reporter</th><th>Reported name</th>
           {isNotes ? <th>Rating</th> : <><th>Sources</th><th>Complete sources</th></>}
           <th>Last seen</th></tr></thead>
@@ -187,7 +188,7 @@ export function SearchObservations(props: {
             : <><td>{row.sources ?? "Unknown"}</td><td>{row.completeSources ?? "Unknown"}</td></>}
           <td>{new Date(row.lastSeenAt * 1000).toLocaleString()}</td>
         </tr>)}</tbody>
-      </table>
+      </table></TableScroll>
       {page.data.length === 0 && <p>{isNotes ? "No Kad notes for this file claim." : "No observations."}</p>}
       <div class="form-row" aria-label="Observation pages">
         <button class="btn" type="button" disabled={!cursor || loading} onClick={() => setCursor(null)}>First observations page</button>

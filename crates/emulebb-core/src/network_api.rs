@@ -848,7 +848,9 @@ impl EmulebbCore {
             let dht = DhtNode::new(DhtConfig {
                 bind_addr: Some(network.kad_bind_addr),
                 node_id: emulebb_kad_proto::NodeId::from_bytes(*kad_node_id.as_bytes()),
-                obfuscation_enabled: network.ed2k.obfuscation_enabled,
+                // WHY: Kad UDP envelopes carry receiver proof independently of
+                // the eD2K peer obfuscation preference.
+                obfuscation_enabled: true,
                 bootstrap_min_routing_contacts: network.kad_bootstrap_min_routing_contacts.max(1),
                 max_concurrent_searches: KAD_SHARED_FILE_PUBLISH_DHT_SEARCH_CAP,
                 nodes_text: configured_bootstrap_endpoints_text,

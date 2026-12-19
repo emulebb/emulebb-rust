@@ -2,8 +2,7 @@
 //! OP_PUBLICKEY, OP_SIGNATURE). These drive the eMule SUI challenge/response on
 //! an inbound connection: send our public key + signature on demand, probe the
 //! peer for its credential, and RSA-verify the peer's returned signature,
-//! syncing the verdict onto the upload identity so credit attribution and the
-//! IS_IDBADGUY penalty follow the verification result.
+//! syncing the admitted verdict onto the upload identity.
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -15,9 +14,9 @@ use crate::ed2k_transfer::{Ed2kTransferRuntime, Ed2kUploadPeerIdentity};
 
 use super::super::super::dump::dump_ed2k_tcp_listener_meta;
 use super::super::super::identity::{
-    Ed2kPeerSecureIdentState, begin_persisted_secure_ident_probe, decode_public_key_payload,
-    decode_secident_state, decode_signature_payload, try_send_secure_ident_signature,
-    verify_peer_secure_ident_signature,
+    Ed2kPeerSecureIdentState, PeerSecureIdentVerificationOutcome,
+    begin_persisted_secure_ident_probe, decode_public_key_payload, decode_secident_state,
+    decode_signature_payload, try_send_secure_ident_signature, verify_peer_secure_ident_signature,
 };
 use super::super::super::{
     ED2K_SECURE_IDENT_KEY_AND_SIGNATURE_NEEDED, ED2K_SECURE_IDENT_SIGNATURE_NEEDED,
@@ -116,13 +115,15 @@ pub(super) async fn handle_public_key(
     Ok(())
 }
 
-/// OP_SIGNATURE: RSA-verify the peer's signature against the challenge we
-/// issued (supplying our external IP for V2 challenge-IP reconstruction),
-/// record the verdict, and sync it onto the upload identity so credit only
-/// benefits a verified peer (IS_IDENTIFIED) and a FAILED verify marks the peer
-/// IS_IDBADGUY (its upload score is zeroed, not merely denied the credit).
-/// Returns whether the frame decoded so malformed signatures cannot renew a
-/// held buddy's receive lease.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum SignatureDisposition {
+    Malformed,
+    Ignored,
+    VerdictChanged,
+}
+
+/// Verify an admitted signature and return whether it changed upload queue state.
+/// A decoded frame may still count as Buddy activity without affecting the queue.
 pub(super) async fn handle_signature(
     transport: &Ed2kTransport,
     peer_addr: SocketAddr,
@@ -131,9 +132,14 @@ pub(super) async fn handle_signature(
     peer_upload_identity: &mut Ed2kUploadPeerIdentity,
     transfer_runtime: &Ed2kTransferRuntime,
     payload: &[u8],
-) -> bool {
+) -> SignatureDisposition {
     match decode_signature_payload(payload) {
         Ok(signature) => {
+            if peer_secure_ident.challenge_for.is_none()
+                || peer_secure_ident.peer_public_key.is_none()
+            {
+                return SignatureDisposition::Ignored;
+            }
             if let Some(user_hash) = peer_upload_identity.user_hash {
                 match transfer_runtime.pinned_secure_ident_public_key(user_hash) {
                     Ok(pinned_public_key) => {
@@ -141,10 +147,7 @@ pub(super) async fn handle_signature(
                     }
                     Err(error) => {
                         debug!("failed to hydrate pinned secure-ident pubkey: {error:#}");
-                        peer_secure_ident.peer_ident_verified = false;
-                        peer_upload_identity.ident_verified = false;
-                        peer_upload_identity.ident_bad_guy = false;
-                        return true;
+                        return SignatureDisposition::Ignored;
                     }
                 }
             }
@@ -158,12 +161,15 @@ pub(super) async fn handle_signature(
                 peer_addr,
                 receiver_ip,
             );
-            if verification
-                == crate::ed2k_tcp::identity::PeerSecureIdentVerificationOutcome::Ignored
-            {
-                return true;
+            if matches!(
+                verification,
+                PeerSecureIdentVerificationOutcome::Ignored
+                    | PeerSecureIdentVerificationOutcome::AlreadyAttempted { .. }
+            ) {
+                return SignatureDisposition::Ignored;
             }
             let mut verified = verification.verified();
+            let mut key_conflict = verification == PeerSecureIdentVerificationOutcome::KeyConflict;
             if verification.newly_verified()
                 && let (Some(user_hash), Some(public_key)) = (
                     peer_upload_identity.user_hash,
@@ -175,6 +181,7 @@ pub(super) async fn handle_signature(
                         peer_secure_ident.pinned_public_key =
                             Some(bind_outcome.pinned_public_key().to_vec());
                         if !bind_outcome.accepted() {
+                            key_conflict = true;
                             verified = false;
                             peer_secure_ident.peer_ident_verified = false;
                             debug!("rejected mismatched secure-ident pubkey for pinned identity");
@@ -207,11 +214,13 @@ pub(super) async fn handle_signature(
                 },
             );
             peer_upload_identity.ident_verified = verified;
-            peer_upload_identity.ident_bad_guy = !verified;
+            // WHY: stock gives an admitted signature failure neutral credit.
+            // A conflict with a pinned identity is a separate queue verdict.
+            peer_upload_identity.ident_bad_guy = key_conflict;
             if verified && verification.newly_verified() {
                 peer_secure_ident.verified_user_hash = peer_upload_identity.user_hash;
             }
-            true
+            SignatureDisposition::VerdictChanged
         }
         Err(error) => {
             dump_ed2k_tcp_listener_meta(
@@ -220,7 +229,109 @@ pub(super) async fn handle_signature(
                 "secure_ident_signature_invalid",
                 || format!("error={error:#}"),
             );
-            false
+            SignatureDisposition::Malformed
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use tokio::net::{TcpListener, TcpStream};
+
+    use super::*;
+    use crate::ed2k_tcp::Ed2kTransportMode;
+
+    #[tokio::test]
+    async fn secure_ident_queue_distinguishes_ignored_failure_and_conflict() {
+        let root = tempfile::tempdir().unwrap();
+        let runtime = Ed2kTransferRuntime::load_or_create(root.path()).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let _peer = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (socket, addr) = listener.accept().await.unwrap();
+        let transport = Ed2kTransport::from_parts(
+            socket,
+            Default::default(),
+            None,
+            None,
+            Ed2kTransportMode::Plaintext,
+        );
+        let us = Arc::new(Ed2kSecureIdent::generate().unwrap());
+        let peer = Ed2kSecureIdent::generate().unwrap();
+        let mut upload = super::super::upload_peer_identity_from_socket(addr);
+        let user_hash = [0x49; 16];
+        upload.user_hash = Some(user_hash);
+        upload.ident_verified = true;
+        let mut state = Ed2kPeerSecureIdentState::default();
+        state.peer_ident_verified = true;
+        let mut signature = [0; 65];
+        signature[0] = 64;
+
+        assert_eq!(
+            handle_signature(
+                &transport,
+                addr,
+                &us,
+                &mut state,
+                &mut upload,
+                &runtime,
+                &signature
+            )
+            .await,
+            SignatureDisposition::Ignored
+        );
+        assert!(upload.ident_verified && !upload.ident_bad_guy);
+        assert!(!state.peer_signature_received);
+
+        state.challenge_for = Some(1);
+        state.peer_public_key = Some(peer.public_key_der().to_vec());
+        assert_eq!(
+            handle_signature(
+                &transport,
+                addr,
+                &us,
+                &mut state,
+                &mut upload,
+                &runtime,
+                &signature
+            )
+            .await,
+            SignatureDisposition::VerdictChanged
+        );
+        assert!(!upload.ident_verified && !upload.ident_bad_guy);
+
+        runtime
+            .bind_verified_secure_ident(user_hash, us.public_key_der())
+            .unwrap();
+        state.challenge_for = Some(2);
+        assert_eq!(
+            handle_signature(
+                &transport,
+                addr,
+                &us,
+                &mut state,
+                &mut upload,
+                &runtime,
+                &signature
+            )
+            .await,
+            SignatureDisposition::VerdictChanged
+        );
+        assert!(!upload.ident_verified && upload.ident_bad_guy);
+        assert_eq!(
+            handle_signature(
+                &transport,
+                addr,
+                &us,
+                &mut state,
+                &mut upload,
+                &runtime,
+                &signature
+            )
+            .await,
+            SignatureDisposition::Ignored
+        );
+        assert!(upload.ident_bad_guy);
     }
 }

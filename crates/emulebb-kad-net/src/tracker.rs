@@ -10,12 +10,13 @@ use std::time::{Duration, Instant};
 /// window's worth of) millisecond-tokens; idle time refills tokens 1:1, and each
 /// request spends `window / max_packets` tokens (i.e. `MIN2MS(1) / N` for the
 /// oracle's N-per-minute budgets). A request whose post-spend balance is negative
-/// is dropped; a balance below `-3 * cap` (oracle `MIN2MS(-3)`) is a massive
-/// flood that also bans the source IP. Only request families are throttled here;
+/// is dropped. Only traffic with receiver-key proof spends the separate
+/// punitive budget, whose balance below `-3 * cap` results in a ban.
+/// Only request families are throttled here;
 /// reply validation is handled by [`OutboundRequestTracker`].
 pub struct PacketTracker {
     /// Per-(IP, bucket) token-bucket state.
-    buckets: HashMap<PacketTrackerKey, TokenBucketState>,
+    buckets: HashMap<PacketTrackerKey, PacketBucketState>,
     limits: HashMap<PacketTrackerBucket, PacketTrackerLimit>,
     default_limit: PacketTrackerLimit,
     /// IPs banned after a massive request flood (oracle
@@ -38,6 +39,25 @@ struct TokenBucketState {
     tokens: i64,
     /// When this bucket was last charged (oracle `m_dwLatest`).
     last_tick: Instant,
+}
+
+impl TokenBucketState {
+    fn spend(&mut self, now: Instant, cap: i64, cost: i64) -> i64 {
+        let elapsed_ms =
+            i64::try_from(now.duration_since(self.last_tick).as_millis()).unwrap_or(i64::MAX);
+        self.tokens = self
+            .tokens
+            .saturating_add(elapsed_ms)
+            .min(cap)
+            .saturating_sub(cost);
+        self.last_tick = now;
+        self.tokens
+    }
+}
+
+struct PacketBucketState {
+    quota: TokenBucketState,
+    attributed: TokenBucketState,
 }
 
 /// Flood-tracking key for one inbound packet family.
@@ -254,23 +274,33 @@ impl PacketTracker {
     /// Record an incoming packet from this IP against its token bucket and return
     /// the oracle-shaped decision. Mirrors `InTrackListIsAllowedPacket`: refill by
     /// elapsed time (capped at the bucket cap), spend the per-packet cost, then
-    /// drop on a negative balance (massive-drop + ban below `-3 * cap`).
+    /// drop on a negative balance. Use this path when no receiver proof is available.
     pub fn record_and_check(&mut self, key: PacketTrackerKey) -> PacketTrackerDecision {
-        self.record_and_check_at(key, Instant::now())
+        self.record_with_attribution(key, false)
     }
 
-    /// [`record_and_check`](Self::record_and_check) with an explicit `now`, so
+    /// Charge the quota and, when proven by the receiver key, the ban budget.
+    pub fn record_with_attribution(
+        &mut self,
+        key: PacketTrackerKey,
+        receiver_key_valid: bool,
+    ) -> PacketTrackerDecision {
+        self.record_with_attribution_at(key, Instant::now(), receiver_key_valid)
+    }
+
+    /// [`record_with_attribution`](Self::record_with_attribution) with an explicit `now`, so
     /// token-refill behavior can be exercised deterministically in tests without
     /// wall-clock sleeps (which flake under CI scheduling jitter).
-    fn record_and_check_at(
+    fn record_with_attribution_at(
         &mut self,
         key: PacketTrackerKey,
         now: Instant,
+        receiver_key_valid: bool,
     ) -> PacketTrackerDecision {
         let limit = self.limit_for_bucket(key.bucket);
         let cap = bucket_cap_ms(limit);
         let cost = per_packet_token_cost_ms(limit);
-        let massive_floor = -3 * cap;
+        let massive_floor = cap.saturating_mul(-3);
 
         if let Some(&until) = self.banned_until.get(&key.ip) {
             if now < until {
@@ -298,24 +328,21 @@ impl PacketTracker {
             };
         }
 
-        let state = self.buckets.entry(key).or_insert(TokenBucketState {
+        let full = TokenBucketState {
             tokens: cap,
             last_tick: now,
+        };
+        let state = self.buckets.entry(key).or_insert(PacketBucketState {
+            quota: full,
+            attributed: full,
         });
 
-        // WHY: equal timestamps do not identify a new bucket. Every packet must
-        // spend tokens, including bursts within one clock tick. A fresh bucket
-        // starts full, so its first charge still leaves the oracle's cap - cost.
-        let elapsed_ms =
-            i64::try_from(now.duration_since(state.last_tick).as_millis()).unwrap_or(i64::MAX);
-        state.tokens = (state.tokens.saturating_add(elapsed_ms)).min(cap);
-        state.tokens = state.tokens.saturating_sub(cost);
-        state.last_tick = now;
-        let tokens = state.tokens;
-
-        // Oracle: a negative balance drops; far below the limit is a massive
-        // flood that also bans the IP (handled by the caller via MassiveDrop).
-        let action = if tokens < massive_floor {
+        // WHY: unverified packets can exhaust the rate limit. They must not
+        // prime a ban or routing expiry for the next verified packet.
+        let tokens = state.quota.spend(now, cap, cost);
+        state.quota.tokens = tokens.max(massive_floor);
+        let massive = receiver_key_valid && state.attributed.spend(now, cap, cost) < massive_floor;
+        let action = if massive {
             // Replace the triggering bucket with its ban even at capacity.
             self.buckets.remove(&key);
             self.banned_until.insert(key.ip, now + MASSIVE_FLOOD_BAN);
@@ -332,7 +359,7 @@ impl PacketTracker {
             // diagnostics. `observed_packets`/`max_packets` are retained for the
             // dump schema: report the remaining whole-packet allowance and the
             // per-window budget.
-            observed_packets: max_u32(0, (cap - tokens) / cost.max(1)),
+            observed_packets: max_u32(0, cap.saturating_sub(tokens) / cost.max(1)),
             max_packets: limit.max_packets,
             window: limit.window,
         }
@@ -353,7 +380,7 @@ impl PacketTracker {
             let cap = bucket_cap_ms(limit);
             // Idle for >= one full refill window since last charge: the bucket
             // would be back at its cap, so it holds no state worth keeping.
-            now.duration_since(state.last_tick) < Duration::from_millis(cap.max(0) as u64)
+            now.duration_since(state.quota.last_tick) < Duration::from_millis(cap.max(0) as u64)
         });
         // Drop expired flood bans.
         self.banned_until.retain(|_, until| now < *until);
@@ -393,6 +420,17 @@ pub use outbound::OutboundRequestTracker;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Existing threshold fixtures exercise traffic whose source is verified.
+    impl PacketTracker {
+        fn record_and_check_at(
+            &mut self,
+            key: PacketTrackerKey,
+            now: Instant,
+        ) -> PacketTrackerDecision {
+            self.record_with_attribution_at(key, now, true)
+        }
+    }
 
     fn parse_ip(s: &str) -> IpAddr {
         s.parse().unwrap()
@@ -613,18 +651,18 @@ mod tests {
         let publish_key = key("1.2.3.4", PacketTrackerBucket::PublishKeyReq);
 
         for _ in 0..4 {
-            let decision = tracker.record_and_check(publish_key);
+            let decision = tracker.record_with_attribution(publish_key, true);
             assert_eq!(decision.action, PacketTrackerAction::Allow);
         }
 
-        let ordinary_drop = tracker.record_and_check(publish_key);
+        let ordinary_drop = tracker.record_with_attribution(publish_key, true);
         assert_eq!(ordinary_drop.action, PacketTrackerAction::Drop);
 
         for _ in 0..11 {
-            let _ = tracker.record_and_check(publish_key);
+            let _ = tracker.record_with_attribution(publish_key, true);
         }
 
-        let massive_drop = tracker.record_and_check(publish_key);
+        let massive_drop = tracker.record_with_attribution(publish_key, true);
         assert_eq!(massive_drop.action, PacketTrackerAction::MassiveDrop);
     }
 
@@ -731,20 +769,20 @@ mod tests {
         let addr = key("8.8.8.8", PacketTrackerBucket::CallbackReq);
         // Packet 1: starts at cap-cost = 0 -> Allow.
         assert_eq!(
-            tracker.record_and_check(addr).action,
+            tracker.record_with_attribution(addr, true).action,
             PacketTrackerAction::Allow
         );
         // Packets 2..=4: tokens go -60000, -120000, -180000. -180000 is NOT
         // strictly below -180000, so still an ordinary drop.
         for _ in 0..3 {
             assert_eq!(
-                tracker.record_and_check(addr).action,
+                tracker.record_with_attribution(addr, true).action,
                 PacketTrackerAction::Drop
             );
         }
         // Packet 5: tokens -240000 < -180000 -> massive flood, ban the IP.
         assert_eq!(
-            tracker.record_and_check(addr).action,
+            tracker.record_with_attribution(addr, true).action,
             PacketTrackerAction::MassiveDrop
         );
         // The IP is now flood-banned (oracle AddBannedClient), so further

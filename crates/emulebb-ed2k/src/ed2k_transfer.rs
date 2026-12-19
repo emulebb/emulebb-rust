@@ -386,6 +386,9 @@ pub struct Ed2kTransferRuntime {
     /// no assignment can be resolved against one category snapshot and commit
     /// against another.
     category_assignment_gate: Arc<RwLock<()>>,
+    /// Orders download selection's durable generation handoff against the root
+    /// transaction that would invalidate its required catalog projection.
+    category_root_selection: Arc<RwLock<()>>,
     category_root_epoch: Arc<AtomicU64>,
     category_root_dirty: Arc<AtomicBool>,
     share_publication_failed: Arc<AtomicBool>,
@@ -991,6 +994,7 @@ impl Ed2kTransferRuntime {
             content_locks: Arc::new(StdMutex::new(HashMap::new())),
             job_storage: Arc::new(StdMutex::new(HashMap::new())),
             category_assignment_gate: Arc::new(RwLock::new(())),
+            category_root_selection: Arc::new(RwLock::new(())),
             category_root_epoch,
             category_root_dirty,
             share_publication_failed,

@@ -42,11 +42,11 @@ describe("components", () => {
     Object.defineProperty(scroll, "scrollWidth", { configurable: true, value: 200 });
     fireEvent(window, new Event("resize"));
     await waitFor(() => expect(screen.getByRole("region", { name: "Sample table" })).toHaveAttribute("tabindex", "0"));
-    expect(screen.getByText("Swipe horizontally for more columns")).not.toHaveAttribute("hidden");
+    expect(screen.getByText("Scroll horizontally for more columns")).not.toHaveAttribute("hidden");
     Object.defineProperty(scroll, "scrollWidth", { configurable: true, value: 90 });
     fireEvent(window, new Event("resize"));
     await waitFor(() => expect(scroll).not.toHaveAttribute("tabindex"));
-    expect(screen.getByText("Swipe horizontally for more columns")).toHaveAttribute("hidden");
+    expect(screen.getByText("Scroll horizontally for more columns")).toHaveAttribute("hidden");
   });
   it("marks connected-style statuses as good", () => {
     render(<StatusPill value="Connected" />);

@@ -2037,7 +2037,7 @@ fn reclaim_unowned_transfer_path(
     ) {
         Ok(_) => Ok(()),
         Err(rusqlite::Error::SqliteFailure(error, _))
-            if error.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_FOREIGNKEY =>
+            if error.extended_code.get() == rusqlite::ffi::SQLITE_CONSTRAINT_FOREIGNKEY =>
         {
             Ok(())
         }

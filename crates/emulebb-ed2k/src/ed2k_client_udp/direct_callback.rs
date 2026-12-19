@@ -12,6 +12,7 @@ use emulebb_kad_dht::DhtNode;
 use tokio_util::sync::CancellationToken;
 use tracing::trace;
 
+use crate::ed2k_tcp::{EMULE_CRYPT_REQUIRES, should_obfuscate_client_udp};
 use crate::reachability::{ExternalReachability, ReachabilityRuntimeAuthority};
 
 use super::transport::{ClientUdpSendRole, send_client_udp_datagram};
@@ -30,8 +31,17 @@ pub struct DirectCallbackArgs {
     pub connect_options: u8,
     /// The source's user hash — obfuscation key material.
     pub dest_user_hash: Option<[u8; 16]>,
-    /// Whether to obfuscate toward the source (`ShouldReceiveCryptUDPPackets`).
-    pub obfuscate: bool,
+    /// Crypt policy for this callback route.
+    pub obfuscation: DirectCallbackObfuscation,
+}
+
+/// How the callback route knows the remote peer's obfuscation preference.
+#[derive(Debug, Clone, Copy)]
+pub enum DirectCallbackObfuscation {
+    /// Negotiate with the peer's advertised connect flags.
+    Negotiated(u8),
+    /// Retain the decision already made for an established upload waiter.
+    Preselected(bool),
 }
 
 /// Whether the client-UDP transport proved that a direct callback did or did
@@ -78,14 +88,28 @@ impl DirectCallbackSender {
             });
         }
         let public_ip = self.reachability.get();
-        if args.obfuscate && public_ip.is_none() {
+        let (requested, required) = match args.obfuscation {
+            DirectCallbackObfuscation::Negotiated(peer_options) => (
+                should_obfuscate_client_udp(args.connect_options, peer_options),
+                (args.connect_options | peer_options) & EMULE_CRYPT_REQUIRES != 0,
+            ),
+            DirectCallbackObfuscation::Preselected(obfuscate) => (obfuscate, obfuscate),
+        };
+        let obfuscate = requested
+            && public_ip.is_some()
+            && args.dest_user_hash.is_some_and(|hash| hash != [0; 16]);
+        if required && !obfuscate {
             return Ok(DirectCallbackDispatchOutcome::NotSent {
-                reason: "direct callback obfuscation requires our public IP".to_string(),
+                reason: "direct callback requires usable UDP obfuscation".to_string(),
             });
         }
 
-        let send =
-            send_direct_callback_req(&self.dht, public_ip.map_or([0; 4], |ip| ip.octets()), args);
+        let send = send_direct_callback_req(
+            &self.dht,
+            public_ip.map_or([0; 4], |ip| ip.octets()),
+            args,
+            obfuscate,
+        );
         tokio::pin!(send);
         tokio::select! {
             biased;
@@ -104,15 +128,16 @@ impl DirectCallbackSender {
 /// are a downloader asking a firewalled type-6 source to connect back). Mirrors
 /// the oracle `CCS_DIRECTCALLBACK` send: our TCP port + userhash + connect
 /// options, obfuscated toward the source when its crypt key is known.
-pub(super) async fn send_direct_callback_req(
+async fn send_direct_callback_req(
     dht: &DhtNode,
     our_public_ip: [u8; 4],
     args: DirectCallbackArgs,
+    obfuscate: bool,
 ) -> DirectCallbackDispatchOutcome {
     let target = super::outbound::OutboundReaskTarget {
         dest_user_hash: args.dest_user_hash.unwrap_or([0u8; 16]),
         our_public_ip,
-        obfuscate: args.obfuscate && args.dest_user_hash.is_some(),
+        obfuscate,
     };
     let datagram = super::outbound::build_direct_callback_req_datagram(
         args.our_tcp_port,
@@ -155,14 +180,14 @@ mod tests {
 
     use super::*;
 
-    fn args(dest: SocketAddr, obfuscate: bool) -> DirectCallbackArgs {
+    fn args(dest: SocketAddr, peer_options: u8) -> DirectCallbackArgs {
         DirectCallbackArgs {
             dest,
             our_tcp_port: 4662,
             our_user_hash: [0x11; 16],
             connect_options: 0x03,
             dest_user_hash: Some([0x22; 16]),
-            obfuscate,
+            obfuscation: DirectCallbackObfuscation::Negotiated(peer_options),
         }
     }
 
@@ -187,7 +212,7 @@ mod tests {
         assert_eq!(
             sender
                 .dispatch(
-                    args(dest, false),
+                    args(dest, 0x03),
                     Instant::now() + Duration::from_secs(5),
                     &CancellationToken::new(),
                 )
@@ -216,13 +241,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn sender_fails_closed_when_obfuscation_public_ip_is_unknown() {
+    async fn sender_fails_closed_when_required_obfuscation_public_ip_is_unknown() {
         let receiver = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
         let sender = sender(ReachabilityRuntimeAuthority::new().reader()).await;
 
         let outcome = sender
             .dispatch(
-                args(receiver.local_addr().unwrap(), true),
+                args(receiver.local_addr().unwrap(), 0x07),
                 Instant::now() + Duration::from_secs(5),
                 &CancellationToken::new(),
             )
@@ -231,8 +256,58 @@ mod tests {
         assert!(matches!(
             outcome,
             DirectCallbackDispatchOutcome::NotSent { reason }
-                if reason.contains("requires our public IP")
+                if reason.contains("requires usable UDP obfuscation")
         ));
+        assert!(receiver.try_recv_from(&mut [0; 64]).is_err());
+    }
+
+    #[tokio::test]
+    async fn direct_callback_sender_respects_both_peers_crypt_preferences() {
+        use super::super::dispatch::{InboundReaskMessage, parse_inbound_reask_datagram};
+        use crate::ed2k_wire::OP_EMULEPROT;
+
+        let receiver = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let dest = receiver.local_addr().unwrap();
+        let authority = ReachabilityRuntimeAuthority::new();
+        let lease = authority.begin_runtime();
+        let public_ip = Ipv4Addr::new(192, 0, 2, 31);
+        lease.writer().set_fallback_public_ip(public_ip);
+        let sender = sender(authority.reader()).await;
+        let cancel = CancellationToken::new();
+
+        for (local, peer, encrypted) in [
+            (0, 0x03, false),
+            (0x01, 0x01, false),
+            (0x03, 0x01, true),
+            (0x01, 0x07, true),
+        ] {
+            let mut request = args(dest, peer);
+            request.connect_options = local;
+            assert_eq!(
+                sender
+                    .dispatch(request, Instant::now() + Duration::from_secs(5), &cancel)
+                    .await
+                    .unwrap(),
+                DirectCallbackDispatchOutcome::Sent
+            );
+            let mut received = [0; 64];
+            let (length, _) =
+                tokio::time::timeout(Duration::from_secs(5), receiver.recv_from(&mut received))
+                    .await
+                    .unwrap()
+                    .unwrap();
+            assert_eq!(received[0] != OP_EMULEPROT, encrypted);
+            let parsed = parse_inbound_reask_datagram(
+                &received[..length],
+                public_ip.octets(),
+                &[0x22; 16],
+                4,
+            );
+            assert!(matches!(
+                parsed,
+                Some(InboundReaskMessage::DirectCallbackReq(req)) if req.tcp_port == 4662
+            ));
+        }
     }
 
     #[tokio::test]
@@ -243,7 +318,7 @@ mod tests {
         assert!(matches!(
             sender
                 .dispatch(
-                    args(SocketAddr::from((Ipv4Addr::LOCALHOST, 9)), false),
+                    args(SocketAddr::from((Ipv4Addr::LOCALHOST, 9)), 0),
                     Instant::now() + Duration::from_secs(5),
                     &cancel,
                 )
@@ -256,7 +331,7 @@ mod tests {
         assert!(matches!(
             sender
                 .dispatch(
-                    args(SocketAddr::from((Ipv4Addr::LOCALHOST, 9)), false),
+                    args(SocketAddr::from((Ipv4Addr::LOCALHOST, 9)), 0),
                     Instant::now()
                         .checked_sub(Duration::from_secs(1))
                         .expect("representable past instant"),

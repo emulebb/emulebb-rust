@@ -41,7 +41,7 @@ fn specific_expired_loopback_and_non_ipv4_routes_are_not_defaults() {
     let mut expired = route(1, 0);
     expired.ValidLifetime = 0;
     let mut loopback = route(2, 0);
-    loopback.Loopback = true;
+    loopback.Loopback = u8::MAX;
     let mut ipv6 = route(3, 0);
     ipv6.DestinationPrefix.Prefix = SOCKADDR_INET {
         si_family: AF_INET6,

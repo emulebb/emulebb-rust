@@ -11,6 +11,9 @@ ROOT = Path(__file__).resolve().parents[2]
 SPEC = importlib.util.spec_from_file_location("quality_parity", ROOT / "tools/rust_quality_gate.py")
 QUALITY = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(QUALITY)
+LOCK_SPEC = importlib.util.spec_from_file_location("branch_lock_scope", ROOT / "tools/branch_cargo_lock_scope.py")
+LOCK_SCOPE = importlib.util.module_from_spec(LOCK_SPEC)
+LOCK_SPEC.loader.exec_module(LOCK_SCOPE)
 
 
 class CiParityTests(unittest.TestCase):
@@ -57,6 +60,9 @@ class CiParityTests(unittest.TestCase):
         package = next(step for step in musl["steps"]
                        if "package-emulebb-rust-linux-ci" in step.get("run", ""))
         self.assertIn("--test-scope full --smoke", package["run"])
+        self.assertIn("--use-ci-image-mirrors", package["run"])
+        self.assertNotIn("permissions", musl)
+        self.assertFalse(any(step.get("uses", "").startswith("docker/login-action@") for step in musl["steps"]))
         self.assertIn('mkdir -p "$CARGO_TARGET_DIR"', package["run"])
         self.assertLess(package["run"].index('mkdir -p "$CARGO_TARGET_DIR"'),
                         package["run"].index("python -B -m emule_workspace"))
@@ -152,3 +158,238 @@ class CiParityTests(unittest.TestCase):
     def test_branch_workflow_dispatches_the_shared_light_gate(self):
         jobs = yaml.safe_load((ROOT / ".github/workflows/branch-check.yml").read_text(encoding="utf-8"))["jobs"]
         self.assertTrue(any(step.get("run") == "python tools/rust_quality_gate.py branch-ci" for step in jobs["check"]["steps"]))
+
+    def test_branch_lock_checks_run_before_other_toolchain_setup(self):
+        steps = yaml.safe_load((ROOT / ".github/workflows/branch-check.yml").read_text(encoding="utf-8"))["jobs"]["check"]["steps"]
+        scope = next(i for i, step in enumerate(steps) if step.get("id") == "cargo-locks")
+        rust = next(i for i, step in enumerate(steps) if step.get("uses", "").startswith("dtolnay/rust-toolchain@"))
+        other_tools = next(i for i, step in enumerate(steps) if step.get("uses", "").startswith("actions/setup-go@"))
+        commands = (
+            ("workspace", "cargo metadata --locked --format-version 1 --filter-platform x86_64-unknown-linux-gnu > /dev/null"),
+            ("fuzz", "cargo metadata --manifest-path fuzz/Cargo.toml --locked --format-version 1 --filter-platform x86_64-unknown-linux-gnu > /dev/null"),
+        )
+        self.assertLess(scope, rust)
+        self.assertEqual(steps[scope]["env"]["BEFORE_SHA"], "${{ github.event.before }}")
+        for key, command in commands:
+            with self.subTest(key=key):
+                index = next(i for i, step in enumerate(steps) if step.get("run") == command)
+                self.assertLess(rust, index)
+                self.assertLess(index, other_tools)
+                self.assertEqual(steps[index]["if"], f"steps.cargo-locks.outputs.{key} == 'true'")
+                self.assertNotIn("continue-on-error", steps[index])
+
+    def test_branch_lock_scope_checks_both_workspaces_for_shared_manifest_changes(self):
+        cases = (
+            (["README.md", "crates/emulebb-daemon/src/main.rs"], (False, False)),
+            (["Cargo.lock"], (True, False)),
+            (["fuzz/Cargo.lock"], (False, True)),
+            (["fuzz/Cargo.toml"], (False, True)),
+            (["Cargo.toml", "fuzz/Cargo.lock"], (True, True)),
+            (["crates/emulebb-ed2k/Cargo.toml"], (True, True)),
+            ([".cargo/config.toml"], (True, True)),
+            (["rust-toolchain.toml"], (True, True)),
+        )
+        for changes, expected in cases:
+            with self.subTest(changes=changes):
+                self.assertEqual(LOCK_SCOPE.lock_scope(changes), expected)
+
+    def test_fuzz_compile_selects_only_an_existing_regular_lockfile_modified_in_the_complete_push(self):
+        def record(path, status="M", old_mode="100644", new_mode="100644"):
+            return f":{old_mode} {new_mode} {'a' * 40} {'b' * 40} {status}\0{path}\0".encode()
+
+        lock = record("fuzz/Cargo.lock")
+        cases = (
+            (lock, True),
+            (lock + record("Cargo.toml"), False),
+            (lock + record("README.md"), False),
+            (record("fuzz/Cargo.lock", "A", old_mode="000000"), False),
+            (record("fuzz/Cargo.lock", "D", new_mode="000000"), False),
+            (record("fuzz/Cargo.lock", "T", new_mode="120000"), False),
+            (record("fuzz/Cargo.lock", new_mode="100755"), False),
+            (record("fuzz/other.lock"), False),
+            (b"", False),
+            (lock[:-1], False),
+            (None, False),
+        )
+        for raw, expected in cases:
+            with self.subTest(raw=raw):
+                changes = None if raw is None else LOCK_SCOPE.parse_push_diff(raw)
+                self.assertEqual(LOCK_SCOPE.is_fuzz_lock_only(changes), expected)
+
+    def test_branch_push_invokes_only_the_reusable_compile_for_its_exact_fuzz_selection(self):
+        workflow = yaml.safe_load((ROOT / ".github/workflows/branch-check.yml").read_text(encoding="utf-8"))
+        self.assertEqual(workflow[True], {"push": {"branches": ["feature/**", "fix/**", "chore/**"]}})
+        check, compile_ = (workflow["jobs"][name] for name in ("check", "fuzz-compile"))
+        self.assertEqual(check["outputs"]["fuzz_lock_only"], "${{ steps.cargo-locks.outputs.fuzz_lock_only }}")
+        self.assertEqual(compile_["needs"], "check")
+        self.assertEqual(compile_["if"], "${{ !github.event.deleted && needs.check.outputs.fuzz_lock_only == 'true' }}")
+        self.assertEqual(compile_["uses"], "./.github/workflows/fuzz.yml")
+        self.assertEqual(compile_["with"], {"compile_only": True})
+
+    def test_optional_android_dispatch_keeps_full_results_separate(self):
+        workflow = yaml.safe_load((ROOT / ".github/workflows/optional-platforms.yml").read_text(encoding="utf-8"))
+        dispatch = workflow[True]["workflow_dispatch"]["inputs"]
+        self.assertEqual(dispatch["lane"]["options"], ["full", "android", "macos-shutdown"])
+        self.assertEqual(dispatch["lane"]["default"], "full")
+        jobs = workflow["jobs"]
+        android_only = "github.event_name == 'workflow_dispatch' && inputs.lane == 'android'"
+        self.assertIn(f"!({android_only})", jobs["build-macos"]["if"])
+        self.assertNotIn("inputs.lane", jobs["build-android"]["if"])
+        report = jobs["optional-platform-ci"]
+        self.assertIn("Ad-hoc Android CI", report["name"])
+        self.assertIn(android_only, report["steps"][0]["env"]["ANDROID_ONLY"])
+        self.assertIn('test "$MACOS_RESULT" = skipped', report["steps"][0]["run"])
+
+    def test_macos_shutdown_dispatch_is_exact_and_has_no_other_platform_jobs(self):
+        workflow = yaml.safe_load((ROOT / ".github/workflows/optional-platforms.yml").read_text(encoding="utf-8"))
+        jobs = workflow["jobs"]
+        lane = "github.event_name == 'workflow_dispatch' && inputs.lane == 'macos-shutdown'"
+        shutdown = jobs["macos-shutdown"]
+        self.assertIn(lane, shutdown["if"])
+        self.assertEqual(shutdown["runs-on"], "macos-15")
+        self.assertNotIn("strategy", shutdown)
+        self.assertNotIn("needs", shutdown)
+        for name in ("change-scope", "single-active-pr", "optional-platform-ci"):
+            self.assertIn(f"!({lane})", jobs[name]["if"])
+        for pin in ("SHUTDOWN_HARNESS_REF", "SHUTDOWN_TOOLING_REF"):
+            self.assertRegex(shutdown["env"][pin], r"^[a-f0-9]{40}$")
+        self.assertRegex(shutdown["env"]["SHUTDOWN_CONTRACT_SHA256"], r"^[a-f0-9]{64}$")
+        script = "\n".join(step.get("run", "") for step in shutdown["steps"])
+        self.assertIn('test "$EXPECTED_SOURCE_SHA" = "$GITHUB_SHA"', script)
+        self.assertIn("cargo build --locked -p emulebb-daemon --bin emulebb-rust", script)
+        self.assertIn('["SIGTERM", "SIGINT"]', script)
+        self.assertEqual(shutdown["steps"][-1]["with"]["path"], "${{ runner.temp }}/emulebb-shutdown/runtime/result.json")
+
+    def test_persistence_harness_override_is_direct_dispatch_only(self):
+        workflow = yaml.safe_load((ROOT / ".github/workflows/persistence-qualification.yml").read_text(encoding="utf-8"))
+        self.assertIn("harness_sha", workflow[True]["workflow_dispatch"]["inputs"])
+        self.assertNotIn("harness_sha", workflow[True]["workflow_call"]["inputs"])
+        package = workflow["jobs"]["package"]
+        self.assertEqual(package["outputs"]["harness_sha"], "${{ steps.source.outputs.harness_sha }}")
+        self.assertEqual(package["steps"][0]["env"]["PROPOSED_HARNESS_SHA"],
+                         "${{ github.event_name == 'workflow_dispatch' && inputs.harness_sha || '' }}")
+        self.assertIn('[[ "$selected_harness" =~ ^[0-9a-f]{40}$ ]]', package["steps"][0]["run"])
+        guard = package["steps"][0]["run"]
+        self.assertIn('test "$GITHUB_REF" != "refs/heads/$DEFAULT_BRANCH"', guard)
+        self.assertIn('compare/$selected_harness...$harness_head?per_page=1', guard)
+        self.assertIn('test "$ancestor" = "$selected_harness"', guard)
+        producer_steps = {step["name"]: step for step in package["steps"]}
+        self.assertEqual(producer_steps["Checkout selected Harness before building"]["with"]["ref"],
+                         "${{ env.HARNESS_REF }}")
+        producer_override = producer_steps["Checkout admitted topic Harness before building"]
+        self.assertEqual(producer_override["env"]["EXPECTED_HARNESS_SHA"], "${{ steps.source.outputs.harness_sha }}")
+        self.assertNotIn("uses", producer_override)
+        self.assertIn('git merge-base --is-ancestor "$EXPECTED_HARNESS_SHA" FETCH_HEAD', producer_override["run"])
+        self.assertIn("github.ref != format('refs/heads/{0}', github.event.repository.default_branch)",
+                      producer_override["if"])
+        campaign = workflow["jobs"]["campaign"]
+        checkout = next(step for step in campaign["steps"] if step["name"] == "Checkout pinned Harness")
+        self.assertEqual(checkout["with"]["ref"], "${{ env.HARNESS_REF }}")
+        campaign_override = next(step for step in campaign["steps"] if step["name"] == "Checkout admitted topic Harness")
+        self.assertEqual(campaign_override["env"]["EXPECTED_HARNESS_SHA"], "${{ needs.package.outputs.harness_sha }}")
+        self.assertEqual(campaign_override["run"], producer_override["run"])
+        self.assertIn("github.ref != format('refs/heads/{0}', github.event.repository.default_branch)",
+                      campaign_override["if"])
+
+    def test_persistence_campaign_uses_hosted_runtime_ceiling_and_retains_evidence(self):
+        workflow = yaml.safe_load((ROOT / ".github/workflows/persistence-qualification.yml").read_text(encoding="utf-8"))
+        self.assertNotIn("timeout-minutes", workflow["jobs"]["package"])
+        campaign = workflow["jobs"]["campaign"]
+        self.assertNotIn("timeout-minutes", campaign)
+        self.assertFalse(campaign["strategy"]["fail-fast"])
+        run = next(step for step in campaign["steps"] if step["name"] == "Check the measured envelope and exercise the library")
+        self.assertNotIn("timeout-minutes", run)
+        upload = next(step for step in campaign["steps"] if step["name"] == "Retain campaign evidence")
+        self.assertEqual(upload["if"], "always()")
+        for name in ("hosted-disk-admission.json", "image.log", "initialize.log", "runtime-inputs.log"):
+            self.assertIn(f"/reports/linux-containers/library/**/{name}", upload["with"]["path"])
+
+    def test_persistence_adaptive_only_is_an_explicit_direct_dispatch(self):
+        workflow = yaml.safe_load((ROOT / ".github/workflows/persistence-qualification.yml").read_text(encoding="utf-8"))
+        dispatch = workflow[True]["workflow_dispatch"]["inputs"]
+        self.assertEqual(dispatch["adaptive_only"]["type"], "boolean")
+        self.assertFalse(dispatch["adaptive_only"]["default"])
+        self.assertNotIn("adaptive_only", workflow[True]["workflow_call"]["inputs"])
+        campaign = workflow["jobs"]["campaign"]
+        self.assertEqual(
+            campaign["strategy"]["matrix"]["policy"],
+            "${{ fromJSON(github.event_name == 'workflow_dispatch' && inputs.adaptive_only"
+            " && '[\"adaptive\"]' || '[\"fixed\",\"adaptive\"]') }}",
+        )
+
+    def test_persistence_can_share_one_producer_across_both_capacities(self):
+        workflow = yaml.safe_load((ROOT / ".github/workflows/persistence-qualification.yml").read_text(encoding="utf-8"))
+        sizes = workflow[True]["workflow_dispatch"]["inputs"]["library_files"]
+        self.assertEqual(sizes["options"], ["50000", "100000", "both", "arm64-256"])
+        self.assertEqual(sizes["default"], "50000")
+        producer = workflow["jobs"]["package"]
+        self.assertNotIn("strategy", producer)
+        self.assertIn('"$LIBRARY_FILES" = both', producer["steps"][0]["run"])
+        campaign = workflow["jobs"]["campaign"]
+        self.assertEqual(campaign["needs"], "package")
+        self.assertEqual(campaign["env"]["LIBRARY_FILES"], "${{ matrix.library_files }}")
+        self.assertEqual(
+            campaign["strategy"]["matrix"]["library_files"],
+            "${{ fromJSON(inputs.library_files == 'both' && '[\"50000\",\"100000\"]'"
+            " || inputs.library_files == '100000' && '[\"100000\"]' || '[\"50000\"]') }}",
+        )
+
+    def test_arm64_regression_runs_on_the_native_package_worker(self):
+        workflow = yaml.safe_load((ROOT / ".github/workflows/persistence-qualification.yml").read_text(encoding="utf-8"))
+        package = workflow["jobs"]["package"]
+        self.assertIn("'arm64-256' && 'ubuntu-24.04-arm'", package["runs-on"])
+        self.assertIn('test "$RUNNER_ARCH" = ARM64', package["steps"][0]["run"])
+        self.assertIn('test "$GITHUB_EVENT_NAME" = workflow_dispatch', package["steps"][0]["run"])
+        steps = {step["name"]: step for step in package["steps"]}
+        build = steps["Build exact GNU ARM64 package for regression"]
+        self.assertEqual(build["env"]["RELEASE_CHANNEL"], "development")
+        self.assertIn('--libc gnu --architecture arm64 --release-version "$version"', build["run"])
+        self.assertIn('sbom="${archive%.tar.zst}.sbom.spdx.json"', build["run"])
+        run = steps["Measure the native ARM64 256 MiB workload and low-disk recovery"]
+        self.assertIn("!inputs.package_only", run["if"])
+        self.assertIn('--archive "$ARM64_ARCHIVE" --resource-profile regression-256', run["run"])
+        self.assertIn("inputs.library_files != 'arm64-256'", workflow["jobs"]["campaign"]["if"])
+
+    def test_fuzz_source_override_only_qualifies_the_exact_compile_input(self):
+        workflow = yaml.safe_load((ROOT / ".github/workflows/fuzz.yml").read_text(encoding="utf-8"))
+        self.assertEqual(workflow[True]["workflow_dispatch"]["inputs"]["source_sha"]["type"], "string")
+        self.assertEqual(workflow[True]["workflow_call"]["inputs"]["compile_only"], {"type": "boolean", "required": True})
+        self.assertIn("schedule", workflow[True])
+        steps = {step["name"]: step for step in workflow["jobs"]["parser-fuzz"]["steps"]}
+        guard = steps["Admit exact Rust source"]["run"]
+        push_guard = guard.split("push)", 1)[1].split(";;", 1)[0]
+        self.assertIn('test "$GITHUB_WORKFLOW_REF" = "$GITHUB_REPOSITORY/.github/workflows/branch-check.yml@$GITHUB_REF"', push_guard)
+        self.assertIn('test "$COMPILE_ONLY" = true', push_guard)
+        self.assertIn('test -z "$SOURCE_SHA"', push_guard)
+        self.assertIn('test "$GITHUB_EVENT_NAME" = workflow_dispatch', guard)
+        self.assertIn('test "$COMPILE_ONLY" = true', guard)
+        self.assertIn('[[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]', guard)
+        self.assertIn('test "$GITHUB_REF" != "refs/heads/$DEFAULT_BRANCH"', guard)
+        self.assertIn('compare/$SOURCE_SHA...$GITHUB_SHA?per_page=1', guard)
+        self.assertIn('test "$ancestor" = "$SOURCE_SHA"', guard)
+        self.assertIn('"$RUNNER_TEMP" >> "$GITHUB_ENV"', guard)
+        checkout = steps["Checkout emulebb-rust"]["with"]
+        self.assertEqual(checkout["ref"], "${{ github.sha }}")
+        self.assertFalse(checkout["persist-credentials"])
+        override = steps["Checkout admitted topic Rust revision"]
+        self.assertEqual(override["env"]["EXPECTED_SHA"], "${{ steps.source.outputs.sha }}")
+        self.assertNotIn("uses", override)
+        self.assertIn('git merge-base --is-ancestor "$EXPECTED_SHA" "$GITHUB_SHA"', override["run"])
+        self.assertIn("github.ref != format('refs/heads/{0}', github.event.repository.default_branch)",
+                      override["if"])
+        compile_step = steps["Check the standalone fuzz workspace"]
+        self.assertEqual(compile_step["if"], "inputs.compile_only")
+        self.assertIn("check --manifest-path fuzz/Cargo.toml --locked --bins", compile_step["run"])
+        self.assertEqual(steps["Run bounded parser fuzz targets"]["if"], "${{ !inputs.compile_only }}")
+
+    def test_persistence_verifies_provider_checkouts_before_expensive_work(self):
+        workflow = yaml.safe_load((ROOT / ".github/workflows/persistence-qualification.yml").read_text(encoding="utf-8"))
+        for name, guard, subsequent in (
+            ("package", "Verify producer checkouts before provisioning tools", "Set up Python"),
+            ("campaign", "Verify campaign checkouts before downloading the archive", "Fetch the exact producer archive"),
+        ):
+            steps = {step["name"]: step for step in workflow["jobs"][name]["steps"]}
+            self.assertLess(list(steps).index(guard), list(steps).index(subsequent))
+            for repo, pin in (("emulebb-rust", "GITHUB_SHA"), ("emulebb-build", "BUILDER_REF"),
+                              ("emulebb-tooling", "TOOLING_REF")):
+                self.assertIn(f'test "$(git -C repos/{repo} rev-parse HEAD)" = "${pin}"', steps[guard]["run"])

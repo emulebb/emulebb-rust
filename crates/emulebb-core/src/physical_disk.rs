@@ -55,14 +55,14 @@ pub(crate) fn unix_device_key(device_id: u64) -> String {
 
 /// Attribute scanned files using the walk's existing metadata on Unix.
 /// Resolve a root key once on other platforms.
-pub(crate) fn scanned_disk_keys(root: &Path) -> impl FnMut(&std::fs::Metadata) -> Arc<str> {
+pub(crate) fn scanned_disk_keys(root: &Path) -> impl FnMut(&walkdir::Metadata) -> Arc<str> {
     #[cfg(unix)]
     {
-        use std::os::unix::fs::MetadataExt;
+        use walkdir::os::unix::MetadataExt;
         let _ = root;
         // WHY: a recursive walk can cross a real mount without following symlinks.
         let mut keys = std::collections::HashMap::<u64, Arc<str>>::new();
-        move |metadata: &std::fs::Metadata| {
+        move |metadata: &walkdir::Metadata| {
             let device = metadata.dev();
             Arc::clone(
                 keys.entry(device)
@@ -75,7 +75,7 @@ pub(crate) fn scanned_disk_keys(root: &Path) -> impl FnMut(&std::fs::Metadata) -
         // Windows marks native folder mounts as symlink-like reparse points.
         // The walk skips these descendants and can follow an explicit root.
         let key: Arc<str> = physical_disk_key(root).into();
-        move |_: &std::fs::Metadata| Arc::clone(&key)
+        move |_: &walkdir::Metadata| Arc::clone(&key)
     }
 }
 
@@ -293,7 +293,7 @@ mod tests {
     #[test]
     fn scanned_files_on_one_device_reuse_the_key_backing() {
         let root = std::env::temp_dir();
-        let metadata = root.metadata().unwrap();
+        let metadata = walkdir::metadata(&root).unwrap();
         let mut disk_key = scanned_disk_keys(&root);
         let first = disk_key(&metadata);
         let second = disk_key(&metadata);
@@ -318,9 +318,9 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn unix_scan_grouping_uses_the_observed_metadata_without_reopening_the_path() {
-        use std::os::unix::fs::MetadataExt;
+        use walkdir::os::unix::MetadataExt;
         let root = std::env::temp_dir();
-        let metadata = std::fs::metadata(&root).unwrap();
+        let metadata = walkdir::metadata(&root).unwrap();
         let future = root
             .join(format!("emulebb-uncreated-{}", uuid::Uuid::new_v4()))
             .join("nested");

@@ -48,7 +48,8 @@ pub(crate) use codec::{
     decode_reask_file_ping, encode_reask_ack, encode_reask_callback_udp, encode_reask_file_ping,
 };
 pub use direct_callback::{
-    DirectCallbackArgs, DirectCallbackDispatchOutcome, DirectCallbackSender,
+    DirectCallbackArgs, DirectCallbackDispatchOutcome, DirectCallbackObfuscation,
+    DirectCallbackSender,
 };
 pub(crate) use dispatch::{InboundReaskMessage, parse_inbound_reask_datagram};
 pub(crate) use outbound::{
