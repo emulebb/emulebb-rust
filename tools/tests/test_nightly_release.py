@@ -509,24 +509,36 @@ class TestNightlyGatesAndRetention(unittest.TestCase):
             ],
         )
 
-    def test_desktop_profile_continuity_is_scoped_to_stable_011(self) -> None:
-        stable = NIGHTLY.desktop_baseline_outputs("stable", "0.1.1")
-        self.assertEqual(stable["desktop_baseline"], "stable-0.1.0")
-        self.assertEqual(stable["desktop_baseline_source"], NIGHTLY.PROFILE_CONTINUITY_SOURCE)
-        self.assertEqual(stable["desktop_baseline_windows_sha256"],
-                         NIGHTLY.PROFILE_CONTINUITY_FIXTURES["windows-x64"][1])
-        self.assertEqual(stable["desktop_baseline_linux_sha256"],
-                         NIGHTLY.PROFILE_CONTINUITY_FIXTURES["linux-amd64-musl"][1])
-        for channel, version in (("stable", "0.1.0"), ("stable", "0.1.2"), ("nightly", "0.1.1")):
-            with self.subTest(channel=channel, version=version):
-                baseline = NIGHTLY.desktop_baseline_outputs(channel, version)
-                self.assertEqual(baseline["desktop_baseline"], "nightly")
-                self.assertEqual(baseline["desktop_baseline_source"], NIGHTLY.PROFILE_UPGRADE_NIGHTLY_SOURCE)
+    def test_stable_desktop_always_uses_the_numbered_profile_baseline(self) -> None:
+        pins = NIGHTLY.stable_profile_baseline()
+        for version in ("0.1.1", "0.1.2"):
+            stable = NIGHTLY.desktop_baseline_outputs("stable", version)
+            self.assertEqual(stable["desktop_baseline"], "stable")
+            self.assertEqual(stable["desktop_baseline_version"], pins["version"])
+            self.assertEqual(stable["desktop_baseline_schema"], str(pins["schema"]))
+            self.assertEqual(stable["desktop_baseline_source"], pins["sourceSha"])
+            self.assertEqual(stable["desktop_baseline_windows_sha256"], pins["desktop"]["windows-x64"])
+            self.assertEqual(stable["desktop_baseline_linux_sha256"], pins["desktop"]["linux-amd64-musl"])
+        with self.assertRaisesRegex(RuntimeError, "precede"):
+            NIGHTLY.desktop_baseline_outputs("stable", pins["version"])
+        self.assertEqual(NIGHTLY.desktop_baseline_outputs("nightly", "0.1.1")["desktop_baseline"], "nightly")
+
+    def test_stable_profile_baseline_must_be_previous_published_stable(self) -> None:
+        def release(tag, **overrides):
+            return {"tag_name": f"rust-v{tag}", "draft": False, "prerelease": False,
+                    "published_at": "2026-12-17T00:00:00Z", **overrides}
+        rows = [release("0.1.10"), release("0.1.2"), release("0.1.1"), release("0.1.0"),
+                release("0.1.9", draft=True), release("0.1.8", prerelease=True)]
+        with mock.patch.dict(sys.modules, {"release_publish": mock.Mock(gh_rows=mock.Mock(return_value=rows))}):
+            NIGHTLY.verify_preceding_stable("0.1.2", "0.1.10")
+            with self.assertRaisesRegex(RuntimeError, "preceding published"):
+                NIGHTLY.verify_preceding_stable("0.1.0", "0.1.10")
 
     def test_published_stable_profile_assets_require_owner_version_and_byte_identity(self) -> None:
-        tag = NIGHTLY.PROFILE_CONTINUITY_TAG
-        source = NIGHTLY.PROFILE_CONTINUITY_SOURCE
-        expected = dict(NIGHTLY.PROFILE_CONTINUITY_FIXTURES.values())
+        pins = NIGHTLY.stable_profile_baseline()
+        tag = "rust-v" + pins["version"]
+        source = pins["sourceSha"]
+        expected = dict(NIGHTLY._desktop_fixtures(pins).values())
         release = {"tag_name": tag, "draft": False, "prerelease": False, "id": 11}
         assets = [{"name": f"emulebb-{tag}-{suffix}", "state": "uploaded", "size": 10,
                    "digest": f"sha256:{digest}"} for suffix, digest in expected.items()]
@@ -564,20 +576,12 @@ class TestNightlyGatesAndRetention(unittest.TestCase):
         tag = NIGHTLY.PROFILE_UPGRADE_NIGHTLY_TAG
         source = "808e0c0191e73ca32bcb9abedbdd37c747152968"
         builder_sha = "b" * 40
-        baseline = {"version": tag.removeprefix("rust-v"), "sourceSha": source,
-                    "apkSha256": "a" * 64, "manifestSha256": "c" * 64}
         release = {"tag_name": tag, "draft": False, "prerelease": True, "id": 10}
-        suffixes = [*NIGHTLY.PROFILE_UPGRADE_FIXTURES.values(),
-                    ("android-universal.apk", baseline["apkSha256"]),
-                    ("android-universal.apk.manifest.json", baseline["manifestSha256"])]
+        suffixes = list(NIGHTLY.PROFILE_UPGRADE_FIXTURES.values())
         assets = [{"name": f"emulebb-{tag}-{suffix}", "state": "uploaded", "size": 10,
                    "digest": f"sha256:{digest}"} for suffix, digest in suffixes]
         with tempfile.TemporaryDirectory() as directory:
             builder = Path(directory)
-            authority = builder / "emule_workspace/android_apk_qualification.py"
-            authority.parent.mkdir()
-            # The probe reads this literal without importing the APK package producer.
-            authority.write_text(f"raise RuntimeError('must not execute')\nPROFILE_BASELINE = {baseline!r}\n", encoding="utf-8")
             publisher = mock.Mock()
             publisher.checked_checkout.return_value = builder
             with mock.patch.dict(sys.modules, {"release_publish": publisher}):
@@ -601,29 +605,30 @@ class TestNightlyGatesAndRetention(unittest.TestCase):
                         else:
                             receipt = NIGHTLY.verify_profile_upgrade_fixtures(builder, builder_sha)
                             self.assertEqual((receipt["tag"], receipt["sourceSha"]), (tag, source))
-                            self.assertEqual(len(receipt["assets"]), 4)
+                            self.assertEqual(len(receipt["assets"]), 2)
                             list_assets.assert_called_once_with("repos/emulebb/emulebb-rust/releases/10/assets?per_page=100")
                         self.assertTrue(all(call.args[0][:2] == ("gh", "api") for call in query.call_args_list))
-                # Stable continuity uses its own Windows and Linux packages, but
-                # still exercises the older Nightly Windows import and Android upgrade.
-                legacy_expected = {
-                    "windows-x64.zip": NIGHTLY.PROFILE_UPGRADE_NIGHTLY_WINDOWS_SHA256,
-                    "android-universal.apk": baseline["apkSha256"],
-                    "android-universal.apk.manifest.json": baseline["manifestSha256"],
-                }
-                stable_expected = dict(NIGHTLY.PROFILE_CONTINUITY_FIXTURES.values())
-                legacy_receipt, stable_receipt = {"tag": tag}, {"tag": NIGHTLY.PROFILE_CONTINUITY_TAG}
-                with mock.patch.object(NIGHTLY, "verify_published_profile_assets",
-                                       side_effect=(legacy_receipt, stable_receipt)) as verify_assets:
-                    receipt = NIGHTLY.verify_profile_upgrade_fixtures(builder, builder_sha,
-                                                                      desktop_baseline="stable-0.1.0")
+                pins = NIGHTLY.stable_profile_baseline()
+                stable_tag = "rust-v" + pins["version"]
+                stable_expected = dict(NIGHTLY._desktop_fixtures(pins).values())
+                stable_expected.update({
+                    "android-universal.apk": pins["android"]["apkSha256"],
+                    "android-universal.apk.manifest.json": pins["android"]["manifestSha256"],
+                })
+                legacy_receipt, stable_receipt = {"tag": tag}, {"tag": stable_tag}
+                with (mock.patch.object(NIGHTLY, "verify_preceding_stable") as previous,
+                      mock.patch.object(NIGHTLY, "verify_published_profile_assets",
+                                        side_effect=(legacy_receipt, stable_receipt)) as verify_assets):
+                    receipt = NIGHTLY.verify_profile_upgrade_fixtures(
+                        builder, builder_sha, desktop_baseline="stable", candidate_version="0.1.1",
+                    )
+                previous.assert_called_once_with(pins["version"], "0.1.1")
                 self.assertEqual(verify_assets.call_args_list, [
-                    mock.call(tag, source, legacy_expected, prerelease=True),
-                    mock.call(NIGHTLY.PROFILE_CONTINUITY_TAG, NIGHTLY.PROFILE_CONTINUITY_SOURCE,
-                              stable_expected, prerelease=False),
+                    mock.call(tag, source, dict(NIGHTLY.PROFILE_UPGRADE_FIXTURES.values()), prerelease=True),
+                    mock.call(stable_tag, pins["sourceSha"], stable_expected, prerelease=False),
                 ])
-                self.assertIs(receipt["desktopContinuity"], stable_receipt)
-            publisher.checked_checkout.assert_called_with(builder, builder_sha, label="Android profile-upgrade Builder")
+                self.assertIs(receipt["stableBaseline"], stable_receipt)
+            publisher.checked_checkout.assert_called_with(builder, builder_sha, label="Profile-upgrade Builder")
 
 
 class TestSourceWorkflowEligibility(unittest.TestCase):

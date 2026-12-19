@@ -4,7 +4,6 @@
 from __future__ import annotations
 
 import argparse
-import ast
 import hashlib
 import json
 import re
@@ -42,19 +41,14 @@ UPGRADE_FLOOR_RE = re.compile(r"^pub\(super\) const MIN_SUPPORTED_SCHEMA: i64 = 
 # Keep the last published schema-147 Windows build while that upgrade path is supported.
 PROFILE_UPGRADE_NIGHTLY_TAG = "rust-v0.1.0-beta.2.nightly.20261210.g808e0c01"
 PROFILE_UPGRADE_NIGHTLY_SOURCE = "808e0c0191e73ca32bcb9abedbdd37c747152968"
-PROFILE_CONTINUITY_TAG = "rust-v0.1.0"
-PROFILE_CONTINUITY_SOURCE = "9604c770b010a95cebc90a3b7a083ab62f69fb23"
 PROFILE_UPGRADE_NIGHTLY_WINDOWS_SHA256 = "6f18e29887bf850e260698fdddba3da4c7c01977f119ed95e37490b0ae234b8c"
 PROFILE_UPGRADE_NIGHTLY_LINUX_SHA256 = "aa06c3d81d91d29f7eeee7812cdc8006016b9cfe4c2db4b68063b3fc8cf6f2c6"
 PROFILE_UPGRADE_FIXTURES = {
     "windows-x64": ("windows-x64.zip", PROFILE_UPGRADE_NIGHTLY_WINDOWS_SHA256),
     "linux-amd64-musl": ("linux-amd64-musl.tar.zst", PROFILE_UPGRADE_NIGHTLY_LINUX_SHA256),
 }
-PROFILE_CONTINUITY_FIXTURES = {
-    "windows-x64": ("windows-x64.zip", "22389c04ef2c783fd601595a2a3df55540d2002172c409a0390a6bc527661fd2"),
-    "linux-amd64-musl": ("linux-amd64-musl.tar.zst", "1cfd7e5571d0f36a54a401604e7d57ade06369ec683ffdea7faba367dafe0ecc"),
-}
-DESKTOP_BASELINES = ("nightly", "stable-0.1.0")
+STABLE_PROFILE_BASELINE = ROOT / "tools/stable-profile-baseline.json"
+DESKTOP_BASELINES = ("nightly", "stable")
 REQUIRED_SOURCE_WORKFLOWS = {"Required CI": "ci.yml", "Required CodeQL": "codeql.yml"}
 REQUIRED_SOURCE_CHECKS = tuple(REQUIRED_SOURCE_WORKFLOWS)
 OPTIONAL_PLATFORM_WORKFLOW = {"Optional Platform CI": "optional-platforms.yml"}
@@ -903,13 +897,37 @@ def nightly_tags_to_prune(releases: Sequence[dict[str, object]], keep: int) -> l
     return [str(release["tagName"]) for release in candidates[keep:]]
 
 
+def stable_profile_baseline() -> dict:
+    """Read the reviewed pins for the preceding numbered release."""
+    baseline = json.loads(STABLE_PROFILE_BASELINE.read_text(encoding="utf-8"))
+    if (not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", baseline["version"])
+            or not re.fullmatch(r"[0-9a-f]{40}", baseline["sourceSha"])
+            or type(baseline["schema"]) is not int or baseline["schema"] <= 0
+            or set(baseline["desktop"]) != set(PROFILE_UPGRADE_FIXTURES)
+            or not all(re.fullmatch(r"[0-9a-f]{64}", digest) for digest in baseline["desktop"].values())
+            or not all(re.fullmatch(r"[0-9a-f]{64}", baseline["android"][field]) for field in (
+                "apkSha256", "manifestSha256", "signerSha256"))
+            or type(baseline["android"]["versionCode"]) is not int or baseline["android"]["versionCode"] <= 0):
+        raise RuntimeError("Stable profile baseline requires exact numbered release, schema and artifact pins")
+    return baseline
+
+
+def _desktop_fixtures(baseline: dict) -> dict[str, tuple[str, str]]:
+    return {platform: (suffix, baseline["desktop"][platform])
+            for platform, (suffix, _) in PROFILE_UPGRADE_FIXTURES.items()}
+
+
 def desktop_baseline_outputs(channel: str, version: str) -> dict[str, str]:
     """Select the trusted baseline and exact desktop package pins for the workflow."""
-    continuity = channel == "stable" and version == "0.1.1"
-    fixtures = PROFILE_CONTINUITY_FIXTURES if continuity else PROFILE_UPGRADE_FIXTURES
+    stable = stable_profile_baseline() if channel == "stable" else None
+    if stable is not None and tuple(map(int, stable["version"].split("."))) >= tuple(map(int, version.split("."))):
+        raise RuntimeError("Stable profile baseline must precede the candidate version")
+    fixtures = _desktop_fixtures(stable) if stable is not None else PROFILE_UPGRADE_FIXTURES
     return {
-        "desktop_baseline": "stable-0.1.0" if continuity else "nightly",
-        "desktop_baseline_source": PROFILE_CONTINUITY_SOURCE if continuity else PROFILE_UPGRADE_NIGHTLY_SOURCE,
+        "desktop_baseline": "stable" if stable is not None else "nightly",
+        "desktop_baseline_version": stable["version"] if stable is not None else "",
+        "desktop_baseline_schema": str(stable["schema"]) if stable is not None else "147",
+        "desktop_baseline_source": stable["sourceSha"] if stable is not None else PROFILE_UPGRADE_NIGHTLY_SOURCE,
         "desktop_baseline_windows_sha256": fixtures["windows-x64"][1],
         "desktop_baseline_linux_sha256": fixtures["linux-amd64-musl"][1],
     }
@@ -919,9 +937,9 @@ def download_profile_upgrade_fixture(output: Path, platform: str = "windows-x64"
     """Download the selected published fixture and hand off only verified bytes."""
     if baseline not in DESKTOP_BASELINES:
         raise ValueError("Unknown desktop profile baseline")
-    continuity = baseline == "stable-0.1.0"
-    tag = PROFILE_CONTINUITY_TAG if continuity else PROFILE_UPGRADE_NIGHTLY_TAG
-    fixtures = PROFILE_CONTINUITY_FIXTURES if continuity else PROFILE_UPGRADE_FIXTURES
+    stable = stable_profile_baseline() if baseline == "stable" else None
+    tag = "rust-v" + stable["version"] if stable is not None else PROFILE_UPGRADE_NIGHTLY_TAG
+    fixtures = _desktop_fixtures(stable) if stable is not None else PROFILE_UPGRADE_FIXTURES
     suffix, digest = fixtures[platform]
     output.parent.mkdir(parents=True, exist_ok=True)
     asset = f"emulebb-{tag}-{suffix}"
@@ -935,46 +953,50 @@ def download_profile_upgrade_fixture(output: Path, platform: str = "windows-x64"
         download.replace(output)
 
 
-def verify_profile_upgrade_fixtures(builder: Path, builder_sha: str, *, desktop_baseline: str = "nightly") -> dict[str, object]:
+def verify_profile_upgrade_fixtures(builder: Path, builder_sha: str, *, desktop_baseline: str = "nightly",
+                                    candidate_version: str | None = None) -> dict[str, object]:
     """Check the published upgrade fixture inventory without transferring package bytes."""
     from release_publish import checked_checkout
 
-    builder = checked_checkout(builder, builder_sha, label="Android profile-upgrade Builder")
-    authority = builder / "emule_workspace/android_apk_qualification.py"
-    if authority.is_symlink() or not authority.is_file() or not authority.resolve().is_relative_to(builder):
-        raise RuntimeError("Android profile baseline pins must belong to the exact Builder checkout")
-    syntax = ast.parse(authority.read_bytes(), filename=str(authority))
-    assignments = [node.value for node in syntax.body if isinstance(node, ast.Assign)
-                   and any(isinstance(target, ast.Name) and target.id == "PROFILE_BASELINE" for target in node.targets)]
-    if len(assignments) != 1:
-        raise RuntimeError("Expected one immutable Android profile baseline in the pinned Builder")
-    baseline = ast.literal_eval(assignments[0])
-    tag = PROFILE_UPGRADE_NIGHTLY_TAG
-    tag_match = NIGHTLY_TAG_RE.fullmatch(tag)
-    if not isinstance(baseline, dict) or tag_match is None or baseline.get("version") != tag_match["version"]:
-        raise RuntimeError("Android and desktop profile upgrade fixtures must select the same published release")
-    source = baseline.get("sourceSha")
-    if not isinstance(source, str) or not re.fullmatch(r"[a-f0-9]{40}", source) or not source.startswith(tag_match["sha"]):
-        raise RuntimeError("Profile upgrade baseline requires the pinned source commit")
+    builder = checked_checkout(builder, builder_sha, label="Profile-upgrade Builder")
     if desktop_baseline not in DESKTOP_BASELINES:
         raise ValueError("Unknown desktop profile baseline")
-    # The Windows legacy import still uses this ZIP beside the Stable continuity baseline.
-    expected = dict([PROFILE_UPGRADE_FIXTURES["windows-x64"]])
-    if desktop_baseline == "nightly":
-        expected.update(PROFILE_UPGRADE_FIXTURES.values())
-    expected["android-universal.apk"] = baseline.get("apkSha256")
-    expected["android-universal.apk.manifest.json"] = baseline.get("manifestSha256")
-    if any(not isinstance(digest, str) or not re.fullmatch(r"[a-f0-9]{64}", digest) for digest in expected.values()):
-        raise RuntimeError("Profile upgrade baseline requires pinned SHA-256 digests")
-
-    result = verify_published_profile_assets(tag, source, expected, prerelease=True)
+    # The schema-147 stock/MFC import exercise still needs these retained historical bytes.
+    result = verify_published_profile_assets(
+        PROFILE_UPGRADE_NIGHTLY_TAG, PROFILE_UPGRADE_NIGHTLY_SOURCE,
+        dict(PROFILE_UPGRADE_FIXTURES.values()), prerelease=True,
+    )
     result["builderSha"] = builder_sha
-    if desktop_baseline == "stable-0.1.0":
-        result["desktopContinuity"] = verify_published_profile_assets(
-            PROFILE_CONTINUITY_TAG, PROFILE_CONTINUITY_SOURCE, dict(PROFILE_CONTINUITY_FIXTURES.values()),
-            prerelease=False,
+    if desktop_baseline == "stable":
+        baseline = stable_profile_baseline()
+        verify_preceding_stable(baseline["version"], candidate_version)
+        expected = dict(_desktop_fixtures(baseline).values())
+        expected.update({
+            "android-universal.apk": baseline["android"]["apkSha256"],
+            "android-universal.apk.manifest.json": baseline["android"]["manifestSha256"],
+        })
+        result["stableBaseline"] = verify_published_profile_assets(
+            "rust-v" + baseline["version"], baseline["sourceSha"], expected, prerelease=False,
         )
     return result
+
+
+def verify_preceding_stable(baseline_version: str, candidate_version: str | None) -> None:
+    """Reject stale pins even when the older pinned release still exists."""
+    from release_publish import gh_rows
+
+    if not candidate_version or not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", candidate_version):
+        raise RuntimeError("Stable profile verification requires the numbered candidate version")
+    candidate = tuple(map(int, candidate_version.split(".")))
+    older = []
+    for release in gh_rows(f"repos/{DEFAULT_REPOSITORY}/releases?per_page=100"):
+        tag = re.fullmatch(r"rust-v([0-9]+\.[0-9]+\.[0-9]+)", str(release.get("tag_name")))
+        if tag and release.get("draft") is False and release.get("prerelease") is False and release.get("published_at"):
+            version = tuple(map(int, tag[1].split(".")))
+            if version < candidate:
+                older.append(version)
+    if not older or max(older) != tuple(map(int, baseline_version.split("."))):
+        raise RuntimeError("Stable profile baseline must match the preceding published numbered release")
 
 
 def verify_published_profile_assets(tag: str, source: str, expected: dict[str, str], *, prerelease: bool) -> dict[str, object]:
@@ -1086,6 +1108,7 @@ def build_parser() -> argparse.ArgumentParser:
     fixture_check.add_argument("--builder-repo", type=Path, required=True)
     fixture_check.add_argument("--builder-sha", required=True)
     fixture_check.add_argument("--desktop-baseline", choices=DESKTOP_BASELINES, default="nightly")
+    fixture_check.add_argument("--candidate-version")
 
     prune_parser = subparsers.add_parser("prune", help="Keep only the newest immutable nightly releases.")
     prune_parser.add_argument("--repository", default=DEFAULT_REPOSITORY)
@@ -1155,7 +1178,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0
     if args.command == "verify-profile-upgrade-fixtures":
         fixtures = verify_profile_upgrade_fixtures(
-            args.builder_repo, args.builder_sha, desktop_baseline=args.desktop_baseline
+            args.builder_repo, args.builder_sha, desktop_baseline=args.desktop_baseline,
+            candidate_version=args.candidate_version,
         )
         print(json.dumps(fixtures, indent=2))
         return 0

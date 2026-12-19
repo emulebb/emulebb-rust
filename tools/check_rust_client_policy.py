@@ -1459,7 +1459,7 @@ def check_release_input_preflight(workflow_text: str | None = None) -> list[str]
             } or " ".join(fixtures[0].get("run", "").split()) !=
             'python -B tools/nightly_release.py verify-profile-upgrade-fixtures '
             '--builder-repo .ci/emulebb-apk-builder --builder-sha "$APK_BUILD_REF" '
-            '--desktop-baseline "$DESKTOP_BASELINE"'):
+            '--desktop-baseline "$DESKTOP_BASELINE" --candidate-version "$RELEASE_VERSION"'):
         errors.append("Stable must verify the published upgrade fixtures against the exact APK Builder before packaging")
     if (len(media) != 1 or media[0].get("if") != "${{ needs.prepare.outputs.loongarch_media_artifact_id != '' }}"
             or media[0].get("env") != {
@@ -2141,7 +2141,7 @@ def check_release_android_packages(workflow_text: str | None = None) -> list[str
             or apk_assembly[0].get("if") != android_required
             or apk_assembly[0].get("working-directory") != "emulebb-apk-build"
             or "assemble-rust-android-apk-evidence-ci --universal-api28" not in apk_assembly[0].get("run", "")
-            or "needs.prepare.outputs.channel == 'stable' && '--channel stable'" not in apk_assembly[0].get("run", "")
+            or "needs.prepare.outputs.channel == 'stable' && '--channel stable --profile-upgrade-evidence" not in apk_assembly[0].get("run", "")
             or assembly_steps.index(apk_producer[0]) >= assembly_steps.index(apk_assembly[0])):
         errors.append("APK runtime evidence assembly must run from the exact signed APK producer revision")
     for name in ("assemble-candidate", "seal-distributions", "verify-publication-release", "publish-image", "publish-native"):
