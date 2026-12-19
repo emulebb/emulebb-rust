@@ -1,6 +1,51 @@
 import type { ComponentChildren } from "preact";
-import { useEffect, useId, useMemo, useRef, useState } from "preact/hooks";
-import { TriangleAlert } from "lucide-preact";
+import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "preact/hooks";
+import { EllipsisVertical, TriangleAlert, X } from "lucide-preact";
+
+export const phoneLayoutQuery = "(max-width: 639px)";
+
+export function PhoneRowActionButton(props: { name: string; onOpen: (button: HTMLButtonElement) => void }) {
+  return <button type="button" class="btn phone-row-action-trigger" aria-haspopup="dialog"
+    aria-label={`Actions for ${props.name}`} onClick={(event) => props.onOpen(event.currentTarget)}>
+    <EllipsisVertical size={18} aria-hidden="true" />
+  </button>;
+}
+
+/** Keep row actions in the top layer so horizontally scrolled columns cannot clip them. */
+export function PhoneRowActions(props: {
+  name: string;
+  trigger: HTMLButtonElement;
+  onDismiss: () => void;
+  children: ComponentChildren;
+}) {
+  const dialog = useRef<HTMLDialogElement>(null);
+  const heading = useId();
+  useLayoutEffect(() => {
+    const element = dialog.current!;
+    element.showModal();
+    const query = element.ownerDocument.defaultView?.matchMedia(phoneLayoutQuery);
+    const closeOnDesktop = () => {
+      if (!query?.matches) element.close();
+    };
+    query?.addEventListener("change", closeOnDesktop);
+    return () => {
+      query?.removeEventListener("change", closeOnDesktop);
+      element.close();
+      if (props.trigger.getClientRects().length) props.trigger.focus({ preventScroll: true });
+    };
+  }, [props.trigger]);
+  return <dialog ref={dialog} class="phone-row-actions" aria-labelledby={heading}
+    onClose={(event) => { if (!event.currentTarget.open) props.onDismiss(); }}
+    onClick={(event) => { if (event.currentTarget === event.target) props.onDismiss(); }}>
+    <div class="phone-row-actions-body">
+      <header>
+        <h3 id={heading}>{props.name}</h3>
+        <button type="button" class="btn btn-icon" aria-label="Close actions" onClick={props.onDismiss}><X size={18} aria-hidden="true" /></button>
+      </header>
+      {props.children}
+    </div>
+  </dialog>;
+}
 
 /** Keep refresh failures visible without inserting a row above loaded content. */
 export function UpdateWarning({ message }: { message?: string }) {

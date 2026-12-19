@@ -76,7 +76,7 @@ import {
   RestError,
   encodeSegment
 } from "./api";
-import { Action, CursorControls, EmptyRow, JsonPanel, Metric, StatusPill, TableScroll, UpdateWarning } from "./components";
+import { Action, CursorControls, EmptyRow, JsonPanel, Metric, PhoneRowActionButton, PhoneRowActions, phoneLayoutQuery, StatusPill, TableScroll, UpdateWarning } from "./components";
 import {
   boolField,
   errorMessage,
@@ -485,17 +485,16 @@ const downloadDetailSections = [
   ["info", "Info"], ["sources", "Sources"], ["parts", "Parts"], ["comments", "Comments"]
 ] as const;
 type DownloadDetailSection = (typeof downloadDetailSections)[number][0];
-const phoneDownloadDetailQuery = "(max-width: 639px)";
-
 export function DownloadsView(props: DownloadsViewProps) {
   const [browse, setBrowse] = useState<{ path: string; peer: string; request: number } | null>(null);
   const [columns, setColumns] = useState(readDownloadColumns);
+  const [rowActions, setRowActions] = useState<{ id: string; trigger: HTMLButtonElement } | null>(null);
   const detailHeading = useRef<HTMLHeadingElement>(null);
   const focusDetail = useRef(false);
   const [detailSelection, setDetailSelection] = useState<{ id: string; section: DownloadDetailSection }>();
-  const [phoneLayout, setPhoneLayout] = useState(() => window.matchMedia?.(phoneDownloadDetailQuery).matches ?? false);
+  const [phoneLayout, setPhoneLayout] = useState(() => window.matchMedia?.(phoneLayoutQuery).matches ?? false);
   useEffect(() => {
-    const query = window.matchMedia?.(phoneDownloadDetailQuery);
+    const query = window.matchMedia?.(phoneLayoutQuery);
     if (!query) return;
     const sync = () => setPhoneLayout(query.matches);
     query.addEventListener("change", sync);
@@ -509,7 +508,9 @@ export function DownloadsView(props: DownloadsViewProps) {
   } = useDownloads(props, { initialView: "all", onSelectionChange: () => setBrowse(null) });
   const detailSection = detailSelection?.id === selectedId ? detailSelection.section : "info";
   const showsDetailSection = (section: DownloadDetailSection) => !phoneLayout || detailSection === section;
+  const actionJob = page?.data.find((job) => job.id === rowActions?.id);
   const [linksOpen, setLinksOpen] = useState(Boolean(handoff));
+  useEffect(() => setRowActions(null), [selectedId, cursor]);
   useLayoutEffect(() => {
     if (handoff) setLinksOpen(true);
   }, [handoff]);
@@ -519,6 +520,17 @@ export function DownloadsView(props: DownloadsViewProps) {
       focusDetail.current = false;
     }
   }, [selectedId]);
+  const openDetail = (id: string) => {
+    if (selectedId === id) detailHeading.current?.focus();
+    else {
+      focusDetail.current = true;
+      selectDownload(id);
+    }
+  };
+  const controlJob = (action: "start" | "stop" | "verify", id: string) => {
+    const messages = { start: "Download started", stop: "Download stopped", verify: "Download verified" };
+    void props.run(() => props.client.controlDownloads(action, [id]), messages[action]);
+  };
   const changeColumn = (column: DownloadColumn, visible: boolean) => {
     const next = downloadColumns.filter((key) => key === column ? visible : columns.includes(key));
     setColumns(next);
@@ -569,21 +581,19 @@ export function DownloadsView(props: DownloadsViewProps) {
         {linksError && <p class="field-error">{linksError}</p>}
       </div>
       <TableScroll label="Downloads"><table class="table table-vcenter card-table workflow-table transfers-table" aria-label="Downloads"><thead><tr><th>Name</th><th>State</th><th>Progress</th><th>Speed</th><th title="Distinct sources observed with complete or partial copies">Seeds / Peers</th><th>Category</th>
-        {columns.map((column) => <th key={column}>{downloadColumnLabels[column]}</th>)}<th>Actions</th></tr></thead><tbody>
+        {columns.map((column) => <th key={column}>{downloadColumnLabels[column]}</th>)}<th class="download-table-actions">Actions</th></tr></thead><tbody>
         {(page?.data ?? []).map((job) => <tr key={job.id} class={selectedId === job.id ? "selected-row" : ""} onClick={(event) => {
           if (event.target instanceof Element && !event.target.closest("button, select, a, input, textarea")) selectDownload(job.id);
         }}>
-          <td>{props.onSelectDownload ? <a href={pathForDownload(job.id)} class="download-name-button"
+          <td><div class="table-row-identity">{props.onSelectDownload ? <a href={pathForDownload(job.id)} class="download-name-button"
             aria-current={selectedId === job.id ? "page" : undefined} onClick={(event) => {
               if (event.button !== 0 || event.metaKey || event.altKey || event.ctrlKey || event.shiftKey) return;
               event.preventDefault();
-              if (selectedId === job.id) detailHeading.current?.focus();
-              else {
-                focusDetail.current = true;
-                selectDownload(job.id);
-              }
-            }}>{job.name}</a> : <button type="button" class="download-name-button" aria-current={selectedId === job.id ? "true" : undefined}
-            onClick={() => selectDownload(job.id)}>{job.name}</button>}</td>
+              openDetail(job.id);
+            }}><span>{job.name}</span></a> : <button type="button" class="download-name-button" aria-current={selectedId === job.id ? "true" : undefined}
+            onClick={() => selectDownload(job.id)}><span>{job.name}</span></button>}
+            <PhoneRowActionButton name={job.name} onOpen={(trigger) => setRowActions({ id: job.id, trigger })} />
+          </div></td>
           <td><DownloadStateLabel download={job} /></td>
           <td>{job.progress === null ? <><span aria-hidden="true">—</span><span class="visually-hidden">Unknown progress</span></> : <div class="transfer-progress">
             <progress aria-label={`Progress for ${job.name}`} value={job.progress} max={1} />
@@ -595,10 +605,10 @@ export function DownloadsView(props: DownloadsViewProps) {
             <option value="">Uncategorized</option>{props.categories.map((name) => <option key={name} value={name}>{name}</option>)}
           </select></td>
           {columns.map((column) => <td key={column}>{columnValues[column](job)}</td>)}
-          <td><div class="row-actions">
-            <Action title="Start" icon={<Play size={15} />} disabled={job.state === "completed"} onClick={() => void props.run(() => props.client.controlDownloads("start", [job.id]), "Download started")} />
-            <Action title="Stop" icon={<Ban size={15} />} disabled={job.state === "completed" || job.intent === "stopped"} onClick={() => void props.run(() => props.client.controlDownloads("stop", [job.id]), "Download stopped")} />
-            <Action title="Verify" icon={<RefreshCw size={15} />} onClick={() => void props.run(() => props.client.controlDownloads("verify", [job.id]), "Download verified")} />
+          <td class="download-table-actions"><div class="row-actions">
+            <Action title="Start" icon={<Play size={15} />} disabled={job.state === "completed"} onClick={() => controlJob("start", job.id)} />
+            <Action title="Stop" icon={<Ban size={15} />} disabled={job.state === "completed" || job.intent === "stopped"} onClick={() => controlJob("stop", job.id)} />
+            <Action title="Verify" icon={<RefreshCw size={15} />} onClick={() => controlJob("verify", job.id)} />
             <Action title="Remove from list" description="Remove from list, keep completed files, and discard partial data"
               icon={<FileText size={15} />} onClick={() => remove(job, false)} />
             <Action title="Delete" icon={<Trash2 size={15} />} onClick={() => remove(job, true)} />
@@ -610,6 +620,18 @@ export function DownloadsView(props: DownloadsViewProps) {
         <CursorControls cursor={cursor} nextCursor={page?.meta.nextCursor ?? null} loading={loading && !page} change={changePage} />
       </div>
     </section>
+    {actionJob && rowActions && !selectedId && <PhoneRowActions name={actionJob.name} trigger={rowActions.trigger} onDismiss={() => setRowActions(null)}>
+      <button type="button" class="btn" onClick={() => { setRowActions(null); openDetail(actionJob.id); }}><Info size={16} />Download details</button>
+      {actionJob.state !== "completed" && <button type="button" class="btn" onClick={() => {
+        setRowActions(null);
+        controlJob(actionJob.intent === "stopped" ? "start" : "stop", actionJob.id);
+      }}>{actionJob.intent === "stopped" ? <><Play size={16} />Start download</> : <><Ban size={16} />Stop download</>}</button>}
+      <button type="button" class="btn" onClick={() => { setRowActions(null); controlJob("verify", actionJob.id); }}><RefreshCw size={16} />Verify download</button>
+      <div class="phone-row-actions-secondary">
+        <button type="button" class="btn" onClick={() => { setRowActions(null); remove(actionJob, false); }}><FileText size={16} />Remove from list</button>
+        <button type="button" class="btn" onClick={() => { setRowActions(null); remove(actionJob, true); }}><Trash2 size={16} />Delete</button>
+      </div>
+    </PhoneRowActions>}
     {selectedId && <section class="panel card download-detail-panel" key={selectedId}>
       <div class="section-title"><div class="section-heading"><h2 ref={detailHeading} tabIndex={-1}>Download details</h2>
         <UpdateWarning message={details ? detailError : ""} /></div>

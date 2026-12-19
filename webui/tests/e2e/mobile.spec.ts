@@ -37,6 +37,10 @@ for (const width of [320, 390]) {
           : { ...job, intent: "started", state: "downloading", waitingReason: null, downloadRateBytesPerSecond: 2048 };
         return route.fulfill({ json: { data: [{ id: job.id, status: "accepted" }] } });
       }
+      if (path === "downloads/verify") {
+        controls.push(path);
+        return route.fulfill({ json: { data: [{ id: job.id, status: "accepted" }] } });
+      }
       return mock(route);
     });
     await page.goto("/");
@@ -58,11 +62,31 @@ for (const width of [320, 390]) {
     await expect(table).toBeVisible();
     await expectNoOverflow(page);
     await page.screenshot({ path: testInfo.outputPath("phone-downloads.png") });
-    await table.getByTitle("Stop", { exact: true }).click();
-    await table.getByTitle("Start", { exact: true }).click();
-    await expect(table.getByTitle("Stop", { exact: true })).toBeEnabled();
-    expect(controls).toEqual(["downloads/stop", "downloads/start"]);
-    await table.getByRole("link", { name: job.name, exact: true }).click();
+    await expect(table.getByRole("columnheader", { name: "Speed" })).toBeVisible();
+    const trigger = table.getByRole("button", { name: `Actions for ${job.name}`, exact: true });
+    const originalX = (await trigger.boundingBox())?.x;
+    await page.getByRole("region", { name: "Downloads", exact: true }).evaluate((element) => { element.scrollLeft = element.scrollWidth; });
+    await expect.poll(async () => (await trigger.boundingBox())?.x).toBe(originalX);
+    const actions = page.getByRole("dialog", { name: job.name, exact: true });
+    await trigger.click();
+    await expect(actions).toBeVisible();
+    expect(await actions.evaluate((element) => element.closest(".table-wrap"))).toBeNull();
+    await expectNoOverflow(page);
+    await page.screenshot({ path: testInfo.outputPath("phone-download-actions.png") });
+    await page.keyboard.press("Escape");
+    await expect(actions).toBeHidden();
+    await expect(trigger).toBeFocused();
+    await trigger.click();
+    await actions.getByRole("button", { name: "Stop download", exact: true }).click();
+    await expect(actions).toBeHidden();
+    await trigger.click();
+    await actions.getByRole("button", { name: "Start download", exact: true }).click();
+    await trigger.click();
+    await actions.getByRole("button", { name: "Verify download", exact: true }).click();
+    expect(controls).toEqual(["downloads/stop", "downloads/start", "downloads/verify"]);
+    await expect(page).toHaveURL("/downloads?from=phone");
+    await trigger.click();
+    await actions.getByRole("button", { name: "Download details", exact: true }).click();
     await expect(page).toHaveURL("/downloads/1");
     const details = page.locator("section.panel").filter({ has: page.getByRole("heading", { name: "Download details" }) });
     await expect(details.getByText(job.name, { exact: true })).toBeVisible();
@@ -105,7 +129,7 @@ for (const width of [320, 390]) {
     await page.screenshot({ path: testInfo.outputPath("phone-download-info.png") });
     await details.getByRole("button", { name: "Stop download", exact: true }).click();
     await expect(details.getByRole("button", { name: "Start download", exact: true })).toBeVisible();
-    expect(controls).toEqual(["downloads/stop", "downloads/start", "downloads/stop"]);
+    expect(controls).toEqual(["downloads/stop", "downloads/start", "downloads/verify", "downloads/stop"]);
     await expect(page).toHaveURL("/downloads/1");
     await page.goBack();
     await expect(page).toHaveURL("/downloads?from=phone");
@@ -219,7 +243,13 @@ test("phone workflow rejects the removed mobile URLs", async ({ page }) => {
 
 test("phone workflow opens a library file from its table and retains its resource URL", async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 640 });
-  await page.addInitScript(() => sessionStorage.setItem("emulebb.webui.apiKey", "sample-key"));
+  await page.addInitScript(() => {
+    sessionStorage.setItem("emulebb.webui.apiKey", "sample-key");
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: { writeText: async (value: string) => { sessionStorage.setItem("copiedEd2kLink", value); } }
+    });
+  });
   await page.route("**/api/v1/**", installMockApi([]));
   await page.goto("/library");
   const filters = page.getByRole("button", { name: "Filters", exact: true });
@@ -233,7 +263,23 @@ test("phone workflow opens a library file from its table and retains its resourc
   const file = table.getByRole("link", { name: "Shared Sample.bin", exact: true });
   const detailPath = "/library/ffeeddccbbaa99887766554433221100";
   await expect(file).toHaveAttribute("href", detailPath);
-  await file.click();
+  await expect(table.getByRole("columnheader", { name: "eD2K hash" })).toBeVisible();
+  const trigger = table.getByRole("button", { name: "Actions for Shared Sample.bin", exact: true });
+  await trigger.click();
+  const actions = page.getByRole("dialog", { name: "Shared Sample.bin", exact: true });
+  await actions.getByRole("button", { name: "Copy eD2K link", exact: true }).click();
+  await expect(actions.getByRole("status")).toHaveText("eD2K link copied.");
+  expect(await page.evaluate(() => sessionStorage.getItem("copiedEd2kLink")))
+    .toBe("ed2k://|file|Shared%20Sample.bin|4096|ffeeddccbbaa99887766554433221100|/");
+  await expect(page).toHaveURL("/library");
+  await actions.getByRole("button", { name: "Close actions", exact: true }).click();
+  await expect(trigger).toBeFocused();
+  await page.evaluate(() => Object.defineProperty(navigator, "clipboard", { value: undefined }));
+  await trigger.click();
+  await actions.getByRole("button", { name: "Copy eD2K link", exact: true }).click();
+  await expect(actions.getByRole("textbox", { name: "eD2K link", exact: true }))
+    .toHaveValue("ed2k://|file|Shared%20Sample.bin|4096|ffeeddccbbaa99887766554433221100|/");
+  await actions.getByRole("button", { name: "File details", exact: true }).click();
   await expect(page).toHaveURL(detailPath);
   const metadata = page.locator("section.panel").filter({ has: page.getByRole("heading", { name: "Metadata", exact: true }) });
   await expect(metadata.getByText("Shared Sample.bin", { exact: true })).toBeVisible();
