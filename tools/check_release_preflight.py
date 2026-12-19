@@ -299,7 +299,6 @@ def main() -> None:
     parser.add_argument("--validator-repo", type=Path, required=True)
     parser.add_argument("--validator-sha", required=True)
     parser.add_argument("--channel", choices=("beta", "candidate", "nightly", "stable"), default="candidate")
-    parser.add_argument("--report-gnu-admission", action="store_true")
     args = parser.parse_args()
     if args.channel == "stable" and args.apk_builder_sha != args.validator_sha:
         raise RuntimeError("Stable Android shell packages require the same pinned APK Builder and release validator")
@@ -342,7 +341,7 @@ def main() -> None:
         check_windows_profile_import_collection(harness, contract)
     check_apk_peer_profile(source, apk_harness, contract)
     attestation = check_prepared_builder(builder, args.builder_sha, args.prepared_image)
-    if args.report_gnu_admission:
+    if os.environ.get("REPORT_GNU_ADMISSION") == "true":
         mismatch = prepared_frontend_mismatch(source, builder)
         if mismatch:
             print(f"GNU package admission failed: {mismatch}", file=sys.stderr)

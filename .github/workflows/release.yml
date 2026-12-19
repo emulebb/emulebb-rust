@@ -482,6 +482,7 @@ jobs:
           PLATFORM_PROFILE: ${{ needs.prepare.outputs.platform_profile }}
           DISTRIBUTIONS: ${{ needs.prepare.outputs.distributions }}
           PORT_MODE: ${{ needs.prepare.outputs.port_mode }}
+          REPORT_GNU_ADMISSION: ${{ !inputs.android_api28_candidate && !inputs.android_profile_upgrade }}
           RELEASE_DOCS: ${{ (!inputs.android_api28_candidate && needs.prepare.outputs.branch_diagnostic != 'true') && format('{0}/emulebb-rust-out/page-preflight', runner.temp) || '' }}
         run: >-
           python -B tools/check_release_preflight.py --source-sha "$EXPECTED_SOURCE_SHA"
@@ -493,7 +494,6 @@ jobs:
           --apk-harness-repo .ci/emulebb-apk-harness --apk-harness-sha "$APK_HARNESS_REF"
           --validator-repo .ci/emulebb-release-validator --validator-sha "$EMULEBB_RELEASE_VALIDATOR_REF"
           --channel "$RELEASE_CHANNEL"
-          ${{ !inputs.android_api28_candidate && !inputs.android_profile_upgrade && '--report-gnu-admission' || '' }}
       - name: Verify required checks on the exact source commit
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

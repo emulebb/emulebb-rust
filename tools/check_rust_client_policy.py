@@ -1502,6 +1502,7 @@ def check_release_input_preflight(workflow_text: str | None = None) -> list[str]
                 "PLATFORM_PROFILE": "${{ needs.prepare.outputs.platform_profile }}",
                 "DISTRIBUTIONS": "${{ needs.prepare.outputs.distributions }}",
                 "PORT_MODE": "${{ needs.prepare.outputs.port_mode }}",
+                "REPORT_GNU_ADMISSION": "${{ !inputs.android_api28_candidate && !inputs.android_profile_upgrade }}",
                 "RELEASE_DOCS": "${{ (" + docs_condition + ") && format('{0}/emulebb-rust-out/page-preflight', runner.temp) || '' }}",
             }):
         errors.append("Release input preflight must verify policy and pinned inputs before waiting for source checks")

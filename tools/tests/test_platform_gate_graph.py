@@ -89,6 +89,19 @@ class TestPlatformGraph(unittest.TestCase):
                 self.assertEqual(step["env"][field.upper()], output)
                 self.assertEqual(release["loongarch-guest"]["with"][field], output)
 
+    def test_gnu_admission_preserves_the_exact_release_preflight_command(self):
+        release = jobs("release.yml")
+        verify_source = release["verify-source"]
+        step, = (step for step in verify_source["steps"] if step.get("id") == "release-preflight")
+        self.assertEqual(step["env"]["REPORT_GNU_ADMISSION"],
+                         "${{ !inputs.android_api28_candidate && !inputs.android_profile_upgrade }}")
+        self.assertTrue(step["run"].rstrip().endswith('--channel "$RELEASE_CHANNEL"'))
+        self.assertEqual(verify_source["outputs"]["gnu_admitted"],
+                         "${{ steps.release-preflight.outputs.gnu_admitted }}")
+        gate = release["native-package"]["steps"][0]
+        self.assertEqual(gate["if"], "matrix.os == 'linux'")
+        self.assertEqual(gate["env"]["GNU_ADMITTED"], "${{ needs.verify-source.outputs.gnu_admitted }}")
+
     @unittest.skipUnless(BASH and shutil.which("git"), "Git and Bash are required")
     def test_stable_publication_requires_the_exact_remote_tag_commit(self):
         step, = (step for step in jobs("release.yml")["prepare"]["steps"] if step.get("id") == "ports")
