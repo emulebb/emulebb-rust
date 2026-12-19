@@ -10,6 +10,7 @@ import { clearEd2kHandoff, isEd2kFileLink, readEd2kHandoff } from "./ed2kHandoff
 import { useRefreshRead } from "./useRefreshRead";
 import { readCategoryPage } from "./categoryPages";
 import { DiagnosticsStorage } from "./diagnosticsStorage";
+import { pathForDownload } from "./routes";
 import {
   Ban,
   Clipboard,
@@ -299,6 +300,52 @@ export type DownloadsViewProps = {
   client: RestClient;
   run: RunFunction;
   refreshGeneration: number;
+  downloadId?: string;
+  onSelectDownload?: (id: string | null) => void;
+};
+
+const downloadColumnLabels = {
+  size: "Size",
+  added: "Added",
+  updated: "Updated",
+  completed: "Completed",
+  hash: "File hash",
+} as const;
+
+type DownloadColumn = keyof typeof downloadColumnLabels;
+const downloadColumns = Object.keys(downloadColumnLabels) as DownloadColumn[];
+const downloadColumnsKey = "emulebb.download.columns";
+
+function readDownloadColumns(): DownloadColumn[] {
+  try {
+    const stored: unknown = JSON.parse(window.localStorage.getItem(downloadColumnsKey) ?? "null");
+    if (Array.isArray(stored)) return downloadColumns.filter((column) => stored.includes(column));
+  } catch {
+    // Local storage is optional, including in private browser contexts.
+  }
+  return ["size"];
+}
+
+function transferDate(value: number | null): string {
+  return value ? new Date(value * 1000).toLocaleString() : "—";
+}
+
+type DownloadPart = {
+  index: number;
+  start: number;
+  end: number;
+  sizeBytes: number;
+  presentBytes: number;
+  complete: boolean;
+  corrupted: boolean;
+};
+
+type DownloadComment = {
+  source: string;
+  userName: string | null;
+  fileName: string;
+  comment: string;
+  rating: number;
 };
 
 const downloadDiscoveryLabels: Record<DownloadDiscoverySource, string> = {
@@ -340,17 +387,21 @@ export function useDownloads(props: DownloadsViewProps, options?: {
   const [handoff, setHandoff] = useState(() => readEd2kHandoff(window.location.hash));
   const [ed2kLinks, setEd2kLinks] = useState(handoff?.link ?? "");
   const [stoppedCreate, setStoppedCreate] = useState(false);
-  const [selectedId, setSelectedId] = useState("");
+  const [localSelectedId, setLocalSelectedId] = useState("");
+  const selectedId = props.onSelectDownload ? props.downloadId ?? "" : localSelectedId;
   const [details, setDetails] = useState<DownloadDetail | null>(null);
   const [detailError, setDetailError] = useState("");
   const selectDownload = (id: string) => {
     if (id !== selectedId) {
-      setSelectedId(id);
-      setDetails(null);
-      setDetailError("");
-      options?.onSelectionChange();
+      if (props.onSelectDownload) props.onSelectDownload(id || null);
+      else setLocalSelectedId(id);
     }
   };
+  useLayoutEffect(() => {
+    setDetails(null);
+    setDetailError("");
+    options?.onSelectionChange();
+  }, [selectedId]);
   const linksError = transferLinksValidationError(ed2kLinks);
   const readDownloads = useCallback(async (signal: AbortSignal) => {
     setLoading(true);
@@ -390,7 +441,12 @@ export function useDownloads(props: DownloadsViewProps, options?: {
     }
   }, [props.client, selectedId]);
   useRefreshRead(selectedId ? readDownloadDetails : null, props.refreshGeneration);
-  const changePage = (value: string | null) => { setPage(null); setListError(""); setCursor(value); selectDownload(""); };
+  const changePage = (value: string | null) => {
+    setPage(null);
+    setListError("");
+    setCursor(value);
+    if (!props.onSelectDownload) selectDownload("");
+  };
   const createDownloads = async () => {
     const links = transferLinksFromText(ed2kLinks);
     if (!links.length) throw new Error("At least one eD2K link is required");
@@ -421,6 +477,9 @@ export function useDownloads(props: DownloadsViewProps, options?: {
 
 export function DownloadsView(props: DownloadsViewProps) {
   const [browse, setBrowse] = useState<{ path: string; peer: string; request: number } | null>(null);
+  const [columns, setColumns] = useState(readDownloadColumns);
+  const detailHeading = useRef<HTMLHeadingElement>(null);
+  const focusDetail = useRef(false);
   const {
     view, setView, category, setCategory, cursor, page, loading, listError,
     handoff, ed2kLinks, setEd2kLinks, stoppedCreate, setStoppedCreate, selectedId,
@@ -430,8 +489,30 @@ export function DownloadsView(props: DownloadsViewProps) {
   useLayoutEffect(() => {
     if (handoff) setLinksOpen(true);
   }, [handoff]);
-  return <section class="view-stack">
-    <section class="panel card">
+  useLayoutEffect(() => {
+    if (selectedId && focusDetail.current) {
+      detailHeading.current?.focus();
+      focusDetail.current = false;
+    }
+  }, [selectedId]);
+  const changeColumn = (column: DownloadColumn, visible: boolean) => {
+    const next = downloadColumns.filter((key) => key === column ? visible : columns.includes(key));
+    setColumns(next);
+    try {
+      window.localStorage.setItem(downloadColumnsKey, JSON.stringify(next));
+    } catch {
+      // The column choice remains usable for the current view without storage.
+    }
+  };
+  const columnValues: Record<DownloadColumn, (job: DownloadSummary) => ComponentChildren> = {
+    size: (job) => job.sizeBytes === null ? "—" : formatBytes(job.sizeBytes),
+    added: (job) => transferDate(job.createdAt),
+    updated: (job) => transferDate(job.updatedAt),
+    completed: (job) => transferDate(job.completedAt),
+    hash: (job) => <code>{job.hash}</code>,
+  };
+  return <section class={selectedId ? "view-stack download-selected" : "view-stack"}>
+    <section class="panel card download-list-panel">
       <div class="section-title"><div class="section-heading"><h2>Downloads</h2><UpdateWarning message={page ? listError : ""} /></div><div class="row-actions workflow-download-filters">
         <select class="form-select" aria-label="Download view" value={view} onInput={(event) => { setView(event.currentTarget.value); changePage(null); }}>
           <option value="all">All downloads</option><option value="unfinished">Unfinished</option><option value="completed">Completed</option>
@@ -441,6 +522,16 @@ export function DownloadsView(props: DownloadsViewProps) {
         </select>
         <button class="btn" type="button" aria-expanded={linksOpen} aria-controls="download-link-form"
           onClick={() => setLinksOpen((open) => !open)}>Add eD2K links</button>
+        <details class="download-column-picker">
+          <summary class="btn">Columns</summary>
+          <div class="download-column-options">
+            {downloadColumns.map((column) => <label class="check" key={column}>
+              <input class="form-check-input" type="checkbox" checked={columns.includes(column)}
+                onChange={(event) => changeColumn(column, event.currentTarget.checked)} />
+              {downloadColumnLabels[column]}
+            </label>)}
+          </div>
+        </details>
       </div></div>
       {!page && listError && <div class="notice alert alert-danger" role="alert">{listError}</div>}
       <div id="download-link-form" class="workflow-add-links" hidden={!linksOpen}>
@@ -453,12 +544,22 @@ export function DownloadsView(props: DownloadsViewProps) {
         </form>
         {linksError && <p class="field-error">{linksError}</p>}
       </div>
-      <TableScroll label="Downloads"><table class="table table-vcenter card-table workflow-table transfers-table" aria-label="Downloads"><thead><tr><th>Name</th><th>State</th><th>Progress</th><th>Speed</th><th title="Distinct sources observed with complete or partial copies">Seeds / Peers</th><th>Category</th><th>Actions</th></tr></thead><tbody>
+      <TableScroll label="Downloads"><table class="table table-vcenter card-table workflow-table transfers-table" aria-label="Downloads"><thead><tr><th>Name</th><th>State</th><th>Progress</th><th>Speed</th><th title="Distinct sources observed with complete or partial copies">Seeds / Peers</th><th>Category</th>
+        {columns.map((column) => <th key={column}>{downloadColumnLabels[column]}</th>)}<th>Actions</th></tr></thead><tbody>
         {(page?.data ?? []).map((job) => <tr key={job.id} class={selectedId === job.id ? "selected-row" : ""} onClick={(event) => {
           if (event.target instanceof Element && !event.target.closest("button, select, a, input, textarea")) selectDownload(job.id);
         }}>
-          <td><button type="button" class="download-name-button" aria-current={selectedId === job.id ? "true" : undefined}
-            onClick={() => selectDownload(job.id)}>{job.name}</button></td>
+          <td>{props.onSelectDownload ? <a href={pathForDownload(job.id)} class="download-name-button"
+            aria-current={selectedId === job.id ? "page" : undefined} onClick={(event) => {
+              if (event.button !== 0 || event.metaKey || event.altKey || event.ctrlKey || event.shiftKey) return;
+              event.preventDefault();
+              if (selectedId === job.id) detailHeading.current?.focus();
+              else {
+                focusDetail.current = true;
+                selectDownload(job.id);
+              }
+            }}>{job.name}</a> : <button type="button" class="download-name-button" aria-current={selectedId === job.id ? "true" : undefined}
+            onClick={() => selectDownload(job.id)}>{job.name}</button>}</td>
           <td><DownloadStateLabel download={job} /></td>
           <td>{job.progress === null ? <><span aria-hidden="true">—</span><span class="visually-hidden">Unknown progress</span></> : <div class="transfer-progress">
             <progress aria-label={`Progress for ${job.name}`} value={job.progress} max={1} />
@@ -469,6 +570,7 @@ export function DownloadsView(props: DownloadsViewProps) {
           <td><select class="form-select" aria-label={`Category for ${job.name}`} value={job.category ?? ""} onInput={(event) => void props.run(() => props.client.patch(`downloads/${job.id}`, { category: event.currentTarget.value || null }), "Category updated")}>
             <option value="">Uncategorized</option>{props.categories.map((name) => <option key={name} value={name}>{name}</option>)}
           </select></td>
+          {columns.map((column) => <td key={column}>{columnValues[column](job)}</td>)}
           <td><div class="row-actions">
             <Action title="Start" icon={<Play size={15} />} disabled={job.state === "completed"} onClick={() => void props.run(() => props.client.controlDownloads("start", [job.id]), "Download started")} />
             <Action title="Stop" icon={<Ban size={15} />} disabled={job.state === "completed" || job.intent === "stopped"} onClick={() => void props.run(() => props.client.controlDownloads("stop", [job.id]), "Download stopped")} />
@@ -478,17 +580,28 @@ export function DownloadsView(props: DownloadsViewProps) {
             <Action title="Delete" icon={<Trash2 size={15} />} onClick={() => remove(job, true)} />
           </div></td>
         </tr>)}
-        {page?.data.length === 0 && <EmptyRow colSpan={7} text="No downloads." />}
+        {page?.data.length === 0 && <EmptyRow colSpan={7 + columns.length} text="No downloads." />}
       </tbody></table></TableScroll>
       <div class="workflow-results-pagination" role="group" aria-label="Download pages">
         <CursorControls cursor={cursor} nextCursor={page?.meta.nextCursor ?? null} loading={loading && !page} change={changePage} />
       </div>
     </section>
-    {selectedId && <section class="panel card" key={selectedId}>
-      <div class="section-title"><div class="section-heading"><h2>Download details</h2>
+    {selectedId && <section class="panel card download-detail-panel" key={selectedId}>
+      <div class="section-title"><div class="section-heading"><h2 ref={detailHeading} tabIndex={-1}>Download details</h2>
         <UpdateWarning message={details ? detailError : ""} /></div>
         <span class="download-details-name">{details?.name ?? page?.data.find((job) => job.id === selectedId)?.name ?? selectedId}</span>
+        {props.onSelectDownload && <button type="button" class="btn" onClick={() => selectDownload("")}>Back to downloads</button>}
       </div>
+      {props.onSelectDownload && details && details.state !== "completed" &&
+        <div class="download-detail-actions">
+          {details.intent === "stopped" ? <button type="button" class="btn"
+            onClick={() => void props.run(() => props.client.controlDownloads("start", [details.id]), "Download started")}>
+            <Play size={16} />Start download
+          </button> : <button type="button" class="btn"
+            onClick={() => void props.run(() => props.client.controlDownloads("stop", [details.id]), "Download stopped")}>
+            <Ban size={16} />Stop download
+          </button>}
+        </div>}
       {details ? <dl class="workflow-facts">
         <div><dt>State</dt><dd><DownloadStateLabel download={details} /></dd></div>
         <div><dt>Progress</dt><dd>{formatProgress(details)}</dd></div>
@@ -500,7 +613,7 @@ export function DownloadsView(props: DownloadsViewProps) {
       </dl> : detailError ? <div class="notice alert alert-danger" role="alert">{detailError}</div>
         : <p role="status">Loading download details…</p>}
       <div class="workflow-sections">
-        <DownloadEvidence<DownloadSource> path={`downloads/${selectedId}/sources`} label="Sources" client={props.client} refreshGeneration={props.refreshGeneration} render={(sources) => <TableScroll label="Download sources"><table class="table table-vcenter card-table"><thead><tr><th>Source</th><th>Discovered via</th><th>Connection route</th><th>State</th><th>Rate</th><th>Reported names</th><th>Actions</th></tr></thead><tbody>
+        <DownloadEvidence<DownloadSource> path={`downloads/${selectedId}/sources`} label="Sources" client={props.client} refreshGeneration={props.refreshGeneration} render={(sources) => <TableScroll label="Download sources" pinFirstColumn><table class="table table-vcenter card-table"><thead><tr><th>Source</th><th>Discovered via</th><th>Connection route</th><th>State</th><th>Rate</th><th>Client software</th><th>Address</th><th>Client ID type</th><th>Reported names</th><th>Actions</th></tr></thead><tbody>
           {sources.map((source) => {
             const peer = source.id;
             const path = `downloads/${selectedId}/sources/${encodeSegment(peer)}/operations`;
@@ -508,7 +621,10 @@ export function DownloadsView(props: DownloadsViewProps) {
             const canBrowse = !source.lowId && Boolean(peer && (source.viewSharedFiles || source.sharedFilesRequestPending || reachableRememberedSource));
             const browseTitle = !canBrowse ? "Shared-file browsing unavailable" : source.sharedFilesRequestPending ? "View browse progress" : "Browse shared files";
             return <tr key={peer}>
-            <td>{source.userName || source.address || peer}</td><td>{downloadDiscoveryLabel(source)}</td><td>{downloadConnectionLabel(source)}</td><td><StatusPill value={source.downloadState ?? "unknown"} /></td><td>{formatRate(source.downloadRateBytesPerSecond)}</td>
+            <td>{source.userName || source.address || peer}</td><td>{downloadDiscoveryLabel(source)}</td><td>{downloadConnectionLabel(source)}</td><td><StatusPill value={source.downloadState ?? "unknown"} /></td><td>{source.downloadRateBytesPerSecond == null ? "—" : formatRate(source.downloadRateBytesPerSecond)}</td>
+            <td>{source.clientSoftware || "—"}</td>
+            <td>{source.address ? (source.port ? peerAddress(source.address, source.port) : source.address) : "—"}</td>
+            <td>{clientIdType(source.lowId)}</td>
             <td>{(source.reportedFileNames ?? []).map((name) => name.normalizedName).join(", ")}{source.reportedFileNamesHasMore ? " …" : ""}</td>
             <td><div class="row-actions"><Action title={browseTitle} icon={<Search size={15} />} disabled={!canBrowse} onClick={() => setBrowse((previous) => ({
               path: `${path}/browse`, peer: source.userName || source.address || peer, request: (previous?.request ?? 0) + 1,
@@ -516,12 +632,27 @@ export function DownloadsView(props: DownloadsViewProps) {
               <Action title="Add friend" icon={<UserPlus size={15} />} disabled={!source.userHash} onClick={() => void props.run(() => props.client.post(`${path}/add-friend`), "Friend added")} />
               <Action title="Remove source" icon={<Trash2 size={15} />} onClick={() => void props.run(() => props.client.post(`${path}/remove`), "Source removed")} />
               <Action title="Ban" icon={<Ban size={15} />} disabled={source.lowId && !source.userHash} onClick={() => void props.run(() => props.client.post(`${path}/ban`), "Source banned")} /></div></td>
-          </tr>; })}{sources.length === 0 && <EmptyRow colSpan={7} text="No sources for this download." />}
+          </tr>; })}{sources.length === 0 && <EmptyRow colSpan={10} text="No sources for this download." />}
         </tbody></table></TableScroll>}>
           {browse && <SourceBrowsePanel key={`${browse.path}:${browse.request}`} path={browse.path} peer={browse.peer} client={props.client} close={() => setBrowse(null)} />}
         </DownloadEvidence>
-        <DownloadEvidence<unknown> path={`downloads/${selectedId}/parts`} label="Parts" client={props.client} refreshGeneration={props.refreshGeneration} render={(items) => <JsonPanel value={items} />} />
-        <DownloadEvidence<unknown> path={`downloads/${selectedId}/comments`} label="Comments" client={props.client} refreshGeneration={props.refreshGeneration} render={(items) => <JsonPanel value={items} />} />
+        <DownloadEvidence<DownloadPart> path={`downloads/${selectedId}/parts`} label="Parts" client={props.client} refreshGeneration={props.refreshGeneration} render={(parts) => (
+          <TableScroll label="Download parts"><table class="table table-vcenter card-table">
+            <thead><tr><th>Part index</th><th>Start byte</th><th>End byte</th><th>Size</th><th>Present</th><th>State</th></tr></thead>
+            <tbody>{parts.map((part) => <tr key={part.index}>
+              <td>{part.index}</td><td>{part.start}</td><td>{part.end}</td><td>{formatBytes(part.sizeBytes)}</td>
+              <td>{formatBytes(part.presentBytes)}</td><td>{part.corrupted ? "Corrupted" : part.complete ? "Complete" : "Incomplete"}</td>
+            </tr>)}{parts.length === 0 && <EmptyRow colSpan={6} text="No parts for this download." />}</tbody>
+          </table></TableScroll>
+        )} />
+        <DownloadEvidence<DownloadComment> path={`downloads/${selectedId}/comments`} label="Comments" client={props.client} refreshGeneration={props.refreshGeneration} render={(comments) => (
+          <TableScroll label="Download comments"><table class="table table-vcenter card-table">
+            <thead><tr><th>User</th><th>Source</th><th>File name</th><th>Rating</th><th>Comment</th></tr></thead>
+            <tbody>{comments.map((entry, index) => <tr key={index}>
+              <td>{entry.userName || "—"}</td><td>{entry.source}</td><td>{entry.fileName}</td><td>{entry.rating}</td><td>{entry.comment}</td>
+            </tr>)}{comments.length === 0 && <EmptyRow colSpan={5} text="No comments for this download." />}</tbody>
+          </table></TableScroll>
+        )} />
         <details class="workflow-disclosure"><summary>Raw data</summary>
           <div class="workflow-disclosure-content">{details ? <JsonPanel value={details} /> : <p>Download data is unavailable.</p>}</div>
         </details>
@@ -1546,27 +1677,20 @@ function ActiveHashList(props: { files: NonNullable<LibraryScan["reloadProgress"
     return <p class="empty">No files are hashing right now.</p>;
   }
   return (
-    <div class="hash-card-list">
-      {files.map((file) => (
-        <div class="hash-card" key={file.id ?? file.path}>
-          <div class="hash-card-title">
-            <strong>{file.name || displayPath(file.path) || "Unnamed file"}</strong>
-            <StatusPill value={file.stage ?? "hashing"} />
-          </div>
-          <p class="path-cell">{displayPath(file.path)}</p>
-          <ProgressLine
-            label={`${file.reason ?? "hash"} on ${file.diskKey ?? "disk"}`}
-            completed={file.readBytes}
-            total={file.readBytesTotal}
-            rate={file.readRateBytesPerSec}
-          />
-          <div class="progress-foot">
-            <span>Stage {formatBytes(file.stageReadBytes)} / {formatBytes(file.stageTotalBytes)}</span>
-            <span>{formatBytes(file.sizeBytes)}</span>
-          </div>
-        </div>
-      ))}
-    </div>
+    <TableScroll label="Active hashing">
+      <table class="table table-vcenter card-table">
+        <thead><tr><th>File</th><th>Stage</th><th>Progress</th><th>Stage bytes</th><th>Size</th></tr></thead>
+        <tbody>{files.map((file) => <tr key={file.id ?? file.path}>
+          <td><strong>{file.name || displayPath(file.path) || "Unnamed file"}</strong>
+            <div class="path-cell">{displayPath(file.path)}</div></td>
+          <td><StatusPill value={file.stage ?? "hashing"} /></td>
+          <td><ProgressLine label={`${file.reason ?? "hash"} on ${file.diskKey ?? "disk"}`}
+            completed={file.readBytes} total={file.readBytesTotal} rate={file.readRateBytesPerSec} /></td>
+          <td>{formatBytes(file.stageReadBytes)} / {formatBytes(file.stageTotalBytes)}</td>
+          <td>{formatBytes(file.sizeBytes)}</td>
+        </tr>)}</tbody>
+      </table>
+    </TableScroll>
   );
 }
 
@@ -1810,7 +1934,7 @@ function UploadTable(props: {
         <h2>{props.title}</h2>
         <span>{props.rows.length} clients</span>
       </div>
-      <TableScroll label={props.title}>
+      <TableScroll label={props.title} pinFirstColumn>
         <table class="table table-vcenter card-table" aria-label={props.title}>
           <thead>
             <tr>
@@ -1821,6 +1945,9 @@ function UploadTable(props: {
               <th>Parts</th>
               <th>Speed</th>
               <th>Uploaded</th>
+              <th>Wait</th>
+              <th>Client software</th>
+              <th>Client ID type</th>
               <th>Actions</th>
             </tr>
           </thead>
@@ -1842,6 +1969,9 @@ function UploadTable(props: {
                   <td>{uploadParts(upload)}</td>
                   <td class="transfer-speed">{formatRate(upload.uploadRateBytesPerSec)}</td>
                   <td>{formatBytes(upload.sessionUploadedBytes)}</td>
+                  <td>{formatDurationMs(upload.waitTimeSeconds * 1000)}</td>
+                  <td>{upload.clientSoftware || "—"}</td>
+                  <td>{clientIdType(upload.lowId)}</td>
                   <td>
                     <div class="row-actions">
                       <Action title="Release slot" icon={<Play size={15} />} onClick={() => void props.run(() => props.client.post(`${props.basePath}/${encoded}/operations/release-slot`), "Upload slot released")} />
@@ -1855,7 +1985,7 @@ function UploadTable(props: {
                 </tr>
               );
             })}
-            {props.rows.length === 0 && <EmptyRow colSpan={8} text="No clients." />}
+            {props.rows.length === 0 && <EmptyRow colSpan={11} text="No clients." />}
           </tbody>
         </table>
       </TableScroll>
@@ -1989,8 +2119,16 @@ function formatScoreValue(value: unknown): string {
   return JSON.stringify(value ?? "");
 }
 
+function clientIdType(lowId?: boolean | null): string {
+  return lowId == null ? "—" : lowId ? "Low ID" : "High ID";
+}
+
+function peerAddress(address: string, port: number): string {
+  return `${address.includes(":") ? `[${address}]` : address}:${port}`;
+}
+
 function uploadEndpoint(upload: Upload): string {
-  return `${upload.address.includes(":") ? `[${upload.address}]` : upload.address}:${upload.port}`;
+  return peerAddress(upload.address, upload.port);
 }
 
 function uploadParts(upload: Upload): string {
@@ -2339,7 +2477,7 @@ export function ServersView(props: { status: Status; client: RestClient; run: Ru
       <CursorControls cursor={cursor} nextCursor={page?.meta.nextCursor ?? null} loading={loading} change={(value) => { setPage(null); setCursor(value); }} />
       <p class="hint">Filter applies to this page. Names are reported by servers.</p>
       {readError && <p role="alert">{readError}</p>}
-      <TableScroll label="Servers">
+      <TableScroll label="Servers" pinFirstColumn>
         <table class="table table-vcenter card-table">
           <thead>
             <tr>
@@ -2516,7 +2654,7 @@ export function KadView(props: { kad: KadStatus; client: RestClient; run: RunFun
       <div class="form-row">
         <input class="form-control" value={filter} placeholder="Filter Kad node, IP, host, state" onInput={(event) => setFilter(event.currentTarget.value)} />
       </div>
-      <TableScroll label="Kad nodes">
+      <TableScroll label="Kad nodes" pinFirstColumn>
         <table class="table table-vcenter card-table">
           <thead>
             <tr>
@@ -2880,7 +3018,7 @@ function WelcomePeers(props: { client: RestClient; hash?: string; onBrowse: (pee
       </div>
     </div>
     {error && <p class="notice" role="alert">{error}</p>}
-    <TableScroll label="Known clients"><table class="table table-vcenter card-table">
+    <TableScroll label="Known clients" pinFirstColumn><table class="table table-vcenter card-table">
       <thead><tr><th>Peer</th><th>Connection</th><th>Last seen</th><th>Last attempt</th><th>Last successful browse</th><th>Shared files</th></tr></thead>
       <tbody>{page?.data.map((peer) => <tr key={peer.id}>
         <td>{peer.friendName || peer.endpoint}<br />{peer.userHash}</td>
@@ -2951,7 +3089,7 @@ export function FriendsView(props: { friends: Friend[]; client: RestClient; run:
       {userHashError && <p class="field-error">{userHashError}</p>}
       {nameError && <p class="field-error">{nameError}</p>}
       {fingerprintError && <p class="field-error">Enter 64 hexadecimal characters for the trusted fingerprint.</p>}
-      <TableScroll label="Friends">
+      <TableScroll label="Friends" pinFirstColumn>
         <table class="table table-vcenter card-table">
           <thead>
             <tr>
@@ -3282,15 +3420,16 @@ export function LogsView(props: { logs: LogRecord[]; client: RestClient; run: Ru
           Clear
         </button>
       </div>
-      <div class="logs">
-        {props.logs.map((log, index) => (
-          <div class="log-row" key={`${log.timestamp ?? index}-${index}`}>
-            <time>{shortTime(log.timestamp)}</time>
-            <span>{log.level ?? "INFO"}</span>
-            <p>{log.message ?? ""}</p>
-          </div>
-        ))}
-      </div>
+      <TableScroll label="Logs">
+        <table class="table table-vcenter card-table logs-table">
+          <thead><tr><th>Time</th><th>Level</th><th>Message</th></tr></thead>
+          <tbody>{props.logs.map((log, index) => <tr key={`${log.timestamp ?? index}-${index}`}>
+            <td><time>{shortTime(log.timestamp)}</time></td>
+            <td>{log.level ?? "INFO"}</td>
+            <td class="text-break">{log.message ?? ""}</td>
+          </tr>)}{props.logs.length === 0 && <EmptyRow colSpan={3} text="No log entries." />}</tbody>
+        </table>
+      </TableScroll>
     </section>
   );
 }
@@ -3313,14 +3452,15 @@ function CompactTransferList(props: { transfers: DownloadSummary[] }) {
     return <p class="empty">No downloads.</p>;
   }
   return (
-    <div class="compact-list">
-      {props.transfers.map((transfer) => (
-        <div class="compact-row" key={transfer.id}>
-          <span>{transfer.name ?? transfer.hash}</span>
-          <DownloadStateLabel download={transfer} />
-          <strong>{formatProgress(transfer)}</strong>
-        </div>
-      ))}
-    </div>
+    <TableScroll label="Recent downloads">
+      <table class="table table-vcenter card-table">
+        <thead><tr><th>Name</th><th>State</th><th>Progress</th></tr></thead>
+        <tbody>{props.transfers.map((transfer) => <tr key={transfer.id}>
+          <td>{transfer.name ?? transfer.hash}</td>
+          <td><DownloadStateLabel download={transfer} /></td>
+          <td>{formatProgress(transfer)}</td>
+        </tr>)}</tbody>
+      </table>
+    </TableScroll>
   );
 }

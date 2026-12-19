@@ -7,6 +7,7 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "preac
 import { type Appearance } from "./appearance";
 import {
   Activity,
+  Ellipsis,
   FolderTree,
   Gauge,
   KeyRound,
@@ -57,11 +58,9 @@ import { errorMessage, formatKiBRate } from "./format";
 import {
   type AppRoute,
   type Tab,
-  defaultMobileRoute,
   pathForRoute,
   routeFromPathname
 } from "./routes";
-import { MobileDownloads, MobileMore, MobileSearch, MobileShell } from "./mobile";
 import {
   CategoriesView,
   DiagnosticsView,
@@ -86,12 +85,12 @@ import { SettingsView, type SettingsStatusCard } from "./settings";
 import { useRefreshRead } from "./useRefreshRead";
 
 const API_KEY_STORAGE = "emulebb.webui.apiKey";
-const DESKTOP_VIEW_STORAGE = "emulebb.webui.desktopView";
 const SNAPSHOT_LIMIT = 500;
 const LOG_LIMIT = 300;
 const SEARCH_RESULT_PAGE_SIZE = 100;
 const REFRESH_INTERVAL_MS = 10_000;
 const EVENT_STREAM_RETRY_MS = 3000;
+const PHONE_PRIMARY_TABS: readonly Tab[] = ["downloads", "search", "library"];
 const appearanceChoices = [
   { preference: "system", label: "System" },
   { preference: "light", label: "Light" },
@@ -125,32 +124,16 @@ const pollingEventStreamStatus: EventStreamStatus = {
   retryIntervalMs: EVENT_STREAM_RETRY_MS
 };
 
-function currentRoute(initial = false): AppRoute {
+type BrowserRoute = AppRoute & { notFound?: true };
+
+function currentRoute(): BrowserRoute {
   const parsed = routeFromPathname(window.location.pathname);
-  let route: AppRoute = parsed ?? { tab: "overview" };
-  if (initial) {
-    if (route.mobile) storeDesktopView(false);
-    else if (window.matchMedia("(max-width: 639px)").matches && !prefersDesktopView()) route = defaultMobileRoute(route);
-  }
-  const path = pathForRoute(route);
+  if (!parsed) return { tab: "overview", notFound: true };
+  const path = pathForRoute(parsed);
   if (window.location.pathname !== path) {
-    window.history.replaceState(null, "", path + (parsed ? window.location.search + window.location.hash : ""));
+    window.history.replaceState(null, "", path + window.location.search + window.location.hash);
   }
-  return route;
-}
-
-function prefersDesktopView(): boolean {
-  try { return window.sessionStorage.getItem(DESKTOP_VIEW_STORAGE) === "true"; }
-  catch { return false; }
-}
-
-function storeDesktopView(preferred: boolean) {
-  try {
-    if (preferred) window.sessionStorage.setItem(DESKTOP_VIEW_STORAGE, "true");
-    else window.sessionStorage.removeItem(DESKTOP_VIEW_STORAGE);
-  } catch {
-    // Opening either view still works while browser storage is unavailable.
-  }
+  return parsed;
 }
 
 export function App({ appearance }: { appearance: Appearance }) {
@@ -160,6 +143,7 @@ export function App({ appearance }: { appearance: Appearance }) {
   const appearanceButton = useRef<HTMLButtonElement>(null);
   const [mobileMenuExpanded, setMobileMenuExpanded] = useState(false);
   const menuButton = useRef<HTMLButtonElement>(null);
+  const phoneTools = useRef<HTMLElement>(null);
   useEffect(() => appearance.subscribe(setAppearancePreference), [appearance]);
   useLayoutEffect(() => {
     const control = appearanceControl.current;
@@ -193,8 +177,17 @@ export function App({ appearance }: { appearance: Appearance }) {
         menuButton.current?.focus();
       }
     };
+    const closeOutside = (event: PointerEvent) => {
+      if (event.target instanceof Node
+        && !phoneTools.current?.contains(event.target)
+        && !menuButton.current?.contains(event.target)) setMobileMenuExpanded(false);
+    };
     ownerDocument.addEventListener("keydown", close, true);
-    return () => ownerDocument.removeEventListener("keydown", close, true);
+    ownerDocument.addEventListener("pointerdown", closeOutside, true);
+    return () => {
+      ownerDocument.removeEventListener("keydown", close, true);
+      ownerDocument.removeEventListener("pointerdown", closeOutside, true);
+    };
   }, [mobileMenuExpanded]);
   useEffect(() => {
     const mobile = window.matchMedia("(max-width: 639px)");
@@ -208,11 +201,7 @@ export function App({ appearance }: { appearance: Appearance }) {
   const [authError, setAuthError] = useState("");
   const [authAttempt, setAuthAttempt] = useState(0);
   const [storageWarning, setStorageWarning] = useState("");
-  const [route, setRoute] = useState<AppRoute>(() => currentRoute(true));
-  const lastMobilePage = useRef<AppRoute>({ tab: "overview" });
-  useLayoutEffect(() => {
-    if (route.mobile && route.tab !== "overview") lastMobilePage.current = { tab: route.tab, searchId: route.searchId };
-  }, [route]);
+  const [route, setRoute] = useState<BrowserRoute>(currentRoute);
   const [snapshot, setSnapshot] = useState<Snapshot | null>(null);
   const [downloadPreview, setDownloadPreview] = useState<DownloadSummary[]>([]);
   const [appInfo, setAppInfo] = useState<AppInfo | null>(null);
@@ -248,10 +237,10 @@ export function App({ appearance }: { appearance: Appearance }) {
   const message = notice?.text ?? "";
   const setMessage = useCallback((text: string) => setNotice(text ? { text } : null), []);
   useEffect(() => {
-    if (route.mobile || !notice) return;
+    if (!notice) return;
     const timer = window.setTimeout(() => setNotice(null), 5000);
     return () => window.clearTimeout(timer);
-  }, [notice, route.mobile]);
+  }, [notice]);
   const [error, setError] = useState("");
   const [refreshError, setRefreshError] = useState("");
   const snapshotUpdatedAt = useRef<Date | null>(null);
@@ -311,13 +300,13 @@ export function App({ appearance }: { appearance: Appearance }) {
 
   const navigateToTab = useCallback((nextTab: Tab) => {
     setSettingsSectionTarget(null);
-    navigate({ tab: nextTab, mobile: route.mobile });
-  }, [navigate, route.mobile]);
+    navigate({ tab: nextTab });
+  }, [navigate]);
 
   const navigateToSearch = useCallback((searchId: string, replace = false) => {
-    const suffix = route.mobile && replace ? window.location.search + window.location.hash : undefined;
-    navigate({ tab: "search", searchId, mobile: route.mobile }, replace, suffix);
-  }, [navigate, route.mobile]);
+    const suffix = replace ? window.location.search + window.location.hash : undefined;
+    navigate({ tab: "search", searchId }, replace, suffix);
+  }, [navigate]);
 
   useEffect(() => {
     const syncRoute = () => {
@@ -402,7 +391,7 @@ export function App({ appearance }: { appearance: Appearance }) {
       setRefreshError(previewResult.status === "rejected" ? errorMessage(previewResult.reason) : "");
     }
   }, []);
-  useRefreshRead(authState === "authenticated" && !route.mobile ? readSnapshot : null, refreshGeneration);
+  useRefreshRead(authState === "authenticated" ? readSnapshot : null, refreshGeneration);
 
   const readLibraryScan = useCallback(async (signal: AbortSignal) => {
     try {
@@ -415,7 +404,7 @@ export function App({ appearance }: { appearance: Appearance }) {
       if (!signal.aborted) setLibraryScanError(`Library scan: ${errorMessage(caught)}`);
     }
   }, []);
-  const showsLibraryScan = !route.mobile && (tab === "overview" || tab === "sharing");
+  const showsLibraryScan = !route.notFound && (tab === "overview" || tab === "sharing");
   useRefreshRead(authState === "authenticated" && showsLibraryScan ? readLibraryScan : null, refreshGeneration);
 
   useEffect(() => {
@@ -644,7 +633,7 @@ export function App({ appearance }: { appearance: Appearance }) {
   const downloadSseEnabled = supportsDownloadSse(appInfo) || supportsDownloadSse(capabilities);
 
   useEffect(() => {
-    if (authState !== "authenticated" || !downloadSseEnabled || route.mobile) {
+    if (authState !== "authenticated" || !downloadSseEnabled) {
       setEventStreamStatus(pollingEventStreamStatus);
       return;
     }
@@ -723,7 +712,7 @@ export function App({ appearance }: { appearance: Appearance }) {
       closed = true;
       controller.abort();
     };
-  }, [apiKey, authState, downloadSseEnabled, route.mobile]);
+  }, [apiKey, authState, downloadSseEnabled]);
 
   const resetSession = () => {
     session.current.abort();
@@ -828,10 +817,10 @@ export function App({ appearance }: { appearance: Appearance }) {
   const uploadRate = formatKiBRate(stats.uploadSpeedKiBps);
   useEffect(() => {
     const original = document.title;
-    if (route.mobile || authState !== "authenticated" || !snapshot) return;
+    if (authState !== "authenticated" || !snapshot) return;
     document.title = `↓ ${downloadRate} · ↑ ${uploadRate} | ${original}`;
     return () => { document.title = original; };
-  }, [authState, route.mobile, Boolean(snapshot), downloadRate, uploadRate]);
+  }, [authState, Boolean(snapshot), downloadRate, uploadRate]);
   const kadStatus = kad.connected ? "Connected" : kad.running ? "Starting" : "Stopped";
 
   const tabs: { tab: Tab; label: string; icon: ComponentChildren; value?: string; state?: TabStatus }[] = [
@@ -890,7 +879,7 @@ export function App({ appearance }: { appearance: Appearance }) {
       setSearchPage((current) => current.searchId === searchId ? { searchId: "", cursor: null } : current);
       const current = routeFromPathname(window.location.pathname);
       if (current?.tab === "search" && current.searchId === searchId) {
-        navigate({ tab: "search", mobile: current.mobile });
+        navigate({ tab: "search" });
       }
       refresh();
     },
@@ -900,7 +889,7 @@ export function App({ appearance }: { appearance: Appearance }) {
       if (current?.tab === "search" && current.searchId && current.searchId === route.searchId) {
         forgetSearch(current.searchId);
         setSearchPage({ searchId: "", cursor: null });
-        navigate({ tab: "search", mobile: current.mobile }, true);
+        navigate({ tab: "search" }, true);
       }
       // WHY: the clear receipt contains no IDs. Re-read to keep sessions created after the clear.
       setSearchSessionCursor(null);
@@ -908,7 +897,10 @@ export function App({ appearance }: { appearance: Appearance }) {
       refresh();
     }
   };
-  const downloadsProps = { categories, client, run, refreshGeneration };
+  const downloadsProps = {
+    categories, client, run, refreshGeneration, downloadId: route.downloadId,
+    onSelectDownload: (id: string | null) => navigate({ tab: "downloads", downloadId: id ?? undefined }),
+  };
   const authForm = (
     <section class="auth-card card" aria-labelledby="auth-title">
       <div class="card-body">
@@ -953,50 +945,22 @@ export function App({ appearance }: { appearance: Appearance }) {
       </div>
     </section>
   );
-  if (route.mobile) {
-    const desktopRoute: AppRoute = route.tab === "overview" ? lastMobilePage.current : { tab: route.tab, searchId: route.searchId };
-    const switchToDesktop = () => {
-      storeDesktopView(true);
-      navigate(desktopRoute, false, window.location.search + window.location.hash);
-    };
-    const navigatePhone = (nextRoute: AppRoute) => {
-      navigate(nextRoute);
-      window.scrollTo(0, 0);
-    };
-    return <MobileShell route={route} authenticated={authState === "authenticated"} navigate={navigatePhone}
-      desktopRoute={desktopRoute} switchToDesktop={switchToDesktop} refreshError={supportingReadError}
-      message={message} error={error}>
-      {authState === "authenticated" ? <>
-        {tab === "downloads" && <MobileDownloads {...downloadsProps} />}
-        {tab === "search" && <MobileSearch {...searchProps} />}
-        {tab === "overview" && <MobileMore appearance={appearance} preference={appearancePreference} logOut={logOut}
-          desktopRoute={desktopRoute} switchToDesktop={switchToDesktop}
-          tools={tabs.filter((item) => !["overview", "downloads", "search"].includes(item.tab))} navigate={navigatePhone} />}
-      </> : authForm}
-    </MobileShell>;
-  }
-
+  const activeTab = route.notFound ? undefined : tab;
+  const phoneTabs = PHONE_PRIMARY_TABS.flatMap((key) => tabs.filter((item) => item.tab === key));
+  const phoneToolsTabs = tabs.filter(({ tab }) => !PHONE_PRIMARY_TABS.includes(tab));
+  const navigateFromPhone = (nextTab: Tab) => {
+    navigateToTab(nextTab);
+    window.scrollTo(0, 0);
+  };
   return (
     <div class="page">
       <header class="navbar d-print-none">
         <div class="topbar">
           <AppIdentity app={appInfo ?? snapshot?.app ?? null} />
-          {authState === "authenticated" && (
-            <>
-              <div class="mobile-menu-bar">
-                <button class="btn btn-outline-secondary" type="button" ref={menuButton}
-                  aria-expanded={mobileMenuExpanded} aria-controls="primary-views"
-                  onClick={() => {
-                    setAppearanceOpen(false);
-                    setMobileMenuExpanded((expanded) => !expanded);
-                  }}>Menu</button>
-                <strong>{tabs.find((item) => item.tab === tab)?.label}</strong>
-              </div>
-              <nav id="primary-views" class={`topbar-tabs${mobileMenuExpanded ? " mobile-expanded" : ""}`} aria-label="Primary views">
-                {tabs.map((item) => <TabButton key={item.tab} {...item} active={tab} navigate={navigateToTab} />)}
-              </nav>
-            </>
-          )}
+          {authState === "authenticated" &&
+            <nav class="topbar-tabs" aria-label="Primary views">
+              {tabs.map((item) => <TabButton key={item.tab} {...item} active={activeTab} navigate={navigateToTab} />)}
+            </nav>}
           <div class="header-tools">
             {authState === "authenticated" && snapshot && <div class="header-transfer-rates">
               <span><Download size={15} aria-hidden="true" /><span class="visually-hidden">Download rate </span>{downloadRate}</span>
@@ -1030,12 +994,20 @@ export function App({ appearance }: { appearance: Appearance }) {
         </div>
       </header>
 
-      <div class="page-wrapper">
+      <main class="page-wrapper">
         <div class="page-body">
           <div class="container-xl shell">
-            {authState !== "authenticated" && authForm}
+            {route.notFound ? <section class="panel card not-found">
+              <h2>Page not found</h2>
+              <a href="/" onClick={(event) => {
+                if (event.button === 0 && !event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey) {
+                  event.preventDefault();
+                  navigateToTab("overview");
+                }
+              }}>Overview</a>
+            </section> : authState !== "authenticated" && authForm}
 
-            {authState === "authenticated" && (
+            {!route.notFound && authState === "authenticated" && (
               <>
                 {/* WHY: Keep feedback in a stable sibling so an action cannot remount the active view. */}
                 <div class="desktop-action-feedback">
@@ -1069,6 +1041,8 @@ export function App({ appearance }: { appearance: Appearance }) {
               <LibraryView
                 client={client}
                 run={run}
+                fileHash={route.fileHash}
+                onSelectFile={(hash) => navigate({ tab: "library", fileHash: hash ?? undefined })}
               />
             )}
             {tab === "uploads" && <UploadsView refreshGeneration={refreshGeneration} client={client} run={run} />}
@@ -1118,7 +1092,27 @@ export function App({ appearance }: { appearance: Appearance }) {
             )}
           </div>
         </div>
-      </div>
+      </main>
+      {authState === "authenticated" && <>
+        <nav id="phone-tools" class="phone-tools-panel" aria-label="More views" hidden={!mobileMenuExpanded} ref={phoneTools}>
+          {phoneToolsTabs.map(({ tab, label, icon }) => (
+            <TabButton key={tab} tab={tab} label={label} icon={icon} active={activeTab} navigate={navigateFromPhone} />
+          ))}
+        </nav>
+        <nav class="phone-primary-nav" aria-label="Phone views">
+          {phoneTabs.map(({ tab, label, icon }) => (
+            <TabButton key={tab} tab={tab} label={label} icon={icon} active={activeTab} navigate={navigateFromPhone} />
+          ))}
+          <button class={`phone-tools-toggle${activeTab && !PHONE_PRIMARY_TABS.includes(activeTab) ? " active" : ""}`}
+            type="button" ref={menuButton} aria-expanded={mobileMenuExpanded} aria-controls="phone-tools"
+            onClick={() => {
+              setAppearanceOpen(false);
+              setMobileMenuExpanded((expanded) => !expanded);
+            }}>
+            <Ellipsis aria-hidden="true" />More
+          </button>
+        </nav>
+      </>}
     </div>
   );
 }
@@ -1196,7 +1190,7 @@ type TabStatus = "connected" | "disconnected" | "warning";
 
 function TabButton(props: {
   tab: Tab;
-  active: Tab;
+  active: Tab | undefined;
   navigate: (tab: Tab) => void;
   icon: ComponentChildren;
   label: string;

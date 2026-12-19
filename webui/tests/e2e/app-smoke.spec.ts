@@ -230,7 +230,7 @@ test("a background Downloads read failure preserves the selected details and vie
   await expect(panel.locator(".update-warning").filter({ hasText: "Temporary detail failure" })).toBeVisible();
   expect(await page.evaluate(() => window.scrollY)).toBe(scrollY);
   expect(await detail.evaluate((element) => element.getBoundingClientRect().top)).toBe(top);
-  await expect(page.locator(".selected-row").getByRole("button", { name: "Sample Transfer.bin" })).toBeAttached();
+  await expect(page.locator(".selected-row").getByRole("link", { name: "Sample Transfer.bin" })).toBeAttached();
   await page.clock.fastForward(10_000);
   await expect.poll(() => detailReads).toBe(3);
   await expect(panel.locator(".update-warning").filter({ hasText: "Temporary detail failure" })).toHaveCount(0);
@@ -317,7 +317,7 @@ test("loads mocked dashboard data and navigates primary views", async ({ page })
   await expect(page.getByRole("heading", { name: "Downloads" })).toBeVisible();
   await expect(page).toHaveURL(/\/downloads$/);
   await expect(page.locator("tr", { hasText: "Sample Transfer.bin" }).locator("select")).toHaveValue("Sample-Category");
-  await page.getByRole("button", { name: "Sample Transfer.bin", exact: true }).click();
+  await page.getByRole("link", { name: "Sample Transfer.bin", exact: true }).click();
   await page.locator("summary").filter({ hasText: /^Sources$/ }).click();
   await expect(page.getByText("Sample Peer")).toBeVisible();
 
@@ -333,7 +333,9 @@ test("loads mocked dashboard data and navigates primary views", async ({ page })
   const sharingPanel = page.locator("section.panel").filter({ has: page.getByRole("heading", { name: "Shared Folders" }) });
   await expect.poll(async () => sharingPanel.evaluate((element) => element.scrollWidth <= element.clientWidth + 1)).toBe(true);
   await expect(page.getByRole("heading", { name: "Reload Progress" })).toBeVisible();
-  await expect(page.getByRole("paragraph").filter({ hasText: "C:\\Sample\\Shared\\Hashing Now.bin" })).toBeVisible();
+  const hashingNow = page.locator("section.panel")
+    .filter({ has: page.getByRole("heading", { name: "Hashing Now", exact: true }) });
+  await expect(hashingNow.getByRole("table").getByText("C:\\Sample\\Shared\\Hashing Now.bin", { exact: true })).toBeVisible();
   await expect(page.getByRole("cell", { name: "C:\\Sample\\Shared\\Queued Next.bin", exact: true })).toBeVisible();
   await expect(page.locator("body")).not.toContainText("\\\\?\\");
 
@@ -441,32 +443,29 @@ test("shows connecting and connected-with-unknown-ID server states explicitly", 
 
 test("keeps the unified toolbar usable at a narrow viewport", async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 844 });
-  await page.addInitScript(() => sessionStorage.setItem("emulebb.webui.desktopView", "true"));
   await page.route("**/api/v1/**", installMockApi([]));
 
   await page.goto("/");
 
   const topbar = page.locator("header .topbar");
-  const primaryViews = topbar.getByRole("navigation", { name: "Primary views" });
-  const menu = topbar.getByRole("button", { name: "Menu", exact: true });
+  const phoneViews = page.getByRole("navigation", { name: "Phone views" });
+  const moreViews = page.getByRole("navigation", { name: "More views" });
+  const menu = phoneViews.getByRole("button", { name: "More", exact: true });
   await expect(menu).toHaveAttribute("aria-expanded", "false");
-  await expect(primaryViews).toBeHidden();
-  await expect(primaryViews.getByRole("link")).toHaveCount(0);
+  await expect(moreViews).toBeHidden();
   await menu.click();
-  await expect(primaryViews.getByRole("link")).toHaveCount(14);
-  await expect(primaryViews.locator("a svg")).toHaveCount(14);
-  await expect(primaryViews.getByRole("link", { name: "Library", exact: true })).toBeVisible();
-  await expect(primaryViews.getByRole("link", { name: "Logs", exact: true })).toBeVisible();
+  await expect(phoneViews.getByRole("link", { name: "Library", exact: true })).toBeVisible();
+  await expect(moreViews.getByRole("link", { name: "Logs", exact: true })).toBeVisible();
   await expect(page.locator(".page-header")).toHaveCount(0);
   await expect.poll(async () => topbar.evaluate((element) => element.scrollWidth <= element.clientWidth + 1)).toBe(true);
   await expect.poll(async () => page.locator("body").evaluate((element) => element.scrollWidth <= element.clientWidth + 1)).toBe(true);
 
-  await primaryViews.getByRole("link", { name: "Search", exact: true }).click();
+  await phoneViews.getByRole("link", { name: "Search", exact: true }).click();
   await expect(page.getByRole("heading", { name: "Search" })).toBeVisible();
   await expect(page).toHaveURL(/\/searches$/);
   await expect(menu).toHaveAttribute("aria-expanded", "false");
-  await expect(primaryViews).toBeHidden();
-  await expect(page.locator('#primary-views a[href="/searches"]')).toHaveClass(/active/);
+  await expect(moreViews).toBeHidden();
+  await expect(phoneViews.getByRole("link", { name: "Search", exact: true })).toHaveAttribute("aria-current", "page");
 });
 
 test("recovers from a stale API key without a manual refresh", async ({ page }) => {

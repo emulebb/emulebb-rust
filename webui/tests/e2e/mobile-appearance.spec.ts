@@ -20,10 +20,7 @@ async function noPageOverflow(page: Page) {
 }
 
 test.beforeEach(async ({ page }) => {
-  await page.addInitScript(() => {
-    sessionStorage.setItem("emulebb.webui.apiKey", "sample-key");
-    sessionStorage.setItem("emulebb.webui.desktopView", "true");
-  });
+  await page.addInitScript(() => sessionStorage.setItem("emulebb.webui.apiKey", "sample-key"));
 });
 
 for (const width of [320, 390, 768, 1280]) {
@@ -50,46 +47,45 @@ for (const width of [320, 390, 768, 1280]) {
       await expect(page.getByRole("heading", { name: headings[view], exact: true })).toBeVisible();
       await noPageOverflow(page);
       if (width < 640) {
-        await expect(page.getByRole("button", { name: "Menu", exact: true })).toHaveAttribute("aria-expanded", "false");
-        await expect(page.getByRole("navigation", { name: "Primary views" })).toBeHidden();
+        const navigation = page.getByRole("navigation", { name: "Phone views" });
+        await expect(navigation.getByRole("button", { name: "More", exact: true })).toHaveAttribute("aria-expanded", "false");
+        await expect(navigation.getByRole("link", { name: "Downloads", exact: true })).toBeVisible();
+        if (view === "library") await expect(page.getByRole("region", { name: "Library files", exact: true }).getByRole("table")).toBeVisible();
       } else {
         await expect(page.getByRole("navigation", { name: "Primary views" })).toBeVisible();
         await expect(page.getByRole("link", { name: "Downloads", exact: true })).toHaveAccessibleDescription("1 unfinished");
-        await expect(page.getByRole("button", { name: "Menu", exact: true })).toBeHidden();
+        await expect(page.getByRole("navigation", { name: "Phone views" })).toBeHidden();
       }
     }
   });
 }
 
-test("mobile menu closes for every link, current view, Escape, history, shortcuts and breakpoint changes", async ({ page }) => {
+test("mobile More navigation closes on selection, Escape, history and breakpoint changes", async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 844 });
   await page.route("**/api/v1/**", installMockApi([]));
   await page.goto("/");
-  const menu = page.getByRole("button", { name: "Menu", exact: true });
-  const navigation = page.getByRole("navigation", { name: "Primary views" });
-  for (const index of Array.from({ length: 14 }, (_, value) => value)) {
+  const menu = page.getByRole("button", { name: "More", exact: true });
+  const navigation = page.getByRole("navigation", { name: "More views" });
+  for (const view of views.filter((view) => !["downloads", "search", "library"].includes(view))) {
     await menu.click();
-    await expect(navigation.getByRole("link")).toHaveCount(14);
-    const link = navigation.getByRole("link").nth(index);
-    const label = await link.getAttribute("aria-label");
+    const path = pathForRoute({ tab: view });
+    const link = navigation.locator(`a[href="${path}"]`);
     await link.click();
     await expect(menu).toHaveAttribute("aria-expanded", "false");
-    await expect(page.locator(".mobile-menu-bar strong")).toHaveText(label!);
+    await expect(page).toHaveURL(path);
   }
   await menu.click();
   await navigation.getByRole("link", { name: "Logs", exact: true }).click();
   await expect(menu).toHaveAttribute("aria-expanded", "false");
-  const appearance = page.getByRole("button", { name: "Appearance", exact: true });
   // A child control consuming bubbling key events must not prevent menu dismissal.
-  await appearance.evaluate((element) => element.addEventListener("keydown", (event) => event.stopPropagation()));
-  for (const target of [appearance, navigation.getByRole("link").first(), page.getByRole("button", { name: "Log out", exact: true })]) {
-    await menu.click();
-    await target.focus();
-    await page.keyboard.press("Escape");
-    await expect(menu).toBeFocused();
-    await expect(menu).toHaveAttribute("aria-expanded", "false");
-    await expect(navigation).toBeHidden();
-  }
+  await menu.click();
+  const target = navigation.getByRole("link").first();
+  await target.evaluate((element) => element.addEventListener("keydown", (event) => event.stopPropagation()));
+  await target.focus();
+  await page.keyboard.press("Escape");
+  await expect(menu).toBeFocused();
+  await expect(menu).toHaveAttribute("aria-expanded", "false");
+  await expect(navigation).toBeHidden();
   await menu.click();
   await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur());
   await expect(page.locator("body")).toBeFocused();
@@ -105,8 +101,8 @@ test("mobile menu closes for every link, current view, Escape, history, shortcut
   await expect(menu).toHaveAttribute("aria-expanded", "false");
   await menu.click();
   await page.setViewportSize({ width: 768, height: 844 });
-  await expect(navigation).toBeVisible();
-  await expect(navigation).not.toHaveClass(/\bmobile-expanded\b/);
+  await expect(page.getByRole("navigation", { name: "Primary views" })).toBeVisible();
+  await expect(navigation).toBeHidden();
   await page.setViewportSize({ width: 390, height: 844 });
   await expect(navigation).toBeHidden();
   await expect(menu).toHaveAttribute("aria-expanded", "false");
@@ -149,7 +145,7 @@ test("appearance works while locked, follows System and persists explicit overri
   await expect(page.locator("html")).toHaveAttribute("data-bs-theme", "light");
   await page.getByLabel("API key", { exact: true }).fill("sample-key");
   await page.getByRole("button", { name: "Connect", exact: true }).click();
-  await expect(page.getByRole("button", { name: "Menu", exact: true })).toBeVisible();
+  await expect(page.getByRole("button", { name: "More", exact: true })).toBeVisible();
   await appearance.click();
   await expect(choices.getByRole("button", { name: "Light" })).toHaveAttribute("aria-pressed", "true");
   await choices.getByRole("button", { name: "System" }).click();
@@ -181,12 +177,12 @@ test("mobile forms, row actions and direct diagnostic buttons preserve request m
   await page.goto("/downloads");
   const table = page.locator(".table-wrap").first();
   await expect(table).toHaveAttribute("tabindex", "0");
-  await expect(page.getByText("Swipe horizontally for more columns").first()).toBeVisible();
+  await expect(page.getByText("Scroll horizontally for more columns").first()).toBeVisible();
   await table.focus();
   await page.keyboard.press("ArrowRight");
   await expect.poll(() => table.evaluate((element) => element.scrollLeft)).toBeGreaterThan(0);
   await page.getByTitle("Stop", { exact: true }).click();
-  expect(requests.some((request) => request.method === "POST" && request.path === "downloads/stop")).toBe(true);
+  await expect.poll(() => requests.some((request) => request.method === "POST" && request.path === "downloads/stop")).toBe(true);
   await page.goto(pathForRoute({ tab: "search" }));
   await page.getByPlaceholder("Search query", { exact: true }).fill("Sample phone query");
   await page.getByRole("button", { name: "Start", exact: true }).click();
@@ -224,15 +220,14 @@ test("mobile Safari smoke: menu, forms, table scrolling and both appearances", a
   for (const theme of ["light", "dark"]) {
     await chooseAppearance(page, theme === "light" ? "Light" : "Dark");
     await expect(page.locator("html")).toHaveAttribute("data-bs-theme", theme);
-    await page.getByRole("button", { name: "Menu", exact: true }).click();
-    await page.getByRole("navigation", { name: "Primary views" }).getByRole("link", { name: "Sharing", exact: true }).click();
+    await page.getByRole("button", { name: "More", exact: true }).click();
+    await page.getByRole("navigation", { name: "More views" }).getByRole("link", { name: "Sharing", exact: true }).click();
     await page.getByRole("textbox", { name: "Server folder path" }).fill("/storage/emulated/0/Download/Sample/Shared");
     await noPageOverflow(page);
     await expect(page.locator("input").first()).toHaveCSS("font-size", "16px");
     await page.locator(".table-wrap").first().evaluate((element) => { element.scrollLeft = element.scrollWidth; });
     await page.screenshot({ path: testInfo.outputPath(`phone-${theme}.png`), fullPage: true });
-    await page.getByRole("button", { name: "Menu", exact: true }).click();
-    await page.getByRole("navigation", { name: "Primary views" }).getByRole("link", { name: "Downloads", exact: true }).click();
+    await page.getByRole("navigation", { name: "Phone views" }).getByRole("link", { name: "Downloads", exact: true }).click();
   }
 });
 
@@ -257,14 +252,14 @@ for (const width of [320, 390]) {
       await expect(path).toHaveText("C:\\Sample\\Shared");
       await expect.poll(() => path.evaluate((element) => element.getBoundingClientRect().width)).toBeGreaterThanOrEqual(160);
       await expect.poll(() => scroll.evaluate((element) => element.scrollWidth > element.clientWidth)).toBe(true);
-      await expect(scroll.locator("..").getByText("Swipe horizontally for more columns")).toBeVisible();
+      await expect(scroll.locator("..").getByText("Scroll horizontally for more columns")).toBeVisible();
       for (const label of ["Disk hashing progress", "Recently hashed files", "Queued hashing work"]) {
         const progressTable = page.getByRole("region", { name: label, exact: true });
         const progressPath = progressTable.locator("td.path-cell").first();
         await expect(progressPath).not.toBeEmpty();
         await expect.poll(() => progressPath.evaluate((element) => element.getBoundingClientRect().width)).toBeGreaterThanOrEqual(160);
         await expect.poll(() => progressTable.evaluate((element) => element.scrollWidth > element.clientWidth)).toBe(true);
-        await expect(progressTable.locator("..").getByText("Swipe horizontally for more columns")).toBeVisible();
+        await expect(progressTable.locator("..").getByText("Scroll horizontally for more columns")).toBeVisible();
       }
       await noPageOverflow(page);
       await page.screenshot({ path: testInfo.outputPath(`phone-${width}-sharing-${theme}.png`), fullPage: true });
