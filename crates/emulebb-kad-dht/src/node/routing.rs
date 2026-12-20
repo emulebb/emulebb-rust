@@ -1,8 +1,8 @@
 use super::{DhtNode, contact_helpers::addr_from_contact};
 use crate::error::DhtError;
 use crate::types::{FirewallCheckHelper, HelloPeerMetadata, parse_hello_peer_metadata};
-use emulebb_kad_net::KadReplyTarget;
-use emulebb_kad_proto::{KadUdpKey, NodeId, Tag};
+use emulebb_kad_net::{KadReplyTarget, RpcWorkClass};
+use emulebb_kad_proto::{HelloReq, KadPacket, KadUdpKey, NodeId, Tag};
 use emulebb_kad_routing::{
     Contact, RoutingError, RoutingSplitDeniedReason, RoutingSubnetLimitScope,
 };
@@ -233,6 +233,57 @@ impl DhtNode {
     /// of zones merged.
     pub async fn routing_consolidate(&self) -> u32 {
         self.inner.routing_table.lock().await.consolidate()
+    }
+
+    /// Revalidate a queued ID against the current small-timer expiry window.
+    pub async fn routing_probe_contact(&self, id: &NodeId) -> Option<Contact> {
+        let table = self.inner.routing_table.lock().await;
+        let contact = table.get(id)?;
+        if self
+            .inner
+            .persistence_sealed
+            .load(std::sync::atomic::Ordering::Acquire)
+            || contact.is_dead()
+            || !contact.is_expired_at(std::time::SystemTime::now())
+        {
+            return None;
+        }
+        Some(contact.clone())
+    }
+
+    /// Send the maintenance HELLO for a freshly revalidated contact. Only a
+    /// dispatched probe can start the two-minute wait for a reply.
+    pub async fn send_routing_probe(
+        &self,
+        probe: &Contact,
+        hello: HelloReq,
+    ) -> Result<(), DhtError> {
+        // WHY: Local rejection or cancellation tells us nothing about the peer.
+        // Keep the routing lock out of pacing and UDP I/O, then let a racing
+        // HELLO refresh or endpoint replacement win over this older probe.
+        self.send_packet_with_class(
+            addr_from_contact(probe),
+            &KadPacket::HelloReq(hello),
+            RpcWorkClass::Maintenance,
+        )
+        .await?;
+        self.record_sent_probe(probe).await;
+        Ok(())
+    }
+
+    async fn record_sent_probe(&self, probe: &Contact) {
+        let mut table = self.inner.routing_table.lock().await;
+        if let Some(current) = table.get(&probe.id)
+            && current.ip == probe.ip
+            && current.udp_port == probe.udp_port
+            && current.kad_version == probe.kad_version
+            && current.created_at == probe.created_at
+            && current.probe_type == probe.probe_type
+            && current.expires_at == probe.expires_at
+            && current.is_expired_at(std::time::SystemTime::now())
+        {
+            table.checking_type(&probe.id);
+        }
     }
 
     /// Advance a contact's `CheckingType` staleness counter after a maintenance
@@ -537,6 +588,9 @@ fn routing_split_denied_reason_label(reason: &RoutingSplitDeniedReason) -> &'sta
         RoutingSplitDeniedReason::ZoneIndexCap => "zone_index_cap",
     }
 }
+
+#[cfg(test)]
+mod probe_tests;
 
 #[cfg(test)]
 mod tests {
