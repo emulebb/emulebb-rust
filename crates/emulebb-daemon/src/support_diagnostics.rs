@@ -251,6 +251,22 @@ mod tests {
     }
 
     #[test]
+    fn support_tail_keeps_exactly_fitting_record_and_skips_clipped_record() {
+        let root = tempfile::tempdir().unwrap();
+        fs::create_dir(root.path().join("logs")).unwrap();
+        let path = root.path().join("logs/emulebb-rust.2026-11-13.jsonl");
+        let record = json!({"timestamp":"2026-11-13T12:00:00Z","level":"INFO","target":"emulebb_daemon","fields":{"message":"starting emulebb-rust"}}).to_string();
+        for extra in [0, 1] {
+            let width = MAX_BYTES as usize - 1 + extra;
+            fs::write(&path, format!("{{}}\n{record:<width$}\n")).unwrap();
+            let report = capture(root.path()).unwrap();
+            assert_eq!(report["snapshot"]["bytesRead"], MAX_BYTES);
+            assert_eq!(report["snapshot"]["malformedRecordsOmitted"], 0);
+            assert_eq!(report["recentLogs"].as_array().unwrap().len(), 1 - extra);
+        }
+    }
+
+    #[test]
     fn sharing_a_missing_profile_creates_nothing_and_bounds_recent_records() {
         let root = tempfile::tempdir().unwrap();
         let missing = root.path().join("absent");
