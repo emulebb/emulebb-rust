@@ -47,6 +47,11 @@ impl BoundDnsHandle {
     pub fn can_resolve_hostnames(&self) -> bool {
         self.0.resolver.is_some() && !self.0.cancel.is_cancelled()
     }
+
+    /// Observe retirement while using endpoints obtained from this resolver.
+    pub(crate) fn cancellation_token(&self) -> CancellationToken {
+        self.0.cancel.clone()
+    }
 }
 
 impl From<BoundDnsResolver> for BoundDnsHandle {
@@ -80,6 +85,20 @@ pub async fn resolve_ipv4_endpoint(
     host: &str,
     port: u16,
 ) -> io::Result<SocketAddrV4> {
+    resolve_ipv4_endpoints(binding, dns, host, port)
+        .await?
+        .into_iter()
+        .next()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no IPv4 address resolved"))
+}
+
+/// Resolve the ordered IPv4 destination candidates under the same route rules.
+pub(crate) async fn resolve_ipv4_endpoints(
+    binding: &EgressBinding,
+    dns: Option<&BoundDnsHandle>,
+    host: &str,
+    port: u16,
+) -> io::Result<Vec<SocketAddrV4>> {
     if port == 0 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -87,12 +106,10 @@ pub async fn resolve_ipv4_endpoint(
         ));
     }
     if let Ok(address) = host.parse::<Ipv4Addr>() {
-        return Ok(SocketAddrV4::new(address, port));
+        return Ok(vec![SocketAddrV4::new(address, port)]);
     }
-    let endpoint = match dns {
-        Some(dns) if &dns.0.binding == binding => {
-            dns.0.resolve(host, port).await?.into_iter().next()
-        }
+    let endpoints = match dns {
+        Some(dns) if &dns.0.binding == binding => dns.0.resolve(host, port).await?,
         Some(_) => {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
@@ -102,10 +119,11 @@ pub async fn resolve_ipv4_endpoint(
         None if binding.route == EgressRoute::DirectSystemRoute => {
             tokio::net::lookup_host((host, port))
                 .await?
-                .find_map(|endpoint| match endpoint {
+                .filter_map(|endpoint| match endpoint {
                     SocketAddr::V4(endpoint) => Some(endpoint),
                     SocketAddr::V6(_) => None,
                 })
+                .collect()
         }
         None => {
             return Err(io::Error::new(
@@ -114,7 +132,13 @@ pub async fn resolve_ipv4_endpoint(
             ));
         }
     };
-    endpoint.ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no IPv4 address resolved"))
+    if endpoints.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "no IPv4 address resolved",
+        ));
+    }
+    Ok(endpoints)
 }
 
 /// A selected-interface resolver owned by one P2P runtime generation.

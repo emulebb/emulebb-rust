@@ -1,7 +1,7 @@
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
 use crate::{
-    bound_dns::resolve_ipv4_endpoint,
+    bound_dns::{BoundDnsHandle, resolve_ipv4_endpoint, resolve_ipv4_endpoints},
     config::{Ed2kRuntimeConfig, Ed2kServerEntry, parse_server_endpoint},
     networking::EgressBinding,
 };
@@ -149,6 +149,16 @@ pub(super) struct ResolvedServerEntry {
     pub(super) udp_obfuscation_enabled: bool,
 }
 
+const MAX_TCP_SERVER_ADDRESSES: usize = 4;
+
+/// A single configured server row with ordered TCP alternatives.
+pub(super) struct TcpServerCandidates {
+    pub(super) primary: ResolvedServerEntry,
+    pub(super) alternate_ips: Vec<Ipv4Addr>,
+    pub(super) binding: EgressBinding,
+    pub(super) dns_cancel: Option<tokio_util::sync::CancellationToken>,
+}
+
 impl ResolvedServerEntry {
     pub(super) fn base_endpoint(&self) -> SocketAddr {
         SocketAddr::new(IpAddr::V4(self.ip), self.entry.port)
@@ -245,6 +255,43 @@ pub(super) async fn resolve_server_entry(
         entry: entry.clone(),
         ip,
         udp_obfuscation_enabled: config.obfuscation_enabled,
+    })
+}
+
+pub(super) async fn resolve_tcp_server_candidates(
+    entry: &ConfiguredServerEntry,
+    bind_ip: Ipv4Addr,
+    config: &Ed2kRuntimeConfig,
+) -> Result<TcpServerCandidates> {
+    let host = entry.dynamic_host.as_deref().unwrap_or(&entry.host);
+    let binding = EgressBinding::new(bind_ip, config.egress_route.clone());
+    let endpoints = resolve_ipv4_endpoints(&binding, config.dns.as_ref(), host, entry.port)
+        .await
+        .with_context(|| format!("failed to resolve eD2K server {host}:{}", entry.port))?;
+    let mut addresses = Vec::new();
+    for ip in endpoints.into_iter().map(|endpoint| *endpoint.ip()) {
+        if !addresses.contains(&ip) {
+            addresses.push(ip);
+            if addresses.len() == MAX_TCP_SERVER_ADDRESSES {
+                break;
+            }
+        }
+    }
+    let mut addresses = addresses.into_iter();
+    let ip = addresses.next().context("no IPv4 address resolved")?;
+    Ok(TcpServerCandidates {
+        primary: ResolvedServerEntry {
+            entry: entry.clone(),
+            ip,
+            udp_obfuscation_enabled: config.obfuscation_enabled,
+        },
+        alternate_ips: addresses.collect(),
+        binding,
+        dns_cancel: if host.parse::<Ipv4Addr>().is_err() {
+            config.dns.as_ref().map(BoundDnsHandle::cancellation_token)
+        } else {
+            None
+        },
     })
 }
 
