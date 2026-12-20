@@ -3,6 +3,7 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use time::{Date, OffsetDateTime, format_description::well_known::Iso8601};
 
@@ -10,6 +11,7 @@ use super::RETAINED_LOG_FILES;
 
 const PREFIX: &str = "emulebb-rust.";
 const SUFFIX: &str = ".jsonl";
+const ROTATION_RETRY: Duration = Duration::from_secs(60);
 
 pub(crate) fn regular_log_date(name: &str) -> Option<Date> {
     let date = name.strip_prefix(PREFIX)?.strip_suffix(SUFFIX)?;
@@ -23,7 +25,8 @@ pub(crate) fn regular_log_date(name: &str) -> Option<Date> {
 
 pub(super) struct DailyFile {
     directory: PathBuf,
-    last_rotation_day: Date,
+    active_day: Date,
+    rotation_failed_at: Option<Instant>,
     file: File,
 }
 
@@ -33,27 +36,40 @@ impl DailyFile {
         prune_history(directory, day);
         Ok(Self {
             directory: directory.to_owned(),
-            last_rotation_day: day,
+            active_day: day,
+            rotation_failed_at: None,
             file,
         })
     }
 
-    fn rotate(&mut self, day: Date) {
-        if day <= self.last_rotation_day {
+    fn rotate(&mut self, day: Date, now: Instant) {
+        if day <= self.active_day
+            || self
+                .rotation_failed_at
+                .is_some_and(|failed| now.saturating_duration_since(failed) < ROTATION_RETRY)
+        {
             return;
         }
-        self.last_rotation_day = day;
         match open_log(&self.directory, day) {
             Ok(file) => {
                 self.file = file;
+                self.active_day = day;
+                self.rotation_failed_at = None;
                 prune_history(&self.directory, day);
             }
-            Err(error) => eprintln!("could not open the next daily log: {error}"),
+            Err(error) => {
+                // WHY: a transient open error must not mark the new day active.
+                // Continue on the previous handle and retry at a bounded rate.
+                self.rotation_failed_at = Some(now);
+                super::retained_writer::report_io_fault("rotation", &error);
+            }
         }
     }
 
     fn write_at(&mut self, day: Date, buffer: &[u8]) -> io::Result<usize> {
-        self.rotate(day);
+        if day > self.active_day {
+            self.rotate(day, Instant::now());
+        }
         self.file.write(buffer)
     }
 }
@@ -102,7 +118,10 @@ fn prune_history(directory: &Path, active: Date) {
         if let Err(error) = fs::remove_file(path)
             && error.kind() != io::ErrorKind::NotFound
         {
-            eprintln!("could not prune an old daily log: {error}");
+            let _ = writeln!(
+                io::stderr().lock(),
+                "could not prune an old daily log: {error}"
+            );
         }
     }
 }
@@ -111,6 +130,32 @@ fn prune_history(directory: &Path, active: Date) {
 mod tests {
     use super::*;
     use time::Month;
+
+    #[test]
+    fn failed_rollover_preserves_output_and_retries_within_the_same_day() {
+        let temp = tempfile::tempdir().unwrap();
+        let directory = temp.path();
+        let first = Date::from_calendar_date(2026, Month::December, 20).unwrap();
+        let next = first.next_day().unwrap();
+        let previous = directory.join(format!("{PREFIX}{first}{SUFFIX}"));
+        let path = directory.join(format!("{PREFIX}{next}{SUFFIX}"));
+        let mut writer = DailyFile::open(directory, first).unwrap();
+        fs::create_dir(&path).unwrap();
+        let failed = Instant::now();
+        writer.rotate(next, failed);
+        assert_eq!(writer.active_day, first);
+        assert_eq!(writer.write_at(next, b"waiting\n").unwrap(), 8);
+        fs::remove_dir(&path).unwrap();
+        writer.rotate(next, failed + ROTATION_RETRY - Duration::from_millis(1));
+        assert!(!path.exists());
+        writer.rotate(next, failed + ROTATION_RETRY);
+        assert_eq!(writer.active_day, next);
+        assert!(writer.rotation_failed_at.is_none());
+        assert_eq!(writer.write_at(next, b"resumed\n").unwrap(), 8);
+        drop(writer);
+        assert_eq!(fs::read(previous).unwrap(), b"waiting\n");
+        assert_eq!(fs::read(path).unwrap(), b"resumed\n");
+    }
 
     #[test]
     fn startup_rollover_and_restart_only_prune_owned_daily_logs() {

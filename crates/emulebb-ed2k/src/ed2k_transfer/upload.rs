@@ -240,9 +240,9 @@ impl Ed2kTransferRuntime {
             .await
             .upload_client_count_for_file(&file_hash.to_string());
         let file_priority_score = self.file_priority_score(file_hash, queued_count).await;
-        let live_same_ip_connections = self.live_peer_connections_from(peer_ip);
         let status = {
             let mut queue = self.upload_queue.lock().await;
+            let live_same_ip_connections = self.live_peer_connections_from(peer_ip);
             let status = queue.begin_session_with_live_connections(
                 handle.key().clone(),
                 connection_id,
@@ -707,10 +707,14 @@ impl Ed2kTransferRuntime {
         let connection_id = self
             .next_upload_connection_id
             .fetch_add(1, Ordering::Relaxed);
-        self.upload_queue
-            .lock()
-            .await
-            .claim_callback_promotion(peer, Instant::now(), connection_id)
+        let mut queue = self.upload_queue.lock().await;
+        let live_same_ip_connections = self.live_peer_connections_from(peer.ip);
+        queue.claim_callback_promotion(
+            peer,
+            Instant::now(),
+            connection_id,
+            live_same_ip_connections,
+        )
     }
 
     /// Release one queue-visible upload client selected from REST management state.

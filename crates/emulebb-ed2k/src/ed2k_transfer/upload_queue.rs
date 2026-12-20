@@ -423,8 +423,7 @@ pub(crate) enum Ed2kUploadPendingPromotion {
 #[derive(Debug)]
 pub(crate) enum Ed2kUploadCallbackClaim {
     Granted(Box<Ed2kUploadGrantedPromotion>),
-    /// The HELLO matched a retained missed-turn entitlement, but another
-    /// callback already occupies the single temporary overflow slot.
+    /// The HELLO matched a missed turn, but the slot or IP limit is full.
     MatchedButFull,
     NotMatched,
 }
@@ -927,6 +926,17 @@ impl Ed2kUploadQueueState {
                     return Ed2kUploadSessionStatus::Rejected;
                 }
             } else {
+                // A detached waiter can reattach from a new IP via an ordinary
+                // file reask, even when its callback HELLO was denied a slot.
+                if attaching_disconnected_session
+                    && self.reject_per_ip_session_admission(
+                        key.peer.ip,
+                        live_same_ip_connections,
+                        Some(&existing_key),
+                    )
+                {
+                    return Ed2kUploadSessionStatus::Rejected;
+                }
                 let Some(mut session) = self.sessions.remove(&existing_key) else {
                     unreachable!("existing peer queue key missing from session map");
                 };
@@ -995,7 +1005,7 @@ impl Ed2kUploadQueueState {
         // guard. Count all live ED2K transports from this IP plus queued clients
         // whose socket is currently detached. This also applies to an inline
         // grant, so a free slot cannot bypass the abuse limit.
-        if self.reject_per_ip_session_admission(&key, live_same_ip_connections) {
+        if self.reject_per_ip_session_admission(key.peer.ip, live_same_ip_connections, None) {
             return Ed2kUploadSessionStatus::Rejected;
         }
 
@@ -1812,6 +1822,7 @@ impl Ed2kUploadQueueState {
         observed_peer: Ed2kUploadPeerIdentity,
         now: Instant,
         connection_id: u64,
+        live_same_ip_connections: usize,
     ) -> Ed2kUploadCallbackClaim {
         self.reap_expired_sessions(now);
         let Some(old_key) = self.sessions.iter().find_map(|(key, session)| {
@@ -1824,7 +1835,18 @@ impl Ed2kUploadQueueState {
         }) else {
             return Ed2kUploadCallbackClaim::NotMatched;
         };
-        if self.active_session_count() >= self.effective_active_slot_limit(now).saturating_add(1) {
+        // A hash can still match after the peer changes networks. Check its
+        // current address before consuming the retained callback entitlement.
+        if self.peer_is_banned(&observed_peer, now) {
+            return Ed2kUploadCallbackClaim::NotMatched;
+        }
+        if self.active_session_count() >= self.effective_active_slot_limit(now).saturating_add(1)
+            || self.reject_per_ip_session_admission(
+                observed_peer.ip,
+                live_same_ip_connections,
+                Some(&old_key),
+            )
+        {
             return Ed2kUploadCallbackClaim::MatchedButFull;
         }
         if self
@@ -2228,14 +2250,14 @@ impl Ed2kUploadQueueState {
 
     fn reject_per_ip_session_admission(
         &self,
-        key: &Ed2kUploadSessionKey,
+        candidate_ip: IpAddr,
         live_same_ip_connections: usize,
+        replacing: Option<&Ed2kUploadSessionKey>,
     ) -> bool {
-        let candidate_ip = key.peer.ip;
         let mut connected_upload_sessions = 0usize;
         let mut disconnected_upload_sessions = 0usize;
         for (queued_key, session) in &self.sessions {
-            if queued_key.peer.ip != candidate_ip || *queued_key == *key {
+            if queued_key.peer.ip != candidate_ip || Some(queued_key) == replacing {
                 continue;
             }
             if session.connected {
