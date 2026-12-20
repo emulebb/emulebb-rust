@@ -149,8 +149,6 @@ pub(super) struct ResolvedServerEntry {
     pub(super) udp_obfuscation_enabled: bool,
 }
 
-const MAX_TCP_SERVER_ADDRESSES: usize = 4;
-
 /// A single configured server row with ordered TCP alternatives.
 pub(super) struct TcpServerCandidates {
     pub(super) primary: ResolvedServerEntry,
@@ -268,16 +266,7 @@ pub(super) async fn resolve_tcp_server_candidates(
     let endpoints = resolve_ipv4_endpoints(&binding, config.dns.as_ref(), host, entry.port)
         .await
         .with_context(|| format!("failed to resolve eD2K server {host}:{}", entry.port))?;
-    let mut addresses = Vec::new();
-    for ip in endpoints.into_iter().map(|endpoint| *endpoint.ip()) {
-        if !addresses.contains(&ip) {
-            addresses.push(ip);
-            if addresses.len() == MAX_TCP_SERVER_ADDRESSES {
-                break;
-            }
-        }
-    }
-    let mut addresses = addresses.into_iter();
+    let mut addresses = endpoints.into_iter().map(|endpoint| *endpoint.ip());
     let ip = addresses.next().context("no IPv4 address resolved")?;
     Ok(TcpServerCandidates {
         primary: ResolvedServerEntry {

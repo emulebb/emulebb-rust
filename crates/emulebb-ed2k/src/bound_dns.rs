@@ -29,6 +29,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::networking::{EgressBinding, EgressRoute};
 
+const MAX_IPV4_ENDPOINTS: usize = 4;
 const MAX_IN_FLIGHT_LOOKUPS: usize = 16;
 const DNS_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(2);
 const DNS_LOOKUP_TIMEOUT: Duration = Duration::from_secs(5);
@@ -92,8 +93,9 @@ pub async fn resolve_ipv4_endpoint(
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no IPv4 address resolved"))
 }
 
-/// Resolve the ordered IPv4 destination candidates under the same route rules.
-pub(crate) async fn resolve_ipv4_endpoints(
+/// Resolve up to four distinct IPv4 endpoints in answer order under the same
+/// routing rules as [`resolve_ipv4_endpoint`].
+pub async fn resolve_ipv4_endpoints(
     binding: &EgressBinding,
     dns: Option<&BoundDnsHandle>,
     host: &str,
@@ -116,15 +118,14 @@ pub(crate) async fn resolve_ipv4_endpoints(
                 "selected-interface DNS resolver belongs to a different binding",
             ));
         }
-        None if binding.route == EgressRoute::DirectSystemRoute => {
+        None if binding.route == EgressRoute::DirectSystemRoute => ordered_endpoints(
             tokio::net::lookup_host((host, port))
                 .await?
                 .filter_map(|endpoint| match endpoint {
                     SocketAddr::V4(endpoint) => Some(endpoint),
                     SocketAddr::V6(_) => None,
-                })
-                .collect()
-        }
+                }),
+        ),
         None => {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
@@ -139,6 +140,21 @@ pub(crate) async fn resolve_ipv4_endpoints(
         ));
     }
     Ok(endpoints)
+}
+
+// WHY: Repeated A records must not displace a usable alternate within the
+// shared per-destination budget for server dials and file-link admission.
+fn ordered_endpoints(answers: impl Iterator<Item = SocketAddrV4>) -> Vec<SocketAddrV4> {
+    let mut endpoints = Vec::with_capacity(MAX_IPV4_ENDPOINTS);
+    for endpoint in answers {
+        if !endpoints.contains(&endpoint) {
+            endpoints.push(endpoint);
+            if endpoints.len() == MAX_IPV4_ENDPOINTS {
+                break;
+            }
+        }
+    }
+    endpoints
 }
 
 /// A selected-interface resolver owned by one P2P runtime generation.
@@ -225,7 +241,7 @@ impl BoundDnsResolver {
         })
     }
 
-    /// Resolve an IPv4 target using only this runtime's selected interface.
+    /// Resolve up to four distinct IPv4 endpoints using only this runtime's selected interface.
     /// Literal IPv4 addresses perform no DNS I/O.
     pub async fn resolve(&self, host: &str, port: u16) -> io::Result<Vec<SocketAddrV4>> {
         if self.cancel.is_cancelled() {
@@ -250,14 +266,14 @@ impl BoundDnsResolver {
         let pending = async {
             let _permit = self.query_slots.acquire().await.map_err(io::Error::other)?;
             let response = resolver.ipv4_lookup(host).await.map_err(io::Error::other)?;
-            let endpoints: Vec<_> = response
+            let answers = response
                 .answers()
                 .iter()
                 .filter_map(|record| match &record.data {
                     RData::A(address) => Some(SocketAddrV4::new(address.0, port)),
                     _ => None,
-                })
-                .collect();
+                });
+            let endpoints = ordered_endpoints(answers);
             if endpoints.is_empty() {
                 return Err(io::Error::new(io::ErrorKind::NotFound, "no DNS A records"));
             }

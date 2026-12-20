@@ -187,3 +187,10 @@ async fn strict_routes_reject_system_dns_and_mismatched_resolver_handles() {
         SocketAddrV4::new(Ipv4Addr::LOCALHOST, 4661)
     );
 }
+
+#[test]
+fn ordered_endpoints_limit_distinct_answers_without_reordering() {
+    let endpoint = |last| SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, last), 4662);
+    let answers = [5, 5, 2, 3, 2, 4, 1].into_iter().map(endpoint);
+    assert_eq!(ordered_endpoints(answers), [5, 2, 3, 4].map(endpoint));
+}
