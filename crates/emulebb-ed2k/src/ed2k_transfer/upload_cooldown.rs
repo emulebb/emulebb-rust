@@ -1,9 +1,9 @@
-//! Per-IP upload anti-abuse cooldown and no-request repeat-offender strike/ban
+//! Per-peer upload retry cooldown and no-request repeat-offender strike/ban
 //! tracking (RUST-PAR-020 U-GAP3), porting the eMuleBB fork's upload-slot abuse
 //! layer (`UploadQueue.cpp:1117-1779`, `UploadQueueSeams.h`). The fork keeps
-//! IP-scoped retry/no-request cooldown maps plus rolling-window strike counters
-//! (per user hash, per IP, and per-IP hash-rotation) and, past a strike
-//! threshold, hands the offender to the client ban list.
+//! rolling-window strike counters (per user hash, per IP, and per-IP hash
+//! rotation) and, past a strike threshold, hands the offender to the client
+//! ban list. Retry scheduling scopes the cooldown to the responsible peer.
 //!
 //! This module is the self-contained state + policy. The upload queue wires it
 //! in: it gates slot promotion on `is_cooled`, keeps a cooled-down peer on the
@@ -36,6 +36,37 @@ use std::{
     net::IpAddr,
     time::{Duration, Instant},
 };
+
+use super::upload_queue::Ed2kUploadPeerIdentity;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) struct UploadCooldownPeer {
+    ip: IpAddr,
+    identity: RetryIdentity,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum RetryIdentity {
+    UserHash([u8; 16]),
+    TcpPort(u16),
+}
+
+impl UploadCooldownPeer {
+    pub(super) fn new(ip: IpAddr, tcp_port: u16, user_hash: Option<[u8; 16]>) -> Self {
+        let identity = user_hash
+            .filter(|hash| *hash != [0; 16])
+            .map_or(RetryIdentity::TcpPort(tcp_port), RetryIdentity::UserHash);
+        Self { ip, identity }
+    }
+}
+
+impl From<&Ed2kUploadPeerIdentity> for UploadCooldownPeer {
+    fn from(peer: &Ed2kUploadPeerIdentity) -> Self {
+        // A known hash survives a reconnect or file change on the same address.
+        // Without a hash, use the endpoint evidence already carried by the queue.
+        Self::new(peer.ip, peer.tcp_port, peer.user_hash)
+    }
+}
 
 /// Configured base cooldown, `thePrefs.GetSlowUploadCooldownSeconds()` default
 /// (`PreferenceValidationSeams.h:35 kDefaultSlowUploadCooldownSeconds`).
@@ -124,6 +155,26 @@ struct StrikeState {
     window_until: Instant,
 }
 
+impl StrikeState {
+    fn record<K: Eq + std::hash::Hash>(
+        strikes: &mut HashMap<K, Self>,
+        key: K,
+        now: Instant,
+    ) -> u32 {
+        let window_until = now + STRIKE_WINDOW;
+        let state = strikes.entry(key).or_insert(Self {
+            strikes: 0,
+            window_until,
+        });
+        if state.window_until <= now {
+            state.strikes = 0;
+        }
+        state.window_until = window_until;
+        state.strikes += 1;
+        state.strikes
+    }
+}
+
 #[derive(Debug, Clone)]
 struct IpHashRotationState {
     hash_keys: HashSet<[u8; 16]>,
@@ -131,12 +182,13 @@ struct IpHashRotationState {
     window_until: Instant,
 }
 
-/// Per-IP upload cooldown + no-request strike/ban tracker.
+/// Peer retry scheduling and independent no-request strike/ban accounting.
 #[derive(Debug)]
 pub(super) struct UploadCooldownTracker {
     base_cooldown_secs: u32,
-    retry_by_ip: HashMap<IpAddr, RetryCooldownState>,
-    no_request_by_ip: HashMap<IpAddr, NoRequestCooldownState>,
+    retry_by_peer: HashMap<UploadCooldownPeer, RetryCooldownState>,
+    no_request_by_peer: HashMap<UploadCooldownPeer, NoRequestCooldownState>,
+    unidentified_retry_strikes: HashMap<UploadCooldownPeer, StrikeState>,
     strikes_by_hash: HashMap<[u8; 16], StrikeState>,
     strikes_by_ip: HashMap<IpAddr, StrikeState>,
     hash_rotation_by_ip: HashMap<IpAddr, IpHashRotationState>,
@@ -147,8 +199,9 @@ impl UploadCooldownTracker {
     pub(super) fn new() -> Self {
         Self {
             base_cooldown_secs: DEFAULT_SLOW_UPLOAD_COOLDOWN_SECS,
-            retry_by_ip: HashMap::new(),
-            no_request_by_ip: HashMap::new(),
+            retry_by_peer: HashMap::new(),
+            no_request_by_peer: HashMap::new(),
+            unidentified_retry_strikes: HashMap::new(),
             strikes_by_hash: HashMap::new(),
             strikes_by_ip: HashMap::new(),
             hash_rotation_by_ip: HashMap::new(),
@@ -156,43 +209,47 @@ impl UploadCooldownTracker {
         }
     }
 
-    /// Whether `ip` is under an active upload cooldown (retry OR no-request),
+    /// Whether a peer is under an active upload cooldown (retry OR no-request),
     /// mirroring `ApplyUploadRetryCooldown` + `IsInSlowUploadCooldown` used to
     /// gate `FindBestClientInQueue` (`UploadQueue.cpp:228`). A friend slot is
     /// never suppressed (`ShouldApplyUploadRetryCooldown` `!bFriendSlot`).
-    pub(super) fn is_cooled(&self, ip: IpAddr, friend: bool, now: Instant) -> bool {
-        self.cooldown_until(ip, friend, now).is_some()
+    pub(super) fn is_cooled(&self, peer: UploadCooldownPeer, friend: bool, now: Instant) -> bool {
+        self.cooldown_until(peer, friend, now).is_some()
     }
 
-    /// Remaining time on the strongest active cooldown for `ip`, for cooldown-
+    /// Remaining time on the strongest active cooldown for the peer, for cooldown-
     /// probe ordering (`GetSlowUploadCooldownRemaining`, lowest-remaining first).
-    pub(super) fn cooldown_remaining(&self, ip: IpAddr, now: Instant) -> Option<Duration> {
-        self.cooldown_until(ip, false, now)
+    pub(super) fn cooldown_remaining(
+        &self,
+        peer: UploadCooldownPeer,
+        now: Instant,
+    ) -> Option<Duration> {
+        self.cooldown_until(peer, false, now)
             .map(|until| until.saturating_duration_since(now))
     }
 
-    /// Whether a cooled-down `ip` may be re-promoted as a last-resort underfill
+    /// Whether a cooled-down peer may be re-promoted as a last-resort underfill
     /// refill (`CanProbeUploadCooldownCandidate` +
     /// `ShouldProbeNoRequestCooldownCandidate`, `UploadQueue.cpp:1212-1239`):
-    /// only an IP under an ACTIVE no-request cooldown is probeable, and only
+    /// only a peer under an ACTIVE no-request cooldown is probeable, and only
     /// while `open_base_slot_underfill` (spare room below the base slot target).
     /// A pure retry/slow/churn cooldown is a hard gate and is never probed.
     pub(super) fn can_probe(
         &self,
-        ip: IpAddr,
+        peer: UploadCooldownPeer,
         now: Instant,
         open_base_slot_underfill: bool,
     ) -> bool {
-        if self.cooldown_until(ip, false, now).is_none() {
+        if self.cooldown_until(peer, false, now).is_none() {
             return false;
         }
-        self.no_request_by_ip
-            .get(&ip)
+        self.no_request_by_peer
+            .get(&peer)
             .is_some_and(|state| state.until > now)
             && open_base_slot_underfill
     }
 
-    /// Clear this IP's retry / slow / no-request upload cooldown once per window
+    /// Clear this peer's retry / slow / no-request upload cooldown once per window
     /// when a queued peer sends a valid block request, mirroring
     /// `CUploadQueue::ClearUploadRetryCooldown` (`UploadQueue.cpp:1348-1424`, via
     /// `AddReqBlock`, `UploadClient.cpp:613-627`): genuine renewed demand escapes
@@ -206,14 +263,14 @@ impl UploadCooldownTracker {
     /// whether any cooldown was cleared.
     pub(super) fn clear_retry_cooldown_on_queued_request(
         &mut self,
-        ip: IpAddr,
+        peer: UploadCooldownPeer,
         open_base_slot_underfill: bool,
         now: Instant,
     ) -> bool {
         let mut remove_no_request = false;
         let mut had_no_request = false;
         let mut cleared_no_request = false;
-        if let Some(state) = self.no_request_by_ip.get_mut(&ip) {
+        if let Some(state) = self.no_request_by_peer.get_mut(&peer) {
             if state.track_until <= now {
                 remove_no_request = true;
             } else if state.until > now {
@@ -229,7 +286,7 @@ impl UploadCooldownTracker {
             }
         }
         if remove_no_request {
-            self.no_request_by_ip.remove(&ip);
+            self.no_request_by_peer.remove(&peer);
         }
         // An active-but-unproductive no-request cooldown with no open base slot
         // stays: renewed demand has not been proven under sustained underfill.
@@ -238,7 +295,7 @@ impl UploadCooldownTracker {
         }
         let mut remove_retry = false;
         let mut cleared_retry = false;
-        if let Some(state) = self.retry_by_ip.get_mut(&ip) {
+        if let Some(state) = self.retry_by_peer.get_mut(&peer) {
             if state.track_until <= now {
                 remove_retry = true;
             } else if state.until > now {
@@ -251,7 +308,7 @@ impl UploadCooldownTracker {
             }
         }
         if remove_retry {
-            self.retry_by_ip.remove(&ip);
+            self.retry_by_peer.remove(&peer);
         }
         cleared_retry || cleared_no_request
     }
@@ -261,29 +318,29 @@ impl UploadCooldownTracker {
     /// (`GetUploadChurnRetryCooldownSecondsForBudget`, `UploadQueue.cpp:335,855,2188`).
     pub(super) fn set_churn_cooldown(
         &mut self,
-        ip: IpAddr,
+        peer: UploadCooldownPeer,
         friend: bool,
         budget: u64,
         now: Instant,
     ) {
         let secs = self.churn_retry_cooldown_secs(budget);
-        self.apply_retry_cooldown(ip, friend, secs, now);
+        self.apply_retry_cooldown(peer, friend, secs, now);
     }
 
     /// Seed the slow-upload recycle cooldown
     /// (`GetSlowUploadRetryCooldownSecondsForBudget`, `UploadQueue.cpp:2358`).
     pub(super) fn set_slow_cooldown(
         &mut self,
-        ip: IpAddr,
+        peer: UploadCooldownPeer,
         friend: bool,
         budget: u64,
         now: Instant,
     ) {
         let secs = self.slow_retry_cooldown_secs(budget);
-        self.apply_retry_cooldown(ip, friend, secs, now);
+        self.apply_retry_cooldown(peer, friend, secs, now);
     }
 
-    /// Register one no-request upload-slot recycle for `(ip, hash)` and return
+    /// Register one no-request upload-slot recycle for the peer and return
     /// whether the offender must be banned (past a strike threshold) or was put
     /// on a cooldown. Mirrors `TrackNoRequestRepeatOffender` +
     /// `ShouldBanNoRequestRepeatOffender` + the cooldown application
@@ -292,8 +349,7 @@ impl UploadCooldownTracker {
     /// drained is not a repeat offender).
     pub(super) fn register_no_request_recycle(
         &mut self,
-        ip: IpAddr,
-        hash: Option<[u8; 16]>,
+        peer: UploadCooldownPeer,
         friend: bool,
         budget: u64,
         now: Instant,
@@ -301,7 +357,7 @@ impl UploadCooldownTracker {
     ) -> NoRequestRecycleOutcome {
         if productive {
             let secs = self.min_base(self.productive_no_request_cap(budget));
-            self.apply_no_request_cooldown(ip, friend, secs, now, true);
+            self.apply_no_request_cooldown(peer, friend, secs, now, true);
             return NoRequestRecycleOutcome {
                 strikes: 0,
                 ban: CooldownBan::None,
@@ -309,23 +365,13 @@ impl UploadCooldownTracker {
         }
 
         let window_until = now + STRIKE_WINDOW;
-        let valid_hash = hash.filter(|h| h != &[0u8; 16]);
         let mut should_ip_ban = false;
-        let strikes = if let Some(h) = valid_hash {
-            let state = self.strikes_by_hash.entry(h).or_insert(StrikeState {
-                strikes: 0,
-                window_until,
-            });
-            if state.window_until <= now {
-                state.strikes = 0;
-            }
-            state.window_until = window_until;
-            state.strikes += 1;
-            let strikes = state.strikes;
+        let strikes = if let RetryIdentity::UserHash(hash) = peer.identity {
+            let strikes = StrikeState::record(&mut self.strikes_by_hash, hash, now);
 
             let rotation =
                 self.hash_rotation_by_ip
-                    .entry(ip)
+                    .entry(peer.ip)
                     .or_insert_with(|| IpHashRotationState {
                         hash_keys: HashSet::new(),
                         total_strikes: 0,
@@ -337,21 +383,12 @@ impl UploadCooldownTracker {
             }
             rotation.window_until = window_until;
             rotation.total_strikes += 1;
-            rotation.hash_keys.insert(h);
+            rotation.hash_keys.insert(hash);
             should_ip_ban = rotation.hash_keys.len() as u32 >= HASH_ROTATION_BAN_THRESHOLD
                 && rotation.total_strikes >= HASH_ROTATION_STRIKE_THRESHOLD;
             strikes
         } else {
-            let state = self.strikes_by_ip.entry(ip).or_insert(StrikeState {
-                strikes: 0,
-                window_until,
-            });
-            if state.window_until <= now {
-                state.strikes = 0;
-            }
-            state.window_until = window_until;
-            state.strikes += 1;
-            state.strikes
+            StrikeState::record(&mut self.strikes_by_ip, peer.ip, now)
         };
 
         let should_ban = strikes >= self.ban_threshold(budget);
@@ -360,7 +397,7 @@ impl UploadCooldownTracker {
             // it (`client->Ban(...); return true;`, UploadQueue.cpp:1639-1650).
             let ban = if should_ip_ban {
                 CooldownBan::Both
-            } else if valid_hash.is_some() {
+            } else if matches!(peer.identity, RetryIdentity::UserHash(_)) {
                 CooldownBan::ByHash
             } else {
                 CooldownBan::ByIp
@@ -368,8 +405,16 @@ impl UploadCooldownTracker {
             return NoRequestRecycleOutcome { strikes, ban };
         }
 
-        let secs = self.repeat_cooldown_secs(strikes, budget);
-        self.apply_no_request_cooldown(ip, friend, secs, now, false);
+        // Address strikes still feed the ban policy. A hashless peer's retry
+        // delay reflects recycles of its own endpoint.
+        let retry_strikes = match peer.identity {
+            RetryIdentity::UserHash(_) => strikes,
+            RetryIdentity::TcpPort(_) => {
+                StrikeState::record(&mut self.unidentified_retry_strikes, peer, now)
+            }
+        };
+        let secs = self.repeat_cooldown_secs(retry_strikes, budget);
+        self.apply_no_request_cooldown(peer, friend, secs, now, false);
         NoRequestRecycleOutcome {
             strikes,
             ban: CooldownBan::None,
@@ -381,8 +426,9 @@ impl UploadCooldownTracker {
     /// `UploadQueue.cpp:1456-1495`). Cooldown lookups already treat an expired
     /// `until` as not-cooled, so this is a memory reclaim.
     pub(super) fn purge_expired(&mut self, now: Instant) {
-        self.retry_by_ip.retain(|_, state| state.track_until > now);
-        self.no_request_by_ip
+        self.retry_by_peer
+            .retain(|_, state| state.track_until > now);
+        self.no_request_by_peer
             .retain(|_, state| state.track_until > now);
         if self
             .last_cleanup
@@ -391,6 +437,8 @@ impl UploadCooldownTracker {
             return;
         }
         self.last_cleanup = Some(now);
+        self.unidentified_retry_strikes
+            .retain(|_, state| state.window_until > now);
         self.strikes_by_hash
             .retain(|_, state| state.window_until > now);
         self.strikes_by_ip
@@ -399,18 +447,23 @@ impl UploadCooldownTracker {
             .retain(|_, state| state.window_until > now);
     }
 
-    fn cooldown_until(&self, ip: IpAddr, friend: bool, now: Instant) -> Option<Instant> {
+    fn cooldown_until(
+        &self,
+        peer: UploadCooldownPeer,
+        friend: bool,
+        now: Instant,
+    ) -> Option<Instant> {
         if friend {
             return None;
         }
         let retry = self
-            .retry_by_ip
-            .get(&ip)
+            .retry_by_peer
+            .get(&peer)
             .map(|state| state.until)
             .filter(|until| *until > now);
         let no_request = self
-            .no_request_by_ip
-            .get(&ip)
+            .no_request_by_peer
+            .get(&peer)
             .map(|state| state.until)
             .filter(|until| *until > now);
         match (retry, no_request) {
@@ -421,13 +474,19 @@ impl UploadCooldownTracker {
         }
     }
 
-    fn apply_retry_cooldown(&mut self, ip: IpAddr, friend: bool, secs: u32, now: Instant) {
+    fn apply_retry_cooldown(
+        &mut self,
+        peer: UploadCooldownPeer,
+        friend: bool,
+        secs: u32,
+        now: Instant,
+    ) {
         if friend || secs == 0 {
             return;
         }
         let until = now + Duration::from_secs(u64::from(secs));
-        self.retry_by_ip.insert(
-            ip,
+        self.retry_by_peer.insert(
+            peer,
             RetryCooldownState {
                 until,
                 track_until: until,
@@ -438,7 +497,7 @@ impl UploadCooldownTracker {
 
     fn apply_no_request_cooldown(
         &mut self,
-        ip: IpAddr,
+        peer: UploadCooldownPeer,
         friend: bool,
         secs: u32,
         now: Instant,
@@ -453,16 +512,16 @@ impl UploadCooldownTracker {
         // (`GetNoRequestUploadRetryTrackSeconds`, UploadQueueSeams.h:492-497).
         let track_until =
             now + Duration::from_secs(u64::from(secs) + u64::from(self.base_cooldown_secs));
-        self.retry_by_ip.insert(
-            ip,
+        self.retry_by_peer.insert(
+            peer,
             RetryCooldownState {
                 until,
                 track_until: until,
                 queued_request_clear_used: false,
             },
         );
-        self.no_request_by_ip.insert(
-            ip,
+        self.no_request_by_peer.insert(
+            peer,
             NoRequestCooldownState {
                 until,
                 track_until,

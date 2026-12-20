@@ -720,7 +720,7 @@ pub(super) struct Ed2kUploadQueueState {
     /// (UploadQueue.cpp:370). Drives the 1/sec slot-open pacing gate.
     last_slot_open: Option<Instant>,
     throttle_next_send_at: Option<Instant>,
-    /// Per-IP upload anti-abuse cooldown + no-request repeat-offender strike
+    /// Peer upload retry cooldown + no-request repeat-offender strike
     /// tracker (RUST-PAR-020 U-GAP3). Gates slot promotion and drives the
     /// repeat-offender ban.
     cooldown: UploadCooldownTracker,
@@ -1012,7 +1012,7 @@ impl Ed2kUploadQueueState {
         let slot_free = self.active_session_count() < self.effective_active_slot_limit(now);
         let cooled = self
             .cooldown
-            .is_cooled(key.peer.ip, key.peer.friend_slot, now);
+            .is_cooled((&key.peer).into(), key.peer.friend_slot, now);
         // RUST-PAR-021 GAP1 (corrects the round-20 U-GAP1 residual): the inline
         // grant to a just-connecting peer must respect BOTH the 1/sec slot-open
         // pace AND the ranked waiting queue, exactly like the oracle's paced+ranked
@@ -1302,7 +1302,7 @@ impl Ed2kUploadQueueState {
         }
         let open_base_slot_underfill = self.open_base_slot_underfill();
         let cleared = self.cooldown.clear_retry_cooldown_on_queued_request(
-            peer.ip,
+            peer.into(),
             open_base_slot_underfill,
             now,
         );
@@ -1467,14 +1467,13 @@ impl Ed2kUploadQueueState {
             // that was young AND had served little payload is the "grabbed a slot
             // then bailed" churn signal (oracle ShouldCooldownShortFailedUploadSlot
             // in RemoveFromUploadQueue, UploadQueue.cpp:2170-2192,
-            // UploadQueueSeams.h:644-659). Seed the IP-scoped churn retry cooldown
+            // UploadQueueSeams.h:644-659). Seed the peer's churn retry cooldown
             // so the peer stops re-winning slot selection. U-GAP3 folded the
             // short-failed cooldown onto the failed-promote-connect path only; this
             // is the genuine inbound-disconnect churn path it left open. Scoped
             // narrowly to the short-failed criteria (aged <= 30 s AND <= 1 MB
             // served) exactly like the oracle, so a normal, long, or productive
-            // session ending never cools -- and a legit sibling behind a shared NAT
-            // IP that completes a normal session is not suppressed. `queued_at` is
+            // session ending never cools. `queued_at` is
             // the slot-grant time for an active session (reset on promotion), the
             // analog of the oracle's GetUpStartTimeDelay.
             let short_failed = !handle.key.peer.friend_slot
@@ -1482,16 +1481,6 @@ impl Ed2kUploadQueueState {
                     <= SHORT_FAILED_UPLOAD_COOLDOWN_MAX_AGE
                 && session.uploaded_bytes <= SHORT_FAILED_UPLOAD_COOLDOWN_MAX_PAYLOAD_BYTES;
             self.retire_session_key(&handle.key);
-            // NAT-sibling guard: the churn cooldown is IP-scoped, so seeding it
-            // while ANOTHER peer still shares the disconnecter's IP would suppress
-            // an innocent sibling behind the same NAT (the failure the round-20
-            // agent hit on the shared-loopback tests). Only cool when the
-            // disconnecter is the sole holder of its IP, so a shared-IP sibling is
-            // never collateral-suppressed.
-            let has_ip_sibling = self
-                .sessions
-                .keys()
-                .any(|other| other.peer.ip == handle.key.peer.ip);
             // Replacement-pressure gate: the short-failed cooldown exists so a
             // churner "cannot keep winning queue selection and consume replacement
             // attempts" (oracle WHY, UploadQueue.cpp:2182-2187). With no waiter it
@@ -1500,10 +1489,10 @@ impl Ed2kUploadQueueState {
             // present. This never over-cools relative to the oracle and keeps a
             // lone disconnect/reconnect (and a stale-entry drop) from being gated.
             let replacement_waiting = self.waiting_session_count() > 0;
-            if short_failed && !has_ip_sibling && replacement_waiting {
+            if short_failed && replacement_waiting {
                 let budget = self.config.upload_limit_bytes_per_sec;
                 self.cooldown
-                    .set_churn_cooldown(handle.key.peer.ip, false, budget, now);
+                    .set_churn_cooldown((&handle.key.peer).into(), false, budget, now);
             }
         }
         self.reap_expired_sessions(now);
@@ -1514,19 +1503,16 @@ impl Ed2kUploadQueueState {
     /// promote-connect could NOT be established (RUST-PAR-020 U-GAP3): the fork's
     /// failed-admission (`AddUpNextClient` `TryToConnect` failure,
     /// UploadQueue.cpp:330-339) and no-socket (`Process`, :841-856) removals both
-    /// seed the IP-scoped churn cooldown so a peer that consumes slot-open
+    /// seed a churn cooldown so a peer that consumes slot-open
     /// attempts without ever accepting an upload connection stops winning
-    /// selection. rust's connection-per-op model surfaces exactly this signal as
-    /// a failed promote-connect, and -- unlike a plain socket disconnect -- it
-    /// never fires on a normal slot handover, so it does not cool an unrelated
-    /// sibling behind a shared source IP.
+    /// selection. The outbound connection failure supplies this signal.
     pub(super) fn note_failed_promotion(&mut self, peer: &Ed2kUploadPeerIdentity, now: Instant) {
         if peer.friend_slot {
             return;
         }
         let budget = self.config.upload_limit_bytes_per_sec;
         self.cooldown
-            .set_churn_cooldown(peer.ip, false, budget, now);
+            .set_churn_cooldown(peer.into(), false, budget, now);
     }
 
     pub(super) fn release_client(
@@ -2457,7 +2443,7 @@ impl Ed2kUploadQueueState {
             match recycle.reason {
                 "promotionTimeout" => {
                     self.cooldown.set_churn_cooldown(
-                        key.peer.ip,
+                        (&key.peer).into(),
                         key.peer.friend_slot,
                         budget,
                         now,
@@ -2468,8 +2454,7 @@ impl Ed2kUploadQueueState {
                     let productive =
                         recycle.uploaded_bytes >= self.productive_no_request_payload_bytes();
                     let outcome = self.cooldown.register_no_request_recycle(
-                        key.peer.ip,
-                        key.peer.user_hash,
+                        (&key.peer).into(),
                         key.peer.friend_slot,
                         budget,
                         now,
@@ -2481,8 +2466,12 @@ impl Ed2kUploadQueueState {
                     }
                 }
                 "slowUnderfill" | "zeroUnderfill" => {
-                    self.cooldown
-                        .set_slow_cooldown(key.peer.ip, key.peer.friend_slot, budget, now);
+                    self.cooldown.set_slow_cooldown(
+                        (&key.peer).into(),
+                        key.peer.friend_slot,
+                        budget,
+                        now,
+                    );
                 }
                 _ => {}
             }
@@ -2668,10 +2657,9 @@ impl Ed2kUploadQueueState {
             return false;
         }
         self.ranked_waiting_keys(now).into_iter().any(|key| {
-            !self
-                .cooldown
-                .is_cooled(key.peer.ip, key.peer.friend_slot, now)
-                || self.cooldown.can_probe(key.peer.ip, now, true)
+            let peer = (&key.peer).into();
+            !self.cooldown.is_cooled(peer, key.peer.friend_slot, now)
+                || self.cooldown.can_probe(peer, now, true)
         })
     }
 
@@ -2933,7 +2921,7 @@ impl Ed2kUploadQueueState {
 
     /// Best waiter eligible for a slot grant, applying the RUST-PAR-020 U-GAP3
     /// cooldown gate (oracle `FindBestClientInQueue`, UploadQueue.cpp:201-257):
-    /// the highest-score waiter whose IP is NOT under an active upload cooldown.
+    /// the highest-score waiter without an active upload cooldown.
     /// When every eligible waiter is cooled down, fall back to the cooldown
     /// PROBE -- the best probeable no-request-cooldown waiter -- but only while a
     /// base slot would otherwise idle behind the cooled-only queue
@@ -2951,7 +2939,7 @@ impl Ed2kUploadQueueState {
             }
             if !self
                 .cooldown
-                .is_cooled(key.peer.ip, key.peer.friend_slot, now)
+                .is_cooled((&key.peer).into(), key.peer.friend_slot, now)
             {
                 return Some((*key).clone());
             }
@@ -2965,12 +2953,13 @@ impl Ed2kUploadQueueState {
             if !self.waiter_is_selectable(key, allow_detached_low_id, now) {
                 continue;
             }
-            if !self.cooldown.can_probe(key.peer.ip, now, true) {
+            let peer = (&key.peer).into();
+            if !self.cooldown.can_probe(peer, now, true) {
                 continue;
             }
             let remaining = self
                 .cooldown
-                .cooldown_remaining(key.peer.ip, now)
+                .cooldown_remaining(peer, now)
                 .unwrap_or_default();
             // `ranked` is score-descending, so on an equal remaining cooldown the
             // earlier (higher-score) waiter is kept -- only a strictly-lower

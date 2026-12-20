@@ -1,5 +1,5 @@
 //! RUST-PAR-020 U-GAP3 upload anti-abuse cooldown / repeat-offender ban wiring
-//! at the queue-state level: a never-requested slot cools its IP and is skipped
+//! at the queue-state level: a never-requested slot cools its peer and is skipped
 //! for promotion until the cooldown expires, repeated offences ban the peer via
 //! the shared `BanStore`, the cooldown probe re-promotes a cooled peer when a
 //! base slot would otherwise idle, and a failed promote-connect cools the peer.
@@ -66,20 +66,32 @@ fn is_waiting(status: Ed2kUploadSessionStatus) -> bool {
     matches!(status, Ed2kUploadSessionStatus::Waiting { .. })
 }
 
-/// A no-request recycle cools the recycled peer's IP, so when a slot frees the
+/// A no-request recycle cools the recycled peer, so when a slot frees the
 /// queue prefers a NON-cooled waiter over the cooled peer -- until the cooldown
 /// expires, after which the peer is promotable again.
 #[test]
-fn no_request_recycle_cools_ip_and_skips_it_until_expiry() {
+fn no_request_recycle_keeps_a_same_address_sibling_ahead_of_a_younger_waiter() {
     let mut state = Ed2kUploadQueueState::new(cooldown_config());
     let t0 = Instant::now();
 
-    let (a, a_status) = begin(&mut state, upload_peer(1, 1, 0x0A00_0001), 1, t0);
+    let idle = upload_peer(1, 1, 0x0A00_0001);
+    let mut sibling = upload_peer(2, 2, 0x0A00_0002);
+    sibling.ip = idle.ip;
+    sibling.tcp_port = idle.tcp_port;
+    let (a, a_status) = begin(&mut state, idle, 1, t0);
     assert_eq!(a_status, Ed2kUploadSessionStatus::Granted);
-    let (b, _) = begin(&mut state, upload_peer(2, 2, 0x0A00_0002), 2, t0);
+    let (b, b_status) = begin(&mut state, sibling, 2, t0);
+    assert!(is_waiting(b_status));
+    let (c, c_status) = begin(
+        &mut state,
+        upload_peer(3, 3, 0x0A00_0003),
+        3,
+        t0 + Duration::from_secs(1),
+    );
+    assert!(is_waiting(c_status));
 
     // +3 s: the sustained-underfill no-request recycle demotes A (0 bytes served)
-    // and promotes B into the freed slot. A's IP is now on a cooldown.
+    // and promotes the older sibling ahead of C, who is selectable from another IP.
     let t3 = t0 + Duration::from_secs(3);
     assert!(is_waiting(state.poll_session(&a, t3, false)));
     assert_eq!(
@@ -87,9 +99,7 @@ fn no_request_recycle_cools_ip_and_skips_it_until_expiry() {
         Ed2kUploadSessionStatus::Granted
     );
 
-    // A fresh, non-cooled waiter C behind the full slot.
-    let (c, c_status) = begin(&mut state, upload_peer(3, 3, 0x0A00_0003), 3, t3);
-    assert!(is_waiting(c_status));
+    assert!(is_waiting(state.poll_session(&c, t3, false)));
 
     // Free the slot: the non-cooled C is promoted, the cooled A is skipped.
     let t3b = t3 + Duration::from_millis(500);
@@ -219,14 +229,43 @@ fn failed_promotion_cools_the_peer_and_gates_inline_grant() {
     );
 }
 
+#[test]
+fn failed_promotion_keeps_a_same_address_sibling_eligible_for_a_free_slot() {
+    let mut state = Ed2kUploadQueueState::new(cooldown_config());
+    let t0 = Instant::now();
+    let mut owner = upload_peer(1, 1, 0x0A00_0001);
+    let mut sibling = upload_peer(2, 2, 0x0A00_0002);
+    sibling.ip = owner.ip;
+    sibling.tcp_port = owner.tcp_port;
+    state.note_failed_promotion(&owner, t0);
+
+    // The owner reconnects from a different port while retaining its user hash.
+    owner.tcp_port += 1;
+    let (owner, status) = begin(&mut state, owner, 1, t0 + Duration::from_secs(1));
+    assert!(is_waiting(status));
+
+    let (sibling, status) = begin(&mut state, sibling, 2, t0 + Duration::from_secs(2));
+    assert_eq!(status, Ed2kUploadSessionStatus::Granted);
+    state.release_session(&sibling, t0 + Duration::from_secs(3));
+    assert!(is_waiting(state.poll_session(
+        &owner,
+        t0 + Duration::from_secs(3),
+        false
+    )));
+    assert_eq!(
+        state.poll_session(&owner, t0 + Duration::from_secs(31), false),
+        Ed2kUploadSessionStatus::Granted
+    );
+}
+
 /// RUST-PAR-021 GAP2: an ACTIVE upload slot torn down young (<= 30 s) after
 /// serving little (<= 1 MB) while a replacement waiter was denied its turn is the
-/// "grabbed a slot then bailed" churn signal, so its IP is put on the churn
-/// cooldown; a same-IP re-request is then gated even with a free slot (oracle
+/// "grabbed a slot then bailed" churn signal, so the peer is put on the churn
+/// cooldown; its re-request is then gated even with a free slot (oracle
 /// `ShouldCooldownShortFailedUploadSlot`, UploadQueueSeams.h:644-659, applied in
 /// RemoveFromUploadQueue).
 #[test]
-fn short_failed_disconnect_cools_the_ip() {
+fn short_failed_disconnect_cools_the_peer() {
     let mut state = Ed2kUploadQueueState::new(cooldown_config());
     let t0 = Instant::now();
     let churner = upload_peer(1, 1, 0x0A00_0001);
@@ -238,7 +277,7 @@ fn short_failed_disconnect_cools_the_ip() {
     let (w, w_status) = begin(&mut state, upload_peer(2, 2, 0x0A00_0002), 2, t0);
     assert!(is_waiting(w_status));
 
-    // Disconnect at +2 s having served nothing: short-failed -> cool the IP; the
+    // Disconnect at +2 s having served nothing: short-failed -> cool the peer; the
     // denied waiter takes the freed slot.
     state.release_session(&a, t0 + Duration::from_secs(2));
     assert_eq!(
@@ -250,10 +289,10 @@ fn short_failed_disconnect_cools_the_ip() {
     // cooled -- no replacement was denied).
     state.release_session(&w, t0 + Duration::from_secs(3));
 
-    // The churner's same-IP re-request finds a free slot but is gated by its
+    // The churner's re-request finds a free slot but is gated by its
     // short-failed cooldown, proving the cooldown took hold.
     let (a2, a2_status) = begin(&mut state, churner, 11, t0 + Duration::from_secs(3));
-    assert!(is_waiting(a2_status), "short-failed IP must be cooled");
+    assert!(is_waiting(a2_status), "short-failed peer must be cooled");
 
     // Past the 30 s churn cooldown (seeded at +2 s) the peer is promotable again.
     assert_eq!(
@@ -263,10 +302,9 @@ fn short_failed_disconnect_cools_the_ip() {
 }
 
 /// A productive session (> 1 MB served) ending young is NOT churn: no cooldown,
-/// so the same IP is immediately re-grantable -- and a legit sibling behind a
-/// shared NAT IP that uploads normally is never suppressed.
+/// so the same peer is immediately re-grantable.
 #[test]
-fn productive_disconnect_does_not_cool_the_ip() {
+fn productive_disconnect_does_not_cool_the_peer() {
     let mut state = Ed2kUploadQueueState::new(cooldown_config());
     let t0 = Instant::now();
     let peer = upload_peer(1, 1, 0x0A00_0001);
@@ -281,14 +319,14 @@ fn productive_disconnect_does_not_cool_the_ip() {
     assert_eq!(
         a2_status,
         Ed2kUploadSessionStatus::Granted,
-        "a productive disconnect must not cool the IP"
+        "a productive disconnect must not cool the peer"
     );
 }
 
 /// A long-lived session (aged past 30 s) ending is NOT churn even with little
 /// served: no cooldown.
 #[test]
-fn long_low_served_disconnect_does_not_cool_the_ip() {
+fn long_low_served_disconnect_does_not_cool_the_peer() {
     let mut state = Ed2kUploadQueueState::new(cooldown_config());
     let t0 = Instant::now();
     let peer = upload_peer(1, 1, 0x0A00_0001);
@@ -301,7 +339,7 @@ fn long_low_served_disconnect_does_not_cool_the_ip() {
     assert_eq!(
         a2_status,
         Ed2kUploadSessionStatus::Granted,
-        "a long-lived disconnect must not cool the IP"
+        "a long-lived disconnect must not cool the peer"
     );
 }
 
@@ -347,7 +385,7 @@ fn queued_block_request_clears_a_waiting_peers_cooldown() {
     let (a, a_status) = begin(&mut state, upload_peer(1, 1, 0x0A00_0001), 1, t0);
     assert_eq!(a_status, Ed2kUploadSessionStatus::Granted);
 
-    // A waiter whose IP carries a churn (retry) cooldown.
+    // A waiter carrying a churn (retry) cooldown.
     let peer_b = upload_peer(2, 2, 0x0A00_0002);
     state.note_failed_promotion(&peer_b, t0);
     let (b, b_status) = begin(&mut state, peer_b.clone(), 2, t0);
@@ -382,29 +420,24 @@ mod tracker {
         time::{Duration, Instant},
     };
 
-    use crate::ed2k_transfer::upload_cooldown::{CooldownBan, UploadCooldownTracker};
+    use crate::ed2k_transfer::upload_cooldown::{
+        CooldownBan, UploadCooldownPeer, UploadCooldownTracker,
+    };
 
     const STANDARD_BUDGET: u64 = 100 * 1024;
     const BROADBAND_BUDGET: u64 = 8 * 1024 * 1024;
     const STRIKE_WINDOW: Duration = Duration::from_secs(4 * 60 * 60);
 
-    fn ip(octet: u8) -> IpAddr {
-        IpAddr::V4(Ipv4Addr::new(10, 0, 0, octet))
+    fn peer(octet: u8, user_hash: Option<[u8; 16]>) -> UploadCooldownPeer {
+        UploadCooldownPeer::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, octet)), 4662, user_hash)
     }
 
     #[test]
     fn no_request_recycle_seeds_cooldown_and_gates_selection() {
         let mut tracker = UploadCooldownTracker::new();
         let t0 = Instant::now();
-        let peer = ip(1);
-        let outcome = tracker.register_no_request_recycle(
-            peer,
-            Some([1u8; 16]),
-            false,
-            STANDARD_BUDGET,
-            t0,
-            false,
-        );
+        let peer = peer(1, Some([1; 16]));
+        let outcome = tracker.register_no_request_recycle(peer, false, STANDARD_BUDGET, t0, false);
         assert_eq!(outcome.strikes, 1);
         assert_eq!(outcome.ban, CooldownBan::None);
         // Strike 1 standard cooldown = base 30s.
@@ -418,17 +451,10 @@ mod tracker {
     fn standard_hash_offender_is_banned_at_eight_strikes() {
         let mut tracker = UploadCooldownTracker::new();
         let t0 = Instant::now();
-        let peer = ip(2);
-        let hash = [7u8; 16];
+        let peer = peer(2, Some([7; 16]));
         for strike in 1..8u32 {
-            let outcome = tracker.register_no_request_recycle(
-                peer,
-                Some(hash),
-                false,
-                STANDARD_BUDGET,
-                t0,
-                false,
-            );
+            let outcome =
+                tracker.register_no_request_recycle(peer, false, STANDARD_BUDGET, t0, false);
             assert_eq!(outcome.strikes, strike);
             assert_eq!(
                 outcome.ban,
@@ -436,14 +462,7 @@ mod tracker {
                 "strike {strike} must not ban"
             );
         }
-        let outcome = tracker.register_no_request_recycle(
-            peer,
-            Some(hash),
-            false,
-            STANDARD_BUDGET,
-            t0,
-            false,
-        );
+        let outcome = tracker.register_no_request_recycle(peer, false, STANDARD_BUDGET, t0, false);
         assert_eq!(outcome.strikes, 8);
         assert_eq!(outcome.ban, CooldownBan::ByHash);
     }
@@ -452,31 +471,17 @@ mod tracker {
     fn broadband_hash_offender_is_banned_at_sixteen_strikes() {
         let mut tracker = UploadCooldownTracker::new();
         let t0 = Instant::now();
-        let peer = ip(3);
-        let hash = [9u8; 16];
+        let peer = peer(3, Some([9; 16]));
         for strike in 1..16u32 {
-            let outcome = tracker.register_no_request_recycle(
-                peer,
-                Some(hash),
-                false,
-                BROADBAND_BUDGET,
-                t0,
-                false,
-            );
+            let outcome =
+                tracker.register_no_request_recycle(peer, false, BROADBAND_BUDGET, t0, false);
             assert_eq!(
                 outcome.ban,
                 CooldownBan::None,
                 "strike {strike} must not ban"
             );
         }
-        let outcome = tracker.register_no_request_recycle(
-            peer,
-            Some(hash),
-            false,
-            BROADBAND_BUDGET,
-            t0,
-            false,
-        );
+        let outcome = tracker.register_no_request_recycle(peer, false, BROADBAND_BUDGET, t0, false);
         assert_eq!(outcome.strikes, 16);
         assert_eq!(outcome.ban, CooldownBan::ByHash);
     }
@@ -485,7 +490,6 @@ mod tracker {
     fn hash_rotation_bans_both_keys_at_three_hashes_and_five_strikes() {
         let mut tracker = UploadCooldownTracker::new();
         let t0 = Instant::now();
-        let peer = ip(4);
         // Five recycles from one IP across three distinct rotated hashes: the
         // rotation ban (>=3 distinct AND >=5 strikes) fires on the fifth, well
         // before the per-hash 8-strike threshold.
@@ -493,8 +497,7 @@ mod tracker {
         let mut banned = CooldownBan::None;
         for (index, hash) in hashes.into_iter().enumerate() {
             let outcome = tracker.register_no_request_recycle(
-                peer,
-                Some(hash),
+                peer(4, Some(hash)),
                 false,
                 STANDARD_BUDGET,
                 t0,
@@ -517,41 +520,48 @@ mod tracker {
     fn no_hash_offender_bans_by_ip() {
         let mut tracker = UploadCooldownTracker::new();
         let t0 = Instant::now();
-        let peer = ip(5);
+        let peer = peer(5, None);
         for _ in 1..8u32 {
-            tracker.register_no_request_recycle(peer, None, false, STANDARD_BUDGET, t0, false);
+            tracker.register_no_request_recycle(peer, false, STANDARD_BUDGET, t0, false);
         }
-        let outcome =
-            tracker.register_no_request_recycle(peer, None, false, STANDARD_BUDGET, t0, false);
+        let outcome = tracker.register_no_request_recycle(peer, false, STANDARD_BUDGET, t0, false);
         assert_eq!(outcome.strikes, 8);
         assert_eq!(outcome.ban, CooldownBan::ByIp);
+    }
+
+    #[test]
+    fn unidentified_peer_retry_backoff_keeps_address_strikes_separate() {
+        let mut tracker = UploadCooldownTracker::new();
+        let t0 = Instant::now();
+        let address = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 5));
+        let owner = UploadCooldownPeer::new(address, 4662, None);
+        let sibling = UploadCooldownPeer::new(address, 4663, None);
+        tracker.register_no_request_recycle(owner, false, STANDARD_BUDGET, t0, false);
+        assert!(!tracker.is_cooled(sibling, false, t0));
+        let second = tracker.register_no_request_recycle(owner, false, STANDARD_BUDGET, t0, false);
+        let third = tracker.register_no_request_recycle(sibling, false, STANDARD_BUDGET, t0, false);
+        assert_eq!(second.strikes, 2);
+        assert_eq!(third.strikes, 3);
+        assert_eq!(
+            tracker.cooldown_remaining(owner, t0),
+            Some(Duration::from_secs(60))
+        );
+        assert_eq!(
+            tracker.cooldown_remaining(sibling, t0),
+            Some(Duration::from_secs(30))
+        );
     }
 
     #[test]
     fn strikes_reset_after_the_four_hour_window() {
         let mut tracker = UploadCooldownTracker::new();
         let t0 = Instant::now();
-        let peer = ip(6);
-        let hash = [4u8; 16];
-        let first = tracker.register_no_request_recycle(
-            peer,
-            Some(hash),
-            false,
-            STANDARD_BUDGET,
-            t0,
-            false,
-        );
+        let peer = peer(6, Some([4; 16]));
+        let first = tracker.register_no_request_recycle(peer, false, STANDARD_BUDGET, t0, false);
         assert_eq!(first.strikes, 1);
         // Past the 4h window the counter resets to a fresh strike 1.
         let later = t0 + STRIKE_WINDOW + Duration::from_secs(1);
-        let reset = tracker.register_no_request_recycle(
-            peer,
-            Some(hash),
-            false,
-            STANDARD_BUDGET,
-            later,
-            false,
-        );
+        let reset = tracker.register_no_request_recycle(peer, false, STANDARD_BUDGET, later, false);
         assert_eq!(reset.strikes, 1);
     }
 
@@ -559,15 +569,8 @@ mod tracker {
     fn productive_recycle_is_not_penalized() {
         let mut tracker = UploadCooldownTracker::new();
         let t0 = Instant::now();
-        let peer = ip(7);
-        let outcome = tracker.register_no_request_recycle(
-            peer,
-            Some([5u8; 16]),
-            false,
-            STANDARD_BUDGET,
-            t0,
-            true,
-        );
+        let peer = peer(7, Some([5; 16]));
+        let outcome = tracker.register_no_request_recycle(peer, false, STANDARD_BUDGET, t0, true);
         assert_eq!(outcome.strikes, 0);
         assert_eq!(outcome.ban, CooldownBan::None);
         // Productive standard cap is 10s, shorter than the base 30s.
@@ -579,7 +582,7 @@ mod tracker {
     fn churn_cooldown_gates_but_is_not_probeable() {
         let mut tracker = UploadCooldownTracker::new();
         let t0 = Instant::now();
-        let peer = ip(8);
+        let peer = peer(8, None);
         tracker.set_churn_cooldown(peer, false, STANDARD_BUDGET, t0);
         assert!(tracker.is_cooled(peer, false, t0 + Duration::from_secs(29)));
         // A pure churn/retry cooldown is a hard gate: never probeable.
@@ -590,15 +593,8 @@ mod tracker {
     fn no_request_cooldown_is_probeable_only_under_open_base_slot_underfill() {
         let mut tracker = UploadCooldownTracker::new();
         let t0 = Instant::now();
-        let peer = ip(9);
-        tracker.register_no_request_recycle(
-            peer,
-            Some([6u8; 16]),
-            false,
-            STANDARD_BUDGET,
-            t0,
-            false,
-        );
+        let peer = peer(9, Some([6; 16]));
+        tracker.register_no_request_recycle(peer, false, STANDARD_BUDGET, t0, false);
         let probe_at = t0 + Duration::from_secs(1);
         assert!(!tracker.can_probe(peer, probe_at, false));
         assert!(tracker.can_probe(peer, probe_at, true));
@@ -628,7 +624,7 @@ mod tracker {
     fn queued_request_clears_a_retry_cooldown_once() {
         let mut tracker = UploadCooldownTracker::new();
         let t0 = Instant::now();
-        let peer = ip(11);
+        let peer = peer(11, None);
         tracker.set_churn_cooldown(peer, false, STANDARD_BUDGET, t0);
         assert!(tracker.is_cooled(peer, false, t0 + Duration::from_secs(1)));
         assert!(tracker.clear_retry_cooldown_on_queued_request(
@@ -647,15 +643,8 @@ mod tracker {
     fn queued_request_blocked_by_unproductive_no_request_cooldown_and_consumes_the_window() {
         let mut tracker = UploadCooldownTracker::new();
         let t0 = Instant::now();
-        let peer = ip(12);
-        tracker.register_no_request_recycle(
-            peer,
-            Some([1u8; 16]),
-            false,
-            STANDARD_BUDGET,
-            t0,
-            false,
-        );
+        let peer = peer(12, Some([1; 16]));
+        tracker.register_no_request_recycle(peer, false, STANDARD_BUDGET, t0, false);
         // No open base slot: the unproductive no-request cooldown blocks the clear.
         assert!(!tracker.clear_retry_cooldown_on_queued_request(
             peer,
@@ -680,15 +669,8 @@ mod tracker {
         let t0 = Instant::now();
 
         let mut open_slot = UploadCooldownTracker::new();
-        let peer = ip(13);
-        open_slot.register_no_request_recycle(
-            peer,
-            Some([2u8; 16]),
-            false,
-            STANDARD_BUDGET,
-            t0,
-            false,
-        );
+        let peer = peer(13, Some([2; 16]));
+        open_slot.register_no_request_recycle(peer, false, STANDARD_BUDGET, t0, false);
         assert!(open_slot.clear_retry_cooldown_on_queued_request(
             peer,
             true,
@@ -697,15 +679,8 @@ mod tracker {
         assert!(!open_slot.is_cooled(peer, false, t0 + Duration::from_secs(1)));
 
         let mut productive = UploadCooldownTracker::new();
-        let peer = ip(14);
-        productive.register_no_request_recycle(
-            peer,
-            Some([3u8; 16]),
-            false,
-            STANDARD_BUDGET,
-            t0,
-            true,
-        );
+        let peer = self::peer(14, Some([3; 16]));
+        productive.register_no_request_recycle(peer, false, STANDARD_BUDGET, t0, true);
         // Productive clears even with no open base slot.
         assert!(productive.clear_retry_cooldown_on_queued_request(
             peer,
