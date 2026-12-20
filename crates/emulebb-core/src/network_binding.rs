@@ -21,12 +21,37 @@ use crate::{EmulebbCore, VpnGuardStatus, hostname_lookup::HostNameLookupContext,
 
 const P2P_RECOVERY_RETRY: Duration = Duration::from_secs(10);
 
+// Cover the next five-minute monitor refresh, including time spent waiting
+// for the other leg. A long suspension should restart with the full pool.
+const GUARD_PROVIDER_MAX_AGE: Duration = Duration::from_secs(10 * 60);
+
+#[derive(Default)]
+struct GuardProviders {
+    stun: Option<String>,
+    https: Option<String>,
+}
+
+impl GuardProviders {
+    fn recent(report: &vpn_guard::EgressProbeReport) -> Self {
+        let now = Instant::now();
+        let recent = |leg: &emulebb_ed2k::public_ip_probe::BoundProbeResult| {
+            let age = now.checked_duration_since(leg.observed_at?)?;
+            (age < GUARD_PROVIDER_MAX_AGE).then(|| leg.provider.clone())
+        };
+        Self {
+            stun: recent(&report.stun),
+            https: recent(&report.http),
+        }
+    }
+}
+
 struct BoundGuardProbe {
     ticket: u64,
     shared: Arc<OnceCell<()>>,
     cancel: CancellationToken,
     binding: EgressBinding,
     dns: Option<BoundDnsHandle>,
+    providers: GuardProviders,
 }
 
 /// REST-facing snapshot of the configured and resolved P2P network binding.
@@ -72,12 +97,10 @@ impl CurrentP2pBinding {
 }
 
 impl vpn_guard::EgressProbeState {
-    /// Only the UDP address from a complete, admitted round may seed the
-    /// runtime. The mapped port belongs to a different socket.
-    pub(crate) fn verified_stun_for(
+    fn verified_report_for(
         &self,
         binding: &EgressBinding,
-    ) -> Option<(std::net::Ipv4Addr, Instant)> {
+    ) -> Option<&vpn_guard::EgressProbeReport> {
         let network = self.binding.network_for(binding)?;
         if self.binding_cancel.is_cancelled()
             || !vpn_guard::requires_probe(network)
@@ -85,7 +108,17 @@ impl vpn_guard::EgressProbeState {
         {
             return None;
         }
-        Some((self.report.stun.public_ip?, self.report.stun.observed_at?))
+        Some(&self.report)
+    }
+
+    /// Only the UDP address from a complete, admitted round may seed the
+    /// runtime. The mapped port belongs to a different socket.
+    pub(crate) fn verified_stun_for(
+        &self,
+        binding: &EgressBinding,
+    ) -> Option<(std::net::Ipv4Addr, Instant)> {
+        let stun = &self.verified_report_for(binding)?.stun;
+        Some((stun.public_ip?, stun.observed_at?))
     }
 
     pub(crate) fn with_hostname_lookup(
@@ -581,6 +614,10 @@ impl EmulebbCore {
             if vpn_guard::requires_probe(network) {
                 let binding = EgressBinding::new(network.bind_ip, network.egress_route.clone());
                 let dns = network.ed2k.dns.clone();
+                let providers = state
+                    .verified_report_for(&binding)
+                    .map(GuardProviders::recent)
+                    .unwrap_or_default();
                 let (ticket, shared) = state.begin_or_join();
                 probe = Some(BoundGuardProbe {
                     ticket,
@@ -588,6 +625,7 @@ impl EmulebbCore {
                     cancel: state.binding_cancel.clone(),
                     binding,
                     dns,
+                    providers,
                 });
             }
             false
@@ -619,7 +657,12 @@ impl EmulebbCore {
 
     async fn run_guard_probe_with<Fut>(
         &self,
-        observe: impl FnOnce(EgressBinding, Option<BoundDnsHandle>, CancellationToken) -> Fut,
+        observe: impl FnOnce(
+            EgressBinding,
+            Option<BoundDnsHandle>,
+            CancellationToken,
+            GuardProviders,
+        ) -> Fut,
     ) where
         Fut: Future<Output = vpn_guard::EgressProbeReport>,
     {
@@ -638,7 +681,7 @@ impl EmulebbCore {
                 tokio::select! {
                     biased;
                     () = probe.cancel.cancelled() => {}
-                    report = observe(probe.binding, probe.dns, probe.cancel.clone()) => {
+                    report = observe(probe.binding, probe.dns, probe.cancel.clone(), probe.providers) => {
                         self.finish_vpn_guard_probe(probe.ticket, report);
                     }
                 }
@@ -650,6 +693,7 @@ impl EmulebbCore {
         binding: EgressBinding,
         dns: Option<BoundDnsHandle>,
         cancel: CancellationToken,
+        providers: GuardProviders,
     ) -> vpn_guard::EgressProbeReport {
         let bind_ip = binding.address;
         let timeout = std::time::Duration::from_secs(6);
@@ -658,8 +702,19 @@ impl EmulebbCore {
             "VPN Guard egress probe starting (STUN UDP and HTTPS IPv4)"
         );
         let (stun, http) = tokio::join!(
-            emulebb_ed2k::public_ip_probe::stun_probe_bound(binding.clone(), dns.as_ref(), timeout),
-            vpn_guard::https_probe::probe(&binding, dns.as_ref(), timeout, &cancel),
+            emulebb_ed2k::public_ip_probe::stun_probe_bound_with_preference(
+                binding.clone(),
+                dns.as_ref(),
+                timeout,
+                providers.stun.as_deref()
+            ),
+            vpn_guard::https_probe::probe(
+                &binding,
+                dns.as_ref(),
+                timeout,
+                &cancel,
+                providers.https.as_deref()
+            ),
         );
         tracing::info!(
             stun_succeeded = stun.succeeded,

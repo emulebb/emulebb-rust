@@ -31,10 +31,21 @@ pub async fn stun_probe_bound(
     dns: Option<&BoundDnsHandle>,
     timeout: Duration,
 ) -> BoundProbeResult {
+    stun_probe_bound_with_preference(binding, dns, timeout, None).await
+}
+
+/// Give a recently verified member of the built-in pool a brief head start.
+pub async fn stun_probe_bound_with_preference(
+    binding: EgressBinding,
+    dns: Option<&BoundDnsHandle>,
+    timeout: Duration,
+    previous_provider: Option<&str>,
+) -> BoundProbeResult {
     let bind_ip = binding.address;
     debug!(bind_ip = %bind_ip, server_count = crate::stun::DEFAULT_STUN_SERVERS.len(), "VPN Guard STUN public IPv4 probe starting");
     match crate::stun::stun_probe_servers_for_binding(
         crate::stun::DEFAULT_STUN_SERVERS,
+        previous_provider,
         binding,
         dns,
         timeout,

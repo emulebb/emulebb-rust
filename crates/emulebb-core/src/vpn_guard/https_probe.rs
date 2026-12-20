@@ -28,6 +28,7 @@ pub(crate) async fn probe(
     dns: Option<&BoundDnsHandle>,
     budget: Duration,
     cancel: &CancellationToken,
+    previous_provider: Option<&str>,
 ) -> BoundProbeResult {
     if let Err(error) = binding
         .interface_index("VPN Guard HTTPS")
@@ -44,7 +45,7 @@ pub(crate) async fn probe(
             ..Default::default()
         };
     }
-    probe_providers(&HTTPS_PROVIDERS, |provider| {
+    probe_providers(previous_provider, |provider| {
         // WHY: the Guard is still admitting the route. Use its selected binding
         // and generation token directly, not a fetch that requires prior approval.
         fetch_bound_discovery_bytes(
@@ -60,13 +61,23 @@ pub(crate) async fn probe(
     .await
 }
 
-async fn probe_providers<F, Fetch>(providers: &[&'static str], mut fetch: F) -> BoundProbeResult
+async fn probe_providers<F, Fetch>(
+    previous_provider: Option<&str>,
+    mut fetch: F,
+) -> BoundProbeResult
 where
     F: FnMut(&'static str) -> Fetch,
     Fetch: Future<Output = Result<Vec<u8>>>,
 {
     let mut failures = Vec::new();
-    for &provider in providers {
+    let mut providers = HTTPS_PROVIDERS;
+    if let Some(index) = providers
+        .iter()
+        .position(|&url| Some(url) == previous_provider)
+    {
+        providers[..=index].rotate_right(1);
+    }
+    for provider in providers {
         let result = fetch(provider)
             .await
             .and_then(|body| parse_public_ipv4(&body));
@@ -146,7 +157,7 @@ mod tests {
     #[tokio::test]
     async fn tries_the_next_https_provider_after_failure_or_invalid_echo() {
         let mut attempts = Vec::new();
-        let result = probe_providers(&HTTPS_PROVIDERS, |provider| {
+        let result = probe_providers(None, |provider| {
             attempts.push(provider.to_owned());
             ready(match attempts.len() {
                 1 => Err(anyhow::anyhow!("certificate verification failed")),
@@ -163,14 +174,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn promotes_only_a_known_https_provider_and_retains_every_fallback() {
+        let [a, b, c, d, e] = HTTPS_PROVIDERS;
+        for (previous, expected) in [
+            (d, [d, a, b, c, e]),
+            ("https://unknown.invalid/", HTTPS_PROVIDERS),
+        ] {
+            let mut attempts = Vec::new();
+            let result = probe_providers(Some(previous), |provider| {
+                attempts.push(provider);
+                ready(Err(anyhow::anyhow!("unavailable")))
+            })
+            .await;
+            assert!(!result.succeeded);
+            assert_eq!(attempts, expected);
+        }
+    }
+
+    #[tokio::test]
     async fn stops_provider_fallback_when_admission_is_revoked() {
         let mut attempts = Vec::new();
-        let result = probe_providers(&HTTPS_PROVIDERS, |provider| {
+        let result = probe_providers(Some(HTTPS_PROVIDERS[2]), |provider| {
             attempts.push(provider.to_owned());
             ready(Err(DiscoveryRouteInterrupted::Revoked.into()))
         })
         .await;
-        assert_eq!(attempts, HTTPS_PROVIDERS[..1]);
+        assert_eq!(attempts, [HTTPS_PROVIDERS[2]]);
         assert!(!result.succeeded);
         assert!(result.public_ip.is_none());
         assert!(result.error.unwrap().contains("route was revoked"));
