@@ -5,15 +5,14 @@ use std::{
     time::Duration,
 };
 
-use tokio::sync::watch;
+use tokio::sync::{OnceCell, watch};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use emulebb_ed2k::{
     InterfaceAddressFamily, NetworkInterface,
     bound_dns::{BoundDnsHandle, BoundDnsResolver, selected_interface_nameservers},
-    detect_interfaces,
-    networking::{EgressBinding, EgressRoute},
+    networking::{EgressBinding, EgressRoute, detect_local_interfaces},
 };
 use emulebb_settings::product::NetworkHostnameLookupValues;
 
@@ -21,6 +20,39 @@ use crate::network_api::PeerStartupInterrupted;
 use crate::{EmulebbCore, VpnGuardStatus, hostname_lookup::HostNameLookupContext, vpn_guard};
 
 const P2P_RECOVERY_RETRY: Duration = Duration::from_secs(10);
+
+// Cover the next five-minute monitor refresh, including time spent waiting
+// for the other leg. A long suspension should restart with the full pool.
+const GUARD_PROVIDER_MAX_AGE: Duration = Duration::from_secs(10 * 60);
+
+#[derive(Default)]
+struct GuardProviders {
+    stun: Option<String>,
+    https: Option<String>,
+}
+
+impl GuardProviders {
+    fn recent(report: &vpn_guard::EgressProbeReport) -> Self {
+        let now = Instant::now();
+        let recent = |leg: &emulebb_ed2k::public_ip_probe::BoundProbeResult| {
+            let age = now.checked_duration_since(leg.observed_at?)?;
+            (age < GUARD_PROVIDER_MAX_AGE).then(|| leg.provider.clone())
+        };
+        Self {
+            stun: recent(&report.stun),
+            https: recent(&report.http),
+        }
+    }
+}
+
+struct BoundGuardProbe {
+    ticket: u64,
+    shared: Arc<OnceCell<()>>,
+    cancel: CancellationToken,
+    binding: EgressBinding,
+    dns: Option<BoundDnsHandle>,
+    providers: GuardProviders,
+}
 
 /// REST-facing snapshot of the configured and resolved P2P network binding.
 #[derive(Debug, Clone, Default)]
@@ -48,19 +80,47 @@ pub(crate) enum CurrentP2pBinding {
 }
 
 impl CurrentP2pBinding {
-    pub(crate) fn dns_for(&self, binding: &EgressBinding) -> Option<BoundDnsHandle> {
+    fn network_for(&self, binding: &EgressBinding) -> Option<&crate::Ed2kNetworkConfig> {
         match self {
             Self::Admitted(network)
                 if network.bind_ip == binding.address && network.egress_route == binding.route =>
             {
-                network.ed2k.dns.clone()
+                Some(network)
             }
             _ => None,
         }
     }
+
+    pub(crate) fn dns_for(&self, binding: &EgressBinding) -> Option<BoundDnsHandle> {
+        self.network_for(binding)?.ed2k.dns.clone()
+    }
 }
 
 impl vpn_guard::EgressProbeState {
+    fn verified_report_for(
+        &self,
+        binding: &EgressBinding,
+    ) -> Option<&vpn_guard::EgressProbeReport> {
+        let network = self.binding.network_for(binding)?;
+        if self.binding_cancel.is_cancelled()
+            || !vpn_guard::requires_probe(network)
+            || vpn_guard::egress_probe_block_reason(&network.vpn_guard, &self.report).is_some()
+        {
+            return None;
+        }
+        Some(&self.report)
+    }
+
+    /// Only the UDP address from a complete, admitted round may seed the
+    /// runtime. The mapped port belongs to a different socket.
+    pub(crate) fn verified_stun_for(
+        &self,
+        binding: &EgressBinding,
+    ) -> Option<(std::net::Ipv4Addr, Instant)> {
+        let stun = &self.verified_report_for(binding)?.stun;
+        Some((stun.public_ip?, stun.observed_at?))
+    }
+
     pub(crate) fn with_hostname_lookup(
         network: Option<&crate::Ed2kNetworkConfig>,
         hostname_lookup: NetworkHostnameLookupValues,
@@ -542,34 +602,35 @@ impl EmulebbCore {
 
     #[cfg(test)]
     pub(crate) fn begin_vpn_guard_probe(&self) -> Option<u64> {
-        self.begin_bound_vpn_guard_probe()
-            .map(|(ticket, _, _, _)| ticket)
+        self.begin_bound_vpn_guard_probe().map(|probe| probe.ticket)
     }
 
-    fn begin_bound_vpn_guard_probe(
-        &self,
-    ) -> Option<(
-        u64,
-        CancellationToken,
-        EgressBinding,
-        Option<BoundDnsHandle>,
-    )> {
-        let mut ticket = None;
+    fn begin_bound_vpn_guard_probe(&self) -> Option<BoundGuardProbe> {
+        let mut probe = None;
         self.vpn_guard_egress.send_if_modified(|state| {
             let Some(network) = self.current_p2p_network(state) else {
                 return false;
             };
-            if network.vpn_guard.mode.is_blocking()
-                && !network.vpn_guard.allowed_public_ip_cidrs.is_empty()
-                && vpn_guard::interface_confirmed(network)
-            {
+            if vpn_guard::requires_probe(network) {
                 let binding = EgressBinding::new(network.bind_ip, network.egress_route.clone());
                 let dns = network.ed2k.dns.clone();
-                ticket = Some((state.begin(), state.binding_cancel.clone(), binding, dns));
+                let providers = state
+                    .verified_report_for(&binding)
+                    .map(GuardProviders::recent)
+                    .unwrap_or_default();
+                let (ticket, shared) = state.begin_or_join();
+                probe = Some(BoundGuardProbe {
+                    ticket,
+                    shared,
+                    cancel: state.binding_cancel.clone(),
+                    binding,
+                    dns,
+                    providers,
+                });
             }
             false
         });
-        ticket
+        probe
     }
 
     pub(crate) fn finish_vpn_guard_probe(&self, ticket: u64, report: vpn_guard::EgressProbeReport) {
@@ -585,34 +646,76 @@ impl EmulebbCore {
         });
     }
 
-    /// Run the bound dual-plane egress probe (STUN UDP + HTTP TCP) and store the
+    /// Run the bound dual-plane egress probe (STUN UDP + HTTPS TCP) and store the
     /// result, mirroring eMuleBB's `PublicIpProbe` gate: both legs are source-bound
     /// and egress-pinned to the tunnel interface, so the observed public IP is the
     /// real P2P egress. Called by the VPN Guard monitor (startup + runtime). No-op
     /// (records nothing) when there is no resolved bind IP to probe from.
     pub async fn run_vpn_guard_egress_probe(&self) {
-        let Some((ticket, cancel, binding, dns)) = self.begin_bound_vpn_guard_probe() else {
+        self.run_guard_probe_with(Self::observe_guard_egress).await;
+    }
+
+    async fn run_guard_probe_with<Fut>(
+        &self,
+        observe: impl FnOnce(
+            EgressBinding,
+            Option<BoundDnsHandle>,
+            CancellationToken,
+            GuardProviders,
+        ) -> Fut,
+    ) where
+        Fut: Future<Output = vpn_guard::EgressProbeReport>,
+    {
+        let Some(probe) = self.begin_bound_vpn_guard_probe() else {
             return;
         };
-        let bind_ip = binding.address;
+        let bind_ip = probe.binding.address;
         if bind_ip.is_unspecified() || bind_ip.is_loopback() {
             return;
         }
+        // WHY: separate manual probes used to supersede the monitor's pending
+        // ticket. Publish once before waking joiners, including on a failed leg.
+        probe
+            .shared
+            .get_or_init(|| async move {
+                tokio::select! {
+                    biased;
+                    () = probe.cancel.cancelled() => {}
+                    report = observe(probe.binding, probe.dns, probe.cancel.clone(), probe.providers) => {
+                        self.finish_vpn_guard_probe(probe.ticket, report);
+                    }
+                }
+            })
+            .await;
+    }
+
+    async fn observe_guard_egress(
+        binding: EgressBinding,
+        dns: Option<BoundDnsHandle>,
+        cancel: CancellationToken,
+        providers: GuardProviders,
+    ) -> vpn_guard::EgressProbeReport {
+        let bind_ip = binding.address;
         let timeout = std::time::Duration::from_secs(6);
         tracing::info!(
             bind_ip = %bind_ip,
-            "VPN Guard egress probe starting (STUN UDP and HTTP IPv4)"
+            "VPN Guard egress probe starting (STUN UDP and HTTPS IPv4)"
         );
-        let (stun, http) = tokio::select! {
-            biased;
-            () = cancel.cancelled() => return,
-            probes = async {
-                tokio::join!(
-                    emulebb_ed2k::public_ip_probe::stun_probe_bound(binding.clone(), dns.as_ref(), timeout),
-                    emulebb_ed2k::public_ip_probe::http_probe(&binding, dns.as_ref(), timeout),
-                )
-            } => probes,
-        };
+        let (stun, http) = tokio::join!(
+            emulebb_ed2k::public_ip_probe::stun_probe_bound_with_preference(
+                binding.clone(),
+                dns.as_ref(),
+                timeout,
+                providers.stun.as_deref()
+            ),
+            vpn_guard::https_probe::probe(
+                &binding,
+                dns.as_ref(),
+                timeout,
+                &cancel,
+                providers.https.as_deref()
+            ),
+        );
         tracing::info!(
             stun_succeeded = stun.succeeded,
             stun_provider = %stun.provider,
@@ -622,7 +725,7 @@ impl EmulebbCore {
             http_public_ip = ?http.public_ip,
             "VPN Guard egress probe finished"
         );
-        self.finish_vpn_guard_probe(ticket, vpn_guard::EgressProbeReport { stun, http });
+        vpn_guard::EgressProbeReport { stun, http }
     }
 
     /// Current configured/resolved P2P binding snapshot for REST status surfaces.
@@ -638,10 +741,16 @@ impl EmulebbCore {
             admitted.as_ref().map_or_else(
                 || (String::new(), 0, "waiting".into()),
                 |active| {
+                    // Automatic binding status has no adapter to resolve.
+                    let interfaces = if active.egress_route == EgressRoute::DirectSystemRoute {
+                        Vec::new()
+                    } else {
+                        detect_local_interfaces().unwrap_or_default()
+                    };
                     resolve_network_binding_snapshot(
                         &EgressBinding::new(active.bind_ip, active.egress_route.clone()),
                         network.p2p_bind_interface.as_deref(),
-                        &detect_interfaces().unwrap_or_default(),
+                        &interfaces,
                     )
                 },
             );
@@ -724,6 +833,9 @@ fn resolve_network_binding_snapshot(
     };
     (iface.name.clone(), 0, result.to_string())
 }
+
+#[cfg(test)]
+mod guard_probe_tests;
 
 #[cfg(test)]
 mod tests {

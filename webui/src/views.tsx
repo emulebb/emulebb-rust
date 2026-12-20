@@ -91,7 +91,6 @@ import {
   formatRate,
   lifecycleLabel,
   numberField,
-  optionalString,
   parseNumber,
   stringField
 } from "./format";
@@ -386,11 +385,21 @@ export function useDownloads(props: DownloadsViewProps, options?: {
   initialView: string; onSelectionChange: () => void;
 }) {
   const [view, setView] = useState(options?.initialView ?? "unfinished");
-  const [category, setCategory] = useState("");
-  const [cursor, setCursor] = useState<string | null>(null);
+  const [selectedCategory, setCategory] = useState("");
+  const [selectedCursor, setCursor] = useState<string | null>(null);
   const [page, setPage] = useState<CursorPage<DownloadSummary> | null>(null);
   const [loading, setLoading] = useState(false);
   const [listError, setListError] = useState("");
+  const categoryRemoved = selectedCategory !== "" && !props.categories.includes(selectedCategory);
+  const category = categoryRemoved ? "" : selectedCategory;
+  const cursor = categoryRemoved ? null : selectedCursor;
+  useLayoutEffect(() => {
+    if (!categoryRemoved) return;
+    setCategory("");
+    setCursor(null);
+    setPage(null);
+    setListError("");
+  }, [categoryRemoved]);
   const [handoff, setHandoff] = useState(() => readEd2kHandoff(window.location.hash));
   const [ed2kLinks, setEd2kLinks] = useState(handoff?.link ?? "");
   const [stoppedCreate, setStoppedCreate] = useState(false);
@@ -953,6 +962,7 @@ export function SearchView(props: SearchViewProps) {
   const [album, setAlbum] = useState("");
   const [artist, setArtist] = useState("");
   const [category, setCategory] = useState("");
+  const categoryRemoved = category !== "" && !props.categories.includes(category);
   const [paused, setPaused] = useState(false);
   const [observationSelection, setObservationSelection] = useState<{ session: string; claim: string } | null>(null);
   const queryInput = useRef<HTMLInputElement>(null);
@@ -996,7 +1006,7 @@ export function SearchView(props: SearchViewProps) {
   };
   const downloadBatch = async (batch: Iterable<SelectedSearchResult>) => {
     const searchId = props.selectedSearchId;
-    if (!searchId || batchController.current) return;
+    if (!searchId || batchController.current || categoryRemoved) return;
     // Snapshot exact claim IDs and names before a refresh or sort changes the page.
     const requested = [...batch].slice(0, SEARCH_BATCH_SELECTION_LIMIT);
     const keepSelection = new Map<string, SelectedSearchResult>();
@@ -1311,15 +1321,17 @@ export function SearchView(props: SearchViewProps) {
           </select>
               <select class="form-select" aria-label="Download destination" value={category} onInput={(event) => setCategory(event.currentTarget.value)}>
                 <option value="">Download uncategorized</option>
+                {categoryRemoved && <option value={category} disabled>{category} (unavailable)</option>}
                 {props.categories.map((name) => (
                   <option key={name} value={name}>Download to {name}</option>
                 ))}
               </select>
+              {categoryRemoved && <span role="alert">Choose a new download destination. The selected category is unavailable.</span>}
               <label class="check">
                 <input class="form-check-input" type="checkbox" checked={paused} onInput={(event) => setPaused(event.currentTarget.checked)} />
                 Queue paused
               </label>
-          <button class="btn" type="button" disabled={batchRunning || !props.selectedSearchId || !(selectedResults.size || eligibleResults.length)}
+          <button class="btn" type="button" disabled={categoryRemoved || batchRunning || !props.selectedSearchId || !(selectedResults.size || eligibleResults.length)}
             onClick={() => void downloadBatch(selectedResults.size ? selectedResults.values() : eligibleResults)}>
             <Download size={15} aria-hidden="true" />
             {selectedResults.size ? `Download selected (${selectedResults.size})` : "Download this page"}
@@ -1389,7 +1401,7 @@ export function SearchView(props: SearchViewProps) {
                     type="button"
                     title="Download this result"
                     aria-label={pending ? "Queuing…" : "Download"}
-                    disabled={batchRunning || pending || !props.selectedSearchId}
+                    disabled={categoryRemoved || batchRunning || pending || !props.selectedSearchId}
                     onClick={() => void queueSearchResult(props, result, category, paused)}
                   >
                     <Download size={15} aria-hidden="true" />
@@ -2986,7 +2998,7 @@ export function CategoriesView(props: { client: RestClient; run: RunFunction; re
   };
   const nameError = identityNameError(name);
   const create = async () => {
-    await props.client.post("categories", { name, tempDir: optionalString(tempDir), destinationDir: optionalString(destinationDir), comment });
+    await props.client.post("categories", { name, tempDir: tempDir || null, destinationDir: destinationDir || null, comment });
     setName(""); setTempDir(""); setDestinationDir(""); setComment("");
   };
   return <section class="panel card">
@@ -3007,24 +3019,52 @@ export function CategoriesView(props: { client: RestClient; run: RunFunction; re
     {!page && (error ? <p role="alert">{error}</p> : <p role="status">Loading…</p>)}
     <TableScroll label="Categories"><table class="table table-vcenter card-table">
       <thead><tr><th>Name</th><th>Temporary directory</th><th>Destination directory</th><th>Comment</th><th>Actions</th></tr></thead>
-      <tbody>{page?.data.map((category) => <CategoryRow key={category.name} category={category} client={props.client} run={props.run} />)}
+      <tbody>{page?.data.map((category) => <CategoryRow key={category.name} category={category} client={props.client} run={props.run}
+        onSaved={(saved) => setPage((current) => current && {
+          ...current, data: current.data.map((row) => row.name === saved.name ? saved : row),
+        })} />)}
       {page?.data.length === 0 && <EmptyRow colSpan={5} text={cursor ? "No categories on this page." : "No categories."} />}</tbody>
     </table></TableScroll>
   </section>;
 }
 
-function CategoryRow(props: { category: Category; client: RestClient; run: RunFunction }) {
-  const [tempDir, setTempDir] = useState(props.category.tempDir ?? "");
-  const [destinationDir, setDestinationDir] = useState(props.category.destinationDir ?? "");
-  const [comment, setComment] = useState(props.category.comment);
+type CategoryEdit = Partial<Omit<Category, "name">>;
+
+function CategoryRow(props: { category: Category; client: RestClient; run: RunFunction; onSaved: (category: Category) => void }) {
+  const [draft, setDraft] = useState<CategoryEdit>({});
+  const [saving, setSaving] = useState(false);
+  const { category } = props;
+  const path = `categories/${encodeURIComponent(category.name)}`;
+  const edit = <K extends keyof CategoryEdit,>(field: K, value: Category[K]) => {
+    setDraft((current) => {
+      const next = { ...current, [field]: value };
+      if (value === category[field]) delete next[field];
+      return next;
+    });
+  };
+  const save = async () => {
+    setSaving(true);
+    try {
+      props.onSaved(await props.client.patch<Category>(path, draft));
+      setDraft({});
+    } finally {
+      setSaving(false);
+    }
+  };
   return <tr>
-    <td>{props.category.name}</td>
-    <td><input class="form-control" value={tempDir} onInput={(event) => setTempDir(event.currentTarget.value)} /></td>
-    <td><input class="form-control" value={destinationDir} onInput={(event) => setDestinationDir(event.currentTarget.value)} /></td>
-    <td><input class="form-control" value={comment} onInput={(event) => setComment(event.currentTarget.value)} /></td>
+    <td>{category.name}</td>
+    <td><input class="form-control" aria-label={`Temporary directory for ${category.name}`} disabled={saving}
+      value={(draft.tempDir === undefined ? category.tempDir : draft.tempDir) ?? ""}
+      onInput={(event) => edit("tempDir", event.currentTarget.value || null)} /></td>
+    <td><input class="form-control" aria-label={`Destination directory for ${category.name}`} disabled={saving}
+      value={(draft.destinationDir === undefined ? category.destinationDir : draft.destinationDir) ?? ""}
+      onInput={(event) => edit("destinationDir", event.currentTarget.value || null)} /></td>
+    <td><input class="form-control" aria-label={`Comment for ${category.name}`} disabled={saving}
+      value={draft.comment ?? category.comment} onInput={(event) => edit("comment", event.currentTarget.value)} /></td>
     <td><div class="row-actions">
-      <Action title="Save" icon={<Save size={15} />} onClick={() => void props.run(() => props.client.patch(`categories/${encodeURIComponent(props.category.name)}`, { tempDir: optionalString(tempDir), destinationDir: optionalString(destinationDir), comment }), "Category saved")} />
-      <Action title="Delete" icon={<Trash2 size={15} />} onClick={() => { if (window.confirm("Delete this category? Its downloads will become uncategorized.")) void props.run(() => props.client.delete(`categories/${encodeURIComponent(props.category.name)}`), "Category deleted"); }} />
+      <Action title="Save" icon={<Save size={15} />} disabled={saving || Object.keys(draft).length === 0}
+        onClick={() => void props.run(save, "Category saved")} />
+      <Action title="Delete" icon={<Trash2 size={15} />} disabled={saving} onClick={() => { if (window.confirm("Delete this category? Its downloads will become uncategorized.")) void props.run(() => props.client.delete(path), "Category deleted"); }} />
     </div></td>
   </tr>;
 }

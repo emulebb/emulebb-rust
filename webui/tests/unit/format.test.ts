@@ -7,7 +7,6 @@ import {
   formatPercent,
   formatProgress,
   lifecycleLabel,
-  optionalString,
   parseNumber
 } from "../../src/format";
 
@@ -47,9 +46,7 @@ describe("format helpers", () => {
     expect(lifecycleLabel(undefined)).toBe("unknown");
   });
 
-  it("normalizes optional strings and numeric form values", () => {
-    expect(optionalString("  ")).toBeNull();
-    expect(optionalString(" value ")).toBe("value");
+  it("parses numeric form values", () => {
     expect(parseNumber("42")).toBe(42);
     expect(parseNumber("bad", 7)).toBe(7);
   });

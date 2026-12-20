@@ -346,9 +346,16 @@ async fn diagnose_overlapping_kad_downloads_from_one_seeder() {
             serde_json::json!({}),
             serde_json::json!({"jobCount": 2, "seederCount": 1}),
         ),
-        "initialize the private diagnostic writer before running the fixture"
+        "admit the initial event before running the fixture"
     );
     exercise_same_seeder(true).await;
+    tokio::task::spawn_blocking(emulebb_diagnostics::shutdown_writer)
+        .await
+        .unwrap()
+        .unwrap();
+    let health = emulebb_diagnostics::writer_health();
+    assert!(health.initialized && health.records_written > 0);
+    assert_eq!(health.dropped_events, 0, "lost overlap events: {health:?}");
 }
 
 async fn exercise_same_seeder(overlap: bool) {

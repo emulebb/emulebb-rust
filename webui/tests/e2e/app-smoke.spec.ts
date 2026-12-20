@@ -1331,22 +1331,34 @@ test("category names are validated and immutable while paths remain nullable", a
   await expect(add).toBeDisabled();
   expect(requests.filter((item) => item.method === "POST" && item.path === "categories")).toHaveLength(0);
   await name.fill("Media");
-  await panel.getByPlaceholder("Temporary directory").fill("temp/media");
+  const temporary = "C:\\Temporary Files\\Media";
+  await panel.getByPlaceholder("Temporary directory").fill(temporary);
   await add.click();
   await expect(page.getByText("Category created")).toBeVisible();
   const request = requests.find((item) => item.method === "POST" && item.path === "categories");
-  expect(JSON.parse(request?.body ?? "{}")).toEqual({ name: "Media", tempDir: "temp/media", destinationDir: null, comment: "" });
+  expect(JSON.parse(request?.body ?? "{}")).toEqual({ name: "Media", tempDir: temporary, destinationDir: null, comment: "" });
 
-  const row = panel.locator("tbody tr", { hasText: "Sample-Category" });
-  await expect(row.locator("td").first()).toHaveText("Sample-Category");
-  const inputs = row.locator("input.form-control");
-  await inputs.nth(0).fill("   ");
-  await inputs.nth(1).fill("complete/sample");
-  await inputs.nth(2).fill("Updated");
+  const row = panel.locator("tbody tr", { hasText: "Media" });
+  await expect(row.locator("td").first()).toHaveText("Media");
+  const temp = row.getByLabel("Temporary directory for Media");
+  const destination = row.getByLabel("Destination directory for Media");
+  const comment = row.getByLabel("Comment for Media");
+  const path = "/data/complete clips ";
+  await expect(temp).toHaveValue(temporary);
+  await temp.clear();
+  await destination.fill(path);
   await row.getByTitle("Save").click();
   await expect(page.getByText("Category saved")).toBeVisible();
-  const patch = requests.find((item) => item.method === "PATCH" && item.path === "categories/Sample-Category");
-  expect(JSON.parse(patch?.body ?? "{}")).toEqual({ tempDir: null, destinationDir: "complete/sample", comment: "Updated" });
+  const patches = () => requests.filter((item) => item.method === "PATCH" && item.path === "categories/Media")
+    .map((item) => JSON.parse(item.body ?? "{}"));
+  expect(patches()).toEqual([{ tempDir: null, destinationDir: path }]);
+  await expect(temp).toHaveValue("");
+  await expect(destination).toHaveValue(path);
+  await comment.fill("Updated");
+  await row.getByTitle("Save").click();
+  await expect.poll(patches).toEqual([{ tempDir: null, destinationDir: path }, { comment: "Updated" }]);
+  await expect(row.getByTitle("Save")).toBeDisabled();
+  await expect(destination).toHaveValue(path);
 });
 
 test("shared file metadata form validates rating and priority contract", async ({ page }) => {

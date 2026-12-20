@@ -68,46 +68,32 @@ impl KadLocalStore {
                     }),
                 Some(Source(None)),
             ),
-            Source(after) => {
-                let start = after.map_or(0, |position| {
-                    self.source_entries
-                        .partition_point(|entry| entry.position <= position)
-                });
-                capture(
-                    self.source_entries[start..]
-                        .iter()
-                        .take_while(|entry| entry.position < bounds.source_note_position)
-                        .map(|entry| {
-                            let change = (entry.observed_at + self.config.source_ttl > cutoff)
-                                .then(|| {
-                                    metadata_source_publish(&entry.into())
-                                        .map(MetadataKadPublishChange::UpsertSource)
-                                });
-                            (Source(Some(entry.position)), change)
-                        }),
-                    Some(Note(None)),
-                )
-            }
-            Note(after) => {
-                let start = after.map_or(0, |position| {
-                    self.notes_entries
-                        .partition_point(|entry| entry.position <= position)
-                });
-                capture(
-                    self.notes_entries[start..]
-                        .iter()
-                        .take_while(|entry| entry.position < bounds.source_note_position)
-                        .map(|entry| {
-                            let change =
-                                (entry.observed_at + self.config.notes_ttl > cutoff).then(|| {
-                                    metadata_note_publish(&entry.into())
-                                        .map(MetadataKadPublishChange::UpsertNote)
-                                });
-                            (Note(Some(entry.position)), change)
-                        }),
-                    None,
-                )
-            }
+            Source(after) => capture(
+                self.source_entries
+                    .after(after, bounds.source_note_position)
+                    .map(|(position, entry)| {
+                        let change =
+                            (entry.observed_at + self.config.source_ttl > cutoff).then(|| {
+                                metadata_source_publish(&entry.into())
+                                    .map(MetadataKadPublishChange::UpsertSource)
+                            });
+                        (Source(Some(position)), change)
+                    }),
+                Some(Note(None)),
+            ),
+            Note(after) => capture(
+                self.notes_entries
+                    .after(after, bounds.source_note_position)
+                    .map(|(position, entry)| {
+                        let change =
+                            (entry.observed_at + self.config.notes_ttl > cutoff).then(|| {
+                                metadata_note_publish(&entry.into())
+                                    .map(MetadataKadPublishChange::UpsertNote)
+                            });
+                        (Note(Some(position)), change)
+                    }),
+                None,
+            ),
         }
     }
 }
@@ -163,26 +149,38 @@ mod tests {
 
     #[test]
     fn source_pages_keep_their_position_across_removal_and_refresh() {
-        use super::super::source::{StoredSourcePublish, upsert_source_entry};
         use KadPublishReconcileCursor::{Note, Source};
+        use emulebb_kad_proto::{Tag, TagValue, tag_name};
 
         let now = OffsetDateTime::from_unix_timestamp(1_000).unwrap();
         let mut store = KadLocalStore::new(KadLocalStoreConfig {
             enabled: true,
             ..Default::default()
         });
+        let publish = |store: &mut KadLocalStore, index: u16, port, at| {
+            let tags = [
+                Tag::new_short(tag_name::SOURCETYPE, TagValue::UInt(1)),
+                Tag::new_short(tag_name::SOURCEPORT, TagValue::U16(1000 + index)),
+            ];
+            store
+                .record_source_publish(
+                    NodeId::from_bytes([1; 16]),
+                    NodeId::from_bytes([2; 16]),
+                    Ipv4Addr::new(192, 0, 2, 1),
+                    port,
+                    &tags,
+                    at,
+                )
+                .unwrap();
+        };
+        let ttl = store.config.source_ttl;
         for index in 0..70u16 {
-            let position = store.allocate_publish_position();
-            store.source_entries.push(StoredSourcePublish {
-                position,
-                observed_at: now,
-                target: NodeId::from_bytes([1; 16]),
-                publisher_id: NodeId::from_bytes([2; 16]),
-                source_ip: Ipv4Addr::new(192, 0, 2, 1),
-                source_tcp_port: 1000 + index,
-                source_udp_port: 2000 + index,
-                tags: Vec::new(),
-            });
+            let at = if index == 0 {
+                now - ttl + std::time::Duration::from_secs(1)
+            } else {
+                now
+            };
+            publish(&mut store, index, 2000 + index, at);
         }
         let bounds = store.publish_reconciliation_bounds(now);
         let first_page = store
@@ -191,17 +189,11 @@ mod tests {
         assert_eq!(first_page.changes.len(), 64);
         assert_eq!(first_page.next, Some(Source(Some(63))));
 
-        // Removing a preceding entry shifts vector indexes but cannot move the cursor.
-        store.source_entries.remove(0);
-        let mut refreshed = store.source_entries[64].clone();
-        refreshed.position = store.allocate_publish_position();
-        refreshed.source_udp_port = 4000;
-        upsert_source_entry(&mut store.source_entries, 100, 100, refreshed, |_, _| {});
-        let mut inserted = store.source_entries.last().unwrap().clone();
-        inserted.position = store.allocate_publish_position();
-        inserted.source_tcp_port = 1100;
-        inserted.source_udp_port = 2100;
-        upsert_source_entry(&mut store.source_entries, 100, 100, inserted, |_, _| {});
+        // Expire the first entry, refresh position 65 and insert beyond the bound.
+        let later = now + std::time::Duration::from_secs(1);
+        publish(&mut store, 65, 4000, later);
+        publish(&mut store, 100, 2100, later);
+        assert_eq!(store.source_entry_count(), 70);
         let second_page = store
             .publish_reconciliation_page(first_page.next.unwrap(), bounds)
             .unwrap();

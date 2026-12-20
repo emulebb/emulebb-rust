@@ -86,6 +86,12 @@ enum IncompleteDirectory {
     Oversized,
 }
 
+pub(super) enum DirectoryFiles {
+    Unknown,
+    Available(Vec<PeerBrowseFile>),
+    Invalidated,
+}
+
 #[derive(Default)]
 struct DirectoryBuilder {
     plan: BrowseDirectories,
@@ -212,10 +218,10 @@ impl BrowseDirectories {
         runtime: &Ed2kTransferRuntime,
         raw_label: &[u8],
         peer: PeerBrowseEncoding,
-    ) -> Result<Option<Vec<PeerBrowseFile>>> {
+    ) -> Result<DirectoryFiles> {
         let (view, ids, expected, max_files) = if raw_label == INCOMPLETE_FILES {
             match self.incomplete.as_ref() {
-                None => return Ok(None),
+                None => return Ok(DirectoryFiles::Unknown),
                 Some(IncompleteDirectory::Oversized) => return Err(BrowseReplyTooLarge.into()),
                 Some(IncompleteDirectory::Snapshot(digest)) => (
                     MetadataPeerBrowseView::IncompleteDirectory,
@@ -227,7 +233,7 @@ impl BrowseDirectories {
         } else {
             let labels = &self.labels[usize::from(self.incomplete.is_some())..];
             let Ok(index) = labels.binary_search_by(|label| label.as_slice().cmp(raw_label)) else {
-                return Ok(None);
+                return Ok(DirectoryFiles::Unknown);
             };
             let directory = &self.directories[index];
             (
@@ -258,7 +264,11 @@ impl BrowseDirectories {
             )
             .await?;
         let actual: [u8; 32] = digest.finalize().into();
-        Ok((bytes <= BROWSE_MAX_PAYLOAD && &actual == expected).then_some(files))
+        Ok(if bytes <= BROWSE_MAX_PAYLOAD && &actual == expected {
+            DirectoryFiles::Available(files)
+        } else {
+            DirectoryFiles::Invalidated
+        })
     }
 }
 

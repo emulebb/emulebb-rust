@@ -1555,6 +1555,26 @@ fn direct_profile_uses_the_single_default_route_ipv4() {
     assert_eq!(bind_ip, "192.0.2.10".parse::<Ipv4Addr>().unwrap());
 }
 
+#[test]
+fn explicit_p2p_inventory_keeps_native_addresses_without_route_hints() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut profile = profile_with_server(temp.path().to_path_buf(), None);
+    profile.p2p_bind_ip = Some(Ipv4Addr::LOCALHOST);
+
+    let inventory = profile.p2p_interface_inventory();
+    let interfaces = inventory().unwrap();
+    assert!(
+        interfaces
+            .iter()
+            .any(|interface| interface.owns_ipv4(Ipv4Addr::LOCALHOST))
+    );
+    assert!(
+        interfaces
+            .iter()
+            .all(|interface| !interface.has_default_route)
+    );
+}
+
 #[cfg(windows)]
 #[test]
 fn p2p_bind_interface_matches_windows_name_case_insensitively() {

@@ -170,6 +170,7 @@ pub(super) struct ServerSessionTarget {
     pub(super) transport: SocketAddr,
     pub(super) base: SocketAddr,
     pub(super) directory_key: String,
+    pub(super) connect_deadline: Instant,
 }
 
 #[derive(Debug)]
@@ -319,6 +320,7 @@ impl ServerSession {
                 transport: endpoint,
                 base: endpoint,
                 directory_key: endpoint.to_string(),
+                connect_deadline: pending_login_deadline,
             },
             state,
             trace_role,
@@ -420,6 +422,7 @@ impl ServerSession {
             transport: endpoint,
             base,
             directory_key,
+            connect_deadline,
         } = target;
         let bind_ip = binding.address;
         emit_server_connection_state(
@@ -469,7 +472,7 @@ impl ServerSession {
                 ))
             })?;
             let stream = match tokio::time::timeout_at(
-                tokio::time::Instant::from_std(pending_login_deadline),
+                tokio::time::Instant::from_std(connect_deadline),
                 socket.connect(endpoint),
             )
             .await

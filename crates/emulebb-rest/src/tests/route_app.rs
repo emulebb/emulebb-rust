@@ -960,16 +960,17 @@ async fn diagnostic_bundle_is_returned_inline_without_daemon_persistence() {
     assert_eq!(bundle["settingsProvenance"]["apiKey"], "secret");
     assert!(bundle["status"].is_object());
     assert!(bundle.get("runtimeDiagnostics").is_none());
-    assert_eq!(
-        bundle["status"]["runtimeDiagnostics"]["diagnosticWriter"]["enabled"],
-        false
-    );
-    assert!(
-        bundle["diagnosticHealth"]["writerIssues"]
-            .as_array()
-            .unwrap()
-            .is_empty()
-    );
+    let writer = &bundle["status"]["runtimeDiagnostics"]["diagnosticWriter"];
+    let enabled = cfg!(feature = "packet-diagnostics");
+    assert_eq!(writer["enabled"], enabled);
+    assert_eq!(writer["configured"], false);
+    assert_eq!(writer["initialized"], false);
+    let issues = &bundle["diagnosticHealth"]["writerIssues"];
+    if enabled {
+        assert_eq!(issues, &json!([{"code": "diagnosticWriterNotConfigured"}]));
+    } else {
+        assert_eq!(issues, &json!([]));
+    }
     assert!(bundle["settings"].is_object());
     assert!(bundle["recentLogs"]["items"].is_array());
     assert!(bundle["operationalSnapshots"]["servers"]["items"].is_array());

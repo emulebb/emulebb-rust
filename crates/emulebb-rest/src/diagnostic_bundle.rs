@@ -9,6 +9,7 @@ use std::{
 use anyhow::{Result, bail};
 use serde_json::{Value, json};
 use time::OffsetDateTime;
+use tokio::sync::OwnedSemaphorePermit;
 
 use crate::{
     RestState,
@@ -85,7 +86,20 @@ struct TailRead {
     lines: Vec<Vec<u8>>,
 }
 
-pub(crate) async fn capture(state: &RestState, max_bytes: usize) -> Result<Box<[u8]>> {
+async fn collect_on_worker(
+    permit: OwnedSemaphorePermit,
+    collect: impl FnOnce() -> ArtifactCollection + Send + 'static,
+) -> Result<(ArtifactCollection, OwnedSemaphorePermit)> {
+    // WHY: cancelling the request detaches blocking I/O. The worker must own
+    // the slot until it can hand both the artifacts and slot back together.
+    Ok(tokio::task::spawn_blocking(move || (collect(), permit)).await?)
+}
+
+pub(crate) async fn capture(
+    state: &RestState,
+    max_bytes: usize,
+    permit: OwnedSemaphorePermit,
+) -> Result<(Box<[u8]>, OwnedSemaphorePermit)> {
     if !(MIN_DIAGNOSTIC_BUNDLE_BYTES..=MAX_DIAGNOSTIC_BUNDLE_BYTES).contains(&max_bytes) {
         bail!(
             "maxBytes must be in the range {MIN_DIAGNOSTIC_BUNDLE_BYTES}..={MAX_DIAGNOSTIC_BUNDLE_BYTES}"
@@ -108,10 +122,13 @@ pub(crate) async fn capture(state: &RestState, max_bytes: usize) -> Result<Box<[
             "error": error.to_string(),
         }),
     };
-    let artifacts = collect_artifacts(
-        std::env::var_os("EMULEBB_RUST_LOG_DIR").map(PathBuf::from),
-        unified_run.as_ref(),
-    );
+    let (artifacts, permit) = collect_on_worker(permit, move || {
+        collect_artifacts(
+            std::env::var_os("EMULEBB_RUST_LOG_DIR").map(PathBuf::from),
+            unified_run.as_ref(),
+        )
+    })
+    .await?;
     let logs = recent_log_values(MAX_LOG_RECORDS);
     let operational_snapshots = operational_snapshots(state, max_bytes).await?;
 
@@ -165,7 +182,7 @@ pub(crate) async fn capture(state: &RestState, max_bytes: usize) -> Result<Box<[
         },
     });
 
-    encode_bounded_bundle(payload, max_bytes)
+    Ok((encode_bounded_bundle(payload, max_bytes)?, permit))
 }
 
 async fn operational_snapshots(state: &RestState, max_bytes: usize) -> Result<Value> {
@@ -971,6 +988,49 @@ fn encode_hex(value: &[u8]) -> String {
 mod tests {
     use super::*;
 
+    #[tokio::test(flavor = "current_thread")]
+    async fn stalled_artifact_worker_keeps_slot_after_cancellation_and_allows_rest_requests() {
+        use crate::rest_test_support::{Body, Request, ServiceExt, StatusCode, test_router};
+        use std::{
+            sync::{Arc, mpsc},
+            time::Duration,
+        };
+
+        let app = test_router();
+        let slot = Arc::new(tokio::sync::Semaphore::new(1));
+        let permit = slot.clone().try_acquire_owned().unwrap();
+        let (started, ready) = tokio::sync::oneshot::channel();
+        let (release, stalled) = mpsc::channel();
+        let request = tokio::spawn(collect_on_worker(permit, move || {
+            started.send(()).unwrap();
+            stalled.recv_timeout(Duration::from_secs(10)).unwrap();
+            collect_artifacts(None, None)
+        }));
+        ready.await.unwrap();
+        for uri in ["/api/v1/status", "/api/v1/app"] {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(uri)
+                        .header("X-API-Key", "secret")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+        }
+        request.abort();
+        assert!(matches!(request.await, Err(error) if error.is_cancelled()));
+        assert!(slot.try_acquire().is_err());
+        release.send(()).unwrap();
+        let _reacquired = tokio::time::timeout(Duration::from_secs(5), slot.acquire())
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
     #[tokio::test]
     async fn server_snapshots_page_catalog_and_report_count_and_byte_omissions() {
         let core = emulebb_core::EmulebbCore::new_in_memory(
@@ -1290,6 +1350,26 @@ mod tests {
         assert!(unified.to_string().contains("198.51.100.2"));
         assert_eq!(artifacts.log_directory["path"], root_text);
         assert!(artifacts.missing_families.is_empty());
+    }
+
+    #[test]
+    fn artifact_tail_keeps_exactly_fitting_record_and_skips_clipped_record() {
+        let candidate = ArtifactCandidate {
+            file_name: "sample.jsonl".into(),
+            path: test_dir("artifact-boundary").join("sample.jsonl"),
+            modified: SystemTime::now(),
+        };
+        let record = json!({"schema":"diag_event_v2","seq":42}).to_string();
+        for extra in [0, 1] {
+            let width = MAX_TAIL_BYTES as usize - 1 + extra;
+            let padding = " ".repeat(width - record.len());
+            fs::write(&candidate.path, format!("{{}}\n{record}{padding}\n")).unwrap();
+            let (summary, _) =
+                summarize_artifacts(&ARTIFACT_FAMILIES[0], &[&candidate], None).unwrap();
+            assert_eq!(summary["bytesRead"], MAX_TAIL_BYTES);
+            assert_eq!(summary["parseErrorCount"], 0);
+            assert_eq!(summary["recordsIncluded"], 1 - extra);
+        }
     }
 
     #[test]

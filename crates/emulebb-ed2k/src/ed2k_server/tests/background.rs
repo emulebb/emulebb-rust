@@ -46,6 +46,7 @@ use tokio::{net::TcpStream, sync::oneshot, time::Instant as TokioInstant};
 use crate::ed2k_server::{
     Ed2kServerSearchInbox, OP_CALLBACK_FAIL, OP_CALLBACKREQUEST, OP_SERVERLIST, ProbeSearchState,
     background::{BackgroundServerSearchContext, start_background_server_search},
+    server_entry::TcpServerCandidates,
 };
 
 fn test_server_udp_packet(opcode: u8, payload: Vec<u8>, peer: SocketAddr) -> ServerUdpPacket {
@@ -994,6 +995,7 @@ async fn server_obfuscation_handshake_encrypts_login_request() {
 
     let state = Arc::new(RwLock::new(Ed2kServerState::default()));
     // Bind the client socket to the same loopback address as the listener.
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
     let mut session = ServerSession::connect_until_with_trace_id(
         crate::networking::EgressBinding::new(
             crate::test_bind_ip(),
@@ -1003,11 +1005,12 @@ async fn server_obfuscation_handshake_encrypts_login_request() {
             transport: endpoint,
             base: base_endpoint,
             directory_key: directory_key.clone(),
+            connect_deadline: deadline,
         },
         Arc::clone(&state),
         "background",
         "obfuscated",
-        std::time::Instant::now() + Duration::from_secs(5),
+        deadline,
         ServerSession::next_trace_id(),
     )
     .await
@@ -1109,7 +1112,192 @@ async fn run_test_server_session(
     inbox: &Arc<Mutex<Ed2kServerSearchInbox>>,
 ) -> anyhow::Result<ServerSessionExit> {
     let reachability = active_server_reachability(&context.reachability_authority);
-    run_one_server_session(server, context, inbox, &reachability.writer, None).await
+    let candidates = TcpServerCandidates {
+        primary: server.clone(),
+        alternate_ips: Vec::new(),
+        binding: crate::networking::EgressBinding::new(
+            context.bind_ip,
+            context.egress_route.clone(),
+        ),
+        dns_cancel: None,
+    };
+    run_one_server_session(&candidates, context, inbox, &reachability.writer, None).await
+}
+
+fn hostname_tcp_candidates(
+    endpoint: SocketAddr,
+    context: &BackgroundTestContext,
+) -> TcpServerCandidates {
+    let mut primary = background_test_server(endpoint);
+    primary.entry.host = "server.example".to_string();
+    primary.ip = Ipv4Addr::new(127, 0, 0, 2);
+    TcpServerCandidates {
+        primary,
+        alternate_ips: vec![crate::test_bind_ip()],
+        binding: crate::networking::EgressBinding::new(
+            context.bind_ip,
+            context.egress_route.clone(),
+        ),
+        dns_cancel: Some(CancellationToken::new()),
+    }
+}
+
+#[tokio::test]
+async fn hostname_tcp_failover_uses_alternate_and_preserves_server_row() {
+    let listener = TcpListener::bind((crate::test_bind_ip(), 0)).await.unwrap();
+    let endpoint = listener.local_addr().unwrap();
+    let state = Arc::new(RwLock::new(Ed2kServerState::default()));
+    let mut context = background_test_context(Arc::clone(&state), Duration::from_secs(2));
+    let (sender, mut events) = ed2k_server_list_event_channel();
+    context.session.server_list_events = Some(sender);
+    let reachability = active_server_reachability(&context.reachability_authority);
+    let candidates = hostname_tcp_candidates(endpoint, &context);
+    let (_, inbox) = new_ed2k_server_search_channel(1);
+    let inbox = Arc::new(Mutex::new(inbox));
+    let session = run_one_server_session(&candidates, &context, &inbox, &reachability.writer, None);
+    let peer = async {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        read_login_request(&mut stream).await;
+        let high_id = u32::from_le_bytes([0x10, 0x20, 0x30, 0x40]);
+        stream
+            .write_all(&encode_packet(OP_IDCHANGE, &high_id.to_le_bytes(), false).unwrap())
+            .await
+            .unwrap();
+        assert!(matches!(
+            events.recv().await.unwrap(),
+            Ed2kServerListEvent::ConnectSucceeded { endpoint, .. }
+                if endpoint == candidates.primary.entry.base_endpoint_text()
+        ));
+        assert_eq!(state.read().await.endpoint, Some(endpoint));
+        context.session_cancel.cancel();
+    };
+    let (result, ()) = tokio::time::timeout(Duration::from_secs(3), async {
+        tokio::join!(session, peer)
+    })
+    .await
+    .unwrap();
+    assert_eq!(result.unwrap(), ServerSessionExit::ContinueOrder);
+}
+
+#[tokio::test]
+async fn hostname_tcp_failover_does_not_use_unbound_route() {
+    let listener = TcpListener::bind((crate::test_bind_ip(), 0)).await.unwrap();
+    let state = Arc::new(RwLock::new(Ed2kServerState::default()));
+    let mut context = background_test_context(state, Duration::from_secs(2));
+    context.session.egress_route = crate::networking::EgressRoute::UnavailableInterface;
+    let candidates = hostname_tcp_candidates(listener.local_addr().unwrap(), &context);
+    let reachability = active_server_reachability(&context.reachability_authority);
+    let (_, inbox) = new_ed2k_server_search_channel(1);
+    let error = run_one_server_session(
+        &candidates,
+        &context,
+        &Arc::new(Mutex::new(inbox)),
+        &reachability.writer,
+        None,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(
+        Ed2kServerFailure::from_session_error(&error, false).reason,
+        Ed2kServerFailureReason::LocalBindInterface,
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(75), listener.accept())
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn hostname_tcp_failover_cancels_pending_login_for_retired_resolver() {
+    let listener = TcpListener::bind((crate::test_bind_ip(), 0)).await.unwrap();
+    let state = Arc::new(RwLock::new(Ed2kServerState::default()));
+    let context = background_test_context(Arc::clone(&state), Duration::from_secs(30));
+    let candidates = hostname_tcp_candidates(listener.local_addr().unwrap(), &context);
+    let reachability = active_server_reachability(&context.reachability_authority);
+    let (_, inbox) = new_ed2k_server_search_channel(1);
+    let inbox = Arc::new(Mutex::new(inbox));
+    let session = run_one_server_session(&candidates, &context, &inbox, &reachability.writer, None);
+    let peer = async {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        read_login_request(&mut stream).await;
+        candidates.dns_cancel.as_ref().unwrap().cancel();
+        assert_eq!(stream.read(&mut [0_u8]).await.unwrap(), 0);
+    };
+    let (result, ()) = tokio::time::timeout(Duration::from_secs(3), async {
+        tokio::join!(session, peer)
+    })
+    .await
+    .unwrap();
+    assert_eq!(result.unwrap(), ServerSessionExit::ContinueOrder);
+    assert!(state.read().await.endpoint.is_none());
+}
+
+#[tokio::test]
+async fn hostname_tcp_failover_retirement_preempts_ready_id_and_interrupts_queued_work() {
+    let listener = TcpListener::bind((crate::test_bind_ip(), 0)).await.unwrap();
+    let state = Arc::new(RwLock::new(Ed2kServerState::default()));
+    let mut context = background_test_context(Arc::clone(&state), Duration::from_secs(30));
+    let (sender, mut events) = ed2k_server_list_event_channel();
+    context.session.server_list_events = Some(sender);
+    let candidates = hostname_tcp_candidates(listener.local_addr().unwrap(), &context);
+    let reachability = active_server_reachability(&context.reachability_authority);
+    let (handle, inbox) = new_ed2k_server_search_channel(1);
+    let inbox = Arc::new(Mutex::new(inbox));
+    let cancel = CancellationToken::new();
+    let publish = super::super::publish_shared_catalog_via_background_session(
+        &handle,
+        Duration::from_secs(5),
+        &cancel,
+    );
+    tokio::pin!(publish);
+    tokio::select! {
+        biased;
+        _ = &mut publish => panic!("publish completed before login"),
+        () = std::future::ready(()) => {}
+    }
+    assert_eq!(inbox.lock().await.receiver.len(), 1);
+    let session = run_one_server_session(&candidates, &context, &inbox, &reachability.writer, None);
+    tokio::pin!(session);
+    tokio::time::timeout(Duration::from_secs(3), async {
+        let mut stream = tokio::select! {
+            biased;
+            result = &mut session => panic!("session ended before login: {result:?}"),
+            stream = async {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                read_login_request(&mut stream).await;
+                while !inbox.lock().await.receiver.is_empty() {
+                    tokio::task::yield_now().await;
+                }
+                stream
+            } => stream,
+        };
+        // Hold the session unpolled until the reply and cancellation are queued.
+        let high_id = u32::from_le_bytes([0x10, 0x20, 0x30, 0x40]);
+        stream
+            .write_all(&encode_packet(OP_IDCHANGE, &high_id.to_le_bytes(), false).unwrap())
+            .await
+            .unwrap();
+        candidates.dns_cancel.as_ref().unwrap().cancel();
+        assert_eq!(session.await.unwrap(), ServerSessionExit::ContinueOrder);
+        assert!(
+            publish
+                .await
+                .unwrap_err()
+                .is::<super::super::Ed2kBackgroundSearchInterrupted>()
+        );
+    })
+    .await
+    .unwrap();
+    assert!(events.try_recv().is_err());
+    assert!(state.read().await.endpoint.is_none());
+    assert_eq!(
+        context
+            .last_client_id
+            .load(std::sync::atomic::Ordering::Relaxed),
+        0
+    );
+    assert!(!context.smart_id.prefers_high_id());
 }
 
 async fn handle_test_server_packet(

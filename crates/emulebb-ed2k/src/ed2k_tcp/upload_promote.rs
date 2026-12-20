@@ -29,10 +29,7 @@ use emulebb_kad_dht::DhtNode;
 
 use crate::{
     buddy_socket::BuddySocketRegistry,
-    ed2k_client_udp::{
-        DirectCallbackArgs, DirectCallbackDispatchOutcome, DirectCallbackObfuscation,
-        DirectCallbackSender,
-    },
+    ed2k_client_udp::{DirectCallbackArgs, DirectCallbackDispatchOutcome, DirectCallbackSender},
     ed2k_server::{
         Ed2kBackgroundCallbackDispatchOutcome, Ed2kServerSearchHandle, Ed2kServerState,
         request_callback_via_background_session,
@@ -170,7 +167,17 @@ impl UploadPromoteDriver {
                 .await;
             return;
         }
-        let action = plan_upload_callback(&permit.peer, routes);
+        // WHY: arming binds the permit to one route. Exclude unusable UDP before
+        // that point so the exact shared server can still serve this waiter.
+        // The sender rechecks reachability after arming, without a second send.
+        let udp_allowed = DirectCallbackSender::obfuscation_mode(
+            self.hello_identity.connect_options,
+            permit.peer.connect_options,
+            permit.peer.user_hash,
+            self.reachability.get().is_some(),
+        )
+        .is_some();
+        let action = plan_upload_callback(&permit.peer, routes, udp_allowed);
         let armed_route = match action {
             UploadCallbackAction::DirectUdp { endpoint } => {
                 Ed2kUploadCallbackRoute::DirectUdp { endpoint }
@@ -270,9 +277,9 @@ impl UploadPromoteDriver {
                     our_user_hash: self.hello_identity.user_hash,
                     connect_options: self.hello_identity.connect_options,
                     dest_user_hash: permit.peer.user_hash,
-                    obfuscation: DirectCallbackObfuscation::Preselected(
-                        permit.peer.should_crypt && permit.peer.user_hash.is_some(),
-                    ),
+                    // WHY: the address may change while the peer waits. Keep the HELLO
+                    // preference and requirement distinct until the UDP send.
+                    peer_connect_options: permit.peer.connect_options,
                 },
                 permit.expires_at,
                 &cancel,
@@ -489,6 +496,7 @@ enum UploadCallbackAction {
 fn plan_upload_callback(
     peer: &Ed2kUploadPeerIdentity,
     routes: UploadCallbackRouteSnapshot,
+    udp_allowed: bool,
 ) -> UploadCallbackAction {
     let Some(client_id) = peer
         .client_id
@@ -499,7 +507,8 @@ fn plan_upload_callback(
     if routes.we_are_firewalled {
         return UploadCallbackAction::Unavailable;
     }
-    if peer.supports_direct_udp_callback
+    if udp_allowed
+        && peer.supports_direct_udp_callback
         && let Some(endpoint) = direct_callback_endpoint(peer)
     {
         return UploadCallbackAction::DirectUdp { endpoint };
@@ -570,6 +579,7 @@ mod tests {
             udp_port,
             udp_version: 4,
             should_crypt: false,
+            connect_options: 0,
             user_hash: Some([0x5A; 16]),
             // LowID client id (< 0x0100_0000): not directly dialable.
             client_id: Some(0x0000_1234),
@@ -613,7 +623,8 @@ mod tests {
                 UploadCallbackRouteSnapshot {
                     we_are_firewalled: false,
                     shared_server: None,
-                }
+                },
+                true
             ),
             UploadCallbackAction::DirectUdp {
                 endpoint: SocketAddr::new(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 7)), 41000)
@@ -631,7 +642,8 @@ mod tests {
                 UploadCallbackRouteSnapshot {
                     we_are_firewalled: false,
                     shared_server: None,
-                }
+                },
+                true
             ),
             UploadCallbackAction::Unavailable
         );
@@ -646,12 +658,12 @@ mod tests {
             shared_server: None,
         };
         assert_eq!(
-            plan_upload_callback(&peer, routes),
+            plan_upload_callback(&peer, routes, true),
             UploadCallbackAction::Unavailable
         );
         let peer_zero = low_id_waiter(true, Some(0));
         assert_eq!(
-            plan_upload_callback(&peer_zero, routes),
+            plan_upload_callback(&peer_zero, routes, true),
             UploadCallbackAction::Unavailable
         );
     }
@@ -670,7 +682,8 @@ mod tests {
                         endpoint: SocketAddr::from((Ipv4Addr::new(203, 0, 113, 8), 4661)),
                         session_generation: 7,
                     }),
-                }
+                },
+                true
             ),
             UploadCallbackAction::Unavailable
         );
@@ -690,7 +703,8 @@ mod tests {
                         endpoint: server,
                         session_generation: 7,
                     }),
-                }
+                },
+                true
             ),
             UploadCallbackAction::DirectUdp { .. }
         ));
@@ -709,7 +723,7 @@ mod tests {
             }),
         };
         assert_eq!(
-            plan_upload_callback(&peer, routes),
+            plan_upload_callback(&peer, routes, true),
             UploadCallbackAction::Server {
                 endpoint: server,
                 session_generation: 7,
@@ -719,7 +733,13 @@ mod tests {
 
         peer.server_endpoint = Some(SocketAddr::from((Ipv4Addr::new(203, 0, 113, 9), 4661)));
         assert_eq!(
-            plan_upload_callback(&peer, routes),
+            plan_upload_callback(&peer, routes, true),
+            UploadCallbackAction::Unavailable
+        );
+        peer.supports_direct_udp_callback = true;
+        peer.udp_port = Some(41000);
+        assert_eq!(
+            plan_upload_callback(&peer, routes, false),
             UploadCallbackAction::Unavailable
         );
     }

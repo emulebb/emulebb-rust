@@ -534,7 +534,7 @@ mod tests {
         ed2k_server::{
             Ed2kServerConnectMode, Ed2kServerConnectPlan, Ed2kServerDescriptionResponseFormat,
             Ed2kServerUdpTransport, OP_EDONKEYPROT, OP_GLOBSERVSTATREQ, OP_SERVER_DESC_REQ,
-            ST_SERVERNAME, server_entry::ConfiguredServerEntry,
+            ST_DESCRIPTION, ST_SERVERNAME, server_entry::ConfiguredServerEntry,
             server_events::ed2k_server_list_event_channel, tag_codec::push_string_tag,
         },
         ed2k_string::Ed2kStringEncoding,
@@ -590,8 +590,14 @@ mod tests {
 
     fn tagged_description_reply(challenge: u32, name: &str) -> Vec<u8> {
         let mut payload = challenge.to_le_bytes().to_vec();
-        payload.extend_from_slice(&1u32.to_le_bytes());
+        payload.extend_from_slice(&2u32.to_le_bytes());
         push_string_tag(&mut payload, ST_SERVERNAME, name, Ed2kStringEncoding::Utf8);
+        push_string_tag(
+            &mut payload,
+            ST_DESCRIPTION,
+            "Public été",
+            Ed2kStringEncoding::Utf8,
+        );
         framed(OP_SERVER_DESC_RES, &payload)
     }
 
@@ -674,13 +680,67 @@ mod tests {
             inbox.try_recv().unwrap(),
             Ed2kServerListEvent::MetadataUpdated {
                 name: Some(name),
+                description: Some(description),
                 udp_evidence: Some(evidence),
                 ..
             } if name == "Server café"
+                && description == "Public été"
                 && evidence.challenge() == description_challenge
                 && evidence.response_format() == Ed2kServerDescriptionResponseFormat::Tagged
         ));
         assert!(inbox.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn stale_tagged_description_does_not_extend_the_reply_deadline() {
+        let (base_port, plain, _crypt) = bind_plain_and_crypt_ports().await;
+        let server = plain_server(base_port);
+        let client = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let challenge = send_server_udp_description_request(&client, &server)
+            .await
+            .unwrap();
+        let mut request = [0u8; 32];
+        let (len, peer) = plain.recv_from(&mut request).await.unwrap();
+        assert_eq!(len, 6);
+        assert_eq!(request[..2], [OP_EDONKEYPROT, OP_SERVER_DESC_REQ]);
+
+        tokio::time::pause();
+        let reply = receive_response(
+            &client,
+            &server,
+            OP_SERVER_DESC_RES,
+            None,
+            Duration::from_secs(10),
+            |payload| decode_server_description_response(payload, challenge),
+        );
+        tokio::pin!(reply);
+        tokio::select! {
+            result = &mut reply => panic!("description wait ended without a reply: {result:?}"),
+            () = tokio::time::sleep(Duration::from_secs(6)) => {}
+        }
+        // WHY: real socket readiness is independent of the paused Tokio clock.
+        tokio::time::resume();
+        plain
+            .send_to(
+                &tagged_description_reply(challenge ^ (1 << 16), "Old server"),
+                peer,
+            )
+            .await
+            .unwrap();
+        client.readable().await.unwrap();
+        tokio::time::pause();
+        tokio::select! {
+            biased;
+            result = &mut reply => panic!("stale description ended the wait: {result:?}"),
+            () = std::future::ready(()) => {}
+        }
+        let error = tokio::select! {
+            result = &mut reply => result.unwrap_err(),
+            () = tokio::time::sleep(Duration::from_secs(5)) => {
+                panic!("stale description extended the original deadline")
+            }
+        };
+        assert_eq!(error.to_string(), "response timed out");
     }
 
     #[tokio::test]

@@ -169,6 +169,7 @@ pub(crate) fn search_keywords_by_request(
         let mut accepted_count = 0usize;
         let mut duplicate_count = 0usize;
         let mut missing_name_count = 0usize;
+        let mut invalid_size_count = 0usize;
         let mut restrictive_mismatch_count = 0usize;
         let mut sample_rejection = None::<String>;
         loop {
@@ -189,20 +190,22 @@ pub(crate) fn search_keywords_by_request(
                 reporter_endpoint,
                 observation.responder_version,
             );
-            if result.names.is_empty() {
-                missing_name_count += 1;
+            if let Err(rejection) =
+                admit_keyword_result(&mut result, restrictive_payload.as_deref())
+            {
+                match rejection {
+                    KeywordResultRejection::MissingName => missing_name_count += 1,
+                    KeywordResultRejection::InvalidSize => invalid_size_count += 1,
+                    KeywordResultRejection::RestrictiveMismatch => restrictive_mismatch_count += 1,
+                }
                 if sample_rejection.is_none() {
                     sample_rejection = Some(format!(
-                        "missing_name hash={} size={:?} tag_count={}",
+                        "{rejection:?} hash={} size={:?} tag_count={}",
                         result.hash,
                         result.size,
                         result.tags.len()
                     ));
                 }
-                continue;
-            }
-            if !retain_matching_keyword_names(&mut result, restrictive_payload.as_deref()) {
-                restrictive_mismatch_count += 1;
                 continue;
             }
             if !seen_hashes.contains(&result.hash) && seen_hashes.len() >= result_cap {
@@ -227,12 +230,13 @@ pub(crate) fn search_keywords_by_request(
             ));
         }
         debug!(
-            "kad keyword search stream summary target={} raw_entries={} accepted={} duplicates={} missing_name={} restrictive_mismatch={} result_cap={} sample_rejection={}",
+            "kad keyword search stream summary target={} raw_entries={} accepted={} duplicates={} missing_name={} invalid_size={} restrictive_mismatch={} result_cap={} sample_rejection={}",
             request_target,
             raw_entry_count,
             accepted_count,
             duplicate_count,
             missing_name_count,
+            invalid_size_count,
             restrictive_mismatch_count,
             result_cap,
             sample_rejection.unwrap_or_else(|| "-".to_string())
@@ -450,10 +454,27 @@ fn admit_note_search_result(
     Some(note)
 }
 
-fn retain_matching_keyword_names(
+#[derive(Debug, PartialEq, Eq)]
+enum KeywordResultRejection {
+    MissingName,
+    InvalidSize,
+    RestrictiveMismatch,
+}
+
+fn admit_keyword_result(
     result: &mut SearchResult,
     restrictive_payload: Option<&[u8]>,
-) -> bool {
+) -> Result<(), KeywordResultRejection> {
+    // WHY: Stock keyword results require a usable name and a positive exact
+    // size. Reject incomplete network claims before they use the hash budget.
+    result.names.retain(|name| !name.trim().is_empty());
+    if result.names.is_empty() {
+        return Err(KeywordResultRejection::MissingName);
+    }
+    if result.size.unwrap_or_default() == 0 {
+        return Err(KeywordResultRejection::InvalidSize);
+    }
+
     // Unrestricted harvest/replay requests deliberately retain every usable
     // result. Interactive restrictive requests must filter before the unique
     // hash cap, otherwise unrelated or poisoned entries can consume the whole
@@ -462,8 +483,11 @@ fn retain_matching_keyword_names(
         result
             .names
             .retain(|name| matches_restrictive_keyword_payload(name, &result.tags, payload));
+        if result.names.is_empty() {
+            return Err(KeywordResultRejection::RestrictiveMismatch);
+        }
     }
-    !result.names.is_empty()
+    Ok(())
 }
 
 #[cfg(test)]
@@ -499,17 +523,97 @@ mod tests {
     }
 
     #[test]
-    fn keyword_result_requires_filename_and_preserves_unknown_size() {
-        let mut missing_name =
-            SearchResult::from_tags(Ed2kHash::from_bytes([1; 16]), vec![Tag::filesize(42)]);
-        assert!(!retain_matching_keyword_names(&mut missing_name, None));
+    fn keyword_result_requires_usable_filename() {
+        let hash = Ed2kHash::from_bytes([1; 16]);
+        for tags in [
+            vec![Tag::filesize(42)],
+            vec![Tag::filename(""), Tag::filename(" \t"), Tag::filesize(42)],
+        ] {
+            let mut result = SearchResult::from_tags(hash, tags);
+            assert_eq!(
+                admit_keyword_result(&mut result, None),
+                Err(KeywordResultRejection::MissingName),
+            );
+        }
 
-        let mut missing_size = SearchResult::from_tags(
-            Ed2kHash::from_bytes([2; 16]),
-            vec![Tag::filename("torino-trip.avi")],
+        let mut result = SearchResult::from_tags(
+            hash,
+            vec![
+                Tag::filename(""),
+                Tag::filename("Sample.bin"),
+                Tag::filesize(42),
+            ],
         );
-        assert!(retain_matching_keyword_names(&mut missing_size, None));
-        assert_eq!(missing_size.size, None);
+        assert_eq!(admit_keyword_result(&mut result, None), Ok(()));
+        assert_eq!(result.names, ["Sample.bin"]);
+    }
+
+    #[test]
+    fn keyword_result_rejects_missing_zero_and_malformed_sizes() {
+        let size_tag = |value| Tag::new_short(tag_name::FILESIZE, value);
+        let high_tag = |value| Tag::new_short(tag_name::FILESIZE_HI, value);
+        let hash = Ed2kHash::from_bytes([2; 16]);
+        for mut tags in [
+            vec![],
+            vec![Tag::filesize(0)],
+            vec![size_tag(TagValue::SmallBlob(vec![0; 8]))],
+            vec![size_tag(TagValue::SmallBlob(vec![1; 7]))],
+            vec![size_tag(TagValue::SmallBlob(vec![1; 9]))],
+            vec![size_tag(TagValue::String("42".into()))],
+            vec![high_tag(TagValue::U32(1))],
+            vec![Tag::filesize(42), high_tag(TagValue::U64(1 << 32))],
+        ] {
+            tags.push(Tag::filename("Sample.bin"));
+            let mut result = SearchResult::from_tags(hash, tags);
+            assert_eq!(
+                admit_keyword_result(&mut result, None),
+                Err(KeywordResultRejection::InvalidSize),
+                "tags: {:?}",
+                result.tags,
+            );
+        }
+    }
+
+    #[test]
+    fn keyword_result_admits_and_filters_exact_integer_split_and_bsob_sizes() {
+        let size = (2u64 << 32) | 1;
+        let size_tag = |value| Tag::new_short(tag_name::FILESIZE, value);
+        let hash = Ed2kHash::from_bytes([3; 16]);
+        let exact_size_payload = |size: u64| {
+            let mut payload = vec![0x08]; // 64-bit numeric term
+            payload.extend_from_slice(&size.to_le_bytes());
+            payload.extend_from_slice(&[0, 1, 0, tag_name::FILESIZE]); // equal, one-byte tag name
+            payload
+        };
+
+        for (expected, mut tags) in [
+            (123, vec![size_tag(TagValue::U32(123))]),
+            (size, vec![size_tag(TagValue::U64(size))]),
+            (
+                size,
+                vec![
+                    size_tag(TagValue::U32(1)),
+                    Tag::new_short(tag_name::FILESIZE_HI, TagValue::U32(2)),
+                ],
+            ),
+            (
+                size,
+                vec![size_tag(TagValue::SmallBlob(size.to_le_bytes().into()))],
+            ),
+        ] {
+            tags.push(Tag::filename("Sample.bin"));
+            let mut result = SearchResult::from_tags(hash, tags);
+            assert_eq!(admit_keyword_result(&mut result, None), Ok(()));
+            assert_eq!(
+                admit_keyword_result(&mut result, Some(&exact_size_payload(expected))),
+                Ok(()),
+            );
+            assert_eq!(result.size, Some(expected));
+            assert_eq!(
+                admit_keyword_result(&mut result, Some(&exact_size_payload(expected + 1))),
+                Err(KeywordResultRejection::RestrictiveMismatch),
+            );
+        }
     }
 
     #[test]
@@ -518,7 +622,7 @@ mod tests {
             Ed2kHash::from_bytes([3; 16]),
             vec![Tag::filename("Torino Holiday.avi"), Tag::filesize(123)],
         );
-        assert!(retain_matching_keyword_names(&mut result, None));
+        assert_eq!(admit_keyword_result(&mut result, None), Ok(()));
     }
 
     #[test]
@@ -533,7 +637,7 @@ mod tests {
         );
         let payload = restrictive_string_payload("torino train");
 
-        assert!(retain_matching_keyword_names(&mut result, Some(&payload)));
+        assert_eq!(admit_keyword_result(&mut result, Some(&payload)), Ok(()));
         assert_eq!(result.names, vec!["Live In Torino Train Station.mkv"]);
     }
 
@@ -545,7 +649,10 @@ mod tests {
         );
         let payload = restrictive_string_payload("torino train");
 
-        assert!(!retain_matching_keyword_names(&mut result, Some(&payload)));
+        assert_eq!(
+            admit_keyword_result(&mut result, Some(&payload)),
+            Err(KeywordResultRejection::RestrictiveMismatch),
+        );
         assert!(result.names.is_empty());
     }
 

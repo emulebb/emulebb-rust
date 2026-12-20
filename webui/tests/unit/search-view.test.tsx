@@ -17,6 +17,50 @@ function TestSearchView(props: Omit<ComponentProps<typeof SearchView>, "pendingD
 }
 
 describe("SearchView", () => {
+  it("preserves a valid destination and requires a new choice after a deletion races with queueing", async () => {
+    const client = new RestClient();
+    const submit = vi.spyOn(client, "postWithStatus")
+      .mockRejectedValueOnce(new RestError("category does not match a configured category", 400, "INVALID_ARGUMENT"))
+      .mockResolvedValueOnce({ data: { id: "80" }, status: 201 });
+    const displayError = vi.fn();
+    const search: SearchItem = { id: "7", query: "sample", status: "completed", resultCount: 1 };
+    const props: ComponentProps<typeof TestSearchView> = {
+      searches: [search], selectedSearch: search, selectedSearchId: search.id,
+      resultPage: {
+        data: [{ id: "11", hash: "1".repeat(32), displayName: "Sample.bin", sizeBytes: "1", rating: null,
+          reportedSourceCounts: null, local: emptySearchLocalEvidence }],
+        meta: { apiVersion: "v1", nextCursor: null, hasMore: false },
+      },
+      resultCursor: null, sessionCursor: null, sessionNextCursor: null,
+      selectSearchSessionsPage: () => {}, categories: ["Videos"], client,
+      run: async (operation) => {
+        try { await operation(); } catch (error) { displayError(error); }
+      },
+      selectSearch: () => {}, searchSort: "sources", searchOrder: "desc", selectSearchSort: () => {},
+      selectSearchPage: () => {}, onSearchCreated: () => {}, onSearchDeleted: () => {}, onSearchesCleared: () => {},
+    };
+    const { rerender } = render(<TestSearchView {...props} />);
+    const destination = screen.getByRole("combobox", { name: "Download destination" });
+    const download = screen.getByRole("button", { name: "Download" });
+    fireEvent.input(destination, { target: { value: "Videos" } });
+    rerender(<TestSearchView {...props} categories={["Videos", "Other"]} />);
+    expect(destination).toHaveValue("Videos");
+    fireEvent.click(download);
+    await waitFor(() => expect(displayError).toHaveBeenCalledWith(expect.objectContaining({ status: 400 })));
+    expect(destination).toHaveValue("Videos");
+
+    rerender(<TestSearchView {...props} categories={["Other"]} />);
+    expect(screen.getByRole("alert")).toHaveTextContent("Choose a new download destination");
+    expect(download).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Download this page" })).toBeDisabled();
+    fireEvent.input(destination, { target: { value: "Other" } });
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    fireEvent.click(download);
+    await waitFor(() => expect(submit).toHaveBeenNthCalledWith(2, "searches/7/results/11/download", {
+      intent: "started", category: "Other", redownload: false,
+    }, expect.any(AbortSignal)));
+  });
+
   it("submits distinct same-hash claims across reordering and retries an uncertain response", async () => {
     const client = new RestClient();
     let finishFirst!: (reply: { data: unknown; status: number }) => void;
