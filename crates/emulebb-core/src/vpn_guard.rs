@@ -108,6 +108,12 @@ impl EgressProbeState {
     }
 }
 
+pub(crate) fn requires_probe(network: &Ed2kNetworkConfig) -> bool {
+    network.vpn_guard.mode.is_blocking()
+        && !network.vpn_guard.allowed_public_ip_cidrs.is_empty()
+        && interface_confirmed(network)
+}
+
 pub(crate) fn interface_confirmed(network: &Ed2kNetworkConfig) -> bool {
     network
         .vpn_interface_bound_runtime
@@ -266,6 +272,7 @@ mod tests {
             attempted,
             succeeded,
             public_ip: ip,
+            observed_at: succeeded.then(tokio::time::Instant::now),
             provider: "http://test/".to_string(),
             error: (!succeeded).then(|| "unreachable".to_string()),
         }

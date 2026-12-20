@@ -17,6 +17,8 @@ pub struct BoundProbeResult {
     pub succeeded: bool,
     /// The resolved public IPv4, when `succeeded`.
     pub public_ip: Option<Ipv4Addr>,
+    /// Time of the individual provider reply, independent of the other leg.
+    pub observed_at: Option<tokio::time::Instant>,
     /// The provider URL or STUN server that answered (or was last tried).
     pub provider: String,
     /// The failure detail when `!succeeded`.
@@ -46,6 +48,7 @@ pub async fn stun_probe_bound(
                 attempted: true,
                 succeeded: true,
                 public_ip: Some(ip),
+                observed_at: Some(tokio::time::Instant::now()),
                 provider: outcome.server,
                 error: None,
             }

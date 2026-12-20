@@ -76,6 +76,7 @@ where
                     attempted: true,
                     succeeded: true,
                     public_ip: Some(public_ip),
+                    observed_at: Some(tokio::time::Instant::now()),
                     provider: provider.to_owned(),
                     error: None,
                 };

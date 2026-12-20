@@ -55,19 +55,39 @@ pub(crate) enum CurrentP2pBinding {
 }
 
 impl CurrentP2pBinding {
-    pub(crate) fn dns_for(&self, binding: &EgressBinding) -> Option<BoundDnsHandle> {
+    fn network_for(&self, binding: &EgressBinding) -> Option<&crate::Ed2kNetworkConfig> {
         match self {
             Self::Admitted(network)
                 if network.bind_ip == binding.address && network.egress_route == binding.route =>
             {
-                network.ed2k.dns.clone()
+                Some(network)
             }
             _ => None,
         }
     }
+
+    pub(crate) fn dns_for(&self, binding: &EgressBinding) -> Option<BoundDnsHandle> {
+        self.network_for(binding)?.ed2k.dns.clone()
+    }
 }
 
 impl vpn_guard::EgressProbeState {
+    /// Only the UDP address from a complete, admitted round may seed the
+    /// runtime. The mapped port belongs to a different socket.
+    pub(crate) fn verified_stun_for(
+        &self,
+        binding: &EgressBinding,
+    ) -> Option<(std::net::Ipv4Addr, Instant)> {
+        let network = self.binding.network_for(binding)?;
+        if self.binding_cancel.is_cancelled()
+            || !vpn_guard::requires_probe(network)
+            || vpn_guard::egress_probe_block_reason(&network.vpn_guard, &self.report).is_some()
+        {
+            return None;
+        }
+        Some((self.report.stun.public_ip?, self.report.stun.observed_at?))
+    }
+
     pub(crate) fn with_hostname_lookup(
         network: Option<&crate::Ed2kNetworkConfig>,
         hostname_lookup: NetworkHostnameLookupValues,
@@ -558,10 +578,7 @@ impl EmulebbCore {
             let Some(network) = self.current_p2p_network(state) else {
                 return false;
             };
-            if network.vpn_guard.mode.is_blocking()
-                && !network.vpn_guard.allowed_public_ip_cidrs.is_empty()
-                && vpn_guard::interface_confirmed(network)
-            {
+            if vpn_guard::requires_probe(network) {
                 let binding = EgressBinding::new(network.bind_ip, network.egress_route.clone());
                 let dns = network.ed2k.dns.clone();
                 let (ticket, shared) = state.begin_or_join();
