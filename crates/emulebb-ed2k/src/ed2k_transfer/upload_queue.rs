@@ -765,6 +765,18 @@ impl Ed2kUploadQueueState {
         self.ban_store = Some(ban_store);
     }
 
+    fn peer_is_banned(&self, peer: &Ed2kUploadPeerIdentity, now: Instant) -> bool {
+        peer.banned
+            || self.ban_store.as_ref().is_some_and(|store| {
+                let ip = if let IpAddr::V4(ip) = peer.ip {
+                    Some(ip)
+                } else {
+                    None
+                };
+                store.is_banned_at(ip, peer.user_hash.as_ref(), now)
+            })
+    }
+
     pub(super) fn configure(&mut self, config: Ed2kUploadQueueConfig) {
         self.config = config;
         self.throttle_next_send_at = None;
@@ -872,7 +884,7 @@ impl Ed2kUploadQueueState {
         // silent and retains no session. This is the earlier admission gate; the
         // round-17 banned-recycle path (d83c02b) separately suppresses
         // OP_OUTOFPARTREQS for a banned peer already holding a slot.
-        if key.peer.banned {
+        if self.peer_is_banned(&key.peer, now) {
             return Ed2kUploadSessionStatus::Rejected;
         }
         let low_id = key.peer.client_id.is_some_and(is_low_id_client_id);
@@ -1248,6 +1260,9 @@ impl Ed2kUploadQueueState {
         now: Instant,
     ) -> Ed2kUploadSessionStatus {
         self.reap_expired_sessions(now);
+        if self.peer_is_banned(&handle.key.peer, now) {
+            return Ed2kUploadSessionStatus::Rejected;
+        }
         let Some(session) = self.sessions.get_mut(&handle.key) else {
             return Ed2kUploadSessionStatus::Stale;
         };
@@ -1305,6 +1320,12 @@ impl Ed2kUploadQueueState {
         now: Instant,
     ) -> (Ed2kUploadSessionStatus, Ed2kUploadRangeAdmission) {
         self.reap_expired_sessions(now);
+        if self.peer_is_banned(&handle.key.peer, now) {
+            return (
+                Ed2kUploadSessionStatus::Rejected,
+                Ed2kUploadRangeAdmission::Accepted,
+            );
+        }
         let Some(session) = self.sessions.get_mut(&handle.key) else {
             return (
                 Ed2kUploadSessionStatus::Stale,
@@ -1745,7 +1766,9 @@ impl Ed2kUploadQueueState {
         now: Instant,
     ) -> bool {
         self.reap_expired_sessions(now);
-        if !callback_route_is_valid_for_peer(route, &permit.peer) {
+        if self.peer_is_banned(&permit.peer, now)
+            || !callback_route_is_valid_for_peer(route, &permit.peer)
+        {
             return false;
         }
         let Some(session) = self.sessions.get_mut(&permit.key) else {
@@ -2923,7 +2946,7 @@ impl Ed2kUploadQueueState {
     ) -> Option<Ed2kUploadSessionKey> {
         let ranked = self.ranked_waiting_keys(now);
         for key in &ranked {
-            if !self.waiter_is_selectable(key, allow_detached_low_id) {
+            if !self.waiter_is_selectable(key, allow_detached_low_id, now) {
                 continue;
             }
             if !self
@@ -2939,7 +2962,7 @@ impl Ed2kUploadQueueState {
         }
         let mut best: Option<(&&Ed2kUploadSessionKey, Duration)> = None;
         for key in &ranked {
-            if !self.waiter_is_selectable(key, allow_detached_low_id) {
+            if !self.waiter_is_selectable(key, allow_detached_low_id, now) {
                 continue;
             }
             if !self.cooldown.can_probe(key.peer.ip, now, true) {
@@ -2963,8 +2986,11 @@ impl Ed2kUploadQueueState {
         &self,
         key: &Ed2kUploadSessionKey,
         allow_detached_low_id: bool,
+        now: Instant,
     ) -> bool {
-        if !self.catalog_allows_waiting_file(key) {
+        // WHY: an operator ban can arrive after HELLO. Leave the waiter visible
+        // to the existing Unban action while excluding it from promotion.
+        if self.peer_is_banned(&key.peer, now) || !self.catalog_allows_waiting_file(key) {
             return false;
         }
         let Some(session) = self.sessions.get(key) else {

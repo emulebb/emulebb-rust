@@ -4,7 +4,10 @@
 
 use std::net::Ipv4Addr;
 
-use crate::ed2k_transfer::Ed2kTransferRuntime;
+use emulebb_kad_proto::Ed2kHash;
+
+use super::upload_queue_support::{one_slot_config, upload_peer};
+use crate::ed2k_transfer::{Ed2kTransferRuntime, Ed2kUploadSessionStatus};
 use crate::paths::unique_test_dir;
 
 const HASH_A: [u8; 16] = [0xAA; 16];
@@ -25,6 +28,66 @@ async fn runtime_ban_is_enforced_by_either_key() {
     assert!(runtime.is_client_banned(Some(other_ip), Some(&HASH_A)));
     // Unrelated client is not banned.
     assert!(!runtime.is_client_banned(Some(other_ip), Some(&HASH_B)));
+}
+
+#[tokio::test]
+async fn live_upload_bans_block_new_payload_and_queue_promotion() {
+    let root = unique_test_dir("ed2k-live-upload-ban");
+    let runtime = Ed2kTransferRuntime::load_or_create(&root).unwrap();
+    runtime.configure_upload_queue(one_slot_config()).await;
+    let file = Ed2kHash::from_bytes([0x21; 16]);
+    let active_peer = upload_peer(1, 0x31, 0x0A00_0031);
+    let waiting_peer = upload_peer(2, 0x32, 0x0A00_0032);
+    let other_peer = upload_peer(3, 0x33, 0x0A00_0033);
+    let (active, status) = runtime
+        .begin_upload_session(active_peer.clone(), &file)
+        .await;
+    assert_eq!(status, Ed2kUploadSessionStatus::Granted);
+    assert_eq!(
+        runtime.note_upload_request_parts(&active).await,
+        Ed2kUploadSessionStatus::Granted
+    );
+    let (waiting, status) = runtime
+        .begin_upload_session(waiting_peer.clone(), &file)
+        .await;
+    assert_eq!(status, Ed2kUploadSessionStatus::Waiting { rank: 1 });
+    let (other, status) = runtime.begin_upload_session(other_peer, &file).await;
+    assert_eq!(status, Ed2kUploadSessionStatus::Waiting { rank: 2 });
+
+    runtime.ban_client(None, active_peer.user_hash);
+    runtime.ban_client(None, waiting_peer.user_hash);
+    assert_eq!(
+        runtime.note_upload_request_parts(&active).await,
+        Ed2kUploadSessionStatus::Rejected
+    );
+    assert_eq!(
+        runtime.note_upload_range_request(&active, 0, 1).await.0,
+        Ed2kUploadSessionStatus::Rejected
+    );
+    runtime.release_upload_session(&active).await;
+    assert_eq!(
+        runtime.poll_upload_session(&other, true).await,
+        Ed2kUploadSessionStatus::Granted
+    );
+    assert_ne!(
+        runtime.poll_upload_session(&waiting, true).await,
+        Ed2kUploadSessionStatus::Granted
+    );
+    assert_eq!(
+        runtime
+            .begin_upload_session(waiting_peer.clone(), &file)
+            .await
+            .1,
+        Ed2kUploadSessionStatus::Rejected
+    );
+    runtime
+        .ban_store()
+        .unban(None, waiting_peer.user_hash.as_ref());
+    runtime.release_upload_session(&other).await;
+    assert_eq!(
+        runtime.poll_upload_session(&waiting, true).await,
+        Ed2kUploadSessionStatus::Granted
+    );
 }
 
 #[tokio::test]
