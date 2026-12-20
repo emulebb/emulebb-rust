@@ -121,12 +121,20 @@ impl<T: FilePublish> FileEntries<T> {
         mut journal: Option<&mut PublishJournal>,
         key: fn(&T) -> MetadataKadPublishKey,
     ) {
+        // One cutoff for the whole pass. A lifetime reaching beyond the start
+        // of the representable interval cannot have expired any stored row.
+        let Some(cutoff) = time::Duration::try_from(ttl)
+            .ok()
+            .and_then(|ttl| now.checked_sub(ttl))
+        else {
+            return;
+        };
         // WHY: Refresh and restore can invert observation order. Visit only due
         // entries, but emit their journal deletions in original insertion order.
         let due = self
             .by_age
             .iter()
-            .take_while(|&&(observed_at, _)| observed_at + ttl <= now);
+            .take_while(|&&(observed_at, _)| observed_at <= cutoff);
         let mut expired: Vec<_> = due
             .clone()
             .take(MAX_PENDING_ROWS + 1)
@@ -138,19 +146,23 @@ impl<T: FilePublish> FileEntries<T> {
             if let Some(journal) = journal {
                 journal.request_reconciliation();
             }
-            if due.count() >= self.len() - self.len() / 4 {
+            if self.by_age.last().is_some_and(|&(last, _)| last <= cutoff) {
+                self.buckets.clear();
+                self.by_position.clear();
+                self.by_age.clear();
+            } else if due.count() >= self.len() - self.len() / 4 {
                 // After a long pause, rebuilding a small survivor set avoids
                 // three tree removals per expired row. Keep the cursor keys.
                 self.by_position.clear();
                 self.by_age.clear();
                 for ((_, position), entry) in std::mem::take(&mut self.buckets) {
-                    if entry.observed_at() + ttl > now {
+                    if entry.observed_at() > cutoff {
                         self.insert(position, entry);
                     }
                 }
             } else {
                 while let Some(&(observed_at, position)) = self.by_age.first()
-                    && observed_at + ttl <= now
+                    && observed_at <= cutoff
                 {
                     self.remove(position);
                 }
