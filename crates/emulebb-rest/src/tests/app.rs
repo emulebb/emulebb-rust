@@ -26,12 +26,17 @@ fn test_router() -> axum::Router {
     )
 }
 
-fn assert_disabled_diagnostic_writer(writer: &Value) {
+fn assert_unconfigured_diagnostic_writer(writer: &Value) {
     assert_eq!(writer["schema"], "diag_event_v2");
-    assert_eq!(writer["enabled"], false);
+    assert_eq!(writer["enabled"], cfg!(feature = "packet-diagnostics"));
     assert_eq!(writer["configured"], false);
     assert_eq!(writer["initialized"], false);
-    assert_eq!(writer["droppedEvents"], 0);
+    if cfg!(feature = "packet-diagnostics") {
+        // Other tests can emit events through the same unconfigured process writer.
+        assert!(writer["droppedEvents"].is_u64());
+    } else {
+        assert_eq!(writer["droppedEvents"], 0);
+    }
     assert_eq!(writer["retentionScanErrors"], 0);
     assert_eq!(writer["freeSpaceProbeErrors"], 0);
     assert_eq!(writer["storagePolicyDrops"], 0);
@@ -664,7 +669,7 @@ async fn diagnostic_writer_health_is_exposed_on_status_and_snapshot() {
         assert_eq!(response.status(), StatusCode::OK);
         let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
         let value: Value = serde_json::from_slice(&body).unwrap();
-        assert_disabled_diagnostic_writer(value.pointer(pointer).unwrap());
+        assert_unconfigured_diagnostic_writer(value.pointer(pointer).unwrap());
     }
 }
 
@@ -710,7 +715,7 @@ async fn diagnostics_returns_runtime_diagnostics_directly() {
     );
     assert_eq!(value["data"]["ed2kPublish"]["phase"], "idle");
     assert_eq!(value["data"]["kadPublish"]["phase"], "idle");
-    assert_disabled_diagnostic_writer(&value["data"]["diagnosticWriter"]);
+    assert_unconfigured_diagnostic_writer(&value["data"]["diagnosticWriter"]);
     assert_eq!(
         value["data"]["diagnosticWriter"]["processId"],
         std::process::id()
