@@ -164,6 +164,8 @@ pub(crate) struct Ed2kUploadPeerIdentity {
     pub udp_port: Option<u16>,
     /// Peer eD2k UDP version (`OP_EMULEINFO` ET_UDPVER); gates reask-ack partstatus.
     pub udp_version: u8,
+    /// HELLO connect options retained for callbacks after this peer disconnects.
+    pub connect_options: u8,
     /// Obfuscate UDP reasks to this peer (its TCP session was obfuscated).
     pub should_crypt: bool,
     /// Remote peer user hash when known.
@@ -3405,6 +3407,7 @@ pub(super) fn test_support_peer() -> Ed2kUploadPeerIdentity {
         classic_sx2_options: None,
         udp_port: None,
         udp_version: 0,
+        connect_options: 0,
         should_crypt: false,
         user_hash: Some([1; 16]),
         client_id: Some(0x0102_0304),

@@ -25,8 +25,8 @@ pub use emulebb_ed2k::ed2k_transfer::LocalMutationError;
 pub use emulebb_ed2k::ed2k_transfer::RetainedRead;
 pub use emulebb_ed2k::long_path::{long_path, normal_path_display};
 use emulebb_ed2k::{
-    DirectCallbackArgs, DirectCallbackDispatchOutcome, DirectCallbackObfuscation,
-    DirectCallbackSender, NatManager, NatManagerBuilder, PortTestRegistry, ReaskSourceHandle,
+    DirectCallbackArgs, DirectCallbackDispatchOutcome, DirectCallbackSender, NatManager,
+    NatManagerBuilder, PortTestRegistry, ReaskSourceHandle,
     buddy_socket::{BuddySocketRegistry, ExpectedInboundBuddy},
     built_in_port_mapping_providers,
     config::{Ed2kRuntimeConfig, parse_server_endpoint},
@@ -3191,9 +3191,7 @@ impl EmulebbCore {
                         our_user_hash,
                         connect_options: our_connect_options,
                         dest_user_hash: Some(source_user_hash),
-                        obfuscation: DirectCallbackObfuscation::Negotiated(
-                            source.obfuscation_options.unwrap_or_default(),
-                        ),
+                        peer_connect_options: source.obfuscation_options.unwrap_or_default(),
                     },
                     callback_deadline,
                     cancel,

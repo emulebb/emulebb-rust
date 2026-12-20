@@ -60,6 +60,7 @@ fn reasking_peer_with_identity(
         udp_port: Some(udp_port),
         udp_version: PEER_UDP_VERSION,
         should_crypt: true,
+        connect_options: 0,
         user_hash: Some(user_hash),
         client_id: Some(client_id),
         server_endpoint: None,

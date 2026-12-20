@@ -29,10 +29,7 @@ use emulebb_kad_dht::DhtNode;
 
 use crate::{
     buddy_socket::BuddySocketRegistry,
-    ed2k_client_udp::{
-        DirectCallbackArgs, DirectCallbackDispatchOutcome, DirectCallbackObfuscation,
-        DirectCallbackSender,
-    },
+    ed2k_client_udp::{DirectCallbackArgs, DirectCallbackDispatchOutcome, DirectCallbackSender},
     ed2k_server::{
         Ed2kBackgroundCallbackDispatchOutcome, Ed2kServerSearchHandle, Ed2kServerState,
         request_callback_via_background_session,
@@ -270,9 +267,9 @@ impl UploadPromoteDriver {
                     our_user_hash: self.hello_identity.user_hash,
                     connect_options: self.hello_identity.connect_options,
                     dest_user_hash: permit.peer.user_hash,
-                    obfuscation: DirectCallbackObfuscation::Preselected(
-                        permit.peer.should_crypt && permit.peer.user_hash.is_some(),
-                    ),
+                    // WHY: the address may change while the peer waits. Keep the HELLO
+                    // preference and requirement distinct until the UDP send.
+                    peer_connect_options: permit.peer.connect_options,
                 },
                 permit.expires_at,
                 &cancel,
@@ -570,6 +567,7 @@ mod tests {
             udp_port,
             udp_version: 4,
             should_crypt: false,
+            connect_options: 0,
             user_hash: Some([0x5A; 16]),
             // LowID client id (< 0x0100_0000): not directly dialable.
             client_id: Some(0x0000_1234),

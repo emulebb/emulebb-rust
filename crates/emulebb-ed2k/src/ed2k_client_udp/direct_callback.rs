@@ -31,17 +31,8 @@ pub struct DirectCallbackArgs {
     pub connect_options: u8,
     /// The source's user hash — obfuscation key material.
     pub dest_user_hash: Option<[u8; 16]>,
-    /// Crypt policy for this callback route.
-    pub obfuscation: DirectCallbackObfuscation,
-}
-
-/// How the callback route knows the remote peer's obfuscation preference.
-#[derive(Debug, Clone, Copy)]
-pub enum DirectCallbackObfuscation {
-    /// Negotiate with the peer's advertised connect flags.
-    Negotiated(u8),
-    /// Retain the decision already made for an established upload waiter.
-    Preselected(bool),
+    /// The remote peer's advertised connect options.
+    pub peer_connect_options: u8,
 }
 
 /// Whether the client-UDP transport proved that a direct callback did or did
@@ -88,13 +79,10 @@ impl DirectCallbackSender {
             });
         }
         let public_ip = self.reachability.get();
-        let (requested, required) = match args.obfuscation {
-            DirectCallbackObfuscation::Negotiated(peer_options) => (
-                should_obfuscate_client_udp(args.connect_options, peer_options),
-                (args.connect_options | peer_options) & EMULE_CRYPT_REQUIRES != 0,
-            ),
-            DirectCallbackObfuscation::Preselected(obfuscate) => (obfuscate, obfuscate),
-        };
+        let requested =
+            should_obfuscate_client_udp(args.connect_options, args.peer_connect_options);
+        let required =
+            (args.connect_options | args.peer_connect_options) & EMULE_CRYPT_REQUIRES != 0;
         let obfuscate = requested
             && public_ip.is_some()
             && args.dest_user_hash.is_some_and(|hash| hash != [0; 16]);
@@ -187,7 +175,7 @@ mod tests {
             our_user_hash: [0x11; 16],
             connect_options: 0x03,
             dest_user_hash: Some([0x22; 16]),
-            obfuscation: DirectCallbackObfuscation::Negotiated(peer_options),
+            peer_connect_options: peer_options,
         }
     }
 
