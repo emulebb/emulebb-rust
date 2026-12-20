@@ -503,8 +503,21 @@ async fn listener_upload_queue_dials_disconnected_waiter_for_slot_grant() {
 
 #[tokio::test]
 async fn optional_low_id_callback_survives_address_loss_and_claims_at_hello() {
+    check_low_id_callback_after_address_loss(0, 0).await;
+}
+
+#[tokio::test]
+async fn required_low_id_callback_uses_shared_server_after_address_loss() {
+    use crate::ed2k_tcp::EMULE_CRYPT_REQUIRES;
+
+    check_low_id_callback_after_address_loss(EMULE_CRYPT_REQUIRES, 0).await;
+    check_low_id_callback_after_address_loss(0, EMULE_CRYPT_REQUIRES).await;
+}
+
+async fn check_low_id_callback_after_address_loss(local_required: u8, peer_required: u8) {
     use crate::{
         ed2k_client_udp::{InboundReaskMessage, parse_inbound_reask_datagram},
+        ed2k_server::{Ed2kServerState, new_ed2k_server_search_channel},
         ed2k_transfer::{Ed2kUploadPeerIdentity, Ed2kUploadSessionPhaseSnapshot},
         reachability::ReachabilityRuntimeAuthority,
     };
@@ -558,6 +571,7 @@ async fn optional_low_id_callback_survives_address_loss_and_claims_at_hello() {
             callback_udp.local_addr().unwrap().port(),
         )
     });
+    let shared_server = SocketAddr::from((Ipv4Addr::new(203, 0, 113, 8), 4661));
     let callback_peer = Ed2kUploadPeerIdentity {
         ip: IpAddr::V4(test_bind_ip()),
         tcp_port: callback_hello.tcp_port,
@@ -565,10 +579,10 @@ async fn optional_low_id_callback_survives_address_loss_and_claims_at_hello() {
         udp_port: Some(callback_hello.udp_port),
         udp_version: 4,
         should_crypt: true,
-        connect_options: callback_hello.connect_options,
+        connect_options: callback_hello.connect_options | peer_required,
         user_hash: Some(callback_hello.user_hash),
         client_id: Some(callback_hello.client_id),
-        server_endpoint: None,
+        server_endpoint: Some(shared_server),
         friend_slot: false,
         ident_verified: false,
         ident_bad_guy: false,
@@ -589,7 +603,18 @@ async fn optional_low_id_callback_survives_address_loss_and_claims_at_hello() {
         .writer()
         .set_fallback_public_ip(Ipv4Addr::new(192, 0, 2, 10));
     let mut driver = runtime.upload_promote_driver();
-    Arc::get_mut(&mut driver).unwrap().reachability = reachability.reader();
+    let (server_search, mut server_inbox) = new_ed2k_server_search_channel(1);
+    let config = Arc::get_mut(&mut driver).unwrap();
+    config.reachability = reachability.reader();
+    config.hello_identity.connect_options |= local_required;
+    config.server_search = server_search;
+    *config.server_state.write().await = Ed2kServerState {
+        endpoint: Some(shared_server),
+        client_id: Some(0x4455_6677),
+        connected: true,
+        session_generation: 7,
+        ..Ed2kServerState::default()
+    };
     let (active, active_status) = runtime
         .transfer_runtime
         .begin_upload_session(active_peer, &file.file_hash)
@@ -615,10 +640,36 @@ async fn optional_low_id_callback_survives_address_loss_and_claims_at_hello() {
         .transfer_runtime
         .release_upload_session(&active)
         .await;
-    driver
-        .promote_pending_once(&mut tokio::task::JoinSet::new())
-        .await;
+    let mut workers = tokio::task::JoinSet::new();
+    driver.promote_pending_once(&mut workers).await;
     let mut datagram = [0; 64];
+    if local_required != 0 || peer_required != 0 {
+        assert_eq!(workers.len(), 1);
+        let command = tokio::time::timeout(
+            Duration::from_secs(5),
+            server_inbox.confirm_callback_for_test(),
+        )
+        .await
+        .expect("required UDP obfuscation unavailable, expected shared server callback");
+        assert_eq!(command, (shared_server, 7, callback_hello.client_id));
+        workers.join_next().await.unwrap().unwrap();
+        assert_eq!(
+            callback_udp
+                .try_recv_from(&mut datagram)
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        assert!(matches!(
+            runtime
+                .transfer_runtime
+                .claim_upload_callback_promotion(callback_peer)
+                .await,
+            crate::ed2k_transfer::Ed2kUploadCallbackClaim::Granted(_)
+        ));
+        return;
+    }
+    assert!(workers.is_empty());
     let (len, _) = tokio::time::timeout(
         Duration::from_secs(5),
         callback_udp.recv_from(&mut datagram),

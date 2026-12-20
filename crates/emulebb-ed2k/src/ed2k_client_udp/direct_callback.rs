@@ -51,6 +51,20 @@ pub struct DirectCallbackSender {
 }
 
 impl DirectCallbackSender {
+    /// Select the UDP mode, or return None when a requirement blocks this route.
+    pub(crate) fn obfuscation_mode(
+        local_options: u8,
+        peer_options: u8,
+        dest_user_hash: Option<[u8; 16]>,
+        public_ip_known: bool,
+    ) -> Option<bool> {
+        let required = (local_options | peer_options) & EMULE_CRYPT_REQUIRES != 0;
+        let obfuscate = should_obfuscate_client_udp(local_options, peer_options)
+            && public_ip_known
+            && dest_user_hash.is_some_and(|hash| hash != [0; 16]);
+        (!required || obfuscate).then_some(obfuscate)
+    }
+
     pub fn new(dht: DhtNode, reachability: ExternalReachability) -> Self {
         Self { dht, reachability }
     }
@@ -79,18 +93,16 @@ impl DirectCallbackSender {
             });
         }
         let public_ip = self.reachability.get();
-        let requested =
-            should_obfuscate_client_udp(args.connect_options, args.peer_connect_options);
-        let required =
-            (args.connect_options | args.peer_connect_options) & EMULE_CRYPT_REQUIRES != 0;
-        let obfuscate = requested
-            && public_ip.is_some()
-            && args.dest_user_hash.is_some_and(|hash| hash != [0; 16]);
-        if required && !obfuscate {
+        let Some(obfuscate) = Self::obfuscation_mode(
+            args.connect_options,
+            args.peer_connect_options,
+            args.dest_user_hash,
+            public_ip.is_some(),
+        ) else {
             return Ok(DirectCallbackDispatchOutcome::NotSent {
                 reason: "direct callback requires usable UDP obfuscation".to_string(),
             });
-        }
+        };
 
         let send = send_direct_callback_req(
             &self.dht,
