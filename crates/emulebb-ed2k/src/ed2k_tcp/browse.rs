@@ -24,6 +24,7 @@ use super::{
     hello::{DecodedEmuleInfoProfile, DecodedHelloProfile},
     identity::Ed2kPeerSecureIdentState,
 };
+use catalog::DirectoryFiles;
 use requests::PeerBrowseSession;
 
 const LEGACY_BROWSE_INFO_GRACE: Duration = Duration::from_millis(500);
@@ -217,14 +218,22 @@ impl BrowseServing {
             OP_ASKSHAREDFILESDIR => {
                 let (raw_label, _) = split_browse_directory(request)?;
                 let files = if let Some(directories) = &self.directories {
-                    directories
-                        .files(runtime, raw_label, encoding)
-                        .await?
-                        .unwrap_or_default()
+                    directories.files(runtime, raw_label, encoding).await?
                 } else {
-                    Vec::new()
+                    DirectoryFiles::Unknown
                 };
-                encode_browse_files(&files, Some(raw_label), encoding)
+                match files {
+                    DirectoryFiles::Unknown => encode_browse_files(&[], Some(raw_label), encoding),
+                    DirectoryFiles::Available(files) => {
+                        encode_browse_files(&files, Some(raw_label), encoding)
+                    }
+                    DirectoryFiles::Invalidated => {
+                        // WHY: An empty success can finalize and save a partial
+                        // refresh. Stock denial ends the outstanding browse.
+                        self.directories = None;
+                        Ok(encode_shared_browse_denied_answer())
+                    }
+                }
             }
             _ => unreachable!("share browse handler only serves request opcodes"),
         };
