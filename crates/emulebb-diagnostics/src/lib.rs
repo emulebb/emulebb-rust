@@ -201,6 +201,33 @@ struct WriterConfig {
 }
 
 #[cfg(any(feature = "enabled", test))]
+#[derive(Default)]
+struct StorageWarnings {
+    last_by_reason: Vec<(Option<DiagStorageBlockReason>, Instant)>,
+}
+
+#[cfg(any(feature = "enabled", test))]
+impl StorageWarnings {
+    fn should_warn(&mut self, reason: Option<DiagStorageBlockReason>, now: Instant) -> bool {
+        // WHY: Alternating storage limits can flood tracing even while the sink stays
+        // blocked. Keep one timestamp per finite reason and count every drop separately.
+        if let Some((_, last)) = self
+            .last_by_reason
+            .iter_mut()
+            .find(|(key, _)| *key == reason)
+        {
+            if now.saturating_duration_since(*last) < Duration::from_secs(60) {
+                return false;
+            }
+            *last = now;
+        } else {
+            self.last_by_reason.push((reason, now));
+        }
+        true
+    }
+}
+
+#[cfg(any(feature = "enabled", test))]
 struct SegmentedEventWriter {
     config: WriterConfig,
     run_id: String,
@@ -236,6 +263,7 @@ struct SegmentedEventWriter {
     writer_io_faulted: bool,
     storage_block_reason: Option<DiagStorageBlockReason>,
     storage_policy_satisfied: bool,
+    storage_warnings: StorageWarnings,
     free_space_probe: Box<FreeSpaceProbe>,
 }
 
@@ -556,6 +584,7 @@ impl SegmentedEventWriter {
             writer_io_faulted: false,
             storage_block_reason: None,
             storage_policy_satisfied: true,
+            storage_warnings: StorageWarnings::default(),
             free_space_probe: Box::new(free_space_probe),
         };
         writer.enforce_retention(writer.config.max_segment_bytes);
@@ -643,6 +672,13 @@ impl SegmentedEventWriter {
         self.next_seq = self.next_seq.saturating_add(1);
         self.stream_sequences
             .insert(family, stream_seq.saturating_add(1));
+        if !self.storage_warnings.last_by_reason.is_empty() {
+            self.storage_warnings.last_by_reason.clear();
+            tracing::info!(
+                storage_policy_drops = self.storage_policy_drops,
+                "diagnostic event writes resumed"
+            );
+        }
         true
     }
 
@@ -761,10 +797,16 @@ impl SegmentedEventWriter {
             }
         }
         self.dropped_events = self.dropped_events.saturating_add(1);
-        warn!(
-            reason = ?self.storage_block_reason,
-            "diagnostic event dropped because storage policy cannot be satisfied"
-        );
+        if self
+            .storage_warnings
+            .should_warn(self.storage_block_reason, Instant::now())
+        {
+            warn!(
+                reason = ?self.storage_block_reason,
+                storage_policy_drops = self.storage_policy_drops,
+                "diagnostic event dropped because storage policy cannot be satisfied"
+            );
+        }
     }
 
     fn record_writer_fault(&mut self, operation: &'static str, error: &io::Error) {
@@ -1300,6 +1342,25 @@ mod tests {
     }
 
     #[test]
+    fn storage_warnings_limit_each_reason_from_its_last_warning() {
+        let mut warnings = StorageWarnings::default();
+        let start = Instant::now();
+        let space = Some(DiagStorageBlockReason::MinimumFreeSpace);
+        let limit = Some(DiagStorageBlockReason::AggregateByteLimit);
+        assert!(warnings.should_warn(space, start));
+        assert!(warnings.should_warn(limit, start + Duration::from_secs(1)));
+        for second in 1..60 {
+            let now = start + Duration::from_secs(second);
+            assert!(!warnings.should_warn(space, now));
+            assert!(!warnings.should_warn(limit, now));
+        }
+        let minute = start + Duration::from_secs(60);
+        assert!(warnings.should_warn(space, minute));
+        assert!(!warnings.should_warn(space, minute));
+        assert!(!warnings.should_warn(limit, minute));
+    }
+
+    #[test]
     fn minimum_free_space_blocks_writes_and_recovers_after_capacity_returns() {
         let root = TempDir::new().unwrap();
         let available_bytes = Arc::new(AtomicU64::new(500));
@@ -1328,6 +1389,7 @@ mod tests {
             &json!({"padding": "small"}),
         ));
         let blocked_health = writer.health();
+        assert_eq!(writer.storage_warnings.last_by_reason.len(), 1);
         assert_eq!(blocked_health.available_bytes, Some(500));
         assert_eq!(blocked_health.minimum_free_bytes, Some(600));
         assert_eq!(blocked_health.maximum_growth_bytes, Some(0));
@@ -1348,6 +1410,7 @@ mod tests {
             &json!({"padding": "small"}),
         ));
         let recovered_health = writer.health();
+        assert!(writer.storage_warnings.last_by_reason.is_empty());
         assert_eq!(recovered_health.records_written, 1);
         assert_eq!(recovered_health.dropped_events, 1);
         assert_eq!(recovered_health.free_space_probe_errors, 0);
@@ -1389,6 +1452,15 @@ mod tests {
         assert_eq!(health.available_bytes, None);
         assert!(health.storage_authority_faulted);
         assert_eq!(health.storage_fault_drops, 1);
+        for _ in 0..1000 {
+            assert!(!writer.emit("sched", "blocked", "info", &Value::Null, &Value::Null));
+        }
+        let health = writer.health();
+        assert_eq!(health.storage_fault_drops, 1001);
+        assert_eq!(health.storage_policy_drops, 1001);
+        assert_eq!(health.dropped_events, 1001);
+        assert_eq!(health.free_space_probe_errors, 2);
+        assert_eq!(writer.storage_warnings.last_by_reason.len(), 1);
         assert_eq!(
             health.storage_block_reason,
             Some(DiagStorageBlockReason::FreeSpaceProbeFailure)
