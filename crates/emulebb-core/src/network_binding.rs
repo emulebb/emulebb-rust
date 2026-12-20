@@ -12,8 +12,7 @@ use tokio_util::sync::CancellationToken;
 use emulebb_ed2k::{
     InterfaceAddressFamily, NetworkInterface,
     bound_dns::{BoundDnsHandle, BoundDnsResolver, selected_interface_nameservers},
-    detect_interfaces,
-    networking::{EgressBinding, EgressRoute},
+    networking::{EgressBinding, EgressRoute, detect_local_interfaces},
 };
 use emulebb_settings::product::NetworkHostnameLookupValues;
 
@@ -638,10 +637,16 @@ impl EmulebbCore {
             admitted.as_ref().map_or_else(
                 || (String::new(), 0, "waiting".into()),
                 |active| {
+                    // Automatic binding status has no adapter to resolve.
+                    let interfaces = if active.egress_route == EgressRoute::DirectSystemRoute {
+                        Vec::new()
+                    } else {
+                        detect_local_interfaces().unwrap_or_default()
+                    };
                     resolve_network_binding_snapshot(
                         &EgressBinding::new(active.bind_ip, active.egress_route.clone()),
                         network.p2p_bind_interface.as_deref(),
-                        &detect_interfaces().unwrap_or_default(),
+                        &interfaces,
                     )
                 },
             );
