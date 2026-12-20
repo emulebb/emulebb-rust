@@ -7,6 +7,8 @@ use emulebb_diagnostics::log_tail::read_jsonl_tail;
 use serde_json::{Value, json};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
+use crate::logging::regular_log_date;
+
 const MAX_SCAN: usize = 256;
 const MAX_SEGMENTS: usize = 2;
 const MAX_BYTES: u64 = 256 * 1024;
@@ -47,7 +49,7 @@ pub fn capture(profile: &Path) -> Result<Value> {
             let Some(name) = name.to_str() else {
                 continue;
             };
-            if !name.starts_with("emulebb-rust.") || !name.ends_with(".jsonl") {
+            if regular_log_date(name).is_none() {
                 continue;
             }
             let Ok(kind) = entry.file_type() else {
@@ -218,6 +220,11 @@ mod tests {
         )
         .unwrap();
         fs::write(
+            root.path().join("logs/emulebb-rust.operator.jsonl"),
+            format!("{record}\n"),
+        )
+        .unwrap();
+        fs::write(
             root.path().join("emulebb-rust-settings.toml"),
             format!("api_key = '{secret}'"),
         )
@@ -239,6 +246,7 @@ mod tests {
             OffsetDateTime::parse(report["capturedAt"].as_str().unwrap(), &Rfc3339).unwrap();
         assert!(captured_at.offset().is_utc());
         assert_eq!(report["recentLogs"][0]["osError"]["code"], 13);
+        assert_eq!(report["recentLogs"].as_array().unwrap().len(), 1);
         assert_eq!(report["snapshot"]["truncated"], true);
     }
 
