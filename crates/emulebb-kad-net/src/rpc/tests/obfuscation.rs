@@ -258,6 +258,7 @@ async fn test_lookup_search_response_does_not_teach_receiver_verify_key() {
 
     let peer_addr = make_peer_addr();
     let peer_node_id = NodeId::from_bytes([0x44; 16]);
+    rpc.register_peer_identity(peer_addr, peer_node_id);
     let peer_obfuscation = ObfuscationLayer::new(peer_node_id, 0x5566_7788, true);
     let local_addr = make_local_addr();
     let peer_ip = match peer_addr.ip() {
