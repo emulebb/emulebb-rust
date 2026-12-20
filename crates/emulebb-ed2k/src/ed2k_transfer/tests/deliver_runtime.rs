@@ -434,6 +434,43 @@ fn reserve_fixture_direct_output(
 }
 
 #[tokio::test]
+async fn delivery_skips_name_reserved_by_another_job() {
+    let root = unique_test_dir("ed2k-delivery-reserved-name");
+    let runtime = Ed2kTransferRuntime::load_or_create(&root).unwrap();
+    let owner = ingest_completed_bytes(&runtime, "Sample.bin", b"Reserved payload").await;
+    let payload = b"Another verified payload";
+    let other = ingest_completed_bytes(&runtime, "Sample.bin", payload).await;
+    let incoming = root.join("incoming");
+    fs::create_dir_all(&incoming).unwrap();
+    let reserved = incoming.join("Sample.bin");
+    let attempt = Uuid::new_v4();
+    let staging = incoming.join(format!(".emulebb-delivery-{attempt}.tmp"));
+    runtime
+        .metadata
+        .begin_transfer_delivery_attempt(owner.token, attempt, &reserved, &staging, &incoming)
+        .unwrap();
+    reserve_fixture_direct_output(&runtime, owner.token, &reserved, attempt);
+    assert!(!reserved.exists());
+
+    let suffixed = incoming.join("Sample_01.bin");
+    assert_eq!(
+        runtime
+            .materialize_completed_payload(other.token, &incoming)
+            .await
+            .unwrap(),
+        Ed2kDeliveryOutcome::Delivered(suffixed.clone())
+    );
+    assert_eq!(fs::read(&suffixed).unwrap(), payload);
+    assert!(!reserved.exists());
+    assert!(
+        runtime
+            .metadata
+            .has_delivery_reservation(owner.token.job_id, attempt)
+            .unwrap()
+    );
+}
+
+#[tokio::test]
 async fn direct_recovery_rejects_replaced_parent_then_resumes_on_restore() {
     let root = unique_test_dir("ed2k-direct-before-create");
     let runtime = Ed2kTransferRuntime::load_or_create(&root).unwrap();
