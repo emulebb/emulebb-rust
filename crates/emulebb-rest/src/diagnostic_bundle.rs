@@ -1362,7 +1362,8 @@ mod tests {
         let record = json!({"schema":"diag_event_v2","seq":42}).to_string();
         for extra in [0, 1] {
             let width = MAX_TAIL_BYTES as usize - 1 + extra;
-            fs::write(&candidate.path, format!("{{}}\n{record:<width$}\n")).unwrap();
+            let padding = " ".repeat(width - record.len());
+            fs::write(&candidate.path, format!("{{}}\n{record}{padding}\n")).unwrap();
             let (summary, _) =
                 summarize_artifacts(&ARTIFACT_FAMILIES[0], &[&candidate], None).unwrap();
             assert_eq!(summary["bytesRead"], MAX_TAIL_BYTES);
