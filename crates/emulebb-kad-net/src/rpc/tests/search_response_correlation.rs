@@ -120,7 +120,9 @@ async fn correlated_search_result_preserves_established_contact_metadata() {
     };
     let bytes = KadPacket::SearchRes(response).encode().unwrap();
     // The codec chooses a concrete wire width for a compact integer tag.
-    let on_wire = KadPacket::decode(&bytes).unwrap();
+    let KadPacket::SearchRes(on_wire) = KadPacket::decode(&bytes).unwrap() else {
+        panic!("encoded search result must decode as a search reply");
+    };
     injector.send((bytes, endpoint)).await.unwrap();
 
     let received = tokio::time::timeout(Duration::from_secs(1), subscriber.recv())
@@ -128,7 +130,7 @@ async fn correlated_search_result_preserves_established_contact_metadata() {
         .expect("registered response broadcast")
         .expect("broadcast remains open");
     assert_eq!(received.from, endpoint);
-    assert_eq!(received.packet, on_wire);
+    assert!(matches!(received.packet, KadPacket::SearchRes(result) if result == on_wire));
     let contact = rpc
         .inner
         .obfuscation

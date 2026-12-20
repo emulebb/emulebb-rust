@@ -1,6 +1,6 @@
 //! Authenticated public IPv4 observation on VPN Guard's bound TCP route.
 
-use std::{net::Ipv4Addr, time::Duration};
+use std::{future::Future, net::Ipv4Addr, time::Duration};
 
 use anyhow::{Context, Result, ensure};
 use emulebb_ed2k::{
@@ -44,7 +44,7 @@ pub(crate) async fn probe(
             ..Default::default()
         };
     }
-    probe_providers(&HTTPS_PROVIDERS, async |provider| {
+    probe_providers(&HTTPS_PROVIDERS, |provider| {
         // WHY: the Guard is still admitting the route. Use its selected binding
         // and generation token directly, not a fetch that requires prior approval.
         fetch_bound_discovery_bytes(
@@ -56,15 +56,15 @@ pub(crate) async fn probe(
             dns,
             cancel,
         )
-        .await
     })
     .await
 }
 
-async fn probe_providers(
-    providers: &[&str],
-    fetch: impl AsyncFn(&str) -> Result<Vec<u8>>,
-) -> BoundProbeResult {
+async fn probe_providers<F, Fetch>(providers: &[&'static str], mut fetch: F) -> BoundProbeResult
+where
+    F: FnMut(&'static str) -> Fetch,
+    Fetch: Future<Output = Result<Vec<u8>>>,
+{
     let mut failures = Vec::new();
     for &provider in providers {
         let result = fetch(provider)
@@ -114,7 +114,7 @@ fn parse_public_ipv4(body: &[u8]) -> Result<Ipv4Addr> {
 
 #[cfg(test)]
 mod tests {
-    use std::cell::RefCell;
+    use std::future::ready;
 
     use super::*;
 
@@ -144,19 +144,18 @@ mod tests {
 
     #[tokio::test]
     async fn tries_the_next_https_provider_after_failure_or_invalid_echo() {
-        let attempts = RefCell::new(Vec::new());
-        let result = probe_providers(&HTTPS_PROVIDERS, async |provider| {
-            let mut attempts = attempts.borrow_mut();
+        let mut attempts = Vec::new();
+        let result = probe_providers(&HTTPS_PROVIDERS, |provider| {
             attempts.push(provider.to_owned());
-            match attempts.len() {
-                1 => anyhow::bail!("certificate verification failed"),
+            ready(match attempts.len() {
+                1 => Err(anyhow::anyhow!("certificate verification failed")),
                 2 => Ok(b"8.8.4.4 extra".to_vec()),
                 3 => Ok(b"8.8.4.4\n".to_vec()),
                 _ => panic!("provider fallback continued after success"),
-            }
+            })
         })
         .await;
-        assert_eq!(attempts.into_inner(), HTTPS_PROVIDERS[..3]);
+        assert_eq!(attempts, HTTPS_PROVIDERS[..3]);
         assert!(result.succeeded);
         assert_eq!(result.public_ip, Some(Ipv4Addr::new(8, 8, 4, 4)));
         assert_eq!(result.provider, HTTPS_PROVIDERS[2]);
@@ -164,13 +163,13 @@ mod tests {
 
     #[tokio::test]
     async fn stops_provider_fallback_when_admission_is_revoked() {
-        let attempts = RefCell::new(Vec::new());
-        let result = probe_providers(&HTTPS_PROVIDERS, async |provider| {
-            attempts.borrow_mut().push(provider.to_owned());
-            anyhow::bail!(DiscoveryRouteInterrupted::Revoked)
+        let mut attempts = Vec::new();
+        let result = probe_providers(&HTTPS_PROVIDERS, |provider| {
+            attempts.push(provider.to_owned());
+            ready(Err(DiscoveryRouteInterrupted::Revoked.into()))
         })
         .await;
-        assert_eq!(attempts.into_inner(), HTTPS_PROVIDERS[..1]);
+        assert_eq!(attempts, HTTPS_PROVIDERS[..1]);
         assert!(!result.succeeded);
         assert!(result.public_ip.is_none());
         assert!(result.error.unwrap().contains("route was revoked"));
