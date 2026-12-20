@@ -1,11 +1,12 @@
 use std::{
     net::Ipv4Addr,
     sync::{
-        Arc,
+        Arc, Weak,
         atomic::{AtomicBool, Ordering},
     },
 };
 
+use tokio::sync::OnceCell;
 use tokio_util::sync::CancellationToken;
 
 use emulebb_ed2k::NetworkInterface;
@@ -29,6 +30,7 @@ pub struct EgressProbeReport {
 #[derive(Default)]
 pub(crate) struct EgressProbeState {
     generation: u64,
+    active_probe: Weak<OnceCell<()>>,
     pub(crate) report: EgressProbeReport,
     pub(crate) binding_cancel: CancellationToken,
     pub(crate) hostname_lookup: NetworkHostnameLookupValues,
@@ -74,13 +76,23 @@ impl GuardedP2p {
 }
 
 impl EgressProbeState {
-    pub(crate) fn begin(&mut self) -> u64 {
+    /// Let overlapping monitor and manual requests wait for the same verdict.
+    /// Only callers retain the round, so an abandoned request cannot stall recovery.
+    pub(crate) fn begin_or_join(&mut self) -> (u64, Arc<OnceCell<()>>) {
+        if let Some(round) = self.active_probe.upgrade()
+            && !round.initialized()
+        {
+            return (self.generation, round);
+        }
         self.generation += 1;
-        self.generation
+        let round = Arc::new(OnceCell::new());
+        self.active_probe = Arc::downgrade(&round);
+        (self.generation, round)
     }
 
     pub(crate) fn invalidate(&mut self) {
-        self.begin();
+        self.generation += 1;
+        self.active_probe = Weak::new();
         self.report = EgressProbeReport::default();
         self.binding_cancel.cancel();
         self.binding_cancel = CancellationToken::new();

@@ -5,7 +5,7 @@ use std::{
     time::Duration,
 };
 
-use tokio::sync::watch;
+use tokio::sync::{OnceCell, watch};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
@@ -20,6 +20,14 @@ use crate::network_api::PeerStartupInterrupted;
 use crate::{EmulebbCore, VpnGuardStatus, hostname_lookup::HostNameLookupContext, vpn_guard};
 
 const P2P_RECOVERY_RETRY: Duration = Duration::from_secs(10);
+
+struct BoundGuardProbe {
+    ticket: u64,
+    shared: Arc<OnceCell<()>>,
+    cancel: CancellationToken,
+    binding: EgressBinding,
+    dns: Option<BoundDnsHandle>,
+}
 
 /// REST-facing snapshot of the configured and resolved P2P network binding.
 #[derive(Debug, Clone, Default)]
@@ -541,19 +549,11 @@ impl EmulebbCore {
 
     #[cfg(test)]
     pub(crate) fn begin_vpn_guard_probe(&self) -> Option<u64> {
-        self.begin_bound_vpn_guard_probe()
-            .map(|(ticket, _, _, _)| ticket)
+        self.begin_bound_vpn_guard_probe().map(|probe| probe.ticket)
     }
 
-    fn begin_bound_vpn_guard_probe(
-        &self,
-    ) -> Option<(
-        u64,
-        CancellationToken,
-        EgressBinding,
-        Option<BoundDnsHandle>,
-    )> {
-        let mut ticket = None;
+    fn begin_bound_vpn_guard_probe(&self) -> Option<BoundGuardProbe> {
+        let mut probe = None;
         self.vpn_guard_egress.send_if_modified(|state| {
             let Some(network) = self.current_p2p_network(state) else {
                 return false;
@@ -564,11 +564,18 @@ impl EmulebbCore {
             {
                 let binding = EgressBinding::new(network.bind_ip, network.egress_route.clone());
                 let dns = network.ed2k.dns.clone();
-                ticket = Some((state.begin(), state.binding_cancel.clone(), binding, dns));
+                let (ticket, shared) = state.begin_or_join();
+                probe = Some(BoundGuardProbe {
+                    ticket,
+                    shared,
+                    cancel: state.binding_cancel.clone(),
+                    binding,
+                    dns,
+                });
             }
             false
         });
-        ticket
+        probe
     }
 
     pub(crate) fn finish_vpn_guard_probe(&self, ticket: u64, report: vpn_guard::EgressProbeReport) {
@@ -590,28 +597,53 @@ impl EmulebbCore {
     /// real P2P egress. Called by the VPN Guard monitor (startup + runtime). No-op
     /// (records nothing) when there is no resolved bind IP to probe from.
     pub async fn run_vpn_guard_egress_probe(&self) {
-        let Some((ticket, cancel, binding, dns)) = self.begin_bound_vpn_guard_probe() else {
+        self.run_guard_probe_with(Self::observe_guard_egress).await;
+    }
+
+    async fn run_guard_probe_with<Fut>(
+        &self,
+        observe: impl FnOnce(EgressBinding, Option<BoundDnsHandle>, CancellationToken) -> Fut,
+    ) where
+        Fut: Future<Output = vpn_guard::EgressProbeReport>,
+    {
+        let Some(probe) = self.begin_bound_vpn_guard_probe() else {
             return;
         };
-        let bind_ip = binding.address;
+        let bind_ip = probe.binding.address;
         if bind_ip.is_unspecified() || bind_ip.is_loopback() {
             return;
         }
+        // WHY: separate manual probes used to supersede the monitor's pending
+        // ticket. Publish once before waking joiners, including on a failed leg.
+        probe
+            .shared
+            .get_or_init(|| async move {
+                tokio::select! {
+                    biased;
+                    () = probe.cancel.cancelled() => {}
+                    report = observe(probe.binding, probe.dns, probe.cancel.clone()) => {
+                        self.finish_vpn_guard_probe(probe.ticket, report);
+                    }
+                }
+            })
+            .await;
+    }
+
+    async fn observe_guard_egress(
+        binding: EgressBinding,
+        dns: Option<BoundDnsHandle>,
+        cancel: CancellationToken,
+    ) -> vpn_guard::EgressProbeReport {
+        let bind_ip = binding.address;
         let timeout = std::time::Duration::from_secs(6);
         tracing::info!(
             bind_ip = %bind_ip,
             "VPN Guard egress probe starting (STUN UDP and HTTPS IPv4)"
         );
-        let (stun, http) = tokio::select! {
-            biased;
-            () = cancel.cancelled() => return,
-            probes = async {
-                tokio::join!(
-                    emulebb_ed2k::public_ip_probe::stun_probe_bound(binding.clone(), dns.as_ref(), timeout),
-                    vpn_guard::https_probe::probe(&binding, dns.as_ref(), timeout, &cancel),
-                )
-            } => probes,
-        };
+        let (stun, http) = tokio::join!(
+            emulebb_ed2k::public_ip_probe::stun_probe_bound(binding.clone(), dns.as_ref(), timeout),
+            vpn_guard::https_probe::probe(&binding, dns.as_ref(), timeout, &cancel),
+        );
         tracing::info!(
             stun_succeeded = stun.succeeded,
             stun_provider = %stun.provider,
@@ -621,7 +653,7 @@ impl EmulebbCore {
             http_public_ip = ?http.public_ip,
             "VPN Guard egress probe finished"
         );
-        self.finish_vpn_guard_probe(ticket, vpn_guard::EgressProbeReport { stun, http });
+        vpn_guard::EgressProbeReport { stun, http }
     }
 
     /// Current configured/resolved P2P binding snapshot for REST status surfaces.
@@ -729,6 +761,9 @@ fn resolve_network_binding_snapshot(
     };
     (iface.name.clone(), 0, result.to_string())
 }
+
+#[cfg(test)]
+mod guard_probe_tests;
 
 #[cfg(test)]
 mod tests {
