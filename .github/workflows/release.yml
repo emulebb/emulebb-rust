@@ -131,15 +131,15 @@ env:
   RELEASE_CHANNEL: ${{ inputs.channel || (inputs.branch_diagnostic_version && 'nightly') || ((inputs.stable_rehearsal || inputs.publish_stable) && 'stable') || (github.ref_type == 'tag' && 'beta') || 'candidate' }}
   EMULEBB_APK_UNIVERSAL_API28: ${{ (inputs.channel == 'nightly' || inputs.stable_rehearsal || inputs.publish_stable) && 'true' || 'false' }}
   # WHY: the prepared image attestation binds this Builder source to this digest.
-  EMULEBB_BUILD_REF: 5de9ceb34c8a594d9cfec0e667e08e0cecb01232
-  EMULEBB_LINUX_PREPARED_IMAGE: ghcr.io/emulebb/emulebb-build-ci/ubuntu-rust@sha256:9adae6261a44e25de9c7483e5c6a85ec4769eed2507b751cbaf489e0f8746c54
-  EMULEBB_BUILD_TESTS_REF: 7b9b88b5d6ca20d775695a02ef02b029b3eb4e49
+  EMULEBB_BUILD_REF: 2fd3cf1d703fb6f1601fe706b6b79868b1ae75ae
+  EMULEBB_LINUX_PREPARED_IMAGE: ghcr.io/emulebb/emulebb-build-ci/ubuntu-rust@sha256:2ec97726f1083060f36b9397510277549815e8dacc081b768be99dccc33e5273
+  EMULEBB_BUILD_TESTS_REF: 2701918f388f23148fa74bb9f18b28dc3814c339
   EMULEBB_TOOLING_REF: 61c87f6b3d1e9e1818173a84b5f928e7f92ed467
   # OCI evidence assembly checks that its Builder also produced the native package inputs.
-  EMULEBB_OCI_BUILD_REF: 5de9ceb34c8a594d9cfec0e667e08e0cecb01232
+  EMULEBB_OCI_BUILD_REF: 2fd3cf1d703fb6f1601fe706b6b79868b1ae75ae
   EMULEBB_RELEASE_VALIDATOR_REF: 2fd3cf1d703fb6f1601fe706b6b79868b1ae75ae
   EMULEBB_APK_BUILD_REF: 2fd3cf1d703fb6f1601fe706b6b79868b1ae75ae
-  EMULEBB_APK_BUILD_TESTS_REF: 7b9b88b5d6ca20d775695a02ef02b029b3eb4e49
+  EMULEBB_APK_BUILD_TESTS_REF: 2701918f388f23148fa74bb9f18b28dc3814c339
   EMULEBB_ANDROID_SIGNER_SHA256: 9edc742d7230a714a0149c20eb2afb235b8ad5237166090f10e7ac69e2bb359f
   MINIUPNP_REF: 4e7a10948004ca2085ac8103e14fc77edb898b4c
   PCPNATPMP_REF: fc441bde5ecb3eb960be93e1cc6a880aff704cfc
@@ -2343,7 +2343,7 @@ jobs:
       release_channel: ${{ needs.prepare.outputs.channel }}
       exclusive: false
       builder_sha: 2fd3cf1d703fb6f1601fe706b6b79868b1ae75ae
-      harness_sha: 7b9b88b5d6ca20d775695a02ef02b029b3eb4e49
+      harness_sha: 2701918f388f23148fa74bb9f18b28dc3814c339
 
   loongarch-guest:
     name: Build and independently qualify the LoongArch64 archive
@@ -2362,7 +2362,7 @@ jobs:
       release_channel: ${{ needs.prepare.outputs.channel }}
       exclusive: false
       builder_sha: 2fd3cf1d703fb6f1601fe706b6b79868b1ae75ae
-      harness_sha: 7b9b88b5d6ca20d775695a02ef02b029b3eb4e49
+      harness_sha: 2701918f388f23148fa74bb9f18b28dc3814c339
       iso_sha256: ${{ needs.prepare.outputs.loongarch_iso_sha256 }}
       checksums_sha256: ${{ needs.prepare.outputs.loongarch_checksums_sha256 }}
       media_run_id: ${{ needs.prepare.outputs.loongarch_media_run_id }}
@@ -2383,7 +2383,7 @@ jobs:
       source_sha: ${{ needs.prepare.outputs.source_sha }}
       release_version: ${{ needs.prepare.outputs.release_version }}
       builder_sha: 2fd3cf1d703fb6f1601fe706b6b79868b1ae75ae
-      harness_sha: 7b9b88b5d6ca20d775695a02ef02b029b3eb4e49
+      harness_sha: 2701918f388f23148fa74bb9f18b28dc3814c339
 
   seal-distributions:
     name: Seal base candidate and qualified optional packages
