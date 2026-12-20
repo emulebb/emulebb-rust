@@ -14,7 +14,9 @@ use emulebb_settings::product::{NetworkHostnameLookupValues, is_public_ipv4_rang
 
 use crate::{Ed2kNetworkConfig, VpnGuardConfig, VpnGuardProbeStatus, VpnGuardStatus};
 
-/// Latest bound egress-probe outcomes (STUN UDP + HTTP TCP), mirroring eMuleBB's
+pub(crate) mod https_probe;
+
+/// Latest bound egress-probe outcomes (STUN UDP + HTTPS TCP), mirroring eMuleBB's
 /// dual `PublicIpProbe`. Populated by the guard monitor's active egress probe and
 /// consumed by [`status`] for the verdict + REST surface. Default = not yet probed.
 #[derive(Debug, Clone, Default)]
@@ -125,7 +127,6 @@ pub(crate) fn status(
         None
     };
     // The two pinned probe legs independently check the UDP and TCP exits.
-    // Plain HTTP alone is not adequate evidence to authorize P2P.
     let egress_block = blocking
         .then(|| egress_probe_block_reason(guard, report))
         .flatten();
@@ -173,7 +174,7 @@ pub(crate) fn egress_probe_block_reason(
     }
 
     let mut unavailable = Vec::new();
-    for (label, probe) in [("STUN", &report.stun), ("HTTP", &report.http)] {
+    for (label, probe) in [("STUN", &report.stun), ("HTTPS", &report.http)] {
         let Some(ip) = probe
             .public_ip
             .filter(|_| probe.attempted && probe.succeeded)
@@ -193,7 +194,7 @@ pub(crate) fn egress_probe_block_reason(
 
     (!unavailable.is_empty()).then(|| {
         format!(
-            "VPN Guard requires bound STUN and HTTP verification: {}",
+            "VPN Guard requires bound STUN and HTTPS verification: {}",
             unavailable.join("; ")
         )
     })
@@ -279,7 +280,7 @@ mod tests {
             http: probe(true, Some(Ipv4Addr::new(176, 10, 104, 10)), true),
         };
         assert!(egress_probe_block_reason(&guard, &ok).is_none());
-        // HTTP probe resolves an out-of-allowlist IP → a leak is reported.
+        // The HTTPS probe resolves an out-of-allowlist exit.
         let leak = EgressProbeReport {
             stun: probe(true, Some(allowed), true),
             http: probe(true, Some(leaked), true),
@@ -287,7 +288,7 @@ mod tests {
         assert!(
             egress_probe_block_reason(&guard, &leak)
                 .unwrap()
-                .contains("HTTP egress")
+                .contains("HTTPS egress")
         );
         let leak = EgressProbeReport {
             stun: probe(true, Some(leaked), true),
@@ -320,7 +321,7 @@ mod tests {
         assert!(
             egress_probe_block_reason(&guard, &stun_only)
                 .unwrap()
-                .contains("HTTP: not attempted")
+                .contains("HTTPS: not attempted")
         );
     }
 

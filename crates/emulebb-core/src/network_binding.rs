@@ -584,7 +584,7 @@ impl EmulebbCore {
         });
     }
 
-    /// Run the bound dual-plane egress probe (STUN UDP + HTTP TCP) and store the
+    /// Run the bound dual-plane egress probe (STUN UDP + HTTPS TCP) and store the
     /// result, mirroring eMuleBB's `PublicIpProbe` gate: both legs are source-bound
     /// and egress-pinned to the tunnel interface, so the observed public IP is the
     /// real P2P egress. Called by the VPN Guard monitor (startup + runtime). No-op
@@ -600,7 +600,7 @@ impl EmulebbCore {
         let timeout = std::time::Duration::from_secs(6);
         tracing::info!(
             bind_ip = %bind_ip,
-            "VPN Guard egress probe starting (STUN UDP and HTTP IPv4)"
+            "VPN Guard egress probe starting (STUN UDP and HTTPS IPv4)"
         );
         let (stun, http) = tokio::select! {
             biased;
@@ -608,7 +608,7 @@ impl EmulebbCore {
             probes = async {
                 tokio::join!(
                     emulebb_ed2k::public_ip_probe::stun_probe_bound(binding.clone(), dns.as_ref(), timeout),
-                    emulebb_ed2k::public_ip_probe::http_probe(&binding, dns.as_ref(), timeout),
+                    vpn_guard::https_probe::probe(&binding, dns.as_ref(), timeout, &cancel),
                 )
             } => probes,
         };
