@@ -752,13 +752,31 @@ impl Ed2kTransferRuntime {
                     None => None,
                 };
                 capacity_revision = self.local_mutations.capacity_revision();
-                self.load_serving_view_with_progress_unlocked(
-                    &hash_hex,
-                    token,
-                    include_request_progress,
-                )
-                .await
-                .context("failed to load local serving view")
+                let mut view = self
+                    .load_serving_view_with_progress_unlocked(
+                        &hash_hex,
+                        token,
+                        include_request_progress,
+                    )
+                    .await
+                    .context("failed to load local serving view")?;
+                if let ServingView::Resolved(Some(partial)) = &mut view
+                    && !partial.completed
+                    && !partial.verified_ranges.is_empty()
+                {
+                    let token = partial
+                        .job_token
+                        .context("missing partial download token")?;
+                    capacity_revision = self.local_mutations.capacity_revision();
+                    if !self.partial_allocation_available(token).await? {
+                        // WHY: a detached allocation still has verified checkpoints.
+                        // Hide those parts before status replies and cached reader
+                        // admission, retaining ownership and file-request progress.
+                        partial.verified_ranges.clear();
+                        partial.has_payload_authority = false;
+                    }
+                }
+                Ok::<_, anyhow::Error>(view)
             }
             .await;
             let error = match view {

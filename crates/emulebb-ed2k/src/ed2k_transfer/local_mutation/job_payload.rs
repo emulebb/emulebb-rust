@@ -1,7 +1,9 @@
 //! Retained physical validation for independent verified download payloads.
 use super::*;
 use crate::ed2k_transfer as transfer;
-use emulebb_metadata::{JobId, MetadataDownloadPayload, MetadataStore};
+use emulebb_metadata::{
+    DownloadJobStorage, JobId, JobToken, MetadataDownloadPayload, MetadataStore,
+};
 
 // Within the existing 2 MiB long-filesystem sublimit. Provider pages account
 // text twice and native paths at least four times; their live representation
@@ -10,10 +12,12 @@ const WORKSPACE: usize = 2 * 1024 * 1024;
 pub(in crate::ed2k_transfer) enum Request<'a> {
     Page(Option<JobId>, usize),
     Eligibility(&'a [[u8; 16]]),
+    PartialAllocation(JobToken),
 }
 enum OwnedRequest {
     Page(Option<JobId>, usize),
     Eligibility(Vec<[u8; 16]>),
+    PartialAllocation(JobToken),
 }
 #[derive(Debug)]
 pub(in crate::ed2k_transfer) struct PayloadPage {
@@ -24,6 +28,7 @@ pub(in crate::ed2k_transfer) struct PayloadPage {
 #[derive(Debug)]
 pub(in crate::ed2k_transfer) enum Output {
     Page(PayloadPage),
+    PartialAllocation(bool),
     Eligibility(
         Option<Vec<(bool, Option<emulebb_metadata::MetadataPartialOffer>)>>,
         CapacityLease,
@@ -87,6 +92,26 @@ fn probe(metadata: &MetadataStore, candidate: &MetadataDownloadPayload) -> Resul
     }
 }
 
+fn probe_partial_allocation(metadata: &MetadataStore, token: JobToken) -> Result<bool> {
+    let current_storage = || -> Result<Option<DownloadJobStorage>> {
+        Ok(metadata
+            .download_job(token.job_id)?
+            .filter(|job| {
+                job.token == token
+                    && job.removed_at_s.is_none()
+                    && job.finalized_at_s.is_none()
+                    && !job.internal_storage_retired
+            })
+            .and_then(|job| job.storage))
+    };
+    let Some(storage) = current_storage()? else {
+        return Ok(false);
+    };
+    // Logical removal and generation changes can race the native marker read.
+    Ok(super::job_storage::validate_storage(&storage).is_ok()
+        && current_storage()?.as_ref() == Some(&storage))
+}
+
 impl LocalMutationRegistry {
     pub(in crate::ed2k_transfer) fn submit_payload_read(
         &self,
@@ -100,6 +125,7 @@ impl LocalMutationRegistry {
             Request::Eligibility(hashes) => {
                 ensure!(hashes.len() <= 200, "invalid eligibility batch")
             }
+            Request::PartialAllocation(_) => {}
         }
         let mut state = self.state.lock().map_err(|_| LocalMutationError::Unknown)?;
         Self::reap(&mut state);
@@ -107,6 +133,7 @@ impl LocalMutationRegistry {
         let request = match request {
             Request::Page(after, limit) => OwnedRequest::Page(after, limit),
             Request::Eligibility(hashes) => OwnedRequest::Eligibility(hashes.to_vec()),
+            Request::PartialAllocation(token) => OwnedRequest::PartialAllocation(token),
         };
         let metadata = metadata.clone();
         let (send, receive) = oneshot::channel();
@@ -120,6 +147,9 @@ impl LocalMutationRegistry {
                     let _ = release.recv();
                 }
                 match request {
+                    OwnedRequest::PartialAllocation(token) => {
+                        probe_partial_allocation(&metadata, token).map(Output::PartialAllocation)
+                    }
                     OwnedRequest::Page(after, limit) => {
                         let page = metadata.download_payloads_after(after, limit)?;
                         let mut entries = Vec::with_capacity(page.entries.len());
@@ -173,6 +203,23 @@ impl LocalMutationRegistry {
     }
 }
 impl transfer::Ed2kTransferRuntime {
+    /// Probe one persisted allocation without a writer session. The serving
+    /// lookup releases its manifest guard before retrying a busy submission.
+    pub(in crate::ed2k_transfer) async fn partial_allocation_available(
+        &self,
+        token: JobToken,
+    ) -> Result<bool> {
+        let receipt = self
+            .local_mutations
+            .submit_payload_read(&self.metadata, Request::PartialAllocation(token))?;
+        let Output::PartialAllocation(available) =
+            receipt.await.map_err(|_| LocalMutationError::Unknown)??
+        else {
+            unreachable!()
+        };
+        Ok(available)
+    }
+
     pub(in crate::ed2k_transfer) async fn payload_catalog_page(
         &self,
         after: Option<JobId>,

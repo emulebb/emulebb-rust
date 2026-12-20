@@ -1251,6 +1251,28 @@ async fn unavailable_incomplete_allocation_preserves_durable_verified_progress()
     assert!(!original_manifest.verified_ranges.is_empty());
 
     let allocation = original_job.storage.as_ref().unwrap();
+    let (offered, cached) = runtime
+        .admit_upload_reader(&file_hash, None)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(offered.encode_part_status_body(), [2, 0, 1]);
+    // Losing the marker must also reject the next request on an open reader.
+    let marker = super::metadata::transfer_directory_authority_marker_path(
+        &allocation.path,
+        allocation.marker_id,
+    );
+    let hidden_marker = marker.with_extension("hidden");
+    fs::rename(&marker, &hidden_marker).unwrap();
+    assert!(
+        runtime
+            .admit_upload_reader(&file_hash, Some(cached))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    fs::rename(hidden_marker, marker).unwrap();
+
     let parked = allocation.path.with_extension("unavailable");
     runtime.invalidate_payload_handle(job.token);
     fs::rename(&allocation.path, &parked).unwrap();
@@ -1272,6 +1294,23 @@ async fn unavailable_incomplete_allocation_preserves_durable_verified_progress()
             fs::copy(&marker, allocation.path.join(marker.file_name().unwrap())).unwrap();
             fs::write(allocation.path.join(PAYLOAD_FILE_NAME), &first_piece).unwrap();
         }
+        let entry = runtime.local_entry(&file_hash).await.unwrap().unwrap();
+        assert!(!entry.is_servable());
+        assert!(entry.verified_ranges.is_empty());
+        assert_eq!(entry.encode_part_status_body(), [2, 0, 0]);
+        let request = runtime
+            .local_file_request_entry(&file_hash)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(request.encode_part_status_body(), [2, 0, 0]);
+        assert!(
+            runtime
+                .local_servable_entry(&file_hash)
+                .await
+                .unwrap()
+                .is_none()
+        );
         assert!(
             runtime
                 .read_verified_range(&file_hash, 0, ED2K_EMBLOCK_SIZE)
@@ -1298,6 +1337,13 @@ async fn unavailable_incomplete_allocation_preserves_durable_verified_progress()
     let foreign = allocation.path.with_extension("foreign");
     fs::rename(&allocation.path, &foreign).unwrap();
     fs::rename(parked, &allocation.path).unwrap();
+    let restored = runtime
+        .local_servable_entry(&file_hash)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(restored.encode_part_status_body(), [2, 0, 1]);
+    assert_eq!(restored.verified_ranges, offered.verified_ranges);
     assert_eq!(
         runtime
             .read_verified_range(&file_hash, 0, ED2K_EMBLOCK_SIZE)
