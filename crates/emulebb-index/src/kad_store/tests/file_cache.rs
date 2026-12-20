@@ -199,3 +199,169 @@ fn file_cache_lookup_work_with_unrelated_targets() {
         );
     }
 }
+
+#[test]
+fn file_cache_publication_and_lookup_at_default_capacity() {
+    use std::sync::{Mutex, mpsc::sync_channel};
+
+    const SLOTS: usize = 32;
+    let config = KadLocalStoreConfig {
+        enabled: true,
+        source_ttl: Duration::from_secs(60),
+        notes_ttl: Duration::from_secs(60),
+        ..Default::default()
+    };
+    let mut store = KadLocalStore::new(config);
+    let target = numbered_node_id(0);
+    // Keep the cold fixtures tag-free. One row per family expires at 61,
+    // then the remaining unrelated rows expire together at 62.
+    let source = KadSourcePublishSnapshot {
+        tags: Vec::new(),
+        ..source_snapshot(2, target, 1, 1)
+    };
+    let note = KadNotePublishSnapshot {
+        tags: Vec::new(),
+        ..note_snapshot(2, target, 1, 1, "note")
+    };
+    let observed = |i| if i == 1 { ts(1) } else { ts(2) };
+    store.merge_publish_snapshot(
+        KadPublishCacheSnapshot {
+            source_publishes: (1..=config.source_capacity - SLOTS)
+                .map(|i| KadSourcePublishSnapshot {
+                    observed_at: observed(i),
+                    target: numbered_node_id(i),
+                    ..source.clone()
+                })
+                .collect(),
+            note_publishes: (1..=config.notes_capacity - SLOTS)
+                .map(|i| KadNotePublishSnapshot {
+                    observed_at: observed(i),
+                    target: numbered_node_id(i),
+                    ..note.clone()
+                })
+                .collect(),
+            ..Default::default()
+        },
+        ts(10),
+    );
+    assert!(!store.take_publish_cache_reconciliation_request());
+
+    let publish = |store: &mut KadLocalStore, index, now| {
+        let id = numbered_node_id(index);
+        let ip = numbered_ipv4(index);
+        let source =
+            store.record_source_publish(target, id, ip, 5001, &source_publish_tags(4001), now);
+        let note = store.record_notes_publish(target, id, ip, &[Tag::filesize(900)], now);
+        (source.unwrap(), note.unwrap())
+    };
+    let lookup = |store: &mut KadLocalStore, count, now| {
+        let started = Instant::now();
+        let source = store
+            .source_search_response(
+                target,
+                &SearchSourceReq {
+                    target,
+                    start_position: 0,
+                    size: 456,
+                },
+                SLOTS + 2,
+                now,
+            )
+            .unwrap();
+        let note = store
+            .notes_search_response(
+                target,
+                &SearchNotesReq { target, size: 900 },
+                SLOTS + 2,
+                now,
+            )
+            .unwrap();
+        let elapsed = started.elapsed();
+        for response in [source, note] {
+            assert!(
+                response
+                    .results
+                    .iter()
+                    .map(|result| result.entry_id)
+                    .eq((1..=count)
+                        .rev()
+                        .map(|i| source_entry_id(numbered_node_id(i))))
+            );
+        }
+        elapsed
+    };
+    let load = |count: usize| {
+        let percent = |limit: usize| {
+            if count == 0 {
+                1
+            } else {
+                (count * 100 / limit) as u8
+            }
+        };
+        (
+            percent(config.source_per_file_capacity),
+            percent(config.notes_per_file_capacity),
+        )
+    };
+
+    // Hand off at the cache lock between publications so every run samples
+    // exactly the same occupancies. Keep coordination out of the timings.
+    let shared = Mutex::new(store);
+    let (publish_time, lookup_time) = std::thread::scope(|scope| {
+        let (published, ready) = sync_channel(0);
+        let (searched, resume) = sync_channel(0);
+        let cache = &shared;
+        let writer = scope.spawn(move || {
+            let mut elapsed = Duration::ZERO;
+            for i in 1..=SLOTS {
+                let mut store = cache.lock().unwrap();
+                let started = Instant::now();
+                let reply = publish(&mut store, i, ts(10));
+                elapsed += started.elapsed();
+                assert_eq!(reply, load(i - 1));
+                drop(store);
+                published.send(i).unwrap();
+                resume.recv().unwrap();
+            }
+            elapsed
+        });
+        let mut elapsed = Duration::ZERO;
+        for count in ready {
+            elapsed += lookup(&mut shared.lock().unwrap(), count, ts(10));
+            searched.send(()).unwrap();
+        }
+        (writer.join().unwrap(), elapsed)
+    });
+    let mut store = shared.into_inner().unwrap();
+    let full = |store: &KadLocalStore| {
+        assert_eq!(store.source_entry_count(), config.source_capacity);
+        assert_eq!(store.notes_entry_count(), config.notes_capacity);
+    };
+    full(&store);
+    assert_eq!(publish(&mut store, SLOTS + 1, ts(60)), (100, 100));
+    assert_eq!(publish(&mut store, 1, ts(60)), load(SLOTS));
+    lookup(&mut store, SLOTS, ts(60));
+    let started = Instant::now();
+    assert_eq!(publish(&mut store, SLOTS + 1, ts(61)), load(SLOTS));
+    let refill_time = started.elapsed();
+    full(&store);
+    lookup(&mut store, SLOTS + 1, ts(61));
+    assert!(!store.take_publish_cache_reconciliation_request());
+    // Each family journaled the initial inserts, one refresh, one expiry and
+    // one refill. The rejected publication must have left no delta.
+    let changes: usize = std::iter::from_fn(|| store.take_publish_cache_delta())
+        .map(|batch| batch.len())
+        .sum();
+    assert_eq!(changes, 2 * (SLOTS + 3));
+
+    let burst_time = lookup(&mut store, SLOTS + 1, ts(62));
+    assert_eq!(store.source_entry_count(), SLOTS + 1);
+    assert_eq!(store.notes_entry_count(), SLOTS + 1);
+    assert!(store.take_publish_cache_reconciliation_request());
+    eprintln!(
+        "capacity source={} notes={}, {SLOTS} accepted pairs in {publish_time:?}, {SLOTS} paired lookups in {lookup_time:?}, one expiry and refill per family in {refill_time:?}, paired lookup expiring {} unrelated rows in {burst_time:?}",
+        config.source_capacity,
+        config.notes_capacity,
+        config.source_capacity + config.notes_capacity - 2 * (SLOTS + 1)
+    );
+}
