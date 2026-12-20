@@ -360,8 +360,7 @@ impl RpcManager {
                             }
                         }
 
-                        // Admission succeeded. Only now may the packet teach peer
-                        // metadata or consume correlation state.
+                        // Admission succeeded. Correlation may now be consumed.
                         let pending_reply = pending_correlation.and_then(|correlation| {
                             inner
                                 .pending
@@ -374,20 +373,6 @@ impl RpcManager {
                         if response_target.is_some() && pending_reply.is_none() {
                             continue;
                         }
-                        // HELLO identity and keys are published by the routing owner
-                        // after it accepts this packet's proposed contact update.
-                        let is_hello = matches!(
-                            packet,
-                            KadPacket::HelloReq(_)
-                                | KadPacket::HelloRes(_)
-                                | KadPacket::HelloResAck(_)
-                        );
-                        if !is_hello && let Some(peer_id) = inbound.peer_id {
-                            inner.obfuscation.register_peer_identity(from, peer_id);
-                        }
-                        if !is_hello && let Some(kad_version) = inbound.kad_version {
-                            inner.obfuscation.register_peer_version(from, kad_version);
-                        }
                         if should_learn_sender_verify_key(response_opcode)
                             && let Some(sender_verify_key) = sender_verify_key
                         {
@@ -398,6 +383,9 @@ impl RpcManager {
                             );
                         }
 
+                        // WHY: an admitted search result still carries only
+                        // payload metadata. The routing owner publishes contact
+                        // identity and version after accepting a contact update.
                         debug!(
                             "kad recv opcode={} from={} obfuscated={} receiver_key_valid={} sender_verify_key={} bucket={} peer_id={} peer_version={}",
                             opcode_name(response_opcode),

@@ -44,7 +44,11 @@ pub(crate) fn path_is_excluded(conn: &Connection, path: &Path) -> Result<bool> {
         // cannot be ruled out. Do not admit it to the shared catalog.
         Err(_) => return Ok(true),
     };
-    let native = NativePath::from(normalized.as_path());
+    normalized_path_is_excluded(conn, &normalized)
+}
+
+fn normalized_path_is_excluded(conn: &Connection, normalized: &Path) -> Result<bool> {
+    let native = NativePath::from(normalized);
     Ok(conn
         .prepare_cached(
             "SELECT 1 FROM download_delivery_exclusions WHERE platform = ?1 AND native_path = ?2",
@@ -288,8 +292,23 @@ impl MetadataStore {
 
     /// Return whether a path is barred from local sharing.
     pub fn delivery_output_is_excluded(&self, path: &Path) -> Result<bool> {
+        self.delivery_output_is_excluded_with(|| exclusion_path(path))
+    }
+
+    fn delivery_output_is_excluded_with(
+        &self,
+        resolve: impl FnOnce() -> Result<PathBuf>,
+    ) -> Result<bool> {
+        if !self.delivery_output_exclusions_present()? {
+            return Ok(false);
+        }
+        // WHY: A slow parent lookup must not stall metadata writes. Fail closed
+        // on unresolved aliases and check the current reservation after I/O.
+        let Ok(normalized) = resolve() else {
+            return Ok(true);
+        };
         let conn = self.connection()?;
-        is_excluded(&conn, path)
+        normalized_path_is_excluded(&conn, &normalized)
     }
 
     /// Scan planning hint. Publication still checks the current reservations.
@@ -987,6 +1006,35 @@ mod tests {
         );
         drop(store);
         std::fs::remove_dir(root).unwrap();
+    }
+
+    #[test]
+    fn exclusion_read_allows_writes_during_resolution_and_observes_release() -> Result<()> {
+        let store = MetadataStore::in_memory()?;
+        assert!(!store.delivery_output_is_excluded_with(|| panic!("unexpected resolution"))?);
+
+        let root = std::env::temp_dir().join(format!("emulebb-exclusion-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&root)?;
+        let path = root.join("target.bin");
+        let id = Uuid::new_v4();
+        let token = prepared_job(&store, &path, id);
+        assert!(store.reserve_fixture_delivery_output(token, &path, id)?);
+        assert!(store.delivery_output_is_excluded(&path)?);
+        assert!(!store.delivery_output_is_excluded(&root.join("other.bin"))?);
+        assert!(store.delivery_output_is_excluded(&root.join("missing").join("target.bin"))?);
+
+        let reservation = store
+            .delivery_output_reservation(token.job_id, id)?
+            .unwrap();
+        let attempt = store.download_job_delivery_attempt(token.job_id)?.unwrap();
+        let excluded = store.delivery_output_is_excluded_with(|| {
+            assert!(store.try_connection()?.is_some());
+            assert!(store.release_delivery_output(token, &reservation, &attempt)?);
+            exclusion_path(&path)
+        })?;
+        assert!(!excluded);
+        std::fs::remove_dir(root)?;
+        Ok(())
     }
 
     #[test]

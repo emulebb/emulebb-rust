@@ -14,6 +14,7 @@ use crate::networking::EgressRoute;
 const FIXTURE_TIMEOUT: Duration = Duration::from_secs(3);
 const HOST: &str = "resolver-fixture.emulebb.org.";
 const ANSWER: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 25);
+const ALTERNATE: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 26);
 
 fn binding() -> EgressBinding {
     EgressBinding::new(Ipv4Addr::LOCALHOST, EgressRoute::StrictInterface)
@@ -29,11 +30,13 @@ fn answer(request: &[u8], truncated: bool) -> Vec<u8> {
     response.metadata.truncation = truncated;
     response.add_query(query.clone());
     if !truncated {
-        response.add_answer(Record::from_rdata(
-            query.name().clone(),
-            30,
-            RData::A(A(ANSWER)),
-        ));
+        for address in [ANSWER, ALTERNATE] {
+            response.add_answer(Record::from_rdata(
+                query.name().clone(),
+                30,
+                RData::A(A(address)),
+            ));
+        }
     }
     response.to_vec().unwrap()
 }
@@ -96,7 +99,10 @@ async fn uses_the_explicit_server_for_udp_and_truncated_tcp_retry() {
     let lookup = async {
         assert_eq!(
             resolver.resolve(HOST, 4661).await.unwrap(),
-            [SocketAddrV4::new(ANSWER, 4661)]
+            [
+                SocketAddrV4::new(ANSWER, 4661),
+                SocketAddrV4::new(ALTERNATE, 4661)
+            ]
         );
         cancel.cancel();
         assert_eq!(
@@ -180,4 +186,11 @@ async fn strict_routes_reject_system_dns_and_mismatched_resolver_handles() {
             .unwrap(),
         SocketAddrV4::new(Ipv4Addr::LOCALHOST, 4661)
     );
+}
+
+#[test]
+fn ordered_endpoints_limit_distinct_answers_without_reordering() {
+    let endpoint = |last| SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, last), 4662);
+    let answers = [5, 5, 2, 3, 2, 4, 1].into_iter().map(endpoint);
+    assert_eq!(ordered_endpoints(answers), [5, 2, 3, 4].map(endpoint));
 }

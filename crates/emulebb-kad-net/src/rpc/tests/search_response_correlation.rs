@@ -1,5 +1,7 @@
 use super::*;
-use emulebb_kad_proto::{KadPacket, NodeId, SearchRes, constants::opcode};
+use emulebb_kad_proto::{
+    Ed2kHash, KadPacket, NodeId, SearchRes, SearchResultEntry, Tag, constants::opcode,
+};
 
 fn search_response(target: NodeId) -> KadPacket {
     KadPacket::SearchRes(SearchRes {
@@ -83,10 +85,7 @@ async fn unsolicited_flood_does_not_consume_registered_response_budget() {
         .inner
         .obfuscation
         .inspect_outbound(endpoint, opcode::PING);
-    assert_eq!(
-        accepted_state.peer_node_id,
-        Some(NodeId::from_bytes([0x44; 16]))
-    );
+    assert_eq!(accepted_state.peer_node_id, None);
 
     let search_res_bucket = rpc
         .observability()
@@ -96,6 +95,48 @@ async fn unsolicited_flood_does_not_consume_registered_response_budget() {
         .expect("legitimate response charged the retained tracker");
     assert_eq!(search_res_bucket.accepted_requests, 1);
     assert_eq!(search_res_bucket.tracker_drops, 0);
+}
+
+#[tokio::test]
+async fn correlated_search_result_preserves_established_contact_metadata() {
+    let transport = MockTransport::new(make_local_addr());
+    let injector = transport.injector();
+    let rpc = make_rpc_with_transport(transport);
+    let mut subscriber = rpc.subscribe();
+    let endpoint = make_peer_addr();
+    let contact_id = NodeId::from_bytes([0x44; 16]);
+    rpc.register_peer_identity(endpoint, contact_id);
+    rpc.register_peer_version(endpoint, 8);
+    let target = NodeId::from_bytes([0x55; 16]);
+    let _registration = rpc.register_search_response(target, endpoint);
+    let _handle = rpc.start();
+    let response = SearchRes {
+        sender_id: NodeId::from_bytes([0x66; 16]),
+        target,
+        results: vec![SearchResultEntry {
+            entry_id: Ed2kHash::from_bytes([0x77; 16]),
+            tags: vec![Tag::filename("sample.bin"), Tag::filesize(4096)],
+        }],
+    };
+    let bytes = KadPacket::SearchRes(response).encode().unwrap();
+    // The codec chooses a concrete wire width for a compact integer tag.
+    let KadPacket::SearchRes(on_wire) = KadPacket::decode(&bytes).unwrap() else {
+        panic!("encoded search result must decode as a search reply");
+    };
+    injector.send((bytes, endpoint)).await.unwrap();
+
+    let received = tokio::time::timeout(Duration::from_secs(1), subscriber.recv())
+        .await
+        .expect("registered response broadcast")
+        .expect("broadcast remains open");
+    assert_eq!(received.from, endpoint);
+    assert!(matches!(received.packet, KadPacket::SearchRes(result) if result == on_wire));
+    let contact = rpc
+        .inner
+        .obfuscation
+        .inspect_outbound(endpoint, opcode::PING);
+    assert_eq!(contact.peer_node_id, Some(contact_id));
+    assert_eq!(contact.peer_kad_version, Some(8));
 }
 
 #[tokio::test]

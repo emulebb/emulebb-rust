@@ -92,6 +92,23 @@ const ED2K_PUBLIC_IP_PROBE_UNKNOWN_SECS: u64 = 120;
 /// rotates), so the fallback can refill it.
 const ED2K_PUBLIC_IP_PROBE_KNOWN_SECS: u64 = 20 * 60;
 
+fn reuse_guard_stun(
+    state: &crate::vpn_guard::EgressProbeState,
+    binding: &emulebb_ed2k::networking::EgressBinding,
+    writer: &RuntimeReachabilityWriter,
+) -> Option<tokio::time::Instant> {
+    let (ip, observed_at) = state.verified_stun_for(binding)?;
+    // WHY: Reusing a recent reply must not postpone refresh or extend expiry.
+    // A stale, absent or unusable round keeps the independent fallback probe.
+    let refresh_at = observed_at + Duration::from_secs(ED2K_PUBLIC_IP_PROBE_KNOWN_SECS);
+    if tokio::time::Instant::now() >= refresh_at
+        || writer.set_fallback_public_ip_at(ip, observed_at) == ReachabilityUpdate::RejectedStale
+    {
+        return None;
+    }
+    Some(refresh_at)
+}
+
 async fn wait_for_stun_refresh(success: bool) {
     let secs = if success {
         ED2K_PUBLIC_IP_PROBE_KNOWN_SECS
@@ -122,6 +139,11 @@ pub(crate) async fn run_ed2k_public_ip_probe(
 ) {
     let mut stun = StunPublicIpProbe::default();
     while !shutdown.load(Ordering::Relaxed) {
+        let refresh_at = reuse_guard_stun(&bindings.borrow(), &binding, &public_ip_writer);
+        if let Some(refresh_at) = refresh_at {
+            tokio::time::sleep_until(refresh_at).await;
+            continue;
+        }
         let dns = bindings.borrow().binding.dns_for(&binding);
         let probe = stun.probe(binding.clone(), dns.as_ref()).await;
         if let Ok(ip) = probe.as_ref()
@@ -506,6 +528,69 @@ mod tests {
         nat::{NatPortPublisher, ReachabilityStrategy},
         reachability::NatPortGrant,
     };
+
+    #[tokio::test(start_paused = true)]
+    async fn stun_reuse_requires_current_binding_both_legs_and_original_refresh_deadline() {
+        use crate::{
+            VpnGuardConfig, network_binding::CurrentP2pBinding, vpn_guard::EgressProbeState,
+        };
+        use emulebb_ed2k::{
+            networking::{EgressBinding, EgressRoute},
+            public_ip_probe::BoundProbeResult,
+            reachability::ReachabilityRuntimeAuthority,
+        };
+        use emulebb_settings::product::VpnMode;
+        use tokio::time::{Instant, advance};
+
+        let root = crate::unique_runtime_dir("stun-reuse");
+        let mut network = crate::tests::test_network_config_with_store(
+            &root,
+            Default::default(),
+            Default::default(),
+        );
+        network.vpn_guard = VpnGuardConfig {
+            mode: VpnMode::Block,
+            allowed_public_ip_cidrs: vec!["8.8.8.0/24".parse().unwrap()],
+        };
+        network.vpn_interface_bound_runtime = Some(Arc::new(AtomicBool::new(true)));
+        let binding = EgressBinding::new(network.bind_ip, network.egress_route.clone());
+        let mut state = EgressProbeState::default();
+        state.binding = CurrentP2pBinding::Admitted(Arc::new(network));
+        let authority = ReachabilityRuntimeAuthority::new();
+        let lease = authority.begin_runtime();
+        let writer = lease.writer();
+        let at = Instant::now();
+        let leg = |ip| BoundProbeResult {
+            attempted: true,
+            succeeded: true,
+            public_ip: Some(ip),
+            observed_at: Some(at),
+            ..Default::default()
+        };
+        let udp = Ipv4Addr::new(8, 8, 8, 8);
+        state.report.stun = leg(udp);
+        assert_eq!(reuse_guard_stun(&state, &binding, &writer), None);
+        state.report.http = leg(Ipv4Addr::new(1, 1, 1, 1));
+        assert_eq!(reuse_guard_stun(&state, &binding, &writer), None);
+        state.report.http = leg(Ipv4Addr::new(8, 8, 8, 9));
+        for other in [
+            EgressBinding::new(binding.address, EgressRoute::DirectSystemRoute),
+            EgressBinding::new(Ipv4Addr::LOCALHOST, binding.route.clone()),
+        ] {
+            assert_eq!(reuse_guard_stun(&state, &other, &writer), None);
+        }
+        assert_eq!(authority.reader().get(), None);
+        advance(Duration::from_secs(30)).await;
+        let due = at + Duration::from_secs(20 * 60);
+        assert_eq!(reuse_guard_stun(&state, &binding, &writer), Some(due));
+        assert_eq!(authority.reader().get(), Some(udp));
+        assert!(!authority.reader().udp_port_is_peer_confirmed());
+        advance(due - Instant::now()).await;
+        assert_eq!(reuse_guard_stun(&state, &binding, &writer), None);
+        assert_eq!(authority.reader().get(), Some(udp));
+        state.invalidate();
+        assert!(state.verified_stun_for(&binding).is_none());
+    }
 
     #[tokio::test(start_paused = true)]
     async fn stun_refresh_waits_twenty_minutes_on_success_and_two_on_failure() {

@@ -2,7 +2,7 @@ use std::{collections::VecDeque, sync::Arc};
 
 use emulebb_metadata::MetadataKadPublishChange;
 
-const MAX_PENDING_ROWS: usize = 512;
+pub(super) const MAX_PENDING_ROWS: usize = 512;
 const MAX_PENDING_BYTES: usize = 1024 * 1024;
 pub(super) const MAX_BATCH_ROWS: usize = 64;
 pub(super) const MAX_BATCH_BYTES: usize = 256 * 1024;

@@ -21,7 +21,9 @@ use crate::reachability::{ReachabilityUpdate, RuntimeReachabilityWriter, ServerR
 
 use super::obfuscation::{ServerTransportMode, eligible_for_obfuscated_pass};
 use super::server_description_poll::poll_server_descriptions;
-use super::server_entry::{ConfiguredServerEntry, ResolvedServerEntry};
+use super::server_entry::{
+    ConfiguredServerEntry, ResolvedServerEntry, TcpServerCandidates, resolve_tcp_server_candidates,
+};
 use super::server_events::Ed2kServerListEvent;
 use super::types::{
     Ed2kServerConnectPlan, Ed2kServerState, ServerSessionActivation, ServerSessionActivator,
@@ -29,8 +31,8 @@ use super::types::{
 };
 use super::{
     Ed2kServerFailure, Ed2kServerLoopOptions, Ed2kServerSearchInbox, clear_server_connection_state,
-    configured_server_entries, dump_ed2k_server_loop_meta, resolve_server_entry,
-    run_one_server_session, session_driver::ServerSessionExit,
+    configured_server_entries, dump_ed2k_server_loop_meta, run_one_server_session,
+    session_driver::ServerSessionExit,
 };
 
 const ESTABLISHED_SESSION_RECONNECT_DELAY: Duration = Duration::from_secs(3);
@@ -210,7 +212,7 @@ async fn run_server_loop(options: Ed2kServerLoopOptions, udp_status_interval: Du
                 &reconnect_signal,
                 &reachability_writer,
                 |configured| async move {
-                    let result = resolve_server_entry(&configured, bind_ip, config).await;
+                    let result = resolve_tcp_server_candidates(&configured, bind_ip, config).await;
                     (configured, result)
                 },
             )
@@ -273,7 +275,7 @@ async fn run_server_loop(options: Ed2kServerLoopOptions, udp_status_interval: Du
             let mut retry_delay = failed_attempt_reconnect_delay;
             let mut retry_reason = "connect_or_session_end";
             let resolve_result = tokio::select! {
-                result = resolve_server_entry(&configured_server, bind_ip, plan.config()) => Some(result),
+                result = resolve_tcp_server_candidates(&configured_server, bind_ip, plan.config()) => Some(result),
                 changed = server_connect_plan.changed() => {
                     if changed.is_err() {
                         break 'server_loop;
@@ -288,9 +290,10 @@ async fn run_server_loop(options: Ed2kServerLoopOptions, udp_status_interval: Du
                 continue 'server_loop;
             };
             match resolve_result {
-                Ok(server) => {
+                Ok(candidates) => {
+                    let server = &candidates.primary;
                     let outcome = run_controlled_server_session(
-                        &server,
+                        &candidates,
                         &configured_server,
                         &session_context,
                         &search_inbox,
@@ -579,7 +582,7 @@ enum ControlledServerSessionOutcome {
 }
 
 async fn run_controlled_server_session(
-    server: &ResolvedServerEntry,
+    candidates: &TcpServerCandidates,
     configured_server: &ConfiguredServerEntry,
     context: &ServerSessionContext,
     search_inbox: &Arc<Mutex<Ed2kServerSearchInbox>>,
@@ -598,7 +601,7 @@ async fn run_controlled_server_session(
     let session_cancel = CancellationToken::new();
     session_context.session_cancel = session_cancel.clone();
     let session = run_one_server_session(
-        server,
+        candidates,
         &session_context,
         search_inbox,
         &reachability_writer,
@@ -693,7 +696,7 @@ async fn run_parallel_server_cycle<Fut>(
     resolve: impl Fn(ConfiguredServerEntry) -> Fut,
 ) -> ParallelServerCycleOutcome
 where
-    Fut: Future<Output = (ConfiguredServerEntry, anyhow::Result<ResolvedServerEntry>)>,
+    Fut: Future<Output = (ConfiguredServerEntry, anyhow::Result<TcpServerCandidates>)>,
 {
     let public_state = &context.state;
     {
@@ -913,7 +916,7 @@ where
         };
         resolving.set(None);
         match result {
-            Ok(server) => {
+            Ok(candidates) => {
                 let Some(reachability) = runtime_reachability.begin_server_session() else {
                     return retire_parallel_cycle(
                         &mut active,
@@ -930,11 +933,11 @@ where
                 attempt_context.activation = activation;
                 let cancel = CancellationToken::new();
                 attempt_context.session_cancel = cancel.clone();
-                let attempt_server = server.clone();
+                let server = candidates.primary.clone();
                 let attempt_inbox = Arc::clone(search_inbox);
                 let task = AbortOnDropTask::new(tokio::spawn(async move {
                     run_one_server_session(
-                        &attempt_server,
+                        &candidates,
                         &attempt_context,
                         &attempt_inbox,
                         &reachability_writer,
@@ -2191,7 +2194,7 @@ mod tests {
                         lookup_started.notify_one();
                         std::future::pending::<()>().await;
                     }
-                    let result = resolve_server_entry(&configured, bind_ip, config).await;
+                    let result = resolve_tcp_server_candidates(&configured, bind_ip, config).await;
                     (configured, result)
                 }
             },

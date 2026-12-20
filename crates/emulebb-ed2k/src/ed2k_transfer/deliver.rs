@@ -44,7 +44,8 @@ use emulebb_kad_proto::Ed2kHash;
 use emulebb_metadata::NativePath;
 use emulebb_metadata::{
     DownloadDeliveryDestination, DownloadDeliveryDestinationChanged, JobId, JobToken,
-    MetadataTransferDeliveryAttempt, MetadataTransferDeliveryAttemptPhase, NativeFileFingerprint,
+    MetadataStore, MetadataTransferDeliveryAttempt, MetadataTransferDeliveryAttemptPhase,
+    NativeFileFingerprint,
 };
 use md4::{Digest, Md4};
 use uuid::Uuid;
@@ -475,19 +476,23 @@ impl Ed2kTransferRuntime {
             {
                 continue;
             }
+            let metadata = self.metadata.clone();
+            let candidate = target_path.clone();
+            let candidate_dir = dest_dir.to_owned();
+            // WHY: Resolving a reservation can block on the destination filesystem.
+            // The bounded owner retains the lifecycle guard if the waiter is cancelled.
+            // Admission failures stay retryable, while probe failures carry the destination.
             if self
-                .metadata
-                .delivery_output_is_excluded(&target_path)
+                .run_delivery_io(guard, move || {
+                    Ok(delivery_target_excluded(
+                        &metadata,
+                        &candidate,
+                        &candidate_dir,
+                    ))
+                })
+                .await?
                 .map_err(preflight_error)?
             {
-                std::fs::canonicalize(dest_dir)
-                    .with_context(|| {
-                        format!(
-                            "failed to resolve delivery directory {}",
-                            dest_dir.display()
-                        )
-                    })
-                    .map_err(preflight_error)?;
                 continue;
             }
 
@@ -1824,6 +1829,25 @@ async fn delivery_target_occupied(path: &Path) -> Result<bool> {
         Err(error) => Err(error)
             .with_context(|| format!("could not inspect delivery target {}", path.display())),
     }
+}
+
+fn delivery_target_excluded(
+    metadata: &MetadataStore,
+    path: &Path,
+    dest_dir: &Path,
+) -> Result<bool> {
+    if !metadata.delivery_output_is_excluded(path)? {
+        return Ok(false);
+    }
+    // An unresolved parent is treated as excluded. Surface that failure instead
+    // of trying every numbered suffix in the same unresolvable directory.
+    std::fs::canonicalize(dest_dir).with_context(|| {
+        format!(
+            "failed to resolve delivery directory {}",
+            dest_dir.display()
+        )
+    })?;
+    Ok(true)
 }
 
 #[cfg(test)]

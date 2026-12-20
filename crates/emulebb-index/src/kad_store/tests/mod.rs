@@ -1,3 +1,4 @@
+mod file_cache;
 mod helpers;
 
 use super::{

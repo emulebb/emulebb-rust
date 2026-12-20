@@ -67,7 +67,7 @@ pub async fn fetch_bound_discovery_bytes(
         let mut url = parse_discovery_url(url, policy)?;
         let mut redirects_remaining = MAX_REDIRECTS;
         loop {
-            match fetch_hop(&url, binding, dns, policy, max_bytes).await? {
+            match fetch_hop(&url, binding, dns, policy, max_bytes, tls_config).await? {
                 Hop::Document(body) => return Ok(body),
                 Hop::Redirect(next) => {
                     ensure!(
@@ -95,6 +95,7 @@ async fn fetch_hop(
     dns: Option<&BoundDnsHandle>,
     policy: DiscoveryUrlPolicy,
     max_bytes: usize,
+    tls_config: impl FnOnce() -> Result<Arc<ClientConfig>>,
 ) -> Result<Hop> {
     ensure!(
         url.username().is_empty() && url.password().is_none(),

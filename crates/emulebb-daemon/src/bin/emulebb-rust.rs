@@ -150,8 +150,12 @@ async fn main() -> Result<()> {
     } else {
         tracing::info!("daemon shutdown completed");
     }
+    #[cfg(feature = "packet-diagnostics")]
+    let diagnostics = tokio::task::spawn_blocking(emulebb_diagnostics::shutdown_writer).await;
     logging_guard.shutdown().await;
     drop(profile_lease);
+    #[cfg(feature = "packet-diagnostics")]
+    diagnostics.context("packet diagnostic writer shutdown task failed")??;
     result
 }
 

@@ -30,7 +30,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use parking_lot::RwLock;
 use tokio::time::Instant;
 
-// The normal refresh runs every ten minutes. Allow time for transient failures
+// The normal refresh runs every twenty minutes. Allow time for transient failures
 // while bounding how long a previous route can supply the fallback address.
 const STUN_PUBLIC_IP_TTL: Duration = Duration::from_secs(30 * 60);
 
@@ -365,16 +365,32 @@ impl RuntimeReachabilityWriter {
     /// same still-current address extends its lifetime without changing its
     /// value for callers that react only to address changes.
     pub fn set_fallback_public_ip(&self, ip: Ipv4Addr) -> ReachabilityUpdate {
+        self.set_fallback_public_ip_at(ip, Instant::now())
+    }
+
+    /// Adopt a bound STUN observation without extending its lifetime on reuse.
+    pub fn set_fallback_public_ip_at(
+        &self,
+        ip: Ipv4Addr,
+        observed_at: Instant,
+    ) -> ReachabilityUpdate {
         let mut state = self.inner.write();
         if state.active_runtime_generation != Some(self.runtime_generation) {
             return ReachabilityUpdate::RejectedStale;
         }
         let now = Instant::now();
         let previous = state.snapshot.fallback_public_ip;
+        let Some(age) = now.checked_duration_since(observed_at) else {
+            return ReachabilityUpdate::RejectedStale;
+        };
+        let expires_at = observed_at + STUN_PUBLIC_IP_TTL;
+        if now >= expires_at || previous.is_some_and(|prior| prior.expires_at > expires_at) {
+            return ReachabilityUpdate::RejectedStale;
+        }
         state.snapshot.fallback_public_ip = Some(StunPublicIpObservation {
             address: ip,
-            observed_at_unix_secs: observed_at_unix_secs(),
-            expires_at: now + STUN_PUBLIC_IP_TTL,
+            observed_at_unix_secs: observed_at_unix_secs(age),
+            expires_at,
         });
         let same_current_address = previous
             .is_some_and(|observation| observation.address == ip && now < observation.expires_at);
@@ -475,7 +491,7 @@ impl ServerReachabilityWriter {
             {
                 snapshot.server_public_ip = Some(ServerPublicIpObservation {
                     address: ip,
-                    observed_at_unix_secs: observed_at_unix_secs(),
+                    observed_at_unix_secs: observed_at_unix_secs(Duration::ZERO),
                 });
             }
         })
@@ -498,8 +514,9 @@ impl ServerReachabilityWriter {
     }
 }
 
-fn observed_at_unix_secs() -> Option<u64> {
+fn observed_at_unix_secs(age: Duration) -> Option<u64> {
     SystemTime::now()
+        .checked_sub(age)?
         .duration_since(UNIX_EPOCH)
         .ok()
         .map(|elapsed| elapsed.as_secs())
@@ -550,6 +567,46 @@ mod tests {
         assert!(!r.is_known());
         assert_eq!(r.get(), None);
         assert_eq!(r.octets(), [0, 0, 0, 0]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn reused_stun_observation_preserves_age_and_runtime_ownership() {
+        let (authority, reader) = reachability_fixture();
+        let (mut lease, writer) = runtime_writer(&authority);
+        let ip = Ipv4Addr::new(198, 51, 100, 2);
+        let at = Instant::now();
+        tokio::time::advance(STUN_PUBLIC_IP_TTL / 2).await;
+        let (mut session, server) = active_server_writer(&writer);
+        let live = Ipv4Addr::new(203, 0, 113, 2);
+        server.set_server_public_ip(live);
+        assert_eq!(
+            writer.set_fallback_public_ip_at(ip, at),
+            ReachabilityUpdate::Changed
+        );
+        assert_eq!(reader.get(), Some(live));
+        session.retire();
+        assert_eq!(reader.get(), Some(ip));
+        tokio::time::advance(STUN_PUBLIC_IP_TTL / 2).await;
+        assert_eq!(reader.get(), None);
+        assert_eq!(
+            writer.set_fallback_public_ip_at(ip, at),
+            ReachabilityUpdate::RejectedStale
+        );
+
+        let earlier = Instant::now();
+        tokio::time::advance(Duration::from_secs(1)).await;
+        writer.set_fallback_public_ip(live);
+        assert_eq!(
+            writer.set_fallback_public_ip_at(ip, earlier),
+            ReachabilityUpdate::RejectedStale
+        );
+        assert_eq!(reader.get(), Some(live));
+        lease.retire();
+        assert_eq!(
+            writer.set_fallback_public_ip_at(ip, Instant::now()),
+            ReachabilityUpdate::RejectedStale
+        );
+        assert_eq!(reader.get(), None);
     }
 
     #[test]

@@ -492,20 +492,27 @@ def check_logging_policy() -> list[str]:
     if daemon.get("dependencies", {}).get("tracing-appender", {}).get("workspace") is not True:
         errors.append("emulebb-daemon must inherit tracing-appender from the workspace")
 
-    source = (ROOT / "crates" / "emulebb-daemon" / "src" / "logging.rs").read_text(
-        encoding="utf-8"
-    )
+    daemon_source = ROOT / "crates" / "emulebb-daemon" / "src"
+    source = (daemon_source / "logging.rs").read_text(encoding="utf-8")
+    daily_file = (daemon_source / "logging" / "daily_file.rs").read_text(encoding="utf-8")
     required_fragments = {
         "INFO default": "const DEFAULT_LOG_LEVEL: LevelFilter = LevelFilter::INFO;",
-        "daily rotation": ".rotation(Rotation::DAILY)",
+        "daily file writer": "DailyFile::open(&directory, OffsetDateTime::now_utc().date())",
         "eight-file retention": "const RETAINED_LOG_FILES: usize = 8;",
-        "JSONL suffix": 'const LOG_FILE_SUFFIX: &str = "jsonl";',
         "bounded writer queue": "const FILE_BUFFERED_LINES: usize = 8192;",
         "non-blocking lossy writer": ".lossy(true)",
         "profile-local log directory": "profile_dir.join(LOG_DIRECTORY_NAME)",
     }
     for policy, fragment in required_fragments.items():
         if fragment not in source:
+            errors.append(f"regular logging must retain its {policy}")
+    for policy, fragment in {
+        "UTC daily rotation": "self.write_at(OffsetDateTime::now_utc().date(), buffer)",
+        "JSONL suffix": 'const SUFFIX: &str = ".jsonl";',
+        "owned-name pruning": "name.to_str().and_then(regular_log_date)",
+        "active-file protection": "day != active",
+    }.items():
+        if fragment not in daily_file:
             errors.append(f"regular logging must retain its {policy}")
     if source.count(".with_filter(build_filter(&filter_spec))") != 3:
         errors.append("console, REST, and file logging must use the same RUST_LOG filter")

@@ -11,6 +11,18 @@ fn kad_ip_filter(
     Arc::new(move |ip| ip_filter.is_filtered(ip) || bans.is_banned(Some(ip), None))
 }
 
+fn start_stun_mapping_sample(
+    enable_udp_reask: bool,
+    diagnostics_configured: bool,
+    start: impl FnOnce(),
+) {
+    // WHY: Comparing two destinations adds outbound traffic but yields no
+    // listener reachability evidence. Gate it before spawning the task.
+    if cfg!(feature = "packet-diagnostics") && enable_udp_reask && diagnostics_configured {
+        start();
+    }
+}
+
 struct Ed2kStartupCandidate {
     nat: Option<Arc<NatManager>>,
     reachability: Option<ReachabilityRuntimeLease>,
@@ -1317,18 +1329,20 @@ impl EmulebbCore {
                     Arc::clone(&shutdown),
                 )));
             }
-            // Sample the outbound UDP endpoint seen by two STUN destinations.
-            // The ephemeral socket does not establish reachability for a listener.
-            if enable_udp_reask {
-                tasks.push(tokio::spawn(run_ed2k_stun_mapping_sample(
-                    emulebb_ed2k::networking::EgressBinding::new(
-                        network.bind_ip,
-                        network.egress_route.clone(),
-                    ),
-                    network.ed2k.dns.clone(),
-                    Arc::clone(&shutdown),
-                )));
-            }
+            start_stun_mapping_sample(
+                enable_udp_reask,
+                emulebb_diagnostics::configured_writer_directory().is_some(),
+                || {
+                    tasks.push(tokio::spawn(run_ed2k_stun_mapping_sample(
+                        emulebb_ed2k::networking::EgressBinding::new(
+                            network.bind_ip,
+                            network.egress_route.clone(),
+                        ),
+                        network.ed2k.dns.clone(),
+                        Arc::clone(&shutdown),
+                    )));
+                },
+            );
         }
         // Requester-side Kad UDP firewall self-check driver (oracle CUDPFirewallTester).
         // Drives FIREWALLED2_REQ-independent OP_FWCHECKUDPREQ rounds against open
@@ -1674,6 +1688,17 @@ mod ed2k_startup_candidate_tests {
     };
 
     use super::*;
+
+    #[test]
+    fn startup_stun_mapping_sample_requires_reask_and_active_packet_diagnostics() {
+        for (reask, configured) in [(true, false), (false, true), (false, false)] {
+            start_stun_mapping_sample(reask, configured, || panic!("unexpected STUN sample"));
+        }
+
+        let mut started = false;
+        start_stun_mapping_sample(true, true, || started = true);
+        assert_eq!(started, cfg!(feature = "packet-diagnostics"));
+    }
 
     struct StartupProvider {
         release_calls: AtomicUsize,

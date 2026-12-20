@@ -91,3 +91,52 @@ it("renders only the current category page and refreshes it after a write", asyn
     confirm.mockRestore();
   }
 });
+
+it("creates a category with the exact native directory spelling", async () => {
+  const client = new RestClient();
+  vi.spyOn(client, "getPage").mockResolvedValue(page([]));
+  const create = vi.spyOn(client, "post").mockResolvedValue(undefined);
+  const run = async (operation: () => Promise<unknown>) => { await operation(); };
+  render(<CategoriesView client={client} run={run} refreshGeneration={0} />);
+
+  fireEvent.input(screen.getByPlaceholderText("Name"), { target: { value: "Videos" } });
+  fireEvent.input(screen.getByPlaceholderText("Temporary directory"), { target: { value: "/media/work in progress " } });
+  fireEvent.input(screen.getByPlaceholderText("Destination directory"), { target: { value: "C:\\Users\\Example User\\Movies" } });
+  fireEvent.click(screen.getByRole("button", { name: "Add" }));
+  await waitFor(() => expect(create).toHaveBeenCalledWith("categories", {
+    name: "Videos", tempDir: "/media/work in progress ", destinationDir: "C:\\Users\\Example User\\Movies", comment: "",
+  }));
+});
+
+it("keeps an active edit across refresh and patches only changed fields, including explicit path clears", async () => {
+  const client = new RestClient();
+  const initial = { name: "Videos", tempDir: "/tmp/first", destinationDir: "/data/movies", comment: "Previous comment" };
+  const external = { ...initial, destinationDir: "/data/new movies " };
+  const saved = { ...external, comment: "New comment" };
+  const meta = page([]).meta;
+  vi.spyOn(client, "getPage")
+    .mockResolvedValueOnce({ data: [initial], meta })
+    .mockResolvedValue({ data: [external], meta });
+  const patch = vi.spyOn(client, "patch")
+    .mockResolvedValueOnce(saved)
+    .mockResolvedValueOnce({ ...saved, destinationDir: null, tempDir: "/tmp/new clips " });
+  const run = async (operation: () => Promise<unknown>) => { await operation(); };
+  const { rerender } = render(<CategoriesView client={client} run={run} refreshGeneration={0} />);
+
+  const comment = await screen.findByRole("textbox", { name: "Comment for Videos" });
+  const destination = screen.getByRole("textbox", { name: "Destination directory for Videos" });
+  expect(screen.getByTitle("Save")).toBeDisabled();
+  fireEvent.input(comment, { target: { value: "New comment" } });
+  rerender(<CategoriesView client={client} run={run} refreshGeneration={1} />);
+  await waitFor(() => expect(destination).toHaveValue(external.destinationDir));
+  expect(comment).toHaveValue("New comment");
+  fireEvent.click(screen.getByTitle("Save"));
+  await waitFor(() => expect(screen.getByTitle("Save")).toBeDisabled());
+  expect(patch).toHaveBeenNthCalledWith(1, "categories/Videos", { comment: "New comment" });
+  expect(destination).toHaveValue(external.destinationDir);
+
+  fireEvent.input(destination, { target: { value: "" } });
+  fireEvent.input(screen.getByRole("textbox", { name: "Temporary directory for Videos" }), { target: { value: "/tmp/new clips " } });
+  fireEvent.click(screen.getByTitle("Save"));
+  await waitFor(() => expect(patch).toHaveBeenNthCalledWith(2, "categories/Videos", { destinationDir: null, tempDir: "/tmp/new clips " }));
+});

@@ -14,8 +14,8 @@ use emulebb_core::{
 #[cfg(target_os = "android")]
 pub use emulebb_ed2k::disk_space::register_android_volume_lookup;
 use emulebb_ed2k::{
-    NatConfig, config::Ed2kRuntimeConfig, detect_interfaces, ed2k_tcp::Ed2kSecureIdent,
-    ipfilter::IpFilter,
+    NatConfig, NetworkInterface, config::Ed2kRuntimeConfig, detect_interfaces,
+    ed2k_tcp::Ed2kSecureIdent, ipfilter::IpFilter, networking::detect_local_interfaces,
 };
 use emulebb_index::{FileIndex, KadLocalStoreConfig, SnoopQueueConfig};
 pub use emulebb_metadata::InitialProfileStorage;
@@ -313,9 +313,20 @@ impl DaemonProfile {
         &self,
         metadata: &MetadataStore,
     ) -> Result<Option<Ed2kNetworkConfig>> {
-        let detected_interfaces =
-            detect_interfaces().context("failed to enumerate local interfaces")?;
+        let inventory = self.p2p_interface_inventory();
+        let detected_interfaces = inventory().context("failed to enumerate local interfaces")?;
         self.ed2k_network_config_from_interfaces(metadata, &detected_interfaces)
+    }
+
+    fn p2p_interface_inventory(&self) -> fn() -> Result<Vec<NetworkInterface>> {
+        if matches!(
+            self.p2p_bind_selection(),
+            Ok(bind_config::P2pBindSelection::Automatic)
+        ) {
+            detect_interfaces
+        } else {
+            detect_local_interfaces
+        }
     }
 
     pub(crate) fn ed2k_network_config_from_interfaces(
@@ -682,11 +693,12 @@ pub async fn run_with_process_signals(
     profile: DaemonProfile,
     signals: ProcessSignals,
 ) -> Result<()> {
+    let inventory = profile.p2p_interface_inventory();
     run_inner(
         profile,
         None,
         signals.wait(),
-        detect_interfaces,
+        inventory,
         vpn_guard_monitor::BINDING_INTERVAL,
         EmulebbCore::new_with_network_progressive_catalog,
     )
@@ -710,11 +722,12 @@ pub async fn run_with_persistence_qualification_and_signals(
     policy: PersistenceQualification,
     signals: ProcessSignals,
 ) -> Result<()> {
+    let inventory = profile.p2p_interface_inventory();
     run_inner(
         profile,
         None,
         signals.wait(),
-        detect_interfaces,
+        inventory,
         vpn_guard_monitor::BINDING_INTERVAL,
         |version, index, transfer_root, network| {
             EmulebbCore::new_with_network_persistence_qualification(
@@ -739,11 +752,12 @@ pub async fn run_hosted(
     shutdown: ShutdownSignal,
     ready: oneshot::Sender<HostedReady>,
 ) -> Result<()> {
+    let inventory = profile.p2p_interface_inventory();
     run_inner(
         profile,
         Some(HostedLifecycle { shutdown, ready }),
         std::future::pending(),
-        detect_interfaces,
+        inventory,
         vpn_guard_monitor::BINDING_INTERVAL,
         EmulebbCore::new_with_network_progressive_catalog,
     )

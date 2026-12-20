@@ -23,6 +23,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, anyhow, bail};
 use rand::Rng;
 use tokio::net::UdpSocket;
+use tokio::time::Instant;
 
 use crate::{
     bound_dns::{BoundDnsHandle, resolve_ipv4_endpoint},
@@ -41,6 +42,13 @@ const STUN_HEADER_LEN: usize = 20;
 pub const DEFAULT_STUN_TIMEOUT: Duration = Duration::from_secs(5);
 
 type StunServer = (&'static str, u16);
+
+const GUARD_SERVER_LEAD: Duration = Duration::from_millis(100);
+
+enum ProbeOrder<'a> {
+    Refresh(Option<StunServer>),
+    Race(Option<&'a str>),
+}
 
 /// Public IPv4 STUN pool for address discovery and VPN Guard. The four servers
 /// from eMuleBB are supplemented by Twilio.
@@ -84,8 +92,8 @@ impl StunPublicIpProbe {
         dns: Option<&BoundDnsHandle>,
         timeout: Duration,
     ) -> Result<Ipv4Addr> {
-        let (server, endpoint) =
-            probe_server_round(servers, self.preferred.take(), binding, dns, timeout).await?;
+        let order = ProbeOrder::Refresh(self.preferred.take());
+        let (server, endpoint) = probe_server_round(servers, order, binding, dns, timeout).await?;
         self.preferred = Some(server);
         Ok(*endpoint.ip())
     }
@@ -117,6 +125,7 @@ pub async fn stun_probe_servers_detailed(
 ) -> Result<StunProbeOutcome> {
     stun_probe_servers_for_binding(
         servers,
+        None,
         crate::networking::EgressBinding::new(
             bind_ip,
             crate::networking::EgressRoute::StrictInterface,
@@ -129,11 +138,14 @@ pub async fn stun_probe_servers_detailed(
 
 pub(crate) async fn stun_probe_servers_for_binding(
     servers: &[StunServer],
+    previous_provider: Option<&str>,
     binding: EgressBinding,
     dns: Option<&BoundDnsHandle>,
     timeout: Duration,
 ) -> Result<StunProbeOutcome> {
-    let ((host, port), endpoint) = probe_server_round(servers, None, binding, dns, timeout).await?;
+    let order = ProbeOrder::Race(previous_provider);
+    let ((host, port), endpoint) =
+        probe_server_round(servers, order, binding, dns, timeout).await?;
     Ok(StunProbeOutcome {
         endpoint,
         server: format!("{host}:{port}"),
@@ -142,33 +154,86 @@ pub(crate) async fn stun_probe_servers_for_binding(
 
 async fn probe_server_round(
     servers: &[StunServer],
-    preferred: Option<StunServer>,
+    order: ProbeOrder<'_>,
     binding: EgressBinding,
     dns: Option<&BoundDnsHandle>,
     timeout: Duration,
 ) -> Result<(StunServer, SocketAddrV4)> {
+    race_servers(servers, order, timeout, |(host, port)| {
+        let binding = binding.clone();
+        let dns = dns.cloned();
+        async move { probe_one(host, port, binding, dns.as_ref()).await }
+    })
+    .await
+}
+
+async fn race_servers<Fut>(
+    servers: &[StunServer],
+    order: ProbeOrder<'_>,
+    timeout: Duration,
+    mut probe: impl FnMut(StunServer) -> Fut,
+) -> Result<(StunServer, SocketAddrV4)>
+where
+    Fut: Future<Output = Result<SocketAddrV4>> + Send + 'static,
+{
     let mut errors = Vec::new();
+    let mut set = tokio::task::JoinSet::new();
+    let start = Instant::now();
+    let (preferred, deadline) = match order {
+        ProbeOrder::Refresh(server) => (server, None),
+        ProbeOrder::Race(label) => {
+            // A report label may reorder this pool, never supply a destination.
+            let preferred = label.and_then(|label| {
+                servers
+                    .iter()
+                    .copied()
+                    .find(|(host, port)| format!("{host}:{port}") == label)
+            });
+            (preferred, preferred.map(|_| start + timeout))
+        }
+    };
+    let mut attempt = |server| {
+        let response = probe(server);
+        async move {
+            // Refresh keeps its full per-server timeout. Guard fallback shares
+            // the original deadline, including DNS, socket setup and I/O.
+            let result = match deadline {
+                Some(end) if Instant::now() >= end => return (server, Err(anyhow!("timed out"))),
+                Some(end) => tokio::time::timeout_at(end, response).await,
+                None => tokio::time::timeout(timeout, response).await,
+            }
+            .unwrap_or_else(|_| Err(anyhow!("timed out")));
+            (server, result)
+        }
+    };
     if let Some(server @ (host, port)) = preferred {
-        match probe_with_deadline(server, binding.clone(), dns, timeout).await {
-            Ok(endpoint) => return Ok((server, endpoint)),
-            Err(error) => errors.push(format!("{host}:{port}: {error:#}")),
+        let result = if deadline.is_some() {
+            let mut first = Box::pin(attempt(server));
+            // WHY: a slow winner must not consume the whole Guard budget.
+            // Keep its original request in the race without sending twice.
+            let lead = GUARD_SERVER_LEAD.min(timeout / 4);
+            match tokio::time::timeout_at(start + lead, &mut first).await {
+                Ok(result) => Some(result),
+                Err(_) => {
+                    set.spawn(first);
+                    None
+                }
+            }
+        } else {
+            Some(attempt(server).await)
+        };
+        match result {
+            Some((_, Ok(endpoint))) => return Ok((server, endpoint)),
+            Some((_, Err(error))) => errors.push(format!("{host}:{port}: {error:#}")),
+            None => {}
         }
     }
-
-    let mut set = tokio::task::JoinSet::new();
     for server in servers
         .iter()
         .copied()
         .filter(|server| Some(*server) != preferred)
     {
-        let binding = binding.clone();
-        let dns = dns.cloned();
-        set.spawn(async move {
-            (
-                server,
-                probe_with_deadline(server, binding, dns.as_ref(), timeout).await,
-            )
-        });
+        set.spawn(attempt(server));
     }
 
     while let Some(joined) = set.join_next().await {
@@ -188,18 +253,6 @@ async fn probe_server_round(
     } else {
         Err(anyhow!("{}", errors.join("; ")))
     }
-}
-
-async fn probe_with_deadline(
-    (host, port): StunServer,
-    binding: EgressBinding,
-    dns: Option<&BoundDnsHandle>,
-    timeout: Duration,
-) -> Result<SocketAddrV4> {
-    // DNS, socket setup and I/O share one per-server deadline.
-    tokio::time::timeout(timeout, probe_one(host, port, binding, dns))
-        .await
-        .map_err(|_| anyhow!("timed out"))?
 }
 
 /// Comparison of the reflexive endpoints observed for one ephemeral UDP socket
@@ -430,6 +483,9 @@ fn parse_response(buf: &[u8], txid: &[u8; 12]) -> Result<SocketAddrV4> {
     }
     bail!("no IPv4 mapped-address attribute in response")
 }
+
+#[cfg(test)]
+mod guard_tests;
 
 #[cfg(test)]
 mod tests {

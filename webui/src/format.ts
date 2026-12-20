@@ -103,11 +103,6 @@ export function boolField(object: Record<string, unknown> | undefined, key: stri
   return object?.[key] === true;
 }
 
-export function optionalString(value: string): string | null {
-  const trimmed = value.trim();
-  return trimmed ? trimmed : null;
-}
-
 export function parseNumber(value: string, fallback = 0): number {
   const parsed = Number(value);
   return Number.isFinite(parsed) ? parsed : fallback;
