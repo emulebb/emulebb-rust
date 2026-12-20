@@ -676,7 +676,7 @@ pub(in crate::ed2k_tcp) async fn handle_connection(
                     }
                     Ed2kUploadCallbackClaim::MatchedButFull => {
                         debug!(
-                            "retaining matched LowID upload callback from {peer_addr}: temporary overflow slot is occupied"
+                            "retaining matched LowID upload callback from {peer_addr}: slot or per-IP limit reached"
                         );
                         false
                     }

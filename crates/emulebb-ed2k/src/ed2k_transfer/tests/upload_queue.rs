@@ -1561,10 +1561,28 @@ async fn low_id_callback_intent_keeps_waiting_while_ready_peer_fills_base_slot()
         !producer_cancel.is_cancelled(),
         "a hash mismatch must not consume the callback epoch"
     );
-    let grant = match runtime
-        .claim_upload_callback_promotion(returning_low_id)
-        .await
-    {
+    // A server or UDP callback can return with the same hash on another IP.
+    // Even a friend with a missed turn cannot be the fourth client there.
+    let mut moved = returning_low_id;
+    moved.ip = "198.51.100.42".parse().unwrap();
+    let _other = runtime.register_peer_connection(moved.ip);
+    let _second = runtime.register_peer_connection(moved.ip);
+    let third = runtime.register_peer_connection(moved.ip);
+    let _candidate = runtime.register_peer_connection(moved.ip);
+    assert!(matches!(
+        runtime.claim_upload_callback_promotion(moved.clone()).await,
+        Ed2kUploadCallbackClaim::MatchedButFull
+    ));
+    assert!(!producer_cancel.is_cancelled());
+    drop(third);
+    runtime.ban_client(None, moved.user_hash);
+    assert!(matches!(
+        runtime.claim_upload_callback_promotion(moved.clone()).await,
+        Ed2kUploadCallbackClaim::NotMatched
+    ));
+    assert!(!producer_cancel.is_cancelled());
+    runtime.ban_store().unban(None, moved.user_hash.as_ref());
+    let grant = match runtime.claim_upload_callback_promotion(moved).await {
         Ed2kUploadCallbackClaim::Granted(grant) => grant,
         other => panic!("matching callback HELLO did not claim its grant: {other:?}"),
     };
@@ -1622,6 +1640,25 @@ async fn low_id_callback_timeout_retains_missed_turn_for_reask() {
     assert!(permit.cancellation_token().is_cancelled());
     assert!(runtime.take_pending_upload_promotions().await.is_empty());
 
+    // A detached callback can also reattach through the ordinary reask path.
+    // A full destination must leave the original missed turn intact.
+    let mut moved = low_id.clone();
+    for marker in 1..=3 {
+        let peer = super::upload_queue_support::same_ip_upload_peer(marker);
+        moved.ip = peer.ip;
+        assert!(matches!(
+            runtime.begin_upload_session(peer, &file_hash).await.1,
+            Ed2kUploadSessionStatus::Waiting { .. }
+        ));
+    }
+    assert_eq!(
+        runtime.begin_upload_session(moved, &file_hash).await.1,
+        Ed2kUploadSessionStatus::Rejected
+    );
+    // On the original IP the detached record and the candidate are one client.
+    let _first = runtime.register_peer_connection(low_id.ip);
+    let _second = runtime.register_peer_connection(low_id.ip);
+    let _candidate = runtime.register_peer_connection(low_id.ip);
     let (reattached, status) = runtime.begin_upload_session(low_id, &file_hash).await;
     assert_eq!(
         status,
