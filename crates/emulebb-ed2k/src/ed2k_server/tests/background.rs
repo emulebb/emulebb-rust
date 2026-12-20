@@ -1233,6 +1233,73 @@ async fn hostname_tcp_failover_cancels_pending_login_for_retired_resolver() {
     assert!(state.read().await.endpoint.is_none());
 }
 
+#[tokio::test]
+async fn hostname_tcp_failover_retirement_preempts_ready_id_and_interrupts_queued_work() {
+    let listener = TcpListener::bind((crate::test_bind_ip(), 0)).await.unwrap();
+    let state = Arc::new(RwLock::new(Ed2kServerState::default()));
+    let mut context = background_test_context(Arc::clone(&state), Duration::from_secs(30));
+    let (sender, mut events) = ed2k_server_list_event_channel();
+    context.session.server_list_events = Some(sender);
+    let candidates = hostname_tcp_candidates(listener.local_addr().unwrap(), &context);
+    let reachability = active_server_reachability(&context.reachability_authority);
+    let (handle, inbox) = new_ed2k_server_search_channel(1);
+    let inbox = Arc::new(Mutex::new(inbox));
+    let cancel = CancellationToken::new();
+    let publish = super::super::publish_shared_catalog_via_background_session(
+        &handle,
+        Duration::from_secs(5),
+        &cancel,
+    );
+    tokio::pin!(publish);
+    tokio::select! {
+        biased;
+        _ = &mut publish => panic!("publish completed before login"),
+        () = std::future::ready(()) => {}
+    }
+    assert_eq!(inbox.lock().await.receiver.len(), 1);
+    let session = run_one_server_session(&candidates, &context, &inbox, &reachability.writer, None);
+    tokio::pin!(session);
+    tokio::time::timeout(Duration::from_secs(3), async {
+        let mut stream = tokio::select! {
+            biased;
+            result = &mut session => panic!("session ended before login: {result:?}"),
+            stream = async {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                read_login_request(&mut stream).await;
+                while !inbox.lock().await.receiver.is_empty() {
+                    tokio::task::yield_now().await;
+                }
+                stream
+            } => stream,
+        };
+        // Hold the session unpolled until the reply and cancellation are queued.
+        let high_id = u32::from_le_bytes([0x10, 0x20, 0x30, 0x40]);
+        stream
+            .write_all(&encode_packet(OP_IDCHANGE, &high_id.to_le_bytes(), false).unwrap())
+            .await
+            .unwrap();
+        candidates.dns_cancel.as_ref().unwrap().cancel();
+        assert_eq!(session.await.unwrap(), ServerSessionExit::ContinueOrder);
+        assert!(
+            publish
+                .await
+                .unwrap_err()
+                .is::<super::super::Ed2kBackgroundSearchInterrupted>()
+        );
+    })
+    .await
+    .unwrap();
+    assert!(events.try_recv().is_err());
+    assert!(state.read().await.endpoint.is_none());
+    assert_eq!(
+        context
+            .last_client_id
+            .load(std::sync::atomic::Ordering::Relaxed),
+        0
+    );
+    assert!(!context.smart_id.prefers_high_id());
+}
+
 async fn handle_test_server_packet(
     session: &mut ServerSession,
     packet: Ed2kPacket,

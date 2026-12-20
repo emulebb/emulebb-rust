@@ -397,6 +397,14 @@ pub(super) async fn run_one_server_session(
         context.udp_status_interval,
     );
     status_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let superseded = |pending_login: bool| {
+        context.session_cancel.is_cancelled()
+            || (pending_login
+                && candidates
+                    .dns_cancel
+                    .as_ref()
+                    .is_some_and(|cancel| cancel.is_cancelled()))
+    };
 
     loop {
         let udp_public_ip = context.public_ip.get();
@@ -422,7 +430,7 @@ pub(super) async fn run_one_server_session(
             clear_server_connection_state(&context.state).await;
             return Ok(ServerSessionExit::IntentionalShutdown);
         }
-        if context.session_cancel.is_cancelled() {
+        if superseded(session.pending_login_deadline.is_some()) {
             let failure = BackgroundSearchFailure::interrupted(
                 "ED2K server session was superseded before background work completed",
             );
@@ -443,15 +451,7 @@ pub(super) async fn run_one_server_session(
                     () = context.session_cancel.cancelled() => {}
                     () = wait_for_resolver_retirement(candidates), if pending_login_deadline.is_some() => {}
                 }
-            } => {
-                let failure = BackgroundSearchFailure::interrupted(
-                    "ED2K server session was superseded before background work completed",
-                );
-                fail_background_search_request(&mut queued_background_search, &failure);
-                fail_pending_background_search(&mut pending_background_search, &failure);
-                clear_server_connection_state(&context.state).await;
-                return Ok(ServerSessionExit::ContinueOrder);
-            }
+            } => continue,
             _ = tokio::time::sleep(PENDING_LOGIN_SHUTDOWN_POLL_INTERVAL), if !session.login_accepted => {
                 // The shutdown flag is atomic rather than a Notify. Poll only
                 // while login is pending so shutdown cannot be held hostage by
@@ -687,6 +687,12 @@ pub(super) async fn run_one_server_session(
                 );
             }
             packet = session.read_packet() => {
+                // WHY: a ready IDCHANGE can win the fair select alongside resolver
+                // retirement. Recheck before accepting the ID clears the login
+                // deadline, then let the loop interrupt any queued work.
+                if superseded(pending_login_deadline.is_some()) {
+                    continue;
+                }
                 let Some(packet) = packet? else {
                     let closed_error = format!(
                         "ED2K server {} closed the connection",
