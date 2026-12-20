@@ -258,7 +258,8 @@ mod tests {
         let record = json!({"timestamp":"2026-11-13T12:00:00Z","level":"INFO","target":"emulebb_daemon","fields":{"message":"starting emulebb-rust"}}).to_string();
         for extra in [0, 1] {
             let width = MAX_BYTES as usize - 1 + extra;
-            fs::write(&path, format!("{{}}\n{record:<width$}\n")).unwrap();
+            let padding = " ".repeat(width - record.len());
+            fs::write(&path, format!("{{}}\n{record}{padding}\n")).unwrap();
             let report = capture(root.path()).unwrap();
             assert_eq!(report["snapshot"]["bytesRead"], MAX_BYTES);
             assert_eq!(report["snapshot"]["malformedRecordsOmitted"], 0);
