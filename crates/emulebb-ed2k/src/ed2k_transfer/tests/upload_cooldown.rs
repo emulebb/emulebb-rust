@@ -125,17 +125,20 @@ fn no_request_recycle_keeps_a_same_address_sibling_ahead_of_a_younger_waiter() {
 /// (each recycle re-promotes the other via the cooldown probe), so the target
 /// peer accrues its eight strikes and is banned.
 #[test]
-fn eight_no_request_strikes_ban_the_peer_via_ban_store() {
+fn no_request_ban_leaves_other_upload_identity_on_same_address_eligible() {
     let mut state = Ed2kUploadQueueState::new(cooldown_config());
     let ban_store = Arc::new(BanStore::new());
     state.set_ban_store(Arc::clone(&ban_store));
     let t0 = Instant::now();
 
     let hash_a = [0xAAu8; 16];
+    let hash_b = [0xBBu8; 16];
     let mut peer_a = upload_peer(1, 1, 0x0A00_0001);
     peer_a.user_hash = Some(hash_a);
     let mut peer_b = upload_peer(2, 2, 0x0A00_0002);
-    peer_b.user_hash = Some([0xBBu8; 16]);
+    peer_b.user_hash = Some(hash_b);
+    peer_b.ip = peer_a.ip;
+    peer_b.tcp_port = peer_a.tcp_port;
     let a_ip = peer_a.ip;
 
     let (a, a_status) = begin(&mut state, peer_a, 1, t0);
@@ -164,6 +167,8 @@ fn eight_no_request_strikes_ban_the_peer_via_ban_store() {
         _ => unreachable!("test peers are IPv4"),
     };
     assert!(ban_store.is_banned_at(Some(a_ip_v4), Some(&hash_a), banned_at));
+    assert!(!ban_store.is_ip_banned_at(a_ip_v4, banned_at));
+    assert!(!ban_store.is_banned_at(Some(a_ip_v4), Some(&hash_b), banned_at));
 }
 
 /// When every eligible waiter is cooled down and a base slot would otherwise
@@ -420,9 +425,7 @@ mod tracker {
         time::{Duration, Instant},
     };
 
-    use crate::ed2k_transfer::upload_cooldown::{
-        CooldownBan, UploadCooldownPeer, UploadCooldownTracker,
-    };
+    use crate::ed2k_transfer::upload_cooldown::{UploadCooldownPeer, UploadCooldownTracker};
 
     const STANDARD_BUDGET: u64 = 100 * 1024;
     const BROADBAND_BUDGET: u64 = 8 * 1024 * 1024;
@@ -439,7 +442,7 @@ mod tracker {
         let peer = peer(1, Some([1; 16]));
         let outcome = tracker.register_no_request_recycle(peer, false, STANDARD_BUDGET, t0, false);
         assert_eq!(outcome.strikes, 1);
-        assert_eq!(outcome.ban, CooldownBan::None);
+        assert_eq!(outcome.ban_user_hash, None);
         // Strike 1 standard cooldown = base 30s.
         assert!(tracker.is_cooled(peer, false, t0 + Duration::from_secs(29)));
         assert!(!tracker.is_cooled(peer, false, t0 + Duration::from_secs(31)));
@@ -456,15 +459,11 @@ mod tracker {
             let outcome =
                 tracker.register_no_request_recycle(peer, false, STANDARD_BUDGET, t0, false);
             assert_eq!(outcome.strikes, strike);
-            assert_eq!(
-                outcome.ban,
-                CooldownBan::None,
-                "strike {strike} must not ban"
-            );
+            assert_eq!(outcome.ban_user_hash, None, "strike {strike} must not ban");
         }
         let outcome = tracker.register_no_request_recycle(peer, false, STANDARD_BUDGET, t0, false);
         assert_eq!(outcome.strikes, 8);
-        assert_eq!(outcome.ban, CooldownBan::ByHash);
+        assert_eq!(outcome.ban_user_hash, Some([7; 16]));
     }
 
     #[test]
@@ -475,76 +474,60 @@ mod tracker {
         for strike in 1..16u32 {
             let outcome =
                 tracker.register_no_request_recycle(peer, false, BROADBAND_BUDGET, t0, false);
-            assert_eq!(
-                outcome.ban,
-                CooldownBan::None,
-                "strike {strike} must not ban"
-            );
+            assert_eq!(outcome.ban_user_hash, None, "strike {strike} must not ban");
         }
         let outcome = tracker.register_no_request_recycle(peer, false, BROADBAND_BUDGET, t0, false);
         assert_eq!(outcome.strikes, 16);
-        assert_eq!(outcome.ban, CooldownBan::ByHash);
+        assert_eq!(outcome.ban_user_hash, Some([9; 16]));
     }
 
     #[test]
-    fn hash_rotation_bans_both_keys_at_three_hashes_and_five_strikes() {
+    fn distinct_peers_at_one_address_do_not_share_no_request_strikes() {
         let mut tracker = UploadCooldownTracker::new();
         let t0 = Instant::now();
-        // Five recycles from one IP across three distinct rotated hashes: the
-        // rotation ban (>=3 distinct AND >=5 strikes) fires on the fifth, well
-        // before the per-hash 8-strike threshold.
-        let hashes = [[1u8; 16], [2u8; 16], [3u8; 16], [1u8; 16], [2u8; 16]];
-        let mut banned = CooldownBan::None;
-        for (index, hash) in hashes.into_iter().enumerate() {
+        let peers = [1, 2, 3].map(|marker| peer(4, Some([marker; 16])));
+        for round in 1..=2 {
+            let now = t0 + Duration::from_secs(60 * u64::from(round));
+            for peer in peers {
+                let outcome =
+                    tracker.register_no_request_recycle(peer, false, STANDARD_BUDGET, now, false);
+                assert_eq!(outcome.strikes, round);
+                assert_eq!(outcome.ban_user_hash, None);
+            }
+        }
+    }
+
+    #[test]
+    fn placeholder_peer_recycles_back_off_only_its_endpoint() {
+        let mut tracker = UploadCooldownTracker::new();
+        let t0 = Instant::now();
+        let address = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 5));
+        let mut placeholder = [0; 16];
+        placeholder[5] = 0x0e;
+        placeholder[14] = 0x6f;
+        let owner = UploadCooldownPeer::new(address, 4662, Some(placeholder));
+        let sibling = UploadCooldownPeer::new(address, 4663, None);
+        tracker.register_no_request_recycle(owner, false, STANDARD_BUDGET, t0, false);
+        assert!(!tracker.is_cooled(sibling, false, t0));
+        let owner_without_placeholder = UploadCooldownPeer::new(address, 4662, None);
+        assert!(tracker.is_cooled(owner_without_placeholder, false, t0));
+        for strike in 2..=8 {
             let outcome = tracker.register_no_request_recycle(
-                peer(4, Some(hash)),
+                owner_without_placeholder,
                 false,
                 STANDARD_BUDGET,
                 t0,
                 false,
             );
-            if index < 4 {
-                assert_eq!(
-                    outcome.ban,
-                    CooldownBan::None,
-                    "recycle {index} must not ban"
-                );
-            } else {
-                banned = outcome.ban;
-            }
+            assert_eq!(outcome.strikes, strike);
+            assert_eq!(outcome.ban_user_hash, None);
         }
-        assert_eq!(banned, CooldownBan::Both);
-    }
-
-    #[test]
-    fn no_hash_offender_bans_by_ip() {
-        let mut tracker = UploadCooldownTracker::new();
-        let t0 = Instant::now();
-        let peer = peer(5, None);
-        for _ in 1..8u32 {
-            tracker.register_no_request_recycle(peer, false, STANDARD_BUDGET, t0, false);
-        }
-        let outcome = tracker.register_no_request_recycle(peer, false, STANDARD_BUDGET, t0, false);
-        assert_eq!(outcome.strikes, 8);
-        assert_eq!(outcome.ban, CooldownBan::ByIp);
-    }
-
-    #[test]
-    fn unidentified_peer_retry_backoff_keeps_address_strikes_separate() {
-        let mut tracker = UploadCooldownTracker::new();
-        let t0 = Instant::now();
-        let address = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 5));
-        let owner = UploadCooldownPeer::new(address, 4662, None);
-        let sibling = UploadCooldownPeer::new(address, 4663, None);
-        tracker.register_no_request_recycle(owner, false, STANDARD_BUDGET, t0, false);
-        assert!(!tracker.is_cooled(sibling, false, t0));
-        let second = tracker.register_no_request_recycle(owner, false, STANDARD_BUDGET, t0, false);
-        let third = tracker.register_no_request_recycle(sibling, false, STANDARD_BUDGET, t0, false);
-        assert_eq!(second.strikes, 2);
-        assert_eq!(third.strikes, 3);
+        let sibling_outcome =
+            tracker.register_no_request_recycle(sibling, false, STANDARD_BUDGET, t0, false);
+        assert_eq!(sibling_outcome.strikes, 1);
         assert_eq!(
             tracker.cooldown_remaining(owner, t0),
-            Some(Duration::from_secs(60))
+            Some(Duration::from_secs(180))
         );
         assert_eq!(
             tracker.cooldown_remaining(sibling, t0),
@@ -572,7 +555,7 @@ mod tracker {
         let peer = peer(7, Some([5; 16]));
         let outcome = tracker.register_no_request_recycle(peer, false, STANDARD_BUDGET, t0, true);
         assert_eq!(outcome.strikes, 0);
-        assert_eq!(outcome.ban, CooldownBan::None);
+        assert_eq!(outcome.ban_user_hash, None);
         // Productive standard cap is 10s, shorter than the base 30s.
         assert!(tracker.is_cooled(peer, false, t0 + Duration::from_secs(9)));
         assert!(!tracker.is_cooled(peer, false, t0 + Duration::from_secs(11)));

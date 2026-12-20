@@ -1,9 +1,9 @@
 //! Per-peer upload retry cooldown and no-request repeat-offender strike/ban
 //! tracking (RUST-PAR-020 U-GAP3), porting the eMuleBB fork's upload-slot abuse
-//! layer (`UploadQueue.cpp:1117-1779`, `UploadQueueSeams.h`). The fork keeps
-//! rolling-window strike counters (per user hash, per IP, and per-IP hash
-//! rotation) and, past a strike threshold, hands the offender to the client
-//! ban list. Retry scheduling scopes the cooldown to the responsible peer.
+//! layer (`UploadQueue.cpp:1117-1779`, `UploadQueueSeams.h`). Retry scheduling
+//! scopes the cooldown to the responsible peer. A no-request history can
+//! support a ban of an individual user hash. Peers without a usable identity
+//! remain subject to endpoint cooldown and the separate IPv4 admission cap.
 //!
 //! This module is the self-contained state + policy. The upload queue wires it
 //! in: it gates slot promotion on `is_cooled`, keeps a cooled-down peer on the
@@ -22,9 +22,6 @@
 //! - strike window: 4h (`kNoRequestRepeatStrikeWindowSeconds`);
 //! - ban thresholds: standard 8 / broadband 16 strikes
 //!   (`kNoRequestRepeatBanThreshold`, `kBroadbandNoRequestRepeatBanThreshold`);
-//! - hash-rotation ban: >=3 distinct hashes AND >=5 rotation strikes from one IP
-//!   (`kNoRequestRepeatHashRotationBanThreshold`,
-//!   `kNoRequestRepeatHashRotationStrikeThreshold`);
 //! - broadband budget threshold: 4 MiB/s
 //!   (`kBroadbandNoRequestCooldownBudgetBytesPerSec` /
 //!   `kBroadbandAggressiveUploadPolicyBudgetBytesPerSec`);
@@ -32,10 +29,12 @@
 //!   (`PreferenceValidationSeams.h:kDefaultSlowUploadCooldownSeconds`).
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     net::IpAddr,
     time::{Duration, Instant},
 };
+
+use emulebb_metadata::has_usable_peer_user_hash;
 
 use super::upload_queue::Ed2kUploadPeerIdentity;
 
@@ -54,7 +53,7 @@ enum RetryIdentity {
 impl UploadCooldownPeer {
     pub(super) fn new(ip: IpAddr, tcp_port: u16, user_hash: Option<[u8; 16]>) -> Self {
         let identity = user_hash
-            .filter(|hash| *hash != [0; 16])
+            .filter(has_usable_peer_user_hash)
             .map_or(RetryIdentity::TcpPort(tcp_port), RetryIdentity::UserHash);
         Self { ip, identity }
     }
@@ -95,39 +94,18 @@ const STRIKE_WINDOW: Duration = Duration::from_secs(4 * 60 * 60);
 /// Strike thresholds that trigger a hash-scoped ban (`:29,30`).
 const BAN_THRESHOLD_STANDARD: u32 = 8;
 const BAN_THRESHOLD_BROADBAND: u32 = 16;
-/// Hash-rotation ban predicate: >=3 distinct hashes AND >=5 rotation strikes
-/// from one IP (`:31,32`).
-const HASH_ROTATION_BAN_THRESHOLD: u32 = 3;
-const HASH_ROTATION_STRIKE_THRESHOLD: u32 = 5;
 /// Absolute repeat-cooldown ceiling for the exponential backoff (`:33`).
 const REPEAT_COOLDOWN_MAX_SECS: u32 = 60 * 60;
 /// Strike-map cleanup cadence (`:34`).
 const CLEANUP_INTERVAL: Duration = Duration::from_secs(60);
 
-/// Which ban the shared `BanStore` should apply for a no-request offender,
-/// mirroring `CClientList::AddBannedClient` scope resolution
-/// (`ClientList.cpp:361-373`): a hash-scoped threshold ban targets the hash
-/// (or the IP when no valid hash is present), while a hash-rotation ban targets
-/// both keys.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum CooldownBan {
-    /// No ban -- a cooldown was applied instead.
-    None,
-    /// Ban the user hash only (`clientBanScopeHash` with a valid hash).
-    ByHash,
-    /// Ban the IP only (`clientBanScopeHash` degenerate case, no valid hash).
-    ByIp,
-    /// Ban both IP and hash (`clientBanScopeBoth`, hash rotation).
-    Both,
-}
-
-/// Outcome of registering one non-productive no-request recycle.
+/// Outcome of registering one no-request recycle.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct NoRequestRecycleOutcome {
     /// The offender's strike count in the current rolling window.
     pub strikes: u32,
-    /// The ban the caller must apply (or `None` when only a cooldown was set).
-    pub ban: CooldownBan,
+    /// A user hash whose own strikes crossed the ban threshold.
+    pub ban_user_hash: Option<[u8; 16]>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -170,16 +148,9 @@ impl StrikeState {
             state.strikes = 0;
         }
         state.window_until = window_until;
-        state.strikes += 1;
+        state.strikes = state.strikes.saturating_add(1);
         state.strikes
     }
-}
-
-#[derive(Debug, Clone)]
-struct IpHashRotationState {
-    hash_keys: HashSet<[u8; 16]>,
-    total_strikes: u32,
-    window_until: Instant,
 }
 
 /// Peer retry scheduling and independent no-request strike/ban accounting.
@@ -190,8 +161,6 @@ pub(super) struct UploadCooldownTracker {
     no_request_by_peer: HashMap<UploadCooldownPeer, NoRequestCooldownState>,
     unidentified_retry_strikes: HashMap<UploadCooldownPeer, StrikeState>,
     strikes_by_hash: HashMap<[u8; 16], StrikeState>,
-    strikes_by_ip: HashMap<IpAddr, StrikeState>,
-    hash_rotation_by_ip: HashMap<IpAddr, IpHashRotationState>,
     last_cleanup: Option<Instant>,
 }
 
@@ -203,8 +172,6 @@ impl UploadCooldownTracker {
             no_request_by_peer: HashMap::new(),
             unidentified_retry_strikes: HashMap::new(),
             strikes_by_hash: HashMap::new(),
-            strikes_by_ip: HashMap::new(),
-            hash_rotation_by_ip: HashMap::new(),
             last_cleanup: None,
         }
     }
@@ -360,64 +327,32 @@ impl UploadCooldownTracker {
             self.apply_no_request_cooldown(peer, friend, secs, now, true);
             return NoRequestRecycleOutcome {
                 strikes: 0,
-                ban: CooldownBan::None,
+                ban_user_hash: None,
             };
         }
 
-        let window_until = now + STRIKE_WINDOW;
-        let mut should_ip_ban = false;
-        let strikes = if let RetryIdentity::UserHash(hash) = peer.identity {
-            let strikes = StrikeState::record(&mut self.strikes_by_hash, hash, now);
-
-            let rotation =
-                self.hash_rotation_by_ip
-                    .entry(peer.ip)
-                    .or_insert_with(|| IpHashRotationState {
-                        hash_keys: HashSet::new(),
-                        total_strikes: 0,
-                        window_until,
-                    });
-            if rotation.window_until <= now {
-                rotation.hash_keys.clear();
-                rotation.total_strikes = 0;
+        // Distinct upload identities can share an IPv4. Each hash accrues its
+        // own strikes, and an unidentified peer's evidence stays local to its endpoint.
+        let strikes = match peer.identity {
+            RetryIdentity::UserHash(hash) => {
+                let strikes = StrikeState::record(&mut self.strikes_by_hash, hash, now);
+                if strikes >= self.ban_threshold(budget) {
+                    return NoRequestRecycleOutcome {
+                        strikes,
+                        ban_user_hash: Some(hash),
+                    };
+                }
+                strikes
             }
-            rotation.window_until = window_until;
-            rotation.total_strikes += 1;
-            rotation.hash_keys.insert(hash);
-            should_ip_ban = rotation.hash_keys.len() as u32 >= HASH_ROTATION_BAN_THRESHOLD
-                && rotation.total_strikes >= HASH_ROTATION_STRIKE_THRESHOLD;
-            strikes
-        } else {
-            StrikeState::record(&mut self.strikes_by_ip, peer.ip, now)
-        };
-
-        let should_ban = strikes >= self.ban_threshold(budget);
-        if should_ban || should_ip_ban {
-            // Banned: no cooldown is seeded; the caller drops the peer and bans
-            // it (`client->Ban(...); return true;`, UploadQueue.cpp:1639-1650).
-            let ban = if should_ip_ban {
-                CooldownBan::Both
-            } else if matches!(peer.identity, RetryIdentity::UserHash(_)) {
-                CooldownBan::ByHash
-            } else {
-                CooldownBan::ByIp
-            };
-            return NoRequestRecycleOutcome { strikes, ban };
-        }
-
-        // Address strikes still feed the ban policy. A hashless peer's retry
-        // delay reflects recycles of its own endpoint.
-        let retry_strikes = match peer.identity {
-            RetryIdentity::UserHash(_) => strikes,
             RetryIdentity::TcpPort(_) => {
                 StrikeState::record(&mut self.unidentified_retry_strikes, peer, now)
             }
         };
-        let secs = self.repeat_cooldown_secs(retry_strikes, budget);
+        let secs = self.repeat_cooldown_secs(strikes, budget);
         self.apply_no_request_cooldown(peer, friend, secs, now, false);
         NoRequestRecycleOutcome {
             strikes,
-            ban: CooldownBan::None,
+            ban_user_hash: None,
         }
     }
 
@@ -440,10 +375,6 @@ impl UploadCooldownTracker {
         self.unidentified_retry_strikes
             .retain(|_, state| state.window_until > now);
         self.strikes_by_hash
-            .retain(|_, state| state.window_until > now);
-        self.strikes_by_ip
-            .retain(|_, state| state.window_until > now);
-        self.hash_rotation_by_ip
             .retain(|_, state| state.window_until > now);
     }
 

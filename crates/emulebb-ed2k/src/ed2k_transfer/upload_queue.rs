@@ -11,10 +11,7 @@ use std::{
 
 use tokio_util::sync::CancellationToken;
 
-use super::{
-    upload::Ed2kUploadTcpAsk,
-    upload_cooldown::{CooldownBan, UploadCooldownTracker},
-};
+use super::{upload::Ed2kUploadTcpAsk, upload_cooldown::UploadCooldownTracker};
 use crate::ban_store::BanStore;
 
 const DEFAULT_FILE_PRIORITY_SCORE: i128 = 7;
@@ -2460,8 +2457,10 @@ impl Ed2kUploadQueueState {
                         now,
                         productive,
                     );
-                    if outcome.ban != CooldownBan::None {
-                        self.apply_cooldown_ban(&key.peer, outcome.ban, now);
+                    if let Some(hash) = outcome.ban_user_hash {
+                        if let Some(store) = self.ban_store.as_ref() {
+                            store.ban_at(None, Some(hash), now);
+                        }
                         force_drop = true;
                     }
                 }
@@ -2542,28 +2541,6 @@ impl Ed2kUploadQueueState {
         }
         self.trim_waiting_queue(now);
         self.promote_waiters(now);
-    }
-
-    /// Apply a no-request repeat-offender ban to the shared ban list, mirroring
-    /// `client->Ban(reason, scope)` -> `CClientList::AddBannedClient`
-    /// (ClientList.cpp:361-373): a hash-scoped ban targets the user hash (or the
-    /// IP when no valid hash is present), a hash-rotation ban targets both keys.
-    /// The `BanStore` owns the 4h TTL, matching `CLIENTBANTIME`.
-    fn apply_cooldown_ban(&self, peer: &Ed2kUploadPeerIdentity, ban: CooldownBan, now: Instant) {
-        let Some(store) = self.ban_store.as_ref() else {
-            return;
-        };
-        // IPv4-only client policy: a non-IPv4 peer bans by hash only.
-        let ip_v4 = match peer.ip {
-            IpAddr::V4(v4) => Some(v4),
-            _ => None,
-        };
-        match ban {
-            CooldownBan::None => {}
-            CooldownBan::ByHash => store.ban_at(None, peer.user_hash, now),
-            CooldownBan::ByIp => store.ban_at(ip_v4, None, now),
-            CooldownBan::Both => store.ban_at(ip_v4, peer.user_hash, now),
-        }
     }
 
     fn underfilled_active_recycle_diagnostics(
