@@ -137,8 +137,8 @@ env:
   EMULEBB_TOOLING_REF: 61c87f6b3d1e9e1818173a84b5f928e7f92ed467
   # OCI evidence assembly checks that its Builder also produced the native package inputs.
   EMULEBB_OCI_BUILD_REF: 5de9ceb34c8a594d9cfec0e667e08e0cecb01232
-  EMULEBB_RELEASE_VALIDATOR_REF: 5de9ceb34c8a594d9cfec0e667e08e0cecb01232
-  EMULEBB_APK_BUILD_REF: 5de9ceb34c8a594d9cfec0e667e08e0cecb01232
+  EMULEBB_RELEASE_VALIDATOR_REF: 000e11f33cd6ad998ee99b5b1caff981369d4a61
+  EMULEBB_APK_BUILD_REF: 000e11f33cd6ad998ee99b5b1caff981369d4a61
   EMULEBB_APK_BUILD_TESTS_REF: 4c1ac5d8706b79dbfcf425e719408b58a72c0e9a
   EMULEBB_ANDROID_SIGNER_SHA256: 9edc742d7230a714a0149c20eb2afb235b8ad5237166090f10e7ac69e2bb359f
   MINIUPNP_REF: 4e7a10948004ca2085ac8103e14fc77edb898b4c
@@ -854,7 +854,7 @@ jobs:
           - {os: windows, arch: x86, slug: windows-x86, runner: windows-2025}
     env:
       NATIVE_PAYLOAD_PREFIX: emulebb-rust-port-candidate
-      EMULEBB_BUILD_REF: 5de9ceb34c8a594d9cfec0e667e08e0cecb01232
+      EMULEBB_BUILD_REF: 000e11f33cd6ad998ee99b5b1caff981369d4a61
       RELEASE_VERSION: ${{ needs.prepare.outputs.release_version }}
       EMULEBB_WORKSPACE_ROOT: ${{ github.workspace }}
       EMULEBB_RUST_REPO: ${{ github.workspace }}
@@ -2244,7 +2244,7 @@ jobs:
     if: &prepublication-optional-condition >-
       ${{ !cancelled() && needs.assemble-candidate.result == 'success' &&
           needs.prepare.outputs.distributions == 'true' }}
-    uses: emulebb/emulebb-build/.github/workflows/rust-distribution-qualification.yml@5de9ceb34c8a594d9cfec0e667e08e0cecb01232
+    uses: emulebb/emulebb-build/.github/workflows/rust-distribution-qualification.yml@000e11f33cd6ad998ee99b5b1caff981369d4a61
     permissions:
       contents: read
       actions: read
@@ -2252,7 +2252,7 @@ jobs:
       release_version: ${{ needs.prepare.outputs.release_version }}
       channel: ${{ needs.prepare.outputs.channel }}
       harness_ref: ${{ needs.prepare.outputs.harness_ref }}
-      builder_ref: 5de9ceb34c8a594d9cfec0e667e08e0cecb01232
+      builder_ref: 000e11f33cd6ad998ee99b5b1caff981369d4a61
       base_candidate_artifact_id: ${{ needs.assemble-candidate.outputs.artifact_id }}
       base_candidate_manifest_sha256: ${{ needs.assemble-candidate.outputs.candidate_sha256 }}
       base_candidate_source_sha: ${{ needs.prepare.outputs.source_sha }}
@@ -2261,14 +2261,14 @@ jobs:
     name: Qualify NAS Compose on native amd64 and arm64
     needs: [prepare, assemble-candidate]
     if: *prepublication-optional-condition
-    uses: emulebb/emulebb-build/.github/workflows/rust-nas-candidate.yml@5de9ceb34c8a594d9cfec0e667e08e0cecb01232
+    uses: emulebb/emulebb-build/.github/workflows/rust-nas-candidate.yml@000e11f33cd6ad998ee99b5b1caff981369d4a61
     permissions:
       contents: read
       actions: read
     with:
       release_version: ${{ needs.prepare.outputs.release_version }}
       channel: ${{ needs.prepare.outputs.channel }}
-      builder_ref: 5de9ceb34c8a594d9cfec0e667e08e0cecb01232
+      builder_ref: 000e11f33cd6ad998ee99b5b1caff981369d4a61
       harness_ref: ${{ needs.prepare.outputs.harness_ref }}
       base_candidate_artifact_id: ${{ needs.assemble-candidate.outputs.artifact_id }}
       base_candidate_manifest_sha256: ${{ needs.assemble-candidate.outputs.candidate_sha256 }}
@@ -2278,7 +2278,7 @@ jobs:
     name: Qualify direct Compose on native amd64 and arm64
     needs: [prepare, assemble-candidate]
     if: *prepublication-optional-condition
-    uses: emulebb/emulebb-build/.github/workflows/rust-nas-candidate.yml@5de9ceb34c8a594d9cfec0e667e08e0cecb01232
+    uses: emulebb/emulebb-build/.github/workflows/rust-nas-candidate.yml@000e11f33cd6ad998ee99b5b1caff981369d4a61
     permissions:
       contents: read
       actions: read
@@ -2286,7 +2286,7 @@ jobs:
       distribution: compose
       release_version: ${{ needs.prepare.outputs.release_version }}
       channel: ${{ needs.prepare.outputs.channel }}
-      builder_ref: 5de9ceb34c8a594d9cfec0e667e08e0cecb01232
+      builder_ref: 000e11f33cd6ad998ee99b5b1caff981369d4a61
       harness_ref: ${{ needs.prepare.outputs.harness_ref }}
       base_candidate_artifact_id: ${{ needs.assemble-candidate.outputs.artifact_id }}
       base_candidate_manifest_sha256: ${{ needs.assemble-candidate.outputs.candidate_sha256 }}
@@ -2296,7 +2296,7 @@ jobs:
     name: Exercise the controlled Gluetun tunnel on both native CPUs
     needs: [prepare, assemble-candidate]
     if: *prepublication-optional-condition
-    uses: emulebb/emulebb-build/.github/workflows/rust-nas-candidate.yml@5de9ceb34c8a594d9cfec0e667e08e0cecb01232
+    uses: emulebb/emulebb-build/.github/workflows/rust-nas-candidate.yml@000e11f33cd6ad998ee99b5b1caff981369d4a61
     permissions:
       contents: read
       actions: read
@@ -2304,7 +2304,7 @@ jobs:
       distribution: gluetun
       release_version: ${{ needs.prepare.outputs.release_version }}
       channel: ${{ needs.prepare.outputs.channel }}
-      builder_ref: 5de9ceb34c8a594d9cfec0e667e08e0cecb01232
+      builder_ref: 000e11f33cd6ad998ee99b5b1caff981369d4a61
       harness_ref: ${{ needs.prepare.outputs.harness_ref }}
       base_candidate_artifact_id: ${{ needs.assemble-candidate.outputs.artifact_id }}
       base_candidate_manifest_sha256: ${{ needs.assemble-candidate.outputs.candidate_sha256 }}
@@ -2314,14 +2314,14 @@ jobs:
     name: Qualify Scoop on native Windows x64 and ARM64
     needs: [prepare, assemble-candidate]
     if: *prepublication-optional-condition
-    uses: emulebb/emulebb-build/.github/workflows/release-scoop.yml@5de9ceb34c8a594d9cfec0e667e08e0cecb01232
+    uses: emulebb/emulebb-build/.github/workflows/release-scoop.yml@000e11f33cd6ad998ee99b5b1caff981369d4a61
     permissions:
       contents: read
       actions: read
     with:
       release_version: ${{ needs.prepare.outputs.release_version }}
       channel: ${{ needs.prepare.outputs.channel }}
-      builder_ref: 5de9ceb34c8a594d9cfec0e667e08e0cecb01232
+      builder_ref: 000e11f33cd6ad998ee99b5b1caff981369d4a61
       harness_ref: ${{ needs.prepare.outputs.harness_ref }}
       base_candidate_artifact_id: ${{ needs.assemble-candidate.outputs.artifact_id }}
       base_candidate_manifest_sha256: ${{ needs.assemble-candidate.outputs.candidate_sha256 }}
@@ -2333,7 +2333,7 @@ jobs:
     if: >-
       ${{ needs.prepare.outputs.port_mode != 'none' &&
           needs.prepare.outputs.source_sha == github.sha }}
-    uses: emulebb/emulebb-build/.github/workflows/rust-ibm-z-diagnostic.yml@5de9ceb34c8a594d9cfec0e667e08e0cecb01232
+    uses: emulebb/emulebb-build/.github/workflows/rust-ibm-z-diagnostic.yml@000e11f33cd6ad998ee99b5b1caff981369d4a61
     permissions:
       actions: read
       contents: read
@@ -2342,7 +2342,7 @@ jobs:
       release_version: ${{ needs.prepare.outputs.release_version }}
       release_channel: ${{ needs.prepare.outputs.channel }}
       exclusive: false
-      builder_sha: 5de9ceb34c8a594d9cfec0e667e08e0cecb01232
+      builder_sha: 000e11f33cd6ad998ee99b5b1caff981369d4a61
       harness_sha: 4c1ac5d8706b79dbfcf425e719408b58a72c0e9a
 
   loongarch-guest:
@@ -2352,7 +2352,7 @@ jobs:
       ${{ needs.prepare.outputs.port_mode != 'none' &&
           needs.prepare.outputs.loongarch_iso_sha256 != '' &&
           needs.prepare.outputs.source_sha == github.sha }}
-    uses: emulebb/emulebb-build/.github/workflows/rust-loongarch-install.yml@5de9ceb34c8a594d9cfec0e667e08e0cecb01232
+    uses: emulebb/emulebb-build/.github/workflows/rust-loongarch-install.yml@000e11f33cd6ad998ee99b5b1caff981369d4a61
     permissions:
       actions: read
       contents: read
@@ -2361,7 +2361,7 @@ jobs:
       release_version: ${{ needs.prepare.outputs.release_version }}
       release_channel: ${{ needs.prepare.outputs.channel }}
       exclusive: false
-      builder_sha: 5de9ceb34c8a594d9cfec0e667e08e0cecb01232
+      builder_sha: 000e11f33cd6ad998ee99b5b1caff981369d4a61
       harness_sha: 4c1ac5d8706b79dbfcf425e719408b58a72c0e9a
       iso_sha256: ${{ needs.prepare.outputs.loongarch_iso_sha256 }}
       checksums_sha256: ${{ needs.prepare.outputs.loongarch_checksums_sha256 }}
@@ -2378,11 +2378,11 @@ jobs:
     permissions:
       contents: read
       actions: read
-    uses: emulebb/emulebb-build/.github/workflows/rust-bsd-stable-candidates.yml@5de9ceb34c8a594d9cfec0e667e08e0cecb01232
+    uses: emulebb/emulebb-build/.github/workflows/rust-bsd-stable-candidates.yml@000e11f33cd6ad998ee99b5b1caff981369d4a61
     with:
       source_sha: ${{ needs.prepare.outputs.source_sha }}
       release_version: ${{ needs.prepare.outputs.release_version }}
-      builder_sha: 5de9ceb34c8a594d9cfec0e667e08e0cecb01232
+      builder_sha: 000e11f33cd6ad998ee99b5b1caff981369d4a61
       harness_sha: 4c1ac5d8706b79dbfcf425e719408b58a72c0e9a
 
   seal-distributions:
