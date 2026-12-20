@@ -1,6 +1,7 @@
 //! Regular-daemon tracing setup for console, REST, and retained JSONL output.
 
 mod daily_file;
+mod retained_writer;
 
 use std::fmt::Write;
 use std::io::{self, IsTerminal};
@@ -22,6 +23,7 @@ use tracing_subscriber::{EnvFilter, Layer, fmt};
 
 use self::daily_file::DailyFile;
 pub(crate) use self::daily_file::regular_log_date;
+use self::retained_writer::{RetainedWriter, report_io_fault};
 
 const DEFAULT_LOG_LEVEL: LevelFilter = LevelFilter::INFO;
 use emulebb_diagnostics::PROFILE_LOG_DIRECTORY_NAME as LOG_DIRECTORY_NAME;
@@ -311,7 +313,7 @@ fn create_file_output(profile_dir: &Path) -> Result<FileOutput> {
         .buffered_lines_limit(FILE_BUFFERED_LINES)
         .lossy(true)
         .thread_name("emulebb-log-writer")
-        .finish(appender);
+        .finish(RetainedWriter::new(appender, report_io_fault));
     let error_counter = writer.error_counter();
     Ok(FileOutput {
         writer: Mutex::new(writer),
