@@ -108,9 +108,9 @@ test("mobile More navigation closes on selection, Escape, history and breakpoint
   await expect(menu).toHaveAttribute("aria-expanded", "false");
 });
 
-test("appearance works while locked, follows System and persists explicit overrides", async ({ page }) => {
+test("appearance defaults to Dark while locked, follows System and persists explicit overrides", async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 844 });
-  await page.emulateMedia({ colorScheme: "dark" });
+  await page.emulateMedia({ colorScheme: "light" });
   await page.addInitScript(() => sessionStorage.removeItem("emulebb.webui.apiKey"));
   await page.route("**/api/v1/**", installMockApi([]));
   await page.goto("/");
@@ -120,7 +120,7 @@ test("appearance works while locked, follows System and persists explicit overri
   await appearance.focus();
   await page.keyboard.press("Enter");
   const choices = page.getByRole("group", { name: "Appearance choices" });
-  await expect(choices.getByRole("button", { name: "System" })).toHaveAttribute("aria-pressed", "true");
+  await expect(choices.getByRole("button", { name: "Dark" })).toHaveAttribute("aria-pressed", "true");
   await page.keyboard.press("Tab");
   await expect(choices.getByRole("button", { name: "System" })).toBeFocused();
   await page.keyboard.press("Escape");
@@ -129,6 +129,10 @@ test("appearance works while locked, follows System and persists explicit overri
   await appearance.click();
   await page.getByRole("heading", { name: "Connect to the local daemon" }).click();
   await expect(choices).toBeHidden();
+  await expect(page.locator("html")).toHaveAttribute("data-bs-theme", "dark");
+  await chooseAppearance(page, "System");
+  await expect(page.locator("html")).toHaveAttribute("data-bs-theme", "light");
+  await page.emulateMedia({ colorScheme: "dark" });
   await expect(page.locator("html")).toHaveAttribute("data-bs-theme", "dark");
   await page.emulateMedia({ colorScheme: "light" });
   await expect(page.locator("html")).toHaveAttribute("data-bs-theme", "light");
@@ -157,13 +161,14 @@ test("appearance works while locked, follows System and persists explicit overri
 test("invalid appearance and unavailable storage retain usable session choices", async ({ page }) => {
   await page.route("**/api/v1/**", installMockApi([]));
   await page.addInitScript(() => localStorage.setItem("emulebb.webui.theme", "invalid"));
-  await page.emulateMedia({ colorScheme: "dark" });
+  await page.emulateMedia({ colorScheme: "light" });
   await page.goto("/");
   await page.getByRole("button", { name: "Appearance", exact: true }).click();
-  await expect(page.getByRole("button", { name: "System", exact: true })).toHaveAttribute("aria-pressed", "true");
+  await expect(page.getByRole("button", { name: "Dark", exact: true })).toHaveAttribute("aria-pressed", "true");
   await expect(page.locator("html")).toHaveAttribute("data-bs-theme", "dark");
   await page.addInitScript(() => Object.defineProperty(window, "localStorage", { get() { throw new Error("Synthetic storage denial"); } }));
   await page.reload();
+  await expect(page.locator("html")).toHaveAttribute("data-bs-theme", "dark");
   await chooseAppearance(page, "Light");
   await expect(page.locator("html")).toHaveAttribute("data-bs-theme", "light");
   await page.emulateMedia({ colorScheme: "dark" });

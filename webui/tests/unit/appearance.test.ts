@@ -20,8 +20,22 @@ afterEach(() => {
 });
 
 describe("appearance", () => {
-  it.each([null, "", "invalid", "system"])("defaults %s to System before rendering and follows device changes", (saved) => {
+  it.each([null, "", "invalid"])("defaults %s to Dark regardless of device appearance", (saved) => {
     if (saved !== null) localStorage.setItem(APPEARANCE_STORAGE_KEY, saved);
+    const system = device(false);
+    const appearance = createAppearance(document.documentElement, () => localStorage, system.media);
+    expect(appearance.getPreference()).toBe("dark");
+    expect(document.documentElement.dataset.bsTheme).toBe("dark");
+    expect(document.documentElement.style.colorScheme).toBe("dark");
+    const unsubscribe = appearance.subscribe(() => {});
+    system.change(true);
+    system.change(false);
+    expect(document.documentElement.dataset.bsTheme).toBe("dark");
+    unsubscribe();
+  });
+
+  it("restores a saved System preference and follows device changes", () => {
+    localStorage.setItem(APPEARANCE_STORAGE_KEY, "system");
     const system = device(true);
     const appearance = createAppearance(document.documentElement, () => localStorage, system.media);
     expect(appearance.getPreference()).toBe("system");
@@ -56,10 +70,12 @@ describe("appearance", () => {
     const system = device(false);
     const remove = vi.spyOn(system.media, "removeEventListener");
     const appearance = createAppearance(document.documentElement, () => { throw new Error("Storage denied"); }, system.media);
-    const unsubscribe = appearance.subscribe(() => {});
-    appearance.setPreference("dark");
     expect(appearance.getPreference()).toBe("dark");
     expect(document.documentElement.dataset.bsTheme).toBe("dark");
+    const unsubscribe = appearance.subscribe(() => {});
+    appearance.setPreference("light");
+    expect(appearance.getPreference()).toBe("light");
+    expect(document.documentElement.dataset.bsTheme).toBe("light");
     unsubscribe();
     expect(remove).toHaveBeenCalledOnce();
     appearance.setPreference("system");

@@ -1,9 +1,10 @@
 export type AppearancePreference = "system" | "light" | "dark";
 
 export const APPEARANCE_STORAGE_KEY = "emulebb.webui.theme";
+const DEFAULT_APPEARANCE = "dark";
 
 export function appearancePreference(value: unknown): AppearancePreference {
-  return value === "light" || value === "dark" ? value : "system";
+  return value === "system" || value === "light" || value === "dark" ? value : DEFAULT_APPEARANCE;
 }
 
 /** Browser-only appearance state, independent of daemon settings and credentials. */
@@ -12,7 +13,7 @@ export function createAppearance(
   storage: () => Storage,
   media: MediaQueryList
 ) {
-  let preference: AppearancePreference = "system";
+  let preference: AppearancePreference = DEFAULT_APPEARANCE;
   try {
     preference = appearancePreference(storage().getItem(APPEARANCE_STORAGE_KEY));
   } catch {
