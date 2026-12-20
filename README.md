@@ -35,7 +35,7 @@ are available for public testing. Prebuilt packages need no Rust toolchain.
 
 Manage the same download queue in a desktop browser or on a phone. Both use
 the same links for downloads, searches, and library files. These screenshots
-show the 0.1.1 WebUI with example data. Follow the
+show the 0.1.1 WebUI in its default dark theme with example data. Follow the
 [Getting Started guide](https://emulebb.org/emulebb-tooling/products/emulebb-rust/reference/GUIDE-GETTING-STARTED/)
 for setup and the WebUI walkthrough.
 
