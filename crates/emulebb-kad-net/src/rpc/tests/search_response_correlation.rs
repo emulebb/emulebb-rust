@@ -118,20 +118,17 @@ async fn correlated_search_result_preserves_established_contact_metadata() {
             tags: vec![Tag::filename("sample.bin"), Tag::filesize(4096)],
         }],
     };
-    injector
-        .send((
-            KadPacket::SearchRes(response.clone()).encode().unwrap(),
-            endpoint,
-        ))
-        .await
-        .unwrap();
+    let bytes = KadPacket::SearchRes(response).encode().unwrap();
+    // The codec chooses a concrete wire width for a compact integer tag.
+    let on_wire = KadPacket::decode(&bytes).unwrap();
+    injector.send((bytes, endpoint)).await.unwrap();
 
     let received = tokio::time::timeout(Duration::from_secs(1), subscriber.recv())
         .await
         .expect("registered response broadcast")
         .expect("broadcast remains open");
     assert_eq!(received.from, endpoint);
-    assert!(matches!(received.packet, KadPacket::SearchRes(result) if result == response));
+    assert_eq!(received.packet, on_wire);
     let contact = rpc
         .inner
         .obfuscation
