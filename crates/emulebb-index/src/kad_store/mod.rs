@@ -365,25 +365,21 @@ impl KadLocalStore {
     }
 
     fn purge_expired_sources(&mut self, now: OffsetDateTime) {
-        self.source_entries
-            .purge_expired(self.config.source_ttl, now, |entry| {
-                self.publish_journal.record(|| {
-                    Ok(MetadataKadPublishChange::Delete(source::persisted_key(
-                        entry,
-                    )))
-                });
-            });
+        self.source_entries.purge_expired(
+            self.config.source_ttl,
+            now,
+            Some(&mut self.publish_journal),
+            source::persisted_key,
+        );
     }
 
     fn purge_expired_notes(&mut self, now: OffsetDateTime) {
-        self.notes_entries
-            .purge_expired(self.config.notes_ttl, now, |entry| {
-                self.publish_journal.record(|| {
-                    Ok(MetadataKadPublishChange::Delete(notes::persisted_key(
-                        entry,
-                    )))
-                });
-            });
+        self.notes_entries.purge_expired(
+            self.config.notes_ttl,
+            now,
+            Some(&mut self.publish_journal),
+            notes::persisted_key,
+        );
     }
 
     fn allocate_publish_position(&mut self) -> u64 {
@@ -601,9 +597,9 @@ impl KadLocalStore {
         }
         self.purge_expired_keywords(now, false);
         self.source_entries
-            .purge_expired(self.config.source_ttl, now, |_| {});
+            .purge_expired(self.config.source_ttl, now, None, source::persisted_key);
         self.notes_entries
-            .purge_expired(self.config.notes_ttl, now, |_| {});
+            .purge_expired(self.config.notes_ttl, now, None, notes::persisted_key);
         KadPublishCacheSnapshot {
             keyword_publishes: self
                 .keyword_entries

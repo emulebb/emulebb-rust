@@ -90,6 +90,64 @@ fn file_cache_expires_by_observation_and_journals_in_insertion_order() {
     assert!(store.take_publish_cache_delta().is_none());
 }
 
+#[test]
+fn expiry_preserves_positions_and_reconciles_only_past_the_journal_limit() {
+    use crate::kad_store::publish_journal::MAX_PENDING_ROWS;
+
+    let over = MAX_PENDING_ROWS + 1;
+    for (expired, live) in [(MAX_PENDING_ROWS, 3), (over, 3), (over, over)] {
+        let mut store = KadLocalStore::new(KadLocalStoreConfig {
+            source_capacity: expired + live,
+            ..config()
+        });
+        let sources = (0..expired + live)
+            .map(|i| {
+                let observed = if i < expired { 1 + (i % 2) as i64 } else { 3 };
+                source_snapshot(observed, numbered_node_id(expired + live - i), 1, 1)
+            })
+            .collect();
+        store.merge_publish_snapshot(
+            KadPublishCacheSnapshot {
+                source_publishes: sources,
+                ..Default::default()
+            },
+            ts(10),
+        );
+        assert!(!store.take_publish_cache_reconciliation_request());
+        let original = store.source_entries.after(None, u64::MAX);
+        let expected: Vec<_> = original
+            .map(|(position, entry)| (position, source::persisted_key(entry)))
+            .collect();
+        assert_eq!(expected.len(), expired + live);
+        store.expire_publish_cache_at(ts(62));
+        let mut deleted = Vec::new();
+        while let Some(batch) = store.take_publish_cache_delta() {
+            deleted.extend_from_slice(&batch);
+        }
+        if expired > MAX_PENDING_ROWS {
+            assert!(deleted.is_empty());
+            assert!(store.take_publish_cache_reconciliation_request());
+        } else {
+            assert!(!store.take_publish_cache_reconciliation_request());
+            let keys: Vec<_> = expected[..expired]
+                .iter()
+                .map(|(_, key)| Delete(key.clone()))
+                .collect();
+            assert_eq!(deleted, keys);
+        }
+        let cursor = expected[expired - 1].0;
+        let survivors: Vec<_> = store
+            .source_entries
+            .after(Some(cursor), u64::MAX)
+            .map(|(position, entry)| (position, source::persisted_key(entry)))
+            .collect();
+        assert_eq!(survivors, expected[expired..]);
+        assert_eq!(store.publish_snapshot(ts(5)).source_publishes.len(), live);
+        store.expire_publish_cache_at(ts(63));
+        assert_eq!(store.source_entry_count(), 0);
+    }
+}
+
 // The old vector layout included the position. Use its retain + reverse scan
 // with one matching row, no pagination and wildcard size for the comparison.
 fn vector_reply<T: FilePublish>(

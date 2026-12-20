@@ -7,7 +7,10 @@ use std::{
 };
 
 use emulebb_kad_proto::NodeId;
+use emulebb_metadata::{MetadataKadPublishChange, MetadataKadPublishKey};
 use time::OffsetDateTime;
+
+use super::publish_journal::{MAX_PENDING_ROWS, PublishJournal};
 
 pub(super) trait FilePublish {
     fn observed_at(&self) -> OffsetDateTime;
@@ -100,29 +103,66 @@ impl<T: FilePublish> FileEntries<T> {
             None
         };
         on_change(previous.as_ref(), &entry);
+        self.insert(position, entry);
+        if previous.is_some() { 100 } else { load }
+    }
+
+    fn insert(&mut self, position: u64, entry: T) {
+        let target = entry.target();
         self.by_age.insert((entry.observed_at(), position));
         self.by_position.insert(position, target.0);
         self.buckets.insert((target.0, position), entry);
-        if previous.is_some() { 100 } else { load }
     }
 
     pub(super) fn purge_expired(
         &mut self,
         ttl: Duration,
         now: OffsetDateTime,
-        mut on_expired: impl FnMut(&T),
+        mut journal: Option<&mut PublishJournal>,
+        key: fn(&T) -> MetadataKadPublishKey,
     ) {
         // WHY: Refresh and restore can invert observation order. Visit only due
         // entries, but emit their journal deletions in original insertion order.
-        let mut expired: Vec<_> = self
+        let due = self
             .by_age
             .iter()
-            .take_while(|&&(observed_at, _)| observed_at + ttl <= now)
-            .map(|&(_, position)| position)
+            .take_while(|&&(observed_at, _)| observed_at + ttl <= now);
+        let mut expired: Vec<_> = due
+            .clone()
+            .take(MAX_PENDING_ROWS + 1)
+            .map(|&(_, p)| p)
             .collect();
+        if expired.len() > MAX_PENDING_ROWS {
+            // WHY: The journal would discard the entire batch on overflow.
+            // Make that decision before sorting or materializing any deletions.
+            if let Some(journal) = journal {
+                journal.request_reconciliation();
+            }
+            if due.count() >= self.len() - self.len() / 4 {
+                // After a long pause, rebuilding a small survivor set avoids
+                // three tree removals per expired row. Keep the cursor keys.
+                self.by_position.clear();
+                self.by_age.clear();
+                for ((_, position), entry) in std::mem::take(&mut self.buckets) {
+                    if entry.observed_at() + ttl > now {
+                        self.insert(position, entry);
+                    }
+                }
+            } else {
+                while let Some(&(observed_at, position)) = self.by_age.first()
+                    && observed_at + ttl <= now
+                {
+                    self.remove(position);
+                }
+            }
+            return;
+        }
         expired.sort_unstable();
         for position in expired {
-            on_expired(&self.remove(position));
+            let entry = self.remove(position);
+            if let Some(journal) = &mut journal {
+                journal.record(|| Ok(MetadataKadPublishChange::Delete(key(&entry))));
+            }
         }
     }
 
