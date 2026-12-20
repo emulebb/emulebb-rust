@@ -36,6 +36,7 @@ async fn live_upload_bans_block_new_payload_and_queue_promotion() {
     let runtime = Ed2kTransferRuntime::load_or_create(&root).unwrap();
     runtime.configure_upload_queue(one_slot_config()).await;
     let file = Ed2kHash::from_bytes([0x21; 16]);
+    super::super::test_support::seed_upload_queue_catalog(&runtime, &[file]).await;
     let active_peer = upload_peer(1, 0x31, 0x0A00_0031);
     let waiting_peer = upload_peer(2, 0x32, 0x0A00_0032);
     let other_peer = upload_peer(3, 0x33, 0x0A00_0033);
