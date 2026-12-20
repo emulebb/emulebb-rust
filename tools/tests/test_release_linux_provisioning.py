@@ -216,7 +216,7 @@ class ReleaseLinuxProvisioningTests(unittest.TestCase):
         self.assertEqual([line for line in recipe if line.startswith("FROM ")], [
             "FROM ${ALPINE_UNPACK_IMAGE} AS unpack",
             "FROM ghcr.io/linuxserver/baseimage-alpine:3.25@sha256:"
-            "75fb495be405060eed0ce213616ed584540ccef08d3f386e48720b8c9a1a1ded",
+            "3f24289803ab07ed1a6326031e1580dd8ee3770b0f4731d3b75e3549805202fa",
         ])
 
     def test_musl_host_cache_preflight_inherits_an_existing_owned_target(self):
