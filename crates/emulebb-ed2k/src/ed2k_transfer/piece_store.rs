@@ -1,21 +1,22 @@
 //! Piece claim, persistence, and verified-range IO for ED2K transfers.
 
-use std::{collections::BTreeSet, path::PathBuf, time::Instant};
+use std::{collections::BTreeSet, io::ErrorKind, path::PathBuf, sync::Arc, time::Instant};
 
 use anyhow::{Context, Result};
 use emulebb_kad_proto::Ed2kHash;
-use emulebb_metadata::NativeFileFingerprint;
+use emulebb_metadata::{DownloadJobStorage, NativeFileFingerprint};
 use md4::{Digest, Md4};
 use tracing::{debug, warn};
 
 use crate::long_path::long_path;
 
 use super::ich_salvage::IchRehashResult;
+use super::local_mutation::job_storage::validate_storage;
 use super::manifest::{PieceVerification, rebuild_verified_ranges, verify_piece_for_write};
 use super::metadata::SHARE_ELIGIBILITY_BACKOFF;
 use super::{
     ED2K_EMBLOCK_SIZE, Ed2kResumeManifest, Ed2kSharedRange, Ed2kTransferRuntime, Ed2kTransferState,
-    PAYLOAD_FILE_NAME, PieceWriteOutcome, expected_piece_length,
+    PAYLOAD_FILE_NAME, PieceWriteOutcome, RetainedRead, expected_piece_length,
 };
 
 const UPLOAD_READ_AHEAD_BYTES: u64 = ED2K_EMBLOCK_SIZE * 3;
@@ -1026,7 +1027,7 @@ impl Ed2kTransferRuntime {
         // the file open/seek/read does not hold the lock and serialize concurrent
         // uploads/downloads against each other (FIX B4b).
         // Declared before the derived path so its backing drops before charge.
-        let mut retained_job_path = None;
+        let mut retained_storage = None;
         let (payload_path, verified_ranges, authority, incomplete_authority) =
             if let Some((path, fingerprint)) = local {
                 let path = long_path(&path);
@@ -1089,11 +1090,10 @@ impl Ed2kTransferRuntime {
                                 Some(IncompletePayloadAuthority::from_manifest(&manifest)?),
                             )
                         };
-                        let path = std::sync::Arc::new(job.map(|job| {
-                            job_payload_path(job.storage.expect("validated job storage").path)
-                        }));
-                        let payload_path = path.to_path_buf();
-                        retained_job_path = Some(path);
+                        let storage =
+                            Arc::new(job.map(|job| job.storage.expect("validated job storage")));
+                        let payload_path = job_payload_path(storage.path.clone());
+                        retained_storage = Some(storage);
                         (
                             payload_path,
                             manifest.verified_ranges.clone(),
@@ -1119,24 +1119,20 @@ impl Ed2kTransferRuntime {
 
         // WHY: a cancelled upload can leave this blocking open running. Keep
         // the compact read's existing charge with its derived native path too.
-        let retained_open_path = retained_job_path.clone();
-        let open_path = if retained_open_path.is_some() {
-            PathBuf::new()
-        } else {
-            payload_path.clone()
-        };
+        let open_path = payload_path.clone();
         let expected_fingerprint = authority.expected_fingerprint().cloned();
         let stable_open = authority.requires_fingerprint();
         let check_public = matches!(authority, VerifiedPayloadAuthority::LocalInstance { .. });
         let metadata_store = self.metadata.clone();
-        let opened = tokio::task::spawn_blocking(move || -> Result<std::fs::File> {
-            let open_path = retained_open_path
-                .as_ref()
-                .map_or(open_path.as_path(), |path| path.as_path());
+        let opened = tokio::task::spawn_blocking(move || -> Result<Option<std::fs::File>> {
+            let owned_partial = retained_storage.as_deref().filter(|_| !stable_open);
+            if owned_partial.is_some_and(|storage| validate_storage(storage).is_err()) {
+                return Ok(None);
+            }
             let file = if stable_open {
-                super::ingest::open_stable_read_file_without_follow(open_path)
+                super::ingest::open_stable_read_file_without_follow(&open_path)
             } else {
-                super::ingest::open_regular_file_without_follow(open_path)
+                super::ingest::open_regular_file_without_follow(&open_path)
             }
             .with_context(|| format!("failed to open piece store {}", open_path.display()))?;
             let metadata = file.metadata().with_context(|| {
@@ -1162,15 +1158,26 @@ impl Ed2kTransferRuntime {
                 );
             }
             anyhow::ensure!(
-                !check_public || !super::is_internal_download_file(&metadata_store, open_path)?,
+                !check_public || !super::is_internal_download_file(&metadata_store, &open_path)?,
                 super::InternalDownloadFile
             );
-            Ok(file)
+            // Recheck the path after opening so a replacement allocation cannot
+            // supply bytes for the previously verified download.
+            if owned_partial.is_some_and(|storage| validate_storage(storage).is_err()) {
+                return Ok(None);
+            }
+            Ok(Some(file))
         })
         .await
         .context("ED2K verified payload open task panicked")?;
         let file = match opened {
-            Ok(file) => tokio::fs::File::from_std(file),
+            Ok(Some(file)) => tokio::fs::File::from_std(file),
+            Ok(None) => {
+                if let VerifiedPayloadAuthority::ManagedIncomplete { token } = authority {
+                    self.invalidate_payload_handle(token);
+                }
+                return Ok(None);
+            }
             Err(error) if authority.requires_fingerprint() => {
                 warn!(
                     %error,
@@ -1287,11 +1294,28 @@ impl Ed2kTransferRuntime {
     ) -> Result<()> {
         let _lifecycle_guard = self.lock_lifecycle(failure.token.job_id).await;
         let _manifest_guard = self.lock_manifest(failure.token).await;
+        self.invalidate_payload_handle(failure.token);
+        let Some(job) = self.download_job(failure.token.job_id).await? else {
+            return Ok(());
+        };
+        if job.token != failure.token
+            || job.removed_at_s.is_some()
+            || job.internal_storage_retired
+            || job.storage.is_none()
+        {
+            return Ok(());
+        }
+        let storage = Arc::new(job.map(|job| job.storage.expect("checked job storage")));
+
+        // WHY: an unavailable allocation is not evidence of payload loss.
+        // Keep checkpoints until the same owned backing can be inspected.
+        if !owned_allocation_available(Arc::clone(&storage)).await? {
+            return Ok(());
+        }
         let mut manifest = self.load_manifest_unlocked(failure.token).await?.edit()?;
         if manifest.completed || manifest.final_rehash_pending {
             return Ok(());
         }
-        self.invalidate_payload_handle(failure.token);
 
         let mut damaged_pieces = BTreeSet::new();
         if let Some(piece_index) = failure.piece_index {
@@ -1308,8 +1332,7 @@ impl Ed2kTransferRuntime {
             // The reader drops the manifest lock while doing disk IO. A
             // downloader may have repaired this part before reconciliation
             // acquired the lock, so confirm the current path still fails.
-            if self
-                .current_incomplete_part_matches(&manifest, piece_index)
+            if !Self::confirmed_incomplete_part_loss(&manifest, piece_index, Arc::clone(&storage))
                 .await?
             {
                 return Ok(());
@@ -1323,15 +1346,18 @@ impl Ed2kTransferRuntime {
                 .map(|piece| piece.piece_index)
                 .collect::<Vec<_>>();
             for piece_index in verified_pieces {
-                if !self
-                    .current_incomplete_part_matches(&manifest, piece_index)
-                    .await?
+                if Self::confirmed_incomplete_part_loss(
+                    &manifest,
+                    piece_index,
+                    Arc::clone(&storage),
+                )
+                .await?
                 {
                     damaged_pieces.insert(piece_index);
                 }
             }
         }
-        if damaged_pieces.is_empty() {
+        if damaged_pieces.is_empty() || !owned_allocation_available(storage).await? {
             return Ok(());
         }
         let ich_corrupted = failure.piece_index.is_some();
@@ -1356,10 +1382,10 @@ impl Ed2kTransferRuntime {
         Ok(())
     }
 
-    async fn current_incomplete_part_matches(
-        &self,
+    async fn confirmed_incomplete_part_loss(
         manifest: &Ed2kResumeManifest,
         piece_index: u32,
+        storage: Arc<RetainedRead<DownloadJobStorage>>,
     ) -> Result<bool> {
         let authority = IncompletePayloadAuthority::from_manifest(manifest)?;
         let part_hash_index =
@@ -1374,16 +1400,24 @@ impl Ed2kTransferRuntime {
             authority.piece_size,
             u64::from(piece_index),
         );
-        let payload_path = self
-            .transfer_dir(manifest.token.job_id)?
-            .join(PAYLOAD_FILE_NAME);
         tokio::task::spawn_blocking(move || -> Result<bool> {
             use std::io::{Read, Seek};
 
+            let payload_path = crate::long_path::long_path(&storage.path).join(PAYLOAD_FILE_NAME);
             let mut file = match super::ingest::open_regular_file_without_follow(&payload_path) {
                 Ok(file) => file,
+                Err(error) if error.kind() == ErrorKind::NotFound => return Ok(true),
                 Err(_) => return Ok(false),
             };
+            let Ok(stat) = file.metadata() else {
+                return Ok(false);
+            };
+            if !stat.is_file() {
+                return Ok(false);
+            }
+            if stat.len() < piece_start.saturating_add(piece_len) {
+                return Ok(true);
+            }
             if file.seek(std::io::SeekFrom::Start(piece_start)).is_err() {
                 return Ok(false);
             }
@@ -1392,11 +1426,19 @@ impl Ed2kTransferRuntime {
                 return Ok(false);
             }
             let digest: [u8; 16] = Md4::digest(&bytes).into();
-            Ok(digest == expected_hash)
+            Ok(digest != expected_hash)
         })
         .await
         .context("ED2K upload failure reconciliation hash task panicked")?
     }
+}
+
+async fn owned_allocation_available(
+    storage: Arc<RetainedRead<DownloadJobStorage>>,
+) -> Result<bool> {
+    tokio::task::spawn_blocking(move || validate_storage(&storage).is_ok())
+        .await
+        .context("ED2K owned allocation validation task panicked")
 }
 
 pub(super) struct AppendPieceBlockLog<'a> {

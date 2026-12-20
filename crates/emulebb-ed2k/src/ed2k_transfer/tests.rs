@@ -1213,6 +1213,106 @@ async fn stale_missing_payload_failure_preserves_restored_verified_parts() {
 }
 
 #[tokio::test]
+async fn unavailable_incomplete_allocation_preserves_durable_verified_progress() {
+    let root = unique_test_dir("ed2k-transfer-unavailable-allocation");
+    let runtime = Ed2kTransferRuntime::load_or_create(&root).unwrap();
+    let first_piece = vec![0x61; ED2K_PART_SIZE as usize];
+    let first_hash: [u8; 16] = Md4::digest(&first_piece).into();
+    let last_hash: [u8; 16] = Md4::digest(b"last").into();
+    let mut file_hasher = Md4::new();
+    file_hasher.update(first_hash);
+    file_hasher.update(last_hash);
+    let file_hash = Ed2kHash::from_bytes(file_hasher.finalize().into());
+    let job = admit_download_job(
+        &runtime,
+        file_hash,
+        "partially-verified.bin".to_string(),
+        ED2K_PART_SIZE + 4,
+    );
+    runtime.ensure_job(&job).await.unwrap();
+    runtime
+        .store_md4_hashset(job.token, vec![first_hash, last_hash])
+        .await
+        .unwrap();
+    runtime
+        .store_piece_data(job.token, 0, &first_piece)
+        .await
+        .unwrap();
+    let original_job = runtime
+        .metadata
+        .download_job(job.token.job_id)
+        .unwrap()
+        .unwrap();
+    let original_manifest = runtime
+        .metadata
+        .download_job_manifest(job.token.job_id)
+        .unwrap()
+        .unwrap();
+    assert!(!original_manifest.verified_ranges.is_empty());
+
+    let allocation = original_job.storage.as_ref().unwrap();
+    let parked = allocation.path.with_extension("unavailable");
+    runtime.invalidate_payload_handle(job.token);
+    fs::rename(&allocation.path, &parked).unwrap();
+    let deferred_read_failure = Ed2kIncompletePayloadFailure {
+        token: job.token,
+        file_hash: job.file_hash.clone(),
+        piece_index: Some(0),
+        reason: "could not be read before the allocation returned".into(),
+    };
+    for foreign in [false, true] {
+        if foreign {
+            fs::create_dir(&allocation.path).unwrap();
+            // Even matching data and a copied marker do not identify the
+            // original allocation.
+            let marker = super::metadata::transfer_directory_authority_marker_path(
+                &parked,
+                allocation.marker_id,
+            );
+            fs::copy(&marker, allocation.path.join(marker.file_name().unwrap())).unwrap();
+            fs::write(allocation.path.join(PAYLOAD_FILE_NAME), &first_piece).unwrap();
+        }
+        assert!(
+            runtime
+                .read_verified_range(&file_hash, 0, ED2K_EMBLOCK_SIZE)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        runtime
+            .reconcile_incomplete_payload_failure(&deferred_read_failure)
+            .await
+            .unwrap();
+        assert_eq!(
+            runtime.metadata.download_job(job.token.job_id).unwrap(),
+            Some(original_job.clone())
+        );
+        assert_eq!(
+            runtime
+                .metadata
+                .download_job_manifest(job.token.job_id)
+                .unwrap(),
+            Some(original_manifest.clone())
+        );
+    }
+    let foreign = allocation.path.with_extension("foreign");
+    fs::rename(&allocation.path, &foreign).unwrap();
+    fs::rename(parked, &allocation.path).unwrap();
+    assert_eq!(
+        runtime
+            .read_verified_range(&file_hash, 0, ED2K_EMBLOCK_SIZE)
+            .await
+            .unwrap()
+            .unwrap(),
+        first_piece[..ED2K_EMBLOCK_SIZE as usize]
+    );
+    assert_eq!(
+        fs::read(foreign.join(PAYLOAD_FILE_NAME)).unwrap(),
+        first_piece
+    );
+}
+
+#[tokio::test]
 async fn completed_manifest_persists_and_reloads_truthful_aich_hashset() {
     let root = unique_test_dir("ed2k-transfer-runtime-aich");
     let runtime = Ed2kTransferRuntime::load_or_create(&root).unwrap();
