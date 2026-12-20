@@ -1485,8 +1485,7 @@ impl Ed2kUploadQueueState {
             // not churn -- so cool only when a replacement waiter is actually
             // present. This never over-cools relative to the oracle and keeps a
             // lone disconnect/reconnect (and a stale-entry drop) from being gated.
-            let replacement_waiting = self.waiting_session_count() > 0;
-            if short_failed && replacement_waiting {
+            if short_failed && self.unbanned_waiters(now).next().is_some() {
                 let budget = self.config.upload_limit_bytes_per_sec;
                 self.cooldown
                     .set_churn_cooldown((&handle.key.peer).into(), false, budget, now);
@@ -2332,7 +2331,8 @@ impl Ed2kUploadQueueState {
     fn reap_expired_sessions(&mut self, now: Instant) {
         self.observe_wire_progress(now);
         self.refresh_elastic_underfill(now);
-        self.update_slow_upload_tracking(now);
+        let replacement_waiting = self.unbanned_waiters(now).next().is_some();
+        self.update_slow_upload_tracking(now, replacement_waiting);
         self.cooldown.purge_expired(now);
         // A callback timeout revokes only the wire attempt. The LowID client
         // never owned an active slot, so retain both its waiting score and its
@@ -2385,7 +2385,13 @@ impl Ed2kUploadQueueState {
                         .promotion_deadline
                         .is_some_and(|deadline| deadline <= now)
                         .then(|| self.recycle_diagnostics(session, now, "promotionTimeout"))
-                        .or_else(|| self.underfilled_active_recycle_diagnostics(session, now))
+                        .or_else(|| {
+                            self.underfilled_active_recycle_diagnostics(
+                                session,
+                                now,
+                                replacement_waiting,
+                            )
+                        })
                         .or_else(|| self.session_cap_rotation_diagnostics(key, session, now))
                         .map(|diag| (key.clone(), Some(diag))),
                 }
@@ -2547,6 +2553,7 @@ impl Ed2kUploadQueueState {
         &self,
         session: &Ed2kUploadSessionEntry,
         now: Instant,
+        replacement_waiting: bool,
     ) -> Option<Ed2kUploadRecycleDiagnostics> {
         if !matches!(
             session.phase,
@@ -2580,10 +2587,10 @@ impl Ed2kUploadQueueState {
         // treats infinite bandwidth as PERMANENTLY underfilled -- the faithful
         // reading of the oracle's underfill line when the budget is unbounded --
         // and the anti-abuse keys purely on slot occupancy (an active slot-holder,
-        // guaranteed by the phase above) plus waiter presence (the count guard
+        // guaranteed by the phase above) plus unbanned waiter presence (the guard
         // below). This restores the no-request/slow recycle + strike/cooldown/ban
         // path under unlimited upload without touching the bandwidth-limited case.
-        if self.waiting_session_count() == 0 || !self.recycle_underfill_signal_ready(now) {
+        if !replacement_waiting || !self.recycle_underfill_signal_ready(now) {
             return None;
         }
         let rate = upload_speed_bytes_per_sec(session, now);
@@ -2630,10 +2637,7 @@ impl Ed2kUploadQueueState {
     /// candidate's existence must not be gated on the slot the recycle is about to
     /// open.
     fn has_no_request_replacement_pressure(&self, now: Instant) -> bool {
-        if self.waiting_session_count() == 0 {
-            return false;
-        }
-        self.ranked_waiting_keys(now).into_iter().any(|key| {
+        self.unbanned_waiters(now).any(|key| {
             let peer = (&key.peer).into();
             !self.cooldown.is_cooled(peer, key.peer.friend_slot, now)
                 || self.cooldown.can_probe(peer, now, true)
@@ -3054,6 +3058,17 @@ impl Ed2kUploadQueueState {
         sequence
     }
 
+    // WHY: banned waiters stay visible for Unban but cannot take a slot.
+    // Counting them as demand can repeatedly recycle and ban the only uploader.
+    fn unbanned_waiters(&self, now: Instant) -> impl Iterator<Item = &Ed2kUploadSessionKey> {
+        self.waiting_order.iter().filter(move |key| {
+            self.sessions
+                .get(*key)
+                .is_some_and(|session| session.phase == Ed2kUploadSessionPhase::Waiting)
+                && !self.peer_is_banned(&key.peer, now)
+        })
+    }
+
     fn waiting_session_count(&self) -> usize {
         self.sessions
             .values()
@@ -3216,8 +3231,8 @@ impl Ed2kUploadQueueState {
         }
     }
 
-    fn update_slow_upload_tracking(&mut self, now: Instant) {
-        let should_track = self.waiting_session_count() != 0
+    fn update_slow_upload_tracking(&mut self, now: Instant, replacement_waiting: bool) {
+        let should_track = replacement_waiting
             && self.recycle_underfill_signal_ready(now)
             && self.active_session_count() >= self.effective_active_slot_limit(now);
         let threshold = self.slow_upload_threshold_bytes_per_sec();

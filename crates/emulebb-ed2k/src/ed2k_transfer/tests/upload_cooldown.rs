@@ -171,6 +171,57 @@ fn no_request_ban_leaves_other_upload_identity_on_same_address_eligible() {
     assert!(!ban_store.is_banned_at(Some(a_ip_v4), Some(&hash_b), banned_at));
 }
 
+#[test]
+fn banned_same_address_waiter_cannot_trigger_repeated_no_request_strikes() {
+    let mut state = Ed2kUploadQueueState::new(cooldown_config());
+    let bans = Arc::new(BanStore::new());
+    state.set_ban_store(Arc::clone(&bans));
+    let t0 = Instant::now();
+    let (active, status) = begin(&mut state, upload_peer(1, 1, 0x0A00_0001), 1, t0);
+    assert_eq!(status, Ed2kUploadSessionStatus::Granted);
+    let (waiting, status) = begin(&mut state, upload_peer(1, 2, 0x0A00_0002), 2, t0);
+    assert!(is_waiting(status));
+    bans.ban_at(None, Some([2; 16]), t0);
+
+    // A reprobe can immediately return the same slot, masking a strike until
+    // the active peer reaches the ban threshold. Run well past that point.
+    for tick in 1..=20 {
+        let now = t0 + Duration::from_secs(3 * tick);
+        assert_eq!(
+            state.poll_session(&active, now, false),
+            Ed2kUploadSessionStatus::Granted
+        );
+        assert!(!bans.is_hash_banned_at(&[1; 16], now));
+        assert!(is_waiting(state.poll_session(&waiting, now, false)));
+    }
+
+    bans.unban(None, Some(&[2; 16]));
+    let now = t0 + Duration::from_secs(63);
+    assert!(is_waiting(state.poll_session(&active, now, false)));
+    assert_eq!(
+        state.poll_session(&waiting, now, false),
+        Ed2kUploadSessionStatus::Granted
+    );
+}
+
+#[test]
+fn banned_same_address_waiter_does_not_cool_a_short_disconnect() {
+    let mut state = Ed2kUploadQueueState::new(cooldown_config());
+    let bans = Arc::new(BanStore::new());
+    state.set_ban_store(Arc::clone(&bans));
+    let t0 = Instant::now();
+    let peer = upload_peer(1, 1, 0x0A00_0001);
+    let (active, status) = begin(&mut state, peer.clone(), 1, t0);
+    assert_eq!(status, Ed2kUploadSessionStatus::Granted);
+    let (_, status) = begin(&mut state, upload_peer(1, 2, 0x0A00_0002), 2, t0);
+    assert!(is_waiting(status));
+    bans.ban_at(None, Some([2; 16]), t0);
+
+    state.release_session(&active, t0 + Duration::from_secs(2));
+    let (_, status) = begin(&mut state, peer, 3, t0 + Duration::from_secs(3));
+    assert_eq!(status, Ed2kUploadSessionStatus::Granted);
+}
+
 /// When every eligible waiter is cooled down and a base slot would otherwise
 /// idle, the cooldown probe re-promotes the best (lowest-remaining) cooled
 /// waiter rather than starving the slot.
