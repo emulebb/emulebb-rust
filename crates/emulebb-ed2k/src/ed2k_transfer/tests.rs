@@ -1214,6 +1214,15 @@ async fn stale_missing_payload_failure_preserves_restored_verified_parts() {
 
 #[tokio::test]
 async fn unavailable_incomplete_allocation_preserves_durable_verified_progress() {
+    check_unavailable_incomplete_allocation(false).await;
+}
+
+#[tokio::test]
+async fn stop_while_incomplete_allocation_is_unavailable_survives_storage_return() {
+    check_unavailable_incomplete_allocation(true).await;
+}
+
+async fn check_unavailable_incomplete_allocation(stop_while_unavailable: bool) {
     let root = unique_test_dir("ed2k-transfer-unavailable-allocation");
     let runtime = Ed2kTransferRuntime::load_or_create(&root).unwrap();
     let first_piece = vec![0x61; ED2K_PART_SIZE as usize];
@@ -1243,12 +1252,12 @@ async fn unavailable_incomplete_allocation_preserves_durable_verified_progress()
         .download_job(job.token.job_id)
         .unwrap()
         .unwrap();
-    let original_manifest = runtime
+    let mut expected_manifest = runtime
         .metadata
         .download_job_manifest(job.token.job_id)
         .unwrap()
         .unwrap();
-    assert!(!original_manifest.verified_ranges.is_empty());
+    assert!(!expected_manifest.verified_ranges.is_empty());
 
     let allocation = original_job.storage.as_ref().unwrap();
     let (offered, cached) = runtime
@@ -1276,8 +1285,26 @@ async fn unavailable_incomplete_allocation_preserves_durable_verified_progress()
     let parked = allocation.path.with_extension("unavailable");
     runtime.invalidate_payload_handle(job.token);
     fs::rename(&allocation.path, &parked).unwrap();
+    let expected_job = if stop_while_unavailable {
+        assert!(runtime.stop_download_job(job.token, None).await.unwrap());
+        let stopped = runtime
+            .download_job(job.token.job_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_ne!(stopped.token, job.token);
+        assert_eq!(stopped.intent, emulebb_metadata::DownloadIntent::Stopped);
+        assert_eq!(stopped.storage, original_job.storage);
+        assert_eq!(stopped.checkpointed_bytes, original_job.checkpointed_bytes);
+        // Stop changes execution authority, leaving the entire piece map intact.
+        expected_manifest.token = stopped.token;
+        expected_manifest.intent = stopped.intent;
+        (*stopped).clone()
+    } else {
+        original_job.clone()
+    };
     let deferred_read_failure = Ed2kIncompletePayloadFailure {
-        token: job.token,
+        token: expected_job.token,
         file_hash: job.file_hash.clone(),
         piece_index: Some(0),
         reason: "could not be read before the allocation returned".into(),
@@ -1322,21 +1349,41 @@ async fn unavailable_incomplete_allocation_preserves_durable_verified_progress()
             .reconcile_incomplete_payload_failure(&deferred_read_failure)
             .await
             .unwrap();
+        if stop_while_unavailable {
+            assert!(
+                runtime
+                    .reopen_download_job_storage_for_verification(expected_job.token)
+                    .await
+                    .is_err()
+            );
+        }
         assert_eq!(
             runtime.metadata.download_job(job.token.job_id).unwrap(),
-            Some(original_job.clone())
+            Some(expected_job.clone())
         );
         assert_eq!(
             runtime
                 .metadata
                 .download_job_manifest(job.token.job_id)
                 .unwrap(),
-            Some(original_manifest.clone())
+            Some(expected_manifest.clone())
+        );
+        assert_eq!(
+            runtime
+                .download_jobs_after(None, 1, true)
+                .await
+                .unwrap()
+                .is_empty(),
+            stop_while_unavailable
         );
     }
     let foreign = allocation.path.with_extension("foreign");
     fs::rename(&allocation.path, &foreign).unwrap();
     fs::rename(parked, &allocation.path).unwrap();
+    runtime
+        .reconcile_incomplete_payload_failure(&deferred_read_failure)
+        .await
+        .unwrap();
     let restored = runtime
         .local_servable_entry(&file_hash)
         .await
@@ -1355,6 +1402,47 @@ async fn unavailable_incomplete_allocation_preserves_durable_verified_progress()
     assert_eq!(
         fs::read(foreign.join(PAYLOAD_FILE_NAME)).unwrap(),
         first_piece
+    );
+    if stop_while_unavailable {
+        use emulebb_metadata::NativeFileIdentity;
+
+        // Simulate the same directory ID on another volume without requiring
+        // a second mounted filesystem or editing the persisted allocation.
+        let mut other_volume = allocation.clone();
+        match other_volume.identity.as_mut().unwrap() {
+            NativeFileIdentity::Unix { device_id, .. } => *device_id ^= 1,
+            NativeFileIdentity::WindowsLowResolution {
+                volume_serial_number,
+                ..
+            } => {
+                *volume_serial_number ^= 1;
+            }
+            NativeFileIdentity::WindowsHighResolution {
+                volume_serial_number,
+                ..
+            } => {
+                *volume_serial_number ^= 1;
+            }
+        }
+        assert!(super::local_mutation::job_storage::validate_storage(&other_volume).is_err());
+        assert!(
+            runtime
+                .begin_download_job_execution(expected_job.token, Some(&root))
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+    assert_eq!(
+        runtime.metadata.download_job(job.token.job_id).unwrap(),
+        Some(expected_job)
+    );
+    assert_eq!(
+        runtime
+            .metadata
+            .download_job_manifest(job.token.job_id)
+            .unwrap(),
+        Some(expected_manifest)
     );
 }
 
