@@ -10,7 +10,6 @@ concurrency:
 jobs:
   check:
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
     outputs:
       fuzz_lock_only: ${{ steps.cargo-locks.outputs.fuzz_lock_only }}
     env:
