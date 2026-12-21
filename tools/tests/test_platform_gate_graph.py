@@ -253,6 +253,17 @@ class TestPlatformGraph(unittest.TestCase):
                     "ref": revision, "persist-credentials": False,
                 })
 
+    def test_rest_replay_imports_the_same_verified_contract_as_live_ci(self):
+        variable = "EMULEBB_REST_OPENAPI_CONTRACT_PATH"
+        live = jobs("ci.yml")["rest-openapi"]["env"][variable]
+        replay = jobs("rest-openapi-replay.yml")["replay"]
+        step = next(step for step in replay["steps"] if "rust-rest-openapi-ci.py" in step.get("run", ""))
+        self.assertEqual(step["env"][variable], live)
+        script = step["run"]
+        self.assertLess(script.index(f'contract="${variable}"'), script.index("sha256sum --check"))
+        self.assertLess(script.index("sha256sum --check"), script.index("rust-rest-openapi-ci.py"))
+        self.assertIn('--openapi-contract "$contract"', script)
+
     @unittest.skipUnless(BASH and shutil.which("git"), "Git and Bash are required")
     def test_rest_replay_materializes_only_an_ancestor_of_the_event_checkout(self):
         steps = jobs("rest-openapi-replay.yml")["replay"]["steps"]
