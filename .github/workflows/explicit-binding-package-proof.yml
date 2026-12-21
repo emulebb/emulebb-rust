@@ -85,8 +85,8 @@ jobs:
           EMULEBB_WORKSPACE_OUTPUT_ROOT: ${{ runner.temp }}/out
         run: |
           set -euo pipefail
-          evidence="$RUNNER_TEMP/evidence"
-          mkdir "$evidence" "$RUNNER_TEMP/out" "$RUNNER_TEMP/fixture"
+          evidence="$EMULEBB_WORKSPACE_OUTPUT_ROOT/evidence"
+          mkdir -p "$evidence" "$RUNNER_TEMP/fixture"
           # macOS uses route on PATH. Record only a count and make discovery unavailable.
           cat > "$RUNNER_TEMP/fixture/route" <<'ROUTE'
           #!/bin/sh
@@ -123,6 +123,6 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: explicit-binding-${{ matrix.arch }}-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/evidence
+          path: ${{ runner.temp }}/out/evidence
           if-no-files-found: error
           retention-days: 14
