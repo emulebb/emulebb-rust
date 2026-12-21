@@ -443,6 +443,132 @@ mod tests {
         }
     }
 
+    // Diagnostic for #282. Synthetic times drive expiry, while the measurements
+    // use the actual clock. No network, test timeout or latency threshold.
+    #[test]
+    fn measure_tracker_sweep_and_waiting_receive_accounting() {
+        use parking_lot::Mutex;
+        use std::sync::mpsc;
+
+        fn summary(mut values: Vec<Duration>) -> String {
+            values.sort_unstable();
+            let quantile = |q: usize| values[(q * values.len()).div_ceil(100) - 1].as_nanos();
+            format!(
+                "p50={} p95={} max={}",
+                quantile(50),
+                quantile(95),
+                quantile(100)
+            )
+        }
+
+        fn sample(population: usize, half_expired: bool) -> (Duration, Duration, Duration) {
+            let mut tracker =
+                PacketTracker::new(20, 50, Duration::from_secs(1), Duration::from_secs(60));
+            let first = Instant::now();
+            let fresh = first + Duration::from_secs(59);
+            let prune = first + Duration::from_secs(60);
+            let banned = key("192.0.2.1", PacketTrackerBucket::CallbackReq);
+            for _ in 0..5 {
+                tracker.record_and_check_at(banned, first);
+            }
+            assert!(tracker.is_banned(banned.ip));
+            let source = |index: usize| PacketTrackerKey {
+                ip: std::net::Ipv4Addr::from(0x0A00_0000 + u32::try_from(index).unwrap()).into(),
+                bucket: PacketTrackerBucket::SearchSourceReq,
+            };
+            for i in 1..population {
+                assert!(tracker.record_and_check_at(source(i), first).allowed);
+                if !half_expired || i % 2 == 1 {
+                    assert!(tracker.record_and_check_at(source(i), fresh).allowed);
+                }
+            }
+            assert_eq!(
+                tracker.buckets.len() + tracker.banned_until.len(),
+                population
+            );
+            if population == MAX_TRACKER_ENTRIES {
+                assert_eq!(
+                    tracker
+                        .record_and_check_at(source(population), fresh)
+                        .action,
+                    PacketTrackerAction::CapacityDrop
+                );
+            }
+            let lock = Mutex::new(tracker);
+            let account = |key: PacketTrackerKey| {
+                assert!(!lock.lock().is_banned(key.ip));
+                assert!(
+                    lock.lock()
+                        .record_with_attribution_at(key, prune, true)
+                        .allowed
+                );
+            };
+            let (hold, contended) = std::thread::scope(|s| {
+                let (tx, rx) = mpsc::channel();
+                let mut maintenance = lock.lock();
+                let consumer = s.spawn(move || {
+                    let begin = Instant::now();
+                    tx.send(()).unwrap();
+                    account(source(1));
+                    begin.elapsed()
+                });
+                rx.recv().unwrap();
+                let begin = Instant::now();
+                maintenance.prune_at(prune);
+                let hold = begin.elapsed();
+                drop(maintenance);
+                (hold, consumer.join().unwrap())
+            });
+            let begin = Instant::now();
+            account(source(3));
+            let uncontended = begin.elapsed();
+            let mut tracker = lock.into_inner();
+            assert!(tracker.is_banned(banned.ip));
+            let survivors = if half_expired {
+                population / 2
+            } else {
+                population - 1
+            };
+            assert_eq!(tracker.buckets.len(), survivors);
+            for i in 1..population {
+                assert_eq!(
+                    tracker.buckets.contains_key(&source(i)),
+                    !half_expired || i % 2 == 1
+                );
+            }
+            tracker.prune_at(prune + Duration::from_secs(60));
+            assert!(tracker.buckets.is_empty());
+            assert_eq!(tracker.banned_until.len(), 1);
+            tracker.prune_at(first + MASSIVE_FLOOD_BAN);
+            assert!(tracker.banned_until.is_empty());
+            (hold, contended, uncontended)
+        }
+
+        for population in [4096, MAX_TRACKER_ENTRIES] {
+            for half_expired in [false, true] {
+                for _ in 0..4 {
+                    sample(population, half_expired);
+                }
+                let mut waits = Vec::new();
+                let mut sweeps = Vec::new();
+                let mut controls = Vec::new();
+                for _ in 0..64 {
+                    let (hold, wait, control) = sample(population, half_expired);
+                    assert!(hold <= wait);
+                    sweeps.push(hold);
+                    waits.push(wait);
+                    controls.push(control);
+                }
+                println!(
+                    "tracker samples=64 entries={population} mixed={half_expired} ns sweep({}) waiting({}) control({})",
+                    summary(sweeps),
+                    summary(waits),
+                    summary(controls)
+                );
+            }
+        }
+    }
+
     #[test]
     fn distinct_source_churn_bounds_tracking_without_discarding_bans() {
         let mut tracker =
