@@ -40,7 +40,6 @@ jobs:
   replay:
     name: Read-only hosted REST replay
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
     env:
       EMULEBB_WORKSPACE_ROOT: ${{ github.workspace }}
       SOURCE_SHA: ${{ inputs.source_sha }}

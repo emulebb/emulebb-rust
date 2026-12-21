@@ -46,7 +46,6 @@ jobs:
     name: Windows ARM64 retained package lifecycle
     if: github.ref == 'refs/heads/main'
     runs-on: windows-11-arm
-    timeout-minutes: 25
     env:
       EMULEBB_WORKSPACE_ROOT: ${{ github.workspace }}
       EMULEBB_REST_OPENAPI_CONTRACT_PATH: ${{ github.workspace }}/.ci/emulebb-tooling/docs/products/emulebb-rust/api/REST-API-OPENAPI.yaml

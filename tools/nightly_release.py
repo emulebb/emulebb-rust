@@ -21,7 +21,7 @@ from urllib.parse import quote
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_REPOSITORY = "emulebb/emulebb-rust"
-SCHEDULED_CHECK_WAIT_SECONDS = 25 * 60
+SCHEDULED_DISCOVERY_SECONDS = 25 * 60
 RELEASE_NOTES_ENTRIES_PER_CATEGORY = 12
 VERSION_NUMBER = r"(?:0|[1-9][0-9]*)"
 NUMBERED_VERSION = rf"{VERSION_NUMBER}\.{VERSION_NUMBER}\.{VERSION_NUMBER}"
@@ -59,7 +59,11 @@ class SourceChecksNotReady(RuntimeError):
 
 
 class SourceChecksPending(SourceChecksNotReady):
-    """An exact source workflow has not finished; terminal failures are different."""
+    """An exact source check needs another inventory read before qualification."""
+
+
+class SourceChecksActive(SourceChecksPending):
+    """Actions confirms a matching workflow attempt is queued or running."""
 
 
 @dataclass(frozen=True)
@@ -330,7 +334,7 @@ def metadata(
     skip_reason = ""
     if scheduled and should_build:
         try:
-            wait_for_source_checks(repository, source_sha, timeout_seconds=SCHEDULED_CHECK_WAIT_SECONDS)
+            wait_for_source_checks(repository, source_sha, discovery_seconds=SCHEDULED_DISCOVERY_SECONDS)
             live = git_output("ls-remote", "--exit-code", "origin", "refs/heads/main").split()
             if len(live) != 2 or live[1] != "refs/heads/main" or not re.fullmatch(r"[0-9a-f]{40}", live[0]):
                 raise RuntimeError("Could not identify the live Nightly main revision")
@@ -656,11 +660,9 @@ def _github_api_failure(error: subprocess.CalledProcessError) -> tuple[str, bool
     return label + (f" ({detail})" if detail else ""), retryable, delay
 
 
-def _action_rows(endpoint: str, field: str, *, deadline: float | None = None) -> list[dict[str, object]]:
+def _action_rows(endpoint: str, field: str) -> list[dict[str, object]]:
     """Read every Actions page with a bounded retry for transient failures."""
     request_deadline = time.monotonic() + 45
-    if deadline is not None:
-        request_deadline = min(deadline, request_deadline)
     failure = "Exact-source qualification timed out before an Actions request"
     for attempt in range(1, 4):
         timeout = min(15, request_deadline - time.monotonic())
@@ -703,7 +705,7 @@ def _action_rows(endpoint: str, field: str, *, deadline: float | None = None) ->
 def verify_source_checks(repository: str, sha: str, *, platform_profile: str = "full",
                          allow_pr_platform_checks: bool = False,
                          branch_diagnostic: bool = False,
-                         deadline: float | None = None) -> dict[str, dict[str, int]]:
+                         poll_all: bool = False) -> dict[str, dict[str, int]]:
     """Require exact latest workflow attempts for the explicit caller target profile."""
     if (re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repository) is None
             or re.fullmatch(r"[0-9a-f]{40}", sha) is None):
@@ -722,12 +724,16 @@ def verify_source_checks(repository: str, sha: str, *, platform_profile: str = "
         workflows.update(OPTIONAL_PLATFORM_WORKFLOW)
     evidence = {}
     pr_platform = None
+    active = []
+    nested_platform_pending = False
     for check, workflow in workflows.items():
+        if nested_platform_pending and check in OPTIONAL_PLATFORM_WORKFLOW:
+            continue
         if allow_pr_platform_checks and check in OPTIONAL_PLATFORM_WORKFLOW and pr_platform is not None:
             evidence[check] = pr_platform
             continue
         rows = _action_rows(f"repos/{repository}/actions/workflows/{workflow}/runs?head_sha={sha}&per_page=100",
-                            "workflow_runs", deadline=deadline)
+                            "workflow_runs")
         # WHY: this endpoint already filters by source. Dropping malformed or
         # foreign rows would disguise a broken inventory as an ordinary skip.
         for row in rows:
@@ -762,11 +768,19 @@ def verify_source_checks(repository: str, sha: str, *, platform_profile: str = "
                 })):
             raise RuntimeError(f"Invalid {check} latest workflow state")
         if status != "completed":
-            raise SourceChecksPending(f"{check} latest workflow attempt must complete successfully")
+            message = f"{check} latest workflow attempt {latest['id']}/{latest['run_attempt']} is {status}"
+            if not poll_all:
+                raise SourceChecksActive(message)
+            # WHY: a slow build must not hide a failed sibling. A ready PR's
+            # platform proof comes from CI itself once the parent finishes.
+            active.append(message)
+            if check == "Required CI" and allow_pr_platform_checks and latest.get("event") == "pull_request":
+                nested_platform_pending = True
+            continue
         if conclusion != "success":
             raise SourceChecksNotReady(f"{check} latest workflow attempt must complete successfully")
         jobs = _action_rows(f"repos/{repository}/actions/runs/{latest['id']}/attempts/{latest['run_attempt']}/jobs?per_page=100",
-                            "jobs", deadline=deadline)
+                            "jobs")
         aggregate = [job for job in jobs if job.get("name") == check]
         if len(aggregate) != 1:
             raise RuntimeError(f"{check} latest attempt must contain exactly one required aggregate job")
@@ -789,29 +803,35 @@ def verify_source_checks(repository: str, sha: str, *, platform_profile: str = "
                     or (nested[0].get("status"), nested[0].get("conclusion")) != ("completed", "success")):
                 raise SourceChecksNotReady("Optional Platform CI must pass in the exact ready PR workflow attempt")
             pr_platform = {**evidence[check], "jobId": nested[0]["id"]}
+    if active:
+        raise SourceChecksActive(", ".join(active))
     return evidence
 
 
 def wait_for_source_checks(repository: str, sha: str, *, platform_profile: str = "full",
                            allow_pr_platform_checks: bool = False,
                            branch_diagnostic: bool = False,
-                           timeout_seconds: float = 480, interval_seconds: float = 30) -> dict[str, dict[str, int]]:
-    """Wait within the selected job budget, re-reading exact latest attempts each time."""
-    if not 0 <= timeout_seconds <= SCHEDULED_CHECK_WAIT_SECONDS or not 0 < interval_seconds <= 60:
-        raise RuntimeError("Source qualification wait must be bounded within the workflow job budget")
-    deadline = time.monotonic() + timeout_seconds
+                           discovery_seconds: float = 480, interval_seconds: float = 30) -> dict[str, dict[str, int]]:
+    """Bound missing inventory discovery while allowing confirmed runs to finish."""
+    if not 0 <= discovery_seconds <= SCHEDULED_DISCOVERY_SECONDS or not 0 < interval_seconds <= 60:
+        raise RuntimeError("Invalid source discovery or polling interval")
+    discovery_deadline = None
     while True:
         try:
-            evidence = verify_source_checks(repository, sha, platform_profile=platform_profile,
-                                            allow_pr_platform_checks=allow_pr_platform_checks,
-                                            branch_diagnostic=branch_diagnostic, deadline=deadline)
-            if time.monotonic() > deadline:
-                raise SourceChecksNotReady("Exact-source qualification timed out after checking Actions")
-            return evidence
+            return verify_source_checks(repository, sha, platform_profile=platform_profile,
+                                        allow_pr_platform_checks=allow_pr_platform_checks,
+                                        branch_diagnostic=branch_diagnostic, poll_all=True)
+        except SourceChecksActive as error:
+            discovery_deadline = None
+            print(f"Waiting for source checks: {error}", file=sys.stderr, flush=True)
+            time.sleep(interval_seconds)
         except SourceChecksPending as error:
-            remaining = deadline - time.monotonic()
+            now = time.monotonic()
+            if discovery_deadline is None:
+                discovery_deadline = now + discovery_seconds
+            remaining = discovery_deadline - now
             if remaining <= 0:
-                raise SourceChecksNotReady(f"Exact-source qualification timed out: {error}") from error
+                raise SourceChecksNotReady(f"Exact-source discovery timed out: {error}") from error
             time.sleep(min(interval_seconds, remaining))
 
 

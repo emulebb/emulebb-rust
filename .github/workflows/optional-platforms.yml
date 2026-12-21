@@ -38,7 +38,6 @@ jobs:
     name: Trusted change scope + documentation validation
     if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.lane == 'macos-shutdown') }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
     permissions:
       contents: read
     outputs:
@@ -129,7 +128,6 @@ jobs:
     name: Optional platform PR coordination
     if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.lane == 'macos-shutdown') }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
     permissions:
       pull-requests: read
     steps:
@@ -193,7 +191,6 @@ jobs:
     name: GitHub Actions workflow lint
     needs: single-active-pr
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
     steps:
       - name: Checkout emulebb-rust
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -552,7 +549,6 @@ jobs:
     if: ${{ always() && !(github.event_name == 'workflow_dispatch' && inputs.lane == 'macos-shutdown') }}
     needs: [change-scope, single-active-pr, workflow-lint, preflight, build-macos, build-android]
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
     steps:
       - name: Report independent platform outcomes
         shell: bash

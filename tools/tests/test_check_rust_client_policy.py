@@ -411,7 +411,7 @@ class TestDefaultBranchPolicy(unittest.TestCase):
 
 
 class TestWorkflowJobTimeouts(unittest.TestCase):
-    def test_current_workflows_bound_every_runnable_job(self) -> None:
+    def test_current_workflows_allow_runner_limits(self) -> None:
         self.assertEqual(CHECKER.check_workflow_job_timeouts(), [])
 
     def test_macos_build_rejects_a_shorter_budget_than_the_hosted_limit(self) -> None:
@@ -421,23 +421,34 @@ class TestWorkflowJobTimeouts(unittest.TestCase):
         self.assertEqual(len(errors), 1)
         self.assertIn("optional-platforms.yml job build-macos", errors[0])
 
-    def test_rejects_missing_timeout_budgets(self) -> None:
-        incomplete = {
-            filename: "jobs: {}\n"
-            for filename in (
-                "ci.yml",
-                "ci-preflight.yml",
-                "optional-platforms.yml",
-                "codeql.yml",
-                "fuzz.yml",
-                "nightly.yml",
-                "release.yml",
-            )
-        }
+    def test_self_hosted_guest_requires_explicit_five_day_limit(self) -> None:
+        text = (CHECKER.ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
+        changed = text.replace("    timeout-minutes: 7200\n", "")
+        errors = CHECKER.check_workflow_job_timeouts({"release.yml": changed})
+        self.assertEqual(len(errors), 1)
+        self.assertIn("release.yml job windows-x86-guest", errors[0])
+        self.assertIn("7200", errors[0])
 
-        errors = CHECKER.check_workflow_job_timeouts(incomplete)
+    def test_new_workflows_cannot_shorten_jobs_or_cap_steps(self) -> None:
+        workflow = """jobs:
+  sample:
+    runs-on: ubuntu-24.04
+    timeout-minutes: ${{ inputs.diagnostic && 30 || 360 }}
+    steps:
+      - run: cargo build
+        timeout-minutes: 60
+  guest:
+    runs-on: [self-hosted, linux]
+    timeout-minutes: 360
+"""
+        errors = CHECKER.check_workflow_job_timeouts({"diagnostic.yaml": workflow})
+        self.assertEqual(len(errors), 3)
+        self.assertTrue(any("job sample must allow the full 360" in error for error in errors))
+        self.assertTrue(any("job sample step 1" in error for error in errors))
+        self.assertTrue(any("job guest must allow the full 7200" in error for error in errors))
 
-        self.assertEqual(len(errors), 50)
+    def test_missing_required_jobs_still_fail(self) -> None:
+        errors = CHECKER.check_workflow_job_timeouts({"ci.yml": "jobs: {}\n", "release.yml": "jobs: {}\n"})
         self.assertTrue(any("ci.yml job build-test" in error for error in errors))
         self.assertTrue(any("release.yml job publish-native" in error for error in errors))
 

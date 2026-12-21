@@ -148,7 +148,6 @@ jobs:
   prepare:
     name: Prepare release identity
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
     outputs:
       platform_profile: ${{ steps.profile.outputs.platform_profile }}
       native_matrix: ${{ steps.profile.outputs.native_matrix }}
@@ -374,7 +373,6 @@ jobs:
     name: Require green source checks
     needs: prepare
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
     outputs:
       gnu_admitted: ${{ steps.release-preflight.outputs.gnu_admitted }}
     permissions:
@@ -673,9 +671,6 @@ jobs:
     # must not prevent qualification of packages that were successfully produced.
     if: ${{ !cancelled() && needs.prepare.result == 'success' && (needs.native-package.result == 'success' || needs.native-package.result == 'failure') }}
     runs-on: ${{ matrix.runner }}
-    # The harness can spend 19m on one parallel-transfer proof. Linux runs it
-    # independently for the .deb and AppImage before retaining diagnostics.
-    timeout-minutes: ${{ (matrix.os == 'linux' || (matrix.slug == 'windows-x64' && (needs.prepare.outputs.channel == 'stable' || inputs.windows_profile_upgrade))) && 50 || 30 }}
     strategy:
       fail-fast: false
       matrix:
@@ -875,7 +870,8 @@ jobs:
     runs-on:
       group: rust-release-x86
       labels: [self-hosted, windows, x64]
-    timeout-minutes: 360
+    # Self-hosted jobs default to six hours unless the five-day allowance is explicit.
+    timeout-minutes: 7200
     permissions:
       actions: read
       contents: read
@@ -967,7 +963,6 @@ jobs:
     name: ${{ matrix.slug }} packaged lifecycle
     needs: [prepare, optional-macos-package]
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -985,7 +980,6 @@ jobs:
     if: ${{ always() && needs.prepare.outputs.platform_profile == 'windows-linux' }}
     needs: [prepare, optional-macos-package, optional-macos-smoke]
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
     steps:
       - name: Report optional macOS package and lifecycle outcomes
         shell: bash
@@ -1122,7 +1116,6 @@ jobs:
     needs: [prepare, musl-package]
     if: ${{ needs.prepare.outputs.channel == 'stable' || (inputs.linux_profile_upgrade && needs.prepare.outputs.publish == 'false') }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
     env:
       RELEASE_VERSION: ${{ needs.prepare.outputs.release_version }}
       EMULEBB_WORKSPACE_ROOT: ${{ github.workspace }}
@@ -1196,7 +1189,6 @@ jobs:
           (inputs.native_nas_packages && needs.prepare.outputs.publish == 'false')) }}
     needs: [prepare, musl-package]
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
@@ -1519,7 +1511,6 @@ jobs:
     if: ${{ needs.prepare.outputs.android == 'true' }}
     needs: [prepare, android-apk-package, android-package]
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
     permissions:
       contents: read
     steps:
@@ -2987,7 +2978,6 @@ jobs:
           needs.prepare.result == 'success' && needs.publish-image.result == 'success' &&
           needs.publish-native.result == 'success' }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
     concurrency:
       group: rust-image-publication
       cancel-in-progress: false
@@ -3030,7 +3020,6 @@ jobs:
     if: ${{ always() && inputs.publish && inputs.channel == 'nightly' && needs.publish-native.result == 'success' && needs.publish-nightly-channel.result == 'success' }}
     needs: [publish-native, publish-nightly-channel]
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
     permissions:
       contents: write
     steps:
