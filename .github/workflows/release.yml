@@ -131,12 +131,12 @@ env:
   RELEASE_CHANNEL: ${{ inputs.channel || (inputs.branch_diagnostic_version && 'nightly') || ((inputs.stable_rehearsal || inputs.publish_stable) && 'stable') || (github.ref_type == 'tag' && 'beta') || 'candidate' }}
   EMULEBB_APK_UNIVERSAL_API28: ${{ (inputs.channel == 'nightly' || inputs.stable_rehearsal || inputs.publish_stable) && 'true' || 'false' }}
   # WHY: the prepared image attestation binds this Builder source to this digest.
-  EMULEBB_BUILD_REF: c510f4fc1164d1344adf555cb91f95d2e3529bdc
+  EMULEBB_BUILD_REF: 398d4d41eba19de33644e10a28227dc549c05a54
   EMULEBB_LINUX_PREPARED_IMAGE: ghcr.io/emulebb/emulebb-build-ci/ubuntu-rust@sha256:d4a996c0fa85e7d7ae78775c70de825dffdd856686b655c7a3f0edc2c520fc15
   EMULEBB_BUILD_TESTS_REF: 356bd6142e1b514b4671cf7913fd50c8f114a419
   EMULEBB_TOOLING_REF: 61c87f6b3d1e9e1818173a84b5f928e7f92ed467
   # OCI evidence assembly checks that its Builder also produced the native package inputs.
-  EMULEBB_OCI_BUILD_REF: c510f4fc1164d1344adf555cb91f95d2e3529bdc
+  EMULEBB_OCI_BUILD_REF: 398d4d41eba19de33644e10a28227dc549c05a54
   EMULEBB_RELEASE_VALIDATOR_REF: c510f4fc1164d1344adf555cb91f95d2e3529bdc
   EMULEBB_APK_BUILD_REF: c510f4fc1164d1344adf555cb91f95d2e3529bdc
   EMULEBB_APK_BUILD_TESTS_REF: 356bd6142e1b514b4671cf7913fd50c8f114a419
