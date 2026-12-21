@@ -34,7 +34,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: emulebb/emulebb-build-tests
-          ref: a1b0e83d0fb3ce895a7f4a7074b1c50af80f08a9
+          ref: fb959065e990ba5ac3a6ce7111cd7596cf7ee676
           path: .ci/emulebb-build-tests
           persist-credentials: false
           sparse-checkout-cone-mode: false
