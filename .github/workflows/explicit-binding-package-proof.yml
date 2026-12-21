@@ -1,0 +1,128 @@
+name: Explicit binding on packaged macOS
+on:
+  push:
+    branches: [chore/stable-011-route-proof]
+    paths: ['.github/workflows/explicit-binding-package-proof.yml']
+
+permissions:
+  actions: read
+  contents: read
+
+jobs:
+  binding:
+    if: github.repository == 'emulebb/emulebb-rust'
+    name: Count route lookups on macOS ${{ matrix.arch }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-15
+            arch: arm64
+            app: 9bdc4e3ed4447340a7ee83f75fe2d61d64ca0216eed69823c932c0ee953029ec
+            manifest: f8a0776f4cf909cb5be38f8ebbca039cefee012f4a37781f875656b8e5c877bb
+            sbom: 7916bac66b159ea858339cdaf8fe1f26a6b8357be81faa28ab270586094db87b
+          - os: macos-15-intel
+            arch: x64
+            app: ea046da6e339b1f5ef59bfa33418352a934abcfdae3dcafdde86680c97cdf08e
+            manifest: 4db7a4b4abfe6e8f86fe87d4af7a9b021a7f86fd04a79d200a75133453fcfefb
+            sbom: 82a5986bb7d07efcc17921711038bb89e9e965d44a5b467dc65136a8c30c3f79
+    runs-on: ${{ matrix.os }}
+    env:
+      CANDIDATE: 67c1e945dd96b4b27aa1e5473b5cfd1d4d471b30
+      HARNESS: 9538b8c38b622e367b5a8df26565873d00c9cc2b
+      ARCH: ${{ matrix.arch }}
+      EXPECTED: ${{ matrix.app }}
+    steps:
+      - name: Read the source used to package 0.1.1
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ env.CANDIDATE }}
+          path: candidate
+          persist-credentials: false
+      - name: Read the original package test
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: emulebb/emulebb-build-tests
+          ref: ${{ env.HARNESS }}
+          path: harness
+          persist-credentials: false
+      - name: Read the original REST contract
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: emulebb/emulebb-tooling
+          ref: 61c87f6b3d1e9e1818173a84b5f928e7f92ed467
+          path: tooling
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.15.3'
+      - run: python -m pip install -r candidate/tools/requirements-ci.txt psutil==7.2.2
+      - name: Retrieve the actual rehearsal payload
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: emulebb-rust-native-payload-macos-${{ matrix.arch }}
+          run-id: '50804777788'
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/package
+      - name: Verify the disk image, manifest and SBOM
+        shell: bash
+        env:
+          MANIFEST: ${{ matrix.manifest }}
+          SBOM: ${{ matrix.sbom }}
+        run: |
+          set -euo pipefail
+          test "$(git -C candidate rev-parse HEAD)" = "$CANDIDATE"
+          test "$(git -C harness rev-parse HEAD)" = "$HARNESS"
+          test "$(uname -m)" = "${{ matrix.arch == 'x64' && 'x86_64' || 'arm64' }}"
+          cd "$RUNNER_TEMP/package"
+          file="emulebb-rust-v0.1.1-macos-$ARCH.dmg"
+          printf '%s  %s\n' "$EXPECTED" "$file" "$MANIFEST" "$file.manifest.json" "$SBOM" "$file.sbom.spdx.json" | shasum -a 256 -c -
+      - name: Test explicit binding with unavailable default-route lookup
+        shell: bash
+        env:
+          EMULEBB_REST_OPENAPI_CONTRACT_PATH: ${{ github.workspace }}/tooling/docs/products/emulebb-rust/api/REST-API-OPENAPI.yaml
+          EMULEBB_WORKSPACE_ROOT: ${{ github.workspace }}
+          EMULEBB_WORKSPACE_OUTPUT_ROOT: ${{ runner.temp }}/out
+        run: |
+          set -euo pipefail
+          evidence="$RUNNER_TEMP/evidence"
+          mkdir "$evidence" "$RUNNER_TEMP/out" "$RUNNER_TEMP/fixture"
+          # macOS uses route on PATH. Record only a count and make discovery unavailable.
+          cat > "$RUNNER_TEMP/fixture/route" <<'ROUTE'
+          #!/bin/sh
+          printf 'lookup\n' >> "$ROUTE_COUNTER"
+          exit 69
+          ROUTE
+          chmod 700 "$RUNNER_TEMP/fixture/route"
+          export PATH="$RUNNER_TEMP/fixture:$PATH" ROUTE_COUNTER="$evidence/lookups.txt"
+          test "$(command -v route)" = "$RUNNER_TEMP/fixture/route"
+          check_counter() {
+            local rc=0
+            route -n get default || rc=$?
+            test "$rc" -eq 69
+            test "$(wc -l < "$ROUTE_COUNTER")" -eq "$1"
+          }
+          check_counter 1
+          python -B harness/scripts/smoke-rust-release-package.py \
+            --release-dir "$RUNNER_TEMP/package" --release-version 0.1.1 \
+            --rust-repo candidate --expected-source-sha "$CANDIDATE" --expected-channel stable \
+            --report-path "$evidence/smoke.json" --failure-report-path "$evidence/failure.json" \
+            --target-os macos --platform "${{ matrix.arch == 'arm64' && 'ARM64' || 'x64' }}"
+          check_counter 2
+          jq -e --arg source "$CANDIDATE" --arg harness "$HARNESS" --arg app "$EXPECTED" '
+            .status == "passed" and .sourceSha == $source and .harnessSha == $harness and
+            (.results | length == 1) and (.results[0] |
+              .assetSha256 == $app and .gracefulShutdown and .restStatus and
+              .webuiPanelBackends.overview == "/api/v1/status" and .webuiPanelBackends.network == "/api/v1/network" and
+              .localDownload.publicDiscoveryDisabled and .localDownload.delivery.state == "completed" and
+              .localDownload.delivery.completedBytes == 12582912 and
+              .localDownload.delivery.deliveredSha256 == .localDownload.payload.sha256)' "$evidence/smoke.json"
+          echo "macOS $ARCH $EXPECTED passed both route controls with zero other lookups and verified 12 MiB"
+      - name: Retain package and counter results
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: explicit-binding-${{ matrix.arch }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/evidence
+          if-no-files-found: error
+          retention-days: 14
