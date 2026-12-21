@@ -623,7 +623,7 @@ jobs:
         run: python -m emule_workspace package-emulebb-rust-ci --release-version ${{ env.RELEASE_VERSION }} --target-os ${{ matrix.os }} --platform ${{ matrix.arch }}
       - name: Set up pinned Docker for prepared Linux packaging
         if: matrix.os == 'linux'
-        uses: docker/setup-docker-action@3f1ab1ab0e29231562e4db4ca600c1a49653bac6 # v5.7.0
+        uses: docker/setup-docker-action@73d4724fbf5a35e09681793722cf06186c27f833 # v5.8.0
         with:
           version: v29.6.1
           daemon-config: '{"features":{"containerd-snapshotter":true}}'
@@ -1073,7 +1073,7 @@ jobs:
       - name: Install pinned npm
         run: npm install --global npm@12.2.3
       - name: Set up pinned native Docker
-        uses: docker/setup-docker-action@3f1ab1ab0e29231562e4db4ca600c1a49653bac6 # v5.7.0
+        uses: docker/setup-docker-action@73d4724fbf5a35e09681793722cf06186c27f833 # v5.8.0
         with:
           version: v29.6.1
       - name: Prepare inherited host Cargo target for the source-cache fence
@@ -1328,7 +1328,7 @@ jobs:
       - name: Install pinned npm
         run: npm install --global npm@12.2.3
       - name: Set up pinned Docker
-        uses: docker/setup-docker-action@3f1ab1ab0e29231562e4db4ca600c1a49653bac6 # v5.7.0
+        uses: docker/setup-docker-action@73d4724fbf5a35e09681793722cf06186c27f833 # v5.8.0
         with:
           version: v29.6.1
           daemon-config: '{"features":{"containerd-snapshotter":true}}'
@@ -1446,7 +1446,7 @@ jobs:
         run: npm install --global npm@12.2.3
       - &apk-docker
         name: Set up pinned APK Docker
-        uses: docker/setup-docker-action@3f1ab1ab0e29231562e4db4ca600c1a49653bac6 # v5.7.0
+        uses: docker/setup-docker-action@73d4724fbf5a35e09681793722cf06186c27f833 # v5.8.0
         with:
           version: v29.6.1
           daemon-config: '{"features":{"containerd-snapshotter":true}}'
@@ -1770,7 +1770,7 @@ jobs:
       - name: Install pinned workspace CLI dependencies
         run: python -m pip install click==8.4.1 pydantic==2.14.3
       - name: Set up pinned Docker with multi-platform image store
-        uses: docker/setup-docker-action@3f1ab1ab0e29231562e4db4ca600c1a49653bac6 # v5.7.0
+        uses: docker/setup-docker-action@73d4724fbf5a35e09681793722cf06186c27f833 # v5.8.0
         with:
           version: v29.6.1
           daemon-config: |
@@ -1884,7 +1884,7 @@ jobs:
       - name: Install pinned workspace CLI dependencies
         run: python -m pip install click==8.4.1 pydantic==2.14.3
       - name: Set up pinned native Docker with multi-platform image store
-        uses: docker/setup-docker-action@3f1ab1ab0e29231562e4db4ca600c1a49653bac6 # v5.7.0
+        uses: docker/setup-docker-action@73d4724fbf5a35e09681793722cf06186c27f833 # v5.8.0
         with:
           version: v29.6.1
           daemon-config: |
@@ -2244,7 +2244,7 @@ jobs:
     if: &prepublication-optional-condition >-
       ${{ !cancelled() && needs.assemble-candidate.result == 'success' &&
           needs.prepare.outputs.distributions == 'true' }}
-    uses: emulebb/emulebb-build/.github/workflows/rust-distribution-qualification.yml@5de9ceb34c8a594d9cfec0e667e08e0cecb01232
+    uses: emulebb/emulebb-build/.github/workflows/rust-distribution-qualification.yml@80a69853f19a361598abcf4c88e6f0a07d9f1458
     permissions:
       contents: read
       actions: read
@@ -2261,7 +2261,7 @@ jobs:
     name: Qualify NAS Compose on native amd64 and arm64
     needs: [prepare, assemble-candidate]
     if: *prepublication-optional-condition
-    uses: emulebb/emulebb-build/.github/workflows/rust-nas-candidate.yml@5de9ceb34c8a594d9cfec0e667e08e0cecb01232
+    uses: emulebb/emulebb-build/.github/workflows/rust-nas-candidate.yml@80a69853f19a361598abcf4c88e6f0a07d9f1458
     permissions:
       contents: read
       actions: read
@@ -2278,7 +2278,7 @@ jobs:
     name: Qualify direct Compose on native amd64 and arm64
     needs: [prepare, assemble-candidate]
     if: *prepublication-optional-condition
-    uses: emulebb/emulebb-build/.github/workflows/rust-nas-candidate.yml@5de9ceb34c8a594d9cfec0e667e08e0cecb01232
+    uses: emulebb/emulebb-build/.github/workflows/rust-nas-candidate.yml@80a69853f19a361598abcf4c88e6f0a07d9f1458
     permissions:
       contents: read
       actions: read
@@ -2296,7 +2296,7 @@ jobs:
     name: Exercise the controlled Gluetun tunnel on both native CPUs
     needs: [prepare, assemble-candidate]
     if: *prepublication-optional-condition
-    uses: emulebb/emulebb-build/.github/workflows/rust-nas-candidate.yml@5de9ceb34c8a594d9cfec0e667e08e0cecb01232
+    uses: emulebb/emulebb-build/.github/workflows/rust-nas-candidate.yml@80a69853f19a361598abcf4c88e6f0a07d9f1458
     permissions:
       contents: read
       actions: read
@@ -2314,7 +2314,7 @@ jobs:
     name: Qualify Scoop on native Windows x64 and ARM64
     needs: [prepare, assemble-candidate]
     if: *prepublication-optional-condition
-    uses: emulebb/emulebb-build/.github/workflows/release-scoop.yml@5de9ceb34c8a594d9cfec0e667e08e0cecb01232
+    uses: emulebb/emulebb-build/.github/workflows/release-scoop.yml@80a69853f19a361598abcf4c88e6f0a07d9f1458
     permissions:
       contents: read
       actions: read
@@ -2333,7 +2333,7 @@ jobs:
     if: >-
       ${{ needs.prepare.outputs.port_mode != 'none' &&
           needs.prepare.outputs.source_sha == github.sha }}
-    uses: emulebb/emulebb-build/.github/workflows/rust-ibm-z-diagnostic.yml@5de9ceb34c8a594d9cfec0e667e08e0cecb01232
+    uses: emulebb/emulebb-build/.github/workflows/rust-ibm-z-diagnostic.yml@80a69853f19a361598abcf4c88e6f0a07d9f1458
     permissions:
       actions: read
       contents: read
@@ -2352,7 +2352,7 @@ jobs:
       ${{ needs.prepare.outputs.port_mode != 'none' &&
           needs.prepare.outputs.loongarch_iso_sha256 != '' &&
           needs.prepare.outputs.source_sha == github.sha }}
-    uses: emulebb/emulebb-build/.github/workflows/rust-loongarch-install.yml@5de9ceb34c8a594d9cfec0e667e08e0cecb01232
+    uses: emulebb/emulebb-build/.github/workflows/rust-loongarch-install.yml@80a69853f19a361598abcf4c88e6f0a07d9f1458
     permissions:
       actions: read
       contents: read
@@ -2378,7 +2378,7 @@ jobs:
     permissions:
       contents: read
       actions: read
-    uses: emulebb/emulebb-build/.github/workflows/rust-bsd-stable-candidates.yml@5de9ceb34c8a594d9cfec0e667e08e0cecb01232
+    uses: emulebb/emulebb-build/.github/workflows/rust-bsd-stable-candidates.yml@80a69853f19a361598abcf4c88e6f0a07d9f1458
     with:
       source_sha: ${{ needs.prepare.outputs.source_sha }}
       release_version: ${{ needs.prepare.outputs.release_version }}
