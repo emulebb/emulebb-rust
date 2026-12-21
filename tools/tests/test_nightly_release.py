@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 import io
 import json
@@ -569,9 +570,30 @@ class TestNightlyGatesAndRetention(unittest.TestCase):
                         receipt = NIGHTLY.verify_published_profile_assets(tag, source, expected, prerelease=False)
                         self.assertEqual(len(receipt["assets"]), 2)
 
+    def test_stable_profile_download_waits_for_verified_bytes_on_both_platforms(self) -> None:
+        payload = b"complete previous stable package"
+        pins = NIGHTLY.stable_profile_baseline()
+        tag = "rust-v" + pins["version"]
+
+        def download(command, **kwargs):
+            self.assertEqual(command[:4], ["gh", "release", "download", tag])
+            self.assertTrue(kwargs["check"])
+            self.assertIsNone(kwargs.get("timeout"))
+            Path(command[-1]).write_bytes(payload)
+
+        for platform in ("windows-x64", "linux-amd64-musl"):
+            with (self.subTest(platform=platform), tempfile.TemporaryDirectory() as directory,
+                  mock.patch.dict(pins["desktop"], {platform: hashlib.sha256(payload).hexdigest()}),
+                  mock.patch.object(NIGHTLY, "stable_profile_baseline", return_value=pins),
+                  mock.patch.object(NIGHTLY.subprocess, "run", side_effect=download)):
+                output = Path(directory) / "fixture"
+                NIGHTLY.download_profile_upgrade_fixture(output, platform, baseline="stable")
+                self.assertEqual(output.read_bytes(), payload)
+
     def test_profile_upgrade_fixture_rejects_substituted_bytes(self) -> None:
         def download(command, **kwargs):
             self.assertIn(NIGHTLY.PROFILE_UPGRADE_NIGHTLY_TAG, command)
+            self.assertIsNone(kwargs.get("timeout"))
             Path(command[-1]).write_bytes(b"different zip bytes")
 
         with tempfile.TemporaryDirectory() as directory, mock.patch.object(NIGHTLY, "run", side_effect=download):
