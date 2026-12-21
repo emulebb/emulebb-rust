@@ -966,7 +966,7 @@ def download_profile_upgrade_fixture(output: Path, platform: str = "windows-x64"
     with tempfile.TemporaryDirectory(dir=output.parent) as directory:
         download = Path(directory) / asset
         run(("gh", "release", "download", tag, "--repo", DEFAULT_REPOSITORY,
-             "--pattern", asset, "--output", str(download.resolve())), timeout=120)
+             "--pattern", asset, "--output", str(download.resolve())))
         with download.open("rb") as stream:
             if hashlib.file_digest(stream, "sha256").hexdigest() != digest:
                 raise RuntimeError("Published profile upgrade fixture does not match the pinned SHA-256")
