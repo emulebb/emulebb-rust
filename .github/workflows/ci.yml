@@ -72,6 +72,99 @@ env:
   PCPNATPMP_REF: fc441bde5ecb3eb960be93e1cc6a880aff704cfc
 
 jobs:
+  linux-category-proof:
+    name: Check simultaneous category edits on the 0.1.1 DEB and AppImage
+    needs: single-active-pr
+    if: >-
+      github.event_name == 'workflow_dispatch' && github.repository == 'emulebb/emulebb-rust' &&
+      github.ref == 'refs/heads/fix/stable-011-guest-receipts' && inputs.lane == 'preflight' &&
+      inputs.expected_source_sha == github.sha
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      actions: read
+    timeout-minutes: 50
+    env:
+      CANDIDATE: 374a66b7e41a29bfaf5af08cc431c070c1c50c8e
+      HARNESS: 81995c49c18626a814a0cafa16fb426200afd7d0
+    steps:
+      - name: Checkout the immutable application source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.CANDIDATE }}
+          path: candidate
+          persist-credentials: false
+      - name: Checkout the package lifecycle check
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: emulebb/emulebb-build-tests
+          ref: ${{ env.HARNESS }}
+          path: harness
+          persist-credentials: false
+      - name: Checkout the pinned REST contract
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: emulebb/emulebb-tooling
+          ref: ${{ env.EMULEBB_TOOLING_REF }}
+          path: tooling
+          persist-credentials: false
+      - name: Set up the reviewed Python version
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.15.3"
+      - name: Restore only the original unpublished Linux x64 payload
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          github-token: ${{ github.token }}
+          run-id: 50719641020
+          artifact-ids: 17404206797
+          path: ${{ runner.temp }}/emulebb-rust-out/payload
+      - name: Verify both archives and their four documents before execution
+        working-directory: ${{ runner.temp }}/emulebb-rust-out/payload
+        run: |
+          set -euo pipefail
+          test "$(find . -mindepth 1 | wc -l)" -eq 6
+          test -z "$(find . -mindepth 1 ! -type f)"
+          sha256sum --check --strict <<'SUMS'
+          61a5ea043aef1cde45c60c26f40969d74c4eef17193a6d094fbd2eea25ce772c  emulebb-rust-v0.1.1-linux-amd64.deb
+          cb1874fabad59ac0b0651bdc580ef0352c30c8c3d5541f7363159c03841a157e  emulebb-rust-v0.1.1-linux-amd64.deb.manifest.json
+          e5bc5b6bdcdaecf6042468c52ef3bc997328fcb33b489a687748bfe17ed64faa  emulebb-rust-v0.1.1-linux-amd64.deb.sbom.spdx.json
+          e9d57ba6dcc688d3f4b7405476bea8e6e80ac97f2535f4c0bbf1c78ed6df1cd6  emulebb-rust-v0.1.1-linux-x86_64.AppImage
+          4e6a81eee2f4ccec2348e2b0187d02dc060f8ef591d670bea2f290b5856b8044  emulebb-rust-v0.1.1-linux-x86_64.AppImage.manifest.json
+          b570b68a57d48597a0000a1486043e43ed4ce4f17058a0c6605b1f9477f399f8  emulebb-rust-v0.1.1-linux-x86_64.AppImage.sbom.spdx.json
+          SUMS
+      - name: Prepare the browser and verify checkout identities
+        run: |
+          set -euo pipefail
+          test "$(git -C candidate rev-parse HEAD)" = "$CANDIDATE"
+          test "$(git -C harness rev-parse HEAD)" = "$HARNESS"
+          test "$(git -C tooling rev-parse HEAD)" = "$EMULEBB_TOOLING_REF"
+          python -m pip install -r candidate/tools/requirements-ci.txt psutil==7.2.2 playwright==1.59.0
+          python -m playwright install chromium
+      - name: Exercise the packaged browser and transfer lifecycle
+        env:
+          EMULEBB_WORKSPACE_ROOT: ${{ github.workspace }}
+          EMULEBB_WORKSPACE_OUTPUT_ROOT: ${{ runner.temp }}/emulebb-rust-out
+          EMULEBB_REST_OPENAPI_CONTRACT_PATH: ${{ github.workspace }}/tooling/docs/products/emulebb-rust/api/REST-API-OPENAPI.yaml
+        run: |
+          set -euo pipefail
+          report="$EMULEBB_WORKSPACE_OUTPUT_ROOT/evidence/linux-categories.json"
+          python -B harness/scripts/smoke-rust-release-package.py \
+            --release-dir "$EMULEBB_WORKSPACE_OUTPUT_ROOT/payload" --release-version 0.1.1 \
+            --rust-repo candidate --expected-source-sha "$CANDIDATE" --expected-channel stable \
+            --report-path "$report" --target-os linux --platform x64 --verify-profile-ownership --render-webui
+          jq -e '.status == "passed" and (.results | length == 2 and all(.[];
+            .status == "passed" and .appChannel == "stable" and .appSourceRevision == env.CANDIDATE and
+            .renderedWebui and (.webuiCategories | .status == "passed" and .nativePaths and .trailingSpace
+              and .explicitClear and .externalRefresh and .commentOnly and .removed)))' "$report"
+      - name: Keep this independent diagnostic separate from the sealed release
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: category-replay-linux-x64-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/emulebb-rust-out/evidence/linux-categories.json
+          if-no-files-found: error
+          retention-days: 30
+
   rest-replay:
     name: REST OpenAPI replay
     if: ${{ github.event_name == 'workflow_dispatch' && inputs.lane == 'rest-replay' }}
