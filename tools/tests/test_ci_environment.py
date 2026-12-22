@@ -169,17 +169,23 @@ class CiEnvironmentTests(unittest.TestCase):
                          "${{ runner.temp }}/emulebb-rust-out")
         self.assertIn("build-android", workflow["jobs"]["optional-platform-ci"]["needs"])
 
-    def test_release_source_gate_installs_policy_dependencies_before_policy_check(self):
-        workflow = yaml.safe_load((ROOT / ".github/workflows/release.yml").read_text())
-        steps = workflow["jobs"]["verify-source"]["steps"]
-        checks = [index for index, step in enumerate(steps)
-                  if "tools/check_rust_client_policy.py" in step.get("run", "")]
-        self.assertEqual(len(checks), 1, "Release preflight must check production feature policy once")
-        for index in checks:
-            self.assertTrue(any("pip install" in step.get("run", "")
-                                and "-r tools/requirements-ci.txt" in step["run"]
-                                for step in steps[:index]),
-                            "Fresh release runners must install the canonical policy dependencies first")
+    def test_source_contracts_and_release_use_the_same_pinned_preflight_environment(self):
+        requirements = "tools/requirements-release-preflight.txt"
+        lines = (ROOT / requirements).read_text(encoding="utf-8").splitlines()
+        self.assertIn("-r requirements-ci.txt", lines)
+        for dependency in ("pydantic", "click", "pytest"):
+            self.assertEqual(sum(line.startswith(dependency + "==") for line in lines), 1)
+        for filename, job in (("release.yml", "verify-source"), ("ci-contracts.yml", "contracts")):
+            with self.subTest(filename=filename):
+                workflow = yaml.safe_load((ROOT / ".github/workflows" / filename).read_bytes())
+                steps = workflow["jobs"][job]["steps"]
+                checks = [index for index, step in enumerate(steps)
+                          if "tools/check_rust_client_policy.py" in step.get("run", "")]
+                self.assertEqual(len(checks), 1, "Preflight must check production feature policy once")
+                self.assertTrue(any(step.get("run") == f"python -m pip install -r {requirements}"
+                                    and "if" not in step and not step.get("continue-on-error")
+                                    for step in steps[:checks[0]]),
+                                "Fresh runners must install the canonical policy and validator dependencies first")
 
     def test_release_packaging_declares_workspace_root_for_webui_builds(self):
         workflow = yaml.safe_load((ROOT / ".github/workflows/release.yml").read_text())

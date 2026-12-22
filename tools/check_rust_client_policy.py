@@ -714,7 +714,8 @@ def check_source_contracts(preflight_jobs: dict, contracts_text: str | None) -> 
         errors.append("source contracts must be read-only and unconditional")
 
     commands = [step.get("run") for step in steps]
-    for command in ("python tools/check_rust_client_policy.py",
+    for command in ("python -m pip install -r tools/requirements-release-preflight.txt",
+                    "python tools/check_rust_client_policy.py",
                     "python -B tools/check_rest_contract.py check --harness .ci/emulebb-build-tests --tooling .ci/emulebb-tooling"):
         if commands.count(command) != 1:
             errors.append(f"source contracts must run {command}")
@@ -1506,7 +1507,7 @@ def check_release_input_preflight(workflow_text: str | None = None) -> list[str]
             '--loongarch-selectors "$ISO_SHA256" "$CHECKSUMS_SHA256"'):
         errors.append("Release media access preflight must use the exact retained artifact and read secret")
     sequence = (
-        "tools/check_release_access.py", "pip install -r tools/requirements-ci.txt", "tools/check_rust_client_policy.py",
+        "tools/check_release_access.py", "pip install -r tools/requirements-release-preflight.txt", "tools/check_rust_client_policy.py",
         "tools/nightly_release.py verify-profile-upgrade-fixtures",
         "tools/check_release_preflight.py", "tools/nightly_release.py verify-source",
     )

@@ -329,6 +329,7 @@ class TestRequiredCiGates(unittest.TestCase):
             ("floating-pin", "release.yml validator"), ("unchecked-manual", "requested SHA"),
             ("rest-skipped", "check_rest_contract"), ("no-history", "release.yml validator"),
             ("missing-workspace", "hosted Harness workspace"),
+            ("missing-validator-deps", "requirements-release-preflight.txt"),
         ):
             with self.subTest(fault=fault):
                 gates = yaml.safe_load((workflows / "ci-preflight.yml").read_bytes())
@@ -352,6 +353,9 @@ class TestRequiredCiGates(unittest.TestCase):
                     del steps[-2]["with"]["fetch-depth"]
                 elif fault == "missing-workspace":
                     del contracts["jobs"]["contracts"]["env"]["EMULEBB_WORKSPACE_ROOT"]
+                elif fault == "missing-validator-deps":
+                    install = next(step for step in steps if "pip install" in step.get("run", ""))
+                    install["run"] = "python -m pip install -r tools/requirements-ci.txt"
                 errors = CHECKER.check_required_ci_gates(preflight_text=yaml.safe_dump(gates),
                                                          contracts_text=yaml.safe_dump(contracts))
                 self.assertTrue(any(expected in error for error in errors), errors)
