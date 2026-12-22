@@ -320,6 +320,39 @@ class TestRequiredCiGates(unittest.TestCase):
         errors = CHECKER.check_required_ci_gates(ci.replace('"$BUILD_LINUX_RESULT"', '"success"'))
         self.assertTrue(any("Linux build result verification" in error for error in errors))
 
+    def test_contract_checks_cannot_be_decoupled_from_the_selected_revisions(self) -> None:
+        import yaml
+        workflows = CHECKER.ROOT / ".github/workflows"
+        for fault, expected in (
+            ("missing-gate", "compilation must depend"), ("other-branch", "source contracts at the caller SHA"),
+            ("forced-success", "read-only and unconditional"), ("write", "read-only and unconditional"),
+            ("floating-pin", "release.yml validator"), ("unchecked-manual", "requested SHA"),
+            ("rest-skipped", "check_rest_contract"), ("no-history", "release.yml validator"),
+        ):
+            with self.subTest(fault=fault):
+                gates = yaml.safe_load((workflows / "ci-preflight.yml").read_bytes())
+                contracts = yaml.safe_load((workflows / "ci-contracts.yml").read_bytes())
+                steps = contracts["jobs"]["contracts"]["steps"]
+                if fault == "missing-gate":
+                    del gates["jobs"]["preflight"]["needs"]
+                elif fault == "other-branch":
+                    gates["jobs"]["contracts"]["with"]["expected_source_sha"] = "a" * 40
+                elif fault == "forced-success":
+                    steps[-1]["continue-on-error"] = True
+                elif fault == "write":
+                    contracts["permissions"]["contents"] = "write"
+                elif fault == "floating-pin":
+                    steps[-2]["with"]["ref"] = "main"
+                elif fault == "unchecked-manual":
+                    steps[0]["run"] = "true"
+                elif fault == "rest-skipped":
+                    steps.remove(next(step for step in steps if "check_rest_contract.py" in step.get("run", "")))
+                elif fault == "no-history":
+                    del steps[-2]["with"]["fetch-depth"]
+                errors = CHECKER.check_required_ci_gates(preflight_text=yaml.safe_dump(gates),
+                                                         contracts_text=yaml.safe_dump(contracts))
+                self.assertTrue(any(expected in error for error in errors), errors)
+
     def test_preflight_cannot_be_skipped_waived_or_bypassed_by_fanout(self) -> None:
         import yaml
         path = CHECKER.ROOT / ".github/workflows/ci.yml"

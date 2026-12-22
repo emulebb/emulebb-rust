@@ -14,8 +14,13 @@ import subprocess
 import sys
 import tempfile
 
+import yaml
+
 from check_rust_client_policy import RELEASE_BUILDER_LAUNCHES, WINDOWS_PROFILE_IMPORT_TEST
-from release_publish import PUBLIC_RELEASE_CHANNELS, ROOT, SEMVER_RE, SHA256_RE, checked_checkout, workspace_version
+from release_publish import (
+    OPENBSD_ARM64_DEFERRALS, PUBLIC_RELEASE_CHANNELS, ROOT, SEMVER_RE, SHA256_RE,
+    checked_checkout, expected_native_bsd_deferral, workspace_version,
+)
 
 
 OPENAPI_CONTRACT = Path("docs/products/emulebb-rust/api/REST-API-OPENAPI.yaml")
@@ -190,18 +195,80 @@ def prepared_frontend_mismatch(source: Path, builder: Path) -> str:
     return ", ".join(mismatches)
 
 
+def check_bsd_producer(lane: str, jobs: dict) -> None:
+    """Catch a valid output wired to the wrong guest or an unrelated upgrade baseline."""
+    family, arch = lane.rsplit("-", 1)
+    job = jobs.get(lane, {})
+    inputs = job.get("with", {})
+    shared = ("source_sha", "builder_sha", "harness_sha", "release_version")
+    if (not job.get("uses", "").startswith(f"./.github/workflows/rust-{family}-")
+            or any(inputs.get(key) != "${{ inputs." + key + " }}" for key in shared)
+            or inputs.get("release_channel") != "stable"
+            or inputs.get("architecture", "x64" if family == "dragonfly" else None) != arch):
+        raise RuntimeError(f"Stable BSD producer {lane} must build the selected source, version and architecture")
+    if arch == "x64":
+        baseline = lane + "-baseline"
+        if (job.get("needs") != baseline or jobs.get(baseline, {}).get("uses") != job["uses"]
+                or inputs.get("baseline_artifact_id") != "${{ needs." + baseline + ".outputs.package_artifact_id }}"):
+            raise RuntimeError(f"Stable BSD producer {lane} must use its own upgrade baseline")
+
+
+def check_bsd_artifact_bindings(producer: dict, release: dict, version: str, lanes: set[str]) -> None:
+    """Trace the Stable validator's BSD package outputs to the matching seal directories."""
+    # PyYAML reads an unquoted 'on' as True.
+    trigger = producer.get("on", producer.get(True, {}))
+    outputs = trigger.get("workflow_call", {}).get("outputs", {})
+    steps = release["jobs"]["seal-distributions"]["steps"]
+    stable = "needs.prepare.outputs.channel == 'stable'"
+    all_lanes = lanes | expected_native_bsd_deferral(version).keys()
+    declared = {key.removesuffix("_artifact_id") for key in outputs if key.endswith("_artifact_id")}
+    if declared != all_lanes:
+        raise RuntimeError(f"Stable BSD producer outputs differ from the {version} inventory: {sorted(declared ^ all_lanes)}")
+    checks = [step for step in steps if "INCLUDE_OPENBSD_ARM64" in step.get("env", {})]
+    if (len(checks) != 1 or checks[0].get("if") != "${{ " + stable + " }}"
+            or checks[0]["env"]["INCLUDE_OPENBSD_ARM64"] != "${{ needs.prepare.outputs.openbsd_arm64 }}"):
+        raise RuntimeError("Stable BSD artifact ID check must use the prepared OpenBSD ARM64 selection")
+    # WHY: a crossed output can still be a distinct numeric ID. Check routing
+    # here and leave verification of the actual packages to the seal.
+    for lane in sorted(all_lanes):
+        check_bsd_producer(lane, producer.get("jobs", {}))
+        job = producer.get("jobs", {}).get(lane, {})
+        output = lane + "_artifact_id"
+        condition = None
+        guard = stable
+        if lane == "openbsd-arm64":
+            condition = " && ".join(f"inputs.release_version != '{v}'" for v in OPENBSD_ARM64_DEFERRALS)
+            guard += " && needs.prepare.outputs.openbsd_arm64 == 'true'"
+        if (job.get("if") != condition
+                or outputs.get(output, {}).get("value") != "${{ jobs." + lane + ".outputs.package_artifact_id }}"):
+            raise RuntimeError(f"Stable BSD producer must expose the selected {lane} package as {output}")
+        selector = "${{ needs.bsd-packages.outputs." + output + " }}"
+        variable = lane.upper().replace("-", "_") + "_ID"
+        if checks[0]["env"].get(variable) != selector:
+            raise RuntimeError(f"Stable BSD artifact ID check must bind {variable} to {output}")
+        path = "${{ runner.temp }}/emulebb-rust-out/native-bsd/" + lane
+        downloads = [step for step in steps if step.get("uses", "").startswith("actions/download-artifact@")
+                     and (step.get("with", {}).get("artifact-ids") == selector
+                          or step.get("with", {}).get("path") == path)]
+        if (len(downloads) != 1 or downloads[0].get("if") != "${{ " + guard + " }}"
+                or downloads[0].get("continue-on-error")
+                or downloads[0]["with"] != {"artifact-ids": selector, "path": path}):
+            raise RuntimeError(f"Stable BSD seal must download exactly {output} into native-bsd/{lane}")
+
+
 def check_stable_inventory(source: Path, validator: Path, version: str, apk_builder: str, apk_harness: str) -> list[str]:
     """Read the pinned validator layout in isolation from the prepared-image Builder."""
     script = """
 import json
 import sys
 sys.path[:0] = sys.argv[1:3]
-from emule_workspace import release_candidate as owner
+from emule_workspace import bsd_candidate, release_candidate as owner
 from release_publish import stable_inventory
 
 apk = owner.ApkSourceContext(*sys.argv[4:6])
 context = owner.CandidateContext(sys.argv[3], "stable", {}, {}, apk_sources=apk)
-print(json.dumps(sorted(stable_inventory(owner, context))))
+print(json.dumps({"assets": sorted(stable_inventory(owner, context)),
+                  "lanes": sorted(bsd_candidate.native_bsd_release_lanes(context.version))}))
 """
     result = subprocess.run(
         [sys.executable, "-I", "-B", "-c", script, str(validator), str(source / "tools"),
@@ -211,12 +278,31 @@ print(json.dumps(sorted(stable_inventory(owner, context))))
     if result.returncode:
         detail = result.stderr.strip().splitlines()
         raise RuntimeError(f"Stable inventory preflight failed: {detail[-1] if detail else 'no inventory returned'}")
+    inventory = json.loads(result.stdout)
+    workflow = RELEASE_BUILDER_LAUNCHES["bsd-packages"][0]
+    producer = yaml.safe_load((validator / ".github/workflows" / workflow).read_bytes())
+    release = yaml.safe_load((source / ".github/workflows/release.yml").read_bytes())
+    check_bsd_artifact_bindings(producer, release, version, set(inventory["lanes"]))
+    return inventory["assets"]
+
+
+def check_freebsd_catalogs(validator: Path) -> list[dict]:
+    """Keep the BSD workflow's Builder imports separate from the prepared-image Builder."""
+    script = """
+import json
+from pathlib import Path
+import sys
+sys.path.insert(0, sys.argv[1])
+from check_release_preflight import builder_module
+verifier = builder_module(Path(sys.argv[2]), "freebsd_arm64_diagnostic")
+print(json.dumps([verifier.check_catalog(architecture=arch) for arch in ("x64", "arm64")]))
+"""
+    environment = {key: value for key, value in os.environ.items() if key not in {"GH_TOKEN", "GITHUB_TOKEN"}}
+    result = subprocess.run(
+        [sys.executable, "-I", "-B", "-c", script, str(ROOT / "tools"), str(validator)],
+        check=True, stdout=subprocess.PIPE, text=True, env=environment,
+    )
     return json.loads(result.stdout)
-
-
-def check_freebsd_catalogs(builder: Path) -> list[dict]:
-    verifier = builder_module(builder, "freebsd_arm64_diagnostic")
-    return [verifier.check_catalog(architecture=architecture) for architecture in ("x64", "arm64")]
 
 
 def check_linux_appstream(source: Path, builder: Path, version: str) -> None:
@@ -282,6 +368,11 @@ print(json.dumps(check_planned_release_pages(owner, context,
     return json.loads(result.stdout)
 
 
+def check_stable_apk_validator(apk_builder: str, validator: str) -> None:
+    if apk_builder != validator:
+        raise RuntimeError("Stable Android shell packages require the same pinned APK Builder and release validator")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--source-sha", required=True)
@@ -300,8 +391,8 @@ def main() -> None:
     parser.add_argument("--validator-sha", required=True)
     parser.add_argument("--channel", choices=("beta", "candidate", "nightly", "stable"), default="candidate")
     args = parser.parse_args()
-    if args.channel == "stable" and args.apk_builder_sha != args.validator_sha:
-        raise RuntimeError("Stable Android shell packages require the same pinned APK Builder and release validator")
+    if args.channel == "stable":
+        check_stable_apk_validator(args.apk_builder_sha, args.validator_sha)
     source = checked_checkout(ROOT, args.source_sha, label="Release preflight control")
     builder = checked_checkout(args.builder_repo, args.builder_sha, label="Prepared image Builder")
     tooling = checked_checkout(args.tooling_repo, args.tooling_sha, label="Release OpenAPI Tooling")
@@ -328,9 +419,9 @@ def main() -> None:
     stable_names, freebsd_catalogs = [], []
     if args.channel == "stable":
         version = workspace_version(source)
-        check_linux_appstream(source, builder, version)
         stable_names = check_stable_inventory(source, validator, version, args.apk_builder_sha, args.apk_harness_sha)
-        freebsd_catalogs = check_freebsd_catalogs(builder)
+        check_linux_appstream(source, builder, version)
+        freebsd_catalogs = check_freebsd_catalogs(validator)
     apk_schema = check_apk_schema(builder, producer=(apk_builder, args.apk_builder_sha),
                                  harness=(apk_harness, args.apk_harness_sha), validator=(validator, args.validator_sha))
     shell_builder, shell_sha = (apk_builder, args.apk_builder_sha) if args.channel == "stable" else (builder, args.builder_sha)

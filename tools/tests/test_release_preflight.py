@@ -13,8 +13,88 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
+import yaml
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import check_release_preflight as PREFLIGHT
+
+
+class StableBsdBindingTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.release = yaml.safe_load((PREFLIGHT.ROOT / ".github/workflows/release.yml").read_bytes())
+        self.steps = self.release["jobs"]["seal-distributions"]["steps"]
+        self.lanes = {"freebsd-x64", "freebsd-arm64", "openbsd-x64", "openbsd-arm64",
+                      "netbsd-x64", "netbsd-arm64", "dragonfly-x64"}
+        self.outputs = {lane + "_artifact_id": {"value": "${{ jobs." + lane + ".outputs.package_artifact_id }}"}
+                        for lane in self.lanes}
+        self.jobs = {}
+        for lane in self.lanes:
+            family, arch = lane.rsplit("-", 1)
+            worker = f"./.github/workflows/rust-{family}-guest.yml"
+            inputs = {key: "${{ inputs." + key + " }}" for key in ("builder_sha", "harness_sha", "source_sha", "release_version")}
+            inputs["release_channel"] = "stable"
+            if family != "dragonfly":
+                inputs["architecture"] = arch
+            self.jobs[lane] = {"uses": worker, "with": inputs}
+            if arch == "x64":
+                baseline = lane + "-baseline"
+                self.jobs[baseline] = {"uses": worker}
+                self.jobs[lane]["needs"] = baseline
+                inputs["baseline_artifact_id"] = "${{ needs." + baseline + ".outputs.package_artifact_id }}"
+        self.jobs["openbsd-arm64"]["if"] = "inputs.release_version != '0.1.0'"
+        self.producer = {True: {"workflow_call": {"outputs": self.outputs}}, "jobs": self.jobs}
+
+    def check(self, version: str = "0.1.1") -> None:
+        lanes = self.lanes - {"openbsd-arm64"} if version == "0.1.0" else self.lanes
+        PREFLIGHT.check_bsd_artifact_bindings(self.producer, self.release, version, lanes)
+
+    def test_only_the_approved_version_can_skip_openbsd_arm64(self) -> None:
+        self.check("0.1.0")
+        self.check()
+        self.jobs["openbsd-arm64"]["if"] = "inputs.release_version != '0.1.1'"
+        with self.assertRaisesRegex(RuntimeError, "producer.*openbsd-arm64"):
+            self.check()
+
+    def test_missing_crossed_and_unpinned_producers_fail(self) -> None:
+        name = "freebsd-x64_artifact_id"
+        with patch.dict(self.outputs), self.assertRaisesRegex(RuntimeError, "producer outputs.*freebsd-x64"):
+            del self.outputs[name]
+            self.check()
+        with patch.dict(self.outputs, {name: self.outputs["freebsd-arm64_artifact_id"]}), \
+                self.assertRaisesRegex(RuntimeError, "producer.*freebsd-x64"):
+            self.check()
+        self.jobs["netbsd-x64"]["with"]["builder_sha"] = "main"
+        with self.assertRaisesRegex(RuntimeError, "producer.*netbsd-x64"):
+            self.check()
+
+    def test_producer_rejects_wrong_guest_source_or_baseline(self) -> None:
+        job = self.jobs["freebsd-x64"]
+        for target, mutation in (
+            (job, {"uses": self.jobs["netbsd-x64"]["uses"]}),
+            (job["with"], {"source_sha": "a" * 40}),
+            (job["with"], {"release_channel": "nightly"}),
+            (job["with"], {"architecture": "arm64"}),
+            (job, {"needs": "netbsd-x64-baseline"}),
+            (job["with"], {"baseline_artifact_id": self.jobs["netbsd-x64"]["with"]["baseline_artifact_id"]}),
+        ):
+            with self.subTest(mutation=mutation), patch.dict(target, mutation), self.assertRaisesRegex(RuntimeError, "freebsd-x64"):
+                self.check()
+
+    def test_seal_rejects_wrong_id_guard_path_selector_and_duplicate_download(self) -> None:
+        guard = next(step["env"] for step in self.steps if "INCLUDE_OPENBSD_ARM64" in step.get("env", {}))
+        download = next(step for step in self.steps if step.get("with", {}).get("path", "").endswith("/native-bsd/openbsd-arm64"))
+        for target, mutation in (
+            (guard, {"OPENBSD_ARM64_ID": guard["OPENBSD_X64_ID"]}),
+            (download, {"if": "${{ needs.prepare.outputs.channel == 'stable' }}"}),
+            (download["with"], {"path": "another-location"}),
+            (download["with"], {"artifact-ids": guard["OPENBSD_X64_ID"]}),
+            (download["with"], {"run-id": "123"}),
+        ):
+            with self.subTest(mutation=mutation), patch.dict(target, mutation), self.assertRaisesRegex(RuntimeError, "Stable BSD"):
+                self.check()
+        self.steps.append(download)
+        with self.assertRaisesRegex(RuntimeError, "seal.*openbsd-arm64"):
+            self.check()
 
 
 class ReleasePreflightTests(unittest.TestCase):
@@ -80,14 +160,22 @@ class ReleasePreflightTests(unittest.TestCase):
         self.assertNotIn("GH_TOKEN", render.kwargs["env"])
         self.assertNotIn("GH_TOKEN", validate.kwargs["env"])
 
-    def test_freebsd_preflight_uses_the_exact_builder_for_both_architectures(self) -> None:
-        builder = Path("exact-builder")
-        verifier = Mock()
-        verifier.check_catalog.side_effect = lambda architecture: {"platform": f"freebsd-{architecture}"}
-        with patch.object(PREFLIGHT, "builder_module", return_value=verifier) as loader:
-            self.assertEqual(PREFLIGHT.check_freebsd_catalogs(builder),
+    def test_freebsd_preflight_isolates_both_architectures_from_prepared_builder(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            validator = Path(directory).resolve()
+            package = validator / "emule_workspace"
+            package.mkdir()
+            (package / "__init__.py").touch()
+            (package / "freebsd_arm64_diagnostic.py").write_text(
+                "import os\n"
+                "def check_catalog(*, architecture):\n"
+                "    assert not {'GH_TOKEN', 'GITHUB_TOKEN'}.intersection(os.environ)\n"
+                "    return {'platform': 'freebsd-' + architecture}\n", encoding="utf-8")
+            with (patch.dict(os.environ, {"GH_TOKEN": "fixture-token", "GITHUB_TOKEN": "fixture-token"}),
+                  patch.dict(sys.modules, {"emule_workspace": Mock()})):
+                catalogs = PREFLIGHT.check_freebsd_catalogs(validator)
+            self.assertEqual(catalogs,
                              [{"platform": "freebsd-x64"}, {"platform": "freebsd-arm64"}])
-        loader.assert_called_once_with(builder, "freebsd_arm64_diagnostic")
 
     def test_cli_checks_distinct_apk_producer_and_release_validator(self) -> None:
         builder, tooling, harness, apk_builder, apk_harness, validator = (
@@ -121,14 +209,26 @@ class ReleasePreflightTests(unittest.TestCase):
             with patch.dict(os.environ, {"PORT_MODE": "full"}):
                 PREFLIGHT.main()
             canonical.assert_called_once_with(validator, "6" * 40)
-        self.assertEqual(native.call_count, 2)
+            stable = [*args, "--channel", "stable"]
+            stable[stable.index("--apk-builder-sha") + 1] = "6" * 40
+            with (patch.object(sys, "argv", stable), patch.object(sys, "stdout", new_callable=StringIO),
+                  patch.object(PREFLIGHT, "workspace_version", return_value="0.1.1"),
+                  patch.object(PREFLIGHT, "check_windows_profile_import_collection"),
+                  patch.object(PREFLIGHT, "check_linux_appstream") as appstream,
+                  patch.object(PREFLIGHT, "check_stable_inventory", return_value=[]) as inventory,
+                  patch.object(PREFLIGHT, "check_freebsd_catalogs", return_value=[]) as catalogs):
+                PREFLIGHT.main()
+                appstream.assert_called_once_with(PREFLIGHT.ROOT, builder, "0.1.1")
+                inventory.assert_called_once_with(PREFLIGHT.ROOT, validator, "0.1.1", "6" * 40, "5" * 40)
+                catalogs.assert_called_once_with(validator)
+        self.assertEqual(native.call_count, 3)
         native.assert_called_with(builder, "1" * 40, "pinned-image")
 
         checkout.assert_any_call(apk_builder, "4" * 40, label="Signed APK Builder")
         checkout.assert_any_call(validator, "6" * 40, label="Package release validator")
-        self.assertEqual(apk.call_count, 2)
-        apk.assert_called_with(builder, producer=(apk_builder, "4" * 40), harness=(apk_harness, "5" * 40),
-                               validator=(validator, "6" * 40))
+        self.assertEqual(apk.call_count, 3)
+        apk.assert_any_call(builder, producer=(apk_builder, "4" * 40), harness=(apk_harness, "5" * 40),
+                            validator=(validator, "6" * 40))
         seed_peer.assert_called_with(PREFLIGHT.ROOT, apk_harness, Path("openapi.yaml"))
         first, receipt = map(json.loads, output.getvalue().splitlines())
         self.assertIsNone(first["managedWorkflowBuilderMain"])

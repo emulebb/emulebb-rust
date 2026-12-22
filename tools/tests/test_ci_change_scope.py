@@ -264,7 +264,7 @@ class TestChangeScope(unittest.TestCase):
             if name == "ci.yml":
                 self.assertEqual(job["if"], (
                     "${{ github.event_name != 'workflow_dispatch' || "
-                    "(inputs.lane != 'rest-replay' && inputs.lane != 'persistence-qualification') }}"
+                    "(inputs.lane != 'ci-contracts' && inputs.lane != 'rest-replay' && inputs.lane != 'persistence-qualification') }}"
                 ))
             elif name == "optional-platforms.yml":
                 self.assertEqual(job["if"], "${{ !(github.event_name == 'workflow_dispatch' && inputs.lane == 'macos-shutdown') }}")

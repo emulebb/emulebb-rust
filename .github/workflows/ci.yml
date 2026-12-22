@@ -15,7 +15,7 @@ on:
         description: Ad-hoc validation lane
         required: true
         type: choice
-        options: [full, preflight, linux-rest, windows, musl, rest-replay, persistence-qualification]
+        options: [full, ci-contracts, preflight, linux-rest, windows, musl, rest-replay, persistence-qualification]
         default: full
       source_sha:
         description: REST replay only, producer source SHA
@@ -72,6 +72,13 @@ env:
   PCPNATPMP_REF: fc441bde5ecb3eb960be93e1cc6a880aff704cfc
 
 jobs:
+  ci-contracts:
+    name: Source and release contracts
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.lane == 'ci-contracts' }}
+    uses: ./.github/workflows/ci-contracts.yml
+    with:
+      expected_source_sha: ${{ inputs.expected_source_sha }}
+
   rest-replay:
     name: REST OpenAPI replay
     if: ${{ github.event_name == 'workflow_dispatch' && inputs.lane == 'rest-replay' }}
@@ -101,7 +108,7 @@ jobs:
 
   change-scope:
     name: Trusted change scope + documentation validation
-    if: ${{ github.event_name != 'workflow_dispatch' || (inputs.lane != 'rest-replay' && inputs.lane != 'persistence-qualification') }}
+    if: ${{ github.event_name != 'workflow_dispatch' || (inputs.lane != 'ci-contracts' && inputs.lane != 'rest-replay' && inputs.lane != 'persistence-qualification') }}
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -183,7 +190,7 @@ jobs:
 
   single-active-pr:
     name: Single active PR
-    if: ${{ github.event_name != 'workflow_dispatch' || (inputs.lane != 'rest-replay' && inputs.lane != 'persistence-qualification') }}
+    if: ${{ github.event_name != 'workflow_dispatch' || (inputs.lane != 'ci-contracts' && inputs.lane != 'rest-replay' && inputs.lane != 'persistence-qualification') }}
     runs-on: ubuntu-24.04
     permissions:
       pull-requests: read
@@ -841,7 +848,7 @@ jobs:
   required-ci:
     # Draft evidence has a separate check context so it cannot satisfy branch protection.
     name: ${{ github.event_name == 'workflow_dispatch' && format('Ad-hoc CI ({0})', inputs.lane) || github.event_name == 'pull_request' && github.event.pull_request.draft && 'Draft CI feedback' || 'Required CI' }}
-    if: ${{ always() && (github.event_name != 'workflow_dispatch' || (inputs.lane != 'rest-replay' && inputs.lane != 'persistence-qualification')) }}
+    if: ${{ always() && (github.event_name != 'workflow_dispatch' || (inputs.lane != 'ci-contracts' && inputs.lane != 'rest-replay' && inputs.lane != 'persistence-qualification')) }}
     needs: [change-scope, single-active-pr, workflow-lint, preflight, build-linux, build-test, build-musl, rest-openapi, quality, supply-chain, extra-platforms]
     runs-on: ubuntu-24.04
     steps:

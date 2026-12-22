@@ -1,0 +1,69 @@
+name: CI source and release contracts
+
+on:
+  workflow_call:
+    inputs:
+      expected_source_sha:
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  contracts:
+    name: Check pinned REST and release inputs
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Verify the selected source revision
+        env:
+          EXPECTED_SOURCE_SHA: ${{ inputs.expected_source_sha }}
+        run: test "$GITHUB_SHA" = "$EXPECTED_SOURCE_SHA"
+      - name: Checkout emulebb-rust
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.15.3"
+      - name: Install CI test dependencies
+        run: python -m pip install -r tools/requirements-ci.txt
+      - name: Check cross-repository CI and release policy before compiling
+        run: python tools/check_rust_client_policy.py
+      - name: Checkout pinned REST validator
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: emulebb/emulebb-build-tests
+          ref: a1dac15f2d347b36c486e4a6905d709eb8740fb0
+          path: .ci/emulebb-build-tests
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /scripts/check-rust-openapi-routes.py
+            /emule_test_harness/
+      - name: Checkout pinned OpenAPI contract
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: emulebb/emulebb-tooling
+          ref: 61c87f6b3d1e9e1818173a84b5f928e7f92ed467
+          path: .ci/emulebb-tooling
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /docs/products/emulebb-rust/api/REST-API-OPENAPI.yaml
+      - name: Check pinned REST contract before native tool setup
+        run: python -B tools/check_rest_contract.py check --harness .ci/emulebb-build-tests --tooling .ci/emulebb-tooling
+      - name: Select the release validator from the checked source
+        id: release-pins
+        run: python -B tools/check_release_contract.py --source-sha "$GITHUB_SHA" --print-validator >> "$GITHUB_OUTPUT"
+      - name: Checkout the pinned release validator with its main history
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: emulebb/emulebb-build
+          ref: ${{ steps.release-pins.outputs.validator }}
+          fetch-depth: 0
+          path: .ci/emulebb-release-validator
+          persist-credentials: false
+      - name: Verify the release inventory and BSD artifact routes
+        run: python -B tools/check_release_contract.py --source-sha "$GITHUB_SHA" --validator-repo .ci/emulebb-release-validator

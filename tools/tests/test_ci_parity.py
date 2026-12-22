@@ -99,12 +99,9 @@ class CiParityTests(unittest.TestCase):
         self.assertEqual(preflight["timeout-minutes"], 360)
         self.assertNotIn("with", caller)
         self.assertNotIn("EMULEBB_WORKSPACE_OUTPUT_ROOT", preflight["env"])
-        policy = next(step for step in preflight["steps"] if step.get("run") == "python tools/check_rust_client_policy.py")
-        self.assertLess(preflight["steps"].index(policy), next(
-            index for index, step in enumerate(preflight["steps"]) if step.get("uses", "").startswith("dtolnay/rust-toolchain@")
-        ))
+        self.assertEqual(preflight["needs"], "contracts")
         for step in preflight["steps"]:
-            if step.get("run", "").startswith("python tools/") and step is not policy:
+            if step.get("run", "").startswith("python tools/"):
                 self.assertEqual(step["env"]["EMULEBB_WORKSPACE_OUTPUT_ROOT"], "${{ runner.temp }}/emulebb-rust-out")
                 self.assertEqual(step["env"]["CARGO_TARGET_DIR"], "${{ runner.temp }}/emulebb-rust-out/builds/rust/target")
         for repository, variable in (("emulebb-miniupnp", "MINIUPNP"), ("emulebb-libpcpnatpmp", "PCPNATPMP")):
@@ -133,8 +130,12 @@ class CiParityTests(unittest.TestCase):
             self.assertIn("needs.change-scope.outputs.docs_validated == 'true'", jobs[name]["if"])
 
     def test_shared_preflight_checks_pinned_rest_before_native_setup(self):
-        steps = yaml.safe_load((ROOT / ".github/workflows/ci-preflight.yml").read_text(encoding="utf-8"))[
-            "jobs"]["preflight"]["steps"]
+        callers = yaml.safe_load((ROOT / ".github/workflows/ci-preflight.yml").read_text(encoding="utf-8"))["jobs"]
+        self.assertEqual(callers["contracts"]["uses"], "./.github/workflows/ci-contracts.yml")
+        self.assertEqual(callers["contracts"]["with"], {"expected_source_sha": "${{ github.sha }}"})
+        self.assertEqual(callers["preflight"]["needs"], "contracts")
+        steps = yaml.safe_load((ROOT / callers["contracts"]["uses"]).read_bytes())["jobs"]["contracts"]["steps"]
+        self.assertIn("python tools/check_rust_client_policy.py", [step.get("run") for step in steps])
         pins = json.loads((ROOT / "tools/ci-toolchain.json").read_text(encoding="utf-8"))["inputs"]
         check = next(index for index, step in enumerate(steps)
                      if step.get("run", "").startswith("python -B tools/check_rest_contract.py check "))
@@ -148,10 +149,9 @@ class CiParityTests(unittest.TestCase):
             self.assertNotIn("if", steps[checkout])
         self.assertNotIn("if", steps[check])
         self.assertNotIn("continue-on-error", steps[check])
-        for index, step in enumerate(steps):
-            if (step.get("uses", "").startswith(("dtolnay/rust-toolchain@", "actions/setup-node@"))
-                    or step.get("with", {}).get("repository") in {"emulebb/emulebb-miniupnp", "emulebb/emulebb-libpcpnatpmp"}):
-                self.assertLess(check, index)
+        for step in steps:
+            self.assertFalse(step.get("uses", "").startswith(("dtolnay/rust-toolchain@", "actions/setup-node@")))
+            self.assertNotIn(step.get("with", {}).get("repository"), {"emulebb/emulebb-miniupnp", "emulebb/emulebb-libpcpnatpmp"})
         optional = yaml.safe_load((ROOT / ".github/workflows/optional-platforms.yml").read_text(encoding="utf-8"))
         self.assertEqual(optional["jobs"]["preflight"]["uses"], "./.github/workflows/ci-preflight.yml")
 

@@ -691,11 +691,60 @@ def check_workflow_lint_ci(workflow_text: str | None = None) -> list[str]:
     return errors
 
 
+def check_source_contracts(preflight_jobs: dict, contracts_text: str | None) -> list[str]:
+    """Keep manual diagnostics and normal CI on the same compile-free checks."""
+    errors = []
+    caller = preflight_jobs.get("contracts", {})
+    compiler = preflight_jobs.get("preflight", {})
+    if (compiler.get("needs") != "contracts" or "if" in compiler or "if" in caller
+            or caller.get("uses") != "./.github/workflows/ci-contracts.yml"
+            or caller.get("with") != {"expected_source_sha": "${{ github.sha }}"}):
+        errors.append("compilation must depend on successful source contracts at the caller SHA")
+
+    if contracts_text is None:
+        contracts_text = (ROOT / ".github/workflows/ci-contracts.yml").read_text(encoding="utf-8")
+    workflow = yaml.safe_load(contracts_text) or {}
+    job = workflow.get("jobs", {}).get("contracts", {})
+    steps = job.get("steps", [])
+    if (workflow.get("permissions") != {"contents": "read"} or "permissions" in job
+            or "if" in job or job.get("continue-on-error")
+            or any("if" in step or step.get("continue-on-error") for step in steps)):
+        errors.append("source contracts must be read-only and unconditional")
+
+    commands = [step.get("run") for step in steps]
+    for command in ("python tools/check_rust_client_policy.py",
+                    "python -B tools/check_rest_contract.py check --harness .ci/emulebb-build-tests --tooling .ci/emulebb-tooling"):
+        if commands.count(command) != 1:
+            errors.append(f"source contracts must run {command}")
+
+    select = 'python -B tools/check_release_contract.py --source-sha "$GITHUB_SHA" --print-validator >> "$GITHUB_OUTPUT"'
+    validate = 'python -B tools/check_release_contract.py --source-sha "$GITHUB_SHA" --validator-repo .ci/emulebb-release-validator'
+    checkouts = [step for step in steps if step.get("uses", "").startswith("actions/checkout@")]
+    validator = [step for step in checkouts if step.get("with", {}).get("repository") == "emulebb/emulebb-build"]
+    if (not steps or commands[0] != 'test "$GITHUB_SHA" = "$EXPECTED_SOURCE_SHA"'
+            or steps[0].get("env", {}).get("EXPECTED_SOURCE_SHA") != "${{ inputs.expected_source_sha }}"
+            or commands.count(select) != 1 or commands.count(validate) != 1 or len(validator) != 1
+            or steps[commands.index(select)].get("id") != "release-pins"
+            or not commands.index(select) < steps.index(validator[0]) < commands.index(validate)
+            or validator[0].get("with") != {
+                "repository": "emulebb/emulebb-build", "ref": "${{ steps.release-pins.outputs.validator }}",
+                "fetch-depth": 0, "path": ".ci/emulebb-release-validator", "persist-credentials": False}):
+        errors.append("source contracts must bind the requested SHA and the release.yml validator before compiling")
+
+    pins = json.loads((ROOT / "tools/ci-toolchain.json").read_text(encoding="utf-8"))["inputs"]
+    for repo in ("emulebb-build-tests", "emulebb-tooling"):
+        refs = [step["with"].get("ref") for step in checkouts if step.get("with", {}).get("repository") == f"emulebb/{repo}"]
+        if refs != [pins[repo]] or not isinstance(refs[0], str) or not re.fullmatch(r"[0-9a-f]{40}", refs[0]):
+            errors.append(f"shared preflight must use literal checkout refs matching the Rust REST manifest pins for {repo}")
+    return errors
+
+
 def check_required_ci_gates(
     ci_text: str | None = None,
     codeql_text: str | None = None,
     optional_text: str | None = None,
     preflight_text: str | None = None,
+    contracts_text: str | None = None,
 ) -> list[str]:
     """Require stable aggregate checks for default-branch and release gates."""
 
@@ -762,11 +811,11 @@ def check_required_ci_gates(
     }
     normal_ci = (
         "github.event_name != 'workflow_dispatch' || "
-        "(inputs.lane != 'rest-replay' && inputs.lane != 'persistence-qualification')"
+        "(inputs.lane != 'ci-contracts' && inputs.lane != 'rest-replay' && inputs.lane != 'persistence-qualification')"
     )
     if jobs.get("single-active-pr", {}).get("if") != f"${{{{ {normal_ci} }}}}":
         errors.append("CI PR coordination may only be skipped for isolated manual diagnostic lanes")
-    for lane in ("rest-replay", "persistence-qualification"):
+    for lane in ("ci-contracts", "rest-replay", "persistence-qualification"):
         diagnostic = jobs.get(lane, {})
         name = "rest-openapi-replay" if lane == "rest-replay" else lane
         if (diagnostic.get("if") != f"${{{{ github.event_name == 'workflow_dispatch' && inputs.lane == '{lane}' }}}}"
@@ -803,18 +852,14 @@ def check_required_ci_gates(
                 or set(caller.get("needs", [])) != {"single-active-pr", "workflow-lint", "change-scope"}
                 or caller.get("with")):
             errors.append("CI must call the shared preflight without passing checkout inputs")
-    preflight = (yaml.safe_load(preflight_source) or {}).get("jobs", {}).get("preflight", {})
+    preflight_jobs = (yaml.safe_load(preflight_source) or {}).get("jobs", {})
+    preflight = preflight_jobs.get("preflight", {})
+    errors.extend(check_source_contracts(preflight_jobs, contracts_text))
     steps = preflight.get("steps", [])
-    checkout_refs = {
-        step.get("with", {}).get("repository"): step.get("with", {}).get("ref")
+    native_refs = {
+        step["with"]["repository"]: step["with"].get("ref")
         for step in steps if step.get("uses", "").startswith("actions/checkout@") and step.get("with", {}).get("repository")
     }
-    manifest_inputs = json.loads((ROOT / "tools/ci-toolchain.json").read_text(encoding="utf-8"))["inputs"]
-    rest_inputs = {f"emulebb/{repo}": manifest_inputs[repo] for repo in ("emulebb-build-tests", "emulebb-tooling")}
-    if (any(not isinstance(ref, str) or not re.fullmatch(r"[0-9a-f]{40}", ref) for ref in rest_inputs.values())
-            or {repository: checkout_refs.pop(repository, None) for repository in rest_inputs} != rest_inputs):
-        errors.append("shared preflight must use literal checkout refs matching the Rust REST manifest pins")
-    native_refs = checkout_refs
     native_inputs = {"emulebb/emulebb-miniupnp": "MINIUPNP_REF",
                      "emulebb/emulebb-libpcpnatpmp": "PCPNATPMP_REF"}
     if (native_refs.keys() != native_inputs.keys()
@@ -827,14 +872,11 @@ def check_required_ci_gates(
     source_check = "python tools/ci_environment.py --scope quality --require-native-inputs"
     lock_check = "cargo metadata --locked --format-version 1 --filter-platform x86_64-unknown-linux-gnu > /dev/null"
     commands = [step.get("run") for step in steps if step.get("if") is None]
-    checks = ("python tools/check_rust_client_policy.py",
-              "python -B tools/check_rest_contract.py check --harness .ci/emulebb-build-tests --tooling .ci/emulebb-tooling",
-              lock_check,
-              source_check, "python tools/test_webui.py --typecheck-only", "python tools/rust_quality_gate.py clippy",
+    checks = (lock_check, source_check, "python tools/test_webui.py --typecheck-only", "python tools/rust_quality_gate.py clippy",
               source_check)
     selected = [command for command in commands if command in checks]
     if selected != list(checks):
-        errors.append("preflight must retain unconditional source fences, pinned REST validation, locked workspace resolution, "
+        errors.append("preflight must retain unconditional source fences, locked workspace resolution, "
                       "locked WebUI typecheck and workspace Clippy")
     node_setup = next((index for index, step in enumerate(steps)
                        if step.get("uses", "").startswith("actions/setup-node@")), len(steps))
@@ -1077,6 +1119,7 @@ def check_workflow_job_timeouts(
             "single-active-pr", "change-scope", "workflow-lint", "build-linux", "build-test",
             "build-musl", "rest-openapi", "quality", "supply-chain", "required-ci",
         },
+        "ci-contracts.yml": {"contracts"},
         "ci-preflight.yml": {"preflight"},
         "optional-platforms.yml": {
             "single-active-pr", "workflow-lint", "change-scope", "build-macos",
