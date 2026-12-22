@@ -706,6 +706,8 @@ def check_source_contracts(preflight_jobs: dict, contracts_text: str | None) -> 
     workflow = yaml.safe_load(contracts_text) or {}
     job = workflow.get("jobs", {}).get("contracts", {})
     steps = job.get("steps", [])
+    if job.get("env", {}).get("EMULEBB_WORKSPACE_ROOT") != "${{ github.workspace }}":
+        errors.append("source contracts must retain the hosted Harness workspace")
     if (workflow.get("permissions") != {"contents": "read"} or "permissions" in job
             or "if" in job or job.get("continue-on-error")
             or any("if" in step or step.get("continue-on-error") for step in steps)):

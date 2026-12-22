@@ -328,6 +328,7 @@ class TestRequiredCiGates(unittest.TestCase):
             ("forced-success", "read-only and unconditional"), ("write", "read-only and unconditional"),
             ("floating-pin", "release.yml validator"), ("unchecked-manual", "requested SHA"),
             ("rest-skipped", "check_rest_contract"), ("no-history", "release.yml validator"),
+            ("missing-workspace", "hosted Harness workspace"),
         ):
             with self.subTest(fault=fault):
                 gates = yaml.safe_load((workflows / "ci-preflight.yml").read_bytes())
@@ -349,6 +350,8 @@ class TestRequiredCiGates(unittest.TestCase):
                     steps.remove(next(step for step in steps if "check_rest_contract.py" in step.get("run", "")))
                 elif fault == "no-history":
                     del steps[-2]["with"]["fetch-depth"]
+                elif fault == "missing-workspace":
+                    del contracts["jobs"]["contracts"]["env"]["EMULEBB_WORKSPACE_ROOT"]
                 errors = CHECKER.check_required_ci_gates(preflight_text=yaml.safe_dump(gates),
                                                          contracts_text=yaml.safe_dump(contracts))
                 self.assertTrue(any(expected in error for error in errors), errors)

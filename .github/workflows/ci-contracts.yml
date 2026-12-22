@@ -14,6 +14,9 @@ jobs:
   contracts:
     name: Check pinned REST and release inputs
     runs-on: ubuntu-24.04
+    env:
+      # The pinned Harness resolves its workspace during module import.
+      EMULEBB_WORKSPACE_ROOT: ${{ github.workspace }}
     steps:
       - name: Verify the selected source revision
         env:
