@@ -50,7 +50,7 @@ on:
         type: boolean
         default: false
       diagnostic_run_id:
-        description: "Optional original Nightly run for read-only APK replay"
+        description: "Completed Nightly or main Stable run for read-only APK replay"
         required: false
         type: string
         default: ""
@@ -89,11 +89,8 @@ permissions:
   contents: read
 
 env:
-  EMULEBB_APK_DIAGNOSTIC_BUILD_REF: e71e2965cea8c5ad8d3b7c82e0070bbf6a28a2ea
-  EMULEBB_APK_DIAGNOSTIC_HARNESS_REF: 2444b3b294e72e984f2f1cfe5acd5d56f3017439
-  EMULEBB_APK_DIAGNOSTIC_TOOLING_REF: 556d1c2f99ec5e2881d6f35fbf60e7288b0c99e1
-  EMULEBB_APK_DIAGNOSTIC_MINIUPNP_REF: 4e7a10948004ca2085ac8103e14fc77edb898b4c
-  EMULEBB_APK_DIAGNOSTIC_PCPNATPMP_REF: fc441bde5ecb3eb960be93e1cc6a880aff704cfc
+  EMULEBB_APK_DIAGNOSTIC_BUILD_REF: 1f7fc69deac9053ae2ce3e21b93565b177409f59
+  EMULEBB_APK_DIAGNOSTIC_HARNESS_REF: c7e150d0284640501c8c484a671a51b19a9836b9
   EMULEBB_APK_DIAGNOSTIC_SIGNER_SHA256: 9edc742d7230a714a0149c20eb2afb235b8ad5237166090f10e7ac69e2bb359f
 
 jobs:
@@ -311,33 +308,46 @@ jobs:
           ref: ${{ env.EMULEBB_APK_DIAGNOSTIC_HARNESS_REF }}
           path: .ci/emulebb-build-tests
           persist-credentials: false
-      - name: Checkout original producer documentation authority
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: emulebb/emulebb-tooling
-          ref: ${{ inputs.diagnostic_image == 'apk34-rollback-preflight' && '8e558bbfd773a78c4f2d644088bff5aa9ec07d3f' || env.EMULEBB_APK_DIAGNOSTIC_TOOLING_REF }}
-          path: .ci/emulebb-tooling
-          persist-credentials: false
-      - name: Checkout original producer MiniUPnP authority
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: emulebb/emulebb-miniupnp
-          ref: ${{ env.EMULEBB_APK_DIAGNOSTIC_MINIUPNP_REF }}
-          path: .ci/emulebb-miniupnp
-          persist-credentials: false
-      - name: Checkout original producer PCP/NAT-PMP authority
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: emulebb/emulebb-libpcpnatpmp
-          ref: ${{ env.EMULEBB_APK_DIAGNOSTIC_PCPNATPMP_REF }}
-          path: .ci/emulebb-libpcpnatpmp
-          persist-credentials: false
       - name: Set up pinned Python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version-file: .ci/emulebb-build/.python-version
       - name: Install pinned diagnostic owner dependencies
         run: python -m pip install click==8.4.1 pydantic==2.14.3 PyYAML==6.0.4
+      # A later diagnostic must use the exact dependencies of the earlier
+      # package. Read the verified source as data without checking it out.
+      - name: Resolve original APK support revisions before guest setup
+        id: producer
+        working-directory: .ci/emulebb-build
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PRODUCER_RUN_ID: ${{ inputs.diagnostic_run_id }}
+          PRODUCER_SOURCE_SHA: ${{ inputs.diagnostic_source_sha }}
+        run: |
+          python -B -m emule_workspace read-rust-android-replay-pins-ci \
+            --producer-run-id "$PRODUCER_RUN_ID" --producer-source-sha "$PRODUCER_SOURCE_SHA" \
+            --github-output "$GITHUB_OUTPUT"
+      - name: Checkout original producer documentation authority
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: emulebb/emulebb-tooling
+          ref: ${{ steps.producer.outputs.tooling }}
+          path: .ci/emulebb-tooling
+          persist-credentials: false
+      - name: Checkout original producer MiniUPnP authority
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: emulebb/emulebb-miniupnp
+          ref: ${{ steps.producer.outputs.miniupnp }}
+          path: .ci/emulebb-miniupnp
+          persist-credentials: false
+      - name: Checkout original producer PCP/NAT-PMP authority
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: emulebb/emulebb-libpcpnatpmp
+          ref: ${{ steps.producer.outputs.pcpnatpmp }}
+          path: .ci/emulebb-libpcpnatpmp
+          persist-credentials: false
       - name: Set up pinned Docker
         uses: docker/setup-docker-action@73d4724fbf5a35e09681793722cf06186c27f833 # v5.8.0
         with:

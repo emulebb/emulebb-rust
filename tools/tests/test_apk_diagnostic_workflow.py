@@ -218,9 +218,7 @@ class ApkDiagnosticWorkflowTests(unittest.TestCase):
 
     def test_executor_and_original_source_authorities_are_separate(self):
         constants = self.workflow["env"]
-        for name in ("EMULEBB_APK_DIAGNOSTIC_BUILD_REF", "EMULEBB_APK_DIAGNOSTIC_HARNESS_REF",
-                     "EMULEBB_APK_DIAGNOSTIC_TOOLING_REF", "EMULEBB_APK_DIAGNOSTIC_MINIUPNP_REF",
-                     "EMULEBB_APK_DIAGNOSTIC_PCPNATPMP_REF"):
+        for name in ("EMULEBB_APK_DIAGNOSTIC_BUILD_REF", "EMULEBB_APK_DIAGNOSTIC_HARNESS_REF"):
             self.assertRegex(constants[name], r"^[0-9a-f]{40}$")
         self.assertRegex(constants["EMULEBB_APK_DIAGNOSTIC_SIGNER_SHA256"], r"^[0-9a-f]{64}$")
         checkouts = {step["with"]["path"]: step["with"] for step in self.diagnostic["steps"]
@@ -228,11 +226,9 @@ class ApkDiagnosticWorkflowTests(unittest.TestCase):
         expected = {
             ".ci/emulebb-build": ("emulebb/emulebb-build", "${{ env.EMULEBB_APK_DIAGNOSTIC_BUILD_REF }}"),
             ".ci/emulebb-build-tests": ("emulebb/emulebb-build-tests", "${{ env.EMULEBB_APK_DIAGNOSTIC_HARNESS_REF }}"),
-            ".ci/emulebb-tooling": ("emulebb/emulebb-tooling",
-                "${{ inputs.diagnostic_image == 'apk34-rollback-preflight' && "
-                "'8e558bbfd773a78c4f2d644088bff5aa9ec07d3f' || env.EMULEBB_APK_DIAGNOSTIC_TOOLING_REF }}"),
-            ".ci/emulebb-miniupnp": ("emulebb/emulebb-miniupnp", "${{ env.EMULEBB_APK_DIAGNOSTIC_MINIUPNP_REF }}"),
-            ".ci/emulebb-libpcpnatpmp": ("emulebb/emulebb-libpcpnatpmp", "${{ env.EMULEBB_APK_DIAGNOSTIC_PCPNATPMP_REF }}"),
+            ".ci/emulebb-tooling": ("emulebb/emulebb-tooling", "${{ steps.producer.outputs.tooling }}"),
+            ".ci/emulebb-miniupnp": ("emulebb/emulebb-miniupnp", "${{ steps.producer.outputs.miniupnp }}"),
+            ".ci/emulebb-libpcpnatpmp": ("emulebb/emulebb-libpcpnatpmp", "${{ steps.producer.outputs.pcpnatpmp }}"),
         }
         self.assertEqual(len(checkouts), sum(step.get("uses", "").startswith("actions/checkout@")
                                              for step in self.diagnostic["steps"]))
@@ -255,7 +251,22 @@ class ApkDiagnosticWorkflowTests(unittest.TestCase):
         self.assertIn('--producer-source-sha "$PRODUCER_SOURCE_SHA"', replay["run"])
         self.assertEqual(replay["env"]["PRODUCER_SOURCE_SHA"], "${{ inputs.diagnostic_source_sha }}")
         self.assertTrue(steps[-1]["uses"].startswith("actions/upload-artifact@"))
-        for step in steps[1:-2]:
+        producer, = (step for step in steps if step.get("id") == "producer")
+        self.assertEqual(producer["working-directory"], ".ci/emulebb-build")
+        self.assertEqual(producer["env"], {
+            "GH_TOKEN": "${{ github.token }}", "PRODUCER_RUN_ID": "${{ inputs.diagnostic_run_id }}",
+            "PRODUCER_SOURCE_SHA": "${{ inputs.diagnostic_source_sha }}"})
+        self.assertEqual(producer["run"].replace("\\\n", "").split(), [
+            "python", "-B", "-m", "emule_workspace", "read-rust-android-replay-pins-ci",
+            "--producer-run-id", '"$PRODUCER_RUN_ID"', "--producer-source-sha", '"$PRODUCER_SOURCE_SHA"',
+            "--github-output", '"$GITHUB_OUTPUT"'])
+        for index, step in enumerate(steps[1:-2], start=1):
+            if step is producer:
+                continue
+            if "steps.producer.outputs." in str(step) or step.get("uses", "").startswith("docker/"):
+                self.assertLess(steps.index(producer), index)
+            if step.get("with", {}).get("path") in {".ci/emulebb-build", ".ci/emulebb-build-tests"}:
+                self.assertLess(index, steps.index(producer))
             self.assertNotIn("diagnostic_source_sha", str(step))
             self.assertNotIn("PRODUCER_SOURCE_SHA", str(step))
 
