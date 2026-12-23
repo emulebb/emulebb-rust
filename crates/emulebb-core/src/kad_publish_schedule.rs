@@ -168,6 +168,8 @@ pub(crate) struct KadPublishSchedule {
     keyword_load_deferrals: KeywordLoadDeferrals,
     next_cursor: usize,
     last_source_attempt: u64,
+    last_source_ip: Option<std::net::Ipv4Addr>,
+    retired_source_attempt: Option<u64>,
 }
 
 impl KadPublishSchedule {
@@ -178,6 +180,8 @@ impl KadPublishSchedule {
             keyword_load_deferrals: KeywordLoadDeferrals::default(),
             next_cursor: 0,
             last_source_attempt: 0,
+            last_source_ip: None,
+            retired_source_attempt: None,
         }
     }
 
@@ -270,6 +274,21 @@ impl KadPublishSchedule {
         self.keyword_load_deferrals.prune(now);
     }
 
+    /// A changed public address invalidates old source attempts in constant
+    /// time. Retain the normal scan cursor, send budgets and other clocks.
+    pub(crate) fn observe_source_ip(&mut self, ip: Option<std::net::Ipv4Addr>) {
+        if let Some(ip) = ip
+            && self.last_source_ip.replace(ip).is_some_and(|old| old != ip)
+        {
+            self.retired_source_attempt = Some(self.last_source_attempt);
+        }
+    }
+
+    fn current_source(&self, source: &SourcePublication) -> bool {
+        self.retired_source_attempt
+            .is_none_or(|last| source.attempt.is_some_and(|attempt| attempt.0.get() > last))
+    }
+
     /// A verified Buddy endpoint change makes the source due before its usual interval.
     pub(crate) fn source_due(
         &self,
@@ -284,7 +303,8 @@ impl KadPublishSchedule {
         else {
             return true;
         };
-        (current_buddy_endpoint.is_some() && current_buddy_endpoint != source.buddy_endpoint)
+        !self.current_source(&source)
+            || (current_buddy_endpoint.is_some() && current_buddy_endpoint != source.buddy_endpoint)
             || elapsed_since_publish(self.monotonic_nanos(now), source.at_nanos)
                 >= KAD_SOURCE_REPUBLISH_INTERVAL
     }
@@ -333,6 +353,7 @@ impl KadPublishSchedule {
         self.files
             .get(file_hash)
             .and_then(|state| state.last_source)
+            .filter(|source| self.current_source(source))
             .and_then(|source| source.attempt)
             == Some(attempt)
     }
@@ -412,6 +433,7 @@ impl KadPublishSchedule {
         self.files
             .get(file_hash)
             .and_then(|state| state.last_source)
+            .filter(|source| self.current_source(source))
             .map(|source| self.publish_wall_ms(source.at_nanos, now_instant, now_unix_ms))
             .unwrap_or(0)
     }
@@ -685,6 +707,28 @@ mod tests {
 
         let due = t0 + KAD_SOURCE_REPUBLISH_INTERVAL;
         assert!(sched.source_due(HASH, due, None));
+    }
+
+    #[test]
+    fn public_ip_replacement_retires_pending_source_acks_without_republishing_keywords() {
+        let mut schedule = KadPublishSchedule::new();
+        let now = Instant::now();
+        let ip = "192.0.2.1".parse().unwrap();
+        schedule.observe_source_ip(Some(ip));
+        let first = schedule.mark_source_published("file", now, None);
+        schedule.mark_keyword_published("file", "keyword", now);
+        schedule.mark_notes_published("file", now);
+        schedule.observe_source_ip(None);
+        schedule.observe_source_ip(Some(ip));
+        assert!(!schedule.source_due("file", now, None));
+        schedule.observe_source_ip(Some("192.0.2.2".parse().unwrap()));
+        assert!(schedule.source_due("file", now, None));
+        assert!(!schedule.owns_source_attempt("file", first));
+        assert!(!schedule.keyword_due("file", "keyword", now));
+        assert!(!schedule.notes_due("file", now));
+        let second = schedule.mark_source_published("file", now, None);
+        assert!(schedule.owns_source_attempt("file", second));
+        assert!(!schedule.source_due("file", now, None));
     }
 
     #[test]

@@ -93,11 +93,10 @@ const ED2K_PUBLIC_IP_PROBE_UNKNOWN_SECS: u64 = 120;
 const ED2K_PUBLIC_IP_PROBE_KNOWN_SECS: u64 = 20 * 60;
 
 fn reuse_guard_stun(
-    state: &crate::vpn_guard::EgressProbeState,
-    binding: &emulebb_ed2k::networking::EgressBinding,
+    observation: Option<(std::net::Ipv4Addr, tokio::time::Instant)>,
     writer: &RuntimeReachabilityWriter,
 ) -> Option<tokio::time::Instant> {
-    let (ip, observed_at) = state.verified_stun_for(binding)?;
+    let (ip, observed_at) = observation?;
     // WHY: Reusing a recent reply must not postpone refresh or extend expiry.
     // A stale, absent or unusable round keeps the independent fallback probe.
     let refresh_at = observed_at + Duration::from_secs(ED2K_PUBLIC_IP_PROBE_KNOWN_SECS);
@@ -139,7 +138,10 @@ pub(crate) async fn run_ed2k_public_ip_probe(
 ) {
     let mut stun = StunPublicIpProbe::default();
     while !shutdown.load(Ordering::Relaxed) {
-        let refresh_at = reuse_guard_stun(&bindings.borrow(), &binding, &public_ip_writer);
+        // Publishing an exit can synchronously revoke this registration.
+        // Never retain the watch read lock across that callback.
+        let observation = bindings.borrow().verified_stun_for(&binding);
+        let refresh_at = reuse_guard_stun(observation, &public_ip_writer);
         if let Some(refresh_at) = refresh_at {
             tokio::time::sleep_until(refresh_at).await;
             continue;
@@ -569,24 +571,39 @@ mod tests {
         };
         let udp = Ipv4Addr::new(8, 8, 8, 8);
         state.report.stun = leg(udp);
-        assert_eq!(reuse_guard_stun(&state, &binding, &writer), None);
+        assert_eq!(
+            reuse_guard_stun(state.verified_stun_for(&binding), &writer),
+            None
+        );
         state.report.http = leg(Ipv4Addr::new(1, 1, 1, 1));
-        assert_eq!(reuse_guard_stun(&state, &binding, &writer), None);
+        assert_eq!(
+            reuse_guard_stun(state.verified_stun_for(&binding), &writer),
+            None
+        );
         state.report.http = leg(Ipv4Addr::new(8, 8, 8, 9));
         for other in [
             EgressBinding::new(binding.address, EgressRoute::DirectSystemRoute),
             EgressBinding::new(Ipv4Addr::LOCALHOST, binding.route.clone()),
         ] {
-            assert_eq!(reuse_guard_stun(&state, &other, &writer), None);
+            assert_eq!(
+                reuse_guard_stun(state.verified_stun_for(&other), &writer),
+                None
+            );
         }
         assert_eq!(authority.reader().get(), None);
         advance(Duration::from_secs(30)).await;
         let due = at + Duration::from_secs(20 * 60);
-        assert_eq!(reuse_guard_stun(&state, &binding, &writer), Some(due));
+        assert_eq!(
+            reuse_guard_stun(state.verified_stun_for(&binding), &writer),
+            Some(due)
+        );
         assert_eq!(authority.reader().get(), Some(udp));
         assert!(!authority.reader().udp_port_is_peer_confirmed());
         advance(due - Instant::now()).await;
-        assert_eq!(reuse_guard_stun(&state, &binding, &writer), None);
+        assert_eq!(
+            reuse_guard_stun(state.verified_stun_for(&binding), &writer),
+            None
+        );
         assert_eq!(authority.reader().get(), Some(udp));
         state.invalidate();
         assert!(state.verified_stun_for(&binding).is_none());

@@ -193,6 +193,8 @@ async fn modern_kad_firewall_responder_requires_receiver_proof_and_honors_mapped
                 &firewall,
                 &core.ed2k_reachability,
                 &network,
+                requester.udp_probe_binding(),
+                &AtomicBool::new(false),
             )
             .await
             .unwrap();

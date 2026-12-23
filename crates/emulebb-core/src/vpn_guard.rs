@@ -33,10 +33,14 @@ pub(crate) struct EgressProbeState {
     active_probe: Weak<OnceCell<()>>,
     pub(crate) report: EgressProbeReport,
     pub(crate) binding_cancel: CancellationToken,
+    pub(crate) retry_probe_at: Option<tokio::time::Instant>,
     pub(crate) hostname_lookup: NetworkHostnameLookupValues,
     /// Revokes standalone sockets even when there is no shared P2P runtime.
     pub(crate) standalone_p2p_cancel: CancellationToken,
     pub(crate) p2p: Option<GuardedP2p>,
+    // Retry history outlives a failed strict startup, but never its local route.
+    pub(crate) nat_history: emulebb_ed2k::nat::NatRetryHistory,
+    pub(crate) route_nat: Weak<emulebb_ed2k::NatManager>,
     pub(crate) binding: crate::network_binding::CurrentP2pBinding,
 }
 
@@ -94,6 +98,7 @@ impl EgressProbeState {
         self.generation += 1;
         self.active_probe = Weak::new();
         self.report = EgressProbeReport::default();
+        self.retry_probe_at = None;
         self.binding_cancel.cancel();
         self.binding_cancel = CancellationToken::new();
         self.standalone_p2p_cancel.cancel();
@@ -103,6 +108,7 @@ impl EgressProbeState {
         if ticket != self.generation {
             return false;
         }
+        self.retry_probe_at = None;
         self.report = report;
         true
     }

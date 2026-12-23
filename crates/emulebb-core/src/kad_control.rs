@@ -10,9 +10,14 @@ impl EmulebbCore {
         self.state.lock().await.kad_requested = running;
         if let Some(runtime) = runtime.as_ref() {
             let mut firewall = runtime.kad_firewall.lock().await;
+            let changed = runtime.dht.is_running() != running;
             runtime.dht.set_running(running);
             if !running {
                 firewall.cancel_tcp_recheck();
+                firewall.cancel_udp_check();
+            }
+            if changed && let Some(signal) = &runtime.kad_firewall_recheck {
+                signal.send_modify(|generation| *generation = generation.wrapping_add(1));
             }
         }
     }

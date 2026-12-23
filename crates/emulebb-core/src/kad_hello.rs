@@ -410,7 +410,7 @@ async fn kad_firewalled_request_allowed(
     true
 }
 
-pub(crate) fn spawn_kad_firewalled_response(
+pub(crate) async fn answer_kad_firewalled_request(
     dht: DhtNode,
     binding: emulebb_ed2k::networking::EgressBinding,
     reachability: ExternalReachability,
@@ -419,47 +419,39 @@ pub(crate) fn spawn_kad_firewalled_response(
     reply: KadReplyTarget,
     tcp_port: u16,
 ) {
-    tokio::spawn(async move {
-        let from = reply.addr();
-        // Oracle RequestTCP gate (ClientList.cpp:836-866): silent when refused.
-        if !kad_firewalled_request_allowed(
-            &reachability,
-            &kad_firewall,
-            our_tcp_port,
-            from,
-            tcp_port,
-        )
+    let from = reply.addr();
+    // Oracle RequestTCP gate (ClientList.cpp:836-866): silent when refused.
+    if !kad_firewalled_request_allowed(&reachability, &kad_firewall, our_tcp_port, from, tcp_port)
         .await
-        {
-            return;
-        }
-        if let Err(error) = send_kad_firewalled_response(&dht, reply).await {
-            tracing::debug!("Kad FIREWALLED_RES failed for {from}: {error:#}");
-            return;
-        }
-        if tcp_port == 0 {
-            return;
-        }
+    {
+        return;
+    }
+    if let Err(error) = send_kad_firewalled_response(&dht, reply).await {
+        tracing::debug!("Kad FIREWALLED_RES failed for {from}: {error:#}");
+        return;
+    }
+    if tcp_port == 0 {
+        return;
+    }
 
-        let peer_addr = SocketAddr::new(from.ip(), tcp_port);
-        let timeout = Duration::from_secs(KAD_FIREWALLED_TCP_PROBE_TIMEOUT_SECS);
-        match probe_kad_firewalled_tcp(binding, peer_addr, timeout).await {
-            Ok(()) => {
-                if let Err(error) = dht
-                    .send_reply(
-                        KadReplyTarget::plaintext(from),
-                        &KadPacket::FirewalledAckRes,
-                    )
-                    .await
-                {
-                    tracing::debug!("Kad FIREWALLED_ACK_RES failed for {from}: {error:#}");
-                }
-            }
-            Err(error) => {
-                tracing::debug!("Kad TCP firewall probe failed for {peer_addr}: {error:#}");
+    let peer_addr = SocketAddr::new(from.ip(), tcp_port);
+    let timeout = Duration::from_secs(KAD_FIREWALLED_TCP_PROBE_TIMEOUT_SECS);
+    match probe_kad_firewalled_tcp(binding, peer_addr, timeout).await {
+        Ok(()) => {
+            if let Err(error) = dht
+                .send_reply(
+                    KadReplyTarget::plaintext(from),
+                    &KadPacket::FirewalledAckRes,
+                )
+                .await
+            {
+                tracing::debug!("Kad FIREWALLED_ACK_RES failed for {from}: {error:#}");
             }
         }
-    });
+        Err(error) => {
+            tracing::debug!("Kad TCP firewall probe failed for {peer_addr}: {error:#}");
+        }
+    }
 }
 
 fn kad_firewall_ack_hello_identity(
@@ -487,7 +479,7 @@ fn kad_firewall_ack_hello_identity(
     clippy::too_many_arguments,
     reason = "flat protocol or runtime boundary"
 )]
-pub(crate) fn spawn_modern_kad_firewalled_response(
+pub(crate) async fn answer_modern_kad_firewalled_request(
     dht: DhtNode,
     listener_addr: SocketAddr,
     server_state: Arc<RwLock<Ed2kServerState>>,
@@ -497,68 +489,61 @@ pub(crate) fn spawn_modern_kad_firewalled_response(
     reply: KadReplyTarget,
     req: Firewalled2Req,
 ) {
-    tokio::spawn(async move {
-        let from = reply.addr();
-        // Oracle RequestTCP gate (ClientList.cpp:836-866): silent when refused.
-        if !kad_firewalled_request_allowed(
-            &reachability,
-            &kad_firewall,
-            listener_addr.port(),
-            from,
-            req.tcp_port,
-        )
-        .await
-        {
-            return;
-        }
-        if let Err(error) = send_kad_firewalled_response(&dht, reply).await {
-            tracing::debug!("Kad FIREWALLED_RES failed for modern request from {from}: {error:#}");
-            return;
-        }
-        if req.tcp_port == 0 {
-            return;
-        }
+    let from = reply.addr();
+    // Oracle RequestTCP gate (ClientList.cpp:836-866): silent when refused.
+    if !kad_firewalled_request_allowed(
+        &reachability,
+        &kad_firewall,
+        listener_addr.port(),
+        from,
+        req.tcp_port,
+    )
+    .await
+    {
+        return;
+    }
+    if let Err(error) = send_kad_firewalled_response(&dht, reply).await {
+        tracing::debug!("Kad FIREWALLED_RES failed for modern request from {from}: {error:#}");
+        return;
+    }
+    if req.tcp_port == 0 {
+        return;
+    }
 
-        let peer_addr = SocketAddr::new(from.ip(), req.tcp_port);
-        let timeout = Duration::from_secs(KAD_FIREWALLED_TCP_PROBE_TIMEOUT_SECS);
-        let hello_identity = match kad_firewall_ack_hello_identity(&dht, listener_addr, &network) {
-            Ok(identity) => identity,
-            Err(error) => {
-                tracing::debug!(
-                    "failed to build Kad firewall ACK hello for {peer_addr}: {error:#}"
-                );
-                return;
-            }
-        };
-
-        match send_kad_firewall_tcp_ack(
-            emulebb_ed2k::networking::EgressBinding::new(
-                network.bind_ip,
-                network.egress_route.clone(),
-            ),
-            peer_addr,
-            hello_identity,
-            req.user_hash.0,
-            req.connect_options,
-            timeout,
-            Some(PeerHelloReachability {
-                dht: &dht,
-                reachability: &reachability,
-                server_state: &server_state,
-                kad_firewall: &kad_firewall,
-            }),
-        )
-        .await
-        {
-            Ok(mode) => tracing::debug!(
-                transport = mode.as_str(),
-                "sent Kad TCP firewall ACK to {peer_addr}"
-            ),
-            Err(error) => {
-                tracing::debug!("Kad modern TCP firewall ACK failed for {peer_addr}: {error:#}");
-            }
+    let peer_addr = SocketAddr::new(from.ip(), req.tcp_port);
+    let timeout = Duration::from_secs(KAD_FIREWALLED_TCP_PROBE_TIMEOUT_SECS);
+    let hello_identity = match kad_firewall_ack_hello_identity(&dht, listener_addr, &network) {
+        Ok(identity) => identity,
+        Err(error) => {
+            tracing::debug!("failed to build Kad firewall ACK hello for {peer_addr}: {error:#}");
+            return;
         }
-    });
+    };
+
+    match send_kad_firewall_tcp_ack(
+        emulebb_ed2k::networking::EgressBinding::new(network.bind_ip, network.egress_route.clone()),
+        peer_addr,
+        hello_identity,
+        req.user_hash.0,
+        req.connect_options,
+        timeout,
+        Some(PeerHelloReachability {
+            dht: &dht,
+            reachability: &reachability,
+            server_state: &server_state,
+            kad_firewall: &kad_firewall,
+        }),
+    )
+    .await
+    {
+        Ok(mode) => tracing::debug!(
+            transport = mode.as_str(),
+            "sent Kad TCP firewall ACK to {peer_addr}"
+        ),
+        Err(error) => {
+            tracing::debug!("Kad modern TCP firewall ACK failed for {peer_addr}: {error:#}");
+        }
+    }
 }
 
 #[cfg(test)]

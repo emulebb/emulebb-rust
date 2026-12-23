@@ -50,7 +50,9 @@ enum Request {
         shared_dir: PathBuf,
     },
     Stop {},
-    NetworkChanged {},
+    NetworkChanged {
+        replaced: bool,
+    },
     Status {},
 }
 
@@ -243,12 +245,18 @@ fn handle(request: Request) -> Result<Value> {
             }
             Ok(Value::Null)
         }
-        Request::NetworkChanged {} => {
+        Request::NetworkChanged { replaced } => {
             let state = host()
                 .lock()
                 .map_err(|_| anyhow::anyhow!("host state unavailable"))?;
             if let Some(network) = &state.startup_network {
                 network.changed()?;
+            }
+            if replaced
+                && state.phase == Phase::Running
+                && let Some(ready) = &state.ready
+            {
+                ready.invalidate_p2p_route();
             }
             Ok(Value::Null)
         }
@@ -483,6 +491,19 @@ fn request<'local>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_default_route_changes_request_p2p_retirement() {
+        for replaced in [false, true] {
+            let request: Request = serde_json::from_value(json!({
+                "op": "networkChanged", "replaced": replaced
+            }))
+            .unwrap();
+            assert!(
+                matches!(request, Request::NetworkChanged { replaced: actual } if actual == replaced)
+            );
+        }
+    }
 
     #[test]
     fn failure_in_same_poll_as_readiness_is_after_startup() {

@@ -1,5 +1,7 @@
 use super::*;
 
+mod ownership;
+
 #[tokio::test]
 async fn cancelled_queued_keyword_request_cannot_keep_its_result_stream_open() {
     let (handle, mut inbox) = new_ed2k_server_search_channel(1);
@@ -131,6 +133,7 @@ async fn assert_background_callback_refused(refusal_payload: Vec<u8>) {
     let shared_catalog = Arc::new(RwLock::new(IndexedSharedCatalog::default()));
     let (response, receive_response) = oneshot::channel();
 
+    let (started, mut dispatch) = oneshot::channel();
     let pending = start_background_server_search(
         &mut session,
         BackgroundServerSearchContext {
@@ -141,6 +144,7 @@ async fn assert_background_callback_refused(refusal_payload: Vec<u8>) {
             tcp_port: 4662,
         },
         BackgroundServerSearchRequest::Callback {
+            started,
             expected_server_endpoint: live_endpoint,
             expected_session_generation: generation,
             client_id: target_low_id,
@@ -153,6 +157,7 @@ async fn assert_background_callback_refused(refusal_payload: Vec<u8>) {
     .unwrap();
 
     assert!(pending.is_none());
+    dispatch.try_recv().unwrap();
     let mut refusal = receive_response.await.unwrap().unwrap();
     let (opcode, payload) = read_source_request_frame(&mut peer).await;
     assert_eq!(opcode, OP_CALLBACKREQUEST);
@@ -212,6 +217,7 @@ async fn background_callback_rejects_a_stale_or_ineligible_route_without_writing
                 tcp_port: 4662,
             },
             BackgroundServerSearchRequest::Callback {
+                started: oneshot::channel().0,
                 expected_server_endpoint: expected_endpoint,
                 expected_session_generation: expected_generation,
                 client_id: 0x0012_3456,
@@ -660,7 +666,7 @@ async fn background_udp_source_search_preserves_responding_server() {
 }
 
 #[tokio::test]
-async fn background_udp_keyword_search_keeps_pending_after_malformed_reply() {
+async fn background_udp_keyword_search_cannot_consume_pending_tcp_request() {
     let mut server = test_udp_obfuscated_server();
     let (response, _receive_response) = tokio::sync::oneshot::channel();
     let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
@@ -693,6 +699,24 @@ async fn background_udp_keyword_search_keeps_pending_after_malformed_reply() {
     .await
     .unwrap();
 
+    let page = search_result_page_fixture(42, false);
+    handle_background_udp_packet(
+        &mut server,
+        &test_server_udp_packet(
+            OP_GLOBSEARCHRES,
+            page[4..page.len() - 1].to_vec(),
+            SocketAddr::from((Ipv4Addr::LOCALHOST, response_port)),
+        ),
+        &mut pending,
+        &state,
+        &mut None,
+        None,
+        0,
+        None,
+    )
+    .await
+    .unwrap();
+
     match pending {
         Some(PendingBackgroundServerSearch::Keyword {
             query,
@@ -704,7 +728,7 @@ async fn background_udp_keyword_search_keeps_pending_after_malformed_reply() {
             assert_eq!(actual_deadline, deadline);
             assert_eq!(page_count, 0);
         }
-        other => panic!("malformed UDP search reply consumed pending search: {other:?}"),
+        other => panic!("UDP search reply consumed pending TCP search: {other:?}"),
     }
 }
 

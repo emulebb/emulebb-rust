@@ -167,22 +167,15 @@ async fn short_grant_renews_before_expiry_and_expires_after_renewal_failure() {
 }
 
 #[test]
-fn renewal_uses_earliest_grant_and_retries_missing_preferred_mapping() {
+fn renewal_uses_earliest_grant() {
     let config = NatConfig::default();
     let now = Instant::now();
-    let normal = Duration::from_secs(3300);
     let mut preferred = sample_mapping();
     preferred.exposure = MappingExposure::Preferred;
     let mut status = NatStatus::default();
     assert_eq!(
-        next_mapping_refresh(
-            &config,
-            std::slice::from_ref(&preferred),
-            &status,
-            normal,
-            now
-        ),
-        PREFERRED_MAPPING_RETRY
+        retry::next_mapping_refresh(&config, &status, now),
+        now + Duration::from_secs(3300)
     );
 
     status.mappings.push(MappedEndpoint {
@@ -196,8 +189,8 @@ fn renewal_uses_earliest_grant_and_retries_missing_preferred_mapping() {
         backend: NatBackend::PcpNatpmp,
     });
     assert_eq!(
-        next_mapping_refresh(&config, &[preferred], &status, normal, now),
-        Duration::from_secs(4)
+        retry::next_mapping_refresh(&config, &status, now),
+        now + Duration::from_secs(4)
     );
 }
 
@@ -280,8 +273,11 @@ async fn reconcile_once_uses_configured_default_order() {
         &[pcp_natpmp.clone(), upnp.clone()],
         Arc::clone(&status),
         &CancellationToken::new(),
+        &mut retry::History::default(),
+        false,
     )
     .await
+    .0
     .unwrap();
 
     let status = status.read().await.clone();
@@ -321,8 +317,11 @@ async fn reconcile_once_falls_back_to_pcp_natpmp_backend() {
         &[pcp_natpmp.clone(), upnp.clone()],
         Arc::clone(&status),
         &CancellationToken::new(),
+        &mut retry::History::default(),
+        false,
     )
     .await
+    .0
     .unwrap();
 
     assert_eq!(pcp_natpmp.reconcile_calls.load(Ordering::SeqCst), 1);
@@ -618,3 +617,6 @@ async fn status_snapshot_detaches_current_state() {
     assert_eq!(snapshot.backend, Some(NatBackend::Upnp));
     assert_eq!(snapshot.observed_external_addresses, ["203.0.113.10"]);
 }
+
+#[path = "retry_tests.rs"]
+mod retry_tests;

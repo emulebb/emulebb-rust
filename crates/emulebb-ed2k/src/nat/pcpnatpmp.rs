@@ -1,6 +1,10 @@
 use std::{
     net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4},
-    sync::{Mutex as StdMutex, mpsc},
+    sync::{
+        Arc, Mutex as StdMutex,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
     thread,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -24,7 +28,7 @@ enum WorkerCommand {
     Reconcile {
         config: NatConfig,
         mappings: Vec<MappingSpec>,
-        response: mpsc::SyncSender<std::result::Result<ReconcileOutcome, String>>,
+        response: mpsc::SyncSender<Result<ReconcileOutcome>>,
     },
     Release {
         timeout: Duration,
@@ -40,6 +44,7 @@ struct ReconcileOutcome {
     mappings: Vec<MappedEndpoint>,
     protocol: String,
     preferred_error: Option<String>,
+    refused_mappings: Vec<MappingSpec>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -51,6 +56,7 @@ struct MappingFingerprint {
 
 #[derive(Default)]
 struct WorkerState {
+    route_lost: Arc<AtomicBool>,
     client: Option<Client>,
     fingerprint: Option<MappingFingerprint>,
     active_mappings: Vec<MappingSpec>,
@@ -58,6 +64,7 @@ struct WorkerState {
 
 /// PCP v2 / PCP v1 / NAT-PMP v0 provider backed by the shared native fork.
 pub struct PcpNatPmpPortMappingProvider {
+    route_lost: Arc<AtomicBool>,
     sender: mpsc::Sender<WorkerCommand>,
     worker: StdMutex<Option<thread::JoinHandle<()>>>,
 }
@@ -65,11 +72,14 @@ pub struct PcpNatPmpPortMappingProvider {
 impl Default for PcpNatPmpPortMappingProvider {
     fn default() -> Self {
         let (sender, receiver) = mpsc::channel();
+        let route_lost = Arc::default();
+        let worker_route = Arc::clone(&route_lost);
         let worker = thread::Builder::new()
             .name("emulebb-pcpnatpmp".to_string())
-            .spawn(move || worker_loop(receiver))
+            .spawn(move || worker_loop(receiver, worker_route))
             .expect("failed to start libpcpnatpmp worker");
         Self {
+            route_lost,
             sender,
             worker: StdMutex::new(Some(worker)),
         }
@@ -91,6 +101,10 @@ impl Drop for PcpNatPmpPortMappingProvider {
 impl PortMappingProvider for PcpNatPmpPortMappingProvider {
     fn backend(&self) -> NatBackend {
         NatBackend::PcpNatpmp
+    }
+
+    fn request_route_loss(&self) {
+        self.route_lost.store(true, Ordering::Release);
     }
 
     async fn reconcile(
@@ -118,7 +132,6 @@ impl PortMappingProvider for PcpNatPmpPortMappingProvider {
             response_rx
                 .recv()
                 .map_err(|_| anyhow!("libpcpnatpmp worker dropped its response"))?
-                .map_err(anyhow::Error::msg)
         })
         .await
         .context("libpcpnatpmp reconcile task failed")??;
@@ -143,6 +156,7 @@ impl PortMappingProvider for PcpNatPmpPortMappingProvider {
         guard.mappings = outcome.mappings;
         guard.last_refresh_unix_secs = Some(now);
         guard.last_error = outcome.preferred_error;
+        guard.refused_mappings = outcome.refused_mappings;
         Ok(())
     }
 
@@ -167,8 +181,11 @@ impl PortMappingProvider for PcpNatPmpPortMappingProvider {
     }
 }
 
-fn worker_loop(receiver: mpsc::Receiver<WorkerCommand>) {
-    let mut state = WorkerState::default();
+fn worker_loop(receiver: mpsc::Receiver<WorkerCommand>, route_lost: Arc<AtomicBool>) {
+    let mut state = WorkerState {
+        route_lost,
+        ..WorkerState::default()
+    };
     while let Ok(command) = receiver.recv() {
         match command {
             WorkerCommand::Reconcile {
@@ -176,8 +193,7 @@ fn worker_loop(receiver: mpsc::Receiver<WorkerCommand>) {
                 mappings,
                 response,
             } => {
-                let result = reconcile_blocking(&mut state, &config, &mappings)
-                    .map_err(|error| format!("{error:#}"));
+                let result = reconcile_blocking(&mut state, &config, &mappings);
                 let _ = response.send(result);
             }
             WorkerCommand::Release { timeout, response } => {
@@ -226,8 +242,9 @@ fn reconcile_selected(
     let mappings = &fingerprint.mappings;
     let source_ip = fingerprint.source_ip;
 
-    if state.fingerprint.as_ref() == Some(&fingerprint)
-        && let Some(client) = state.client.as_mut()
+    if state.fingerprint.as_ref().is_some_and(|prior| {
+        prior.source_ip == source_ip && prior.selection == fingerprint.selection
+    }) && let Some(client) = state.client.as_mut()
     {
         return refresh_mappings(
             config,
@@ -242,10 +259,18 @@ fn reconcile_selected(
     if let Some(client) = state.client.as_mut() {
         client.release_all(timeout);
     }
-    let mut client = Client::new(source_ip, fingerprint.selection)?;
+    state.client = None;
+    state.fingerprint = None;
+    state.active_mappings.clear();
+    let mut client = Client::new_for_route(
+        source_ip,
+        fingerprint.selection,
+        Arc::clone(&state.route_lost),
+    )?;
     let mut infos = Vec::with_capacity(mappings.len());
     let mut successful_specs = Vec::with_capacity(mappings.len());
     let mut preferred_errors = Vec::new();
+    let mut refused_mappings = Vec::new();
 
     for exposure in [MappingExposure::Required, MappingExposure::Preferred] {
         for spec in mappings.iter().filter(|spec| spec.exposure == exposure) {
@@ -261,6 +286,9 @@ fn reconcile_selected(
                     successful_specs.push(spec.clone());
                 }
                 Err(error) if exposure == MappingExposure::Preferred => {
+                    if error.is::<emulebb_pcpnatpmp::MappingRefusal>() {
+                        refused_mappings.push(spec.clone());
+                    }
                     let message = format!("preferred mapping {} failed: {error:#}", spec.name);
                     warn!("PCP/NAT-PMP {message}");
                     preferred_errors.push(message);
@@ -279,7 +307,13 @@ fn reconcile_selected(
     }
 
     let preferred_error = (!preferred_errors.is_empty()).then(|| preferred_errors.join("; "));
-    let outcome = match outcome_from_infos(config, &successful_specs, infos, preferred_error) {
+    let outcome = match outcome_from_infos(
+        config,
+        &successful_specs,
+        infos,
+        preferred_error,
+        refused_mappings,
+    ) {
         Ok(outcome) => outcome,
         Err(error) => {
             client.release_all(Duration::from_millis(250));
@@ -300,29 +334,29 @@ fn refresh_mappings(
     client: &mut Client,
     active_mappings: &mut Vec<MappingSpec>,
 ) -> Result<ReconcileOutcome> {
-    let renewed = client.renew_all(config.lease_duration_secs, timeout);
-    if renewed.len() != active_mappings.len() {
-        bail!(
-            "libpcpnatpmp returned {} renewal results for {} retained mappings",
-            renewed.len(),
-            active_mappings.len()
-        );
-    }
-
+    // Subsets vary as optional grants cool down. Keep the context and its
+    // insertion-ordered flows alive even when skipping a denied UDP mapping.
     let mut confirmed_specs = Vec::with_capacity(requested.len());
     let mut infos = Vec::with_capacity(requested.len());
     let mut preferred_errors = Vec::new();
-    for (spec, result) in active_mappings.iter().zip(renewed) {
+    let mut refused_mappings = Vec::new();
+    for spec in requested {
+        let result = if let Some(index) = active_mappings.iter().position(|active| active == spec) {
+            client.renew(index, config.lease_duration_secs, timeout)
+        } else {
+            map_spec(client, config.lease_duration_secs, source_ip, timeout, spec)
+                .inspect(|_| active_mappings.push(spec.clone()))
+        };
         match result {
             Ok(info) => {
                 confirmed_specs.push(spec.clone());
                 infos.push(info);
             }
             Err(error) if spec.exposure == MappingExposure::Preferred => {
-                preferred_errors.push(format!(
-                    "preferred mapping {} renewal failed: {error:#}",
-                    spec.name
-                ));
+                if error.is::<emulebb_pcpnatpmp::MappingRefusal>() {
+                    refused_mappings.push(spec.clone());
+                }
+                preferred_errors.push(format!("preferred mapping {} failed: {error:#}", spec.name))
             }
             Err(error) => {
                 return Err(error).with_context(|| {
@@ -331,28 +365,14 @@ fn refresh_mappings(
             }
         }
     }
-
-    for spec in requested
-        .iter()
-        .filter(|spec| spec.exposure == MappingExposure::Preferred)
-    {
-        if active_mappings.contains(spec) {
-            continue;
-        }
-        match map_spec(client, config.lease_duration_secs, source_ip, timeout, spec) {
-            Ok(info) => {
-                active_mappings.push(spec.clone());
-                confirmed_specs.push(spec.clone());
-                infos.push(info);
-            }
-            Err(error) => {
-                preferred_errors.push(format!("preferred mapping {} failed: {error:#}", spec.name))
-            }
-        }
-    }
-
     let preferred_error = (!preferred_errors.is_empty()).then(|| preferred_errors.join("; "));
-    outcome_from_infos(config, &confirmed_specs, infos, preferred_error)
+    outcome_from_infos(
+        config,
+        &confirmed_specs,
+        infos,
+        preferred_error,
+        refused_mappings,
+    )
 }
 
 fn map_spec(
@@ -386,6 +406,7 @@ fn outcome_from_infos(
     mappings: &[MappingSpec],
     infos: Vec<MappingInfo>,
     preferred_error: Option<String>,
+    refused_mappings: Vec<MappingSpec>,
 ) -> Result<ReconcileOutcome> {
     if mappings.len() != infos.len() {
         bail!(
@@ -452,6 +473,7 @@ fn outcome_from_infos(
         mappings: mapped,
         protocol,
         preferred_error,
+        refused_mappings,
     })
 }
 

@@ -29,7 +29,10 @@ use std::{
 
 use anyhow::{Context, Result};
 use time::OffsetDateTime;
-use tokio::{net::TcpListener, sync::Mutex};
+use tokio::{
+    net::TcpListener,
+    sync::{Mutex, watch},
+};
 
 use emulebb_ed2k::ed2k_tcp::emule_connect_options;
 use emulebb_ed2k::kad_firewall::KadFirewallState;
@@ -37,7 +40,10 @@ use emulebb_ed2k::reachability::ExternalReachability;
 use emulebb_kad_dht::DhtNode;
 use emulebb_kad_proto::{Ed2kHash, Firewalled2Req, KadPacket};
 
-use crate::Ed2kNetworkConfig;
+use crate::{
+    Ed2kNetworkConfig,
+    kad_firewall_schedule::{FirewallSchedule, ProbeBinding, Round},
+};
 
 /// Helpers asked per Kad TCP firewall recheck round. Two independent open acks
 /// settle the verdict (oracle open threshold `m_uFirewalled >= 2`); a couple of
@@ -58,6 +64,7 @@ pub(crate) struct KadTcpFirewallCheckOptions {
     pub(crate) reachability: ExternalReachability,
     pub(crate) network: Ed2kNetworkConfig,
     pub(crate) shutdown: Arc<AtomicBool>,
+    pub(crate) recheck_signal: watch::Receiver<u64>,
 }
 
 /// Drive the eMule requester TCP firewall recheck.
@@ -74,38 +81,32 @@ pub(crate) async fn run_kad_tcp_firewall_check_loop(options: KadTcpFirewallCheck
         reachability,
         network,
         shutdown,
+        recheck_signal,
     } = options;
-    let interval = Duration::from_secs(network.kad_tcp_firewall_check_interval_secs.max(60));
-    let mut warmed_up = false;
+    let mut schedule = FirewallSchedule::new(
+        recheck_signal,
+        KAD_TCP_FIREWALL_CHECK_WARMUP_SECS,
+        network.kad_tcp_firewall_check_interval_secs,
+    );
 
-    while !shutdown.load(Ordering::SeqCst) {
-        let wait = if warmed_up {
-            interval
-        } else {
-            Duration::from_secs(KAD_TCP_FIREWALL_CHECK_WARMUP_SECS)
-        };
-        tokio::time::sleep(wait).await;
-        warmed_up = true;
-        if shutdown.load(Ordering::SeqCst) {
-            break;
-        }
-        // WHY: the direct Kad callback gate needs its own reachability
-        // evidence even while an eD2K server is connected.
-        if !dht.is_running() || !dht.is_bootstrapped() {
-            continue;
-        }
-
-        if let Err(error) = run_kad_tcp_firewall_check_round(
+    while let Some(binding) = schedule.next(&dht, &shutdown).await {
+        let outcome = run_kad_tcp_firewall_check_round(
             &dht,
             &ed2k_listener,
             &kad_firewall,
             &reachability,
             &network,
+            binding,
+            &shutdown,
         )
         .await
-        {
+        .unwrap_or_else(|error| {
             tracing::debug!("Kad TCP firewall recheck round failed: {error:#}");
-        }
+            Round::DiscoveryFailed
+        });
+        schedule.finish(outcome, || {
+            dht.is_running() && dht.udp_probe_binding() == binding
+        });
     }
 }
 
@@ -116,7 +117,12 @@ async fn run_kad_tcp_firewall_check_round(
     kad_firewall: &Arc<Mutex<KadFirewallState>>,
     reachability: &ExternalReachability,
     network: &Ed2kNetworkConfig,
-) -> Result<()> {
+    binding: ProbeBinding,
+    shutdown: &AtomicBool,
+) -> Result<Round> {
+    let current = || {
+        !shutdown.load(Ordering::SeqCst) && dht.is_running() && dht.udp_probe_binding() == binding
+    };
     let bound_tcp_port = ed2k_listener
         .local_addr()
         .context("failed to read eD2k listener address for Kad TCP firewall recheck")?
@@ -130,19 +136,17 @@ async fn run_kad_tcp_firewall_check_round(
         .await;
     if helpers.is_empty() {
         tracing::debug!("Kad TCP firewall recheck skipped: no eligible helper contacts yet");
-        return Ok(());
+        return Ok(Round::AwaitingContact);
     }
 
     let connect_options = emule_connect_options(network.ed2k.obfuscation_enabled);
-    let binding = {
+    {
         let mut firewall = kad_firewall.lock().await;
-        if !dht.is_running() {
-            return Ok(());
+        if !current() {
+            return Ok(Round::AwaitingContact);
         }
         firewall.begin_tcp_recheck(OffsetDateTime::now_utc());
-        dht.udp_probe_binding()
-    };
-    let current = || dht.is_running() && dht.udp_probe_binding() == binding;
+    }
     // Ask every helper in this round to test the same effective listener port.
     let tcp_port = reachability.advertised_tcp_port(bound_tcp_port);
 
@@ -181,16 +185,16 @@ async fn run_kad_tcp_firewall_check_round(
                 tracing::debug!(
                     "Kad TCP firewall recheck request to {helper_udp} failed: {error:#}"
                 );
-                kad_firewall
-                    .lock()
-                    .await
-                    .record_tcp_firewall_probe_failed(helper_ip, &error.to_string());
+                let mut firewall = kad_firewall.lock().await;
+                if current() {
+                    firewall.record_tcp_firewall_probe_failed(helper_ip, &error.to_string());
+                }
             }
         }
     }
     if !sent_any {
         kad_firewall.lock().await.cancel_tcp_recheck();
-        return Ok(());
+        return Ok(Round::DiscoveryFailed);
     }
 
     // Wait for the inbound open acks / FIREWALLED_RES replies to settle. The
@@ -210,7 +214,7 @@ async fn run_kad_tcp_firewall_check_round(
         let mut firewall = kad_firewall.lock().await;
         if !current() {
             firewall.cancel_tcp_recheck();
-            return Ok(());
+            return Ok(Round::AwaitingContact);
         }
         firewall.finish_tcp_recheck(OffsetDateTime::now_utc());
         firewall.tcp_firewalled()
@@ -220,7 +224,7 @@ async fn run_kad_tcp_firewall_check_round(
         Some(true) => tracing::info!("Kad TCP firewall recheck: firewalled (no open connect-back)"),
         None => tracing::debug!("Kad TCP firewall recheck produced no verdict"),
     }
-    Ok(())
+    Ok(Round::Completed)
 }
 
 #[cfg(test)]

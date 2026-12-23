@@ -5,6 +5,10 @@ use std::{
     net::{Ipv4Addr, SocketAddrV4, UdpSocket},
     os::raw::c_void,
     ptr,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -82,12 +86,34 @@ pub struct MappingInfo {
     pub result_code: u8,
 }
 
+/// Explicit gateway denial or unsupported protocol, distinct from transport failures.
+#[derive(Debug)]
+pub struct MappingRefusal(String);
+
+impl std::fmt::Display for MappingRefusal {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(formatter)
+    }
+}
+
+impl std::error::Error for MappingRefusal {}
+
+fn nat_pmp_error(operation: &str, result: u16) -> anyhow::Error {
+    let message = format!("NAT-PMP {operation} failed with result code {result}");
+    // RFC 6886: unsupported version, not authorized, unsupported opcode.
+    match result {
+        1 | 2 | 5 => MappingRefusal(message).into(),
+        _ => anyhow!(message),
+    }
+}
+
 struct ActiveFlow {
     raw: *mut sys::pcp_flow_t,
     request: MappingRequest,
 }
 
 struct NatPmpFallback {
+    route_lost: Arc<AtomicBool>,
     socket: UdpSocket,
     server: SocketAddrV4,
     public_ip: Ipv4Addr,
@@ -96,6 +122,7 @@ struct NatPmpFallback {
 
 /// Thread-confined libpcpnatpmp client context and its active flows.
 pub struct Client {
+    route_lost: Arc<AtomicBool>,
     raw: *mut sys::pcp_ctx_t,
     flows: Vec<ActiveFlow>,
     source_ip: Ipv4Addr,
@@ -106,6 +133,19 @@ pub struct Client {
 impl Client {
     /// Creates a route-filtered PCP/NAT-PMP client for `source_ip`.
     pub fn new(source_ip: Ipv4Addr, selection: ServerSelection) -> Result<Self> {
+        Self::new_for_route(source_ip, selection, Arc::default())
+    }
+
+    /// The owner raises this flag before retiring a lost route. A replacement
+    /// gateway can have exactly the same private address as its predecessor.
+    pub fn new_for_route(
+        source_ip: Ipv4Addr,
+        selection: ServerSelection,
+        route_lost: Arc<AtomicBool>,
+    ) -> Result<Self> {
+        if route_lost.load(Ordering::Acquire) {
+            bail!("PCP route retired");
+        }
         winsock_startup()?;
         let mut source = sockaddr(SocketAddrV4::new(source_ip, 0));
         let autodiscovery = match selection {
@@ -127,6 +167,7 @@ impl Client {
         }
 
         let client = Self {
+            route_lost,
             raw,
             flows: Vec::new(),
             source_ip,
@@ -161,6 +202,9 @@ impl Client {
 
     /// Creates one mapping and retains its flow for renewal and deletion.
     pub fn map(&mut self, request: MappingRequest, timeout: Duration) -> Result<MappingInfo> {
+        if self.route_lost.load(Ordering::Acquire) {
+            bail!("PCP route retired");
+        }
         if let Some(fallback) = self.nat_pmp_fallback.as_mut() {
             return fallback.map_and_retain(request, timeout);
         }
@@ -193,7 +237,10 @@ impl Client {
                 Ok(info)
             }
             Err(error) => {
-                cleanup_flow(flow, Duration::from_millis(250));
+                cleanup_flow(flow, Duration::from_millis(250), &self.route_lost);
+                if self.route_lost.load(Ordering::Acquire) || error.is::<MappingRefusal>() {
+                    return Err(error);
+                }
                 let Some(server) = self.explicit_server else {
                     return Err(error);
                 };
@@ -203,7 +250,7 @@ impl Client {
                     );
                 }
                 let native_error = error.to_string();
-                let mut fallback = NatPmpFallback::connect(self.source_ip, server, timeout)
+                let mut fallback = NatPmpFallback::connect(self.source_ip, server, timeout, Arc::clone(&self.route_lost))
                     .with_context(|| {
                         format!(
                             "native PCP/NAT-PMP failed ({native_error}); direct NAT-PMP fallback could not initialize"
@@ -223,17 +270,39 @@ impl Client {
     /// Attempts every retained renewal and returns one result per mapping,
     /// in the order in which the mappings were retained.
     pub fn renew_all(&mut self, lifetime_secs: u32, timeout: Duration) -> Vec<Result<MappingInfo>> {
+        let count = self
+            .nat_pmp_fallback
+            .as_ref()
+            .map_or(self.flows.len(), |fallback| fallback.flows.len());
+        (0..count)
+            .map(|index| self.renew(index, lifetime_secs, timeout))
+            .collect()
+    }
+
+    /// Renew one retained grant by insertion order, leaving other grants alone.
+    pub fn renew(
+        &mut self,
+        index: usize,
+        lifetime_secs: u32,
+        timeout: Duration,
+    ) -> Result<MappingInfo> {
+        if self.route_lost.load(Ordering::Acquire) {
+            bail!("PCP route retired");
+        }
         if let Some(fallback) = self.nat_pmp_fallback.as_mut() {
-            return fallback.renew_all(lifetime_secs, timeout);
+            let flow = fallback
+                .flows
+                .get_mut(index)
+                .context("unknown NAT-PMP grant")?;
+            flow.lifetime_secs = lifetime_secs;
+            let request = *flow;
+            return fallback.map(request, timeout);
         }
-        let mut renewed = Vec::with_capacity(self.flows.len());
-        for flow in &mut self.flows {
-            flow.request.lifetime_secs = lifetime_secs;
-            // SAFETY: every flow remains owned by this live context.
-            unsafe { sys::pcp_flow_set_lifetime(flow.raw, lifetime_secs) };
-            renewed.push(wait_for_mapping(flow.raw, flow.request.protocol, timeout));
-        }
-        renewed
+        let flow = self.flows.get_mut(index).context("unknown PCP grant")?;
+        flow.request.lifetime_secs = lifetime_secs;
+        // SAFETY: this retained flow remains owned by the live context.
+        unsafe { sys::pcp_flow_set_lifetime(flow.raw, lifetime_secs) };
+        wait_for_mapping(flow.raw, flow.request.protocol, timeout)
     }
 
     /// Deletes every retained mapping and releases its native flow.
@@ -242,34 +311,38 @@ impl Client {
             fallback.release_all(timeout);
         }
         for flow in self.flows.drain(..).rev() {
-            cleanup_flow(flow.raw, timeout);
+            cleanup_flow(flow.raw, timeout, &self.route_lost);
         }
     }
 }
 
 impl NatPmpFallback {
-    fn connect(source_ip: Ipv4Addr, server: SocketAddrV4, timeout: Duration) -> Result<Self> {
+    fn connect(
+        source_ip: Ipv4Addr,
+        server: SocketAddrV4,
+        timeout: Duration,
+        route_lost: Arc<AtomicBool>,
+    ) -> Result<Self> {
         let socket = UdpSocket::bind(SocketAddrV4::new(source_ip, 0)).with_context(|| {
             format!("failed to bind direct NAT-PMP socket to source {source_ip}")
         })?;
         socket
             .connect(server)
             .with_context(|| format!("failed to connect direct NAT-PMP socket to {server}"))?;
-        let response = exchange(&socket, &[0, 0], timeout, |packet| {
+        let response = exchange(&socket, &[0, 0], timeout, &route_lost, |packet| {
             if packet.len() < 12 || packet[0] != 0 || packet[1] != 0x80 {
                 return None;
             }
             let result = u16::from_be_bytes([packet[2], packet[3]]);
             if result != 0 {
-                return Some(Err(anyhow!(
-                    "NAT-PMP public-address request failed with result code {result}"
-                )));
+                return Some(Err(nat_pmp_error("public-address request", result)));
             }
             Some(Ok(Ipv4Addr::new(
                 packet[8], packet[9], packet[10], packet[11],
             )))
         })?;
         Ok(Self {
+            route_lost,
             socket,
             server,
             public_ip: response,
@@ -293,7 +366,7 @@ impl NatPmpFallback {
             TransportProtocol::Tcp => 2,
         };
         let packet = nat_pmp_mapping_packet(request);
-        let response = exchange(&self.socket, &packet, timeout, |packet| {
+        let response = exchange(&self.socket, &packet, timeout, &self.route_lost, |packet| {
             if packet.len() < 16 || packet[0] != 0 || packet[1] != (opcode | 0x80) {
                 return None;
             }
@@ -303,9 +376,7 @@ impl NatPmpFallback {
             }
             let result = u16::from_be_bytes([packet[2], packet[3]]);
             if result != 0 {
-                return Some(Err(anyhow!(
-                    "NAT-PMP mapping failed with result code {result}"
-                )));
+                return Some(Err(nat_pmp_error("mapping", result)));
             }
             Some(Ok((
                 u16::from_be_bytes([packet[10], packet[11]]),
@@ -321,15 +392,6 @@ impl NatPmpFallback {
             protocol_version: ProtocolVersion::NatPmpV0,
             result_code: 0,
         })
-    }
-
-    fn renew_all(&mut self, lifetime_secs: u32, timeout: Duration) -> Vec<Result<MappingInfo>> {
-        let mut renewed = Vec::with_capacity(self.flows.len());
-        for index in 0..self.flows.len() {
-            self.flows[index].lifetime_secs = lifetime_secs;
-            renewed.push(self.map(self.flows[index], timeout));
-        }
-        renewed
     }
 
     fn release_all(&mut self, timeout: Duration) {
@@ -365,12 +427,16 @@ fn exchange<T>(
     socket: &UdpSocket,
     request: &[u8],
     timeout: Duration,
+    route_lost: &AtomicBool,
     mut parse: impl FnMut(&[u8]) -> Option<Result<T>>,
 ) -> Result<T> {
     let deadline = Instant::now() + timeout;
     let mut retry = Duration::from_millis(250);
     let mut buffer = [0_u8; 64];
     loop {
+        if route_lost.load(Ordering::Acquire) {
+            bail!("NAT-PMP route retired");
+        }
         socket
             .send(request)
             .context("failed to send direct NAT-PMP request")?;
@@ -414,10 +480,10 @@ fn exchange<T>(
 
 impl Drop for Client {
     fn drop(&mut self) {
-        // SAFETY: Client uniquely owns the context. `close_flows=1` makes an
-        // interrupted worker perform one final best-effort delete pulse before
-        // libpcpnatpmp releases all flows, sockets, servers, and the context.
-        unsafe { sys::pcp_terminate(self.raw, 1) };
+        let close_flows = i32::from(!self.route_lost.load(Ordering::Acquire));
+        // SAFETY: the client uniquely owns this live context. Passing zero
+        // frees the flows and sockets without a last network delete pulse.
+        unsafe { sys::pcp_terminate(self.raw, close_flows) };
         self.raw = ptr::null_mut();
         self.flows.clear();
     }
@@ -451,14 +517,25 @@ fn wait_for_mapping(
         sys::PCP_STATE_FAILED => "failed",
         other => return Err(anyhow!("libpcpnatpmp returned unknown flow state {other}")),
     };
-    bail!(
+    let message = format!(
         "PCP/NAT-PMP mapping {state_name}; gateway result codes: {}",
         if result_codes.is_empty() {
             "none"
         } else {
             &result_codes
         }
-    )
+    );
+    // libpcpnatpmp normalizes NAT-PMP replies into PCP result codes.
+    // Never suspend on a timeout or on ambiguous multi-gateway failures.
+    if state == sys::PCP_STATE_FAILED
+        && !infos.is_empty()
+        && infos
+            .iter()
+            .all(|info| matches!(info.pcp_result_code, 1 | 2 | 4 | 5 | 9))
+    {
+        return Err(MappingRefusal(message).into());
+    }
+    Err(anyhow!(message))
 }
 
 fn flow_info(flow: *mut sys::pcp_flow_t) -> Result<Vec<sys::pcp_flow_info_t>> {
@@ -509,12 +586,14 @@ fn mapping_info(info: &sys::pcp_flow_info_t, protocol: TransportProtocol) -> Res
     })
 }
 
-fn cleanup_flow(flow: *mut sys::pcp_flow_t, timeout: Duration) {
+fn cleanup_flow(flow: *mut sys::pcp_flow_t, timeout: Duration, route_lost: &AtomicBool) {
     // SAFETY: the flow is live and uniquely owned by the caller.
     unsafe {
-        sys::pcp_close_flow(flow);
-        let timeout_ms = i32::try_from(timeout.as_millis()).unwrap_or(i32::MAX);
-        let _ = sys::pcp_wait(flow, timeout_ms, 1);
+        if !route_lost.load(Ordering::Acquire) {
+            sys::pcp_close_flow(flow);
+            let timeout_ms = i32::try_from(timeout.as_millis()).unwrap_or(i32::MAX);
+            let _ = sys::pcp_wait(flow, timeout_ms, 1);
+        }
         sys::pcp_delete_flow(flow);
     }
 }
@@ -604,6 +683,47 @@ mod tests {
             ipv4_from_in6(in6_addr { bytes }),
             Some(Ipv4Addr::new(198, 51, 100, 9))
         );
+    }
+
+    #[test]
+    fn nat_pmp_refusal_distinguishes_policy_from_network_and_resource_errors() {
+        for code in [1, 2, 5] {
+            assert!(super::nat_pmp_error("mapping", code).is::<super::MappingRefusal>());
+        }
+        for code in [3, 4] {
+            assert!(!super::nat_pmp_error("mapping", code).is::<super::MappingRefusal>());
+        }
+    }
+
+    #[test]
+    fn lost_route_suppresses_release_and_native_drop_deletes() {
+        for (protocol, explicit_release) in [
+            (MockProtocol::NatPmpV0, false),
+            (MockProtocol::NatPmpV0, true),
+            (MockProtocol::NatPmpV0DirectOnly, true),
+        ] {
+            let deletes = with_mock_server(protocol, |endpoint, _| {
+                let route_lost = Arc::new(AtomicBool::new(false));
+                let mut client = Client::new_for_route(
+                    Ipv4Addr::LOCALHOST,
+                    ServerSelection::Explicit(endpoint),
+                    Arc::clone(&route_lost),
+                )
+                .unwrap();
+                let timeout = match protocol {
+                    MockProtocol::NatPmpV0DirectOnly => Duration::from_millis(300),
+                    _ => Duration::from_secs(2),
+                };
+                client.map(mapping_request(), timeout).unwrap();
+                route_lost.store(true, Ordering::Release);
+                assert!(client.renew(0, 120, timeout).is_err());
+                if explicit_release {
+                    client.release_all(timeout);
+                }
+                drop(client);
+            });
+            assert!(deletes.is_empty());
+        }
     }
 
     #[test]

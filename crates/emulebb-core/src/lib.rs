@@ -204,6 +204,7 @@ mod http_client;
 mod kad_buddy;
 mod kad_callback_initiator;
 mod kad_control;
+mod kad_firewall_schedule;
 mod kad_hello;
 mod kad_passive_replay;
 mod kad_persistence;
@@ -310,14 +311,13 @@ use kad_buddy::{
     KadBuddyState, OutgoingBuddy, OutgoingBuddyBinding, buddy_search_target,
     find_buddy_res_matches, synchronized_outgoing_buddy_binding,
 };
+use kad_hello::{
+    answer_kad_firewalled_request, answer_modern_kad_firewalled_request, build_kad_hello_response,
+    kad_publish_within_tolerance, kad_req_masked_count, should_request_hello_res_ack,
+};
 #[cfg(test)]
 use kad_hello::{
     build_kad_hello_request_tags, build_kad_hello_response_tags, firewalled_response_ip_for_sender,
-};
-use kad_hello::{
-    build_kad_hello_response, kad_publish_within_tolerance, kad_req_masked_count,
-    should_request_hello_res_ack, spawn_kad_firewalled_response,
-    spawn_modern_kad_firewalled_response,
 };
 #[cfg(test)]
 use kad_passive_replay::{
@@ -429,14 +429,13 @@ struct Ed2kRuntime {
     nat: Arc<NatManager>,
     shutdown: Arc<AtomicBool>,
     listener_task: Option<(CancellationToken, JoinHandle<()>)>,
-    vpn_registration: Option<network_binding::VpnP2pRegistration>,
+    vpn_registration: Option<Arc<network_binding::VpnP2pRegistration>>,
     server_connect_plan: tokio::sync::watch::Sender<Ed2kServerConnectPlan>,
     /// Top-level server supervisor. It owns and drains all description/session
     /// descendants before completing.
     server_task: JoinHandle<()>,
-    /// Trigger to run a Kad UDP firewall self-check round on demand. `None` when
-    /// the firewall check is disabled in config.
-    kad_firewall_recheck: Option<Arc<tokio::sync::Notify>>,
+    /// One coalescing request stream for the enabled TCP and UDP drivers.
+    kad_firewall_recheck: Option<tokio::sync::watch::Sender<u64>>,
     tasks: Vec<JoinHandle<()>>,
 }
 
@@ -1013,6 +1012,9 @@ impl EmulebbCore {
 
     pub async fn refresh_nat_status(&self) -> NatStatusSnapshot {
         let Some(nat) = self.running_nat_manager().await else {
+            self.vpn_guard_egress.send_if_modified(|state| {
+                state.p2p.is_none() && state.nat_history.allow_manual_retry()
+            });
             return self.nat_status().await;
         };
         nat.refresh_now().await;
@@ -4180,6 +4182,7 @@ async fn publish_kad_due_shared_files(
             buddy.outgoing_publication_lease(),
         )
     };
+    schedule.observe_source_ip(runtime.reachability.get());
     let source_publish_buddy_endpoint = match source_publish_reachability {
         Some(SourcePublishReachability::BuddyRelay {
             buddy_ip,
@@ -5711,6 +5714,10 @@ struct KadLocalStoreRuntime {
     network: Ed2kNetworkConfig,
 }
 
+// Unsolicited packets can otherwise each hold a separate TCP connect for 20s.
+// Leave buddy establishment independent of the responder admission limit.
+const KAD_FIREWALL_RESPONDER_LIMIT: usize = 32;
+
 async fn run_kad_local_store_loop(runtime: KadLocalStoreRuntime, shutdown: Arc<AtomicBool>) {
     let _cancel_links = CancelBuddyLinkOnDrop(Arc::clone(&runtime.buddy_link_cancel));
     let mut links = tokio::task::JoinSet::new();
@@ -5736,6 +5743,7 @@ async fn run_kad_local_store_loop(runtime: KadLocalStoreRuntime, shutdown: Arc<A
             Err(_) => {}
         }
     }
+    links.shutdown().await;
     metrics.emit(Instant::now());
 }
 
@@ -6311,12 +6319,17 @@ async fn handle_kad_local_store_packet(
             )
             .await?;
         }
+        KadPacket::FirewalledReq(_) | KadPacket::Firewalled2Req(_)
+            if links.len() >= KAD_FIREWALL_RESPONDER_LIMIT =>
+        {
+            tracing::debug!("Kad firewall responders busy, skipping request from {from}");
+        }
         KadPacket::FirewalledReq(req) => {
             let our_tcp_port = ed2k_listener
                 .local_addr()
                 .context("failed to read eD2K listener address while handling Kad FIREWALLED_REQ")?
                 .port();
-            spawn_kad_firewalled_response(
+            links.spawn(answer_kad_firewalled_request(
                 dht.clone(),
                 emulebb_ed2k::networking::EgressBinding::new(
                     network.bind_ip,
@@ -6327,7 +6340,7 @@ async fn handle_kad_local_store_packet(
                 our_tcp_port,
                 reply,
                 req.tcp_port,
-            );
+            ));
         }
         KadPacket::Firewalled2Req(req) => {
             if !receiver_verify_key_valid {
@@ -6336,7 +6349,7 @@ async fn handle_kad_local_store_packet(
                 );
                 return Ok(());
             }
-            spawn_modern_kad_firewalled_response(
+            links.spawn(answer_modern_kad_firewalled_request(
                 dht.clone(),
                 ed2k_listener.local_addr().context(
                     "failed to read eD2K listener address while handling Kad FIREWALLED2_REQ",
@@ -6347,7 +6360,7 @@ async fn handle_kad_local_store_packet(
                 network.clone(),
                 reply,
                 req,
-            );
+            ));
         }
         KadPacket::FirewalledRes(res) => {
             // A helper we probed in our TCP firewall recheck reports our
@@ -6381,19 +6394,21 @@ async fn handle_kad_local_store_packet(
             tracing::debug!("ignored Kad legacy UDP firewall acknowledgement from {from}");
         }
         KadPacket::FirewallUdp(packet) => {
-            let outcome = {
-                let mut state = kad_firewall.lock().await;
-                if !dht.is_running() || !state.accepts_udp_check_binding(dht.udp_probe_binding()) {
-                    state.cancel_udp_check();
-                    return Ok(());
-                }
-                state.record_firewall_udp_packet(
-                    from.ip(),
-                    packet.error_code,
-                    packet.udp_port,
-                    OffsetDateTime::now_utc(),
-                )
-            };
+            let mut state = kad_firewall.lock().await;
+            let binding = dht.udp_probe_binding();
+            if !dht.is_running()
+                || !state.accepts_udp_check_binding(binding)
+                || binding.0 != runtime.reachability.get()
+            {
+                state.cancel_udp_check();
+                return Ok(());
+            }
+            let outcome = state.record_firewall_udp_packet(
+                from.ip(),
+                packet.error_code,
+                packet.udp_port,
+                OffsetDateTime::now_utc(),
+            );
             match outcome {
                 FirewallUdpPacketOutcome::Open(summary) => {
                     crate::diag_kad_event::firewall(false);
@@ -6405,7 +6420,7 @@ async fn handle_kad_local_store_packet(
                     if let Some(verified_udp_port) = summary.verified_udp_port {
                         runtime
                             .reachability_writer
-                            .set_peer_confirmed_udp_port(verified_udp_port);
+                            .set_peer_confirmed_udp_port_for_ip(verified_udp_port, binding.0);
                     } else {
                         runtime.reachability_writer.clear_peer_confirmed_udp_port();
                     }

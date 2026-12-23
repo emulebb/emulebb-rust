@@ -467,8 +467,9 @@ mod tests {
             assert_eq!(dht.udp_probe_binding(), binding);
             assert_eq!(
                 authority.reader().advertised_udp_port(bound_port),
-                translated_port
+                gateway_port
             );
+            assert!(!authority.reader().udp_port_is_peer_confirmed());
             let mut packets = encode_hello_request(&hello(PUBLISHER_HASH));
             packets.extend(encode_packet(
                 OP_EMULEPROT,

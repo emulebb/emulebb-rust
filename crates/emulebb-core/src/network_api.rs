@@ -87,7 +87,7 @@ pub(super) struct PendingEd2kStartup {
 }
 
 struct PeerRuntimeStart {
-    network: Ed2kNetworkConfig,
+    network: Arc<Ed2kNetworkConfig>,
     mode: Ed2kServerConnectMode,
     kad_enabled: bool,
     server_enabled: bool,
@@ -466,16 +466,14 @@ impl EmulebbCore {
     }
 
     pub async fn recheck_kad_firewall(&self) -> NetworkStatus {
-        // Trigger an immediate Kad UDP firewall self-check round when the driver
-        // is running, so the REST recheck actually drives a fresh probe instead of
-        // only reporting status (oracle CUDPFirewallTester::ReCheckFirewallUDP).
+        // Both transports consume the latest request independently.
         {
             let runtime = self.ed2k_runtime.lock().await;
             if let Some(signal) = runtime
                 .as_ref()
                 .and_then(|rt| rt.kad_firewall_recheck.as_ref())
             {
-                signal.notify_one();
+                signal.send_modify(|generation| *generation = generation.wrapping_add(1));
             }
         }
         // Master parity (kad/recheck_firewall -> PostWebGuiInteraction): the recheck
@@ -627,8 +625,11 @@ impl EmulebbCore {
             .ok_or(AutomaticStartupRouteInterrupted)?;
         if let Some(runtime) = runtime_guard.as_ref() {
             ensure!(
-                !self.vpn_guard_status().startup_blocked,
-                "P2P startup blocked by VPN Guard"
+                !self.vpn_guard_status().startup_blocked
+                    && self
+                        .admitted_ed2k_network()
+                        .is_some_and(|current| Arc::ptr_eq(&current, &network)),
+                "P2P startup route changed or blocked by VPN Guard"
             );
             let next_connect_plan = Ed2kServerConnectPlan::new(config, connect_mode);
             runtime.server_control.enable();
@@ -672,7 +673,7 @@ impl EmulebbCore {
             .start_new_peer_runtime(
                 runtime_guard,
                 PeerRuntimeStart {
-                    network: network.as_ref().clone(),
+                    network,
                     mode: connect_mode,
                     kad_enabled: kad_network_enabled,
                     server_enabled: true,
@@ -719,7 +720,7 @@ impl EmulebbCore {
         self.start_new_peer_runtime(
             runtime_guard,
             PeerRuntimeStart {
-                network: network.as_ref().clone(),
+                network,
                 mode: recovery.mode.clone(),
                 kad_enabled: settings.kad_enabled,
                 server_enabled,
@@ -781,7 +782,7 @@ impl EmulebbCore {
         &self,
         startup: PeerRuntimeStart,
         cancel: &CancellationToken,
-        vpn_registration: Option<network_binding::VpnP2pRegistration>,
+        vpn_registration: Arc<network_binding::VpnP2pRegistration>,
     ) -> Result<NetworkStatus> {
         let PeerRuntimeStart {
             network,
@@ -789,6 +790,7 @@ impl EmulebbCore {
             kad_enabled: kad_network_enabled,
             server_enabled,
         } = startup;
+        let network = network.as_ref().clone();
         ensure!(
             !self.vpn_guard_status().startup_blocked,
             PeerStartupInterrupted::GuardBlocked
@@ -827,9 +829,15 @@ impl EmulebbCore {
         let buddy_manager_wake = Arc::new(tokio::sync::Notify::new());
         let shutdown = Arc::new(AtomicBool::new(false));
         let reachability_lease = self.ed2k_reachability_authority.begin_runtime();
+        if vpn_guard::requires_probe(&network) {
+            let observer: Arc<dyn emulebb_ed2k::reachability::PublicIpObserver> =
+                vpn_registration.clone();
+            reachability_lease.observe_public_ips(&observer);
+        }
         let startup_candidate = Ed2kStartupCandidate::new(
             Arc::new(
                 NatManagerBuilder::new(network.nat_config.clone())
+                    .with_retry_history(self.vpn_guard_egress.borrow().nat_history.clone())
                     .with_mappings(ed2k_nat_mappings(&network))
                     .with_providers(built_in_port_mapping_providers())
                     .with_reachability(Arc::new(emulebb_ed2k::nat::NatPortPublisher::new(
@@ -841,6 +849,9 @@ impl EmulebbCore {
             ),
             reachability_lease,
         );
+        if !vpn_registration.register_nat(startup_candidate.nat()) {
+            return Err(PeerStartupInterrupted::NoLongerAdmitted.into());
+        }
         let reachability_writer = startup_candidate.reachability_writer();
         // WHY: reserve both local endpoints before asking the router to expose them.
         // A failed bind must not forward traffic to a different process. Incoming
@@ -1042,13 +1053,7 @@ impl EmulebbCore {
         // OP_PORTTEST and other client-UDP traffic remain reachable.
         tasks.push(dht.clone().start());
         dht.set_running(kad_running);
-        {
-            tasks.push(tokio::spawn(run_kad_udp_key_public_ip_sync(
-                dht.clone(),
-                self.ed2k_reachability.clone(),
-                Arc::clone(&shutdown),
-            )));
-        }
+        let (recheck_signal, _) = tokio::sync::watch::channel(0_u64);
         tasks.push(tokio::spawn(hostname_lookup::run_hostname_lookup_loop(
             self.clone(),
             Arc::clone(&shutdown),
@@ -1348,9 +1353,7 @@ impl EmulebbCore {
         // Drives FIREWALLED2_REQ-independent OP_FWCHECKUDPREQ rounds against open
         // v6+ helpers and feeds the peer-confirmed external UDP port back into
         // reachability. Off only when the operator disables it.
-        let kad_firewall_recheck = if kad_network_enabled && network.kad_udp_firewall_check_enabled
-        {
-            let recheck_signal = Arc::new(tokio::sync::Notify::new());
+        if kad_network_enabled && network.kad_udp_firewall_check_enabled {
             tasks.push(tokio::spawn(
                 kad_udp_firewall_check::run_kad_udp_firewall_check_loop(
                     kad_udp_firewall_check::KadUdpFirewallCheckOptions {
@@ -1361,15 +1364,12 @@ impl EmulebbCore {
                         reachability: ed2k_public_ip.clone(),
                         reachability_writer: reachability_writer.clone(),
                         network: network.clone(),
-                        recheck_signal: Arc::clone(&recheck_signal),
+                        recheck_signal: recheck_signal.subscribe(),
                         shutdown: Arc::clone(&shutdown),
                     },
                 ),
             ));
-            Some(recheck_signal)
-        } else {
-            None
-        };
+        }
         // Requester-side Kad TCP firewall recheck driver (oracle FirewalledCheck
         // / GetRecheckIP). Open v7+ helpers receive KADEMLIA2_FIREWALLED2_REQ
         // and confirm TCP reachability on accepted inbound sockets. The Kad
@@ -1383,16 +1383,27 @@ impl EmulebbCore {
                         kad_firewall: Arc::clone(&kad_firewall),
                         reachability: self.ed2k_reachability.clone(),
                         network: network.clone(),
+                        recheck_signal: recheck_signal.subscribe(),
                         shutdown: Arc::clone(&shutdown),
                     },
                 ),
             ));
         }
-        if let Some(registration) = &vpn_registration {
+        let kad_firewall_recheck = (kad_network_enabled
+            && (network.kad_tcp_firewall_check_enabled || network.kad_udp_firewall_check_enabled))
+            .then_some(recheck_signal);
+        tasks.push(tokio::spawn(run_kad_udp_key_public_ip_sync(
+            dht.clone(),
+            self.ed2k_reachability.clone(),
+            Arc::clone(&kad_firewall),
+            kad_firewall_recheck.clone(),
+            Arc::clone(&shutdown),
+        )));
+        {
             let mut abort_handles = Vec::with_capacity(tasks.len() + 1);
             abort_handles.push(server_task.abort_handle());
             abort_handles.extend(tasks.iter().map(|task| task.abort_handle()));
-            let installed = registration.install_io(vpn_guard::GuardedP2pIo {
+            let installed = vpn_registration.install_io(vpn_guard::GuardedP2pIo {
                 dht: dht.clone(),
                 shutdown: Arc::clone(&shutdown),
                 tasks: abort_handles,
@@ -1405,8 +1416,6 @@ impl EmulebbCore {
                 server_task.abort();
                 anyhow::bail!(PeerStartupInterrupted::NoLongerAdmitted);
             }
-        } else {
-            self.ed2k_download_tasks.start();
         }
         pending_dht.0.take();
         *runtime_guard = Some(Ed2kRuntime {
@@ -1423,7 +1432,7 @@ impl EmulebbCore {
             nat,
             shutdown,
             listener_task: Some((cancel.clone(), listener_task)),
-            vpn_registration,
+            vpn_registration: Some(vpn_registration),
             server_connect_plan,
             server_task,
             kad_firewall_recheck,
@@ -1509,7 +1518,7 @@ impl EmulebbCore {
                 .collect(),
         );
         *self.ed2k_reask_handle.lock().unwrap() = None;
-        tracing::warn!("VPN Guard retired the shared P2P runtime");
+        tracing::warn!("Retired the shared P2P runtime after losing its admitted route");
 
         drain_p2p_listener(runtime.listener_task.take()).await;
         let _ = (&mut runtime.server_task).await;
@@ -1522,7 +1531,7 @@ impl EmulebbCore {
         if !runtime.kad_persistence_finished
             && let Err(error) = self.finish_runtime_kad_persistence(&runtime).await
         {
-            tracing::warn!(%error, "failed to persist Kad during VPN Guard retirement");
+            tracing::warn!(%error, "failed to persist Kad during P2P retirement");
         }
         // Let the old gateway owner finish releasing grants before a replacement
         // reuses its internal ports, including NAT-PMP's address-and-port key.
@@ -1632,7 +1641,16 @@ impl EmulebbCore {
             }
             // WHY: REST disconnect must not hang behind network cleanup after a failed
             // server dial; the runtime has already been removed and tasks aborted.
-            let _ = tokio::time::timeout(Duration::from_secs(2), nat.stop()).await;
+            match tokio::time::timeout(Duration::from_secs(2), nat.stop()).await {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => tracing::warn!(%error, "NAT cleanup failed"),
+                Err(_) => {
+                    // The manager will outlive its registration. Disable any
+                    // remaining deletes before the route can be reused.
+                    nat.request_route_loss();
+                    tracing::warn!("NAT cleanup still pending at disconnect");
+                }
+            }
         }
         self.finish_disconnected_download_tasks().await;
         Ok(self.ed2k_status().await)
@@ -1659,17 +1677,35 @@ impl EmulebbCore {
 async fn run_kad_udp_key_public_ip_sync(
     dht: DhtNode,
     reachability: ExternalReachability,
+    firewall: Arc<Mutex<KadFirewallState>>,
+    recheck: Option<tokio::sync::watch::Sender<u64>>,
     shutdown: Arc<AtomicBool>,
 ) {
     let mut observed = dht.public_ip_for_udp_keys();
-    let mut interval = tokio::time::interval(Duration::from_millis(250));
-    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    while !shutdown.load(Ordering::Relaxed) {
-        interval.tick().await;
-        let current = reachability.get();
-        if current != observed {
-            dht.set_public_ip_for_udp_keys(current).await;
-            observed = current;
+    let mut had_address = observed.is_some();
+    while !shutdown.load(Ordering::Acquire) {
+        let current = reachability.wait_for_public_ip_change(observed).await;
+        let mut state = firewall.lock().await;
+        if shutdown.load(Ordering::Acquire) {
+            return;
+        }
+        // Invalidate helper reservations and verdicts under the same lock
+        // used by incoming replies. A WAN change does not replace the sockets.
+        let needs_recheck = had_address
+            || state.udp_verified
+            || state.tcp_firewalled_verdict.is_some()
+            || state.udp_check_in_progress()
+            || state.tcp_recheck_in_progress();
+        *state = KadFirewallState::default();
+        dht.set_public_ip_for_udp_keys(current).await;
+        drop(state);
+        observed = current;
+        had_address |= current.is_some();
+        if needs_recheck
+            && dht.is_running()
+            && let Some(signal) = &recheck
+        {
+            signal.send_modify(|generation| *generation = generation.wrapping_add(1));
         }
     }
 }

@@ -14,8 +14,8 @@ use emulebb_core::{
 #[cfg(target_os = "android")]
 pub use emulebb_ed2k::disk_space::register_android_volume_lookup;
 use emulebb_ed2k::{
-    NatConfig, NetworkInterface, config::Ed2kRuntimeConfig, detect_interfaces,
-    ed2k_tcp::Ed2kSecureIdent, ipfilter::IpFilter, networking::detect_local_interfaces,
+    NatConfig, config::Ed2kRuntimeConfig, ed2k_tcp::Ed2kSecureIdent, ipfilter::IpFilter,
+    networking::RouteInventory,
 };
 use emulebb_index::{FileIndex, KadLocalStoreConfig, SnoopQueueConfig};
 pub use emulebb_metadata::InitialProfileStorage;
@@ -315,17 +315,17 @@ impl DaemonProfile {
     ) -> Result<Option<Ed2kNetworkConfig>> {
         let inventory = self.p2p_interface_inventory();
         let detected_interfaces = inventory().context("failed to enumerate local interfaces")?;
-        self.ed2k_network_config_from_interfaces(metadata, &detected_interfaces)
+        self.ed2k_network_config_from_interfaces(metadata, &detected_interfaces.interfaces)
     }
 
-    fn p2p_interface_inventory(&self) -> fn() -> Result<Vec<NetworkInterface>> {
+    fn p2p_interface_inventory(&self) -> fn() -> Result<RouteInventory> {
         if matches!(
             self.p2p_bind_selection(),
             Ok(bind_config::P2pBindSelection::Automatic)
         ) {
-            detect_interfaces
+            || RouteInventory::observe(true)
         } else {
-            detect_local_interfaces
+            || RouteInventory::observe(false)
         }
     }
 
@@ -764,13 +764,22 @@ pub async fn run_hosted(
     .await
 }
 
-/// Read-only status for one hosted daemon lifetime.
+/// Weak handle for one hosted daemon lifetime.
 pub struct HostedReady {
     pub address: SocketAddr,
     core: std::sync::Weak<EmulebbCore>,
 }
 
 impl HostedReady {
+    /// The host observed default route loss or replacement, including a
+    /// gateway change that can reuse the same interface and local address.
+    /// Only the monitor may admit a new binding after checking the OS route.
+    pub fn invalidate_p2p_route(&self) {
+        if let Some(core) = self.core.upgrade() {
+            core.publish_p2p_binding(None, None, false);
+        }
+    }
+
     pub fn observed_public_ipv4(&self) -> Option<std::net::Ipv4Addr> {
         self.core.upgrade()?.observed_public_ipv4()
     }
@@ -785,7 +794,7 @@ async fn run_inner(
     mut profile: DaemonProfile,
     host: Option<HostedLifecycle>,
     process_shutdown: impl Future<Output = ()> + Send + 'static,
-    inventory: impl Fn() -> Result<Vec<emulebb_ed2k::NetworkInterface>> + Send + Sync + 'static,
+    inventory: impl Fn() -> Result<RouteInventory> + Send + Sync + 'static,
     binding_interval: std::time::Duration,
     start_core: impl FnOnce(
         &'static str,
@@ -822,17 +831,25 @@ async fn run_inner(
     }
     let index = FileIndex::from_metadata_store(profile.open_metadata_store()?);
     let metadata_store = index.metadata_store();
-    let initial_interfaces = inventory().context("failed to enumerate local interfaces")?;
+    // An unavailable interface inventory is a transient lack of an admitted
+    // route. Keep configuration validation and REST readiness independent.
+    let initial = inventory().unwrap_or_else(|error| {
+        warn!(%error, "P2P waiting for local interface inventory");
+        RouteInventory::default()
+    });
     let ed2k_network =
-        profile.ed2k_network_config_for_startup(&metadata_store, &initial_interfaces)?;
+        profile.ed2k_network_config_for_startup(&metadata_store, &initial.interfaces)?;
     let ed2k_network_configured = ed2k_network.is_some();
     let selection = ed2k_network_configured
         .then(|| profile.p2p_bind_selection())
         .transpose()?;
     let vpn_guard_monitor = match (ed2k_network.as_ref(), selection) {
-        (Some(network), Some(selection)) => {
-            vpn_guard_monitor::monitor_config(network, selection, profile.nat.bind_ip.clone())
-        }
+        (Some(network), Some(selection)) => Some(vpn_guard_monitor::monitor_config(
+            network,
+            selection,
+            profile.nat.bind_ip.clone(),
+            &initial,
+        )),
         _ => None,
     };
     let incoming_dir = profile.incoming_dir();
@@ -935,15 +952,15 @@ async fn run_inner(
             tokio::time::sleep(std::time::Duration::from_secs(30)).await;
         }
     });
-    if let Some(monitor) = vpn_guard_monitor {
+    let route_monitor = vpn_guard_monitor.map(|monitor| {
         tokio::spawn(vpn_guard_monitor::run(
             Arc::clone(&core),
             monitor,
             inventory,
             binding_interval,
             shutdown_rx.clone(),
-        ));
-    }
+        ))
+    });
     if ed2k_network_configured {
         let connect_core = Arc::clone(&core);
         let mut connect_shutdown = shutdown_rx.clone();
@@ -964,10 +981,10 @@ async fn run_inner(
             if !settings.network.auto_connect { return; }
             let first = connect_core.auto_connect_ed2k(initial_generation).await;
             let interrupted = first.as_ref().err().is_some_and(|error| {
-                error.is::<AutomaticStartupRouteInterrupted>()
+                error.is::<AutomaticStartupRouteInterrupted>() || connect_core.automatic_mapping_deferred()
             });
             let result = if interrupted {
-                info!("automatic ED2K/Kad startup waiting for route readmission");
+                info!("automatic ED2K/Kad startup waiting for route or gateway retry");
                 let Some(result) = retry_automatic_after_route_loss(
                     &connect_core,
                     initial_generation,
@@ -1012,8 +1029,15 @@ async fn run_inner(
             shutdown::wait_for_shutdown(shutdown_rx, host_shutdown, process_shutdown).await;
             // WHY: event streams must close for every shutdown source, and P2P
             // teardown must not wait behind HTTP response draining.
+            shutdown_core.begin_shutdown();
             shutdown_tx.send_replace(true);
-            if let Err(error) = graceful_teardown(&shutdown_core).await {
+            // Join a retirement already holding Kad or NAT ownership before
+            // closing persistence admission and taking the final snapshot.
+            let joined = match route_monitor {
+                Some(task) => task.await.context("P2P route monitor failed"),
+                None => Ok(()),
+            };
+            if let Err(error) = joined.and(graceful_teardown(&shutdown_core).await) {
                 tracing::error!(%error, "graceful network teardown failed");
                 *callback_error.lock().unwrap() = Some(error);
             }
@@ -1040,10 +1064,19 @@ where
 {
     while wait_for_automatic_p2p_route(core, stop_generation, shutdown, P2P_ROUTE_RETRY_DELAY).await
     {
+        tokio::select! {
+            biased;
+            _ = shutdown.wait_for(|stopping| *stopping) => return None,
+            () = core.wait_for_p2p_stop(stop_generation) => return None,
+            () = core.wait_for_automatic_mapping() => {}
+        }
         // Await Core's NAT retirement barrier if this attach is revoked.
         match connect().await {
-            Err(error) if error.is::<AutomaticStartupRouteInterrupted>() => {
-                tracing::debug!("automatic P2P attachment lost its route again");
+            Err(error)
+                if error.is::<AutomaticStartupRouteInterrupted>()
+                    || core.automatic_mapping_deferred() =>
+            {
+                tracing::debug!(%error, "automatic P2P attachment deferred");
             }
             result => return Some(result),
         }

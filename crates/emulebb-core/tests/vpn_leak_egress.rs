@@ -136,6 +136,65 @@ async fn tunnel_pulled_mid_run_opens_no_new_p2p_socket() {
         "tunnel pulled mid-run: no NEW P2P socket may open, observed: {records:?}"
     );
     egress_audit::reset();
+
+    live_tunnel_loss_stops_new_sockets_and_recovery_repins_them().await;
+}
+
+async fn live_tunnel_loss_stops_new_sockets_and_recovery_repins_them() {
+    use std::time::Duration;
+    let root = unique_runtime_dir("leak-live-recovery");
+    let network = tunnel_network_config(&root, true, Some(Arc::new(AtomicBool::new(true))));
+    let core = build_core(&root, network);
+    let (stop, shutdown) = tokio::sync::watch::channel(false);
+    let monitor = tokio::spawn({
+        let core = core.clone();
+        async move { core.run_p2p_revocations_until_shutdown(shutdown).await }
+    });
+
+    core.connect_ed2k().await.unwrap();
+    // Retire a live binding, without a preceding operator disconnect.
+    core.publish_p2p_binding(None, None, false);
+    egress_audit::reset();
+    assert!(core.vpn_guard_status().startup_blocked);
+    assert!(core.start_kad().await.is_err());
+    assert!(core.connect_ed2k().await.is_err());
+    assert_eq!(core.app_info().name, "eMuleBB");
+    assert!(egress_audit::snapshot().is_empty());
+
+    let routing_id = emulebb_ed2k::detect_interfaces()
+        .unwrap()
+        .into_iter()
+        .find(|iface| iface.owns_ipv4(tunnel_ip()))
+        .unwrap()
+        .routing_id
+        .unwrap();
+    let binding = emulebb_ed2k::networking::EgressBinding::new(
+        tunnel_ip(),
+        emulebb_ed2k::networking::EgressRoute::AdmittedInterface(routing_id),
+    );
+    core.publish_p2p_binding(Some(binding.clone()), None, false);
+    assert!(core.connect_ed2k().await.is_err());
+    assert!(egress_audit::snapshot().is_empty());
+    core.publish_p2p_binding(Some(binding), None, true);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !core.status().await.ed2k.running || egress_audit::snapshot().is_empty() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("tunnel re-admission should restore the requested session");
+    stop.send_replace(true);
+    monitor.await.unwrap();
+    core.disconnect_ed2k().await.unwrap();
+    let index = tunnel_if_index();
+    let records = egress_audit::snapshot();
+    assert!(!records.is_empty());
+    for record in records {
+        let local = record.local.expect("recovered P2P socket was not bound");
+        assert_eq!(local.ip(), IpAddr::V4(tunnel_ip()));
+        assert_eq!(record.pinned_if_index, Some(index));
+    }
+    egress_audit::reset();
 }
 
 fn build_core(transfer_root: &Path, network: Ed2kNetworkConfig) -> EmulebbCore {

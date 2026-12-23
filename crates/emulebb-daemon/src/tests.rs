@@ -1043,7 +1043,7 @@ async fn process_shutdown_during_core_startup_skips_rest_and_releases_profile() 
         profile,
         None,
         async move { received.await.unwrap() },
-        || Ok(Vec::new()),
+        || Ok(RouteInventory::default()),
         Duration::from_millis(10),
         |version, index, transfer_root, network| {
             let core = EmulebbCore::new_with_network_progressive_catalog(
@@ -1079,7 +1079,7 @@ async fn process_signal_registration_failure_leaves_authenticated_rest_and_shutd
             profile,
             None,
             ProcessSignals::unavailable_for_test().wait(),
-            || Ok(Vec::new()),
+            || Ok(RouteInventory::default()),
             Duration::from_millis(10),
             EmulebbCore::new_with_network_progressive_catalog,
         ));
@@ -1165,7 +1165,7 @@ async fn check_hosted_selected_binding_recovery(mode: emulebb_settings::product:
 
     let root = tempfile::tempdir().unwrap();
     let ip = Ipv4Addr::LOCALHOST;
-    let selected = detect_interfaces()
+    let selected = emulebb_ed2k::detect_interfaces()
         .unwrap()
         .into_iter()
         .find(|interface| interface.owns_ipv4(ip) && interface.routing_id.is_some())
@@ -1181,7 +1181,12 @@ async fn check_hosted_selected_binding_recovery(mode: emulebb_settings::product:
     let routes = Arc::new(Mutex::new(vec![iface("other-adapter", "127.0.0.1")]));
     let inventory = {
         let routes = Arc::clone(&routes);
-        move || Ok(routes.lock().unwrap().clone())
+        move || {
+            Ok(RouteInventory {
+                interfaces: routes.lock().unwrap().clone(),
+                ..Default::default()
+            })
+        }
     };
     let stop = ShutdownRequest::default();
     let (ready, received) = oneshot::channel();
@@ -1271,7 +1276,12 @@ async fn hosted_default_route_recovers_without_restarting_rest_or_overriding_dis
     let routes = Arc::new(Mutex::new(Vec::new()));
     let inventory = {
         let routes = Arc::clone(&routes);
-        move || Ok(routes.lock().unwrap().clone())
+        move || {
+            Ok(RouteInventory {
+                interfaces: routes.lock().unwrap().clone(),
+                ..Default::default()
+            })
+        }
     };
     let stop = ShutdownRequest::default();
     let (ready, received) = oneshot::channel();
@@ -1315,6 +1325,47 @@ async fn hosted_default_route_recovers_without_restarting_rest_or_overriding_dis
     let error = core.auto_connect_ed2k(generation).await.unwrap_err();
     assert!(error.to_string().contains("P2P startup cancelled"));
     assert!(!core.status().await.ed2k.running);
+
+    // A hosted default-network callback can report a new router even when
+    // the kernel inventory still looks identical. Readmit via observation.
+    ready.invalidate_p2p_route();
+    ready.invalidate_p2p_route();
+    assert_eq!(
+        core.network_binding_status().unwrap().resolve_result,
+        "waiting"
+    );
+    tokio::time::timeout(Duration::from_secs(5), core.wait_for_vpn_guard_startup())
+        .await
+        .unwrap();
+    assert_eq!(hosted_health_instance(ready.address).await, instance);
+    assert!(!core.status().await.ed2k.running);
+
+    // Continue observing after first admission. A replacement route must
+    // update the source, while preserving the earlier explicit disconnect.
+    for (next, expected) in [(None, ""), (Some("198.51.100.20"), "198.51.100.20")] {
+        *routes.lock().unwrap() = next
+            .into_iter()
+            .map(|address| {
+                let mut route = iface("second-default", address);
+                route.has_default_route = true;
+                route
+            })
+            .collect();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while core
+                .network_binding_status()
+                .unwrap()
+                .active_configured_address
+                != expected
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(hosted_health_instance(ready.address).await, instance);
+        assert!(!core.status().await.ed2k.running);
+    }
 
     stop.request();
     tokio::time::timeout(Duration::from_secs(5), daemon)
@@ -1562,7 +1613,7 @@ fn explicit_p2p_inventory_keeps_native_addresses_without_route_hints() {
     profile.p2p_bind_ip = Some(Ipv4Addr::LOCALHOST);
 
     let inventory = profile.p2p_interface_inventory();
-    let interfaces = inventory().unwrap();
+    let interfaces = inventory().unwrap().interfaces;
     assert!(
         interfaces
             .iter()

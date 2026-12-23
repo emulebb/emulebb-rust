@@ -1,6 +1,8 @@
 //! Read Windows IPv4 default-route ownership without assuming adapters have gateways.
 
-use std::{collections::HashSet, ptr::NonNull};
+use std::{net::Ipv4Addr, ptr::NonNull};
+
+use super::DefaultRoutes;
 
 use anyhow::{Context, Result};
 use windows_sys::Win32::{
@@ -20,7 +22,7 @@ impl Drop for RouteTable {
     }
 }
 
-pub(super) fn default_route_indices() -> Result<HashSet<u32>> {
+pub(super) fn default_routes() -> Result<DefaultRoutes<u32>> {
     let mut table = std::ptr::null_mut();
     // SAFETY: table is a writable out-pointer. AF_INET restricts the allocated
     // snapshot to IPv4; on success its lifetime is owned below and never mutated.
@@ -41,24 +43,37 @@ pub(super) fn default_route_indices() -> Result<HashSet<u32>> {
             (*table.0.as_ptr()).NumEntries as usize,
         )
     };
-    Ok(indices_from_rows(rows))
+    Ok(routes_from_rows(rows))
 }
 
-fn indices_from_rows(rows: &[MIB_IPFORWARD_ROW2]) -> HashSet<u32> {
-    rows.iter()
-        .filter(|row| {
-            // SAFETY: si_family is the common discriminant of SOCKADDR_INET.
-            let family = unsafe { row.DestinationPrefix.Prefix.si_family };
-            // WHY: tunnel default routes can be on-link with no adapter gateway.
-            // Use route ownership, retaining all candidates so ambiguity fails closed.
-            family == AF_INET
-                && row.DestinationPrefix.PrefixLength == 0
-                && row.ValidLifetime != 0
-                && row.Loopback == 0
-                && row.InterfaceIndex != 0
-        })
-        .map(|row| row.InterfaceIndex)
-        .collect()
+fn routes_from_rows(rows: &[MIB_IPFORWARD_ROW2]) -> DefaultRoutes<u32> {
+    let mut routes = DefaultRoutes::new();
+    for row in rows.iter().filter(|row| {
+        // SAFETY: si_family is the common discriminant of SOCKADDR_INET.
+        let family = unsafe { row.DestinationPrefix.Prefix.si_family };
+        // WHY: tunnel default routes can be on-link with no adapter gateway.
+        // Use route ownership, retaining all candidates so ambiguity fails closed.
+        family == AF_INET
+            && row.DestinationPrefix.PrefixLength == 0
+            && row.ValidLifetime != 0
+            && row.Loopback == 0
+            && row.InterfaceIndex != 0
+    }) {
+        // SAFETY: these rows come from the AF_INET table. A zero family also
+        // represents an on-link tunnel, which has no next-hop address.
+        let gateway = unsafe {
+            if row.NextHop.si_family == AF_INET {
+                Ipv4Addr::from(row.NextHop.Ipv4.sin_addr.S_un.S_addr.to_ne_bytes())
+            } else {
+                Ipv4Addr::UNSPECIFIED
+            }
+        };
+        routes
+            .entry(row.InterfaceIndex)
+            .or_default()
+            .insert(gateway);
+    }
+    routes
 }
 
 #[cfg(test)]

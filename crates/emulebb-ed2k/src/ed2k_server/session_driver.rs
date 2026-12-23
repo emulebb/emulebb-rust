@@ -9,7 +9,7 @@ use tokio::{
 use tracing::{debug, info, warn};
 
 use super::server_entry::TcpServerCandidates;
-use super::session::{OfferFilesWaitReason, ServerSessionTarget};
+use super::session::{OfferFilesWaitReason, ProbeSearchState, ServerSessionTarget};
 use super::types::{ServerSessionContext, ServerUdpPacket};
 use super::udp_runtime::{
     bind_server_udp_socket, read_server_udp_packet_with_key, send_server_udp_crypt_status_request,
@@ -33,6 +33,9 @@ use super::{
 /// Check UDP status eligibility independently of the operator's idle TCP timeout.
 pub(super) const SERVER_UDP_STATUS_TICK: std::time::Duration = std::time::Duration::from_secs(60);
 const SERVER_CRYPT_PING_FALLBACK_DELAY: std::time::Duration = std::time::Duration::from_secs(20);
+// Only a competing keyword request starts this grace period. Expiry retires
+// the stream, never assumes that a delayed page is safe to attribute.
+const KEYWORD_REPLY_DRAIN: std::time::Duration = std::time::Duration::from_secs(1);
 const PENDING_LOGIN_SHUTDOWN_POLL_INTERVAL: std::time::Duration =
     std::time::Duration::from_millis(50);
 
@@ -389,6 +392,10 @@ pub(super) async fn run_one_server_session(
         .map(|interval| TokioInstant::now() + interval);
     let mut queued_background_search = None;
     let mut pending_background_search = None;
+    // WHY: OP_SEARCHRESULT carries no search ID, including after a More request.
+    // Relinquishing the local caller does not relinquish the outstanding page.
+    let mut abandoned_page = false;
+    let mut drain_deadline = None;
     let mut status_probe: Option<ServerStatusProbe> = None;
     // Anchor the timer once so a stream of TCP packets and background
     // commands cannot postpone status indefinitely.
@@ -533,6 +540,31 @@ pub(super) async fn run_one_server_session(
                     "cancelled queued ED2K background keyword search"
                 );
                 queued_background_search.take();
+                drain_deadline = None;
+            }
+            _ = async {
+                if let Some(deadline) = drain_deadline {
+                    tokio::time::sleep_until(deadline).await;
+                }
+            }, if drain_deadline.is_some() => {
+                if queued_background_search.as_ref()
+                    .and_then(BackgroundServerSearchRequest::keyword_cancel)
+                    .is_some_and(|cancel| cancel.is_cancelled())
+                {
+                    queued_background_search.take();
+                    drain_deadline = None;
+                    continue;
+                }
+                // The core requeues interrupted requests on a fresh session.
+                // No wait or reconnect is needed if there is no competing query.
+                clear_server_connection_state(&context.state).await;
+                fail_background_search_request(
+                    &mut queued_background_search,
+                    &BackgroundSearchFailure::interrupted(
+                        "ED2K server still owes a page from an earlier search",
+                    ),
+                );
+                return Ok(ServerSessionExit::ContinueOrder);
             }
             _ = async {
                 if let Some(deadline) = offer_files_wakeup {
@@ -573,11 +605,26 @@ pub(super) async fn run_one_server_session(
                 }
             }
             request = async {
-                search_inbox.lock().await.receiver.recv().await
+                search_inbox.lock().await.recv(
+                    queued_background_search.is_none() && pending_background_search.is_none()
+                ).await
             }, if context.activation.is_active()
-                && queued_background_search.is_none()
-                && pending_background_search.is_none() => {
+                && (session.login_accepted || queued_background_search.is_none()) => {
                 if let Some(request) = request {
+                    if let Some(cancel) = request.keyword_cancel() {
+                        if cancel.is_cancelled() {
+                            continue;
+                        }
+                        if matches!(session.probe_search_state, ProbeSearchState::Active { .. }) {
+                            session.probe_search_state = ProbeSearchState::Completed;
+                            abandoned_page = true;
+                        }
+                        if abandoned_page {
+                            queued_background_search = Some(request);
+                            drain_deadline = Some(TokioInstant::now() + KEYWORD_REPLY_DRAIN);
+                            continue;
+                        }
+                    }
                     if session.login_accepted {
                         match start_background_server_search(
                             &mut session,
@@ -592,7 +639,9 @@ pub(super) async fn run_one_server_session(
                         )
                         .await
                         {
-                            Ok(pending) => pending_background_search = pending,
+                            Ok(Some(pending)) => pending_background_search = Some(pending),
+                            // A callback has no pending search of its own.
+                            Ok(None) => {}
                             Err(error) => warn!("failed to start ED2K background server search on {}: {error}", server.base_endpoint()),
                         }
                     } else {
@@ -648,6 +697,7 @@ pub(super) async fn run_one_server_session(
                     "cancelled pending ED2K background keyword search"
                 );
                 pending_background_search.take();
+                abandoned_page = true;
                 session.set_phase(
                     ServerSessionPhase::Completed,
                     "cancelled background keyword search",
@@ -667,6 +717,7 @@ pub(super) async fn run_one_server_session(
             }, if pending_background_search.is_some() => {
                 let timeout_error = match pending_background_search.as_ref() {
                     Some(PendingBackgroundServerSearch::Keyword { .. }) => {
+                        abandoned_page = true;
                         "ED2K background session search timed out waiting for OP_SEARCHRESULT"
                     }
                     Some(
@@ -714,6 +765,13 @@ pub(super) async fn run_one_server_session(
                         "{closed_error}"
                     );
                 };
+                if abandoned_page && packet.opcode == OP_SEARCHRESULT {
+                    if decode_search_result_page(&packet.payload).is_err() {
+                        continue;
+                    }
+                    abandoned_page = false;
+                    drain_deadline = None;
+                }
                 if let Some(pending) = pending_background_search.take() {
                     match (packet.opcode, pending) {
                         (OP_SEARCHRESULT, PendingBackgroundServerSearch::Keyword {
@@ -745,6 +803,11 @@ pub(super) async fn run_one_server_session(
                                     continue;
                                 }
                             };
+                            // A ready packet and cancellation can win the same
+                            // select. Consume this page without asking for another.
+                            if cancel.is_cancelled() || response.is_closed() {
+                                continue;
+                            }
                             log_search_result_page(session.endpoint, &page.files);
                             super::background::emit_keyword_observations(
                                 result_sink.as_ref(), server.base_endpoint(), &page.files,
@@ -752,7 +815,7 @@ pub(super) async fn run_one_server_session(
                             page_count += 1;
                             let request_more = page.should_request_more(page_count);
                             results.extend(page.files);
-                            if request_more {
+                            if request_more && !cancel.is_cancelled() && !response.is_closed() {
                                 session.set_phase(
                                     ServerSessionPhase::AwaitingMore,
                                     format!(
@@ -1014,10 +1077,11 @@ pub(super) async fn run_one_server_session(
                     packet,
                     context,
                     reachability_writer,
-                    queued_background_search.is_none() && pending_background_search.is_none(),
+                    !abandoned_page && queued_background_search.is_none() && pending_background_search.is_none(),
                 )
                 .await?;
                 if session.login_accepted
+                    && drain_deadline.is_none()
                     && pending_background_search.is_none()
                     && let Some(request) = queued_background_search.take()
                 {

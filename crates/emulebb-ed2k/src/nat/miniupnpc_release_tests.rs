@@ -14,6 +14,27 @@ const REPLACED_PORT: u16 = 41001;
 const MARKER: &str = "emulebb-fixture-owner";
 
 #[test]
+fn lost_route_does_not_reopen_a_reused_gateway_address() {
+    let socket = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let origin = format!("http://{}", socket.local_addr().unwrap());
+    drop(socket);
+    let owner = OwnedGateway {
+        identity: GatewayIdentity {
+            root_description_url: format!("{origin}/root.xml"),
+            control_url: format!("{origin}/control"),
+            service_type: SERVICE.into(),
+        },
+        receipts: vec![MappingReceipt {
+            protocol: TransportProtocol::Tcp,
+            external_port: OWNED_PORT,
+            internal_addr: "192.0.2.10:4662".parse().unwrap(),
+        }],
+    };
+    // No server runs here. A lookup of the old gateway would fail.
+    release_gateway(owner, MARKER, &true.into()).unwrap();
+}
+
+#[test]
 fn native_upnp_release_deletes_only_a_current_owned_grant() {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     listener.set_nonblocking(true).unwrap();
@@ -52,6 +73,7 @@ fn native_upnp_release_deletes_only_a_current_owned_grant() {
                 .collect(),
         },
         MARKER,
+        &false.into(),
     );
     drop(stop);
     let requests = server.join().unwrap();

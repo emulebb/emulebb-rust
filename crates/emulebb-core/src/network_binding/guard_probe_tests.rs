@@ -154,3 +154,74 @@ async fn vpn_guard_inactive_cidr_gate_skips_providers() {
             .await;
     }
 }
+
+#[tokio::test]
+async fn disallowed_live_exit_revokes_both_transports_before_the_next_inventory_tick() {
+    let root = crate::unique_runtime_dir("vpn-exit-change");
+    let mut network =
+        crate::tests::test_network_config_with_store(&root, Default::default(), Default::default());
+    network.bind_ip = Ipv4Addr::LOCALHOST;
+    network.kad_bind_addr = "127.0.0.1:0".parse().unwrap();
+    network.listen_port = 0;
+    network.p2p_bind_ip = Some(Ipv4Addr::LOCALHOST);
+    network.vpn_guard = VpnGuardConfig {
+        mode: VpnMode::Block,
+        allowed_public_ip_cidrs: vec!["8.8.8.0/24".parse().unwrap()],
+    };
+    network.vpn_interface_bound_runtime = Some(Arc::new(AtomicBool::new(true)));
+    network.nat_config.enabled = false;
+    network.ed2k.enable_udp_reask = false;
+    network.ed2k.server_endpoints = vec!["127.0.0.1:1".into()];
+    let core = EmulebbCore::new_with_network(
+        "test",
+        FileIndex::in_memory().unwrap(),
+        &root,
+        Some(network),
+    )
+    .unwrap();
+
+    for via_server in [true, false] {
+        assert!(core.vpn_guard_status().startup_blocked);
+        let ticket = core.begin_vpn_guard_probe().unwrap();
+        core.finish_vpn_guard_probe(ticket, verified());
+        core.connect_ed2k().await.unwrap();
+        core.disconnect_ed2k_server().await.unwrap();
+        let (_, permit) = core.standalone_p2p_egress("test").unwrap();
+        let stale_probe = core.begin_vpn_guard_probe().unwrap();
+        let runtime = core.ed2k_runtime.lock().await;
+        let active = runtime.as_ref().unwrap();
+        let writer = active.reachability.lock().writer();
+        let mut session = writer.begin_server_session().unwrap();
+        session.activate();
+        let server = session.writer();
+        let allowed = Ipv4Addr::new(8, 8, 8, 8);
+        let blocked = Ipv4Addr::new(1, 1, 1, 1);
+        server.set_server_public_ip(allowed);
+        writer.set_fallback_public_ip(Ipv4Addr::new(8, 8, 8, 9));
+        assert!(!permit.is_cancelled());
+        assert!(active.dht.bind_addr().is_ok());
+        if via_server {
+            server.set_server_public_ip(blocked);
+        } else {
+            // The allowed TCP address masks UDP in the advertised snapshot.
+            writer.set_fallback_public_ip(blocked);
+        }
+        assert!(permit.is_cancelled());
+        assert!(active.dht.bind_addr().is_err());
+        assert!(active.listener_task.as_ref().unwrap().0.is_cancelled());
+        assert!(core.ed2k_reachability.get().is_none());
+        assert!(!core.p2p_search_dispatch_ready());
+        assert!(poll!(Box::pin(core.wait_for_vpn_probe_binding())).is_pending());
+        drop(runtime);
+        core.disconnect_ed2k().await.unwrap();
+        core.finish_vpn_guard_probe(stale_probe, verified());
+        assert!(core.vpn_guard_status().startup_blocked);
+        let mut only_udp = verified();
+        only_udp.http = Default::default();
+        let ticket = core.begin_vpn_guard_probe().unwrap();
+        core.finish_vpn_guard_probe(ticket, only_udp);
+        assert!(core.vpn_guard_status().startup_blocked);
+        assert!(core.standalone_p2p_egress("test").is_err());
+    }
+    core.drain_persistence().await.unwrap();
+}

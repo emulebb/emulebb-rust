@@ -809,12 +809,15 @@ async fn status_reports_live_dht_runtime_kad_contacts() {
         server.connected = true;
         server.endpoint = Some("127.0.0.1:4661".parse().unwrap());
     }
+    assert_eq!(core.ed2k_reachability.advertised_udp_port(4672), 51000);
+    assert!(core.ed2k_reachability.udp_port_is_peer_confirmed());
     let ed2k = core.disconnect_ed2k_server().await.unwrap();
     assert!(!ed2k.running);
     assert_eq!(core.ed2k_reachability.get(), Some(fallback_ip));
     assert_eq!(core.ed2k_reachability.advertised_tcp_port(4662), 45000);
-    assert_eq!(core.ed2k_reachability.advertised_udp_port(4672), 51000);
-    assert!(core.ed2k_reachability.udp_port_is_peer_confirmed());
+    // Only the gateway grant survives a transition to a different public IP.
+    assert_eq!(core.ed2k_reachability.advertised_udp_port(4672), 46000);
+    assert!(!core.ed2k_reachability.udp_port_is_peer_confirmed());
     let status = core.status().await;
     assert!(status.kad.running);
     assert!(
@@ -1612,6 +1615,120 @@ async fn automatic_startup_retry_keeps_an_operator_runtime() {
         .unwrap_err();
     assert_eq!(error.to_string(), "P2P startup cancelled");
     assert!(core.ed2k_runtime.lock().await.is_none());
+    core.drain_persistence().await.unwrap();
+}
+
+#[tokio::test]
+async fn automatic_route_replacement_retires_io_and_keeps_operator_intent() {
+    use emulebb_ed2k::networking::{EgressBinding, EgressRoute};
+    let root = unique_runtime_dir("direct-route-recovery");
+    let mut network = test_network_config_with_store(
+        &root,
+        KadLocalStoreConfig::default(),
+        SnoopQueueConfig::default(),
+    );
+    network.egress_route = EgressRoute::DirectSystemRoute;
+    network.bind_ip = Ipv4Addr::LOCALHOST;
+    network.p2p_bind_ip = None;
+    network.kad_bind_addr = "127.0.0.1:0".parse().unwrap();
+    network.listen_port = 0;
+    network.nat_config.enabled = false;
+    network.ed2k.enable_udp_reask = false;
+    network.ed2k.server_endpoints = vec!["127.0.0.1:1".into()];
+    let index = test_index_with_settings(
+        FileIndex::in_memory().unwrap(),
+        serde_json::json!({"network": {"kadEnabled": true}}),
+    );
+    let core = EmulebbCore::new_with_network("test", index, &root, Some(network)).unwrap();
+    let instance = Arc::clone(&core.instance_id);
+    let (stop, shutdown) = tokio::sync::watch::channel(false);
+    let monitor = tokio::spawn({
+        let core = core.clone();
+        async move { core.run_p2p_revocations_until_shutdown(shutdown).await }
+    });
+    core.auto_connect_ed2k(core.initial_p2p_generation())
+        .await
+        .unwrap();
+    core.disconnect_ed2k_server().await.unwrap();
+    let route = || {
+        Some(EgressBinding::new(
+            Ipv4Addr::LOCALHOST,
+            EgressRoute::DirectSystemRoute,
+        ))
+    };
+    for cycle in 0..100 {
+        let (old, permit) = core.standalone_p2p_egress("test").unwrap();
+        let runtime = core.ed2k_runtime.lock().await;
+        let active = runtime.as_ref().unwrap();
+        let writer = active.reachability.lock().writer();
+        let nat = Arc::clone(&active.nat);
+        let dht = active.dht.clone();
+        if cycle == 0 {
+            // WAN changes behind the same router must not replace the listener.
+            let socket = dht.bind_addr().unwrap();
+            let mut session = writer.begin_server_session().unwrap();
+            session.activate();
+            let server = session.writer();
+            for ip in [Ipv4Addr::new(192, 0, 2, 20), Ipv4Addr::new(192, 0, 2, 21)] {
+                server.set_server_public_ip(ip);
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    while dht.public_ip_for_udp_keys() != Some(ip) {
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .unwrap();
+                let mut firewall = active.kad_firewall.lock().await;
+                assert!(!firewall.udp_verified);
+                assert!(!core.ed2k_reachability.udp_port_is_peer_confirmed());
+                assert_eq!(dht.bind_addr().unwrap(), socket);
+                assert!(!permit.is_cancelled());
+                firewall.udp_verified = true;
+                writer.set_peer_confirmed_udp_port(53000);
+            }
+        }
+        core.publish_p2p_binding(route(), None, false);
+        assert!(!permit.is_cancelled());
+        if cycle % 2 == 0 {
+            core.publish_p2p_binding(None, None, false);
+            assert!(core.admitted_ed2k_network().is_none());
+            core.publish_p2p_binding(route(), None, false);
+        } else {
+            core.publish_observed_p2p_binding(route(), None, false, true);
+        }
+        assert!(permit.is_cancelled());
+        assert!(dht.bind_addr().is_err());
+        assert!(active.listener_task.as_ref().unwrap().0.is_cancelled());
+        drop(runtime);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Some(next) = core.ed2k_runtime.lock().await.as_ref()
+                    && !Arc::ptr_eq(&next.nat, &nat)
+                {
+                    assert!(!next.server_control.is_enabled());
+                    assert!(next.dht.is_running());
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("replacement peer runtime");
+        assert_eq!(
+            Arc::strong_count(&nat),
+            1,
+            "leaked NAT owner after cycle {cycle}"
+        );
+        assert!(!Arc::ptr_eq(&old, &core.admitted_ed2k_network().unwrap()));
+        assert_eq!(
+            writer.set_fallback_public_ip(Ipv4Addr::new(192, 0, 2, 10)),
+            emulebb_ed2k::reachability::ReachabilityUpdate::RejectedStale
+        );
+        assert!(Arc::ptr_eq(&core.instance_id, &instance));
+    }
+    stop.send_replace(true);
+    monitor.await.unwrap();
+    core.disconnect_ed2k().await.unwrap();
     core.drain_persistence().await.unwrap();
 }
 

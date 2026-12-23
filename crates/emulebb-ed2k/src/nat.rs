@@ -23,6 +23,10 @@ use crate::reachability::{NatPortGrant, RuntimeReachabilityWriter};
 mod miniupnpc;
 #[path = "nat/pcpnatpmp.rs"]
 mod pcpnatpmp;
+mod retry;
+
+pub use retry::NatRetryHistory;
+use retry::reconcile_once;
 
 pub use miniupnpc::MiniupnpcPortMappingProvider;
 pub use pcpnatpmp::PcpNatPmpPortMappingProvider;
@@ -210,6 +214,8 @@ mod types {
         pub external_ip_override: Option<String>,
         pub gateway: Option<SelectedGateway>,
         pub mappings: Vec<MappedEndpoint>,
+        /// Explicitly denied optional grants for the current attempt. Manager-local.
+        pub refused_mappings: Vec<MappingSpec>,
         pub observed_external_addresses: Vec<String>,
         pub last_refresh_unix_secs: Option<u64>,
         pub last_error: Option<String>,
@@ -328,6 +334,10 @@ pub trait PortMappingProvider: Send + Sync + 'static {
         status: Arc<RwLock<NatStatus>>,
     ) -> Result<()>;
 
+    /// Synchronously forbid further operations on a route which ceased to be safe.
+    /// Providers with native operations must also check this during cleanup.
+    fn request_route_loss(&self) {}
+
     /// Releases grants owned by this provider instance.
     async fn release(&self, config: &NatConfig) -> Result<()>;
 }
@@ -401,6 +411,7 @@ pub fn built_in_port_mapping_providers() -> Vec<Arc<dyn PortMappingProvider>> {
 
 /// Builder for one NAT manager instance.
 pub struct NatManagerBuilder {
+    retry_history: NatRetryHistory,
     config: NatConfig,
     mappings: Vec<MappingSpec>,
     providers: Vec<Arc<dyn PortMappingProvider>>,
@@ -414,6 +425,7 @@ impl NatManagerBuilder {
         Self {
             config,
             mappings: Vec::new(),
+            retry_history: NatRetryHistory::default(),
             providers: Vec::new(),
             reachability: Arc::new(NoopReachabilityStrategy),
         }
@@ -447,10 +459,19 @@ impl NatManagerBuilder {
         self
     }
 
+    /// Share failure history across manager replacements on this same route.
+    #[must_use]
+    pub fn with_retry_history(mut self, history: NatRetryHistory) -> Self {
+        self.retry_history = history;
+        self
+    }
+
     /// Builds the NAT manager.
     #[must_use]
     pub fn build(self) -> NatManager {
         NatManager {
+            retry_history: self.retry_history,
+            route_lost: CancellationToken::new(),
             config: self.config,
             mappings: self.mappings,
             providers: self.providers,
@@ -464,6 +485,8 @@ impl NatManagerBuilder {
 
 /// Runtime NAT manager shared by the ED2K server session loop.
 pub struct NatManager {
+    retry_history: NatRetryHistory,
+    route_lost: CancellationToken,
     config: NatConfig,
     mappings: Vec<MappingSpec>,
     providers: Vec<Arc<dyn PortMappingProvider>>,
@@ -517,6 +540,8 @@ impl NatManager {
             self.write_config_status().await;
             let (refresh, requests) = mpsc::channel(1);
             let state = ManagerLoopState {
+                retry_history: self.retry_history.clone(),
+                route_lost: self.route_lost.clone(),
                 config: self.config.clone(),
                 mappings: self.mappings.clone(),
                 providers: self.providers.clone(),
@@ -524,7 +549,12 @@ impl NatManager {
                 reachability: Arc::clone(&self.reachability),
                 shutdown: self.shutdown.clone(),
             };
-            let handle = tokio::spawn(run_manager_loop(state, response_tx, requests));
+            let handle = tokio::spawn(run_manager_loop(
+                state,
+                response_tx,
+                requests,
+                !initial_only,
+            ));
             *task = Some(ManagerTask { handle, refresh });
             drop(task);
         }
@@ -532,6 +562,16 @@ impl NatManager {
             .await
             .map_err(|_| anyhow!("NAT manager stopped before reconciliation completed"))?
             .map_err(anyhow::Error::msg)
+    }
+
+    /// Retire the gateway without sending deletes via a replacement route.
+    /// The caller must still drain the owner with `stop` before port reuse.
+    pub fn request_route_loss(&self) {
+        self.route_lost.cancel();
+        for provider in &self.providers {
+            provider.request_route_loss();
+        }
+        self.request_stop();
     }
 
     /// Requests retirement without waiting for an outstanding gateway call.
@@ -596,6 +636,8 @@ struct ManagerTask {
 }
 
 struct ManagerLoopState {
+    retry_history: NatRetryHistory,
+    route_lost: CancellationToken,
     config: NatConfig,
     mappings: Vec<MappingSpec>,
     providers: Vec<Arc<dyn PortMappingProvider>>,
@@ -608,8 +650,11 @@ async fn run_manager_loop(
     state: ManagerLoopState,
     initial_tx: ReconcileReply,
     mut requests: mpsc::Receiver<ReconcileReply>,
+    mut manual: bool,
 ) -> Result<()> {
     let ManagerLoopState {
+        retry_history,
+        route_lost,
         config,
         mappings,
         providers,
@@ -617,23 +662,16 @@ async fn run_manager_loop(
         reachability,
         shutdown,
     } = state;
-    let refresh_period = Duration::from_secs(
-        config
-            .lease_duration_secs
-            .saturating_sub(u32::try_from(config.renew_margin_secs).unwrap_or(u32::MAX))
-            .max(30)
-            .into(),
-    );
-
-    // Failure backoff: on a point-to-point VPN with no IGD every reconcile fails;
-    // a flat 30s retry would warn-spam for the whole session. Start at 30s, double
-    // up to a 5-minute cap, and reset on the first success. Only the first failure
-    // logs at warn (so it is visible once); subsequent failures drop to debug.
-    const BACKOFF_INITIAL: Duration = Duration::from_secs(30);
-    const BACKOFF_MAX: Duration = Duration::from_secs(300);
-    let mut failure_backoff = BACKOFF_INITIAL;
     let mut consecutive_failures: u32 = 0;
     let mut response = Some(initial_tx);
+    // A timed-out disconnect may still be finishing native work. Keep the
+    // route's single owner through release so a late delete cannot undo the
+    // next manager's grant. A replacement route has its own history.
+    let mut history = tokio::select! {
+        biased;
+        () = shutdown.cancelled() => return Ok(()),
+        history = retry_history.0.lock() => history,
+    };
 
     while !shutdown.is_cancelled() {
         info!(
@@ -644,16 +682,18 @@ async fn run_manager_loop(
             backend_order_display(&config.backend_order),
             requested_mappings_display(&mappings)
         );
-        let result = reconcile_once(
+        let (result, next_attempt) = reconcile_once(
             &config,
             &mappings,
             &providers,
             Arc::clone(&status),
             &shutdown,
+            &mut history,
+            manual,
         )
         .await;
         let reply = result.as_ref().map(|_| ()).map_err(ToString::to_string);
-        let retry_delay = match result {
+        match result {
             Ok(()) => {
                 let snapshot = status.read().await.clone();
                 info!(
@@ -663,17 +703,10 @@ async fn run_manager_loop(
                     observed_external_ip_display(&snapshot.observed_external_addresses),
                     mapped_endpoints_display(&snapshot.mappings)
                 );
-                let now = Instant::now();
-                let delay =
-                    next_mapping_refresh(&config, &mappings, &snapshot, refresh_period, now);
-                let mut current = snapshot;
-                current
-                    .mappings
-                    .retain(|mapping| mapping.is_current_at(now));
-                reachability.on_nat_status_changed(current).await;
-                failure_backoff = BACKOFF_INITIAL;
+                if !shutdown.is_cancelled() {
+                    reachability.on_nat_status_changed(snapshot).await;
+                }
                 consecutive_failures = 0;
-                delay
             }
             Err(error) => {
                 consecutive_failures = consecutive_failures.saturating_add(1);
@@ -681,9 +714,8 @@ async fn run_manager_loop(
                     warn!("nat mapping reconcile failed: {error:#}");
                 } else {
                     debug!(
-                        "nat mapping reconcile failed ({consecutive_failures} consecutive), \
-                         next retry in {}s: {error:#}",
-                        failure_backoff.as_secs()
+                        ?next_attempt,
+                        "nat mapping reconcile failed ({consecutive_failures} consecutive): {error:#}"
                     );
                 }
                 let now = SystemTime::now()
@@ -700,12 +732,22 @@ async fn run_manager_loop(
                 guard.external_ip_override = config.external_ip_override.clone();
                 guard.last_error = Some(error.to_string());
                 guard.last_refresh_unix_secs = Some(now);
+                // A permanent grant has no deadline to retire it after its
+                // gateway stops confirming it. Keep timed grants only until expiry.
+                let observed = Instant::now();
+                let before = guard.mappings.len();
+                guard.mappings.retain(|mapping| {
+                    mapping.lease.valid_until().is_some() && mapping.is_current_at(observed)
+                });
+                let changed = (guard.mappings.len() != before).then(|| guard.clone());
                 drop(guard);
-                let delay = failure_backoff;
-                failure_backoff = failure_backoff.saturating_mul(2).min(BACKOFF_MAX);
-                delay
+                if let Some(current) = changed
+                    && !shutdown.is_cancelled()
+                {
+                    reachability.on_nat_status_changed(current).await;
+                }
             }
-        };
+        }
         if let Some(sender) = response.take() {
             let _ = sender.send(reply);
         }
@@ -716,12 +758,23 @@ async fn run_manager_loop(
                 Some(request) => Some(request),
                 None => break,
             },
-            () = tokio::time::sleep(retry_delay) => None,
+            () = async {
+                if let Some(deadline) = next_attempt {
+                    tokio::time::sleep_until(deadline).await;
+                } else {
+                    // All backends explicitly refused. Remain asleep until a command or stop.
+                    std::future::pending::<()>().await;
+                }
+            } => None,
         };
+        manual = response.is_some();
     }
 
     let mut cleanup = Ok(());
     for backend in &config.backend_order {
+        if route_lost.is_cancelled() {
+            break;
+        }
         if let Some(provider) = providers
             .iter()
             .find(|provider| provider.backend() == *backend)
@@ -733,103 +786,6 @@ async fn run_manager_loop(
     }
     status.write().await.mappings.clear();
     cleanup
-}
-
-const PREFERRED_MAPPING_RETRY: Duration = Duration::from_secs(30);
-const MIN_MAPPING_REFRESH_DELAY: Duration = Duration::from_millis(250);
-
-fn next_mapping_refresh(
-    config: &NatConfig,
-    specs: &[MappingSpec],
-    status: &NatStatus,
-    refresh_period: Duration,
-    now: Instant,
-) -> Duration {
-    let renew_margin = Duration::from_secs(config.renew_margin_secs);
-    let mut delay = refresh_period;
-    for mapping in &status.mappings {
-        let Some(deadline) = mapping.lease.valid_until() else {
-            continue;
-        };
-        let remaining = deadline.saturating_duration_since(now);
-        // A short grant can be smaller than the configured margin.
-        let margin = renew_margin.min(remaining / 2);
-        delay = delay.min(remaining.saturating_sub(margin));
-    }
-    if specs
-        .iter()
-        .filter(|spec| spec.exposure == MappingExposure::Preferred)
-        .any(|spec| !has_current_mapping(spec, status, now))
-    {
-        delay = delay.min(PREFERRED_MAPPING_RETRY);
-    }
-    delay.max(MIN_MAPPING_REFRESH_DELAY)
-}
-
-fn has_current_mapping(spec: &MappingSpec, status: &NatStatus, now: Instant) -> bool {
-    status.mappings.iter().any(|mapping| {
-        mapping.name == spec.name
-            && mapping.local_addr == spec.local_addr
-            && mapping.protocol == spec.protocol
-            && mapping.external_addr.port() != 0
-            && mapping.is_current_at(now)
-    })
-}
-
-async fn reconcile_once(
-    config: &NatConfig,
-    mappings: &[MappingSpec],
-    providers: &[Arc<dyn PortMappingProvider>],
-    status: Arc<RwLock<NatStatus>>,
-    shutdown: &CancellationToken,
-) -> Result<()> {
-    config.validate()?;
-    let backend_order = &config.backend_order;
-    let mut backend_errors = Vec::new();
-    for backend_name in backend_order {
-        if shutdown.is_cancelled() {
-            bail!("NAT manager has stopped");
-        }
-        let Some(provider) = providers
-            .iter()
-            .find(|provider| provider.backend() == *backend_name)
-        else {
-            backend_errors.push(format!(
-                "{backend_name}: backend not available in this build"
-            ));
-            continue;
-        };
-
-        match provider
-            .reconcile(config, mappings, Arc::clone(&status))
-            .await
-        {
-            Ok(()) => {
-                let snapshot = status.read().await;
-                let now = Instant::now();
-                if let Some(spec) = mappings
-                    .iter()
-                    .filter(|spec| spec.exposure == MappingExposure::Required)
-                    .find(|spec| !has_current_mapping(spec, &snapshot, now))
-                {
-                    backend_errors.push(format!(
-                        "{backend_name}: no current grant for required mapping {}",
-                        spec.name
-                    ));
-                } else {
-                    return Ok(());
-                }
-            }
-            Err(error) => backend_errors.push(format!("{backend_name}: {error}")),
-        }
-    }
-
-    let count = backend_order.len();
-    let noun = if count == 1 { "backend" } else { "backends" };
-    Err(anyhow!(
-        "NAT reconcile failed after {count} {noun}: {}",
-        backend_errors.join("; ")
-    ))
 }
 
 fn option_display(value: Option<&str>, fallback: &str) -> String {

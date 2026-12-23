@@ -23,7 +23,7 @@ use anyhow::{Context, Result};
 use time::OffsetDateTime;
 use tokio::{
     net::TcpListener,
-    sync::{Mutex, Notify, RwLock},
+    sync::{Mutex, RwLock, watch},
 };
 
 use emulebb_ed2k::ed2k_server::Ed2kServerState;
@@ -33,12 +33,15 @@ use emulebb_ed2k::{
         UdpFirewallHelperOutcome, emule_connect_options, request_udp_firewall_check,
     },
     kad_firewall::{KadFirewallState, UdpFirewallCheckSummary},
-    reachability::{ExternalReachability, RuntimeReachabilityWriter},
+    reachability::{ExternalReachability, ReachabilityUpdate, RuntimeReachabilityWriter},
 };
 use emulebb_kad_dht::{DhtNode, RpcWorkClass};
 use emulebb_kad_proto::{KadPacket, constants::K, opcode};
 
-use crate::Ed2kNetworkConfig;
+use crate::{
+    Ed2kNetworkConfig,
+    kad_firewall_schedule::{FirewallSchedule, ProbeBinding, Round},
+};
 
 /// Per-helper eD2k TCP timeout for sending `OP_FWCHECKUDPREQ`.
 const KAD_UDP_FIREWALL_CHECK_TCP_TIMEOUT_SECS: u64 = 20;
@@ -61,8 +64,8 @@ pub(crate) struct KadUdpFirewallCheckOptions {
     pub(crate) reachability: ExternalReachability,
     pub(crate) reachability_writer: RuntimeReachabilityWriter,
     pub(crate) network: Ed2kNetworkConfig,
-    /// Fired by `recheck_kad_firewall` to run a round immediately.
-    pub(crate) recheck_signal: Arc<Notify>,
+    /// Shared manual, resume and address-change requests.
+    pub(crate) recheck_signal: watch::Receiver<u64>,
     pub(crate) shutdown: Arc<AtomicBool>,
 }
 
@@ -87,51 +90,44 @@ pub(crate) async fn run_kad_udp_firewall_check_loop(options: KadUdpFirewallCheck
         shutdown,
         ..
     } = &options;
-    let interval = Duration::from_secs(network.kad_udp_firewall_check_interval_secs.max(60));
-    let mut warmed_up = false;
+    let mut schedule = FirewallSchedule::new(
+        recheck_signal.clone(),
+        KAD_UDP_FIREWALL_CHECK_WARMUP_SECS,
+        network.kad_udp_firewall_check_interval_secs,
+    );
     let mut used_testers = HashMap::new();
 
-    while !shutdown.load(Ordering::SeqCst) {
-        // First round waits a short warmup; later rounds wait the full interval
-        // or until a recheck is requested, whichever comes first.
-        let wait = if warmed_up {
-            interval
-        } else {
-            Duration::from_secs(KAD_UDP_FIREWALL_CHECK_WARMUP_SECS)
+    while let Some(binding) = schedule.next(dht, shutdown).await {
+        let current = || {
+            !shutdown.load(Ordering::SeqCst)
+                && dht.is_running()
+                && dht.udp_probe_binding() == binding
         };
-        tokio::select! {
-            () = tokio::time::sleep(wait) => {}
-            () = recheck_signal.notified() => {}
+        let outcome =
+            match run_kad_udp_firewall_check_round(&options, &mut used_testers, binding).await {
+                Ok(outcome) => outcome,
+                Err(error) => {
+                    tracing::debug!("Kad UDP firewall check round failed: {error:#}");
+                    let mut firewall = kad_firewall.lock().await;
+                    if current() {
+                        firewall.record_udp_check_inconclusive(format!(
+                            "Kad UDP firewall-check driver failed: {error:#}"
+                        ));
+                    }
+                    Round::DiscoveryFailed
+                }
+            };
+        {
+            let mut firewall = kad_firewall.lock().await;
+            if current() {
+                expire_stale_kad_udp_verification(
+                    &mut firewall,
+                    reachability_writer,
+                    OffsetDateTime::now_utc(),
+                );
+            }
         }
-        warmed_up = true;
-        if shutdown.load(Ordering::SeqCst) {
-            break;
-        }
-        expire_stale_kad_udp_verification(
-            kad_firewall,
-            reachability_writer,
-            OffsetDateTime::now_utc(),
-        )
-        .await;
-        if !dht.is_running() || !dht.is_bootstrapped() {
-            continue;
-        }
-
-        if let Err(error) = run_kad_udp_firewall_check_round(&options, &mut used_testers).await {
-            tracing::debug!("Kad UDP firewall check round failed: {error:#}");
-            kad_firewall
-                .lock()
-                .await
-                .record_udp_check_inconclusive(format!(
-                    "Kad UDP firewall-check driver failed: {error:#}"
-                ));
-        }
-        expire_stale_kad_udp_verification(
-            kad_firewall,
-            reachability_writer,
-            OffsetDateTime::now_utc(),
-        )
-        .await;
+        schedule.finish(outcome, current);
     }
 }
 
@@ -139,7 +135,8 @@ pub(crate) async fn run_kad_udp_firewall_check_loop(options: KadUdpFirewallCheck
 async fn run_kad_udp_firewall_check_round(
     options: &KadUdpFirewallCheckOptions,
     used_testers: &mut HashMap<Ipv4Addr, tokio::time::Instant>,
-) -> Result<()> {
+    binding: ProbeBinding,
+) -> Result<Round> {
     let KadUdpFirewallCheckOptions {
         dht,
         ed2k_listener,
@@ -158,23 +155,30 @@ async fn run_kad_udp_firewall_check_round(
     if internal_udp_port == 0 {
         anyhow::bail!("Kad UDP bind port is unknown; cannot run firewall check");
     }
-    let binding = dht.udp_probe_binding();
     let binding_is_current = || {
         !shutdown.load(Ordering::SeqCst) && dht.is_running() && dht.udp_probe_binding() == binding
     };
-    let external_udp_port = discover_external_udp_port(dht, kad_firewall, bind_addr.ip()).await;
+    // No traversal seed is a local readiness condition. A completed referral
+    // lookup that found nobody costs wire traffic and backs off separately.
+    if dht.closest_contacts(&dht.own_id(), 1).await.is_empty() || !binding_is_current() {
+        return Ok(Round::AwaitingContact);
+    }
+    let mut helpers = tokio::select! {
+        helpers = dht.discover_udp_firewall_helpers() => helpers.into_iter().peekable(),
+        () = wait_for_udp_check_binding_change(&binding_is_current) => return Ok(Round::AwaitingContact),
+    };
+    if helpers.peek().is_none() || !binding_is_current() {
+        return Ok(Round::DiscoveryFailed);
+    }
+    let external_udp_port =
+        discover_external_udp_port(dht, kad_firewall, bind_addr.ip(), &binding_is_current).await;
     if !binding_is_current() {
-        return Ok(());
+        return Ok(Round::AwaitingContact);
     }
     let external_udp_port = if external_udp_port == internal_udp_port {
         0
     } else {
         external_udp_port
-    };
-
-    let mut helpers = tokio::select! {
-        helpers = dht.discover_udp_firewall_helpers() => helpers.into_iter().peekable(),
-        () = wait_for_udp_check_binding_change(&binding_is_current) => return Ok(()),
     };
     let expected_ports = [internal_udp_port, external_udp_port];
 
@@ -292,10 +296,10 @@ async fn run_kad_udp_firewall_check_round(
                 tracing::debug!(
                     "Kad UDP firewall-check request to {helper_addr} failed: {error:#}"
                 );
-                kad_firewall
-                    .lock()
-                    .await
-                    .record_helper_request_failed(helper_ip, &error.to_string());
+                let mut firewall = kad_firewall.lock().await;
+                if binding_is_current() {
+                    firewall.record_helper_request_failed(helper_ip, &error.to_string());
+                }
             }
         }
     }
@@ -304,11 +308,11 @@ async fn run_kad_udp_firewall_check_round(
         let mut firewall = kad_firewall.lock().await;
         if !binding_is_current() {
             firewall.cancel_udp_check();
-            return Ok(());
+            return Ok(Round::AwaitingContact);
         }
         if !round_started {
-            firewall.record_udp_check_inconclusive("no fresh UDP firewall-check helpers available");
-            return Ok(());
+            tracing::debug!("Kad UDP firewall check pending: no fresh helpers");
+            return Ok(Round::DiscoveryFailed);
         }
         firewall.finish_udp_check(OffsetDateTime::now_utc())
     };
@@ -323,10 +327,12 @@ async fn run_kad_udp_firewall_check_round(
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
     drop(tester_reservations);
-    if binding_is_current() {
-        apply_kad_udp_firewall_check_result(kad_firewall, reachability_writer, summary).await;
+    let firewall = kad_firewall.lock().await;
+    if !binding_is_current() {
+        return Ok(Round::AwaitingContact);
     }
-    Ok(())
+    apply_kad_udp_firewall_check_result(&firewall, reachability_writer, binding.0, summary);
+    Ok(Round::Completed)
 }
 
 async fn wait_for_udp_check_binding_change(is_current: &impl Fn() -> bool) {
@@ -341,9 +347,9 @@ async fn discover_external_udp_port(
     dht: &DhtNode,
     firewall: &Mutex<KadFirewallState>,
     bind_ip: IpAddr,
+    current: &impl Fn() -> bool,
 ) -> u16 {
-    let binding = dht.udp_probe_binding();
-    let public_ip = binding.0;
+    let public_ip = dht.udp_probe_binding().0;
     let contacts = dht.closest_contacts(&dht.own_id(), K).await;
     let mut reporter_ips = HashSet::new();
     let reporters = contacts
@@ -359,11 +365,17 @@ async fn discover_external_udp_port(
             .then(|| SocketAddr::new(ip, contact.udp_port))
         })
         .take(EXTERNAL_PORT_REPORTER_LIMIT);
-    firewall
-        .lock()
-        .await
-        .begin_external_port_discovery(OffsetDateTime::now_utc());
+    {
+        let mut state = firewall.lock().await;
+        if !current() {
+            return 0;
+        }
+        state.begin_external_port_discovery(OffsetDateTime::now_utc());
+    }
     for reporter in reporters {
+        if !current() {
+            return 0;
+        }
         let response = dht
             .request_packet_with_class(
                 reporter,
@@ -374,8 +386,7 @@ async fn discover_external_udp_port(
             )
             .await;
         let mut state = firewall.lock().await;
-        if !dht.is_running() || dht.udp_probe_binding() != binding {
-            state.finish_external_port_discovery(OffsetDateTime::now_utc());
+        if !current() {
             return 0;
         }
         if let Ok(KadPacket::Pong(pong)) = response {
@@ -390,6 +401,9 @@ async fn discover_external_udp_port(
         }
     }
     let mut state = firewall.lock().await;
+    if !current() {
+        return 0;
+    }
     state.finish_external_port_discovery(OffsetDateTime::now_utc());
     state.external_udp_port_for_request()
 }
@@ -415,17 +429,21 @@ fn kad_udp_firewall_check_hello_identity(
 
 /// Apply a finalized UDP firewall-check verdict: log it and, on an open result
 /// that discovered a distinct external UDP port, pin it as peer-confirmed.
-async fn apply_kad_udp_firewall_check_result(
-    kad_firewall: &Arc<Mutex<KadFirewallState>>,
+fn apply_kad_udp_firewall_check_result(
+    kad_firewall: &KadFirewallState,
     reachability_writer: &RuntimeReachabilityWriter,
+    expected_ip: Option<Ipv4Addr>,
     summary: Option<UdpFirewallCheckSummary>,
 ) {
     match summary {
         Some(summary) if summary.open => {
-            // kad_event firewall milestone `open` (uniform-diagnostics-v2 §3.3).
-            crate::diag_kad_event::firewall(false);
             if let Some(verified_udp_port) = summary.verified_udp_port {
-                reachability_writer.set_peer_confirmed_udp_port(verified_udp_port);
+                if reachability_writer
+                    .set_peer_confirmed_udp_port_for_ip(verified_udp_port, expected_ip)
+                    == ReachabilityUpdate::RejectedStale
+                {
+                    return;
+                }
                 tracing::info!(
                     helpers_succeeded = summary.helpers_succeeded,
                     verified_udp_port,
@@ -438,16 +456,17 @@ async fn apply_kad_udp_firewall_check_result(
                     "Kad UDP firewall check: open (internal UDP port reachable)"
                 );
             }
+            crate::diag_kad_event::firewall(false);
         }
         Some(summary) => {
             // kad_event firewall milestone `firewalled` (uniform-diagnostics-v2 §3.3).
             crate::diag_kad_event::firewall(true);
             reachability_writer.clear_peer_confirmed_udp_port();
-            let error = kad_firewall.lock().await.last_error.clone();
+            let error = kad_firewall.last_error.as_deref();
             tracing::info!(
                 helpers_requested = summary.helpers_requested,
                 helpers_failed = summary.helpers_failed,
-                error = error.as_deref().unwrap_or(""),
+                error = error.unwrap_or(""),
                 "Kad UDP firewall check: firewalled"
             );
         }
@@ -459,15 +478,12 @@ async fn apply_kad_udp_firewall_check_result(
 
 /// Revoke a stale Kad UDP verdict and its peer-observed advertised port while
 /// retaining any independently refreshed UPnP mapping as a fallback.
-async fn expire_stale_kad_udp_verification(
-    kad_firewall: &Arc<Mutex<KadFirewallState>>,
+fn expire_stale_kad_udp_verification(
+    kad_firewall: &mut KadFirewallState,
     reachability_writer: &RuntimeReachabilityWriter,
     now: OffsetDateTime,
 ) -> bool {
-    let expired = kad_firewall
-        .lock()
-        .await
-        .expire_udp_verification_if_stale(now);
+    let expired = kad_firewall.expire_udp_verification_if_stale(now);
     if expired {
         reachability_writer.clear_peer_confirmed_udp_port();
         tracing::info!("Kad UDP firewall verification expired; peer-confirmed port revoked");
@@ -479,9 +495,7 @@ async fn expire_stale_kad_udp_verification(
 mod tests {
     use super::{apply_kad_udp_firewall_check_result, expire_stale_kad_udp_verification};
     use emulebb_ed2k::kad_firewall::{KadFirewallState, UdpFirewallCheckSummary};
-    use std::sync::Arc;
     use time::OffsetDateTime;
-    use tokio::sync::Mutex;
 
     fn summary(open: bool, external_udp_port: Option<u16>) -> UdpFirewallCheckSummary {
         let now = OffsetDateTime::now_utc();
@@ -499,8 +513,23 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn delayed_udp_result_cannot_pin_a_new_public_address() {
+        let authority = emulebb_ed2k::ReachabilityRuntimeAuthority::new();
+        let lease = authority.begin_runtime();
+        let writer = lease.writer();
+        writer.set_fallback_public_ip("198.51.100.2".parse().unwrap());
+        apply_kad_udp_firewall_check_result(
+            &KadFirewallState::default(),
+            &writer,
+            Some("198.51.100.1".parse().unwrap()),
+            Some(summary(true, Some(53000))),
+        );
+        assert!(!authority.reader().udp_port_is_peer_confirmed());
+    }
+
+    #[tokio::test]
     async fn open_with_discovered_port_pins_peer_confirmed_reachability() {
-        let firewall = Arc::new(Mutex::new(KadFirewallState::default()));
+        let firewall = KadFirewallState::default();
         let reachability_authority = emulebb_ed2k::ReachabilityRuntimeAuthority::new();
         let reachability = reachability_authority.reader();
         let reachability_lease = reachability_authority.begin_runtime();
@@ -514,9 +543,9 @@ mod tests {
         apply_kad_udp_firewall_check_result(
             &firewall,
             &reachability_writer,
+            None,
             Some(summary(true, Some(53000))),
-        )
-        .await;
+        );
 
         assert!(reachability.udp_port_is_peer_confirmed());
         assert_eq!(reachability.advertised_udp_port(4672), 53000);
@@ -530,7 +559,7 @@ mod tests {
 
     #[tokio::test]
     async fn open_on_internal_port_takes_precedence_over_the_nat_mapping() {
-        let firewall = Arc::new(Mutex::new(KadFirewallState::default()));
+        let firewall = KadFirewallState::default();
         let reachability_authority = emulebb_ed2k::ReachabilityRuntimeAuthority::new();
         let reachability = reachability_authority.reader();
         let reachability_lease = reachability_authority.begin_runtime();
@@ -544,9 +573,9 @@ mod tests {
         apply_kad_udp_firewall_check_result(
             &firewall,
             &reachability_writer,
+            None,
             Some(summary(true, None)),
-        )
-        .await;
+        );
 
         assert!(reachability.udp_port_is_peer_confirmed());
         assert_eq!(reachability.advertised_udp_port(4672), 4672);
@@ -554,7 +583,7 @@ mod tests {
 
     #[tokio::test]
     async fn conclusive_firewalled_verdict_revokes_peer_confirmed_port() {
-        let firewall = Arc::new(Mutex::new(KadFirewallState::default()));
+        let firewall = KadFirewallState::default();
         let reachability_authority = emulebb_ed2k::ReachabilityRuntimeAuthority::new();
         let reachability = reachability_authority.reader();
         let reachability_lease = reachability_authority.begin_runtime();
@@ -568,9 +597,9 @@ mod tests {
         apply_kad_udp_firewall_check_result(
             &firewall,
             &reachability_writer,
+            None,
             Some(summary(false, None)),
-        )
-        .await;
+        );
 
         assert!(!reachability.udp_port_is_peer_confirmed());
         assert_eq!(reachability.advertised_udp_port(4672), 45000);
@@ -586,7 +615,7 @@ mod tests {
         let _ = state.record_firewall_udp_packet(helper, 0, 4672, now);
         state.record_udp_check_inconclusive("first inconclusive check");
         state.record_udp_check_inconclusive("second inconclusive check");
-        let firewall = Arc::new(Mutex::new(state));
+        let mut firewall = state;
         let reachability_authority = emulebb_ed2k::ReachabilityRuntimeAuthority::new();
         let reachability = reachability_authority.reader();
         let reachability_lease = reachability_authority.begin_runtime();
@@ -597,10 +626,14 @@ mod tests {
         );
         reachability_writer.set_peer_confirmed_udp_port(53000);
 
-        apply_kad_udp_firewall_check_result(&firewall, &reachability_writer, None).await;
+        apply_kad_udp_firewall_check_result(&firewall, &reachability_writer, None, None);
         assert_eq!(reachability.advertised_udp_port(4672), 53000);
 
-        assert!(expire_stale_kad_udp_verification(&firewall, &reachability_writer, now).await);
+        assert!(expire_stale_kad_udp_verification(
+            &mut firewall,
+            &reachability_writer,
+            now
+        ));
         assert!(!reachability.udp_port_is_peer_confirmed());
         assert_eq!(reachability.advertised_udp_port(4672), 45000);
     }

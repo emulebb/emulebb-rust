@@ -364,6 +364,33 @@ async fn kad_bootstrap_hello_and_buddy_advertise_reachable_ports() {
     dht_task.abort();
 }
 
+async fn check_firewall_responder_retirement(
+    runtime: &KadLocalStoreRuntime,
+    request: &ReceivedKadPacket,
+) {
+    // Keep both variants at the request gate, before either can send a packet.
+    let _hold = runtime.kad_firewall.lock().await;
+    let owners = Arc::strong_count(&runtime.kad_firewall);
+    let mut links = JoinSet::new();
+    let mut modern = request.clone();
+    modern.receiver_verify_key_valid = true;
+    modern.packet = KadPacket::Firewalled2Req(emulebb_kad_proto::Firewalled2Req {
+        tcp_port: 4662,
+        user_hash: Ed2kHash::from_bytes([0x55; 16]),
+        connect_options: 0,
+    });
+    for index in 0..KAD_FIREWALL_RESPONDER_LIMIT + 2 {
+        let packet = if index % 2 == 0 { request } else { &modern };
+        handle_kad_local_store_packet(runtime, packet.clone(), &mut links)
+            .await
+            .unwrap();
+        assert_eq!(links.len(), (index + 1).min(KAD_FIREWALL_RESPONDER_LIMIT));
+    }
+    tokio::task::yield_now().await;
+    links.shutdown().await;
+    assert_eq!(Arc::strong_count(&runtime.kad_firewall), owners);
+}
+
 #[tokio::test]
 async fn legacy_kad_helper_dials_tcp_but_its_udp_ack_cannot_consume_modern_proof() {
     use emulebb_ed2k::networking::{EgressBinding, EgressRoute};
@@ -451,7 +478,9 @@ async fn legacy_kad_helper_dials_tcp_but_its_udp_ack_cannot_consume_modern_proof
     let KadPacket::FirewalledReq(probe) = &request.packet else {
         panic!("expected legacy TCP firewall request");
     };
-    spawn_kad_firewalled_response(
+    check_firewall_responder_retirement(&runtime, &request).await;
+    let mut links = JoinSet::new();
+    links.spawn(answer_kad_firewalled_request(
         legacy,
         EgressBinding::new(helper_ip, EgressRoute::DirectSystemRoute),
         runtime.reachability.clone(),
@@ -459,7 +488,7 @@ async fn legacy_kad_helper_dials_tcp_but_its_udp_ack_cannot_consume_modern_proof
         helper_tcp_port,
         request.reply_target(),
         probe.tcp_port,
-    );
+    ));
     let (mut connection, accepted_from) =
         tokio::time::timeout(Duration::from_secs(3), runtime.ed2k_listener.accept())
             .await
@@ -475,7 +504,7 @@ async fn legacy_kad_helper_dials_tcp_but_its_udp_ack_cannot_consume_modern_proof
         0,
         "the legacy connection closes without a TCP acknowledgement"
     );
-    let mut links = JoinSet::new();
+    links.join_next().await.unwrap().unwrap();
     let mut reported_at = None;
     for expect_open_ack in [false, true] {
         let received = tokio::time::timeout(Duration::from_secs(3), inbound.recv())

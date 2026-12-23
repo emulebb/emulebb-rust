@@ -21,10 +21,9 @@ use super::{
     Ed2kServerUdpStatusEvidence, OP_CALLBACKREQUEST, OP_GLOBFOUNDSOURCES, OP_GLOBSEARCHRES,
     OP_GLOBSERVSTATRES, OP_SEARCHREQUEST, OfferFilesPublishStats, ResolvedServerEntry,
     SERVER_TCP_FLAG_LARGEFILES, SearchCriteria, ServerSession, ServerSessionPhase, ServerUdpPacket,
-    decode_udp_found_source_sets, decode_udp_search_result_pages,
-    encode_search_request_with_criteria, encode_source_request, is_low_id, merge_found_sources,
-    send_due_offer_files_advertisement, source_request_opcode, supports_tcp_source_size,
-    validate_found_sources, wait_for_offer_files_settle,
+    decode_udp_found_source_sets, encode_search_request_with_criteria, encode_source_request,
+    is_low_id, merge_found_sources, send_due_offer_files_advertisement, source_request_opcode,
+    supports_tcp_source_size, validate_found_sources, wait_for_offer_files_settle,
 };
 use crate::ed2k_transfer::Ed2kSharedCatalog;
 
@@ -110,11 +109,33 @@ fn interrupted_error(message: impl Into<String>) -> anyhow::Error {
 #[derive(Clone)]
 pub struct Ed2kServerSearchHandle {
     sender: mpsc::Sender<BackgroundServerSearchRequest>,
+    callbacks: mpsc::Sender<BackgroundServerSearchRequest>,
 }
 
 /// Inbox owned by the long-lived ED2K background server task.
 pub struct Ed2kServerSearchInbox {
     pub(super) receiver: mpsc::Receiver<BackgroundServerSearchRequest>,
+    callbacks: mpsc::Receiver<BackgroundServerSearchRequest>,
+}
+
+impl Ed2kServerSearchInbox {
+    /// A callback has no search reply. Keep the same socket writer available
+    /// to it even when an entire queue of searches is waiting for one page.
+    pub(super) async fn recv(
+        &mut self,
+        allow_search: bool,
+    ) -> Option<BackgroundServerSearchRequest> {
+        tokio::select! {
+            Some(request) = self.callbacks.recv() => Some(request),
+            Some(request) = self.receiver.recv(), if allow_search => Some(request),
+            // The owner may drop both senders just before setting shutdown.
+            // Never spin on a closed inbox while awaiting that final signal.
+            else => {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                None
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -125,7 +146,7 @@ impl Ed2kServerSearchInbox {
     /// definitive send acknowledgement.
     pub(crate) async fn confirm_callback_for_test(&mut self) -> (SocketAddr, u64, u32) {
         let request = self
-            .receiver
+            .callbacks
             .recv()
             .await
             .expect("background callback command");
@@ -133,12 +154,14 @@ impl Ed2kServerSearchInbox {
             expected_server_endpoint,
             expected_session_generation,
             client_id,
+            started,
             response,
             ..
         } = request
         else {
             panic!("expected background callback command")
         };
+        started.send(()).expect("callback dispatch");
         response
             .send(Ok(oneshot::channel().1))
             .expect("callback acknowledgement");
@@ -303,6 +326,7 @@ pub(super) enum BackgroundServerSearchRequest {
         client_id: u32,
         deadline: TokioInstant,
         cancel: CancellationToken,
+        started: oneshot::Sender<()>,
         response: oneshot::Sender<BackgroundCallbackRequestResponse>,
     },
     Publish {
@@ -359,9 +383,13 @@ pub fn new_ed2k_server_search_channel(
     capacity: usize,
 ) -> (Ed2kServerSearchHandle, Ed2kServerSearchInbox) {
     let (sender, receiver) = mpsc::channel(capacity.max(1));
+    let (callbacks, incoming) = mpsc::channel(capacity.max(1));
     (
-        Ed2kServerSearchHandle { sender },
-        Ed2kServerSearchInbox { receiver },
+        Ed2kServerSearchHandle { sender, callbacks },
+        Ed2kServerSearchInbox {
+            receiver,
+            callbacks: incoming,
+        },
     )
 }
 
@@ -405,6 +433,7 @@ pub async fn search_keyword_via_background_session(
     }
 
     tokio::select! {
+        biased;
         _ = cancel.cancelled() => Ok(Ed2kBackgroundKeywordSearchOutcome::Replied(Vec::new())),
         response = receive_response => {
             // WHY: the connected session owns the on-wire deadline, starting
@@ -520,7 +549,9 @@ pub async fn request_callback_via_background_session(
     let wait_budget = deadline.saturating_duration_since(now);
     let deadline = TokioInstant::from_std(deadline);
     let (response, receive_response) = oneshot::channel();
+    let (started, mut dispatch) = oneshot::channel();
     let request = BackgroundServerSearchRequest::Callback {
+        started,
         expected_server_endpoint,
         expected_session_generation,
         client_id,
@@ -542,7 +573,7 @@ pub async fn request_callback_via_background_session(
                 ),
             });
         }
-        sent = handle.sender.send(request) => sent,
+        sent = handle.callbacks.send(request) => sent,
     };
     if sent.is_err() {
         return Ok(Ed2kBackgroundCallbackDispatchOutcome::NotSent {
@@ -550,33 +581,29 @@ pub async fn request_callback_via_background_session(
         });
     }
 
-    tokio::select! {
+    let reason = tokio::select! {
         biased;
-        response = receive_response => {
-            let response = response.context(
-                "ED2K background callback responder dropped; delivery status is unknown"
-            )?;
-            match response {
-                Ok(refusal) => Ok(Ed2kBackgroundCallbackDispatchOutcome::Sent { refusal }),
-                Err(failure) if failure.interrupted => {
-                    Ok(Ed2kBackgroundCallbackDispatchOutcome::NotSent {
-                        reason: failure.message,
-                    })
-                }
-                Err(failure) => Err(failure.into_anyhow()),
+        response = receive_response => match response {
+            Ok(Ok(refusal)) => return Ok(Ed2kBackgroundCallbackDispatchOutcome::Sent { refusal }),
+            Ok(Err(failure)) if failure.interrupted => {
+                return Ok(Ed2kBackgroundCallbackDispatchOutcome::NotSent { reason: failure.message });
             }
-        }
-        _ = cancel.cancelled() => {
-            anyhow::bail!(
-                "ED2K background callback cancelled after queueing; delivery status is unknown"
-            )
-        }
+            Ok(Err(failure)) => return Err(failure.into_anyhow()),
+            Err(_) => "ED2K background callback responder dropped".to_string(),
+        },
+        _ = cancel.cancelled() => "ED2K background callback cancelled after queueing".to_string(),
         _ = tokio::time::sleep_until(deadline) => {
-            anyhow::bail!(
-                "timed out waiting for ED2K background callback response after {wait_budget:?}; delivery status is unknown"
-            )
+            format!("timed out waiting for ED2K background callback response after {wait_budget:?}")
         }
+    };
+    // WHY: closing the one-shot prevents a later writer from starting. A send
+    // that won the race remains observable, so only a possible write spends
+    // the caller's cooldown when the final acknowledgement is unavailable.
+    dispatch.close();
+    if dispatch.try_recv().is_ok() {
+        anyhow::bail!("{reason}; delivery status is unknown");
     }
+    Ok(Ed2kBackgroundCallbackDispatchOutcome::NotSent { reason })
 }
 
 /// Requests an immediate offer-files refresh on the connected ED2K server session.
@@ -625,59 +652,10 @@ pub(super) async fn handle_background_udp_packet(
         return Ok(());
     }
     match packet.opcode {
-        OP_GLOBSEARCHRES => {
-            let Some(Keyword {
-                query,
-                deadline,
-                mut results,
-                page_count,
-                cancel,
-                result_sink,
-                response,
-            }) = pending_background_search.take()
-            else {
-                return Ok(());
-            };
-            let pages = match decode_udp_search_result_pages(&packet.payload) {
-                Ok(pages) => pages,
-                Err(error) => {
-                    // WHY: public ED2K UDP search replies are untrusted. Keep the pending
-                    // search alive so a later valid packet or the normal timeout decides it.
-                    warn!(
-                        endpoint = %server.base_endpoint(),
-                        %error,
-                        "discarding malformed ED2K background UDP keyword-search response"
-                    );
-                    *pending_background_search = Some(Keyword {
-                        query,
-                        deadline,
-                        results,
-                        cancel,
-                        result_sink,
-                        response,
-                        page_count,
-                    });
-                    return Ok(());
-                }
-            };
-            for page in pages {
-                log_search_result_page(server.base_endpoint(), &page.files);
-                emit_keyword_observations(
-                    result_sink.as_ref(),
-                    server.base_endpoint(),
-                    &page.files,
-                )
-                .await;
-                results.extend(page.files);
-            }
-            debug!(
-                endpoint = %server.base_endpoint(),
-                source = "udp",
-                result_count = results.len(),
-                "completed ED2K background UDP keyword search"
-            );
-            let _ = response.send(Ok(Ed2kBackgroundKeywordSearchOutcome::Replied(results)));
-        }
+        // WHY: this session sends keyword requests only over TCP. Global
+        // searches use their own UDP sockets. A datagram on the status socket
+        // cannot settle the pending TCP page or consume a source request.
+        OP_GLOBSEARCHRES => {}
         OP_GLOBFOUNDSOURCES => {
             let Some(pending) = pending_background_search.take() else {
                 return Ok(());
@@ -955,6 +933,9 @@ pub(super) async fn start_background_server_search(
                 anyhow::bail!("ED2K background keyword search payload was unexpectedly empty");
             }
             wait_for_offer_files_settle(session).await;
+            if cancel.is_cancelled() || response.is_closed() {
+                return Ok(None);
+            }
             session.set_phase(
                 ServerSessionPhase::SearchActive,
                 format!("dispatching background keyword search query={query:?}"),
@@ -1054,6 +1035,7 @@ pub(super) async fn start_background_server_search(
             client_id,
             deadline,
             cancel,
+            started,
             response,
         } => {
             let Some(response) = stop_callback_before_dispatch(
@@ -1093,6 +1075,17 @@ pub(super) async fn start_background_server_search(
                 let _ = response.send(Err(BackgroundSearchFailure::interrupted(format!(
                     "ED2K background callback expected server {expected_server_endpoint} generation {expected_session_generation}, but live route is {live_route:?}"
                 ))));
+                return Ok(None);
+            }
+            let Some(response) = stop_callback_before_dispatch(
+                &cancel,
+                deadline,
+                response,
+                "during session validation",
+            ) else {
+                return Ok(None);
+            };
+            if started.send(()).is_err() {
                 return Ok(None);
             }
             session.set_phase(
@@ -1212,7 +1205,7 @@ mod callback_dispatch_tests {
                 outcome,
                 Ed2kBackgroundCallbackDispatchOutcome::NotSent { .. }
             ));
-            assert!(inbox.receiver.try_recv().is_err());
+            assert!(inbox.callbacks.try_recv().is_err());
         }
     }
 
@@ -1266,8 +1259,9 @@ mod callback_dispatch_tests {
         let (handle, _inbox) = new_ed2k_server_search_channel(1);
         let (response, _receive_response) = oneshot::channel();
         handle
-            .sender
+            .callbacks
             .send(BackgroundServerSearchRequest::Callback {
+                started: oneshot::channel().0,
                 expected_server_endpoint: expected_server_endpoint(),
                 expected_session_generation: 1,
                 client_id: 0x1111,
@@ -1309,10 +1303,14 @@ mod callback_dispatch_tests {
             )
             .await
         });
-        let request = inbox.receiver.recv().await.unwrap();
-        let BackgroundServerSearchRequest::Callback { response, .. } = request else {
+        let request = inbox.callbacks.recv().await.unwrap();
+        let BackgroundServerSearchRequest::Callback {
+            response, started, ..
+        } = request
+        else {
             panic!("expected callback command")
         };
+        started.send(()).unwrap();
         response.send(Ok(oneshot::channel().1)).unwrap();
 
         assert!(matches!(
@@ -1402,7 +1400,7 @@ mod callback_dispatch_tests {
             )
             .await
         });
-        let request = inbox.receiver.recv().await.unwrap();
+        let request = inbox.callbacks.recv().await.unwrap();
         let BackgroundServerSearchRequest::Callback { response, .. } = request else {
             panic!("expected callback command")
         };
@@ -1420,7 +1418,7 @@ mod callback_dispatch_tests {
     }
 
     #[tokio::test]
-    async fn cancellation_after_queueing_has_unknown_delivery() {
+    async fn cancellation_after_write_started_preserves_unknown_delivery() {
         let (handle, mut inbox) = new_ed2k_server_search_channel(1);
         let cancel = CancellationToken::new();
         let task_cancel = cancel.clone();
@@ -1435,8 +1433,70 @@ mod callback_dispatch_tests {
             )
             .await
         });
-        let request = inbox.receiver.recv().await.unwrap();
         let BackgroundServerSearchRequest::Callback {
+            started, response, ..
+        } = inbox.callbacks.recv().await.unwrap()
+        else {
+            panic!("expected callback command")
+        };
+        started.send(()).unwrap();
+        cancel.cancel();
+        let error = task.await.unwrap().unwrap_err();
+        assert!(error.to_string().contains("delivery status is unknown"));
+        assert!(response.is_closed());
+    }
+
+    #[tokio::test]
+    async fn cancellation_before_dequeue_revokes_writer_permission() {
+        let (handle, mut inbox) = new_ed2k_server_search_channel(1);
+        let cancel = CancellationToken::new();
+        let operation = request_callback_via_background_session(
+            &handle,
+            expected_server_endpoint(),
+            1,
+            0x1234,
+            Instant::now() + Duration::from_secs(1),
+            &cancel,
+        );
+        tokio::pin!(operation);
+        tokio::select! {
+            biased;
+            _ = &mut operation => panic!("no writer has taken the command"),
+            () = std::future::ready(()) => {}
+        }
+        assert_eq!(inbox.callbacks.len(), 1);
+        cancel.cancel();
+        assert!(matches!(
+            operation.await.unwrap(),
+            Ed2kBackgroundCallbackDispatchOutcome::NotSent { .. }
+        ));
+        let BackgroundServerSearchRequest::Callback { started, .. } =
+            inbox.callbacks.try_recv().unwrap()
+        else {
+            panic!("expected callback command")
+        };
+        assert!(started.send(()).is_err());
+    }
+
+    #[tokio::test]
+    async fn cancellation_before_write_is_known_not_sent() {
+        let (handle, mut inbox) = new_ed2k_server_search_channel(1);
+        let cancel = CancellationToken::new();
+        let task_cancel = cancel.clone();
+        let task = tokio::spawn(async move {
+            request_callback_via_background_session(
+                &handle,
+                expected_server_endpoint(),
+                1,
+                0x1234,
+                Instant::now() + Duration::from_secs(1),
+                &task_cancel,
+            )
+            .await
+        });
+        let request = inbox.callbacks.recv().await.unwrap();
+        let BackgroundServerSearchRequest::Callback {
+            started,
             deadline,
             cancel: queued_cancel,
             response,
@@ -1447,8 +1507,11 @@ mod callback_dispatch_tests {
         };
         cancel.cancel();
 
-        let error = task.await.unwrap().unwrap_err();
-        assert!(error.to_string().contains("delivery status is unknown"));
+        assert!(matches!(
+            task.await.unwrap().unwrap(),
+            Ed2kBackgroundCallbackDispatchOutcome::NotSent { .. }
+        ));
+        assert!(started.send(()).is_err());
         assert!(
             stop_callback_before_dispatch(
                 &queued_cancel,
@@ -1461,7 +1524,7 @@ mod callback_dispatch_tests {
     }
 
     #[tokio::test]
-    async fn timeout_after_queueing_has_unknown_delivery() {
+    async fn timeout_before_write_is_known_not_sent() {
         let (handle, mut inbox) = new_ed2k_server_search_channel(1);
         let task = tokio::spawn(async move {
             request_callback_via_background_session(
@@ -1474,8 +1537,9 @@ mod callback_dispatch_tests {
             )
             .await
         });
-        let request = inbox.receiver.recv().await.unwrap();
+        let request = inbox.callbacks.recv().await.unwrap();
         let BackgroundServerSearchRequest::Callback {
+            started,
             deadline,
             cancel,
             response,
@@ -1485,8 +1549,11 @@ mod callback_dispatch_tests {
             panic!("expected callback command")
         };
 
-        let error = task.await.unwrap().unwrap_err();
-        assert!(error.to_string().contains("delivery status is unknown"));
+        assert!(matches!(
+            task.await.unwrap().unwrap(),
+            Ed2kBackgroundCallbackDispatchOutcome::NotSent { .. }
+        ));
+        assert!(started.send(()).is_err());
         assert!(
             stop_callback_before_dispatch(
                 &cancel,
