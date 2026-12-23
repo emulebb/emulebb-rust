@@ -105,6 +105,46 @@ async fn refresh_egress(core: &EmulebbCore) {
     }
 }
 
+async fn check_binding(
+    core: &EmulebbCore,
+    mut monitor: VpnGuardRuntimeMonitor,
+    inventory: &(impl Fn() -> anyhow::Result<RouteInventory> + Sync),
+    interval: Duration,
+) {
+    let mut ticks = tokio::time::interval(interval);
+    ticks.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    loop {
+        ticks.tick().await;
+        let result = inventory().and_then(|snapshot| {
+            let binding = monitor.selection.admit(&snapshot.interfaces)?;
+            let confirmed = binding_confirmed(
+                &binding,
+                monitor.bind_interface.as_deref(),
+                &snapshot.interfaces,
+            );
+            let path = selected_path(&binding, &snapshot);
+            Ok((binding, confirmed, path))
+        });
+        match result {
+            Ok((binding, confirmed, path)) => {
+                monitor.selection.retain_native_selection(&binding);
+                let changed = monitor.path != path;
+                monitor.path = path;
+                core.publish_observed_p2p_binding(
+                    Some(binding),
+                    monitor.nat_bind_ip.as_deref(),
+                    confirmed,
+                    changed,
+                );
+            }
+            Err(_) => {
+                monitor.path.clear();
+                core.publish_p2p_binding(None, monitor.nat_bind_ip.as_deref(), false);
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -150,45 +190,5 @@ mod tests {
         assert_ne!(selected_path(&binding, &snapshot), via_router);
         snapshot.interfaces[1] = adapter("replacement", 4, address);
         assert_ne!(selected_path(&binding, &snapshot), original);
-    }
-}
-
-async fn check_binding(
-    core: &EmulebbCore,
-    mut monitor: VpnGuardRuntimeMonitor,
-    inventory: &(impl Fn() -> anyhow::Result<RouteInventory> + Sync),
-    interval: Duration,
-) {
-    let mut ticks = tokio::time::interval(interval);
-    ticks.set_missed_tick_behavior(MissedTickBehavior::Skip);
-    loop {
-        ticks.tick().await;
-        let result = inventory().and_then(|snapshot| {
-            let binding = monitor.selection.admit(&snapshot.interfaces)?;
-            let confirmed = binding_confirmed(
-                &binding,
-                monitor.bind_interface.as_deref(),
-                &snapshot.interfaces,
-            );
-            let path = selected_path(&binding, &snapshot);
-            Ok((binding, confirmed, path))
-        });
-        match result {
-            Ok((binding, confirmed, path)) => {
-                monitor.selection.retain_native_selection(&binding);
-                let changed = monitor.path != path;
-                monitor.path = path;
-                core.publish_observed_p2p_binding(
-                    Some(binding),
-                    monitor.nat_bind_ip.as_deref(),
-                    confirmed,
-                    changed,
-                );
-            }
-            Err(_) => {
-                monitor.path.clear();
-                core.publish_p2p_binding(None, monitor.nat_bind_ip.as_deref(), false);
-            }
-        }
     }
 }
