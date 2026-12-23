@@ -413,14 +413,11 @@ fn ipv4_ranges_overlap(
 }
 
 fn valid_product_path(value: &str) -> bool {
-    if value.is_empty() || value.contains('\0') {
-        return false;
-    }
     #[cfg(windows)]
     if !is_windows_filesystem_path(std::path::Path::new(value)) {
         return false;
     }
-    true
+    !value.is_empty() && !value.contains('\0')
 }
 
 /// Check the native path syntax shared by Settings and category storage.
