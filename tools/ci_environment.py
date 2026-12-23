@@ -236,6 +236,35 @@ def report_inputs(env: dict[str, str], names=None) -> dict:
     return inputs
 
 
+def rust_cache_workspaces(workspace: str, cargo_target: str, *, paths=os.path) -> str:
+    """Map the external Cargo target through rust-cache's workspace-relative input."""
+    if not paths.isabs(workspace) or not paths.isabs(cargo_target):
+        raise ValueError("Rust CI cache requires absolute workspace and Cargo target paths")
+    # WHY: rust-cache v2.9.3 joins the target to the workspace for restore
+    # and post-job cleanup. An absolute target would be appended to the checkout.
+    if paths.normcase(paths.splitdrive(workspace)[0]) != paths.normcase(paths.splitdrive(cargo_target)[0]):
+        return ""
+    relative_target = paths.relpath(cargo_target, workspace)
+    if any(delimiter in relative_target for delimiter in ("\r", "\n", "->")):
+        raise ValueError("Rust CI cache target cannot be represented by the pinned action")
+    return f". -> {relative_target}"
+
+
+def checked_cache_mapping(env: dict[str, str]) -> str:
+    """Confirm the action, Cargo and quality gates agree before restoring build files."""
+    workspace = Path(env["GITHUB_WORKSPACE"]).resolve()
+    target = Path(env["CARGO_TARGET_DIR"]).resolve()
+    metadata = json.loads(subprocess.check_output(
+        ["cargo", "metadata", "--format-version", "1", "--locked", "--offline", "--no-deps"], env=env))
+    if workspace != Path.cwd() or Path(metadata["workspace_root"]).resolve() != workspace:
+        raise ValueError("Cargo workspace differs from the GitHub checkout")
+    if Path(metadata["target_directory"]).resolve() != target:
+        raise ValueError("Cargo metadata target differs from CARGO_TARGET_DIR")
+    mapping = rust_cache_workspaces(str(workspace), str(target))
+    print(f"Cargo dependency cache: {workspace} -> {target} ({mapping or 'different volumes, cache disabled'})")
+    return mapping
+
+
 def environment_report(env: dict[str, str], *, scope: str = "full", require_native_inputs: bool = False) -> dict:
     """Capture versions and the exact inputs behind a local or hosted result."""
     if scope not in {"full", "quality"}:
@@ -280,7 +309,14 @@ if __name__ == "__main__":
     parser.add_argument("--scope", choices=("full", "quality"), default="full")
     parser.add_argument("--require-native-inputs", action="store_true",
                         help="Admit CI fanout only for the exact hosted source and clean pinned native inputs.")
+    parser.add_argument("--rust-cache-workspaces", action="store_true",
+                        help="Emit the runner-relative rust-cache workspace mapping for GitHub Actions.")
     args = parser.parse_args()
+    if args.rust_cache_workspaces:
+        mapping = checked_cache_mapping(build_env())
+        with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as output:
+            output.write(f"workspaces={mapping}\n")
+        raise SystemExit(0)
     report = environment_report(build_env(), scope=args.scope, require_native_inputs=args.require_native_inputs)
     print(json.dumps(report, indent=2))
     if any(item["status"] != "matching" for item in report["inputs"].values()):

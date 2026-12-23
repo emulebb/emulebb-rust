@@ -71,6 +71,47 @@ class CiParityTests(unittest.TestCase):
         self.assertEqual(aggregate["env"]["BUILD_MUSL_RESULT"], "${{ needs.build-musl.result }}")
         self.assertIn('"$BUILD_MUSL_RESULT"', aggregate["run"])
 
+    def test_native_ci_cache_matches_the_external_target_and_only_trusted_producers_save(self):
+        for filename, names in (("ci.yml", ("build-linux", "build-test")),
+                                ("optional-platforms.yml", ("build-macos", "macos-shutdown"))):
+            workflow = yaml.safe_load((ROOT / ".github/workflows" / filename).read_text(encoding="utf-8"))
+            for name in names:
+                with self.subTest(job=name):
+                    steps = workflow["jobs"][name]["steps"]
+                    index, cache = next((index, step) for index, step in enumerate(steps)
+                                        if step.get("uses", "").startswith("Swatinem/rust-cache@"))
+                    mapping = steps[index - 1]
+                    build = next(step for step in steps if "CARGO_TARGET_DIR" in step.get("env", {})
+                                 and step.get("id") != "rust-cache-target" and "run" in step)
+                    self.assertLess(index, steps.index(build))
+                    self.assertNotIn("if", mapping)
+                    self.assertNotIn("continue-on-error", mapping)
+                    self.assertEqual(mapping["env"]["EMULEBB_WORKSPACE_OUTPUT_ROOT"], build["env"]["EMULEBB_WORKSPACE_OUTPUT_ROOT"])
+                    self.assertEqual(mapping["id"], "rust-cache-target")
+                    self.assertEqual(mapping["run"], "python -B tools/ci_environment.py --rust-cache-workspaces")
+                    self.assertEqual(mapping["env"]["CARGO_TARGET_DIR"], build["env"]["CARGO_TARGET_DIR"])
+                    self.assertEqual(cache["env"]["CARGO_TARGET_DIR"], build["env"]["CARGO_TARGET_DIR"])
+                    self.assertEqual(cache["if"], "steps.rust-cache-target.outputs.workspaces != ''")
+                    self.assertNotIn("if", build)
+                    inputs = cache["with"].copy()
+                    save = " ".join(inputs.pop("save-if").split())
+                    if name == "macos-shutdown":
+                        self.assertEqual(inputs.pop("shared-key"), "macos-arm64-standalone-shutdown")
+                        self.assertEqual(save, "${{ github.repository == 'emulebb/emulebb-rust' && "
+                                         "github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' }}")
+                    else:
+                        self.assertEqual(save, "${{ github.repository == 'emulebb/emulebb-rust' && "
+                                         "((github.event_name == 'push' && github.ref == 'refs/heads/main') || "
+                                         "(github.event_name == 'workflow_dispatch' && github.ref_type == 'branch' && "
+                                         "inputs.expected_source_sha == github.sha)) }}")
+                    self.assertEqual(inputs, {
+                        "workspaces": "${{ steps.rust-cache-target.outputs.workspaces }}",
+                        "prefix-key": "native-deps-v2",
+                        "env-vars": "MINIUPNP_REF PCPNATPMP_REF",
+                        "cache-bin": False,
+                        "cache-workspace-crates": False,
+                    })
+
     def test_ci_checkout_credentials_do_not_survive_into_builds(self):
         jobs = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8"))["jobs"]
         for name, job in jobs.items():

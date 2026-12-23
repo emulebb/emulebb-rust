@@ -2,8 +2,10 @@
 import json
 import hashlib
 import io
+import ntpath
 import os
 from pathlib import Path
+import posixpath
 import sys
 import subprocess
 import tempfile
@@ -19,6 +21,40 @@ import yaml
 
 
 class CiEnvironmentTests(unittest.TestCase):
+    def test_rust_cache_resolves_to_the_external_cargo_target(self):
+        for paths, workspace, target in (
+            (ntpath, r"D:\a\emulebb-rust\emulebb-rust", r"d:\a\_temp\out with spaces\target"),
+            (posixpath, "/runner/linux/work/repo/repo", "/runner/linux/work/_temp/out/target"),
+            (posixpath, "/runner/macos/work/repo/repo", "/runner/macos/work/_temp/out/target"),
+        ):
+            with self.subTest(workspace=workspace):
+                root, directory = ENV.rust_cache_workspaces(workspace, target, paths=paths).split(" -> ")
+                self.assertEqual(root, ".")
+                self.assertFalse(paths.isabs(directory))
+                resolved = paths.normcase(paths.normpath(paths.join(workspace, directory)))
+                self.assertEqual(resolved, paths.normcase(paths.normpath(target)))
+
+    def test_rust_cache_cross_volume_disables_only_the_optimization(self):
+        self.assertEqual(ENV.rust_cache_workspaces(r"D:\a\repo\repo", r"C:\temp\target", paths=ntpath), "")
+
+    def test_rust_cache_rejects_ambiguous_mapping(self):
+        for target in ("relative/target", "/runner/out/target\nnew=output", "/runner/out/target->cache"):
+            with self.subTest(target=target), self.assertRaises(ValueError):
+                ENV.rust_cache_workspaces("/runner/work/repo", target, paths=posixpath)
+
+    def test_rust_cache_checks_cargo_before_restore(self):
+        workspace = Path.cwd()
+        target = workspace.parent / "_temp/out/builds/rust/target"
+        env = {"GITHUB_WORKSPACE": str(workspace), "CARGO_TARGET_DIR": str(target)}
+        metadata = {"workspace_root": str(workspace), "target_directory": str(target)}
+        with patch.object(ENV.subprocess, "check_output", return_value=json.dumps(metadata)):
+            self.assertEqual(ENV.checked_cache_mapping(env), ENV.rust_cache_workspaces(str(workspace), str(target)))
+        for key in metadata:
+            wrong = dict(metadata, **{key: str(workspace / "target")})
+            with self.subTest(key=key), patch.object(ENV.subprocess, "check_output", return_value=json.dumps(wrong)), \
+                    self.assertRaises(ValueError):
+                ENV.checked_cache_mapping(env)
+
     def test_branch_rust_setup_installs_every_repository_declared_component(self):
         declared = ENV.tomllib.loads((ROOT / "rust-toolchain.toml").read_text())["toolchain"]["components"]
         workflow = yaml.safe_load((ROOT / ".github/workflows/branch-check.yml").read_text())
