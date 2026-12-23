@@ -89,7 +89,7 @@ async fn run_server_loop(options: Ed2kServerLoopOptions, udp_status_interval: Du
         hello_identity,
         shared_catalog,
         state,
-        search_inbox,
+        mut search_inbox,
         kad_firewall,
         shutdown,
         server_control,
@@ -101,7 +101,8 @@ async fn run_server_loop(options: Ed2kServerLoopOptions, udp_status_interval: Du
     } = options;
     let server_enabled = server_control.enabled_flag();
     let reconnect_signal = server_control.wake_signal();
-    let search_inbox = Arc::new(tokio::sync::Mutex::new(search_inbox));
+    search_inbox.retire().await;
+    let search_inbox = Arc::new(Mutex::new(search_inbox));
     let initial_plan = server_connect_plan.borrow().clone();
     let initial_config = initial_plan.config();
     let session_context_base = ServerSessionContext {
@@ -204,6 +205,9 @@ async fn run_server_loop(options: Ed2kServerLoopOptions, udp_status_interval: Du
                     && (max_attempts > 1 || session_context.smart_id.prefers_high_id())))
         {
             let config = plan.config();
+            // Only the winner draws commands. Retire the shared lanes once
+            // per cycle, after every losing attempt has stopped.
+            search_inbox.lock().await.reopen();
             let outcome = run_parallel_server_cycle(
                 selected_servers,
                 &session_context,
@@ -217,6 +221,7 @@ async fn run_server_loop(options: Ed2kServerLoopOptions, udp_status_interval: Du
                 },
             )
             .await;
+            search_inbox.lock().await.retire().await;
             match outcome {
                 ParallelServerCycleOutcome::Shutdown => break,
                 ParallelServerCycleOutcome::PlanChanged => continue,
@@ -292,6 +297,7 @@ async fn run_server_loop(options: Ed2kServerLoopOptions, udp_status_interval: Du
             match resolve_result {
                 Ok(candidates) => {
                     let server = &candidates.primary;
+                    search_inbox.lock().await.reopen();
                     let outcome = run_controlled_server_session(
                         &candidates,
                         &configured_server,
@@ -302,6 +308,7 @@ async fn run_server_loop(options: Ed2kServerLoopOptions, udp_status_interval: Du
                         &reachability_writer,
                     )
                     .await;
+                    search_inbox.lock().await.retire().await;
                     match outcome {
                         ControlledServerSessionOutcome::Finished {
                             result: Ok(ServerSessionExit::ContinueOrder),
@@ -1175,6 +1182,8 @@ fn session_end_retry_delay(
 
 #[cfg(test)]
 mod tests {
+    mod retirement;
+
     use std::sync::atomic::AtomicBool;
 
     use tokio::{

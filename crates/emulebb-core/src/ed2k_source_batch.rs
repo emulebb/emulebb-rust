@@ -64,32 +64,34 @@ impl Ed2kUdpSourceWalk {
 }
 
 impl ClaimedConnectedServerSourceBatch {
-    pub(crate) fn release_capability_skips(&self, state: &mut CoreState, skipped: &[Ed2kHash]) {
-        release_skipped_reservations(
+    /// A closed inbox and a capability skip both leave a provably unsent
+    /// target. Never refund a frame that may have reached the server.
+    pub(crate) fn release_unsent(&self, state: &mut CoreState, unsent: &[Ed2kHash]) {
+        release_unsent_reservations(
             &mut state.ed2k_server_source_last_queried,
             &self.transfers,
             self.claimed_at,
-            skipped,
+            unsent,
         );
         if !self.targets.is_empty()
             && state.ed2k_server_source_last_frame_at == Some(self.claimed_at)
             && self
                 .targets
                 .iter()
-                .all(|target| skipped.contains(&target.file_hash))
+                .all(|target| unsent.contains(&target.file_hash))
         {
             state.ed2k_server_source_last_frame_at = None;
         }
     }
 }
 
-fn release_skipped_reservations(
+fn release_unsent_reservations(
     reservations: &mut HashMap<String, Instant>,
     transfers: &HashMap<Ed2kHash, DownloadSourceTarget>,
     claimed_at: Instant,
-    skipped: &[Ed2kHash],
+    unsent: &[Ed2kHash],
 ) {
-    for hash in skipped {
+    for hash in unsent {
         if let Some(transfer) = transfers.get(hash)
             && reservations.get(&transfer.hash) == Some(&claimed_at)
         {
@@ -227,30 +229,54 @@ pub(crate) fn claim_connected_server_source_batch(
     }
 }
 
+pub(crate) struct KadSourceReservation {
+    claimed_at: Instant,
+    previous: Option<(Instant, u8)>,
+}
+
+impl KadSourceReservation {
+    pub(crate) fn release_unsent(self, state: &mut CoreState, file_hash: &str) {
+        let history = &mut state.ed2k_kad_source_last_queried;
+        if history
+            .get(file_hash)
+            .is_some_and(|(at, _)| *at == self.claimed_at)
+        {
+            // Preserve the multiplier for the last real lookup. A busy or
+            // disconnected DHT must not spend the next hour of reask time.
+            if let Some(previous) = self.previous {
+                history.insert(file_hash.to_owned(), previous);
+            } else {
+                history.remove(file_hash);
+            }
+        }
+    }
+}
+
 pub(crate) fn claim_kad_source_refresh(
     state: &mut CoreState,
     file_hash: &str,
     now: Instant,
-) -> bool {
-    if let Some((last_queried, searches)) = state.ed2k_kad_source_last_queried.get(file_hash) {
-        let multiplier = (*searches).max(1) as u32;
+) -> Option<KadSourceReservation> {
+    let previous = state.ed2k_kad_source_last_queried.get(file_hash).copied();
+    if let Some((last_queried, searches)) = previous {
+        let multiplier = u32::from(searches.max(1));
         let cooldown = ED2K_KAD_SOURCE_REASK_BASE_COOLDOWN.saturating_mul(multiplier);
-        if now.saturating_duration_since(*last_queried) < cooldown {
-            return false;
+        if now.saturating_duration_since(last_queried) < cooldown {
+            return None;
         }
     }
-    let searches = state
-        .ed2k_kad_source_last_queried
-        .get(file_hash)
-        .map_or(1, |(_, searches)| {
-            searches
-                .saturating_add(1)
-                .min(ED2K_KAD_SOURCE_REASK_MAX_MULTIPLIER)
-        });
+    let searches = previous.map_or(1, |(_, searches)| {
+        searches
+            .saturating_add(1)
+            .min(ED2K_KAD_SOURCE_REASK_MAX_MULTIPLIER)
+    });
     state
         .ed2k_kad_source_last_queried
         .insert(file_hash.to_string(), (now, searches));
-    true
+    Some(KadSourceReservation {
+        claimed_at: now,
+        previous,
+    })
 }
 
 fn was_recently_queried_on_connected_server(
@@ -460,7 +486,7 @@ mod tests {
     }
 
     #[test]
-    fn capability_skip_releases_only_the_original_file_and_frame_reservations() {
+    fn unsent_sources_release_only_the_original_file_and_frame_reservations() {
         let hash = Ed2kHash::from_bytes([0x43; 16]);
         let other_hash = Ed2kHash::from_bytes([0x44; 16]);
         let file_size = emulebb_ed2k::ed2k_transfer::ED2K_LEGACY_FILE_SIZE_MAX + 1;
@@ -470,7 +496,7 @@ mod tests {
         let mut state = core_state_with_transfers([current, other]);
         let now = Instant::now();
         let tcp = claim_connected_server_source_batch(&mut state, &target, hash, Some(0x100), now);
-        tcp.release_capability_skips(&mut state, &[hash]);
+        tcp.release_unsent(&mut state, &[hash]);
         assert!(
             !state
                 .ed2k_server_source_last_queried
@@ -485,13 +511,16 @@ mod tests {
         let later = now + ED2K_SERVER_UDP_SOURCE_BATCH_COOLDOWN;
         let tcp_later =
             claim_connected_server_source_batch(&mut state, &target, hash, Some(0x100), later);
-        tcp.release_capability_skips(&mut state, &[hash, other_hash]);
+        tcp.release_unsent(&mut state, &[hash, other_hash]);
         assert_eq!(state.ed2k_server_source_last_frame_at, Some(later));
         assert_eq!(state.ed2k_server_source_last_queried[&target.hash], later);
 
-        tcp_later.release_capability_skips(&mut state, &[hash, other_hash]);
+        tcp_later.release_unsent(&mut state, &[hash, other_hash]);
         assert_eq!(state.ed2k_server_source_last_frame_at, None);
         assert!(state.ed2k_server_source_last_queried.is_empty());
+        let retry =
+            claim_connected_server_source_batch(&mut state, &target, hash, Some(0x100), later);
+        assert_eq!(retry.targets.len(), 2);
     }
 
     #[test]
@@ -520,6 +549,24 @@ mod tests {
     }
 
     #[test]
+    fn unadmitted_kad_lookup_restores_cooldown_without_clobbering_a_later_claim() {
+        let mut state = core_state_with_transfers([]);
+        let hash = "file";
+        let now = Instant::now();
+        let hour = ED2K_KAD_SOURCE_REASK_BASE_COOLDOWN;
+        let cold = claim_kad_source_refresh(&mut state, hash, now).unwrap();
+        cold.release_unsent(&mut state, hash);
+        assert!(!state.ed2k_kad_source_last_queried.contains_key(hash));
+        let first = claim_kad_source_refresh(&mut state, hash, now).unwrap();
+        let busy = claim_kad_source_refresh(&mut state, hash, now + hour).unwrap();
+        busy.release_unsent(&mut state, hash);
+        assert_eq!(state.ed2k_kad_source_last_queried[hash], (now, 1));
+        let _new = claim_kad_source_refresh(&mut state, hash, now + hour).unwrap();
+        first.release_unsent(&mut state, hash);
+        assert_eq!(state.ed2k_kad_source_last_queried[hash], (now + hour, 2));
+    }
+
+    #[test]
     fn kad_source_refresh_uses_mfc_backoff_per_file() {
         let now = Instant::now();
         let current_hash = Ed2kHash::from_bytes([0x77; 16]);
@@ -527,36 +574,48 @@ mod tests {
         let current = transfer(current_hash, "downloading", 1024);
         let mut state = core_state_with_transfers([current]);
 
-        assert!(claim_kad_source_refresh(
-            &mut state,
-            &current_hash.to_string(),
-            now
-        ));
-        assert!(!claim_kad_source_refresh(
-            &mut state,
-            &current_hash.to_string(),
-            now + Duration::from_secs(5 * 60)
-        ));
-        assert!(claim_kad_source_refresh(
-            &mut state,
-            &other_hash.to_string(),
-            now + Duration::from_secs(5 * 60)
-        ));
-        assert!(claim_kad_source_refresh(
-            &mut state,
-            &current_hash.to_string(),
-            now + ED2K_KAD_SOURCE_REASK_BASE_COOLDOWN + Duration::from_secs(1)
-        ));
-        assert!(!claim_kad_source_refresh(
-            &mut state,
-            &current_hash.to_string(),
-            now + ED2K_KAD_SOURCE_REASK_BASE_COOLDOWN + Duration::from_secs(10 * 60)
-        ));
-        assert!(claim_kad_source_refresh(
-            &mut state,
-            &current_hash.to_string(),
-            now + ED2K_KAD_SOURCE_REASK_BASE_COOLDOWN.saturating_mul(3) + Duration::from_secs(2)
-        ));
+        assert!(claim_kad_source_refresh(&mut state, &current_hash.to_string(), now).is_some());
+        assert!(
+            claim_kad_source_refresh(
+                &mut state,
+                &current_hash.to_string(),
+                now + Duration::from_secs(5 * 60)
+            )
+            .is_none()
+        );
+        assert!(
+            claim_kad_source_refresh(
+                &mut state,
+                &other_hash.to_string(),
+                now + Duration::from_secs(5 * 60)
+            )
+            .is_some()
+        );
+        assert!(
+            claim_kad_source_refresh(
+                &mut state,
+                &current_hash.to_string(),
+                now + ED2K_KAD_SOURCE_REASK_BASE_COOLDOWN + Duration::from_secs(1)
+            )
+            .is_some()
+        );
+        assert!(
+            claim_kad_source_refresh(
+                &mut state,
+                &current_hash.to_string(),
+                now + ED2K_KAD_SOURCE_REASK_BASE_COOLDOWN + Duration::from_secs(10 * 60)
+            )
+            .is_none()
+        );
+        assert!(
+            claim_kad_source_refresh(
+                &mut state,
+                &current_hash.to_string(),
+                now + ED2K_KAD_SOURCE_REASK_BASE_COOLDOWN.saturating_mul(3)
+                    + Duration::from_secs(2)
+            )
+            .is_some()
+        );
     }
 
     fn core_state_with_transfers(transfers: impl IntoIterator<Item = Transfer>) -> CoreState {

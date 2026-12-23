@@ -159,6 +159,7 @@ async fn live_tunnel_loss_stops_new_sockets_and_recovery_repins_them() {
     assert!(core.start_kad().await.is_err());
     assert!(core.connect_ed2k().await.is_err());
     assert_eq!(core.app_info().name, "eMuleBB");
+    cancelled_source_walk_after_route_loss().await;
     assert!(egress_audit::snapshot().is_empty());
 
     let routing_id = emulebb_ed2k::detect_interfaces()
@@ -195,6 +196,43 @@ async fn live_tunnel_loss_stops_new_sockets_and_recovery_repins_them() {
         assert_eq!(record.pinned_if_index, Some(index));
     }
     egress_audit::reset();
+}
+
+/// A worker can have the old server list ready when its supervisor revokes
+/// the route. The cancelled walk must not even open the UDP socket.
+async fn cancelled_source_walk_after_route_loss() {
+    use emulebb_ed2k::ed2k_server::{
+        Ed2kUdpSourceBatchSearchOptions, Ed2kUdpSourceBatchTarget, search_source_udp_server_batches,
+    };
+    let cancelled = tokio_util::sync::CancellationToken::new();
+    cancelled.cancel();
+    let config = Ed2kRuntimeConfig {
+        server_endpoints: vec![format!("{}:4661", tunnel_ip())],
+        egress_route: emulebb_ed2k::networking::EgressRoute::StrictInterface,
+        ..Default::default()
+    };
+    let targets = [Ed2kUdpSourceBatchTarget {
+        file_hash: emulebb_kad_proto::Ed2kHash::from_bytes([0x21; 16]),
+        file_size: 1024,
+    }];
+    let results = search_source_udp_server_batches(
+        Ed2kUdpSourceBatchSearchOptions {
+            bind_ip: tunnel_ip(),
+            config: &config,
+            preferred_endpoint: None,
+            excluded_endpoint: None,
+            dead_server_endpoints: &[],
+            max_attempts: 1,
+            targets: &targets,
+            last_sent_at: None,
+            timeout: std::time::Duration::from_secs(1),
+            cancel: &cancelled,
+        },
+        |_, _| panic!("a cancelled source walk sent a packet"),
+    )
+    .await
+    .unwrap();
+    assert!(results.is_empty());
 }
 
 fn build_core(transfer_root: &Path, network: Ed2kNetworkConfig) -> EmulebbCore {

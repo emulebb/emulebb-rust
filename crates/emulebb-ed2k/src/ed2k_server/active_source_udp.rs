@@ -412,7 +412,9 @@ pub async fn search_source_udp_server_batches(
         timeout,
         cancel,
     } = options;
-    if targets.is_empty() {
+    // A route can be revoked while the caller gathers the server list.
+    // Do not open a UDP socket for a walk that is already cancelled.
+    if targets.is_empty() || cancel.is_cancelled() {
         return Ok(HashMap::new());
     }
     let mut configured_servers = configured_server_entries(config)?;

@@ -193,13 +193,30 @@ impl EmulebbCore {
         };
         // Fresh direct discoveries are persisted by the common acquisition path.
         // Read them with old hints in pages, never an all-endpoints accumulator.
+        let discovery_cancel = cancel.child_token();
+        let discovery = self.acquire_ed2k_sources(
+            network,
+            &target,
+            guard.hash(),
+            &discovery_cancel,
+            true,
+            false,
+        );
+        tokio::pin!(discovery);
         let mut discovered = tokio::select! {
             biased;
-            () = shutdown.cancelled() => return Ok(DownloadPreparation::Waiting),
-            () = cancel.cancelled() => return Ok(DownloadPreparation::Waiting),
-            result = self.acquire_ed2k_sources(network, &target, guard.hash(), target.size_bytes, true, false) =>
-                result.context("discover and retain download sources")?,
+            () = shutdown.cancelled() => {
+                // WHY: let acquisition settle its unsent reservations before
+                // retiring this worker. Dropping it here loses that evidence.
+                discovery_cancel.cancel();
+                let _ = discovery.await;
+                return Ok(DownloadPreparation::Waiting);
+            }
+            result = &mut discovery => result.context("discover and retain download sources")?,
         };
+        if cancel.is_cancelled() {
+            return Ok(DownloadPreparation::Waiting);
+        }
         discovered.retain(|source| source.low_id && source.source_server.is_none());
         if !can_prepare() {
             tracing::trace!(job_id = %guard.token().job_id, "source preparation has no construction capacity");

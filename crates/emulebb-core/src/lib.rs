@@ -1273,7 +1273,7 @@ impl EmulebbCore {
                 network,
                 &ed2k_source_batch::DownloadSourceTarget::from(&transfer),
                 file_hash,
-                transfer.size_bytes,
+                cancel,
                 should_refresh_ed2k_server_sources(0),
                 true,
             )
@@ -1804,7 +1804,7 @@ impl EmulebbCore {
                         network,
                         &ed2k_source_batch::DownloadSourceTarget::from(&transfer),
                         file_hash,
-                        transfer.size_bytes,
+                        cancel,
                         should_refresh_ed2k_server_sources(source_requery_round),
                         true,
                     )
@@ -2540,14 +2540,17 @@ impl EmulebbCore {
         network: &Ed2kNetworkConfig,
         transfer: &ed2k_source_batch::DownloadSourceTarget,
         file_hash: Ed2kHash,
-        file_size: u64,
+        cancel: &CancellationToken,
         allow_server_source_refresh: bool,
         include_remembered: bool,
     ) -> Result<Vec<Ed2kFoundSource>> {
-        let cancel = CancellationToken::new();
+        let file_size = transfer.size_bytes;
         let config = self.effective_ed2k_config(&network.ed2k).await;
-        self.resolve_download_hostname_hints(network, transfer.token)
-            .await?;
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => return Ok(Vec::new()),
+            result = self.resolve_download_hostname_hints(network, transfer.token) => result?,
+        }
         let mut sources = Vec::new();
         let mut discovery = HashMap::new();
         let mut remember_discovery = |reported: &[Ed2kFoundSource], mechanism| {
@@ -2575,18 +2578,21 @@ impl EmulebbCore {
             };
             if !claimed_batch.targets.is_empty() {
                 let timeout = Duration::from_secs(config.connect_timeout_secs.max(15));
-                let mut capability_skipped = Vec::new();
+                let mut unsent = Vec::new();
                 let result = search_source_batch_via_background_session(
                     handle,
                     &claimed_batch.targets,
                     timeout,
-                    &cancel,
-                    &mut capability_skipped,
+                    cancel,
+                    &mut unsent,
                 )
                 .await;
-                if !capability_skipped.is_empty() {
+                if !unsent.is_empty() {
                     let mut state = self.state.lock().await;
-                    claimed_batch.release_capability_skips(&mut state, &capability_skipped);
+                    claimed_batch.release_unsent(&mut state, &unsent);
+                }
+                if cancel.is_cancelled() {
+                    return Ok(Vec::new());
                 }
                 match result {
                     Ok(results_by_hash) => {
@@ -2649,6 +2655,7 @@ impl EmulebbCore {
         // OP_IDCHANGE, which is both non-stock and hostile to public servers.
         let udp_source_cap = self.ed2k_transfers.source_supplement_cap();
         if allow_server_source_refresh
+            && !cancel.is_cancelled()
             && has_background_search
             && should_query_server_udp_source_supplement(sources.len(), udp_source_cap)
             && let Ok(mut walk) = self.ed2k_udp_source_walk.try_lock()
@@ -2683,7 +2690,7 @@ impl EmulebbCore {
                         targets: &batch.targets,
                         last_sent_at: walk.last_sent_at,
                         timeout: Duration::from_secs(config.connect_timeout_secs.max(15)),
-                        cancel: &cancel,
+                        cancel,
                     },
                     |hashes, sent_at| walk.record_send(hashes, sent_at),
                 )
@@ -2749,16 +2756,20 @@ impl EmulebbCore {
                 }
             }
         }
+        if cancel.is_cancelled() {
+            return Ok(Vec::new());
+        }
         if file_size != 0
             && should_query_kad_source_supplement(
                 sources.len(),
                 self.ed2k_transfers.source_supplement_cap(),
             )
-            && {
+            && let Some(dht) = self.ed2k_dht_node().await
+            && dht.is_running()
+            && let Some(reservation) = {
                 let mut state = self.state.lock().await;
                 claim_kad_source_refresh(&mut state, &transfer.hash, Instant::now())
             }
-            && let Some(dht) = self.ed2k_dht_node().await
         {
             let timeout = Duration::from_secs(
                 config
@@ -2776,7 +2787,15 @@ impl EmulebbCore {
             );
             #[cfg(feature = "packet-diagnostics")]
             crate::diag_sched::kad_download_lookup(transfer.token, file_hash, None);
-            let kad_sources = collect_kad_ed2k_sources(&dht, file_hash, file_size, timeout).await;
+            let kad_sources =
+                match collect_kad_ed2k_sources(&dht, file_hash, file_size, timeout, cancel).await {
+                    Some(results) => results,
+                    None => {
+                        let mut state = self.state.lock().await;
+                        reservation.release_unsent(&mut state, &transfer.hash);
+                        Vec::new()
+                    }
+                };
             let kad_source_count = kad_sources.len();
             #[cfg(feature = "packet-diagnostics")]
             crate::diag_sched::kad_download_lookup(
@@ -2805,6 +2824,9 @@ impl EmulebbCore {
         // MFC keeps sources attached to the part file across later source
         // searches, so fresh non-empty lookups must not hide older direct
         // endpoints that remain valid candidates for the same file.
+        if cancel.is_cancelled() {
+            return Ok(Vec::new());
+        }
         if include_remembered {
             self.merge_remembered_ed2k_sources(transfer.token, file_hash, &mut sources)
                 .await?;

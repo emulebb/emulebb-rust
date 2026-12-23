@@ -269,3 +269,130 @@ async fn callbacks_pass_pending_keyword_and_partial_source_batch_without_stealin
     .unwrap();
     assert_eq!(exit.unwrap(), ServerSessionExit::ContinueOrder);
 }
+
+fn source_targets() -> [Ed2kServerSourceBatchTarget; 2] {
+    [6, 7].map(|byte| Ed2kServerSourceBatchTarget {
+        file_hash: Ed2kHash([byte; 16]),
+        file_size: 42,
+    })
+}
+
+#[tokio::test]
+async fn interrupted_source_batch_preserves_validated_replies_without_releasing_attempted_hashes() {
+    for transport_error in [false, true] {
+        let listener = TcpListener::bind((crate::test_bind_ip(), 0)).await.unwrap();
+        let server = background_test_server(listener.local_addr().unwrap());
+        let context = background_test_context(Arc::default(), BUDGET);
+        let (handle, inbox) = new_ed2k_server_search_channel(1);
+        let inbox = Arc::new(Mutex::new(inbox));
+        let client = async {
+            let mut stream = login(&listener).await;
+            let cancel = CancellationToken::new();
+            let targets = source_targets();
+            let mut unsent = Vec::new();
+            let sources = search_source_batch_via_background_session(
+                &handle,
+                &targets,
+                BUDGET,
+                &cancel,
+                &mut unsent,
+            );
+            let reply = async {
+                for target in targets {
+                    let (opcode, body) = next_command(&mut stream).await;
+                    assert!(matches!(opcode, OP_GETSOURCES | OP_GETSOURCES_OBFU));
+                    assert_eq!(&body[..16], &target.file_hash.0);
+                }
+                let mut payload = targets[0].file_hash.0.to_vec();
+                payload.extend_from_slice(&[1, 192, 0, 2, 42]);
+                payload.extend_from_slice(&4662u16.to_le_bytes());
+                let mut wire = encode_packet(OP_FOUNDSOURCES, &payload, false).unwrap();
+                if transport_error {
+                    wire.extend_from_slice(&[0x01, 1, 0, 0, 0, 0x42]);
+                }
+                stream.write_all(&wire).await.unwrap();
+                stream.shutdown().await.unwrap();
+            };
+            let (outcome, ()) = tokio::join!(sources, reply);
+            assert!(unsent.is_empty());
+            let rows = outcome.unwrap();
+            assert_eq!(rows.len(), 1);
+            let result = &rows[&targets[0].file_hash];
+            assert_eq!(result.server_endpoint, server.base_endpoint());
+            assert_eq!(result.sources.len(), 1);
+            assert_eq!(result.sources[0].tcp_port, 4662);
+            assert_eq!(
+                result.sources[0].source_server,
+                Some(server.base_endpoint())
+            );
+        };
+        let (exit, ()) = tokio::time::timeout(BUDGET, async {
+            tokio::join!(run_test_server_session(&server, &context, &inbox), client)
+        })
+        .await
+        .unwrap();
+        assert!(exit.is_err());
+    }
+}
+
+#[tokio::test]
+async fn source_batch_releases_only_hashes_with_no_possible_write() {
+    for started in 0..=2 {
+        let (handle, mut inbox) = new_ed2k_server_search_channel(1);
+        let targets = source_targets();
+        let cancel = CancellationToken::new();
+        let mut unsent = Vec::new();
+        let sources = search_source_batch_via_background_session(
+            &handle,
+            &targets,
+            BUDGET,
+            &cancel,
+            &mut unsent,
+        );
+        let writer = async move {
+            if started > 0 {
+                let BackgroundServerSearchRequest::SourceBatch { progress, .. } =
+                    inbox.receiver.recv().await.unwrap()
+                else {
+                    panic!("expected source batch");
+                };
+                for target in &targets[..started] {
+                    progress
+                        .try_send(SourceBatchProgress::Writing(target.file_hash))
+                        .unwrap();
+                }
+                // Drop the responder during a possible write.
+            }
+            drop(inbox);
+        };
+        let ((), outcome) = tokio::join!(biased; writer, sources);
+        assert!(outcome.unwrap_err().is::<Ed2kBackgroundSearchInterrupted>());
+        assert_eq!(unsent, targets.map(|target| target.file_hash)[started..]);
+    }
+}
+
+#[tokio::test]
+async fn cancellation_revokes_a_queued_source_batch_before_releasing_its_reservations() {
+    let (handle, mut inbox) = new_ed2k_server_search_channel(1);
+    let targets = source_targets();
+    let mut unsent = Vec::new();
+    let cancel = CancellationToken::new();
+    let sources =
+        search_source_batch_via_background_session(&handle, &targets, BUDGET, &cancel, &mut unsent);
+    let writer = async {
+        let request = inbox.receiver.recv().await.unwrap();
+        cancel.cancel();
+        request
+    };
+    let (outcome, request) = tokio::join!(sources, writer);
+    assert!(outcome.unwrap().is_empty());
+    assert_eq!(unsent, targets.map(|target| target.file_hash));
+    let BackgroundServerSearchRequest::SourceBatch { progress, .. } = request else {
+        panic!("expected source batch");
+    };
+    assert!(
+        progress
+            .try_send(SourceBatchProgress::Writing(targets[0].file_hash))
+            .is_err()
+    );
+}

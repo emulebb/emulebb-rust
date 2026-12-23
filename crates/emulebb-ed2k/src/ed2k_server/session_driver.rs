@@ -8,6 +8,7 @@ use tokio::{
 };
 use tracing::{debug, info, warn};
 
+use super::background::SourceBatchProgress;
 use super::server_entry::TcpServerCandidates;
 use super::session::{OfferFilesWaitReason, ProbeSearchState, ServerSessionTarget};
 use super::types::{ServerSessionContext, ServerUdpPacket};
@@ -354,6 +355,7 @@ pub(super) async fn run_one_server_session(
             fixed_mode,
         ) => result?,
     };
+    session.write_budget = Some((context.session_cancel.clone(), context.connect_timeout));
     let server = &selected_server;
     let mut live_server = server.clone();
     let server_udp_socket = match bind_server_udp_socket(crate::networking::EgressBinding::new(
@@ -626,23 +628,27 @@ pub(super) async fn run_one_server_session(
                         }
                     }
                     if session.login_accepted {
-                        match start_background_server_search(
+                        let pending_deadline = drain_deadline.or_else(|| {
+                            pending_background_search
+                                .as_ref()
+                                .map(PendingBackgroundServerSearch::deadline)
+                        });
+                        // WHY: a failed or cancelled write can leave a partial
+                        // frame. Retire this stream before any subsequent send.
+                        // A successful callback leaves the search owner intact.
+                        if let Some(pending) = start_background_server_search(
                             &mut session,
                             BackgroundServerSearchContext {
                                 server: &live_server,
+                                pending_deadline,
                                 connect_options: context.hello_identity.connect_options,
                                 shared_catalog: &context.shared_catalog,
                                 bind_ip: context.bind_ip,
                                 tcp_port: context.hello_identity.tcp_port,
                             },
                             request,
-                        )
-                        .await
-                        {
-                            Ok(Some(pending)) => pending_background_search = Some(pending),
-                            // A callback has no pending search of its own.
-                            Ok(None) => {}
-                            Err(error) => warn!("failed to start ED2K background server search on {}: {error}", server.base_endpoint()),
+                        ).await? {
+                            pending_background_search = Some(pending);
                         }
                     } else {
                         match &request {
@@ -705,12 +711,7 @@ pub(super) async fn run_one_server_session(
             }
             _ = async {
                 if let Some(pending) = pending_background_search.as_ref() {
-                    let deadline = match pending {
-                        PendingBackgroundServerSearch::Keyword { deadline, .. }
-                        | PendingBackgroundServerSearch::Source { deadline, .. }
-                        | PendingBackgroundServerSearch::SourceBatch { deadline, .. } => *deadline,
-                    };
-                    tokio::time::sleep_until(deadline).await;
+                    tokio::time::sleep_until(pending.deadline()).await;
                 } else {
                     std::future::pending::<()>().await;
                 }
@@ -947,7 +948,7 @@ pub(super) async fn run_one_server_session(
                         (OP_FOUNDSOURCES | OP_FOUNDSOURCES_OBFU, PendingBackgroundServerSearch::SourceBatch {
                             mut pending_hashes,
                             deadline,
-                            mut results_by_hash,
+                            progress,
                             response,
                         }) => {
                             let Some(response_hash) = packet
@@ -963,7 +964,7 @@ pub(super) async fn run_one_server_session(
                                     Some(PendingBackgroundServerSearch::SourceBatch {
                                         pending_hashes,
                                         deadline,
-                                        results_by_hash,
+                                        progress,
                                         response,
                                     });
                                 continue;
@@ -979,7 +980,7 @@ pub(super) async fn run_one_server_session(
                                     Some(PendingBackgroundServerSearch::SourceBatch {
                                         pending_hashes,
                                         deadline,
-                                        results_by_hash,
+                                        progress,
                                         response,
                                     });
                                 continue;
@@ -998,7 +999,7 @@ pub(super) async fn run_one_server_session(
                                         Some(PendingBackgroundServerSearch::SourceBatch {
                                             pending_hashes,
                                             deadline,
-                                            results_by_hash,
+                                            progress,
                                             response,
                                         });
                                     continue;
@@ -1025,13 +1026,13 @@ pub(super) async fn run_one_server_session(
                                     Some(PendingBackgroundServerSearch::SourceBatch {
                                         pending_hashes,
                                         deadline,
-                                        results_by_hash,
+                                        progress,
                                         response,
                                     });
                                 continue;
                             }
                             pending_hashes.remove(&response_hash);
-                            results_by_hash.insert(
+                            let _ = progress.try_send(SourceBatchProgress::Replied(
                                 response_hash,
                                 Ed2kServerSourceSearchResult {
                                     server_endpoint: server.base_endpoint(),
@@ -1040,28 +1041,18 @@ pub(super) async fn run_one_server_session(
                                     response_opcode: packet.opcode,
                                     sources: results,
                                 },
-                            );
+                            ));
                             if pending_hashes.is_empty() {
                                 session.set_phase(
                                     ServerSessionPhase::Completed,
-                                    format!(
-                                        "completed background source batch result_sets={}",
-                                        results_by_hash.len()
-                                    ),
+                                    "completed background source batch",
                                 );
-                                debug!(
-                                    "completed ED2K background source batch endpoint={} trace_id={} result_sets={} obfuscated={}",
-                                    session.endpoint,
-                                    session.trace_id,
-                                    results_by_hash.len(),
-                                    packet.opcode == OP_FOUNDSOURCES_OBFU
-                                );
-                                let _ = response.send(Ok(results_by_hash));
+                                let _ = response.send(Ok(()));
                             } else {
                                 pending_background_search = Some(PendingBackgroundServerSearch::SourceBatch {
                                     pending_hashes,
                                     deadline,
-                                    results_by_hash,
+                                    progress,
                                     response,
                                 });
                             }
@@ -1094,22 +1085,18 @@ pub(super) async fn run_one_server_session(
                     && pending_background_search.is_none()
                     && let Some(request) = queued_background_search.take()
                 {
-                    match start_background_server_search(
+                    pending_background_search = start_background_server_search(
                         &mut session,
                         BackgroundServerSearchContext {
                             server: &live_server,
+                            pending_deadline: None,
                             connect_options: context.hello_identity.connect_options,
                             shared_catalog: &context.shared_catalog,
                             bind_ip: context.bind_ip,
                             tcp_port: context.hello_identity.tcp_port,
                         },
                         request,
-                    )
-                    .await
-                    {
-                        Ok(pending) => pending_background_search = pending,
-                        Err(error) => warn!("failed to start ED2K background server search on {}: {error}", server.base_endpoint()),
-                    }
+                    ).await?;
                 }
             }
             udp_packet = async {

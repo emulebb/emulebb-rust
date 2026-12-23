@@ -1728,6 +1728,61 @@ fn manifest_progress_includes_hashset_and_partial_piece_bytes() {
     assert!(manifest_has_ed2k_transfer_progress(&manifest));
 }
 
+#[tokio::test]
+async fn kad_source_acquisition_only_charges_started_lookups_and_releases_the_permit_on_stop() {
+    let dht = DhtNode::new(DhtConfig {
+        bind_addr: Some((Ipv4Addr::LOCALHOST, 0).into()),
+        max_concurrent_searches: 1,
+        ..DhtConfig::default()
+    })
+    .await
+    .unwrap();
+    let hash = Ed2kHash::from_bytes([0x45; 16]);
+    let timeout = Duration::from_secs(45);
+    let cancel = CancellationToken::new();
+    let lookup = || collect_kad_ed2k_sources(&dht, hash, 1024, timeout, &cancel);
+    let no_contacts = tokio::time::timeout(Duration::from_secs(2), lookup())
+        .await
+        .unwrap();
+    assert!(no_contacts.is_none());
+
+    let sink = tokio::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    dht.add_contact(emulebb_kad_routing::Contact::new(
+        NodeId::from_bytes([0x32; 16]),
+        Ipv4Addr::LOCALHOST,
+        sink.local_addr().unwrap().port(),
+        4662,
+        9,
+    ))
+    .await
+    .unwrap();
+    dht.set_running(false);
+    assert!(lookup().await.is_none());
+    dht.set_running(true);
+    let active = lookup();
+    tokio::pin!(active);
+    let mut packet = [0; 2048];
+    tokio::select! {
+        result = &mut active => panic!("Kad lookup ended before the first packet: {result:?}"),
+        received = tokio::time::timeout(Duration::from_secs(3), sink.recv_from(&mut packet)) => {
+            received.unwrap().unwrap();
+        }
+    }
+    assert_eq!(dht.available_search_permits(), 0);
+    cancel.cancel();
+    assert!(active.await.is_some());
+    assert!(lookup().await.is_none());
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while dht.available_search_permits() == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
 #[test]
 fn kad_source_supplement_runs_below_the_udp_source_cap() {
     // Same GetMaxSourcePerFileUDP gate as the server UDP walk.

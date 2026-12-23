@@ -648,29 +648,49 @@ pub(crate) async fn collect_kad_download_size(
     learned
 }
 
-#[expect(
-    clippy::cognitive_complexity,
-    reason = "linear protocol orchestration flow"
-)]
+/// None means no DHT lookup was admitted and no reask interval is owed.
 pub(crate) async fn collect_kad_ed2k_sources(
     dht: &DhtNode,
     file_hash: Ed2kHash,
     file_size: u64,
     timeout: Duration,
+    cancel: &CancellationToken,
+) -> Option<Vec<Ed2kFoundSource>> {
+    let mut lookup_started = false;
+    let sources = tokio::select! {
+        biased;
+        () = cancel.cancelled() => Vec::new(),
+        sources = run_kad_source_lookups(dht, file_hash, file_size, timeout, &mut lookup_started) => sources,
+    };
+    lookup_started.then_some(sources)
+}
+
+#[expect(
+    clippy::cognitive_complexity,
+    reason = "linear protocol orchestration flow"
+)]
+async fn run_kad_source_lookups(
+    dht: &DhtNode,
+    file_hash: Ed2kHash,
+    file_size: u64,
+    timeout: Duration,
+    lookup_started: &mut bool,
 ) -> Vec<Ed2kFoundSource> {
     let mut sources = Vec::new();
     let deadline = Instant::now() + timeout;
     let retry_delay = Duration::from_millis(ED2K_DOWNLOAD_KAD_SOURCE_RETRY_DELAY_MS);
     let mut attempts = 0usize;
-    let mut lookup_started = false;
 
-    loop {
+    while dht.is_running() {
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             break;
         }
         attempts += 1;
         let cancel = CancellationToken::new();
+        // The DHT owns its traversal after returning the stream. Dropping
+        // the receiver alone cannot revoke an already admitted lookup.
+        let _cancel_on_drop = cancel.clone().drop_guard();
         let mut stream = match dht
             .search_sources_with_cancel(file_hash, file_size, cancel.clone())
             .await
@@ -682,6 +702,14 @@ pub(crate) async fn collect_kad_ed2k_sources(
                     crate::diag_kad_event::KAD_SEARCH_KIND_FILE,
                     error.reason(),
                 );
+                if matches!(
+                    error,
+                    emulebb_kad_dht::KadSearchStartError::NoRoutingContacts
+                        | emulebb_kad_dht::KadSearchStartError::SearchSemaphoreClosed
+                        | emulebb_kad_dht::KadSearchStartError::Cancelled
+                ) {
+                    break;
+                }
                 let remaining = deadline.saturating_duration_since(Instant::now());
                 if remaining <= retry_delay {
                     break;
@@ -690,13 +718,13 @@ pub(crate) async fn collect_kad_ed2k_sources(
                 continue;
             }
         };
-        if !lookup_started {
+        if !*lookup_started {
             crate::diag_kad_event::lookup_started(
                 None,
                 crate::diag_kad_event::KAD_SEARCH_KIND_FILE,
                 None,
             );
-            lookup_started = true;
+            *lookup_started = true;
         }
 
         loop {
@@ -769,7 +797,7 @@ pub(crate) async fn collect_kad_ed2k_sources(
         file_hash,
         attempts
     );
-    if lookup_started {
+    if *lookup_started {
         crate::diag_kad_event::lookup_complete(
             None,
             crate::diag_kad_event::KAD_SEARCH_KIND_FILE,

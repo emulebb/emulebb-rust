@@ -42,12 +42,14 @@ async fn cancelled_queued_keyword_request_cannot_keep_its_result_stream_open() {
             .is_none()
     );
 }
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use tokio::{net::TcpStream, sync::oneshot, time::Instant as TokioInstant};
 
 use crate::ed2k_server::{
     Ed2kServerSearchInbox, OP_CALLBACK_FAIL, OP_CALLBACKREQUEST, OP_SERVERLIST, ProbeSearchState,
-    background::{BackgroundServerSearchContext, start_background_server_search},
+    background::{
+        BackgroundServerSearchContext, SourceBatchProgress, start_background_server_search,
+    },
     server_entry::TcpServerCandidates,
 };
 
@@ -138,6 +140,7 @@ async fn assert_background_callback_refused(refusal_payload: Vec<u8>) {
         &mut session,
         BackgroundServerSearchContext {
             server: &server,
+            pending_deadline: None,
             connect_options: 0,
             shared_catalog: &shared_catalog,
             bind_ip: crate::test_bind_ip(),
@@ -211,6 +214,7 @@ async fn background_callback_rejects_a_stale_or_ineligible_route_without_writing
             &mut session,
             BackgroundServerSearchContext {
                 server: &server,
+                pending_deadline: None,
                 connect_options: 0,
                 shared_catalog: &shared_catalog,
                 bind_ip: crate::test_bind_ip(),
@@ -274,8 +278,9 @@ async fn background_source_batch_sends_one_complete_frame_per_target() {
         let (mut session, mut peer) = connected_background_test_session().await;
         session.server_flags = server_flags;
 
+        let (progress, mut writes) = tokio::sync::mpsc::channel(targets.len());
         let (opcode, pending_hashes) =
-            send_source_request_batch(&mut session, &targets, connect_options)
+            send_source_request_batch(&mut session, &targets, connect_options, &progress)
                 .await
                 .unwrap();
 
@@ -283,6 +288,10 @@ async fn background_source_batch_sends_one_complete_frame_per_target() {
         assert_eq!(pending_hashes.len(), sent_targets.len());
         for target in sent_targets {
             assert!(pending_hashes.contains(&target.file_hash));
+            assert!(matches!(
+                writes.try_recv().unwrap(),
+                SourceBatchProgress::Writing(hash) if hash == target.file_hash
+            ));
             let (wire_opcode, payload) = read_source_request_frame(&mut peer).await;
             assert_eq!(wire_opcode, expected_opcode);
             assert_eq!(
@@ -513,7 +522,10 @@ async fn background_source_batch_search_channel_round_trips_results_by_hash() {
         let request = inbox.receiver.recv().await.unwrap();
         match request {
             BackgroundServerSearchRequest::SourceBatch {
-                targets, response, ..
+                targets,
+                progress,
+                response,
+                ..
             } => {
                 assert_eq!(
                     targets,
@@ -528,16 +540,24 @@ async fn background_source_batch_search_channel_round_trips_results_by_hash() {
                         },
                     ]
                 );
-                let _ = response.send(Ok(HashMap::from([(
-                    file_hash_b,
-                    Ed2kServerSourceSearchResult {
-                        server_endpoint: SocketAddr::from(([127, 0, 0, 1], 4661)),
-                        trace_id: 7,
-                        transport_mode: "plaintext",
-                        response_opcode: OP_FOUNDSOURCES,
-                        sources: vec![expected_for_task],
-                    },
-                )])));
+                for hash in [file_hash_a, file_hash_b] {
+                    progress
+                        .try_send(SourceBatchProgress::Writing(hash))
+                        .unwrap();
+                }
+                progress
+                    .try_send(SourceBatchProgress::Replied(
+                        file_hash_b,
+                        Ed2kServerSourceSearchResult {
+                            server_endpoint: SocketAddr::from(([127, 0, 0, 1], 4661)),
+                            trace_id: 7,
+                            transport_mode: "plaintext",
+                            response_opcode: OP_FOUNDSOURCES,
+                            sources: vec![expected_for_task],
+                        },
+                    ))
+                    .unwrap();
+                response.send(Ok(())).unwrap();
             }
             other => panic!("unexpected background request: {other:?}"),
         }

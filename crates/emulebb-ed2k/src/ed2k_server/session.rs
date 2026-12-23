@@ -176,6 +176,8 @@ pub(super) struct ServerSessionTarget {
 #[derive(Debug)]
 pub(super) struct ServerSession {
     stream: TcpStream,
+    /// Installed by the long-lived server driver after login dispatch.
+    pub(super) write_budget: Option<(CancellationToken, Duration)>,
     receive_frame: ServerFrameRead,
     pub(super) endpoint: SocketAddr,
     pub(super) directory_key: String,
@@ -529,6 +531,7 @@ impl ServerSession {
             last_tcp_activity: TokioInstant::now(),
             receive_cipher: None,
             receive_frame: ServerFrameRead::default(),
+            write_budget: None,
             send_cipher: None,
             pending_login_deadline: Some(pending_login_deadline),
             login_accepted: false,
@@ -575,6 +578,7 @@ impl ServerSession {
             last_tcp_activity: TokioInstant::now(),
             receive_cipher: None,
             receive_frame: ServerFrameRead::default(),
+            write_budget: None,
             send_cipher: None,
             pending_login_deadline: None,
             login_accepted: false,
@@ -1037,6 +1041,17 @@ impl ServerSession {
     }
 
     pub(super) async fn send_packet(&mut self, opcode: u8, payload: &[u8]) -> Result<()> {
+        self.send_packet_with_ticket(opcode, payload, None).await
+    }
+
+    /// A command may impose an earlier deadline than the session write budget.
+    /// Any error retires the stream, since a prefix may already be on the wire.
+    pub(super) async fn send_packet_with_ticket(
+        &mut self,
+        opcode: u8,
+        payload: &[u8],
+        ticket: Option<(TokioInstant, &CancellationToken)>,
+    ) -> Result<()> {
         // Only OP_OFFERFILES is packed on the server-TCP path, and only when the
         // server advertised SRV_TCPFLG_COMPRESSION; every other server-bound opcode
         // (OP_SEARCHREQUEST, OP_GETSOURCES, OP_GETSERVERLIST, OP_QUERY_MORE_RESULT,
@@ -1090,10 +1105,14 @@ impl ServerSession {
         );
         #[cfg(not(feature = "packet-diagnostics"))]
         dump_ed2k_server_packet(self, "tx", protocol_marker, opcode, payload);
-        let send_result =
-            self.stream.write_all(&packet).await.with_context(|| {
-                format!("failed to send opcode=0x{opcode:02X} to {}", self.endpoint)
-            });
+        let send_result = write_server_frame(
+            &mut self.stream,
+            &packet,
+            self.write_budget.as_ref(),
+            ticket,
+        )
+        .await
+        .with_context(|| format!("failed to send opcode=0x{opcode:02X} to {}", self.endpoint));
         match send_result {
             Ok(()) => {
                 #[cfg(feature = "packet-diagnostics")]
@@ -1596,6 +1615,40 @@ impl ServerSession {
         }))
     }
 }
+
+// WHY: the session driver cannot poll its retirement signal or search timers
+// while writing a frame. A peer that stops reading must not hold the sole
+// socket owner indefinitely. The caller discards the stream on any error.
+async fn write_server_frame(
+    stream: &mut (impl tokio::io::AsyncWrite + Unpin),
+    packet: &[u8],
+    budget: Option<&(CancellationToken, Duration)>,
+    ticket: Option<(TokioInstant, &CancellationToken)>,
+) -> io::Result<()> {
+    let (deadline, cancel) = match (budget, ticket) {
+        (Some((cancel, timeout)), ticket) => {
+            let limit = TokioInstant::now() + *timeout;
+            (ticket.map_or(limit, |(end, _)| end.min(limit)), cancel)
+        }
+        (None, Some(command)) => command,
+        (None, None) => return stream.write_all(packet).await,
+    };
+    tokio::select! {
+        biased;
+        () = cancel.cancelled() => Err(io::ErrorKind::Interrupted.into()),
+        () = async {
+            if let Some((_, owner)) = ticket {
+                owner.cancelled().await;
+            }
+        }, if ticket.is_some() => Err(io::ErrorKind::Interrupted.into()),
+        () = tokio::time::sleep_until(deadline) => Err(io::ErrorKind::TimedOut.into()),
+        result = stream.write_all(packet) => result,
+    }
+}
+
+#[cfg(test)]
+#[path = "session/write_tests.rs"]
+mod write_tests;
 
 #[cfg(test)]
 #[path = "session/receive_tests.rs"]
