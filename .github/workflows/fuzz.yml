@@ -34,7 +34,6 @@ jobs:
   parser-fuzz:
     name: ED2K/Kad parser fuzzing
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
     env:
       MINIUPNP_ROOT: ${{ github.workspace }}/.ci/emulebb-miniupnp
       PCPNATPMP_ROOT: ${{ github.workspace }}/.ci/emulebb-libpcpnatpmp

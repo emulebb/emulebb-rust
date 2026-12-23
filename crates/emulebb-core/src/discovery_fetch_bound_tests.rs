@@ -8,6 +8,27 @@ use tokio::{
 
 const TIMEOUT: Duration = Duration::from_secs(5);
 
+mod tls_fixture {
+    include!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/support/tls_fixture.rs"
+    ));
+}
+
+fn fixture_tls_config() -> Result<Arc<ClientConfig>> {
+    let mut roots = RootCertStore::empty();
+    roots.add(rustls::pki_types::CertificateDer::from(
+        include_bytes!("../tests/tls-fixtures/root.der").as_slice(),
+    ))?;
+    let config = ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()?
+    .with_root_certificates(roots)
+    .with_no_client_auth();
+    Ok(Arc::new(config))
+}
+
 fn selected_loopback() -> EgressBinding {
     EgressBinding::new(Ipv4Addr::LOCALHOST, EgressRoute::StrictInterface)
 }
@@ -152,18 +173,11 @@ async fn route_readmission_keeps_the_revoked_discovery_connection_closed() {
 
 #[tokio::test]
 async fn selected_https_rejects_the_untrusted_fixture_certificate() {
-    mod fixture {
-        include!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/tests/support/tls_fixture.rs"
-        ));
-    }
-
-    let (address, server) = fixture::serve(fixture::VALID).await;
+    let (address, server) = tls_fixture::serve(tls_fixture::VALID).await;
     let error = fetch_bound_discovery_bytes(
         &format!("https://{address}/"),
         8,
-        fixture::TIMEOUT,
+        tls_fixture::TIMEOUT,
         DiscoveryUrlPolicy::TrustedBootstrap,
         &selected_loopback(),
         None,
@@ -172,5 +186,59 @@ async fn selected_https_rejects_the_untrusted_fixture_certificate() {
     .await
     .unwrap_err();
     assert!(error.to_string().contains("TLS verification failed"));
-    assert_eq!(server.await.unwrap(), fixture::Outcome::CertificateRejected);
+    assert_eq!(
+        server.await.unwrap(),
+        tls_fixture::Outcome::CertificateRejected
+    );
+}
+
+#[tokio::test]
+async fn selected_https_accepts_a_trusted_echo() {
+    let (address, server) = tls_fixture::serve_response(
+        tls_fixture::VALID,
+        b"HTTP/1.1 200 OK\r\nContent-Length: 8\r\nConnection: close\r\n\r\n8.8.4.4\n".to_vec(),
+    )
+    .await;
+    let url = Url::parse(&format!("https://{address}/")).unwrap();
+    let result = tokio::time::timeout(
+        TIMEOUT,
+        fetch_hop(
+            &url,
+            &selected_loopback(),
+            None,
+            DiscoveryUrlPolicy::TrustedBootstrap,
+            64,
+            fixture_tls_config,
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(matches!(result, Hop::Document(body) if body == b"8.8.4.4\n"));
+    assert_eq!(server.await.unwrap(), tls_fixture::Outcome::Served);
+}
+
+#[tokio::test]
+async fn selected_https_rejects_a_plain_http_redirect() {
+    let (address, server) = tls_fixture::serve_response(
+        tls_fixture::VALID,
+        b"HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1/echo\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec(),
+    )
+    .await;
+    let url = Url::parse(&format!("https://{address}/")).unwrap();
+    let result = tokio::time::timeout(
+        TIMEOUT,
+        fetch_hop(
+            &url,
+            &selected_loopback(),
+            None,
+            DiscoveryUrlPolicy::TrustedBootstrap,
+            64,
+            fixture_tls_config,
+        ),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(result, Err(error) if error.to_string().contains("unsupported scheme")));
+    assert_eq!(server.await.unwrap(), tls_fixture::Outcome::Served);
 }

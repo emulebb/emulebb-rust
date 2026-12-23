@@ -82,7 +82,7 @@ async fn held_inbound_buddy_expires_unless_received_activity_is_valid() {
     assert!(!runtime.buddy_registry.has_inbound());
 }
 
-async fn large_browse_publisher(root: &std::path::Path) -> Arc<Ed2kTransferRuntime> {
+async fn browse_publisher(root: &std::path::Path, file_count: usize) -> Arc<Ed2kTransferRuntime> {
     use emulebb_metadata::{MetadataSharedDirectoryRoot, MetadataStore, NativePath};
     use rusqlite::params;
 
@@ -116,8 +116,8 @@ async fn large_browse_publisher(root: &std::path::Path) -> Arc<Ed2kTransferRunti
 
     // Seed persisted rows in one transaction. Session visibility is still
     // granted by the production membership admission on the runtime's own
-    // connection. Only the browse projection is under test, so the 100,000
-    // synthetic paths need no payload files.
+    // connection. Only the browse projection is under test, so the synthetic
+    // paths need no payload files.
     let mut writer = rusqlite::Connection::open(&database).unwrap();
     writer.pragma_update(None, "foreign_keys", "ON").unwrap();
     let tx = writer.transaction().unwrap();
@@ -145,7 +145,7 @@ async fn large_browse_publisher(root: &std::path::Path) -> Arc<Ed2kTransferRunti
             "INSERT INTO verified_local_content(known_file_id,display_name,part_size_bytes,part_count)
              VALUES(?1,?2,?3,0)",
         ).unwrap();
-        for index in 1..=LARGE_BROWSE_FILES {
+        for index in 1..=file_count {
             let name = format!("browse-{index:06}.bin");
             let hash = format!("{index:016}");
             let id: i64 = known
@@ -190,16 +190,13 @@ async fn large_browse_publisher(root: &std::path::Path) -> Arc<Ed2kTransferRunti
         .replace_root_memberships(
             &library,
             &watermark,
-            (1..=LARGE_BROWSE_FILES).map(|index| {
+            (1..=file_count).map(|index| {
                 let relative = std::path::PathBuf::from(format!("browse-{index:06}.bin"));
                 (library.join(&relative), relative, fingerprint.clone())
             }),
         )
         .unwrap();
-    assert_eq!(
-        metadata.verified_local_share_count().unwrap(),
-        LARGE_BROWSE_FILES
-    );
+    assert_eq!(metadata.verified_local_share_count().unwrap(), file_count);
     Arc::new(runtime)
 }
 
@@ -212,7 +209,7 @@ async fn listener_and_requester_browse_one_hundred_thousand_files_over_tcp() {
     };
 
     let root = tempfile::tempdir_in(unique_test_dir("ed2k-large-browse-tcp")).unwrap();
-    let publisher = large_browse_publisher(root.path()).await;
+    let publisher = browse_publisher(root.path(), LARGE_BROWSE_FILES).await;
     let requester = Ed2kTransferRuntime::load_or_create(&root.path().join("requester")).unwrap();
     let listener = TcpListener::bind((test_bind_ip(), 0)).await.unwrap();
     let endpoint = listener.local_addr().unwrap();
@@ -298,6 +295,159 @@ async fn listener_and_requester_browse_one_hundred_thousand_files_over_tcp() {
             assert_eq!(entry.file.file_size, BROWSE_FIXTURE_FILE_SIZE);
         }
     }
+    drop(socket);
+    task.await.unwrap();
+}
+
+#[tokio::test]
+async fn listener_denies_invalidated_browse_and_requester_preserves_saved_snapshot() {
+    use crate::ed2k_tcp::{
+        OP_ASKSHAREDDIRSANS, OP_ASKSHAREDFILESDIRANS, PeerBrowseStatus,
+        browse::BrowsePeer,
+        codec::shared_browse::{encode_browse_dir_request, split_browse_directory},
+    };
+    use emulebb_metadata::MetadataStore;
+
+    const FILE_COUNT: usize = 513;
+    let root = tempfile::tempdir_in(unique_test_dir("ed2k-invalidated-browse")).unwrap();
+    let publisher = browse_publisher(root.path(), FILE_COUNT).await;
+    let publisher_store = MetadataStore::open(root.path().join("large-browse.sqlite")).unwrap();
+    let requester_store = MetadataStore::in_memory().unwrap();
+    let requester = Ed2kTransferRuntime::load_or_create_with_metadata(
+        &root.path().join("requester"),
+        requester_store.clone(),
+    )
+    .unwrap();
+    let listener = TcpListener::bind((test_bind_ip(), 0)).await.unwrap();
+    let endpoint = listener.local_addr().unwrap();
+    let identity = listener_hello_identity();
+    let task = spawn_single_listener_connection(
+        listener,
+        test_dht().await,
+        Arc::new(RwLock::new(Ed2kServerState::default())),
+        Arc::new(Mutex::new(KadFirewallState::default())),
+        listener_secure_ident(),
+        publisher,
+        identity.clone(),
+    );
+    let mut socket = TcpStream::connect(endpoint).await.unwrap();
+    socket
+        .write_all(&encode_hello_request(&peer_hello_identity()))
+        .await
+        .unwrap();
+    let hello = read_until_opcode(&mut socket, OP_EDONKEYPROT, OP_HELLOANSWER).await;
+    let hello = decode_hello_answer_profile(&hello[6..]).unwrap();
+    let mut session = None;
+    BrowsePeer::from_hello(&hello).bind(
+        &requester,
+        hello.identity.user_hash,
+        endpoint,
+        &mut session,
+    );
+    let mut session = session.unwrap();
+    let registry = requester.peer_browse_registry();
+    let peer_endpoint = SocketAddr::new(endpoint.ip(), identity.tcp_port);
+
+    for expected_status in [PeerBrowseStatus::Complete, PeerBrowseStatus::Denied] {
+        let browse = registry
+            .start(Some(identity.user_hash), peer_endpoint)
+            .unwrap();
+        let request = tokio::time::timeout(Duration::from_secs(5), session.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(request[5], OP_ASKSHAREDDIRS);
+        socket.write_all(&request).await.unwrap();
+        let reply = read_next_edonkey_packet(&mut socket).await;
+        assert_eq!(reply[5], OP_ASKSHAREDDIRSANS);
+        if expected_status == PeerBrowseStatus::Complete {
+            let unknown = b"Unknown directory";
+            socket
+                .write_all(&encode_browse_dir_request(unknown).unwrap())
+                .await
+                .unwrap();
+            let unknown_reply = read_next_edonkey_packet(&mut socket).await;
+            assert_eq!(unknown_reply[5], OP_ASKSHAREDFILESDIRANS);
+            assert_eq!(
+                split_browse_directory(&unknown_reply[6..]).unwrap(),
+                (unknown.as_slice(), [0; 4].as_slice())
+            );
+        }
+        let mut request = session
+            .handle_reply_async(reply[5], reply[6..].to_vec())
+            .await
+            .unwrap();
+        for label in [b"Shared 0001", b"Shared 0002"] {
+            assert_eq!(request[5], OP_ASKSHAREDFILESDIR);
+            assert_eq!(split_browse_directory(&request[6..]).unwrap().0, label);
+            socket.write_all(&request).await.unwrap();
+            let reply = read_next_edonkey_packet(&mut socket).await;
+            let next_request = session
+                .handle_reply_async(reply[5], reply[6..].to_vec())
+                .await;
+            if label == b"Shared 0001" {
+                assert_eq!(reply[5], OP_ASKSHAREDFILESDIRANS);
+                request = next_request.unwrap();
+                if expected_status == PeerBrowseStatus::Denied {
+                    assert!(
+                        publisher_store
+                            .set_shared_root_accessible(
+                                &root.path().join("private-browse-root"),
+                                false,
+                            )
+                            .unwrap()
+                    );
+                }
+            } else {
+                if expected_status == PeerBrowseStatus::Denied {
+                    assert_eq!(reply[5], OP_ASKSHAREDDENIEDANS);
+                    assert!(reply[6..].is_empty());
+                } else {
+                    assert_eq!(reply[5], OP_ASKSHAREDFILESDIRANS);
+                }
+                assert!(next_request.is_none());
+            }
+        }
+        let page = registry.page(browse.search_id, 0, 0).unwrap();
+        assert_eq!(page.status, expected_status);
+        assert_eq!(
+            page.total,
+            if expected_status == PeerBrowseStatus::Complete {
+                FILE_COUNT
+            } else {
+                FILE_COUNT - 1
+            }
+        );
+        let peer_id = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let peers = requester_store
+                    .list_known_peers(0, None, 1, Some(identity.user_hash))
+                    .unwrap();
+                if let Some(peer) = peers.first()
+                    && peer.browse_status == Some(expected_status)
+                {
+                    break peer.id;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("browse status was not persisted");
+        let saved = requester_store
+            .saved_peer_browse(peer_id, "", Some("Shared 0002"), 0, 1)
+            .unwrap()
+            .unwrap();
+        assert_eq!(saved.total, 1);
+        assert_eq!(saved.files[0].file_hash, *b"0000000000000513");
+    }
+
+    socket
+        .write_all(&encode_packet(OP_EDONKEYPROT, OP_ASKSHAREDDIRS, &[]))
+        .await
+        .unwrap();
+    let reply = read_next_edonkey_packet(&mut socket).await;
+    assert_eq!(reply[5], OP_ASKSHAREDDIRSANS);
+    assert_eq!(reply[6..], [0; 4]);
     drop(socket);
     task.await.unwrap();
 }

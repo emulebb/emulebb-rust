@@ -20,17 +20,18 @@
 //! re-probe HELLO and running the random lookups) and the cadence.
 
 use std::collections::{HashSet, VecDeque};
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant};
 
 use emulebb_ed2k::{
     ed2k_server::Ed2kServerState, kad_firewall::KadFirewallState,
     reachability::ExternalReachability,
 };
 use emulebb_kad_dht::{DhtNode, RpcWorkClass};
-use emulebb_kad_proto::{KadPacket, NodeId, constants::KADEMLIA_VERSION2_47A};
+use emulebb_kad_proto::{NodeId, constants::KADEMLIA_VERSION2_47A};
+use emulebb_kad_routing::Contact;
 use tokio::net::TcpListener;
 use tokio::sync::{Mutex, RwLock};
 
@@ -57,18 +58,9 @@ const MAX_PROBES_PER_SWEEP: usize = 16;
 /// period of connected uptime.
 const SELF_LOOKUP_SECS: u64 = 4 * 60 * 60;
 
-/// A re-probe target copied out of the routing crate's per-leaf candidate.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct ProbeTarget {
-    id: NodeId,
-    ip: Ipv4Addr,
-    udp_port: u16,
-    kad_version: u8,
-}
-
 #[derive(Debug, Clone, Copy)]
 struct QueuedProbe {
-    target: ProbeTarget,
+    target: NodeId,
     enqueued_at: Instant,
     sequence: u64,
 }
@@ -99,15 +91,11 @@ struct DequeuedProbe {
 }
 
 impl ProbeScheduler {
-    fn enqueue_due(
-        &mut self,
-        targets: impl IntoIterator<Item = ProbeTarget>,
-        now: Instant,
-    ) -> usize {
+    fn enqueue_due(&mut self, targets: impl IntoIterator<Item = NodeId>, now: Instant) -> usize {
         let mut due = 0usize;
         for target in targets {
             due += 1;
-            if self.queued_ids.insert(target.id) {
+            if self.queued_ids.insert(target) {
                 let sequence = self.take_sequence();
                 self.pending.push_back(QueuedProbe {
                     target,
@@ -122,7 +110,7 @@ impl ProbeScheduler {
 
     fn take_next(&mut self, now: Instant) -> Option<DequeuedProbe> {
         let queued = self.pending.pop_front()?;
-        self.queued_ids.remove(&queued.target.id);
+        self.queued_ids.remove(&queued.target);
 
         let full_cycle_latency = self
             .cycle
@@ -140,7 +128,7 @@ impl ProbeScheduler {
     }
 
     fn requeue(&mut self, queued: QueuedProbe, now: Instant) {
-        if self.queued_ids.insert(queued.target.id) {
+        if self.queued_ids.insert(queued.target) {
             let sequence = self.take_sequence();
             self.pending.push_back(QueuedProbe {
                 target: queued.target,
@@ -359,23 +347,16 @@ async fn run_small_timer_sweep(
 
     let now = Instant::now();
     let probes = dht.routing_small_timer_maintenance().await;
-    let due = probe_scheduler.enqueue_due(
-        probes.into_iter().map(|probe| ProbeTarget {
-            id: probe.id,
-            ip: probe.ip,
-            udp_port: probe.udp_port,
-            kad_version: probe.kad_version,
-        }),
-        now,
-    );
+    let due = probe_scheduler.enqueue_due(probes.into_iter().map(|probe| probe.id), now);
     let local_ip = dht.bind_addr().ok().map(|addr| addr.ip());
+    let mut attempted = 0usize;
     let mut sent = 0usize;
     let mut inspected = 0usize;
     let inspect_limit = probe_scheduler.len();
     let mut full_cycles_completed = 0usize;
     let mut full_cycle_latency = None;
 
-    while sent < MAX_PROBES_PER_SWEEP && inspected < inspect_limit {
+    while attempted < MAX_PROBES_PER_SWEEP && inspected < inspect_limit {
         let Some(dequeued) = probe_scheduler.take_next(Instant::now()) else {
             break;
         };
@@ -410,40 +391,27 @@ async fn run_small_timer_sweep(
                 continue;
             }
         };
-        let Some(current_probe) = revalidate_probe(dht, probe, local_ip).await else {
+        let Some(current_probe) = revalidate_probe(dht, queued.target, local_ip).await else {
             continue;
         };
         if current_probe.kad_version != probe.kad_version {
-            probe_scheduler.requeue(
-                QueuedProbe {
-                    target: current_probe,
-                    ..queued
-                },
-                Instant::now(),
-            );
+            probe_scheduler.requeue(queued, Instant::now());
             continue;
         }
         let probe = current_probe;
         let addr = SocketAddr::new(IpAddr::V4(probe.ip), probe.udp_port);
-        // Advance the staleness counter the way the oracle CheckingType does as
-        // it sends the probe, so a contact we cannot reach still ages toward
-        // removal on the next sweeps. A missing contact is a final just-in-time
-        // revalidation failure and must not consume the outbound budget.
-        if dht.routing_advance_checking_type(&probe.id).await.is_none() {
-            continue;
-        }
         tracing::debug!(
             "kad routing re-probe to={} contact_id={} contact_version={}",
             addr,
             probe.id,
             probe.kad_version
         );
-        sent += 1;
-        if let Err(error) = dht
-            .send_packet_with_class(addr, &KadPacket::HelloReq(hello), RpcWorkClass::Maintenance)
-            .await
-        {
-            tracing::debug!("failed to send Kad re-probe HELLO to {addr}: {error}");
+        // Failed sends still consume the sweep budget. An unsent contact stays
+        // due for the next sweep without an immediate retry.
+        attempted += 1;
+        match dht.send_routing_probe(&probe, hello).await {
+            Ok(()) => sent += 1,
+            Err(error) => tracing::debug!("failed to send Kad re-probe HELLO to {addr}: {error}"),
         }
     }
 
@@ -455,6 +423,7 @@ async fn run_small_timer_sweep(
     let full_cycle_latency_ms = full_cycle_latency.map(|latency| latency.as_millis());
     tracing::debug!(
         due,
+        attempted,
         sent,
         deferred,
         oldest_deferred_ms = ?oldest_deferred_ms,
@@ -469,56 +438,35 @@ async fn run_small_timer_sweep(
 /// no longer speak Kad2 are discarded instead of consuming the send budget.
 async fn revalidate_probe(
     dht: &DhtNode,
-    queued: ProbeTarget,
+    queued: NodeId,
     local_ip: Option<IpAddr>,
-) -> Option<ProbeTarget> {
-    let now = SystemTime::now();
-    let contact = dht
-        .routing_contacts()
-        .await
-        .into_iter()
-        .find(|contact| contact.id == queued.id)?;
-    let addr = SocketAddr::new(IpAddr::V4(contact.ip), contact.udp_port);
-    if contact.is_dead()
-        || !contact.is_expired_at(now)
-        || contact.kad_version < KADEMLIA_VERSION2_47A
-        || local_ip == Some(addr.ip())
-    {
+) -> Option<Contact> {
+    let contact = dht.routing_probe_contact(&queued).await?;
+    if contact.kad_version < KADEMLIA_VERSION2_47A || local_ip == Some(IpAddr::V4(contact.ip)) {
         return None;
     }
-    Some(ProbeTarget {
-        id: contact.id,
-        ip: contact.ip,
-        udp_port: contact.udp_port,
-        kad_version: contact.kad_version,
-    })
+    Some(contact)
 }
 
 #[cfg(test)]
 mod tests {
-    use std::net::Ipv4Addr;
     use std::time::{Duration, Instant};
 
     use emulebb_kad_proto::NodeId;
 
     use super::{
-        BIG_TIMER_SECS, MAX_PROBES_PER_SWEEP, ProbeScheduler, ProbeTarget, SELF_LOOKUP_SECS,
-        SMALL_TIMER_SECS, SelfLookupTimer,
+        BIG_TIMER_SECS, MAX_PROBES_PER_SWEEP, ProbeScheduler, SELF_LOOKUP_SECS, SMALL_TIMER_SECS,
+        SelfLookupTimer,
     };
 
     fn period_ticks() -> u64 {
         SELF_LOOKUP_SECS / BIG_TIMER_SECS
     }
 
-    fn probe(index: u8) -> ProbeTarget {
+    fn probe(index: u8) -> NodeId {
         let mut id = [0u8; 16];
         id[0] = index;
-        ProbeTarget {
-            id: NodeId::from_bytes(id),
-            ip: Ipv4Addr::new(192, 0, 2, index.saturating_add(1)),
-            udp_port: 4_000 + u16::from(index),
-            kad_version: 8,
-        }
+        NodeId::from_bytes(id)
     }
 
     /// The self-lookup fires after exactly 4 hours of connected ticks and
@@ -583,6 +531,47 @@ mod tests {
         assert_eq!(scheduler.len(), 0);
     }
 
+    #[tokio::test]
+    async fn locally_rejected_probes_consume_the_sweep_budget_without_aging_contacts() {
+        use emulebb_ed2k::reachability::ReachabilityRuntimeAuthority;
+        use emulebb_kad_dht::DhtConfig;
+        use std::net::Ipv4Addr;
+
+        let bind = (Ipv4Addr::LOCALHOST, 0);
+        let dht = super::DhtNode::new(DhtConfig {
+            bind_addr: Some(bind.into()),
+            node_id: NodeId::from_bytes([0x55; 16]),
+            ..DhtConfig::default()
+        })
+        .await
+        .unwrap();
+        dht.set_running(false);
+        let listener = super::TcpListener::bind(bind).await.unwrap();
+        let mut scheduler = ProbeScheduler::default();
+        for index in 1..=20 {
+            let id = NodeId::from_bytes([index * 12; 16]);
+            let mut peer = super::Contact::new(id, Ipv4Addr::new(198, 18, index, 1), 4672, 4662, 9);
+            peer.verified = true;
+            dht.add_contact(peer).await.unwrap();
+            scheduler.enqueue_due([id], Instant::now());
+        }
+
+        super::run_small_timer_sweep(
+            &dht,
+            &listener,
+            &Default::default(),
+            &Default::default(),
+            &ReachabilityRuntimeAuthority::new().reader(),
+            &mut scheduler,
+        )
+        .await;
+
+        assert_eq!(scheduler.len(), 20 - MAX_PROBES_PER_SWEEP);
+        let retained = dht.closest_contacts_max_type(&NodeId::ZERO, 20, 2).await;
+        assert_eq!(retained.len(), 20);
+        assert!(retained.iter().all(|peer| peer.last_type_set_at.is_none()));
+    }
+
     #[test]
     fn sustained_due_load_services_every_leaf_fairly_with_bounded_sweeps() {
         const DUE_LEAVES: u8 = 32;
@@ -603,7 +592,7 @@ mod tests {
             let mut sent_this_sweep = 0usize;
             while sent_this_sweep < MAX_PROBES_PER_SWEEP {
                 let dequeued = scheduler.take_next(now).unwrap();
-                sent_per_leaf[usize::from(dequeued.queued.target.id.0[0])] += 1;
+                sent_per_leaf[usize::from(dequeued.queued.target.0[0])] += 1;
                 sent_this_sweep += 1;
                 observed_full_cycle = observed_full_cycle.or(dequeued.full_cycle_latency);
             }

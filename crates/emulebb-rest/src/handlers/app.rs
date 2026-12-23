@@ -188,8 +188,8 @@ pub(crate) async fn capture_diagnostic_bundle(
         )
         .into_response();
     };
-    match capture_bundle(&state, request.max_bytes).await {
-        Ok(bundle) => Response::builder()
+    match capture_bundle(&state, request.max_bytes, capture).await {
+        Ok((bundle, capture)) => Response::builder()
             .status(StatusCode::OK)
             .header(header::CONTENT_TYPE, "application/json")
             .header(header::CONTENT_LENGTH, bundle.len().to_string())
@@ -198,6 +198,12 @@ pub(crate) async fn capture_diagnostic_bundle(
                 _capture: capture,
             })))
             .expect("diagnostic bundle response must be valid"),
+        Err(error) if error.is::<tokio::task::JoinError>() => api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            ErrorCode::InternalError,
+            "diagnostic artifact worker failed",
+        )
+        .into_response(),
         Err(error) => super::persistence::persistence_error(error),
     }
 }

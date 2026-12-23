@@ -676,7 +676,7 @@ pub(in crate::ed2k_tcp) async fn handle_connection(
                     }
                     Ed2kUploadCallbackClaim::MatchedButFull => {
                         debug!(
-                            "retaining matched LowID upload callback from {peer_addr}: temporary overflow slot is occupied"
+                            "retaining matched LowID upload callback from {peer_addr}: slot or per-IP limit reached"
                         );
                         false
                     }
@@ -1732,6 +1732,7 @@ pub(in crate::ed2k_tcp) fn upload_peer_identity_from_socket(
         classic_sx2_options: None,
         udp_port: None,
         udp_version: 0,
+        connect_options: 0,
         should_crypt: false,
         user_hash: None,
         client_id: None,
@@ -1769,6 +1770,7 @@ fn upload_peer_identity_from_hello(
         // CT_EMULE_MISCOPTIONS1. OP_EMULEINFO may repeat or supply it for older
         // peers, but it is not guaranteed to follow every HELLO exchange.
         udp_version: profile.misc_options1.udp_version,
+        connect_options: profile.connect_options,
         should_crypt: false,
         user_hash: (remote_hello.user_hash != [0; 16]).then_some(remote_hello.user_hash),
         client_id: Some(remote_hello.client_id),

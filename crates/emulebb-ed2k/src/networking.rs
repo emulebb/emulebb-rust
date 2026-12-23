@@ -148,9 +148,30 @@ pub struct NetworkReport {
 
 /// Returns local network interfaces with address and common routing hints.
 pub fn detect_interfaces() -> Result<Vec<NetworkInterface>> {
-    let mut by_adapter = HashMap::<String, NetworkInterface>::new();
+    let mut interfaces = detect_local_interfaces()?;
     #[cfg(not(target_os = "android"))]
-    let default_routes = platform_default_route_interfaces();
+    let routes = platform_default_route_interfaces();
+    #[cfg(target_os = "android")]
+    let routes = android_route_hint_interfaces(&interfaces, android_route_source);
+    for interface in &mut interfaces {
+        #[cfg(windows)]
+        {
+            interface.has_default_route = interface
+                .routing_id
+                .as_ref()
+                .is_some_and(|id| routes.contains(&id.index()));
+        }
+        #[cfg(not(windows))]
+        {
+            interface.has_default_route = routes.contains(&interface.name);
+        }
+    }
+    Ok(interfaces)
+}
+
+/// Read native adapter identity and addresses without collecting default-route hints.
+pub fn detect_local_interfaces() -> Result<Vec<NetworkInterface>> {
+    let mut by_adapter = HashMap::<String, NetworkInterface>::new();
     for iface in get_if_addrs()? {
         let IfAddr::V4(ref v4) = iface.addr else {
             continue;
@@ -173,16 +194,6 @@ pub fn detect_interfaces() -> Result<Vec<NetworkInterface>> {
             });
         entry.is_vpn_candidate =
             entry.is_vpn_candidate || entry.description.as_deref().is_some_and(is_vpn_like);
-        #[cfg(windows)]
-        {
-            entry.has_default_route = iface
-                .index
-                .is_some_and(|index| default_routes.contains(&index));
-        }
-        #[cfg(not(any(windows, target_os = "android")))]
-        {
-            entry.has_default_route = default_routes.contains(&iface.name);
-        }
         entry.addresses.push(NetworkInterfaceAddress {
             family: InterfaceAddressFamily::Ipv4,
             address: v4.ip.to_string(),
@@ -191,13 +202,6 @@ pub fn detect_interfaces() -> Result<Vec<NetworkInterface>> {
 
     let mut interfaces = by_adapter.into_values().collect::<Vec<_>>();
     interfaces.sort_by(|left, right| left.name.cmp(&right.name));
-    #[cfg(target_os = "android")]
-    {
-        let routes = android_route_hint_interfaces(&interfaces, android_route_source);
-        for interface in &mut interfaces {
-            interface.has_default_route = routes.contains(&interface.name);
-        }
-    }
     Ok(interfaces)
 }
 

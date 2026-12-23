@@ -8,6 +8,7 @@ use tokio::{
 };
 use tracing::{debug, info, warn};
 
+use super::server_entry::TcpServerCandidates;
 use super::session::{OfferFilesWaitReason, ServerSessionTarget};
 use super::types::{ServerSessionContext, ServerUdpPacket};
 use super::udp_runtime::{
@@ -16,15 +17,15 @@ use super::udp_runtime::{
 };
 use super::{
     BackgroundSearchFailure, BackgroundServerSearchContext, BackgroundServerSearchRequest,
-    Ed2kBackgroundKeywordSearchOutcome, Ed2kServerFailure, Ed2kServerSearchInbox,
-    Ed2kServerSourceSearchResult, Ed2kServerState, OP_FOUNDSOURCES, OP_FOUNDSOURCES_OBFU,
-    OP_LOGINREQUEST, OP_OFFERFILES, OP_QUERY_MORE_RESULT, OP_SEARCHRESULT,
-    PendingBackgroundServerSearch, ResolvedServerEntry, ServerSession, ServerSessionPhase,
-    ServerSessionRole, ServerTransportMode, annotate_found_sources_server, decode_found_sources,
-    decode_search_result_page, dump_ed2k_server_transport_fallback, encode_login_request,
-    fail_background_search_request, fail_pending_background_search, format_connect_options,
-    handle_background_udp_packet, handle_server_packet, log_search_result_page,
-    login_identity_for_server_transport, run_server_transport_attempts,
+    Ed2kBackgroundKeywordSearchOutcome, Ed2kServerFailure, Ed2kServerFailurePhase,
+    Ed2kServerFailureReason, Ed2kServerSearchInbox, Ed2kServerSourceSearchResult, Ed2kServerState,
+    OP_FOUNDSOURCES, OP_FOUNDSOURCES_OBFU, OP_LOGINREQUEST, OP_OFFERFILES, OP_QUERY_MORE_RESULT,
+    OP_SEARCHRESULT, PendingBackgroundServerSearch, ResolvedServerEntry, ServerSession,
+    ServerSessionPhase, ServerSessionRole, ServerTransportMode, annotate_found_sources_server,
+    decode_found_sources, decode_search_result_page, dump_ed2k_server_transport_fallback,
+    encode_login_request, fail_background_search_request, fail_pending_background_search,
+    format_connect_options, handle_background_udp_packet, handle_server_packet,
+    log_search_result_page, login_identity_for_server_transport, run_server_transport_attempts,
     send_due_offer_files_advertisement, server_transport_attempts, server_udp_endpoint,
     start_background_server_search, validate_found_sources,
 };
@@ -68,15 +69,16 @@ impl OfferFilesHandshakeMode {
 }
 
 async fn connect_server_transport(
-    server: &ResolvedServerEntry,
+    candidates: &TcpServerCandidates,
     context: &ServerSessionContext,
     observed_external_ip: Option<&str>,
     offer_files_mode: &OfferFilesHandshakeMode,
     fixed_mode: Option<ServerTransportMode>,
-) -> Result<ServerSession> {
+) -> Result<(ServerSession, ResolvedServerEntry)> {
+    let server = &candidates.primary;
     if let Some(mode) = fixed_mode {
         return connect_server_transport_attempt(
-            server,
+            candidates,
             context,
             observed_external_ip,
             mode,
@@ -87,11 +89,11 @@ async fn connect_server_transport(
     }
     let attempts = server_transport_attempts(context.hello_identity.connect_options, server);
     let base_endpoint = server.base_endpoint().to_string();
-    let (session, _) = run_server_transport_attempts(
+    let (connected, _) = run_server_transport_attempts(
         &attempts,
         |mode| {
             connect_server_transport_attempt(
-                server,
+                candidates,
                 context,
                 observed_external_ip,
                 mode,
@@ -122,22 +124,21 @@ async fn connect_server_transport(
     )
     .await
     .map_err(|failure| failure.error)?;
-    Ok(session)
+    Ok(connected)
 }
 
 async fn connect_server_transport_attempt(
-    server: &ResolvedServerEntry,
+    candidates: &TcpServerCandidates,
     context: &ServerSessionContext,
     observed_external_ip: Option<&str>,
     mode: ServerTransportMode,
     offer_files_mode: &OfferFilesHandshakeMode,
-) -> std::result::Result<ServerSession, ServerTransportAttemptError> {
+) -> std::result::Result<(ServerSession, ResolvedServerEntry), ServerTransportAttemptError> {
     // Stock eMule's CONSERVTIMEOUT covers the whole pending connection attempt,
     // including connect, crypt negotiation, and CS_WAITFORLOGIN. A transport
     // fallback is a fresh attempt and therefore receives a fresh budget.
     let pending_login_deadline = std::time::Instant::now() + context.connect_timeout;
     let use_server_obfuscation = mode.is_obfuscated();
-    let trace_id = ServerSession::next_trace_id();
     let mut login_identity =
         login_identity_for_server_transport(&context.hello_identity, use_server_obfuscation);
     login_identity.client_id = context
@@ -149,22 +150,10 @@ async fn connect_server_transport_attempt(
         .advertised_ports(login_identity.tcp_port, login_identity.udp_port);
     login_identity.tcp_port = ports.tcp;
     login_identity.udp_port = ports.udp;
-    let transport_endpoint = server.transport_endpoint(use_server_obfuscation);
-    let mut session = ServerSession::connect_until_with_trace_id(
-        crate::networking::EgressBinding::new(context.bind_ip, context.egress_route.clone()),
-        ServerSessionTarget {
-            transport: transport_endpoint,
-            base: server.base_endpoint(),
-            directory_key: server.entry.base_endpoint_text(),
-        },
-        Arc::clone(&context.state),
-        "background",
-        mode.label(),
-        pending_login_deadline,
-        trace_id,
-    )
-    .await
-    .map_err(|error| ServerTransportAttemptError { trace_id, error })?;
+    let (mut session, server) =
+        dial_server_candidates(candidates, context, mode, pending_login_deadline).await?;
+    let trace_id = session.trace_id;
+    let transport_endpoint = session.endpoint;
     session.server_soft_files = server.entry.soft_files;
     session.server_hard_files = server.entry.hard_files;
     let offer_files_v1_enabled = offer_files_mode.advertises_v1();
@@ -233,7 +222,95 @@ async fn connect_server_transport_attempt(
         ServerSessionPhase::AwaitingIdChange,
         "login request sent; awaiting OP_IDCHANGE",
     );
-    Ok(session)
+    Ok((session, server))
+}
+
+async fn dial_server_candidates(
+    candidates: &TcpServerCandidates,
+    context: &ServerSessionContext,
+    mode: ServerTransportMode,
+    deadline: std::time::Instant,
+) -> std::result::Result<(ServerSession, ResolvedServerEntry), ServerTransportAttemptError> {
+    let binding =
+        crate::networking::EgressBinding::new(context.bind_ip, context.egress_route.clone());
+    if binding != candidates.binding {
+        let error = Ed2kServerFailure::local_socket("ED2K server DNS and TCP bindings differ");
+        return Err(ServerTransportAttemptError {
+            trace_id: ServerSession::next_trace_id(),
+            error: error.into(),
+        });
+    }
+    let mut server = candidates.primary.clone();
+    let mut ambiguous_failure = None;
+    let mut remaining =
+        u32::try_from(candidates.alternate_ips.len()).expect("bounded addresses") + 1;
+    let mut alternates = candidates.alternate_ips.iter().copied();
+    loop {
+        let now = std::time::Instant::now();
+        let trace_id = ServerSession::next_trace_id();
+        if now >= deadline {
+            let error = Ed2kServerFailure::connect_timeout("ED2K server connection budget expired");
+            return Err(ServerTransportAttemptError {
+                trace_id,
+                error: error.into(),
+            });
+        }
+        // WHY: an unreachable first address must leave some of the same
+        // pending-login budget for the remaining addresses in this row.
+        let connect_deadline = now + (deadline - now) / remaining;
+        let result = ServerSession::connect_until_with_trace_id(
+            binding.clone(),
+            ServerSessionTarget {
+                transport: server.transport_endpoint(mode.is_obfuscated()),
+                base: server.base_endpoint(),
+                directory_key: server.entry.base_endpoint_text(),
+                connect_deadline,
+            },
+            Arc::clone(&context.state),
+            "background",
+            mode.label(),
+            deadline,
+            trace_id,
+        )
+        .await;
+        let error = match result {
+            Ok(session) => return Ok((session, server)),
+            Err(error) => error,
+        };
+        let failure = ServerTransportAttemptError { trace_id, error };
+        let Some(classified) = failure.error.downcast_ref::<Ed2kServerFailure>() else {
+            return Err(failure);
+        };
+        if classified.phase != Ed2kServerFailurePhase::Connect {
+            return Err(failure);
+        }
+        let next_ip = alternates.next();
+        match classified.reason {
+            Ed2kServerFailureReason::TimeoutUnreachable if next_ip.is_some() => {
+                // A later refusal cannot prove that an unreachable address
+                // in this same hostname row also refused the connection.
+                ambiguous_failure = Some(failure);
+            }
+            Ed2kServerFailureReason::ConnectionRefused if next_ip.is_none() => {
+                return Err(ambiguous_failure.unwrap_or(failure));
+            }
+            Ed2kServerFailureReason::ConnectionRefused => {}
+            _ => return Err(failure),
+        }
+        server.ip = next_ip.expect("another admitted IPv4 candidate");
+        remaining -= 1;
+        // A local refusal can complete immediately. Let the enclosing biased
+        // cancellation select observe a retired plan before opening another socket.
+        tokio::task::yield_now().await;
+    }
+}
+
+async fn wait_for_resolver_retirement(candidates: &TcpServerCandidates) {
+    if let Some(cancel) = &candidates.dns_cancel {
+        cancel.cancelled().await;
+    } else {
+        std::future::pending().await
+    }
 }
 
 #[expect(
@@ -241,7 +318,7 @@ async fn connect_server_transport_attempt(
     reason = "linear protocol orchestration flow"
 )]
 pub(super) async fn run_one_server_session(
-    server: &ResolvedServerEntry,
+    candidates: &TcpServerCandidates,
     context: &ServerSessionContext,
     search_inbox: &Arc<Mutex<Ed2kServerSearchInbox>>,
     reachability_writer: &crate::reachability::ServerReachabilityWriter,
@@ -256,19 +333,25 @@ pub(super) async fn run_one_server_session(
             reason: "disabled by client setting".to_string(),
         }
     };
-    let mut session = tokio::select! {
+    let (mut session, selected_server) = tokio::select! {
+        biased;
+        () = context.session_cancel.cancelled() => {
+            clear_server_connection_state(&context.state).await;
+            return Ok(ServerSessionExit::ContinueOrder);
+        }
+        () = wait_for_resolver_retirement(candidates) => {
+            clear_server_connection_state(&context.state).await;
+            return Ok(ServerSessionExit::ContinueOrder);
+        }
         result = connect_server_transport(
-            server,
+            candidates,
             context,
             observed_external_ip.as_deref(),
             &offer_files_mode,
             fixed_mode,
         ) => result?,
-        () = context.session_cancel.cancelled() => {
-            clear_server_connection_state(&context.state).await;
-            return Ok(ServerSessionExit::ContinueOrder);
-        }
     };
+    let server = &selected_server;
     let mut live_server = server.clone();
     let server_udp_socket = match bind_server_udp_socket(crate::networking::EgressBinding::new(
         context.bind_ip,
@@ -314,6 +397,14 @@ pub(super) async fn run_one_server_session(
         context.udp_status_interval,
     );
     status_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let superseded = |pending_login: bool| {
+        context.session_cancel.is_cancelled()
+            || (pending_login
+                && candidates
+                    .dns_cancel
+                    .as_ref()
+                    .is_some_and(|cancel| cancel.is_cancelled()))
+    };
 
     loop {
         let udp_public_ip = context.public_ip.get();
@@ -339,7 +430,7 @@ pub(super) async fn run_one_server_session(
             clear_server_connection_state(&context.state).await;
             return Ok(ServerSessionExit::IntentionalShutdown);
         }
-        if context.session_cancel.is_cancelled() {
+        if superseded(session.pending_login_deadline.is_some()) {
             let failure = BackgroundSearchFailure::interrupted(
                 "ED2K server session was superseded before background work completed",
             );
@@ -355,15 +446,12 @@ pub(super) async fn run_one_server_session(
             .keepalive_interval
             .map(|idle| session.last_tcp_activity + idle);
         tokio::select! {
-            () = context.session_cancel.cancelled() => {
-                let failure = BackgroundSearchFailure::interrupted(
-                    "ED2K server session was superseded before background work completed",
-                );
-                fail_background_search_request(&mut queued_background_search, &failure);
-                fail_pending_background_search(&mut pending_background_search, &failure);
-                clear_server_connection_state(&context.state).await;
-                return Ok(ServerSessionExit::ContinueOrder);
-            }
+            () = async {
+                tokio::select! {
+                    () = context.session_cancel.cancelled() => {}
+                    () = wait_for_resolver_retirement(candidates), if pending_login_deadline.is_some() => {}
+                }
+            } => continue,
             _ = tokio::time::sleep(PENDING_LOGIN_SHUTDOWN_POLL_INTERVAL), if !session.login_accepted => {
                 // The shutdown flag is atomic rather than a Notify. Poll only
                 // while login is pending so shutdown cannot be held hostage by
@@ -599,6 +687,12 @@ pub(super) async fn run_one_server_session(
                 );
             }
             packet = session.read_packet() => {
+                // WHY: a ready IDCHANGE can win the fair select alongside resolver
+                // retirement. Recheck before accepting the ID clears the login
+                // deadline, then let the loop interrupt any queued work.
+                if superseded(pending_login_deadline.is_some()) {
+                    continue;
+                }
                 let Some(packet) = packet? else {
                     let closed_error = format!(
                         "ED2K server {} closed the connection",

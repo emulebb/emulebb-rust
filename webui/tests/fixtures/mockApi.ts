@@ -1,4 +1,4 @@
-import type { Upload, LibraryFileDetail, SearchItem } from "../../src/api";
+import type { Category, Upload, LibraryFileDetail, SearchItem } from "../../src/api";
 import { settingsFixture, settingsSurfaceFixture, applySettingsFixture } from "./settings";
 import type { Route } from "@playwright/test";
 
@@ -116,6 +116,7 @@ export function installMockApi(requests: RecordedApiRequest[]) {
   let currentSettings = settingsFixture();
   const library = [structuredClone(firstLibraryFile), structuredClone(secondLibraryFile)];
   const searches: SearchItem[] = [];
+  const categories: Category[] = [{ name: "Sample-Category", tempDir: null, destinationDir: null, comment: "" }];
   let nextRootId = 3;
   let roots = [
     { id: "1", path: "C:\\Sample\\Shared", watchEnabled: false, watchState: "disabled", managed: false, shareable: true, accessible: true, scanRequired: false, lastScannedAt: null },
@@ -135,10 +136,23 @@ export function installMockApi(requests: RecordedApiRequest[]) {
 
     const pageMeta = { apiVersion: "v1", nextCursor: null, hasMore: false };
     if (path === "categories" && request.method() === "GET") {
-      await route.fulfill({ json: {
-        data: [{ name: "Sample-Category", tempDir: null, destinationDir: null, comment: "" }],
-        meta: pageMeta
-      } });
+      await route.fulfill({ json: { data: categories, meta: pageMeta } });
+      return;
+    }
+    if (path === "categories" && request.method() === "POST") {
+      const data: Category = request.postDataJSON();
+      categories.push(data);
+      await route.fulfill({ status: 201, json: { data } });
+      return;
+    }
+    if (path.startsWith("categories/") && request.method() === "PATCH") {
+      const data = categories.find((row) => path === `categories/${encodeURIComponent(row.name)}`);
+      if (!data) {
+        await route.fulfill({ status: 404, json: { error: { code: "not_found", message: "Category not found" } } });
+        return;
+      }
+      Object.assign(data, request.postDataJSON(), { name: data.name });
+      await route.fulfill({ json: { data } });
       return;
     }
     if (path === "searches") {

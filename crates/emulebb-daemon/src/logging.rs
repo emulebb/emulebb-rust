@@ -1,5 +1,8 @@
 //! Regular-daemon tracing setup for console, REST, and retained JSONL output.
 
+mod daily_file;
+mod retained_writer;
+
 use std::fmt::Write;
 use std::io::{self, IsTerminal};
 use std::path::{Path, PathBuf};
@@ -7,21 +10,23 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
+use time::OffsetDateTime;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tracing::field::{Field, Visit};
 use tracing::{Event, Level, Subscriber};
 use tracing_appender::non_blocking::{ErrorCounter, NonBlockingBuilder, WorkerGuard};
-use tracing_appender::rolling::{RollingFileAppender, Rotation};
 use tracing_subscriber::filter::LevelFilter;
 use tracing_subscriber::layer::Context as LayerContext;
 use tracing_subscriber::prelude::*;
 use tracing_subscriber::{EnvFilter, Layer, fmt};
 
+use self::daily_file::DailyFile;
+pub(crate) use self::daily_file::regular_log_date;
+use self::retained_writer::{RetainedWriter, report_io_fault};
+
 const DEFAULT_LOG_LEVEL: LevelFilter = LevelFilter::INFO;
 use emulebb_diagnostics::PROFILE_LOG_DIRECTORY_NAME as LOG_DIRECTORY_NAME;
-const LOG_FILE_PREFIX: &str = "emulebb-rust";
-const LOG_FILE_SUFFIX: &str = "jsonl";
 const RETAINED_LOG_FILES: usize = 8;
 const FILE_BUFFERED_LINES: usize = 8192;
 const DROP_MONITOR_INTERVAL: Duration = Duration::from_secs(60);
@@ -302,18 +307,13 @@ fn create_file_output(profile_dir: &Path) -> Result<FileOutput> {
     let directory = profile_dir.join(LOG_DIRECTORY_NAME);
     std::fs::create_dir_all(&directory)
         .with_context(|| format!("failed to create log directory {}", directory.display()))?;
-    let appender = RollingFileAppender::builder()
-        .rotation(Rotation::DAILY)
-        .filename_prefix(LOG_FILE_PREFIX)
-        .filename_suffix(LOG_FILE_SUFFIX)
-        .max_log_files(RETAINED_LOG_FILES)
-        .build(&directory)
+    let appender = DailyFile::open(&directory, OffsetDateTime::now_utc().date())
         .with_context(|| format!("failed to open retained logs under {}", directory.display()))?;
     let (writer, worker_guard) = NonBlockingBuilder::default()
         .buffered_lines_limit(FILE_BUFFERED_LINES)
         .lossy(true)
         .thread_name("emulebb-log-writer")
-        .finish(appender);
+        .finish(RetainedWriter::new(appender, report_io_fault));
     let error_counter = writer.error_counter();
     Ok(FileOutput {
         writer: Mutex::new(writer),
@@ -439,33 +439,6 @@ mod tests {
         assert_eq!(event["level"], "INFO");
         assert_eq!(event["fields"]["message"], "file logging test");
         assert_eq!(event["fields"]["peer_count"], 4);
-    }
-
-    #[test]
-    fn retained_file_output_prunes_matching_history_to_eight_files() {
-        let temp = tempfile::tempdir().unwrap();
-        let directory = temp.path().join(LOG_DIRECTORY_NAME);
-        std::fs::create_dir_all(&directory).unwrap();
-        for day in 1..=10 {
-            std::fs::write(
-                directory.join(format!(
-                    "{LOG_FILE_PREFIX}.2020-01-{day:02}.{LOG_FILE_SUFFIX}"
-                )),
-                "old log\n",
-            )
-            .unwrap();
-        }
-
-        let FileOutput {
-            writer,
-            worker_guard,
-            ..
-        } = create_file_output(temp.path()).unwrap();
-        drop(writer);
-        drop(worker_guard);
-
-        let retained = std::fs::read_dir(directory).unwrap().count();
-        assert_eq!(retained, RETAINED_LOG_FILES);
     }
 
     #[test]

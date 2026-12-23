@@ -1,0 +1,173 @@
+use super::*;
+use crate::DhtConfig;
+use emulebb_kad_net::NetError;
+use emulebb_kad_proto::{KAD_VERSION, packet::Res};
+use std::time::{Duration, UNIX_EPOCH};
+use tokio::net::UdpSocket;
+
+async fn fixture(grade: u8) -> (DhtNode, UdpSocket, Contact) {
+    let bind = (crate::test_bind_ip(), 0);
+    let socket = UdpSocket::bind(bind).await.unwrap();
+    let dht = DhtNode::new(DhtConfig {
+        bind_addr: Some(bind.into()),
+        obfuscation_enabled: false,
+        ..DhtConfig::default()
+    })
+    .await
+    .unwrap();
+    let mut peer = Contact::new(
+        NodeId::from_bytes([0x42; 16]),
+        bind.0,
+        socket.local_addr().unwrap().port(),
+        4662,
+        KAD_VERSION,
+    );
+    peer.verified = true;
+    peer.probe_type = grade;
+    let expiry = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    peer.created_at = expiry - Duration::from_secs(3600);
+    peer.last_seen = peer.created_at;
+    peer.expires_at = Some(expiry);
+    dht.add_contact(peer.clone()).await.unwrap();
+    (dht, socket, peer)
+}
+
+fn hello(dht: &DhtNode) -> HelloReq {
+    HelloReq {
+        node_id: dht.own_id(),
+        tcp_port: 4662,
+        version: KAD_VERSION,
+        tags: vec![],
+    }
+}
+
+async fn receive(socket: &UdpSocket) -> (KadPacket, SocketAddr) {
+    let mut buf = [0; 512];
+    let (len, from) = tokio::time::timeout(Duration::from_secs(3), socket.recv_from(&mut buf))
+        .await
+        .unwrap()
+        .unwrap();
+    (KadPacket::decode(&buf[..len]).unwrap(), from)
+}
+
+#[tokio::test]
+async fn unavailable_udp_socket_preserves_the_verified_route_across_sweeps() {
+    let (dht, _socket, peer) = fixture(2).await;
+    let generation = dht
+        .inner
+        .routing_table
+        .lock()
+        .await
+        .persistence_generation();
+    // Keep Kad enabled so the failure occurs at UDP dispatch.
+    dht.inner.transport.close();
+    let resume = peer.expires_at.unwrap() + Duration::from_secs(12 * 3600);
+    for minute in 0..=5 {
+        let now = resume + Duration::from_secs(minute * 60);
+        let sweep = dht
+            .inner
+            .routing_table
+            .lock()
+            .await
+            .small_timer_maintenance(now);
+        assert_eq!(sweep.probes.len(), 1);
+        let probe = dht.routing_probe_contact(&peer.id).await.unwrap();
+        assert!(matches!(
+            dht.send_routing_probe(&probe, hello(&dht)).await,
+            Err(DhtError::Net(NetError::ChannelClosed))
+        ));
+    }
+    let retained = dht.closest_contacts_max_type(&peer.id, 1, 2).await;
+    assert_eq!(retained.len(), 1);
+    assert_eq!(retained[0].expires_at, peer.expires_at);
+    assert_eq!(retained[0].last_type_set_at, None);
+    assert_eq!(
+        dht.inner
+            .routing_table
+            .lock()
+            .await
+            .persistence_generation(),
+        generation
+    );
+}
+
+#[tokio::test]
+async fn paused_probe_preserves_the_first_lookup_after_resume() {
+    let (dht, socket, peer) = fixture(2).await;
+    dht.set_running(false);
+    assert!(matches!(
+        dht.send_routing_probe(&peer, hello(&dht)).await,
+        Err(DhtError::Net(NetError::KadStopped))
+    ));
+    assert_eq!(dht.closest_contacts_max_type(&peer.id, 1, 2).await.len(), 1);
+    dht.set_running(true);
+    let receiver = dht.start();
+    let answer = async {
+        let (KadPacket::Req(request), from) = receive(&socket).await else {
+            panic!("expected a lookup without rebootstrap");
+        };
+        assert_eq!(request.recipient_id, peer.id);
+        let reply = KadPacket::Res(Res {
+            target: request.target,
+            contacts: vec![],
+        });
+        socket
+            .send_to(&reply.encode().unwrap(), from)
+            .await
+            .unwrap();
+    };
+    let lookup = dht.refresh_node_lookup(&peer.id, RpcWorkClass::Maintenance);
+    let (outcome, ()) = tokio::join!(tokio::time::timeout(Duration::from_secs(3), lookup), answer);
+    receiver.abort();
+    let outcome = outcome.expect("the first lookup should complete without a retry");
+    assert!(outcome.responded);
+    assert_eq!(outcome.reqs_sent, 1);
+}
+
+#[tokio::test]
+async fn dispatched_probe_retires_a_silent_peer_at_the_stock_deadline() {
+    let (dht, socket, peer) = fixture(3).await;
+    dht.send_routing_probe(&peer, hello(&dht)).await.unwrap();
+    let (KadPacket::HelloReq(request), _) = receive(&socket).await else {
+        panic!("expected a maintenance HELLO");
+    };
+    assert_eq!(request, hello(&dht));
+    let mut table = dht.inner.routing_table.lock().await;
+    let aged = table.get(&peer.id).unwrap();
+    assert!(aged.is_dead());
+    let deadline = aged.last_type_set_at.unwrap() + Duration::from_secs(120);
+    assert_eq!(aged.expires_at, Some(deadline));
+    assert!(
+        table
+            .small_timer_maintenance(deadline - Duration::from_secs(1))
+            .removed
+            .is_empty()
+    );
+    assert_eq!(table.small_timer_maintenance(deadline).removed, [peer.id]);
+}
+
+#[tokio::test]
+async fn probe_completion_cannot_demote_a_racing_hello_or_replacement_endpoint() {
+    let (dht, _socket, peer) = fixture(2).await;
+    let mut moved = peer.clone();
+    moved.udp_port = if peer.udp_port == 4672 { 4673 } else { 4672 };
+    dht.add_contact(moved.clone()).await.unwrap();
+    dht.record_sent_probe(&peer).await;
+    let current = dht.routing_probe_contact(&peer.id).await.unwrap();
+    assert_eq!(current.udp_port, moved.udp_port);
+    assert_eq!(current.probe_type, 2);
+
+    let reply = KadReplyTarget::plaintext(addr_from_contact(&current));
+    let outcome = dht
+        .add_contact_from_hello(reply, peer.id, peer.tcp_port, peer.kad_version, &[], true)
+        .await;
+    assert!(matches!(outcome.mutation, HelloRoutingMutation::Updated));
+    dht.record_sent_probe(&current).await;
+    let refreshed = dht.routing_contacts().await.pop().unwrap();
+    assert_eq!(refreshed.probe_type, 0);
+    assert_eq!(
+        refreshed.expires_at,
+        Some(refreshed.last_seen + Duration::from_secs(2 * 3600))
+    );
+    assert!(dht.routing_probe_contact(&peer.id).await.is_none());
+}

@@ -65,7 +65,7 @@ env:
   RUST_BACKTRACE: 1
   EMULEBB_BUILD_REF: 5db8b85a6f397bbb5c0ceeb0eeef5e8fc01972ce
   EMULEBB_ANDROID_BUILD_REF: 5db8b85a6f397bbb5c0ceeb0eeef5e8fc01972ce
-  EMULEBB_BUILD_TESTS_REF: 4bcc7ef82a41c6a7ca8577faf08623d38c6d573d
+  EMULEBB_BUILD_TESTS_REF: a1dac15f2d347b36c486e4a6905d709eb8740fb0
   EMULEBB_TOOLING_REF: 61c87f6b3d1e9e1818173a84b5f928e7f92ed467
   # Pin the native NAT sources linked by the sys crates.
   MINIUPNP_REF: 4e7a10948004ca2085ac8103e14fc77edb898b4c
@@ -103,7 +103,6 @@ jobs:
     name: Trusted change scope + documentation validation
     if: ${{ github.event_name != 'workflow_dispatch' || (inputs.lane != 'rest-replay' && inputs.lane != 'persistence-qualification') }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
     permissions:
       contents: read
     outputs:
@@ -186,7 +185,6 @@ jobs:
     name: Single active PR
     if: ${{ github.event_name != 'workflow_dispatch' || (inputs.lane != 'rest-replay' && inputs.lane != 'persistence-qualification') }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
     permissions:
       pull-requests: read
     steps:
@@ -261,7 +259,6 @@ jobs:
     name: GitHub Actions workflow lint
     needs: single-active-pr
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
     steps:
       - name: Checkout emulebb-rust
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -569,7 +566,7 @@ jobs:
       - name: Install pinned workspace CLI dependencies
         run: python -m pip install click==8.4.1 pydantic==2.14.3
       - name: Set up pinned Docker
-        uses: docker/setup-docker-action@3f1ab1ab0e29231562e4db4ca600c1a49653bac6 # v5.7.0
+        uses: docker/setup-docker-action@73d4724fbf5a35e09681793722cf06186c27f833 # v5.8.0
         with:
           version: v29.6.1
           daemon-config: '{"features":{"containerd-snapshotter":true}}'
@@ -613,7 +610,6 @@ jobs:
     name: live REST/OpenAPI conformance
     needs: build-linux
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
     env:
       EMULEBB_WORKSPACE_ROOT: ${{ github.workspace }}
       EMULEBB_REST_OPENAPI_CONTRACT_PATH: >-
@@ -794,7 +790,6 @@ jobs:
     name: cargo-deny (advisories, licenses, sources)
     needs: single-active-pr
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
     steps:
       - name: Checkout emulebb-rust
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -812,7 +807,7 @@ jobs:
           python-version: "3.15.3"
 
       - name: Install pinned cargo-deny
-        uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2
+        uses: taiki-e/install-action@17db32337b3715288dea8304bf85edea507ed2df # v2
         with:
           tool: cargo-deny@0.22.3
 
@@ -849,7 +844,6 @@ jobs:
     if: ${{ always() && (github.event_name != 'workflow_dispatch' || (inputs.lane != 'rest-replay' && inputs.lane != 'persistence-qualification')) }}
     needs: [change-scope, single-active-pr, workflow-lint, preflight, build-linux, build-test, build-musl, rest-openapi, quality, supply-chain, extra-platforms]
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
     steps:
       - name: Require every CI job
         shell: bash

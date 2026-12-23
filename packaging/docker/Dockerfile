@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1@sha256:4edf897a3ffa55b89f906fc8cc78afdb3f1834cc9c7083565e611a8a7d5fe99e
 ARG VERSION=0.1.0
-FROM ghcr.io/linuxserver/baseimage-debian:trixie@sha256:d89804a4f637b03d39e57b262d42ae362de362cdc33535cd06cb6cef135e90b3
+FROM ghcr.io/linuxserver/baseimage-debian:trixie@sha256:c00729a6a80ccc196e249c7e062ff19d5e2e66b4cb7cb18f1fa50ae0f9f459f6
 
 ARG VERSION
 ARG TARGETARCH

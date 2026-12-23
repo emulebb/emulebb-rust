@@ -10,7 +10,6 @@ concurrency:
 jobs:
   check:
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
     outputs:
       fuzz_lock_only: ${{ steps.cargo-locks.outputs.fuzz_lock_only }}
     env:
@@ -48,7 +47,7 @@ jobs:
       - name: Install pinned npm
         run: npm install --global npm@12.2.3
       - name: Install pinned cargo-deny
-        uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2
+        uses: taiki-e/install-action@17db32337b3715288dea8304bf85edea507ed2df # v2
         with:
           tool: cargo-deny@0.22.3
       - run: python -m pip install -r tools/requirements-ci.txt

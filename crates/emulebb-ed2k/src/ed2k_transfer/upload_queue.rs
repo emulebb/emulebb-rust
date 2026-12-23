@@ -11,10 +11,7 @@ use std::{
 
 use tokio_util::sync::CancellationToken;
 
-use super::{
-    upload::Ed2kUploadTcpAsk,
-    upload_cooldown::{CooldownBan, UploadCooldownTracker},
-};
+use super::{upload::Ed2kUploadTcpAsk, upload_cooldown::UploadCooldownTracker};
 use crate::ban_store::BanStore;
 
 const DEFAULT_FILE_PRIORITY_SCORE: i128 = 7;
@@ -164,6 +161,8 @@ pub(crate) struct Ed2kUploadPeerIdentity {
     pub udp_port: Option<u16>,
     /// Peer eD2k UDP version (`OP_EMULEINFO` ET_UDPVER); gates reask-ack partstatus.
     pub udp_version: u8,
+    /// HELLO connect options retained for callbacks after this peer disconnects.
+    pub connect_options: u8,
     /// Obfuscate UDP reasks to this peer (its TCP session was obfuscated).
     pub should_crypt: bool,
     /// Remote peer user hash when known.
@@ -424,8 +423,7 @@ pub(crate) enum Ed2kUploadPendingPromotion {
 #[derive(Debug)]
 pub(crate) enum Ed2kUploadCallbackClaim {
     Granted(Box<Ed2kUploadGrantedPromotion>),
-    /// The HELLO matched a retained missed-turn entitlement, but another
-    /// callback already occupies the single temporary overflow slot.
+    /// The HELLO matched a missed turn, but the slot or IP limit is full.
     MatchedButFull,
     NotMatched,
 }
@@ -718,7 +716,7 @@ pub(super) struct Ed2kUploadQueueState {
     /// (UploadQueue.cpp:370). Drives the 1/sec slot-open pacing gate.
     last_slot_open: Option<Instant>,
     throttle_next_send_at: Option<Instant>,
-    /// Per-IP upload anti-abuse cooldown + no-request repeat-offender strike
+    /// Peer upload retry cooldown + no-request repeat-offender strike
     /// tracker (RUST-PAR-020 U-GAP3). Gates slot promotion and drives the
     /// repeat-offender ban.
     cooldown: UploadCooldownTracker,
@@ -761,6 +759,18 @@ impl Ed2kUploadQueueState {
     /// the strike threshold is added to the client ban list.
     pub(super) fn set_ban_store(&mut self, ban_store: Arc<BanStore>) {
         self.ban_store = Some(ban_store);
+    }
+
+    fn peer_is_banned(&self, peer: &Ed2kUploadPeerIdentity, now: Instant) -> bool {
+        peer.banned
+            || self.ban_store.as_ref().is_some_and(|store| {
+                let ip = if let IpAddr::V4(ip) = peer.ip {
+                    Some(ip)
+                } else {
+                    None
+                };
+                store.is_banned_at(ip, peer.user_hash.as_ref(), now)
+            })
     }
 
     pub(super) fn configure(&mut self, config: Ed2kUploadQueueConfig) {
@@ -870,7 +880,7 @@ impl Ed2kUploadQueueState {
         // silent and retains no session. This is the earlier admission gate; the
         // round-17 banned-recycle path (d83c02b) separately suppresses
         // OP_OUTOFPARTREQS for a banned peer already holding a slot.
-        if key.peer.banned {
+        if self.peer_is_banned(&key.peer, now) {
             return Ed2kUploadSessionStatus::Rejected;
         }
         let low_id = key.peer.client_id.is_some_and(is_low_id_client_id);
@@ -916,6 +926,17 @@ impl Ed2kUploadQueueState {
                     return Ed2kUploadSessionStatus::Rejected;
                 }
             } else {
+                // A detached waiter can reattach from a new IP via an ordinary
+                // file reask, even when its callback HELLO was denied a slot.
+                if attaching_disconnected_session
+                    && self.reject_per_ip_session_admission(
+                        key.peer.ip,
+                        live_same_ip_connections,
+                        Some(&existing_key),
+                    )
+                {
+                    return Ed2kUploadSessionStatus::Rejected;
+                }
                 let Some(mut session) = self.sessions.remove(&existing_key) else {
                     unreachable!("existing peer queue key missing from session map");
                 };
@@ -984,7 +1005,7 @@ impl Ed2kUploadQueueState {
         // guard. Count all live ED2K transports from this IP plus queued clients
         // whose socket is currently detached. This also applies to an inline
         // grant, so a free slot cannot bypass the abuse limit.
-        if self.reject_per_ip_session_admission(&key, live_same_ip_connections) {
+        if self.reject_per_ip_session_admission(key.peer.ip, live_same_ip_connections, None) {
             return Ed2kUploadSessionStatus::Rejected;
         }
 
@@ -998,7 +1019,7 @@ impl Ed2kUploadQueueState {
         let slot_free = self.active_session_count() < self.effective_active_slot_limit(now);
         let cooled = self
             .cooldown
-            .is_cooled(key.peer.ip, key.peer.friend_slot, now);
+            .is_cooled((&key.peer).into(), key.peer.friend_slot, now);
         // RUST-PAR-021 GAP1 (corrects the round-20 U-GAP1 residual): the inline
         // grant to a just-connecting peer must respect BOTH the 1/sec slot-open
         // pace AND the ranked waiting queue, exactly like the oracle's paced+ranked
@@ -1246,6 +1267,9 @@ impl Ed2kUploadQueueState {
         now: Instant,
     ) -> Ed2kUploadSessionStatus {
         self.reap_expired_sessions(now);
+        if self.peer_is_banned(&handle.key.peer, now) {
+            return Ed2kUploadSessionStatus::Rejected;
+        }
         let Some(session) = self.sessions.get_mut(&handle.key) else {
             return Ed2kUploadSessionStatus::Stale;
         };
@@ -1285,7 +1309,7 @@ impl Ed2kUploadQueueState {
         }
         let open_base_slot_underfill = self.open_base_slot_underfill();
         let cleared = self.cooldown.clear_retry_cooldown_on_queued_request(
-            peer.ip,
+            peer.into(),
             open_base_slot_underfill,
             now,
         );
@@ -1303,6 +1327,12 @@ impl Ed2kUploadQueueState {
         now: Instant,
     ) -> (Ed2kUploadSessionStatus, Ed2kUploadRangeAdmission) {
         self.reap_expired_sessions(now);
+        if self.peer_is_banned(&handle.key.peer, now) {
+            return (
+                Ed2kUploadSessionStatus::Rejected,
+                Ed2kUploadRangeAdmission::Accepted,
+            );
+        }
         let Some(session) = self.sessions.get_mut(&handle.key) else {
             return (
                 Ed2kUploadSessionStatus::Stale,
@@ -1444,14 +1474,13 @@ impl Ed2kUploadQueueState {
             // that was young AND had served little payload is the "grabbed a slot
             // then bailed" churn signal (oracle ShouldCooldownShortFailedUploadSlot
             // in RemoveFromUploadQueue, UploadQueue.cpp:2170-2192,
-            // UploadQueueSeams.h:644-659). Seed the IP-scoped churn retry cooldown
+            // UploadQueueSeams.h:644-659). Seed the peer's churn retry cooldown
             // so the peer stops re-winning slot selection. U-GAP3 folded the
             // short-failed cooldown onto the failed-promote-connect path only; this
             // is the genuine inbound-disconnect churn path it left open. Scoped
             // narrowly to the short-failed criteria (aged <= 30 s AND <= 1 MB
             // served) exactly like the oracle, so a normal, long, or productive
-            // session ending never cools -- and a legit sibling behind a shared NAT
-            // IP that completes a normal session is not suppressed. `queued_at` is
+            // session ending never cools. `queued_at` is
             // the slot-grant time for an active session (reset on promotion), the
             // analog of the oracle's GetUpStartTimeDelay.
             let short_failed = !handle.key.peer.friend_slot
@@ -1459,16 +1488,6 @@ impl Ed2kUploadQueueState {
                     <= SHORT_FAILED_UPLOAD_COOLDOWN_MAX_AGE
                 && session.uploaded_bytes <= SHORT_FAILED_UPLOAD_COOLDOWN_MAX_PAYLOAD_BYTES;
             self.retire_session_key(&handle.key);
-            // NAT-sibling guard: the churn cooldown is IP-scoped, so seeding it
-            // while ANOTHER peer still shares the disconnecter's IP would suppress
-            // an innocent sibling behind the same NAT (the failure the round-20
-            // agent hit on the shared-loopback tests). Only cool when the
-            // disconnecter is the sole holder of its IP, so a shared-IP sibling is
-            // never collateral-suppressed.
-            let has_ip_sibling = self
-                .sessions
-                .keys()
-                .any(|other| other.peer.ip == handle.key.peer.ip);
             // Replacement-pressure gate: the short-failed cooldown exists so a
             // churner "cannot keep winning queue selection and consume replacement
             // attempts" (oracle WHY, UploadQueue.cpp:2182-2187). With no waiter it
@@ -1476,11 +1495,10 @@ impl Ed2kUploadQueueState {
             // not churn -- so cool only when a replacement waiter is actually
             // present. This never over-cools relative to the oracle and keeps a
             // lone disconnect/reconnect (and a stale-entry drop) from being gated.
-            let replacement_waiting = self.waiting_session_count() > 0;
-            if short_failed && !has_ip_sibling && replacement_waiting {
+            if short_failed && self.unbanned_waiters(now).next().is_some() {
                 let budget = self.config.upload_limit_bytes_per_sec;
                 self.cooldown
-                    .set_churn_cooldown(handle.key.peer.ip, false, budget, now);
+                    .set_churn_cooldown((&handle.key.peer).into(), false, budget, now);
             }
         }
         self.reap_expired_sessions(now);
@@ -1491,19 +1509,16 @@ impl Ed2kUploadQueueState {
     /// promote-connect could NOT be established (RUST-PAR-020 U-GAP3): the fork's
     /// failed-admission (`AddUpNextClient` `TryToConnect` failure,
     /// UploadQueue.cpp:330-339) and no-socket (`Process`, :841-856) removals both
-    /// seed the IP-scoped churn cooldown so a peer that consumes slot-open
+    /// seed a churn cooldown so a peer that consumes slot-open
     /// attempts without ever accepting an upload connection stops winning
-    /// selection. rust's connection-per-op model surfaces exactly this signal as
-    /// a failed promote-connect, and -- unlike a plain socket disconnect -- it
-    /// never fires on a normal slot handover, so it does not cool an unrelated
-    /// sibling behind a shared source IP.
+    /// selection. The outbound connection failure supplies this signal.
     pub(super) fn note_failed_promotion(&mut self, peer: &Ed2kUploadPeerIdentity, now: Instant) {
         if peer.friend_slot {
             return;
         }
         let budget = self.config.upload_limit_bytes_per_sec;
         self.cooldown
-            .set_churn_cooldown(peer.ip, false, budget, now);
+            .set_churn_cooldown(peer.into(), false, budget, now);
     }
 
     pub(super) fn release_client(
@@ -1743,7 +1758,9 @@ impl Ed2kUploadQueueState {
         now: Instant,
     ) -> bool {
         self.reap_expired_sessions(now);
-        if !callback_route_is_valid_for_peer(route, &permit.peer) {
+        if self.peer_is_banned(&permit.peer, now)
+            || !callback_route_is_valid_for_peer(route, &permit.peer)
+        {
             return false;
         }
         let Some(session) = self.sessions.get_mut(&permit.key) else {
@@ -1805,6 +1822,7 @@ impl Ed2kUploadQueueState {
         observed_peer: Ed2kUploadPeerIdentity,
         now: Instant,
         connection_id: u64,
+        live_same_ip_connections: usize,
     ) -> Ed2kUploadCallbackClaim {
         self.reap_expired_sessions(now);
         let Some(old_key) = self.sessions.iter().find_map(|(key, session)| {
@@ -1817,7 +1835,18 @@ impl Ed2kUploadQueueState {
         }) else {
             return Ed2kUploadCallbackClaim::NotMatched;
         };
-        if self.active_session_count() >= self.effective_active_slot_limit(now).saturating_add(1) {
+        // A hash can still match after the peer changes networks. Check its
+        // current address before consuming the retained callback entitlement.
+        if self.peer_is_banned(&observed_peer, now) {
+            return Ed2kUploadCallbackClaim::NotMatched;
+        }
+        if self.active_session_count() >= self.effective_active_slot_limit(now).saturating_add(1)
+            || self.reject_per_ip_session_admission(
+                observed_peer.ip,
+                live_same_ip_connections,
+                Some(&old_key),
+            )
+        {
             return Ed2kUploadCallbackClaim::MatchedButFull;
         }
         if self
@@ -2221,14 +2250,14 @@ impl Ed2kUploadQueueState {
 
     fn reject_per_ip_session_admission(
         &self,
-        key: &Ed2kUploadSessionKey,
+        candidate_ip: IpAddr,
         live_same_ip_connections: usize,
+        replacing: Option<&Ed2kUploadSessionKey>,
     ) -> bool {
-        let candidate_ip = key.peer.ip;
         let mut connected_upload_sessions = 0usize;
         let mut disconnected_upload_sessions = 0usize;
         for (queued_key, session) in &self.sessions {
-            if queued_key.peer.ip != candidate_ip || *queued_key == *key {
+            if queued_key.peer.ip != candidate_ip || Some(queued_key) == replacing {
                 continue;
             }
             if session.connected {
@@ -2324,7 +2353,8 @@ impl Ed2kUploadQueueState {
     fn reap_expired_sessions(&mut self, now: Instant) {
         self.observe_wire_progress(now);
         self.refresh_elastic_underfill(now);
-        self.update_slow_upload_tracking(now);
+        let replacement_waiting = self.unbanned_waiters(now).next().is_some();
+        self.update_slow_upload_tracking(now, replacement_waiting);
         self.cooldown.purge_expired(now);
         // A callback timeout revokes only the wire attempt. The LowID client
         // never owned an active slot, so retain both its waiting score and its
@@ -2377,7 +2407,13 @@ impl Ed2kUploadQueueState {
                         .promotion_deadline
                         .is_some_and(|deadline| deadline <= now)
                         .then(|| self.recycle_diagnostics(session, now, "promotionTimeout"))
-                        .or_else(|| self.underfilled_active_recycle_diagnostics(session, now))
+                        .or_else(|| {
+                            self.underfilled_active_recycle_diagnostics(
+                                session,
+                                now,
+                                replacement_waiting,
+                            )
+                        })
                         .or_else(|| self.session_cap_rotation_diagnostics(key, session, now))
                         .map(|diag| (key.clone(), Some(diag))),
                 }
@@ -2432,7 +2468,7 @@ impl Ed2kUploadQueueState {
             match recycle.reason {
                 "promotionTimeout" => {
                     self.cooldown.set_churn_cooldown(
-                        key.peer.ip,
+                        (&key.peer).into(),
                         key.peer.friend_slot,
                         budget,
                         now,
@@ -2443,21 +2479,26 @@ impl Ed2kUploadQueueState {
                     let productive =
                         recycle.uploaded_bytes >= self.productive_no_request_payload_bytes();
                     let outcome = self.cooldown.register_no_request_recycle(
-                        key.peer.ip,
-                        key.peer.user_hash,
+                        (&key.peer).into(),
                         key.peer.friend_slot,
                         budget,
                         now,
                         productive,
                     );
-                    if outcome.ban != CooldownBan::None {
-                        self.apply_cooldown_ban(&key.peer, outcome.ban, now);
+                    if let Some(hash) = outcome.ban_user_hash {
+                        if let Some(store) = self.ban_store.as_ref() {
+                            store.ban_at(None, Some(hash), now);
+                        }
                         force_drop = true;
                     }
                 }
                 "slowUnderfill" | "zeroUnderfill" => {
-                    self.cooldown
-                        .set_slow_cooldown(key.peer.ip, key.peer.friend_slot, budget, now);
+                    self.cooldown.set_slow_cooldown(
+                        (&key.peer).into(),
+                        key.peer.friend_slot,
+                        budget,
+                        now,
+                    );
                 }
                 _ => {}
             }
@@ -2530,32 +2571,11 @@ impl Ed2kUploadQueueState {
         self.promote_waiters(now);
     }
 
-    /// Apply a no-request repeat-offender ban to the shared ban list, mirroring
-    /// `client->Ban(reason, scope)` -> `CClientList::AddBannedClient`
-    /// (ClientList.cpp:361-373): a hash-scoped ban targets the user hash (or the
-    /// IP when no valid hash is present), a hash-rotation ban targets both keys.
-    /// The `BanStore` owns the 4h TTL, matching `CLIENTBANTIME`.
-    fn apply_cooldown_ban(&self, peer: &Ed2kUploadPeerIdentity, ban: CooldownBan, now: Instant) {
-        let Some(store) = self.ban_store.as_ref() else {
-            return;
-        };
-        // IPv4-only client policy: a non-IPv4 peer bans by hash only.
-        let ip_v4 = match peer.ip {
-            IpAddr::V4(v4) => Some(v4),
-            _ => None,
-        };
-        match ban {
-            CooldownBan::None => {}
-            CooldownBan::ByHash => store.ban_at(None, peer.user_hash, now),
-            CooldownBan::ByIp => store.ban_at(ip_v4, None, now),
-            CooldownBan::Both => store.ban_at(ip_v4, peer.user_hash, now),
-        }
-    }
-
     fn underfilled_active_recycle_diagnostics(
         &self,
         session: &Ed2kUploadSessionEntry,
         now: Instant,
+        replacement_waiting: bool,
     ) -> Option<Ed2kUploadRecycleDiagnostics> {
         if !matches!(
             session.phase,
@@ -2589,10 +2609,10 @@ impl Ed2kUploadQueueState {
         // treats infinite bandwidth as PERMANENTLY underfilled -- the faithful
         // reading of the oracle's underfill line when the budget is unbounded --
         // and the anti-abuse keys purely on slot occupancy (an active slot-holder,
-        // guaranteed by the phase above) plus waiter presence (the count guard
+        // guaranteed by the phase above) plus unbanned waiter presence (the guard
         // below). This restores the no-request/slow recycle + strike/cooldown/ban
         // path under unlimited upload without touching the bandwidth-limited case.
-        if self.waiting_session_count() == 0 || !self.recycle_underfill_signal_ready(now) {
+        if !replacement_waiting || !self.recycle_underfill_signal_ready(now) {
             return None;
         }
         let rate = upload_speed_bytes_per_sec(session, now);
@@ -2639,14 +2659,10 @@ impl Ed2kUploadQueueState {
     /// candidate's existence must not be gated on the slot the recycle is about to
     /// open.
     fn has_no_request_replacement_pressure(&self, now: Instant) -> bool {
-        if self.waiting_session_count() == 0 {
-            return false;
-        }
-        self.ranked_waiting_keys(now).into_iter().any(|key| {
-            !self
-                .cooldown
-                .is_cooled(key.peer.ip, key.peer.friend_slot, now)
-                || self.cooldown.can_probe(key.peer.ip, now, true)
+        self.unbanned_waiters(now).any(|key| {
+            let peer = (&key.peer).into();
+            !self.cooldown.is_cooled(peer, key.peer.friend_slot, now)
+                || self.cooldown.can_probe(peer, now, true)
         })
     }
 
@@ -2908,7 +2924,7 @@ impl Ed2kUploadQueueState {
 
     /// Best waiter eligible for a slot grant, applying the RUST-PAR-020 U-GAP3
     /// cooldown gate (oracle `FindBestClientInQueue`, UploadQueue.cpp:201-257):
-    /// the highest-score waiter whose IP is NOT under an active upload cooldown.
+    /// the highest-score waiter without an active upload cooldown.
     /// When every eligible waiter is cooled down, fall back to the cooldown
     /// PROBE -- the best probeable no-request-cooldown waiter -- but only while a
     /// base slot would otherwise idle behind the cooled-only queue
@@ -2921,12 +2937,12 @@ impl Ed2kUploadQueueState {
     ) -> Option<Ed2kUploadSessionKey> {
         let ranked = self.ranked_waiting_keys(now);
         for key in &ranked {
-            if !self.waiter_is_selectable(key, allow_detached_low_id) {
+            if !self.waiter_is_selectable(key, allow_detached_low_id, now) {
                 continue;
             }
             if !self
                 .cooldown
-                .is_cooled(key.peer.ip, key.peer.friend_slot, now)
+                .is_cooled((&key.peer).into(), key.peer.friend_slot, now)
             {
                 return Some((*key).clone());
             }
@@ -2937,15 +2953,16 @@ impl Ed2kUploadQueueState {
         }
         let mut best: Option<(&&Ed2kUploadSessionKey, Duration)> = None;
         for key in &ranked {
-            if !self.waiter_is_selectable(key, allow_detached_low_id) {
+            if !self.waiter_is_selectable(key, allow_detached_low_id, now) {
                 continue;
             }
-            if !self.cooldown.can_probe(key.peer.ip, now, true) {
+            let peer = (&key.peer).into();
+            if !self.cooldown.can_probe(peer, now, true) {
                 continue;
             }
             let remaining = self
                 .cooldown
-                .cooldown_remaining(key.peer.ip, now)
+                .cooldown_remaining(peer, now)
                 .unwrap_or_default();
             // `ranked` is score-descending, so on an equal remaining cooldown the
             // earlier (higher-score) waiter is kept -- only a strictly-lower
@@ -2961,8 +2978,11 @@ impl Ed2kUploadQueueState {
         &self,
         key: &Ed2kUploadSessionKey,
         allow_detached_low_id: bool,
+        now: Instant,
     ) -> bool {
-        if !self.catalog_allows_waiting_file(key) {
+        // WHY: an operator ban can arrive after HELLO. Leave the waiter visible
+        // to the existing Unban action while excluding it from promotion.
+        if self.peer_is_banned(&key.peer, now) || !self.catalog_allows_waiting_file(key) {
             return false;
         }
         let Some(session) = self.sessions.get(key) else {
@@ -3058,6 +3078,17 @@ impl Ed2kUploadQueueState {
         let sequence = self.next_waiting_sequence;
         self.next_waiting_sequence = self.next_waiting_sequence.saturating_add(1);
         sequence
+    }
+
+    // WHY: banned waiters stay visible for Unban but cannot take a slot.
+    // Counting them as demand can repeatedly recycle and ban the only uploader.
+    fn unbanned_waiters(&self, now: Instant) -> impl Iterator<Item = &Ed2kUploadSessionKey> {
+        self.waiting_order.iter().filter(move |key| {
+            self.sessions
+                .get(*key)
+                .is_some_and(|session| session.phase == Ed2kUploadSessionPhase::Waiting)
+                && !self.peer_is_banned(&key.peer, now)
+        })
     }
 
     fn waiting_session_count(&self) -> usize {
@@ -3222,8 +3253,8 @@ impl Ed2kUploadQueueState {
         }
     }
 
-    fn update_slow_upload_tracking(&mut self, now: Instant) {
-        let should_track = self.waiting_session_count() != 0
+    fn update_slow_upload_tracking(&mut self, now: Instant, replacement_waiting: bool) {
+        let should_track = replacement_waiting
             && self.recycle_underfill_signal_ready(now)
             && self.active_session_count() >= self.effective_active_slot_limit(now);
         let threshold = self.slow_upload_threshold_bytes_per_sec();
@@ -3405,6 +3436,7 @@ pub(super) fn test_support_peer() -> Ed2kUploadPeerIdentity {
         classic_sx2_options: None,
         udp_port: None,
         udp_version: 0,
+        connect_options: 0,
         should_crypt: false,
         user_hash: Some([1; 16]),
         client_id: Some(0x0102_0304),

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 import io
 import json
@@ -169,7 +170,7 @@ class TestScheduledWorkflowSource(unittest.TestCase):
         self.assertEqual(values["should_build"], "true")
         self.assertEqual(values["skip_reason"], "")
         verify.assert_called_once_with(
-            "emulebb/emulebb-rust", "a" * 40, platform_profile="full", allow_pr_platform_checks=False, branch_diagnostic=False, deadline=mock.ANY,
+            "emulebb/emulebb-rust", "a" * 40, platform_profile="full", allow_pr_platform_checks=False, branch_diagnostic=False, poll_all=True,
         )
         version.assert_called_once_with("a" * 40)
 
@@ -180,6 +181,14 @@ class TestScheduledWorkflowSource(unittest.TestCase):
         self.assertIn("no longer the live main", values["skip_reason"])
         verify.assert_called_once()
 
+    def test_scheduled_nightly_can_admit_a_long_running_source(self):
+        with mock.patch.object(NIGHTLY.time, "monotonic", side_effect=[0, 1800]), \
+                mock.patch.object(NIGHTLY.time, "sleep") as sleep:
+            values, verify, _ = self.metadata(qualification_error=[NIGHTLY.SourceChecksActive("running"), {}])
+        self.assertEqual(values["should_build"], "true")
+        self.assertEqual(verify.call_count, 2)
+        sleep.assert_called_once_with(30)
+
     def test_unqualified_checkout_skips_without_selecting_an_older_source(self):
         reason = "Required CI latest workflow attempt must complete successfully"
         values, verify, version = self.metadata(qualification_error=NIGHTLY.SourceChecksNotReady(reason))
@@ -187,7 +196,7 @@ class TestScheduledWorkflowSource(unittest.TestCase):
         self.assertEqual(values["should_build"], "false")
         self.assertEqual(values["skip_reason"], reason)
         verify.assert_called_once_with(
-            "emulebb/emulebb-rust", "a" * 40, platform_profile="full", allow_pr_platform_checks=False, branch_diagnostic=False, deadline=mock.ANY,
+            "emulebb/emulebb-rust", "a" * 40, platform_profile="full", allow_pr_platform_checks=False, branch_diagnostic=False, poll_all=True,
         )
         version.assert_called_once_with("a" * 40)
 
@@ -561,9 +570,30 @@ class TestNightlyGatesAndRetention(unittest.TestCase):
                         receipt = NIGHTLY.verify_published_profile_assets(tag, source, expected, prerelease=False)
                         self.assertEqual(len(receipt["assets"]), 2)
 
+    def test_stable_profile_download_waits_for_verified_bytes_on_both_platforms(self) -> None:
+        payload = b"complete previous stable package"
+        pins = NIGHTLY.stable_profile_baseline()
+        tag = "rust-v" + pins["version"]
+
+        def download(command, **kwargs):
+            self.assertEqual(command[:4], ["gh", "release", "download", tag])
+            self.assertTrue(kwargs["check"])
+            self.assertIsNone(kwargs.get("timeout"))
+            Path(command[-1]).write_bytes(payload)
+
+        for platform in ("windows-x64", "linux-amd64-musl"):
+            with (self.subTest(platform=platform), tempfile.TemporaryDirectory() as directory,
+                  mock.patch.dict(pins["desktop"], {platform: hashlib.sha256(payload).hexdigest()}),
+                  mock.patch.object(NIGHTLY, "stable_profile_baseline", return_value=pins),
+                  mock.patch.object(NIGHTLY.subprocess, "run", side_effect=download)):
+                output = Path(directory) / "fixture"
+                NIGHTLY.download_profile_upgrade_fixture(output, platform, baseline="stable")
+                self.assertEqual(output.read_bytes(), payload)
+
     def test_profile_upgrade_fixture_rejects_substituted_bytes(self) -> None:
         def download(command, **kwargs):
             self.assertIn(NIGHTLY.PROFILE_UPGRADE_NIGHTLY_TAG, command)
+            self.assertIsNone(kwargs.get("timeout"))
             Path(command[-1]).write_bytes(b"different zip bytes")
 
         with tempfile.TemporaryDirectory() as directory, mock.patch.object(NIGHTLY, "run", side_effect=download):
@@ -761,6 +791,51 @@ class TestSourceWorkflowEligibility(unittest.TestCase):
         self.runs["ci.yml"] = []
         with self.assertRaisesRegex(NIGHTLY.SourceChecksNotReady, "No Required CI workflow invocation"):
             self.verify()
+
+    def test_queued_then_running_workflow_can_finish_after_both_old_cutoffs(self):
+        now = 0
+        self.ci.update(status="queued", conclusion=None)
+
+        def advance(seconds):
+            nonlocal now
+            self.assertEqual(seconds, 30)
+            now += 1800
+            if now == 1800:
+                self.ci.update(status="in_progress")
+            elif now == 3600:
+                self.ci.update(status="completed", conclusion="success")
+            else:
+                self.fail("polled after successful checks")
+
+        with mock.patch.object(NIGHTLY.time, "monotonic", side_effect=lambda: now), \
+                mock.patch.object(NIGHTLY.time, "sleep", side_effect=advance), \
+                mock.patch("sys.stderr", new_callable=io.StringIO) as log:
+            evidence = NIGHTLY.wait_for_source_checks("example/project", self.sha)
+        self.assertEqual(evidence["Required CI"]["runAttempt"], 2)
+        self.assertEqual(now, 3600)
+        self.assertIn("queued", log.getvalue())
+        self.assertIn("in_progress", log.getvalue())
+
+    def test_active_ci_cannot_hide_failed_cancelled_or_missing_siblings(self):
+        self.ci.update(status="in_progress", conclusion=None)
+        for conclusion in ("failure", "cancelled", None):
+            self.runs["codeql.yml"] = [{**self.codeql, "conclusion": conclusion}] if conclusion else []
+            with self.subTest(conclusion=conclusion), mock.patch.object(NIGHTLY.time, "sleep") as sleep:
+                with self.assertRaisesRegex(NIGHTLY.SourceChecksNotReady, "Required CodeQL"):
+                    NIGHTLY.wait_for_source_checks("example/project", self.sha, discovery_seconds=0)
+                sleep.assert_not_called()
+
+    def test_active_pr_waits_for_nested_optional_proof(self):
+        self.ci.update(event="pull_request", status="in_progress", conclusion=None)
+        self.runs["optional-platforms.yml"] = []
+        self.jobs["ci.yml"].append({**self.jobs["ci.yml"][0], "id": 201, "name": "extra-platforms / Optional Platform CI"})
+        with mock.patch.object(NIGHTLY.time, "sleep", side_effect=lambda _: self.ci.update(
+                status="completed", conclusion="success")) as sleep:
+            evidence = NIGHTLY.wait_for_source_checks("example/project", self.sha, allow_pr_platform_checks=True,
+                                                      discovery_seconds=0)
+        sleep.assert_called_once_with(30)
+        self.assertEqual(evidence["Optional Platform CI"]["jobId"], 201)
+        self.assertFalse(any("optional-platforms" in call[-1] for call in self.calls))
 
     def test_invalid_workflow_state_is_an_error_instead_of_a_normal_skip(self) -> None:
         for change in ({"status": None}, {"status": "unknown"}, {"status": []},
@@ -960,31 +1035,31 @@ class TestSourceQualificationWait(unittest.TestCase):
     def test_pending_then_success_rechecks_the_same_source_without_real_sleep(self):
         expected = {"Required CI": {"runId": 20}}
         with mock.patch.object(NIGHTLY, "verify_source_checks", side_effect=[
-            NIGHTLY.SourceChecksPending("Optional Platform CI pending"), expected,
-        ]) as verify, mock.patch.object(NIGHTLY.time, "monotonic", side_effect=[0, 1, 2]), \
+            NIGHTLY.SourceChecksActive("Optional Platform CI pending"), expected,
+        ]) as verify, \
                 mock.patch.object(NIGHTLY.time, "sleep") as sleep:
             self.assertEqual(NIGHTLY.wait_for_source_checks("example/project", "a" * 40), expected)
         self.assertEqual(verify.call_args_list, [mock.call(
-            "example/project", "a" * 40, platform_profile="full", allow_pr_platform_checks=False, branch_diagnostic=False, deadline=480,
+            "example/project", "a" * 40, platform_profile="full", allow_pr_platform_checks=False, branch_diagnostic=False, poll_all=True,
         )] * 2)
         sleep.assert_called_once_with(30)
 
     def test_pending_then_terminal_failure_does_not_wait_or_choose_an_older_success(self):
         with mock.patch.object(NIGHTLY, "verify_source_checks", side_effect=[
-            NIGHTLY.SourceChecksPending("pending"), NIGHTLY.SourceChecksNotReady("new attempt failed"),
-        ]), mock.patch.object(NIGHTLY.time, "monotonic", side_effect=[0, 1]), \
+            NIGHTLY.SourceChecksActive("pending"), NIGHTLY.SourceChecksNotReady("new attempt failed"),
+        ]), \
                 mock.patch.object(NIGHTLY.time, "sleep") as sleep:
             with self.assertRaisesRegex(NIGHTLY.SourceChecksNotReady, "new attempt failed"):
                 NIGHTLY.wait_for_source_checks("example/project", "a" * 40)
         sleep.assert_called_once_with(30)
 
-    def test_pending_timeout_is_bounded_and_explicit(self):
-        with mock.patch.object(NIGHTLY, "verify_source_checks", side_effect=NIGHTLY.SourceChecksPending("pending")), \
+    def test_missing_run_discovery_is_bounded_and_explicit(self):
+        with mock.patch.object(NIGHTLY, "verify_source_checks", side_effect=NIGHTLY.SourceChecksPending("missing")), \
                 mock.patch.object(NIGHTLY.time, "monotonic", side_effect=[0, 481]), \
                 mock.patch.object(NIGHTLY.time, "sleep") as sleep:
             with self.assertRaisesRegex(NIGHTLY.SourceChecksNotReady, "timed out"):
                 NIGHTLY.wait_for_source_checks("example/project", "a" * 40)
-        sleep.assert_not_called()
+        sleep.assert_called_once_with(30)
 
     def test_inventory_errors_do_not_become_pending_retries(self):
         with mock.patch.object(NIGHTLY, "verify_source_checks", side_effect=RuntimeError("invalid inventory")), \
@@ -995,12 +1070,12 @@ class TestSourceQualificationWait(unittest.TestCase):
 
     def test_actions_request_uses_only_the_remaining_budget(self):
         response = subprocess.CompletedProcess([], 0, stdout='[{"workflow_runs": []}]')
-        with mock.patch.object(NIGHTLY.time, "monotonic", return_value=8), \
+        with mock.patch.object(NIGHTLY.time, "monotonic", side_effect=[0, 43]), \
                 mock.patch.object(NIGHTLY, "run", return_value=response) as run:
-            self.assertEqual(NIGHTLY._action_rows("synthetic", "workflow_runs", deadline=10), [])
+            self.assertEqual(NIGHTLY._action_rows("synthetic", "workflow_runs"), [])
         self.assertEqual(run.call_args.kwargs["timeout"], 2)
 
-    def test_actions_timeout_returns_to_the_bounded_source_wait_after_request_retries(self):
+    def test_actions_timeout_returns_to_bounded_discovery_after_request_retries(self):
         with mock.patch.object(NIGHTLY, "run", side_effect=subprocess.TimeoutExpired("gh", 15)) as run, \
                 mock.patch.object(NIGHTLY.time, "sleep") as sleep:
             with self.assertRaisesRegex(NIGHTLY.SourceChecksPending, "Actions request timed out"):
@@ -1044,11 +1119,15 @@ class TestSourceQualificationWait(unittest.TestCase):
         self.assertIn("transport interruption", log.getvalue())
         self.assertNotIn("private context", log.getvalue())
 
-    def test_success_after_the_deadline_cannot_qualify_source(self):
-        with mock.patch.object(NIGHTLY, "verify_source_checks", return_value={}), \
-                mock.patch.object(NIGHTLY.time, "monotonic", side_effect=[0, 481]):
-            with self.assertRaisesRegex(NIGHTLY.SourceChecksNotReady, "timed out after"):
+    def test_confirmed_run_ends_discovery_and_later_inventory_loss_stays_bounded(self):
+        with mock.patch.object(NIGHTLY, "verify_source_checks", side_effect=[
+            NIGHTLY.SourceChecksPending("missing"), NIGHTLY.SourceChecksActive("running"),
+            NIGHTLY.SourceChecksPending("unavailable"), NIGHTLY.SourceChecksPending("unavailable"),
+        ]), mock.patch.object(NIGHTLY.time, "monotonic", side_effect=[0, 1800, 2280]), \
+                mock.patch.object(NIGHTLY.time, "sleep") as sleep:
+            with self.assertRaisesRegex(NIGHTLY.SourceChecksNotReady, "discovery timed out: unavailable"):
                 NIGHTLY.wait_for_source_checks("example/project", "a" * 40)
+        self.assertEqual(sleep.call_args_list, [mock.call(30)] * 3)
 
 
 if __name__ == "__main__":

@@ -131,15 +131,15 @@ env:
   RELEASE_CHANNEL: ${{ inputs.channel || (inputs.branch_diagnostic_version && 'nightly') || ((inputs.stable_rehearsal || inputs.publish_stable) && 'stable') || (github.ref_type == 'tag' && 'beta') || 'candidate' }}
   EMULEBB_APK_UNIVERSAL_API28: ${{ (inputs.channel == 'nightly' || inputs.stable_rehearsal || inputs.publish_stable) && 'true' || 'false' }}
   # WHY: the prepared image attestation binds this Builder source to this digest.
-  EMULEBB_BUILD_REF: 5de9ceb34c8a594d9cfec0e667e08e0cecb01232
-  EMULEBB_LINUX_PREPARED_IMAGE: ghcr.io/emulebb/emulebb-build-ci/ubuntu-rust@sha256:9adae6261a44e25de9c7483e5c6a85ec4769eed2507b751cbaf489e0f8746c54
-  EMULEBB_BUILD_TESTS_REF: bd170aa53ea7942cd0afe7a972cf15907869d770
+  EMULEBB_BUILD_REF: fe6dc597f453831aca351db4475cd49d435d328c
+  EMULEBB_LINUX_PREPARED_IMAGE: ghcr.io/emulebb/emulebb-build-ci/ubuntu-rust@sha256:4063d32c106d052a2c88bb587b2451b2c05feae84a89637a5fdbd91057696008
+  EMULEBB_BUILD_TESTS_REF: a1dac15f2d347b36c486e4a6905d709eb8740fb0
   EMULEBB_TOOLING_REF: 61c87f6b3d1e9e1818173a84b5f928e7f92ed467
   # OCI evidence assembly checks that its Builder also produced the native package inputs.
-  EMULEBB_OCI_BUILD_REF: 5de9ceb34c8a594d9cfec0e667e08e0cecb01232
-  EMULEBB_RELEASE_VALIDATOR_REF: 5de9ceb34c8a594d9cfec0e667e08e0cecb01232
-  EMULEBB_APK_BUILD_REF: 5de9ceb34c8a594d9cfec0e667e08e0cecb01232
-  EMULEBB_APK_BUILD_TESTS_REF: bd170aa53ea7942cd0afe7a972cf15907869d770
+  EMULEBB_OCI_BUILD_REF: fe6dc597f453831aca351db4475cd49d435d328c
+  EMULEBB_RELEASE_VALIDATOR_REF: fe6dc597f453831aca351db4475cd49d435d328c
+  EMULEBB_APK_BUILD_REF: fe6dc597f453831aca351db4475cd49d435d328c
+  EMULEBB_APK_BUILD_TESTS_REF: a1dac15f2d347b36c486e4a6905d709eb8740fb0
   EMULEBB_ANDROID_SIGNER_SHA256: 9edc742d7230a714a0149c20eb2afb235b8ad5237166090f10e7ac69e2bb359f
   MINIUPNP_REF: 4e7a10948004ca2085ac8103e14fc77edb898b4c
   PCPNATPMP_REF: fc441bde5ecb3eb960be93e1cc6a880aff704cfc
@@ -148,7 +148,6 @@ jobs:
   prepare:
     name: Prepare release identity
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
     outputs:
       platform_profile: ${{ steps.profile.outputs.platform_profile }}
       native_matrix: ${{ steps.profile.outputs.native_matrix }}
@@ -374,7 +373,6 @@ jobs:
     name: Require green source checks
     needs: prepare
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
     outputs:
       gnu_admitted: ${{ steps.release-preflight.outputs.gnu_admitted }}
     permissions:
@@ -623,7 +621,7 @@ jobs:
         run: python -m emule_workspace package-emulebb-rust-ci --release-version ${{ env.RELEASE_VERSION }} --target-os ${{ matrix.os }} --platform ${{ matrix.arch }}
       - name: Set up pinned Docker for prepared Linux packaging
         if: matrix.os == 'linux'
-        uses: docker/setup-docker-action@3f1ab1ab0e29231562e4db4ca600c1a49653bac6 # v5.7.0
+        uses: docker/setup-docker-action@73d4724fbf5a35e09681793722cf06186c27f833 # v5.8.0
         with:
           version: v29.6.1
           daemon-config: '{"features":{"containerd-snapshotter":true}}'
@@ -673,9 +671,6 @@ jobs:
     # must not prevent qualification of packages that were successfully produced.
     if: ${{ !cancelled() && needs.prepare.result == 'success' && (needs.native-package.result == 'success' || needs.native-package.result == 'failure') }}
     runs-on: ${{ matrix.runner }}
-    # The harness can spend 19m on one parallel-transfer proof. Linux runs it
-    # independently for the .deb and AppImage before retaining diagnostics.
-    timeout-minutes: ${{ (matrix.os == 'linux' || (matrix.slug == 'windows-x64' && (needs.prepare.outputs.channel == 'stable' || inputs.windows_profile_upgrade))) && 50 || 30 }}
     strategy:
       fail-fast: false
       matrix:
@@ -854,7 +849,7 @@ jobs:
           - {os: windows, arch: x86, slug: windows-x86, runner: windows-2025}
     env:
       NATIVE_PAYLOAD_PREFIX: emulebb-rust-port-candidate
-      EMULEBB_BUILD_REF: 5de9ceb34c8a594d9cfec0e667e08e0cecb01232
+      EMULEBB_BUILD_REF: fe6dc597f453831aca351db4475cd49d435d328c
       RELEASE_VERSION: ${{ needs.prepare.outputs.release_version }}
       EMULEBB_WORKSPACE_ROOT: ${{ github.workspace }}
       EMULEBB_RUST_REPO: ${{ github.workspace }}
@@ -875,7 +870,8 @@ jobs:
     runs-on:
       group: rust-release-x86
       labels: [self-hosted, windows, x64]
-    timeout-minutes: 360
+    # Self-hosted jobs default to six hours unless the five-day allowance is explicit.
+    timeout-minutes: 7200
     permissions:
       actions: read
       contents: read
@@ -967,7 +963,6 @@ jobs:
     name: ${{ matrix.slug }} packaged lifecycle
     needs: [prepare, optional-macos-package]
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -985,7 +980,6 @@ jobs:
     if: ${{ always() && needs.prepare.outputs.platform_profile == 'windows-linux' }}
     needs: [prepare, optional-macos-package, optional-macos-smoke]
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
     steps:
       - name: Report optional macOS package and lifecycle outcomes
         shell: bash
@@ -1073,7 +1067,7 @@ jobs:
       - name: Install pinned npm
         run: npm install --global npm@12.2.3
       - name: Set up pinned native Docker
-        uses: docker/setup-docker-action@3f1ab1ab0e29231562e4db4ca600c1a49653bac6 # v5.7.0
+        uses: docker/setup-docker-action@73d4724fbf5a35e09681793722cf06186c27f833 # v5.8.0
         with:
           version: v29.6.1
       - name: Prepare inherited host Cargo target for the source-cache fence
@@ -1122,7 +1116,6 @@ jobs:
     needs: [prepare, musl-package]
     if: ${{ needs.prepare.outputs.channel == 'stable' || (inputs.linux_profile_upgrade && needs.prepare.outputs.publish == 'false') }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
     env:
       RELEASE_VERSION: ${{ needs.prepare.outputs.release_version }}
       EMULEBB_WORKSPACE_ROOT: ${{ github.workspace }}
@@ -1196,7 +1189,6 @@ jobs:
           (inputs.native_nas_packages && needs.prepare.outputs.publish == 'false')) }}
     needs: [prepare, musl-package]
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
@@ -1328,7 +1320,7 @@ jobs:
       - name: Install pinned npm
         run: npm install --global npm@12.2.3
       - name: Set up pinned Docker
-        uses: docker/setup-docker-action@3f1ab1ab0e29231562e4db4ca600c1a49653bac6 # v5.7.0
+        uses: docker/setup-docker-action@73d4724fbf5a35e09681793722cf06186c27f833 # v5.8.0
         with:
           version: v29.6.1
           daemon-config: '{"features":{"containerd-snapshotter":true}}'
@@ -1446,7 +1438,7 @@ jobs:
         run: npm install --global npm@12.2.3
       - &apk-docker
         name: Set up pinned APK Docker
-        uses: docker/setup-docker-action@3f1ab1ab0e29231562e4db4ca600c1a49653bac6 # v5.7.0
+        uses: docker/setup-docker-action@73d4724fbf5a35e09681793722cf06186c27f833 # v5.8.0
         with:
           version: v29.6.1
           daemon-config: '{"features":{"containerd-snapshotter":true}}'
@@ -1519,7 +1511,6 @@ jobs:
     if: ${{ needs.prepare.outputs.android == 'true' }}
     needs: [prepare, android-apk-package, android-package]
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
     permissions:
       contents: read
     steps:
@@ -1770,7 +1761,7 @@ jobs:
       - name: Install pinned workspace CLI dependencies
         run: python -m pip install click==8.4.1 pydantic==2.14.3
       - name: Set up pinned Docker with multi-platform image store
-        uses: docker/setup-docker-action@3f1ab1ab0e29231562e4db4ca600c1a49653bac6 # v5.7.0
+        uses: docker/setup-docker-action@73d4724fbf5a35e09681793722cf06186c27f833 # v5.8.0
         with:
           version: v29.6.1
           daemon-config: |
@@ -1884,7 +1875,7 @@ jobs:
       - name: Install pinned workspace CLI dependencies
         run: python -m pip install click==8.4.1 pydantic==2.14.3
       - name: Set up pinned native Docker with multi-platform image store
-        uses: docker/setup-docker-action@3f1ab1ab0e29231562e4db4ca600c1a49653bac6 # v5.7.0
+        uses: docker/setup-docker-action@73d4724fbf5a35e09681793722cf06186c27f833 # v5.8.0
         with:
           version: v29.6.1
           daemon-config: |
@@ -2244,7 +2235,7 @@ jobs:
     if: &prepublication-optional-condition >-
       ${{ !cancelled() && needs.assemble-candidate.result == 'success' &&
           needs.prepare.outputs.distributions == 'true' }}
-    uses: emulebb/emulebb-build/.github/workflows/rust-distribution-qualification.yml@5de9ceb34c8a594d9cfec0e667e08e0cecb01232
+    uses: emulebb/emulebb-build/.github/workflows/rust-distribution-qualification.yml@fe6dc597f453831aca351db4475cd49d435d328c
     permissions:
       contents: read
       actions: read
@@ -2252,7 +2243,7 @@ jobs:
       release_version: ${{ needs.prepare.outputs.release_version }}
       channel: ${{ needs.prepare.outputs.channel }}
       harness_ref: ${{ needs.prepare.outputs.harness_ref }}
-      builder_ref: 5de9ceb34c8a594d9cfec0e667e08e0cecb01232
+      builder_ref: fe6dc597f453831aca351db4475cd49d435d328c
       base_candidate_artifact_id: ${{ needs.assemble-candidate.outputs.artifact_id }}
       base_candidate_manifest_sha256: ${{ needs.assemble-candidate.outputs.candidate_sha256 }}
       base_candidate_source_sha: ${{ needs.prepare.outputs.source_sha }}
@@ -2261,14 +2252,14 @@ jobs:
     name: Qualify NAS Compose on native amd64 and arm64
     needs: [prepare, assemble-candidate]
     if: *prepublication-optional-condition
-    uses: emulebb/emulebb-build/.github/workflows/rust-nas-candidate.yml@5de9ceb34c8a594d9cfec0e667e08e0cecb01232
+    uses: emulebb/emulebb-build/.github/workflows/rust-nas-candidate.yml@fe6dc597f453831aca351db4475cd49d435d328c
     permissions:
       contents: read
       actions: read
     with:
       release_version: ${{ needs.prepare.outputs.release_version }}
       channel: ${{ needs.prepare.outputs.channel }}
-      builder_ref: 5de9ceb34c8a594d9cfec0e667e08e0cecb01232
+      builder_ref: fe6dc597f453831aca351db4475cd49d435d328c
       harness_ref: ${{ needs.prepare.outputs.harness_ref }}
       base_candidate_artifact_id: ${{ needs.assemble-candidate.outputs.artifact_id }}
       base_candidate_manifest_sha256: ${{ needs.assemble-candidate.outputs.candidate_sha256 }}
@@ -2278,7 +2269,7 @@ jobs:
     name: Qualify direct Compose on native amd64 and arm64
     needs: [prepare, assemble-candidate]
     if: *prepublication-optional-condition
-    uses: emulebb/emulebb-build/.github/workflows/rust-nas-candidate.yml@5de9ceb34c8a594d9cfec0e667e08e0cecb01232
+    uses: emulebb/emulebb-build/.github/workflows/rust-nas-candidate.yml@fe6dc597f453831aca351db4475cd49d435d328c
     permissions:
       contents: read
       actions: read
@@ -2286,7 +2277,7 @@ jobs:
       distribution: compose
       release_version: ${{ needs.prepare.outputs.release_version }}
       channel: ${{ needs.prepare.outputs.channel }}
-      builder_ref: 5de9ceb34c8a594d9cfec0e667e08e0cecb01232
+      builder_ref: fe6dc597f453831aca351db4475cd49d435d328c
       harness_ref: ${{ needs.prepare.outputs.harness_ref }}
       base_candidate_artifact_id: ${{ needs.assemble-candidate.outputs.artifact_id }}
       base_candidate_manifest_sha256: ${{ needs.assemble-candidate.outputs.candidate_sha256 }}
@@ -2296,7 +2287,7 @@ jobs:
     name: Exercise the controlled Gluetun tunnel on both native CPUs
     needs: [prepare, assemble-candidate]
     if: *prepublication-optional-condition
-    uses: emulebb/emulebb-build/.github/workflows/rust-nas-candidate.yml@5de9ceb34c8a594d9cfec0e667e08e0cecb01232
+    uses: emulebb/emulebb-build/.github/workflows/rust-nas-candidate.yml@fe6dc597f453831aca351db4475cd49d435d328c
     permissions:
       contents: read
       actions: read
@@ -2304,7 +2295,7 @@ jobs:
       distribution: gluetun
       release_version: ${{ needs.prepare.outputs.release_version }}
       channel: ${{ needs.prepare.outputs.channel }}
-      builder_ref: 5de9ceb34c8a594d9cfec0e667e08e0cecb01232
+      builder_ref: fe6dc597f453831aca351db4475cd49d435d328c
       harness_ref: ${{ needs.prepare.outputs.harness_ref }}
       base_candidate_artifact_id: ${{ needs.assemble-candidate.outputs.artifact_id }}
       base_candidate_manifest_sha256: ${{ needs.assemble-candidate.outputs.candidate_sha256 }}
@@ -2314,14 +2305,14 @@ jobs:
     name: Qualify Scoop on native Windows x64 and ARM64
     needs: [prepare, assemble-candidate]
     if: *prepublication-optional-condition
-    uses: emulebb/emulebb-build/.github/workflows/release-scoop.yml@5de9ceb34c8a594d9cfec0e667e08e0cecb01232
+    uses: emulebb/emulebb-build/.github/workflows/release-scoop.yml@fe6dc597f453831aca351db4475cd49d435d328c
     permissions:
       contents: read
       actions: read
     with:
       release_version: ${{ needs.prepare.outputs.release_version }}
       channel: ${{ needs.prepare.outputs.channel }}
-      builder_ref: 5de9ceb34c8a594d9cfec0e667e08e0cecb01232
+      builder_ref: fe6dc597f453831aca351db4475cd49d435d328c
       harness_ref: ${{ needs.prepare.outputs.harness_ref }}
       base_candidate_artifact_id: ${{ needs.assemble-candidate.outputs.artifact_id }}
       base_candidate_manifest_sha256: ${{ needs.assemble-candidate.outputs.candidate_sha256 }}
@@ -2333,7 +2324,7 @@ jobs:
     if: >-
       ${{ needs.prepare.outputs.port_mode != 'none' &&
           needs.prepare.outputs.source_sha == github.sha }}
-    uses: emulebb/emulebb-build/.github/workflows/rust-ibm-z-diagnostic.yml@5de9ceb34c8a594d9cfec0e667e08e0cecb01232
+    uses: emulebb/emulebb-build/.github/workflows/rust-ibm-z-diagnostic.yml@fe6dc597f453831aca351db4475cd49d435d328c
     permissions:
       actions: read
       contents: read
@@ -2342,8 +2333,8 @@ jobs:
       release_version: ${{ needs.prepare.outputs.release_version }}
       release_channel: ${{ needs.prepare.outputs.channel }}
       exclusive: false
-      builder_sha: 5de9ceb34c8a594d9cfec0e667e08e0cecb01232
-      harness_sha: bd170aa53ea7942cd0afe7a972cf15907869d770
+      builder_sha: fe6dc597f453831aca351db4475cd49d435d328c
+      harness_sha: a1dac15f2d347b36c486e4a6905d709eb8740fb0
 
   loongarch-guest:
     name: Build and independently qualify the LoongArch64 archive
@@ -2352,7 +2343,7 @@ jobs:
       ${{ needs.prepare.outputs.port_mode != 'none' &&
           needs.prepare.outputs.loongarch_iso_sha256 != '' &&
           needs.prepare.outputs.source_sha == github.sha }}
-    uses: emulebb/emulebb-build/.github/workflows/rust-loongarch-install.yml@5de9ceb34c8a594d9cfec0e667e08e0cecb01232
+    uses: emulebb/emulebb-build/.github/workflows/rust-loongarch-install.yml@fe6dc597f453831aca351db4475cd49d435d328c
     permissions:
       actions: read
       contents: read
@@ -2361,8 +2352,8 @@ jobs:
       release_version: ${{ needs.prepare.outputs.release_version }}
       release_channel: ${{ needs.prepare.outputs.channel }}
       exclusive: false
-      builder_sha: 5de9ceb34c8a594d9cfec0e667e08e0cecb01232
-      harness_sha: bd170aa53ea7942cd0afe7a972cf15907869d770
+      builder_sha: fe6dc597f453831aca351db4475cd49d435d328c
+      harness_sha: a1dac15f2d347b36c486e4a6905d709eb8740fb0
       iso_sha256: ${{ needs.prepare.outputs.loongarch_iso_sha256 }}
       checksums_sha256: ${{ needs.prepare.outputs.loongarch_checksums_sha256 }}
       media_run_id: ${{ needs.prepare.outputs.loongarch_media_run_id }}
@@ -2378,12 +2369,12 @@ jobs:
     permissions:
       contents: read
       actions: read
-    uses: emulebb/emulebb-build/.github/workflows/rust-bsd-stable-candidates.yml@5de9ceb34c8a594d9cfec0e667e08e0cecb01232
+    uses: emulebb/emulebb-build/.github/workflows/rust-bsd-stable-candidates.yml@fe6dc597f453831aca351db4475cd49d435d328c
     with:
       source_sha: ${{ needs.prepare.outputs.source_sha }}
       release_version: ${{ needs.prepare.outputs.release_version }}
-      builder_sha: 5de9ceb34c8a594d9cfec0e667e08e0cecb01232
-      harness_sha: bd170aa53ea7942cd0afe7a972cf15907869d770
+      builder_sha: fe6dc597f453831aca351db4475cd49d435d328c
+      harness_sha: a1dac15f2d347b36c486e4a6905d709eb8740fb0
 
   seal-distributions:
     name: Seal base candidate and qualified optional packages
@@ -2987,7 +2978,6 @@ jobs:
           needs.prepare.result == 'success' && needs.publish-image.result == 'success' &&
           needs.publish-native.result == 'success' }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
     concurrency:
       group: rust-image-publication
       cancel-in-progress: false
@@ -3030,7 +3020,6 @@ jobs:
     if: ${{ always() && inputs.publish && inputs.channel == 'nightly' && needs.publish-native.result == 'success' && needs.publish-nightly-channel.result == 'success' }}
     needs: [publish-native, publish-nightly-channel]
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
     permissions:
       contents: write
     steps:

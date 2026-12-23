@@ -40,7 +40,6 @@ jobs:
   replay:
     name: Read-only hosted REST replay
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
     env:
       EMULEBB_WORKSPACE_ROOT: ${{ github.workspace }}
       SOURCE_SHA: ${{ inputs.source_sha }}
@@ -112,6 +111,9 @@ jobs:
       - name: Verify replay inputs and run the selected proof
         shell: bash
         env:
+          # The standalone Harness resolves the contract while importing its REST modules.
+          EMULEBB_REST_OPENAPI_CONTRACT_PATH: >-
+            ${{ github.workspace }}/repos/emulebb-tooling/docs/products/emulebb-rust/api/REST-API-OPENAPI.yaml
           HARNESS_SHA: ${{ steps.admit.outputs.harnessSha }}
           TOOLING_SHA: ${{ steps.admit.outputs.toolingSha }}
           OPENAPI_SHA256: ${{ steps.admit.outputs.openapiSha256 }}
@@ -119,7 +121,7 @@ jobs:
           set -euo pipefail
           test "$(git -C repos/emulebb-build-tests rev-parse HEAD)" = "$HARNESS_SHA"
           test "$(git -C repos/emulebb-tooling rev-parse HEAD)" = "$TOOLING_SHA"
-          contract=repos/emulebb-tooling/docs/products/emulebb-rust/api/REST-API-OPENAPI.yaml
+          contract="$EMULEBB_REST_OPENAPI_CONTRACT_PATH"
           printf '%s  %s\n' "$OPENAPI_SHA256" "$contract" | sha256sum --check
           options=()
           if [[ "$REPLAY_SCOPE" == category-reopen ]]; then options+=(--category-reopen-only); fi

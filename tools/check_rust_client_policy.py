@@ -492,20 +492,27 @@ def check_logging_policy() -> list[str]:
     if daemon.get("dependencies", {}).get("tracing-appender", {}).get("workspace") is not True:
         errors.append("emulebb-daemon must inherit tracing-appender from the workspace")
 
-    source = (ROOT / "crates" / "emulebb-daemon" / "src" / "logging.rs").read_text(
-        encoding="utf-8"
-    )
+    daemon_source = ROOT / "crates" / "emulebb-daemon" / "src"
+    source = (daemon_source / "logging.rs").read_text(encoding="utf-8")
+    daily_file = (daemon_source / "logging" / "daily_file.rs").read_text(encoding="utf-8")
     required_fragments = {
         "INFO default": "const DEFAULT_LOG_LEVEL: LevelFilter = LevelFilter::INFO;",
-        "daily rotation": ".rotation(Rotation::DAILY)",
+        "daily file writer": "DailyFile::open(&directory, OffsetDateTime::now_utc().date())",
         "eight-file retention": "const RETAINED_LOG_FILES: usize = 8;",
-        "JSONL suffix": 'const LOG_FILE_SUFFIX: &str = "jsonl";',
         "bounded writer queue": "const FILE_BUFFERED_LINES: usize = 8192;",
         "non-blocking lossy writer": ".lossy(true)",
         "profile-local log directory": "profile_dir.join(LOG_DIRECTORY_NAME)",
     }
     for policy, fragment in required_fragments.items():
         if fragment not in source:
+            errors.append(f"regular logging must retain its {policy}")
+    for policy, fragment in {
+        "UTC daily rotation": "self.write_at(OffsetDateTime::now_utc().date(), buffer)",
+        "JSONL suffix": 'const SUFFIX: &str = ".jsonl";',
+        "owned-name pruning": "name.to_str().and_then(regular_log_date)",
+        "active-file protection": "day != active",
+    }.items():
+        if fragment not in daily_file:
             errors.append(f"regular logging must retain its {policy}")
     if source.count(".with_filter(build_filter(&filter_spec))") != 3:
         errors.append("console, REST, and file logging must use the same RUST_LOG filter")
@@ -1061,88 +1068,66 @@ def check_default_branch_policy(
 def check_workflow_job_timeouts(
     workflow_texts: dict[str, str] | None = None,
 ) -> list[str]:
-    """Use the hosted allowance for long work and guard finite preflight checks."""
+    """Keep required jobs runnable and allow every job its full Actions runner limit."""
 
-    expected = {
+    required = {
+        "arm64-package-replay.yml": {"replay"},
+        "branch-check.yml": {"check"},
         "ci.yml": {
-            "single-active-pr": 5,
-            "change-scope": 5,
-            "workflow-lint": 10,
-            "build-linux": 360,
-            "build-test": 360,
-            "build-musl": 360,
-            "rest-openapi": 15,
-            "quality": 360,
-            "supply-chain": 10,
-            "required-ci": 5,
+            "single-active-pr", "change-scope", "workflow-lint", "build-linux", "build-test",
+            "build-musl", "rest-openapi", "quality", "supply-chain", "required-ci",
         },
-        "ci-preflight.yml": {"preflight": 360},
+        "ci-preflight.yml": {"preflight"},
         "optional-platforms.yml": {
-            "single-active-pr": 5, "workflow-lint": 10, "change-scope": 5,
-            "build-macos": 360, "macos-shutdown": 360,
-            "build-android": 360, "optional-platform-ci": 5,
+            "single-active-pr", "workflow-lint", "change-scope", "build-macos",
+            "macos-shutdown", "build-android", "optional-platform-ci",
         },
-        "codeql.yml": {"change-scope": 5, "analyze": 30, "required-codeql": 5},
-        "fuzz.yml": {"parser-fuzz": 30},
-        "nightly.yml": {"prepare": 30, "verify-source": 10},
+        "codeql.yml": {"change-scope", "analyze", "required-codeql"},
+        "fuzz.yml": {"parser-fuzz"},
+        "nightly.yml": {"prepare", "verify-source", "apk-diagnostic"},
+        "persistence-qualification.yml": {"package", "campaign"},
+        "release-fedora.yml": {"resolve-actions", "installed-rpm", "retained-diagnostic"},
         "release.yml": {
-            "prepare": 10,
-            "verify-source": 15,
-            "native-package": 360,
-            "native-package-smoke": (
-                "${{ (matrix.os == 'linux' || (matrix.slug == 'windows-x64' && "
-                "(needs.prepare.outputs.channel == 'stable' || inputs.windows_profile_upgrade))) && 50 || 30 }}"
-            ),
-            "optional-windows-x86-package": 360,
-            "windows-x86-guest": 360,
-            "optional-macos-package": 360,
-            "optional-macos-smoke": 30,
-            "optional-release-platforms": 5,
-            "musl-package": 360,
-            "native-nas-package": 15,
-            "android-package": 360,
-            "android-apk-package": 360,
-            "android-apk-admission": 5,
-            "android-apk-qualification": 360,
-            "android-apk-profile-upgrade": 360,
-            "image-candidate": 360,
-            "image-native-validation": 360,
-            "assemble-candidate": 360,
-            "seal-distributions": 360,
-            "assemble-android-api28-candidate": 360,
-            "verify-publication-release": 360,
-            "publish-image": 360,
-            "publish-native": 360,
-            "publish-nightly-channel": 10,
-            "cleanup-nightlies": 10,
+            "prepare", "verify-source", "native-package", "native-package-smoke",
+            "optional-windows-x86-package", "windows-x86-guest", "optional-macos-package",
+            "optional-macos-smoke", "optional-release-platforms", "musl-package",
+            "linux-profile-upgrade", "native-nas-package", "android-package",
+            "android-apk-package", "android-apk-admission", "android-apk-qualification",
+            "android-apk-profile-upgrade", "image-candidate", "image-native-validation",
+            "assemble-candidate", "seal-distributions", "assemble-android-api28-candidate",
+            "verify-publication-release", "publish-image", "publish-native",
+            "publish-nightly-channel", "cleanup-nightlies",
         },
+        "rest-openapi-replay.yml": {"replay"},
     }
     texts = {
-        filename: (ROOT / ".github" / "workflows" / filename).read_text(
-            encoding="utf-8"
-        )
-        for filename in expected
+        path.name: path.read_text(encoding="utf-8")
+        for path in (ROOT / ".github/workflows").iterdir()
+        if path.suffix in {".yml", ".yaml"}
     }
     if workflow_texts is not None:
         texts.update(workflow_texts)
 
     errors = []
-    for filename, jobs in expected.items():
-        text = texts[filename]
-        for job, timeout in jobs.items():
-            match = re.search(
-                rf"(?ms)^  {re.escape(job)}:\s*$\n"
-                r"(?P<body>.*?)(?=^  [A-Za-z0-9_-]+:\s*$|\Z)",
-                text,
-            )
-            if match is None or re.search(
-                rf"(?m)^    timeout-minutes:\s*{re.escape(str(timeout))}\s*$",
-                match.group("body"),
-            ) is None:
-                errors.append(
-                    f".github/workflows/{filename} job {job} must set "
-                    f"timeout-minutes: {timeout}"
-                )
+    for filename in sorted(required.keys() | texts.keys()):
+        workflow = yaml.safe_load(texts.get(filename, "")) or {}
+        jobs = workflow.get("jobs", {})
+        runnable = {name: job for name, job in jobs.items() if job and job.get("runs-on")}
+        for name in sorted(required.get(filename, set()) - runnable.keys()):
+            errors.append(f".github/workflows/{filename} job {name} must run on a runner")
+        for name, job in runnable.items():
+            context = f".github/workflows/{filename} job {name}"
+            runner = job["runs-on"]
+            labels = runner.get("labels", []) if isinstance(runner, dict) else runner
+            self_hosted = "self-hosted" in (labels if isinstance(labels, list) else [labels])
+            # WHY: Actions defaults to six hours on both runner types, cutting a
+            # healthy self-hosted guest short of its five-day execution limit.
+            limit = 7200 if self_hosted else 360
+            if job.get("timeout-minutes", 360) != limit:
+                errors.append(f"{context} must allow the full {limit} minutes")
+            for index, step in enumerate(job.get("steps", []), start=1):
+                if "timeout-minutes" in step:
+                    errors.append(f"{context} step {index} must not set timeout-minutes")
     return errors
 
 

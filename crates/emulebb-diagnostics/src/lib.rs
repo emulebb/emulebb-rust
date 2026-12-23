@@ -24,7 +24,10 @@ use std::{
 #[cfg(feature = "enabled")]
 use std::{
     env,
-    sync::{Mutex, OnceLock},
+    sync::{
+        OnceLock,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 use serde::Serialize;
@@ -33,9 +36,9 @@ use serde_json::Value;
 use time::{OffsetDateTime, macros::format_description};
 #[cfg(any(feature = "enabled", test))]
 use tracing::warn;
-#[cfg(feature = "enabled")]
-use uuid::Uuid;
 
+#[cfg(feature = "enabled")]
+mod dispatch;
 #[cfg(any(feature = "enabled", test))]
 mod retention;
 
@@ -109,7 +112,9 @@ const MAX_RETAINED_SECONDS: u64 = 365 * 24 * 60 * 60;
 const MAX_MINIMUM_FREE_BYTES: u64 = MAX_TOTAL_BYTES;
 
 #[cfg(feature = "enabled")]
-static WRITER: OnceLock<Mutex<RetryingEventWriter>> = OnceLock::new();
+static WRITER: OnceLock<dispatch::PacketWriter> = OnceLock::new();
+#[cfg(feature = "enabled")]
+static UNCONFIGURED_DROPS: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -201,6 +206,33 @@ struct WriterConfig {
 }
 
 #[cfg(any(feature = "enabled", test))]
+#[derive(Default)]
+struct StorageWarnings {
+    last_by_reason: Vec<(Option<DiagStorageBlockReason>, Instant)>,
+}
+
+#[cfg(any(feature = "enabled", test))]
+impl StorageWarnings {
+    fn should_warn(&mut self, reason: Option<DiagStorageBlockReason>, now: Instant) -> bool {
+        // WHY: Alternating storage limits can flood tracing even while the sink stays
+        // blocked. Keep one timestamp per finite reason and count every drop separately.
+        if let Some((_, last)) = self
+            .last_by_reason
+            .iter_mut()
+            .find(|(key, _)| *key == reason)
+        {
+            if now.saturating_duration_since(*last) < Duration::from_secs(60) {
+                return false;
+            }
+            *last = now;
+        } else {
+            self.last_by_reason.push((reason, now));
+        }
+        true
+    }
+}
+
+#[cfg(any(feature = "enabled", test))]
 struct SegmentedEventWriter {
     config: WriterConfig,
     run_id: String,
@@ -236,6 +268,7 @@ struct SegmentedEventWriter {
     writer_io_faulted: bool,
     storage_block_reason: Option<DiagStorageBlockReason>,
     storage_policy_satisfied: bool,
+    storage_warnings: StorageWarnings,
     free_space_probe: Box<FreeSpaceProbe>,
 }
 
@@ -253,7 +286,18 @@ struct RetryingEventWriter {
 }
 
 #[cfg(any(feature = "enabled", test))]
+struct CapturedEvent {
+    family: &'static str,
+    event: &'static str,
+    severity: &'static str,
+    keys: Value,
+    body: Value,
+    captured_at: OffsetDateTime,
+}
+
+#[cfg(any(feature = "enabled", test))]
 struct PendingEvent<'a> {
+    captured_at: OffsetDateTime,
     family: &'static str,
     event: &'static str,
     severity: &'static str,
@@ -265,9 +309,8 @@ struct PendingEvent<'a> {
 
 /// Emit one event through the process-wide writer.
 ///
-/// Returns `false` when diagnostics are disabled, not configured, or the event
-/// could not be retained. Call sites may ignore the result because writer health
-/// exposes retained and dropped counts to diagnostics consumers.
+/// A successful return means the bounded queue accepted the event. Writer
+/// health counts committed records and all drops, including queue pressure.
 #[cfg(feature = "enabled")]
 pub fn emit(
     family: &'static str,
@@ -276,23 +319,20 @@ pub fn emit(
     keys: Value,
     body: Value,
 ) -> bool {
-    let writer = WRITER.get_or_init(|| Mutex::new(RetryingEventWriter::default()));
-    let mut writer = match writer.lock() {
-        Ok(writer) => writer,
-        Err(poisoned) => {
-            warn!("recovering poisoned shared diagnostic event writer lock");
-            poisoned.into_inner()
-        }
-    };
-    writer.emit_with_config_provider(
-        WriterConfig::from_environment,
-        || (Uuid::new_v4().simple().to_string(), std::process::id()),
-        family,
-        event,
-        severity,
-        &keys,
-        &body,
-    )
+    if WRITER.get().is_none() && configured_writer_directory().is_none() {
+        UNCONFIGURED_DROPS.fetch_add(1, Ordering::Relaxed);
+        return false;
+    }
+    WRITER
+        .get_or_init(dispatch::PacketWriter::start)
+        .admit(CapturedEvent {
+            family,
+            event,
+            severity,
+            keys,
+            body,
+            captured_at: OffsetDateTime::now_utc(),
+        })
 }
 
 #[cfg(not(feature = "enabled"))]
@@ -314,28 +354,32 @@ pub fn writer_health() -> DiagWriterHealth {
     }
     #[cfg(feature = "enabled")]
     {
-        let Some(writer) = WRITER.get() else {
-            return uninitialized_health();
-        };
-        match writer.lock() {
-            Ok(writer) => writer.health(),
-            Err(poisoned) => {
-                let mut health = poisoned.into_inner().health();
-                health.initialization_failure = Some("writerLockPoisoned".to_string());
-                health
-            }
-        }
+        let mut health = WRITER
+            .get()
+            .map_or_else(uninitialized_health, dispatch::PacketWriter::health);
+        health.dropped_events = health
+            .dropped_events
+            .saturating_add(UNCONFIGURED_DROPS.load(Ordering::Relaxed));
+        health
     }
+}
+
+/// Close packet admission and drain all accepted events before releasing the
+/// profile. Called once at process shutdown, outside the protocol workers.
+#[cfg(feature = "enabled")]
+pub fn shutdown_writer() -> io::Result<()> {
+    if let Some(writer) = WRITER.get() {
+        writer.shutdown()?;
+    }
+    Ok(())
 }
 
 /// Return the configured event-log directory without starting the writer.
 pub fn configured_writer_directory() -> Option<std::path::PathBuf> {
     #[cfg(feature = "enabled")]
     {
-        if let Some(writer) = WRITER.get().and_then(|writer| writer.try_lock().ok())
-            && let Some(config) = &writer.last_configuration
-        {
-            return Some(config.directory.clone());
+        if let Some(directory) = WRITER.get().and_then(dispatch::PacketWriter::directory) {
+            return Some(directory);
         }
         env::var_os(LOG_DIR_ENV)
             .map(PathBuf::from)
@@ -347,19 +391,11 @@ pub fn configured_writer_directory() -> Option<std::path::PathBuf> {
 
 #[cfg(any(feature = "enabled", test))]
 impl RetryingEventWriter {
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "the diagnostic event boundary stays flat and allocation-free"
-    )]
     fn emit_with_config_provider<ConfigProvider, IdentityProvider>(
         &mut self,
         config_provider: ConfigProvider,
         identity_provider: IdentityProvider,
-        family: &'static str,
-        event: &'static str,
-        severity: &'static str,
-        keys: &Value,
-        body: &Value,
+        event: &CapturedEvent,
     ) -> bool
     where
         ConfigProvider: FnOnce() -> Result<Option<WriterConfig>, String>,
@@ -372,7 +408,7 @@ impl RetryingEventWriter {
             self.initialization_drops = self.initialization_drops.saturating_add(1);
             return false;
         };
-        writer.emit(family, event, severity, keys, body)
+        writer.emit_captured(event)
     }
 
     fn retry_initialization<ConfigProvider, IdentityProvider>(
@@ -556,12 +592,14 @@ impl SegmentedEventWriter {
             writer_io_faulted: false,
             storage_block_reason: None,
             storage_policy_satisfied: true,
+            storage_warnings: StorageWarnings::default(),
             free_space_probe: Box::new(free_space_probe),
         };
         writer.enforce_retention(writer.config.max_segment_bytes);
         Ok(writer)
     }
 
+    #[cfg(test)]
     fn emit(
         &mut self,
         family: &'static str,
@@ -570,6 +608,17 @@ impl SegmentedEventWriter {
         keys: &Value,
         body: &Value,
     ) -> bool {
+        self.emit_captured(&CapturedEvent {
+            family,
+            event,
+            severity,
+            keys: keys.clone(),
+            body: body.clone(),
+            captured_at: OffsetDateTime::now_utc(),
+        })
+    }
+
+    fn emit_captured(&mut self, event: &CapturedEvent) -> bool {
         if self.writer_io_faulted {
             self.record_writer_fault_drop();
             return false;
@@ -579,13 +628,18 @@ impl SegmentedEventWriter {
             return false;
         }
         let seq = self.next_seq;
-        let stream_seq = self.stream_sequences.get(family).copied().unwrap_or(1);
+        let stream_seq = self
+            .stream_sequences
+            .get(event.family)
+            .copied()
+            .unwrap_or(1);
         let pending = PendingEvent {
-            family,
-            event,
-            severity,
-            keys,
-            body,
+            family: event.family,
+            event: event.event,
+            severity: event.severity,
+            captured_at: event.captured_at,
+            keys: &event.keys,
+            body: &event.body,
             seq,
             stream_seq,
         };
@@ -642,7 +696,14 @@ impl SegmentedEventWriter {
         self.bytes_written = self.bytes_written.saturating_add(line.len() as u64);
         self.next_seq = self.next_seq.saturating_add(1);
         self.stream_sequences
-            .insert(family, stream_seq.saturating_add(1));
+            .insert(event.family, stream_seq.saturating_add(1));
+        if !self.storage_warnings.last_by_reason.is_empty() {
+            self.storage_warnings.last_by_reason.clear();
+            tracing::info!(
+                storage_policy_drops = self.storage_policy_drops,
+                "diagnostic event writes resumed"
+            );
+        }
         true
     }
 
@@ -650,7 +711,8 @@ impl SegmentedEventWriter {
         let record = DiagEventRecord {
             schema: DIAG_EVENT_SCHEMA,
             client: "rust",
-            ts: OffsetDateTime::now_utc()
+            ts: pending
+                .captured_at
                 .format(format_description!(
                     "[year]-[month]-[day]T[hour]:[minute]:[second].[subsecond digits:3]Z"
                 ))
@@ -761,10 +823,16 @@ impl SegmentedEventWriter {
             }
         }
         self.dropped_events = self.dropped_events.saturating_add(1);
-        warn!(
-            reason = ?self.storage_block_reason,
-            "diagnostic event dropped because storage policy cannot be satisfied"
-        );
+        if self
+            .storage_warnings
+            .should_warn(self.storage_block_reason, Instant::now())
+        {
+            warn!(
+                reason = ?self.storage_block_reason,
+                storage_policy_drops = self.storage_policy_drops,
+                "diagnostic event dropped because storage policy cannot be satisfied"
+            );
+        }
     }
 
     fn record_writer_fault(&mut self, operation: &'static str, error: &io::Error) {
@@ -1300,6 +1368,25 @@ mod tests {
     }
 
     #[test]
+    fn storage_warnings_limit_each_reason_from_its_last_warning() {
+        let mut warnings = StorageWarnings::default();
+        let start = Instant::now();
+        let space = Some(DiagStorageBlockReason::MinimumFreeSpace);
+        let limit = Some(DiagStorageBlockReason::AggregateByteLimit);
+        assert!(warnings.should_warn(space, start));
+        assert!(warnings.should_warn(limit, start + Duration::from_secs(1)));
+        for second in 1..60 {
+            let now = start + Duration::from_secs(second);
+            assert!(!warnings.should_warn(space, now));
+            assert!(!warnings.should_warn(limit, now));
+        }
+        let minute = start + Duration::from_secs(60);
+        assert!(warnings.should_warn(space, minute));
+        assert!(!warnings.should_warn(space, minute));
+        assert!(!warnings.should_warn(limit, minute));
+    }
+
+    #[test]
     fn minimum_free_space_blocks_writes_and_recovers_after_capacity_returns() {
         let root = TempDir::new().unwrap();
         let available_bytes = Arc::new(AtomicU64::new(500));
@@ -1328,6 +1415,7 @@ mod tests {
             &json!({"padding": "small"}),
         ));
         let blocked_health = writer.health();
+        assert_eq!(writer.storage_warnings.last_by_reason.len(), 1);
         assert_eq!(blocked_health.available_bytes, Some(500));
         assert_eq!(blocked_health.minimum_free_bytes, Some(600));
         assert_eq!(blocked_health.maximum_growth_bytes, Some(0));
@@ -1348,6 +1436,7 @@ mod tests {
             &json!({"padding": "small"}),
         ));
         let recovered_health = writer.health();
+        assert!(writer.storage_warnings.last_by_reason.is_empty());
         assert_eq!(recovered_health.records_written, 1);
         assert_eq!(recovered_health.dropped_events, 1);
         assert_eq!(recovered_health.free_space_probe_errors, 0);
@@ -1389,6 +1478,15 @@ mod tests {
         assert_eq!(health.available_bytes, None);
         assert!(health.storage_authority_faulted);
         assert_eq!(health.storage_fault_drops, 1);
+        for _ in 0..1000 {
+            assert!(!writer.emit("sched", "blocked", "info", &Value::Null, &Value::Null));
+        }
+        let health = writer.health();
+        assert_eq!(health.storage_fault_drops, 1001);
+        assert_eq!(health.storage_policy_drops, 1001);
+        assert_eq!(health.dropped_events, 1001);
+        assert_eq!(health.free_space_probe_errors, 2);
+        assert_eq!(writer.storage_warnings.last_by_reason.len(), 1);
         assert_eq!(
             health.storage_block_reason,
             Some(DiagStorageBlockReason::FreeSpaceProbeFailure)
@@ -1443,6 +1541,7 @@ mod tests {
         let keys = json!({"record": 1});
         let body = json!({"padding": "stable"});
         let pending = PendingEvent {
+            captured_at: OffsetDateTime::now_utc(),
             family: "sched",
             event: "boundary",
             severity: "info",
@@ -1513,6 +1612,7 @@ mod tests {
         let keys = json!({});
         let body = json!({"padding": "stable"});
         let pending = PendingEvent {
+            captured_at: OffsetDateTime::now_utc(),
             family: "sched",
             event: "segment_width",
             severity: "info",
@@ -1560,6 +1660,17 @@ mod tests {
         assert_eq!(read_records(root.path()).len(), 2);
     }
 
+    fn packet(keys: Value) -> CapturedEvent {
+        CapturedEvent {
+            family: "ed2k_tcp",
+            event: "packet",
+            severity: "info",
+            keys,
+            body: json!({}),
+            captured_at: OffsetDateTime::now_utc(),
+        }
+    }
+
     #[test]
     fn retrying_writer_counts_each_initialization_drop() {
         let mut writer = RetryingEventWriter::default();
@@ -1567,11 +1678,7 @@ mod tests {
             assert!(!writer.emit_with_config_provider(
                 || Err("testFailure".to_string()),
                 || panic!("identity must not be requested after configuration failure"),
-                "ed2k_tcp",
-                "packet",
-                "info",
-                &json!({}),
-                &json!({}),
+                &packet(json!({})),
             ));
         }
 
@@ -1594,11 +1701,7 @@ mod tests {
         assert!(!writer.emit_with_config_provider(
             || Ok(None),
             || panic!("identity must not be requested without a destination"),
-            "ed2k_tcp",
-            "packet",
-            "info",
-            &json!({"attempt": "early"}),
-            &json!({}),
+            &packet(json!({"attempt": "early"})),
         ));
         assert!(segment_files(root.path()).is_empty());
 
@@ -1614,11 +1717,7 @@ mod tests {
                 )))
             },
             || ("retry-run".to_string(), 42),
-            "ed2k_tcp",
-            "packet",
-            "info",
-            &json!({"attempt": "late"}),
-            &json!({}),
+            &packet(json!({"attempt": "late"})),
         ));
 
         let health = writer.health();
@@ -1703,7 +1802,7 @@ mod tests {
         .unwrap()
     }
 
-    fn test_config(
+    pub(super) fn test_config(
         root: &TempDir,
         max_segment_bytes: u64,
         max_segment_age: Duration,
@@ -1754,7 +1853,7 @@ mod tests {
             .sum()
     }
 
-    fn read_records(root: &Path) -> Vec<Value> {
+    pub(super) fn read_records(root: &Path) -> Vec<Value> {
         segment_files(root)
             .into_iter()
             .flat_map(|path| {

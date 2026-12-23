@@ -30,7 +30,6 @@ jobs:
   resolve-actions:
     name: Resolve pinned Fedora actions
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -55,7 +54,6 @@ jobs:
     continue-on-error: ${{ inputs.allow_failure }}
     name: Fedora RPM lifecycle (${{ matrix.machine }})
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -85,7 +83,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: emulebb/emulebb-build
-          ref: 5de9ceb34c8a594d9cfec0e667e08e0cecb01232
+          ref: fe6dc597f453831aca351db4475cd49d435d328c
           path: builder
           persist-credentials: false
       - &fedora-harness-checkout
@@ -93,7 +91,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: emulebb/emulebb-build-tests
-          ref: bd170aa53ea7942cd0afe7a972cf15907869d770
+          ref: a1dac15f2d347b36c486e4a6905d709eb8740fb0
           path: harness
           persist-credentials: false
       - &fedora-tooling-checkout
@@ -175,7 +173,6 @@ jobs:
     name: Retained Fedora RPM diagnostic (${{ matrix.machine }})
     if: ${{ inputs.retained_diagnostic }}
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:

@@ -1,11 +1,12 @@
 use std::{
     net::Ipv4Addr,
     sync::{
-        Arc,
+        Arc, Weak,
         atomic::{AtomicBool, Ordering},
     },
 };
 
+use tokio::sync::OnceCell;
 use tokio_util::sync::CancellationToken;
 
 use emulebb_ed2k::NetworkInterface;
@@ -14,7 +15,9 @@ use emulebb_settings::product::{NetworkHostnameLookupValues, is_public_ipv4_rang
 
 use crate::{Ed2kNetworkConfig, VpnGuardConfig, VpnGuardProbeStatus, VpnGuardStatus};
 
-/// Latest bound egress-probe outcomes (STUN UDP + HTTP TCP), mirroring eMuleBB's
+pub(crate) mod https_probe;
+
+/// Latest bound egress-probe outcomes (STUN UDP + HTTPS TCP), mirroring eMuleBB's
 /// dual `PublicIpProbe`. Populated by the guard monitor's active egress probe and
 /// consumed by [`status`] for the verdict + REST surface. Default = not yet probed.
 #[derive(Debug, Clone, Default)]
@@ -27,6 +30,7 @@ pub struct EgressProbeReport {
 #[derive(Default)]
 pub(crate) struct EgressProbeState {
     generation: u64,
+    active_probe: Weak<OnceCell<()>>,
     pub(crate) report: EgressProbeReport,
     pub(crate) binding_cancel: CancellationToken,
     pub(crate) hostname_lookup: NetworkHostnameLookupValues,
@@ -72,13 +76,23 @@ impl GuardedP2p {
 }
 
 impl EgressProbeState {
-    pub(crate) fn begin(&mut self) -> u64 {
+    /// Let overlapping monitor and manual requests wait for the same verdict.
+    /// Only callers retain the round, so an abandoned request cannot stall recovery.
+    pub(crate) fn begin_or_join(&mut self) -> (u64, Arc<OnceCell<()>>) {
+        if let Some(round) = self.active_probe.upgrade()
+            && !round.initialized()
+        {
+            return (self.generation, round);
+        }
         self.generation += 1;
-        self.generation
+        let round = Arc::new(OnceCell::new());
+        self.active_probe = Arc::downgrade(&round);
+        (self.generation, round)
     }
 
     pub(crate) fn invalidate(&mut self) {
-        self.begin();
+        self.generation += 1;
+        self.active_probe = Weak::new();
         self.report = EgressProbeReport::default();
         self.binding_cancel.cancel();
         self.binding_cancel = CancellationToken::new();
@@ -92,6 +106,12 @@ impl EgressProbeState {
         self.report = report;
         true
     }
+}
+
+pub(crate) fn requires_probe(network: &Ed2kNetworkConfig) -> bool {
+    network.vpn_guard.mode.is_blocking()
+        && !network.vpn_guard.allowed_public_ip_cidrs.is_empty()
+        && interface_confirmed(network)
 }
 
 pub(crate) fn interface_confirmed(network: &Ed2kNetworkConfig) -> bool {
@@ -125,7 +145,6 @@ pub(crate) fn status(
         None
     };
     // The two pinned probe legs independently check the UDP and TCP exits.
-    // Plain HTTP alone is not adequate evidence to authorize P2P.
     let egress_block = blocking
         .then(|| egress_probe_block_reason(guard, report))
         .flatten();
@@ -173,7 +192,7 @@ pub(crate) fn egress_probe_block_reason(
     }
 
     let mut unavailable = Vec::new();
-    for (label, probe) in [("STUN", &report.stun), ("HTTP", &report.http)] {
+    for (label, probe) in [("STUN", &report.stun), ("HTTPS", &report.http)] {
         let Some(ip) = probe
             .public_ip
             .filter(|_| probe.attempted && probe.succeeded)
@@ -193,7 +212,7 @@ pub(crate) fn egress_probe_block_reason(
 
     (!unavailable.is_empty()).then(|| {
         format!(
-            "VPN Guard requires bound STUN and HTTP verification: {}",
+            "VPN Guard requires bound STUN and HTTPS verification: {}",
             unavailable.join("; ")
         )
     })
@@ -253,6 +272,7 @@ mod tests {
             attempted,
             succeeded,
             public_ip: ip,
+            observed_at: succeeded.then(tokio::time::Instant::now),
             provider: "http://test/".to_string(),
             error: (!succeeded).then(|| "unreachable".to_string()),
         }
@@ -279,7 +299,7 @@ mod tests {
             http: probe(true, Some(Ipv4Addr::new(176, 10, 104, 10)), true),
         };
         assert!(egress_probe_block_reason(&guard, &ok).is_none());
-        // HTTP probe resolves an out-of-allowlist IP → a leak is reported.
+        // The HTTPS probe resolves an out-of-allowlist exit.
         let leak = EgressProbeReport {
             stun: probe(true, Some(allowed), true),
             http: probe(true, Some(leaked), true),
@@ -287,7 +307,7 @@ mod tests {
         assert!(
             egress_probe_block_reason(&guard, &leak)
                 .unwrap()
-                .contains("HTTP egress")
+                .contains("HTTPS egress")
         );
         let leak = EgressProbeReport {
             stun: probe(true, Some(leaked), true),
@@ -320,7 +340,7 @@ mod tests {
         assert!(
             egress_probe_block_reason(&guard, &stun_only)
                 .unwrap()
-                .contains("HTTP: not attempted")
+                .contains("HTTPS: not attempted")
         );
     }
 

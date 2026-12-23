@@ -173,6 +173,36 @@ describe("DownloadsView", () => {
     await waitFor(() => expect(getPage).toHaveBeenLastCalledWith("downloads?view=completed&limit=100", expect.any(AbortSignal)));
   });
 
+  it("drops a deleted category and its cursor after refresh without reusing the old filter", async () => {
+    const client = new RestClient();
+    const getPage = vi.spyOn(client, "getPage").mockImplementation(async (path) => {
+      const query = new URLSearchParams(path.split("?")[1]);
+      const category = query.get("category");
+      const cursor = query.get("cursor");
+      return {
+        data: [job("1", category ? `${category} ${cursor ? "second" : "first"} page.bin` : "All downloads.bin")],
+        meta: { apiVersion: "v1", nextCursor: category && !cursor ? "category-cursor" : null, hasMore: Boolean(category && !cursor) },
+      };
+    });
+    const props = { client, run: async (operation: () => Promise<unknown>) => { await operation(); } };
+    const view = (categories: string[], generation: number) => <DownloadsView {...props} categories={categories} refreshGeneration={generation} />;
+    const { rerender } = render(view(["Videos"], 0));
+    const filter = screen.getByRole("combobox", { name: "Download category" });
+    fireEvent.input(filter, { target: { value: "Videos" } });
+    await screen.findByRole("button", { name: "Videos first page.bin" });
+    fireEvent.click(screen.getByRole("button", { name: "Next page" }));
+    await screen.findByRole("button", { name: "Videos second page.bin" });
+
+    rerender(view(["Videos", "Other"], 1));
+    expect(filter).toHaveValue("Videos");
+    expect(getPage).toHaveBeenLastCalledWith("downloads?view=all&limit=100&category=Videos&cursor=category-cursor", expect.any(AbortSignal));
+    getPage.mockClear();
+    rerender(view(["Other"], 2));
+    await screen.findByRole("button", { name: "All downloads.bin" });
+    expect(filter).toHaveValue("");
+    expect(getPage.mock.calls.map(([path]) => path)).toEqual(["downloads?view=all&limit=100"]);
+  });
+
   it("selects distinct same-hash jobs by ID and ignores a late detail from the previous selection", async () => {
     const client = new RestClient();
     vi.spyOn(client, "getPage").mockImplementation(async (path) => ({
