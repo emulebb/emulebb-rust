@@ -172,6 +172,31 @@ pub(super) async fn handle_server_packet(
             if !context.activation.wait_until_active().await {
                 bail!("ED2K server attempt retired before session activation");
             }
+            // Learn our public IP exactly as eMule does (theApp.SetPublicIP).
+            // HighID: the OP_IDCHANGE client_id IS our public IPv4. LowID: we are
+            // firewalled, but the server may still report our real external IP
+            // (ServerSocket.cpp: `if IsLowID(clientid) && reportedIP != 0
+            // SetPublicIP(reportedIP)`), used only when it is itself non-LowID.
+            let update = if is_low_id(id_change.client_id) {
+                match id_change
+                    .reported_client_ip
+                    .filter(|ip| !is_low_id(u32::from_le_bytes(ip.octets())))
+                {
+                    Some(reported_ip) => reachability_writer.set_server_public_ip(reported_ip),
+                    None => reachability_writer.clear_server_public_ip(),
+                }
+            } else {
+                reachability_writer.set_server_public_ip(ipv4_from_client_id(id_change.client_id))
+            };
+            // WHY: Reporting our exit can synchronously revoke VPN Guard.
+            // Task abort takes effect only after yielding, so stop this poll
+            // before login side effects, server-list requests or queued work.
+            if update == crate::reachability::ReachabilityUpdate::RejectedStale
+                || context.shutdown.load(std::sync::atomic::Ordering::Acquire)
+                || context.session_cancel.is_cancelled()
+            {
+                bail!("ED2K server route retired during login");
+            }
             context
                 .last_client_id
                 .store(id_change.client_id, std::sync::atomic::Ordering::Relaxed);
@@ -183,26 +208,6 @@ pub(super) async fn handle_server_packet(
                     endpoint: session.directory_key.clone(),
                     obfuscation_tcp_port: crypt_port,
                 });
-            }
-            // Learn our public IP exactly as eMule does (theApp.SetPublicIP).
-            // HighID: the OP_IDCHANGE client_id IS our public IPv4. LowID: we are
-            // firewalled, but the server may still report our real external IP
-            // (ServerSocket.cpp: `if IsLowID(clientid) && reportedIP != 0
-            // SetPublicIP(reportedIP)`), used only when it is itself non-LowID.
-            if is_low_id(id_change.client_id) {
-                match id_change
-                    .reported_client_ip
-                    .filter(|ip| !is_low_id(u32::from_le_bytes(ip.octets())))
-                {
-                    Some(reported_ip) => {
-                        reachability_writer.set_server_public_ip(reported_ip);
-                    }
-                    None => {
-                        reachability_writer.clear_server_public_ip();
-                    }
-                }
-            } else {
-                reachability_writer.set_server_public_ip(ipv4_from_client_id(id_change.client_id));
             }
             if connected_transition {
                 for saved in std::mem::take(&mut session.pending_metadata).0 {

@@ -46,13 +46,13 @@ pub(crate) struct EgressProbeState {
 
 pub(crate) struct GuardedP2p {
     pub(crate) cancel: Arc<CancellationToken>,
+    pub(crate) shutdown: Arc<AtomicBool>,
     pub(crate) io: Option<GuardedP2pIo>,
 }
 
 pub(crate) struct GuardedP2pIo {
     pub(crate) dht: crate::DhtNode,
     pub(crate) reachability: Arc<parking_lot::Mutex<crate::ReachabilityRuntimeLease>>,
-    pub(crate) shutdown: Arc<AtomicBool>,
     pub(crate) nat: Arc<emulebb_ed2k::NatManager>,
     pub(crate) tasks: Vec<tokio::task::AbortHandle>,
     pub(crate) downloads: Arc<crate::DownloadTaskSupervisor>,
@@ -64,9 +64,11 @@ impl GuardedP2p {
         if self.cancel.is_cancelled() {
             return false;
         }
+        // WHY: A server can report a rejected exit in its first poll, before
+        // installation publishes its abort handle. Fence that poll as well.
+        self.shutdown.store(true, Ordering::Release);
         self.cancel.cancel();
         if let Some(io) = &self.io {
-            io.shutdown.store(true, Ordering::SeqCst);
             io.nat.request_stop();
             io.downloads.quiesce_now();
             io.reachability.lock().retire();

@@ -827,7 +827,7 @@ impl EmulebbCore {
         let buddy_link_cancel: Arc<std::sync::Mutex<Option<CancellationToken>>> =
             Arc::new(std::sync::Mutex::new(None));
         let buddy_manager_wake = Arc::new(tokio::sync::Notify::new());
-        let shutdown = Arc::new(AtomicBool::new(false));
+        let shutdown = Arc::clone(&vpn_registration.shutdown);
         let reachability_lease = self.ed2k_reachability_authority.begin_runtime();
         if vpn_guard::requires_probe(&network) {
             let observer: Arc<dyn emulebb_ed2k::reachability::PublicIpObserver> =
@@ -1405,7 +1405,6 @@ impl EmulebbCore {
             abort_handles.extend(tasks.iter().map(|task| task.abort_handle()));
             let installed = vpn_registration.install_io(vpn_guard::GuardedP2pIo {
                 dht: dht.clone(),
-                shutdown: Arc::clone(&shutdown),
                 tasks: abort_handles,
                 reachability: Arc::clone(&reachability),
                 nat: Arc::clone(&nat),

@@ -207,6 +207,7 @@ async fn disallowed_live_exit_revokes_both_transports_before_the_next_inventory_
             writer.set_fallback_public_ip(blocked);
         }
         assert!(permit.is_cancelled());
+        assert!(active.shutdown.load(std::sync::atomic::Ordering::Acquire));
         assert!(active.dht.bind_addr().is_err());
         assert!(active.listener_task.as_ref().unwrap().0.is_cancelled());
         assert!(core.ed2k_reachability.get().is_none());
@@ -223,5 +224,43 @@ async fn disallowed_live_exit_revokes_both_transports_before_the_next_inventory_
         assert!(core.vpn_guard_status().startup_blocked);
         assert!(core.standalone_p2p_egress("test").is_err());
     }
+    core.drain_persistence().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn allowed_guard_exit_refresh_reaches_kad_without_waiting_for_the_stun_timer() {
+    use emulebb_ed2k::networking::EgressBinding;
+    use tokio::time::{Duration, advance};
+
+    let core = guarded_core(VpnMode::Block, true);
+    let publish = |report| {
+        let ticket = core.begin_vpn_guard_probe().unwrap();
+        core.finish_vpn_guard_probe(ticket, report);
+    };
+    publish(recent_report());
+    let network = core.admitted_ed2k_network().unwrap();
+    let binding = EgressBinding::new(network.bind_ip, network.egress_route.clone());
+    let lease = core.ed2k_reachability_authority.begin_runtime();
+    let probe = crate::run_ed2k_public_ip_probe(
+        binding,
+        core.vpn_guard_egress.subscribe(),
+        core.ed2k_reachability.clone(),
+        lease.writer(),
+        Arc::new(AtomicBool::new(false)),
+    );
+    tokio::pin!(probe);
+    assert!(poll!(&mut probe).is_pending());
+    assert_eq!(core.observed_public_ipv4(), Some(Ipv4Addr::new(8, 8, 8, 8)));
+    advance(Duration::from_secs(300)).await;
+    let mut next = recent_report();
+    next.stun.public_ip = Some(Ipv4Addr::new(8, 8, 8, 10));
+    publish(next);
+    assert!(poll!(&mut probe).is_pending());
+    assert_eq!(
+        core.observed_public_ipv4(),
+        Some(Ipv4Addr::new(8, 8, 8, 10))
+    );
+    assert!(!core.ed2k_reachability.udp_port_is_peer_confirmed());
+    assert!(core.vpn_guard_status().egress_verified);
     core.drain_persistence().await.unwrap();
 }

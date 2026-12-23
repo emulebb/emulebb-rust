@@ -581,4 +581,5 @@ pub(super) async fn bind_status_poll_test_server() -> (TcpListener, tokio::net::
 
 mod background;
 mod decoders;
+mod guard;
 mod protocol;

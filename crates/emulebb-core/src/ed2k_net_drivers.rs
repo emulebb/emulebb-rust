@@ -108,13 +108,13 @@ fn reuse_guard_stun(
     Some(refresh_at)
 }
 
-async fn wait_for_stun_refresh(success: bool) {
+fn next_stun_refresh(success: bool) -> tokio::time::Instant {
     let secs = if success {
         ED2K_PUBLIC_IP_PROBE_KNOWN_SECS
     } else {
         ED2K_PUBLIC_IP_PROBE_UNKNOWN_SECS
     };
-    tokio::time::sleep(Duration::from_secs(secs)).await;
+    tokio::time::Instant::now() + Duration::from_secs(secs)
 }
 /// Minimum spacing between reactive server re-logins triggered by an advertised
 /// external-port change, so a flapping UPnP mapping cannot spam server reconnects
@@ -131,7 +131,7 @@ const ED2K_RELOGIN_MIN_INTERVAL: Duration = Duration::from_secs(300);
 /// provider failures can recover before the last observation expires.
 pub(crate) async fn run_ed2k_public_ip_probe(
     binding: emulebb_ed2k::networking::EgressBinding,
-    bindings: tokio::sync::watch::Receiver<crate::vpn_guard::EgressProbeState>,
+    mut bindings: tokio::sync::watch::Receiver<crate::vpn_guard::EgressProbeState>,
     public_ip: ExternalReachability,
     public_ip_writer: RuntimeReachabilityWriter,
     shutdown: Arc<AtomicBool>,
@@ -140,20 +140,32 @@ pub(crate) async fn run_ed2k_public_ip_probe(
     while !shutdown.load(Ordering::Relaxed) {
         // Publishing an exit can synchronously revoke this registration.
         // Never retain the watch read lock across that callback.
-        let observation = bindings.borrow().verified_stun_for(&binding);
-        let refresh_at = reuse_guard_stun(observation, &public_ip_writer);
-        if let Some(refresh_at) = refresh_at {
-            tokio::time::sleep_until(refresh_at).await;
-            continue;
+        let observation = bindings.borrow_and_update().verified_stun_for(&binding);
+        let refresh_at = if let Some(at) = reuse_guard_stun(observation, &public_ip_writer) {
+            at
+        } else {
+            let dns = bindings.borrow().binding.dns_for(&binding);
+            let probe = stun.probe(binding.clone(), dns.as_ref()).await;
+            if let Ok(ip) = probe.as_ref()
+                && public_ip_writer.set_fallback_public_ip(*ip) == ReachabilityUpdate::Changed
+            {
+                tracing::info!("ED2K fallback public IP refreshed via STUN: {ip}");
+            }
+            next_stun_refresh(probe.is_ok() && public_ip.is_known())
+        };
+        // WHY: The guard may verify a different allowed exit well before
+        // fallback refresh. Consume that observation without another probe.
+        tokio::select! {
+            () = tokio::time::sleep_until(refresh_at) => {}
+            next = bindings.wait_for(|state| {
+                let next = state.verified_stun_for(&binding);
+                next.is_some() && next != observation
+            }) => {
+                if next.is_err() {
+                    return;
+                }
+            }
         }
-        let dns = bindings.borrow().binding.dns_for(&binding);
-        let probe = stun.probe(binding.clone(), dns.as_ref()).await;
-        if let Ok(ip) = probe.as_ref()
-            && public_ip_writer.set_fallback_public_ip(*ip) == ReachabilityUpdate::Changed
-        {
-            tracing::info!("ED2K fallback public IP refreshed via STUN: {ip}");
-        }
-        wait_for_stun_refresh(probe.is_ok() && public_ip.is_known()).await;
     }
 }
 
@@ -613,7 +625,7 @@ mod tests {
     async fn stun_refresh_waits_twenty_minutes_on_success_and_two_on_failure() {
         for (success, seconds) in [(true, 20 * 60), (false, 2 * 60)] {
             let start = tokio::time::Instant::now();
-            wait_for_stun_refresh(success).await;
+            tokio::time::sleep_until(next_stun_refresh(success)).await;
             assert_eq!(start.elapsed(), Duration::from_secs(seconds));
         }
     }

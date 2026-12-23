@@ -1,7 +1,10 @@
 //! REST-facing P2P bind status derivation.
 
 use std::{
-    sync::{Arc, atomic::Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
@@ -185,6 +188,7 @@ impl vpn_guard::EgressProbeState {
 /// Removes its startup/runtime registration only after that generation retires.
 pub(crate) struct VpnP2pRegistration {
     cancel: Arc<CancellationToken>,
+    pub(crate) shutdown: Arc<AtomicBool>,
     changes: watch::Sender<vpn_guard::EgressProbeState>,
     network: Arc<crate::Ed2kNetworkConfig>,
     cache: Arc<crate::hostname_lookup::HostNameLookupCache>,
@@ -473,6 +477,7 @@ impl EmulebbCore {
         network: &Arc<crate::Ed2kNetworkConfig>,
         cancel: &Arc<CancellationToken>,
     ) -> anyhow::Result<Arc<VpnP2pRegistration>> {
+        let shutdown = Arc::new(AtomicBool::new(false));
         let registered = self.vpn_guard_egress.send_if_modified(|state| {
             if state.p2p.is_some()
                 // Address equality cannot distinguish A -> B -> A during startup.
@@ -484,6 +489,7 @@ impl EmulebbCore {
             }
             state.p2p = Some(vpn_guard::GuardedP2p {
                 cancel: Arc::clone(cancel),
+                shutdown: Arc::clone(&shutdown),
                 io: None,
             });
             true
@@ -491,6 +497,7 @@ impl EmulebbCore {
         anyhow::ensure!(registered, PeerStartupInterrupted::RegistrationUnavailable);
         Ok(Arc::new(VpnP2pRegistration {
             cancel: Arc::clone(cancel),
+            shutdown,
             changes: self.vpn_guard_egress.clone(),
             network: Arc::clone(network),
             cache: Arc::clone(&self.hostname_lookup_cache),
