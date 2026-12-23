@@ -653,12 +653,6 @@ impl EmulebbCore {
         }
     }
 
-    /// A strict startup failure can leave no running manager to drive retries.
-    pub fn automatic_mapping_deferred(&self) -> bool {
-        self.automatic_mapping_start_at(&self.vpn_guard_egress.borrow())
-            .is_none_or(|due| due > Instant::now())
-    }
-
     /// A new route or a manual refresh can supersede a long cooldown.
     pub async fn wait_for_automatic_mapping(&self) {
         let mut changes = self.vpn_guard_egress.subscribe();

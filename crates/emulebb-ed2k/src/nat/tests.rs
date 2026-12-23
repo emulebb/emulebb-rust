@@ -272,7 +272,7 @@ async fn reconcile_once_uses_configured_default_order() {
         &[sample_mapping()],
         &[pcp_natpmp.clone(), upnp.clone()],
         Arc::clone(&status),
-        &CancellationToken::new(),
+        &ManagerRetirement::default(),
         &mut retry::History::default(),
         false,
     )
@@ -316,7 +316,7 @@ async fn reconcile_once_falls_back_to_pcp_natpmp_backend() {
         &[sample_mapping()],
         &[pcp_natpmp.clone(), upnp.clone()],
         Arc::clone(&status),
-        &CancellationToken::new(),
+        &ManagerRetirement::default(),
         &mut retry::History::default(),
         false,
     )
@@ -545,7 +545,7 @@ async fn cancelled_start_wait_does_not_orphan_an_in_flight_grant() {
         let manager = Arc::clone(&manager);
         tokio::spawn(async move { manager.stop().await })
     };
-    manager.shutdown.cancelled().await;
+    manager.retirement.requested.cancelled().await;
     assert_eq!(provider.releases.load(Ordering::SeqCst), 0);
     provider.finish.notify_one();
     stopping.await.unwrap().unwrap();

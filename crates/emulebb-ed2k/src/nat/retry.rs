@@ -1,8 +1,9 @@
 //! Retry ownership is scoped to the route, independently of native client lifetimes.
 
 use super::{
-    Arc, CancellationToken, Duration, Instant, MappingExposure, MappingSpec, Mutex, NatBackend,
-    NatConfig, NatStatus, PortMappingProvider, Result, RwLock, anyhow, bail,
+    Arc, Duration, Instant, ManagerRetirement, MappedEndpoint, MappingExposure, MappingLease,
+    MappingSpec, Mutex, NatBackend, NatConfig, NatStatus, Ordering, PortMappingProvider, Result,
+    RwLock, anyhow, bail,
 };
 
 const DISCOVERY_RETRY: Duration = Duration::from_secs(3600);
@@ -50,7 +51,7 @@ impl NatRetryHistory {
         let Ok(mut state) = self.0.try_lock() else {
             return false;
         };
-        let History { upnp, pcp, .. } = &mut *state;
+        let History { upnp, pcp } = &mut *state;
         for provider in [upnp, pcp] {
             provider.required.wait = Wait::Ready;
             for (_, retry) in &mut provider.preferred {
@@ -63,7 +64,6 @@ impl NatRetryHistory {
 
 #[derive(Default)]
 pub(super) struct History {
-    owner: Option<NatBackend>,
     upnp: BackendHistory,
     pcp: BackendHistory,
 }
@@ -125,12 +125,16 @@ impl Retry {
     }
 }
 
+pub(super) fn add_refused(error: &emulebb_miniupnpc::AddPortMappingError) -> bool {
+    matches!(error.code, Some(401 | 606))
+}
+
 pub(super) fn permanent_refusal(error: &anyhow::Error) -> bool {
     error.is::<emulebb_pcpnatpmp::MappingRefusal>()
         || error.is::<emulebb_miniupnpc::MappingLookupRefusal>()
         || error
             .downcast_ref::<emulebb_miniupnpc::AddPortMappingError>()
-            .is_some_and(|error| matches!(error.code, Some(401 | 606)))
+            .is_some_and(add_refused)
 }
 
 impl BackendHistory {
@@ -207,14 +211,46 @@ pub(super) fn next_mapping_refresh(
     now + delay.max(MIN_REFRESH)
 }
 
+fn matches_spec(mapping: &MappedEndpoint, spec: &MappingSpec) -> bool {
+    mapping.name == spec.name
+        && mapping.local_addr == spec.local_addr
+        && mapping.protocol == spec.protocol
+}
+
 fn has_current_mapping(spec: &MappingSpec, status: &NatStatus, now: Instant) -> bool {
     status.mappings.iter().any(|mapping| {
-        mapping.name == spec.name
-            && mapping.local_addr == spec.local_addr
-            && mapping.protocol == spec.protocol
+        matches_spec(mapping, spec)
             && mapping.external_addr.port() != 0
             && mapping.is_current_at(now)
     })
+}
+
+fn retain_preferred_grants(
+    specs: &[MappingSpec],
+    previous: &NatStatus,
+    current: &mut NatStatus,
+    now: Instant,
+) {
+    if previous.backend != current.backend
+        || previous.protocol != current.protocol
+        || previous.gateway != current.gateway
+    {
+        return;
+    }
+    for spec in specs {
+        if spec.exposure != MappingExposure::Preferred
+            || current.invalidated_mappings.contains(spec)
+            || has_current_mapping(spec, current, now)
+        {
+            continue;
+        }
+        if let Some(grant) = previous.mappings.iter().find(|mapping| {
+            matches_spec(mapping, spec)
+                && matches!(mapping.lease, MappingLease::Finite { expires_at } if now < expires_at)
+        }) {
+            current.mappings.push(grant.clone());
+        }
+    }
 }
 
 pub(super) async fn reconcile_once(
@@ -222,17 +258,19 @@ pub(super) async fn reconcile_once(
     mappings: &[MappingSpec],
     providers: &[Arc<dyn PortMappingProvider>],
     status: Arc<RwLock<NatStatus>>,
-    shutdown: &CancellationToken,
+    retirement: &ManagerRetirement,
     state: &mut History,
     manual: bool,
 ) -> (Result<()>, Option<Instant>) {
     let mut order = config.backend_order.clone();
-    // Prefer the last working gateway even when an earlier backend becomes due.
-    order.sort_by_key(|backend| Some(*backend) != state.owner);
+    // Keep a working owner through renewals. A replacement manager starts
+    // in configured order, subject to the route's existing cooldowns.
+    let owner = status.read().await.backend;
+    order.sort_by_key(|backend| Some(*backend) != owner);
     let mut errors = Vec::new();
     let mut wakeups = Vec::new();
     for backend in order {
-        if shutdown.is_cancelled() {
+        if retirement.is_requested() {
             return (Err(anyhow!("NAT manager has stopped")), None);
         }
         let Some(provider) = providers
@@ -270,22 +308,39 @@ pub(super) async fn reconcile_once(
         let result = provider
             .reconcile(config, &requested, Arc::clone(&attempt))
             .await;
-        if shutdown.is_cancelled() {
-            // Strict startup may have timed out before the native client
-            // reported failure. Keep its cooldown, never its late grants.
-            if let Err(error) = &result {
+        let mut snapshot = std::mem::take(&mut *attempt.write().await);
+        let mut live = status.write().await;
+        let now = Instant::now();
+        if retirement.is_requested() {
+            // WHY: a late grant cannot satisfy strict startup. Cool just the
+            // attempted provider so an untouched fallback can run next.
+            if !retirement.route_lost.load(Ordering::Acquire)
+                && (retirement.initial_timeout.load(Ordering::Acquire) || result.is_err())
+            {
                 history
                     .required
-                    .failed(Instant::now(), permanent_refusal(error));
+                    .failed(now, result.as_ref().is_err_and(permanent_refusal));
+                for (spec, retry) in &mut history.preferred {
+                    if snapshot.refused_mappings.contains(spec) {
+                        retry.failed(now, true);
+                    }
+                }
             }
             return (Err(anyhow!("NAT manager has stopped")), None);
         }
-        let now = Instant::now();
-        let mut snapshot = std::mem::take(&mut *attempt.write().await);
         snapshot.mappings.retain(|mapping| {
-            mapping.backend == backend
-                && mapping.external_addr.port() != 0
-                && mapping.is_current_at(now)
+            if mapping.backend != backend {
+                return false;
+            }
+            if mapping.external_addr.port() != 0 && mapping.is_current_at(now) {
+                return true;
+            }
+            if let Some(spec) = requested.iter().find(|spec| {
+                spec.exposure == MappingExposure::Preferred && matches_spec(mapping, spec)
+            }) {
+                snapshot.invalidated_mappings.push(spec.clone());
+            }
+            false
         });
         let result = result.and_then(|()| {
             if let Some(missing) = requested.iter().find(|spec| {
@@ -298,9 +353,12 @@ pub(super) async fn reconcile_once(
         });
         match result {
             Ok(()) => {
+                // WHY: a failed or deferred renewal need not revoke a live
+                // UDP lease. Schedule from fresh evidence first so retaining
+                // its original expiry cannot reset the retry or renew it.
                 let next = history.accepted(config, &requested, &snapshot, now);
-                state.owner = Some(backend);
-                *status.write().await = snapshot;
+                retain_preferred_grants(mappings, &live, &mut snapshot, now);
+                *live = snapshot;
                 return (Ok(()), next);
             }
             Err(error) => {

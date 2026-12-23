@@ -8,8 +8,8 @@ use std::{
 
 use anyhow::{Context, Result, bail};
 use emulebb_core::{
-    AutomaticStartupRouteInterrupted, Ed2kNetworkConfig, EmulebbCore, NetworkStatus, ServerInfo,
-    VpnGuardConfig,
+    AutomaticStartupRouteInterrupted, Ed2kNetworkConfig, EmulebbCore, InitialMappingUnavailable,
+    NetworkStatus, ServerInfo, VpnGuardConfig,
 };
 #[cfg(target_os = "android")]
 pub use emulebb_ed2k::disk_space::register_android_volume_lookup;
@@ -980,9 +980,7 @@ async fn run_inner(
             };
             if !settings.network.auto_connect { return; }
             let first = connect_core.auto_connect_ed2k(initial_generation).await;
-            let interrupted = first.as_ref().err().is_some_and(|error| {
-                error.is::<AutomaticStartupRouteInterrupted>() || connect_core.automatic_mapping_deferred()
-            });
+            let interrupted = first.as_ref().is_err_and(retryable_automatic_startup);
             let result = if interrupted {
                 info!("automatic ED2K/Kad startup waiting for route or gateway retry");
                 let Some(result) = retry_automatic_after_route_loss(
@@ -1053,6 +1051,12 @@ async fn run_inner(
     run_result.and(callback_result).and(final_result)
 }
 
+// A provider can already be ready when an earlier provider timed out.
+// The failure determines retry intent. Route history determines its timing.
+fn retryable_automatic_startup(error: &anyhow::Error) -> bool {
+    error.is::<AutomaticStartupRouteInterrupted>() || error.is::<InitialMappingUnavailable>()
+}
+
 async fn retry_automatic_after_route_loss<Fut>(
     core: &EmulebbCore,
     stop_generation: u64,
@@ -1072,10 +1076,7 @@ where
         }
         // Await Core's NAT retirement barrier if this attach is revoked.
         match connect().await {
-            Err(error)
-                if error.is::<AutomaticStartupRouteInterrupted>()
-                    || core.automatic_mapping_deferred() =>
-            {
+            Err(error) if retryable_automatic_startup(&error) => {
                 tracing::debug!(%error, "automatic P2P attachment deferred");
                 delay = delay
                     .saturating_mul(2)

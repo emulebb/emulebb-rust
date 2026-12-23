@@ -76,6 +76,11 @@ impl MappingReceipt {
     }
 }
 
+struct MappingCheck {
+    receipt: MappingReceipt,
+    invalidated: bool,
+}
+
 #[derive(Debug)]
 struct ReconcileOutcome {
     gateway: SelectedGateway,
@@ -83,6 +88,7 @@ struct ReconcileOutcome {
     mappings: Vec<MappedEndpoint>,
     preferred_error: Option<String>,
     refused_mappings: Vec<MappingSpec>,
+    invalidated_mappings: Vec<MappingSpec>,
 }
 
 #[async_trait]
@@ -188,6 +194,7 @@ impl PortMappingProvider for MiniupnpcPortMappingProvider {
         guard.last_refresh_unix_secs = Some(now);
         guard.last_error = outcome.preferred_error;
         guard.refused_mappings = outcome.refused_mappings;
+        guard.invalidated_mappings = outcome.invalidated_mappings;
         Ok(())
     }
 
@@ -277,6 +284,7 @@ fn reconcile_blocking(
     let mut attempted = Vec::new();
     let mut preferred_errors = Vec::new();
     let mut refused_mappings = Vec::new();
+    let mut invalidated_mappings = Vec::new();
     for exposure in [MappingExposure::Required, MappingExposure::Preferred] {
         for spec in mappings.iter().filter(|spec| spec.exposure == exposure) {
             let receipt = MappingReceipt {
@@ -289,10 +297,14 @@ fn reconcile_blocking(
                     spec.local_addr.port(),
                 ),
             };
+            let mut check = MappingCheck {
+                receipt,
+                invalidated: false,
+            };
             let lease = match ensure_mapping(
                 gateway,
                 config,
-                receipt,
+                &mut check,
                 marker,
                 owned,
                 &mut attempted,
@@ -300,6 +312,9 @@ fn reconcile_blocking(
             ) {
                 Ok(lease) => lease,
                 Err(error) if exposure == MappingExposure::Preferred => {
+                    if check.invalidated {
+                        invalidated_mappings.push(spec.clone());
+                    }
                     if super::retry::permanent_refusal(&error) {
                         refused_mappings.push(spec.clone());
                     }
@@ -348,6 +363,7 @@ fn reconcile_blocking(
         observed_external_addresses: external_ip_text.into_iter().collect(),
         mappings: mapped,
         refused_mappings,
+        invalidated_mappings,
         preferred_error: (!preferred_errors.is_empty()).then(|| preferred_errors.join("; ")),
     })
 }
@@ -355,25 +371,29 @@ fn reconcile_blocking(
 fn ensure_mapping(
     gateway: &Gateway,
     config: &NatConfig,
-    receipt: MappingReceipt,
+    check: &mut MappingCheck,
     marker: &str,
     owned: &mut Vec<MappingReceipt>,
     attempted: &mut Vec<MappingReceipt>,
     route_lost: &AtomicBool,
 ) -> Result<MappingLease> {
     route_available(route_lost)?;
+    let receipt = check.receipt;
     let protocol = receipt.protocol.as_upnp_token();
     let internal_ip = receipt.internal_addr.ip().to_string();
     let internal_port = receipt.internal_addr.port();
     let lookup = || gateway.get_specific_port_mapping(receipt.external_port, protocol);
     if let Some(entry) = lookup()? {
         if !existing_mapping_matches(&entry, &internal_ip, internal_port) {
+            check.invalidated = true;
             return Err(anyhow!("UPnP external port is already assigned"));
         }
         if !receipt.matches(&entry, marker) {
             // A matching pre-existing entry can make us reachable but belongs to its creator.
             return Ok(observed_lease(entry.lease_duration_secs, Instant::now()));
         }
+    } else {
+        check.invalidated = true;
     }
 
     // WHY: a lost SOAP response can leave a completed add. Remember the candidate
@@ -410,15 +430,20 @@ fn ensure_mapping(
     route_available(route_lost)?;
     match lookup() {
         Ok(Some(entry)) if existing_mapping_matches(&entry, &internal_ip, internal_port) => {
+            // WHY: readback can still show the old entry after the IGD
+            // denied a renewal. Keep the denial and the original deadline.
             match (result, entry.lease_duration_secs) {
+                (Err(error), _) if super::retry::add_refused(&error) => Err(error.into()),
                 (Ok(()), None) => Ok(requested_lease),
                 (_, duration) => Ok(observed_lease(duration, Instant::now())),
             }
         }
         Ok(_) => {
+            check.invalidated = true;
             result.context("gateway rejected UPnP mapping")?;
             Err(anyhow!("gateway did not report the accepted UPnP mapping"))
         }
+        Err(query_error) if super::retry::permanent_refusal(&query_error) => Err(query_error),
         Err(query_error) => {
             result.context("gateway rejected UPnP mapping")?;
             debug!(%query_error, "UPnP mapping was accepted but lease readback failed");

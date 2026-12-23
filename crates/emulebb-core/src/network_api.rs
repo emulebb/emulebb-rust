@@ -40,6 +40,19 @@ impl std::fmt::Display for AutomaticStartupRouteInterrupted {
 
 impl std::error::Error for AutomaticStartupRouteInterrupted {}
 
+/// Strict NAT startup can be retried once a provider is eligible, including
+/// a fallback that never got a turn before the startup deadline.
+#[derive(Debug)]
+pub struct InitialMappingUnavailable(String);
+
+impl std::fmt::Display for InitialMappingUnavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for InitialMappingUnavailable {}
+
 #[derive(Debug)]
 pub(super) enum PeerStartupInterrupted {
     Cancelled,
@@ -978,9 +991,16 @@ impl EmulebbCore {
                 }
                 Ok(Err(error)) => {
                     if network.nat_config.require_initial_mapping {
-                        let error = anyhow::anyhow!(
+                        let message = format!(
                             "NAT initial reconcile failed before ED2K/Kad startup: {error:#}"
                         );
+                        // Invalid settings fail before gateway admission and
+                        // must not put automatic startup into a retry loop.
+                        let error = if network.nat_config.validate().is_ok() {
+                            InitialMappingUnavailable(message).into()
+                        } else {
+                            anyhow::Error::msg(message)
+                        };
                         return Err(startup_candidate.rollback(error).await);
                     }
                     tracing::warn!(
@@ -989,11 +1009,12 @@ impl EmulebbCore {
                 }
                 Err(_) => {
                     if network.nat_config.require_initial_mapping {
-                        let error = anyhow::anyhow!(
+                        startup_candidate.nat().request_initial_timeout();
+                        let error = InitialMappingUnavailable(format!(
                             "NAT initial reconcile timed out after {}s before ED2K/Kad startup",
                             ED2K_NAT_INITIAL_RECONCILE_TIMEOUT.as_secs()
-                        );
-                        return Err(startup_candidate.rollback(error).await);
+                        ));
+                        return Err(startup_candidate.rollback(error.into()).await);
                     }
                     tracing::warn!(
                         "NAT initial reconcile timed out after {}s before ED2K login; connecting with internal ports (may be LowID until mapping succeeds)",

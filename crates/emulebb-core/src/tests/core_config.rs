@@ -1270,6 +1270,14 @@ async fn conflicting_peer_socket_is_detected_before_nat_start() {
             .to_string()
             .contains("failed to bind eD2k TCP listener")
     );
+    let generation = core.initial_p2p_generation();
+    let error = core.auto_connect_ed2k(generation).await.unwrap_err();
+    assert!(!error.is::<crate::AutomaticStartupRouteInterrupted>());
+    assert!(!error.is::<crate::InitialMappingUnavailable>());
+    drop(occupied_listener);
+    let error = core.retry_auto_connect_ed2k(generation).await.unwrap_err();
+    assert!(error.to_string().contains("backendOrder"), "{error:#}");
+    assert!(!error.is::<crate::InitialMappingUnavailable>());
     assert!(core.ed2k_runtime.lock().await.is_none());
     core.drain_persistence().await.unwrap();
 }
@@ -1494,6 +1502,47 @@ async fn vpn_guard_cancels_startup_during_initial_nat_wait() {
     assert!(error.to_string().contains("P2P startup cancelled"));
     assert!(core.ed2k_runtime.lock().await.is_none());
     assert_eq!(core.status().await.lifecycle.state, "running");
+    core.drain_persistence().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn automatic_startup_strict_nat_timeout_retries_even_with_an_eligible_provider() {
+    let root = unique_runtime_dir("strict-automatic-startup-timeout");
+    let core = core_with_guarded_local_p2p(&root, true, true);
+    let gate = Arc::new(crate::network_api::KadStartupGate {
+        phase: crate::network_api::KadStartupPhase::InitialNat,
+        ..Default::default()
+    });
+    *core.kad_startup_gate.lock().unwrap() = Some(Arc::clone(&gate));
+    let generation = core.initial_p2p_generation();
+    let starting = core.auto_connect_ed2k(generation);
+    tokio::pin!(starting);
+    tokio::select! {
+        result = &mut starting => panic!("startup completed before the NAT gate: {result:?}"),
+        () = gate.entered.notified() => {}
+    }
+    let pending = core.ed2k_startup.lock().as_ref().unwrap().nat().unwrap();
+    tokio::time::advance(crate::ED2K_NAT_INITIAL_RECONCILE_TIMEOUT).await;
+    let error = starting.await.unwrap_err();
+    assert!(error.is::<crate::InitialMappingUnavailable>(), "{error:#}");
+    assert!(core.ed2k_runtime.lock().await.is_none());
+    assert!(core.ed2k_startup.lock().is_none());
+    assert!(
+        pending
+            .start()
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("stopped")
+    );
+    // No provider was reached. The fallback is immediately eligible.
+    tokio::time::timeout(Duration::ZERO, core.wait_for_automatic_mapping())
+        .await
+        .unwrap();
+    core.disconnect_ed2k_server().await.unwrap();
+    let cancelled = core.retry_auto_connect_ed2k(generation).await.unwrap_err();
+    assert!(!cancelled.is::<crate::InitialMappingUnavailable>());
+    assert!(cancelled.to_string().contains("cancelled"));
     core.drain_persistence().await.unwrap();
 }
 

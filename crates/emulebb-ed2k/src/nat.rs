@@ -1,7 +1,10 @@
 //! NAT reachability and port-mapping model for the eMuleBB Rust client.
 
 use std::{
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -216,6 +219,8 @@ mod types {
         pub mappings: Vec<MappedEndpoint>,
         /// Explicitly denied optional grants for the current attempt. Manager-local.
         pub refused_mappings: Vec<MappingSpec>,
+        /// Optional mappings the gateway showed absent or reassigned. Manager-local.
+        pub invalidated_mappings: Vec<MappingSpec>,
         pub observed_external_addresses: Vec<String>,
         pub last_refresh_unix_secs: Option<u64>,
         pub last_error: Option<String>,
@@ -471,14 +476,13 @@ impl NatManagerBuilder {
     pub fn build(self) -> NatManager {
         NatManager {
             retry_history: self.retry_history,
-            route_lost: CancellationToken::new(),
+            retirement: Arc::default(),
             config: self.config,
             mappings: self.mappings,
             providers: self.providers,
             reachability: self.reachability,
             status: Arc::new(RwLock::new(NatStatus::default())),
             task: Mutex::new(None),
-            shutdown: CancellationToken::new(),
         }
     }
 }
@@ -486,14 +490,13 @@ impl NatManagerBuilder {
 /// Runtime NAT manager shared by the ED2K server session loop.
 pub struct NatManager {
     retry_history: NatRetryHistory,
-    route_lost: CancellationToken,
+    retirement: Arc<ManagerRetirement>,
     config: NatConfig,
     mappings: Vec<MappingSpec>,
     providers: Vec<Arc<dyn PortMappingProvider>>,
     reachability: Arc<dyn ReachabilityStrategy>,
     status: Arc<RwLock<NatStatus>>,
     task: Mutex<Option<ManagerTask>>,
-    shutdown: CancellationToken,
 }
 
 impl Default for NatManager {
@@ -523,7 +526,7 @@ impl NatManager {
 
         let (response_tx, response_rx) = oneshot::channel();
         let mut task = self.task.lock().await;
-        if self.shutdown.is_cancelled() {
+        if self.retirement.is_requested() {
             bail!("NAT manager has stopped");
         }
         if let Some(existing) = task.as_ref() {
@@ -541,13 +544,12 @@ impl NatManager {
             let (refresh, requests) = mpsc::channel(1);
             let state = ManagerLoopState {
                 retry_history: self.retry_history.clone(),
-                route_lost: self.route_lost.clone(),
+                retirement: Arc::clone(&self.retirement),
                 config: self.config.clone(),
                 mappings: self.mappings.clone(),
                 providers: self.providers.clone(),
                 status: Arc::clone(&self.status),
                 reachability: Arc::clone(&self.reachability),
-                shutdown: self.shutdown.clone(),
             };
             let handle = tokio::spawn(run_manager_loop(
                 state,
@@ -567,16 +569,25 @@ impl NatManager {
     /// Retire the gateway without sending deletes via a replacement route.
     /// The caller must still drain the owner with `stop` before port reuse.
     pub fn request_route_loss(&self) {
-        self.route_lost.cancel();
+        self.retirement.route_lost.store(true, Ordering::Release);
         for provider in &self.providers {
             provider.request_route_loss();
         }
         self.request_stop();
     }
 
+    /// Retire an attempt that exceeded the strict startup deadline. Call
+    /// `stop` afterwards to drain the provider and release any late grant.
+    pub fn request_initial_timeout(&self) {
+        self.retirement
+            .initial_timeout
+            .store(true, Ordering::Release);
+        self.request_stop();
+    }
+
     /// Requests retirement without waiting for an outstanding gateway call.
     pub fn request_stop(&self) {
-        self.shutdown.cancel();
+        self.retirement.requested.cancel();
     }
 
     /// Stops reconciliation and waits for the owner task to finish releasing its grants.
@@ -624,7 +635,7 @@ impl NatManager {
 impl Drop for NatManager {
     fn drop(&mut self) {
         // Dropping the join handle detaches the task so it can finish cleanup.
-        self.shutdown.cancel();
+        self.retirement.requested.cancel();
     }
 }
 
@@ -635,15 +646,29 @@ struct ManagerTask {
     refresh: mpsc::Sender<ReconcileReply>,
 }
 
+#[derive(Default)]
+struct ManagerRetirement {
+    requested: CancellationToken,
+    initial_timeout: AtomicBool,
+    route_lost: AtomicBool,
+}
+
+impl ManagerRetirement {
+    fn is_requested(&self) -> bool {
+        self.requested.is_cancelled()
+            || self.initial_timeout.load(Ordering::Acquire)
+            || self.route_lost.load(Ordering::Acquire)
+    }
+}
+
 struct ManagerLoopState {
     retry_history: NatRetryHistory,
-    route_lost: CancellationToken,
+    retirement: Arc<ManagerRetirement>,
     config: NatConfig,
     mappings: Vec<MappingSpec>,
     providers: Vec<Arc<dyn PortMappingProvider>>,
     status: Arc<RwLock<NatStatus>>,
     reachability: Arc<dyn ReachabilityStrategy>,
-    shutdown: CancellationToken,
 }
 
 async fn run_manager_loop(
@@ -654,14 +679,14 @@ async fn run_manager_loop(
 ) -> Result<()> {
     let ManagerLoopState {
         retry_history,
-        route_lost,
+        retirement,
         config,
         mappings,
         providers,
         status,
         reachability,
-        shutdown,
     } = state;
+    let shutdown = &retirement.requested;
     let mut consecutive_failures: u32 = 0;
     let mut response = Some(initial_tx);
     // A timed-out disconnect may still be finishing native work. Keep the
@@ -673,7 +698,7 @@ async fn run_manager_loop(
         history = retry_history.0.lock() => history,
     };
 
-    while !shutdown.is_cancelled() {
+    while !retirement.is_requested() {
         info!(
             "NAT reconcile starting: bind_ip={} pcp_server_ip={} igd_ip={} backends={} mappings={}",
             option_display(config.bind_ip.as_deref(), "auto"),
@@ -687,7 +712,7 @@ async fn run_manager_loop(
             &mappings,
             &providers,
             Arc::clone(&status),
-            &shutdown,
+            &retirement,
             &mut history,
             manual,
         )
@@ -703,7 +728,7 @@ async fn run_manager_loop(
                     observed_external_ip_display(&snapshot.observed_external_addresses),
                     mapped_endpoints_display(&snapshot.mappings)
                 );
-                if !shutdown.is_cancelled() {
+                if !retirement.is_requested() {
                     reachability.on_nat_status_changed(snapshot).await;
                 }
                 consecutive_failures = 0;
@@ -742,7 +767,7 @@ async fn run_manager_loop(
                 let changed = (guard.mappings.len() != before).then(|| guard.clone());
                 drop(guard);
                 if let Some(current) = changed
-                    && !shutdown.is_cancelled()
+                    && !retirement.is_requested()
                 {
                     reachability.on_nat_status_changed(current).await;
                 }
@@ -772,7 +797,7 @@ async fn run_manager_loop(
 
     let mut cleanup = Ok(());
     for backend in &config.backend_order {
-        if route_lost.is_cancelled() {
+        if retirement.route_lost.load(Ordering::Acquire) {
             break;
         }
         if let Some(provider) = providers

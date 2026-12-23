@@ -3,10 +3,12 @@ use std::sync::atomic::AtomicBool;
 
 struct Gateway {
     fake: FakeProvider,
+    slow: AtomicBool,
     denied: AtomicBool,
     optional_attempts: AtomicUsize,
     missing: AtomicBool,
     optional_denied: AtomicBool,
+    invalidated: AtomicBool,
     lost: AtomicBool,
     permanent: AtomicBool,
     releasing: tokio::sync::Notify,
@@ -24,10 +26,12 @@ impl Gateway {
                 reconcile_calls: AtomicUsize::new(0),
                 release_calls: AtomicUsize::new(0),
             },
+            slow: AtomicBool::new(false),
             denied: AtomicBool::new(false),
             optional_attempts: AtomicUsize::new(0),
             missing: AtomicBool::new(false),
             optional_denied: AtomicBool::new(false),
+            invalidated: AtomicBool::new(false),
             lost: AtomicBool::new(false),
             permanent: AtomicBool::new(false),
             releasing: Default::default(),
@@ -63,6 +67,9 @@ impl PortMappingProvider for Gateway {
         mappings: &[MappingSpec],
         status: Arc<RwLock<NatStatus>>,
     ) -> Result<()> {
+        if self.slow.load(Ordering::SeqCst) {
+            tokio::time::sleep(Duration::from_secs(21)).await;
+        }
         if self.denied.load(Ordering::SeqCst) {
             self.fake.reconcile_calls.fetch_add(1, Ordering::SeqCst);
             return Err(emulebb_miniupnpc::AddPortMappingError {
@@ -89,6 +96,9 @@ impl PortMappingProvider for Gateway {
                 guard.mappings.retain(|mapping| mapping.name != udp.name);
                 if self.optional_denied.load(Ordering::SeqCst) {
                     guard.refused_mappings.push(udp.clone());
+                }
+                if self.invalidated.load(Ordering::SeqCst) {
+                    guard.invalidated_mappings.push(udp.clone());
                 }
             }
         }
@@ -220,6 +230,104 @@ async fn missing_udp_does_not_reprobe_or_starve_tcp_and_recovers_after_success()
 }
 
 #[tokio::test(start_paused = true)]
+async fn partial_renewal_keeps_the_original_udp_deadline_and_recovery_schedule() {
+    let pcp = Gateway::new(NatBackend::PcpNatpmp);
+    let mut nat = manager(NatRetryHistory::default(), &[&pcp]);
+    let internal = nat.mappings[1].local_addr.port();
+    let translated = 42_000;
+    nat.mappings[1].preferred_external_port = Some(translated);
+    let authority = crate::reachability::ReachabilityRuntimeAuthority::new();
+    let lease = authority.begin_runtime();
+    let reader = authority.reader();
+    nat.reachability = Arc::new(NatPortPublisher::new(lease.writer(), 4662, internal));
+
+    nat.start().await.unwrap();
+    let udp = nat.status().await.mappings[1].clone();
+    assert_eq!(reader.advertised_udp_port(internal), translated);
+    pcp.missing.store(true, Ordering::SeqCst);
+    advance(60).await;
+    assert_eq!(nat.status().await.mappings[1], udp);
+    advance(30).await;
+    assert_eq!(pcp.udp_attempts(), 3);
+    advance(29).await;
+    assert_eq!(reader.advertised_udp_port(internal), translated);
+    assert_eq!(nat.status().await.mappings[1], udp);
+    advance(1).await;
+    assert_eq!(reader.advertised_udp_port(internal), internal);
+    assert_eq!(nat.status().await.mappings.len(), 1);
+
+    pcp.missing.store(false, Ordering::SeqCst);
+    advance(29).await;
+    assert_eq!(pcp.udp_attempts(), 3);
+    advance(1).await;
+    assert_eq!(pcp.udp_attempts(), 4);
+    assert_eq!(reader.advertised_udp_port(internal), translated);
+    nat.stop().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn denied_renewal_keeps_its_old_lease_without_rearming_the_add() {
+    let upnp = Gateway::new(NatBackend::Upnp);
+    let mut nat = manager(NatRetryHistory::default(), &[&upnp]);
+    // Confirm TCP every 30 seconds while the original UDP lease lasts 120.
+    nat.config.lease_duration_secs = 330;
+    nat.start().await.unwrap();
+    let udp = nat.status().await.mappings[1].clone();
+    upnp.missing.store(true, Ordering::SeqCst);
+    upnp.optional_denied.store(true, Ordering::SeqCst);
+    for _ in 0..3 {
+        advance(30).await;
+        assert_eq!(nat.status().await.mappings[1], udp);
+        assert_eq!(upnp.udp_attempts(), 2);
+    }
+    advance(30).await;
+    assert_eq!(nat.status().await.mappings.len(), 1);
+    assert_eq!((upnp.attempts(), upnp.udp_attempts()), (5, 2));
+    upnp.missing.store(false, Ordering::SeqCst);
+    assert_eq!(nat.refresh_now().await.mappings.len(), 2);
+    assert_eq!(upnp.udp_attempts(), 3);
+    nat.stop().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn confirmed_removal_retires_udp_before_its_original_expiry() {
+    let upnp = Gateway::new(NatBackend::Upnp);
+    let nat = manager(NatRetryHistory::default(), &[&upnp]);
+    nat.start().await.unwrap();
+    upnp.missing.store(true, Ordering::SeqCst);
+    upnp.invalidated.store(true, Ordering::SeqCst);
+    advance(60).await;
+    assert_eq!(nat.status().await.mappings.len(), 1);
+    upnp.missing.store(false, Ordering::SeqCst);
+    advance(30).await;
+    assert_eq!(nat.status().await.mappings.len(), 2);
+    nat.stop().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn fallback_cannot_inherit_udp_and_released_owners_do_not_override_initial_order() {
+    let history = NatRetryHistory::default();
+    let upnp = Gateway::new(NatBackend::Upnp);
+    let pcp = Gateway::new(NatBackend::PcpNatpmp);
+    let first = manager(history.clone(), &[&upnp, &pcp]);
+    first.start().await.unwrap();
+    upnp.fail(1);
+    pcp.missing.store(true, Ordering::SeqCst);
+    advance(60).await;
+    let current = first.status().await;
+    assert_eq!(current.backend, Some(NatBackend::PcpNatpmp));
+    assert_eq!(current.mappings.len(), 1);
+    first.stop().await.unwrap();
+
+    advance(30).await;
+    let second = manager(history, &[&upnp, &pcp]);
+    second.start().await.unwrap();
+    assert_eq!(second.status().await.backend, Some(NatBackend::Upnp));
+    assert_eq!((upnp.attempts(), pcp.attempts()), (3, 1));
+    second.stop().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
 async fn explicit_refusal_waits_for_manual_refresh_on_each_transport() {
     let upnp = Gateway::new(NatBackend::Upnp);
     upnp.denied.store(true, Ordering::SeqCst);
@@ -290,6 +398,48 @@ async fn a_new_manager_cannot_remap_until_the_old_release_finishes() {
     let second = start.await.unwrap();
     assert_eq!(next.attempts(), 1);
     second.stop().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn strict_timeout_cools_only_the_slow_provider_even_if_it_grants_late() {
+    for (worked, fails, delay) in [(false, false, 3600), (false, true, 3600), (true, false, 30)] {
+        let history = NatRetryHistory::default();
+        let upnp = Gateway::new(NatBackend::Upnp);
+        let pcp = Gateway::new(NatBackend::PcpNatpmp);
+        if worked {
+            let prior = manager(history.clone(), &[&upnp]);
+            prior.start().await.unwrap();
+            prior.stop().await.unwrap();
+        }
+        upnp.slow.store(true, Ordering::SeqCst);
+        upnp.fail(usize::from(fails));
+        let first = manager(history.clone(), &[&upnp, &pcp]);
+        tokio::time::timeout(Duration::from_secs(20), first.start())
+            .await
+            .unwrap_err();
+        first.request_initial_timeout();
+        first.stop().await.unwrap();
+        assert!(first.status().await.mappings.is_empty());
+        assert_eq!(pcp.attempts(), 0);
+        let attempts = 1 + usize::from(worked);
+        assert_eq!(upnp.fake.release_calls.load(Ordering::SeqCst), attempts);
+        let mut primary_only = first.config.clone();
+        primary_only.backend_order.truncate(1);
+        assert_eq!(
+            history.automatic_start_at(&primary_only),
+            Some(Instant::now() + Duration::from_secs(delay))
+        );
+        assert_eq!(
+            history.automatic_start_at(&first.config),
+            Some(Instant::now())
+        );
+
+        let next = manager(history, &[&upnp, &pcp]);
+        next.start().await.unwrap();
+        assert_eq!((upnp.attempts(), pcp.attempts()), (attempts, 1));
+        assert_eq!(next.status().await.backend, Some(NatBackend::PcpNatpmp));
+        next.stop().await.unwrap();
+    }
 }
 
 #[tokio::test(start_paused = true)]

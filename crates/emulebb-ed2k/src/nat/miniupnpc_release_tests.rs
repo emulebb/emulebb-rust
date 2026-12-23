@@ -6,7 +6,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-use super::{GatewayIdentity, MappingReceipt, OwnedGateway, TransportProtocol, release_gateway};
+use super::{
+    GatewayIdentity, MappingCheck, MappingReceipt, NatConfig, OwnedGateway, TransportProtocol,
+    ensure_mapping, gateway_from_url, release_gateway,
+};
 
 const SERVICE: &str = "urn:schemas-upnp-org:service:WANIPConnection:1";
 const OWNED_PORT: u16 = 41000;
@@ -34,8 +37,7 @@ fn lost_route_does_not_reopen_a_reused_gateway_address() {
     release_gateway(owner, MARKER, &true.into()).unwrap();
 }
 
-#[test]
-fn native_upnp_release_deletes_only_a_current_owned_grant() {
+fn with_gateway<T>(operation: impl FnOnce(&str) -> T) -> (T, Vec<(String, u16)>) {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     listener.set_nonblocking(true).unwrap();
     let origin = format!("http://{}", listener.local_addr().unwrap());
@@ -56,27 +58,34 @@ fn native_upnp_release_deletes_only_a_current_owned_grant() {
         requests
     });
 
-    let result = release_gateway(
-        OwnedGateway {
-            identity: GatewayIdentity {
-                root_description_url: format!("{origin}/root.xml"),
-                control_url: format!("{origin}/control"),
-                service_type: SERVICE.into(),
-            },
-            receipts: [OWNED_PORT, REPLACED_PORT]
-                .into_iter()
-                .map(|external_port| MappingReceipt {
-                    protocol: TransportProtocol::Tcp,
-                    external_port,
-                    internal_addr: "192.0.2.10:4662".parse().unwrap(),
-                })
-                .collect(),
-        },
-        MARKER,
-        &false.into(),
-    );
+    let result = operation(&origin);
     drop(stop);
-    let requests = server.join().unwrap();
+    (result, server.join().unwrap())
+}
+
+#[test]
+fn native_upnp_release_deletes_only_a_current_owned_grant() {
+    let (result, requests) = with_gateway(|origin| {
+        release_gateway(
+            OwnedGateway {
+                identity: GatewayIdentity {
+                    root_description_url: format!("{origin}/root.xml"),
+                    control_url: format!("{origin}/control"),
+                    service_type: SERVICE.into(),
+                },
+                receipts: [OWNED_PORT, REPLACED_PORT]
+                    .into_iter()
+                    .map(|external_port| MappingReceipt {
+                        protocol: TransportProtocol::Tcp,
+                        external_port,
+                        internal_addr: "192.0.2.10:4662".parse().unwrap(),
+                    })
+                    .collect(),
+            },
+            MARKER,
+            &false.into(),
+        )
+    });
     result.unwrap();
     assert_eq!(
         requests,
@@ -84,6 +93,45 @@ fn native_upnp_release_deletes_only_a_current_owned_grant() {
             ("GetSpecificPortMappingEntry".into(), OWNED_PORT),
             ("DeletePortMapping".into(), OWNED_PORT),
             ("GetSpecificPortMappingEntry".into(), REPLACED_PORT),
+        ],
+    );
+}
+
+#[test]
+fn denied_upnp_renewal_with_readable_owned_entry_stays_denied() {
+    let (error, requests) = with_gateway(|origin| {
+        let gateway = gateway_from_url(&format!("{origin}/root.xml"))
+            .unwrap()
+            .unwrap();
+        let receipt = MappingReceipt {
+            protocol: TransportProtocol::Tcp,
+            external_port: OWNED_PORT,
+            internal_addr: "192.0.2.10:4662".parse().unwrap(),
+        };
+        let mut check = MappingCheck {
+            receipt,
+            invalidated: false,
+        };
+        let error = ensure_mapping(
+            &gateway,
+            &NatConfig::default(),
+            &mut check,
+            MARKER,
+            &mut vec![receipt],
+            &mut Vec::new(),
+            &false.into(),
+        )
+        .unwrap_err();
+        assert!(!check.invalidated);
+        error
+    });
+    assert!(super::super::retry::permanent_refusal(&error), "{error:#}");
+    assert_eq!(
+        requests,
+        [
+            ("GetSpecificPortMappingEntry".into(), OWNED_PORT),
+            ("AddPortMapping".into(), OWNED_PORT),
+            ("GetSpecificPortMappingEntry".into(), OWNED_PORT),
         ],
     );
 }
@@ -137,7 +185,7 @@ fn serve_request(mut stream: TcpStream, requests: &mut Vec<(String, u16)>) {
             "GetExternalIPAddress" => {
                 "<NewExternalIPAddress>198.51.100.10</NewExternalIPAddress>".into()
             }
-            "GetSpecificPortMappingEntry" | "DeletePortMapping" => {
+            "GetSpecificPortMappingEntry" | "DeletePortMapping" | "AddPortMapping" => {
                 let port = body
                     .split_once("<NewExternalPort>")
                     .unwrap()
@@ -148,7 +196,7 @@ fn serve_request(mut stream: TcpStream, requests: &mut Vec<(String, u16)>) {
                     .parse()
                     .unwrap();
                 requests.push((action.clone(), port));
-                if action == "DeletePortMapping" {
+                if action != "GetSpecificPortMappingEntry" {
                     String::new()
                 } else {
                     let description = if port == OWNED_PORT {
@@ -163,13 +211,23 @@ fn serve_request(mut stream: TcpStream, requests: &mut Vec<(String, u16)>) {
             }
             _ => panic!("unexpected SOAP action {action}"),
         };
+        let payload = if action == "AddPortMapping" {
+            "<s:Fault><detail><UPnPError xmlns=\"urn:schemas-upnp-org:control-1-0\"><errorCode>606</errorCode><errorDescription>Action not authorized</errorDescription></UPnPError></detail></s:Fault>".to_owned()
+        } else {
+            format!("<u:{action}Response xmlns:u=\"{SERVICE}\">{fields}</u:{action}Response>")
+        };
         format!(
-            "<s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\"><s:Body><u:{action}Response xmlns:u=\"{SERVICE}\">{fields}</u:{action}Response></s:Body></s:Envelope>"
+            "<s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\"><s:Body>{payload}</s:Body></s:Envelope>"
         )
+    };
+    let status = if action == "AddPortMapping" {
+        "500 Internal Server Error"
+    } else {
+        "200 OK"
     };
     write!(
         stream,
-        "HTTP/1.1 200 OK\r\nContent-Type: text/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}",
+        "HTTP/1.1 {status}\r\nContent-Type: text/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}",
         response.len()
     )
     .unwrap();
