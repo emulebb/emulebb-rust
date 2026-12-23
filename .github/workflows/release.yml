@@ -2414,6 +2414,11 @@ jobs:
       - *candidate-harness
       - *candidate-apk-harness
       - *candidate-python
+      - name: Check optional Stable jobs for unresolved runner interruptions
+        if: ${{ needs.prepare.outputs.channel == 'stable' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python -I -B emulebb-rust/tools/check_stable_jobs.py
       - *candidate-python-deps
       - name: Download the exact base candidate
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2

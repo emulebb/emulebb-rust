@@ -97,6 +97,26 @@ class StableBsdBindingTests(unittest.TestCase):
             self.check()
 
 
+class StableJobGateTests(unittest.TestCase):
+    def test_guard_rejects_missing_or_misplaced_checks_and_renamed_callers(self):
+        release = yaml.safe_load((PREFLIGHT.ROOT / ".github/workflows/release.yml").read_bytes())
+        PREFLIGHT.check_stable_job_gate(release)
+        jobs = release["jobs"]
+        seal = jobs["seal-distributions"]
+        check, = [step for step in seal["steps"] if "check_stable_jobs.py" in step.get("run", "")]
+        for target, change in (
+            (jobs["optional-distributions"], {"name": "Renamed optional job"}),
+            (seal, {"steps": [step for step in seal["steps"] if step is not check]}),
+            (seal, {"steps": [*seal["steps"][-1:], check]}),
+            (seal, {"permissions": {"actions": "write"}}),
+            (check, {"if": "always()"}),
+            (check, {"continue-on-error": True}),
+            (check, {"env": {}}),
+        ):
+            with self.subTest(field=list(change)), patch.dict(target, change), self.assertRaises(RuntimeError):
+                PREFLIGHT.check_stable_job_gate(release)
+
+
 class ReleasePreflightTests(unittest.TestCase):
     def test_public_page_preflight_rejects_missing_or_empty_changelog_before_rendering(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

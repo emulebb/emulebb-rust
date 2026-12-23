@@ -367,6 +367,18 @@ class TestPlatformGraph(unittest.TestCase):
         self.assertIn("!cancelled()", seal["if"])
         self.assertNotIn("needs.optional-distributions.result", seal["if"])
         self.assertNotIn("needs.optional-fedora.result", seal["if"])
+        self.assertEqual(seal["permissions"], {"contents": "read", "actions": "read"})
+        steps = seal["steps"]
+        guard, = [step for step in steps if "check_stable_jobs.py" in step.get("run", "")]
+        self.assertEqual(guard["if"], "${{ needs.prepare.outputs.channel == 'stable' }}")
+        self.assertEqual(guard["env"], {"GH_TOKEN": "${{ github.token }}"})
+        self.assertEqual(guard["run"], "python -I -B emulebb-rust/tools/check_stable_jobs.py")
+        self.assertNotIn("continue-on-error", guard)
+        position = steps.index(guard)
+        self.assertTrue(steps[position - 1]["uses"].startswith("actions/setup-python@"))
+        self.assertTrue(all("download-artifact@" not in step.get("uses", "") for step in steps[:position]))
+        self.assertEqual(steps[0]["with"]["ref"], "${{ github.workflow_sha }}")
+        self.assertEqual(steps[0]["with"]["path"], "emulebb-rust")
         for pattern in ("emulebb-rust-qualified-fedora-*", "emulebb-rust-qualified-distro-*"):
             download = next(step for step in seal["steps"] if step.get("with", {}).get("pattern") == pattern)
             self.assertTrue(download["with"]["merge-multiple"])

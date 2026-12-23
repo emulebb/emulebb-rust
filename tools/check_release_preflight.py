@@ -17,6 +17,7 @@ import tempfile
 import yaml
 
 from check_rust_client_policy import RELEASE_BUILDER_LAUNCHES, WINDOWS_PROFILE_IMPORT_TEST
+from check_stable_jobs import OPTIONAL_CALLERS
 from release_publish import (
     OPENBSD_ARM64_DEFERRALS, PUBLIC_RELEASE_CHANNELS, ROOT, SEMVER_RE, SHA256_RE,
     checked_checkout, expected_native_bsd_deferral, workspace_version,
@@ -256,6 +257,30 @@ def check_bsd_artifact_bindings(producer: dict, release: dict, version: str, lan
             raise RuntimeError(f"Stable BSD seal must download exactly {output} into native-bsd/{lane}")
 
 
+def check_stable_job_gate(release: dict) -> None:
+    """Keep the job inventory reader aligned with its callers before building any packages."""
+    jobs = release["jobs"]
+    seal = jobs["seal-distributions"]
+    callers = {jobs[name].get("name") for name in seal["needs"]
+               if name.startswith("optional-") and "uses" in jobs[name]}
+    if callers != OPTIONAL_CALLERS:
+        raise RuntimeError("Stable optional caller names differ from the job inventory reader")
+    steps = seal["steps"]
+    checks = [i for i, step in enumerate(steps) if "check_stable_jobs.py" in step.get("run", "")]
+    if len(checks) != 1:
+        raise RuntimeError("Stable sealing needs exactly one job inventory check")
+    index = checks[0]
+    check = steps[index]
+    if (index < 1 or not steps[index - 1].get("uses", "").startswith("actions/setup-python@")
+            or any("download-artifact@" in step.get("uses", "") for step in steps[:index])
+            or seal.get("permissions") != {"contents": "read", "actions": "read"}
+            or check.get("if") != "${{ needs.prepare.outputs.channel == 'stable' }}"
+            or check.get("env") != {"GH_TOKEN": "${{ github.token }}"}
+            or check["run"] != "python -I -B emulebb-rust/tools/check_stable_jobs.py"
+            or "continue-on-error" in check):
+        raise RuntimeError("Stable sealing must check runner interruptions before downloading artifacts")
+
+
 def check_stable_inventory(source: Path, validator: Path, version: str, apk_builder: str, apk_harness: str) -> list[str]:
     """Read the pinned validator layout in isolation from the prepared-image Builder."""
     script = """
@@ -282,6 +307,7 @@ print(json.dumps({"assets": sorted(stable_inventory(owner, context)),
     workflow = RELEASE_BUILDER_LAUNCHES["bsd-packages"][0]
     producer = yaml.safe_load((validator / ".github/workflows" / workflow).read_bytes())
     release = yaml.safe_load((source / ".github/workflows/release.yml").read_bytes())
+    check_stable_job_gate(release)
     check_bsd_artifact_bindings(producer, release, version, set(inventory["lanes"]))
     return inventory["assets"]
 
