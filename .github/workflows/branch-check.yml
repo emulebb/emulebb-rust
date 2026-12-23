@@ -27,7 +27,7 @@ jobs:
         env:
           BEFORE_SHA: ${{ github.event.before }}
         run: python -B tools/branch_cargo_lock_scope.py
-      - uses: dtolnay/rust-toolchain@ce678459e9fc7500d337468f904b95f1b5c10b5e # 1.98.1
+      - uses: dtolnay/rust-toolchain@be52e43a62bf64eb2a436df752ae83cd2f34e88b # 1.100.1
         with:
           components: rustfmt, clippy
       - name: Verify locked workspace resolution

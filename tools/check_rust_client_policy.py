@@ -366,11 +366,13 @@ def check_toolchain_pin() -> list[str]:
     components = set(toolchain.get("components", []))
     workspace = read_toml(ROOT / "Cargo.toml").get("workspace", {})
     rust_version = str(workspace.get("package", {}).get("rust-version", ""))
+    pins = json.loads((ROOT / "tools/ci-toolchain.json").read_text(encoding="utf-8"))
+    bsd_package = str(pins.get("bsd_package_rust", ""))
     errors = []
-    if not toolchain_versions_match(channel, rust_version):
+    if not toolchain_versions_match(channel, rust_version, bsd_package):
         errors.append(
-            f"rust-toolchain channel {channel!r} does not match workspace rust-version "
-            f"{rust_version!r}"
+            f"Rust toolchain {channel!r} must cover the exact BSD package compiler "
+            f"{bsd_package!r} at the workspace rust-version {rust_version!r}"
         )
     missing_components = sorted({"clippy", "rustfmt"}.difference(components))
     if missing_components:
@@ -1951,15 +1953,12 @@ def contains_permanent_lint_allow(text: str) -> bool:
     return suppression.search(text) is not None
 
 
-def toolchain_versions_match(channel: str, rust_version: str) -> bool:
-    channel_parts = channel.split(".")
-    version_parts = rust_version.split(".")
-    return (
-        len(channel_parts) == 3
-        and len(version_parts) == 2
-        and channel_parts[:2] == version_parts
-        and all(part.isdigit() for part in channel_parts + version_parts)
-    )
+def toolchain_versions_match(channel: str, rust_version: str, bsd_package: str) -> bool:
+    """Keep Cargo's minimum aligned with the oldest supported native compiler."""
+    if not all(re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", pin) for pin in (channel, bsd_package)):
+        return False
+    return (bsd_package.rsplit(".", 1)[0] == rust_version
+            and tuple(map(int, channel.split("."))) >= tuple(map(int, bsd_package.split("."))))
 
 
 def check_release_android_packages(workflow_text: str | None = None) -> list[str]:

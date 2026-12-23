@@ -11,15 +11,18 @@ description = "Shared bounded diagnostic event writer for emulebb-rust"
 workspace = true
 
 [features]
-enabled = []
+enabled = ["dep:fs4", "dep:time", "dep:tracing", "dep:uuid"]
 
 [dependencies]
-fs4.workspace = true
+fs4 = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true
-time = { workspace = true, features = ["formatting", "macros"] }
-tracing.workspace = true
-uuid.workspace = true
+time = { workspace = true, features = ["formatting", "macros"], optional = true }
+tracing = { workspace = true, optional = true }
+uuid = { workspace = true, optional = true }
 
 [dev-dependencies]
+fs4.workspace = true
 tempfile.workspace = true
+time = { workspace = true, features = ["formatting", "macros"] }
+tracing.workspace = true

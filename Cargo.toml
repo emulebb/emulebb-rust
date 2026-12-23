@@ -70,7 +70,6 @@ percent-encoding = "2.3"
 rand = "0.10"
 reqwest = { version = "0.13", default-features = false }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
-roxmltree = "0.21"
 rsa = "0.10"
 rusqlite = { version = "0.44", features = ["bundled"] }
 rustix = { version = "1.1.5", features = ["fs"] }

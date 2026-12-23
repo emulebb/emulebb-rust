@@ -42,7 +42,6 @@ emulebb-kad-net = { path = "../emulebb-kad-net" }
 encoding_rs.workspace = true
 file-id.workspace = true
 flate2.workspace = true
-fs4.workspace = true
 hex.workspace = true
 hickory-resolver = { workspace = true, features = ["tokio"] }
 if-addrs.workspace = true
@@ -66,6 +65,9 @@ tokio-util.workspace = true
 tracing.workspace = true
 unicode-normalization.workspace = true
 uuid.workspace = true
+
+[target.'cfg(not(windows))'.dependencies]
+fs4.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 ipconfig.workspace = true

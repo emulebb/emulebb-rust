@@ -2,6 +2,7 @@
   "python": "3.15.3",
   "go": "1.27.5",
   "cargo_deny": "0.22.3",
+  "bsd_package_rust": "1.98.1",
   "actionlint": "914e7df21a07ef503a81201c76d2b11c789d3fca",
   "shellcheck": {
     "version": "0.12.0",
