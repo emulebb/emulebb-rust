@@ -142,9 +142,13 @@ Desktop launchers, containers and the APK explicitly choose their documented
 profile paths. The private `emulebb-rust-settings.toml` owns REST bootstrap
 settings; mutable client settings live in the profile database.
 
-Startup may fetch discovery inputs and start configured networking. During beta,
-an incompatible database requires an entirely fresh profile; preserve the
-stopped old profile, payloads and matching binary for rollback. The
+Startup may fetch discovery inputs and start configured networking.
+
+**To upgrade**, stop the old daemon and start the new version with the same
+profile. Schema 150 opens directly. For schemas 147–149, the daemon backs up
+the database and any existing bootstrap TOML before upgrading the database
+and saved settings. The TOML stays unchanged. For earlier schemas, keep
+the original profile and start with a fresh one. The
 [getting-started guide](https://emulebb.org/emulebb-tooling/products/emulebb-rust/reference/GUIDE-GETTING-STARTED/)
 covers everyday operation, shutdown and troubleshooting.
 

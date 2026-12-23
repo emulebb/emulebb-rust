@@ -120,7 +120,7 @@ fn open() {
 
         self.assertGreaterEqual(len(errors), 4)
         self.assertTrue(any("reset helper" in error for error in errors))
-        self.assertTrue(any("fresh profile" in error for error in errors))
+        self.assertTrue(any("daemon upgrade path" in error for error in errors))
         self.assertTrue(any("ALTER TABLE" in error for error in errors))
         self.assertFalse(any("Python" in error for error in errors))
 
@@ -182,6 +182,25 @@ class TestActionPins(unittest.TestCase):
         self.assertFalse(CHECKER.action_ref_is_immutable("v4"))
         self.assertFalse(CHECKER.action_ref_is_immutable("A" * 40))
         self.assertFalse(CHECKER.action_ref_is_immutable("a" * 39))
+
+
+class TestPackageVersions(unittest.TestCase):
+    def test_webui_version_checks_only_root_package(self) -> None:
+        version = "0.1.2"
+        manifest = {"version": version}
+        lock = {"version": version, "packages": {"": manifest, "node_modules/example": {"version": "0.1.1"}}}
+        check = CHECKER.check_webui_package_versions
+        self.assertEqual(check(version, manifest, lock), [])
+        for package, metadata, source in (
+            ({"version": "0.1.1"}, lock, "webui/package.json"),
+            (manifest, {**lock, "version": "0.1.1"}, "webui/package-lock.json"),
+            (manifest, {**lock, "packages": {"": {"version": "0.1.1"}}}, "packages['']"),
+            (manifest, {"version": version}, "packages['']"),
+        ):
+            with self.subTest(source=source):
+                error, = check(version, package, metadata)
+                self.assertIn(source, error)
+                self.assertIn(version, error)
 
 
 class TestSecurityPolicy(unittest.TestCase):

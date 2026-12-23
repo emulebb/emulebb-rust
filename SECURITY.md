@@ -7,15 +7,18 @@ release or include the exact Nightly build and source revision.
 
 | Version | Security support |
 | --- | --- |
+| `0.1.2` | Supported from Stable publication |
 | `0.1.1` | Supported |
 | `0.1.0` | Supported |
 | `0.1.0-beta.2` | Supported |
 | Nightly builds from `main` | Best effort; report the exact version and source revision |
 | `0.1.0-beta.1` and older | Not supported; reproduce on Stable or a current Nightly |
 
-The metadata schema is current-only. A security fix that changes the schema may
-require a fresh profile instead of migrating, repairing, or resetting an older
-database in place.
+Check [published releases](https://github.com/emulebb/emulebb-rust/releases)
+for available builds. Before applying forward upgrades to a supported profile,
+the daemon backs up the database and any existing bootstrap TOML. The upgrade
+preserves the TOML. If startup rejects the database, keep the original
+profile intact and follow the [manual recovery guide](https://emulebb.org/emulebb-tooling/products/emulebb-rust/reference/GUIDE-GETTING-STARTED/#shutdown-updates-and-rollback).
 
 ## Reporting a vulnerability
 

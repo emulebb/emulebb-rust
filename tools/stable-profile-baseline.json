@@ -1,15 +1,15 @@
 {
-  "version": "0.1.0",
-  "sourceSha": "9604c770b010a95cebc90a3b7a083ab62f69fb23",
+  "version": "0.1.1",
+  "sourceSha": "870eb2faf61624c3fc10c1e7667193c855f90eca",
   "schema": 150,
   "desktop": {
-    "windows-x64": "22389c04ef2c783fd601595a2a3df55540d2002172c409a0390a6bc527661fd2",
-    "linux-amd64-musl": "1cfd7e5571d0f36a54a401604e7d57ade06369ec683ffdea7faba367dafe0ecc"
+    "windows-x64": "1020d2826760ea716e9d50cc8f0c7c6c75a76bac498f4616fafa778b1ae1ab63",
+    "linux-amd64-musl": "6edcb520229289b51a13fd1c71766b013b7aecf5f2ab0629c7ccf6506c381363"
   },
   "android": {
-    "versionCode": 219641168,
-    "apkSha256": "db75aeddcd6f9faafc6045a2ca8aadc4adc0633d9f6847cd44347beded00cee2",
-    "manifestSha256": "ba596da743731b38056f786c0358c34e4e7f9b06fbe65ccf79a512f0b4358606",
+    "versionCode": 220133342,
+    "apkSha256": "3d8624f658da4d903cca80b64ad55149343a55f4e579f499a65b63b70d2bbb38",
+    "manifestSha256": "890ccf3b7ad7a7df252c5be0e31aeba83f10a9ffcfaa83822156491609b103e2",
     "signerSha256": "9edc742d7230a714a0149c20eb2afb235b8ad5237166090f10e7ac69e2bb359f"
   }
 }

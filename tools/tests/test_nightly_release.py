@@ -520,7 +520,9 @@ class TestNightlyGatesAndRetention(unittest.TestCase):
 
     def test_stable_desktop_always_uses_the_numbered_profile_baseline(self) -> None:
         pins = NIGHTLY.stable_profile_baseline()
-        for version in ("0.1.1", "0.1.2"):
+        candidate = NIGHTLY.workspace_version().split("-", 1)[0]
+        series, patch = candidate.rsplit(".", 1)
+        for version in (candidate, f"{series}.{int(patch) + 1}"):
             stable = NIGHTLY.desktop_baseline_outputs("stable", version)
             self.assertEqual(stable["desktop_baseline"], "stable")
             self.assertEqual(stable["desktop_baseline_version"], pins["version"])
@@ -530,7 +532,7 @@ class TestNightlyGatesAndRetention(unittest.TestCase):
             self.assertEqual(stable["desktop_baseline_linux_sha256"], pins["desktop"]["linux-amd64-musl"])
         with self.assertRaisesRegex(RuntimeError, "precede"):
             NIGHTLY.desktop_baseline_outputs("stable", pins["version"])
-        self.assertEqual(NIGHTLY.desktop_baseline_outputs("nightly", "0.1.1")["desktop_baseline"], "nightly")
+        self.assertEqual(NIGHTLY.desktop_baseline_outputs("nightly", candidate)["desktop_baseline"], "nightly")
 
     def test_stable_profile_baseline_must_be_previous_published_stable(self) -> None:
         def release(tag, **overrides):
@@ -539,6 +541,9 @@ class TestNightlyGatesAndRetention(unittest.TestCase):
         rows = [release("0.1.10"), release("0.1.2"), release("0.1.1"), release("0.1.0"),
                 release("0.1.9", draft=True), release("0.1.8", prerelease=True)]
         with mock.patch.dict(sys.modules, {"release_publish": mock.Mock(gh_rows=mock.Mock(return_value=rows))}):
+            NIGHTLY.verify_preceding_stable("0.1.1", "0.1.2")
+            with self.assertRaisesRegex(RuntimeError, "preceding published"):
+                NIGHTLY.verify_preceding_stable("0.1.0", "0.1.2")
             NIGHTLY.verify_preceding_stable("0.1.2", "0.1.10")
             with self.assertRaisesRegex(RuntimeError, "preceding published"):
                 NIGHTLY.verify_preceding_stable("0.1.0", "0.1.10")
@@ -646,13 +651,14 @@ class TestNightlyGatesAndRetention(unittest.TestCase):
                     "android-universal.apk.manifest.json": pins["android"]["manifestSha256"],
                 })
                 legacy_receipt, stable_receipt = {"tag": tag}, {"tag": stable_tag}
+                candidate = NIGHTLY.workspace_version().split("-", 1)[0]
                 with (mock.patch.object(NIGHTLY, "verify_preceding_stable") as previous,
                       mock.patch.object(NIGHTLY, "verify_published_profile_assets",
                                         side_effect=(legacy_receipt, stable_receipt)) as verify_assets):
                     receipt = NIGHTLY.verify_profile_upgrade_fixtures(
-                        builder, builder_sha, desktop_baseline="stable", candidate_version="0.1.1",
+                        builder, builder_sha, desktop_baseline="stable", candidate_version=candidate,
                     )
-                previous.assert_called_once_with(pins["version"], "0.1.1")
+                previous.assert_called_once_with(pins["version"], candidate)
                 self.assertEqual(verify_assets.call_args_list, [
                     mock.call(tag, source, dict(NIGHTLY.PROFILE_UPGRADE_FIXTURES.values()), prerelease=True),
                     mock.call(stable_tag, pins["sourceSha"], stable_expected, prerelease=False),

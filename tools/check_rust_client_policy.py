@@ -308,25 +308,25 @@ def check_no_legacy_rust_native_surface() -> list[str]:
 METADATA_SCHEMA_FORBIDDEN_PATTERNS = (
     (
         re.compile(r"\bfn\s+reset_schema\b"),
-        "Rust metadata reset helper; stale databases must fail and require a fresh profile",
+        "Rust metadata reset helper outside the daemon upgrade path",
     ),
     (
         re.compile(r"\breset_schema\s*\("),
-        "Rust metadata schema reset call; stale databases must require a fresh profile",
+        "Rust metadata schema reset call that could erase a profile",
     ),
     (
         re.compile(r"\bALTER\s+TABLE\b", re.IGNORECASE),
-        "Rust metadata ALTER TABLE migration; schema changes must be current-only",
+        "Rust metadata ALTER TABLE migration outside the daemon upgrade path",
     ),
     (
         re.compile(r"\bDROP\s+(?:TABLE|VIEW|TRIGGER)\b", re.IGNORECASE),
-        "Rust metadata drop/recreate migration; stale databases must require a fresh profile",
+        "Rust metadata drop/recreate migration outside the daemon upgrade path",
     ),
 )
 
 
 def check_current_only_metadata_schema(file_texts: dict[str, str] | None = None) -> list[str]:
-    """Reject production metadata migrations and retired schema fields."""
+    """The daemon upgrades profiles before the metadata store opens the current schema."""
 
     if file_texts is None:
         files = {
@@ -340,7 +340,7 @@ def check_current_only_metadata_schema(file_texts: dict[str, str] | None = None)
     errors: list[str] = []
     for rel, text in files.items():
         # WHY: corruption fixtures deliberately damage schema objects to prove
-        # that runtime opening rejects them; only production code can migrate.
+        # that the metadata store rejects them after the daemon upgrade stage.
         if is_test_path(rel):
             continue
         if rel.endswith("schema.sql") and re.search(
@@ -397,10 +397,30 @@ def check_toolchain_pin() -> list[str]:
     return errors
 
 
+def check_webui_package_versions(version: str, manifest: dict, lock: dict) -> list[str]:
+    """Match only the WebUI package itself to Cargo, leaving dependencies independent."""
+    packages = lock.get("packages") if isinstance(lock, dict) else None
+    root = packages.get("") if isinstance(packages, dict) else None
+    fields = (
+        ("webui/package.json", manifest),
+        ("webui/package-lock.json", lock),
+        ("webui/package-lock.json packages['']", root),
+    )
+    return [
+        f"{name} must match Cargo workspace version {version}"
+        for name, package in fields
+        if not isinstance(package, dict) or package.get("version") != version
+    ]
+
+
 def check_package_metadata() -> list[str]:
     workspace = read_toml(ROOT / "Cargo.toml").get("workspace", {})
     workspace_package = workspace.get("package", {})
-    errors = []
+    errors = check_webui_package_versions(
+        workspace_package["version"],
+        json.loads((ROOT / "webui/package.json").read_text(encoding="utf-8")),
+        json.loads((ROOT / "webui/package-lock.json").read_text(encoding="utf-8")),
+    )
     if workspace_package.get("license") != "GPL-2.0-only":
         errors.append("workspace package license must be GPL-2.0-only")
     if workspace_package.get("publish") is not False:
@@ -416,6 +436,8 @@ def check_package_metadata() -> list[str]:
         manifest = read_toml(manifest_path)
         package = manifest.get("package", {})
         rel = manifest_path.relative_to(ROOT).as_posix()
+        if package.get("version") != {"workspace": True}:
+            errors.append(f"{rel} must inherit package.version from the workspace")
         if package.get("license", {}).get("workspace") is not True:
             errors.append(f"{rel} must inherit package.license from the workspace")
         if package.get("publish", {}).get("workspace") is not True:
@@ -586,13 +608,13 @@ def check_security_policy(policy_text: str | None = None) -> list[str]:
     text = path.read_text(encoding="utf-8") if policy_text is None else policy_text
     version = read_toml(ROOT / "Cargo.toml")["workspace"]["package"]["version"]
     required = {
-        f"| `{version}` | Supported |": "current supported release",
+        f"| `{version}` | Supported from Stable publication |": "current supported release",
         "0.1.0-beta.1` and older": "unsupported older-release boundary",
         "https://github.com/emulebb/emulebb-rust/security/advisories/new":
             "private vulnerability reporting link",
         "Do not open a public issue": "public-disclosure warning",
         "no guaranteed response SLA": "honest response boundary",
-        "fresh profile": "current-only schema security guidance",
+        "forward upgrades": "supported profile upgrade guidance",
     }
     return [
         f"SECURITY.md is missing {description}"
