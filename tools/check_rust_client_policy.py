@@ -803,8 +803,8 @@ def check_required_ci_gates(
     ready = "(github.event_name != 'pull_request' || github.event.pull_request.draft == false)"
     draft = "(github.event_name == 'pull_request' && github.event.pull_request.draft == true)"
     manual_lanes = {
-        "build-linux": " || inputs.lane == 'linux-rest'",
-        "build-test": " || inputs.lane == 'windows'",
+        "build-linux": " || inputs.lane == 'native' || inputs.lane == 'linux-rest'",
+        "build-test": " || inputs.lane == 'native' || inputs.lane == 'windows'",
         "build-musl": " || inputs.lane == 'musl'",
         "quality": "",
     }
@@ -898,13 +898,18 @@ def check_required_ci_gates(
         " || (github.event_name == 'pull_request' && needs.preflight.result == 'skipped')) }}"
     )
     android_only = "github.event_name == 'workflow_dispatch' && inputs.lane == 'android'"
-    optional_macos_condition = optional_condition.replace("!cancelled() && ", f"!cancelled() && !({android_only}) && ", 1)
-    expected_optional_name = f"${{{{ {android_only} && 'Ad-hoc Android CI' || 'Optional Platform CI' }}}}"
+    macos_only = "github.event_name == 'workflow_dispatch' && inputs.lane == 'macos'"
+    expected_optional_name = (
+        f"${{{{ {android_only} && 'Ad-hoc Android CI' || {macos_only} && 'Ad-hoc macOS CI' || 'Optional Platform CI' }}}}"
+    )
     if optional_jobs.get("optional-platform-ci", {}).get("name") != expected_optional_name:
-        errors.append("optional Android dispatch must keep its result out of the full optional platform aggregate")
-    for name in ("build-macos", "build-android"):
+        errors.append("scoped platform diagnostics must keep distinct results from full optional platform CI")
+    optional_conditions = {
+        name: optional_condition.replace("!cancelled() && ", f"!cancelled() && !({excluded}) && ", 1)
+        for name, excluded in (("build-macos", android_only), ("build-android", macos_only))
+    }
+    for name, condition in optional_conditions.items():
         job = optional_jobs.get(name, {})
-        condition = optional_macos_condition if name == "build-macos" else optional_condition
         if (set(job.get("needs", [])) != {"single-active-pr", "workflow-lint", "change-scope", "preflight"}
                 or job.get("if") != condition):
             errors.append(f"optional {name} must require scope, coordination, lint and successful standalone preflight")
@@ -994,8 +999,9 @@ def check_required_ci_gates(
         result_checks = {
             "ci.yml": ('test "$BUILD_TEST_RESULT" = "$expected"', 'test "$result" = "$main_result"'),
             "codeql.yml": ('test "$ANALYZE_RESULT" = "$expected"',),
-            "optional-platforms.yml": ('test "$ANDROID_RESULT" = "$expected"', 'test "$MACOS_RESULT" = "$expected"',
-                                       'test "$MACOS_RESULT" = skipped'),
+            "optional-platforms.yml": ('macos="$expected" android="$expected"', 'android) macos=skipped',
+                                       'macos) android=skipped', 'test "$ANDROID_RESULT" = "$android"',
+                                       'test "$MACOS_RESULT" = "$macos"'),
         }
         for fragment in ('test "$SCOPE_RESULT" = success', 'test "$CLASSIFIED_TESTED_SHA" = "$EXPECTED_TESTED_SHA"',
                          'full) test "$DOCS_VALIDATED" = false; expected=success',
@@ -1009,7 +1015,7 @@ def check_required_ci_gates(
             job_needs = job.get("needs", [])
             job_needs = [job_needs] if isinstance(job_needs, str) else job_needs
             if filename == "optional-platforms.yml":
-                condition = optional_macos_condition if name == "build-macos" else optional_condition
+                condition = optional_conditions[name]
             else:
                 condition = full_condition[:-3] + " && " + ready + " }}"
             if "change-scope" not in job_needs or job.get("if") != condition:

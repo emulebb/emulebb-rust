@@ -9,10 +9,10 @@ on:
       lane:
         description: Optional platforms to check
         type: choice
-        options: [full, android, macos-shutdown]
+        options: [full, android, macos, macos-shutdown]
         default: full
       expected_source_sha:
-        description: Exact pushed Rust SHA, required for Android-only and macOS shutdown
+        description: Exact pushed Rust SHA, required for all scoped diagnostics
         type: string
 
 concurrency:
@@ -47,11 +47,13 @@ jobs:
       classifier_blob: ${{ steps.classify.outputs.classifier_blob }}
     steps:
       - name: Verify optional platform dispatch source
-        if: ${{ github.event_name == 'workflow_dispatch' && (inputs.lane == 'android' || inputs.expected_source_sha != '') }}
+        if: ${{ github.event_name == 'workflow_dispatch' && (inputs.lane != 'full' || inputs.expected_source_sha != '') }}
         shell: bash
         env:
+          LANE: ${{ inputs.lane }}
           EXPECTED_SOURCE_SHA: ${{ inputs.expected_source_sha }}
         run: |
+          case "$LANE" in full|android|macos) ;; *) exit 1 ;; esac
           [[ "$EXPECTED_SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]
           test "$EXPECTED_SOURCE_SHA" = "$GITHUB_SHA"
       - name: Checkout immutable tested source
@@ -491,7 +493,7 @@ jobs:
   build-android:
     name: Android compile+ELF (${{ matrix.abi }})
     needs: [single-active-pr, workflow-lint, change-scope, preflight]
-    if: ${{ !cancelled() && needs.single-active-pr.result == 'success' && needs.workflow-lint.result == 'success' && needs.change-scope.result == 'success' && needs.change-scope.outputs.scope == 'full' && (needs.preflight.result == 'success' || (github.event_name == 'pull_request' && needs.preflight.result == 'skipped')) }}
+    if: ${{ !cancelled() && !(github.event_name == 'workflow_dispatch' && inputs.lane == 'macos') && needs.single-active-pr.result == 'success' && needs.workflow-lint.result == 'success' && needs.change-scope.result == 'success' && needs.change-scope.outputs.scope == 'full' && (needs.preflight.result == 'success' || (github.event_name == 'pull_request' && needs.preflight.result == 'skipped')) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 360
     strategy:
@@ -574,7 +576,7 @@ jobs:
           retention-days: 14
 
   optional-platform-ci:
-    name: ${{ github.event_name == 'workflow_dispatch' && inputs.lane == 'android' && 'Ad-hoc Android CI' || 'Optional Platform CI' }}
+    name: ${{ github.event_name == 'workflow_dispatch' && inputs.lane == 'android' && 'Ad-hoc Android CI' || github.event_name == 'workflow_dispatch' && inputs.lane == 'macos' && 'Ad-hoc macOS CI' || 'Optional Platform CI' }}
     if: ${{ always() && !(github.event_name == 'workflow_dispatch' && inputs.lane == 'macos-shutdown') }}
     needs: [change-scope, single-active-pr, workflow-lint, preflight, build-macos, build-android]
     runs-on: ubuntu-24.04
@@ -594,7 +596,7 @@ jobs:
           ANDROID_RESULT: ${{ needs.build-android.result }}
           PREFLIGHT_RESULT: ${{ needs.preflight.result }}
           PR_EVENT: ${{ github.event_name == 'pull_request' }}
-          ANDROID_ONLY: ${{ github.event_name == 'workflow_dispatch' && inputs.lane == 'android' }}
+          MANUAL_LANE: ${{ github.event_name == 'workflow_dispatch' && inputs.lane || '' }}
         run: |
           set -euo pipefail
           test "$SCOPE_RESULT" = success
@@ -617,9 +619,16 @@ jobs:
             false) test "$PREFLIGHT_RESULT" = "$expected" ;;
             *) exit 1 ;;
           esac
-          test "$ANDROID_RESULT" = "$expected"
-          case "$ANDROID_ONLY" in
-            true) test "$MACOS_RESULT" = skipped ;;
-            false) test "$MACOS_RESULT" = "$expected" ;;
+          macos="$expected" android="$expected"
+          if [[ -n "$MANUAL_LANE" ]]; then
+            test "$PR_EVENT" = false
+            test "$expected" = success
+          fi
+          case "$MANUAL_LANE" in
+            ""|full) ;;
+            android) macos=skipped ;;
+            macos) android=skipped ;;
             *) exit 1 ;;
           esac
+          test "$MACOS_RESULT" = "$macos"
+          test "$ANDROID_RESULT" = "$android"

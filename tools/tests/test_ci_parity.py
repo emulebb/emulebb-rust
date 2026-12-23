@@ -267,19 +267,33 @@ class CiParityTests(unittest.TestCase):
         self.assertEqual(compile_["uses"], "./.github/workflows/fuzz.yml")
         self.assertEqual(compile_["with"], {"compile_only": True})
 
-    def test_optional_android_dispatch_keeps_full_results_separate(self):
+    def test_native_dispatch_keeps_both_architectures_and_rest_checks(self):
+        workflow = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8"))
+        self.assertIn("native", workflow[True]["workflow_dispatch"]["inputs"]["lane"]["options"])
+        jobs = workflow["jobs"]
+        for name in ("build-linux", "build-test"):
+            self.assertIn("inputs.lane == 'native'", jobs[name]["if"])
+        for name in ("build-musl", "quality", "extra-platforms"):
+            self.assertNotIn("inputs.lane == 'native'", jobs[name]["if"])
+        self.assertEqual(jobs["rest-openapi"]["needs"], "build-linux")
+        self.assertIn("Ad-hoc CI", jobs["required-ci"]["name"])
+
+    def test_optional_platform_dispatch_keeps_full_results_separate(self):
         workflow = yaml.safe_load((ROOT / ".github/workflows/optional-platforms.yml").read_text(encoding="utf-8"))
         dispatch = workflow[True]["workflow_dispatch"]["inputs"]
-        self.assertEqual(dispatch["lane"]["options"], ["full", "android", "macos-shutdown"])
+        self.assertEqual(dispatch["lane"]["options"], ["full", "android", "macos", "macos-shutdown"])
         self.assertEqual(dispatch["lane"]["default"], "full")
         jobs = workflow["jobs"]
-        android_only = "github.event_name == 'workflow_dispatch' && inputs.lane == 'android'"
-        self.assertIn(f"!({android_only})", jobs["build-macos"]["if"])
-        self.assertNotIn("inputs.lane", jobs["build-android"]["if"])
+        verify = jobs["change-scope"]["steps"][0]
+        self.assertIn("inputs.lane != 'full'", verify["if"])
+        self.assertIn('test "$EXPECTED_SOURCE_SHA" = "$GITHUB_SHA"', verify["run"])
         report = jobs["optional-platform-ci"]
-        self.assertIn("Ad-hoc Android CI", report["name"])
-        self.assertIn(android_only, report["steps"][0]["env"]["ANDROID_ONLY"])
-        self.assertIn('test "$MACOS_RESULT" = skipped', report["steps"][0]["run"])
+        for selected, skipped, label in (("macos", "android", "macOS"), ("android", "macos", "Android")):
+            only = f"github.event_name == 'workflow_dispatch' && inputs.lane == '{selected}'"
+            self.assertIn(f"!({only})", jobs[f"build-{skipped}"]["if"])
+            self.assertNotIn(f"!({only})", jobs[f"build-{selected}"]["if"])
+            self.assertIn(f"{only} && 'Ad-hoc {label} CI'", report["name"])
+        self.assertIn("github.event_name == 'workflow_dispatch' && inputs.lane", report["steps"][0]["env"]["MANUAL_LANE"])
 
     def test_macos_shutdown_dispatch_is_exact_and_has_no_other_platform_jobs(self):
         workflow = yaml.safe_load((ROOT / ".github/workflows/optional-platforms.yml").read_text(encoding="utf-8"))

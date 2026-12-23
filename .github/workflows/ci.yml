@@ -15,7 +15,7 @@ on:
         description: Ad-hoc validation lane
         required: true
         type: choice
-        options: [full, ci-contracts, preflight, linux-rest, windows, musl, rest-replay, persistence-qualification]
+        options: [full, ci-contracts, preflight, native, linux-rest, windows, musl, rest-replay, persistence-qualification]
         default: full
       source_sha:
         description: REST replay only, producer source SHA
@@ -311,7 +311,7 @@ jobs:
   build-linux:
     name: build+test (ubuntu-24.04)
     needs: [single-active-pr, workflow-lint, preflight, change-scope]
-    if: ${{ needs.preflight.result == 'success' && needs.change-scope.outputs.scope == 'full' && (github.event_name != 'workflow_dispatch' || inputs.lane == 'full' || inputs.lane == 'linux-rest') }}
+    if: ${{ needs.preflight.result == 'success' && needs.change-scope.outputs.scope == 'full' && (github.event_name != 'workflow_dispatch' || inputs.lane == 'full' || inputs.lane == 'native' || inputs.lane == 'linux-rest') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 360
     outputs:
@@ -423,7 +423,7 @@ jobs:
   build-test:
     name: build+test (${{ matrix.runner }})
     needs: [single-active-pr, workflow-lint, preflight, change-scope]
-    if: ${{ !cancelled() && needs.single-active-pr.result == 'success' && needs.workflow-lint.result == 'success' && needs.change-scope.result == 'success' && needs.change-scope.outputs.scope == 'full' && (needs.preflight.result == 'success' || ((github.event_name == 'pull_request' && github.event.pull_request.draft == true) && needs.preflight.result == 'skipped')) && (github.event_name != 'workflow_dispatch' || inputs.lane == 'full' || inputs.lane == 'windows') }}
+    if: ${{ !cancelled() && needs.single-active-pr.result == 'success' && needs.workflow-lint.result == 'success' && needs.change-scope.result == 'success' && needs.change-scope.outputs.scope == 'full' && (needs.preflight.result == 'success' || ((github.event_name == 'pull_request' && github.event.pull_request.draft == true) && needs.preflight.result == 'skipped')) && (github.event_name != 'workflow_dispatch' || inputs.lane == 'full' || inputs.lane == 'native' || inputs.lane == 'windows') }}
     runs-on: ${{ matrix.runner }}
     # Cold x64 Windows can reach 45 minutes before the VPN egress gate and uploads finish.
     timeout-minutes: 360
@@ -933,6 +933,7 @@ jobs:
             case "$MANUAL_LANE" in
               full) linux=success windows=success musl=success quality=success ;;
               preflight) ;;
+              native) linux=success windows=success ;;
               linux-rest) linux=success ;;
               windows) windows=success ;;
               musl) musl=success ;;

@@ -589,8 +589,6 @@ class TestPlatformGraph(unittest.TestCase):
                 environment["DRAFT_PR"] = "false"
             if "MANUAL_LANE" in step["env"]:
                 environment["MANUAL_LANE"] = ""
-            if "ANDROID_ONLY" in step["env"]:
-                environment["ANDROID_ONLY"] = "false"
             def execute():
                 return subprocess.run([BASH, "-c", step["run"]], env=environment,
                                       capture_output=True, text=True, timeout=5).returncode
@@ -606,12 +604,6 @@ class TestPlatformGraph(unittest.TestCase):
                     environment.update(PR_EVENT="true", EXTRA_PLATFORMS_RESULT="skipped")
                     self.assertNotEqual(execute(), 0, (workflow, scope, "unqualified PR"))
                     environment["EXTRA_PLATFORMS_RESULT"] = "success"
-                if "ANDROID_ONLY" in step["env"] and scope == "full":
-                    environment.update(ANDROID_ONLY="true", MACOS_RESULT="skipped")
-                    self.assertEqual(execute(), 0, (workflow, "Android-only"))
-                    environment["MACOS_RESULT"] = "success"
-                    self.assertNotEqual(execute(), 0, (workflow, "unexpected macOS result"))
-                    environment["ANDROID_ONLY"] = "false"
                 for key in set(step["env"]) - (scope_keys - {"SCOPE_RESULT"}):
                     original = environment[key]
                     for failed in ({"success", "failure", "cancelled", "skipped", ""} - {original}):
@@ -631,6 +623,44 @@ class TestPlatformGraph(unittest.TestCase):
                     environment[key] = original
 
     @unittest.skipUnless(BASH, "Aggregate scripts require Bash")
+    def test_optional_dispatch_checks_lane_and_exact_revision_before_checkout(self):
+        step = jobs("optional-platforms.yml")["change-scope"]["steps"][0]
+        self.assertEqual(step["env"]["LANE"], "${{ inputs.lane }}")
+        self.assertEqual(step["env"]["EXPECTED_SOURCE_SHA"], "${{ inputs.expected_source_sha }}")
+        sha = "a" * 40
+        for lane, requested in (("macos", sha), ("android", sha), ("full", sha),
+                                ("macos", ""), ("macos", "b" * 40), ("macos", sha[:8]), ("unknown", sha)):
+            with self.subTest(lane=lane, requested=requested):
+                result = subprocess.run(
+                    [BASH, "-eo", "pipefail", "-c", step["run"]],
+                    env={**os.environ, "LANE": lane, "EXPECTED_SOURCE_SHA": requested, "GITHUB_SHA": sha},
+                    capture_output=True, text=True,
+                )
+                self.assertEqual(result.returncode == 0, lane != "unknown" and requested == sha, result.stderr)
+
+    @unittest.skipUnless(BASH, "Aggregate scripts require Bash")
+    def test_manual_platform_lanes_require_the_selected_jobs_and_only_those_jobs(self):
+        step = jobs("optional-platforms.yml")["optional-platform-ci"]["steps"][0]
+        base = {**os.environ, **dict.fromkeys(step["env"], "success"), "SCOPE": "full", "DOCS_VALIDATED": "false",
+                "CLASSIFIED_TESTED_SHA": "a" * 40, "EXPECTED_TESTED_SHA": "a" * 40, "PR_EVENT": "false"}
+
+        def execute(**values):
+            return subprocess.run([BASH, "-c", step["run"]], env={**base, **values},
+                                  capture_output=True, text=True).returncode
+
+        for lane, android, macos in (("android", "success", "skipped"), ("macos", "skipped", "success"),
+                                     ("full", "success", "success")):
+            outcomes = {"MANUAL_LANE": lane, "ANDROID_RESULT": android, "MACOS_RESULT": macos}
+            with self.subTest(lane=lane):
+                self.assertEqual(execute(**outcomes), 0)
+                for key in ("ANDROID_RESULT", "MACOS_RESULT"):
+                    for state in {"failure", "cancelled", "skipped", "success"} - {outcomes[key]}:
+                        self.assertNotEqual(execute(**{**outcomes, key: state}), 0, (lane, key, state))
+                self.assertNotEqual(execute(**outcomes, PR_EVENT="true", PREFLIGHT_RESULT="skipped"), 0)
+                self.assertNotEqual(execute(**outcomes, PREFLIGHT_RESULT="skipped"), 0)
+        self.assertNotEqual(execute(MANUAL_LANE="unknown"), 0)
+
+    @unittest.skipUnless(BASH, "Aggregate scripts require Bash")
     def test_manual_lane_fails_for_missing_selected_proof_or_an_unexpected_platform(self):
         step = jobs("ci.yml")["required-ci"]["steps"][0]
         core = {
@@ -642,6 +672,7 @@ class TestPlatformGraph(unittest.TestCase):
         }
         selected = {
             "preflight": (),
+            "native": ("BUILD_LINUX_RESULT", "REST_OPENAPI_RESULT", "BUILD_TEST_RESULT"),
             "linux-rest": ("BUILD_LINUX_RESULT", "REST_OPENAPI_RESULT"),
             "windows": ("BUILD_TEST_RESULT",),
             "musl": ("BUILD_MUSL_RESULT",),
@@ -677,7 +708,6 @@ class TestPlatformGraph(unittest.TestCase):
                     environment = {
                         **os.environ, **dict.fromkeys(step["env"], "success"),
                         "PR_EVENT": event, "DRAFT_PR": draft, "SCOPE": scope,
-                        "ANDROID_ONLY": "false",
                         "DOCS_VALIDATED": "true" if scope == "docs" else "false",
                         "CLASSIFIED_TESTED_SHA": "a" * 40, "EXPECTED_TESTED_SHA": "a" * 40,
                         "CLASSIFIER_BLOB": "b" * 40,
