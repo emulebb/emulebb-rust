@@ -1212,7 +1212,7 @@ name: emulebb-rust-release-documents
         )
 
         errors = CHECKER.check_release_output_paths(
-            workflow + "\nrepository: emulebb/ed2k-server\n"
+            workflow + "\nrepository: andrey23127/ed2k-server\n"
         )
 
         self.assertTrue(any("must not reference ed2k-server" in error for error in errors))
