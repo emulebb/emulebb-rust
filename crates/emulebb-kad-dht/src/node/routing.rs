@@ -348,18 +348,31 @@ impl DhtNode {
     /// require a usable UDP and eD2k TCP port. Returned newest-first so a fresh
     /// lookup's contacts are preferred, matching the oracle's `AddHead` ordering.
     pub async fn firewall_check_helpers(&self, limit: usize) -> Vec<FirewallCheckHelper> {
-        self.firewall_check_helpers_with_version(limit, 6).await
+        self.firewall_check_helpers_matching(limit, |contact| contact.kad_version >= 6)
+            .await
     }
 
-    /// Select helpers that send proof over the inbound eD2K TCP connection.
+    /// Select modern helpers with a live receiver key for the current address.
     pub async fn tcp_firewall_check_helpers(&self, limit: usize) -> Vec<FirewallCheckHelper> {
-        self.firewall_check_helpers_with_version(limit, 7).await
+        if !self.inner.config.obfuscation_enabled || self.public_ip_for_udp_keys().is_none() {
+            return Vec::new();
+        }
+        // WHY: after a public IP change the contacts survive their receiver
+        // keys. Filter before the cap so newer unkeyed peers cannot hide a
+        // usable helper or turn a silently discarded probe into a closed vote.
+        self.firewall_check_helpers_matching(limit, |contact| {
+            contact.kad_version >= 7
+                && self
+                    .known_peer_key(addr_from_contact(contact))
+                    .is_some_and(|key| key != KadUdpKey::ZERO)
+        })
+        .await
     }
 
-    async fn firewall_check_helpers_with_version(
+    async fn firewall_check_helpers_matching(
         &self,
         limit: usize,
-        minimum_version: u8,
+        eligible: impl Fn(&Contact) -> bool,
     ) -> Vec<FirewallCheckHelper> {
         if limit == 0 {
             return Vec::new();
@@ -376,12 +389,12 @@ impl DhtNode {
         contacts
             .into_iter()
             .filter(|contact| {
-                contact.kad_version >= minimum_version
-                    && !contact.udp_firewalled
+                !contact.udp_firewalled
                     && contact.udp_port != 0
                     && contact.tcp_port != 0
                     && contact.id != own_id
                     && local_ip != Some(contact.ip)
+                    && eligible(contact)
             })
             .take(limit)
             .map(|contact| FirewallCheckHelper {
@@ -960,12 +973,33 @@ mod tests {
             42051,
             7,
         );
-        // A newer v6 helper must not consume the TCP selection limit.
+        // Newer unkeyed v7 and legacy v6 contacts must not consume the TCP cap.
         modern.created_at -= std::time::Duration::from_secs(60);
+        let addr = addr_from_contact(&modern);
         dht.add_contact(modern).await.unwrap();
+        dht.add_contact(Contact::new(
+            NodeId::from_bytes([0x46; 16]),
+            "203.0.113.16".parse().unwrap(),
+            42060,
+            42061,
+            7,
+        ))
+        .await
+        .unwrap();
+        dht.set_public_ip_for_udp_keys(Some(crate::test_bind_ip()))
+            .await;
+        assert!(dht.tcp_firewall_check_helpers(1).await.is_empty());
+        dht.register_peer_key(addr, 123);
         let tcp_helpers = dht.tcp_firewall_check_helpers(1).await;
         assert_eq!(tcp_helpers.len(), 1);
         assert_eq!(tcp_helpers[0].kad_version, 7);
+        assert_eq!(tcp_helpers[0].udp_port, addr.port());
+        dht.set_public_ip_for_udp_keys(Some("192.0.2.99".parse().unwrap()))
+            .await;
+        assert!(dht.tcp_firewall_check_helpers(1).await.is_empty());
+        assert_eq!(dht.firewall_check_helpers(8).await.len(), 3);
+        dht.register_peer_key(addr, 456);
+        assert_eq!(dht.tcp_firewall_check_helpers(1).await.len(), 1);
     }
 
     #[tokio::test]

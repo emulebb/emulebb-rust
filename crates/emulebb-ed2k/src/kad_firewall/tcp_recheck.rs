@@ -19,11 +19,6 @@ use time::{OffsetDateTime, SignedDuration};
 
 use super::{KadFirewallState, TcpFirewallCheckRound};
 
-/// Open-result threshold for the TCP firewall verdict (oracle `GetFirewalled`:
-/// `m_uFirewalled >= 2` means open). Two independent helper TCP connect-backs
-/// (signalled by `OP_KAD_FWTCPCHECK_ACK`) must succeed before we declare the
-/// eD2k/Kad TCP port open.
-const TCP_FIREWALL_OPEN_THRESHOLD: u8 = 2;
 /// How long a probed helper IP stays an accepted firewall-check responder
 /// (oracle `CClientList::AddKadFirewallRequest` / `IsKadFirewallCheckIP`,
 /// `SEC2MS(180)`): inbound `OP_KAD_FWTCPCHECK_ACK` / `KADEMLIA_FIREWALLED_RES`
@@ -31,6 +26,10 @@ const TCP_FIREWALL_OPEN_THRESHOLD: u8 = 2;
 const TCP_FIREWALL_CHECK_IP_TTL_SECS: i64 = 180;
 
 impl KadFirewallState {
+    /// Independent TCP connect-backs required for an open verdict (stock
+    /// `GetFirewalled`). A requester needs at least this many distinct helpers.
+    pub const TCP_FIREWALL_OPEN_THRESHOLD: u8 = 2;
+
     /// Start a fresh TCP firewall recheck round (oracle `SetFirewalled` +
     /// `SetRecheckIP`): snapshot the previous verdict, reset the open-ack count,
     /// and open a new 4-helper budget round. Idempotent while a round is active.
@@ -106,7 +105,7 @@ impl KadFirewallState {
         self.last_tcp_check_completed_at = Some(now);
         // Reaching the open threshold settles the verdict immediately (oracle
         // GetFirewalled returns open as soon as m_uFirewalled >= 2).
-        if self.tcp_open_acks >= TCP_FIREWALL_OPEN_THRESHOLD {
+        if self.tcp_open_acks >= Self::TCP_FIREWALL_OPEN_THRESHOLD {
             self.tcp_firewalled_verdict = Some(false);
             self.tcp_recheck_active = false;
             self.active_tcp_round = None;
@@ -124,7 +123,7 @@ impl KadFirewallState {
     /// recheck has completed it reports the finalized verdict.
     #[must_use]
     pub fn tcp_firewalled(&self) -> Option<bool> {
-        if self.tcp_open_acks >= TCP_FIREWALL_OPEN_THRESHOLD {
+        if self.tcp_open_acks >= Self::TCP_FIREWALL_OPEN_THRESHOLD {
             return Some(false);
         }
         if self.active_tcp_round.is_some() {

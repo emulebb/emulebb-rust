@@ -22,6 +22,80 @@ use crate::{
     handle_kad_local_store_packet, tests::test_network_config_with_store, unique_runtime_dir,
 };
 
+async fn add_silent_helper(requester: &DhtNode, last_octet: u8) -> UdpSocket {
+    let ip = Ipv4Addr::new(127, 0, 0, last_octet);
+    let socket = UdpSocket::bind((ip, 0)).await.unwrap();
+    requester
+        .add_contact(Contact::new(
+            emulebb_kad_proto::NodeId::from_bytes([last_octet; 16]),
+            ip,
+            socket.local_addr().unwrap().port(),
+            4662,
+            10,
+        ))
+        .await
+        .unwrap();
+    socket
+}
+
+#[tokio::test(start_paused = true)]
+async fn tcp_recheck_requires_enough_keyed_sends_after_address_replacement() {
+    let dht = DhtNode::new(DhtConfig {
+        bind_addr: Some(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))),
+        ..DhtConfig::default()
+    })
+    .await
+    .unwrap();
+    let first = add_silent_helper(&dht, 2).await;
+    let second = add_silent_helper(&dht, 3).await;
+    let a = first.local_addr().unwrap();
+    let b = second.local_addr().unwrap();
+    dht.set_public_ip_for_udp_keys(Some("192.0.2.1".parse().unwrap()))
+        .await;
+    dht.register_peer_key(a, 11);
+    dht.register_peer_key(b, 22);
+    assert_eq!(dht.tcp_firewall_check_helpers(4).await.len(), 2);
+    dht.set_public_ip_for_udp_keys(Some("192.0.2.2".parse().unwrap()))
+        .await;
+
+    let listener = Arc::new(TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap());
+    let firewall = Arc::new(Mutex::new(KadFirewallState::default()));
+    let reachability = emulebb_ed2k::ReachabilityRuntimeAuthority::new().reader();
+    let network = test_network_config_with_store(
+        &unique_runtime_dir("kad-tcp-recheck-replacement"),
+        KadLocalStoreConfig::default(),
+        SnoopQueueConfig::default(),
+    );
+    let shutdown = AtomicBool::new(false);
+    let check = || {
+        run_kad_tcp_firewall_check_round(
+            &dht,
+            &listener,
+            &firewall,
+            &reachability,
+            &network,
+            dht.udp_probe_binding(),
+            &shutdown,
+        )
+    };
+    assert_eq!(check().await.unwrap(), Round::AwaitingContact);
+    dht.register_peer_key(a, 33);
+    assert_eq!(check().await.unwrap(), Round::AwaitingContact);
+    assert!(firewall.lock().await.last_tcp_check_started_at.is_none());
+
+    // One failed dispatch leaves the open threshold unreachable.
+    dht.register_peer_key(b, 44);
+    let reservation = dht.reserve_fresh_udp_probe(b.ip()).unwrap();
+    assert_eq!(check().await.unwrap(), Round::DiscoveryFailed);
+    assert_eq!(firewall.lock().await.tcp_firewalled(), None);
+    assert!(!firewall.lock().await.tcp_recheck_in_progress());
+    drop(reservation);
+
+    // Once both probes go out, genuine silence still leads to a closed verdict.
+    assert_eq!(check().await.unwrap(), Round::Completed);
+    assert_eq!(firewall.lock().await.tcp_firewalled(), Some(true));
+}
+
 #[tokio::test]
 async fn modern_kad_firewall_responder_requires_receiver_proof_and_honors_mapped_port() {
     let requester_ip = Ipv4Addr::LOCALHOST;
@@ -66,6 +140,8 @@ async fn modern_kad_firewall_responder_requires_receiver_proof_and_honors_mapped
         Some(receiver_key)
     );
     assert_eq!(requester.tcp_firewall_check_helpers(4).await.len(), 1);
+    let silent = add_silent_helper(&requester, 3).await;
+    requester.register_peer_key(silent.local_addr().unwrap(), 123);
 
     let mut packets = helper.subscribe_packets();
     let mut responses = requester.subscribe_packets();
@@ -234,9 +310,10 @@ async fn modern_kad_firewall_responder_requires_receiver_proof_and_honors_mapped
                 firewall.lock().await.last_helper_ip,
                 Some(helper_ip.to_string())
             );
-            // This regression uses one independent helper. A production open
-            // verdict still requires two, so stop the round after observing proof.
-            firewall.lock().await.cancel_tcp_recheck();
+            // Only one helper called back. A single proof cannot settle the round.
+            let mut state = firewall.lock().await;
+            assert!(state.tcp_recheck_in_progress());
+            state.cancel_tcp_recheck();
         };
         tokio::time::timeout(Duration::from_secs(8), async {
             tokio::join!(round, response)

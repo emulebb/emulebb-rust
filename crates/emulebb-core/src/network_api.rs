@@ -1169,6 +1169,7 @@ impl EmulebbCore {
                     kad_notes_dirty: Arc::clone(&self.kad_notes_dirty),
                     file_publication: self.kad_file_publication.clone(),
                 },
+                Arc::clone(&self.kad_publish_schedule),
                 Arc::clone(&shutdown),
             )));
         }

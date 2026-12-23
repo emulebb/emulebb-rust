@@ -296,17 +296,27 @@ async fn test_lookup_search_response_does_not_teach_receiver_verify_key() {
         }))
     );
 
-    rpc.send(
-        peer_addr,
-        &KadPacket::Firewalled2Req(emulebb_kad_proto::Firewalled2Req {
-            tcp_port: 4662,
-            user_hash: emulebb_kad_proto::Ed2kHash::ZERO,
-            connect_options: 0,
-        }),
-    )
-    .await
-    .unwrap();
+    assert_eq!(rpc.known_peer_key(peer_addr), None);
+    let probe = KadPacket::Firewalled2Req(emulebb_kad_proto::Firewalled2Req {
+        tcp_port: 4662,
+        user_hash: emulebb_kad_proto::Ed2kHash::ZERO,
+        connect_options: 0,
+    });
+    // The codec can still form a NodeID envelope for a negative fixture.
+    // The live sender must not count it as a usable modern firewall probe.
+    let wire = rpc
+        .inner
+        .obfuscation
+        .encrypt(peer_addr, probe.opcode(), &probe.encode().unwrap());
+    assert_ne!(wire[0] & 0x03, 0x02);
+    assert_ne!(wire[0], emulebb_kad_proto::OP_KADEMLIAHEADER);
+    assert!(matches!(
+        rpc.send(peer_addr, &probe).await,
+        Err(crate::error::NetError::RequestCancelled)
+    ));
+    assert!(transport.drain_outgoing().is_empty());
 
+    rpc.send(peer_addr, &KadPacket::Ping).await.unwrap();
     let outgoing = transport.drain_outgoing();
     assert_eq!(outgoing.len(), 1);
     assert_eq!(outgoing[0].0, peer_addr);

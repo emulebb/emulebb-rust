@@ -606,9 +606,10 @@ pub struct EmulebbCore {
     shared_catalog_publish_last: Arc<Mutex<Option<Instant>>>,
     /// Files whose Kad NOTES clock must be reset on the next publish tick because
     /// their comment/rating was just edited (oracle `SetLastPublishTimeKadNotes(0)`).
-    /// Drained by the loop-local `KadPublishSchedule`; `std::sync::Mutex` since it
+    /// Drained by the Kad publisher. Uses `std::sync::Mutex` since it
     /// is only ever held for a brief insert/drain, never across an `.await`.
     kad_notes_dirty: Arc<std::sync::Mutex<HashSet<String>>>,
+    kad_publish_schedule: Arc<KadPublishScheduleSlot>,
     kad_file_publication: shared_file_publication::SharedKadFilePublication,
     ed2k_publish_diagnostics: ed2k_publish_diagnostics::SharedEd2kPublishDiagnostics,
     kad_publish_diagnostics: kad_publish_diagnostics::SharedKadPublishDiagnostics,
@@ -906,6 +907,7 @@ impl EmulebbCore {
             shared_catalog_publish_worker: Arc::new(AtomicBool::new(false)),
             shared_catalog_publish_last: Arc::new(Mutex::new(None)),
             kad_notes_dirty: Arc::new(std::sync::Mutex::new(HashSet::new())),
+            kad_publish_schedule: Arc::default(),
             kad_file_publication: shared_file_publication::SharedKadFilePublication::default(),
             ed2k_publish_diagnostics: ed2k_publish_diagnostics::new_shared(),
             kad_publish_diagnostics: kad_publish_diagnostics::new_shared(),
@@ -3537,7 +3539,7 @@ struct KadPublishLoopRuntime {
     kad_buddy: Arc<Mutex<KadBuddyState>>,
     network: Ed2kNetworkConfig,
     /// Shared queue of files whose NOTES clock must be reset (comment/rating
-    /// edited); drained each tick into the loop-local schedule.
+    /// edited); drained each tick into the daemon's publish schedule.
     kad_notes_dirty: Arc<std::sync::Mutex<HashSet<String>>>,
     file_publication: shared_file_publication::SharedKadFilePublication,
 }
@@ -3713,20 +3715,45 @@ fn kad_shared_file_publish_in_flight_budget_for(max_concurrent_searches: usize) 
         .clamp(1, KAD_SHARED_FILE_PUBLISH_KIND_CAP_TOTAL)
 }
 
-async fn run_kad_shared_file_publish_loop(
-    runtime: KadPublishLoopRuntime,
-    shutdown: Arc<AtomicBool>,
-) {
+// WHY: the persisted clocks have no WAN address. Keep the last observed IP
+// and scan cursor through rebinds so a changed IP retires old source clocks
+// in constant time, including files still waiting for their turn in the scan.
+#[derive(Default)]
+struct KadPublishScheduleSlot(Mutex<Option<kad_publish_schedule::KadPublishSchedule>>);
+
+impl KadPublishScheduleSlot {
+    async fn acquire(
+        &self,
+        store: &MetadataStore,
+    ) -> tokio::sync::MappedMutexGuard<'_, kad_publish_schedule::KadPublishSchedule> {
+        tokio::sync::MutexGuard::map(self.0.lock().await, |slot| {
+            slot.get_or_insert_with(|| load_kad_publish_schedule(store))
+        })
+    }
+}
+
+fn load_kad_publish_schedule(store: &MetadataStore) -> kad_publish_schedule::KadPublishSchedule {
     let mut schedule = kad_publish_schedule::KadPublishSchedule::new();
-    hydrate_kad_outbound_publish_schedule(&runtime.metadata_store, &mut schedule);
+    hydrate_kad_outbound_publish_schedule(store, &mut schedule);
     if let Err(error) = restore_kad_keyword_load_deferrals(
-        &runtime.metadata_store,
+        store,
         &mut schedule,
         Instant::now(),
         OffsetDateTime::now_utc().unix_timestamp(),
     ) {
         tracing::warn!("failed to restore Kad keyword load deferrals: {error:#}");
     }
+    schedule
+}
+
+async fn run_kad_shared_file_publish_loop(
+    runtime: KadPublishLoopRuntime,
+    schedules: Arc<KadPublishScheduleSlot>,
+    shutdown: Arc<AtomicBool>,
+) {
+    // Only a publisher owns this guard. Aborting the old loop drops its
+    // tasks and releases the same schedule to the replacement runtime.
+    let mut schedule = schedules.acquire(&runtime.metadata_store).await;
     let mut publish_tasks = JoinSet::new();
     let mut active_counts = KadSharedPublishActiveCounts::default();
     let mut last_publish_snapshot = std::time::Instant::now();
@@ -3808,7 +3835,7 @@ async fn run_kad_shared_file_publish_loop(
     });
 }
 
-/// Drain the pending NOTES-reset queue into the loop-local schedule, resetting
+/// Drain the pending NOTES-reset queue into the publish schedule, resetting
 /// each file's notes clock so an edited comment/rating republishes this tick
 /// (oracle `SetLastPublishTimeKadNotes(0)`).
 fn drain_kad_notes_dirty(

@@ -1072,14 +1072,23 @@ pub(super) async fn run_one_server_session(
                         }
                     }
                 }
-                handle_server_packet(
+                let handled = handle_server_packet(
                     &mut session,
                     packet,
                     context,
                     reachability_writer,
                     !abandoned_page && queued_background_search.is_none() && pending_background_search.is_none(),
                 )
-                .await?;
+                .await;
+                // WHY: activation or an exit observation can retire the route
+                // inside login. Let the loop settle outstanding requests as a
+                // local stop before attributing a failure to the server.
+                if context.shutdown.load(std::sync::atomic::Ordering::Acquire)
+                    || superseded(session.pending_login_deadline.is_some())
+                {
+                    continue;
+                }
+                handled?;
                 if session.login_accepted
                     && drain_deadline.is_none()
                     && pending_background_search.is_none()

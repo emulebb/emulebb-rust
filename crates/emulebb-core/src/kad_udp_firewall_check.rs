@@ -193,6 +193,7 @@ async fn run_kad_udp_firewall_check_round(
     // per-helper Kad verify key we announce for that IP.
     used_testers.retain(|_, used_at| used_at.elapsed() < USED_TESTER_RETENTION);
     let mut round_started = false;
+    let mut request_sent = false;
     let mut tester_reservations = Vec::new();
     let deadline =
         tokio::time::Instant::now() + Duration::from_secs(KAD_UDP_FIREWALL_CHECK_RESULT_WAIT_SECS);
@@ -280,6 +281,7 @@ async fn run_kad_udp_firewall_check_round(
                 if !binding_is_current() {
                     break;
                 }
+                request_sent = true;
                 firewall.record_udp_check_request_sent(helper_ip);
                 if outcome == UdpFirewallHelperOutcome::PeerDisconnected {
                     firewall.record_helper_test_failed(
@@ -304,7 +306,7 @@ async fn run_kad_udp_firewall_check_round(
         }
     }
 
-    let summary = {
+    let (outcome, summary) = {
         let mut firewall = kad_firewall.lock().await;
         if !binding_is_current() {
             firewall.cancel_udp_check();
@@ -314,7 +316,7 @@ async fn run_kad_udp_firewall_check_round(
             tracing::debug!("Kad UDP firewall check pending: no fresh helpers");
             return Ok(Round::DiscoveryFailed);
         }
-        firewall.finish_udp_check(OffsetDateTime::now_utc())
+        finish_udp_round(&mut firewall, request_sent, OffsetDateTime::now_utc())
     };
     // A success on the external port near the round deadline still gets the
     // full stock grace for a delayed internal-port reply.
@@ -332,7 +334,25 @@ async fn run_kad_udp_firewall_check_round(
         return Ok(Round::AwaitingContact);
     }
     apply_kad_udp_firewall_check_result(&firewall, reachability_writer, binding.0, summary);
-    Ok(Round::Completed)
+    Ok(outcome)
+}
+
+fn finish_udp_round(
+    firewall: &mut KadFirewallState,
+    request_sent: bool,
+    now: OffsetDateTime,
+) -> (Round, Option<UdpFirewallCheckSummary>) {
+    // WHY: arming a helper precedes the TCP dial. If no send succeeded,
+    // retry on network backoff unless an inbound probe already settled the
+    // round during the TCP exchange. Both cases can return no summary here.
+    let pending = firewall.udp_check_in_progress();
+    let summary = firewall.finish_udp_check(now);
+    let outcome = if pending && !request_sent && summary.is_none() {
+        Round::DiscoveryFailed
+    } else {
+        Round::Completed
+    };
+    (outcome, summary)
 }
 
 async fn wait_for_udp_check_binding_change(is_current: &impl Fn() -> bool) {
@@ -493,7 +513,10 @@ fn expire_stale_kad_udp_verification(
 
 #[cfg(test)]
 mod tests {
-    use super::{apply_kad_udp_firewall_check_result, expire_stale_kad_udp_verification};
+    use super::{
+        Round, apply_kad_udp_firewall_check_result, expire_stale_kad_udp_verification,
+        finish_udp_round,
+    };
     use emulebb_ed2k::kad_firewall::{KadFirewallState, UdpFirewallCheckSummary};
     use time::OffsetDateTime;
 
@@ -510,6 +533,34 @@ mod tests {
             external_udp_port,
             verified_udp_port: open.then(|| external_udp_port.unwrap_or(4672)),
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn failed_udp_helper_dials_retry_but_early_inbound_proof_completes_the_round() {
+        let now = OffsetDateTime::now_utc();
+        let helper = "203.0.113.40".parse().unwrap();
+        let binding = (None, 9);
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+        let mut state = KadFirewallState::default();
+        assert!(state.begin_udp_check_for_binding([helper], [4672], now, binding, deadline));
+        state.record_helper_request_failed(helper, "connect failed");
+        let (outcome, summary) = finish_udp_round(&mut state, false, now);
+        assert_eq!(outcome, Round::DiscoveryFailed);
+        assert!(summary.is_none());
+        assert!(!state.udp_check_in_progress());
+        assert_eq!(state.current_udp_verdict(binding, now), None);
+
+        assert!(state.begin_udp_check_for_binding([helper], [4672], now, binding, deadline));
+        let _ = state.record_firewall_udp_packet(helper, 0, 4672, now);
+        let (outcome, summary) = finish_udp_round(&mut state, false, now);
+        assert_eq!(outcome, Round::Completed);
+        assert!(summary.is_none());
+        assert_eq!(state.current_udp_verdict(binding, now), Some(true));
+
+        assert!(state.begin_udp_check_for_binding([helper], [4672], now, binding, deadline));
+        state.record_udp_check_request_sent(helper);
+        assert_eq!(finish_udp_round(&mut state, true, now).0, Round::Completed);
+        assert_eq!(state.current_udp_verdict(binding, now), Some(true));
     }
 
     #[tokio::test]

@@ -479,6 +479,47 @@ fn kad_rpc_class_budgets_give_publish_traversals_room_to_converge() {
     );
 }
 
+#[tokio::test]
+async fn kad_publish_schedule_survives_runtime_replacement_and_only_retires_old_sources() {
+    let core = EmulebbCore::new_in_memory("test", FileIndex::in_memory().unwrap()).unwrap();
+    let store = &core.metadata_store;
+    let now = Instant::now();
+    let a = Ipv4Addr::new(192, 0, 2, 10);
+    let b = Ipv4Addr::new(192, 0, 2, 11);
+    let hash = Ed2kHash::from_bytes([0x12; 16]).to_string();
+    let waiting = Ed2kHash::from_bytes([0x34; 16]).to_string();
+    let mut first = core.kad_publish_schedule.acquire(store).await;
+    first.observe_source_ip(Some(a));
+    let old = first.mark_source_published(&hash, now, None);
+    first.mark_source_published(&waiting, now, None);
+    first.mark_keyword_published(&hash, "keyword", now);
+    first.mark_notes_published(&hash, now);
+    first.advance_cursor(0, 2, 5);
+    drop(first);
+
+    let mut replacement = core.kad_publish_schedule.acquire(store).await;
+    replacement.observe_source_ip(None);
+    replacement.observe_source_ip(Some(a));
+    assert!(!replacement.source_due(&hash, now, None));
+    replacement.observe_source_ip(Some(b));
+    assert_eq!(replacement.cursor(5), 2);
+    assert!(!replacement.owns_source_attempt(&hash, old));
+    assert!(replacement.source_due(&hash, now, None));
+    assert!(replacement.source_due(&waiting, now, None));
+    assert!(!replacement.keyword_due(&hash, "keyword", now));
+    assert!(!replacement.notes_due(&hash, now));
+    let new = replacement.mark_source_published(&hash, now, None);
+    drop(replacement);
+
+    // Another flap before the scan has reached every file must preserve
+    // both the new publication and the outstanding work for address B.
+    let mut resumed = core.kad_publish_schedule.acquire(store).await;
+    resumed.observe_source_ip(Some(b));
+    assert!(resumed.owns_source_attempt(&hash, new));
+    assert!(!resumed.source_due(&hash, now, None));
+    assert!(resumed.source_due(&waiting, now, None));
+}
+
 #[test]
 fn kad_outbound_publish_schedule_advances_when_store_search_starts() {
     let store = MetadataStore::in_memory().unwrap();

@@ -418,6 +418,15 @@ impl RpcManager {
         } else {
             obfuscation.inspect_outbound(addr, packet.opcode())
         };
+        // WHY: a receiver key can disappear while waiting for send permits.
+        // A modern firewall helper discards a request without proof. Reject
+        // that dispatch before it consumes a probe slot or enters tracking.
+        if matches!(packet, KadPacket::Firewalled2Req(_))
+            && (outbound.mode == OutboundKadEncryptionMode::Plaintext
+                || outbound.receiver_verify_key.is_none_or(|key| key == 0))
+        {
+            return Err(NetError::RequestCancelled);
+        }
         debug!(
             "kad send opcode={} to={} mode={} reason={} peer_version={} receiver_verify_key={} sender_verify_key={} peer_node_id={}",
             opcode_name(packet.opcode()),

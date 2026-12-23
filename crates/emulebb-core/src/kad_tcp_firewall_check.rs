@@ -134,8 +134,11 @@ async fn run_kad_tcp_firewall_check_round(
     let helpers = dht
         .tcp_firewall_check_helpers(KAD_TCP_FIREWALL_CHECK_HELPERS)
         .await;
-    if helpers.is_empty() {
-        tracing::debug!("Kad TCP firewall recheck skipped: no eligible helper contacts yet");
+    // WHY: a single independent callback can never meet the open threshold.
+    // Wait for enough keyed contacts before spending the round or its verdict.
+    let required = usize::from(KadFirewallState::TCP_FIREWALL_OPEN_THRESHOLD);
+    if helpers.len() < required {
+        tracing::debug!("Kad TCP firewall recheck pending: too few keyed helpers");
         return Ok(Round::AwaitingContact);
     }
 
@@ -151,7 +154,7 @@ async fn run_kad_tcp_firewall_check_round(
     let tcp_port = reachability.advertised_tcp_port(bound_tcp_port);
 
     // Ask each helper over UDP to TCP-connect back to our listener.
-    let mut sent_any = false;
+    let mut sent = 0;
     for helper in &helpers {
         let helper_ip = IpAddr::V4(helper.ip);
         let helper_udp = SocketAddr::new(helper_ip, helper.udp_port);
@@ -175,7 +178,7 @@ async fn run_kad_tcp_firewall_check_round(
             .await
         {
             Ok(()) => {
-                sent_any = true;
+                sent += 1;
                 tracing::debug!(
                     "sent KADEMLIA2_FIREWALLED2_REQ to firewall-check helper {helper_udp} (kad v{})",
                     helper.kad_version
@@ -192,7 +195,7 @@ async fn run_kad_tcp_firewall_check_round(
             }
         }
     }
-    if !sent_any {
+    if sent < required {
         kad_firewall.lock().await.cancel_tcp_recheck();
         return Ok(Round::DiscoveryFailed);
     }
