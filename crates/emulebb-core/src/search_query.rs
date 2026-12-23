@@ -101,14 +101,10 @@ pub(crate) fn apply_search_filters(results: &mut Vec<SearchResult>, request: &Se
         {
             return false;
         }
-        if !media_text_matches(&result.media.codec, &codec)
-            || !media_text_matches(&result.media.title, &title)
-            || !media_text_matches(&result.media.album, &album)
-            || !media_text_matches(&result.media.artist, &artist)
-        {
-            return false;
-        }
-        true
+        media_text_matches(&result.media.codec, &codec)
+            && media_text_matches(&result.media.title, &title)
+            && media_text_matches(&result.media.album, &album)
+            && media_text_matches(&result.media.artist, &artist)
     });
 }
 
