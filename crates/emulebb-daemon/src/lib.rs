@@ -1062,8 +1062,8 @@ async fn retry_automatic_after_route_loss<Fut>(
 where
     Fut: std::future::Future<Output = Result<NetworkStatus>>,
 {
-    while wait_for_automatic_p2p_route(core, stop_generation, shutdown, P2P_ROUTE_RETRY_DELAY).await
-    {
+    let mut delay = P2P_ROUTE_RETRY_DELAY;
+    while wait_for_automatic_p2p_route(core, stop_generation, shutdown, delay).await {
         tokio::select! {
             biased;
             _ = shutdown.wait_for(|stopping| *stopping) => return None,
@@ -1077,6 +1077,9 @@ where
                     || core.automatic_mapping_deferred() =>
             {
                 tracing::debug!(%error, "automatic P2P attachment deferred");
+                delay = delay
+                    .saturating_mul(2)
+                    .min(vpn_guard_monitor::BINDING_INTERVAL);
             }
             result => return Some(result),
         }

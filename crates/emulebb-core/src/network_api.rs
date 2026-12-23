@@ -28,13 +28,13 @@ struct Ed2kStartupCandidate {
     reachability: Option<ReachabilityRuntimeLease>,
 }
 
-/// The automatic startup lost its admitted route before installing a runtime.
+/// The automatic startup lost its admitted route or local address before attaching.
 #[derive(Debug)]
 pub struct AutomaticStartupRouteInterrupted;
 
 impl std::fmt::Display for AutomaticStartupRouteInterrupted {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("automatic P2P startup interrupted by route revocation")
+        f.write_str("automatic P2P startup lost its route or local binding")
     }
 }
 
@@ -43,6 +43,7 @@ impl std::error::Error for AutomaticStartupRouteInterrupted {}
 #[derive(Debug)]
 pub(super) enum PeerStartupInterrupted {
     Cancelled,
+    BindingUnavailable,
     GuardBlocked,
     RegistrationUnavailable,
     NoLongerAdmitted,
@@ -52,6 +53,7 @@ impl std::fmt::Display for PeerStartupInterrupted {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
             Self::Cancelled => "P2P startup cancelled",
+            Self::BindingUnavailable => "P2P startup binding no longer available",
             Self::GuardBlocked => "P2P startup blocked by VPN Guard",
             Self::RegistrationUnavailable => {
                 "P2P startup route is unavailable or blocked by VPN Guard"
@@ -62,6 +64,27 @@ impl std::fmt::Display for PeerStartupInterrupted {
 }
 
 impl std::error::Error for PeerStartupInterrupted {}
+
+// WHY: the OS can withdraw an address before the next inventory refresh.
+// Only classify socket operations here. Port conflicts, configuration and
+// persistence failures must remain visible to the operator.
+fn startup_socket_error(error: anyhow::Error) -> anyhow::Error {
+    use std::io::ErrorKind;
+    if error.chain().any(|cause| {
+        cause.downcast_ref::<std::io::Error>().is_some_and(|io| {
+            matches!(
+                io.kind(),
+                ErrorKind::AddrNotAvailable
+                    | ErrorKind::NetworkDown
+                    | ErrorKind::NetworkUnreachable
+            )
+        })
+    }) {
+        error.context(PeerStartupInterrupted::BindingUnavailable)
+    } else {
+        error
+    }
+}
 
 #[derive(Clone, Copy)]
 enum ConnectIntent {
@@ -591,9 +614,6 @@ impl EmulebbCore {
         let config = self
             .bound_ed2k_config(network.as_deref().unwrap_or(configured))
             .await;
-        if config.server_entries.is_empty() && config.server_endpoints.is_empty() {
-            anyhow::bail!("ED2K connect requires at least one configured server");
-        }
         let connect_mode = match endpoint {
             Some(endpoint) => Ed2kServerConnectMode::Directed(endpoint.to_string()),
             None if automatic_generation.is_some() => Ed2kServerConnectMode::Automatic,
@@ -616,9 +636,12 @@ impl EmulebbCore {
             && matches!(intent, ConnectIntent::AutomaticInitial(_))
             && kad_network_enabled
         {
-            // Arm the validated initial request even if its route has since
-            // closed. A retry observes any subsequent Kad-only stop.
+            // Arm Kad once, even if the route closed or the first server list
+            // is still pending. Discovery retries respect a later Kad-only stop.
             self.state.lock().await.kad_requested = true;
+        }
+        if config.server_entries.is_empty() && config.server_endpoints.is_empty() {
+            anyhow::bail!("ED2K connect requires at least one configured server");
         }
         let network = network
             .filter(|_| !route_revoked())
@@ -681,12 +704,20 @@ impl EmulebbCore {
             )
             .await;
         match result {
-            Err(error) if error.is::<PeerStartupInterrupted>() && route_revoked() => {
+            Err(error)
+                if automatic_generation.is_some()
+                    && error
+                        .downcast_ref::<PeerStartupInterrupted>()
+                        .is_some_and(|reason| {
+                            matches!(reason, PeerStartupInterrupted::BindingUnavailable)
+                                || route_revoked()
+                        }) =>
+            {
                 ensure!(
                     self.initial_p2p_generation() == stop_generation && !self.is_shutting_down(),
                     PeerStartupInterrupted::Cancelled
                 );
-                Err(AutomaticStartupRouteInterrupted.into())
+                Err(error.context(AutomaticStartupRouteInterrupted))
             }
             result => result,
         }
@@ -801,6 +832,7 @@ impl EmulebbCore {
                 .interface_index(network.bind_ip, purpose);
             match result {
                 Err(_) if cancel.is_cancelled() => Err(PeerStartupInterrupted::Cancelled.into()),
+                Err(error) => Err(error.context(PeerStartupInterrupted::BindingUnavailable)),
                 result => result,
             }
         };
@@ -883,7 +915,8 @@ impl EmulebbCore {
                 ..DhtConfig::default()
             })
             .await
-            .context("failed to initialize Kad runtime for ED2K listener")?;
+            .context("failed to initialize Kad runtime for ED2K listener")
+            .map_err(startup_socket_error)?;
             pending_dht.0 = Some(dht.clone());
             // Stock checks the IP policy at UDP ingress and again for referrals
             // carried inside a reply. Both use the live filter and shared bans.
@@ -903,12 +936,15 @@ impl EmulebbCore {
             socket.set_reuseaddr(true)?;
             socket
                 .bind(ed2k_bind_addr)
-                .with_context(|| format!("failed to bind eD2k TCP listener on {ed2k_bind_addr}"))?;
+                .with_context(|| format!("failed to bind eD2k TCP listener on {ed2k_bind_addr}"))
+                .map_err(startup_socket_error)?;
             // The listening socket also sends traffic before accept returns.
             emulebb_kad_dht::socket_opts::pin_egress_to_interface(
                 socket2::SockRef::from(&socket),
                 listener_index,
-            )?;
+            )
+            .context("failed to pin eD2K TCP listener")
+            .map_err(startup_socket_error)?;
             Ok::<_, anyhow::Error>((dht, socket, persistence))
         }
         .await;
@@ -975,7 +1011,12 @@ impl EmulebbCore {
                 !self.vpn_guard_status().startup_blocked,
                 PeerStartupInterrupted::GuardBlocked
             );
-            let ed2k_listener = Arc::new(socket.listen(1024)?);
+            let ed2k_listener = Arc::new(
+                socket
+                    .listen(1024)
+                    .context("failed to listen for eD2K peers")
+                    .map_err(startup_socket_error)?,
+            );
             let local_endpoints = network_diagnostics::NetworkLocalEndpoints {
                 ed2k_peer_tcp: ed2k_listener
                     .local_addr()
@@ -1723,6 +1764,27 @@ mod ed2k_startup_candidate_tests {
     };
 
     use super::*;
+
+    #[test]
+    fn automatic_startup_classifies_only_transient_socket_failures() {
+        use std::io::ErrorKind;
+        for (kind, transient) in [
+            (ErrorKind::AddrNotAvailable, true),
+            (ErrorKind::NetworkUnreachable, true),
+            (ErrorKind::NetworkDown, true),
+            (ErrorKind::AddrInUse, false),
+            (ErrorKind::PermissionDenied, false),
+            (ErrorKind::InvalidInput, false),
+        ] {
+            let io = std::io::Error::from(kind);
+            let error = startup_socket_error(anyhow::Error::new(io).context("bind TCP"));
+            assert_eq!(error.is::<PeerStartupInterrupted>(), transient, "{kind:?}");
+            assert_eq!(error.downcast_ref::<std::io::Error>().unwrap().kind(), kind);
+            let kad = emulebb_kad_dht::DhtError::Net(std::io::Error::from(kind).into());
+            let error = startup_socket_error(anyhow::Error::new(kad).context("bind UDP"));
+            assert_eq!(error.is::<PeerStartupInterrupted>(), transient, "{kind:?}");
+        }
+    }
 
     #[test]
     fn startup_stun_mapping_sample_requires_reask_and_active_packet_diagnostics() {
