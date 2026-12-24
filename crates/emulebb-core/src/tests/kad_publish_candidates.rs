@@ -245,6 +245,45 @@ fn quiet_publication_wakes_on_expiry_failed_start_route_and_filename_change() {
 }
 
 #[test]
+fn a_quiet_catalog_wakes_when_a_verified_direct_callback_replaces_a_relay() {
+    use emulebb_ed2k::ed2k_transfer::IndexedSharedCatalog;
+    let row = ranked_publication_fixture(1);
+    let hash = row.file_hash.clone();
+    let now = Instant::now();
+    let mut schedule = kad_publish_schedule::KadPublishSchedule::new();
+    let endpoint = SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 88), 4672);
+    let route = SourcePublishReachability::BuddyRelay {
+        buddy_ip: *endpoint.ip(),
+        buddy_kad_port: endpoint.port(),
+    };
+    let words = significant_keyword_words_unique(&row.display_name);
+    schedule.sync_keyword_terms(&hash, &words);
+    for word in &words {
+        schedule.mark_keyword_published(&hash, word, now);
+    }
+    let catalog = IndexedSharedCatalog::from_entries(vec![row]);
+    schedule.observe_source_route(route, 4662, 4672);
+    schedule.mark_source_published(&hash, now, Some(endpoint));
+    assert_eq!(
+        schedule.quiet_population(&catalog, now, Some(endpoint), 1),
+        Some(1)
+    );
+    // A provisional result leaves the route and clock alone.
+    schedule.observe_source_route(route, 4662, 4672);
+    assert_eq!(
+        schedule.quiet_population(&catalog, now, Some(endpoint), 1),
+        Some(1)
+    );
+    schedule.observe_source_route(SourcePublishReachability::DirectUdpCallback, 4662, 4672);
+    assert_eq!(schedule.quiet_population(&catalog, now, None, 1), None);
+    assert!(schedule.source_due(&hash, now, None));
+    schedule.mark_source_published(&hash, now, None);
+    assert_eq!(schedule.quiet_population(&catalog, now, None, 1), Some(1));
+    schedule.observe_source_route(SourcePublishReachability::DirectUdpCallback, 4662, 4673);
+    assert_eq!(schedule.quiet_population(&catalog, now, None, 1), None);
+}
+
+#[test]
 fn hundred_thousand_publication_members_prune_one_withdrawal_and_bound_the_packet() {
     use emulebb_ed2k::ed2k_transfer::IndexedSharedCatalog;
     let total = 100_000;

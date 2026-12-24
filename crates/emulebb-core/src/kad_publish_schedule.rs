@@ -18,6 +18,7 @@
 //! over-publishes keywords ~48x and sources ~10x versus the master and risks a
 //! live-network ban. This tracker restores the per-file, per-kind due gating.
 
+use crate::source_publish::SourcePublishReachability;
 use emulebb_kad_proto::NodeId;
 use emulebb_metadata::{
     KAD_KEYWORD_LOAD_DEFERRAL_LIMIT, MetadataKadKeywordLoadDeferral, MetadataKadOutboundPublish,
@@ -102,6 +103,13 @@ struct FilePublishState {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct SourcePublishAttempt(NonZeroU64);
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct AdvertisedSourceRoute {
+    reachability: SourcePublishReachability,
+    tcp_port: u16,
+    udp_port: u16,
+}
+
 #[derive(Debug, Clone, Copy)]
 struct SourcePublication {
     at_nanos: i64,
@@ -182,6 +190,7 @@ pub(crate) struct KadPublishSchedule {
     next_cursor: usize,
     last_source_attempt: u64,
     last_source_ip: Option<std::net::Ipv4Addr>,
+    last_source_route: Option<AdvertisedSourceRoute>,
     retired_source_attempt: Option<u64>,
     // At most one failed physical check per 2 s tick. Preserve a short
     // cooldown for missing partials, with no per-catalog-entry allocation.
@@ -199,6 +208,7 @@ impl KadPublishSchedule {
             next_cursor: 0,
             last_source_attempt: 0,
             last_source_ip: None,
+            last_source_route: None,
             retired_source_attempt: None,
             unavailable_partials: std::collections::VecDeque::new(),
         }
@@ -316,9 +326,36 @@ impl KadPublishSchedule {
         if let Some(ip) = ip
             && self.last_source_ip.replace(ip).is_some_and(|old| old != ip)
         {
-            self.quiet = None;
-            self.retired_source_attempt = Some(self.last_source_attempt);
+            self.retire_source_attempts();
         }
+    }
+
+    /// WHY: A completed Buddy publication otherwise survives UDP recovery
+    /// for five hours. Retire the old generation at the shared schedule,
+    /// preserving the bounded cursor and all non-source clocks.
+    pub(crate) fn observe_source_route(
+        &mut self,
+        reachability: SourcePublishReachability,
+        tcp_port: u16,
+        udp_port: u16,
+    ) {
+        let route = AdvertisedSourceRoute {
+            reachability,
+            tcp_port,
+            udp_port,
+        };
+        if self
+            .last_source_route
+            .replace(route)
+            .is_some_and(|old| old != route)
+        {
+            self.retire_source_attempts();
+        }
+    }
+
+    fn retire_source_attempts(&mut self) {
+        self.quiet = None;
+        self.retired_source_attempt = Some(self.last_source_attempt);
     }
 
     fn current_source(&self, source: &SourcePublication) -> bool {
@@ -411,6 +448,19 @@ impl KadPublishSchedule {
             .get(file_hash)
             .and_then(|state| state.last_source)
             .filter(|source| self.current_source(source))
+            .and_then(|source| source.attempt)
+            == Some(attempt)
+    }
+
+    /// A retired result can end its own pending display, never a replacement.
+    pub(crate) fn is_latest_source_attempt(
+        &self,
+        file_hash: &str,
+        attempt: SourcePublishAttempt,
+    ) -> bool {
+        self.files
+            .get(file_hash)
+            .and_then(|state| state.last_source)
             .and_then(|source| source.attempt)
             == Some(attempt)
     }
@@ -943,6 +993,46 @@ mod tests {
     }
 
     #[test]
+    fn route_change_retires_only_source_work_and_ignores_same_endpoint_refreshes() {
+        use SourcePublishReachability::{BuddyRelay, DirectUdpCallback, Open};
+        let mut schedule = KadPublishSchedule::new();
+        let now = Instant::now();
+        let relay = BuddyRelay {
+            buddy_ip: "192.0.2.7".parse().unwrap(),
+            buddy_kad_port: 4680,
+        };
+        let endpoint = "192.0.2.7:4680".parse().unwrap();
+        schedule.mark_keyword_published(HASH, KEYWORD, now);
+        schedule.mark_notes_published(HASH, now);
+        schedule.observe_source_route(relay, 4662, 4672);
+        let mut last = schedule.mark_source_published(HASH, now, Some(endpoint));
+
+        for (route, tcp, udp) in [
+            (DirectUdpCallback, 4662, 4672),
+            (DirectUdpCallback, 4662, 53000),
+            (DirectUdpCallback, 4662, 53001),
+            (DirectUdpCallback, 4663, 53001),
+            (Open, 4663, 53001),
+            (relay, 4663, 53001),
+            (Open, 4663, 53001),
+        ] {
+            let buddy = (route == relay).then_some(endpoint);
+            schedule.observe_source_route(route, tcp, udp);
+            assert!(!schedule.owns_source_attempt(HASH, last));
+            assert!(schedule.is_latest_source_attempt(HASH, last));
+            assert!(schedule.source_due(HASH, now, buddy));
+            let new = schedule.mark_source_published(HASH, now, buddy);
+            assert!(!schedule.is_latest_source_attempt(HASH, last));
+            schedule.observe_source_route(route, tcp, udp);
+            assert!(!schedule.source_due(HASH, now, buddy));
+            assert!(schedule.owns_source_attempt(HASH, new));
+            assert!(!schedule.keyword_due(HASH, KEYWORD, now));
+            assert!(!schedule.notes_due(HASH, now));
+            last = new;
+        }
+    }
+
+    #[test]
     fn source_republishes_when_verified_buddy_endpoint_changes() {
         let mut sched = KadPublishSchedule::new();
         let t0 = Instant::now();
@@ -999,10 +1089,21 @@ mod tests {
         }
         assert_eq!(sched.files.len(), 1);
 
-        // Direct reachability currently waits for the last relay's source deadline.
-        let direct = now + KAD_SOURCE_REPUBLISH_INTERVAL;
+        // Losing evidence is not a confirmed route change. Only the
+        // subsequent open verdict supersedes the last relay's publication.
         let tick = Duration::from_secs(1);
-        assert!(!sched.source_due(HASH, direct - tick, None));
+        let direct = now + tick;
+        sched.observe_source_route(
+            SourcePublishReachability::BuddyRelay {
+                buddy_ip: *first.ip(),
+                buddy_kad_port: first.port(),
+            },
+            4662,
+            4672,
+        );
+        assert!(!sched.source_due(HASH, direct, None));
+        sched.observe_source_route(SourcePublishReachability::Open, 4662, 4672);
+        assert!(!sched.owns_source_attempt(HASH, latest));
         assert!(sched.source_due(HASH, direct, None));
         let open = sched.mark_source_published(HASH, direct, None);
         assert!(!sched.owns_source_attempt(HASH, latest));

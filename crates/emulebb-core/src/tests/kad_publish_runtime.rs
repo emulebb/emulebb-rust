@@ -95,9 +95,11 @@ async fn source_publish_dispatch_omits_internal_port_after_same_binding_translat
     let mut firewall = runtime.kad_firewall.lock().await;
     let mut admitted_verdict = None;
 
-    for (verified_port, expected_explicit_port) in
-        [(internal_port, Some(internal_port)), (external_port, None)]
-    {
+    for (verified_port, expected_explicit_port) in [
+        (internal_port, Some(internal_port)),
+        (external_port, None),
+        (internal_port, Some(internal_port)),
+    ] {
         let now = OffsetDateTime::now_utc();
         assert!(firewall.begin_udp_check_for_binding(
             [helper],
@@ -117,7 +119,12 @@ async fn source_publish_dispatch_omits_internal_port_after_same_binding_translat
             internal_port,
         );
         assert!(verdict.is_some_and(|verdict| verdict.open && verdict.binding == binding));
-        assert!(verdict == *admitted_verdict.get_or_insert(verdict));
+        assert_eq!(verdict.unwrap().verified_port, Some(verified_port));
+        if let Some(previous) = admitted_verdict.replace(verdict) {
+            // Even on the original socket the gate cannot authorize a store
+            // against the previous mapping while a different port is verified.
+            assert!(previous != verdict);
+        }
         let tags = build_source_publish_tags(
             explicit_port,
             SourcePublishSettings {
@@ -834,6 +841,18 @@ async fn retired_buddy_source_results_cannot_settle_replacement_advertisements()
     let new_endpoint = "198.51.100.10:4680".parse().unwrap();
     let at = Instant::now();
     let mut schedule = kad_publish_schedule::KadPublishSchedule::new();
+    let superseded = Ed2kHash::from_bytes([0x55; 16]).to_string();
+    schedule.observe_source_route(SourcePublishReachability::DirectUdpCallback, 4662, 53000);
+    runtime.file_publication.source_started(&superseded);
+    let previous_port = mark_kad_source_publish_started(
+        &runtime.metadata_store,
+        &mut schedule,
+        &superseded,
+        at,
+        49_000,
+        None,
+    );
+    schedule.observe_source_route(SourcePublishReachability::DirectUdpCallback, 4662, 53001);
     let mut start = |file: &str, endpoint, wall_ms| {
         runtime.file_publication.source_started(file);
         mark_kad_source_publish_started(
@@ -855,6 +874,7 @@ async fn retired_buddy_source_results_cannot_settle_replacement_advertisements()
     let mut tasks = JoinSet::new();
     let mut active = KadSharedPublishActiveCounts::default();
     for (file, attempt, retired, busy) in [
+        (&superseded, previous_port, false, false),
         (&old_ack, old_ack_attempt, true, false),
         (&old_busy, old_busy_attempt, true, true),
         (&cancelled, cancelled_attempt, true, false),
@@ -929,6 +949,21 @@ async fn retired_buddy_source_results_cannot_settle_replacement_advertisements()
                 .any(|row| &row.file_hash == file && row.published_at_s == 70)
         );
     }
+    assert!(schedule.source_due(&superseded, at, None));
+    assert!(!schedule.is_latest_source_attempt(&superseded, previous_port));
+    assert!(
+        runtime
+            .file_publication
+            .snapshot(&superseded)
+            .source
+            .is_none()
+    );
+    assert!(
+        persisted
+            .publishes
+            .iter()
+            .all(|row| row.file_hash != superseded)
+    );
     assert!(schedule.source_due(&cancelled, at, Some(old_endpoint)));
     assert!(
         persisted

@@ -151,6 +151,7 @@ pub(crate) fn build_kad_hello_request_tags(
 pub(crate) struct CurrentKadUdpVerdict {
     pub binding: (Option<Ipv4Addr>, u64),
     pub open: bool,
+    pub verified_port: Option<u16>,
 }
 
 fn current_kad_udp_binding(
@@ -179,50 +180,30 @@ fn udp_verdict_for_binding(
 ) -> Option<CurrentKadUdpVerdict> {
     firewall
         .current_udp_verdict(binding, now)
-        .map(|open| CurrentKadUdpVerdict { binding, open })
+        .map(|open| CurrentKadUdpVerdict {
+            binding,
+            open,
+            verified_port: firewall
+                .current_udp_peer_verification(binding, now)
+                .map(|proof| proof.external_address.port()),
+        })
 }
 
 /// Omit the internal port when fresh proof establishes a translated UDP route.
 /// Kad peers then use the datagram source port, as in stock eMule.
-pub(crate) fn kad_explicit_udp_port(
-    dht: &DhtNode,
-    reachability: &ExternalReachability,
-    firewall: &KadFirewallState,
-    internal_port: u16,
-) -> Option<u16> {
-    explicit_udp_port_for_binding(
-        firewall,
-        current_kad_udp_binding(dht, reachability),
-        OffsetDateTime::now_utc(),
-        internal_port,
-    )
-}
-
-fn explicit_udp_port_for_binding(
-    firewall: &KadFirewallState,
-    binding: Option<(Option<Ipv4Addr>, u64)>,
-    now: OffsetDateTime,
-    internal_port: u16,
-) -> Option<u16> {
-    let external_only = binding
-        .and_then(|binding| firewall.current_udp_peer_verification(binding, now))
-        .is_some_and(|proof| proof.external_address.port() != internal_port);
-    (!external_only).then_some(internal_port)
-}
-
-/// Sample the source publication verdict and port for the same binding and time.
+///
+/// Sample the verdict and port together for both HELLO and source publication.
 pub(crate) fn kad_source_udp_advertisement(
     dht: &DhtNode,
     reachability: &ExternalReachability,
     firewall: &KadFirewallState,
     internal_port: u16,
 ) -> (Option<CurrentKadUdpVerdict>, Option<u16>) {
-    let binding = current_kad_udp_binding(dht, reachability);
-    let now = OffsetDateTime::now_utc();
-    (
-        binding.and_then(|binding| udp_verdict_for_binding(firewall, binding, now)),
-        explicit_udp_port_for_binding(firewall, binding, now, internal_port),
-    )
+    let verdict = current_kad_udp_verdict(dht, reachability, firewall);
+    let external_only = verdict
+        .and_then(|proof| proof.verified_port)
+        .is_some_and(|port| port != internal_port);
+    (verdict, (!external_only).then_some(internal_port))
 }
 
 pub(crate) async fn build_kad_hello_request(
@@ -245,15 +226,16 @@ pub(crate) async fn build_kad_hello_request(
         firewall.tcp_firewalled(),
     )
     .await;
+    let (verdict, explicit_port) =
+        kad_source_udp_advertisement(dht, reachability, &firewall, bind_addr.port());
 
     Ok(HelloReq {
         node_id: dht.own_id(),
         tcp_port: reachability.advertised_tcp_port(tcp_port),
         version: KAD_VERSION,
         tags: build_kad_hello_request_tags(
-            kad_explicit_udp_port(dht, reachability, &firewall, bind_addr.port()),
-            current_kad_udp_verdict(dht, reachability, &firewall)
-                .is_some_and(|verdict| !verdict.open),
+            explicit_port,
+            verdict.is_some_and(|proof| !proof.open),
             tcp_firewalled,
             contact_version,
         ),
@@ -296,15 +278,16 @@ pub(crate) async fn build_kad_hello_response(
         firewall.tcp_firewalled(),
     )
     .await;
+    let (verdict, explicit_port) =
+        kad_source_udp_advertisement(dht, reachability, &firewall, bind_addr.port());
 
     Ok(HelloRes {
         node_id: dht.own_id(),
         tcp_port: reachability.advertised_tcp_port(tcp_port),
         version: KAD_VERSION,
         tags: build_kad_hello_response_tags(
-            kad_explicit_udp_port(dht, reachability, &firewall, bind_addr.port()),
-            current_kad_udp_verdict(dht, reachability, &firewall)
-                .is_some_and(|verdict| !verdict.open),
+            explicit_port,
+            verdict.is_some_and(|proof| !proof.open),
             tcp_firewalled,
             request_ack,
             contact_version,

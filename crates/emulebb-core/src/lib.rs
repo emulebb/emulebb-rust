@@ -4401,6 +4401,13 @@ async fn publish_kad_due_shared_files(
         )
     };
     schedule.observe_source_ip(runtime.reachability.get());
+    if let Some(route) = source_publish_reachability {
+        // Never use an unverified port observation to wake the source queue.
+        let port = verified_open
+            .and_then(|verdict| verdict.verified_port)
+            .unwrap_or(internal_udp_port);
+        schedule.observe_source_route(route, source_publish_settings.tcp_port, port);
+    }
     let source_publish_buddy_endpoint = match source_publish_reachability {
         Some(SourcePublishReachability::BuddyRelay {
             buddy_ip,
@@ -4665,10 +4672,15 @@ async fn publish_kad_due_shared_files(
                             internal_udp_port,
                         )
                     };
-                    let route_is_current = !matches!(
-                        source_reachability,
-                        SourcePublishReachability::DirectUdpCallback,
-                    ) || current_verdict == verified_open;
+                    let route_is_current = match source_reachability {
+                        SourcePublishReachability::DirectUdpCallback => {
+                            current_verdict == verified_open
+                        }
+                        SourcePublishReachability::BuddyRelay { .. } => {
+                            !current_verdict.is_some_and(|v| v.open)
+                        }
+                        SourcePublishReachability::Open => true,
+                    };
                     let source_tags = build_source_publish_tags(
                         explicit_udp_port,
                         source_publish_settings,
@@ -5035,11 +5047,14 @@ async fn drain_completed_kad_publish_tasks(
             let Some(source) = outcome.source else {
                 continue;
             };
-            if !schedule.owns_source_attempt(&primary_file_hash, source.attempt) {
+            let retired = !schedule.owns_source_attempt(&primary_file_hash, source.attempt);
+            if retired && !schedule.is_latest_source_attempt(&primary_file_hash, source.attempt) {
+                // A later attempt or a withdrawal owns this row now.
                 continue;
             }
-            // A relay can retire after the publish task queues its outcome.
-            if source.relay.is_some_and(|lease| lease.is_cancelled()) {
+            // WHY: A verified route can supersede the old attempt before the
+            // relay disconnects. Roll back only its own pending clock and UI.
+            if retired || source.relay.is_some_and(|lease| lease.is_cancelled()) {
                 Err(KadSharedPublishError::Busy)
             } else {
                 outcome.result
