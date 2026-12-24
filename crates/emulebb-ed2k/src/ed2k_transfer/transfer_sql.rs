@@ -357,39 +357,29 @@ pub(super) fn completed_catalog_page_from_metadata_store(
     // The session-verified provider is a subset of the same local instances.
     // Probing that subset on every cold page scans the unverified suffix over
     // and over. Use one byte-bounded keyset and still check every live path.
-    let candidates = metadata
-        .active_local_catalog_page(after_hash, limit)?
-        .into_iter()
-        .map(shared_entry_from_catalog_entry)
-        .collect::<Result<Vec<_>>>()?;
-    let mut metadata_read = read_started.elapsed();
-    let cursor = candidates.last().map(|entry| entry.file_hash.clone());
+    let candidates = metadata.active_local_catalog_page(after_hash, limit)?;
+    let metadata_read = read_started.elapsed();
+    let cursor = candidates.last().map(|row| row.entry.file_hash.clone());
     let has_more = cursor.is_some();
     let candidate_hashes = candidates
         .iter()
-        .map(|entry| {
-            entry
+        .map(|row| {
+            row.entry
                 .file_hash
                 .parse::<emulebb_kad_proto::Ed2kHash>()
                 .map(|h| h.0)
         })
         .collect::<Result<Vec<_>, _>>()?;
-    let hash_refs = candidates
-        .iter()
-        .map(|entry| entry.file_hash.as_str())
-        .collect::<Vec<_>>();
-    let read_started = Instant::now();
-    let mut sources = metadata.first_catalog_rebuild_sources(&hash_refs)?;
-    metadata_read += read_started.elapsed();
     let mut native_verify = Duration::ZERO;
     let mut session_verify = Duration::ZERO;
     let mut stale_copy_fallbacks = 0;
     let mut entries = Vec::with_capacity(candidates.len());
     let mut storage = super::DownloadStorageExclusions::new(metadata)?;
-    for mut entry in candidates {
-        let Some(candidate) = sources.remove(&entry.file_hash) else {
+    for row in candidates {
+        let Some(candidate) = row.source else {
             continue;
         };
+        let mut entry = shared_entry_from_catalog_entry(row.entry)?;
         let verify_started = Instant::now();
         let preferred = super::duplicate::verify_shared_candidate(&mut storage, candidate)?;
         native_verify += verify_started.elapsed();

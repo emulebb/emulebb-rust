@@ -84,8 +84,15 @@ fn large_catalog_uses_hash_seeks_and_path_cursors() {
         tx.execute_batch("INSERT INTO shared_file_memberships(root_id,path_id,known_file_id,relative_path,first_seen_at_s,last_seen_at_s,removed_at_s) SELECT 1,id+1,id,'sample',0,0,NULL FROM known_files;
             INSERT INTO temp.session_verified_local_paths SELECT path_id,verified_fingerprint FROM local_file_instances;
             ANALYZE;").unwrap();
-        for exact in [false, true] {
-            let sql = format!("EXPLAIN QUERY PLAN {}", catalog_sql(exact, true, false));
+        for (exact, verified, projection) in [
+            (false, true, CatalogProjection::Entry),
+            (true, true, CatalogProjection::Entry),
+            (false, false, CatalogProjection::Rebuild),
+        ] {
+            let sql = format!(
+                "EXPLAIN QUERY PLAN {}",
+                catalog_sql(exact, verified, projection)
+            );
             let mut stmt = tx.prepare(&sql).unwrap();
             let plan = stmt
                 .query_map(params![100, b"0000000000050000".as_slice()], |r| {
@@ -104,8 +111,31 @@ fn large_catalog_uses_hash_seeks_and_path_cursors() {
                 !plan.iter().any(|line| line.starts_with("SCAN candidate")),
                 "{plan:?}"
             );
+            assert_eq!(
+                plan.iter()
+                    .filter(|line| line.starts_with("SEARCH candidate "))
+                    .count(),
+                1,
+                "{plan:?}"
+            );
         }
         tx.commit().unwrap();
+    }
+    let after = hex::encode(format!("{:016}", 99_996));
+    let page = store.active_local_catalog_page(Some(&after), 100).unwrap();
+    assert_eq!(page.len(), 4);
+    let hashes = page
+        .iter()
+        .map(|row| row.entry.file_hash.as_str())
+        .collect::<Vec<_>>();
+    let separate = store.first_catalog_rebuild_sources(&hashes).unwrap();
+    for row in &page {
+        let previous = &separate[&row.entry.file_hash];
+        let current = row.source.as_ref().unwrap();
+        assert_eq!(current.path_id, previous.path_id);
+        assert_eq!(current.source_path, previous.source_path);
+        assert_eq!(current.file_size, previous.file_size);
+        assert_eq!(current.source_fingerprint, previous.source_fingerprint);
     }
     let identities = store.local_reload_identities().unwrap();
     assert_eq!(identities.len(), 100_000);

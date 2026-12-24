@@ -116,14 +116,39 @@ pub(crate) fn representative_path_with_order(verified_only: bool, order: &'stati
         ORDER BY {order} LIMIT 1"), verified=verified, order=order)
 }
 
-pub(crate) fn catalog_sql(exact: bool, verified_only: bool, instances: bool) -> String {
+#[derive(Clone, Copy)]
+pub(crate) enum CatalogProjection {
+    Entry,
+    Instance,
+    Rebuild,
+}
+
+pub(crate) fn catalog_sql(
+    exact: bool,
+    verified_only: bool,
+    projection: CatalogProjection,
+) -> String {
     let selection = if exact { "=" } else { ">" };
+    let instances = matches!(projection, CatalogProjection::Instance);
     let columns = if instances {
         "local_paths.platform, local_paths.native_path, lower(hex(known_files.ed2k_hash)), local_file_instances.size_bytes, local_file_instances.verified_fingerprint,local_file_instances.secondary_identity"
     } else {
         COLUMNS
     };
-    let representative = representative_path(verified_only);
+    // Hydration has to advance over withdrawn hashes just as it advances
+    // over stale paths. Project eligibility without removing those rows from
+    // the cursor, and select the same first copy as duplicate reconciliation.
+    let (representative, source) = if matches!(projection, CatalogProjection::Rebuild) {
+        (
+            representative_path_with_order(false, "candidate_paths.native_path"),
+            ", local_file_instances.path_id, local_file_instances.size_bytes,
+            local_file_instances.verified_fingerprint,
+            known_files.sharing_enabled = 1 AND EXISTS (
+                SELECT 1 FROM library_files l WHERE l.known_file_id = known_files.id)",
+        )
+    } else {
+        (representative_path(verified_only), "")
+    };
     let content = if instances {
         ""
     } else {
@@ -132,7 +157,7 @@ pub(crate) fn catalog_sql(exact: bool, verified_only: bool, instances: bool) -> 
     // WHY: start from the hash index so a page limit bounds work by content,
     // rather than ranking and sorting every path in the remaining library.
     format!(
-        "SELECT {columns} FROM known_files
+        "SELECT {columns}{source} FROM known_files
         {content}
         CROSS JOIN local_file_instances ON local_file_instances.path_id = ({representative})
         CROSS JOIN local_paths ON local_paths.id = local_file_instances.path_id
@@ -144,9 +169,14 @@ pub(crate) fn catalog_sql(exact: bool, verified_only: bool, instances: bool) -> 
 /// Charge borrowed SQLite fields before materializing paths, names and media.
 /// Cover both the path and its derived display name. Fixed fields and row
 /// overhead follow the completed-transfer catalog's page accounting.
-pub(crate) fn catalog_entry_bytes(row: &Row<'_>) -> Result<usize> {
+pub(crate) fn rebuild_entry_bytes(row: &Row<'_>) -> Result<usize> {
     use rusqlite::types::ValueRef;
-    let mut bytes = 2048;
+    let fingerprint_bytes = match row.get_ref(23)? {
+        ValueRef::Blob(bytes) if bytes.len() <= 1024 => bytes.len(),
+        ValueRef::Null => 0,
+        _ => anyhow::bail!("invalid shared copy fingerprint size"),
+    };
+    let mut bytes = 2048 + fingerprint_bytes;
     for column in [4, 6, 13, 14, 15, 16, 19] {
         let length = match row.get_ref(column)? {
             ValueRef::Text(bytes) | ValueRef::Blob(bytes) => bytes.len(),
@@ -154,7 +184,7 @@ pub(crate) fn catalog_entry_bytes(row: &Row<'_>) -> Result<usize> {
             _ => anyhow::bail!("invalid variable-length catalog field"),
         };
         anyhow::ensure!(
-            length <= 65_536,
+            length <= 65_536 && (column != 13 || length != 0),
             "catalog field exceeds metadata byte allowance"
         );
         bytes += length * if column == 13 { 4 } else { 2 };

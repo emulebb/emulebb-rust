@@ -112,6 +112,36 @@ async fn progressive_catalog_requires_explicit_initial_hydration() {
         "the batched lookup must see the stale preferred path first"
     );
 
+    let first_hash = format!("{:032x}", 1);
+    assert_eq!(
+        metadata
+            .set_library_sharing_enabled(&duplicate_hash, false)
+            .unwrap(),
+        Some(true)
+    );
+    let disabled = super::super::transfer_sql::completed_catalog_page_from_metadata_store(
+        &metadata,
+        Some(&first_hash),
+        1,
+    )
+    .unwrap();
+    assert!(disabled.entries.is_empty());
+    assert!(disabled.has_more);
+    assert_eq!(disabled.cursor.as_deref(), Some(duplicate_hash.as_str()));
+    assert_eq!(disabled.candidate_hashes.len(), 1);
+    // Inspect the next candidate without admitting it to the verified session.
+    let next = metadata
+        .active_local_catalog_page(disabled.cursor.as_deref(), 1)
+        .unwrap();
+    assert_eq!(next[0].entry.file_hash, format!("{:032x}", 3));
+    assert!(next[0].source.is_some());
+    assert_eq!(
+        metadata
+            .set_library_sharing_enabled(&duplicate_hash, true)
+            .unwrap(),
+        Some(true)
+    );
+
     let runtime = Ed2kTransferRuntime::load_or_create_with_metadata_and_config_catalog_mode(
         &root,
         metadata,
