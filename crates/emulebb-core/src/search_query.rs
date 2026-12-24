@@ -692,6 +692,59 @@ mod tests {
         );
     }
 
+    fn server_file(file_hash: Ed2kHash) -> Ed2kSearchFile {
+        Ed2kSearchFile {
+            file_hash,
+            client_id: u32::from_le_bytes([10, 20, 30, 40]),
+            client_port: 4662,
+            file_name: Some("Server Result.pdf".to_string()),
+            file_size: Some(4096),
+            file_type: Some("doc".to_string()),
+            media_artist: Some("Example Artist".to_string()),
+            media_album: Some("Example Album".to_string()),
+            media_title: Some("Example Title".to_string()),
+            media_length_seconds: Some(245),
+            media_bitrate_kbps: Some(320),
+            media_codec: Some("AAC".to_string()),
+            source_count: Some(5),
+            complete_source_count: Some(3),
+            rating: Some(4),
+            aich_hash: Some("A".repeat(32)),
+            directory: Some("Synthetic Folder".to_string()),
+        }
+    }
+
+    #[test]
+    fn server_projection_and_final_filter_keep_stock_document_extensions() {
+        for (filename, tag, document, audio) in [
+            ("Sample.xlsx", None, true, false),
+            ("Sample.xlsx", Some("Doc"), true, false),
+            ("Sample.xlsx", Some("Audio"), false, true),
+            ("Sample.odt", None, true, false),
+            ("Sample.pptx", None, true, false),
+            ("Sample.wv", None, false, true),
+            ("Sample.unrecognized", None, false, false),
+        ] {
+            for origin in ["server", "global"] {
+                let mut file = server_file(Ed2kHash::from_bytes([0x22; 16]));
+                file.file_name = Some(filename.to_string());
+                file.file_type = tag.map(str::to_string);
+                let mut req = request();
+                let projected = search_result_from_ed2k("43", &req, origin, None, file);
+                for (family, keep) in [("document", document), ("audio", audio)] {
+                    req.r#type = family.to_string();
+                    let mut results = vec![projected.clone()];
+                    apply_search_filters(&mut results, &req);
+                    assert_eq!(
+                        !results.is_empty(),
+                        keep,
+                        "{filename} {tag:?} {family} {origin}"
+                    );
+                }
+            }
+        }
+    }
+
     #[test]
     fn ed2k_result_maps_source_identity_and_complete_sources() {
         let req = request();
@@ -701,25 +754,7 @@ mod tests {
             &req,
             "global",
             Some("192.0.2.10:4661".parse().unwrap()),
-            Ed2kSearchFile {
-                file_hash,
-                client_id: u32::from_le_bytes([10, 20, 30, 40]),
-                client_port: 4662,
-                file_name: Some("Server Result.pdf".to_string()),
-                file_size: Some(4096),
-                file_type: Some("doc".to_string()),
-                media_artist: Some("Example Artist".to_string()),
-                media_album: Some("Example Album".to_string()),
-                media_title: Some("Example Title".to_string()),
-                media_length_seconds: Some(245),
-                media_bitrate_kbps: Some(320),
-                media_codec: Some("AAC".to_string()),
-                source_count: Some(5),
-                complete_source_count: Some(3),
-                rating: Some(4),
-                aich_hash: Some("A".repeat(32)),
-                directory: Some("Synthetic Folder".to_string()),
-            },
+            server_file(file_hash),
         );
 
         assert_eq!(result.search_id, "43");

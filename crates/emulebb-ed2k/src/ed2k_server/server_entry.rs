@@ -19,6 +19,8 @@ pub(super) struct ConfiguredServerEntry {
     pub(super) udp_flags: u32,
     pub(super) udp_key: u32,
     pub(super) udp_key_ip: u32,
+    /// Loop-local evidence, never written to the server profile.
+    pub(super) tried_tcp_obfuscation: bool,
     pub(super) obfuscation_port_tcp: u16,
     pub(super) obfuscation_port_udp: u16,
     pub(super) soft_files: u32,
@@ -61,6 +63,7 @@ impl ConfiguredServerEntry {
             udp_flags: 0,
             udp_key: 0,
             udp_key_ip: 0,
+            tried_tcp_obfuscation: false,
             obfuscation_port_tcp: 0,
             obfuscation_port_udp: 0,
             soft_files: 0,
@@ -85,6 +88,7 @@ impl ConfiguredServerEntry {
             udp_flags: entry.udp_flags,
             udp_key: entry.udp_key,
             udp_key_ip: entry.udp_key_ip,
+            tried_tcp_obfuscation: false,
             obfuscation_port_tcp: entry.obfuscation_port_tcp,
             obfuscation_port_udp: entry.obfuscation_port_udp,
             soft_files: entry.soft_files,
@@ -104,14 +108,6 @@ impl ConfiguredServerEntry {
 
     pub(super) fn supports_obfuscation_tcp(&self) -> bool {
         self.obfuscation_port_tcp != 0
-    }
-
-    pub(super) fn has_obfuscation_metadata(&self) -> bool {
-        self.obfuscation_port_tcp != 0
-            || self.obfuscation_port_udp != 0
-            || self.udp_key != 0
-            || self.udp_key_ip != 0
-            || self.udp_flags != 0
     }
 
     pub(super) fn supports_obfuscation_udp(&self) -> bool {

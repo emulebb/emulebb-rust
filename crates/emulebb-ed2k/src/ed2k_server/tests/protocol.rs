@@ -528,11 +528,63 @@ fn metadata_poor_server_tries_obfuscation_when_client_supports_crypt() {
 }
 
 #[test]
-fn metadata_known_plain_server_uses_plaintext() {
-    assert!(!should_use_server_obfuscation(
-        emule_connect_options(true),
-        &test_server(0, SERVER_UDP_FLAG_EXT_GETSOURCES2)
-    ));
+fn udp_metadata_neither_consumes_nor_rearms_a_preferred_tcp_probe() {
+    let history = super::super::obfuscation::ServerTcpHistory::default();
+    let mut server = test_server(0, SERVER_UDP_FLAG_EXT_GETSOURCES2);
+    server.entry.udp_key = 23;
+    server.entry.udp_key_ip = 42;
+    server.entry.obfuscation_port_udp = 4711;
+    server.entry.host = "Ed2k.Example".to_string();
+    let initial = server.entry.clone();
+    assert_eq!(
+        server_transport_attempts(0x03, &server),
+        vec![
+            ServerTransportMode::Obfuscated,
+            ServerTransportMode::Plaintext
+        ]
+    );
+    history.record_dial(&initial.base_endpoint_text());
+    // A change of UDP key, DNS alias or case leaves the directory row intact.
+    server.entry.udp_key = 24;
+    server.entry.host.make_ascii_lowercase();
+    server.entry.dynamic_host = Some("pool.example".to_string());
+    history.apply(std::slice::from_mut(&mut server.entry));
+    assert_eq!(
+        server_transport_attempts(0x03, &server),
+        vec![ServerTransportMode::Plaintext]
+    );
+    assert_eq!(
+        server_transport_attempts(0x07, &server),
+        vec![ServerTransportMode::Obfuscated]
+    );
+    assert_eq!(server.entry.udp_key, 24);
+
+    // A successful ordinary-port login clears speculative failure, even
+    // before the directory event has reached the stored profile.
+    history.record_accepted(&initial.base_endpoint_text(), initial.port);
+    server.entry = initial.clone();
+    history.apply(std::slice::from_mut(&mut server.entry));
+    assert_eq!(server.entry.obfuscation_port_tcp, initial.port);
+    assert!(should_use_server_obfuscation(0x03, &server));
+    assert_eq!(server.transport_endpoint(true), server.base_endpoint());
+
+    server.entry = initial.clone();
+    server.entry.obfuscation_port_tcp = 4777;
+    history.apply(std::slice::from_mut(&mut server.entry));
+    assert_eq!(server.transport_endpoint(true).port(), 4777);
+    assert_eq!(
+        server_transport_attempts(0, &server),
+        vec![ServerTransportMode::Plaintext]
+    );
+
+    history.record_dial(&initial.base_endpoint_text());
+    server.entry = initial.clone();
+    server.entry.port += 1;
+    history.apply(std::slice::from_mut(&mut server.entry));
+    assert!(should_use_server_obfuscation(0x03, &server));
+    server.entry = initial;
+    history.apply(std::slice::from_mut(&mut server.entry));
+    assert!(should_use_server_obfuscation(0x03, &server));
 }
 
 #[test]

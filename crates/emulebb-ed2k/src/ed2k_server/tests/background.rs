@@ -1049,6 +1049,7 @@ async fn server_obfuscation_handshake_encrypts_login_request() {
             transport: endpoint,
             base: base_endpoint,
             directory_key: directory_key.clone(),
+            tcp_probe: None,
             connect_deadline: deadline,
         },
         Arc::clone(&state),
@@ -1126,6 +1127,7 @@ fn background_test_context(
         nickname: HELLO_NICKNAME.to_string(),
         last_client_id: Arc::new(AtomicU32::new(0)),
         smart_id: Arc::default(),
+        tcp_history: Arc::default(),
         probe_search_term: None,
         shared_catalog: Arc::new(RwLock::new(IndexedSharedCatalog::default())),
         state,
@@ -1250,6 +1252,38 @@ async fn hostname_tcp_failover_does_not_use_unbound_route() {
             .await
             .is_err()
     );
+}
+
+#[tokio::test]
+async fn cancelled_server_candidate_without_tcp_dial_preserves_the_first_probe() {
+    let listener = TcpListener::bind((crate::test_bind_ip(), 0)).await.unwrap();
+    let state = Arc::new(RwLock::new(Ed2kServerState::default()));
+    let mut context = background_test_context(Arc::clone(&state), Duration::from_secs(30));
+    context.session.hello_identity.connect_options = 0x03;
+    let candidates = hostname_tcp_candidates(listener.local_addr().unwrap(), &context);
+    let reachability = active_server_reachability(&context.reachability_authority);
+    let (_, inbox) = new_ed2k_server_search_channel(1);
+    let inbox = Arc::new(Mutex::new(inbox));
+    context.session_cancel.cancel();
+    let result = run_one_server_session(
+        &candidates,
+        &context,
+        &inbox,
+        &reachability.writer,
+        Some(ServerTransportMode::Obfuscated),
+    )
+    .await;
+    assert_eq!(result.unwrap(), ServerSessionExit::ContinueOrder);
+    let mut fresh = candidates.primary.clone();
+    context
+        .tcp_history
+        .apply(std::slice::from_mut(&mut fresh.entry));
+    assert!(!fresh.entry.tried_tcp_obfuscation);
+    assert!(should_use_server_obfuscation(
+        context.hello_identity.connect_options,
+        &fresh
+    ));
+    assert!(state.read().await.endpoint.is_none());
 }
 
 #[tokio::test]

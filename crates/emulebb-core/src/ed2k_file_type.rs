@@ -60,10 +60,39 @@ impl Ed2kFileType {
 /// list. A broad `Pro` tag is refined from the filename; a specific tag remains
 /// authoritative. If no recognized tag exists, the filename is the fallback.
 pub(crate) fn ed2k_result_file_type(claimed: &str, name: &str) -> Option<Ed2kFileType> {
-    match Ed2kFileType::from_tag(claimed) {
-        Some(Ed2kFileType::Program) => ed2k_file_type_by_name(name).or(Some(Ed2kFileType::Program)),
-        Some(file_type) => Some(file_type),
-        None => ed2k_file_type_by_name(name),
+    let claimed = Ed2kFileType::from_tag(claimed);
+    match claimed {
+        Some(Ed2kFileType::Program) | None => result_type_by_name(name).or(claimed),
+        specific => specific,
+    }
+}
+
+/// Extra entries from the stock 0.72a extension table for received results.
+/// Keep the existing outbound file tags independent of result filtering.
+fn result_type_by_name(name: &str) -> Option<Ed2kFileType> {
+    let extension = ed2k_file_extension(name)?.to_ascii_lowercase();
+    match extension.as_str() {
+        "669" | "aa" | "aax" | "amf" | "ams" | "caf" | "dbm" | "dff" | "dsf" | "kar" | "m3u"
+        | "mol" | "mpp" | "nst" | "okt" | "ult" | "wow" | "wv" => Some(Ed2kFileType::Audio),
+        "f4v" | "h264" | "h265" | "hevc" | "mps" | "mts" | "mxf" | "rv9" | "vivo" => {
+            Some(Ed2kFileType::Video)
+        }
+        "apng" | "arw" | "avif" | "cr2" | "cr3" | "dcx" | "dng" | "heic" | "heif" | "j2k"
+        | "jp2" | "jxl" | "nef" | "orf" | "pbk" | "raf" | "rw2" | "wbmp" | "xcf" | "xpm" => {
+            Some(Ed2kFileType::Image)
+        }
+        "cb7" | "cba" | "cbt" | "lz" | "lz4" | "lzma" | "sea" | "tlz" | "txz" | "uc2" | "xz"
+        | "zoo" | "zst" => Some(Ed2kFileType::Archive),
+        "app" | "appimage" | "cpl" | "dll" | "flatpak" | "jar" | "msix" | "ps1" | "psd1"
+        | "psm1" | "scr" | "sh" | "snap" | "sys" => Some(Ed2kFileType::Program),
+        "b5t" | "b6t" | "cdi" | "daa" | "dmz" | "isz" | "mdx" | "nra" | "qcow2" | "uif" | "vcd"
+        | "vdi" | "vhd" | "vhdx" | "vmdk" | "wim" => Some(Ed2kFileType::CdImage),
+        "azw" | "azw3" | "csv" | "djvu" | "docm" | "dotx" | "fb2" | "ini" | "json" | "key"
+        | "kfx" | "markdown" | "md" | "numbers" | "odp" | "ods" | "odt" | "otp" | "ots" | "ott"
+        | "oxps" | "pages" | "potx" | "ppsx" | "pptm" | "pptx" | "srt" | "stc" | "sti" | "stw"
+        | "sxc" | "sxi" | "sxw" | "tex" | "xlsm" | "xlsx" | "xlt" | "xltx" | "xps" | "yaml"
+        | "yml" => Some(Ed2kFileType::Document),
+        _ => shared_type_by_extension(&extension),
     }
 }
 
@@ -76,8 +105,11 @@ pub(crate) fn ed2k_file_type_search_term(name: &str) -> Option<&'static str> {
 /// Classify a filename with the stock eMule extension table plus a small set of
 /// unambiguous modern formats already supported by emulebb-rust.
 pub(crate) fn ed2k_file_type_by_name(name: &str) -> Option<Ed2kFileType> {
-    let extension = ed2k_file_extension(name)?.to_ascii_lowercase();
-    match extension.as_str() {
+    shared_type_by_extension(&ed2k_file_extension(name)?.to_ascii_lowercase())
+}
+
+fn shared_type_by_extension(extension: &str) -> Option<Ed2kFileType> {
+    match extension {
         "aac" | "ac3" | "aif" | "aifc" | "aiff" | "amr" | "ape" | "au" | "aud" | "audio"
         | "cda" | "dmf" | "dsm" | "dts" | "far" | "flac" | "it" | "m1a" | "m2a" | "m4a" | "mdl"
         | "med" | "mid" | "midi" | "mka" | "mod" | "mp1" | "mp2" | "mp3" | "mpa" | "mpc"
@@ -110,6 +142,30 @@ pub(crate) fn ed2k_file_type_by_name(name: &str) -> Option<Ed2kFileType> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn received_extensions_do_not_change_outgoing_metadata_or_override_specific_tags() {
+        for (name, expected) in [
+            ("Sample.XLSX", Ed2kFileType::Document),
+            ("letter.odt", Ed2kFileType::Document),
+            ("slides.pptx", Ed2kFileType::Document),
+            ("recording.wv", Ed2kFileType::Audio),
+            ("camera.cr2", Ed2kFileType::Image),
+            ("capture.hevc", Ed2kFileType::Video),
+            ("install.msix", Ed2kFileType::Program),
+            ("archive.zst", Ed2kFileType::Archive),
+            ("disc.cdi", Ed2kFileType::CdImage),
+        ] {
+            assert_eq!(ed2k_result_file_type("", name), Some(expected));
+            assert_eq!(ed2k_result_file_type("Pro", name), Some(expected));
+            assert_eq!(ed2k_file_type_search_term(name), None);
+        }
+        assert_eq!(
+            ed2k_result_file_type("Audio", "Sample.xlsx"),
+            Some(Ed2kFileType::Audio)
+        );
+        assert_eq!(ed2k_result_file_type("255", "Sample.unrecognized"), None);
+    }
 
     #[test]
     fn stock_broad_program_tag_is_refined_from_the_filename() {

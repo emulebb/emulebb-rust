@@ -170,6 +170,7 @@ pub(super) struct ServerSessionTarget {
     pub(super) transport: SocketAddr,
     pub(super) base: SocketAddr,
     pub(super) directory_key: String,
+    pub(super) tcp_probe: Option<Arc<super::obfuscation::ServerTcpHistory>>,
     pub(super) connect_deadline: Instant,
 }
 
@@ -323,6 +324,7 @@ impl ServerSession {
                 transport: endpoint,
                 base: endpoint,
                 directory_key: endpoint.to_string(),
+                tcp_probe: None,
                 connect_deadline: pending_login_deadline,
             },
             state,
@@ -425,6 +427,7 @@ impl ServerSession {
             transport: endpoint,
             base,
             directory_key,
+            tcp_probe,
             connect_deadline,
         } = target;
         let bind_ip = binding.address;
@@ -474,6 +477,11 @@ impl ServerSession {
                     "failed to pin ED2K server egress for {bind_ip}: {error}"
                 ))
             })?;
+            // DNS, binding and interface admission can all fail locally.
+            // Charge a speculative probe only when the TCP dial is polled.
+            if let Some(history) = tcp_probe {
+                history.record_dial(&directory_key);
+            }
             let stream = match tokio::time::timeout_at(
                 tokio::time::Instant::from_std(connect_deadline),
                 socket.connect(endpoint),

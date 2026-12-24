@@ -338,6 +338,7 @@ pub(super) struct ServerSessionContext {
     /// process-wide value in subsequent OP_LOGINREQUEST packets.
     pub(super) last_client_id: Arc<AtomicU32>,
     pub(super) smart_id: Arc<SmartServerId>,
+    pub(super) tcp_history: Arc<super::obfuscation::ServerTcpHistory>,
     pub(super) probe_search_term: Option<String>,
     pub(super) shared_catalog: Ed2kSharedCatalog,
     pub(super) state: Arc<RwLock<Ed2kServerState>>,

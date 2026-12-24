@@ -1007,6 +1007,7 @@ mod tests {
                 soft_files: 0,
                 hard_files: 0,
                 priority: "normal".to_string(),
+                tried_tcp_obfuscation: false,
                 static_server: false,
             },
             ip: Ipv4Addr::new(203, 0, 113, 10),

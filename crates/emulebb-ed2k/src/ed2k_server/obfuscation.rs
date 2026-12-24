@@ -73,13 +73,65 @@ impl Rc4KeyStream {
     }
 }
 
-/// Returns whether the Rust client should start an ED2K server session with TCP
-/// obfuscation.
-///
-/// Stock eMule/eMuleBB tries an obfuscated server TCP connect when the server
-/// advertises support, and also once for metadata-poor servers which have not
-/// been probed yet. Endpoint-only Rust configs are metadata-poor, so the first
-/// transport choice should be obfuscated when local crypt is enabled.
+/// Transport observations belong to this server loop. The key is the
+/// configured host and ordinary TCP port, never the DNS result, alternate
+/// crypt port, UDP endpoint, or temporary address of the dialling socket.
+#[derive(Debug, Default)]
+pub(super) struct ServerTcpHistory {
+    entries: parking_lot::Mutex<std::collections::HashMap<String, TcpObservation>>,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum TcpObservation {
+    Tried,
+    Accepted(u16),
+}
+
+impl ServerTcpHistory {
+    /// Refresh from a new configuration snapshot between connection cycles.
+    /// Forget removed targets. A positive port is always eligible, including
+    /// when learnt while an older plan was still in use.
+    pub(super) fn apply(&self, servers: &mut [ConfiguredServerEntry]) {
+        let mut entries = self.entries.lock();
+        if entries.is_empty() {
+            return;
+        }
+        let mut retained =
+            std::collections::HashMap::with_capacity(entries.len().min(servers.len()));
+        for server in servers {
+            let key = server.base_endpoint_text().to_ascii_lowercase();
+            let Some(observation) = entries.get(&key).copied() else {
+                continue;
+            };
+            if server.supports_obfuscation_tcp() {
+                // The directory now supplies its own positive evidence.
+                continue;
+            }
+            match observation {
+                TcpObservation::Tried => server.tried_tcp_obfuscation = true,
+                TcpObservation::Accepted(port) => server.obfuscation_port_tcp = port,
+            }
+            retained.insert(key, observation);
+        }
+        *entries = retained;
+    }
+
+    pub(super) fn record_dial(&self, key: &str) {
+        self.entries
+            .lock()
+            .entry(key.to_ascii_lowercase())
+            .or_insert(TcpObservation::Tried);
+    }
+
+    pub(super) fn record_accepted(&self, key: &str, port: u16) {
+        self.entries
+            .lock()
+            .insert(key.to_ascii_lowercase(), TcpObservation::Accepted(port));
+    }
+}
+
+/// A fresh target gets one preferred TCP probe regardless of UDP metadata.
+/// Only a positive TCP port or required policy bypasses a prior attempt.
 pub(super) fn should_use_server_obfuscation(
     connect_options: u8,
     server: &ResolvedServerEntry,
@@ -94,14 +146,13 @@ pub(super) fn eligible_for_obfuscated_pass(
     connect_options != 0
         && (connect_options & EMULE_CRYPT_REQUIRES != 0
             || server.supports_obfuscation_tcp()
-            || !server.has_obfuscation_metadata())
+            || !server.tried_tcp_obfuscation)
 }
 
 /// Returns the bounded transport order for a directed session.
 ///
-/// Stock first probes metadata-poor or crypt-capable servers with obfuscation,
-/// then falls back to their ordinary endpoint after that transport fails. A
-/// crypt-required identity must never be downgraded.
+/// Probe a fresh or proven server before the optional same-target fallback.
+/// A required transport must never be downgraded.
 pub(super) fn server_transport_attempts(
     connect_options: u8,
     server: &ResolvedServerEntry,

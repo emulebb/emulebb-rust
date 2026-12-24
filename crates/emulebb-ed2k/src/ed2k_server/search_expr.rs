@@ -95,6 +95,12 @@ fn wire_file_type(file_type: &str) -> Option<String> {
     })
 }
 
+#[derive(Clone, Copy)]
+enum SearchTarget {
+    Server,
+    Kad,
+}
+
 pub(super) fn encode_search_request(term: &str) -> Result<Vec<u8>> {
     encode_search_request_with_criteria(term, &SearchCriteria::default(), false)
 }
@@ -108,7 +114,7 @@ pub(super) fn encode_search_request(term: &str) -> Result<Vec<u8>> {
 /// self-contained predicate and lets the receiver and caller verify identical
 /// semantics for quoted and boolean expressions.
 pub fn encode_kad_search_expression(term: &str, criteria: &SearchCriteria) -> Result<Vec<u8>> {
-    encode_search_request_with_criteria(term, criteria, true)
+    encode_search_payload(term, criteria, true, SearchTarget::Kad)
 }
 
 /// Return the filename terms when the parsed keyword expression is a pure AND
@@ -116,7 +122,7 @@ pub fn encode_kad_search_expression(term: &str, criteria: &SearchCriteria) -> Re
 /// changing the full restrictive expression. OR/NOT expressions return
 /// `None`, matching eMule's refusal to rearrange those trees.
 pub fn flat_and_search_terms(term: &str) -> Result<Option<Vec<String>>> {
-    let expression = parse_search_expression(term)?;
+    let expression = parse_search_expression(term, SearchTarget::Kad)?;
     Ok(expression.as_ref().and_then(flatten_and_terms))
 }
 
@@ -131,7 +137,16 @@ pub(super) fn encode_search_request_with_criteria(
     criteria: &SearchCriteria,
     supports_64bit: bool,
 ) -> Result<Vec<u8>> {
-    let keyword_expression = parse_search_expression(term)?;
+    encode_search_payload(term, criteria, supports_64bit, SearchTarget::Server)
+}
+
+fn encode_search_payload(
+    term: &str,
+    criteria: &SearchCriteria,
+    supports_64bit: bool,
+    target: SearchTarget,
+) -> Result<Vec<u8>> {
+    let keyword_expression = parse_search_expression(term, target)?;
     let keyword = encode_keyword_payload(keyword_expression.as_ref())?;
 
     // Build the constraint node blobs in the oracle's emitted-leaf order. eMule
@@ -385,8 +400,8 @@ fn collect_flat_and_terms(expression: &SearchExprNode, terms: &mut Vec<String>) 
     }
 }
 
-fn parse_search_expression(input: &str) -> Result<Option<SearchExprNode>> {
-    let tokens = tokenize_search_expression(input)?;
+fn parse_search_expression(input: &str, target: SearchTarget) -> Result<Option<SearchExprNode>> {
+    let tokens = tokenize_search_expression(input, target)?;
     if tokens.is_empty() {
         return Ok(None);
     }
@@ -400,10 +415,10 @@ fn parse_search_expression(input: &str) -> Result<Option<SearchExprNode>> {
 
 #[cfg(feature = "fuzzing")]
 pub(super) fn fuzz_parse_search_expression(input: &str) {
-    let _ = parse_search_expression(input);
+    let _ = parse_search_expression(input, SearchTarget::Server);
 }
 
-fn tokenize_search_expression(input: &str) -> Result<Vec<SearchToken>> {
+fn tokenize_search_expression(input: &str, target: SearchTarget) -> Result<Vec<SearchToken>> {
     let mut tokens = Vec::new();
     let mut chars = input.chars().peekable();
     while let Some(ch) = chars.peek().copied() {
@@ -435,7 +450,14 @@ fn tokenize_search_expression(input: &str) -> Result<Vec<SearchToken>> {
                 }
                 let phrase = phrase.trim();
                 if !phrase.is_empty() {
-                    tokens.push(SearchToken::Term(phrase.to_string()));
+                    // WHY: AND flattening loses phrase boundaries unless the server
+                    // token keeps its quotes (stock Scanner.l). Kad uses bare terms
+                    // for both its lookup key and its restrictive expression.
+                    let value = match target {
+                        SearchTarget::Server => format!("\"{phrase}\""),
+                        SearchTarget::Kad => phrase.to_string(),
+                    };
+                    tokens.push(SearchToken::Term(value));
                 }
             }
             _ => {
@@ -562,6 +584,65 @@ mod criteria_tests {
                 .unwrap();
         assert_eq!(only_kw, kw("linux"));
         assert_eq!(via_criteria, only_kw);
+    }
+
+    #[test]
+    fn server_phrases_survive_flattening_and_mixed_boolean_trees() {
+        let criteria = SearchCriteria::default();
+        for supports_64bit in [false, true] {
+            let encode = |query| {
+                encode_search_request_with_criteria(query, &criteria, supports_64bit).unwrap()
+            };
+            assert_eq!(encode("Alpha Beta"), b"\x01\x0a\x00Alpha Beta");
+            assert_eq!(encode("\"Alpha Beta\""), b"\x01\x0c\x00\"Alpha Beta\"");
+            assert_eq!(
+                encode("Delta \"Alpha Beta\""),
+                b"\x01\x12\x00Delta \"Alpha Beta\""
+            );
+            assert_eq!(
+                encode("Delta AND (\"Alpha OR Beta\" OR Gamma)"),
+                b"\x00\x00\x01\x05\x00Delta\x00\x01\x01\x0f\x00\"Alpha OR Beta\"\x01\x05\x00Gamma"
+            );
+        }
+    }
+
+    #[test]
+    fn server_phrase_quotes_apply_only_to_keywords() {
+        let criteria = SearchCriteria {
+            title: Some("Alpha Beta".to_string()),
+            ..SearchCriteria::default()
+        };
+        assert_eq!(
+            encode_search_request_with_criteria("\"Alpha Beta\"", &criteria, false).unwrap(),
+            b"\x00\x00\x01\x0c\x00\"Alpha Beta\"\x02\x0a\x00Alpha Beta\x01\x00\xd2"
+        );
+    }
+
+    #[test]
+    fn server_phrases_count_as_one_term_and_include_quotes_in_the_byte_limit() {
+        assert!(encode_search_request("\"Alpha Beta").is_err());
+        assert_eq!(encode_search_request("Alpha \" \"").unwrap(), kw("Alpha"));
+        let at_limit = ["\"Alpha OR Beta\""; MAX_SEARCH_OPERATORS + 1].join(" ");
+        assert!(encode_search_request(&at_limit).is_ok());
+        assert!(encode_search_request(&format!("{at_limit} Gamma")).is_err());
+
+        let oversized = "a".repeat(usize::from(u16::MAX) - 1);
+        assert!(encode_search_request(&format!("\"{oversized}\"")).is_err());
+    }
+
+    #[test]
+    fn kad_lookup_and_restrictive_payload_keep_unquoted_terms() {
+        let query = "\"Alpha OR Beta\" Gamma";
+        assert_eq!(
+            flat_and_search_terms(query).unwrap(),
+            Some(vec!["Alpha OR Beta".to_string(), "Gamma".to_string()])
+        );
+        assert_eq!(
+            encode_kad_search_expression(query, &SearchCriteria::default()).unwrap(),
+            kw("Alpha OR Beta Gamma")
+        );
+        assert!(flat_and_search_terms("\"Alpha Beta").is_err());
+        assert!(encode_kad_search_expression("\"Alpha Beta", &SearchCriteria::default()).is_err());
     }
 
     #[test]

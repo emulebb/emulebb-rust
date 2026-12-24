@@ -269,6 +269,8 @@ async fn dial_server_candidates(
                 transport: server.transport_endpoint(mode.is_obfuscated()),
                 base: server.base_endpoint(),
                 directory_key: server.entry.base_endpoint_text(),
+                tcp_probe: (mode.is_obfuscated() && !server.entry.supports_obfuscation_tcp())
+                    .then(|| Arc::clone(&context.tcp_history)),
                 connect_deadline,
             },
             Arc::clone(&context.state),

@@ -113,6 +113,7 @@ async fn run_server_loop(options: Ed2kServerLoopOptions, udp_status_interval: Du
         nickname: initial_config.server_nickname(),
         last_client_id: Arc::new(AtomicU32::new(hello_identity.client_id)),
         smart_id: Arc::default(),
+        tcp_history: Arc::default(),
         probe_search_term: initial_config.probe_search_term.clone(),
         shared_catalog,
         state: Arc::clone(&state),
@@ -170,7 +171,7 @@ async fn run_server_loop(options: Ed2kServerLoopOptions, udp_status_interval: Du
         let failed_attempt_reconnect_delay =
             Duration::from_secs(plan.config().reconnect_interval_secs.max(1));
         let reconnect_enabled = plan.config().reconnect_enabled;
-        let configured_servers = match configured_server_entries(plan.config()) {
+        let mut configured_servers = match configured_server_entries(plan.config()) {
             Ok(entries) => entries,
             Err(error) => {
                 warn!("invalid live ED2K server connection plan: {error}");
@@ -189,6 +190,7 @@ async fn run_server_loop(options: Ed2kServerLoopOptions, udp_status_interval: Du
                 }
             }
         };
+        session_context.tcp_history.apply(&mut configured_servers);
         let mut attempted_any = false;
         let target_endpoint = plan.mode().directed_endpoint();
         let selected_servers = selected_configured_servers(
@@ -1925,6 +1927,46 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn speculative_ordinary_port_is_dialled_once_across_automatic_and_directed_sweeps() {
+        for (safe, directed, udp_metadata) in [
+            (true, false, true),
+            (false, false, false),
+            (false, true, true),
+        ] {
+            let listener = TcpListener::bind((crate::test_bind_ip(), 0)).await.unwrap();
+            let endpoint = listener.local_addr().unwrap();
+            let mut config = test_config(vec![endpoint.to_string()], safe);
+            config.obfuscation_enabled = true;
+            if udp_metadata {
+                config.server_entries.push(crate::config::Ed2kServerEntry {
+                    host: endpoint.ip().to_string(),
+                    port: endpoint.port(),
+                    udp_flags: super::super::SERVER_UDP_FLAG_EXT_GETSOURCES2,
+                    udp_key: 42,
+                    udp_key_ip: 1,
+                    obfuscation_port_udp: 4777,
+                    ..Default::default()
+                });
+            }
+            let mode = if directed {
+                Ed2kServerConnectMode::Directed(endpoint.to_string())
+            } else {
+                Ed2kServerConnectMode::Automatic
+            };
+            let runtime = spawn_test_server_loop(Ed2kServerConnectPlan::new(config, mode));
+            reject_encrypted_probe(&listener).await;
+            let mut first = accept_login_on(&listener).await;
+            establish_login(&mut first).await;
+            wait_for_connected_endpoint(&runtime.state, endpoint).await;
+            runtime.server_control.request_reconnect();
+            let mut second = accept_login_on(&listener).await;
+            establish_login(&mut second).await;
+            wait_for_connected_endpoint(&runtime.state, endpoint).await;
+            stop_test_server_loop(runtime).await;
+        }
+    }
+
+    #[tokio::test]
     async fn plaintext_pass_waits_for_pending_encrypted_login() {
         let first = TcpListener::bind((crate::test_bind_ip(), 0)).await.unwrap();
         let second = TcpListener::bind((crate::test_bind_ip(), 0)).await.unwrap();
@@ -2166,6 +2208,7 @@ mod tests {
             nickname: config.server_nickname(),
             last_client_id: Arc::new(AtomicU32::new(0)),
             smart_id: Arc::default(),
+            tcp_history: Arc::default(),
             probe_search_term: None,
             shared_catalog: Arc::new(RwLock::new(IndexedSharedCatalog::default())),
             state: Arc::clone(&state),
