@@ -501,6 +501,9 @@ async fn listener_upload_queue_dials_disconnected_waiter_for_slot_grant() {
     server.abort();
 }
 
+#[cfg(feature = "packet-diagnostics")]
+mod packet_pressure;
+
 #[tokio::test]
 async fn optional_low_id_callback_survives_address_loss_and_claims_at_hello() {
     check_low_id_callback_after_address_loss(0, 0).await;
@@ -706,6 +709,12 @@ async fn check_low_id_callback_after_address_loss(local_required: u8, peer_requi
             && entry.connected
     }));
 
+    let end = u64::try_from(file.payload.len()).unwrap();
+    request_upload_parts(&mut callback_stream, &file.file_hash, &[(0, end)]).await;
+    assert_eq!(
+        read_upload_bytes(&mut callback_stream, &file.file_hash, 0, end).await,
+        file.payload,
+    );
     drop(callback_stream);
     server.abort();
 }

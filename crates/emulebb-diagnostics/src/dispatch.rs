@@ -5,7 +5,7 @@ use std::{
     collections::VecDeque,
     io,
     path::PathBuf,
-    sync::{Arc, Condvar, Mutex, MutexGuard},
+    sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock},
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
@@ -107,6 +107,36 @@ impl Queue {
             }
         }
         Ok(())
+    }
+}
+
+/// One slot for the CLI lifetime. An initialized empty slot means shutdown
+/// won the race with the first producer and no worker may be started.
+pub(super) struct WriterSlot(OnceLock<Option<PacketWriter>>);
+
+impl WriterSlot {
+    pub(super) const fn new() -> Self {
+        Self(OnceLock::new())
+    }
+
+    pub(super) fn get(&self) -> Option<&PacketWriter> {
+        self.0.get().and_then(Option::as_ref)
+    }
+
+    pub(super) fn get_or_start(
+        &self,
+        start: impl FnOnce() -> PacketWriter,
+    ) -> Option<&PacketWriter> {
+        self.0.get_or_init(|| Some(start())).as_ref()
+    }
+
+    pub(super) fn shutdown(&self) -> io::Result<()> {
+        // WHY: get() returns None during initialization. Sealing through the
+        // same OnceLock also waits for an in-progress start before joining.
+        match self.0.get_or_init(|| None) {
+            Some(writer) => writer.shutdown(),
+            None => Ok(()),
+        }
     }
 }
 

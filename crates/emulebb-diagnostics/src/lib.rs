@@ -112,9 +112,9 @@ const MAX_RETAINED_SECONDS: u64 = 365 * 24 * 60 * 60;
 const MAX_MINIMUM_FREE_BYTES: u64 = MAX_TOTAL_BYTES;
 
 #[cfg(feature = "enabled")]
-static WRITER: OnceLock<dispatch::PacketWriter> = OnceLock::new();
+static WRITER: dispatch::WriterSlot = dispatch::WriterSlot::new();
 #[cfg(feature = "enabled")]
-static UNCONFIGURED_DROPS: AtomicU64 = AtomicU64::new(0);
+static NO_WRITER_DROPS: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -209,6 +209,7 @@ struct WriterConfig {
 #[derive(Default)]
 struct StorageWarnings {
     last_by_reason: Vec<(Option<DiagStorageBlockReason>, Instant)>,
+    recovery_pending: bool,
 }
 
 #[cfg(any(feature = "enabled", test))]
@@ -228,6 +229,7 @@ impl StorageWarnings {
         } else {
             self.last_by_reason.push((reason, now));
         }
+        self.recovery_pending = true;
         true
     }
 }
@@ -320,19 +322,21 @@ pub fn emit(
     body: Value,
 ) -> bool {
     if WRITER.get().is_none() && configured_writer_directory().is_none() {
-        UNCONFIGURED_DROPS.fetch_add(1, Ordering::Relaxed);
+        NO_WRITER_DROPS.fetch_add(1, Ordering::Relaxed);
         return false;
     }
-    WRITER
-        .get_or_init(dispatch::PacketWriter::start)
-        .admit(CapturedEvent {
-            family,
-            event,
-            severity,
-            keys,
-            body,
-            captured_at: OffsetDateTime::now_utc(),
-        })
+    let Some(writer) = WRITER.get_or_start(dispatch::PacketWriter::start) else {
+        NO_WRITER_DROPS.fetch_add(1, Ordering::Relaxed);
+        return false;
+    };
+    writer.admit(CapturedEvent {
+        family,
+        event,
+        severity,
+        keys,
+        body,
+        captured_at: OffsetDateTime::now_utc(),
+    })
 }
 
 #[cfg(not(feature = "enabled"))]
@@ -359,7 +363,7 @@ pub fn writer_health() -> DiagWriterHealth {
             .map_or_else(uninitialized_health, dispatch::PacketWriter::health);
         health.dropped_events = health
             .dropped_events
-            .saturating_add(UNCONFIGURED_DROPS.load(Ordering::Relaxed));
+            .saturating_add(NO_WRITER_DROPS.load(Ordering::Relaxed));
         health
     }
 }
@@ -368,10 +372,7 @@ pub fn writer_health() -> DiagWriterHealth {
 /// profile. Called once at process shutdown, outside the protocol workers.
 #[cfg(feature = "enabled")]
 pub fn shutdown_writer() -> io::Result<()> {
-    if let Some(writer) = WRITER.get() {
-        writer.shutdown()?;
-    }
-    Ok(())
+    WRITER.shutdown()
 }
 
 /// Return the configured event-log directory without starting the writer.
@@ -697,8 +698,9 @@ impl SegmentedEventWriter {
         self.next_seq = self.next_seq.saturating_add(1);
         self.stream_sequences
             .insert(event.family, stream_seq.saturating_add(1));
-        if !self.storage_warnings.last_by_reason.is_empty() {
-            self.storage_warnings.last_by_reason.clear();
+        // A successful write announces recovery once per emitted warning.
+        // Keep each reason's rate limit across intermittent storage failures.
+        if std::mem::take(&mut self.storage_warnings.recovery_pending) {
             tracing::info!(
                 storage_policy_drops = self.storage_policy_drops,
                 "diagnostic event writes resumed"
@@ -1387,6 +1389,22 @@ mod tests {
     }
 
     #[test]
+    fn intermittent_storage_failure_keeps_the_warning_and_recovery_budget() {
+        let mut warnings = StorageWarnings::default();
+        let start = Instant::now();
+        let reason = Some(DiagStorageBlockReason::MinimumFreeSpace);
+        for second in 0..=120 {
+            let due = second % 60 == 0;
+            assert_eq!(
+                warnings.should_warn(reason, start + Duration::from_secs(second)),
+                due
+            );
+            assert_eq!(std::mem::take(&mut warnings.recovery_pending), due);
+            assert!(!warnings.recovery_pending);
+        }
+    }
+
+    #[test]
     fn minimum_free_space_blocks_writes_and_recovers_after_capacity_returns() {
         let root = TempDir::new().unwrap();
         let available_bytes = Arc::new(AtomicU64::new(500));
@@ -1416,6 +1434,7 @@ mod tests {
         ));
         let blocked_health = writer.health();
         assert_eq!(writer.storage_warnings.last_by_reason.len(), 1);
+        assert!(writer.storage_warnings.recovery_pending);
         assert_eq!(blocked_health.available_bytes, Some(500));
         assert_eq!(blocked_health.minimum_free_bytes, Some(600));
         assert_eq!(blocked_health.maximum_growth_bytes, Some(0));
@@ -1436,13 +1455,23 @@ mod tests {
             &json!({"padding": "small"}),
         ));
         let recovered_health = writer.health();
-        assert!(writer.storage_warnings.last_by_reason.is_empty());
+        assert_eq!(writer.storage_warnings.last_by_reason.len(), 1);
+        assert!(!writer.storage_warnings.recovery_pending);
         assert_eq!(recovered_health.records_written, 1);
         assert_eq!(recovered_health.dropped_events, 1);
         assert_eq!(recovered_health.free_space_probe_errors, 0);
         assert_eq!(recovered_health.storage_block_reason, None);
         assert_eq!(recovered_health.storage_policy_satisfied, Some(true));
         assert_eq!(recovered_health.maximum_growth_bytes, Some(1400));
+
+        available_bytes.store(500, Ordering::Relaxed);
+        assert!(!writer.emit("sched", "blocked again", "info", &json!({}), &json!({})));
+        assert_eq!(writer.health().storage_policy_drops, 2);
+        assert!(!writer.storage_warnings.recovery_pending);
+        available_bytes.store(2000, Ordering::Relaxed);
+        assert!(writer.emit("sched", "resumed", "info", &json!({}), &json!({})));
+        assert_eq!(writer.health().records_written, 2);
+        assert_eq!(writer.health().dropped_events, 2);
     }
 
     #[test]

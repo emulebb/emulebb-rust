@@ -23,6 +23,55 @@ fn event(index: usize) -> CapturedEvent {
 }
 
 #[test]
+fn shutdown_seals_an_unused_slot_without_starting_a_thread() {
+    let slot = WriterSlot::new();
+    slot.shutdown().unwrap();
+    assert!(
+        slot.get_or_start(|| panic!("started after shutdown"))
+            .is_none()
+    );
+    assert!(slot.get().is_none());
+    slot.shutdown().unwrap();
+}
+
+#[test]
+fn shutdown_drains_a_writer_being_published_by_the_first_producer() {
+    let dir = TempDir::new().unwrap();
+    let cfg = test_config(
+        &dir,
+        8192,
+        Duration::from_secs(60),
+        4,
+        u64::MAX,
+        Duration::MAX,
+    );
+    let slot = WriterSlot::new();
+    let (entered, initializing) = mpsc::sync_channel(0);
+    let (ready, publish) = mpsc::sync_channel(0);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            slot.get_or_start(move || {
+                let writer = PacketWriter::with_config(move || Ok(Some(cfg.clone())));
+                assert!(writer.admit(event(0)));
+                entered.send(()).unwrap();
+                publish.recv().unwrap();
+                writer
+            })
+            .unwrap();
+        });
+        initializing.recv().unwrap();
+        assert!(slot.get().is_none());
+        scope.spawn(move || ready.send(()).unwrap());
+        slot.shutdown().unwrap();
+    });
+    let writer = slot.get().unwrap();
+    assert!(!writer.admit(event(1)));
+    assert_eq!(writer.health().records_written, 1);
+    assert_eq!(writer.health().dropped_events, 1);
+    assert_eq!(read_records(dir.path()).len(), 1);
+}
+
+#[test]
 fn stalled_owner_preserves_admission_health_and_order_through_drain() {
     let dir = TempDir::new().unwrap();
     let cfg = test_config(
