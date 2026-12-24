@@ -7,6 +7,42 @@ pub(super) const OFFER_FILES_MIN_INTERVAL_MS: u32 = 500;
 pub(super) const OFFER_FILES_NEGOTIATION_WAIT: Duration = Duration::from_secs(5);
 pub(super) const OFFER_FILES_LEGACY_MIN_INTERVAL: Duration = Duration::from_secs(60);
 
+/// Additional ceilings from matched status replies on this connection only.
+/// A missing or zero counter is not evidence that an earlier limit disappeared.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct LiveOfferLimits {
+    soft: u32,
+    hard: u32,
+}
+
+fn tighter_limit(known: u32, fresh: u32) -> u32 {
+    match (known, fresh) {
+        (0, limit) | (limit, 0) => limit,
+        _ => known.min(fresh),
+    }
+}
+
+impl LiveOfferLimits {
+    pub(super) fn observe(&mut self, soft: u32, hard: u32) {
+        self.soft = tighter_limit(self.soft, soft);
+        self.hard = tighter_limit(self.hard, hard);
+    }
+
+    pub(super) fn soft(self, advertised: u32) -> u32 {
+        tighter_limit(advertised, self.soft)
+    }
+
+    pub(super) fn hard(self, advertised: u32) -> u32 {
+        tighter_limit(advertised, self.hard)
+    }
+
+    pub(super) fn restrict(self, mut policy: OfferFilesPolicy) -> OfferFilesPolicy {
+        policy.soft_files = self.soft(policy.soft_files);
+        policy.hard_files = self.hard(policy.hard_files);
+        policy
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) struct OfferFilesPolicy {
     pub(super) batch_max: u32,

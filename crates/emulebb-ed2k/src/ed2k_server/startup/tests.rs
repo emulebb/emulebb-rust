@@ -750,8 +750,18 @@ async fn legacy_soft_budget_sends_200_then_150_and_resets_for_a_new_epoch() {
     assert_eq!(exhausted.entries_sent, 0);
     assert_eq!(exhausted.pending_entries, 650);
 
-    // The production reconnect path starts a fresh publication epoch after
-    // login acceptance. Previously rejected candidates become eligible again.
+    // An ID reassignment on this socket does not reset the budget.
+    session.begin_offer_files_publishing().await;
+    assert_eq!(session.offer_files_new_candidate_limit(), 0);
+
+    // Only a new TCP session has a fresh distinct-file budget.
+    let peer_task = tokio::spawn(async move { TcpStream::connect(addr).await.unwrap() });
+    let (stream, peer_addr) = listener.accept().await.unwrap();
+    let _new_peer = peer_task.await.unwrap();
+    let mut session = super::ServerSession::from_stream_for_test(stream, peer_addr);
+    session.configure_offer_files_capability(false);
+    session.login_accepted = true;
+    session.apply_legacy_server_offer_limits(Some(350), Some(5_000));
     session.begin_offer_files_publishing().await;
     assert!(session.offer_files_distinct_published_hashes.is_empty());
     assert_eq!(session.offer_files_new_candidate_limit(), 350);

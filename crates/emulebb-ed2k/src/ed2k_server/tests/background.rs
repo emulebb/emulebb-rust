@@ -1721,6 +1721,164 @@ async fn background_offer_files_v1_waits_for_server_ident_before_first_batch() {
 }
 
 #[tokio::test]
+async fn malformed_post_login_offer_snapshot_keeps_one_classic_session() {
+    let listener = TcpListener::bind((crate::test_bind_ip(), 0)).await.unwrap();
+    let server = background_test_server(listener.local_addr().unwrap());
+    let state = Arc::new(RwLock::new(Ed2kServerState::default()));
+    let context = background_test_context(Arc::clone(&state), Duration::from_secs(5));
+    context
+        .shared_catalog
+        .write()
+        .await
+        .push(background_offer_file());
+    let cancel = context.session_cancel.clone();
+    let (_handle, inbox) = new_ed2k_server_search_channel(1);
+    let task = tokio::spawn(async move {
+        run_test_server_session(&server, &context, &Arc::new(Mutex::new(inbox))).await
+    });
+    let (mut peer, _) = listener.accept().await.unwrap();
+    read_login_request(&mut peer).await;
+
+    // An otherwise valid advertisement before IDCHANGE is metadata only.
+    let valid = encode_packet(OP_SERVERIDENT, &offer_files_v1_server_ident(), false).unwrap();
+    let mut invalid = offer_files_v1_server_ident();
+    invalid[22..26].copy_from_slice(&6u32.to_le_bytes());
+    invalid.extend_from_slice(&[
+        TAG_SHORT_NAME_MASK | (super::TAGTYPE_STR1 + 3),
+        ST_SERVERNAME,
+    ]);
+    invalid.extend_from_slice(b"test");
+    invalid.push(0);
+    let frames = [
+        valid.clone(),
+        encode_packet(OP_IDCHANGE, &0x070200c0u32.to_le_bytes(), false).unwrap(),
+        encode_packet(OP_SERVERIDENT, &invalid, false).unwrap(),
+        valid,
+        encode_packet(OP_SERVERSTATUS, &[42, 0, 0, 0, 1, 0, 0, 0], false).unwrap(),
+    ]
+    .concat();
+    peer.write_all(&frames).await.unwrap();
+    let (opcode, payload) =
+        tokio::time::timeout(Duration::from_secs(3), read_client_frame(&mut peer))
+            .await
+            .expect("immediate classic fallback");
+    assert_eq!(opcode, OP_OFFERFILES);
+    assert_eq!(u32::from_le_bytes(payload[..4].try_into().unwrap()), 1);
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let snapshot = state.read().await;
+            if snapshot.server_users == Some(42) {
+                assert!(snapshot.connected);
+                assert_eq!(snapshot.server_name.as_deref(), Some("test"));
+                assert_eq!(snapshot.offer_files_mode.as_deref(), Some("legacy"));
+                assert!(
+                    snapshot
+                        .offer_files_fallback_reason
+                        .as_deref()
+                        .unwrap()
+                        .contains("trailing")
+                );
+                break;
+            }
+            drop(snapshot);
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("status after a repeated IDENT on the original connection");
+    cancel.cancel();
+    assert_eq!(
+        task.await.unwrap().unwrap(),
+        ServerSessionExit::ContinueOrder
+    );
+}
+
+#[tokio::test]
+async fn negotiated_offer_batch_obeys_only_correlated_live_limits() {
+    let (listener, status) = bind_status_poll_test_server().await;
+    let server = background_test_server(listener.local_addr().unwrap());
+    let state = Arc::new(RwLock::new(Ed2kServerState::default()));
+    let mut context = background_test_context(Arc::clone(&state), Duration::from_secs(5));
+    context.session.udp_status_interval = Duration::from_millis(100);
+    let shared = Arc::clone(&context.shared_catalog);
+    let cancel = context.session_cancel.clone();
+    let (handle, inbox) = new_ed2k_server_search_channel(1);
+    let task = tokio::spawn(async move {
+        run_test_server_session(&server, &context, &Arc::new(Mutex::new(inbox))).await
+    });
+    let (mut peer, _) = listener.accept().await.unwrap();
+    read_login_request(&mut peer).await;
+    peer.write_all(&encode_packet(OP_IDCHANGE, &0x070200c0u32.to_le_bytes(), false).unwrap())
+        .await
+        .unwrap();
+    peer.write_all(&encode_packet(OP_SERVERIDENT, &offer_files_v1_server_ident(), false).unwrap())
+        .await
+        .unwrap();
+
+    let mut request = [0; 32];
+    let (len, to) = tokio::time::timeout(Duration::from_secs(4), status.recv_from(&mut request))
+        .await
+        .expect("session status request")
+        .unwrap();
+    assert_eq!(len, 6);
+    let challenge = u32::from_le_bytes(request[2..6].try_into().unwrap());
+    let reply = |token, hard: u32| {
+        let mut frame = vec![OP_EDONKEYPROT, OP_GLOBSERVSTATRES];
+        let mut payload = server_status_payload(token, 42, 1, Some(0));
+        payload[16..20].copy_from_slice(&10u32.to_le_bytes());
+        payload[20..24].copy_from_slice(&hard.to_le_bytes());
+        frame.extend_from_slice(&payload);
+        frame
+    };
+    let other = tokio::net::UdpSocket::bind((crate::test_bind_ip(), 0))
+        .await
+        .unwrap();
+    other.send_to(&reply(challenge, 1), to).await.unwrap();
+    status.send_to(&reply(challenge ^ 1, 1), to).await.unwrap();
+    status.send_to(&reply(challenge, 4), to).await.unwrap();
+    status.send_to(&reply(challenge, 1), to).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let snapshot = state.read().await;
+            if snapshot.server_users == Some(42) && snapshot.offer_files_batch_max == Some(3) {
+                assert_eq!(snapshot.offer_files_mode.as_deref(), Some("negotiatedV1"));
+                break;
+            }
+            drop(snapshot);
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("matched UDP limits narrowed v1 on the same server");
+    {
+        let mut catalog = shared.write().await;
+        for i in 1..=10 {
+            let mut entry = background_offer_file();
+            entry.file_hash = format!("{i:032x}");
+            catalog.push(entry);
+        }
+    }
+    super::super::publish_shared_catalog_via_background_session(
+        &handle,
+        Duration::from_secs(5),
+        &cancel,
+    )
+    .await
+    .unwrap();
+    let (opcode, payload) =
+        tokio::time::timeout(Duration::from_secs(4), read_client_frame(&mut peer))
+            .await
+            .expect("restricted batch");
+    assert_eq!(opcode, OP_OFFERFILES);
+    assert_eq!(u32::from_le_bytes(payload[..4].try_into().unwrap()), 3);
+    cancel.cancel();
+    assert_eq!(
+        task.await.unwrap().unwrap(),
+        ServerSessionExit::ContinueOrder
+    );
+}
+
+#[tokio::test]
 async fn background_offer_files_v1_timeout_publishes_legacy_on_same_connection() {
     let listener = TcpListener::bind((crate::test_bind_ip(), 0)).await.unwrap();
     let endpoint = listener.local_addr().unwrap();

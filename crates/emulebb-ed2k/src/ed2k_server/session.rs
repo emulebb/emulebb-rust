@@ -29,7 +29,7 @@ use super::background::BackgroundCallbackRequests;
 #[cfg(feature = "packet-diagnostics")]
 use super::diagnostics::{Ed2kServerPacketCapture, Ed2kServerSendAttempt};
 use super::offer_policy::{
-    OFFER_FILES_LEGACY_MIN_INTERVAL, OFFER_FILES_NEGOTIATION_WAIT,
+    LiveOfferLimits, OFFER_FILES_LEGACY_MIN_INTERVAL, OFFER_FILES_NEGOTIATION_WAIT,
     OfferFilesCapabilityAdvertisement, OfferFilesPolicy,
 };
 use super::packet_handler::{
@@ -220,6 +220,7 @@ pub(super) struct ServerSession {
     /// for the connection, not an `OP_OFFERFILES` packet-size limit.
     pub(super) server_soft_files: u32,
     pub(super) server_hard_files: u32,
+    live_offer_limits: LiveOfferLimits,
     pub(super) server_list_requested: bool,
     pub(super) phase: ServerSessionPhase,
 }
@@ -558,6 +559,7 @@ impl ServerSession {
             server_flags: None,
             server_soft_files: 0,
             server_hard_files: 0,
+            live_offer_limits: LiveOfferLimits::default(),
             server_list_requested: false,
             phase: ServerSessionPhase::Connecting,
         })
@@ -605,6 +607,7 @@ impl ServerSession {
             server_flags: None,
             server_soft_files: 0,
             server_hard_files: 0,
+            live_offer_limits: LiveOfferLimits::default(),
             server_list_requested: false,
             phase: ServerSessionPhase::Connecting,
         }
@@ -665,39 +668,28 @@ impl ServerSession {
         self.offer_files_negotiation_deadline = None;
     }
 
-    fn reset_offer_files_publication_epoch(&mut self) {
+    pub(super) async fn begin_offer_files_publishing(&mut self) {
+        // An ID reassignment republishes the catalog on this TCP connection.
+        // Its distinct budget, wire clock and negotiation decision survive.
+        // A reconnect constructs a new ServerSession with fresh state.
         self.offer_files_suppression_start = None;
         self.offer_files_sent = false;
-        self.offer_files_sent_at = None;
         self.offer_files_catalog_fingerprint = None;
         self.offer_files_catalog_cursor = 0;
         self.offer_files_published_hashes.clear();
-        self.offer_files_distinct_published_hashes.clear();
         self.offer_files_ranked_catalog.clear();
         self.offer_files_refresh_catalog = true;
-        self.offer_files_negotiation_deadline = None;
-        self.offer_files_next_publish_at = None;
-        self.offer_files_publish_requested = false;
-        self.offer_files_last_batch_entries = 0;
-    }
-
-    pub(super) async fn begin_offer_files_publishing(&mut self) {
-        self.reset_offer_files_publication_epoch();
         self.offer_files_publish_requested = true;
-        if !self.offer_files_capability_enabled {
-            self.offer_files_next_publish_at = Some(Instant::now());
-            self.publish_offer_files_pacing_state().await;
-            return;
-        }
-        if let Some(advertisement) = self.offer_files_capability_snapshot.clone() {
-            self.lock_offer_files_capability(advertisement);
-            if self.offer_files_pacing_allows_publication() {
+        if self.offer_files_pacing_allows_publication() {
+            if self.trace_role == "background" {
+                self.schedule_offer_files_after_pacing_resolution();
+            } else {
+                // One-shot roles have no periodic pump.
                 self.offer_files_next_publish_at = Some(Instant::now());
             }
         } else {
-            self.offer_files_pacing = OfferFilesPacingMode::AwaitingCapability;
-            self.offer_files_negotiation_deadline =
-                Some(Instant::now() + OFFER_FILES_NEGOTIATION_WAIT);
+            self.offer_files_negotiation_deadline
+                .get_or_insert_with(|| Instant::now() + OFFER_FILES_NEGOTIATION_WAIT);
             // A client that requested v1 is bound by the server's advertised
             // limits. Wait briefly for the first OP_SERVERIDENT so a queued
             // welcome frame cannot lose a race with an immediate publication.
@@ -716,6 +708,10 @@ impl ServerSession {
                 self.endpoint
             );
             return;
+        }
+        // The timer and the socket can be ready in the same select poll.
+        if self.offer_files_negotiation_timeout_due() {
+            self.request_offer_files_negotiation_fallback().await;
         }
         self.offer_files_capability_snapshot = Some(advertisement.clone());
         if self.offer_files_capability_enabled
@@ -765,6 +761,11 @@ impl ServerSession {
         {
             self.request_offer_files_publish();
         }
+    }
+
+    pub(super) async fn observe_live_offer_limits(&mut self, soft: u32, hard: u32) {
+        self.live_offer_limits.observe(soft, hard);
+        self.publish_offer_files_pacing_state().await;
     }
 
     fn lock_offer_files_capability(&mut self, advertisement: OfferFilesCapabilityAdvertisement) {
@@ -916,13 +917,17 @@ impl ServerSession {
 
     pub(super) fn offer_files_batch_limit(&self) -> usize {
         match self.offer_files_pacing {
-            OfferFilesPacingMode::Negotiated(policy) => policy.packet_max(),
+            OfferFilesPacingMode::Negotiated(policy) => {
+                self.live_offer_limits.restrict(policy).packet_max()
+            }
             OfferFilesPacingMode::Legacy { .. } => {
                 // WHY: `ST_SOFTFILES` is a connection budget; using it as a
                 // per-packet cap lets the legacy pump exceed the advertised
                 // limit across successive packets. `ST_HARDFILES` is the
                 // independent exclusive boundary for every packet.
-                super::server_entry::server_offer_file_packet_limit(self.server_hard_files)
+                super::server_entry::server_offer_file_packet_limit(
+                    self.live_offer_limits.hard(self.server_hard_files),
+                )
             }
             OfferFilesPacingMode::AwaitingCapability => 0,
         }
@@ -930,12 +935,15 @@ impl ServerSession {
 
     pub(super) fn offer_files_new_candidate_limit(&self) -> usize {
         match self.offer_files_pacing {
-            OfferFilesPacingMode::Negotiated(policy) => {
-                policy.effective_batch_max(self.offer_files_distinct_published_hashes.len())
-            }
+            OfferFilesPacingMode::Negotiated(policy) => self
+                .live_offer_limits
+                .restrict(policy)
+                .effective_batch_max(self.offer_files_distinct_published_hashes.len()),
             OfferFilesPacingMode::Legacy { .. } => {
-                super::server_entry::server_offer_file_candidate_limit(self.server_soft_files)
-                    .saturating_sub(self.offer_files_distinct_published_hashes.len())
+                super::server_entry::server_offer_file_candidate_limit(
+                    self.live_offer_limits.soft(self.server_soft_files),
+                )
+                .saturating_sub(self.offer_files_distinct_published_hashes.len())
             }
             OfferFilesPacingMode::AwaitingCapability => 0,
         }
@@ -1014,7 +1022,7 @@ impl ServerSession {
             ),
             OfferFilesPacingMode::Negotiated(policy) => (
                 "negotiatedV1",
-                Some(policy.packet_max() as u32),
+                Some(self.offer_files_batch_limit() as u32),
                 Some(policy.min_interval_ms),
                 None,
             ),
@@ -1024,10 +1032,13 @@ impl ServerSession {
         state.offer_files_batch_max = batch_max;
         state.offer_files_min_interval_ms = min_interval_ms;
         state.offer_files_fallback_reason = fallback_reason;
-        if let OfferFilesPacingMode::Negotiated(policy) = &self.offer_files_pacing {
-            state.server_soft_files = Some(policy.soft_files);
-            state.server_hard_files = Some(policy.hard_files);
-        }
+        let (soft, hard) = match self.offer_files_pacing {
+            OfferFilesPacingMode::Negotiated(policy) => (policy.soft_files, policy.hard_files),
+            OfferFilesPacingMode::Legacy { .. } => (self.server_soft_files, self.server_hard_files),
+            OfferFilesPacingMode::AwaitingCapability => return,
+        };
+        state.server_soft_files = Some(self.live_offer_limits.soft(soft));
+        state.server_hard_files = Some(self.live_offer_limits.hard(hard));
     }
 
     pub(super) async fn publish_offer_files_progress(
@@ -2034,8 +2045,8 @@ mod tests {
         assert_eq!(session.offer_files_new_candidate_limit(), 350);
 
         set_distinct_offer_count(&mut session, 350);
-        session.reset_offer_files_publication_epoch();
-        assert_eq!(session.offer_files_new_candidate_limit(), 350);
+        session.begin_offer_files_publishing().await;
+        assert_eq!(session.offer_files_new_candidate_limit(), 0);
     }
 
     #[tokio::test]
@@ -2136,6 +2147,86 @@ mod tests {
             OfferFilesPacingMode::Legacy { .. }
         ));
         assert!(session.offer_files_publish_due());
+    }
+
+    #[tokio::test]
+    async fn late_identity_and_reassignment_cannot_reopen_the_negotiation_window() {
+        let (mut session, _peer) = connected_test_session_with_peer().await;
+        session.trace_role = "background";
+        session.login_accepted = true;
+        session.begin_offer_files_publishing().await;
+        let deadline = session.offer_files_negotiation_deadline.unwrap();
+        session.begin_offer_files_publishing().await;
+        assert_eq!(session.offer_files_negotiation_deadline, Some(deadline));
+
+        // Simulate both branches of the session select being ready together.
+        session.offer_files_negotiation_deadline = Some(Instant::now());
+        let policy = OfferFilesPolicy::validate(1, 200, 500, 1_000, 201).unwrap();
+        session
+            .observe_offer_files_capability(OfferFilesCapabilityAdvertisement::Supported(policy))
+            .await;
+        assert!(matches!(
+            session.offer_files_pacing,
+            OfferFilesPacingMode::Legacy { .. }
+        ));
+        let sent = Instant::now();
+        session.offer_files_sent_at = Some(sent);
+        session.begin_offer_files_publishing().await;
+        assert!(matches!(
+            session.offer_files_pacing,
+            OfferFilesPacingMode::Legacy { .. }
+        ));
+        assert_eq!(
+            session.offer_files_wakeup_at(),
+            Some(sent + OFFER_FILES_LEGACY_MIN_INTERVAL)
+        );
+        assert!(!session.offer_files_publish_due());
+    }
+
+    #[tokio::test]
+    async fn only_tighter_live_limits_affect_the_offer_snapshot_for_this_connection() {
+        let (mut session, _peer) = connected_test_session_with_peer().await;
+        session.login_accepted = true;
+        session.server_soft_files = 2;
+        session.server_hard_files = 3;
+        session.begin_offer_files_publishing().await;
+        let policy = OfferFilesPolicy::validate(1, 200, 500, 1_000, 201).unwrap();
+        session
+            .observe_offer_files_capability(OfferFilesCapabilityAdvertisement::Supported(policy))
+            .await;
+        // The cached row does not override the new login snapshot.
+        assert_eq!(session.offer_files_batch_limit(), 200);
+        set_distinct_offer_count(&mut session, 200);
+        session.observe_live_offer_limits(350, 101).await;
+        assert_eq!(session.offer_files_batch_limit(), 100);
+        assert_eq!(session.offer_files_new_candidate_limit(), 100);
+        session.observe_live_offer_limits(150, 0).await;
+        session.observe_live_offer_limits(0, 0).await;
+        session.observe_live_offer_limits(2_000, 901).await;
+        session.begin_offer_files_publishing().await;
+        assert_eq!(session.offer_files_batch_limit(), 100);
+        assert_eq!(session.offer_files_new_candidate_limit(), 0);
+        assert!(
+            matches!(session.offer_files_pacing, OfferFilesPacingMode::Negotiated(p) if p == policy)
+        );
+        assert_eq!(
+            session.offer_files_capability_snapshot,
+            Some(OfferFilesCapabilityAdvertisement::Supported(policy))
+        );
+        let state = session.state.read().await;
+        assert_eq!(state.offer_files_batch_max, Some(100));
+        assert_eq!(state.server_soft_files, Some(150));
+        assert_eq!(state.server_hard_files, Some(101));
+        drop(state);
+
+        let (mut fresh, _other_peer) = connected_test_session_with_peer().await;
+        fresh.login_accepted = true;
+        fresh.begin_offer_files_publishing().await;
+        fresh
+            .observe_offer_files_capability(OfferFilesCapabilityAdvertisement::Supported(policy))
+            .await;
+        assert_eq!(fresh.offer_files_batch_limit(), 200);
+        assert_eq!(fresh.offer_files_new_candidate_limit(), 200);
     }
 
     #[tokio::test]

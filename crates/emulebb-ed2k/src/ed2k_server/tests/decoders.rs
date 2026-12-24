@@ -76,6 +76,51 @@ fn server_ident_parser_accepts_complete_offer_files_v1_policy() {
 }
 
 #[test]
+fn server_ident_requires_complete_consumption_but_preserves_ordinary_metadata() {
+    let mut payload = vec![0u8; 22];
+    payload.extend_from_slice(&7_u32.to_le_bytes());
+    payload.extend_from_slice(&[
+        TAG_SHORT_NAME_MASK | (super::TAGTYPE_STR1 + 3),
+        ST_SERVERNAME,
+    ]);
+    payload.extend_from_slice(b"test");
+    push_exact_named_u32_tag(&mut payload, "offerfiles_v", 1);
+    push_exact_named_u32_tag(&mut payload, "offerfiles_batch_max", 200);
+    push_exact_named_u32_tag(&mut payload, "offerfiles_min_interval_ms", 500);
+    push_exact_numeric_u32_tag(&mut payload, ST_SOFTFILES, 1_000);
+    push_exact_numeric_u32_tag(&mut payload, ST_HARDFILES, 201);
+    push_exact_named_u32_tag(&mut payload, "extra", 1);
+    assert!(matches!(
+        decode_server_ident_snapshot(&payload).offer_files_capability,
+        OfferFilesCapabilityAdvertisement::Supported(_)
+    ));
+    payload.push(0);
+    for count in [7_u32, 8] {
+        payload[22..26].copy_from_slice(&count.to_le_bytes());
+        let ident = decode_server_ident_snapshot(&payload);
+        assert_eq!(ident.name.as_deref(), Some("test"));
+        assert!(matches!(
+            ident.offer_files_capability,
+            OfferFilesCapabilityAdvertisement::Invalid(_)
+        ));
+        assert_eq!((ident.soft_files, ident.hard_files), (None, None));
+    }
+}
+
+#[test]
+fn duplicate_server_ident_tag_flood_keeps_one_diagnostic() {
+    let mut payload = vec![0u8; 22];
+    payload.extend_from_slice(&1_024_u32.to_le_bytes());
+    for _ in 0..1_024 {
+        push_exact_named_u32_tag(&mut payload, "offerfiles_v", 1);
+    }
+    assert_eq!(
+        decode_server_ident_snapshot(&payload).offer_files_capability,
+        OfferFilesCapabilityAdvertisement::Invalid("duplicate offerfiles_v".to_string())
+    );
+}
+
+#[test]
 fn server_ident_parser_rejects_partial_or_compact_integer_capability() {
     let mut partial = vec![0u8; 22];
     partial.extend_from_slice(&1u32.to_le_bytes());

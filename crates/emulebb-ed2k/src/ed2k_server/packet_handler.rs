@@ -290,10 +290,11 @@ pub(super) async fn handle_server_packet(
             }
         }
         OP_SERVERIDENT => {
+            let post_login = session.login_accepted;
             apply_server_ident(
                 session,
                 &packet.payload,
-                true,
+                post_login,
                 context.server_list_events.as_ref(),
             )
             .await;
@@ -665,14 +666,14 @@ pub(super) struct DecodedServerIdent {
 }
 
 pub(super) fn decode_server_ident_snapshot(payload: &[u8]) -> DecodedServerIdent {
-    decode_server_ident_details(payload).unwrap_or_else(|error| DecodedServerIdent {
+    decode_server_ident_details(payload).unwrap_or_else(|_| DecodedServerIdent {
         name: None,
         description: None,
         soft_files: None,
         hard_files: None,
-        offer_files_capability: OfferFilesCapabilityAdvertisement::Invalid(format!(
-            "malformed OP_SERVERIDENT: {error:#}"
-        )),
+        offer_files_capability: OfferFilesCapabilityAdvertisement::Invalid(
+            "malformed OP_SERVERIDENT".to_string(),
+        ),
     })
 }
 
@@ -690,44 +691,56 @@ fn set_capability_value(
     slot: &mut Option<u32>,
     tag: &DecodedTag,
     label: &str,
-    errors: &mut Vec<String>,
+    error: &mut Option<String>,
 ) {
-    if slot.is_some() {
-        errors.push(format!("duplicate {label}"));
+    // Keep one fixed-size diagnostic per group, even for a long run of duplicate tags.
+    if error.is_some() {
         return;
     }
-    match exact_u32_tag(tag) {
-        Some(value) => *slot = Some(value),
-        None => errors.push(format!("{label} is not TAGTYPE_UINT32")),
+    if slot.is_some() {
+        *error = Some(format!("duplicate {label}"));
+    } else if let Some(value) = exact_u32_tag(tag) {
+        *slot = Some(value);
+    } else {
+        *error = Some(format!("{label} is not TAGTYPE_UINT32"));
     }
 }
 
 pub(super) fn decode_server_ident_details(payload: &[u8]) -> Result<DecodedServerIdent> {
     if payload.len() < 26 {
-        return Ok(DecodedServerIdent {
-            name: None,
-            description: None,
-            soft_files: None,
-            hard_files: None,
-            offer_files_capability: OfferFilesCapabilityAdvertisement::Absent,
-        });
+        bail!("truncated OP_SERVERIDENT header");
     }
     let tag_count = u32::from_le_bytes(payload[22..26].try_into().unwrap());
     let mut cursor = &payload[26..];
     let mut name = None;
     let mut description = None;
     let mut capability_seen = false;
-    let mut capability_errors = Vec::new();
+    let mut capability_error = None;
     let mut version = None;
     let mut batch_max = None;
     let mut min_interval_ms = None;
     let mut soft_files = None;
     let mut hard_files = None;
-    let mut limit_errors = Vec::new();
+    let mut limit_error = None;
     for _ in 0..tag_count {
         // WHY: servers can send UTF-8 identity tags before advertising Unicode.
         // Match server.met and tagged UDP, with the same fallback for legacy bytes.
-        let (tag, rest) = decode_tag_details(cursor, Ed2kStringEncoding::Utf8)?;
+        let (tag, rest) = match decode_tag_details(cursor, Ed2kStringEncoding::Utf8) {
+            Ok(value) => value,
+            Err(error) if name.is_none() && description.is_none() => return Err(error),
+            Err(_) => {
+                // An ordinary identity tag remains useful. Never install partial limits.
+                return Ok(DecodedServerIdent {
+                    name,
+                    description,
+                    soft_files: None,
+                    hard_files: None,
+                    offer_files_capability: OfferFilesCapabilityAdvertisement::Invalid(
+                        "malformed OP_SERVERIDENT tag".to_string(),
+                    ),
+                });
+            }
+        };
         cursor = rest;
         match &tag.name {
             DecodedTagName::Numeric(ST_SERVERNAME) => {
@@ -741,14 +754,14 @@ pub(super) fn decode_server_ident_details(payload: &[u8]) -> Result<DecodedServe
                 }
             }
             DecodedTagName::Numeric(ST_SOFTFILES) => {
-                set_capability_value(&mut soft_files, &tag, "ST_SOFTFILES", &mut limit_errors)
+                set_capability_value(&mut soft_files, &tag, "ST_SOFTFILES", &mut limit_error)
             }
             DecodedTagName::Numeric(ST_HARDFILES) => {
-                set_capability_value(&mut hard_files, &tag, "ST_HARDFILES", &mut limit_errors)
+                set_capability_value(&mut hard_files, &tag, "ST_HARDFILES", &mut limit_error)
             }
             DecodedTagName::Text(tag_name) if tag_name == "offerfiles_v" => {
                 capability_seen = true;
-                set_capability_value(&mut version, &tag, "offerfiles_v", &mut capability_errors);
+                set_capability_value(&mut version, &tag, "offerfiles_v", &mut capability_error);
             }
             DecodedTagName::Text(tag_name) if tag_name == "offerfiles_batch_max" => {
                 capability_seen = true;
@@ -756,7 +769,7 @@ pub(super) fn decode_server_ident_details(payload: &[u8]) -> Result<DecodedServe
                     &mut batch_max,
                     &tag,
                     "offerfiles_batch_max",
-                    &mut capability_errors,
+                    &mut capability_error,
                 );
             }
             DecodedTagName::Text(tag_name) if tag_name == "offerfiles_min_interval_ms" => {
@@ -765,18 +778,19 @@ pub(super) fn decode_server_ident_details(payload: &[u8]) -> Result<DecodedServe
                     &mut min_interval_ms,
                     &tag,
                     "offerfiles_min_interval_ms",
-                    &mut capability_errors,
+                    &mut capability_error,
                 );
             }
             _ => {}
         }
     }
-    let valid_limits = limit_errors.is_empty();
-    capability_errors.extend(limit_errors);
-    let offer_files_capability = if !capability_seen {
+    let valid_limits = limit_error.is_none() && cursor.is_empty();
+    let offer_files_capability = if !cursor.is_empty() {
+        OfferFilesCapabilityAdvertisement::Invalid("trailing OP_SERVERIDENT data".to_string())
+    } else if !capability_seen {
         OfferFilesCapabilityAdvertisement::Absent
-    } else if !capability_errors.is_empty() {
-        OfferFilesCapabilityAdvertisement::Invalid(capability_errors.join("; "))
+    } else if let Some(error) = capability_error.or(limit_error) {
+        OfferFilesCapabilityAdvertisement::Invalid(error)
     } else {
         match (version, batch_max, min_interval_ms, soft_files, hard_files) {
             (Some(version), Some(batch_max), Some(min_interval_ms), Some(soft), Some(hard)) => {

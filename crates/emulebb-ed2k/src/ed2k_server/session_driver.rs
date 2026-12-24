@@ -42,6 +42,7 @@ const PENDING_LOGIN_SHUTDOWN_POLL_INTERVAL: std::time::Duration =
 
 #[derive(Clone, Copy)]
 struct ServerStatusProbe {
+    endpoint: std::net::SocketAddr,
     challenge: u32,
     sent_at: TokioInstant,
     public_ip: Option<Ipv4Addr>,
@@ -1114,6 +1115,15 @@ pub(super) async fn run_one_server_session(
                         if context.public_ip.get() != udp_public_ip {
                             continue;
                         }
+                        // A server IP may host several instances. Only this connection's
+                        // outstanding status endpoint can update its offer limits.
+                        if packet.opcode == super::OP_GLOBSERVSTATRES && !status_probe.is_some_and(|probe| {
+                            probe.endpoint == packet.evidence.peer()
+                                && probe.sent_at.elapsed() < SERVER_UDP_STATUS_TICK
+                                && probe.fallback_at.is_none_or(|at| TokioInstant::now() < at)
+                        }) {
+                            continue;
+                        }
                         let mut challenge = status_probe.map(|probe| probe.challenge);
                         let status_ping_ms = status_probe.map_or(0, |probe| {
                             u32::try_from(probe.sent_at.elapsed().as_millis()).unwrap_or(u32::MAX)
@@ -1130,8 +1140,11 @@ pub(super) async fn run_one_server_session(
                             status_ping_ms,
                             context.server_list_events.as_ref(),
                         ).await?;
-                        if challenge.is_none() {
-                            status_probe = None;
+                        // Only a decoded status with the correct challenge consumes it.
+                        if challenge.is_none() && status_probe.take().is_some() {
+                            session.observe_live_offer_limits(
+                                live_server.entry.soft_files, live_server.entry.hard_files,
+                            ).await;
                         }
                     }
                     Ok(None) => {}
@@ -1165,6 +1178,7 @@ pub(super) async fn run_one_server_session(
                 match send_server_udp_status_request(socket, &plaintext_server).await {
                     Ok(challenge) => {
                         status_probe = Some(ServerStatusProbe {
+                            endpoint: server_udp_endpoint(&plaintext_server),
                             challenge,
                             sent_at: TokioInstant::now(),
                             public_ip: udp_public_ip,
@@ -1210,6 +1224,11 @@ pub(super) async fn run_one_server_session(
                         Ok(challenge) => {
                             let sent_at = TokioInstant::now();
                             status_probe = Some(ServerStatusProbe {
+                                endpoint: if crypt_discovery {
+                                    super::udp::server_udp_crypt_ping_endpoint(&live_server)
+                                } else {
+                                    server_udp_endpoint(&live_server)
+                                },
                                 challenge,
                                 sent_at,
                                 public_ip: udp_public_ip,
