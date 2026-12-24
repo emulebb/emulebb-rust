@@ -487,59 +487,78 @@ fn port_change_routes_all_three_reply_variants_to_the_original_source() {
 
 #[test]
 fn exact_endpoint_outranks_port_fallback_even_when_only_the_other_peer_is_pending() {
-    use super::super::codec::OP_QUEUEFULL;
+    use super::super::codec::{OP_FILENOTFOUND, OP_QUEUEFULL, OP_REASKACK};
     use crate::ed2k_wire::OP_EMULEPROT;
 
     let now = Instant::now();
-    let (mut svc, _reachability) = service();
-    let (_store, _first_job) = register(&mut svc, now);
-    let (_store, second_job) = admitted_job();
     let second = (peer_v4().0, 5701);
     let second_hash = Ed2kHash([0xBC; 16]);
-    svc.register_source(
-        second_hash,
-        ReaskSource::new(second_job, second, second_hash, 4, now),
-    );
-    assert!(svc.mark_reask_sent(peer_v4(), None, now));
-    let queue_full = [OP_EMULEPROT, OP_QUEUEFULL];
     let changed = SocketAddr::from((peer_v4().0, 5702));
-    assert_eq!(
-        svc.handle_inbound(&queue_full, changed, now),
-        ReaskInboundOutcome::Ignored(ReaskIgnoredReason::AmbiguousSourceIp)
-    );
-    assert_eq!(
-        svc.handle_inbound(&queue_full, SocketAddr::from(second), now),
-        ReaskInboundOutcome::Ignored(ReaskIgnoredReason::UnsolicitedReply)
-    );
-    assert!(
-        svc.per_file[&file_hash()]
-            .pending_reask(peer_v4().0, peer_v4().1)
-            .is_some()
-    );
-    assert!(
-        !svc.per_file[&file_hash()]
-            .get(peer_v4().0, peer_v4().1)
-            .unwrap()
-            .remote_queue_full
-    );
-    assert!(
-        !svc.per_file[&second_hash]
-            .get(second.0, second.1)
-            .unwrap()
-            .remote_queue_full
-    );
+    let unrelated = (Ipv4Addr::new(198, 51, 100, 9), 5702);
+    let unrelated_hash = Ed2kHash([0xBD; 16]);
+    let (_store, second_job) = admitted_job();
+    let (_other_store, unrelated_job) = admitted_job();
+    // Both peers use v4. A zero part count precedes the rank in an ACK.
+    for (packet, expected) in [
+        (
+            &[OP_EMULEPROT, OP_REASKACK, 0, 0, 29, 0][..],
+            ReaskAction::UpdatedRank(29),
+        ),
+        (&[OP_EMULEPROT, OP_QUEUEFULL][..], ReaskAction::QueueFull),
+        (
+            &[OP_EMULEPROT, OP_FILENOTFOUND][..],
+            ReaskAction::DropSource,
+        ),
+    ] {
+        let (mut svc, _reachability) = service();
+        let (_first_store, first_job) = register(&mut svc, now);
+        svc.register_source(
+            second_hash,
+            ReaskSource::new(second_job, second, second_hash, 4, now),
+        );
+        svc.register_source(
+            unrelated_hash,
+            ReaskSource::new(unrelated_job, unrelated, unrelated_hash, 4, now),
+        );
+        assert!(svc.mark_reask_sent(peer_v4(), None, now));
+        assert!(svc.mark_reask_sent(unrelated, None, now));
 
-    assert!(svc.mark_reask_sent(second, None, now));
-    assert!(matches!(
-        svc.handle_inbound(&queue_full, peer_addr(), now),
-        ReaskInboundOutcome::RoutedReply { endpoint, action: ReaskAction::QueueFull, .. }
-            if endpoint == peer_v4()
-    ));
-    assert!(
-        svc.per_file[&second_hash]
-            .pending_reask(second.0, second.1)
-            .is_some()
-    );
+        let unchanged = |svc: &ReaskService, endpoint, pending| {
+            let source = svc.source(endpoint).expect("registered source");
+            let set = &svc.per_file[&source.file_hash];
+            assert_eq!(set.pending_reask(endpoint.0, endpoint.1).is_some(), pending);
+            assert!(!source.remote_queue_full);
+            assert!(source.last_rank.is_none());
+        };
+        // Stock chooses among all registered peers before testing whether a
+        // request is pending. Even the sole pending peer cannot claim this.
+        assert_eq!(
+            svc.handle_inbound(packet, changed, now),
+            ReaskInboundOutcome::Ignored(ReaskIgnoredReason::AmbiguousSourceIp)
+        );
+        assert_eq!(
+            svc.handle_inbound(packet, SocketAddr::from(second), now),
+            ReaskInboundOutcome::Ignored(ReaskIgnoredReason::UnsolicitedReply)
+        );
+        unchanged(&svc, peer_v4(), true);
+        unchanged(&svc, second, false);
+        unchanged(&svc, unrelated, true);
+        assert!(svc.mark_reask_sent(second, None, now));
+        assert_eq!(
+            svc.handle_inbound(packet, changed, now),
+            ReaskInboundOutcome::Ignored(ReaskIgnoredReason::AmbiguousSourceIp)
+        );
+        unchanged(&svc, peer_v4(), true);
+        unchanged(&svc, second, true);
+        assert!(matches!(
+            svc.handle_inbound(packet, peer_addr(), now),
+            ReaskInboundOutcome::RoutedReply { job_token, endpoint, lease_endpoint, action, .. }
+                if endpoint == peer_v4() && lease_endpoint == peer_lease_v4()
+                    && job_token == first_job && action == expected
+        ));
+        unchanged(&svc, second, true);
+        unchanged(&svc, unrelated, true);
+    }
 }
 
 #[test]
