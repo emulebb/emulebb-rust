@@ -638,11 +638,10 @@ mod tests {
     #[tokio::test]
     async fn legacy_udp_source_walk_advances_and_reports_sends_before_cancellation() {
         use super::super::{OP_EDONKEYPROT, OP_GLOBGETSOURCES};
-        use tokio::net::UdpSocket;
 
         let ip = crate::test_bind_ip();
-        let server = UdpSocket::bind((ip, 0)).await.unwrap();
-        let base = SocketAddr::from((ip, server.local_addr().unwrap().port() - 4));
+        let (listener, server) = super::super::tests::bind_status_poll_test_server().await;
+        let base = listener.local_addr().unwrap();
         let config = Ed2kRuntimeConfig {
             server_endpoints: vec![base.to_string()],
             ..Ed2kRuntimeConfig::default()
@@ -702,14 +701,15 @@ mod tests {
             SERVER_UDP_FLAG_EXT_GETSOURCES2,
         };
         use crate::config::Ed2kServerEntry;
-        use tokio::net::UdpSocket;
 
         let ip = crate::test_bind_ip();
-        let server = UdpSocket::bind((ip, 0)).await.unwrap();
+        // Keep the TCP base reserved for this entire walk. An unrelated
+        // listener on that port sends its status polls to our UDP port.
+        let (listener, server) = super::super::tests::bind_status_poll_test_server().await;
         let config = Ed2kRuntimeConfig {
             server_entries: vec![Ed2kServerEntry {
                 host: ip.to_string(),
-                port: server.local_addr().unwrap().port() - 4,
+                port: listener.local_addr().unwrap().port(),
                 udp_flags: SERVER_UDP_FLAG_EXT_GETSOURCES
                     | SERVER_UDP_FLAG_EXT_GETSOURCES2
                     | SERVER_UDP_FLAG_LARGEFILES,
@@ -746,14 +746,15 @@ mod tests {
         );
         let receive = async {
             let mut packet = [0; 600];
-            let (first, _) = server.recv_from(&mut packet).await.unwrap();
+            let (first, sender) = server.recv_from(&mut packet).await.unwrap();
             assert_eq!(&packet[..2], &[OP_EDONKEYPROT, OP_GLOBGETSOURCES2]);
             assert_eq!(first, 2 + 26 * 20 + 8);
             assert_eq!(&packet[18..22], &[0; 4]);
             assert_eq!(&packet[22..30], &targets[0].file_size.to_le_bytes());
             assert_eq!(&packet[first - 20..first - 4], &targets[25].file_hash.0);
 
-            let (second, _) = server.recv_from(&mut packet).await.unwrap();
+            let (second, next_sender) = server.recv_from(&mut packet).await.unwrap();
+            assert_eq!(next_sender, sender);
             assert_eq!(&packet[..2], &[OP_EDONKEYPROT, OP_GLOBGETSOURCES2]);
             assert_eq!(second, 2 + 9 * 20);
             assert_eq!(&packet[2..18], &targets[26].file_hash.0);
@@ -784,14 +785,13 @@ mod tests {
             SERVER_UDP_FLAG_EXT_GETSOURCES2,
         };
         use crate::config::Ed2kServerEntry;
-        use tokio::net::UdpSocket;
 
         let ip = crate::test_bind_ip();
-        let server = UdpSocket::bind((ip, 0)).await.unwrap();
+        let (listener, server) = super::super::tests::bind_status_poll_test_server().await;
         let config = Ed2kRuntimeConfig {
             server_entries: vec![Ed2kServerEntry {
                 host: ip.to_string(),
-                port: server.local_addr().unwrap().port() - 4,
+                port: listener.local_addr().unwrap().port(),
                 udp_flags: SERVER_UDP_FLAG_EXT_GETSOURCES
                     | SERVER_UDP_FLAG_EXT_GETSOURCES2
                     | SERVER_UDP_FLAG_LARGEFILES,
@@ -874,8 +874,8 @@ mod tests {
 
         let ip = crate::test_bind_ip();
         let client = UdpSocket::bind((ip, 0)).await.unwrap();
-        let legacy = UdpSocket::bind((ip, 0)).await.unwrap();
-        let capable = UdpSocket::bind((ip, 0)).await.unwrap();
+        let (legacy_listener, legacy) = super::super::tests::bind_status_poll_test_server().await;
+        let (capable_listener, capable) = super::super::tests::bind_status_poll_test_server().await;
         let small = Ed2kHash([0x11; 16]);
         let large = Ed2kHash([0x22; 16]);
         let omitted_by_legacy_limit = Ed2kHash([0x33; 16]);
@@ -895,8 +895,9 @@ mod tests {
         ];
         let mut servers = Vec::new();
         let mut sent_requests = HashMap::new();
-        for (socket, flags, opcode, sent, replies) in [
+        for (listener, socket, flags, opcode, sent, replies) in [
             (
+                &legacy_listener,
                 &legacy,
                 0,
                 OP_GLOBGETSOURCES,
@@ -904,6 +905,7 @@ mod tests {
                 vec![small, large, omitted_by_legacy_limit],
             ),
             (
+                &capable_listener,
                 &capable,
                 SERVER_UDP_FLAG_LARGEFILES
                     | SERVER_UDP_FLAG_EXT_GETSOURCES
@@ -914,9 +916,7 @@ mod tests {
             ),
         ] {
             let config = Ed2kRuntimeConfig {
-                server_endpoints: vec![
-                    SocketAddr::from((ip, socket.local_addr().unwrap().port() - 4)).to_string(),
-                ],
+                server_endpoints: vec![listener.local_addr().unwrap().to_string()],
                 ..Ed2kRuntimeConfig::default()
             };
             let mut server = resolve_server_entry(
