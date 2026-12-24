@@ -51,6 +51,7 @@ mod rest_listener;
 mod shutdown;
 pub mod support_diagnostics;
 mod vpn_guard_monitor;
+pub use vpn_guard_monitor::HostedRouteChanges;
 
 #[cfg(feature = "persistence-qualification")]
 #[doc(hidden)]
@@ -756,10 +757,25 @@ pub async fn run_hosted(
     shutdown: ShutdownSignal,
     ready: oneshot::Sender<HostedReady>,
 ) -> Result<()> {
+    run_hosted_with_routes(profile, shutdown, ready, HostedRouteChanges::default()).await
+}
+
+/// Run with a host route signal available before the first interface scan.
+/// Supply one signal per worker and retain it across failed startup attempts.
+pub async fn run_hosted_with_routes(
+    profile: DaemonProfile,
+    shutdown: ShutdownSignal,
+    ready: oneshot::Sender<HostedReady>,
+    routes: HostedRouteChanges,
+) -> Result<()> {
     let inventory = profile.p2p_interface_inventory();
     run_inner(
         profile,
-        Some(HostedLifecycle { shutdown, ready }),
+        Some(HostedLifecycle {
+            shutdown,
+            ready,
+            routes,
+        }),
         std::future::pending(),
         inventory,
         vpn_guard_monitor::BINDING_INTERVAL,
@@ -772,6 +788,7 @@ pub async fn run_hosted(
 pub struct HostedReady {
     pub address: SocketAddr,
     core: std::sync::Weak<EmulebbCore>,
+    routes: HostedRouteChanges,
 }
 
 impl HostedReady {
@@ -779,9 +796,7 @@ impl HostedReady {
     /// gateway change that can reuse the same interface and local address.
     /// Only the monitor may admit a new binding after checking the OS route.
     pub fn invalidate_p2p_route(&self) {
-        if let Some(core) = self.core.upgrade() {
-            core.publish_p2p_binding(None, None, false);
-        }
+        self.routes.invalidate(Some(&self.core));
     }
 
     pub fn observed_public_ipv4(&self) -> Option<std::net::Ipv4Addr> {
@@ -792,6 +807,7 @@ impl HostedReady {
 struct HostedLifecycle {
     shutdown: ShutdownSignal,
     ready: oneshot::Sender<HostedReady>,
+    routes: HostedRouteChanges,
 }
 
 async fn run_inner(
@@ -835,6 +851,8 @@ async fn run_inner(
     }
     let index = FileIndex::from_metadata_store(profile.open_metadata_store()?);
     let metadata_store = index.metadata_store();
+    let routes = host.as_ref().map(|host| &host.routes);
+    let revision = routes.map_or(0, HostedRouteChanges::revision);
     // An unavailable interface inventory is a transient lack of an admitted
     // route. Keep configuration validation and REST readiness independent.
     let initial = inventory().unwrap_or_else(|error| {
@@ -847,15 +865,9 @@ async fn run_inner(
     let selection = ed2k_network_configured
         .then(|| profile.p2p_bind_selection())
         .transpose()?;
-    let vpn_guard_monitor = match (ed2k_network.as_ref(), selection) {
-        (Some(network), Some(selection)) => Some(vpn_guard_monitor::monitor_config(
-            network,
-            selection,
-            profile.nat.bind_ip.clone(),
-            &initial,
-        )),
-        _ => None,
-    };
+    let initial_binding = ed2k_network.as_ref().map(|network| {
+        emulebb_ed2k::networking::EgressBinding::new(network.bind_ip, network.egress_route.clone())
+    });
     let incoming_dir = profile.incoming_dir();
     fs::create_dir_all(&incoming_dir)
         .with_context(|| format!("failed to create incoming dir {}", incoming_dir.display()))?;
@@ -864,6 +876,17 @@ async fn run_inner(
             .with_profile_dir(profile.profile_io_dir().to_path_buf())
             .with_incoming_dir(incoming_dir),
     );
+    let current = routes.is_none_or(|changes| changes.attach(&core, revision));
+    let vpn_guard_monitor = selection.map(|selection| {
+        vpn_guard_monitor::monitor_config(
+            selection,
+            profile.p2p_bind_interface.clone(),
+            profile.nat.bind_ip.clone(),
+            initial_binding.as_ref().filter(|_| current),
+            &initial,
+            routes.cloned(),
+        )
+    });
     let initial_generation = core.initial_p2p_generation();
     let mut stopped = None;
     let run_result: Result<()> =
@@ -909,6 +932,7 @@ async fn run_inner(
                     .send(HostedReady {
                         address: bound_addr,
                         core: Arc::downgrade(&core),
+                        routes: host.routes,
                     })
                     .is_err()
                 {

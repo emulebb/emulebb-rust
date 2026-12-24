@@ -1217,6 +1217,7 @@ async fn check_hosted_selected_binding_recovery(mode: emulebb_settings::product:
         Some(HostedLifecycle {
             shutdown: stop.subscribe(),
             ready,
+            routes: HostedRouteChanges::default(),
         }),
         std::future::pending(),
         inventory,
@@ -1286,6 +1287,179 @@ async fn check_hosted_selected_binding_recovery(mode: emulebb_settings::product:
 
 #[cfg(not(target_os = "android"))]
 #[tokio::test]
+async fn hosted_route_replacement_during_core_startup_cannot_pin_the_old_adapter() {
+    use std::sync::atomic::Ordering;
+    let root = tempfile::tempdir().unwrap();
+    let mut profile =
+        profile_with_ed2k_network(root.path().to_path_buf(), Some(Ipv4Addr::LOCALHOST));
+    profile.nat.enabled = false;
+    profile.rest.bind_addr = Some(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)));
+    profile.rest.api_key = "fixture-hosted-api-key-long-enough".into();
+    let initial = AtomicBool::new(true);
+    let available = Arc::new(AtomicBool::new(false));
+    let inventory = {
+        let available = Arc::clone(&available);
+        move || {
+            let interfaces = if initial.swap(false, Ordering::AcqRel) {
+                vec![iface("obsolete", "127.0.0.1")]
+            } else if available.load(Ordering::Acquire) {
+                vec![iface("current", "127.0.0.1")]
+            } else {
+                vec![]
+            };
+            Ok(RouteInventory {
+                interfaces,
+                ..Default::default()
+            })
+        }
+    };
+    let stop = ShutdownRequest::default();
+    let (ready, received) = oneshot::channel();
+    let routes = HostedRouteChanges::default();
+    let daemon = tokio::spawn(run_inner(
+        profile,
+        Some(HostedLifecycle {
+            shutdown: stop.subscribe(),
+            ready,
+            routes: routes.clone(),
+        }),
+        std::future::pending(),
+        inventory,
+        Duration::from_millis(10),
+        move |version, index, root, network| {
+            let core =
+                EmulebbCore::new_with_network_progressive_catalog(version, index, root, network)?;
+            assert_eq!(
+                core.network_binding_status().unwrap().active_interface_id,
+                "obsolete"
+            );
+            // The application has no HostedReady handle until after this returns.
+            routes.invalidate_p2p_route();
+            routes.invalidate_p2p_route();
+            Ok(core)
+        },
+    ));
+    let ready = tokio::time::timeout(Duration::from_secs(5), received)
+        .await
+        .unwrap()
+        .unwrap();
+    let core = ready.core.upgrade().unwrap();
+    assert_eq!(
+        core.network_binding_status().unwrap().resolve_result,
+        "waiting"
+    );
+    let instance = hosted_health_instance(ready.address).await;
+    core.disconnect_ed2k_server().await.unwrap();
+    available.store(true, Ordering::Release);
+    tokio::time::timeout(Duration::from_secs(5), core.wait_for_vpn_guard_startup())
+        .await
+        .unwrap();
+    assert_eq!(
+        core.network_binding_status().unwrap().active_interface_id,
+        "current"
+    );
+    assert_eq!(hosted_health_instance(ready.address).await, instance);
+    assert!(!core.status().await.ed2k.running);
+    stop.request();
+    tokio::time::timeout(Duration::from_secs(5), daemon)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+}
+
+#[cfg(not(target_os = "android"))]
+#[tokio::test]
+async fn hosted_route_replacement_during_inventory_discards_the_entire_sample() {
+    use std::sync::{OnceLock, atomic::Ordering};
+    use tokio::sync::Notify;
+
+    let root = tempfile::tempdir().unwrap();
+    let mut profile =
+        profile_with_ed2k_network(root.path().to_path_buf(), Some(Ipv4Addr::LOCALHOST));
+    profile.nat.enabled = false;
+    profile.rest.bind_addr = Some(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)));
+    profile.rest.api_key = "fixture-hosted-api-key-long-enough".into();
+    let attached = Arc::new(OnceLock::<HostedReady>::new());
+    let replace = Arc::new(AtomicBool::new(true));
+    let scanned = Arc::new(Notify::new());
+    let inventory = {
+        let attached = Arc::clone(&attached);
+        let replace = Arc::clone(&replace);
+        let scanned = Arc::clone(&scanned);
+        move || {
+            let Some(ready) = attached.get() else {
+                return Ok(RouteInventory::default());
+            };
+            let stale = replace.load(Ordering::Acquire);
+            let name = if stale {
+                "old-adapter"
+            } else {
+                "fresh-adapter"
+            };
+            let row = iface(name, "127.0.0.1");
+            if stale {
+                // The OS has returned the old row while the host reports
+                // replacement, before the monitor can publish its selection.
+                ready.invalidate_p2p_route();
+                scanned.notify_one();
+            }
+            Ok(RouteInventory {
+                interfaces: vec![row],
+                ..Default::default()
+            })
+        }
+    };
+    let stop = ShutdownRequest::default();
+    let (ready, received) = oneshot::channel();
+    let daemon = tokio::spawn(run_inner(
+        profile,
+        Some(HostedLifecycle {
+            shutdown: stop.subscribe(),
+            ready,
+            routes: HostedRouteChanges::default(),
+        }),
+        std::future::pending(),
+        inventory,
+        Duration::from_millis(10),
+        EmulebbCore::new_with_network_progressive_catalog,
+    ));
+    let ready = tokio::time::timeout(Duration::from_secs(5), received)
+        .await
+        .unwrap()
+        .unwrap();
+    let core = ready.core.upgrade().unwrap();
+    let address = ready.address;
+    let before = hosted_health_instance(address).await;
+    core.disconnect_ed2k_server().await.unwrap();
+    assert!(attached.set(ready).is_ok());
+    tokio::time::timeout(Duration::from_secs(5), scanned.notified())
+        .await
+        .unwrap();
+    let stale = core.network_binding_status().unwrap();
+    assert_eq!(stale.resolve_result, "waiting");
+    assert!(stale.active_interface_id.is_empty());
+
+    replace.store(false, Ordering::Release);
+    tokio::time::timeout(Duration::from_secs(5), core.wait_for_vpn_guard_startup())
+        .await
+        .unwrap();
+    assert_eq!(
+        core.network_binding_status().unwrap().active_interface_id,
+        "fresh-adapter"
+    );
+    assert_eq!(hosted_health_instance(address).await, before);
+    assert!(!core.status().await.ed2k.running);
+    stop.request();
+    tokio::time::timeout(Duration::from_secs(5), daemon)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+}
+
+#[cfg(not(target_os = "android"))]
+#[tokio::test]
 async fn hosted_default_route_recovers_without_restarting_rest_or_overriding_disconnect() {
     use std::{sync::Mutex, time::Duration};
 
@@ -1312,6 +1486,7 @@ async fn hosted_default_route_recovers_without_restarting_rest_or_overriding_dis
         Some(HostedLifecycle {
             shutdown: stop.subscribe(),
             ready,
+            routes: HostedRouteChanges::default(),
         }),
         std::future::pending(),
         inventory,

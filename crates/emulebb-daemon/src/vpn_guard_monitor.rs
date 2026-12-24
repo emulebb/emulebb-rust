@@ -1,7 +1,7 @@
 use std::{collections::BTreeSet, net::Ipv4Addr, sync::Arc, time::Duration};
 
 use crate::bind_config::P2pBindSelection;
-use emulebb_core::{Ed2kNetworkConfig, EmulebbCore, vpn_guard::binding_confirmed};
+use emulebb_core::{EmulebbCore, vpn_guard::binding_confirmed};
 use emulebb_ed2k::networking::{EgressBinding, EgressRoute, RouteInventory};
 use tokio::{sync::watch, time::MissedTickBehavior};
 
@@ -10,11 +10,60 @@ pub(crate) const BINDING_INTERVAL: Duration = Duration::from_secs(10);
 const VPN_GUARD_STARTUP_RETRY_INTERVAL: Duration = Duration::from_secs(30);
 const VPN_GUARD_VERIFIED_REPROBE_INTERVAL: Duration = Duration::from_secs(5 * 60);
 
+/// Host notifications for one embedded daemon worker, including startup
+/// attempts before REST readiness. A notification can revoke but never admit.
+#[derive(Clone, Default)]
+pub struct HostedRouteChanges(Arc<std::sync::Mutex<HostedRouteState>>);
+
+#[derive(Default)]
+struct HostedRouteState {
+    revision: u64,
+    core: std::sync::Weak<EmulebbCore>,
+}
+
+impl HostedRouteChanges {
+    fn state(&self) -> std::sync::MutexGuard<'_, HostedRouteState> {
+        self.0.lock().expect("hosted route state poisoned")
+    }
+
+    pub(crate) fn revision(&self) -> u64 {
+        self.state().revision
+    }
+
+    /// Retire the current binding and any inventory reading still in flight.
+    pub fn invalidate_p2p_route(&self) {
+        self.invalidate(None);
+    }
+
+    pub(crate) fn invalidate(&self, owner: Option<&std::sync::Weak<EmulebbCore>>) {
+        let mut state = self.state();
+        if owner.is_some_and(|expected| !expected.ptr_eq(&state.core)) {
+            return;
+        }
+        state.revision = state.revision.wrapping_add(1);
+        if let Some(core) = state.core.upgrade() {
+            core.publish_p2p_binding(None, None, false);
+        }
+    }
+
+    /// Install the weak target before startup can open any P2P sockets.
+    pub(crate) fn attach(&self, core: &Arc<EmulebbCore>, sampled: u64) -> bool {
+        let mut state = self.state();
+        state.core = Arc::downgrade(core);
+        if sampled == state.revision {
+            return true;
+        }
+        core.publish_p2p_binding(None, None, false);
+        false
+    }
+}
+
 pub(crate) struct VpnGuardRuntimeMonitor {
     selection: P2pBindSelection,
     bind_interface: Option<String>,
     nat_bind_ip: Option<String>,
     path: BTreeSet<AdapterPath>,
+    routes: Option<HostedRouteChanges>,
 }
 
 #[derive(Debug, PartialOrd, Ord, PartialEq, Eq)]
@@ -51,20 +100,25 @@ fn selected_path(binding: &EgressBinding, inventory: &RouteInventory) -> BTreeSe
 }
 
 pub(crate) fn monitor_config(
-    network: &Ed2kNetworkConfig,
-    selection: P2pBindSelection,
+    mut selection: P2pBindSelection,
+    bind_interface: Option<String>,
     nat_bind_ip: Option<String>,
+    initial_binding: Option<&EgressBinding>,
     inventory: &RouteInventory,
+    routes: Option<HostedRouteChanges>,
 ) -> VpnGuardRuntimeMonitor {
-    let binding = EgressBinding::new(network.bind_ip, network.egress_route.clone());
-    let mut monitor = VpnGuardRuntimeMonitor {
+    // Never adopt the native adapter identity from a superseded sample.
+    let path = initial_binding.map_or_else(BTreeSet::new, |binding| {
+        selection.retain_native_selection(binding);
+        selected_path(binding, inventory)
+    });
+    VpnGuardRuntimeMonitor {
         selection,
-        bind_interface: network.p2p_bind_interface.clone(),
+        bind_interface,
         nat_bind_ip,
-        path: selected_path(&binding, inventory),
-    };
-    monitor.selection.retain_native_selection(&binding);
-    monitor
+        path,
+        routes,
+    }
 }
 
 pub(crate) async fn run(
@@ -115,6 +169,7 @@ async fn check_binding(
     ticks.set_missed_tick_behavior(MissedTickBehavior::Skip);
     loop {
         ticks.tick().await;
+        let revision = monitor.routes.as_ref().map(HostedRouteChanges::revision);
         let result = inventory().and_then(|snapshot| {
             let binding = monitor.selection.admit(&snapshot.interfaces)?;
             let confirmed = binding_confirmed(
@@ -125,6 +180,12 @@ async fn check_binding(
             let path = selected_path(&binding, &snapshot);
             Ok((binding, confirmed, path))
         });
+        // Inventory can overlap a host callback. Keep only the commit under
+        // the same lock as revocation, including adapter identity and path.
+        let current = monitor.routes.as_ref().map(HostedRouteChanges::state);
+        if current.as_ref().map(|state| state.revision) != revision {
+            continue;
+        }
         match result {
             Ok((binding, confirmed, path)) => {
                 monitor.selection.retain_native_selection(&binding);

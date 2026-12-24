@@ -250,13 +250,7 @@ fn handle(request: Request) -> Result<Value> {
                 .lock()
                 .map_err(|_| anyhow::anyhow!("host state unavailable"))?;
             if let Some(network) = &state.startup_network {
-                network.changed()?;
-            }
-            if replaced
-                && state.phase == Phase::Running
-                && let Some(ready) = &state.ready
-            {
-                ready.invalidate_p2p_route();
+                network.changed(replaced)?;
             }
             Ok(Value::Null)
         }
@@ -298,6 +292,7 @@ fn run_worker(
                 &incoming_dir,
                 &shared_dir,
                 &shutdown,
+                network.routes.clone(),
                 ready,
             )
         },
@@ -319,6 +314,7 @@ fn run_attempt(
     incoming_dir: &std::path::Path,
     shared_dir: &std::path::Path,
     shutdown: &ShutdownRequest,
+    routes: emulebb_daemon::HostedRouteChanges,
     readiness_reported: &mut bool,
 ) -> Result<()> {
     let profile = DaemonProfile::load_hosted(
@@ -335,7 +331,7 @@ fn run_attempt(
         .build()?;
     let (ready, readiness) = tokio::sync::oneshot::channel();
     let outcome = runtime.block_on(await_readiness(
-        emulebb_daemon::run_hosted(profile, shutdown.subscribe(), ready),
+        emulebb_daemon::run_hosted_with_routes(profile, shutdown.subscribe(), ready, routes),
         readiness,
         readiness_reported,
         |address| {
