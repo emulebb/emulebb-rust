@@ -10,6 +10,7 @@ mod lookup_pacing;
 mod obfuscation;
 mod request_response;
 mod search_response_correlation;
+mod tracker_latency;
 mod unsolicited;
 
 fn make_local_addr() -> SocketAddr {

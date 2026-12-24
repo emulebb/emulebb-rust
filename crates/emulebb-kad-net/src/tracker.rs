@@ -423,6 +423,78 @@ mod tests {
 
     // Existing threshold fixtures exercise traffic whose source is verified.
     impl PacketTracker {
+        // Freeze one full, mixed set for a receive-loop measurement. No
+        // traffic leaves MockTransport and no addresses are probed.
+        pub(crate) fn prepare_receive_sample(
+            &mut self,
+            population: usize,
+            half_expired: bool,
+            active: IpAddr,
+        ) -> (IpAddr, usize) {
+            let fresh = Instant::now();
+            let idle = fresh - Duration::from_secs(61);
+            let blocked = key("192.0.2.1", PacketTrackerBucket::CallbackReq);
+            for _ in 0..5 {
+                self.record_and_check_at(blocked, idle);
+            }
+            assert!(self.is_banned(blocked.ip));
+            let ping = PacketTrackerKey {
+                ip: active,
+                bucket: PacketTrackerBucket::PingReq,
+            };
+            assert!(self.record_and_check_at(ping, fresh).allowed);
+            let families = [
+                PacketTrackerBucket::SearchSourceReq,
+                PacketTrackerBucket::HelloReq,
+                PacketTrackerBucket::PublishKeyReq,
+                PacketTrackerBucket::FindNodeReq,
+                PacketTrackerBucket::SearchKeyReq,
+                PacketTrackerBucket::PublishSourceReq,
+            ];
+            let mut retained = 2;
+            for index in 2..population {
+                let source = PacketTrackerKey {
+                    ip: std::net::Ipv4Addr::from(0xC612_0000 + u32::try_from(index).unwrap())
+                        .into(),
+                    bucket: families[index % families.len()],
+                };
+                assert!(self.record_and_check_at(source, idle).allowed);
+                if !half_expired || (index / families.len()).is_multiple_of(2) {
+                    assert!(self.record_and_check_at(source, fresh).allowed);
+                    retained += 1;
+                }
+            }
+            assert_eq!(self.tracked_population(), population);
+            if population == MAX_TRACKER_ENTRIES {
+                assert_eq!(
+                    self.record_and_check_at(
+                        key("192.0.2.3", PacketTrackerBucket::HelloReq),
+                        fresh
+                    )
+                    .action,
+                    PacketTrackerAction::CapacityDrop
+                );
+            }
+            (blocked.ip, retained)
+        }
+
+        pub(crate) fn assert_ping_counted(&mut self, active: IpAddr) {
+            let ping = PacketTrackerKey {
+                ip: active,
+                bucket: PacketTrackerBucket::PingReq,
+            };
+            // The fixture spent the first token. The receive loop must have
+            // spent the second one on the request that elicited the PONG.
+            assert_eq!(
+                self.record_and_check_at(ping, Instant::now()).action,
+                PacketTrackerAction::Drop
+            );
+        }
+
+        pub(crate) fn tracked_population(&self) -> usize {
+            self.buckets.len() + self.banned_until.len()
+        }
+
         fn record_and_check_at(
             &mut self,
             key: PacketTrackerKey,
