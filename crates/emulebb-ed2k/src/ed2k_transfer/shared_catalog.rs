@@ -24,7 +24,7 @@ pub(super) struct CatalogRebuild {
 enum CatalogRepair {
     Cancelled,
     NeedsFullRebuild,
-    Ready(super::IndexedSharedCatalog),
+    Ready(Box<super::IndexedSharedCatalog>),
 }
 
 /// Marks a root transaction in progress until its durable/cache publication ends.
@@ -498,7 +498,7 @@ impl Ed2kTransferRuntime {
                             }
                         }
                     }
-                    Ok::<_, anyhow::Error>(CatalogRepair::Ready(rebuilt))
+                    Ok::<_, anyhow::Error>(CatalogRepair::Ready(Box::new(rebuilt)))
                 })
                 .await??;
                 match repaired {
@@ -506,7 +506,7 @@ impl Ed2kTransferRuntime {
                     CatalogRepair::NeedsFullRebuild => continue 'rebuild,
                     CatalogRepair::Ready(repaired) => {
                         repaired_hashes += changed_count;
-                        rebuilt = repaired;
+                        rebuilt = *repaired;
                     }
                 }
             };

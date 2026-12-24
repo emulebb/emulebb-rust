@@ -46,7 +46,7 @@ async fn publication_rechecks_wire_metadata_after_selection_and_before_admission
         .unwrap();
     let selected = select_kad_keyword_files(&catalog, 1, &trigger, "alpha", 2);
     assert_eq!(selected.len(), 2);
-    assert!(source.admit(&runtime, hash).await.unwrap());
+    assert_eq!(source.admitted_hash(&runtime).await.unwrap(), Some(hash));
     let packet = || admit_kad_keyword_files(&runtime, selected.clone(), &trigger, "alpha", 2);
     assert_eq!(packet().await.unwrap().len(), 2);
 
@@ -66,7 +66,7 @@ async fn publication_rechecks_wire_metadata_after_selection_and_before_admission
         .write()
         .await
         .replace_with(vec![changed.clone(), second.clone()]);
-    assert!(!source.admit(&runtime, hash).await.unwrap());
+    assert_eq!(source.admitted_hash(&runtime).await.unwrap(), None);
     assert_eq!(packet().await.unwrap().len(), 2);
 
     changed.rating = first.rating;
@@ -75,7 +75,7 @@ async fn publication_rechecks_wire_metadata_after_selection_and_before_admission
         .write()
         .await
         .replace_with(vec![changed.clone(), second.clone()]);
-    assert!(!source.admit(&runtime, hash).await.unwrap());
+    assert_eq!(source.admitted_hash(&runtime).await.unwrap(), None);
     assert!(packet().await.unwrap().is_empty());
     changed.file_size = first.file_size;
     changed.display_name = "alpha replacement.iso".into();
@@ -83,15 +83,84 @@ async fn publication_rechecks_wire_metadata_after_selection_and_before_admission
         .write()
         .await
         .replace_with(vec![changed, second.clone()]);
-    assert!(!source.admit(&runtime, hash).await.unwrap());
+    assert_eq!(source.admitted_hash(&runtime).await.unwrap(), None);
     assert!(packet().await.unwrap().is_empty());
 
     shared.write().await.replace_with(vec![second]);
-    assert!(!source.admit(&runtime, hash).await.unwrap());
+    assert_eq!(source.admitted_hash(&runtime).await.unwrap(), None);
     assert!(packet().await.unwrap().is_empty());
     shared.write().await.replace_with(catalog);
-    assert!(source.admit(&runtime, hash).await.unwrap());
+    assert_eq!(source.admitted_hash(&runtime).await.unwrap(), Some(hash));
     assert_eq!(packet().await.unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn ranked_window_cannot_erase_a_new_keyword_batch_after_a_rename() {
+    let root = unique_runtime_dir("kad-window-rename");
+    let runtime = Ed2kTransferRuntime::load_or_create(&root).unwrap();
+    let shared = runtime.shared_catalog();
+    let mut first = ranked_publication_fixture(1);
+    first.display_name = "alpha.iso".into();
+    first.upload_priority = "release".into();
+    let mut second = ranked_publication_fixture(2);
+    second.display_name = "bravo.iso".into();
+    let hash = second.file_hash.clone();
+    shared
+        .write()
+        .await
+        .replace_with(vec![first.clone(), second.clone()]);
+
+    let mut schedule = kad_publish_schedule::KadPublishSchedule::new();
+    let publication = shared_file_publication::SharedKadFilePublication::default();
+    let previous = Instant::now();
+    schedule.mark_keyword_published(&hash, "charlie", previous);
+    publication.keyword_started(std::slice::from_ref(&hash), "charlie");
+    let window = kad_publishable_shared_files_at(&runtime, &mut schedule, &publication, None, 1)
+        .await
+        .unwrap();
+    let [trigger, stale] = window.source_scan.as_slice() else {
+        panic!("expected both completed files");
+    };
+    assert_eq!(trigger.entry.file_hash, first.file_hash);
+    // Finish all pruning before the first batch can start, including the
+    // second row, which the scheduler has not reached yet.
+    assert!(!schedule.owns_keyword_attempt(&hash, "charlie", previous));
+    assert!(publication.snapshot(&hash).keywords.is_empty());
+
+    second.display_name = "alpha replacement.iso".into();
+    shared
+        .write()
+        .await
+        .replace_with(vec![first.clone(), second]);
+    let packet = kad_keyword_publish_entries_for_shared_catalog_keyword(
+        &runtime,
+        1,
+        &first.file_hash,
+        "alpha",
+        2,
+    )
+    .await
+    .unwrap();
+    let hashes: Vec<_> = packet.into_iter().map(|(hash, _)| hash).collect();
+    assert_eq!(hashes, [first.file_hash, hash.clone()]);
+    let started = Instant::now();
+    mark_kad_keyword_publish_started(
+        &MetadataStore::in_memory().unwrap(),
+        &mut schedule,
+        &hashes,
+        "alpha",
+        started,
+        1,
+    );
+    publication.keyword_started(&hashes, "alpha");
+
+    assert_eq!(stale.admitted_hash(&runtime).await.unwrap(), None);
+    kad_publishable_shared_files_at(&runtime, &mut schedule, &publication, None, 2)
+        .await
+        .unwrap();
+    assert!(schedule.owns_keyword_attempt(&hash, "alpha", started));
+    assert!(!schedule.keyword_due(&hash, "alpha", Instant::now()));
+    assert!(publication.snapshot(&hash).keywords.contains_key("alpha"));
 }
 
 #[test]

@@ -4500,6 +4500,7 @@ async fn publish_kad_due_shared_files(
     } = kad_publishable_shared_files_at(
         &runtime.transfer_runtime,
         schedule,
+        &runtime.file_publication,
         source_publish_buddy_endpoint,
         now_unix_ms,
     )
@@ -4532,32 +4533,18 @@ async fn publish_kad_due_shared_files(
     for (offset, source_candidate) in source_scan.iter().enumerate() {
         let entry = &source_candidate.entry;
         let now = Instant::now();
-        let source_only_keyword_terms;
-        let keyword_terms = if let Some(keyword_terms) = source_candidate.keyword_terms.as_ref() {
-            keyword_terms
-        } else {
-            source_only_keyword_terms = significant_keyword_words_unique(&entry.display_name);
-            &source_only_keyword_terms
-        };
-        if schedule.sync_keyword_terms(&entry.file_hash, keyword_terms) {
-            runtime
-                .file_publication
-                .retain_keywords(&entry.file_hash, keyword_terms);
-        }
-        // Only completed files trigger keyword publishes (oracle `!IsPartFile()`
-        // gate); an in-progress partfile in the source scan never emits keywords.
-        let due_keyword = if source_candidate.keyword_terms.is_some() {
-            keyword_terms
-                .iter()
-                .find(|keyword| {
-                    !keyword.is_empty()
-                        && schedule.keyword_due(&entry.file_hash, keyword, now)
-                        && !attempted_keywords_this_cycle.contains(keyword.as_str())
-                })
-                .cloned()
-        } else {
-            None
-        };
+        // Part files never trigger keyword publication.
+        let due_keyword = source_candidate
+            .keyword_terms
+            .as_deref()
+            .unwrap_or_default()
+            .iter()
+            .find(|keyword| {
+                !keyword.is_empty()
+                    && schedule.keyword_due(&entry.file_hash, keyword, now)
+                    && !attempted_keywords_this_cycle.contains(keyword.as_str())
+            })
+            .cloned();
         let keyword_due = due_keyword.is_some();
         let source_due = source_publish_reachability.is_some()
             && schedule.source_due(&entry.file_hash, now, source_publish_buddy_endpoint);
@@ -4576,21 +4563,12 @@ async fn publish_kad_due_shared_files(
         if !keyword_due && !source_due && !notes_selected {
             continue;
         }
-        let file_hash: Ed2kHash = match entry.file_hash.parse() {
-            Ok(hash) => hash,
-            Err(error) => {
-                tracing::warn!(
-                    file_hash = %entry.file_hash,
-                    error = %error,
-                    "skipping invalid shared-file hash during Kad publish cycle"
-                );
-                continue;
-            }
-        };
-        if !source_candidate
-            .admit(&runtime.transfer_runtime, file_hash)
+        let Some(file_hash) = source_candidate
+            .admitted_hash(&runtime.transfer_runtime)
             .await?
-        {}
+        else {
+            continue;
+        };
         let mut attempted_this_file = false;
 
         // MFC can start keyword and source store searches independently in one
@@ -5384,6 +5362,23 @@ struct KadSourcePublishCandidate {
 }
 
 impl KadSourcePublishCandidate {
+    // A row may change or be unshared after ranking. Only hand the scheduler
+    // a hash for a current selection, before it spends a start or sets a deadline.
+    async fn admitted_hash(&self, runtime: &Ed2kTransferRuntime) -> Result<Option<Ed2kHash>> {
+        let hash = match self.entry.file_hash.parse() {
+            Ok(hash) => hash,
+            Err(error) => {
+                tracing::warn!(
+                    file_hash = %self.entry.file_hash,
+                    error = %error,
+                    "skipping invalid shared-file hash during Kad publish cycle"
+                );
+                return Ok(None);
+            }
+        };
+        Ok(self.admit(runtime, hash).await?.then_some(hash))
+    }
+
     async fn admit(&self, runtime: &Ed2kTransferRuntime, hash: Ed2kHash) -> Result<bool> {
         let admitted = runtime
             .admit_shared_selection(&[hash.0], self.completed, |_, current| {
@@ -5473,6 +5468,7 @@ fn kad_keyword_publish_eligible(entry: &Ed2kSharedEntry) -> bool {
 async fn kad_publishable_shared_files_at(
     runtime: &Ed2kTransferRuntime,
     schedule: &mut kad_publish_schedule::KadPublishSchedule,
+    publication: &shared_file_publication::SharedKadFilePublication,
     buddy: Option<SocketAddrV4>,
     now_unix_ms: i64,
 ) -> Result<KadPublishCandidateSets> {
@@ -5492,13 +5488,33 @@ async fn kad_publishable_shared_files_at(
             best_notes_hash: None,
         });
     }
-    Ok(compute_kad_publish_candidates(
+    let candidates = compute_kad_publish_candidates(
         &guard,
         schedule,
         now_instant,
         now_unix_ms,
         KAD_SHARED_FILE_PUBLISH_SCAN_BUDGET,
-    ))
+    );
+    drop(guard);
+
+    // Prune the bounded window before any start. A keyword batch can admit
+    // a renamed file from a newer catalog. A later row from this snapshot
+    // must never erase that batch's clock or its pending acknowledgement.
+    for candidate in &candidates.source_scan {
+        let entry = &candidate.entry;
+        let partial_terms;
+        let terms = match candidate.keyword_terms.as_deref() {
+            Some(terms) => terms,
+            None => {
+                partial_terms = significant_keyword_words_unique(&entry.display_name);
+                &partial_terms
+            }
+        };
+        if schedule.sync_keyword_terms(&entry.file_hash, terms) {
+            publication.retain_keywords(&entry.file_hash, terms);
+        }
+    }
+    Ok(candidates)
 }
 
 async fn kad_keyword_publish_entries_for_shared_catalog_keyword(

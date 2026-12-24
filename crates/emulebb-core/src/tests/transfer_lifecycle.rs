@@ -1681,7 +1681,7 @@ async fn delivery_retry_reopens_only_the_observed_failure_and_never_replaces_an_
     std::fs::write(&incoming, b"temporary obstruction").unwrap();
     let core = EmulebbCore::new(
         "test",
-        FileIndex::open(&root.join("metadata.sqlite")).unwrap(),
+        FileIndex::open(root.join("metadata.sqlite")).unwrap(),
         root.join("transfers"),
     )
     .unwrap()
