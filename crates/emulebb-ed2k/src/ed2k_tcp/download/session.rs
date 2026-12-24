@@ -1182,13 +1182,13 @@ pub(in crate::ed2k_tcp) async fn drive_download_session(
                         .await?;
                 }
                 (OP_EMULEPROT, OP_HASHSETANSWER2) => {
-                    let hashset_answer = decode_hashset_answer2(&packet.payload)?;
                     let aich_generation = if session_state.aich_hashset_answer_pending {
                         session_state.aich_hashset_answer_pending = false;
                         session_state.aich_hashset_requested_generation
                     } else {
                         None
                     };
+                    let hashset_answer = decode_hashset_answer2(&packet.payload, aich_generation.is_some())?;
                     if !request_file_identifier
                         .matches_relaxed(&hashset_answer.file_identifier)
                     {

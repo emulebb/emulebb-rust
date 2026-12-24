@@ -335,7 +335,7 @@ pub(crate) fn fuzz_binary_parsers(data: &[u8]) {
             let _ = codec::decode_hashset_request2(payload);
         }
         11 => {
-            let _ = codec::decode_hashset_answer2(payload);
+            let _ = codec::decode_hashset_answer2(payload, true);
         }
         12 => {
             let _ = codec::decode_request_sources_payload(OP_REQUESTSOURCES2, payload);

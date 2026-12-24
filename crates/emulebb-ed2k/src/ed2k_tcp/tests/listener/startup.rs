@@ -896,7 +896,7 @@ async fn listener_established_session_tolerates_unknown_opcodes_and_continues() 
     let no_sources_hashset_answer = read_packet(&mut stream).await;
     assert_eq!(no_sources_hashset_answer[0], OP_EMULEPROT);
     assert_eq!(no_sources_hashset_answer[5], super::OP_HASHSETANSWER2);
-    let returned = super::decode_hashset_answer2(&no_sources_hashset_answer[6..]).unwrap();
+    let returned = super::decode_hashset_answer2(&no_sources_hashset_answer[6..], true).unwrap();
     assert_eq!(returned.file_identifier.file_hash, no_sources_hash);
 
     let modern_hashset_request = super::encode_hashset_request2(
@@ -911,7 +911,7 @@ async fn listener_established_session_tolerates_unknown_opcodes_and_continues() 
     let modern_hashset_answer = read_packet(&mut stream).await;
     assert_eq!(modern_hashset_answer[0], OP_EMULEPROT);
     assert_eq!(modern_hashset_answer[5], super::OP_HASHSETANSWER2);
-    let returned = super::decode_hashset_answer2(&modern_hashset_answer[6..]).unwrap();
+    let returned = super::decode_hashset_answer2(&modern_hashset_answer[6..], true).unwrap();
     assert_eq!(returned.file_identifier.file_hash, file_hash);
     assert_eq!(
         returned.file_identifier.file_size,

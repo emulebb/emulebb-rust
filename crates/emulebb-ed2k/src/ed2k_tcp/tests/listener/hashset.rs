@@ -114,7 +114,7 @@ async fn listener_hashset_request2_returns_aich_when_available() {
     stream.write_all(&modern_hashset_request).await.unwrap();
     let modern_hashset_answer =
         read_until_opcode(&mut stream, OP_EMULEPROT, super::OP_HASHSETANSWER2).await;
-    let returned = super::decode_hashset_answer2(&modern_hashset_answer[6..]).unwrap();
+    let returned = super::decode_hashset_answer2(&modern_hashset_answer[6..], true).unwrap();
     assert_eq!(returned.file_identifier.file_hash, file_hash);
     assert_eq!(
         returned.file_identifier.aich_root,

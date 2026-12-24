@@ -842,14 +842,14 @@ fn hashset_answer2_roundtrip_preserves_modern_md4_and_aich_sections() {
     assert_eq!(packet[0], OP_EMULEPROT);
     assert_eq!(packet[5], super::OP_HASHSETANSWER2);
 
-    let decoded = super::decode_hashset_answer2(&packet[6..]).unwrap();
+    let decoded = super::decode_hashset_answer2(&packet[6..], true).unwrap();
     assert_eq!(decoded.file_identifier, file_identifier);
     assert_eq!(decoded.md4_hashset.unwrap(), md4_hashset);
     assert_eq!(decoded.aich_hashset.unwrap(), aich_hashset);
 
     let mut payload_with_trailing = packet[6..].to_vec();
     payload_with_trailing.extend_from_slice(&[0xAA, 0xBB]);
-    let decoded = super::decode_hashset_answer2(&payload_with_trailing).unwrap();
+    let decoded = super::decode_hashset_answer2(&payload_with_trailing, true).unwrap();
     assert_eq!(decoded.file_identifier, file_identifier);
 }
 
@@ -873,7 +873,7 @@ fn hashset_answer2_omits_unavailable_or_incomplete_md4_sections() {
             aich_root: Some(aich.master_hash),
         };
         let packet = super::encode_hashset_answer2(&identifier, md4, Some(&aich)).unwrap();
-        let answer = super::decode_hashset_answer2(&packet[6..]).unwrap();
+        let answer = super::decode_hashset_answer2(&packet[6..], true).unwrap();
         assert!(answer.md4_hashset.is_none());
         assert_eq!(answer.aich_hashset.as_ref(), Some(&aich));
     }
@@ -896,7 +896,7 @@ fn hashset_answer2_rejects_mismatched_aich_section_root() {
     )
     .unwrap();
 
-    assert!(super::decode_hashset_answer2(&packet[6..]).is_err());
+    assert!(super::decode_hashset_answer2(&packet[6..], true).is_err());
 }
 
 #[test]

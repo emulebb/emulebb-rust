@@ -103,7 +103,7 @@ pub(super) async fn check_hashset_cases(stream: &mut TcpStream, cases: &[Hashset
             let (id, remaining) = Ed2kFileIdentifier::decode(&reply[6..]).unwrap();
             assert_eq!(id, case.id);
             assert_eq!(remaining[0], expected, "request {requested} for {id:?}");
-            let decoded = decode_hashset_answer2(&reply[6..]).unwrap();
+            let decoded = decode_hashset_answer2(&reply[6..], true).unwrap();
             assert_eq!(
                 decoded.md4_hashset.map(|v| v.len()),
                 (expected & 1 != 0).then_some(2)
@@ -192,7 +192,7 @@ pub(super) async fn check_unavailable_hashsets(
     stream.write_all(&modern_request(visible, 1)).await.unwrap();
     let reply = read_packet(stream).await;
     assert_eq!((reply[0], reply[5]), (OP_EMULEPROT, OP_HASHSETANSWER2));
-    let decoded = decode_hashset_answer2(&reply[6..]).unwrap();
+    let decoded = decode_hashset_answer2(&reply[6..], true).unwrap();
     assert_eq!(decoded.file_identifier, *visible);
     assert!(decoded.md4_hashset.is_some());
 }
