@@ -66,6 +66,13 @@ pub(in crate::ed2k_tcp) fn decode_request_parts_payload(
     Ok((Ed2kHash::from_bytes(hash), ranges))
 }
 
+/// Stock widens when the inclusive last byte reaches `u32::MAX`. Rust
+/// sends the exclusive end, so 2^32 is the first end that needs I64.
+/// The smaller legacy file-size limit governs metadata advertisements.
+pub(in crate::ed2k_tcp) fn request_parts_require_i64(ranges: &[(u64, u64)]) -> bool {
+    ranges.iter().any(|&(_, end)| end > u64::from(u32::MAX))
+}
+
 /// Encode one ED2K `OP_REQUESTPARTS` packet with up to three ranges.
 ///
 /// The successful public oracle capture used rolling multi-range requests
@@ -80,7 +87,7 @@ pub(in crate::ed2k_tcp) fn encode_request_parts_batch(
         !ranges.is_empty() && ranges.len() <= 3,
         "OP_REQUESTPARTS expects between one and three ranges"
     );
-    let use_i64 = ranges.iter().any(|(_, end)| *end > u64::from(u32::MAX));
+    let use_i64 = request_parts_require_i64(ranges);
     let mut payload = Vec::with_capacity(16 + if use_i64 { 48 } else { 24 });
     payload.extend_from_slice(&file_hash.0);
     if use_i64 {

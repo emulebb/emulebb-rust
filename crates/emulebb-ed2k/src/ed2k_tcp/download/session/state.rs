@@ -19,6 +19,7 @@ pub(in crate::ed2k_tcp) struct DownloadConnectionState {
     hello_complete: bool,
     secure_ident_started: bool,
     remote_supports_aich: bool,
+    remote_supports_large_files: bool,
     remote_supports_secure_ident: bool,
     remote_supports_file_identifiers: bool,
     remote_supports_multipacket: bool,
@@ -54,6 +55,7 @@ impl DownloadConnectionState {
             hello_complete: true,
             secure_ident_started,
             remote_supports_aich: profile.supports_aich,
+            remote_supports_large_files: profile.supports_large_files,
             remote_supports_secure_ident: profile.supports_secure_ident,
             remote_supports_file_identifiers: profile.supports_file_identifiers,
             remote_supports_multipacket: profile.supports_multipacket,
@@ -80,6 +82,7 @@ pub(super) struct DownloadSessionState {
     pub(super) hello_complete: bool,
     pub(super) secure_ident_started: bool,
     pub(super) remote_supports_aich: bool,
+    pub(super) remote_supports_large_files: bool,
     pub(super) remote_supports_secure_ident: bool,
     pub(super) remote_supports_file_identifiers: bool,
     pub(super) remote_supports_multipacket: bool,
@@ -189,6 +192,7 @@ impl DownloadSessionState {
             hello_complete: connection_state.hello_complete,
             secure_ident_started: connection_state.secure_ident_started,
             remote_supports_aich: connection_state.remote_supports_aich,
+            remote_supports_large_files: connection_state.remote_supports_large_files,
             remote_supports_secure_ident: connection_state.remote_supports_secure_ident,
             remote_supports_file_identifiers: connection_state.remote_supports_file_identifiers,
             remote_supports_multipacket: connection_state.remote_supports_multipacket,
@@ -239,6 +243,7 @@ impl DownloadSessionState {
             hello_complete: self.hello_complete,
             secure_ident_started: self.secure_ident_started,
             remote_supports_aich: self.remote_supports_aich,
+            remote_supports_large_files: self.remote_supports_large_files,
             remote_supports_secure_ident: self.remote_supports_secure_ident,
             remote_supports_file_identifiers: self.remote_supports_file_identifiers,
             remote_supports_multipacket: self.remote_supports_multipacket,
@@ -314,8 +319,7 @@ mod tests {
     use super::*;
     use crate::ed2k_tcp::{Ed2kHelloIdentity, decode_hello_profile, encode_hello_request};
 
-    #[test]
-    fn inbound_hello_retains_client_udp_capability() {
+    fn inbound_peer_profile() -> DecodedHelloProfile {
         let packet = encode_hello_request(&Ed2kHelloIdentity {
             advertisement: Default::default(),
             user_hash: [0x31; 16],
@@ -327,7 +331,30 @@ mod tests {
             connect_options: 0,
             direct_udp_callback: false,
         });
-        let mut profile = decode_hello_profile(&packet[6..]).expect("decode generated hello");
+        decode_hello_profile(&packet[6..]).expect("decode generated hello")
+    }
+
+    #[test]
+    fn callback_download_uses_only_the_negotiated_large_file_bit() {
+        let mut profile = inbound_peer_profile();
+        for supports_large_files in [false, true] {
+            profile.supports_large_files = supports_large_files;
+            let connection = DownloadConnectionState::from_inbound_hello(
+                &profile,
+                &Ed2kPeerSecureIdentState::default(),
+                false,
+            );
+            let state =
+                DownloadSessionState::new(true, false, false, None, None, Some(&connection));
+            assert_eq!(state.remote_supports_large_files, supports_large_files);
+        }
+        let unknown = DownloadSessionState::new(true, false, false, None, None, None);
+        assert!(!unknown.remote_supports_large_files);
+    }
+
+    #[test]
+    fn inbound_hello_retains_client_udp_capability() {
+        let mut profile = inbound_peer_profile();
         profile.misc_options1.udp_version = 3;
 
         let state = DownloadConnectionState::from_inbound_hello(

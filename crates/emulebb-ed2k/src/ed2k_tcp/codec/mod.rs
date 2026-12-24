@@ -66,6 +66,7 @@ pub(super) use multipacket::{
 pub(super) use upload::{
     build_upload_part_packets, decode_compressed_part_fragment, decode_request_parts_payload,
     decode_sending_part_payload, encode_request_parts_batch, inflate_compressed_part_fragment,
+    request_parts_require_i64,
 };
 #[cfg(test)]
 pub(super) use upload::{encode_compressed_part_fragment, encode_sending_part};

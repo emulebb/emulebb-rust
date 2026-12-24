@@ -454,6 +454,7 @@ pub(in crate::ed2k_tcp) async fn drive_download_session(
                         pending_part_requests: &mut pending_part_requests,
                         peer_part_bitmap: session_state.peer_part_bitmap.as_deref(),
                         peer_user_hash: session_state.peer_user_hash,
+                        peer_supports_large_files: session_state.remote_supports_large_files,
                         rare_opportunity: &mut session_state.rare_opportunity,
                         upload_accepted_at: session_state.last_upload_grant_at
                             .unwrap_or_else(tokio::time::Instant::now),
@@ -796,6 +797,7 @@ pub(in crate::ed2k_tcp) async fn drive_download_session(
                         hello_profile.supports_ext_multipacket;
                     session_state.remote_supports_unicode =
                         hello_profile.misc_options1.unicode_support;
+                    session_state.remote_supports_large_files = hello_profile.supports_large_files;
                     session_state.extended_requests =
                         super::super::hello::ExtendedRequestNegotiation::from_hello(&hello_profile);
                     session_state.remote_source_exchange_version =
@@ -876,6 +878,7 @@ pub(in crate::ed2k_tcp) async fn drive_download_session(
                         hello_profile.supports_ext_multipacket;
                     session_state.remote_supports_unicode =
                         hello_profile.misc_options1.unicode_support;
+                    session_state.remote_supports_large_files = hello_profile.supports_large_files;
                     session_state.extended_requests.apply_hello_answer(&hello_profile);
                     session_state.remote_source_exchange_version =
                         hello_profile.source_exchange_version;
