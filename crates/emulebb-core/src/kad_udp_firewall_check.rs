@@ -355,7 +355,13 @@ fn finish_udp_round(
     // round during the TCP exchange. Both cases can return no summary here.
     let pending = firewall.udp_check_in_progress();
     let summary = firewall.finish_udp_check(now);
-    let outcome = if pending && !request_sent && summary.is_none() {
+    // The inbound UDP handler can publish the verdict while TCP is still open.
+    // Only an unfinished round can become inconclusive here.
+    let inconclusive = pending && summary.is_none();
+    if inconclusive {
+        tracing::debug!("Kad UDP firewall check round produced no verdict");
+    }
+    let outcome = if inconclusive && !request_sent {
         Round::DiscoveryFailed
     } else {
         Round::Completed
@@ -500,9 +506,7 @@ fn apply_kad_udp_firewall_check_result(
                 "Kad UDP firewall check: firewalled"
             );
         }
-        None => {
-            tracing::debug!("Kad UDP firewall check round produced no verdict");
-        }
+        None => {}
     }
 }
 
