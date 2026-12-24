@@ -15,6 +15,13 @@ pub struct MetadataPeerCreditDelta {
     pub verified: bool,
 }
 
+/// OP_FILEDESC uses 0 for no vote and 1 through 5 for real votes.
+/// Like aMule, retain the comment when a peer reports an unknown value.
+#[must_use]
+pub const fn normalize_peer_file_rating(raw: u8) -> u8 {
+    if raw <= 5 { raw } else { 0 }
+}
+
 /// Whether an eD2K user hash can identify an individual peer.
 ///
 /// The client software marker positions alone are not identity evidence

@@ -561,9 +561,8 @@ impl Ed2kTransferRuntime {
         token: JobToken,
         source: Ed2kSourceHint,
     ) -> Result<()> {
-        if source.file_comment.is_empty() && source.file_rating == 0 {
-            return Ok(());
-        }
+        // An explicit empty OP_FILEDESC withdraws the peer's previous vote.
+        // Route-only rediscovery goes through remember_source instead.
         self.apply_peer_delta(
             token,
             emulebb_metadata::MetadataDownloadPeerDelta::Source {

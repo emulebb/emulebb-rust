@@ -89,11 +89,14 @@ pub struct MetadataDownloadCommentPage {
     pub has_more: bool,
 }
 
+// Match the partial index first, then skip legacy rows with neither a
+// usable rating nor a comment before applying the page limit.
 const COMMENTS_SQL: &str = "SELECT s.id,s.ip,s.tcp_port,s.user_hash,s.file_comment,s.file_rating
     FROM download_job_sources s INDEXED BY download_job_sources_comments_idx
     JOIN download_jobs j ON j.id=s.job_id
     WHERE s.job_id=?1 AND s.id>?2 AND j.execution_generation=?3 AND j.removed_at_s IS NULL
-    AND (s.file_comment<>'' OR s.file_rating>0) ORDER BY s.id LIMIT ?4";
+    AND (s.file_comment<>'' OR s.file_rating>0)
+    AND (s.file_comment<>'' OR s.file_rating<=5) ORDER BY s.id LIMIT ?4";
 /// Server provenance for a direct peer or the callback identity of a LowID.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MetadataDownloadSourceRoute {
@@ -436,21 +439,27 @@ fn upsert_source(
 ) -> Result<bool> {
     let hash = decode_source_user_hash(source.user_hash.as_deref())?;
     let now = crate::store::unix_s();
+    let rating = crate::normalize_peer_file_rating(source.file_rating);
     if description {
-        if source.file_comment.is_empty() && source.file_rating == 0 {
-            return Ok(false);
-        }
+        // A callback's ephemeral endpoint can match a different direct
+        // peer. Prefer the known user hash over that endpoint and never
+        // transfer a description onto a conflicting known identity.
         let existing: Option<i64> = conn.query_row(
-            "SELECT min(id) FROM (
-                SELECT id FROM (SELECT id FROM download_job_sources
-                    WHERE job_id=?1 AND ip=?2 AND tcp_port=?3 AND low_client_id IS NULL LIMIT 1)
-                UNION ALL SELECT id FROM (SELECT id FROM download_job_sources WHERE job_id=?1 AND user_hash=?4 ORDER BY id LIMIT 1))",
+            "SELECT coalesce(
+                (SELECT id FROM download_job_sources WHERE job_id=?1 AND user_hash=?4 ORDER BY id LIMIT 1),
+                (SELECT id FROM download_job_sources
+                 WHERE job_id=?1 AND ip=?2 AND tcp_port=?3 AND low_client_id IS NULL LIMIT 1))",
             params![token.job_id, source.ip, source.tcp_port, hash], |row| row.get(0),
         )?;
         if let Some(id) = existing {
             return Ok(conn.execute("UPDATE download_job_sources SET file_comment=?2,file_rating=?3,
-                user_hash=coalesce(user_hash,?4),connect_options=coalesce(connect_options,?5),last_seen_at_s=?6 WHERE id=?1",
-                params![id, source.file_comment, source.file_rating, hash, source.connect_options, now])? != 0);
+                user_hash=coalesce(user_hash,?4),connect_options=coalesce(connect_options,?5),last_seen_at_s=?6 WHERE id=?1
+                AND (?4 IS NULL OR user_hash IS NULL OR user_hash=?4)
+                AND (?2<>'' OR ?3<>0 OR file_comment<>'' OR file_rating<>0)",
+                params![id, source.file_comment, rating, hash, source.connect_options, now])? != 0);
+        }
+        if source.file_comment.is_empty() && rating == 0 {
+            return Ok(false);
         }
     }
     let (low_client_id, server) = match route {
@@ -470,11 +479,15 @@ fn upsert_source(
             user_hash=coalesce(excluded.user_hash,download_job_sources.user_hash),
             connect_options=coalesce(excluded.connect_options,download_job_sources.connect_options),
             discovery_source=coalesce(download_job_sources.discovery_source,excluded.discovery_source),
-            file_comment=CASE WHEN excluded.file_comment<>'' OR excluded.file_rating<>0 THEN excluded.file_comment ELSE download_job_sources.file_comment END,
-            file_rating=CASE WHEN excluded.file_comment<>'' OR excluded.file_rating<>0 THEN excluded.file_rating ELSE download_job_sources.file_rating END,
+            file_comment=CASE WHEN excluded.file_comment<>'' OR excluded.file_rating<>0
+                OR excluded.user_hash<>download_job_sources.user_hash
+                THEN excluded.file_comment ELSE download_job_sources.file_comment END,
+            file_rating=CASE WHEN excluded.file_comment<>'' OR excluded.file_rating<>0
+                OR excluded.user_hash<>download_job_sources.user_hash
+                THEN excluded.file_rating ELSE download_job_sources.file_rating END,
             last_seen_at_s=excluded.last_seen_at_s",
         params![token.job_id, source.ip, source.tcp_port, hash, source.connect_options, source.file_comment,
-            source.file_rating, now, low_client_id, server.map(|addr| u32::from(*addr.ip())),
+            rating, now, low_client_id, server.map(|addr| u32::from(*addr.ip())),
             server.map(|addr| addr.port()), discovery_source.map(|source| source as u8)])? != 0)
 }
 
@@ -717,7 +730,7 @@ impl MetadataStore {
                 tcp_port: row.get(2)?,
                 user_hash: row.get::<_, Option<Vec<u8>>>(3)?.map(hex::encode),
                 comment: comment.to_owned(),
-                rating: row.get(5)?,
+                rating: crate::normalize_peer_file_rating(row.get(5)?),
             });
         }
         Ok(MetadataDownloadCommentPage { comments, has_more })
@@ -809,7 +822,7 @@ impl MetadataStore {
                 user_hash: row.get::<_, Option<Vec<u8>>>(3)?.map(hex::encode),
                 connect_options: row.get(4)?,
                 file_comment: comment.to_owned(),
-                file_rating: row.get(6)?,
+                file_rating: crate::normalize_peer_file_rating(row.get(6)?),
             };
             // The outer source cursor keeps this connection's read snapshot
             // alive while the two indexed identity windows are queried.

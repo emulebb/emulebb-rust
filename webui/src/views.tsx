@@ -827,7 +827,8 @@ export function DownloadsView(props: DownloadsViewProps) {
           <TableScroll label="Download comments"><table class="table table-vcenter card-table">
             <thead><tr><th>User</th><th>Source</th><th>File name</th><th>Rating</th><th>Comment</th></tr></thead>
             <tbody>{comments.map((entry, index) => <tr key={index}>
-              <td>{entry.userName || "—"}</td><td>{entry.source}</td><td>{entry.fileName}</td><td>{entry.rating}</td><td>{entry.comment}</td>
+              <td>{entry.userName || "—"}</td><td>{entry.source}</td><td>{entry.fileName}</td>
+              <td>{Number.isInteger(entry.rating) && entry.rating >= 1 && entry.rating <= 5 ? `${entry.rating}/5` : "Unrated"}</td><td>{entry.comment}</td>
             </tr>)}{comments.length === 0 && <EmptyRow colSpan={5} text="No comments for this download." />}</tbody>
           </table></TableScroll>
         )} />}

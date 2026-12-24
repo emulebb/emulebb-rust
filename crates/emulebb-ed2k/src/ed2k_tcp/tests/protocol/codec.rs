@@ -421,6 +421,18 @@ fn file_description_decodes_stock_rating_and_long_string() {
     assert_eq!(decoded.comment, "clean");
     assert!(decode_file_description_payload(&payload[..4], Ed2kStringEncoding::Utf8).is_err());
 
+    for (raw, expected) in [(0, 0), (1, 1), (5, 5), (6, 0), (255, 0)] {
+        payload[0] = raw;
+        let decoded = decode_file_description_payload(&payload, Ed2kStringEncoding::Utf8).unwrap();
+        assert_eq!(
+            (decoded.rating, decoded.comment.as_str()),
+            (expected, "clean")
+        );
+    }
+    let mut truncated = payload.clone();
+    truncated[1..5].copy_from_slice(&u32::MAX.to_le_bytes());
+    assert!(decode_file_description_payload(&truncated, Ed2kStringEncoding::Utf8).is_err());
+    payload[0] = 4;
     payload.extend_from_slice(b"ignored");
     let decoded = decode_file_description_payload(&payload, Ed2kStringEncoding::Utf8).unwrap();
     assert_eq!(decoded.rating, 4);

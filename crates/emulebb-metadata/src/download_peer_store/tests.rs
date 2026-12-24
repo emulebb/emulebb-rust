@@ -146,6 +146,174 @@ fn server_low_id_rows_are_scoped_by_server_and_keep_the_latest_port() {
 }
 
 #[test]
+fn peer_ratings_follow_the_known_peer_when_endpoints_are_reused() {
+    let store = MetadataStore::in_memory().unwrap();
+    let token = job(&store).token;
+    let save = |address, identity: u8, note: &str, rating, description_only| {
+        let mut peer = source(address, note.to_string());
+        peer.user_hash = Some(hex::encode([identity; 16]));
+        peer.file_rating = rating;
+        store
+            .apply_download_peer_delta(
+                token,
+                &MetadataDownloadPeerDelta::Source {
+                    source: peer,
+                    description_only,
+                },
+            )
+            .unwrap()
+            .changed
+    };
+    let comments = || {
+        store
+            .download_job_comments_after(token, 0, 5)
+            .unwrap()
+            .comments
+            .into_iter()
+            .map(|row| (row.comment, row.rating))
+            .collect::<Vec<_>>()
+    };
+    assert!(save(1, 1, "first", 5, false));
+    assert!(save(2, 2, "second", 3, false));
+    // An inbound callback's ephemeral endpoint can coincide with an older
+    // direct source. Its known identity must win for both update and withdrawal.
+    assert!(save(1, 2, "updated", 1, true));
+    assert_eq!(comments(), [("first".into(), 5), ("updated".into(), 1)]);
+    assert!(save(1, 2, "", 0, true));
+    assert_eq!(comments(), [("first".into(), 5)]);
+    assert!(!save(1, 3, "", 0, true));
+    assert_eq!(comments(), [("first".into(), 5)]);
+
+    // A new positive identity on a rediscovered route does not inherit
+    // the previous peer's vote or text.
+    assert!(save(1, 3, "", 0, false));
+    assert!(comments().is_empty());
+    assert!(save(1, 3, "third", 4, true));
+    assert!(save(1, 3, "", 0, false));
+    assert_eq!(comments(), [("third".into(), 4)]);
+}
+
+#[test]
+fn peer_ratings_preserve_comments_and_exclude_invalid_votes_after_reopen() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("metadata.sqlite");
+    let store = MetadataStore::open(&path).unwrap();
+    let token = job(&store).token;
+    for (last, rating) in [(1, 0), (2, 1), (3, 5), (4, 6), (5, 255)] {
+        let mut peer = source(last, format!("note {last}"));
+        peer.file_rating = rating;
+        store
+            .apply_download_peer_delta(
+                token,
+                &MetadataDownloadPeerDelta::Source {
+                    source: peer,
+                    description_only: last != 4,
+                },
+            )
+            .unwrap();
+    }
+    {
+        let conn = store.connection().unwrap();
+        let votes: (i64, i64) = conn
+            .query_row(
+                "SELECT count(*),sum(file_rating) FROM download_job_sources
+             WHERE job_id=?1 AND file_rating>0",
+                [token.job_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(votes, (2, 6));
+
+        // Previous versions stored the raw byte, sometimes without a comment.
+        conn.execute(
+            "UPDATE download_job_sources SET file_rating=255 WHERE job_id=?1 AND ip='192.0.2.5'",
+            [token.job_id],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO download_job_sources(job_id,ip,tcp_port,file_rating,first_seen_at_s,last_seen_at_s)
+             VALUES (?1,'192.0.2.6',4662,6,?2,?2)", params![token.job_id, crate::store::unix_s()],
+        ).unwrap();
+    }
+    drop(store);
+    let store = MetadataStore::open(&path).unwrap();
+    let page = store.download_job_comments_after(token, 0, 5).unwrap();
+    assert!(!page.has_more);
+    assert_eq!(
+        page.comments
+            .iter()
+            .map(|row| (row.comment.as_str(), row.rating))
+            .collect::<Vec<_>>(),
+        [
+            ("note 1", 0),
+            ("note 2", 1),
+            ("note 3", 5),
+            ("note 4", 0),
+            ("note 5", 0)
+        ],
+    );
+    let sources = store.download_job_sources_after(token, 0, 10).unwrap();
+    assert_eq!(sources.sources.len(), 6);
+    assert!(
+        sources
+            .sources
+            .iter()
+            .filter(|entry| matches!(entry.source.ip.as_str(), "192.0.2.5" | "192.0.2.6"))
+            .all(|entry| entry.source.file_rating == 0)
+    );
+}
+
+#[test]
+fn peer_ratings_empty_update_only_withdraws_an_existing_description() {
+    let store = MetadataStore::in_memory().unwrap();
+    let token = job(&store).token;
+    let apply = |rating, description_only| {
+        let mut peer = source(7, String::new());
+        peer.file_rating = rating;
+        store
+            .apply_download_peer_delta(
+                token,
+                &MetadataDownloadPeerDelta::Source {
+                    source: peer,
+                    description_only,
+                },
+            )
+            .unwrap()
+            .changed
+    };
+    assert!(!apply(0, true));
+    assert!(!apply(255, true));
+    assert!(
+        store
+            .download_job_sources_after(token, 0, 1)
+            .unwrap()
+            .sources
+            .is_empty()
+    );
+    assert!(apply(1, true));
+    assert!(apply(0, false));
+    let page = store.download_job_comments_after(token, 0, 1).unwrap();
+    assert_eq!(page.comments[0].rating, 1);
+    assert!(apply(6, true));
+    assert!(!apply(0, true));
+    assert!(
+        store
+            .download_job_comments_after(token, 0, 1)
+            .unwrap()
+            .comments
+            .is_empty()
+    );
+    assert_eq!(
+        store
+            .download_job_sources_after(token, 0, 1)
+            .unwrap()
+            .sources
+            .len(),
+        1
+    );
+}
+
+#[test]
 fn sparse_comment_pages_seek_the_comment_index_and_fence_old_generations() {
     let store = MetadataStore::in_memory().unwrap();
     let current = job(&store);

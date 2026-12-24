@@ -46,16 +46,16 @@ pub(in crate::ed2k_tcp) fn decode_file_description_payload(
     if payload.len() < 5 {
         anyhow::bail!("short OP_FILEDESC payload {}", payload.len());
     }
-    let rating = payload[0];
+    let rating = emulebb_metadata::normalize_peer_file_rating(payload[0]);
     let comment_len = usize::try_from(u32::from_le_bytes(payload[1..5].try_into().unwrap()))
         .context("OP_FILEDESC comment length overflow")?;
-    if payload.len() < 5 + comment_len {
-        anyhow::bail!(
-            "short OP_FILEDESC comment {} expected {}",
-            payload.len() - 5,
-            comment_len
-        );
-    }
-    let comment = encoding.decode(&payload[5..5 + comment_len]);
+    let bytes = &payload[5..];
+    let declared = bytes.get(..comment_len).with_context(|| {
+        format!(
+            "short OP_FILEDESC comment {} expected {comment_len}",
+            bytes.len()
+        )
+    })?;
+    let comment = encoding.decode(declared);
     Ok(FileDescription { rating, comment })
 }

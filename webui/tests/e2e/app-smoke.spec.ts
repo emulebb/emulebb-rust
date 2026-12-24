@@ -358,6 +358,25 @@ test("a background Downloads read failure preserves the selected details and vie
   await expect(panel.locator("pre").filter({ hasText: "Sample Transfer.bin" })).toBeVisible();
 });
 
+test("peer comments distinguish missing ratings from low votes", async ({ page }) => {
+  const mock = installMockApi([]);
+  await page.route("**/api/v1/**", async (route) => {
+    if (new URL(route.request().url()).pathname !== "/api/v1/downloads/1/comments") return mock(route);
+    const data = [0, 1, 5, 6, 255].map((rating, index) => ({
+      source: `Peer ${index}`, userName: null, fileName: "Sample Transfer.bin", rating, comment: `Reply ${index}`,
+    }));
+    await route.fulfill({ json: { data, meta: { apiVersion: "2.0.0", nextCursor: null, hasMore: false } } });
+  });
+  await page.goto("/downloads");
+  const row = page.getByRole("row").filter({ hasText: "Sample Transfer.bin" });
+  await row.getByRole("cell", { name: "2.0 KiB/s", exact: true }).click();
+  await page.locator("summary").filter({ hasText: /^Comments$/ }).click();
+  for (const [index, label] of ["Unrated", "1/5", "5/5", "Unrated", "Unrated"].entries()) {
+    const reply = page.getByRole("row").filter({ hasText: `Reply ${index}` });
+    await expect(reply.getByRole("cell", { name: label, exact: true })).toBeVisible();
+  }
+});
+
 test("preserves an eD2K handoff through sign-in and requires explicit confirmation", async ({ page }) => {
   const requests: RecordedApiRequest[] = [];
   const link = "ed2k://|file|Sample%20%26%20Guide.bin|42|00112233445566778899aabbccddeeff|/";
