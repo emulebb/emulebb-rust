@@ -58,6 +58,68 @@ pub(super) async fn bind_server_udp_socket(
     Ok(socket)
 }
 
+/// Bind on the first eligible probe, always using the runtime's admitted
+/// route. A local bind failure does not consume a server's re-ask interval.
+pub(super) struct StatusSocket {
+    binding: crate::networking::EgressBinding,
+    bound: Option<UdpSocket>,
+    retry_at: Option<tokio::time::Instant>,
+}
+
+impl StatusSocket {
+    pub(super) fn new(binding: crate::networking::EgressBinding) -> Self {
+        Self {
+            binding,
+            bound: None,
+            retry_at: None,
+        }
+    }
+
+    pub(super) fn socket(&self) -> Option<&UdpSocket> {
+        self.bound.as_ref()
+    }
+
+    pub(super) fn disconnect(&mut self) {
+        self.bound = None;
+    }
+
+    pub(super) async fn get_or_bind(&mut self) -> Result<&UdpSocket, tokio::time::Instant> {
+        self.get_or_bind_with(bind_server_udp_socket).await
+    }
+
+    async fn get_or_bind_with<F: Future<Output = Result<UdpSocket>>>(
+        &mut self,
+        bind: impl FnOnce(crate::networking::EgressBinding) -> F,
+    ) -> Result<&UdpSocket, tokio::time::Instant> {
+        use tokio::time::Instant;
+
+        if let Some(at) = self.retry_at
+            && Instant::now() < at
+        {
+            return Err(at);
+        }
+        match &mut self.bound {
+            Some(socket) => Ok(socket),
+            slot @ None => match bind(self.binding.clone()).await {
+                Ok(socket) => {
+                    self.retry_at = None;
+                    Ok(slot.insert(socket))
+                }
+                Err(error) => {
+                    if self.retry_at.is_none() {
+                        tracing::warn!(
+                            "eD2K status socket unavailable, will retry on the same route: {error:#}"
+                        );
+                    }
+                    let next = Instant::now() + super::session_driver::SERVER_UDP_STATUS_TICK;
+                    self.retry_at = Some(next);
+                    Err(next)
+                }
+            },
+        }
+    }
+}
+
 pub(super) async fn send_server_udp_description_request(
     socket: &UdpSocket,
     server: &ResolvedServerEntry,
@@ -284,6 +346,12 @@ pub(super) async fn read_server_udp_packet_with_key(
     server: &ResolvedServerEntry,
     decryption_key: Option<u32>,
 ) -> Result<Option<ServerUdpPacket>> {
+    // A busy TCP session repeatedly cancels this receive. Allocate a full
+    // datagram only when the socket reports data ready.
+    socket
+        .readable()
+        .await
+        .context("failed to wait for eD2K server UDP data")?;
     let mut buffer = vec![0u8; 65_535];
     let (len, from) = socket
         .recv_from(&mut buffer)
@@ -738,6 +806,50 @@ mod route_intent_tests {
     use super::*;
     use crate::networking::{EgressBinding, EgressRoute};
     use std::net::Ipv4Addr;
+
+    #[tokio::test(start_paused = true)]
+    async fn metadata_poll_retries_local_bind_only_when_due_on_the_same_route() {
+        use super::super::session_driver::SERVER_UDP_STATUS_TICK;
+        use tokio::time::{Instant, advance};
+        let binding = EgressBinding::new(Ipv4Addr::LOCALHOST, EgressRoute::DirectSystemRoute);
+        let mut status = StatusSocket::new(binding.clone());
+        let first = Instant::now();
+        let deadline = status
+            .get_or_bind_with(|route| async move {
+                assert_eq!(route, binding);
+                Err(anyhow!("temporarily unavailable"))
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(deadline, first + SERVER_UDP_STATUS_TICK);
+        advance(SERVER_UDP_STATUS_TICK - std::time::Duration::from_secs(1)).await;
+        assert_eq!(status.get_or_bind().await.unwrap_err(), deadline);
+        assert!(status.socket().is_none());
+        advance(std::time::Duration::from_secs(1)).await;
+        let bound = status.get_or_bind().await.unwrap().local_addr().unwrap();
+        assert_eq!(bound.ip(), IpAddr::V4(Ipv4Addr::LOCALHOST));
+        assert_eq!(
+            status.get_or_bind().await.unwrap().local_addr().unwrap(),
+            bound
+        );
+        status.disconnect();
+        assert!(status.socket().is_none());
+        assert!(status.get_or_bind().await.is_ok());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn metadata_poll_cannot_relax_an_unavailable_interface_on_retry() {
+        let mut status = StatusSocket::new(EgressBinding::new(
+            Ipv4Addr::LOCALHOST,
+            EgressRoute::UnavailableInterface,
+        ));
+        for _ in 0..3 {
+            let retry_at = status.get_or_bind().await.unwrap_err();
+            assert!(status.socket().is_none());
+            assert!(retry_at > tokio::time::Instant::now());
+            tokio::time::sleep_until(retry_at).await;
+        }
+    }
 
     #[tokio::test]
     async fn direct_server_udp_keeps_source_address_and_exchanges_datagrams() {

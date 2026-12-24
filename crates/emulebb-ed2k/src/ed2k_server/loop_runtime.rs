@@ -105,6 +105,7 @@ async fn run_server_loop(options: Ed2kServerLoopOptions, udp_status_interval: Du
     let search_inbox = Arc::new(Mutex::new(search_inbox));
     let initial_plan = server_connect_plan.borrow().clone();
     let initial_config = initial_plan.config();
+    let (poll_sessions, selected_session) = watch::channel(None);
     let session_context_base = ServerSessionContext {
         bind_ip,
         egress_route: initial_config.egress_route.clone(),
@@ -129,6 +130,7 @@ async fn run_server_loop(options: Ed2kServerLoopOptions, udp_status_interval: Du
         session_cancel: CancellationToken::new(),
         public_ip,
         udp_poll_schedule,
+        poll_sessions,
         udp_status_interval,
         activation: ServerSessionActivation::active(),
         server_list_events,
@@ -141,7 +143,7 @@ async fn run_server_loop(options: Ed2kServerLoopOptions, udp_status_interval: Du
     let mut description_task = AbortOnDropTask::new(tokio::spawn(poll_server_descriptions(
         bind_ip,
         server_connect_plan.clone(),
-        Arc::clone(&state),
+        selected_session,
         session_context_base.public_ip.clone(),
         Arc::clone(&session_context_base.udp_poll_schedule),
         Arc::clone(&shutdown),
@@ -1155,16 +1157,33 @@ fn plan_allows_configured_server(
     let Ok(configured_servers) = configured_server_entries(plan.config()) else {
         return false;
     };
-    selected_configured_servers(
+    plan_allows_endpoint(
+        plan,
         &configured_servers,
-        plan.mode().directed_endpoint(),
-        plan.mode().is_automatic() && plan.config().auto_connect_static_only,
+        &configured_server.base_endpoint_text(),
     )
-    .iter()
-    .any(|candidate| {
-        candidate
-            .base_endpoint_text()
-            .eq_ignore_ascii_case(&configured_server.base_endpoint_text())
+}
+
+// The TCP supervisor and detached UDP task can observe a directory update
+// in either order. Both must authorize the login against the same policy.
+pub(super) fn plan_allows_endpoint(
+    plan: &Ed2kServerConnectPlan,
+    configured: &[ConfiguredServerEntry],
+    endpoint: &str,
+) -> bool {
+    if plan
+        .mode()
+        .directed_endpoint()
+        .is_some_and(|target| !target.eq_ignore_ascii_case(endpoint))
+    {
+        return false;
+    }
+    let static_only = plan.mode().is_automatic() && plan.config().auto_connect_static_only;
+    configured.iter().any(|candidate| {
+        (!static_only || candidate.static_server)
+            && candidate
+                .base_endpoint_text()
+                .eq_ignore_ascii_case(endpoint)
     })
 }
 
@@ -1223,7 +1242,7 @@ mod tests {
         server_control: Ed2kServerControlHandle,
         search: Ed2kServerSearchHandle,
         events: Ed2kServerListEventReceiver,
-        _reachability_lease: ReachabilityRuntimeLease,
+        reachability_lease: ReachabilityRuntimeLease,
         task: JoinHandle<()>,
     }
 
@@ -1308,7 +1327,7 @@ mod tests {
             server_control,
             search,
             events,
-            _reachability_lease: reachability_lease,
+            reachability_lease,
             task,
         }
     }
@@ -2220,6 +2239,7 @@ mod tests {
             session_cancel: CancellationToken::new(),
             public_ip: authority.reader(),
             udp_poll_schedule: Arc::default(),
+            poll_sessions: tokio::sync::watch::Sender::new(None),
             udp_status_interval: super::super::session_driver::SERVER_UDP_STATUS_TICK,
             activation: ServerSessionActivation::active(),
             server_list_events: None,
@@ -2643,5 +2663,112 @@ mod tests {
                 .expect("test server should observe connection closure")
                 .unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn metadata_poll_starts_on_low_id_and_stops_with_the_selected_session() {
+        use super::super::tests::bind_status_poll_test_server;
+        use super::super::{OP_EDONKEYPROT, OP_GLOBSERVSTATREQ, OP_GLOBSERVSTATRES};
+
+        let (primary, _active_udp) = bind_status_poll_test_server().await;
+        let first = primary.local_addr().unwrap();
+        let (other, udp) = bind_status_poll_test_server().await;
+        let second = other.local_addr().unwrap();
+        let runtime = spawn_test_server_loop(Ed2kServerConnectPlan::new(
+            test_config(vec![first.to_string(), second.to_string()], true),
+            Ed2kServerConnectMode::Directed(first.to_string()),
+        ));
+        let mut peer = accept_login_on(&primary).await;
+        let mut data = [0u8; 128];
+        assert!(
+            timeout(Duration::from_millis(150), udp.recv_from(&mut data))
+                .await
+                .is_err()
+        );
+        establish_login_with_id(&mut peer, 42).await;
+        let (len, client) = timeout(Duration::from_secs(2), udp.recv_from(&mut data))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(len, 6);
+        assert_eq!(&data[..2], &[OP_EDONKEYPROT, OP_GLOBSERVSTATREQ]);
+        assert_eq!(runtime.reachability.get(), None);
+        timeout(
+            Duration::from_secs(2),
+            runtime.server_control.disable_and_wait(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let mut late = vec![OP_EDONKEYPROT, OP_GLOBSERVSTATRES];
+        late.extend_from_slice(&data[2..6]);
+        late.extend_from_slice(&123u32.to_le_bytes());
+        late.extend_from_slice(&456u32.to_le_bytes());
+        udp.send_to(&late, client).await.unwrap();
+        // A reply to a retired UDP port can report ICMP port unreachable
+        // to the sender (WSAECONNRESET on Windows). Keep checking the
+        // original window for a datagram even after that notification.
+        timeout(Duration::from_millis(250), async {
+            let reply = udp.recv_from(&mut data).await;
+            if reply.as_ref().is_err_and(|error| {
+                error.kind() == std::io::ErrorKind::ConnectionRefused
+                    || cfg!(windows) && error.kind() == std::io::ErrorKind::ConnectionReset
+            }) {
+                return udp.recv_from(&mut data).await;
+            }
+            reply
+        })
+        .await
+        .expect_err("a retired status response must not trigger a description request");
+        stop_test_server_loop(runtime).await;
+    }
+
+    #[tokio::test]
+    async fn metadata_poll_connected_status_loses_authority_after_public_address_round_trip() {
+        use super::super::tests::bind_status_poll_test_server;
+        use super::super::{OP_EDONKEYPROT, OP_GLOBSERVSTATREQ, OP_GLOBSERVSTATRES};
+
+        let (listener, udp) = bind_status_poll_test_server().await;
+        let endpoint = listener.local_addr().unwrap().to_string();
+        let runtime = spawn_test_server_loop_with_status_interval(
+            Ed2kServerConnectPlan::new(
+                test_config(vec![endpoint.clone()], true),
+                Ed2kServerConnectMode::Directed(endpoint),
+            ),
+            emule_connect_options(false),
+            Duration::from_millis(50),
+            Arc::default(),
+        );
+        let writer = runtime.reachability_lease.writer();
+        let first = std::net::Ipv4Addr::new(198, 51, 100, 10);
+        writer.set_fallback_public_ip(first);
+        let mut peer = accept_login_on(&listener).await;
+        establish_login_with_id(&mut peer, 42).await;
+        let mut data = [0u8; 128];
+        let (len, client) = timeout(Duration::from_secs(2), udp.recv_from(&mut data))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(len, 6);
+        assert_eq!(&data[..2], &[OP_EDONKEYPROT, OP_GLOBSERVSTATREQ]);
+        assert_eq!(runtime.reachability.get(), Some(first));
+        writer.set_fallback_public_ip(std::net::Ipv4Addr::new(198, 51, 100, 11));
+        writer.set_fallback_public_ip(first);
+        let mut reply = vec![OP_EDONKEYPROT, OP_GLOBSERVSTATRES];
+        reply.extend_from_slice(&data[2..6]);
+        reply.extend_from_slice(&123u32.to_le_bytes());
+        reply.extend_from_slice(&456u32.to_le_bytes());
+        udp.send_to(&reply, client).await.unwrap();
+        assert!(
+            timeout(Duration::from_millis(250), udp.recv_from(&mut data))
+                .await
+                .is_err()
+        );
+        {
+            let state = runtime.state.read().await;
+            assert!(state.connected);
+            assert_eq!(state.server_users, None);
+        }
+        stop_test_server_loop(runtime).await;
     }
 }

@@ -1139,6 +1139,7 @@ fn background_test_context(
         session_cancel: CancellationToken::new(),
         public_ip: reachability_authority.reader(),
         udp_poll_schedule: Arc::default(),
+        poll_sessions: tokio::sync::watch::Sender::new(None),
         udp_status_interval: super::super::session_driver::SERVER_UDP_STATUS_TICK,
         activation: super::super::types::ServerSessionActivation::active(),
         server_list_events: None,

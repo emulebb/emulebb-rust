@@ -1,4 +1,4 @@
-use std::{net::Ipv4Addr, sync::Arc};
+use std::sync::Arc;
 
 use anyhow::Result;
 use emulebb_kad_proto::Ed2kHash;
@@ -9,11 +9,12 @@ use tokio::{
 use tracing::{debug, info, warn};
 
 use super::background::SourceBatchProgress;
+use super::server_description_poll::PollSessionLease;
 use super::server_entry::TcpServerCandidates;
 use super::session::{OfferFilesWaitReason, ProbeSearchState, ServerSessionTarget};
 use super::types::{ServerSessionContext, ServerUdpPacket};
 use super::udp_runtime::{
-    bind_server_udp_socket, read_server_udp_packet_with_key, send_server_udp_crypt_status_request,
+    StatusSocket, read_server_udp_packet_with_key, send_server_udp_crypt_status_request,
     send_server_udp_status_request,
 };
 use super::{
@@ -45,7 +46,7 @@ struct ServerStatusProbe {
     endpoint: std::net::SocketAddr,
     challenge: u32,
     sent_at: TokioInstant,
-    public_ip: Option<Ipv4Addr>,
+    cursor: crate::reachability::PublicIpCursor,
     fallback_at: Option<TokioInstant>,
 }
 
@@ -361,29 +362,10 @@ pub(super) async fn run_one_server_session(
     session.write_budget = Some((context.session_cancel.clone(), context.connect_timeout));
     let server = &selected_server;
     let mut live_server = server.clone();
-    let server_udp_socket = match bind_server_udp_socket(crate::networking::EgressBinding::new(
+    let mut server_udp_socket = StatusSocket::new(crate::networking::EgressBinding::new(
         context.bind_ip,
         context.egress_route.clone(),
-    ))
-    .await
-    {
-        Ok(socket) => {
-            debug!(
-                "bound ED2K server UDP helper local={} remote={} trace_id={}",
-                socket.local_addr()?,
-                server_udp_endpoint(&live_server),
-                session.trace_id
-            );
-            Some(socket)
-        }
-        Err(error) => {
-            warn!(
-                "failed to bind ED2K server UDP helper for {}: {error}",
-                server.base_endpoint()
-            );
-            None
-        }
-    };
+    ));
     {
         let mut guard = context.state.write().await;
         guard.endpoint = Some(server.base_endpoint());
@@ -402,6 +384,7 @@ pub(super) async fn run_one_server_session(
     let mut abandoned_page = false;
     let mut drain_deadline = None;
     let mut status_probe: Option<ServerStatusProbe> = None;
+    let mut poll_lease = None;
     // Anchor the timer once so a stream of TCP packets and background
     // commands cannot postpone status indefinitely.
     let mut status_tick = tokio::time::interval_at(
@@ -419,11 +402,12 @@ pub(super) async fn run_one_server_session(
     };
 
     loop {
-        let udp_public_ip = context.public_ip.get();
+        let udp_address = context.public_ip.public_ip_cursor();
+        let udp_public_ip = udp_address.address;
         if !live_server.entry.udp_key_is_valid_for(udp_public_ip) {
             live_server.entry.udp_key = 0;
         }
-        if status_probe.is_some_and(|probe| probe.public_ip != udp_public_ip) {
+        if status_probe.is_some_and(|probe| probe.cursor != udp_address) {
             status_probe = None;
         }
         if context.shutdown.load(std::sync::atomic::Ordering::Relaxed) {
@@ -1083,6 +1067,13 @@ pub(super) async fn run_one_server_session(
                     continue;
                 }
                 handled?;
+                // A login may have waited for selection or been revoked by VPN Guard.
+                // Drop the matching lease on every exit, including task cancellation.
+                if session.login_accepted && poll_lease.is_none() {
+                    poll_lease = Some(PollSessionLease::admit(
+                        &context.poll_sessions, session.trace_id, server.base_endpoint(), server.entry.base_endpoint_text(),
+                    ));
+                }
                 if session.login_accepted
                     && drain_deadline.is_none()
                     && pending_background_search.is_none()
@@ -1103,7 +1094,7 @@ pub(super) async fn run_one_server_session(
                 }
             }
             udp_packet = async {
-                if let Some(socket) = server_udp_socket.as_ref() {
+                if let Some(socket) = server_udp_socket.socket() {
                     let temporary_key = status_probe
                         .and_then(|probe| probe.fallback_at.map(|_| probe.challenge));
                     read_server_udp_packet_with_key(socket, &live_server, temporary_key).await
@@ -1114,7 +1105,7 @@ pub(super) async fn run_one_server_session(
                 match udp_packet {
                     Ok(Some(packet)) => {
                         // The receive future may have started before the address changed.
-                        if context.public_ip.get() != udp_public_ip {
+                        if context.public_ip.public_ip_cursor() != udp_address {
                             continue;
                         }
                         // A server IP may host several instances. Only this connection's
@@ -1137,7 +1128,7 @@ pub(super) async fn run_one_server_session(
                             &context.state,
                             &mut challenge,
                             status_probe
-                                .and_then(|probe| probe.public_ip)
+                                .and_then(|probe| probe.cursor.address)
                                 .map(|ip| u32::from_le_bytes(ip.octets())),
                             status_ping_ms,
                             context.server_list_events.as_ref(),
@@ -1151,8 +1142,9 @@ pub(super) async fn run_one_server_session(
                     }
                     Ok(None) => {}
                     Err(error) => {
+                        server_udp_socket.disconnect();
                         warn!(
-                            "ignoring ED2K server UDP helper receive failure for {}: {error}",
+                            "closing ED2K server UDP helper after receive failure for {}: {error}",
                             server.base_endpoint()
                         );
                     }
@@ -1166,10 +1158,13 @@ pub(super) async fn run_one_server_session(
                 }
             }, if status_probe.is_some_and(|probe| probe.fallback_at.is_some()) => {
                 status_probe = None;
-                let Some(socket) = server_udp_socket.as_ref() else {
+                let Ok(socket) = server_udp_socket.get_or_bind().await else {
                     continue;
                 };
-                if context.public_ip.get() != udp_public_ip {
+                if context.public_ip.public_ip_cursor() != udp_address
+                    || superseded(false)
+                    || context.shutdown.load(std::sync::atomic::Ordering::Acquire)
+                {
                     continue;
                 }
                 // Stock gives the exploratory crypt-ping twenty seconds. A
@@ -1183,7 +1178,7 @@ pub(super) async fn run_one_server_session(
                             endpoint: server_udp_endpoint(&plaintext_server),
                             challenge,
                             sent_at: TokioInstant::now(),
-                            public_ip: udp_public_ip,
+                            cursor: udp_address,
                             fallback_at: None,
                         });
                     }
@@ -1204,8 +1199,10 @@ pub(super) async fn run_one_server_session(
                 debug!("sent ED2K server keepalive to {}", server.base_endpoint());
             }
             _ = status_tick.tick(), if session.login_accepted => {
-                if let Some(socket) = server_udp_socket.as_ref()
-                    && context.public_ip.get() == udp_public_ip
+                if let Ok(socket) = server_udp_socket.get_or_bind().await
+                    && context.public_ip.public_ip_cursor() == udp_address
+                    && !superseded(false)
+                    && !context.shutdown.load(std::sync::atomic::Ordering::Acquire)
                     && context.udp_poll_schedule.claim(
                         live_server.base_endpoint(),
                         TokioInstant::now(),
@@ -1233,7 +1230,7 @@ pub(super) async fn run_one_server_session(
                                 },
                                 challenge,
                                 sent_at,
-                                public_ip: udp_public_ip,
+                                cursor: udp_address,
                                 fallback_at: crypt_discovery
                                     .then(|| sent_at + SERVER_CRYPT_PING_FALLBACK_DELAY),
                             });

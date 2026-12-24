@@ -346,6 +346,7 @@ async fn connected_id_change_fixture() -> (
         session_cancel: CancellationToken::new(),
         public_ip: reachability_authority.reader(),
         udp_poll_schedule: Arc::default(),
+        poll_sessions: tokio::sync::watch::Sender::new(None),
         udp_status_interval: super::session_driver::SERVER_UDP_STATUS_TICK,
         activation: ServerSessionActivation::active(),
         server_list_events: Some(server_list_events),
