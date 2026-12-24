@@ -11,6 +11,12 @@ fn kad_ip_filter(
     Arc::new(move |ip| ip_filter.is_filtered(ip) || bans.is_banned(Some(ip), None))
 }
 
+/// Isolated packet fixtures supply their own reachability evidence. Keep
+/// Guard admission, its independent probes and regular builds unaffected.
+fn skip_optional_stun(guarded: bool, requested: impl FnOnce() -> bool) -> bool {
+    cfg!(feature = "packet-diagnostics") && !guarded && requested()
+}
+
 fn start_stun_mapping_sample(
     enable_udp_reask: bool,
     diagnostics_configured: bool,
@@ -1402,32 +1408,38 @@ impl EmulebbCore {
             // (OP_IDCHANGE), but in Kad-only / pre-connect / LowID it is unknown,
             // which would block obfuscated reasks. Refresh the expiring STUN
             // observation independently so live server evidence keeps precedence.
-            if enable_udp_reask || kad_network_enabled {
-                tasks.push(tokio::spawn(run_ed2k_public_ip_probe(
-                    emulebb_ed2k::networking::EgressBinding::new(
-                        network.bind_ip,
-                        network.egress_route.clone(),
-                    ),
-                    self.vpn_guard_egress.subscribe(),
-                    ed2k_public_ip.clone(),
-                    reachability_writer.clone(),
-                    Arc::clone(&shutdown),
-                )));
-            }
-            start_stun_mapping_sample(
-                enable_udp_reask,
-                emulebb_diagnostics::configured_writer_directory().is_some(),
-                || {
-                    tasks.push(tokio::spawn(run_ed2k_stun_mapping_sample(
+            if skip_optional_stun(network.vpn_guard.mode.is_blocking(), || {
+                std::env::var("EMULEBB_RUST_DIAGNOSTIC_DISABLE_PUBLIC_STUN").as_deref() == Ok("1")
+            }) {
+                tracing::info!("isolated diagnostics disabled optional public STUN probes");
+            } else {
+                if enable_udp_reask || kad_network_enabled {
+                    tasks.push(tokio::spawn(run_ed2k_public_ip_probe(
                         emulebb_ed2k::networking::EgressBinding::new(
                             network.bind_ip,
                             network.egress_route.clone(),
                         ),
-                        network.ed2k.dns.clone(),
+                        self.vpn_guard_egress.subscribe(),
+                        ed2k_public_ip.clone(),
+                        reachability_writer.clone(),
                         Arc::clone(&shutdown),
                     )));
-                },
-            );
+                }
+                start_stun_mapping_sample(
+                    enable_udp_reask,
+                    emulebb_diagnostics::configured_writer_directory().is_some(),
+                    || {
+                        tasks.push(tokio::spawn(run_ed2k_stun_mapping_sample(
+                            emulebb_ed2k::networking::EgressBinding::new(
+                                network.bind_ip,
+                                network.egress_route.clone(),
+                            ),
+                            network.ed2k.dns.clone(),
+                            Arc::clone(&shutdown),
+                        )));
+                    },
+                );
+            }
         }
         // Requester-side Kad UDP firewall self-check driver (oracle CUDPFirewallTester).
         // Drives FIREWALLED2_REQ-independent OP_FWCHECKUDPREQ rounds against open
@@ -1839,6 +1851,16 @@ mod ed2k_startup_candidate_tests {
             let error = startup_socket_error(anyhow::Error::new(kad).context("bind UDP"));
             assert_eq!(error.is::<PeerStartupInterrupted>(), transient, "{kind:?}");
         }
+    }
+
+    #[test]
+    fn isolated_diagnostics_never_override_vpn_guard_or_regular_stun() {
+        assert!(!skip_optional_stun(true, || panic!("guarded route")));
+        assert!(!skip_optional_stun(false, || false));
+        assert_eq!(
+            skip_optional_stun(false, || true),
+            cfg!(feature = "packet-diagnostics"),
+        );
     }
 
     #[test]
