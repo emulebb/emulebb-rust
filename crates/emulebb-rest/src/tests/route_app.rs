@@ -1043,6 +1043,7 @@ async fn diagnostic_capture_slot_follows_response_frames_and_their_clones() {
     };
     let response = app.clone().oneshot(request()).await.unwrap();
     assert_eq!(response.status(), StatusCode::OK);
+    assert!(!response.headers().contains_key("retry-after"));
     let mut body = response.into_body();
     let frame = body.frame().await.unwrap().unwrap().into_data().unwrap();
     assert!(!frame.is_empty());
@@ -1051,6 +1052,10 @@ async fn diagnostic_capture_slot_follows_response_frames_and_their_clones() {
     drop(body);
     let blocked = app.clone().oneshot(request()).await.unwrap();
     assert_eq!(blocked.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(blocked.headers().get_all("retry-after").iter().count(), 1);
+    assert_eq!(blocked.headers()["retry-after"], "1");
+    assert_eq!(blocked.headers()["cache-control"], "no-store");
+    assert_eq!(blocked.headers()["x-contract-version"], "2.0.0");
     let rejected: Value =
         serde_json::from_slice(&to_bytes(blocked.into_body(), usize::MAX).await.unwrap()).unwrap();
     assert_eq!(rejected["error"]["code"], "SERVICE_BUSY");
@@ -1070,6 +1075,7 @@ async fn diagnostic_capture_slot_follows_response_frames_and_their_clones() {
     drop(retained);
     let next = app.oneshot(request()).await.unwrap();
     assert_eq!(next.status(), StatusCode::OK);
+    assert!(!next.headers().contains_key("retry-after"));
 }
 
 #[tokio::test]
@@ -1091,6 +1097,7 @@ async fn failed_diagnostic_capture_releases_its_slot() {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(!response.headers().contains_key("retry-after"));
         let value: Value =
             serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await.unwrap())
                 .unwrap();

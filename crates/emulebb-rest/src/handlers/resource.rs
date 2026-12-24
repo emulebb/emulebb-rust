@@ -45,16 +45,34 @@ pub(super) fn item_document<T: Serialize>(data: T) -> Success<T> {
     }
 }
 
+/// Only callers that proved a refusal before admission or a repeatable read
+/// may suggest another attempt. A busy mutation can have committed already.
+pub(super) fn retry_after_capacity(mut response: Response) -> Response {
+    if response.status() == StatusCode::SERVICE_UNAVAILABLE {
+        response.headers_mut().insert(
+            axum::http::header::RETRY_AFTER,
+            axum::http::HeaderValue::from_static("1"),
+        );
+    }
+    response
+}
+
 /// Borrow the admitted rows for framing. Only exact wire backing needs another
 /// allowance; the input remains charged until the handler drops its owner.
 pub(super) fn retained_json<T, U: Serialize>(
     owner: &emulebb_core::RetainedRead<T>,
     document: &U,
 ) -> Response {
-    match owner.serialize_json_ref(document) {
-        Ok(bytes) => wire_json(Bytes::from_owner(bytes)),
-        Err(error) => super::persistence::persistence_error(error),
-    }
+    try_retained_json(owner, document).unwrap_or_else(super::persistence::persistence_error)
+}
+
+/// Keep the typed refusal available to reads with explicit retry semantics.
+pub(super) fn try_retained_json<T, U: Serialize>(
+    owner: &emulebb_core::RetainedRead<T>,
+    document: &U,
+) -> anyhow::Result<Response> {
+    let bytes = owner.serialize_json_ref(document)?;
+    Ok(wire_json(Bytes::from_owner(bytes)))
 }
 
 pub(super) fn library_reply_json<T, U: Serialize>(

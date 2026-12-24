@@ -14,14 +14,41 @@ export type ApiError = {
   };
 };
 
+type Recovery = "committed" | "uncertain" | "batch" | { retryAfterSeconds: number };
+
+function recoveryFor(method: string, path: string, response: Response, error?: ApiError["error"]): Recovery | undefined {
+  if (response.status !== 503) return;
+  const storageRead = method === "GET" && path === "storage" && error?.code === "PERSISTENCE_BUSY";
+  const captureRefusal = method === "POST" && path === "diagnostics/bundles" && error?.code === "SERVICE_BUSY";
+  if (storageRead || captureRefusal) {
+    const delay = response.headers.get("Retry-After");
+    if (delay && /^[1-9][0-9]?$/.test(delay) && Number(delay) <= 60) return { retryAfterSeconds: Number(delay) };
+    return;
+  }
+  if (method === "GET") return;
+  if (error?.code === "PERSISTENCE_COMMITTED" && isRecord(error.details) && error.details.committed === true) return "committed";
+  if (error?.code === "PERSISTENCE_UNAVAILABLE" || error?.code === "PERSISTENCE_BUSY" || error?.code === "PERSISTENCE_COMMITTED") return "uncertain";
+}
+
+function recoveryMessage(message: string, recovery?: Recovery): string {
+  switch (recovery) {
+    case undefined: return message;
+    case "committed": return `${message} The change was saved. Check its current state before taking further action.`;
+    case "uncertain": return `${message} The change may have been saved. Check its current state before trying again.`;
+    case "batch": return `${message} Check each affected item. Retry only outstanding changes.`;
+    default: return `${message} Try again in ${recovery.retryAfterSeconds} ${recovery.retryAfterSeconds === 1 ? "second" : "seconds"}.`;
+  }
+}
+
 export class RestError extends Error {
   constructor(
     message: string,
     public readonly status: number,
     public readonly code?: string,
-    public readonly details?: unknown
+    public readonly details?: unknown,
+    public readonly recovery?: Recovery
   ) {
-    super(message);
+    super(recoveryMessage(message, recovery));
     this.name = "RestError";
   }
 }
@@ -864,7 +891,7 @@ export class RestClient {
     if (failed.length) {
       const first = failed[0];
       throw new RestError(failed.map((item) => `${item.id}: ${item.error?.message ?? "Operation failed"}`).join("; "),
-        first.httpStatus, first.error?.code, items);
+        first.httpStatus, first.error?.code, items, "batch");
     }
     return items;
   }
@@ -876,7 +903,7 @@ export class RestClient {
     if (failed.length) {
       const first = failed[0];
       throw new RestError(failed.map((item) => `${item.hash}: ${item.error?.message ?? "Operation failed"}`).join("; "),
-        first.httpStatus, first.error?.code, items);
+        first.httpStatus, first.error?.code, items, "batch");
     }
     return items;
   }
@@ -962,7 +989,8 @@ export class RestClient {
     const value = parseApiEnvelope<T>(method, requestPath, response, text);
     if (!response.ok) {
       const message = value?.error?.message ?? `${method} ${requestPath} failed`;
-      throw new RestError(message, response.status, value?.error?.code, value?.error?.details);
+      throw new RestError(message, response.status, value?.error?.code, value?.error?.details,
+        recoveryFor(method, path, response, value?.error));
     }
     return { data: (responseKind === "json" ? value : value?.data) as T, status: response.status };
   }

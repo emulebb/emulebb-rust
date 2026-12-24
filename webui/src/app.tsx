@@ -764,6 +764,8 @@ export function App({ appearance }: { appearance: Appearance }) {
         return;
       }
       setError(errorMessage(caught));
+      // Re-read the active view once. Only the operator may resubmit a write.
+      if (caught instanceof RestError && typeof caught.recovery === "string") refresh();
     }
   };
 

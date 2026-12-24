@@ -188,14 +188,14 @@ async fn storage_view_retains_response_bytes_until_the_last_transport_slice_is_d
 
     let input = core.storage_paths().await.unwrap().retained;
     let held = input.try_project(pressure, |_| Ok(())).unwrap();
-    let (status, _, value) = request(&app, "GET", "/api/v1/storage", None).await;
+    let (status, headers, value) = request(&app, "GET", "/api/v1/storage", None).await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{value}");
     assert_eq!(value["error"]["code"], "PERSISTENCE_BUSY");
+    assert_eq!(headers["retry-after"], "1");
     drop(held);
-    assert_eq!(
-        request(&app, "GET", "/api/v1/storage", None).await.0,
-        StatusCode::OK
-    );
+    let (status, headers, _) = request(&app, "GET", "/api/v1/storage", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(!headers.contains_key("retry-after"));
 }
 
 #[tokio::test]
