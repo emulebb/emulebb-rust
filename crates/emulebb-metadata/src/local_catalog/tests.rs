@@ -143,6 +143,39 @@ fn large_catalog_uses_hash_seeks_and_path_cursors() {
         identities.capacity() * std::mem::size_of::<(i64, [u8; 16])>() < 4 * 1024 * 1024,
         "100k pruning identities must remain compact"
     );
+    // Even in this 100k library an output reservation resolves only the
+    // requested leaf. No unrelated native paths enter the blocking worker.
+    {
+        let conn = store.connection().unwrap();
+        let alias_sql = crate::delivery_exclusion_store::ALIAS_PAGE_SQL;
+        let parameters = params![
+            NativePath::platform(),
+            "sample-099999.bin",
+            i64::MIN,
+            i64::MAX,
+            64
+        ];
+        let plan = conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {alias_sql}"))
+            .unwrap()
+            .query_map(parameters, |row| row.get::<_, String>(3))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        assert!(
+            plan.iter().any(|line| line.starts_with("SEARCH p USING")
+                && line.contains("local_paths_delivery_leaf_idx")),
+            "{plan:?}"
+        );
+        let rows = conn
+            .prepare(alias_sql)
+            .unwrap()
+            .query_map(parameters, |row| row.get::<_, i64>(0))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        assert_eq!(rows, [100_000]);
+    }
     let late_path = root.join("sample-100000.bin");
     let late = store.local_reload_entry(&late_path).unwrap().unwrap();
     assert_eq!(late.path_id, 100_001);
@@ -596,6 +629,9 @@ fn large_catalog_uses_hash_seeks_and_path_cursors() {
         "query plan: {plan:#?}"
     );
     drop(explain);
+    drop(conn);
+    crate::delivery_exclusion_store::assert_concurrent_delivery_scan(&store).unwrap();
+    let conn = store.connection().unwrap();
     conn.execute(
         "DELETE FROM local_file_instances WHERE path_id=?1",
         [first_copy.path_id],

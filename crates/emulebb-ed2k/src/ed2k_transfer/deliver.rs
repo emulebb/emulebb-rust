@@ -592,33 +592,38 @@ impl Ed2kTransferRuntime {
                 let parent = DirectDeliveryParent::for_target(&registered_target)?;
                 let canonical_target = parent.canonical_target(&registered_target)?;
                 parent.validate_binding(&registered_target)?;
-                if !metadata.reserve_delivery_output(
+                let Some(scan) = metadata.begin_delivery_output_reservation(
                     token,
                     &registered_target,
                     attempt_id,
                     &canonical_target,
                     parent.identity(),
-                )? {
+                )?
+                else {
                     return Ok(None);
-                }
-                let reservation = metadata
-                    .delivery_output_reservation(token.job_id, attempt_id)?
-                    .context("delivery output reservation disappeared before creation")?;
-                Ok(Some((parent, reservation)))
+                };
+                Ok(Some((parent, scan)))
             })
             .await?;
-        let Some((parent, mut reservation)) = reservation else {
+        let Some((parent, mut scan)) = reservation else {
             drop(verified.file);
             self.remove_delivery_staging(staging_path, &verified.fingerprint, guard)
                 .await?;
             return Ok(None);
         };
-        self.refresh_complete_shared_catalog().await?;
-        let target = long_path(&reservation.path);
+        while scan.has_more() {
+            scan = self
+                .local_mutations
+                .submit_alias_withdrawal(self, guard.clone(), scan)?
+                .await
+                .context("delivery alias publication owner stopped")??;
+        }
         let retained_attempt = attempt.clone();
         let metadata = self.metadata.clone();
         let staging = long_path(staging_path);
         self.run_delivery_io(guard, move || {
+            let mut reservation = scan.finish(&metadata)?;
+            let target = long_path(&reservation.path);
             parent.validate_binding(&requested_target)?;
             let mut output = match parent.create_output(&target) {
                 Ok(file) => file,
@@ -862,33 +867,33 @@ impl Ed2kTransferRuntime {
             return Ok(());
         };
         validate_delivery_attempt_paths(&attempt)?;
-        if let Some(reservation) = self
-            .metadata
-            .delivery_output_reservation(token.job_id, attempt.attempt_id)?
-        {
+        let metadata = self.metadata.clone();
+        let retained_attempt = attempt.clone();
+        self.run_delivery_io(guard, move || {
+            let Some(reservation) =
+                metadata.delivery_output_reservation(token.job_id, retained_attempt.attempt_id)?
+            else {
+                return Ok(());
+            };
             // A missing name only proves absence inside the reserved parent.
-            let metadata = self.metadata.clone();
-            let retained_attempt = attempt.clone();
-            self.run_delivery_io(guard, move || {
-                let target = &retained_attempt.target_path;
-                let parent = reopen_direct_delivery_parent(&reservation, target)?;
-                anyhow::ensure!(
-                    parent.confirm_absent(target)?,
-                    "direct delivery reservation remains pending for job {:?}",
-                    token.job_id
-                );
-                anyhow::ensure!(
-                    metadata.release_recovered_delivery_output(
-                        token,
-                        &reservation,
-                        Some(&retained_attempt)
-                    )?,
-                    "delivery reservation changed during recovery"
-                );
-                Ok(())
-            })
-            .await?;
-        }
+            let target = &retained_attempt.target_path;
+            let parent = reopen_direct_delivery_parent(&reservation, target)?;
+            anyhow::ensure!(
+                parent.confirm_absent(target)?,
+                "direct delivery reservation remains pending for job {:?}",
+                token.job_id
+            );
+            anyhow::ensure!(
+                metadata.release_recovered_delivery_output(
+                    token,
+                    &reservation,
+                    Some(&retained_attempt)
+                )?,
+                "delivery reservation changed during recovery"
+            );
+            Ok(())
+        })
+        .await?;
         let manifest = {
             let _manifest_guard = self.lock_manifest(token).await;
             self.load_manifest_unlocked(token).await?

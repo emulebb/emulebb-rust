@@ -1,9 +1,11 @@
 //! Durable sharing exclusions for incomplete direct delivery outputs.
 
-use std::{
-    collections::HashMap,
-    path::{Path, PathBuf},
-};
+mod alias_scan;
+
+#[cfg(test)]
+pub(crate) use alias_scan::ALIAS_PAGE_SQL;
+pub use alias_scan::DeliveryReservationScan;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, OptionalExtension, params};
@@ -11,7 +13,7 @@ use uuid::Uuid;
 
 use crate::{
     JobId, JobToken, MetadataDeliveryOutputReservation, MetadataStore,
-    MetadataTransferDeliveryAttempt, NativeFileIdentity, NativePath,
+    MetadataTransferDeliveryAttempt, NativePath,
 };
 
 fn exclusion_path(path: &Path) -> Result<PathBuf> {
@@ -62,96 +64,6 @@ fn normalized_path_is_excluded(conn: &Connection, normalized: &Path) -> Result<b
 }
 
 impl MetadataStore {
-    /// Reserve an exact live attempt's final name before exclusive creation.
-    /// The caller retains the directory handle backing the supplied identity.
-    /// Exclusions outlive jobs. Alias withdrawal below still scans the library
-    /// and resolves parent paths under this transaction; it is not byte-bounded
-    /// and must move to tracked incremental work in the runtime reservation cut.
-    pub fn reserve_delivery_output(
-        &self,
-        token: JobToken,
-        path: &Path,
-        id: Uuid,
-        canonical_path: &Path,
-        parent_identity: NativeFileIdentity,
-    ) -> Result<bool> {
-        let job_id = token.job_id;
-        let normalized = exclusion_path(path)?;
-        ensure!(
-            normalized == canonical_path,
-            "delivery destination alias changed during reservation"
-        );
-        let native = NativePath::from(canonical_path);
-        let mut conn = self.connection()?;
-        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let requested = NativePath::from(path);
-        let current: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM download_jobs j
-             JOIN download_delivery_attempts a ON a.job_id=j.id
-             JOIN local_paths p ON p.id=a.target_path_id
-             WHERE j.id=?1 AND j.execution_generation=?2 AND j.intent='started'
-               AND j.removed_at_s IS NULL AND j.delete_requested_at_s IS NULL
-               AND j.finalized_at_s IS NULL AND j.payload_complete=1 AND j.final_rehash_pending=0
-               AND j.delivery_state='pending' AND j.delivered_path_id IS NULL
-               AND a.attempt_id=?3 AND a.phase IN ('prepared','staged')
-               AND p.platform=?4 AND p.native_path=?5)",
-            params![
-                job_id,
-                i64::try_from(token.generation)?,
-                id.to_string(),
-                NativePath::platform(),
-                requested.storage_bytes()
-            ],
-            |row| row.get(0),
-        )?;
-        if !current {
-            return Ok(false);
-        }
-        let inserted = tx.execute(
-            "INSERT OR IGNORE INTO download_delivery_exclusions(platform,native_path,reservation_id,originating_job_id,parent_identity) VALUES (?1,?2,?3,?4,?5)",
-            params![NativePath::platform(),native.storage_bytes(),id.to_string(),job_id,parent_identity.storage_bytes()],
-        )? == 1;
-        if inserted {
-            // WHY: an old session may still advertise a removed file under an
-            // alias of this name. Withdraw it before a new partial can exist.
-            let paths = {
-                let mut stmt = tx.prepare("SELECT local_paths.id, local_paths.platform, local_paths.native_path
-                    FROM local_file_instances JOIN local_paths ON local_paths.id = local_file_instances.path_id
-                    WHERE EXISTS (SELECT 1 FROM shared_file_memberships m
-                                  WHERE m.path_id = local_paths.id AND m.removed_at_s IS NULL)
-                       OR EXISTS (SELECT 1 FROM temp.session_verified_local_paths v WHERE v.path_id = local_paths.id)")?;
-                let rows = stmt.query_map([], |row| {
-                    Ok((
-                        row.get::<_, i64>(0)?,
-                        crate::native_path::path_from_row(row, 1, 2)?,
-                    ))
-                })?;
-                rows.collect::<rusqlite::Result<Vec<_>>>()?
-            };
-            let mut parents: HashMap<PathBuf, Option<PathBuf>> = HashMap::new();
-            for (path_id, known_path) in paths {
-                let Some((parent, name)) = known_path.parent().zip(known_path.file_name()) else {
-                    continue;
-                };
-                let resolved = parents
-                    .entry(parent.to_path_buf())
-                    .or_insert_with(|| std::fs::canonicalize(parent).ok());
-                if resolved
-                    .as_ref()
-                    .is_some_and(|parent| parent.join(name) == normalized)
-                {
-                    tx.execute("UPDATE shared_file_memberships SET removed_at_s = ?2 WHERE path_id = ?1 AND removed_at_s IS NULL", params![path_id, crate::store::unix_s()])?;
-                    tx.execute(
-                        "DELETE FROM temp.session_verified_local_paths WHERE path_id = ?1",
-                        [path_id],
-                    )?;
-                }
-            }
-        }
-        tx.commit()?;
-        Ok(inserted)
-    }
-
     /// Bind the identity obtained from the exclusively created output handle,
     /// before writing bytes. This is a sharing barrier, never deletion authority.
     pub fn bind_delivery_output_identity(
@@ -384,6 +296,9 @@ pub(crate) fn ensure_not_excluded(conn: &Connection, path: &Path) -> Result<()> 
 }
 
 #[cfg(test)]
+use crate::NativeFileIdentity;
+
+#[cfg(test)]
 pub(crate) const FIXTURE_DELIVERY_PARENT_IDENTITY: NativeFileIdentity = NativeFileIdentity::Unix {
     device_id: 1,
     inode_number: 1,
@@ -406,6 +321,9 @@ impl MetadataStore {
         )
     }
 }
+
+#[cfg(test)]
+pub(crate) use tests::assert_concurrent_delivery_scan;
 
 #[cfg(test)]
 mod tests {
@@ -822,6 +740,182 @@ mod tests {
         std::fs::remove_dir(root).unwrap();
     }
 
+    /// Drive a real committed reservation in the existing 100k fixture. The
+    /// resolver stays blocked until a concurrent lookup and write complete.
+    pub(crate) fn assert_concurrent_delivery_scan(store: &MetadataStore) -> Result<()> {
+        use std::sync::mpsc;
+        let target = std::env::temp_dir().join("sample-099999.bin");
+        let id = Uuid::new_v4();
+        let token = prepared_job(store, &target, id);
+        let canonical = exclusion_path(&target)?;
+        let mut scan = store
+            .begin_delivery_output_reservation(
+                token,
+                &target,
+                id,
+                &canonical,
+                FIXTURE_DELIVERY_PARENT_IDENTITY,
+            )?
+            .context("large catalog reservation")?;
+        let (entered, blocked) = mpsc::channel();
+        let (resume, paused) = mpsc::channel::<()>();
+        std::thread::scope(|scope| -> Result<()> {
+            let worker = scope.spawn(move || -> Result<MetadataDeliveryOutputReservation> {
+                let mut probes = 0usize;
+                let affected = scan.withdraw_next_with(store, |parent| {
+                    probes += 1;
+                    if probes == 1 {
+                        entered.send(()).unwrap();
+                        let _ = paused.recv();
+                    }
+                    Some(parent.to_path_buf())
+                })?;
+                assert_eq!(probes, 1);
+                assert!(affected.is_empty());
+                scan.finish(store)
+            });
+            blocked.recv()?;
+            let started = std::time::Instant::now();
+            // Fail without waiting for a held writer. Dropping resume always
+            // unblocks the worker, including on assertion failure.
+            let result = (|| -> Result<_> {
+                let mut conn = store
+                    .try_connection()?
+                    .context("alias resolution held the metadata writer")?;
+                assert!(normalized_path_is_excluded(&conn, &canonical)?);
+                let id: i64 = conn.query_row(
+                    "SELECT known_file_id FROM local_file_instances WHERE path_id=100000",
+                    [],
+                    |row| row.get(0),
+                )?;
+                let read = started.elapsed();
+                let tx =
+                    conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+                assert_eq!(
+                    tx.execute(
+                        "UPDATE known_files SET updated_at_s=updated_at_s+1 WHERE id=?1",
+                        [id]
+                    )?,
+                    1
+                );
+                tx.commit()?;
+                Ok((read, started.elapsed()))
+            })();
+            drop(resume);
+            let reservation = worker.join().expect("resolver worker panicked")?;
+            let (read, total) = result?;
+            eprintln!(
+                "100k delivery exclusion with resolver blocked, one candidate, read {read:?}, read and commit {total:?}"
+            );
+            let attempt = store
+                .download_job_delivery_attempt(token.job_id)?
+                .context("expected live delivery attempt")?;
+            assert!(store.release_delivery_output(token, &reservation, &attempt)?);
+            Ok(())
+        })
+    }
+
+    fn add_session_path(store: &MetadataStore, token: JobToken, path: &Path) -> Result<i64> {
+        let mut conn = store.connection()?;
+        let tx = conn.transaction()?;
+        let path_id = crate::store::upsert_local_path(&tx, path)?;
+        tx.execute(
+            "INSERT INTO local_file_instances(path_id,known_file_id,size_bytes,native_identity,verified_fingerprint,verified_at_s)
+             SELECT ?1,known_file_id,1,x'01',x'02',0 FROM download_jobs WHERE id=?2",
+             params![path_id, token.job_id],
+        )?;
+        tx.execute("INSERT INTO temp.session_verified_local_paths(path_id,verified_fingerprint) VALUES (?1,x'02')",[path_id])?;
+        tx.commit()?;
+        Ok(path_id)
+    }
+
+    #[test]
+    fn reservation_resolves_only_same_leaf_pages_outside_the_writer_and_rechecks_ownership()
+    -> Result<()> {
+        use super::alias_scan::ALIAS_PAGE_ROWS;
+        for (stop, replace) in [(false, false), (true, false), (false, true)] {
+            let store = MetadataStore::in_memory()?;
+            let root = std::env::temp_dir();
+            let target = root.join(format!("delivery-reservation-{}.bin", Uuid::new_v4()));
+            let attempt = Uuid::new_v4();
+            let token = prepared_job(&store, &target, attempt);
+            let canonical = exclusion_path(&target)?;
+            let leaf = target.file_name().unwrap();
+            for i in 0..=ALIAS_PAGE_ROWS {
+                add_session_path(&store, token, &root.join(format!("alias-{i}")).join(leaf))?;
+            }
+            let unrelated = add_session_path(&store, token, &root.join("other").join(leaf))?;
+            let another_leaf = add_session_path(&store, token, &root.join("other-name.bin"))?;
+            let mut scan = store
+                .begin_delivery_output_reservation(
+                    token,
+                    &target,
+                    attempt,
+                    &canonical,
+                    FIXTURE_DELIVERY_PARENT_IDENTITY,
+                )?
+                .unwrap();
+            let mut probes = 0;
+            let mut pages = 0;
+            while scan.has_more() {
+                pages += 1;
+                let before = probes;
+                let result = scan.withdraw_next_with(&store, |parent| {
+                    assert!(store.try_connection().unwrap().is_some());
+                    assert!(store.delivery_output_is_excluded(&target).unwrap());
+                    if stop && probes == 0 {assert!(store.stop_download_job(token).unwrap());}
+                    if replace && probes == 0 {
+                        let conn = store.connection().unwrap();
+                        conn.execute("INSERT INTO known_files(ed2k_hash,size_bytes,display_name,first_seen_at_s,last_seen_at_s,updated_at_s)
+                            VALUES(zeroblob(16),1,'replacement',0,0,0)",[]).unwrap();
+                        let replacement = conn.last_insert_rowid();
+                        assert_eq!(conn.execute("UPDATE local_file_instances SET known_file_id=?1
+                            WHERE path_id=(SELECT min(path_id) FROM local_file_instances)",[replacement]).unwrap(),1);
+                    }
+                    probes += 1;
+                    if parent.ends_with("other") {Some(parent.to_path_buf())}
+                    else {Some(canonical.parent().unwrap().to_path_buf())}
+                });
+                assert!(probes - before <= ALIAS_PAGE_ROWS);
+                if stop || replace {
+                    assert!(result.is_err());
+                    assert!(store.has_delivery_reservation(token.job_id, attempt)?);
+                    break;
+                }
+                assert_eq!(result?, ["11".repeat(16)]);
+            }
+            if !stop && !replace {
+                assert_eq!(probes, ALIAS_PAGE_ROWS + 2);
+                assert_eq!(pages, 2);
+                let reservation = scan.finish(&store)?;
+                assert_eq!(reservation.path, canonical);
+                assert!(reservation.output_identity.is_none());
+            }
+            let conn = store.connection()?;
+            let remaining: i64 = conn.query_row(
+                "SELECT count(*) FROM temp.session_verified_local_paths",
+                [],
+                |row| row.get(0),
+            )?;
+            assert_eq!(
+                remaining,
+                if stop || replace {
+                    ALIAS_PAGE_ROWS as i64 + 3
+                } else {
+                    2
+                }
+            );
+            let kept: i64 = conn.query_row(
+                "SELECT count(*) FROM temp.session_verified_local_paths WHERE path_id IN (?1,?2)",
+                params![unrelated, another_leaf],
+                |row| row.get(0),
+            )?;
+            assert_eq!(kept, 2);
+            assert!(!target.exists());
+        }
+        Ok(())
+    }
+
     #[test]
     fn reservation_requires_current_started_token_and_exact_attempt_target() {
         let root = std::env::temp_dir().join(format!("emulebb-exclusion-fence-{}", Uuid::new_v4()));
@@ -1203,6 +1297,7 @@ mod tests {
         {
             let store = MetadataStore::open(&database).unwrap();
             let token = prepared_job(&store, &canonical_target, id);
+            let alias_id = add_session_path(&store, token, &alias_target).unwrap();
             job_id = token.job_id;
             assert!(
                 store
@@ -1210,6 +1305,10 @@ mod tests {
                     .unwrap()
             );
             assert!(store.delivery_output_is_excluded(&alias_target).unwrap());
+            let remains: bool = store.connection().unwrap().query_row(
+                "SELECT EXISTS(SELECT 1 FROM temp.session_verified_local_paths WHERE path_id=?1)",
+                [alias_id],|row|row.get(0)).unwrap();
+            assert!(!remains);
         }
         let store = MetadataStore::open(&database).unwrap();
         assert!(store.has_delivery_reservation(job_id, id).unwrap());

@@ -153,6 +153,7 @@ mod upload_priority;
 mod upload_wait_store;
 
 pub use aich_recovery_store::MetadataAichRecoverySet;
+pub use delivery_exclusion_store::DeliveryReservationScan;
 pub use discovery_store::{DiscoveryDomain, DiscoveryInitializationStatus};
 pub use download_evidence_model::{
     MetadataCurrentSharedFile, MetadataDownloadContentVerification, MetadataSharedCopyCandidate,
