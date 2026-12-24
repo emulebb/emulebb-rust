@@ -256,8 +256,8 @@ pub struct Ed2kServerState {
     pub offer_files_batch_max: Option<u32>,
     pub offer_files_min_interval_ms: Option<u32>,
     pub offer_files_fallback_reason: Option<String>,
-    pub offer_files_published_entries: usize,
-    pub offer_files_pending_entries: usize,
+    /// Last tick on this connection, including autonomous paced sends.
+    pub offer_files_progress: super::OfferFilesPublishStats,
     /// Per-file status for the current accepted server session only.
     pub offer_files_publication: Ed2kOfferFilesPublication,
     /// Server UDP obfuscation metadata learned from a challenge-validated

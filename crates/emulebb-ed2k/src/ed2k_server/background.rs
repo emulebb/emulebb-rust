@@ -1249,11 +1249,11 @@ pub(super) async fn start_background_server_search(
                 context.tcp_port,
             )
             .await?
-            .unwrap_or_else(|| OfferFilesPublishStats {
-                total_entries: session.offer_files_published_hashes.len(),
-                published_entries: session.offer_files_published_hashes.len(),
-                skipped_duplicate_batch: true,
-                ..OfferFilesPublishStats::default()
+            .unwrap_or_else(|| {
+                super::startup::deferred_offer_files_stats(
+                    session,
+                    session.offer_files_catalog_cursor,
+                )
             });
             let _ = response.send(Ok(stats));
             Ok(None)

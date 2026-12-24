@@ -157,8 +157,8 @@ async fn retained_category_entry_wakes_the_real_server_publish_pump() {
             };
             let state = state.read().await;
             if state.connected
-                && state.offer_files_pending_entries == 1
-                && state.offer_files_published_entries == 0
+                && state.offer_files_progress.pending_entries == 1
+                && state.offer_files_progress.published_entries == 0
             {
                 break;
             }
@@ -246,14 +246,14 @@ async fn category_keep_publish_snapshot(core: &EmulebbCore) -> String {
         Some((
             state.connected,
             state.connecting,
-            state.offer_files_pending_entries,
-            state.offer_files_published_entries,
+            state.offer_files_progress.pending_entries,
+            state.offer_files_progress.published_entries,
             state.offer_files_mode.clone(),
         ))
     } else {
         None
     };
-    let publish = ed2k_publish_diagnostics::snapshot(&core.ed2k_publish_diagnostics);
+    let publish = core.ed2k_publish_diagnostics();
     format!(
         "session(connected,connecting,pending,published,mode)={session:?}, catalog={}, durable={:?}, publisher(phase,running,dirty,total,pending,published)=({},{},{},{},{},{})",
         core.ed2k_transfers.shared_catalog_count().await,

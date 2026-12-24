@@ -1931,7 +1931,7 @@ async fn background_offer_files_v1_timeout_publishes_legacy_on_same_connection()
         let snapshot = tokio::time::timeout(Duration::from_secs(1), async {
             loop {
                 let snapshot = state.read().await.clone();
-                if snapshot.offer_files_published_entries == 1 {
+                if snapshot.offer_files_progress.published_entries == 1 {
                     break snapshot;
                 }
                 tokio::task::yield_now().await;
@@ -1941,7 +1941,7 @@ async fn background_offer_files_v1_timeout_publishes_legacy_on_same_connection()
         .expect("fallback publication diagnostics should become visible");
         assert_eq!(snapshot.offer_files_mode.as_deref(), Some("legacy"));
         assert_eq!(snapshot.offer_files_batch_max, Some(200));
-        assert_eq!(snapshot.offer_files_pending_entries, 0);
+        assert_eq!(snapshot.offer_files_progress.pending_entries, 0);
         assert_eq!(
             snapshot.offer_files_fallback_reason.as_deref(),
             Some("OP_SERVERIDENT capability timeout")

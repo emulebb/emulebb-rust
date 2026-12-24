@@ -378,7 +378,17 @@ impl EmulebbCore {
     }
 
     pub fn ed2k_publish_diagnostics(&self) -> Ed2kPublishDiagnostics {
-        ed2k_publish_diagnostics::snapshot(&self.ed2k_publish_diagnostics)
+        let mut diagnostics = ed2k_publish_diagnostics::snapshot(&self.ed2k_publish_diagnostics);
+        // The connection keeps sending paced batches after the catalog
+        // worker goes idle. Read its latest tick without delaying the socket.
+        if let Ok(runtime) = self.ed2k_runtime.try_lock()
+            && let Some(runtime) = runtime.as_ref()
+            && let Ok(state) = runtime.server_state.try_read()
+            && state.connected
+        {
+            diagnostics.apply_progress(state.offer_files_progress);
+        }
+        diagnostics
     }
 
     pub async fn share(&self, hash: &str) -> Option<LocalShare> {

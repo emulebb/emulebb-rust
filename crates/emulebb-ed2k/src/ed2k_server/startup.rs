@@ -490,7 +490,10 @@ pub struct OfferFilesPublishStats {
     pub deferred: bool,
 }
 
-fn deferred_offer_files_stats(session: &ServerSession, cursor: usize) -> OfferFilesPublishStats {
+pub(super) fn deferred_offer_files_stats(
+    session: &ServerSession,
+    cursor: usize,
+) -> OfferFilesPublishStats {
     let total = session.offer_files_ranked_catalog.len();
     let published = session.offer_files_published_hashes.len().min(total);
     OfferFilesPublishStats {
@@ -499,6 +502,7 @@ fn deferred_offer_files_stats(session: &ServerSession, cursor: usize) -> OfferFi
         pending_entries: total.saturating_sub(published),
         next_cursor: cursor,
         deferred: true,
+        session_pump_active: session.offer_files_publish_requested,
         ..Default::default()
     }
 }
@@ -519,6 +523,17 @@ fn ranked_offer_files_at_cursor_skipping_published(
     )
 }
 
+/// An eligibility check may suppress a whole batch, or return fewer
+/// results than requested. End a quiet rotation as soon as it passes the
+/// start, even when the batch size does not divide the catalog size.
+fn suppression_lap_complete(start: usize, cursor: usize, next: usize) -> bool {
+    if next > cursor {
+        cursor < start && start <= next
+    } else {
+        next == cursor || cursor < start || start <= next
+    }
+}
+
 fn ranked_offer_files_at_cursor_with_budget(
     ranked: &[OfferedFileEntry],
     cursor: usize,
@@ -534,8 +549,17 @@ fn ranked_offer_files_at_cursor_with_budget(
             total_entries: ranked.len(),
         };
     }
-    let max_offer_files = max_offer_files.min(MAX_OFFER_FILES_PER_ADVERTISEMENT);
+    // Published hashes are reconciled with the deduplicated ranked snapshot.
+    // Do not circle through a full library looking for a nonexistent last slot.
     let total_entries = ranked.len();
+    let remaining = total_entries.saturating_sub(already_published.len());
+    let packet_size = max_offer_files.min(MAX_OFFER_FILES_PER_ADVERTISEMENT);
+    let mut max_offer_files = packet_size.min(remaining);
+    if distinct_published.len() == already_published.len() {
+        // All previously offered hashes are current. There are no refreshes
+        // to look for beyond the remaining distinct allowance.
+        max_offer_files = max_offer_files.min(max_new_candidates);
+    }
     let start = cursor % total_entries;
     let mut entries = Vec::with_capacity(max_offer_files);
     let mut new_candidates = 0usize;
@@ -552,9 +576,16 @@ fn ranked_offer_files_at_cursor_with_budget(
         }
         scanned += 1;
     }
+    // A partially filled batch represents a full rotation. Preserve the
+    // cursor that scanning the remaining published entries would produce.
+    let next_cursor = if entries.len() < packet_size {
+        start
+    } else {
+        (start + scanned) % total_entries
+    };
     OfferedFilesCatalog {
         entries,
-        next_cursor: (start + scanned) % total_entries,
+        next_cursor,
         total_entries,
     }
 }
@@ -882,7 +913,7 @@ pub(super) async fn send_offer_files_advertisement(
             let start = *session
                 .offer_files_suppression_start
                 .get_or_insert(current_cursor);
-            encoded.next_cursor != start
+            !suppression_lap_complete(start, current_cursor, encoded.next_cursor)
         } else {
             false
         };
@@ -983,9 +1014,7 @@ pub(super) async fn send_due_offer_files_advertisement(
         );
     }
     stats.session_pump_active = session.offer_files_publish_requested;
-    session
-        .publish_offer_files_progress(stats.published_entries, stats.pending_entries)
-        .await;
+    session.state.write().await.offer_files_progress = stats;
     Ok(Some(stats))
 }
 

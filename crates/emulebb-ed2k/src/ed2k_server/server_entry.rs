@@ -42,27 +42,13 @@ pub(super) fn server_offer_file_packet_limit(hard_files: u32) -> usize {
     }
 }
 
-/// Connection-scoped distinct-file budget from a server's advertised limits.
-///
-/// Stock falls back to one 200-record offer when `ST_SOFTFILES` is unknown.
-/// A known soft limit is cumulative rather than a per-packet cap. The hard
-/// limit is deliberately absent here because it constrains each packet, not
-/// the number of distinct files offered over the connection.
-pub(super) fn server_offer_file_candidate_limit(soft_files: u32) -> usize {
-    if soft_files == 0 {
-        server_offer_file_packet_limit(0)
-    } else {
-        usize::try_from(soft_files).unwrap_or(usize::MAX)
-    }
+/// Only positive soft limits impose a cumulative distinct-file ceiling.
+/// Missing and zero values still use the per-packet limit on every tick.
+pub(super) fn server_offer_file_candidate_limit(soft_files: u32) -> Option<usize> {
+    (soft_files > 0).then(|| usize::try_from(soft_files).unwrap_or(usize::MAX))
 }
 
 impl ConfiguredServerEntry {
-    /// eMule connection-scoped distinct-file publication budget for this
-    /// server, including the unknown-soft fallback.
-    pub(super) fn offer_file_candidate_limit(&self) -> usize {
-        server_offer_file_candidate_limit(self.soft_files)
-    }
-
     pub(super) fn from_endpoint_text(endpoint_text: &str) -> Result<Self> {
         let (host, port) = parse_server_endpoint(endpoint_text)
             .with_context(|| format!("invalid ED2K server endpoint {endpoint_text}"))?;

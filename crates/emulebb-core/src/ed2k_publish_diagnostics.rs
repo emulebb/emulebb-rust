@@ -28,6 +28,19 @@ pub struct Ed2kPublishDiagnostics {
     pub updated_at: Option<i64>,
 }
 
+impl Ed2kPublishDiagnostics {
+    pub(super) fn apply_progress(&mut self, stats: super::OfferFilesPublishStats) {
+        self.entries_sent = stats.entries_sent;
+        self.total_entries = stats.total_entries;
+        self.published_entries = stats.published_entries;
+        self.pending_entries = stats.pending_entries;
+        self.next_cursor = stats.next_cursor;
+        self.wrapped = stats.wrapped;
+        self.skipped_duplicate_batch = stats.skipped_duplicate_batch;
+        self.session_pump_active = stats.session_pump_active;
+    }
+}
+
 impl Default for Ed2kPublishDiagnostics {
     fn default() -> Self {
         Self {

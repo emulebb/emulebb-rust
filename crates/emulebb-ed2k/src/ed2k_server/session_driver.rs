@@ -1258,7 +1258,6 @@ pub(super) async fn clear_server_connection_state(state: &Arc<RwLock<Ed2kServerS
     guard.offer_files_batch_max = None;
     guard.offer_files_min_interval_ms = None;
     guard.offer_files_fallback_reason = None;
-    guard.offer_files_published_entries = 0;
-    guard.offer_files_pending_entries = 0;
+    guard.offer_files_progress = Default::default();
     guard.offer_files_publication.reset();
 }

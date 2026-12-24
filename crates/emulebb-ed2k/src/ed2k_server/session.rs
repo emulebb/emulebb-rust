@@ -748,11 +748,15 @@ impl ServerSession {
         if soft_files.is_none() && hard_files.is_none() {
             return;
         }
-        self.server_soft_files = soft_files.unwrap_or(self.server_soft_files);
-        self.server_hard_files = hard_files.unwrap_or(self.server_hard_files);
-        // WHY: a server can identify itself after IDCHANGE. Reopen a legacy
-        // pump stopped by the fallback budget without resetting its published
-        // hashes or its last on-wire pacing deadline.
+        // A zero or absent limit cannot waive a positive ceiling already
+        // known for this server. A late positive IDENT can supply the first
+        // real budget after an initial, packet-limited classic offer.
+        if let Some(limit) = soft_files.filter(|&value| value > 0) {
+            self.server_soft_files = limit;
+        }
+        if let Some(limit) = hard_files.filter(|&value| value > 0) {
+            self.server_hard_files = limit;
+        }
         if self.login_accepted
             && matches!(self.offer_files_pacing, OfferFilesPacingMode::Legacy { .. })
             && !self.offer_files_publish_requested
@@ -940,33 +944,34 @@ impl ServerSession {
                 .restrict(policy)
                 .effective_batch_max(self.offer_files_distinct_published_hashes.len()),
             OfferFilesPacingMode::Legacy { .. } => {
-                super::server_entry::server_offer_file_candidate_limit(
-                    self.live_offer_limits.soft(self.server_soft_files),
+                let soft = self.live_offer_limits.soft(self.server_soft_files);
+                super::server_entry::server_offer_file_candidate_limit(soft).map_or_else(
+                    || self.offer_files_batch_limit(),
+                    |limit| limit.saturating_sub(self.offer_files_distinct_published_hashes.len()),
                 )
-                .saturating_sub(self.offer_files_distinct_published_hashes.len())
             }
             OfferFilesPacingMode::AwaitingCapability => 0,
         }
     }
 
     fn has_publishable_offer_files(&self) -> bool {
-        let mut new_candidate_slots = self.offer_files_new_candidate_limit();
-        self.offer_files_ranked_catalog.iter().any(|entry| {
-            if self.offer_files_published_hashes.contains(&entry.0) {
-                return false;
-            }
-            if self
-                .offer_files_distinct_published_hashes
-                .contains(&entry.0)
-            {
-                return true;
-            }
-            if new_candidate_slots == 0 {
-                return false;
-            }
-            new_candidate_slots -= 1;
-            true
-        })
+        // The ranked snapshot is deduplicated and the published set is
+        // reconciled against it. Ordinary ticks need only the two lengths.
+        let published = &self.offer_files_published_hashes;
+        if published.len() >= self.offer_files_ranked_catalog.len() {
+            return false;
+        }
+        if self.offer_files_new_candidate_limit() > 0 {
+            return true;
+        }
+        // At a cumulative ceiling only previously offered, changed hashes
+        // can still block exhaustion. Withdrawals do not refund the budget.
+        let distinct = &self.offer_files_distinct_published_hashes;
+        distinct.len() > published.len()
+            && self
+                .offer_files_ranked_catalog
+                .iter()
+                .any(|entry| distinct.contains(&entry.0) && !published.contains(&entry.0))
     }
 
     pub(super) fn finish_offer_files_batch(
@@ -1039,16 +1044,6 @@ impl ServerSession {
         };
         state.server_soft_files = Some(self.live_offer_limits.soft(soft));
         state.server_hard_files = Some(self.live_offer_limits.hard(hard));
-    }
-
-    pub(super) async fn publish_offer_files_progress(
-        &self,
-        published_entries: usize,
-        pending_entries: usize,
-    ) {
-        let mut state = self.state.write().await;
-        state.offer_files_published_entries = published_entries;
-        state.offer_files_pending_entries = pending_entries;
     }
 
     pub(super) async fn send_packet(&mut self, opcode: u8, payload: &[u8]) -> Result<()> {
@@ -2032,7 +2027,7 @@ mod tests {
         session.server_soft_files = 0;
         assert_eq!(session.offer_files_batch_limit(), 149);
         set_distinct_offer_count(&mut session, 149);
-        assert_eq!(session.offer_files_new_candidate_limit(), 51);
+        assert_eq!(session.offer_files_new_candidate_limit(), 149);
 
         session.server_soft_files = 350;
         session.server_hard_files = 0;

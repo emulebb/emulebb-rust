@@ -337,13 +337,13 @@ fn server_offer_file_limits_keep_packet_and_connection_budgets_independent() {
         server_offer_file_candidate_limit, server_offer_file_packet_limit,
     };
 
-    // Unknown soft limits retain stock's one-packet fallback. Advertised soft
-    // limits remain cumulative even above the 200-record packet ceiling.
-    assert_eq!(server_offer_file_candidate_limit(0), 200);
-    assert_eq!(server_offer_file_candidate_limit(50), 50);
-    assert_eq!(server_offer_file_candidate_limit(200), 200);
-    assert_eq!(server_offer_file_candidate_limit(350), 350);
-    assert_eq!(server_offer_file_candidate_limit(1_000), 1_000);
+    assert_eq!(server_offer_file_candidate_limit(0), None);
+    for known in [50, 200, 350, 1_000] {
+        assert_eq!(
+            server_offer_file_candidate_limit(known),
+            Some(known as usize)
+        );
+    }
 
     // The hard limit is an exclusive packet boundary and never clamps the
     // connection-scoped candidate budget above.
@@ -682,6 +682,193 @@ async fn session_catalog_refresh_sends_only_the_new_offer() {
 }
 
 #[tokio::test]
+async fn classic_offers_continue_in_ranked_pages_until_the_known_limit_or_exhaustion() {
+    use crate::ed2k_transfer::IndexedSharedCatalog;
+    use std::time::{Duration, Instant};
+    use tokio::net::{TcpListener, TcpStream};
+
+    let listener = TcpListener::bind((crate::test_bind_ip(), 0)).await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    for total in [199_usize, 200, 201, 1_000] {
+        for (soft, hard, packet, ceiling) in [
+            (None, None, 200, total),
+            (Some(0), Some(0), 200, total),
+            (Some(150), None, 200, 150),
+            (Some(350), Some(5_000), 200, total.min(350)),
+            (None, Some(101), 100, total),
+            (Some(350), Some(101), 100, total.min(350)),
+        ] {
+            let (peer, accepted) = tokio::join!(TcpStream::connect(addr), listener.accept());
+            let _peer = peer.unwrap();
+            let (stream, remote) = accepted.unwrap();
+            let mut session = super::ServerSession::from_stream_for_test(stream, remote);
+            session.trace_role = "background";
+            session.configure_offer_files_capability(false);
+            session.login_accepted = true;
+            session.apply_legacy_server_offer_limits(soft, hard);
+            session.begin_offer_files_publishing().await;
+            let catalog = std::sync::Arc::new(tokio::sync::RwLock::new(
+                IndexedSharedCatalog::from_entries((0..total).map(shared_entry).collect()),
+            ));
+            let mut sent = 0;
+            while sent < ceiling {
+                let batch = send_due_offer_files_advertisement(
+                    &mut session,
+                    &catalog,
+                    crate::test_bind_ip(),
+                    4662,
+                )
+                .await
+                .unwrap()
+                .expect("one classic batch per due tick");
+                assert_eq!(batch.entries_sent, packet.min(ceiling - sent));
+                sent += batch.entries_sent;
+                assert_eq!(
+                    (batch.published_entries, batch.pending_entries),
+                    (sent, total - sent)
+                );
+                assert_eq!(session.offer_files_distinct_published_hashes.len(), sent);
+                assert!(
+                    session.offer_files_ranked_catalog[..sent]
+                        .iter()
+                        .all(|entry| session.offer_files_published_hashes.contains(&entry.0))
+                );
+                assert!(!session.offer_files_publish_due());
+                assert_eq!(batch.session_pump_active, sent < ceiling);
+                if sent < ceiling {
+                    let deadline = session.offer_files_sent_at.unwrap() + Duration::from_secs(60);
+                    assert_eq!(session.offer_files_wakeup_at(), Some(deadline));
+                    // Advance just the scheduled wakeup after inspecting its real wire anchor.
+                    session.offer_files_next_publish_at = Some(Instant::now());
+                }
+            }
+            assert!(session.offer_files_wakeup_at().is_none());
+            assert!(
+                send_due_offer_files_advertisement(
+                    &mut session,
+                    &catalog,
+                    crate::test_bind_ip(),
+                    4662
+                )
+                .await
+                .unwrap()
+                .is_none()
+            );
+        }
+    }
+}
+
+#[test]
+fn suppressed_eligibility_stops_when_a_batch_crosses_the_original_cursor() {
+    assert!(!suppression_lap_complete(0, 0, 200));
+    assert!(suppression_lap_complete(0, 200, 199));
+    assert!(!suppression_lap_complete(27, 220, 20));
+    assert!(suppression_lap_complete(27, 20, 27));
+    assert!(suppression_lap_complete(27, 20, 100));
+    assert!(suppression_lap_complete(27, 120, 120));
+}
+
+#[tokio::test]
+async fn classic_live_restriction_and_withdrawal_preserve_the_wire_budget() {
+    use crate::ed2k_transfer::IndexedSharedCatalog;
+    use std::time::{Duration, Instant};
+    use tokio::net::{TcpListener, TcpStream};
+
+    let listener = TcpListener::bind((crate::test_bind_ip(), 0)).await.unwrap();
+    let (peer, accepted) = tokio::join!(
+        TcpStream::connect(listener.local_addr().unwrap()),
+        listener.accept()
+    );
+    let _peer = peer.unwrap();
+    let (stream, remote) = accepted.unwrap();
+    let mut session = super::ServerSession::from_stream_for_test(stream, remote);
+    session.trace_role = "background";
+    session.configure_offer_files_capability(false);
+    session.login_accepted = true;
+    session.begin_offer_files_publishing().await;
+    let original = (0..401).map(shared_entry).collect::<Vec<_>>();
+    let catalog = std::sync::Arc::new(tokio::sync::RwLock::new(
+        IndexedSharedCatalog::from_entries(original.clone()),
+    ));
+    let first =
+        send_due_offer_files_advertisement(&mut session, &catalog, crate::test_bind_ip(), 4662)
+            .await
+            .unwrap()
+            .unwrap();
+    assert_eq!(first.entries_sent, 200);
+    let deadline = session.offer_files_sent_at.unwrap() + Duration::from_secs(60);
+    session.apply_legacy_server_offer_limits(Some(350), Some(201));
+    session.apply_legacy_server_offer_limits(Some(0), Some(0));
+    session.observe_live_offer_limits(0, 101).await;
+    assert_eq!(session.offer_files_new_candidate_limit(), 150);
+    assert_eq!(session.offer_files_batch_limit(), 100);
+
+    // Remove an already sent file and the first unsent candidate while paced.
+    let withdrawn = [
+        session.offer_files_ranked_catalog[0].0,
+        session.offer_files_ranked_catalog[200].0,
+    ];
+    let refreshed = original
+        .into_iter()
+        .filter(|entry| !withdrawn.contains(&entry.parsed_hash().unwrap().0))
+        .collect();
+    catalog.write().await.replace_with(refreshed);
+    session.request_offer_files_publish();
+    assert_eq!(session.offer_files_wakeup_at(), Some(deadline));
+    assert!(
+        send_due_offer_files_advertisement(&mut session, &catalog, crate::test_bind_ip(), 4662)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let waiting = deferred_offer_files_stats(&session, session.offer_files_catalog_cursor);
+    assert_eq!((waiting.total_entries, waiting.pending_entries), (401, 201));
+    assert!(waiting.session_pump_active);
+    session.offer_files_next_publish_at = Some(Instant::now());
+    let second =
+        send_due_offer_files_advertisement(&mut session, &catalog, crate::test_bind_ip(), 4662)
+            .await
+            .unwrap()
+            .unwrap();
+    assert_eq!(
+        (
+            second.entries_sent,
+            second.published_entries,
+            second.pending_entries
+        ),
+        (100, 299, 100)
+    );
+    assert_eq!(session.offer_files_new_candidate_limit(), 50);
+    assert!(
+        withdrawn
+            .iter()
+            .all(|hash| !session.offer_files_published_hashes.contains(hash))
+    );
+    assert!(
+        session
+            .offer_files_distinct_published_hashes
+            .contains(&withdrawn[0])
+    );
+    assert!(
+        !session
+            .offer_files_distinct_published_hashes
+            .contains(&withdrawn[1])
+    );
+    session.observe_live_offer_limits(150, 0).await;
+    assert_eq!(session.offer_files_new_candidate_limit(), 0);
+    session.offer_files_next_publish_at = Some(Instant::now());
+    let stopped =
+        send_due_offer_files_advertisement(&mut session, &catalog, crate::test_bind_ip(), 4662)
+            .await
+            .unwrap()
+            .unwrap();
+    assert_eq!((stopped.entries_sent, stopped.pending_entries), (0, 100));
+    assert!(!stopped.session_pump_active);
+    assert!(session.offer_files_wakeup_at().is_none());
+    assert_eq!(session.state.read().await.offer_files_progress, stopped);
+}
+
+#[tokio::test]
 async fn legacy_soft_budget_sends_200_then_150_and_resets_for_a_new_epoch() {
     use std::sync::Arc;
 
@@ -715,13 +902,13 @@ async fn legacy_soft_budget_sends_200_then_150_and_resets_for_a_new_epoch() {
     assert_eq!(first.published_entries, 200);
     assert_eq!(first.pending_entries, 800);
     assert_eq!(session.offer_files_distinct_published_hashes.len(), 200);
-    assert_eq!(session.offer_files_new_candidate_limit(), 0);
+    assert_eq!(session.offer_files_new_candidate_limit(), 200);
     session.finish_offer_files_batch(
         first.entries_sent,
         first.pending_entries,
         first.skipped_duplicate_batch,
     );
-    assert!(!session.offer_files_publish_requested);
+    assert!(session.offer_files_publish_requested);
     session.apply_legacy_server_offer_limits(Some(350), Some(5_000));
     assert_eq!(session.offer_files_new_candidate_limit(), 150);
     assert!(session.offer_files_publish_requested);
