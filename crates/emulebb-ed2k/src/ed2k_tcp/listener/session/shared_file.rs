@@ -568,15 +568,18 @@ pub(in crate::ed2k_tcp) async fn handle_hashset_request(
     payload: &[u8],
 ) -> Result<Option<Ed2kHash>> {
     let requested = decode_exact_file_hash_payload(payload, "OP_HASHSETREQUEST")?;
-    let reply = if transfer_runtime.local_entry(&requested).await?.is_some() {
-        if let Some(hashset) = transfer_runtime.md4_hashset(&requested).await? {
-            encode_hashset_answer(&requested, &hashset)?
-        } else {
-            encode_file_req_ans_nofil(&requested)
-        }
-    } else {
-        encode_file_req_ans_nofil(&requested)
+    let Some(view) = transfer_runtime
+        .local_upload_serving_view(&requested)
+        .await?
+    else {
+        // A withdrawal or temporary publication fence is not evidence for
+        // the remote peer's dead-source list. Leave this connection usable.
+        return Ok(None);
     };
+    let Some(hashset) = view.md4_parts()? else {
+        return Ok(None);
+    };
+    let reply = encode_hashset_answer(&requested, &hashset)?;
     transport
         .write_all_diagnostic("listener", peer_addr, "hashset_request", &reply)
         .await
@@ -593,32 +596,32 @@ pub(in crate::ed2k_tcp) async fn handle_hashset_request2(
     let (requested_identifier, request_options) = decode_hashset_request2(payload)?;
     let requested = requested_identifier.file_hash;
     if !request_options.has_known_request() {
-        return Ok(Some(requested));
+        return Ok(None);
     }
-    let reply = if let Some(shared) = transfer_runtime.local_entry(&requested).await? {
-        let shared_identifier = Ed2kFileIdentifier::from_shared_entry(&shared)?;
-        if !shared_identifier.matches_relaxed(&requested_identifier) {
-            encode_file_req_ans_nofil(&requested)
-        } else {
-            let md4_hashset = if request_options.request_md4 {
-                transfer_runtime.md4_hashset(&requested).await?
-            } else {
-                None
-            };
-            let aich_hashset = if request_options.request_aich {
-                transfer_runtime.aich_hashset(&requested).await?
-            } else {
-                None
-            };
-            encode_hashset_answer2(
-                &shared_identifier,
-                md4_hashset.as_deref(),
-                aich_hashset.as_ref(),
-            )?
-        }
-    } else {
-        encode_file_req_ans_nofil(&requested)
+    // Resolve identifier and requested sections against one admission. A
+    // competing reload cannot splice together separate views of the file.
+    let Some(view) = transfer_runtime
+        .local_upload_serving_view(&requested)
+        .await?
+    else {
+        return Ok(None);
     };
+    let shared_identifier =
+        Ed2kFileIdentifier::from_shared_entry(&Ed2kSharedEntry::from_serving_view(&view))?;
+    if !shared_identifier.matches_relaxed(&requested_identifier) {
+        return Ok(None);
+    }
+    let md4 = if request_options.request_md4 {
+        view.md4_parts()?
+    } else {
+        None
+    };
+    let aich = if request_options.request_aich {
+        view.aich_parts()?
+    } else {
+        None
+    };
+    let reply = encode_hashset_answer2(&shared_identifier, md4.as_deref(), aich.as_ref())?;
     transport
         .write_all_diagnostic("listener", peer_addr, "hashset_request", &reply)
         .await

@@ -329,6 +329,7 @@ fn encode_startup_multipacket_ext2_answer(
 mod common;
 mod download;
 mod download_fixture;
+mod hashset_peer;
 mod listener;
 mod listener_fixture;
 const FILENAME_EXTENSION_V2: super::codec::FilenameRequestExtension =
@@ -340,4 +341,5 @@ mod protocol;
 
 use common::*;
 use download_fixture::*;
+use hashset_peer::*;
 use listener_fixture::*;

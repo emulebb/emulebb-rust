@@ -48,6 +48,7 @@ async fn outbound_download_connection_serves_file_description_and_cancels_upload
         .unwrap()
         .expect("upload file metadata is present");
 
+    let cases = seed_hashset_cases(&transfer_runtime).await;
     let listener = TcpListener::bind((test_bind_ip(), 0)).await.unwrap();
     let peer_addr = listener.local_addr().unwrap();
     let payload_for_server = download_payload.clone();
@@ -138,12 +139,88 @@ async fn outbound_download_connection_serves_file_description_and_cancels_upload
                 pair => panic!("unexpected duplex startup packet {pair:?}"),
             }
         }
+        // Reasking on the same upload must not repeat the description.
+        request_upload_file(&mut stream, &upload_hash).await;
+        let reply = read_packet(&mut stream).await;
+        assert_eq!((reply[0], reply[5]), (OP_EDONKEYPROT, OP_ACCEPTUPLOADREQ));
+
+        runtime_for_server
+            .update_library_file_metadata(&upload_hash.to_string(), None, Some(("updated", 4)))
+            .await
+            .unwrap()
+            .unwrap();
+        let size = upload_payload.len() as u64;
+        stream
+            .write_all(&encode_multipacket_ext2_request(
+                &Ed2kFileIdentifier {
+                    file_hash: upload_hash,
+                    file_size: Some(size),
+                    aich_root: None,
+                },
+                size,
+                FILENAME_EXTENSION_V2,
+                std::iter::empty(),
+                PeerSourceExchangeRequest::None,
+            ))
+            .await
+            .unwrap();
+        let answer = read_packet(&mut stream).await;
+        assert_eq!(
+            (answer[0], answer[5]),
+            (OP_EMULEPROT, OP_MULTIPACKETANSWER_EXT2)
+        );
+        // The status reply must arrive before any untagged description.
+        stream
+            .write_all(&encode_packet(
+                OP_EDONKEYPROT,
+                OP_SETREQFILEID,
+                &upload_hash.0,
+            ))
+            .await
+            .unwrap();
+        let reply = read_packet(&mut stream).await;
+        assert_eq!((reply[0], reply[5]), (OP_EDONKEYPROT, OP_FILESTATUS));
+        assert_eq!(&reply[6..22], &upload_hash.0);
+
+        // ListenSocket.cpp (0.72a) sends the dirty description at upload
+        // startup before serving a renewed grant, even for a bundled filename.
+        request_upload_file(&mut stream, &upload_hash).await;
+        let reply = read_packet(&mut stream).await;
+        assert_eq!((reply[0], reply[5]), (OP_EMULEPROT, OP_FILEDESC));
+        let changed = decode_file_description_payload(
+            &reply[6..],
+            crate::ed2k_string::Ed2kStringEncoding::Utf8,
+        )
+        .unwrap();
+        assert_eq!((changed.rating, changed.comment.as_str()), (4, "updated"));
+        let reply = read_packet(&mut stream).await;
+        assert_eq!((reply[0], reply[5]), (OP_EDONKEYPROT, OP_ACCEPTUPLOADREQ));
+
+        // The withdrawal probe selects another file with SETREQFILEID.
+        // Switching back is a fresh description, unlike the same-file reask.
+        check_unavailable_hashsets(&runtime_for_server, &mut stream, &cases).await;
+        check_hashset_cases(&mut stream, &cases).await;
         let uploads = runtime_for_server.upload_queue_snapshot().await;
         let upload = uploads
             .iter()
             .find(|entry| entry.user_hash == Some([0x42; 16]))
             .expect("outbound session queued the established peer");
         assert_eq!(upload.client_id, Some(changed_low_id));
+
+        request_upload_file(&mut stream, &upload_hash).await;
+        let reply = read_packet(&mut stream).await;
+        assert_eq!((reply[0], reply[5]), (OP_EMULEPROT, OP_FILEDESC));
+        let reselected = decode_file_description_payload(
+            &reply[6..],
+            crate::ed2k_string::Ed2kStringEncoding::Utf8,
+        )
+        .unwrap();
+        assert_eq!(
+            (reselected.rating, reselected.comment.as_str()),
+            (4, "updated")
+        );
+        let reply = read_packet(&mut stream).await;
+        assert_eq!((reply[0], reply[5]), (OP_EDONKEYPROT, OP_ACCEPTUPLOADREQ));
 
         stream
             .write_all(&encode_packet(OP_EDONKEYPROT, OP_CANCELTRANSFER, &[]))

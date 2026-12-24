@@ -54,11 +54,13 @@ pub(in crate::ed2k_tcp) fn encode_hashset_answer2(
                 .and_then(|size| expected_md4_hash_count(size).ok())
                 .is_some_and(|count| usize::from(count) == hashset.len())
     });
-    let include_aich = aich_hashset.is_some();
+    // A one-part file may have a verified AICH root in its identifier
+    // without a separate part list (stock FileIdentifier.cpp, WriteHashSets).
+    let aich_hashset = aich_hashset.filter(|set| !set.part_hashes.is_empty());
     payload.push(
         Ed2kHashsetRequestOptions {
             request_md4: md4_hashset.is_some(),
-            request_aich: include_aich,
+            request_aich: aich_hashset.is_some(),
         }
         .encode(),
     );

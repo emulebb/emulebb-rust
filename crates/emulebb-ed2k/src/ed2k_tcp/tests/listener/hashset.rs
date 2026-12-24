@@ -36,6 +36,7 @@ async fn listener_hashset_request2_returns_aich_when_available() {
     assert!(manifest.aich_hashset_acquired);
     let requested_identifier = super::Ed2kFileIdentifier::from_manifest(&manifest).unwrap();
 
+    let cases = seed_hashset_cases(&transfer_runtime).await;
     let listener = TcpListener::bind((test_bind_ip(), 0)).await.unwrap();
     let peer_addr = listener.local_addr().unwrap();
     let dht = DhtNode::new(DhtConfig {
@@ -128,6 +129,9 @@ async fn listener_hashset_request2_returns_aich_when_available() {
         requested_identifier.aich_root.unwrap()
     );
     assert_eq!(returned_aich.part_hashes.len(), 2);
+
+    check_unavailable_hashsets(&transfer_runtime, &mut stream, &cases).await;
+    check_hashset_cases(&mut stream, &cases).await;
 
     drop(stream);
     server.await.unwrap();

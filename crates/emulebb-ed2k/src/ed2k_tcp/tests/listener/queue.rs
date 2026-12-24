@@ -917,6 +917,113 @@ async fn listener_file_description_follows_the_current_upload_file() {
 }
 
 #[tokio::test]
+async fn listener_file_description_respects_comment_capability_and_share_withdrawal() {
+    for accepts_comments in [true, false] {
+        let mut runtime = ListenerTestRuntime::new(
+            "ed2k-upload-description-gates",
+            listener_hello_identity(),
+            [0x39; 16],
+            0x1122_3344,
+        )
+        .await;
+        runtime.use_one_slot_upload_queue().await;
+        let hidden = runtime
+            .seed_verified_upload_file("withdrawn.txt", vec![0x75; 4096])
+            .await;
+        let visible = runtime
+            .seed_verified_upload_file("visible.txt", vec![0x82; 4096])
+            .await;
+        // The capable peer asks for a file with no description. The other
+        // peer declines comments even though the visible file has one.
+        let description = if accepts_comments {
+            ("", 0)
+        } else {
+            ("sample", 2)
+        };
+        for (hash, value) in [
+            (hidden.file_hash, ("withdrawn", 3)),
+            (visible.file_hash, description),
+        ] {
+            runtime
+                .transfer_runtime
+                .update_library_file_metadata(&hash.to_string(), None, Some(value))
+                .await
+                .unwrap()
+                .expect("known upload file");
+        }
+        let server = runtime.spawn_listener_connections(1);
+        let mut stream = TcpStream::connect(runtime.peer_addr).await.unwrap();
+        let mut hello = encode_hello_request(&peer_hello_identity());
+        if !accepts_comments {
+            let tag = [TAGTYPE_UINT32, 1, 0, CT_EMULE_MISCOPTIONS1];
+            let offset = hello
+                .windows(tag.len())
+                .position(|part| part == tag)
+                .unwrap()
+                + tag.len();
+            // Clear only the comment version (MiscOptions1 bits 4..7).
+            assert_ne!(hello[offset] & 0xf0, 0);
+            hello[offset] &= 0x0f;
+        }
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            stream.write_all(&hello).await.unwrap();
+            read_until_opcode(&mut stream, OP_EDONKEYPROT, OP_HELLOANSWER).await;
+            read_until_opcode(&mut stream, OP_EMULEPROT, OP_SECIDENTSTATE).await;
+
+            stream
+                .write_all(&encode_packet(
+                    OP_EDONKEYPROT,
+                    OP_SETREQFILEID,
+                    &hidden.file_hash.0,
+                ))
+                .await
+                .unwrap();
+            let reply = read_packet(&mut stream).await;
+            assert_eq!((reply[0], reply[5]), (OP_EDONKEYPROT, OP_FILESTATUS));
+            assert_eq!(&reply[6..22], &hidden.file_hash.0);
+            assert_eq!(
+                runtime
+                    .transfer_runtime
+                    .set_library_sharing_enabled(hidden.file_hash, false)
+                    .await
+                    .unwrap(),
+                Some(true)
+            );
+            request_upload_file(&mut stream, &hidden.file_hash).await;
+
+            // Use the next status as a wire barrier. Reading the very next
+            // packet catches both leaked descriptions and stale admissions.
+            stream
+                .write_all(&encode_packet(
+                    OP_EDONKEYPROT,
+                    OP_SETREQFILEID,
+                    &visible.file_hash.0,
+                ))
+                .await
+                .unwrap();
+            let reply = read_packet(&mut stream).await;
+            assert_eq!((reply[0], reply[5]), (OP_EDONKEYPROT, OP_FILESTATUS));
+            assert_eq!(&reply[6..22], &visible.file_hash.0);
+            request_upload_file(&mut stream, &visible.file_hash).await;
+            let reply = read_packet(&mut stream).await;
+            assert_eq!((reply[0], reply[5]), (OP_EDONKEYPROT, OP_ACCEPTUPLOADREQ));
+
+            let end = visible.payload.len() as u64;
+            request_upload_parts(&mut stream, &visible.file_hash, &[(0, end)]).await;
+            assert_eq!(
+                read_upload_bytes(&mut stream, &visible.file_hash, 0, end).await,
+                visible.payload
+            );
+        })
+        .await
+        .expect("a permitted transfer should follow a withdrawn request");
+        drop(stream);
+        server.await.unwrap();
+    }
+}
+
+#[tokio::test]
 async fn listener_ignores_start_upload_for_an_unknown_file() {
     let mut runtime = ListenerTestRuntime::new(
         "ed2k-upload-listener-unknown-file",

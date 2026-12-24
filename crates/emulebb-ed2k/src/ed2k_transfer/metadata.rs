@@ -863,7 +863,7 @@ impl Ed2kTransferRuntime {
             .filter(Ed2kSharedEntry::is_servable))
     }
 
-    pub(super) async fn local_upload_serving_view(
+    pub(crate) async fn local_upload_serving_view(
         &self,
         file_hash: &Ed2kHash,
     ) -> Result<Option<super::Ed2kFileServingView>> {
@@ -886,72 +886,24 @@ impl Ed2kTransferRuntime {
 
     /// Return the canonical MD4 hashset for this file when known.
     pub async fn md4_hashset(&self, file_hash: &Ed2kHash) -> Result<Option<Vec<[u8; 16]>>> {
-        let hash_hex = file_hash.to_string();
-        let token = self.resolve_protocol_job(&hash_hex).await?;
-        let _guard = if let Some(token) = token {
-            Some(self.lock_manifest(token).await)
-        } else {
-            None
-        };
-        let Some(manifest) = self
-            .load_serving_view_optional_unlocked(&hash_hex, token)
+        self.local_upload_serving_view(file_hash)
             .await?
-        else {
-            return Ok(None);
-        };
-        if !manifest.md4_hashset_acquired {
-            return Ok(None);
-        }
-        manifest
-            .md4_hashset
-            .iter()
-            .map(|hash| {
-                let bytes = hex::decode(hash).with_context(|| {
-                    format!("invalid stored MD4 hashset entry for {}", file_hash)
-                })?;
-                let array: [u8; 16] = bytes
-                    .try_into()
-                    .map_err(|_| anyhow::anyhow!("stored MD4 hashset entry has wrong length"))?;
-                Ok(array)
-            })
-            .collect::<Result<Vec<_>>>()
-            .map(Some)
+            .map(|view| view.md4_parts())
+            .transpose()
+            .map(Option::flatten)
     }
 
     /// Return the canonical AICH root plus per-part hashes for this file when known.
+    #[cfg(test)]
     pub(crate) async fn aich_hashset(
         &self,
         file_hash: &Ed2kHash,
     ) -> Result<Option<Ed2kAichHashset>> {
-        let hash_hex = file_hash.to_string();
-        let token = self.resolve_protocol_job(&hash_hex).await?;
-        let _guard = if let Some(token) = token {
-            Some(self.lock_manifest(token).await)
-        } else {
-            None
-        };
-        let Some(manifest) = self
-            .load_serving_view_optional_unlocked(&hash_hex, token)
+        self.local_upload_serving_view(file_hash)
             .await?
-        else {
-            return Ok(None);
-        };
-        if !manifest.aich_hashset_acquired {
-            return Ok(None);
-        }
-        let Some(root) = manifest.aich_root.as_deref() else {
-            return Ok(None);
-        };
-        let hashset = Ed2kAichHashset {
-            master_hash: decode_aich_hash_hex(root)?,
-            part_hashes: manifest
-                .aich_hashset
-                .iter()
-                .map(|hash| decode_aich_hash_hex(hash))
-                .collect::<Result<Vec<_>>>()?,
-        };
-        validate_aich_hashset(manifest.file_size, &hashset)?;
-        Ok(Some(hashset))
+            .map(|view| view.aich_parts())
+            .transpose()
+            .map(Option::flatten)
     }
 
     /// Build the OP_AICHANSWER recovery-data body for `part` of a locally
@@ -1120,6 +1072,46 @@ impl Ed2kTransferRuntime {
         self.load_serving_view_optional_unlocked(file_hash, token)
             .await?
             .with_context(|| format!("missing ED2K transfer or shared file {file_hash}"))
+    }
+}
+
+impl super::Ed2kFileServingView {
+    pub(crate) fn md4_parts(&self) -> Result<Option<Vec<[u8; 16]>>> {
+        if !self.md4_hashset_acquired {
+            return Ok(None);
+        }
+        self.md4_hashset
+            .iter()
+            .map(|hash| {
+                let bytes = hex::decode(hash).with_context(|| {
+                    format!("invalid stored MD4 hashset entry for {}", self.file_hash)
+                })?;
+                let array: [u8; 16] = bytes
+                    .try_into()
+                    .map_err(|_| anyhow::anyhow!("stored MD4 hashset entry has wrong length"))?;
+                Ok(array)
+            })
+            .collect::<Result<Vec<_>>>()
+            .map(Some)
+    }
+
+    pub(crate) fn aich_parts(&self) -> Result<Option<Ed2kAichHashset>> {
+        if !self.aich_hashset_acquired {
+            return Ok(None);
+        }
+        let Some(root) = self.aich_root.as_deref() else {
+            return Ok(None);
+        };
+        let hashset = Ed2kAichHashset {
+            master_hash: decode_aich_hash_hex(root)?,
+            part_hashes: self
+                .aich_hashset
+                .iter()
+                .map(|hash| decode_aich_hash_hex(hash))
+                .collect::<Result<Vec<_>>>()?,
+        };
+        validate_aich_hashset(self.file_size, &hashset)?;
+        Ok(Some(hashset))
     }
 }
 
