@@ -305,16 +305,38 @@ impl EmulebbCore {
         };
         let own = self.own_ed2k_source_identity(network);
         let bans = self.ed2k_transfers.ban_store();
+        // Probe fresh candidates across all pages first. Keep just a cursor
+        // for the fallback pass, never a second endpoint list or a page loan.
+        let preferences = self
+            .ed2k_transfers
+            .download_source_preferences(guard.token().job_id);
+        let mut fallback_start = None;
+        let mut fallback_end = None;
         loop {
             if shutdown.is_cancelled() || cancel.is_cancelled() {
                 return Ok(DownloadPreparation::Waiting);
             }
+            if let Some(end) = fallback_end
+                && *after >= end
+            {
+                *after = end;
+                break;
+            }
+            let page_start = *after;
             let page = self
                 .ed2k_transfers
                 .download_source_endpoints_after(guard.token(), *after, 256)
                 .await
                 .context("read remembered direct sources")?;
             if page.is_empty() {
+                if let Some(start) = fallback_start.take() {
+                    fallback_end = Some(*after);
+                    *after = start;
+                    continue;
+                }
+                if let Some(end) = fallback_end {
+                    *after = end;
+                }
                 break;
             }
             *after = page.last().expect("nonempty endpoint page").id;
@@ -323,6 +345,7 @@ impl EmulebbCore {
                 .try_project(64 * 1024, |page| {
                     let mut sources = page
                         .iter()
+                        .filter(|endpoint| fallback_end.is_none_or(|end| endpoint.id <= end))
                         .map(|endpoint| found_source_from_endpoint(hash, endpoint))
                         .filter(Ed2kFoundSource::is_direct_dialable)
                         .collect::<Vec<_>>();
@@ -330,6 +353,13 @@ impl EmulebbCore {
                     sources.retain(|source| {
                         !network.ip_filter.is_filtered(source.ip)
                             && !bans.is_banned(Some(source.ip), source.user_hash.as_ref())
+                    });
+                    sources.retain(|source| {
+                        let deferred = preferences.repeatedly_empty(source);
+                        if deferred && fallback_end.is_none() {
+                            fallback_start.get_or_insert(page_start);
+                        }
+                        deferred == fallback_end.is_some()
                     });
                     Ok(sources)
                 })

@@ -164,6 +164,116 @@ async fn unsolicited_queue_rank_bursts_disconnect_then_ban() {
 }
 
 #[tokio::test]
+async fn empty_grants_prefer_a_working_alternative() {
+    exercise_empty_grants(true).await;
+}
+
+#[tokio::test]
+async fn empty_grants_do_not_exclude_the_only_source_and_salvage_clears_history() {
+    exercise_empty_grants(false).await;
+}
+
+async fn exercise_empty_grants(alternative: bool) {
+    let root = unique_test_dir("ed2k-empty-grants");
+    let runtime = Ed2kTransferRuntime::load_or_create(&root).unwrap();
+    let data = vec![0x51; 32_768];
+    let size = data.len() as u64;
+    let hash = Ed2kHash::from_bytes(Md4::digest(&data).into());
+    let job = crate::ed2k_transfer::test_support::admit_download_job(
+        &runtime,
+        hash,
+        "anti-abuse.bin".to_owned(),
+        size,
+    );
+    drop(runtime.ensure_job(&job).await.unwrap());
+    let silent = TcpListener::bind((test_bind_ip(), 0)).await.unwrap();
+    let working = TcpListener::bind((test_bind_ip(), 0)).await.unwrap();
+    let addr = silent.local_addr().unwrap();
+    let other = working.local_addr().unwrap();
+    let first = source(hash, addr);
+    let second = source(hash, other);
+    let key = Arc::new(
+        Ed2kSecureIdent::from_private_key(generate_stock_ed2k_ident_keypair().unwrap()).unwrap(),
+    );
+    for grant in 1..=2 {
+        let peer = async {
+            let mut stream =
+                serve_download_startup(&silent, addr, hash, size, "anti-abuse.bin", grant == 1)
+                    .await;
+            stream.write_all(&encode_accept_upload_req()).await.unwrap();
+            let request = read_packet(&mut stream).await;
+            assert_eq!(request[5], OP_REQUESTPARTS);
+            assert_eq!(
+                decode_request_parts_payload(&request[6..], false).unwrap(),
+                (hash, vec![(0, size)])
+            );
+            // The real socket has an outstanding request. Advance only its
+            // response deadline, keeping the peer connected and silent.
+            tokio::time::pause();
+            tokio::time::advance(Duration::from_secs(76)).await;
+            tokio::time::resume();
+            let mut end = [0; 1];
+            assert_eq!(stream.read(&mut end).await.unwrap(), 0);
+        };
+        let (result, ()) = tokio::join!(run_download(&runtime, &first, &key, size), peer);
+        assert_eq!(
+            result.unwrap(),
+            Ed2kPeerDownloadOutcome::AcceptedButIncomplete
+        );
+        let preference = runtime.download_source_preferences(job.token.job_id);
+        assert_eq!(preference.repeatedly_empty(&first), grant == 2);
+        assert!(!preference.repeatedly_empty(&second));
+    }
+
+    let preference = runtime.download_source_preferences(job.token.job_id);
+    // With no alternative the same endpoint can rescue the download.
+    // A prefix salvaged on disconnect is enough to clear both strikes.
+    let mut candidates = vec![first.clone()];
+    if alternative {
+        candidates.push(second);
+    }
+    preference.prefer_alternatives(&mut candidates);
+    let (listener, selected) = if alternative {
+        (&working, other)
+    } else {
+        (&silent, addr)
+    };
+    assert_eq!(candidates[0].tcp_port, selected.port());
+    let peer = async {
+        let mut stream =
+            serve_download_startup(listener, selected, hash, size, "anti-abuse.bin", false).await;
+        stream.write_all(&encode_accept_upload_req()).await.unwrap();
+        let request = read_packet(&mut stream).await;
+        assert_eq!(request[5], OP_REQUESTPARTS);
+        let bytes = if alternative {
+            &data[..]
+        } else {
+            &data[..4096]
+        };
+        stream
+            .write_all(&encode_sending_part(&hash, 0, bytes.len() as u64, bytes, false).unwrap())
+            .await
+            .unwrap();
+    };
+    let (result, ()) = tokio::join!(run_download(&runtime, &candidates[0], &key, size), peer);
+    let outcome = result.unwrap();
+    let manifest = runtime.manifest(job.token).await.unwrap();
+    if alternative {
+        assert_eq!(outcome, Ed2kPeerDownloadOutcome::Completed);
+        assert!(manifest.completed);
+    } else {
+        assert_eq!(outcome, Ed2kPeerDownloadOutcome::AcceptedButIncomplete);
+        assert_eq!(manifest.pieces[0].bytes_written, 4096);
+        assert!(
+            !runtime
+                .download_source_preferences(job.token.job_id)
+                .repeatedly_empty(&first)
+        );
+    }
+    runtime.drain_local_mutations().await.unwrap();
+}
+
+#[tokio::test]
 async fn recycled_download_releases_block_and_resumes_on_the_same_socket() {
     let root = unique_test_dir("ed2k-download-slot-recycle");
     let transfer_runtime = Arc::new(Ed2kTransferRuntime::load_or_create(&root).unwrap());

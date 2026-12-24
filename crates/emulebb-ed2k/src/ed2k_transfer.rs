@@ -68,6 +68,8 @@ pub(crate) mod diag_bad_peer;
 pub(crate) mod diag_sched;
 pub(crate) mod download_abuse;
 mod download_activity;
+mod empty_grants;
+pub use empty_grants::DownloadSourcePreferences;
 mod download_coordinator;
 mod download_pick;
 mod download_scheduling;
@@ -461,6 +463,7 @@ pub struct Ed2kTransferRuntime {
     #[cfg(test)]
     aich_persist_barrier: Arc<StdMutex<Option<Arc<aich_trust::AichPersistBarrier>>>>,
     download_activity: Arc<StdMutex<HashMap<JobToken, Ed2kDownloadActivity>>>,
+    empty_grants: Arc<parking_lot::Mutex<empty_grants::EmptyGrants>>,
     /// Live per-source download state keyed by file hash -> peer endpoint, used
     /// to surface sourcesTransferring/partsAvailable and live transfer-source
     /// detail. In-memory only (live session state, never persisted).
@@ -1046,6 +1049,7 @@ impl Ed2kTransferRuntime {
             #[cfg(test)]
             aich_persist_barrier: Arc::new(StdMutex::new(None)),
             download_activity: Arc::new(StdMutex::new(HashMap::new())),
+            empty_grants: Arc::default(),
             download_sources: Arc::new(StdMutex::new(HashMap::new())),
             download_routes: download_route::DownloadRoutes::default(),
             queued_grants: Default::default(),

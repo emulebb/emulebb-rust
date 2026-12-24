@@ -690,6 +690,22 @@ pub(in crate::ed2k_tcp) async fn drive_download_session(
                     {
                         continue;
                     }
+                    // A queued request exists only after its wire write. Partial
+                    // packet credit may precede a decompressed or flushed block.
+                    // Queue waits, local cancellations and EOF are not evidence.
+                    if session_state.hello_complete
+                        && connection_route == crate::ed2k_transfer::DownloadConnectionRoute::DirectTcp
+                        && session_state.upload_accepted
+                        && session_state.queued_until.is_none()
+                        && session_state.part_response_deadline.is_some()
+                        && session_state.session_payload_down == session_state.grant_payload_baseline
+                        && !scheduling_yield.is_cancelled()
+                        && !redundant_peer.is_cancelled()
+                        && pending_compressed_parts.is_empty()
+                        && pending_part_requests.iter().all(|request| request.received_end == request.start && request.buffered_credit_bytes == 0)
+                    {
+                        transfer_runtime.note_empty_granted_slot(job_token,source_addr,session_state.peer_user_hash);
+                    }
                     if session_state.hello_complete {
                         tracing::debug!(%peer_addr, job_id = %job_token.job_id,
                             session_payload_down = session_state.session_payload_down,

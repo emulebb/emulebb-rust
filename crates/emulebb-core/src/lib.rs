@@ -1429,6 +1429,11 @@ impl EmulebbCore {
                     source_endpoint_key(source) != source_endpoint_key(&ready.reservation.source)
                 });
             }
+            if candidate_direct_sources.len() > 1 {
+                self.ed2k_transfers
+                    .download_source_preferences(job_token.job_id)
+                    .prefer_alternatives(&mut candidate_direct_sources);
+            }
             had_direct_sources |= !candidate_direct_sources.is_empty();
             let (mut direct_sources, deferred_count, deferred_retry_delay) = self
                 .acquire_direct_download_source_leases(

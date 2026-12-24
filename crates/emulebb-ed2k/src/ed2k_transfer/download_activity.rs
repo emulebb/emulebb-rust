@@ -216,6 +216,13 @@ impl Ed2kTransferRuntime {
         let Some(_session) = self.active_job_session(token) else {
             return;
         };
+        // Both completed requests and salvaged prefixes have passed payload
+        // admission here. Queue/rank updates have a zero count.
+        if byte_count > 0
+            && let SocketAddr::V4(endpoint) = peer
+        {
+            self.empty_grants.lock().productive(token.job_id, endpoint);
+        }
         let Ok(mut sources) = self.download_sources.lock() else {
             return;
         };
