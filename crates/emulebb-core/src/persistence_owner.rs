@@ -365,6 +365,7 @@ impl DiscoveryImportReservation {
 struct KadRuntimeSlot {
     attached: Option<KadRuntime>,
     bootstrap_seeds: BootstrapOnlyNodes,
+    recovery_seeds: emulebb_kad_dht::bootstrap::RecoverySeeds,
 }
 
 struct KadRuntime {

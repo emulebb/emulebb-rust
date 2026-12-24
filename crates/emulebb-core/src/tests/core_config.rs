@@ -1363,6 +1363,15 @@ fn core_with_guarded_local_p2p(
     mapping_enabled: bool,
     kad_enabled: bool,
 ) -> EmulebbCore {
+    guarded_local_p2p_with_settings(root, mapping_enabled, kad_enabled, |_| {})
+}
+
+fn guarded_local_p2p_with_settings(
+    root: &std::path::Path,
+    mapping_enabled: bool,
+    kad_enabled: bool,
+    configure: impl FnOnce(&mut crate::Ed2kNetworkConfig),
+) -> EmulebbCore {
     let mut network = test_network_config_with_store(
         root,
         KadLocalStoreConfig::default(),
@@ -1377,6 +1386,7 @@ fn core_with_guarded_local_p2p(
     network.nat_config.enabled = mapping_enabled;
     network.ed2k.enable_udp_reask = false;
     network.ed2k.server_endpoints = vec!["127.0.0.1:1".into()];
+    configure(&mut network);
     let index = test_index_with_settings(
         FileIndex::in_memory().unwrap(),
         serde_json::json!({"network": {"kadEnabled": kad_enabled}}),
@@ -1876,6 +1886,156 @@ async fn vpn_guard_revokes_peer_only_runtime_before_waiting_for_its_lock() {
     assert_eq!(core.status().await.lifecycle.state, "running");
     assert!(core.ed2k_runtime.lock().await.is_none());
     watch.abort();
+    core.drain_persistence().await.unwrap();
+}
+
+#[tokio::test]
+async fn vpn_guard_rebootstraps_from_fresh_replies_after_twelve_hours_offline() {
+    use emulebb_kad_proto::{
+        KadPacket, NodeId,
+        packet::{BootstrapRes, Res},
+    };
+    use emulebb_kad_routing::Contact;
+    use tokio::net::UdpSocket;
+
+    let root = unique_runtime_dir("vpn-kad-long-outage");
+    // Configure the single fixture peer threshold before constructing the
+    // core so the VPN replacement uses the same immutable startup settings.
+    let core = Arc::new(guarded_local_p2p_with_settings(
+        &root,
+        false,
+        true,
+        |network| {
+            network.kad_bootstrap_min_routing_contacts = 1;
+        },
+    ));
+    // No first-run provider, imported seeds or configured addresses.
+    core.metadata_store
+        .replace_kad_routing_snapshot(0, true, &[])
+        .unwrap();
+    core.auto_connect_ed2k(core.initial_p2p_generation())
+        .await
+        .unwrap();
+    let watch = tokio::spawn({
+        let core = Arc::clone(&core);
+        async move { core.run_vpn_guard_p2p_revocations().await }
+    });
+    let old = core.ed2k_runtime.lock().await.as_ref().unwrap().dht.clone();
+    let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let addr = socket.local_addr().unwrap();
+    let peer_id = NodeId::from_bytes([0x5c; 16]);
+    // Use the clear v5 control to inspect both real requests independently.
+    let mut contact = Contact::new(peer_id, Ipv4Addr::LOCALHOST, addr.port(), 4662, 5);
+    contact.mark_alive();
+    contact.verified = true;
+    contact.created_at = std::time::SystemTime::now() - Duration::from_secs(13 * 3600);
+    contact.last_seen = contact.created_at + Duration::from_secs(3600);
+    contact.expires_at = Some(contact.last_seen + Duration::from_secs(90 * 60));
+    contact.probe_type = 1;
+    old.add_contact(contact).await.unwrap();
+
+    core.update_vpn_guard_binding(false);
+    assert!(old.bind_addr().is_err());
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while core.ed2k_runtime.lock().await.is_some() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        // Retirement clears the installed runtime before its final checkpoint.
+        drop(core.ed2k_startup_serial.lock().await);
+    })
+    .await
+    .expect("VPN loss should retire the original Kad socket");
+    assert_eq!(
+        core.metadata_store
+            .load_kad_routing_snapshot()
+            .unwrap()
+            .contacts
+            .len(),
+        1
+    );
+    let mut buf = [0; 512];
+    assert_eq!(
+        socket.try_recv(&mut buf).unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    let started = std::time::Instant::now();
+    core.update_vpn_guard_binding(true);
+    let replacement = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(runtime) = core.ed2k_runtime.lock().await.as_ref() {
+                break runtime.dht.clone();
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("replace Kad only when the route is admitted");
+    assert!(replacement.is_running());
+    assert_eq!(
+        core.admitted_ed2k_network()
+            .unwrap()
+            .kad_bootstrap_min_routing_contacts,
+        1
+    );
+    assert_eq!(replacement.own_id(), old.own_id());
+    assert!(replacement.routing_contacts().await.is_empty());
+    assert!(replacement.known_peer_key(addr).is_none());
+
+    // Observe the daemon's own two-second bootstrap task. The test never
+    // triggers discovery, resume, import or a manual bootstrap request.
+    tokio::time::timeout(Duration::from_secs(8), async {
+        let (n, from) = socket.recv_from(&mut buf).await.unwrap();
+        assert_eq!(from, replacement.bind_addr().unwrap());
+        assert!(matches!(
+            KadPacket::decode(&buf[..n]).unwrap(),
+            KadPacket::BootstrapReq
+        ));
+        let message = KadPacket::BootstrapRes(BootstrapRes {
+            sender_id: peer_id,
+            sender_tcp_port: 4662,
+            sender_version: 5,
+            contacts: vec![],
+        });
+        socket
+            .send_to(&message.encode().unwrap(), from)
+            .await
+            .unwrap();
+        let (n, lookup_from) = socket.recv_from(&mut buf).await.unwrap();
+        assert_eq!(lookup_from, from);
+        let KadPacket::Req(req) = KadPacket::decode(&buf[..n]).unwrap() else {
+            panic!("expected a fresh self lookup");
+        };
+        assert_eq!(req.recipient_id, peer_id);
+        assert_eq!(req.target, replacement.own_id());
+        let answer = KadPacket::Res(Res {
+            target: req.target,
+            contacts: vec![],
+        });
+        socket
+            .send_to(&answer.encode().unwrap(), from)
+            .await
+            .unwrap();
+        while !replacement.is_bootstrapped() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("automatic bootstrap and self lookup before the next retry");
+    let fresh = replacement.routing_contacts().await;
+    assert_eq!(fresh.len(), 1);
+    assert_eq!(fresh[0].id, peer_id);
+    assert!(
+        !fresh[0].verified,
+        "clear reply cannot inherit the old verification"
+    );
+    eprintln!(
+        "retained_routes=0 new_routes={} first_lookup_after_admission={:?}",
+        fresh.len(),
+        started.elapsed()
+    );
+    watch.abort();
+    let _ = watch.await;
+    core.disconnect_ed2k().await.unwrap();
     core.drain_persistence().await.unwrap();
 }
 

@@ -430,6 +430,86 @@ async fn final_snapshot_survives_cancelled_caller_and_last_owner_drop() {
 }
 
 #[tokio::test]
+async fn a_second_loss_before_bootstrap_keeps_ephemeral_hints_until_profile_replacement() {
+    use emulebb_kad_dht::DhtError;
+    use emulebb_kad_proto::{KadPacket, NodeId};
+    use std::time::{Duration, SystemTime};
+    let (store, _, owner) = setup();
+    let first = test_dht(&owner).await;
+    owner.attach_kad(&first).await.unwrap().commit();
+    let peer = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let remote = peer.local_addr().unwrap();
+    let mut contact = emulebb_kad_routing::Contact::new(
+        NodeId::from_bytes([9; 16]),
+        std::net::Ipv4Addr::LOCALHOST,
+        remote.port(),
+        4662,
+        9,
+    );
+    contact.mark_alive();
+    contact.verified = true;
+    contact.created_at = SystemTime::now() - Duration::from_secs(4 * 3600);
+    contact.last_seen = contact.created_at + Duration::from_secs(3600);
+    contact.probe_type = 1;
+    contact.expires_at = Some(contact.last_seen + Duration::from_secs(90 * 60));
+    first.add_contact(contact).await.unwrap();
+    owner.finish_kad(&first).await.unwrap();
+    let expired = store.load_kad_routing_snapshot().unwrap();
+    assert_eq!(expired.contacts.len(), 1);
+    let second = test_dht(&owner).await;
+    owner.attach_kad(&second).await.unwrap().commit();
+    assert!(second.routing_contacts().await.is_empty());
+    owner.finish_kad(&second).await.unwrap();
+    let empty = store.load_kad_routing_snapshot().unwrap();
+    assert!(empty.contacts.is_empty());
+    let third = test_dht(&owner).await;
+    owner.attach_kad(&third).await.unwrap().commit();
+    assert!(third.routing_contacts().await.is_empty());
+    {
+        let bootstrap = third.bootstrap();
+        let mut buf = [0; 512];
+        tokio::select! {
+            result = bootstrap => panic!("bootstrap ended before send {result:?}"),
+            packet = peer.recv_from(&mut buf) => {
+                let (n,from) = packet.unwrap();
+                assert_eq!(from,third.bind_addr().unwrap());
+                assert!(matches!(KadPacket::decode(&buf[..n]).unwrap(),KadPacket::BootstrapReq));
+            }
+        }
+    }
+    // Learning just one unrelated route before another drop must not
+    // strand the next replacement with only that one unproven address.
+    let mut live = emulebb_kad_routing::Contact::new(
+        NodeId::from_bytes([7; 16]),
+        "192.0.2.77".parse().unwrap(),
+        4672,
+        4662,
+        9,
+    );
+    live.mark_alive();
+    third.add_contact(live).await.unwrap();
+    owner.finish_kad(&third).await.unwrap();
+    let partial = test_dht(&owner).await;
+    owner.attach_kad(&partial).await.unwrap().commit();
+    assert_eq!(partial.routing_contacts().await.len(), 1);
+    assert!(partial.pending_recovery_seeds() != Default::default());
+    owner.finish_kad(&partial).await.unwrap();
+    let current = store.load_kad_routing_snapshot().unwrap();
+    store
+        .replace_kad_routing_snapshot(current.revision, true, &expired.contacts)
+        .unwrap();
+    let fourth = test_dht(&owner).await;
+    owner.attach_kad(&fourth).await.unwrap().commit();
+    assert!(fourth.routing_contacts().await.is_empty());
+    assert!(matches!(
+        fourth.bootstrap().await,
+        Err(DhtError::NoBootstrapNodes)
+    ));
+    owner.finish_kad(&fourth).await.unwrap();
+    owner.close_and_drain().await.unwrap();
+}
+
+#[tokio::test]
 async fn attached_runtime_restores_all_saved_fields_and_bound_key() {
     let (store, _, owner) = setup();
     let record = kad_contact(42);

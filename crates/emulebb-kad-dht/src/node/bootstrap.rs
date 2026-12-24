@@ -2,7 +2,7 @@ use super::{
     DhtNode,
     contact_helpers::{add_referred_contact, addr_from_contact, bootstrap_ready_with_contacts},
 };
-use crate::bootstrap::{BootstrapContact, BootstrapOnlyNodes, parse_nodes_text};
+use crate::bootstrap::{BootstrapContact, BootstrapOnlyNodes, RecoverySeeds, parse_nodes_text};
 use crate::error::DhtError;
 use crate::traversal::contact_endpoint_allowed;
 use emulebb_kad_net::{NetError, ReceivedKadPacket, RpcWorkClass};
@@ -22,6 +22,7 @@ pub(super) struct BootstrapSweep {
     pending: VecDeque<SocketAddrV4>,
     attempted: HashSet<SocketAddrV4>,
     imported_nodes: BootstrapOnlyNodes,
+    recovery: RecoverySeeds,
 }
 
 impl BootstrapSweep {
@@ -29,6 +30,7 @@ impl BootstrapSweep {
         self.generation.cancel();
         *self = Self {
             imported_nodes: std::mem::take(&mut self.imported_nodes),
+            recovery: std::mem::take(&mut self.recovery),
             ..Self::default()
         };
     }
@@ -108,6 +110,37 @@ impl DhtNode {
         }
     }
 
+    /// Carry untrusted response expectations only across handoffs of the
+    /// same checkpoint. Even a full table can contain no responsive peer.
+    pub fn recovery_seeds_for_reattach(
+        &self,
+        records: &[crate::RoutingSnapshotContact],
+        restored: &crate::RoutingRestoreOutcome,
+        now: std::time::SystemTime,
+        previous: &RecoverySeeds,
+    ) -> RecoverySeeds {
+        if restored.expired == 0 && previous.current(now).next().is_none() {
+            return RecoverySeeds::default();
+        }
+        previous.extend_from_expired(records, self.own_id(), now)
+    }
+
+    /// Capture only the hints that have not been retired by bootstrap.
+    #[must_use]
+    pub fn pending_recovery_seeds(&self) -> RecoverySeeds {
+        self.bootstrap_sweep().recovery.clone()
+    }
+
+    /// Supply untrusted hints from an expired checkpoint on reattachment.
+    pub fn set_recovery_seeds(&self, seeds: RecoverySeeds) {
+        let mut sweep = self.bootstrap_sweep();
+        if sweep.recovery != seeds {
+            sweep.generation.cancel();
+            sweep.generation = CancellationToken::new();
+            sweep.recovery = seeds;
+        }
+    }
+
     fn bootstrap_generation(&self) -> Result<CancellationToken, DhtError> {
         let sweep = self.bootstrap_sweep();
         self.check_bootstrap_generation(&sweep.generation)?;
@@ -127,7 +160,7 @@ impl DhtNode {
         let generation = self.bootstrap_generation()?;
         let contact = bootstrap_contact_from_endpoint(endpoint);
         if !self
-            .bootstrap_contact(&contact, RpcWorkClass::Interactive, &generation)
+            .bootstrap_contact(&contact, RpcWorkClass::Interactive, &generation, None)
             .await
         {
             self.check_bootstrap_generation(&generation)?;
@@ -156,6 +189,7 @@ impl DhtNode {
         contacts.extend(self.routing_table_bootstrap_contacts().await);
 
         let filter = self.ip_filter();
+        let mut expectations = HashMap::new();
         let (had_candidates, round) = {
             let mut sweep = self.bootstrap_sweep();
             self.check_bootstrap_generation(&generation)?;
@@ -170,6 +204,27 @@ impl DhtNode {
                     })
                     .map(bootstrap_contact_from_endpoint),
             );
+            // The same sweep owns deduplication, pacing and stop/restart.
+            // Preserve configured and imported precedence. Never install a
+            // stale identity, UDP key, version or verification in the RPC.
+            let ordinary = contacts.len();
+            for seed in sweep.recovery.current(std::time::SystemTime::now()) {
+                if !filter.as_ref().is_some_and(|f| f(*seed.endpoint.ip()))
+                    && !contacts[..ordinary]
+                        .iter()
+                        .any(|c| endpoint_of(c) == seed.endpoint)
+                {
+                    contacts.push(bootstrap_contact_from_endpoint(seed.endpoint));
+                    expectations.insert(seed.endpoint, seed.expected_id);
+                }
+            }
+            // New ordinary candidates also take priority over hints left
+            // pending at the end of the previous round.
+            if !expectations.is_empty() {
+                sweep
+                    .pending
+                    .retain(|addr| !expectations.contains_key(addr));
+            }
             (!contacts.is_empty(), sweep.plan_round(contacts))
         };
         if !had_candidates {
@@ -184,17 +239,38 @@ impl DhtNode {
         );
         let mut responded = 0usize;
         for contact in &round {
+            let expected = expectations.get(&endpoint_of(contact)).copied();
+            // Require a real answer as well as sufficient routes. An
+            // unanswered table cannot replace a fresh bootstrap attempt.
+            if expected.is_some()
+                && responded != 0
+                && bootstrap_ready_with_contacts(
+                    self.inner.config.bootstrap_min_routing_contacts,
+                    self.inner.routing_table.lock().await.len(),
+                )
+            {
+                break;
+            }
             let claimed = {
                 let mut sweep = self.bootstrap_sweep();
                 self.check_bootstrap_generation(&generation)?;
                 sweep.claim(endpoint_of(contact))
             };
-            if claimed
-                && self
-                    .bootstrap_contact(contact, work_class, &generation)
-                    .await
+            if !claimed {
+                continue;
+            }
+            let binding = self.udp_probe_binding();
+            if self
+                .bootstrap_contact(contact, work_class, &generation, expected)
+                .await
             {
                 responded += 1;
+            } else if self.udp_probe_binding() != binding {
+                // A new public address invalidates the old reply. Requeue
+                // just this interrupted claim for the next paced round.
+                let mut sweep = self.bootstrap_sweep();
+                self.check_bootstrap_generation(&generation)?;
+                sweep.attempted.remove(&endpoint_of(contact));
             }
         }
 
@@ -216,12 +292,13 @@ impl DhtNode {
             result = self.lookup_nodes_with_class(&self.inner.own_id, work_class) => { result?; }
         }
         let table = self.inner.routing_table.lock().await;
-        let _sweep = self.bootstrap_sweep();
+        let mut sweep = self.bootstrap_sweep();
         self.check_bootstrap_generation(generation)?;
         let size = table.len();
         info!("bootstrap complete - routing table has {} contacts", size);
 
         if bootstrap_ready_with_contacts(self.inner.config.bootstrap_min_routing_contacts, size) {
+            sweep.recovery = RecoverySeeds::default();
             self.inner
                 .bootstrapped
                 .store(true, std::sync::atomic::Ordering::Relaxed);
@@ -272,6 +349,7 @@ impl DhtNode {
         bc: &BootstrapContact,
         work_class: RpcWorkClass,
         generation: &CancellationToken,
+        expected: Option<NodeId>,
     ) -> bool {
         let addr = SocketAddr::new(IpAddr::V4(bc.ip), bc.udp_port);
         let binding = {
@@ -285,7 +363,15 @@ impl DhtNode {
         };
         debug!("bootstrap attempt to {}", addr);
 
-        let may_dispatch = || !generation.is_cancelled();
+        let may_dispatch = || {
+            !generation.is_cancelled()
+                && self.is_running()
+                && self.udp_probe_binding() == binding
+                && !self
+                    .ip_filter()
+                    .as_ref()
+                    .is_some_and(|filter| filter(bc.ip))
+        };
         let response = tokio::select! {
             biased;
             _ = generation.cancelled() => return false,
@@ -301,8 +387,14 @@ impl DhtNode {
         };
         match response {
             Ok(response) => {
-                self.add_bootstrap_response_contacts(bc, response, generation, binding)
-                    .await
+                self.add_bootstrap_response_contacts(
+                    bc,
+                    response,
+                    generation,
+                    binding,
+                    expected.unwrap_or(bc.node_id),
+                )
+                .await
             }
             Err(e) => {
                 debug!("bootstrap contact {} failed: {}", addr, e);
@@ -335,6 +427,7 @@ impl DhtNode {
         response: ReceivedKadPacket,
         generation: &CancellationToken,
         binding: (Option<std::net::Ipv4Addr>, u64),
+        expected_id: NodeId,
     ) -> bool {
         let KadPacket::BootstrapRes(res) = response.packet else {
             return false;
@@ -344,7 +437,7 @@ impl DhtNode {
         if addr != SocketAddr::V4(endpoint_of(bc))
             || res.sender_id == NodeId::ZERO
             || res.sender_id == self.inner.own_id
-            || (bc.node_id != NodeId::ZERO && res.sender_id != bc.node_id)
+            || (expected_id != NodeId::ZERO && res.sender_id != expected_id)
             || !contact_endpoint_allowed(bc.ip, bc.udp_port, res.sender_version, filter.as_ref())
         {
             return false;
@@ -489,7 +582,7 @@ mod tests {
         node.add_contact(existing.clone()).await.unwrap();
         let generation = node.bootstrap_generation().unwrap();
         let seed = super::bootstrap_contact_from_endpoint(endpoint);
-        let bootstrap = node.bootstrap_contact(&seed, RpcWorkClass::Interactive, &generation);
+        let bootstrap = node.bootstrap_contact(&seed, RpcWorkClass::Interactive, &generation, None);
         let reply = async {
             let (request, target) = receive_kad_packet(&responder).await;
             assert!(matches!(request, KadPacket::BootstrapReq));
@@ -548,7 +641,7 @@ mod tests {
         let mut seed = super::bootstrap_contact_from_endpoint(endpoint);
         seed.node_id = NodeId::from_bytes([0x11; 16]);
         let generation = node.bootstrap_generation().unwrap();
-        let bootstrap = node.bootstrap_contact(&seed, RpcWorkClass::Interactive, &generation);
+        let bootstrap = node.bootstrap_contact(&seed, RpcWorkClass::Interactive, &generation, None);
         let reply = async {
             let (_, target) = receive_kad_packet(&responder).await;
             let response = KadPacket::BootstrapRes(BootstrapRes {
@@ -593,7 +686,8 @@ mod tests {
                 unreachable!("Kad test uses IPv4");
             };
             let seed = super::bootstrap_contact_from_endpoint(candidate);
-            let bootstrap = node.bootstrap_contact(&seed, RpcWorkClass::Interactive, &generation);
+            let bootstrap =
+                node.bootstrap_contact(&seed, RpcWorkClass::Interactive, &generation, None);
             let reply = async {
                 let (_, target) = receive_kad_packet(socket).await;
                 let response = KadPacket::BootstrapRes(BootstrapRes {
@@ -698,6 +792,331 @@ mod tests {
             .send_to(&response.encode().unwrap(), dht_addr)
             .await
             .unwrap();
+    }
+
+    fn expired_contact(
+        endpoint: std::net::SocketAddrV4,
+        id: NodeId,
+        seen: std::time::SystemTime,
+    ) -> Contact {
+        let mut c = Contact::new(id, *endpoint.ip(), endpoint.port(), 4662, 9);
+        c.mark_alive();
+        c.verified = true;
+        c.created_at = seen - Duration::from_secs(3 * 3600);
+        c.last_seen = seen;
+        c.probe_type = 0;
+        c.expires_at = Some(seen + Duration::from_secs(2 * 3600));
+        c
+    }
+
+    #[test]
+    fn recovery_respects_expiry_and_takes_at_most_ten_recent_distinct_verified_addresses() {
+        use crate::{RoutingSnapshotContact, bootstrap::RecoverySeeds};
+        use std::net::{Ipv4Addr, SocketAddrV4};
+
+        let local = NodeId::from_bytes([111; 16]);
+        let now = std::time::SystemTime::now();
+        let seen = now - Duration::from_secs(3 * 3600);
+        let make = |i: u8| {
+            expired_contact(
+                SocketAddrV4::new(Ipv4Addr::new(51, 22, i, 9), 4000),
+                NodeId::from_bytes([i; 16]),
+                seen + Duration::from_secs(u64::from(i)),
+            )
+        };
+        let mut contacts = (1..=15).map(make).collect::<Vec<_>>();
+        let mut newer = make(6);
+        newer.last_seen = seen + Duration::from_secs(40);
+        newer.udp_port = 4001;
+        contacts.insert(2, newer);
+        let mut silent = make(22);
+        silent.checking_type_at(now - Duration::from_secs(300));
+        contacts.push(silent);
+        let mut unverified = make(23);
+        unverified.verified = false;
+        contacts.push(unverified);
+        let mut live = make(24);
+        live.expires_at = Some(now + Duration::from_secs(1));
+        contacts.push(live);
+        contacts.push(make(111));
+        let mut dead = make(25);
+        dead.mark_dead();
+        contacts.push(dead);
+        let records: Vec<_> = contacts
+            .iter()
+            .map(|c| RoutingSnapshotContact::try_from(c).unwrap())
+            .collect();
+        let seeds = RecoverySeeds::default().extend_from_expired(&records, local, now);
+        let retained: Vec<_> = seeds
+            .current(now)
+            .map(|c| (c.endpoint.ip().octets()[2], c.endpoint.port()))
+            .collect();
+        assert_eq!(
+            retained,
+            vec![
+                (6, 4001),
+                (15, 4000),
+                (14, 4000),
+                (13, 4000),
+                (12, 4000),
+                (11, 4000),
+                (10, 4000),
+                (9, 4000),
+                (8, 4000),
+                (7, 4000)
+            ]
+        );
+        let mut replaced = make(6);
+        replaced.ip = make(9).ip;
+        replaced.mark_dead();
+        let newer = RoutingSnapshotContact::try_from(&replaced).unwrap();
+        let carried = seeds.extend_from_expired(&[newer], local, now);
+        assert_eq!(carried.current(now).count(), 8);
+        assert!(
+            carried
+                .current(now)
+                .all(|s| ![6, 9].contains(&s.endpoint.ip().octets()[2]))
+        );
+        let tomorrow = now + Duration::from_secs(24 * 3600);
+        assert_eq!(seeds.current(tomorrow).count(), 0);
+        assert_eq!(
+            RecoverySeeds::default()
+                .extend_from_expired(&records, local, tomorrow)
+                .current(tomorrow)
+                .count(),
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn recovery_keeps_probing_after_one_response_without_referrals() {
+        exercise_incomplete_bootstrap(false).await;
+    }
+
+    #[tokio::test]
+    async fn recovery_tries_hints_after_an_unresponsive_table_at_the_size_threshold() {
+        exercise_incomplete_bootstrap(true).await;
+    }
+
+    async fn exercise_incomplete_bootstrap(full: bool) {
+        use crate::RoutingSnapshotContact;
+        let bind = (crate::test_bind_ip(), 0);
+        let primary = UdpSocket::bind(bind).await.unwrap();
+        let hint = UdpSocket::bind(bind).await.unwrap();
+        let SocketAddr::V4(endpoint) = hint.local_addr().unwrap() else {
+            unreachable!()
+        };
+        let node_id = NodeId::from_bytes([0x11; 16]);
+        let primary_id = NodeId::from_bytes([0x22; 16]);
+        let node = DhtNode::new(DhtConfig {
+            bind_addr: Some(bind.into()),
+            node_id,
+            obfuscation_enabled: false,
+            bootstrap_min_routing_contacts: if full { 1 } else { 10 },
+            ..DhtConfig::default()
+        })
+        .await
+        .unwrap();
+        let mut live = Contact::new(
+            primary_id,
+            bind.0,
+            primary.local_addr().unwrap().port(),
+            4662,
+            9,
+        );
+        live.mark_alive();
+        let now = std::time::SystemTime::now();
+        let old = expired_contact(
+            endpoint,
+            NodeId::from_bytes([0x33; 16]),
+            now - Duration::from_secs(12 * 3600),
+        );
+        let records = [
+            RoutingSnapshotContact::try_from(&live).unwrap(),
+            RoutingSnapshotContact::try_from(&old).unwrap(),
+        ];
+        let outcome = node.restore_routing_snapshot(&records, now).await.unwrap();
+        assert_eq!((outcome.accepted, outcome.expired), (1, 1));
+        node.set_recovery_seeds(node.recovery_seeds_for_reattach(
+            &records,
+            &outcome,
+            now,
+            &Default::default(),
+        ));
+        let receiver = node.start();
+        let reject = async |socket: &UdpSocket| {
+            let (packet, remote) = receive_kad_packet(socket).await;
+            assert!(matches!(packet, KadPacket::BootstrapReq));
+            // A mismatched answer must leave the original live contact intact.
+            let wrong = KadPacket::BootstrapRes(BootstrapRes {
+                sender_id: NodeId::from_bytes([0x44; 16]),
+                sender_tcp_port: 4662,
+                sender_version: 9,
+                contacts: vec![],
+            });
+            socket
+                .send_to(&wrong.encode().unwrap(), remote)
+                .await
+                .unwrap();
+        };
+        if full {
+            let replies = async {
+                reject(&primary).await;
+                reject(&hint).await;
+            };
+            let (result, ()) = tokio::join!(node.bootstrap(), replies);
+            assert!(matches!(result, Err(DhtError::BootstrapFailed)));
+        } else {
+            let respond = answer_bootstrap_and_self_lookup(&primary, primary_id, node_id);
+            let (result, (), ()) = tokio::join!(node.bootstrap(), respond, reject(&hint));
+            result.unwrap();
+        }
+        assert_eq!(node.routing_contacts().await.len(), 1);
+        assert!(!node.is_bootstrapped());
+        assert!(matches!(
+            node.bootstrap().await,
+            Err(DhtError::BootstrapSweepExhausted)
+        ));
+        receiver.abort();
+    }
+
+    #[tokio::test]
+    async fn recovery_retries_only_the_attempt_interrupted_by_a_public_ip_change() {
+        use crate::{RoutingSnapshotContact, bootstrap::RecoverySeeds};
+        let bind = (crate::test_bind_ip(), 0);
+        let peer = UdpSocket::bind(bind).await.unwrap();
+        let SocketAddr::V4(endpoint) = peer.local_addr().unwrap() else {
+            unreachable!()
+        };
+        let node_id = NodeId::from_bytes([0x11; 16]);
+        let peer_id = NodeId::from_bytes([0x22; 16]);
+        let node = DhtNode::new(DhtConfig {
+            bind_addr: Some(bind.into()),
+            node_id,
+            bootstrap_min_routing_contacts: 1,
+            obfuscation_enabled: false,
+            ..DhtConfig::default()
+        })
+        .await
+        .unwrap();
+        let now = std::time::SystemTime::now();
+        let old = expired_contact(endpoint, peer_id, now - Duration::from_secs(12 * 3600));
+        let record = RoutingSnapshotContact::try_from(&old).unwrap();
+        node.set_recovery_seeds(RecoverySeeds::default().extend_from_expired(
+            &[record],
+            node_id,
+            now,
+        ));
+        let receiver = node.start();
+        let delayed = async {
+            let (packet, remote) = receive_kad_packet(&peer).await;
+            assert!(matches!(packet, KadPacket::BootstrapReq));
+            node.set_public_ip_for_udp_keys(Some("198.51.100.10".parse().unwrap()))
+                .await;
+            let stale = KadPacket::BootstrapRes(BootstrapRes {
+                sender_id: peer_id,
+                sender_tcp_port: 4662,
+                sender_version: 9,
+                contacts: vec![],
+            });
+            peer.send_to(&stale.encode().unwrap(), remote)
+                .await
+                .unwrap();
+        };
+        let (result, ()) = tokio::join!(node.bootstrap(), delayed);
+        assert!(matches!(result, Err(DhtError::BootstrapFailed)));
+        assert!(node.routing_contacts().await.is_empty());
+        let reply = answer_bootstrap_and_self_lookup(&peer, peer_id, node_id);
+        let (result, ()) = tokio::join!(node.bootstrap(), reply);
+        result.unwrap();
+        assert!(node.is_bootstrapped());
+        assert!(node.pending_recovery_seeds() == RecoverySeeds::default());
+        assert_eq!(node.routing_contacts().await.len(), 1);
+        receiver.abort();
+    }
+
+    #[tokio::test]
+    async fn recovery_is_one_untrusted_probe_per_sweep_and_obeys_live_filter_and_identity() {
+        use crate::{RoutingSnapshotContact, bootstrap::RecoverySeeds};
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+        let bind = (crate::test_bind_ip(), 0);
+        let responder = UdpSocket::bind(bind).await.unwrap();
+        let remote = responder.local_addr().unwrap();
+        let SocketAddr::V4(endpoint) = remote else {
+            unreachable!()
+        };
+        let node_id = NodeId::from_bytes([0x11; 16]);
+        let peer_id = NodeId::from_bytes([0x22; 16]);
+        let node = DhtNode::new(DhtConfig {
+            bind_addr: Some(bind.into()),
+            node_id,
+            obfuscation_enabled: false,
+            ..DhtConfig::default()
+        })
+        .await
+        .unwrap();
+        let blocked = Arc::new(AtomicBool::new(true));
+        let predicate = Arc::clone(&blocked);
+        assert!(node.set_ip_filter(Arc::new(move |_| predicate.load(Ordering::Acquire))));
+        let now = std::time::SystemTime::now();
+        let mut old = expired_contact(endpoint, peer_id, now - Duration::from_secs(12 * 3600));
+        old.udp_key = emulebb_kad_proto::KadUdpKey::new(101);
+        old.udp_key_ip = Some(bind.0);
+        let record = RoutingSnapshotContact::try_from(&old).unwrap();
+        node.set_recovery_seeds(RecoverySeeds::default().extend_from_expired(
+            &[record],
+            node_id,
+            now,
+        ));
+        let receiver = node.start();
+        assert!(matches!(
+            node.bootstrap().await,
+            Err(DhtError::NoBootstrapNodes)
+        ));
+        let mut buf = [0; 512];
+        assert_eq!(
+            responder.try_recv(&mut buf).unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        blocked.store(false, Ordering::Release);
+        let wrong = async {
+            let (packet, addr) = receive_kad_packet(&responder).await;
+            assert!(matches!(packet, KadPacket::BootstrapReq));
+            assert!(node.known_peer_key(remote).is_none());
+            let other = KadPacket::BootstrapRes(BootstrapRes {
+                sender_id: NodeId::from_bytes([0x33; 16]),
+                sender_tcp_port: 4662,
+                sender_version: 9,
+                contacts: vec![],
+            });
+            responder
+                .send_to(&other.encode().unwrap(), addr)
+                .await
+                .unwrap();
+        };
+        let (first, ()) = tokio::join!(node.bootstrap(), wrong);
+        assert!(matches!(first, Err(DhtError::BootstrapFailed)));
+        assert!(node.routing_contacts().await.is_empty());
+        assert!(node.known_peer_key(remote).is_none());
+        assert!(matches!(
+            node.bootstrap().await,
+            Err(DhtError::BootstrapSweepExhausted)
+        ));
+        assert_eq!(
+            responder.try_recv(&mut buf).unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        node.set_running(false);
+        node.set_running(true);
+        let reply = answer_bootstrap_and_self_lookup(&responder, peer_id, node_id);
+        let (result, ()) = tokio::join!(node.bootstrap(), reply);
+        result.unwrap();
+        assert_eq!(node.routing_contacts().await.len(), 1);
+        assert!(node.known_peer_key(remote).is_none());
+        receiver.abort();
     }
 
     #[tokio::test]
