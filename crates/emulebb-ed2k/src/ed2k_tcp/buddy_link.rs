@@ -132,6 +132,7 @@ pub async fn run_outbound_buddy_link(
         return Ok(BuddyLinkEnd::Cancelled);
     }
 
+    let _endpoint = transfer_runtime.track_peer_endpoint(buddy_addr);
     let connect = connect_and_hello_buddy(
         binding,
         buddy_addr,

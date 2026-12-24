@@ -442,7 +442,6 @@ pub(crate) fn test_network_config_with_store(
 #[tokio::test]
 async fn kad_callback_req_relays_op_callback_down_held_buddy_socket() {
     use emulebb_ed2k::buddy_socket::BuddySocketRegistry;
-    use tokio::sync::mpsc;
 
     let buddy_id = NodeId::from_bytes([0x77; 16]);
     let file_hash = Ed2kHash::from_bytes([0xC4; 16]);
@@ -455,6 +454,7 @@ async fn kad_callback_req_relays_op_callback_down_held_buddy_socket() {
         .accept_incoming_buddy(
             false,
             IncomingBuddy {
+                binding: (None, 1),
                 client_hash: Ed2kHash::from_bytes([0x11; 16]),
                 buddy_id,
                 tcp_addr: firewalled_addr,
@@ -467,8 +467,26 @@ async fn kad_callback_req_relays_op_callback_down_held_buddy_socket() {
 
     // Simulate the held inbound buddy session: attach a relay writer.
     let registry = BuddySocketRegistry::new();
-    let (tx, mut rx) = mpsc::unbounded_channel();
-    assert!(registry.attach_inbound(buddy_id, tx));
+    let transfers =
+        Ed2kTransferRuntime::load_or_create(&unique_runtime_dir("buddy-relay")).unwrap();
+    let expected = ExpectedInboundBuddy {
+        ip: Ipv4Addr::new(192, 0, 2, 30),
+        user_hash: [0x11; 16],
+        buddy_id,
+    };
+    assert!(
+        registry
+            .reserve_inbound(expected, 4662, &transfers)
+            .unwrap()
+            .commit()
+    );
+    let mut attachment = registry
+        .attach_expected(
+            &transfers.track_peer_endpoint(firewalled_addr),
+            expected.user_hash,
+            tokio::time::Instant::now(),
+        )
+        .unwrap();
 
     // The callback requester (UDP source) wants the firewalled client; its
     // CALLBACK_REQ echoes the buddy check id (== registered buddy_id).
@@ -482,8 +500,9 @@ async fn kad_callback_req_relays_op_callback_down_held_buddy_socket() {
     handle_kad_callback_req(&kad_buddy, &registry, from, &req).await;
 
     // The exact OP_CALLBACK relay frame must be pushed down the held socket.
-    let relayed = rx
-        .try_recv()
+    let relayed = attachment
+        .next_relay()
+        .await
         .expect("relay frame delivered to held buddy socket");
     let expected =
         encode_kad_callback_relay_frame(buddy_id.0, &file_hash, requester_ip, requester_tcp);
@@ -501,6 +520,7 @@ async fn kad_callback_req_without_held_socket_does_not_relay() {
         .accept_incoming_buddy(
             false,
             IncomingBuddy {
+                binding: (None, 1),
                 client_hash: Ed2kHash::from_bytes([0x22; 16]),
                 buddy_id,
                 tcp_addr: firewalled_addr,

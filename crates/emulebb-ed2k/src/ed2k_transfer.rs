@@ -131,7 +131,8 @@ mod model;
 mod outbound_admission;
 mod payload_reconcile;
 mod peer_connections;
-pub(crate) use peer_connections::Ed2kPeerConnectionGuard;
+pub use peer_connections::Ed2kPeerEndpointGuard;
+pub(crate) use peer_connections::{Ed2kPeerConnectionGuard, Ed2kPeerConnectionRegistry};
 mod piece_store;
 mod reask_reciprocity;
 mod reload_index;
@@ -994,6 +995,7 @@ impl Ed2kTransferRuntime {
         // (RUST-PAR-020 U-GAP3, mirroring `client->Ban(...)`, UploadQueue.cpp:1640).
         let ban_store = Arc::new(crate::ban_store::BanStore::new());
         let mut upload_queue_state = Ed2kUploadQueueState::new(upload_queue_config);
+        let peer_connections = upload_queue_state.peer_connections.clone();
         upload_queue_state.hydrate_upload_wait_observations(&metadata, upload::unix_time_s())?;
         let peer_browse = crate::ed2k_tcp::PeerBrowseRegistry::with_store(
             metadata.clone(),
@@ -1068,7 +1070,7 @@ impl Ed2kTransferRuntime {
                 coordinator_config,
             ))),
             inbound_connections: Arc::new(AtomicUsize::new(0)),
-            peer_connections: peer_connections::Ed2kPeerConnectionRegistry::default(),
+            peer_connections,
             next_upload_connection_id: AtomicU64::new(1),
             session_downloaded_bytes: AtomicU64::new(0),
             session_uploaded_bytes: AtomicU64::new(0),

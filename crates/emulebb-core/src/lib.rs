@@ -2058,12 +2058,14 @@ impl EmulebbCore {
                 source,
                 file_hash,
             );
-            if registry_lease.is_some()
-                && state
-                    .active_download_peer_endpoints
-                    .insert(endpoint, token)
-                    .is_none()
-            {
+            if let Some(lease) = registry_lease {
+                // Already checked under this state lock. Keep client ownership
+                // through the transfer to UDP without extending socket lifetime.
+                lease.track_client(
+                    self.ed2k_transfers
+                        .track_download_client(SocketAddr::from(endpoint)),
+                );
+                state.active_download_peer_endpoints.insert(endpoint, token);
                 acquired.push(source.clone());
                 crate::diag_sched::source_engaged(file_hash, source);
                 #[cfg(feature = "packet-diagnostics")]
@@ -6063,6 +6065,12 @@ async fn run_kad_buddy_loop(runtime: KadBuddyRuntime, shutdown: Arc<AtomicBool>)
         let now = OffsetDateTime::now_utc();
         let search_binding = {
             let mut state = runtime.kad_buddy.lock().await;
+            if state.invalidate_incoming_binding(outgoing_buddy_binding(
+                &runtime.dht,
+                &runtime.reachability,
+            )) {
+                runtime.buddy_registry.clear_inbound();
+            }
             // Drop buddies we no longer need (became reachable / firewalled),
             // mirroring the oracle ClientList buddy upkeep.
             if state.release_buddies_if_unneeded(need) {
@@ -6090,16 +6098,16 @@ async fn run_kad_buddy_loop(runtime: KadBuddyRuntime, shutdown: Arc<AtomicBool>)
             // a TCP session (or whose held session ended and never returned), so a
             // later FINDBUDDY_REQ is answerable again. While a buddy session is
             // attached (registry holds an inbound socket) the claim is kept.
-            let buddy_attached = runtime.buddy_registry.has_inbound();
-            if state.reconcile_incoming_buddy(
-                buddy_attached,
-                now,
-                time::SignedDuration::seconds(INCOMING_BUDDY_ATTACH_TIMEOUT_SECS),
-            ) {
+            if runtime.buddy_registry.clear_inbound_if(|attached| {
+                state.reconcile_incoming_buddy(
+                    attached,
+                    now,
+                    time::SignedDuration::seconds(INCOMING_BUDDY_ATTACH_TIMEOUT_SECS),
+                )
+            }) {
                 tracing::debug!(
                     "released a stale incoming Kad buddy claim (no attached buddy session)"
                 );
-                runtime.buddy_registry.clear_inbound();
             }
             let Some(binding) = binding else {
                 continue;
@@ -6117,6 +6125,8 @@ async fn run_kad_buddy_loop(runtime: KadBuddyRuntime, shutdown: Arc<AtomicBool>)
         searches.spawn(async move { run_kad_buddy_search(&search_runtime, search_binding).await });
     }
     let mut state = runtime.kad_buddy.lock().await;
+    state.invalidate_incoming_binding(None);
+    runtime.buddy_registry.clear_inbound();
     state.clear_outgoing_buddy();
     if let Some(cancel) = runtime.buddy_link_cancel.lock().unwrap().take() {
         cancel.cancel();
@@ -6393,6 +6403,30 @@ fn kad_packet_kind(packet: &KadPacket) -> &'static str {
     }
 }
 
+/// Claim the observed IP and advertised TCP port before scheduling either
+/// response. Dropping a link (including on shutdown) releases the claim.
+fn spawn_kad_firewall_answer(
+    runtime: &KadLocalStoreRuntime,
+    links: &mut tokio::task::JoinSet<()>,
+    endpoint: SocketAddr,
+    answer: impl std::future::Future<Output = ()> + Send + 'static,
+) {
+    let Some(reservation) = runtime
+        .transfer_runtime
+        .try_reserve_kad_tcp_helper(endpoint)
+    else {
+        tracing::debug!("declining Kad TCP check for active peer {endpoint}");
+        return;
+    };
+    links.spawn(async move {
+        tokio::select! {
+            biased;
+            () = reservation.cancelled() => {}
+            () = answer => {}
+        }
+    });
+}
+
 #[expect(
     clippy::cognitive_complexity,
     reason = "linear protocol orchestration flow"
@@ -6562,18 +6596,23 @@ async fn handle_kad_local_store_packet(
                 .local_addr()
                 .context("failed to read eD2K listener address while handling Kad FIREWALLED_REQ")?
                 .port();
-            links.spawn(answer_kad_firewalled_request(
-                dht.clone(),
-                emulebb_ed2k::networking::EgressBinding::new(
-                    network.bind_ip,
-                    network.egress_route.clone(),
+            spawn_kad_firewall_answer(
+                runtime,
+                links,
+                SocketAddr::new(from.ip(), req.tcp_port),
+                answer_kad_firewalled_request(
+                    dht.clone(),
+                    emulebb_ed2k::networking::EgressBinding::new(
+                        network.bind_ip,
+                        network.egress_route.clone(),
+                    ),
+                    runtime.reachability.clone(),
+                    Arc::clone(kad_firewall),
+                    our_tcp_port,
+                    reply,
+                    req.tcp_port,
                 ),
-                runtime.reachability.clone(),
-                Arc::clone(kad_firewall),
-                our_tcp_port,
-                reply,
-                req.tcp_port,
-            ));
+            );
         }
         KadPacket::Firewalled2Req(req) => {
             if !receiver_verify_key_valid {
@@ -6582,18 +6621,23 @@ async fn handle_kad_local_store_packet(
                 );
                 return Ok(());
             }
-            links.spawn(answer_modern_kad_firewalled_request(
-                dht.clone(),
-                ed2k_listener.local_addr().context(
-                    "failed to read eD2K listener address while handling Kad FIREWALLED2_REQ",
-                )?,
-                Arc::clone(server_state),
-                Arc::clone(kad_firewall),
-                runtime.reachability.clone(),
-                network.clone(),
-                reply,
-                req,
-            ));
+            spawn_kad_firewall_answer(
+                runtime,
+                links,
+                SocketAddr::new(from.ip(), req.tcp_port),
+                answer_modern_kad_firewalled_request(
+                    dht.clone(),
+                    ed2k_listener.local_addr().context(
+                        "failed to read eD2K listener address while handling Kad FIREWALLED2_REQ",
+                    )?,
+                    Arc::clone(server_state),
+                    Arc::clone(kad_firewall),
+                    runtime.reachability.clone(),
+                    network.clone(),
+                    reply,
+                    req,
+                ),
+            );
         }
         KadPacket::FirewalledRes(res) => {
             // A helper we probed in our TCP firewall recheck reports our
@@ -6925,14 +6969,7 @@ async fn handle_kad_local_store_packet(
         }
         KadPacket::FindBuddyReq(req) => {
             handle_kad_find_buddy_req(
-                dht,
-                ed2k_listener,
-                server_state,
-                kad_firewall,
-                kad_buddy,
-                buddy_registry,
-                &runtime.reachability,
-                network,
+                runtime,
                 reply,
                 req,
                 // LOWID-G11: the oracle appends the connect-options byte only when
@@ -6946,6 +6983,14 @@ async fn handle_kad_local_store_packet(
             handle_kad_find_buddy_res(runtime, from, res, links).await;
         }
         KadPacket::CallbackReq(req) => {
+            {
+                let mut state = kad_buddy.lock().await;
+                if state
+                    .invalidate_incoming_binding(outgoing_buddy_binding(dht, &runtime.reachability))
+                {
+                    buddy_registry.clear_inbound();
+                }
+            }
             handle_kad_callback_req(kad_buddy, buddy_registry, from, &req).await;
         }
         KadPacket::Res(res) => {
@@ -7042,33 +7087,39 @@ fn find_buddy_res_connect_options(
     requester_has_udp_key.then(|| emule_connect_options(obfuscation_enabled))
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "flat protocol or runtime boundary"
-)]
 async fn handle_kad_find_buddy_req(
-    dht: &DhtNode,
-    ed2k_listener: &TcpListener,
-    server_state: &Arc<RwLock<Ed2kServerState>>,
-    kad_firewall: &Arc<Mutex<KadFirewallState>>,
-    kad_buddy: &Arc<Mutex<KadBuddyState>>,
-    buddy_registry: &BuddySocketRegistry,
-    reachability: &ExternalReachability,
-    network: &Ed2kNetworkConfig,
+    runtime: &KadLocalStoreRuntime,
     reply: KadReplyTarget,
     req: FindBuddyReq,
     requester_has_udp_key: bool,
 ) -> Result<()> {
+    let KadLocalStoreRuntime {
+        dht,
+        ed2k_listener,
+        server_state,
+        kad_firewall,
+        kad_buddy,
+        buddy_registry,
+        reachability,
+        network,
+        transfer_runtime,
+        ..
+    } = runtime;
     let from = reply.addr();
+    let IpAddr::V4(buddy_ip) = from.ip() else {
+        return Ok(());
+    };
     // We cannot relay for others while firewalled ourselves (oracle refuses with
     // GetFirewalled() || IsFirewalledUDP(true) || !IsVerified()). IsFirewalledUDP
     // is "verified AND not open"; an unverified UDP status is also a refusal.
     let tcp_firewalled =
         current_kad_tcp_firewalled(ed2k_listener, server_state, kad_firewall).await;
-    let (udp_verified, udp_open) = {
+    let binding = outgoing_buddy_binding(dht, reachability);
+    let verdict = {
         let firewall = kad_firewall.lock().await;
-        (firewall.udp_verified, firewall.udp_open)
+        binding.and_then(|key| firewall.current_udp_verdict(key, OffsetDateTime::now_utc()))
     };
+    let (udp_verified, udp_open) = (verdict.is_some(), verdict == Some(true));
     let self_firewalled = tcp_firewalled || !udp_verified || !udp_open;
     let tcp_port = reachability.advertised_tcp_port(
         ed2k_listener
@@ -7092,10 +7143,8 @@ async fn handle_kad_find_buddy_req(
     //   - Kad-fwcheck collision (ClientList.cpp:902): we are mid TCP firewall
     //     check with this IP; RequestTCP owns the client, so refuse.
     //   - self-endpoint (ClientList.cpp:906): never buddy with ourselves.
-    // The known-client-by-IP guard (ClientList.cpp:900, FindClientByIP) has no
-    // rust equivalent: this client is connection-per-operation and keeps no
-    // global CUpDownClient list to look a peer up in, so that pre-check is not
-    // wired (the fwcheck-collision guard covers the main conflicting relationship).
+    // The peer registry separately checks sockets, callbacks and active
+    // Kad roles at the observed IPv4 plus advertised TCP port.
     {
         let firewall = kad_firewall.lock().await;
         if firewall.is_tcp_firewall_check_ip(from.ip(), OffsetDateTime::now_utc()) {
@@ -7120,17 +7169,16 @@ async fn handle_kad_find_buddy_req(
         return Ok(());
     }
 
-    let buddy = IncomingBuddy {
-        client_hash: req.client_hash,
-        buddy_id: req.buddy_id,
-        tcp_addr: SocketAddr::new(from.ip(), req.tcp_port),
-        udp_addr: from,
-        registered_at: OffsetDateTime::now_utc(),
-    };
-
     {
         let mut state = kad_buddy.lock().await;
-        match state.accept_incoming_buddy(self_firewalled, buddy.clone()) {
+        let current = outgoing_buddy_binding(dht, reachability);
+        if state.invalidate_incoming_binding(current) {
+            buddy_registry.clear_inbound();
+        }
+        if current != binding {
+            return Ok(());
+        }
+        match state.can_accept_incoming_buddy(self_firewalled) {
             Ok(()) => {}
             Err(FindBuddyReqRefusal::SelfFirewalled) => {
                 diag_kad_event::buddy_request(
@@ -7153,6 +7201,26 @@ async fn handle_kad_find_buddy_req(
         }
     }
 
+    let Some(binding) = binding else {
+        return Ok(());
+    };
+    let Some(reservation) = buddy_registry.reserve_inbound(
+        ExpectedInboundBuddy {
+            ip: buddy_ip,
+            user_hash: req.client_hash.0,
+            buddy_id: req.buddy_id,
+        },
+        req.tcp_port,
+        transfer_runtime,
+    ) else {
+        diag_kad_event::buddy_request(
+            diag_kad_event::KadBuddyRequestDecision::ActivePeer,
+            from,
+            diagnostic_state,
+        );
+        return Ok(());
+    };
+
     let response = FindBuddyRes {
         // Echo the requester's buddy-search id so it can verify the response
         // against its own Kad id (it XORs with all-ones).
@@ -7167,15 +7235,12 @@ async fn handle_kad_find_buddy_req(
             network.ed2k.obfuscation_enabled,
         ),
     };
-    // The oracle establishes the buddy relationship only as part of replying;
-    // if the send fails, release the slot we optimistically claimed (and skip
-    // the registry expectation) so the buddy is not held forever (later requests
-    // would hit `AlreadyHaveBuddy` with no callback path to ever satisfy it).
+    // Sending and cancellation require no state lock. The reservation rolls
+    // back its own generation on every failure, including a fast attachment.
     if let Err(error) = dht
         .send_reply(reply, &KadPacket::FindBuddyRes(response))
         .await
     {
-        kad_buddy.lock().await.release_incoming_buddy(&buddy);
         diag_kad_event::buddy_request(
             diag_kad_event::KadBuddyRequestDecision::ResponseSendFailed,
             from,
@@ -7184,16 +7249,26 @@ async fn handle_kad_find_buddy_req(
         return Err(error).with_context(|| format!("failed to send Kad FINDBUDDY_RES to {from}"));
     }
 
-    // Record the firewalled client we expect to connect to us so the listener
-    // session can recognize it and hold the buddy socket open for callback relay
-    // (oracle KS_INCOMING_BUDDY). We are IPv4-only; a non-IPv4 source cannot be
-    // matched on connect, so skip the expectation in that (unreachable) case.
-    if let IpAddr::V4(buddy_ip) = from.ip() {
-        buddy_registry.set_expected_inbound(ExpectedInboundBuddy {
-            ip: buddy_ip,
-            user_hash: req.client_hash.0,
+    {
+        let mut state = kad_buddy.lock().await;
+        if outgoing_buddy_binding(dht, reachability) != Some(binding) {
+            return Ok(());
+        }
+        let buddy = IncomingBuddy {
+            binding,
+            client_hash: req.client_hash,
             buddy_id: req.buddy_id,
-        });
+            tcp_addr: SocketAddr::new(from.ip(), req.tcp_port),
+            udp_addr: from,
+            registered_at: OffsetDateTime::now_utc(),
+        };
+        if state.accept_incoming_buddy(false, buddy.clone()).is_err() {
+            return Ok(());
+        }
+        if !reservation.commit() {
+            state.release_incoming_buddy(&buddy);
+            return Ok(());
+        }
     }
     diag_kad_event::buddy_request(
         diag_kad_event::KadBuddyRequestDecision::Accepted,

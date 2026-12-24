@@ -58,6 +58,7 @@ const KAD_UDP_FIREWALL_CHECK_WARMUP_SECS: u64 = 30;
 /// Options for the requester-side Kad UDP firewall self-check driver.
 pub(crate) struct KadUdpFirewallCheckOptions {
     pub(crate) dht: DhtNode,
+    pub(crate) transfer_runtime: Arc<emulebb_ed2k::ed2k_transfer::Ed2kTransferRuntime>,
     pub(crate) ed2k_listener: Arc<TcpListener>,
     pub(crate) server_state: Arc<RwLock<Ed2kServerState>>,
     pub(crate) kad_firewall: Arc<Mutex<KadFirewallState>>,
@@ -217,6 +218,13 @@ async fn run_kad_udp_firewall_check_round(
             continue;
         }
         let helper_ip = IpAddr::V4(helper.ip);
+        let helper_addr = SocketAddr::new(helper_ip, helper.tcp_port);
+        let Some(endpoint) = options
+            .transfer_runtime
+            .try_reserve_kad_tcp_helper(helper_addr)
+        else {
+            continue;
+        };
         let Some(reservation) = dht.reserve_fresh_udp_probe(helper_ip) else {
             continue;
         };
@@ -248,7 +256,6 @@ async fn run_kad_udp_firewall_check_round(
             external_udp_port,
             sender_udp_key: dht.verify_key_for_ip(helper.ip),
         };
-        let helper_addr = SocketAddr::new(helper_ip, helper.tcp_port);
         let request_send =
             request_udp_firewall_check(emulebb_ed2k::ed2k_tcp::UdpFirewallCheckOptions {
                 dht: Some(dht.clone()),
@@ -273,6 +280,7 @@ async fn run_kad_udp_firewall_check_round(
             biased;
             () = tokio::time::sleep_until(deadline) => break,
             () = wait_for_udp_check_binding_change(&binding_is_current) => break,
+            () = endpoint.cancelled() => Err(anyhow::anyhow!("helper acquired a peer connection")),
             result = request_send => result,
         };
         match result {

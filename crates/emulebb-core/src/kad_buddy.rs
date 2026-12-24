@@ -131,6 +131,8 @@ pub fn find_buddy_res_matches(own_id: NodeId, echoed_buddy_id: NodeId) -> bool {
 /// can be relayed to the right firewalled client.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IncomingBuddy {
+    /// Local address and socket epoch that admitted this relay.
+    pub(crate) binding: OutgoingBuddyBinding,
     /// The firewalled client's contact id (its eD2k user hash, sent as the
     /// `client_hash`/`userID` field of the `FINDBUDDY_REQ`).
     pub client_hash: Ed2kHash,
@@ -344,6 +346,37 @@ impl KadBuddyState {
         stale
     }
 
+    /// Retire a served buddy as soon as the address or UDP socket epoch
+    /// changes, including while the new address is still being installed.
+    pub(crate) fn invalidate_incoming_binding(
+        &mut self,
+        binding: Option<OutgoingBuddyBinding>,
+    ) -> bool {
+        if self
+            .incoming
+            .as_ref()
+            .is_some_and(|buddy| Some(buddy.binding) != binding)
+        {
+            self.incoming = None;
+            self.incoming_attach_watermark = None;
+            return true;
+        }
+        false
+    }
+
+    pub(crate) fn can_accept_incoming_buddy(
+        &self,
+        self_firewalled: bool,
+    ) -> Result<(), FindBuddyReqRefusal> {
+        if self_firewalled {
+            return Err(FindBuddyReqRefusal::SelfFirewalled);
+        }
+        if self.incoming.is_some() {
+            return Err(FindBuddyReqRefusal::AlreadyHaveBuddy);
+        }
+        Ok(())
+    }
+
     /// Decide whether to accept an inbound `FINDBUDDY_REQ` and become this
     /// client's buddy.
     ///
@@ -360,12 +393,7 @@ impl KadBuddyState {
         self_firewalled: bool,
         buddy: IncomingBuddy,
     ) -> Result<(), FindBuddyReqRefusal> {
-        if self_firewalled {
-            return Err(FindBuddyReqRefusal::SelfFirewalled);
-        }
-        if self.incoming.is_some() {
-            return Err(FindBuddyReqRefusal::AlreadyHaveBuddy);
-        }
+        self.can_accept_incoming_buddy(self_firewalled)?;
         // Start the LOWID-G2 liveness watermark at registration; it is refreshed
         // once a buddy TCP session attaches (`reconcile_incoming_buddy`).
         self.incoming_attach_watermark = Some(buddy.registered_at);
@@ -373,16 +401,8 @@ impl KadBuddyState {
         Ok(())
     }
 
-    /// Roll back a just-accepted incoming buddy when the `FINDBUDDY_RES` reply
-    /// could not be sent.
-    ///
-    /// The oracle's `Process_KADEMLIA_FINDBUDDY_REQ` only establishes the buddy
-    /// relationship as part of sending the response; if our `?`-propagated send
-    /// fails we must release the slot we optimistically claimed, otherwise the
-    /// buddy is held forever (later requests hit `AlreadyHaveBuddy`) with no
-    /// registry expectation to ever satisfy the callback. Only releases when the
-    /// stored buddy still matches the one we accepted, so a concurrent reset is
-    /// never clobbered.
+    /// Roll back only our own claim when the reservation was concurrently
+    /// revoked while the reply was in flight.
     pub fn release_incoming_buddy(&mut self, buddy: &IncomingBuddy) {
         if self.incoming.as_ref() == Some(buddy) {
             self.incoming = None;
@@ -664,11 +684,25 @@ mod tests {
 
     fn incoming(buddy_id: NodeId) -> IncomingBuddy {
         IncomingBuddy {
+            binding: (None, 3),
             client_hash: Ed2kHash::from_bytes([0x11; 16]),
             buddy_id,
             tcp_addr: addr(5, 4662),
             udp_addr: addr(5, 4672),
             registered_at: OffsetDateTime::now_utc(),
+        }
+    }
+
+    #[test]
+    fn incoming_buddy_ownership_ends_on_address_change_or_binding_replacement() {
+        for current in [None, Some((None, 4)), Some((Some(Ipv4Addr::LOCALHOST), 3))] {
+            let mut state = KadBuddyState::new();
+            state
+                .accept_incoming_buddy(false, incoming(NodeId::from_bytes([0x62; 16])))
+                .unwrap();
+            assert!(!state.invalidate_incoming_binding(Some((None, 3))));
+            assert!(state.invalidate_incoming_binding(current));
+            assert!(!state.has_incoming_buddy());
         }
     }
 

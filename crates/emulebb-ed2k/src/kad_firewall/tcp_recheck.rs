@@ -84,20 +84,25 @@ impl KadFirewallState {
     /// TCP connect-back to our listener (oracle ListenSocket.cpp ->
     /// `IncFirewalled`). Only counts when the source IP was actually probed.
     /// Returns `true` when the ack was accepted.
-    pub fn record_tcp_open_ack(&mut self, ip: IpAddr, now: OffsetDateTime) -> bool {
+    pub fn record_tcp_open_ack(
+        &mut self,
+        ip: IpAddr,
+        accepted_at: tokio::time::Instant,
+        now: OffsetDateTime,
+    ) -> bool {
         if !self.is_tcp_firewall_check_ip(ip, now) {
             return false;
         }
-        let Some(counted) = self
+        let Some(helper) = self
             .active_tcp_round
             .as_mut()
             .and_then(|round| round.tcp_open_helpers.get_mut(&ip))
         else {
             return false;
         };
-        // WHY: one helper can reconnect repeatedly. Its UDP address report
-        // has a different lifetime and cannot spend this TCP proof slot.
-        if std::mem::replace(counted, true) {
+        // A transfer already connected when we reserved the helper cannot
+        // prove a new TCP path. A stale ACK must not consume the valid slot.
+        if accepted_at < helper.reserved_at || std::mem::replace(&mut helper.counted, true) {
             return false;
         }
         self.tcp_open_acks = self.tcp_open_acks.saturating_add(1);

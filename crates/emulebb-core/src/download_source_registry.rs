@@ -55,11 +55,29 @@ struct SourceAttempt {
     lease_id: DownloadSourceLeaseId,
 }
 
+/// A lease owns the exact live client until release, replacement or reset.
+/// The candidate may live longer but is then only a stored observation.
+#[derive(Debug)]
+pub(crate) struct DownloadSourceLease {
+    id: DownloadSourceLeaseId,
+    file_hash: Ed2kHash,
+    client: Option<emulebb_ed2k::ed2k_transfer::Ed2kPeerEndpointGuard>,
+}
+
+impl DownloadSourceLease {
+    pub(crate) fn track_client(
+        &mut self,
+        client: emulebb_ed2k::ed2k_transfer::Ed2kPeerEndpointGuard,
+    ) {
+        self.client = Some(client);
+    }
+}
+
 /// Peer leases and per-file reask state owned by the download coordinator.
 #[derive(Debug, Default)]
 pub(crate) struct DownloadSourceRegistry {
     peers: HashMap<DownloadPeerKey, Vec<DownloadSourceCandidate>>,
-    leased_peers: HashMap<DownloadPeerKey, (DownloadSourceLeaseId, Ed2kHash)>,
+    leased_peers: HashMap<DownloadPeerKey, DownloadSourceLease>,
     /// One ordinary refresh for a known waiter can pass the discovery cap.
     /// The connection budget, cooldown, dead list and NNP hold still apply.
     ready_reasks: HashMap<(DownloadPeerKey, Ed2kHash), JobToken>,
@@ -116,7 +134,7 @@ impl DownloadSourceRegistry {
                     && !self
                         .leased_peers
                         .get(peer)
-                        .is_some_and(|(_, file)| *file == candidate.file_hash)
+                        .is_some_and(|lease| lease.file_hash == candidate.file_hash)
                 {
                     self.ready_reasks
                         .remove(&(peer.clone(), candidate.file_hash));
@@ -204,7 +222,7 @@ impl DownloadSourceRegistry {
         retry_cooldown: Duration,
         source: &Ed2kFoundSource,
         file_hash: Ed2kHash,
-    ) -> Option<DownloadSourceCandidate> {
+    ) -> Option<&mut DownloadSourceLease> {
         let peer_key = DownloadPeerKey::from_source(source);
         let endpoint = (source.ip, source.tcp_port);
         self.last_attempted_endpoints.retain(|_, last_attempted| {
@@ -232,19 +250,27 @@ impl DownloadSourceRegistry {
             return None;
         }
         let candidates = self.peers.get(&peer_key)?;
-        let candidate = candidates
+        if !candidates
             .iter()
-            .find(|candidate| candidate.file_hash == file_hash)?;
-        if self.leased_peers.contains_key(&peer_key) {
+            .any(|candidate| candidate.file_hash == file_hash)
+            || self.leased_peers.contains_key(&peer_key)
+        {
             return None;
         }
         self.next_lease = self.next_lease.checked_add(1)?;
         let lease_id = DownloadSourceLeaseId(self.next_lease);
         self.ready_reasks.remove(&(peer_key.clone(), file_hash));
-        self.leased_peers.insert(peer_key, (lease_id, file_hash));
+        let lease = self
+            .leased_peers
+            .entry(peer_key)
+            .or_insert(DownloadSourceLease {
+                id: lease_id,
+                file_hash,
+                client: None,
+            });
         self.last_attempted_endpoints
             .insert((endpoint, file_hash), SourceAttempt { at: now, lease_id });
-        Some(candidate.clone())
+        Some(lease)
     }
 
     pub(crate) fn source_lease_id(
@@ -252,10 +278,10 @@ impl DownloadSourceRegistry {
         source: &Ed2kFoundSource,
         file_hash: Ed2kHash,
     ) -> Option<DownloadSourceLeaseId> {
-        let (id, held_file) = *self
+        let lease = self
             .leased_peers
             .get(&DownloadPeerKey::from_source(source))?;
-        (held_file == file_hash).then_some(id)
+        (lease.file_hash == file_hash).then_some(lease.id)
     }
 
     pub(crate) fn owns_reask(
@@ -264,8 +290,8 @@ impl DownloadSourceRegistry {
         id: u64,
         file_hash: Ed2kHash,
     ) -> bool {
-        self.leased_peers.iter().any(|(peer, &(held, file))| {
-            held.0 == id && file == file_hash && (peer.ip, peer.tcp_port) == endpoint
+        self.leased_peers.iter().any(|(peer, lease)| {
+            lease.id.0 == id && lease.file_hash == file_hash && (peer.ip, peer.tcp_port) == endpoint
         })
     }
 
@@ -279,13 +305,14 @@ impl DownloadSourceRegistry {
         retry: Option<Ed2kHash>,
         now: Instant,
     ) -> bool {
-        let Some((peer, &(_, file))) = self
+        let Some((peer, lease)) = self
             .leased_peers
             .iter()
-            .find(|(peer, (held, _))| held.0 == id && (peer.ip, peer.tcp_port) == endpoint)
+            .find(|(peer, lease)| lease.id.0 == id && (peer.ip, peer.tcp_port) == endpoint)
         else {
             return false;
         };
+        let file = lease.file_hash;
         if retry.is_some_and(|hash| hash != file) {
             return false;
         }
@@ -394,7 +421,11 @@ impl DownloadSourceRegistry {
         not_started: bool,
     ) -> bool {
         let peer = DownloadPeerKey::from_source(source);
-        if self.leased_peers.get(&peer) != Some(&(id, file_hash)) {
+        if !self
+            .leased_peers
+            .get(&peer)
+            .is_some_and(|lease| lease.id == id && lease.file_hash == file_hash)
+        {
             return false;
         }
         self.leased_peers.remove(&peer);

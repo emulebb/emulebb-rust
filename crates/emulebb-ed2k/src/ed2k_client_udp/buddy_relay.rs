@@ -340,7 +340,7 @@ mod tests {
         let KadPacket::FindBuddyReq(registration) = KadPacket::decode(&find_buddy).unwrap() else {
             panic!("stock buddy registration must decode");
         };
-        let (tx, mut relay_rx) = mpsc::unbounded_channel();
+        let (tx, mut relay_rx) = mpsc::channel(2);
         assert!(registry.attach_inbound(registration.buddy_id, tx));
 
         let requester: SocketAddr = "198.51.100.7:4672".parse().unwrap();
@@ -397,7 +397,7 @@ mod tests {
     fn relay_drops_non_ipv4_requester() {
         use tokio::sync::mpsc;
         let registry = BuddySocketRegistry::new();
-        let (tx, mut relay_rx) = mpsc::unbounded_channel();
+        let (tx, mut relay_rx) = mpsc::channel(2);
         assert!(registry.attach_inbound(NodeId::from_bytes(KAD_BUDDY_ID), tx));
         let v6: SocketAddr = "[2001:db8::1]:4672".parse().unwrap();
         relay_buddy_reask_callback(&registry, &callback(&[]), v6);

@@ -787,14 +787,14 @@ fn tcp_recheck_settles_open_after_two_open_acks() {
     assert!(state.try_begin_tcp_firewall_probe(helper_b, now));
 
     // First open ack: not enough yet (threshold is 2), verdict still unknown.
-    assert!(state.record_tcp_open_ack(helper_a, now));
+    assert!(state.record_tcp_open_ack(helper_a, tokio::time::Instant::now(), now));
     assert_eq!(state.tcp_firewalled(), None);
-    assert!(!state.record_tcp_open_ack(helper_a, now));
+    assert!(!state.record_tcp_open_ack(helper_a, tokio::time::Instant::now(), now));
     // Second open ack: settles "open" (not firewalled) immediately.
-    assert!(state.record_tcp_open_ack(helper_b, now));
+    assert!(state.record_tcp_open_ack(helper_b, tokio::time::Instant::now(), now));
     assert_eq!(state.tcp_firewalled(), Some(false));
     assert!(!state.tcp_recheck_in_progress());
-    assert!(!state.record_tcp_open_ack(helper_b, now));
+    assert!(!state.record_tcp_open_ack(helper_b, tokio::time::Instant::now(), now));
 }
 
 #[test]
@@ -807,7 +807,7 @@ fn tcp_recheck_keeps_callback_slots_after_the_udp_reports_finish() {
     state.begin_tcp_recheck(now);
     assert!(state.try_begin_tcp_firewall_probe(failed, now));
     state.record_tcp_firewall_probe_failed(failed, "send failed");
-    assert!(!state.record_tcp_open_ack(failed, now));
+    assert!(!state.record_tcp_open_ack(failed, tokio::time::Instant::now(), now));
     let helpers = [20, 21, 22, 23].map(|last| IpAddr::from([203, 0, 113, last]));
     let reported: IpAddr = "198.51.100.44".parse().unwrap();
     for ip in helpers {
@@ -819,15 +819,39 @@ fn tcp_recheck_keeps_callback_slots_after_the_udp_reports_finish() {
     }
     assert!(state.tcp_recheck_in_progress());
     assert_eq!(state.tcp_firewalled(), None);
-    assert!(state.record_tcp_open_ack(helpers[0], now));
-    assert!(state.record_tcp_open_ack(helpers[1], now));
+    assert!(state.record_tcp_open_ack(helpers[0], tokio::time::Instant::now(), now));
+    assert!(state.record_tcp_open_ack(helpers[1], tokio::time::Instant::now(), now));
     assert_eq!(state.tcp_firewalled(), Some(false));
 
     state.begin_tcp_recheck(now);
-    assert!(!state.record_tcp_open_ack(helpers[0], now));
+    assert!(!state.record_tcp_open_ack(helpers[0], tokio::time::Instant::now(), now));
     state.cancel_tcp_recheck();
     state.finish_tcp_recheck(now);
     assert_eq!(state.tcp_firewalled(), Some(false));
+}
+
+#[tokio::test(start_paused = true)]
+async fn previously_accepted_socket_cannot_prove_a_fresh_kad_firewall_check() {
+    use tokio::time::{Duration, Instant, advance};
+
+    let mut state = KadFirewallState::default();
+    let now = datetime!(2026-04-03 10:06:00 UTC);
+    let ip = "203.0.113.21".parse().unwrap();
+    let held = Instant::now();
+    advance(Duration::from_secs(1)).await;
+    state.begin_tcp_recheck(now);
+    assert!(state.try_begin_tcp_firewall_probe(ip, now));
+    let fresh = Instant::now();
+    assert!(!state.record_tcp_open_ack(ip, held, now));
+    assert_eq!(state.tcp_open_acks, 0);
+    assert!(state.record_tcp_open_ack(ip, fresh, now));
+    assert!(!state.record_tcp_open_ack(ip, fresh, now));
+    advance(Duration::from_secs(1)).await;
+    state.cancel_tcp_recheck();
+    state.begin_tcp_recheck(now);
+    assert!(state.try_begin_tcp_firewall_probe(ip, now));
+    assert!(!state.record_tcp_open_ack(ip, fresh, now));
+    assert!(state.record_tcp_open_ack(ip, Instant::now(), now));
 }
 
 #[test]
@@ -837,7 +861,11 @@ fn tcp_open_ack_rejected_from_unprobed_ip() {
     state.begin_tcp_recheck(now);
     // We never probed this IP, so its ack must not count (oracle
     // IsKadFirewallCheckIP guard).
-    assert!(!state.record_tcp_open_ack("203.0.113.99".parse().unwrap(), now));
+    assert!(!state.record_tcp_open_ack(
+        "203.0.113.99".parse().unwrap(),
+        tokio::time::Instant::now(),
+        now
+    ));
     assert_eq!(state.tcp_firewalled(), None);
 }
 
@@ -874,8 +902,8 @@ fn tcp_recheck_reports_last_state_while_in_flight() {
     state.begin_tcp_recheck(t0);
     assert!(state.try_begin_tcp_firewall_probe(helper_a, t0));
     assert!(state.try_begin_tcp_firewall_probe(helper_b, t0));
-    state.record_tcp_open_ack(helper_a, t0);
-    state.record_tcp_open_ack(helper_b, t0);
+    state.record_tcp_open_ack(helper_a, tokio::time::Instant::now(), t0);
+    state.record_tcp_open_ack(helper_b, tokio::time::Instant::now(), t0);
     assert_eq!(state.tcp_firewalled(), Some(false));
 
     // A new recheck snapshots the prior (open) state and reports it while in

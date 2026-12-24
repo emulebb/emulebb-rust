@@ -391,7 +391,7 @@ pub(super) fn start_single_listener_connection(
     let owner = tokio::spawn(async move {
         let (stream, remote_addr) = listener.accept().await.unwrap();
         super::handle_connection(
-            super::Ed2kSessionSource::Inbound(stream),
+            super::Ed2kSessionSource::Inbound(stream, tokio::time::Instant::now()),
             remote_addr,
             super::Ed2kConnectionContext {
                 dht: &dht,

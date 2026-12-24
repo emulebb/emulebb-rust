@@ -194,7 +194,7 @@ macro_rules! handle_connection_test {
             $hello_identity:expr $(, $buddy_registry:expr)? $(,)?
         ) => {
         super::handle_connection(
-            super::Ed2kSessionSource::Inbound($stream),
+            super::Ed2kSessionSource::Inbound($stream, tokio::time::Instant::now()),
             $peer_addr,
             super::Ed2kConnectionContext {
                 cancel: &tokio_util::sync::CancellationToken::new(),

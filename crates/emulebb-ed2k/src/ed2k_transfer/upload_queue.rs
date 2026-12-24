@@ -570,8 +570,11 @@ impl Ed2kWaitingReaskLookup {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 struct Ed2kUploadSessionEntry {
+    // Retain the live client after the waiting socket closes. Dormant
+    // wait-time checkpoints do not create sessions or reserve an endpoint.
+    known_client: super::Ed2kPeerEndpointGuard,
     public_id: uuid::Uuid,
     phase: Ed2kUploadSessionPhase,
     connection_id: u64,
@@ -699,6 +702,7 @@ pub(crate) struct Ed2kUploadFirewallContext {
 
 #[derive(Debug)]
 pub(super) struct Ed2kUploadQueueState {
+    pub(super) peer_connections: super::Ed2kPeerConnectionRegistry,
     config: Ed2kUploadQueueConfig,
     shared_catalog: Option<std::sync::Weak<tokio::sync::RwLock<super::IndexedSharedCatalog>>>,
     sessions: HashMap<Ed2kUploadSessionKey, Ed2kUploadSessionEntry>,
@@ -734,6 +738,7 @@ pub(super) struct Ed2kUploadQueueState {
 impl Ed2kUploadQueueState {
     pub(super) fn new(config: Ed2kUploadQueueConfig) -> Self {
         Self {
+            peer_connections: super::Ed2kPeerConnectionRegistry::default(),
             config,
             shared_catalog: None,
             sessions: HashMap::new(),
@@ -995,6 +1000,7 @@ impl Ed2kUploadQueueState {
                 session.credit_score_permille = credit_score_permille;
                 session.score_modifiers = score_modifiers;
                 session.file_size = file_size;
+                self.refresh_client_endpoint(&mut session, &key);
                 self.sessions.insert(key.clone(), session);
                 self.observe_authenticated_tcp_ask(&key, tcp_ask, now);
                 return self.status_for_key(&key, now);
@@ -1058,6 +1064,9 @@ impl Ed2kUploadQueueState {
         self.sessions.insert(
             key.clone(),
             Ed2kUploadSessionEntry {
+                known_client: self
+                    .peer_connections
+                    .known_client(SocketAddr::new(key.peer.ip, key.peer.tcp_port)),
                 public_id: uuid::Uuid::new_v4(),
                 phase,
                 connection_id,
@@ -1255,6 +1264,7 @@ impl Ed2kUploadQueueState {
                 *pending = new_key.clone();
             }
         }
+        self.refresh_client_endpoint(&mut session, &new_key);
         self.sessions.insert(new_key.clone(), session);
         handle.key = new_key.clone();
         self.observe_authenticated_tcp_ask(&new_key, tcp_ask, now);
@@ -1889,6 +1899,7 @@ impl Ed2kUploadQueueState {
             session.cancel.clone(),
             Arc::clone(&session.activity),
         );
+        self.refresh_client_endpoint(&mut session, &new_key);
         self.sessions.insert(new_key, session);
         self.last_slot_open = Some(now);
         Ed2kUploadCallbackClaim::Granted(Box::new(Ed2kUploadGrantedPromotion {
@@ -1897,6 +1908,17 @@ impl Ed2kUploadQueueState {
             handle,
             expires_at: now,
         }))
+    }
+
+    fn refresh_client_endpoint(
+        &self,
+        session: &mut Ed2kUploadSessionEntry,
+        key: &Ed2kUploadSessionKey,
+    ) {
+        let current = SocketAddr::new(key.peer.ip, key.peer.tcp_port);
+        if session.known_client.endpoint() != current {
+            session.known_client = self.peer_connections.known_client(current);
+        }
     }
 
     pub(super) fn snapshot(&mut self, now: Instant) -> Vec<Ed2kUploadQueueSnapshotEntry> {
@@ -3509,6 +3531,42 @@ mod tests {
             file_hash: "46".repeat(16),
         };
         assert_eq!(queue.rank_for_key(&unknown, now), 0);
+    }
+
+    #[tokio::test]
+    async fn waiting_client_blocks_incoming_buddy_until_purged_but_not_a_fresh_tcp_check() {
+        let transfers = crate::ed2k_transfer::Ed2kTransferRuntime::load_or_create(
+            &crate::paths::unique_test_dir("kad-upload-queue-owner"),
+        )
+        .unwrap();
+        let mut queue = transfers.upload_queue.lock().await;
+        queue.config.base_slots = 1;
+        queue.config.elastic_percent = 0;
+        let now = Instant::now();
+        let file = "45".repeat(16);
+        let mut owner = test_support_peer();
+        owner.user_hash = Some([1; 16]);
+        let mut waiter = owner.clone();
+        waiter.ip = IpAddr::V4(std::net::Ipv4Addr::new(192, 0, 2, 27));
+        waiter.user_hash = Some([2; 16]);
+        let endpoint = SocketAddr::new(waiter.ip, waiter.tcp_port);
+        let handle = Ed2kUploadSessionHandle::new(waiter.clone(), file.clone(), 2);
+        for (id, peer) in [(1, owner), (2, waiter)] {
+            let key = Ed2kUploadSessionKey {
+                peer,
+                file_hash: file.clone(),
+            };
+            queue.begin_session(key, id, now, 1, 1000, 1000, 4096);
+        }
+        queue.release_session(&handle, now);
+        assert!(!queue.sessions[&handle.key].connected);
+        assert!(transfers.try_reserve_inbound_buddy(endpoint).is_none());
+        assert!(transfers.try_reserve_kad_tcp_helper(endpoint).is_some());
+        assert_eq!(
+            queue.purge_waiters_for_unshared_files(&Default::default()),
+            1
+        );
+        assert!(transfers.try_reserve_inbound_buddy(endpoint).is_some());
     }
 
     #[test]

@@ -16,7 +16,7 @@
 //! Ownership split:
 //! - The held socket lives in its task (the listener session for the inbound
 //!   leg, the outbound buddy task for the outbound leg). The registry only holds
-//!   a write channel ([`tokio::sync::mpsc::UnboundedSender`]) plus identity, so
+//!   a bounded write channel ([`tokio::sync::mpsc::Sender`]) plus identity, so
 //!   `handle_kad_callback_req` (in `emulebb-core`) can push a framed
 //!   `OP_CALLBACK` down the held inbound socket without owning it.
 //! - The inbound slot is two-phase: the buddy-management layer first records the
@@ -31,12 +31,17 @@
 //! - `srchybrid/kademlia/net/KademliaUDPListener.cpp`
 //!   `Process_KADEMLIA_CALLBACK_REQ` (`pBuddy->socket->SendPacket`).
 
-use std::net::Ipv4Addr;
+use crate::ed2k_transfer::{Ed2kPeerEndpointGuard, Ed2kTransferRuntime};
+use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 
 use emulebb_kad_proto::NodeId;
 use parking_lot::{Mutex, MutexGuard};
-use tokio::sync::mpsc::UnboundedSender;
+use tokio::sync::mpsc::{Sender, error::TrySendError};
+use tokio_util::sync::{CancellationToken, DropGuard};
+
+// Drop excess relays instead of growing an unbounded queue behind a slow client.
+const MAX_PENDING_RELAYS: usize = 32;
 
 /// Identity of the inbound buddy we expect to connect to us (we are its buddy).
 ///
@@ -57,7 +62,102 @@ pub struct ExpectedInboundBuddy {
 #[derive(Debug)]
 struct InboundBuddySocket {
     buddy_id: NodeId,
-    sender: UnboundedSender<Vec<u8>>,
+    sender: Sender<Vec<u8>>,
+    _revoke: DropGuard,
+    generation: u64,
+}
+
+#[derive(Debug)]
+struct InboundExpectation {
+    identity: ExpectedInboundBuddy,
+    endpoint: Ed2kPeerEndpointGuard,
+    since: tokio::time::Instant,
+    generation: u64,
+}
+
+/// Own the expectation while the positive UDP reply is in flight. An interrupted
+/// send must also retire a TCP attach racing the reply.
+#[must_use]
+pub struct InboundBuddyReservation {
+    registry: BuddySocketRegistry,
+    generation: u64,
+    committed: bool,
+}
+
+impl InboundBuddyReservation {
+    /// Keep the claim only if a network reset has not already revoked it.
+    #[must_use]
+    pub fn commit(mut self) -> bool {
+        self.committed = self
+            .registry
+            .lock()
+            .expected_inbound
+            .as_ref()
+            .is_some_and(|expected| expected.generation == self.generation);
+        self.committed
+    }
+}
+
+impl Drop for InboundBuddyReservation {
+    fn drop(&mut self) {
+        if self.committed {
+            return;
+        }
+        let mut inner = self.registry.lock();
+        if inner
+            .expected_inbound
+            .as_ref()
+            .is_some_and(|expected| expected.generation == self.generation)
+        {
+            inner.clear_inbound();
+        }
+    }
+}
+
+/// The attached listener session owns both the receiver and its exact writer.
+#[derive(Debug)]
+pub struct InboundBuddyAttachment {
+    registry: BuddySocketRegistry,
+    generation: u64,
+    pub buddy_id: NodeId,
+    receiver: tokio::sync::mpsc::Receiver<Vec<u8>>,
+    revoked: CancellationToken,
+}
+
+impl InboundBuddyAttachment {
+    /// Dropping a channel sender alone still delivers buffered frames.
+    /// Retiring a generation must invalidate even queued work.
+    pub async fn next_relay(&mut self) -> Option<Vec<u8>> {
+        tokio::select! {
+            biased;
+            () = self.revoked.cancelled() => None,
+            frame = self.receiver.recv() => frame,
+        }
+    }
+
+    pub(crate) async fn while_current<T>(
+        &self,
+        operation: impl std::future::Future<Output = T>,
+    ) -> Option<T> {
+        tokio::select! {
+            biased;
+            () = self.revoked.cancelled() => None,
+            result = operation => Some(result),
+        }
+    }
+}
+
+impl Drop for InboundBuddyAttachment {
+    fn drop(&mut self) {
+        let mut inner = self.registry.lock();
+        if inner
+            .inbound
+            .as_ref()
+            .is_some_and(|socket| socket.generation == self.generation)
+        {
+            inner.inbound = None;
+        }
+    }
 }
 
 /// The outbound buddy (the buddy we acquired because *we* are firewalled). The
@@ -84,10 +184,23 @@ pub struct OutboundBuddyToken {
 
 #[derive(Debug, Default)]
 struct RegistryInner {
-    expected_inbound: Option<ExpectedInboundBuddy>,
+    expected_inbound: Option<InboundExpectation>,
+    next_inbound_generation: u64,
     inbound: Option<InboundBuddySocket>,
     outbound: Option<OutboundBuddy>,
     next_outbound_generation: u64,
+}
+
+impl RegistryInner {
+    fn clear_inbound(&mut self) {
+        self.expected_inbound = None;
+        self.inbound = None;
+    }
+
+    fn next_generation(&mut self) -> u64 {
+        self.next_inbound_generation = self.next_inbound_generation.wrapping_add(1);
+        self.next_inbound_generation
+    }
 }
 
 /// Shared, cheaply-cloneable handle to the single buddy-socket registry.
@@ -106,61 +219,100 @@ impl BuddySocketRegistry {
         self.inner.lock()
     }
 
-    /// Record the inbound buddy we expect to connect to us after we replied
-    /// `FINDBUDDY_RES` (oracle `IncomingBuddy` -> `KS_INCOMING_BUDDY`). Replaces
-    /// any prior expectation (the oracle serves only one buddy).
-    pub fn set_expected_inbound(&self, expected: ExpectedInboundBuddy) {
-        self.lock().expected_inbound = Some(expected);
-    }
-
-    /// Clear the inbound expectation and drop any attached inbound socket (oracle
-    /// drops the served buddy when it becomes firewalled or loses the relation).
-    pub fn clear_inbound(&self) {
+    /// Claim the exact advertised peer endpoint before replying. The TCP
+    /// listener can safely recognize a fast connection even during the send.
+    pub fn reserve_inbound(
+        &self,
+        identity: ExpectedInboundBuddy,
+        port: u16,
+        transfers: &Ed2kTransferRuntime,
+    ) -> Option<InboundBuddyReservation> {
+        let endpoint =
+            transfers.try_reserve_inbound_buddy(SocketAddr::from((identity.ip, port)))?;
         let mut inner = self.lock();
-        inner.expected_inbound = None;
-        inner.inbound = None;
-    }
-
-    /// Test whether a freshly-connected peer is the inbound buddy we expect, and
-    /// we are not already holding an attached inbound socket. Returns the
-    /// `buddy_id` to attach against on a match (oracle `KS_INCOMING_BUDDY`
-    /// connection completing into `KS_CONNECTED_BUDDY`).
-    #[must_use]
-    pub fn match_connecting_peer(&self, ip: Ipv4Addr, user_hash: [u8; 16]) -> Option<NodeId> {
-        let inner = self.lock();
-        if inner.inbound.is_some() {
+        if inner.expected_inbound.is_some() || inner.inbound.is_some() {
             return None;
         }
-        inner
-            .expected_inbound
-            .filter(|expected| expected.ip == ip && expected.user_hash == user_hash)
-            .map(|expected| expected.buddy_id)
+        let generation = inner.next_generation();
+        inner.expected_inbound = Some(InboundExpectation {
+            identity,
+            endpoint,
+            since: tokio::time::Instant::now(),
+            generation,
+        });
+        Some(InboundBuddyReservation {
+            registry: self.clone(),
+            generation,
+            committed: false,
+        })
     }
 
-    /// Attach the held listener session's writer as the inbound buddy socket.
-    /// Refuses (returns `false`) if a different inbound socket is already held,
-    /// so only one inbound buddy socket exists (oracle single `m_pBuddy`).
-    pub fn attach_inbound(&self, buddy_id: NodeId, sender: UnboundedSender<Vec<u8>>) -> bool {
+    /// Clear the expectation, attached writer and peer endpoint together.
+    pub fn clear_inbound(&self) {
+        self.lock().clear_inbound();
+    }
+
+    /// Synchronize a nonblocking expiry decision with attachment and detach.
+    pub fn clear_inbound_if(&self, expired: impl FnOnce(bool) -> bool) -> bool {
+        let mut inner = self.lock();
+        if !expired(inner.inbound.is_some()) {
+            return false;
+        }
+        inner.clear_inbound();
+        true
+    }
+
+    /// Never promote a pre-existing peer or a different user behind the same
+    /// public IPv4. Match the observed IP and advertised TCP port, never the
+    /// ephemeral port on the inbound connection.
+    pub fn attach_expected(
+        &self,
+        peer: &Ed2kPeerEndpointGuard,
+        user_hash: [u8; 16],
+        accepted_at: tokio::time::Instant,
+    ) -> Option<InboundBuddyAttachment> {
+        let mut inner = self.lock();
+        let expected = inner.expected_inbound.as_ref()?;
+        if inner.inbound.is_some()
+            || !expected.endpoint.permits_buddy_peer(peer)
+            || expected.identity.user_hash != user_hash
+            || accepted_at < expected.since
+        {
+            return None;
+        }
+        let buddy_id = expected.identity.buddy_id;
+        let generation = inner.next_generation();
+        let (sender, receiver) = tokio::sync::mpsc::channel(MAX_PENDING_RELAYS);
+        let revoked = CancellationToken::new();
+        inner.inbound = Some(InboundBuddySocket {
+            buddy_id,
+            sender,
+            generation,
+            _revoke: revoked.clone().drop_guard(),
+        });
+        Some(InboundBuddyAttachment {
+            registry: self.clone(),
+            generation,
+            buddy_id,
+            receiver,
+            revoked,
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn attach_inbound(&self, buddy_id: NodeId, sender: Sender<Vec<u8>>) -> bool {
         let mut inner = self.lock();
         if inner.inbound.is_some() {
             return false;
         }
-        inner.inbound = Some(InboundBuddySocket { buddy_id, sender });
+        let generation = inner.next_generation();
+        inner.inbound = Some(InboundBuddySocket {
+            buddy_id,
+            sender,
+            generation,
+            _revoke: CancellationToken::new().drop_guard(),
+        });
         true
-    }
-
-    /// Detach the inbound buddy socket if it is the one keyed by `buddy_id` (the
-    /// held listener session closed). The expectation is left intact so a
-    /// reconnect can re-attach.
-    pub fn detach_inbound(&self, buddy_id: NodeId) {
-        let mut inner = self.lock();
-        if inner
-            .inbound
-            .as_ref()
-            .is_some_and(|socket| socket.buddy_id == buddy_id)
-        {
-            inner.inbound = None;
-        }
     }
 
     /// Push a framed packet down the held inbound buddy socket, keyed on the
@@ -176,12 +328,13 @@ impl BuddySocketRegistry {
         if socket.buddy_id != buddy_id {
             return false;
         }
-        if socket.sender.send(frame).is_ok() {
-            true
-        } else {
-            // Receiver dropped: the held session is gone. Evict the stale socket.
-            inner.inbound = None;
-            false
+        match socket.sender.try_send(frame) {
+            Ok(()) => true,
+            Err(TrySendError::Full(_)) => false,
+            Err(TrySendError::Closed(_)) => {
+                inner.inbound = None;
+                false
+            }
         }
     }
 
@@ -275,52 +428,145 @@ mod tests {
         }
     }
 
-    #[test]
-    fn match_requires_expected_ip_and_hash() {
-        let registry = BuddySocketRegistry::new();
-        let ip = Ipv4Addr::new(198, 51, 100, 9);
-        registry.set_expected_inbound(expected(ip, 0x11, 0x22));
+    fn transfers() -> Ed2kTransferRuntime {
+        Ed2kTransferRuntime::load_or_create(&crate::paths::unique_test_dir("buddy-registry"))
+            .unwrap()
+    }
 
-        assert_eq!(
-            registry.match_connecting_peer(ip, [0x11; 16]),
-            Some(buddy_id(0x22))
-        );
-        // Wrong IP / wrong hash do not match.
+    #[tokio::test(start_paused = true)]
+    async fn fresh_inbound_requires_source_ip_advertised_port_and_user_hash() {
+        let registry = BuddySocketRegistry::new();
+        let transfers = transfers();
+        let ip = Ipv4Addr::new(198, 51, 100, 9);
+        let remote = SocketAddr::from((ip, 4662));
+        let id = expected(ip, 0x11, 0x22);
+        let old = tokio::time::Instant::now();
+        tokio::time::advance(std::time::Duration::from_secs(1)).await;
+        let reservation = registry.reserve_inbound(id, 4662, &transfers).unwrap();
+        let now = tokio::time::Instant::now();
+        let peer = transfers.track_peer_endpoint(remote);
+        assert!(registry.attach_expected(&peer, id.user_hash, old).is_none());
         assert!(
             registry
-                .match_connecting_peer(Ipv4Addr::new(10, 0, 0, 1), [0x11; 16])
+                .attach_expected(
+                    &transfers.track_peer_endpoint(SocketAddr::from((Ipv4Addr::LOCALHOST, 4662))),
+                    id.user_hash,
+                    now
+                )
                 .is_none()
         );
-        assert!(registry.match_connecting_peer(ip, [0x99; 16]).is_none());
+        assert!(
+            registry
+                .attach_expected(
+                    &transfers.track_peer_endpoint(SocketAddr::from((ip, 4663))),
+                    id.user_hash,
+                    now
+                )
+                .is_none()
+        );
+        assert!(registry.attach_expected(&peer, [0x99; 16], now).is_none());
+        let mut fast = registry.attach_expected(&peer, id.user_hash, now).unwrap();
+        assert!(registry.attach_expected(&peer, id.user_hash, now).is_none());
+        assert!(transfers.try_reserve_kad_tcp_helper(remote).is_none());
+        // A cancelled send rolls back even a fast attachment.
+        drop(reservation);
+        assert!(fast.next_relay().await.is_none());
+        drop(peer);
+        assert!(!registry.has_inbound());
+        assert!(transfers.try_reserve_kad_tcp_helper(remote).is_some());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn late_hello_conflict_prevents_attach_and_revocation_stops_pending_relays() {
+        let registry = BuddySocketRegistry::new();
+        let transfers = transfers();
+        let ip = Ipv4Addr::new(198, 51, 100, 9);
+        let remote = SocketAddr::from((ip, 4662));
+        let id = expected(ip, 0x11, 0x22);
+        let accepted = tokio::time::Instant::now();
+        tokio::time::advance(std::time::Duration::from_secs(1)).await;
+        assert!(
+            registry
+                .reserve_inbound(id, 4662, &transfers)
+                .unwrap()
+                .commit()
+        );
+        let now = tokio::time::Instant::now();
+        let older = transfers.track_peer_endpoint(remote);
+        assert!(
+            registry
+                .attach_expected(&older, id.user_hash, accepted)
+                .is_none()
+        );
+        let fresh = transfers.track_peer_endpoint(remote);
+        assert!(
+            registry
+                .attach_expected(&fresh, id.user_hash, now)
+                .is_none()
+        );
+        drop(older);
+        let mut attached = registry.attach_expected(&fresh, id.user_hash, now).unwrap();
+        for _ in 0..MAX_PENDING_RELAYS {
+            assert!(registry.relay_to_inbound(id.buddy_id, vec![7]));
+        }
+        assert!(!registry.relay_to_inbound(id.buddy_id, vec![8]));
+        assert!(registry.has_inbound());
+        assert_eq!(attached.next_relay().await, Some(vec![7]));
+        assert!(registry.relay_to_inbound(id.buddy_id, vec![9]));
+        let (written, ()) = tokio::join!(biased;
+            attached.while_current(std::future::pending::<()>()),
+            async { registry.clear_inbound(); }
+        );
+        assert!(written.is_none());
+        assert_eq!(attached.next_relay().await, None);
+        assert!(
+            attached
+                .while_current(std::future::ready(()))
+                .await
+                .is_none()
+        );
     }
 
     #[test]
-    fn attach_holds_single_inbound_and_evicts() {
+    fn stale_cleanup_cannot_release_replacement_with_same_endpoint_and_buddy_id() {
         let registry = BuddySocketRegistry::new();
-        let (tx, _rx) = mpsc::unbounded_channel();
-        assert!(registry.attach_inbound(buddy_id(0x22), tx));
-        assert!(registry.has_inbound());
-
-        // A second attach is refused (single inbound socket).
-        let (tx2, _rx2) = mpsc::unbounded_channel();
-        assert!(!registry.attach_inbound(buddy_id(0x33), tx2));
-
-        // Once a socket is attached, a new connecting peer cannot match.
+        let transfers = transfers();
         let ip = Ipv4Addr::new(198, 51, 100, 9);
-        registry.set_expected_inbound(expected(ip, 0x11, 0x22));
-        assert!(registry.match_connecting_peer(ip, [0x11; 16]).is_none());
-
-        // Detach by the wrong id is a no-op; the right id evicts.
-        registry.detach_inbound(buddy_id(0x44));
+        let remote = SocketAddr::from((ip, 4662));
+        let id = expected(ip, 0x11, 0x22);
+        let reserve = || registry.reserve_inbound(id, 4662, &transfers).unwrap();
+        let attach = || {
+            registry
+                .attach_expected(
+                    &transfers.track_peer_endpoint(remote),
+                    id.user_hash,
+                    tokio::time::Instant::now(),
+                )
+                .unwrap()
+        };
+        let stale = reserve();
+        let old = attach();
+        registry.clear_inbound();
+        assert!(reserve().commit());
+        let first = attach();
+        assert!(!stale.commit());
+        drop(old);
         assert!(registry.has_inbound());
-        registry.detach_inbound(buddy_id(0x22));
-        assert!(!registry.has_inbound());
+        assert!(!registry.clear_inbound_if(|attached| !attached));
+        drop(first);
+        let mut second = attach();
+        assert!(registry.relay_to_inbound(id.buddy_id, vec![7]));
+        assert_eq!(second.receiver.try_recv().unwrap(), vec![7]);
+        drop(second);
+        assert!(transfers.try_reserve_kad_tcp_helper(remote).is_none());
+        assert!(registry.clear_inbound_if(|attached| !attached));
+        assert!(transfers.try_reserve_kad_tcp_helper(remote).is_some());
     }
 
     #[test]
     fn relay_delivers_only_to_matching_attached_socket() {
         let registry = BuddySocketRegistry::new();
-        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (tx, mut rx) = mpsc::channel(2);
         assert!(registry.attach_inbound(buddy_id(0x22), tx));
 
         // Wrong buddy_id does not deliver.
@@ -333,7 +579,7 @@ mod tests {
     #[test]
     fn relay_to_closed_receiver_evicts_stale_socket() {
         let registry = BuddySocketRegistry::new();
-        let (tx, rx) = mpsc::unbounded_channel();
+        let (tx, rx) = mpsc::channel(2);
         assert!(registry.attach_inbound(buddy_id(0x22), tx));
         drop(rx);
         assert!(!registry.relay_to_inbound(buddy_id(0x22), vec![1]));
@@ -393,11 +639,24 @@ mod tests {
     fn clear_inbound_drops_expectation_and_socket() {
         let registry = BuddySocketRegistry::new();
         let ip = Ipv4Addr::new(198, 51, 100, 9);
-        registry.set_expected_inbound(expected(ip, 0x11, 0x22));
-        let (tx, _rx) = mpsc::unbounded_channel();
-        assert!(registry.attach_inbound(buddy_id(0x22), tx));
+        let transfers = transfers();
+        let endpoint = SocketAddr::from((ip, 4662));
+        assert!(
+            registry
+                .reserve_inbound(expected(ip, 0x11, 0x22), 4662, &transfers)
+                .unwrap()
+                .commit()
+        );
+        let now = tokio::time::Instant::now();
+        let _attached = registry
+            .attach_expected(&transfers.track_peer_endpoint(endpoint), [0x11; 16], now)
+            .unwrap();
         registry.clear_inbound();
         assert!(!registry.has_inbound());
-        assert!(registry.match_connecting_peer(ip, [0x11; 16]).is_none());
+        assert!(
+            registry
+                .attach_expected(&transfers.track_peer_endpoint(endpoint), [0x11; 16], now)
+                .is_none()
+        );
     }
 }

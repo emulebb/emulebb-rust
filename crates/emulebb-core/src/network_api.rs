@@ -1103,6 +1103,7 @@ impl EmulebbCore {
             ..Self::ed2k_local_hello_identity(&network)
         };
         let (callback_sessions, callback_session_inbox) = ed2k_callback_session_channel();
+        let callback_sessions = callback_sessions.track_endpoints(&self.ed2k_transfers);
         let mut tasks = PendingNetworkTasks(Vec::new());
         {
             let persistence = self
@@ -1437,6 +1438,7 @@ impl EmulebbCore {
                 kad_udp_firewall_check::run_kad_udp_firewall_check_loop(
                     kad_udp_firewall_check::KadUdpFirewallCheckOptions {
                         dht: dht.clone(),
+                        transfer_runtime: Arc::clone(&self.ed2k_transfers),
                         ed2k_listener: Arc::clone(&ed2k_listener),
                         server_state: Arc::clone(&server_state),
                         kad_firewall: Arc::clone(&kad_firewall),

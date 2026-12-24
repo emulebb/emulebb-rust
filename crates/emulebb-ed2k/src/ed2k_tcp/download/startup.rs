@@ -189,6 +189,7 @@ pub async fn download_files_from_peer(
         )
     });
     async {
+        let _endpoint = transfer_runtime.track_peer_endpoint(peer_addr);
         let transport = Ed2kTransport::connect_outgoing(
             "native_download",
             crate::networking::EgressBinding::new(bind_ip, egress_route),

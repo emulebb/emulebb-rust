@@ -15,8 +15,12 @@ use tracing::debug;
 use emulebb_kad_dht::DhtNode;
 
 use crate::{
-    PortTestRegistry, buddy_socket::BuddySocketRegistry, ed2k_server::Ed2kServerState,
-    ed2k_transfer::Ed2kTransferRuntime, ipfilter::IpFilter, kad_firewall::KadFirewallState,
+    PortTestRegistry,
+    buddy_socket::BuddySocketRegistry,
+    ed2k_server::Ed2kServerState,
+    ed2k_transfer::{Ed2kPeerConnectionRegistry, Ed2kPeerEndpointGuard, Ed2kTransferRuntime},
+    ipfilter::IpFilter,
+    kad_firewall::KadFirewallState,
     reachability::ExternalReachability,
 };
 
@@ -78,28 +82,41 @@ impl fmt::Display for Ed2kCallbackDispatchError {
 
 impl std::error::Error for Ed2kCallbackDispatchError {}
 
+type PendingCallback = (Ed2kCallbackSessionRequest, Ed2kPeerEndpointGuard);
+
 /// Cloneable producer for the listener-owned callback-session supervisor.
 #[derive(Debug, Clone)]
 pub struct Ed2kCallbackSessionHandle {
-    sender: mpsc::Sender<Ed2kCallbackSessionRequest>,
+    sender: mpsc::Sender<PendingCallback>,
+    registry: Ed2kPeerConnectionRegistry,
 }
 
 impl Ed2kCallbackSessionHandle {
+    /// Include callbacks queued on this listener in Kad Buddy admission.
+    #[must_use]
+    pub fn track_endpoints(mut self, runtime: &Ed2kTransferRuntime) -> Self {
+        self.registry = runtime.peer_registry();
+        self
+    }
+
     pub fn try_start(
         &self,
         request: Ed2kCallbackSessionRequest,
     ) -> Result<(), Ed2kCallbackDispatchError> {
-        self.sender.try_send(request).map_err(|error| match error {
-            mpsc::error::TrySendError::Full(_) => Ed2kCallbackDispatchError::Full,
-            mpsc::error::TrySendError::Closed(_) => Ed2kCallbackDispatchError::Unavailable,
-        })
+        let queued = self.registry.known_client(request.peer_addr);
+        self.sender
+            .try_send((request, queued))
+            .map_err(|error| match error {
+                mpsc::error::TrySendError::Full(_) => Ed2kCallbackDispatchError::Full,
+                mpsc::error::TrySendError::Closed(_) => Ed2kCallbackDispatchError::Unavailable,
+            })
     }
 }
 
 /// Single consumer half transferred to the ED2K listener runtime.
 #[derive(Debug)]
 pub struct Ed2kCallbackSessionInbox {
-    receiver: mpsc::Receiver<Ed2kCallbackSessionRequest>,
+    receiver: mpsc::Receiver<PendingCallback>,
 }
 
 #[cfg(test)]
@@ -107,7 +124,7 @@ impl Ed2kCallbackSessionInbox {
     pub(in crate::ed2k_tcp) fn try_recv_for_test(
         &mut self,
     ) -> Result<Ed2kCallbackSessionRequest, mpsc::error::TryRecvError> {
-        self.receiver.try_recv()
+        self.receiver.try_recv().map(|(request, _)| request)
     }
 }
 
@@ -122,7 +139,10 @@ fn callback_session_channel_with_capacity(
 ) -> (Ed2kCallbackSessionHandle, Ed2kCallbackSessionInbox) {
     let (sender, receiver) = mpsc::channel(capacity);
     (
-        Ed2kCallbackSessionHandle { sender },
+        Ed2kCallbackSessionHandle {
+            sender,
+            registry: Ed2kPeerConnectionRegistry::default(),
+        },
         Ed2kCallbackSessionInbox { receiver },
     )
 }
@@ -166,9 +186,10 @@ pub(in crate::ed2k_tcp) async fn run_callback_session_supervisor(
                 if inbox_open && sessions.len() < CALLBACK_SESSION_CAPACITY =>
             {
                 match command {
-                    Some(request) => {
+                    Some((request, queued)) => {
                         let session_runtime = runtime.clone();
                         sessions.spawn(async move {
+                            let _pending = queued;
                             serve_callback_session(session_runtime, request).await
                         });
                     }
@@ -211,6 +232,9 @@ async fn serve_callback_session(
         );
         return Ok(());
     }
+    let _endpoint = runtime
+        .transfer_runtime
+        .track_peer_endpoint(request.peer_addr);
     let transport = tokio::select! {
         biased;
         () = runtime.cancel.cancelled() => return Ok(()),
@@ -419,6 +443,27 @@ mod tests {
         );
     }
 
+    #[test]
+    fn bounded_queue_holds_only_accepted_callback_endpoints_until_release() {
+        let (_root, runtime) = transfer_runtime();
+        let (handle, inbox) = callback_session_channel_with_capacity(1);
+        let handle = handle.track_endpoints(&runtime);
+        let first = request().peer_addr;
+        let mut second = request();
+        second.peer_addr.set_port(first.port() + 1);
+        let other = second.peer_addr;
+        handle.try_start(request()).unwrap();
+        assert_eq!(
+            handle.try_start(second),
+            Err(Ed2kCallbackDispatchError::Full)
+        );
+        assert!(runtime.try_reserve_inbound_buddy(first).is_none());
+        assert!(runtime.try_reserve_kad_tcp_helper(first).is_some());
+        assert!(runtime.try_reserve_inbound_buddy(other).is_some());
+        drop(inbox);
+        assert!(runtime.try_reserve_inbound_buddy(first).is_some());
+    }
+
     #[tokio::test]
     async fn revoked_supervisor_closes_connected_callback_and_denies_queued_work() {
         use tokio::io::AsyncReadExt;
@@ -427,6 +472,8 @@ mod tests {
         let (_root, mut runtime) = session_runtime(IpFilter::default()).await;
         runtime.egress_route = crate::networking::EgressRoute::DirectSystemRoute;
         let (handle, inbox) = ed2k_callback_session_channel();
+        let handle = handle.track_endpoints(&runtime.transfer_runtime);
+        let transfers = runtime.transfer_runtime.clone();
         runtime.callback_sessions = handle.clone();
         let cancel = runtime.cancel.clone();
         let task = tokio::spawn(run_callback_session_supervisor(inbox, runtime));
@@ -437,6 +484,9 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
+        let remote = peer.local_addr().unwrap();
+        assert!(transfers.try_reserve_kad_tcp_helper(remote).is_none());
+        assert!(transfers.try_reserve_inbound_buddy(remote).is_none());
 
         cancel.cancel();
         tokio::time::timeout(Duration::from_secs(2), task)
@@ -447,6 +497,8 @@ mod tests {
             handle.try_start(work),
             Err(Ed2kCallbackDispatchError::Unavailable)
         );
+        assert!(transfers.try_reserve_kad_tcp_helper(remote).is_some());
+        assert!(transfers.try_reserve_inbound_buddy(remote).is_some());
 
         let mut buffer = Vec::new();
         let closed = tokio::time::timeout(

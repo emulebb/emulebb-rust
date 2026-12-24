@@ -76,6 +76,7 @@ async fn drive_browse(
 ) -> Result<()> {
     let remote = SocketAddr::V4(options.endpoint);
     let runtime = options.runtime;
+    let _endpoint = runtime.track_peer_endpoint(remote);
     let needs_hello = async {
         let transport = Ed2kTransport::connect_outgoing(
             FLOW,

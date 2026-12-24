@@ -175,6 +175,8 @@ pub async fn run_ed2k_listener(options: Ed2kListenerOptions) {
         };
         match accepted {
             Ok((stream, peer_addr)) => {
+                // Stamp the socket before queuing a handler or awaiting HELLO.
+                let accepted_at = tokio::time::Instant::now();
                 if let std::net::IpAddr::V4(ip) = peer_addr.ip() {
                     if ip_filter.is_filtered(ip) {
                         debug!(
@@ -243,7 +245,7 @@ pub async fn run_ed2k_listener(options: Ed2kListenerOptions) {
                     // inbound slot is released on every exit path (Drop).
                     let _inbound_guard = inbound_guard;
                     if let Err(error) = session::handle_connection(
-                        session::Ed2kSessionSource::Inbound(stream),
+                        session::Ed2kSessionSource::Inbound(stream, accepted_at),
                         peer_addr,
                         session::Ed2kConnectionContext {
                             dht: &dht,

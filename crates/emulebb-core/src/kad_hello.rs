@@ -364,22 +364,11 @@ async fn probe_kad_firewalled_tcp(
     Ok(())
 }
 
-/// LOWID-G6 `RequestTCP` gate (oracle `CClientList::RequestTCP`,
-/// `ClientList.cpp:836-866`), applied before answering a Kad firewalled-check
-/// request (`KADEMLIA_FIREWALLED_RES` + the TCP connect-back probe). The oracle
-/// gates the entire answer (both call sites, `KademliaUDPListener.cpp:1635` and
-/// `:1668`) on `RequestTCP`; when it returns false, no response and no probe are
-/// sent. Refuse when
-///   (a) the requester `(IP, TCP port)` is our own endpoint (self-check,
-///       `ClientList.cpp:840`), or
-///   (b) we are already in a Kad relationship with this IP — a TCP
-///       firewall-check we are running against it (`is_tcp_firewall_check_ip`,
-///       the oracle `KS_QUEUED_FWCHECK` / buddy collision, `ClientList.cpp:848`).
-///
-/// Residual: the existing-outbound-socket refusal (`ClientList.cpp:850-851`,
-/// "already existing socket can give false high ID") has no rust equivalent —
-/// the responder opens a fresh probe socket per request and keeps no global
-/// per-endpoint socket table to consult — so condition (c) is not wired.
+/// Stock RequestTCP (ClientList.cpp:673-700) refuses a self endpoint,
+/// a local TCP recheck collision or a conflicting peer/Kad socket.
+/// The dispatcher's endpoint reservation protects the entire response.
+/// Keep the independent IP-wide firewall guard here, immediately before
+/// replying and connecting back.
 async fn kad_firewalled_request_allowed(
     reachability: &ExternalReachability,
     kad_firewall: &Arc<Mutex<KadFirewallState>>,
@@ -393,7 +382,10 @@ async fn kad_firewalled_request_allowed(
         return false;
     };
     // (a) self-endpoint.
-    if reachability.get() == Some(from_ip) && requester_tcp_port == our_tcp_port {
+    if reachability.get() == Some(from_ip)
+        && (requester_tcp_port == our_tcp_port
+            || requester_tcp_port == reachability.advertised_tcp_port(our_tcp_port))
+    {
         tracing::debug!("ignoring Kad firewalled-check from {from}: self endpoint");
         return false;
     }

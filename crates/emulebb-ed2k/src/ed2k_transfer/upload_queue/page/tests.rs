@@ -217,25 +217,30 @@ fn management_details_match_live_rank_without_copying_bits_or_expiring_state() {
 
 #[test]
 fn management_rank_is_not_limited_by_the_wire_rank_field() {
-    let (mut queue, now) = fixture(None);
-    let (key, session) = queue
-        .sessions
-        .iter()
-        .find(|(_, session)| session.phase == Ed2kUploadSessionPhase::Waiting)
-        .map(|(key, session)| (key.clone(), session.clone()))
-        .unwrap();
-    queue.sessions.clear();
-    queue.waiting_order.clear();
+    let mut queue = Ed2kUploadQueueState::new(Default::default());
+    let now = Instant::now();
+    // Build each entry with its own live endpoint guard. Keep completed rows
+    // aside so that admission does not rescore a growing synthetic queue.
+    let mut sessions = std::mem::take(&mut queue.sessions);
+    let mut waiting_order = Vec::with_capacity(65_536);
     for n in 1..=65_536u32 {
-        let mut key = key.clone();
-        key.peer.ip = IpAddr::V4(std::net::Ipv4Addr::from(n));
-        let mut session = session.clone();
+        let mut peer = test_support_peer();
+        peer.ip = IpAddr::V4(std::net::Ipv4Addr::from(n));
+        let key = Ed2kUploadSessionKey {
+            peer,
+            file_hash: "45".repeat(16),
+        };
+        queue.begin_session(key.clone(), u64::from(n), now, 2, 1000, 1000, 1000);
+        let mut session = queue.sessions.remove(&key).unwrap();
+        queue.waiting_order.clear();
+        session.phase = Ed2kUploadSessionPhase::Waiting;
         session.public_id = uuid::Uuid::from_u128(u128::from(n));
         session.waiting_sequence = u64::from(n);
-        session.requester_part_status = None;
-        queue.waiting_order.push(key.clone());
-        queue.sessions.insert(key, session);
+        waiting_order.push(key.clone());
+        sessions.insert(key, session);
     }
+    queue.sessions = sessions;
+    queue.waiting_order = waiting_order;
     let last = queue
         .client_snapshot(&uuid::Uuid::from_u128(65_536).to_string(), true, now)
         .unwrap()

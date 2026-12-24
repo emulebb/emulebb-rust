@@ -110,10 +110,16 @@ struct RecentExternalOpen {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+struct TcpOpenHelper {
+    reserved_at: Instant,
+    counted: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct TcpFirewallCheckRound {
     active_helpers: HashSet<IpAddr>,
     /// Requested TCP callbacks, including already-consumed acknowledgments.
-    tcp_open_helpers: HashMap<IpAddr, bool>,
+    tcp_open_helpers: HashMap<IpAddr, TcpOpenHelper>,
     completed_checks: usize,
 }
 
@@ -339,7 +345,13 @@ impl KadFirewallState {
         self.tcp_recheck_active = true;
         self.last_tcp_check_started_at = Some(started_at);
         round.active_helpers.insert(helper_ip);
-        round.tcp_open_helpers.insert(helper_ip, false);
+        round.tcp_open_helpers.insert(
+            helper_ip,
+            TcpOpenHelper {
+                reserved_at: Instant::now(),
+                counted: false,
+            },
+        );
         self.add_tcp_firewall_check_ip(helper_ip, started_at);
         true
     }

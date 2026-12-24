@@ -337,6 +337,7 @@ impl UploadPromoteDriver {
             .peer
             .should_crypt
             .then_some(EMULE_CRYPT_SUPPORTS | EMULE_CRYPT_REQUESTS);
+        let _endpoint = self.transfer_runtime.track_peer_endpoint(peer_endpoint);
         let transport = tokio::select! {
             biased;
             () = self.cancel.cancelled() => return Ok(()),

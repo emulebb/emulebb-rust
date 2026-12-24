@@ -12,8 +12,7 @@ use tokio::{
 use tracing::{debug, info};
 
 use emulebb_kad_dht::DhtNode;
-use emulebb_kad_proto::{Ed2kHash, NodeId};
-use tokio::sync::mpsc;
+use emulebb_kad_proto::Ed2kHash;
 
 use crate::{
     buddy_socket::BuddySocketRegistry,
@@ -89,7 +88,7 @@ use upload_queue::{ListenerQueuePoll, ListenerUploadQueue};
 /// already-established outbound transport whose ownership moves into the
 /// ordinary long-lived peer dispatcher.
 pub(in crate::ed2k_tcp) enum Ed2kSessionSource {
-    Inbound(TcpStream),
+    Inbound(TcpStream, tokio::time::Instant),
     /// A callback connect-out requested by an ED2K server, Kad buddy, or direct
     /// UDP callback. The callback only establishes transport direction; after
     /// our outbound HELLO this is an ordinary upload-capable peer session.
@@ -207,7 +206,7 @@ pub(in crate::ed2k_tcp) async fn handle_connection(
     let mut outbound_expected_user_hash = None;
     let (transport, mut pending_promoted_grant, mut session_phase, connection_origin) = match source
     {
-        Ed2kSessionSource::Inbound(stream) => {
+        Ed2kSessionSource::Inbound(stream, accepted_at) => {
             let local_addr = stream.local_addr().with_context(|| {
                 format!("failed to resolve local eD2k listener address for {peer_addr}")
             })?;
@@ -249,7 +248,7 @@ pub(in crate::ed2k_tcp) async fn handle_connection(
                 transport,
                 None,
                 PeerSessionPhase::AwaitingInboundHello,
-                Ed2kPeerConnectionOrigin::InboundAccepted,
+                Ed2kPeerConnectionOrigin::InboundAccepted(accepted_at),
             )
         }
         Ed2kSessionSource::CallbackUpload {
@@ -294,6 +293,9 @@ pub(in crate::ed2k_tcp) async fn handle_connection(
             kad_udp_port,
         )));
     let _peer_connection_guard = transfer_runtime.register_peer_connection(peer_addr.ip());
+    // Track a validated advertised port across re-HELLO and role handoffs.
+    // Only the initial inbound HELLO can attach an expected Buddy.
+    let mut inbound_endpoint = None;
     if let Err(error) = transport.stream.set_nodelay(true) {
         if let Some(grant) = pending_promoted_grant.take() {
             transfer_runtime.release_upload_session(&grant.handle).await;
@@ -438,10 +440,10 @@ pub(in crate::ed2k_tcp) async fn handle_connection(
                     .await?;
                     continue;
                 }
-                relay = hold.relay_rx.recv() => {
+                relay = hold.attachment.next_relay() => {
                     match relay {
                         Some(frame) => {
-                            let written = tokio::time::timeout_at(
+                            let written = hold.attachment.while_current(tokio::time::timeout_at(
                                 deadline,
                                 transport.write_all_diagnostic(
                                     "listener",
@@ -449,8 +451,9 @@ pub(in crate::ed2k_tcp) async fn handle_connection(
                                     "buddy_callback_relay",
                                     &frame,
                                 ),
-                            ).await;
-                            let Ok(written) = written else {
+                            )).await;
+                            // A cancelled partial frame cannot be followed by another packet.
+                            let Some(Ok(written)) = written else {
                                 break Ok(());
                             };
                             written.with_context(|| {
@@ -573,6 +576,13 @@ pub(in crate::ed2k_tcp) async fn handle_connection(
                 ) {
                     break Ok(());
                 }
+                let advertised = SocketAddr::new(peer_addr.ip(), hello_profile.identity.tcp_port);
+                let fresh_hello = session_phase == PeerSessionPhase::AwaitingInboundHello;
+                if matches!(connection_origin, Ed2kPeerConnectionOrigin::InboundAccepted(_)) {
+                    rebind_inbound_endpoint(
+                        transfer_runtime, advertised, &mut inbound_endpoint, &mut buddy_hold,
+                    );
+                }
                 peer_identity = EstablishedPeerIdentity::from_hello(&hello_profile);
                 let peer = transport.browse.negotiate_hello(&hello_profile);
                 peer.bind(transfer_runtime, hello_profile.identity.user_hash, peer_addr, &mut transport.browse.session);
@@ -587,13 +597,13 @@ pub(in crate::ed2k_tcp) async fn handle_connection(
                 // a buddy for, hold the session open and register a relay writer so
                 // handle_kad_callback_req can push OP_CALLBACK down it (oracle
                 // KS_INCOMING_BUDDY connecting -> KS_CONNECTED_BUDDY).
-                if buddy_hold.is_none()
-                    && let IpAddr::V4(peer_ip) = peer_addr.ip()
-                    && let Some(buddy_id) =
-                        buddy_registry.match_connecting_peer(peer_ip, hello_profile.identity.user_hash)
+                if fresh_hello && buddy_hold.is_none()
+                    && let Ed2kPeerConnectionOrigin::InboundAccepted(accepted_at) = connection_origin
+                    && let Some(peer) = inbound_endpoint.as_ref()
+                    && let Some(attachment) = buddy_registry.attach_expected(
+                        peer, hello_profile.identity.user_hash, accepted_at)
                 {
-                    let (relay_tx, relay_rx) = mpsc::unbounded_channel();
-                    if buddy_registry.attach_inbound(buddy_id, relay_tx) {
+                    let buddy_id = attachment.buddy_id;
                         crate::diag_event::kad_buddy_socket_attached(
                             peer_addr,
                             hello_profile.identity.user_hash,
@@ -605,8 +615,7 @@ pub(in crate::ed2k_tcp) async fn handle_connection(
                                      (buddy_id={buddy_id})"
                         );
                         buddy_hold = Some(InboundBuddyHold {
-                            buddy_id,
-                            relay_rx,
+                            attachment,
                             liveness: super::super::buddy_liveness::BuddyLiveness::new(
                                 tokio::time::Instant::now(),
                             ),
@@ -616,7 +625,6 @@ pub(in crate::ed2k_tcp) async fn handle_connection(
                             // immediately. Seed the watermark at hold creation.
                             last_buddy_pingpong_at: Some(std::time::Instant::now()),
                         });
-                    }
                 }
                 response_identity = current_hello_identity().await;
                 for reply in build_hello_responses_with_share_policy(
@@ -845,7 +853,7 @@ pub(in crate::ed2k_tcp) async fn handle_connection(
                 }
                 // Keep only the last successfully negotiated inbound HELLO.
                 // The grant itself carries neither a file nor a user hash.
-                if transport.origin() == Ed2kPeerConnectionOrigin::InboundAccepted {
+                if matches!(transport.origin(), Ed2kPeerConnectionOrigin::InboundAccepted(_)) {
                     grant_hello = Some(hello_profile);
                 }
             }
@@ -900,6 +908,14 @@ pub(in crate::ed2k_tcp) async fn handle_connection(
                     &hello_profile,
                 ) {
                     break Ok(());
+                }
+                if matches!(connection_origin, Ed2kPeerConnectionOrigin::InboundAccepted(_)) {
+                    rebind_inbound_endpoint(
+                        transfer_runtime,
+                        SocketAddr::new(peer_addr.ip(), hello_profile.identity.tcp_port),
+                        &mut inbound_endpoint,
+                        &mut buddy_hold,
+                    );
                 }
                 peer_identity = EstablishedPeerIdentity::from_hello(&hello_profile);
                 let peer = transport.browse.negotiate_hello(&hello_profile);
@@ -1664,13 +1680,30 @@ pub(in crate::ed2k_tcp) async fn handle_connection(
         transfer_runtime.release_upload_session(&grant.handle).await;
     }
     upload_queue.release(transfer_runtime).await;
-    // Release the inbound buddy slot when the held session ends so the
-    // buddy-management loop can re-establish on a reconnect (oracle buddy-loss).
-    if let Some(hold) = buddy_hold {
-        buddy_registry.detach_inbound(hold.buddy_id);
-        debug!("released inbound Kad buddy session for {peer_addr}");
-    }
+    // The attachment detaches only its own generation on every exit,
+    // including task cancellation.
+    drop(buddy_hold);
     result
+}
+
+fn rebind_inbound_endpoint(
+    transfers: &Ed2kTransferRuntime,
+    advertised: SocketAddr,
+    held: &mut Option<crate::ed2k_transfer::Ed2kPeerEndpointGuard>,
+    buddy: &mut Option<InboundBuddyHold>,
+) {
+    if held
+        .as_ref()
+        .is_some_and(|owner| owner.endpoint() == advertised)
+    {
+        return;
+    }
+    // A relay is valid only on its original identity. Publish the next
+    // endpoint before dropping the previous guard to avoid an ownership gap.
+    *buddy = None;
+    if advertised.port() != 0 {
+        *held = Some(transfers.track_peer_endpoint(advertised));
+    }
 }
 
 fn outbound_hello_identity_matches(
@@ -1757,8 +1790,7 @@ const BUDDY_PINGPONG_MIN_INTERVAL: std::time::Duration = std::time::Duration::fr
 
 /// Inbound Kad buddy hold state owned by a held listener session.
 struct InboundBuddyHold {
-    buddy_id: NodeId,
-    relay_rx: mpsc::UnboundedReceiver<Vec<u8>>,
+    attachment: crate::buddy_socket::InboundBuddyAttachment,
     liveness: super::super::buddy_liveness::BuddyLiveness,
     /// When we last answered/observed a buddy ping/pong, gating the next allowed
     /// reply (oracle `SetLastBuddyPingPongTime` / `AllowIncomingBuddyPingPong`).
@@ -2035,7 +2067,7 @@ mod tests {
         sync::Arc,
         time::{Duration, Instant},
     };
-    use tokio::sync::{Mutex, RwLock, mpsc};
+    use tokio::sync::{Mutex, RwLock};
 
     #[test]
     fn upload_identity_uses_udp_version_advertised_by_mule_hello() {
@@ -2142,10 +2174,31 @@ mod tests {
     #[test]
     fn held_buddy_uses_receive_lease_instead_of_upload_queue_timeout() {
         let now = tokio::time::Instant::now();
-        let (_relay_tx, relay_rx) = mpsc::unbounded_channel();
-        let mut hold = InboundBuddyHold {
+        let registry = crate::buddy_socket::BuddySocketRegistry::new();
+        let transfers = crate::ed2k_transfer::Ed2kTransferRuntime::load_or_create(
+            &crate::paths::unique_test_dir("held-buddy"),
+        )
+        .unwrap();
+        let id = crate::buddy_socket::ExpectedInboundBuddy {
+            ip: Ipv4Addr::LOCALHOST,
+            user_hash: [0x15; 16],
             buddy_id: NodeId::from_bytes([0x51; 16]),
-            relay_rx,
+        };
+        assert!(
+            registry
+                .reserve_inbound(id, 4662, &transfers)
+                .unwrap()
+                .commit()
+        );
+        let attachment = registry
+            .attach_expected(
+                &transfers.track_peer_endpoint(SocketAddr::from((id.ip, 4662))),
+                id.user_hash,
+                tokio::time::Instant::now(),
+            )
+            .unwrap();
+        let mut hold = InboundBuddyHold {
+            attachment,
             liveness: BuddyLiveness::new(now),
             last_buddy_pingpong_at: None,
         };

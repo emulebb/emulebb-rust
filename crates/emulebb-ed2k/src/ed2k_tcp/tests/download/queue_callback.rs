@@ -71,7 +71,7 @@ async fn callback_session_with_completed_hello_starts_upload_flow() {
             Ed2kTransportMode::Plaintext,
         ),
         remote_addr,
-        Ed2kPeerConnectionOrigin::InboundAccepted,
+        Ed2kPeerConnectionOrigin::InboundAccepted(tokio::time::Instant::now()),
     );
     let secure_ident = Arc::new(
         Ed2kSecureIdent::from_private_key(generate_stock_ed2k_ident_keypair().unwrap()).unwrap(),

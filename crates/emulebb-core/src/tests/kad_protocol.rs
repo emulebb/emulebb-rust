@@ -352,9 +352,37 @@ async fn kad_bootstrap_hello_and_buddy_advertise_reachable_ports() {
         .await
         .unwrap()
         .unwrap();
+    let remote = SocketAddr::new(peer.local_addr().unwrap().ip(), mapped_addr.port());
+    let holder = runtime.transfer_runtime.track_peer_endpoint(remote);
+    handle_kad_local_store_packet(&runtime, received.clone(), &mut JoinSet::new())
+        .await
+        .unwrap();
+    assert!(!runtime.kad_buddy.lock().await.has_incoming_buddy());
+    assert!(
+        tokio::time::timeout(Duration::from_millis(80), peer.recv_from(&mut [0; 1024]))
+            .await
+            .is_err()
+    );
+    drop(holder);
+    runtime
+        .reachability_writer
+        .set_fallback_public_ip(replacement_ip);
+    handle_kad_local_store_packet(&runtime, received.clone(), &mut JoinSet::new())
+        .await
+        .unwrap();
+    assert!(!runtime.kad_buddy.lock().await.has_incoming_buddy());
+    runtime
+        .reachability_writer
+        .set_fallback_public_ip(public_ip);
     handle_kad_local_store_packet(&runtime, received, &mut JoinSet::new())
         .await
         .unwrap();
+    assert!(
+        runtime
+            .transfer_runtime
+            .try_reserve_kad_tcp_helper(remote)
+            .is_none()
+    );
     let KadPacket::FindBuddyRes(buddy) = receive_kad_response(&peer, dht_addr).await else {
         panic!("expected FINDBUDDY response");
     };
@@ -381,16 +409,52 @@ async fn check_firewall_responder_retirement(
         user_hash: Ed2kHash::from_bytes([0x55; 16]),
         connect_options: 0,
     });
-    for index in 0..KAD_FIREWALL_RESPONDER_LIMIT + 2 {
-        let packet = if index % 2 == 0 { request } else { &modern };
+    let owned = SocketAddr::new(request.from.ip(), 4662);
+    let active = runtime.transfer_runtime.track_peer_endpoint(owned);
+    let mut legacy = request.clone();
+    legacy.packet = KadPacket::FirewalledReq(emulebb_kad_proto::FirewalledReq { tcp_port: 4662 });
+    for packet in [&legacy, &modern] {
         handle_kad_local_store_packet(runtime, packet.clone(), &mut links)
+            .await
+            .unwrap();
+        assert!(
+            links.is_empty(),
+            "an existing socket must suppress both replies and probes"
+        );
+    }
+    drop(active);
+    for index in 0..KAD_FIREWALL_RESPONDER_LIMIT + 2 {
+        let mut packet = if index % 2 == 0 {
+            legacy.clone()
+        } else {
+            modern.clone()
+        };
+        let port = 4662 + u16::try_from(index).unwrap();
+        match &mut packet.packet {
+            KadPacket::FirewalledReq(req) => req.tcp_port = port,
+            KadPacket::Firewalled2Req(req) => req.tcp_port = port,
+            _ => unreachable!(),
+        }
+        handle_kad_local_store_packet(runtime, packet, &mut links)
             .await
             .unwrap();
         assert_eq!(links.len(), (index + 1).min(KAD_FIREWALL_RESPONDER_LIMIT));
     }
+    assert!(
+        runtime
+            .transfer_runtime
+            .try_reserve_inbound_buddy(owned)
+            .is_none()
+    );
     tokio::task::yield_now().await;
     links.shutdown().await;
     assert_eq!(Arc::strong_count(&runtime.kad_firewall), owners);
+    assert!(
+        runtime
+            .transfer_runtime
+            .try_reserve_inbound_buddy(owned)
+            .is_some()
+    );
 }
 
 #[tokio::test]
@@ -534,7 +598,11 @@ async fn legacy_kad_helper_dials_tcp_but_its_udp_ack_cannot_consume_modern_proof
     assert_eq!(firewall.tcp_firewalled(), None);
     assert!(reported_at.is_some());
     assert_eq!(firewall.last_tcp_check_completed_at, reported_at);
-    assert!(firewall.record_tcp_open_ack(helper.ip(), time::OffsetDateTime::now_utc()));
+    assert!(firewall.record_tcp_open_ack(
+        helper.ip(),
+        tokio::time::Instant::now(),
+        time::OffsetDateTime::now_utc()
+    ));
     dht_task.abort();
     legacy_task.abort();
 }

@@ -73,6 +73,7 @@ pub struct Ed2kPreparedPeer {
     preparation: Option<tokio::sync::OwnedSemaphorePermit>,
     _connection: Ed2kSourceConnectionPermit,
     _peer_connection: Ed2kPeerConnectionGuard,
+    _endpoint: crate::ed2k_transfer::Ed2kPeerEndpointGuard,
 }
 
 impl std::fmt::Debug for Ed2kPreparedPeer {
@@ -319,6 +320,7 @@ async fn run_probe(
             .is_banned(Some(options.peer.ip), options.peer.user_hash.as_ref()),
         "banned probe source"
     );
+    let endpoint = runtime.track_peer_endpoint(peer_addr);
     let transport = Ed2kTransport::connect_outgoing(
         "source_probe",
         crate::networking::EgressBinding::new(options.bind_ip, options.egress_route.clone()),
@@ -397,6 +399,7 @@ async fn run_probe(
                 preparation: Some(preparation),
                 _connection: connection,
                 _peer_connection: _peer,
+                _endpoint: endpoint,
             }))
         }
     })

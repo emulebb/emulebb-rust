@@ -17,13 +17,21 @@ async fn held_inbound_buddy_expires_unless_received_activity_is_valid() {
     .await;
     let peer = peer_hello_identity();
     let ip = test_bind_ip();
-    runtime
-        .buddy_registry
-        .set_expected_inbound(ExpectedInboundBuddy {
-            ip,
-            user_hash: peer.user_hash,
-            buddy_id: NodeId::from_bytes([0x25; 16]),
-        });
+    assert!(
+        runtime
+            .buddy_registry
+            .reserve_inbound(
+                ExpectedInboundBuddy {
+                    ip,
+                    user_hash: peer.user_hash,
+                    buddy_id: NodeId::from_bytes([0x25; 16]),
+                },
+                peer.tcp_port,
+                &runtime.transfer_runtime
+            )
+            .unwrap()
+            .commit()
+    );
     let task = runtime.spawn_listener_connections(2);
     let mut stream = connect_peer_and_exchange_hello(runtime.peer_addr, peer.clone()).await;
     assert!(runtime.buddy_registry.has_inbound());
@@ -80,6 +88,62 @@ async fn held_inbound_buddy_expires_unless_received_activity_is_valid() {
     successor.read_to_end(&mut Vec::new()).await.unwrap();
     task.await.unwrap();
     assert!(!runtime.buddy_registry.has_inbound());
+}
+
+#[tokio::test]
+async fn inbound_rehello_moves_the_busy_port_without_promoting_the_socket() {
+    let mut runtime = ListenerTestRuntime::new(
+        "inbound-hello-port-change",
+        listener_hello_identity(),
+        [0x4a; 16],
+        0x1122_3344,
+    )
+    .await;
+    let mut peer = peer_hello_identity();
+    peer.tcp_port = 4662;
+    let old = SocketAddr::from((test_bind_ip(), 4662));
+    let next = SocketAddr::from((test_bind_ip(), 4663));
+    let task = runtime.spawn_listener_connections(1);
+    let mut stream = connect_peer_and_exchange_hello(runtime.peer_addr, peer.clone()).await;
+    assert!(
+        runtime
+            .transfer_runtime
+            .try_reserve_kad_tcp_helper(old)
+            .is_none()
+    );
+    assert!(
+        runtime
+            .transfer_runtime
+            .try_reserve_kad_tcp_helper(next)
+            .is_some()
+    );
+    peer.tcp_port = 4663;
+    stream
+        .write_all(&encode_hello_request(&peer))
+        .await
+        .unwrap();
+    let _ = read_until_opcode(&mut stream, OP_EDONKEYPROT, OP_HELLOANSWER).await;
+    assert!(
+        runtime
+            .transfer_runtime
+            .try_reserve_kad_tcp_helper(old)
+            .is_some()
+    );
+    assert!(
+        runtime
+            .transfer_runtime
+            .try_reserve_kad_tcp_helper(next)
+            .is_none()
+    );
+    stream.shutdown().await.unwrap();
+    stream.read_to_end(&mut Vec::new()).await.unwrap();
+    task.await.unwrap();
+    assert!(
+        runtime
+            .transfer_runtime
+            .try_reserve_kad_tcp_helper(next)
+            .is_some()
+    );
 }
 
 async fn browse_publisher(root: &std::path::Path, file_count: usize) -> Arc<Ed2kTransferRuntime> {
@@ -1580,6 +1644,16 @@ async fn listener_skips_duplicate_range_within_single_upload_request() {
         connect_peer_and_exchange_hello(runtime.peer_addr, peer_hello_identity()).await;
     request_upload_file(&mut stream, &file.file_hash).await;
     wait_for_upload_accept(&mut stream).await;
+    let advertised = SocketAddr::new(
+        stream.local_addr().unwrap().ip(),
+        peer_hello_identity().tcp_port,
+    );
+    let transfers = &runtime.transfer_runtime;
+    assert!(transfers.try_reserve_kad_tcp_helper(advertised).is_none());
+    assert!(transfers.try_reserve_inbound_buddy(advertised).is_none());
+    let other = SocketAddr::new(advertised.ip(), advertised.port().wrapping_add(1));
+    assert!(transfers.try_reserve_kad_tcp_helper(other).is_some());
+    assert!(transfers.try_reserve_inbound_buddy(other).is_some());
 
     request_upload_parts(
         &mut stream,
@@ -1599,6 +1673,9 @@ async fn listener_skips_duplicate_range_within_single_upload_request() {
 
     drop(stream);
     server.await.unwrap();
+    // The saved credit / upload history does not own a live endpoint.
+    assert!(transfers.try_reserve_kad_tcp_helper(advertised).is_some());
+    assert!(transfers.try_reserve_inbound_buddy(advertised).is_some());
 }
 
 #[tokio::test]

@@ -1234,6 +1234,31 @@ impl Drop for Ed2kCallbackSessionClaim {
 }
 
 impl Ed2kTransferRuntime {
+    /// IncomingBuddy also excludes a known client without a socket. Only
+    /// the source's advertised endpoint identifies it. Servers, UDP ports
+    /// and relay endpoints must never masquerade as the source.
+    pub fn try_reserve_inbound_buddy(
+        &self,
+        endpoint: SocketAddr,
+    ) -> Option<super::Ed2kPeerEndpointGuard> {
+        let IpAddr::V4(ip) = endpoint.ip() else {
+            return None;
+        };
+        if endpoint.port() == 0 {
+            return None;
+        }
+        let mut callbacks = self.callback_tickets.lock().unwrap();
+        callbacks.reap(Instant::now());
+        if callbacks.tickets.iter().any(|ticket| {
+            ticket.peer.source_ip == Some(ip) && ticket.peer.source_tcp_port == endpoint.port()
+        }) {
+            return None;
+        }
+        // Serialize admission with new ticket creation. No peer-registry
+        // operation enters the callback store while holding its lock.
+        self.peer_connections.buddy(endpoint)
+    }
+
     /// Reserve callback work before dispatching the corresponding network request.
     pub async fn reserve_callback_ticket(
         &self,
@@ -1509,6 +1534,31 @@ mod tests {
             peer_ip: Some(Ipv4Addr::new(192, 0, 2, 1)),
             tcp_port: 4662,
         }
+    }
+
+    #[tokio::test]
+    async fn callback_blocks_incoming_buddy_only_at_known_source_tcp_endpoint() {
+        let runtime =
+            Ed2kTransferRuntime::load_or_create(&unique_test_dir("buddy-callback")).unwrap();
+        let udp = "192.0.2.1:4672".parse().unwrap();
+        let tcp = "192.0.2.1:4662".parse().unwrap();
+        let server = "192.0.2.10:4661".parse().unwrap();
+        let permit = dispatch_permit(
+            runtime
+                .reserve_callback_ticket(direct_request(&runtime.metadata, udp, [0x48; 16], 1))
+                .await
+                .unwrap(),
+        );
+        runtime
+            .reserve_callback_ticket(server_request(&runtime.metadata, server, 19, 2))
+            .await
+            .unwrap();
+        assert!(runtime.try_reserve_inbound_buddy(udp).is_some());
+        assert!(runtime.try_reserve_inbound_buddy(server).is_some());
+        assert!(runtime.try_reserve_inbound_buddy(tcp).is_none());
+        assert!(runtime.try_reserve_kad_tcp_helper(tcp).is_some());
+        assert!(runtime.cancel_callback_ticket(permit).await);
+        assert!(runtime.try_reserve_inbound_buddy(tcp).is_some());
     }
 
     #[tokio::test]

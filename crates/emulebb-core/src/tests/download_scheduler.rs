@@ -925,9 +925,17 @@ async fn disconnect_releases_detached_reask_source_leases_and_re_engages() {
         assert_eq!(state.download_source_registry.leased_peer_count(), 1);
     }
 
+    let tcp = SocketAddr::from((source.ip, source.tcp_port));
+    assert!(core.ed2k_transfers.try_reserve_inbound_buddy(tcp).is_none());
+    assert!(
+        core.ed2k_transfers
+            .try_reserve_kad_tcp_helper(tcp)
+            .is_some()
+    );
     // The reask loop breaks on shutdown without emitting SourceReleased; the
     // lease would leak. disconnect_ed2k must release it.
     core.disconnect_ed2k().await.unwrap();
+    assert!(core.ed2k_transfers.try_reserve_inbound_buddy(tcp).is_some());
     {
         let state = core.state.lock().await;
         assert!(
