@@ -333,21 +333,27 @@ async fn local_firewall_gate_blocks_buddy_reask_until_reachability_opens() {
     assert!(pending.send.is_empty());
 }
 
-#[tokio::test]
-async fn replaced_buddy_answer_command_sends_no_udp_response() {
+async fn reask_test_node() -> DhtNode {
     use emulebb_kad_dht::DhtConfig;
     use emulebb_kad_proto::NodeId;
-    use tokio::net::UdpSocket;
 
     let bind_ip = crate::test_bind_ip();
-    let dht = DhtNode::new(DhtConfig {
+    DhtNode::new(DhtConfig {
         bind_addr: Some(SocketAddr::from((bind_ip, 0))),
         node_id: NodeId::from_bytes([0x21; 16]),
         udp_key: 0x1122_3344,
         ..DhtConfig::default()
     })
     .await
-    .unwrap();
+    .unwrap()
+}
+
+#[tokio::test]
+async fn replaced_buddy_answer_command_sends_no_udp_response() {
+    use tokio::net::UdpSocket;
+
+    let bind_ip = crate::test_bind_ip();
+    let dht = reask_test_node().await;
     let receiver = UdpSocket::bind((bind_ip, 0)).await.unwrap();
     let destination = receiver.local_addr().unwrap();
     let temp_dir = tempfile::tempdir().unwrap();
@@ -573,40 +579,37 @@ fn remove_command_for_unknown_endpoint_releases_no_lease() {
 }
 
 #[test]
-fn reengage_returns_the_lease_and_retry_in_one_event() {
+fn near_front_buddy_rank_wakes_the_job_without_releasing_a_direct_lease() {
     let file_hash = Ed2kHash::from_bytes([0x33; 16]);
     let lease_endpoint = (Ipv4Addr::new(198, 51, 100, 9), 4662);
     let (_job_store, job_token) = admitted_job(file_hash);
     let events = routed_reply_events(
         job_token,
-        ReaskAction::UpdatedRank(REENGAGE_RANK_THRESHOLD),
+        ReaskAction::UpdatedRank(UNLEASED_REENGAGE_RANK),
         file_hash,
         lease_endpoint,
-        Some(71),
+        None,
         None,
     );
     assert!(matches!(events.as_slice(), [ReaskEvent::SourceReleased {
-        job_token: token, endpoint, lease_id: Some(71), retry_tcp: Some(ready),
+        job_token: token, endpoint, lease_id: None, retry_tcp: Some(ready),
                     preferred_swap: None,
     }] if *token == job_token && *endpoint == lease_endpoint && *ready == file_hash));
 }
 
 #[test]
-fn deep_rank_keeps_source_and_releases_no_lease() {
+fn deep_buddy_rank_keeps_its_reask() {
     let file_hash = Ed2kHash::from_bytes([0x44; 16]);
     let (_job_store, job_token) = admitted_job(file_hash);
     let events = routed_reply_events(
         job_token,
-        ReaskAction::UpdatedRank(REENGAGE_RANK_THRESHOLD + 1),
+        ReaskAction::UpdatedRank(UNLEASED_REENGAGE_RANK + 1),
         file_hash,
         (Ipv4Addr::new(198, 51, 100, 10), 4662),
-        Some(71),
+        None,
         None,
     );
-    assert!(
-        events.is_empty(),
-        "deep rank must keep reasking, lease held"
-    );
+    assert!(events.is_empty(), "deep rank must keep reasking");
 }
 
 #[test]
@@ -943,6 +946,62 @@ async fn four_udp_losses_survive_tcp_handoffs_then_a_quiet_route_recovers() {
             .udp_failed,
         0
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn queued_grant_ranks_renew_the_direct_deadline_then_retry_once_without_a_grant() {
+    use crate::ed2k_client_udp::FILE_REASK_TIME;
+    let dht = reask_test_node().await;
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = Ed2kTransferRuntime::load_or_create(dir.path()).unwrap();
+    let hash = Ed2kHash::from_bytes([0x65; 16]);
+    let (_store, job_token) = admitted_job(hash);
+    let firewall = resolve_tcp_firewall_verdict(false, None, false, None);
+    for rank in [0, 1, 4, 5] {
+        let (mut svc, _reachability) = service();
+        let (events, mut rx) = reask_event_channel();
+        let start = reask_now();
+        let mut waiter = direct_waiter(job_token, hash, start);
+        waiter.user_hash = Some([0x42; 16]);
+        let udp = waiter.endpoint;
+        apply_reask_command(&mut svc, &events, ReaskCommand::Register(waiter));
+        let mut deadline = start + FILE_REASK_TIME;
+        // Two healthy reasks renew the lease even at the front of the queue.
+        for _ in 0..2 {
+            tokio::time::advance(deadline - Duration::from_secs(90) - reask_now()).await;
+            let out = svc.tick(reask_now(), REASK_REPLY_TIMEOUT, reask_info);
+            assert_eq!(out.send.len(), 1);
+            assert!(out.retry_tcp.is_empty());
+            assert!(svc.mark_reask_sent(udp, None, reask_now()));
+            tokio::time::advance(Duration::from_secs(2)).await;
+            let received = reask_now();
+            deliver_rank_ack(&mut svc, &dht, &runtime, &events, [0x10; 16], udp, rank).await;
+            assert!(rx.try_recv().is_err(), "early TCP retry for rank {rank}");
+            let source = svc.source(udp).unwrap();
+            assert_eq!(source.last_rank, Some(rank));
+            assert!(!source.remote_queue_full);
+            assert_eq!(source.tcp_eligible_at, Some(received + FILE_REASK_TIME));
+            tokio::time::advance(deadline - reask_now()).await;
+            drive_reask_tick(&mut svc, &dht, &runtime, &events, firewall).await;
+            assert!(rx.try_recv().is_err());
+            deadline = received + FILE_REASK_TIME;
+        }
+        // A missed grant and no eligible UDP slot still have a TCP deadline.
+        tokio::time::advance(deadline - Duration::from_secs(90) - reask_now()).await;
+        let suppressed = svc.tick_paced(reask_now(), REASK_REPLY_TIMEOUT, |_| None);
+        assert!(suppressed.send.is_empty() && suppressed.retry_tcp.is_empty());
+        tokio::time::advance(deadline - reask_now()).await;
+        drive_reask_tick(&mut svc, &dht, &runtime, &events, firewall).await;
+        assert!(matches!(rx.try_recv(), Ok(ReaskEvent::SourceReleased {
+            job_token: token, endpoint, lease_id: Some(73), retry_tcp: Some(file), preferred_swap: None,
+        }) if token == job_token && endpoint == (udp.0, 4662) && file == hash));
+        drive_reask_tick(&mut svc, &dht, &runtime, &events, firewall).await;
+        assert!(svc.source(udp).is_none() && rx.try_recv().is_err());
+        println!(
+            "rank {rank}: two ACKs, one retry after {:?}, no duplicate",
+            deadline - start
+        );
+    }
 }
 
 #[test]

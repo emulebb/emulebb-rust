@@ -30,10 +30,9 @@ use crate::reachability::ExternalReachability;
 /// What the caller must do after [`ReaskService::handle_inbound`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ReaskInboundOutcome {
-    /// A downloader-side reply was routed into our source state. The action tells
-    /// the caller whether to also reask over TCP / drop the source / re-engage on a
-    /// low rank; `file_hash`/`endpoint` identify the source so the caller can emit a
-    /// loop->core event. No datagram reply is owed.
+    /// The runtime combines the reply with `lease_id` before notifying Core.
+    /// A rank renews a direct waiter's deadline. Only an unleased discovery
+    /// can request an early TCP retry for a low rank. No UDP reply is owed.
     RoutedReply {
         job_token: emulebb_metadata::JobToken,
         file_hash: Ed2kHash,

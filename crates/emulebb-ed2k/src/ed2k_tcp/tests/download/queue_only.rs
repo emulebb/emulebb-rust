@@ -397,8 +397,29 @@ async fn queued_grant_selection_drains_the_received_prefix_after_udp_stops() {
     exercise_queued_grant(GrantEnd::Retire).await;
 }
 
+#[tokio::test]
+async fn queued_grant_after_ack_rank_0() {
+    exercise_queued_grant(GrantEnd::AfterAck(0)).await;
+}
+
+#[tokio::test]
+async fn queued_grant_after_ack_rank_1() {
+    exercise_queued_grant(GrantEnd::AfterAck(1)).await;
+}
+
+#[tokio::test]
+async fn queued_grant_after_ack_rank_4() {
+    exercise_queued_grant(GrantEnd::AfterAck(4)).await;
+}
+
+#[tokio::test]
+async fn queued_grant_after_ack_rank_5() {
+    exercise_queued_grant(GrantEnd::AfterAck(5)).await;
+}
+
 enum GrantEnd {
     Complete,
+    AfterAck(u16),
     Disconnect,
     Retire,
 }
@@ -562,9 +583,10 @@ async fn exercise_queued_grant(end: GrantEnd) {
     assert!(service.mark_reask_sent(udp, None, now));
     let inbound = TcpListener::bind((test_bind_ip(), 0)).await.unwrap();
     let bound = inbound.local_addr().unwrap();
+    let dht = test_dht().await;
     let (owner, stop) = start_single_listener_connection(
         inbound,
-        test_dht().await,
+        dht.clone(),
         Arc::new(RwLock::new(Ed2kServerState::default())),
         Arc::new(Mutex::new(KadFirewallState::default())),
         listener_secure_ident(),
@@ -590,6 +612,29 @@ async fn exercise_queued_grant(end: GrantEnd) {
     .unwrap()
     .unwrap();
     assert!(matches!(claim, ReaskCommand::ClaimGrant(_)));
+    let grant_at = std::time::Instant::now();
+    if let GrantEnd::AfterAck(rank) = end {
+        // The listener already has the grant. Deliver a correlated ACK to
+        // the UDP owner before it processes the listener's claim.
+        crate::ed2k_client_udp::runtime::deliver_rank_ack(
+            &mut service,
+            &dht,
+            &runtime,
+            &events,
+            [0x11; 16],
+            udp,
+            rank,
+        )
+        .await;
+        let early_release = rx.try_recv().ok();
+        assert!(
+            early_release.is_none(),
+            "rank {rank} preempted the waiting grant: {early_release:?}"
+        );
+        let source = service.source(udp).expect("rank ACK retired the grant");
+        assert_eq!(source.last_rank, Some(rank));
+        assert_eq!(source.lease_id, Some(93));
+    }
     apply_reask_command(&mut service, &events, claim);
     assert!(service.source(udp).is_none());
     assert!(rx.try_recv().is_err());
@@ -616,12 +661,18 @@ async fn exercise_queued_grant(end: GrantEnd) {
         }
     }
     assert!(rx.try_recv().is_err());
-    if matches!(end, GrantEnd::Complete) {
+    if matches!(end, GrantEnd::Complete | GrantEnd::AfterAck(_)) {
         let part = encode_sending_part(&file_hash, 0, SIZE, &payload, false).unwrap();
         peer.write_all(&part).await.unwrap();
         peer.shutdown().await.unwrap();
         owner.await.unwrap();
         assert!(runtime.manifest(job.token).await.unwrap().completed);
+        if let GrantEnd::AfterAck(rank) = end {
+            println!(
+                "rank {rank}: {SIZE} verified bytes after the grant in {:?}",
+                grant_at.elapsed()
+            );
+        }
     } else {
         let prefix = &payload[..4096];
         let part = encode_sending_part(&file_hash, 0, prefix.len() as u64, prefix, false).unwrap();

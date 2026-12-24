@@ -462,10 +462,9 @@ const REASK_INBOUND_CHANNEL_BOUND: usize = 256;
 /// Bound on the detach-command channel; a full channel just drops the detach
 /// (the source keeps its TCP behaviour), so a modest bound is safe.
 const REASK_COMMAND_CHANNEL_BOUND: usize = 256;
-/// Reconnect a queued source over TCP when an `OP_REASKACK` rank is at/below this:
-/// a slot is imminent, so claim it now (eMule reconnects near the queue front).
-/// Conservative to avoid premature reconnects on still-deep ranks.
-const REENGAGE_RANK_THRESHOLD: u16 = 4;
+/// Only a discovery without a direct lease needs a scheduler wake at a
+/// near-front rank. A detached TCP source can receive a grant at any rank.
+const UNLEASED_REENGAGE_RANK: u16 = 4;
 
 /// Hex preview of a datagram for reask packet-trace diagnostics (capped so a
 /// stray large datagram cannot blow up the log line).
@@ -676,8 +675,9 @@ fn routed_reply_events(
     source_user_hash: Option<[u8; 16]>,
 ) -> Vec<ReaskEvent> {
     match action {
-        // Slot imminent. Core checks the lease before scheduling a retry.
-        ReaskAction::UpdatedRank(rank) if rank <= REENGAGE_RANK_THRESHOLD => {
+        // WHY: An ACK renews a direct lease. Removing its waiter here would
+        // discard a grant already queued on a returning TCP connection.
+        ReaskAction::UpdatedRank(rank) if lease_id.is_none() && rank <= UNLEASED_REENGAGE_RANK => {
             vec![ReaskEvent::SourceReleased {
                 job_token,
                 endpoint: lease_endpoint,
@@ -916,6 +916,26 @@ async fn handle_inbound_datagram(
                         }
                     }
                 }
+                let reply_events = routed_reply_events(
+                    job_token,
+                    action,
+                    file_hash,
+                    lease_endpoint,
+                    lease_id,
+                    source_user_hash,
+                );
+                let retry = reply_events.iter().any(|event| {
+                    matches!(
+                        event,
+                        ReaskEvent::SourceReleased {
+                            retry_tcp: Some(_),
+                            ..
+                        }
+                    )
+                });
+                if retry {
+                    service.remove_source(endpoint.0, endpoint.1);
+                }
                 #[cfg(feature = "packet-diagnostics")]
                 {
                     let application = ack_part_status.as_ref().map(|part_status| {
@@ -935,27 +955,14 @@ async fn handle_inbound_datagram(
                         remote_queue_full_after,
                         udp_total_after,
                         udp_failed_after,
-                        next_reask_scheduled,
-                        source_retained_after,
+                        next_reask_scheduled: next_reask_scheduled && !retry,
+                        source_retained_after: source_retained_after && !retry,
                     };
                     reply_applied_diagnostic =
                         Some((file_hash, diagnostic_identity, action, state, application));
                 }
-                // A re-engageable rank means we hand the source back to TCP first.
-                if matches!(action, ReaskAction::UpdatedRank(rank) if rank <= REENGAGE_RANK_THRESHOLD)
-                {
-                    service.remove_source(endpoint.0, endpoint.1);
-                }
-                // Emit loop->core events (lease release ordered before any re-engage).
                 let mut delivered = true;
-                for event in routed_reply_events(
-                    job_token,
-                    action,
-                    file_hash,
-                    lease_endpoint,
-                    lease_id,
-                    source_user_hash,
-                ) {
+                for event in reply_events {
                     delivered &= events.send(event).is_ok();
                 }
                 if delivered {
@@ -1483,6 +1490,45 @@ async fn dispatch_scheduled_reask(
             );
         }
     }
+}
+
+/// Exercise the real reply path, including its effects on the lease and
+/// the grant registry, without racing the listener against a live timer.
+#[cfg(test)]
+pub(crate) async fn deliver_rank_ack(
+    service: &mut ReaskService,
+    dht: &DhtNode,
+    runtime: &Ed2kTransferRuntime,
+    events: &ReaskEventSender,
+    our_hash: [u8; 16],
+    endpoint: (Ipv4Addr, u16),
+    rank: u16,
+) {
+    let [lo, hi] = rank.to_le_bytes();
+    let ack = [
+        crate::ed2k_wire::OP_EMULEPROT,
+        super::codec::OP_REASKACK,
+        0,
+        0,
+        lo,
+        hi,
+    ];
+    handle_inbound_datagram(
+        service,
+        dht,
+        runtime,
+        events,
+        &IpFilter::default(),
+        &BuddySocketRegistry::new(),
+        &PortTestRegistry::new(),
+        true,
+        our_hash,
+        4,
+        [192, 0, 2, 50],
+        &ack,
+        SocketAddr::from(endpoint),
+    )
+    .await;
 }
 
 #[cfg(test)]
