@@ -46,6 +46,34 @@ fn file_cache_expires_by_observation_and_journals_in_insertion_order() {
         .collect();
     assert_eq!(expected.len(), 4);
 
+    // A refusal cannot consume positions, journal changes or reschedule expiry.
+    let position = store.next_publish_position;
+    let absent = numbered_node_id(4);
+    assert_eq!(
+        store.record_source_publish(
+            absent,
+            numbered_node_id(4),
+            numbered_ipv4(4),
+            5004,
+            &source_publish_tags(4004),
+            ts(11),
+        ),
+        Refused
+    );
+    assert_eq!(
+        store.record_notes_publish(
+            absent,
+            numbered_node_id(4),
+            numbered_ipv4(4),
+            &[Tag::filesize(900)],
+            ts(11),
+        ),
+        Refused
+    );
+    assert_eq!(store.next_publish_position, position);
+    assert!(store.take_publish_cache_delta().is_none());
+    assert!(!store.take_publish_cache_reconciliation_request());
+
     // Move the middle entry's expiry forward and then back, retaining its position.
     for at in [20, 15] {
         assert_eq!(
@@ -57,7 +85,7 @@ fn file_cache_expires_by_observation_and_journals_in_insertion_order() {
                 &source_publish_tags(4002),
                 ts(at)
             ),
-            Some(0)
+            Refreshed(0)
         );
         assert_eq!(
             store.record_notes_publish(
@@ -67,7 +95,7 @@ fn file_cache_expires_by_observation_and_journals_in_insertion_order() {
                 &[Tag::filesize(900)],
                 ts(at)
             ),
-            Some(0)
+            Refreshed(0)
         );
     }
     assert_eq!(store.take_publish_cache_delta().unwrap().len(), 4);
@@ -310,7 +338,7 @@ fn file_cache_publication_and_lookup_at_default_capacity() {
         let source =
             store.record_source_publish(target, id, ip, 5001, &source_publish_tags(4001), now);
         let note = store.record_notes_publish(target, id, ip, &[Tag::filesize(900)], now);
-        (source.unwrap(), note.unwrap())
+        (source.reply_load(), note.reply_load())
     };
     let lookup = |store: &mut KadLocalStore, count, now| {
         let started = Instant::now();
@@ -357,8 +385,8 @@ fn file_cache_publication_and_lookup_at_default_capacity() {
             }
         };
         (
-            percent(config.source_per_file_capacity),
-            percent(config.notes_per_file_capacity),
+            Some(percent(config.source_per_file_capacity)),
+            Some(percent(config.notes_per_file_capacity)),
         )
     };
 
@@ -396,7 +424,7 @@ fn file_cache_publication_and_lookup_at_default_capacity() {
         assert_eq!(store.notes_entry_count(), config.notes_capacity);
     };
     full(&store);
-    assert_eq!(publish(&mut store, SLOTS + 1, ts(60)), (100, 100));
+    assert_eq!(publish(&mut store, SLOTS + 1, ts(60)), (None, None));
     assert_eq!(publish(&mut store, 1, ts(60)), load(SLOTS));
     lookup(&mut store, SLOTS, ts(60));
     let started = Instant::now();

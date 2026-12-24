@@ -20,7 +20,7 @@ use emulebb_kad_proto::{
 };
 use emulebb_kad_routing::Contact;
 use std::collections::HashSet;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr};
 use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 
@@ -316,7 +316,9 @@ impl DhtNode {
                 return KadCallbackSearchDispatchOutcome::NotDispatched { reason };
             }
         };
-        let initial = self.closest_traversal_seed(&target).await;
+        let initial = self
+            .closest_search_contacts(target, SEARCHFINDSOURCE_TOTAL)
+            .await;
         if cancel.is_cancelled() {
             return KadCallbackSearchDispatchOutcome::NotDispatched {
                 reason: KadCallbackSearchNotDispatchedReason::Cancelled,
@@ -360,19 +362,10 @@ impl DhtNode {
         KadCallbackSearchDispatchOutcome::NotDispatched { reason }
     }
 
-    /// Routing-table contacts closest to `target`, mapped into the traversal
-    /// seed shape shared by every search walk.
+    /// Maintenance and direct node lookups retain their K-entry seed.
     async fn closest_traversal_seed(&self, target: &NodeId) -> Vec<TraversalContact> {
         let rt = self.inner.routing_table.lock().await;
-        rt.get_closest(target, K)
-            .into_iter()
-            .map(|c| TraversalContact {
-                id: c.id,
-                addr: SocketAddr::new(IpAddr::V4(c.ip), c.udp_port),
-                tcp_port: c.tcp_port,
-                version: c.kad_version,
-            })
-            .collect::<Vec<_>>()
+        crate::traversal::routing_seeds(&rt, target, K)
     }
 
     /// Search by keyword hash. Returns a Stream of results.
@@ -773,15 +766,11 @@ impl DhtNode {
         phase2_fanout: usize,
     ) -> Vec<TraversalContact> {
         let rt = self.inner.routing_table.lock().await;
-        rt.get_closest(&target, phase2_fanout.max(K))
-            .into_iter()
-            .map(|c| TraversalContact {
-                id: c.id,
-                addr: SocketAddr::new(IpAddr::V4(c.ip), c.udp_port),
-                tcp_port: c.tcp_port,
-                version: c.kad_version,
-            })
-            .collect()
+        crate::traversal::routing_seeds(
+            &rt,
+            &target,
+            phase2_fanout.max(crate::traversal::SEARCH_SEEDS),
+        )
     }
 }
 

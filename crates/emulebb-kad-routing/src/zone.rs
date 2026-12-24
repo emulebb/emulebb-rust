@@ -164,10 +164,7 @@ impl RoutingZone {
         }
     }
 
-    /// Collect up to `n` contacts closest to `target` by XOR distance.
-    ///
-    /// For simplicity: recurse into all leaf bins, add contacts to result.
-    /// The caller (RoutingTable) sorts by XOR distance.
+    /// Collect the closest bins, including the complete last bin for XOR sorting.
     pub fn get_closest(
         &self,
         target: &NodeId,
@@ -175,28 +172,35 @@ impl RoutingZone {
         n: usize,
         result: &mut Vec<Contact>,
     ) {
+        self.get_closest_where(target, own_id, n, result, &|_| true);
+    }
+
+    pub(crate) fn get_closest_where(
+        &self,
+        target: &NodeId,
+        own_id: &NodeId,
+        n: usize,
+        result: &mut Vec<Contact>,
+        eligible: &impl Fn(&Contact) -> bool,
+    ) {
+        if result.len() >= n {
+            return;
+        }
         match &self.content {
             ZoneContent::Leaf(bin) => {
-                for c in bin.iter() {
-                    result.push(c.clone());
-                }
+                result.extend(bin.iter().filter(|c| eligible(c)).cloned());
             }
             ZoneContent::Branch { left, right } => {
-                // Oracle GetClosestTo recurses into the closer subzone first,
-                // selected by the XOR-distance bit of the target relative to our
-                // own ID. Correctness does not depend on order (the table sorts
-                // and truncates), but matching the traversal keeps retention parity.
-                if branch_is_right(target, own_id, self.depth) {
-                    right.get_closest(target, own_id, n, result);
-                    if result.len() < n {
-                        left.get_closest(target, own_id, n, result);
-                    }
+                // WHY: Every ID matching the target bit precedes every ID in
+                // the other branch by XOR distance. Only eligible contacts
+                // count, and the final unsorted leaf can add at most K - 1.
+                let (near, far) = if branch_is_right(target, own_id, self.depth) {
+                    (right, left)
                 } else {
-                    left.get_closest(target, own_id, n, result);
-                    if result.len() < n {
-                        right.get_closest(target, own_id, n, result);
-                    }
-                }
+                    (left, right)
+                };
+                near.get_closest_where(target, own_id, n, result, eligible);
+                far.get_closest_where(target, own_id, n, result, eligible);
             }
         }
     }
@@ -250,28 +254,9 @@ impl RoutingZone {
         max_type: u8,
         result: &mut Vec<Contact>,
     ) {
-        match &self.content {
-            ZoneContent::Leaf(bin) => {
-                for c in bin.iter() {
-                    if c.probe_type <= max_type && c.verified {
-                        result.push(c.clone());
-                    }
-                }
-            }
-            ZoneContent::Branch { left, right } => {
-                if branch_is_right(target, own_id, self.depth) {
-                    right.get_closest_max_type(target, own_id, n, max_type, result);
-                    if result.len() < n {
-                        left.get_closest_max_type(target, own_id, n, max_type, result);
-                    }
-                } else {
-                    left.get_closest_max_type(target, own_id, n, max_type, result);
-                    if result.len() < n {
-                        right.get_closest_max_type(target, own_id, n, max_type, result);
-                    }
-                }
-            }
-        }
+        self.get_closest_where(target, own_id, n, result, &|c| {
+            c.verified && c.probe_type <= max_type
+        });
     }
 
     pub(crate) fn visit_contacts(&self, visit: &mut impl FnMut(&Contact)) {

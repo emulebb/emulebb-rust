@@ -29,6 +29,7 @@ mod size_tags;
 mod source;
 
 use entry_store::FileEntries;
+pub use entry_store::KadFilePublishOutcome;
 use keyword::{
     KeywordPublishKey, KeywordPublishTracker, KeywordResultPage, STOCK_MAX_KEYWORD_ENTRIES,
     StoredKeywordPublish, has_stock_keyword_filename, keyword_result_tags, stock_aich_publish_hash,
@@ -280,22 +281,20 @@ impl KadLocalStore {
         source_udp_port: u16,
         tags: &[Tag],
         observed_at: OffsetDateTime,
-    ) -> Option<u8> {
-        if !self.config.enabled {
-            return None;
-        }
-        if !is_stock_source_publish(tags) {
-            return None;
+    ) -> KadFilePublishOutcome {
+        if !self.config.enabled || !is_stock_source_publish(tags) {
+            return KadFilePublishOutcome::Refused;
         }
         let source_udp_port = stock_source_udp_port(tags, source_udp_port);
         if source_ip.octets() == [0, 0, 0, 0] || source_udp_port == 0 {
-            return None;
+            return KadFilePublishOutcome::Refused;
         }
-        let source_tcp_port = stock_source_tcp_port(tags)?;
+        let Some(source_tcp_port) = stock_source_tcp_port(tags) else {
+            return KadFilePublishOutcome::Refused;
+        };
         self.purge_expired_sources(observed_at);
-        let position = self.allocate_publish_position();
-        let load = self.source_entries.upsert(
-            position,
+        self.source_entries.upsert(
+            &mut self.next_publish_position,
             self.config.source_per_file_capacity,
             self.config.source_capacity,
             StoredSourcePublish {
@@ -318,8 +317,7 @@ impl KadLocalStore {
                     })
                 });
             },
-        );
-        Some(load)
+        )
     }
 
     pub fn record_notes_publish(
@@ -329,17 +327,16 @@ impl KadLocalStore {
         publisher_ip: Ipv4Addr,
         tags: &[Tag],
         observed_at: OffsetDateTime,
-    ) -> Option<u8> {
+    ) -> KadFilePublishOutcome {
         if !self.config.enabled {
-            return None;
+            return KadFilePublishOutcome::Refused;
         }
         if publisher_ip.octets() == [0, 0, 0, 0] || !has_stock_note_tags(tags) {
-            return None;
+            return KadFilePublishOutcome::Refused;
         }
         self.purge_expired_notes(observed_at);
-        let position = self.allocate_publish_position();
-        let load = self.notes_entries.upsert(
-            position,
+        self.notes_entries.upsert(
+            &mut self.next_publish_position,
             self.config.notes_per_file_capacity,
             self.config.notes_capacity,
             StoredNotesPublish {
@@ -360,8 +357,7 @@ impl KadLocalStore {
                     })
                 });
             },
-        );
-        Some(load)
+        )
     }
 
     fn purge_expired_sources(&mut self, now: OffsetDateTime) {
@@ -380,14 +376,6 @@ impl KadLocalStore {
             Some(&mut self.publish_journal),
             notes::persisted_key,
         );
-    }
-
-    fn allocate_publish_position(&mut self) -> u64 {
-        let position = self.next_publish_position;
-        self.next_publish_position = position
-            .checked_add(1)
-            .expect("Kad publish position exhausted");
-        position
     }
 
     pub fn take_publish_cache_reconciliation_request(&mut self) -> bool {
@@ -674,13 +662,12 @@ impl KadLocalStore {
             {
                 continue;
             }
-            let position = self.allocate_publish_position();
             let tags = stock_stored_source_publish_tags(&entry.tags);
             if tags != entry.tags {
                 self.publish_journal.request_reconciliation();
             }
             self.source_entries.upsert(
-                position,
+                &mut self.next_publish_position,
                 self.config.source_per_file_capacity,
                 self.config.source_capacity,
                 StoredSourcePublish {
@@ -701,9 +688,8 @@ impl KadLocalStore {
             {
                 continue;
             }
-            let position = self.allocate_publish_position();
             self.notes_entries.upsert(
-                position,
+                &mut self.next_publish_position,
                 self.config.notes_per_file_capacity,
                 self.config.notes_capacity,
                 StoredNotesPublish {

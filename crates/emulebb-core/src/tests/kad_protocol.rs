@@ -1,3 +1,5 @@
+mod publish_admission;
+
 use super::*;
 use emulebb_kad_dht::SourceResult;
 use emulebb_kad_proto::{PublishEntry, PublishKeyReq, PublishNotesReq, PublishSourceReq, TagName};
@@ -537,6 +539,40 @@ async fn legacy_kad_helper_dials_tcp_but_its_udp_ack_cannot_consume_modern_proof
     legacy_task.abort();
 }
 
+async fn publication_runtime(
+    core: &EmulebbCore,
+    network: Ed2kNetworkConfig,
+    reachability_writer: RuntimeReachabilityWriter,
+) -> KadLocalStoreRuntime {
+    let bind_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
+    let dht = DhtNode::new(DhtConfig {
+        bind_addr: Some(bind_addr),
+        obfuscation_enabled: false,
+        ..DhtConfig::default()
+    })
+    .await
+    .unwrap();
+    KadLocalStoreRuntime {
+        dht,
+        local_store: Arc::new(Mutex::new(KadLocalStore::new(network.kad_local_store))),
+        publish_cache_checkpoint: Arc::default(),
+        snoop_queue: None,
+        ed2k_listener: Arc::new(TcpListener::bind(bind_addr).await.unwrap()),
+        server_state: Arc::new(RwLock::new(Ed2kServerState::default())),
+        kad_firewall: Arc::new(Mutex::new(KadFirewallState::default())),
+        reachability: core.ed2k_reachability.clone(),
+        reachability_writer,
+        kad_buddy: Arc::new(Mutex::new(KadBuddyState::new())),
+        buddy_registry: BuddySocketRegistry::new(),
+        buddy_link_cancel: Arc::new(std::sync::Mutex::new(None)),
+        buddy_manager_wake: Arc::new(tokio::sync::Notify::new()),
+        transfer_runtime: Arc::clone(&core.ed2k_transfers),
+        callback_sessions: ed2k_callback_session_channel().0,
+        reask_handle: Arc::clone(&core.ed2k_reask_handle),
+        network,
+    }
+}
+
 #[tokio::test]
 async fn source_publish_relay_admission_controls_ack_search_and_persistence() {
     let allowed_relay = Ipv4Addr::new(198, 51, 100, 136);
@@ -558,37 +594,12 @@ async fn source_publish_relay_admission_controls_ack_search_and_persistence() {
         .ban_store()
         .ban(Some(banned_relay), None);
     let bind_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
-    let dht = DhtNode::new(DhtConfig {
-        bind_addr: Some(bind_addr),
-        obfuscation_enabled: false,
-        ..DhtConfig::default()
-    })
-    .await
-    .unwrap();
-    let dht_addr = dht.bind_addr().unwrap();
-    let target = dht.own_id();
-    let mut inbound = dht.subscribe_packets();
-    let dht_task = dht.start();
     let reachability = core.ed2k_reachability_authority.begin_runtime();
-    let runtime = KadLocalStoreRuntime {
-        dht,
-        local_store: Arc::new(Mutex::new(KadLocalStore::new(config))),
-        publish_cache_checkpoint: Arc::default(),
-        snoop_queue: None,
-        ed2k_listener: Arc::new(TcpListener::bind(bind_addr).await.unwrap()),
-        server_state: Arc::new(RwLock::new(Ed2kServerState::default())),
-        kad_firewall: Arc::new(Mutex::new(KadFirewallState::default())),
-        reachability: core.ed2k_reachability.clone(),
-        reachability_writer: reachability.writer(),
-        kad_buddy: Arc::new(Mutex::new(KadBuddyState::new())),
-        buddy_registry: BuddySocketRegistry::new(),
-        buddy_link_cancel: Arc::new(std::sync::Mutex::new(None)),
-        buddy_manager_wake: Arc::new(tokio::sync::Notify::new()),
-        transfer_runtime: Arc::clone(&core.ed2k_transfers),
-        callback_sessions: ed2k_callback_session_channel().0,
-        reask_handle: Arc::clone(&core.ed2k_reask_handle),
-        network,
-    };
+    let runtime = publication_runtime(&core, network, reachability.writer()).await;
+    let dht_addr = runtime.dht.bind_addr().unwrap();
+    let target = runtime.dht.own_id();
+    let mut inbound = runtime.dht.subscribe_packets();
+    let dht_task = runtime.dht.start();
     let shutdown = Arc::new(AtomicBool::new(false));
     let peer = UdpSocket::bind(bind_addr).await.unwrap();
     let observed_addr = peer.local_addr().unwrap();

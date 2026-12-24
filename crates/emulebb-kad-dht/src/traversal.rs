@@ -61,6 +61,27 @@ pub struct TraversalContact {
     pub version: u8,
 }
 
+// CSearch::Go starts with up to 50 possible destinations. ALPHA still
+// bounds outstanding queries, and phase2_fanout limits the final recipients.
+pub(crate) const SEARCH_SEEDS: usize = 50;
+
+pub(crate) fn routing_seeds(
+    table: &emulebb_kad_routing::RoutingTable,
+    target: &NodeId,
+    n: usize,
+) -> Vec<TraversalContact> {
+    table
+        .lookup_contacts(target, n)
+        .into_iter()
+        .map(|c| TraversalContact {
+            id: c.id,
+            addr: SocketAddr::new(IpAddr::V4(c.ip), c.udp_port),
+            tcp_port: c.tcp_port,
+            version: c.kad_version,
+        })
+        .collect()
+}
+
 /// One traversal candidate plus its current state and XOR distance.
 #[derive(Debug, Clone)]
 pub struct TraversalCandidate {
@@ -463,12 +484,12 @@ async fn run_lookup_phase(
             break;
         }
         let remaining = config.deadline - Instant::now();
-        launch_pending_queries(rpc, &mut candidates, &mut join_set, &config, remaining);
         // Stalled value lookup with its two closest tried contacts dead: re-ask
         // the closest responded contact for MORE close nodes (count 11 instead of
         // the value-lookup 2), so a duplicate-of-dead closest set does not hide
         // the truly-closest live node (eMule Search.cpp:288-304).
         if more_asked.is_empty()
+            && join_set.len() < ALPHA
             && let Some(target_id) =
                 select_reask_more_target(&candidates, config.req_count, &more_asked)
             && spawn_lookup_query_by_id(
@@ -484,6 +505,8 @@ async fn run_lookup_phase(
             more_asked.insert(target_id);
             more_results.requested += 1;
         }
+        // A stalled walk's wider REQ shares the same ALPHA budget.
+        launch_pending_queries(rpc, &mut candidates, &mut join_set, &config, remaining);
         // Public value searches have no interactive "more" button, so exhaust
         // the same bounded action automatically once the ordinary lookup has
         // converged. Keep the shared ALPHA ceiling across normal and wider REQs.
@@ -639,7 +662,9 @@ fn launch_pending_queries(
     config: &LookupPhaseConfig<'_>,
     remaining: Duration,
 ) {
-    let pending_indexes = candidates
+    // WHY: A larger seed pool must not cause extra RPCs while the closest
+    // candidates are already in flight. A failed slot admits the next ID.
+    let pending_indexes = lookup_frontier(candidates, config.search_kind, config.closest_limit)
         .iter()
         .enumerate()
         .filter(|(_, candidate)| candidate.state == CandidateState::Pending)
@@ -899,27 +924,36 @@ fn lookup_phase_done(
         return true;
     }
 
-    let mut eligible = candidates
+    lookup_frontier(candidates, search_kind, closest_limit)
         .iter()
-        .filter(|candidate| !search_kind.excludes_buddy_contact(&candidate.contact))
-        .take(closest_limit);
-    if matches!(
-        search_kind,
-        TraversalKind::FindBuddy { refused_buddy_ips, .. } if !refused_buddy_ips.is_empty()
-    ) && eligible.clone().count() < closest_limit
-    {
-        // Keep looking while cooled routing contacts may still supply referrals.
-        // The lookup loop still stops when every pending query is exhausted.
-        return false;
-    }
-    eligible.all(|candidate| {
-        matches!(
-            candidate.state,
-            CandidateState::Responded | CandidateState::Failed
-        )
-    }) && !candidates
+        .all(|candidate| {
+            matches!(
+                candidate.state,
+                CandidateState::Responded | CandidateState::Failed
+            )
+        })
+        && !candidates
+            .iter()
+            .any(|c| c.state == CandidateState::Inflight)
+}
+
+fn lookup_frontier<'a>(
+    candidates: &'a [TraversalCandidate],
+    kind: &TraversalKind,
+    limit: usize,
+) -> &'a [TraversalCandidate] {
+    // A cooled buddy can still provide referrals, but cannot fill a slot.
+    let Some(last) = limit.checked_sub(1) else {
+        return &[];
+    };
+    candidates
         .iter()
-        .any(|candidate| candidate.state == CandidateState::Inflight)
+        .enumerate()
+        .filter(|(_, c)| {
+            c.state != CandidateState::Failed && !kind.excludes_buddy_contact(&c.contact)
+        })
+        .nth(last)
+        .map_or(candidates, |(index, _)| &candidates[..=index])
 }
 
 fn store_lookup_has_publish_fanout(

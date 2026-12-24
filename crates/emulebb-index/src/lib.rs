@@ -18,8 +18,8 @@ pub use kad_publish_snapshot::{
     publish_snapshot_from_metadata,
 };
 pub use kad_store::{
-    KadLocalStore, KadLocalStoreConfig, KadPublishReconcileBounds, KadPublishReconcileCursor,
-    KadPublishReconcilePage,
+    KadFilePublishOutcome, KadLocalStore, KadLocalStoreConfig, KadPublishReconcileBounds,
+    KadPublishReconcileCursor, KadPublishReconcilePage,
 };
 pub use snoop_model::{SnoopEntry, SnoopQueueConfig};
 pub use snoop_queue::{

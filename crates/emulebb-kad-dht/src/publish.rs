@@ -22,7 +22,7 @@ use emulebb_kad_proto::{
     packet::{PublishEntry, PublishKeyReq, PublishNotesReq, PublishSourceReq},
     tag_name,
 };
-use std::net::{IpAddr, SocketAddr};
+use std::net::IpAddr;
 use std::time::Duration;
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
@@ -283,7 +283,14 @@ async fn resolve_publish_contacts(
     ip_filter: Option<crate::traversal::KadIpFilter>,
     res_contact_sink: Option<crate::traversal::KadResContactSink>,
 ) -> Result<(Vec<TraversalContact>, PublishAttemptStats), DhtError> {
-    let initial = get_initial(routing_table, &target).await;
+    let initial = {
+        let table = routing_table.lock().await;
+        crate::traversal::routing_seeds(
+            &table,
+            &target,
+            publish_contact_fanout.max(crate::traversal::SEARCH_SEEDS),
+        )
+    };
     let traversal = run_traversal(
         rpc,
         initial,
@@ -856,22 +863,6 @@ fn build_notes_publish_packet(
         publisher_id,
         tags,
     })
-}
-
-async fn get_initial(
-    routing_table: &tokio::sync::Mutex<emulebb_kad_routing::RoutingTable>,
-    target: &NodeId,
-) -> Vec<TraversalContact> {
-    let rt = routing_table.lock().await;
-    rt.get_closest(target, K)
-        .into_iter()
-        .map(|c| TraversalContact {
-            id: c.id,
-            addr: SocketAddr::new(IpAddr::V4(c.ip), c.udp_port),
-            tcp_port: c.tcp_port,
-            version: c.kad_version,
-        })
-        .collect()
 }
 
 /// Register publish-target contact identity before sending the publish request.

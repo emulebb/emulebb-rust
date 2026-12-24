@@ -540,6 +540,31 @@ fn test_find_node_lookup_converged_waits_for_unfinished_closer_candidate() {
 }
 
 #[test]
+fn lookup_frontier_replaces_failed_slots_without_walks_past_healthy_peers() {
+    let mut candidates = initial_traversal_candidates(
+        (1..=5)
+            .map(|n| TraversalContact {
+                id: NodeId::from_bytes([n; 16]),
+                addr: SocketAddr::from(([192, 168, n, 1], 4672)),
+                tcp_port: 4662,
+                version: 9,
+            })
+            .collect(),
+        NodeId::ZERO,
+    );
+    let kind = TraversalKind::Store;
+    assert_eq!(lookup_frontier(&candidates, &kind, 3).len(), 3);
+    candidates[0].state = CandidateState::Failed;
+    candidates[1].state = CandidateState::Inflight;
+    candidates[2].state = CandidateState::Responded;
+    assert_eq!(lookup_frontier(&candidates, &kind, 3).len(), 4);
+    candidates[1].state = CandidateState::Responded;
+    assert!(!lookup_phase_done(&candidates, &kind, 3));
+    candidates[3].state = CandidateState::Responded;
+    assert!(lookup_phase_done(&candidates, &kind, 3));
+}
+
+#[test]
 fn test_store_lookup_done_once_publish_fanout_has_responded() {
     let mut candidates = (1u8..=K as u8)
         .map(|n| TraversalCandidate {
@@ -1590,6 +1615,96 @@ async fn search_phase_reports_no_responding_contacts_without_dispatch() {
         search_phase.terminal_reason,
         KadSearchTerminalReason::NoRespondingContacts
     );
+}
+
+/// A mixed table should yield a stock-sized pool while a successful store
+/// walk spends just K requests and has at most ALPHA outstanding.
+#[tokio::test]
+async fn publication_walk_uses_verified_seeds_and_stops_at_healthy_fanout() {
+    use emulebb_kad_routing::{Contact, RoutingTable};
+
+    let target = NodeId::ZERO;
+    let mut table = RoutingTable::new(NodeId::ZERO);
+    for n in 1u8..=80 {
+        let mut c = Contact::new(
+            NodeId::from_bytes([n * 3; 16]),
+            Ipv4Addr::new(192, 168, n, 1),
+            4672,
+            4662,
+            9,
+        );
+        c.verified = n > 10;
+        c.probe_type = 2 + n % 2;
+        if n <= 20 && c.verified {
+            c.expires_at = Some(std::time::SystemTime::UNIX_EPOCH);
+        }
+        table.add_contact(c).unwrap();
+    }
+    let initial = routing_seeds(&table, &target, SEARCH_SEEDS);
+    assert_eq!(initial.len(), 50);
+    let expected = initial
+        .iter()
+        .take(K)
+        .map(|c| c.addr)
+        .collect::<HashSet<_>>();
+    assert_eq!(initial[0].id, NodeId::from_bytes([63; 16]));
+    let transport = Arc::new(MockTransport::new("127.0.0.1:0".parse().unwrap()));
+    let injector = transport.injector();
+    let rpc = RpcManager::new(
+        Arc::clone(&transport),
+        ObfuscationLayer::new(NodeId::ZERO, 0, false),
+        RpcConfig::default(),
+    );
+    let _handle = rpc.start();
+    let run = tokio::spawn(async move {
+        run_traversal(
+            &rpc,
+            initial,
+            TraversalConfig {
+                target,
+                search_kind: TraversalKind::Store,
+                timeout: Duration::from_secs(10),
+                response_grace: Duration::ZERO,
+                query_timeout: Duration::from_secs(2),
+                phase2_fanout: K,
+                more_results: MoreResultsMode::RecoveryOnly,
+                cancel: CancellationToken::new(),
+                result_tx: None,
+                work_class: RpcWorkClass::Interactive,
+                ip_filter: None,
+                res_contact_sink: None,
+            },
+        )
+        .await
+    });
+    let mut queried = HashSet::new();
+    let reply = KadPacket::Res(emulebb_kad_proto::packet::Res {
+        target,
+        contacts: Vec::new(),
+    })
+    .encode()
+    .unwrap();
+    while !run.is_finished() {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        let batch = transport.drain_outgoing();
+        assert!(batch.len() <= ALPHA);
+        for (addr, bytes) in batch {
+            let KadPacket::Req(req) = KadPacket::decode(&bytes).unwrap() else {
+                panic!("expected routing request")
+            };
+            assert_eq!(req.count, KADEMLIA_STORE);
+            assert_eq!(req.target, target);
+            let c = table.get(&req.recipient_id).unwrap();
+            assert_eq!(addr, SocketAddr::from((c.ip, c.udp_port)));
+            assert!(expected.contains(&addr) && queried.insert(addr));
+            injector.send((reply.clone(), addr)).await.unwrap();
+        }
+    }
+    let result = run.await.unwrap();
+    assert_eq!(result.routing_seed_count, SEARCH_SEEDS);
+    assert_eq!(queried, expected);
+    assert_eq!(result.responding_contact_count, K);
+    assert_eq!(result.closest.len(), K);
 }
 
 /// RUST-PAR-017 KAD-G1 guard: the NODE-lite refresh lookup must NOT change the

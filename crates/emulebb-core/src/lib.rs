@@ -73,7 +73,8 @@ use emulebb_ed2k::{
 #[cfg(test)]
 use emulebb_ed2k::{MappingExposure, TransportProtocol};
 use emulebb_index::{
-    FileIndex, IndexedFile, KadLocalStore, SnoopEntry, SnoopQueue, publish_snapshot_from_metadata,
+    FileIndex, IndexedFile, KadFilePublishOutcome, KadLocalStore, SnoopEntry, SnoopQueue,
+    publish_snapshot_from_metadata,
 };
 #[cfg(test)]
 use emulebb_index::{KadLocalStoreConfig, SnoopQueueConfig, SnoopQueueFamilyCounts};
@@ -6705,7 +6706,10 @@ async fn handle_kad_local_store_packet(
                 tracing::debug!("dropping Kad PUBLISH_SOURCE_REQ from {from}: relay excluded");
                 return Ok(());
             }
-            let load = if let IpAddr::V4(source_ip) = from.ip() {
+            let IpAddr::V4(source_ip) = from.ip() else {
+                return Ok(());
+            };
+            let outcome = {
                 let mut store = local_store.lock().await;
                 if !runtime.publish_cache_checkpoint.accepts_publications() {
                     return Ok(());
@@ -6718,21 +6722,8 @@ async fn handle_kad_local_store_packet(
                     &req.tags,
                     OffsetDateTime::now_utc(),
                 )
-            } else {
-                None
             };
-            if let Some(load) = load {
-                let _ = dht
-                    .send_reply(
-                        reply,
-                        &KadPacket::PublishRes(PublishRes {
-                            target: req.target,
-                            load,
-                            options: None,
-                        }),
-                    )
-                    .await;
-            }
+            send_file_publish_response(dht, reply, req.target, outcome).await;
         }
         KadPacket::PublishNotesReq(req) => {
             if kad_firewall.lock().await.is_udp_firewalled() {
@@ -6747,7 +6738,10 @@ async fn handle_kad_local_store_packet(
                 );
                 return Ok(());
             }
-            let load = if let IpAddr::V4(publisher_ip) = from.ip() {
+            let IpAddr::V4(publisher_ip) = from.ip() else {
+                return Ok(());
+            };
+            let outcome = {
                 let mut store = local_store.lock().await;
                 if !runtime.publish_cache_checkpoint.accepts_publications() {
                     return Ok(());
@@ -6759,21 +6753,8 @@ async fn handle_kad_local_store_packet(
                     &req.tags,
                     OffsetDateTime::now_utc(),
                 )
-            } else {
-                None
             };
-            if let Some(load) = load {
-                let _ = dht
-                    .send_reply(
-                        reply,
-                        &KadPacket::PublishRes(PublishRes {
-                            target: req.target,
-                            load,
-                            options: None,
-                        }),
-                    )
-                    .await;
-            }
+            send_file_publish_response(dht, reply, req.target, outcome).await;
         }
         KadPacket::FindBuddyReq(req) => {
             handle_kad_find_buddy_req(
@@ -6836,6 +6817,29 @@ async fn handle_kad_local_store_packet(
         _ => {}
     }
     Ok(())
+}
+
+async fn send_file_publish_response(
+    dht: &DhtNode,
+    reply: KadReplyTarget,
+    target: NodeId,
+    outcome: KadFilePublishOutcome,
+) {
+    // WHY: A successful refresh or replacement can report load 100.
+    // Publishers count a reply as a replica, so only admission permits one.
+    let Some(load) = outcome.reply_load() else {
+        return;
+    };
+    let _ = dht
+        .send_reply(
+            reply,
+            &KadPacket::PublishRes(PublishRes {
+                target,
+                load,
+                options: None,
+            }),
+        )
+        .await;
 }
 
 /// Inbound `KADEMLIA_FINDBUDDY_REQ` (a firewalled peer asks us to be its buddy).
