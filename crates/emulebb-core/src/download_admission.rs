@@ -107,6 +107,7 @@ const INITIAL_PREPARING: usize = 2;
 
 pub(crate) struct MemorySampler {
     system: Option<sysinfo::System>,
+    source: Option<&'static str>,
     #[cfg(test)]
     available: Option<u64>,
 }
@@ -114,6 +115,7 @@ impl MemorySampler {
     pub(crate) fn new() -> Self {
         Self {
             system: None,
+            source: None,
             #[cfg(test)]
             available: None,
         }
@@ -121,8 +123,8 @@ impl MemorySampler {
     #[cfg(test)]
     pub(crate) fn with_available(bytes: u64) -> Self {
         Self {
-            system: None,
             available: Some(bytes),
+            ..Self::new()
         }
     }
     pub(crate) async fn available(&mut self) -> Option<u64> {
@@ -131,33 +133,36 @@ impl MemorySampler {
             return Some(bytes);
         }
         let previous = self.system.take();
-        let (system, available) = tokio::task::spawn_blocking(move || {
+        let sample = tokio::task::spawn_blocking(move || {
             // Retry a failed initialization on the next sample.
             let mut system = previous.or_else(|| sysinfo::System::new().ok())?;
             system.refresh_memory();
-            let available = if system.total_memory() == 0 {
-                None
-            } else {
-                let host = system.available_memory();
-                Some(system.cgroup_limits().map_or(host, |limit| {
-                    cgroup_available_memory(
-                        host,
-                        limit.total_memory,
-                        limit.free_memory,
-                        reclaimable_cgroup_file_bytes(),
-                    )
-                }))
-            };
-            Some((system, available))
+            let budget = effective_resources::available_memory(&system);
+            Some((system, budget))
         })
         .await
         .ok()
-        .flatten()?;
-        self.system = Some(system);
-        available
+        .flatten();
+        let budget = sample.and_then(|(system, budget)| {
+            self.system = Some(system);
+            budget
+        });
+        let source = budget.map_or("fallback", |budget| budget.source);
+        let available_bytes = budget.map(|budget| budget.bytes);
+        if self.source != Some(source) {
+            self.source = Some(source);
+            tracing::info!(
+                target: "transfer_persistence",
+                source,
+                available_bytes,
+                "resolved download admission memory"
+            );
+        }
+        available_bytes
     }
 }
 
+#[cfg(any(target_os = "linux", test))]
 fn cgroup_available_memory(host: u64, total: u64, free: u64, reclaimable: u64) -> u64 {
     host.min(free.saturating_add(reclaimable).min(total))
 }
@@ -182,25 +187,6 @@ fn reclaimable_file_bytes(stat: &str, keys: [&str; 3]) -> u64 {
         }
         _ => 0,
     }
-}
-
-#[cfg(target_os = "linux")]
-fn reclaimable_cgroup_file_bytes() -> u64 {
-    if let Ok(stat) = std::fs::read_to_string("/sys/fs/cgroup/memory.stat") {
-        reclaimable_file_bytes(&stat, ["inactive_file", "file_dirty", "file_writeback"])
-    } else if let Ok(stat) = std::fs::read_to_string("/sys/fs/cgroup/memory/memory.stat") {
-        reclaimable_file_bytes(
-            &stat,
-            ["total_inactive_file", "total_dirty", "total_writeback"],
-        )
-    } else {
-        0
-    }
-}
-
-#[cfg(not(target_os = "linux"))]
-fn reclaimable_cgroup_file_bytes() -> u64 {
-    0
 }
 
 #[derive(Debug, Clone, Copy)]
