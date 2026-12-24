@@ -621,6 +621,7 @@ async fn forced_rehash_with_authority_failure_withdraws_catalog_without_touching
     let completed = runtime.manifest(job.token).await.unwrap();
     assert!(completed.completed);
     let stale_catalog_entry = Ed2kSharedEntry::from_manifest(&completed);
+    let snapshot = runtime.share_eligibility.hydration_snapshot().unwrap();
     assert_eq!(runtime.shared_catalog_count().await, 1);
     let catalog = runtime.shared_catalog();
     assert!(
@@ -629,11 +630,17 @@ async fn forced_rehash_with_authority_failure_withdraws_catalog_without_touching
             .await
             .update_by_hash(&file_hash, |entry| entry.all_time_uploaded_bytes = 17)
     );
-    assert!(
-        !runtime
-            .insert_hydrated_completed_entry_if_current(stale_catalog_entry.clone())
-            .await
-            .unwrap()
+    assert_eq!(
+        runtime
+            .share_eligibility
+            .publish_hydrated_page(
+                &snapshot,
+                super::super::catalog::HydrationSource::Payload,
+                &mut *catalog.write().await,
+                vec![stale_catalog_entry.clone()],
+            )
+            .unwrap(),
+        Some(0)
     );
     assert_eq!(
         catalog
@@ -655,11 +662,17 @@ async fn forced_rehash_with_authority_failure_withdraws_catalog_without_touching
     assert!(manifest.final_rehash_pending);
     assert_eq!(manifest.pieces[0].state, Ed2kTransferState::Verified);
     assert_eq!(runtime.shared_catalog_count().await, 0);
-    assert!(
-        !runtime
-            .insert_hydrated_completed_entry_if_current(stale_catalog_entry)
-            .await
-            .unwrap()
+    assert_eq!(
+        runtime
+            .share_eligibility
+            .publish_hydrated_page(
+                &snapshot,
+                super::super::catalog::HydrationSource::Payload,
+                &mut *catalog.write().await,
+                vec![stale_catalog_entry],
+            )
+            .unwrap(),
+        None
     );
     assert_eq!(runtime.shared_catalog_count().await, 0);
 }

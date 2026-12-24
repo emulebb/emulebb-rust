@@ -143,7 +143,16 @@ async fn progressive_catalog_requires_explicit_initial_hydration() {
         0
     );
     assert_eq!(runtime.shared_catalog_count().await, 0);
+    // A concurrent server or Kad check can occupy the single eligibility
+    // slot. Busy is not evidence that an independently verified file vanished.
+    let held = runtime
+        .share_eligibility
+        .try_batch(&[[0; 16]])
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(runtime.hydrate_shared_catalog().await.unwrap(), 2);
+    drop(held);
     assert_eq!(runtime.shared_catalog_count().await, 2);
     let page = runtime
         .query_share_entries(emulebb_metadata::MetadataSharedFileQuery {
@@ -194,6 +203,28 @@ async fn progressive_catalog_requires_explicit_initial_hydration() {
     let disabled = disabled_hash.parse::<Ed2kHash>().unwrap();
     let policy_metadata = runtime.metadata.clone();
     let eligibility = runtime.share_eligibility.clone();
+    let unrelated = eligibility.begin_mutation(&[[0xff; 16]]).unwrap();
+    let snapshot = eligibility.hydration_snapshot().unwrap();
+    let checked = super::super::transfer_sql::completed_catalog_page_from_metadata_store(
+        &policy_metadata,
+        None,
+        200,
+    )
+    .unwrap();
+    assert_eq!(checked.entries.len(), 2);
+    let mut isolated = super::super::IndexedSharedCatalog::default();
+    assert_eq!(
+        eligibility
+            .publish_hydrated_page(
+                &snapshot,
+                super::super::catalog::HydrationSource::Local(&checked.candidate_hashes),
+                &mut isolated,
+                checked.entries.clone()
+            )
+            .unwrap(),
+        Some(2)
+    );
+    drop(unrelated);
     let checkpoints = std::sync::atomic::AtomicUsize::new(0);
     let rebuilt = runtime
         .rebuild_complete_shared_catalog(move || {
@@ -215,6 +246,22 @@ async fn progressive_catalog_requires_explicit_initial_hydration() {
         (rebuilt.count, rebuilt.full_passes, rebuilt.repaired_hashes),
         (1, 1, 1)
     );
+    // The worker finished before the unshare. Reject the whole stale page
+    // even after the mutation guard is gone, leaving the caller's cursor intact.
+    let mut stale = super::super::IndexedSharedCatalog::default();
+    assert_eq!(
+        runtime
+            .share_eligibility
+            .publish_hydrated_page(
+                &snapshot,
+                super::super::catalog::HydrationSource::Local(&checked.candidate_hashes),
+                &mut stale,
+                checked.entries,
+            )
+            .unwrap(),
+        None
+    );
+    assert!(stale.is_empty());
     let catalog = catalog.read().await;
     assert_eq!(
         catalog
@@ -285,16 +332,13 @@ async fn byte_capped_catalog_pages_advance_past_rejected_candidate_without_skipp
     std::fs::remove_file(&files[0].1).unwrap();
     std::fs::write(&files[0].1, [0xff; 16]).unwrap();
     let metadata = MetadataStore::open(&database_path).unwrap();
-    for (_, path, fingerprint) in &files[1..] {
-        assert!(
-            metadata
-                .mark_session_verified_local_path(path, fingerprint)
-                .unwrap()
-        );
-    }
-    let short = metadata
-        .completed_transfer_catalog_entries_after(None, 200)
-        .unwrap();
+    assert!(
+        metadata
+            .completed_transfer_catalog_entries_after(None, 200)
+            .unwrap()
+            .is_empty()
+    );
+    let short = metadata.active_local_catalog_page(None, 200).unwrap();
     assert!(!short.is_empty() && short.len() < files.len() - 1);
     drop(short);
     let mut after = None;

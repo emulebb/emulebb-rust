@@ -802,6 +802,7 @@ pub(super) async fn send_offer_files_advertisement(
         session.offer_files_batch_limit(),
         session.offer_files_new_candidate_limit(),
     );
+    let selected = offered_files.entries.len();
     let provider = shared_catalog.read().await.eligibility();
     let epoch = provider.as_ref().map(|provider| provider.epoch());
     let hashes = offered_files
@@ -965,6 +966,11 @@ pub(super) async fn send_offer_files_advertisement(
         ),
     );
     debug!(
+        catalog = encoded.total_entries,
+        selected,
+        sent = encoded.entries.len(),
+        published_after,
+        pending_after,
         "{} ED2K offer-files advertisement to {}",
         if was_sent { "refreshed" } else { "sent" },
         session.endpoint

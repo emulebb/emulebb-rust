@@ -141,6 +141,27 @@ pub(crate) fn catalog_sql(exact: bool, verified_only: bool, instances: bool) -> 
     )
 }
 
+/// Charge borrowed SQLite fields before materializing paths, names and media.
+/// Cover both the path and its derived display name. Fixed fields and row
+/// overhead follow the completed-transfer catalog's page accounting.
+pub(crate) fn catalog_entry_bytes(row: &Row<'_>) -> Result<usize> {
+    use rusqlite::types::ValueRef;
+    let mut bytes = 2048;
+    for column in [4, 6, 13, 14, 15, 16, 19] {
+        let length = match row.get_ref(column)? {
+            ValueRef::Text(bytes) | ValueRef::Blob(bytes) => bytes.len(),
+            ValueRef::Null => 0,
+            _ => anyhow::bail!("invalid variable-length catalog field"),
+        };
+        anyhow::ensure!(
+            length <= 65_536,
+            "catalog field exceeds metadata byte allowance"
+        );
+        bytes += length * if column == 13 { 4 } else { 2 };
+    }
+    Ok(bytes)
+}
+
 pub(crate) fn catalog_entry(row: &Row<'_>) -> rusqlite::Result<MetadataTransferCatalogEntry> {
     let path = path_from_row(row, 12, 13)?;
     let display_name = crate::NativePath::from(path.as_path())

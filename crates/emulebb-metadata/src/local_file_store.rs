@@ -213,13 +213,34 @@ impl MetadataStore {
     }
 
     /// Page complete local files eligible for publication independently of
-    /// download rows. The selected path supplies the stable advertised name.
+    /// The selected path supplies the stable advertised name. A page can end
+    /// at the byte allowance before the row limit. Resume from its last hash.
     pub fn active_local_catalog_page(
         &self,
         after_hash: Option<&str>,
         limit: usize,
     ) -> Result<Vec<MetadataTransferCatalogEntry>> {
-        self.active_local_catalog_filtered(after_hash, None, limit, false)
+        ensure!((1..=256).contains(&limit), "invalid catalog page size");
+        let boundary = after_hash
+            .map(|hash| decode_fixed_hex(hash, 16, "ED2K hash"))
+            .transpose()?
+            .unwrap_or_default();
+        let conn = self.connection()?;
+        let sql = crate::local_catalog::catalog_sql(false, false, false);
+        let mut statement = conn.prepare_cached(&sql)?;
+        let mut rows = statement.query(params![i64::try_from(limit)?, boundary])?;
+        let mut entries = Vec::with_capacity(limit);
+        let mut bytes = 0;
+        while let Some(row) = rows.next()? {
+            let charge = crate::local_catalog::catalog_entry_bytes(row)?;
+            if bytes + charge > crate::download_job_store::JOB_PAGE_BYTES {
+                ensure!(!entries.is_empty(), "catalog row exceeds page allowance");
+                break;
+            }
+            bytes += charge;
+            entries.push(crate::local_catalog::catalog_entry(row)?);
+        }
+        Ok(entries)
     }
 
     /// Page local shares whose exact path identity was verified this session.

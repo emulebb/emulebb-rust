@@ -158,6 +158,13 @@ impl ShareStripes {
     }
 }
 
+/// All local candidates (including stale paths) or physically checked
+/// transfer payloads. Local hydration must preserve every live replacement.
+pub(super) enum HydrationSource<'a> {
+    Local(&'a [[u8; 16]]),
+    Payload,
+}
+
 /// One separately bounded, tracked eligibility read for outgoing batches.
 /// Product-owned retained result buffers are capped at 1 MiB independently
 /// of persistence-owner payloads; SQLite/allocator and transport internals
@@ -399,12 +406,28 @@ impl SharedEligibility {
         true
     }
 
-    /// Complete payload candidates were physically checked by the retained
-    /// worker. Validate only their stripes; unrelated content cannot starve a
-    /// page. Existing complete local copies keep precedence.
-    pub(crate) fn publish_payload_page(
+    /// Capture before the worker knows which hashes it will read. Both the
+    /// beginning and end of a mutation advance its generation, so even an
+    /// already active writer cannot go unnoticed at publication.
+    pub(super) fn hydration_snapshot(&self) -> Result<Vec<u64>> {
+        let state = self
+            .stripes
+            .lock()
+            .map_err(|_| anyhow::anyhow!("share stripe lock poisoned"))?;
+        anyhow::ensure!(!state.faulted, "share stripe generation exhausted");
+        anyhow::ensure!(
+            !self.sealed.load(Ordering::Acquire),
+            "catalog hydration stopped"
+        );
+        Ok(state.stripes.iter().map(|s| s.generation).collect())
+    }
+
+    /// Commit one verified page atomically. Only mutations of its own stripes
+    /// can invalidate the page, including rows excluded by the path checks.
+    pub(super) fn publish_hydrated_page(
         &self,
-        snapshot: &[(u8, u64)],
+        snapshot: &[u64],
+        source: HydrationSource<'_>,
         catalog: &mut IndexedSharedCatalog,
         entries: Vec<Ed2kSharedEntry>,
     ) -> Result<Option<usize>> {
@@ -412,26 +435,32 @@ impl SharedEligibility {
             .iter()
             .map(|entry| entry.file_hash.parse::<Ed2kHash>().map(|h| h.0))
             .collect::<Result<Vec<_>, _>>()?;
-        let indexes = ShareStripes::indexes(&hashes);
-        let selected = snapshot
-            .iter()
-            .copied()
-            .filter(|(index, _)| indexes.contains(index))
-            .collect::<Vec<_>>();
+        let mut indexes = ShareStripes::indexes(&hashes);
+        if let HydrationSource::Local(candidates) = source {
+            indexes.extend(ShareStripes::indexes(candidates));
+        }
         let state = self
             .stripes
             .lock()
             .map_err(|_| anyhow::anyhow!("share stripe lock poisoned"))?;
-        if !state.matches(&selected) {
+        anyhow::ensure!(!state.faulted, "share stripe generation exhausted");
+        anyhow::ensure!(
+            !self.sealed.load(Ordering::Acquire),
+            "catalog hydration stopped"
+        );
+        if indexes.into_iter().any(|idx| {
+            let i = usize::from(idx);
+            let stripe = &state.stripes[i];
+            stripe.active != 0 || snapshot.get(i) != Some(&stripe.generation)
+        }) {
             return Ok(None);
         }
         let mut inserted = 0;
         for (mut entry, hash) in entries.into_iter().zip(hashes) {
             let hash = Ed2kHash::from_bytes(hash);
-            if catalog
-                .entry_by_hash(&hash)
-                .is_some_and(|old| old.verified_complete)
-            {
+            if catalog.entry_by_hash(&hash).is_some_and(|old| {
+                old.verified_complete || matches!(source, HydrationSource::Local(_))
+            }) {
                 continue;
             }
             if let Some(old) = catalog.entry_by_hash(&hash) {

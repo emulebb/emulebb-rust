@@ -1,4 +1,3 @@
-use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
@@ -309,7 +308,7 @@ pub(super) fn completed_catalog_from_metadata_store(
             super::STARTUP_SHARED_CATALOG_BATCH,
         )?;
         pages += 1;
-        candidates += page.candidate_count;
+        candidates += page.candidate_hashes.len();
         stale_copies += page.stale_copy_fallbacks;
         metadata_read += page.metadata_read;
         native_verify += page.native_verify;
@@ -341,7 +340,7 @@ pub(super) struct CompletedCatalogPage {
     pub entries: Vec<Ed2kSharedEntry>,
     pub cursor: Option<String>,
     pub has_more: bool,
-    candidate_count: usize,
+    pub(super) candidate_hashes: Vec<[u8; 16]>,
     stale_copy_fallbacks: usize,
     metadata_read: Duration,
     native_verify: Duration,
@@ -355,36 +354,26 @@ pub(super) fn completed_catalog_page_from_metadata_store(
 ) -> Result<CompletedCatalogPage> {
     anyhow::ensure!((1..=256).contains(&limit), "invalid catalog page size");
     let read_started = Instant::now();
-    let complete = metadata.completed_transfer_catalog_entries_after(after_hash, limit)?;
-    let local = metadata.active_local_catalog_page(after_hash, limit)?;
+    // The session-verified provider is a subset of the same local instances.
+    // Probing that subset on every cold page scans the unverified suffix over
+    // and over. Use one byte-bounded keyset and still check every live path.
+    let candidates = metadata
+        .active_local_catalog_page(after_hash, limit)?
+        .into_iter()
+        .map(shared_entry_from_catalog_entry)
+        .collect::<Result<Vec<_>>>()?;
     let mut metadata_read = read_started.elapsed();
-    // WHY: a provider may stop at its byte allowance before reaching the row
-    // limit. Advancing past either returned frontier could skip its next rows.
-    // Only empty input establishes exhaustion; rejected stale candidates still
-    // advance the cursor and a final empty page terminates traversal.
-    let frontier = complete
-        .last()
-        .into_iter()
-        .chain(local.last())
-        .map(|entry| entry.file_hash.clone())
-        .min();
-    let mut by_hash = BTreeMap::new();
-    // Both providers describe local instances, not internal download payloads.
-    // A duplicate row is never independent fallback authority for a stale copy.
-    for entry in complete
-        .into_iter()
-        .chain(local)
-        .filter(|entry| Some(&entry.file_hash) <= frontier.as_ref())
-    {
-        by_hash.insert(
-            entry.file_hash.clone(),
-            shared_entry_from_catalog_entry(entry)?,
-        );
-    }
-    let candidates = by_hash.into_values().take(limit).collect::<Vec<_>>();
     let cursor = candidates.last().map(|entry| entry.file_hash.clone());
     let has_more = cursor.is_some();
-    let candidate_count = candidates.len();
+    let candidate_hashes = candidates
+        .iter()
+        .map(|entry| {
+            entry
+                .file_hash
+                .parse::<emulebb_kad_proto::Ed2kHash>()
+                .map(|h| h.0)
+        })
+        .collect::<Result<Vec<_>, _>>()?;
     let hash_refs = candidates
         .iter()
         .map(|entry| entry.file_hash.as_str())
@@ -395,7 +384,7 @@ pub(super) fn completed_catalog_page_from_metadata_store(
     let mut native_verify = Duration::ZERO;
     let mut session_verify = Duration::ZERO;
     let mut stale_copy_fallbacks = 0;
-    let mut entries = Vec::with_capacity(candidate_count);
+    let mut entries = Vec::with_capacity(candidates.len());
     let mut storage = super::DownloadStorageExclusions::new(metadata)?;
     for mut entry in candidates {
         let Some(candidate) = sources.remove(&entry.file_hash) else {
@@ -425,6 +414,10 @@ pub(super) fn completed_catalog_page_from_metadata_store(
             let Some(source) = found else { continue };
             source
         };
+        anyhow::ensure!(
+            source.fingerprint.size_bytes == entry.file_size,
+            "active local file size differs from known content"
+        );
         select_catalog_display_name(&mut entry, &source.path);
         entries.push(entry);
     }
@@ -432,7 +425,7 @@ pub(super) fn completed_catalog_page_from_metadata_store(
         entries,
         cursor,
         has_more,
-        candidate_count,
+        candidate_hashes,
         stale_copy_fallbacks,
         metadata_read,
         native_verify,
