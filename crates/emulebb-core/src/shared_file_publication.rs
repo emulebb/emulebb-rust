@@ -72,7 +72,13 @@ impl SharedKadFilePublication {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         for file_hash in file_hashes {
-            let state = files.entry(file_hash.clone()).or_default();
+            // Withdrawal may have retired the batch while its ACK was pending.
+            let Some(state) = files.get_mut(file_hash) else {
+                continue;
+            };
+            if !state.keywords.contains_key(keyword) {
+                continue;
+            }
             let previous_success = state
                 .keywords
                 .get(keyword)
@@ -96,7 +102,9 @@ impl SharedKadFilePublication {
             .files
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let state = files.entry(file_hash.to_string()).or_default();
+        let Some(state) = files.get_mut(file_hash) else {
+            return;
+        };
         let previous_success = state.source.and_then(|attempt| attempt.last_success_at_s);
         state.source = Some(TrackedPublishAttempt {
             phase: if succeeded_at_s.is_some() {
@@ -159,11 +167,28 @@ impl SharedKadFilePublication {
             .unwrap_or_default()
     }
 
-    pub(crate) fn retain_only(&self, keep: &std::collections::HashSet<String>) {
+    pub(crate) fn retain_keywords(&self, hash: &str, terms: &[String]) {
+        let mut files = self
+            .files
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(state) = files.get_mut(hash) {
+            state.keywords.retain(|keyword, _| terms.contains(keyword));
+        }
+    }
+
+    pub(crate) fn forget(&self, hash: &str) {
         self.files
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .retain(|file_hash, _| keep.contains(file_hash));
+            .remove(hash);
+    }
+
+    pub(crate) fn retain_matching(&self, keep: impl Fn(&str) -> bool) {
+        self.files
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .retain(|file_hash, _| keep(file_hash));
     }
 }
 
@@ -217,14 +242,27 @@ mod tests {
     }
 
     #[test]
+    fn delayed_publish_completions_cannot_recreate_a_withdrawn_file() {
+        let publication = SharedKadFilePublication::default();
+        let files = vec!["00112233445566778899AABBCCDDEEFF".to_string()];
+        publication.source_started(&files[0]);
+        publication.keyword_started(&files, "shared");
+        publication.forget(&files[0]);
+        publication.keyword_finished(&files, "shared", Some(24));
+        publication.source_finished(&files[0], Some(24));
+        let snapshot = publication.snapshot(&files[0]);
+        assert!(snapshot.keywords.is_empty());
+        assert!(snapshot.source.is_none());
+        assert!(publication.files.lock().unwrap().is_empty());
+    }
+
+    #[test]
     fn removed_files_are_pruned() {
         let publication = SharedKadFilePublication::default();
         publication.source_started("00112233445566778899AABBCCDDEEFF");
         publication.source_started("FFEEDDCCBBAA99887766554433221100");
 
-        publication.retain_only(&std::collections::HashSet::from([
-            "00112233445566778899AABBCCDDEEFF".to_string(),
-        ]));
+        publication.retain_matching(|hash| hash == "00112233445566778899AABBCCDDEEFF");
 
         assert!(
             publication

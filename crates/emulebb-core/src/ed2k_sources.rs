@@ -354,6 +354,35 @@ pub(crate) fn significant_keyword_words_unique(query: &str) -> Vec<String> {
     // callers that consume it as the set of keyword terms.
     significant_keyword_words(query)
 }
+/// Membership in the exact publication token list. Ordinary ASCII names
+/// need no allocated words, even for a keyword shared by the whole library.
+pub(crate) fn contains_publish_keyword(name: &str, keyword: &str) -> bool {
+    if !name.is_ascii()
+        || !keyword.is_ascii()
+        || keyword.bytes().any(|byte| byte.is_ascii_uppercase())
+    {
+        return significant_keyword_words_unique(name)
+            .iter()
+            .any(|word| word == keyword);
+    }
+    let fields = name.split(|character: char| INV_KAD_KEYWORD_CHARS.contains(character));
+    let last = fields.clone().next_back().unwrap_or_default();
+    let mut matched = false;
+    let mut other = false;
+    for word in fields.filter(|word| word.len() >= 3) {
+        if word.eq_ignore_ascii_case(keyword) {
+            matched = true;
+        } else {
+            other = true;
+        }
+    }
+    if !matched && !other {
+        return name.eq_ignore_ascii_case(keyword);
+    }
+    // Repeated words keep their last occurrence. Dropping a three-byte
+    // extension removes every occurrence of that term only if another survives.
+    matched && !(other && last.len() == 3 && last.eq_ignore_ascii_case(keyword))
+}
 
 /// Tokenize media text for Kad's filename-redundancy check. Unlike keyword
 /// extraction, the oracle keeps one- and two-byte words and does not strip a

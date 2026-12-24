@@ -4265,14 +4265,12 @@ async fn publish_kad_due_shared_files(
 ) -> Result<usize> {
     let in_flight_budget = kad_shared_file_publish_in_flight_budget(runtime);
     let available_search_permits = runtime.dht.available_search_permits();
-    // Cheap per-tick prune input: read ONLY the source-publishable file hash set
-    // (one small allocation each), not the full ranked clone. The schedule is
-    // pruned on EVERY tick — including a gate-blocked / DHT-busy / budget-full one
-    // — so a file unshared while the tick cannot publish is still forgotten. The
-    // expensive ranked candidate set is built later (after the cheap gate / busy /
-    // in-flight-budget short-circuits), only on a tick that will actually publish.
-    let publishable_hashes = kad_source_publishable_hashes(&runtime.transfer_runtime).await;
-    let item_count = publishable_hashes.len();
+    // Gated ticks still forget withdrawals. A matching snapshot is O(1).
+    let item_count = {
+        let catalog = runtime.transfer_runtime.shared_catalog();
+        let guard = catalog.read().await;
+        schedule.reconcile_catalog(&guard, &runtime.file_publication)
+    };
     kad_publish_diagnostics::record(&runtime.diagnostics, |diagnostics| {
         diagnostics.phase = "scanning".to_string();
         diagnostics.running = true;
@@ -4287,10 +4285,6 @@ async fn publish_kad_due_shared_files(
         diagnostics.notes_budget = KAD_NOTES_PUBLISH_BUDGET;
         diagnostics.item_count = item_count;
     });
-    // Keep the per-file schedule from growing without bound: forget files that
-    // are no longer publishable (removed / no longer complete).
-    schedule.retain_only_set(&publishable_hashes);
-    runtime.file_publication.retain_only(&publishable_hashes);
     if item_count == 0 {
         kad_publish_diagnostics::record(&runtime.diagnostics, |diagnostics| {
             diagnostics.phase = "idle".to_string();
@@ -4495,17 +4489,21 @@ async fn publish_kad_due_shared_files(
         });
         return Ok(item_count);
     }
-    // Expensive ranked candidate build: reached only once the tick is committed
-    // to publishing (past the gate / DHT-busy / in-flight-budget short-circuits),
-    // so a gate-blocked, DHT-busy or in-flight-full tick never pays for the
-    // clone+rank+sort — only the cheap hash read above ran on those ticks.
+    // Ranking is only needed once the gate, search capacity and in-flight
+    // limits all admit publication.
     let now_unix_ms = unix_time_millis();
     let KadPublishCandidateSets {
         source_scan,
         source_item_count,
         source_cursor_start,
         best_notes_hash,
-    } = kad_publishable_shared_files_at(&runtime.transfer_runtime, schedule, now_unix_ms).await?;
+    } = kad_publishable_shared_files_at(
+        &runtime.transfer_runtime,
+        schedule,
+        source_publish_buddy_endpoint,
+        now_unix_ms,
+    )
+    .await?;
     let mut keyword_due_count = 0usize;
     let mut source_due_count = 0usize;
     let mut notes_due_count = 0usize;
@@ -4541,7 +4539,11 @@ async fn publish_kad_due_shared_files(
             source_only_keyword_terms = significant_keyword_words_unique(&entry.display_name);
             &source_only_keyword_terms
         };
-        schedule.sync_keyword_terms(&entry.file_hash, keyword_terms);
+        if schedule.sync_keyword_terms(&entry.file_hash, keyword_terms) {
+            runtime
+                .file_publication
+                .retain_keywords(&entry.file_hash, keyword_terms);
+        }
         // Only completed files trigger keyword publishes (oracle `!IsPartFile()`
         // gate); an in-progress partfile in the source scan never emits keywords.
         let due_keyword = if source_candidate.keyword_terms.is_some() {
@@ -4585,16 +4587,10 @@ async fn publish_kad_due_shared_files(
                 continue;
             }
         };
-        let Some(allowed) = runtime
-            .transfer_runtime
-            .admit_shared_hashes(&[file_hash.0], source_candidate.completed)
+        if !source_candidate
+            .admit(&runtime.transfer_runtime, file_hash)
             .await?
-        else {
-            continue;
-        };
-        if !allowed[0] {
-            continue;
-        }
+        {}
         let mut attempted_this_file = false;
 
         // MFC can start keyword and source store searches independently in one
@@ -4622,6 +4618,15 @@ async fn publish_kad_due_shared_files(
                 schedule.defer_unavailable_partial(file_hash.0, now);
                 skipped_partial = Some(inspected);
             } else {
+                // The partial storage check waited for I/O after the initial
+                // snapshot. Drop a selection that changed during the wait.
+                if !source_candidate.completed
+                    && !source_candidate
+                        .admit(&runtime.transfer_runtime, file_hash)
+                        .await?
+                {
+                    continue;
+                }
                 source_attempted += 1;
                 attempted_this_file = true;
                 let source_reachability = source_publish_reachability
@@ -4719,7 +4724,7 @@ async fn publish_kad_due_shared_files(
                 // The keyword batch is drawn from the completed-only keyword set,
                 // starting at the triggering file's position within it and
                 // wrapping (matching the >150-file cap rotation).
-                let mut keyword_entries = kad_keyword_publish_entries_for_shared_catalog_keyword(
+                let keyword_entries = kad_keyword_publish_entries_for_shared_catalog_keyword(
                     &runtime.transfer_runtime,
                     now_unix_ms,
                     &entry.file_hash,
@@ -4727,23 +4732,6 @@ async fn publish_kad_due_shared_files(
                     KAD_KEYWORD_PUBLISH_FILE_LIMIT,
                 )
                 .await?;
-                let hashes = keyword_entries
-                    .iter()
-                    .map(|(hash, _)| hash.parse::<Ed2kHash>().map(|hash| hash.0))
-                    .collect::<std::result::Result<Vec<_>, _>>()?;
-                let Some(allowed) = runtime
-                    .transfer_runtime
-                    .admit_shared_hashes(&hashes, true)
-                    .await?
-                else {
-                    continue;
-                };
-                let mut allowed = allowed.into_iter();
-                keyword_entries.retain(|_| {
-                    allowed
-                        .next()
-                        .expect("one eligibility result per candidate")
-                });
                 if keyword_entries.is_empty() {
                     keyword_skipped_by_budget += 1;
                 } else {
@@ -4815,7 +4803,10 @@ async fn publish_kad_due_shared_files(
                 || !active_counts.can_start(KadSharedPublishKind::Notes)
             {
                 notes_skipped_by_budget += 1;
-            } else {
+            } else if source_candidate
+                .admit(&runtime.transfer_runtime, file_hash)
+                .await?
+            {
                 notes_attempted += 1;
                 attempted_this_file = true;
                 // Master STORENOTES taglist: FILENAME, FILERATING (>0 only),
@@ -4879,7 +4870,14 @@ async fn publish_kad_due_shared_files(
     }
     // Resume past an unavailable part file even if the entire scan fits
     // this window. Otherwise a small catalog can retry the same file forever.
-    schedule.advance_cursor(start, skipped_partial.unwrap_or(inspected), item_count);
+    // An empty window over a nonempty catalog means every clock is held.
+    // Rotate as on an ordinary tick without reporting unsent rows as inspected.
+    let advanced = if source_scan.is_empty() {
+        item_count.min(KAD_SHARED_FILE_PUBLISH_SCAN_BUDGET)
+    } else {
+        skipped_partial.unwrap_or(inspected)
+    };
+    schedule.advance_cursor(start, advanced, item_count);
     let budget_exhausted = (inspected >= KAD_SHARED_FILE_PUBLISH_SCAN_BUDGET
         && inspected < item_count)
         || publish_tasks.len() >= in_flight_budget
@@ -5008,7 +5006,7 @@ async fn drain_completed_kad_publish_tasks(
                 Ok(Some(joined)) => joined,
                 Ok(None) | Err(_) => break,
             };
-        let outcome = match joined {
+        let mut outcome = match joined {
             Ok(outcome) => outcome,
             Err(error) => {
                 tracing::warn!("Kad shared-file publish task failed to join: {error}");
@@ -5016,9 +5014,18 @@ async fn drain_completed_kad_publish_tasks(
             }
         };
         let elapsed_ms = outcome.started_at.elapsed().as_millis() as u64;
-        let primary_file_hash = outcome.file_hashes.first().cloned().unwrap_or_default();
-        let keyword = outcome.keyword.as_ref().map(|(term, _)| term.as_str());
         active_counts.finished(outcome.kind);
+        let keyword = outcome.keyword.as_ref().map(|(term, _)| term.as_str());
+        // Reconcile per file. An old batch can still own some of its rows.
+        outcome.file_hashes.retain(|hash| match outcome.kind {
+            KadSharedPublishKind::Keyword => keyword
+                .is_some_and(|term| schedule.owns_keyword_attempt(hash, term, outcome.started_at)),
+            KadSharedPublishKind::Notes => schedule.owns_notes_attempt(hash, outcome.started_at),
+            KadSharedPublishKind::Source => true,
+        });
+        let Some(primary_file_hash) = outcome.file_hashes.first().cloned() else {
+            continue;
+        };
         let result = if outcome.kind == KadSharedPublishKind::Source {
             let Some(source) = outcome.source else {
                 continue;
@@ -5368,6 +5375,25 @@ struct KadSourcePublishCandidate {
     keyword_terms: Option<Vec<String>>,
 }
 
+impl KadSourcePublishCandidate {
+    async fn admit(&self, runtime: &Ed2kTransferRuntime, hash: Ed2kHash) -> Result<bool> {
+        let admitted = runtime
+            .admit_shared_selection(&[hash.0], self.completed, |_, current| {
+                current.is_some_and(|row| {
+                    kad_source_publish_eligible(row)
+                        && row.verified_complete == self.completed
+                        && row.file_hash == self.entry.file_hash
+                        && row.file_size == self.entry.file_size
+                        && row.display_name == self.entry.display_name
+                        && row.rating == self.entry.rating
+                        && row.comment == self.entry.comment
+                })
+            })
+            .await?;
+        Ok(admitted.is_some_and(|allowed| allowed[0]))
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct KadKeywordPublishCandidate {
     file_hash: String,
@@ -5424,7 +5450,7 @@ fn kad_keyword_publish_candidate_from_shared_entry(
 /// excluded. Mirrors the oracle SOURCE loop admitting partfiles (no
 /// `IsPartFile()` filter, SharedFileList.cpp:3371-3388).
 fn kad_source_publish_eligible(entry: &Ed2kSharedEntry) -> bool {
-    !entry.compatibility_hint && entry.is_servable()
+    entry.is_share_source()
 }
 
 /// Whether a shared-catalog entry may be published under a Kad KEYWORD: a
@@ -5434,32 +5460,28 @@ fn kad_keyword_publish_eligible(entry: &Ed2kSharedEntry) -> bool {
     !entry.compatibility_hint && entry.verified_complete
 }
 
-/// Cheap per-tick read of the SOURCE-publishable file hashes (servable files that
-/// are not compatibility hints), one small hash-string allocation each and no
-/// rank/sort. Used to prune the publish schedule on every tick — including ticks
-/// the gate/DHT-busy/in-flight-budget short-circuits abort — and to size the
-/// pre-build diagnostics, without paying for the full ranked candidate clone. The
-/// hash set is identical to the SOURCE-scan set built by
-/// `kad_publishable_shared_files` (same `kad_source_publish_eligible` filter), so
-/// the schedule prune is unchanged from the previous build-first ordering.
-async fn kad_source_publishable_hashes(runtime: &Ed2kTransferRuntime) -> HashSet<String> {
-    let shared_catalog = runtime.shared_catalog();
-    let guard = shared_catalog.read().await;
-    guard
-        .iter()
-        .filter(|entry| kad_source_publish_eligible(entry))
-        .map(|entry| entry.file_hash.clone())
-        .collect()
-}
-
 async fn kad_publishable_shared_files_at(
     runtime: &Ed2kTransferRuntime,
-    schedule: &kad_publish_schedule::KadPublishSchedule,
+    schedule: &mut kad_publish_schedule::KadPublishSchedule,
+    buddy: Option<SocketAddrV4>,
     now_unix_ms: i64,
 ) -> Result<KadPublishCandidateSets> {
     let now_instant = Instant::now();
     let shared_catalog = runtime.shared_catalog();
     let guard = shared_catalog.read().await;
+    if let Some(source_item_count) = schedule.quiet_population(
+        &guard,
+        now_instant,
+        buddy,
+        KAD_SHARED_FILE_PUBLISH_SCAN_BUDGET,
+    ) {
+        return Ok(KadPublishCandidateSets {
+            source_scan: Vec::new(),
+            source_item_count,
+            source_cursor_start: schedule.cursor(source_item_count),
+            best_notes_hash: None,
+        });
+    }
     Ok(compute_kad_publish_candidates(
         &guard,
         schedule,
@@ -5478,15 +5500,61 @@ async fn kad_keyword_publish_entries_for_shared_catalog_keyword(
 ) -> Result<Vec<(String, KeywordPublishEntry)>> {
     let shared_catalog = runtime.shared_catalog();
     let guard = shared_catalog.read().await;
-    Ok(kad_keyword_publish_entries_for_catalog_keyword(
-        &guard,
-        now_unix_ms,
-        triggering_file_hash,
-        keyword,
-        limit,
+    let selected =
+        select_kad_keyword_files(&guard, now_unix_ms, triggering_file_hash, keyword, limit);
+    drop(guard);
+    admit_kad_keyword_files(runtime, selected, triggering_file_hash, keyword, limit).await
+}
+
+async fn admit_kad_keyword_files(
+    runtime: &Ed2kTransferRuntime,
+    mut selected: Vec<KadKeywordPublishCandidate>,
+    triggering_file_hash: &str,
+    keyword: &str,
+    limit: usize,
+) -> Result<Vec<(String, KeywordPublishEntry)>> {
+    if selected
+        .first()
+        .is_none_or(|entry| entry.file_hash != triggering_file_hash)
+    {
+        return Ok(Vec::new());
+    }
+    let hashes = selected
+        .iter()
+        .map(|entry| entry.file_hash_bytes.0)
+        .collect::<Vec<_>>();
+    let Some(allowed) = runtime
+        .admit_shared_selection(&hashes, true, |i, current| {
+            current.is_some_and(|row| {
+                let entry = &selected[i];
+                kad_keyword_publish_eligible(row)
+                    && row.file_hash == entry.file_hash
+                    && row.display_name == entry.display_name
+                    && row.file_size == entry.file_size
+                    && row.aich_root == entry.aich_root
+                    && row.media == entry.media
+            })
+        })
+        .await?
+    else {
+        return Ok(Vec::new());
+    };
+    // Without the triggering row the circular order no longer has a start.
+    if !allowed[0] {
+        return Ok(Vec::new());
+    }
+    let mut allowed = allowed.into_iter();
+    selected.retain(|_| {
+        allowed
+            .next()
+            .expect("one eligibility result per candidate")
+    });
+    Ok(kad_keyword_publish_entries_for_keyword(
+        &selected, keyword, limit, 0,
     ))
 }
 
+#[cfg(test)]
 fn kad_keyword_publish_entries_for_catalog_keyword(
     entries: &[Ed2kSharedEntry],
     now_unix_ms: i64,
@@ -5494,36 +5562,67 @@ fn kad_keyword_publish_entries_for_catalog_keyword(
     keyword: &str,
     limit: usize,
 ) -> Vec<(String, KeywordPublishEntry)> {
-    let keyword_refs = entries
+    let selected =
+        select_kad_keyword_files(entries, now_unix_ms, triggering_file_hash, keyword, limit);
+    kad_keyword_publish_entries_for_keyword(&selected, keyword, limit, 0)
+}
+
+fn select_kad_keyword_files(
+    entries: &[Ed2kSharedEntry],
+    now_unix_ms: i64,
+    triggering_file_hash: &str,
+    keyword: &str,
+    limit: usize,
+) -> Vec<KadKeywordPublishCandidate> {
+    if limit == 0 {
+        return Vec::new();
+    }
+    // Keep the original eligible sequence even for files lacking this term.
+    // The triggering file is the circular start in the complete keyword order.
+    let eligible = entries
         .iter()
         .filter(|entry| kad_keyword_publish_eligible(entry))
-        .collect::<Vec<_>>();
-    // KEYWORD lane holds the age term CONSTANT, independent of the source-clock
-    // scan sort: the oracle keyword rank passes 0 for `tLastPublish`
-    // (SharedFileList.cpp:3316), so keyword selection is priority/demand-ordered,
-    // not perturbed by when each file was last SOURCE-published.
-    let keyword_order = ranked_shared_entry_order(&keyword_refs, now_unix_ms, |_| 0);
-    let keyword_files = keyword_order
-        .iter()
-        .filter_map(|&index| {
-            match kad_keyword_publish_candidate_from_shared_entry(keyword_refs[index]) {
-                Ok(candidate) => Some(candidate),
-                Err(error) => {
-                    tracing::warn!(
-                        file_hash = %keyword_refs[index].file_hash,
-                        error = %error,
-                        "skipping invalid shared-file hash during Kad keyword candidate build"
-                    );
-                    None
-                }
-            }
-        })
-        .collect::<Vec<_>>();
-    let keyword_start = keyword_files
-        .iter()
-        .position(|entry| entry.file_hash == triggering_file_hash)
-        .unwrap_or(0);
-    kad_keyword_publish_entries_for_keyword(&keyword_files, keyword, limit, keyword_start)
+        .enumerate();
+    let trigger = eligible
+        .clone()
+        .filter(|(_, entry)| entry.file_hash == triggering_file_hash && entry.parsed_hash().is_ok())
+        .map(|(sequence, entry)| shared_entry_publish_rank(entry, sequence, 0, now_unix_ms))
+        .min_by(compare_shared_publish_rank);
+    let wrapped = |row: &RankedShare<'_>| {
+        trigger
+            .as_ref()
+            .is_some_and(|start| compare_shared_publish_rank(&row.rank, start).is_lt())
+    };
+    let order = |left: &RankedShare<'_>, right: &RankedShare<'_>| {
+        wrapped(left)
+            .cmp(&wrapped(right))
+            .then_with(|| compare_ranked_shares(left, right))
+    };
+
+    // Bound candidates to twice the packet budget. Only selected records
+    // need owned names, metadata and keyword vectors.
+    let mut ranked = Vec::with_capacity(limit.saturating_mul(2).min(entries.len()));
+    for (sequence, entry) in eligible {
+        if !ed2k_sources::contains_publish_keyword(&entry.display_name, keyword)
+            || entry.parsed_hash().is_err()
+        {
+            continue;
+        }
+        ranked.push(RankedShare {
+            rank: shared_entry_publish_rank(entry, sequence, 0, now_unix_ms),
+            entry,
+        });
+        if ranked.len() >= limit.saturating_mul(2) {
+            ranked.select_nth_unstable_by(limit, order);
+            ranked.truncate(limit);
+        }
+    }
+    ranked.sort_unstable_by(order);
+    ranked
+        .into_iter()
+        .take(limit)
+        .filter_map(|row| kad_keyword_publish_candidate_from_shared_entry(row.entry).ok())
+        .collect()
 }
 
 /// Compute the balanced publish rank directly over a borrowed shared-catalog
@@ -5560,45 +5659,38 @@ fn shared_entry_publish_rank(
     })
 }
 
-/// Rank a filtered list of borrowed shared entries and return their indices
-/// ordered best-first, WITHOUT materializing any clone. `last_publish_unix_ms`
-/// supplies the per-file age-term clock keyed by hash (the SOURCE/NOTES Kad clock,
-/// or a constant for the keyword lane whose oracle age term is 0). Because the
-/// sequence tie-break is the position in `entries` (the filtered catalog-iteration
-/// order) and the rank is pure, the returned order equals ranking the cloned list
-/// with `kad_publishable_shared_file_entries` — only the clones are avoided.
-fn ranked_shared_entry_order(
-    entries: &[&Ed2kSharedEntry],
-    now_unix_ms: i64,
-    last_publish_unix_ms: impl Fn(&str) -> i64,
-) -> Vec<usize> {
-    let mut ranked = entries
-        .iter()
-        .enumerate()
-        .map(|(sequence, entry)| {
-            (
-                shared_entry_publish_rank(
-                    entry,
-                    sequence,
-                    last_publish_unix_ms(&entry.file_hash),
-                    now_unix_ms,
-                ),
-                sequence,
-            )
-        })
-        .collect::<Vec<_>>();
-    ranked.sort_by(|(left, _), (right, _)| compare_shared_publish_rank(left, right));
-    ranked.into_iter().map(|(_, index)| index).collect()
+struct RankedShare<'a> {
+    rank: SharedPublishRank,
+    entry: &'a Ed2kSharedEntry,
 }
 
-/// Build one publish cycle's candidate sets over borrowed catalog entries,
-/// cloning only what a tick actually consumes. The SOURCE lane is ranked over
-/// borrows and only the cursor scan window (≤ `scan_budget`, ranked order) is
-/// cloned; the NOTES best candidate is picked over the full source-eligible set
-/// (borrowed rank on the notes clock) so it stays global; the KEYWORD lane is
-/// ranked over borrows and materialized in full because the >150-file keyword
-/// batch builder scans the whole completed-file set. Selection (which files, in
-/// what order) is identical to ranking full clones — see the equivalence test.
+fn compare_ranked_shares(left: &RankedShare<'_>, right: &RankedShare<'_>) -> std::cmp::Ordering {
+    compare_shared_publish_rank(&left.rank, &right.rank)
+}
+
+/// Partition once at the cursor, then sort only the consumed prefixes.
+/// Ranking includes the original sequence, so there are no unstable ties.
+fn order_source_window(ranked: &mut [RankedShare<'_>], start: usize, width: usize) {
+    if width == 0 {
+        return;
+    }
+    if start > 0 {
+        ranked.select_nth_unstable_by(start, compare_ranked_shares);
+    }
+    let (head, tail) = ranked.split_at_mut(start);
+    let first_len = width.min(tail.len());
+    for (part, count) in [(tail, first_len), (head, width - first_len)] {
+        if count == 0 {
+            continue;
+        }
+        if count < part.len() {
+            part.select_nth_unstable_by(count, compare_ranked_shares);
+        }
+        part[..count].sort_unstable_by(compare_ranked_shares);
+    }
+}
+
+/// Rank against current activity. Clone only the circular source window.
 fn compute_kad_publish_candidates(
     entries: &[Ed2kSharedEntry],
     schedule: &kad_publish_schedule::KadPublishSchedule,
@@ -5606,25 +5698,58 @@ fn compute_kad_publish_candidates(
     now_unix_ms: i64,
     scan_budget: usize,
 ) -> KadPublishCandidateSets {
-    // SOURCE lane: every servable file, ranked by the SOURCE last-publish clock
-    // (the oracle source selection ranks due files by `GetLastPublishTimeKadSrc()`,
-    // SharedFileList.cpp:3377).
-    let source_refs = entries
-        .iter()
-        .filter(|entry| kad_source_publish_eligible(entry))
-        .collect::<Vec<_>>();
-    let source_order = ranked_shared_entry_order(&source_refs, now_unix_ms, |file_hash| {
-        schedule.source_last_publish_unix_ms(file_hash, now_instant, now_unix_ms)
-    });
-    let source_item_count = source_order.len();
+    // The jitter term depends on this tick and original eligible sequence.
+    // Score every eligible entry once, then partition instead of sorting the
+    // entire source population. No file names or media are copied here.
+    let mut ranked = Vec::with_capacity(schedule.source_count_hint().min(entries.len()));
+    ranked.extend(
+        entries
+            .iter()
+            .filter(|entry| kad_source_publish_eligible(entry))
+            .enumerate()
+            .map(|(sequence, entry)| RankedShare {
+                rank: shared_entry_publish_rank(
+                    entry,
+                    sequence,
+                    schedule.source_last_publish_unix_ms(
+                        &entry.file_hash,
+                        now_instant,
+                        now_unix_ms,
+                    ),
+                    now_unix_ms,
+                ),
+                entry,
+            }),
+    );
+    let source_item_count = ranked.len();
     let source_cursor_start = schedule.cursor(source_item_count);
-    // Materialize ONLY the cursor scan window (≤ scan_budget), in ranked order
-    // starting at the cursor — the same slice the loop inspects.
     let window_len = source_item_count.min(scan_budget);
+
+    // The notes tie-break counts only notes-due files in SOURCE order.
+    // Their relative order is independent of the other rows.
+    let best_notes_hash = {
+        let mut notes: Vec<_> = ranked
+            .iter()
+            .filter(|row| {
+                kad_publish_schedule::file_has_publishable_note(
+                    &row.entry.comment,
+                    row.entry.rating,
+                ) && schedule.notes_due(&row.entry.file_hash, now_instant)
+            })
+            .collect();
+        notes.sort_unstable_by(|left, right| compare_ranked_shares(left, right));
+        select_best_notes_publish_candidate_from_shared_entries(
+            notes.into_iter().map(|row| row.entry),
+            schedule,
+            now_instant,
+            now_unix_ms,
+        )
+    };
+    order_source_window(&mut ranked, source_cursor_start, window_len);
     let source_scan = (0..window_len)
         .map(|offset| {
             let ranked_pos = (source_cursor_start + offset) % source_item_count;
-            let entry = source_refs[source_order[ranked_pos]];
+            let entry = ranked[ranked_pos].entry;
             KadSourcePublishCandidate {
                 completed: entry.verified_complete,
                 entry: kad_publish_entry_from_shared_entry(entry),
@@ -5633,15 +5758,6 @@ fn compute_kad_publish_candidates(
             }
         })
         .collect::<Vec<_>>();
-    // NOTES lane: single best-ranked notes-due file across the FULL source-eligible
-    // set, taken in the SOURCE-sorted order so the sequence tie-break matches the
-    // pre-optimization full-scan selection, then re-ranked on the NOTES clock.
-    let best_notes_hash = select_best_notes_publish_candidate_from_shared_entries(
-        source_order.iter().map(|&index| source_refs[index]),
-        schedule,
-        now_instant,
-        now_unix_ms,
-    );
     KadPublishCandidateSets {
         source_scan,
         source_item_count,

@@ -205,6 +205,7 @@ async fn keyword_batch_completion_preserves_last_success_until_one_contact_acks_
     let runtime = publish_loop_fixture("kad-keyword-batch-settlement").await;
     let files = [[0x21; 16], [0x42; 16]].map(|hash| Ed2kHash::from_bytes(hash).to_string());
     let keyword = "sample";
+    runtime.file_publication.keyword_started(&files, keyword);
     runtime
         .file_publication
         .keyword_finished(&files, keyword, Some(42));
@@ -216,6 +217,10 @@ async fn keyword_batch_completion_preserves_last_success_until_one_contact_acks_
     let mut published_count = 0;
 
     for fully_acked in [0, 1] {
+        let started_at = Instant::now();
+        for file in &files {
+            schedule.mark_keyword_published(file, keyword, started_at);
+        }
         active.started(KadSharedPublishKind::Keyword);
         runtime.file_publication.keyword_started(&files, keyword);
         let outcome_files = files.to_vec();
@@ -225,7 +230,7 @@ async fn keyword_batch_completion_preserves_last_success_until_one_contact_acks_
                 file_hashes: outcome_files,
                 keyword: Some((keyword.to_string(), target)),
                 source: None,
-                started_at: Instant::now(),
+                started_at,
                 result: Ok(PublishAttemptStats {
                     attempted_contacts: 3,
                     acked_contacts: 1,
@@ -268,6 +273,94 @@ async fn keyword_batch_completion_preserves_last_success_until_one_contact_acks_
         assert_eq!(diagnostics.keyword_published_total, published_count);
     }
     assert_eq!(totals.acked_contacts, 2);
+}
+
+#[tokio::test]
+async fn stale_keyword_ack_and_busy_outcomes_settle_only_the_original_rows() {
+    let runtime = publish_loop_fixture("kad-publication-replacement").await;
+    let files = [[0x11; 16], [0x22; 16]].map(|hash| Ed2kHash::from_bytes(hash).to_string());
+    let keyword = "sample";
+    let target = NodeId::from_bytes([0x33; 16]);
+    let mut schedule = kad_publish_schedule::KadPublishSchedule::new();
+    let started_at = Instant::now();
+    let replacement = started_at + Duration::from_secs(2);
+    let mut active = KadSharedPublishActiveCounts::default();
+    let mut tasks = JoinSet::new();
+    let mut published_count = 0;
+    for hash in &files {
+        schedule.mark_keyword_published(hash, keyword, started_at);
+    }
+    schedule.mark_notes_published(&files[0], started_at);
+    runtime.file_publication.keyword_started(&files, keyword);
+    schedule.retain_only([files[1].as_str()]);
+    runtime.file_publication.forget(&files[0]);
+    schedule.mark_keyword_published(&files[0], keyword, replacement);
+    schedule.mark_notes_published(&files[0], replacement);
+    runtime
+        .file_publication
+        .keyword_started(&files[..1], keyword);
+    let original = files.to_vec();
+    let replaced = files[0].clone();
+    for outcome in [
+        KadSharedPublishOutcome {
+            kind: KadSharedPublishKind::Keyword,
+            file_hashes: original,
+            keyword: Some((keyword.to_string(), target)),
+            source: None,
+            started_at,
+            result: Ok(PublishAttemptStats {
+                attempted_contacts: 1,
+                acked_contacts: 1,
+                fully_acked_keyword_contacts: 1,
+                ..Default::default()
+            }),
+        },
+        KadSharedPublishOutcome {
+            kind: KadSharedPublishKind::Keyword,
+            file_hashes: vec![replaced.clone()],
+            keyword: Some((keyword.to_string(), target)),
+            source: None,
+            started_at,
+            result: Err(KadSharedPublishError::Busy),
+        },
+        KadSharedPublishOutcome {
+            kind: KadSharedPublishKind::Notes,
+            file_hashes: vec![replaced],
+            keyword: None,
+            source: None,
+            started_at,
+            result: Err(KadSharedPublishError::Busy),
+        },
+    ] {
+        active.started(outcome.kind);
+        tasks.spawn(async move { outcome });
+    }
+    while !tasks.is_empty() {
+        drain_completed_kad_publish_tasks(
+            &runtime,
+            &mut schedule,
+            &mut tasks,
+            &mut PublishAttemptStats::default(),
+            &mut PublishAttemptStats::default(),
+            &mut PublishAttemptStats::default(),
+            &mut published_count,
+            &mut 0,
+            &mut 0,
+            &mut active,
+        )
+        .await;
+    }
+    assert_eq!(published_count, 1);
+    assert!(schedule.owns_keyword_attempt(&files[0], keyword, replacement));
+    assert!(schedule.owns_notes_attempt(&files[0], replacement));
+    assert_eq!(
+        runtime.file_publication.snapshot(&files[0]).keywords[keyword].phase,
+        crate::shared_file_publication::TrackedPublishPhase::Publishing
+    );
+    assert_eq!(
+        runtime.file_publication.snapshot(&files[1]).keywords[keyword].phase,
+        crate::shared_file_publication::TrackedPublishPhase::Published
+    );
 }
 
 #[test]

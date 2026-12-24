@@ -299,6 +299,95 @@ fn run_sample(catalog: &[Ed2kSharedEntry], sample: Sample, policy: Policy) -> Me
 }
 
 #[test]
+fn hundred_thousand_publication_members_mix_buddy_refresh_with_ordinary_work() {
+    let old: std::net::SocketAddrV4 = "192.0.2.11:4672".parse().unwrap();
+    let next = Some(std::net::SocketAddrV4::new(*old.ip(), 4772));
+    let mut schedule = KadPublishSchedule::new();
+    let base = Instant::now();
+    let start = base + KAD_SOURCE_REPUBLISH_INTERVAL;
+    let catalog: Vec<_> = (0..CATALOG_COUNT).map(make_catalog_entry).collect();
+    // Half the files have reached their normal deadline. The other half
+    // would still be waiting for two minutes on the old relay or direct.
+    let early = |index: usize| (index / 32).is_multiple_of(2);
+    let attempts: Vec<_> = catalog
+        .iter()
+        .enumerate()
+        .map(|(index, item)| {
+            let at = if early(index) {
+                base + Duration::from_secs(120)
+            } else {
+                base
+            };
+            let attempt = schedule.mark_source_published(&item.file_hash, at, Some(old));
+            assert_eq!(
+                schedule.source_due(&item.file_hash, start, Some(old)),
+                !early(index)
+            );
+            assert_eq!(
+                schedule.source_due(&item.file_hash, start, None),
+                !early(index)
+            );
+            assert!(schedule.source_due(&item.file_hash, start, next));
+            attempt
+        })
+        .collect();
+    let mut in_flight = VecDeque::new();
+    let (mut refresh, mut ordinary, mut peak) = (0, 0, 0);
+    let sample = Instant::now();
+    for tick in 0..12 {
+        let elapsed = tick * KAD_SHARED_FILE_PUBLISH_TICK_SECS;
+        while in_flight.front().is_some_and(|at| *at <= elapsed) {
+            in_flight.pop_front();
+        }
+        if Sample::blocked(tick) || in_flight.len() >= KAD_SOURCE_PUBLISH_IN_FLIGHT_CAP {
+            continue;
+        }
+        let now = start + Duration::from_secs(elapsed);
+        let window = compute_kad_publish_candidates(
+            &catalog,
+            &schedule,
+            now,
+            WALL_EPOCH_MS + i64::try_from(elapsed).unwrap() * 1000,
+            KAD_SHARED_FILE_PUBLISH_SCAN_BUDGET,
+        );
+        assert_eq!(
+            window.source_scan.len(),
+            KAD_SHARED_FILE_PUBLISH_SCAN_BUDGET
+        );
+        let row = window
+            .source_scan
+            .iter()
+            .find(|row| schedule.source_due(&row.entry.file_hash, now, next))
+            .unwrap();
+        let hash = &row.entry.file_hash;
+        let index = usize::from_str_radix(&hash[..8], 16).unwrap();
+        if early(index) {
+            refresh += 1;
+        } else {
+            ordinary += 1;
+        }
+        let current = schedule.mark_source_published(hash, now, next);
+        assert!(!schedule.owns_source_attempt(hash, attempts[index]));
+        assert!(schedule.owns_source_attempt(hash, current));
+        assert!(!schedule.source_due(hash, now, next));
+        schedule.advance_cursor(
+            window.source_cursor_start,
+            window.source_scan.len(),
+            window.source_item_count,
+        );
+        in_flight.push_back(elapsed + ACK_DELAY_SECS);
+        peak = peak.max(in_flight.len());
+    }
+    eprintln!(
+        "100k buddy sample: refresh={refresh} ordinary={ordinary} peak={peak} elapsed={:?}",
+        sample.elapsed()
+    );
+    assert!(refresh > 0 && ordinary > 0);
+    assert_eq!(refresh + ordinary, 11);
+    assert!(peak <= KAD_SOURCE_PUBLISH_IN_FLIGHT_CAP);
+}
+
+#[test]
 fn kad_source_scheduler_hundred_thousand_file_samples() {
     assert_eq!(KAD_SOURCE_PUBLISH_BUDGET, 1);
     assert_eq!(KAD_SHARED_FILE_PUBLISH_TICK_SECS, 2);

@@ -164,7 +164,7 @@ pub use callback_preparation::{
 };
 pub use catalog::{
     Ed2kMediaMetadata, Ed2kSharedCatalog, Ed2kSharedEntry, Ed2kSharedRange, IndexedSharedCatalog,
-    SharedFileMutation,
+    ShareMembershipRevision, SharedFileMutation,
 };
 pub(crate) use completion_rehash::mark_final_rehash_pending;
 pub use deliver::{DeliveryPreflightError, Ed2kDeliveryOutcome};

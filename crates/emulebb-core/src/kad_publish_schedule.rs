@@ -156,6 +156,17 @@ impl KeywordLoadDeferrals {
     }
 }
 
+/// A conservative proof that a prefix of the current catalog cannot start
+/// work before its earliest deadline. It owns no file list or rank cache.
+#[derive(Debug)]
+struct QuietScan {
+    revision: emulebb_ed2k::ed2k_transfer::ShareMembershipRevision,
+    buddy: Option<SocketAddrV4>,
+    inspected: usize,
+    eligible: usize,
+    until_nanos: i64,
+}
+
 /// Tracks per-file keyword/source last-publish times so each kind is only
 /// republished once its master interval has elapsed.
 #[derive(Debug)]
@@ -163,9 +174,11 @@ pub(crate) struct KadPublishSchedule {
     // A signed offset keeps publish ages from before this process or boot.
     clock_epoch: Instant,
     files: HashMap<String, FilePublishState>,
+    membership: Option<(emulebb_ed2k::ed2k_transfer::ShareMembershipRevision, usize)>,
     /// Per-keyword load deferrals (oracle `CIndexed::AddLoad` keyed by the
     /// keyword target id — global across files sharing the keyword).
     keyword_load_deferrals: KeywordLoadDeferrals,
+    quiet: Option<QuietScan>,
     next_cursor: usize,
     last_source_attempt: u64,
     last_source_ip: Option<std::net::Ipv4Addr>,
@@ -180,7 +193,9 @@ impl KadPublishSchedule {
         Self {
             clock_epoch: Instant::now(),
             files: HashMap::new(),
+            membership: None,
             keyword_load_deferrals: KeywordLoadDeferrals::default(),
+            quiet: None,
             next_cursor: 0,
             last_source_attempt: 0,
             last_source_ip: None,
@@ -301,6 +316,7 @@ impl KadPublishSchedule {
         if let Some(ip) = ip
             && self.last_source_ip.replace(ip).is_some_and(|old| old != ip)
         {
+            self.quiet = None;
             self.retired_source_attempt = Some(self.last_source_attempt);
         }
     }
@@ -338,6 +354,26 @@ impl KadPublishSchedule {
             .or_default()
             .keywords
             .insert(keyword.to_string(), published_at);
+    }
+
+    // A withdrawal or filename change can release a file for a new start
+    // while an older search is still finishing. Only its own clock can settle.
+    pub(crate) fn owns_keyword_attempt(
+        &self,
+        file_hash: &str,
+        keyword: &str,
+        started_at: Instant,
+    ) -> bool {
+        self.files
+            .get(file_hash)
+            .and_then(|state| state.keywords.get(keyword))
+            .copied()
+            == Some(self.monotonic_nanos(started_at))
+    }
+
+    pub(crate) fn owns_notes_attempt(&self, file_hash: &str, started_at: Instant) -> bool {
+        self.files.get(file_hash).and_then(|state| state.last_notes)
+            == Some(self.monotonic_nanos(started_at))
     }
 
     /// Record that the file's source was (re)published at `now`.
@@ -400,6 +436,7 @@ impl KadPublishSchedule {
     /// promptly instead of waiting up to the 24h interval. Only the notes clock
     /// is touched; source/keyword timers are unaffected.
     pub(crate) fn reset_notes(&mut self, file_hash: &str) {
+        self.quiet = None;
         if let Some(state) = self.files.get_mut(file_hash) {
             state.last_notes = None;
         }
@@ -413,6 +450,7 @@ impl KadPublishSchedule {
     /// immediate retry instead of waiting the 5h interval. Only the source clock
     /// is touched; keyword/notes timers are unaffected.
     pub(crate) fn reset_source(&mut self, file_hash: &str) {
+        self.quiet = None;
         if let Some(state) = self.files.get_mut(file_hash) {
             state.last_source = None;
         }
@@ -425,6 +463,7 @@ impl KadPublishSchedule {
     /// the keyword kind. Only this (file, keyword) pair is affected; sibling
     /// keywords and the source/notes timers are unaffected.
     pub(crate) fn reset_keyword(&mut self, file_hash: &str, keyword: &str) {
+        self.quiet = None;
         if let Some(state) = self.files.get_mut(file_hash) {
             state.keywords.remove(keyword);
         }
@@ -482,6 +521,7 @@ impl KadPublishSchedule {
         wall_now_s: i64,
         now: Instant,
     ) {
+        self.quiet = None;
         let elapsed_s = wall_now_s.saturating_sub(publish.published_at_s).max(0);
         let age = Duration::from_secs(elapsed_s as u64);
         let published_at = self
@@ -514,6 +554,140 @@ impl KadPublishSchedule {
         self.files.retain(|hash, _| keep.contains(hash.as_str()));
     }
 
+    /// Inspect at most one physical window. A due row, uncertain clock or
+    /// incomplete scan always falls back to the ordinary ranked selection.
+    /// Once the prefix covers the catalog, quiet ticks cost one revision
+    /// check until the first deadline or an invalidation.
+    pub(crate) fn quiet_population(
+        &mut self,
+        catalog: &emulebb_ed2k::ed2k_transfer::IndexedSharedCatalog,
+        now: Instant,
+        buddy: Option<SocketAddrV4>,
+        budget: usize,
+    ) -> Option<usize> {
+        let at = self.monotonic_nanos(now);
+        let mut scan = self
+            .quiet
+            .take()
+            .filter(|scan| {
+                scan.buddy == buddy
+                    && at < scan.until_nanos
+                    && catalog.publication_inputs_current(&scan.revision)
+            })
+            .unwrap_or_else(|| QuietScan {
+                revision: catalog.source_membership_revision(),
+                buddy,
+                inspected: 0,
+                eligible: 0,
+                until_nanos: i64::MAX,
+            });
+        for entry in catalog.iter().skip(scan.inspected).take(budget) {
+            if entry.is_share_source() {
+                let Some(deadline) = self.earliest_publish(entry, buddy) else {
+                    break;
+                };
+                if deadline <= at {
+                    break;
+                }
+                scan.until_nanos = scan.until_nanos.min(deadline);
+                scan.eligible += 1;
+            }
+            scan.inspected += 1;
+        }
+        let quiet = (scan.inspected == catalog.len()).then_some(scan.eligible);
+        self.quiet = Some(scan);
+        quiet
+    }
+
+    fn earliest_publish(
+        &self,
+        entry: &crate::Ed2kSharedEntry,
+        buddy: Option<SocketAddrV4>,
+    ) -> Option<i64> {
+        let state = self.files.get(&entry.file_hash)?;
+        let source = state.last_source?;
+        if !self.current_source(&source) || (buddy.is_some() && buddy != source.buddy_endpoint) {
+            return None;
+        }
+        let mut deadline = source
+            .at_nanos
+            .saturating_add(duration_nanos(KAD_SOURCE_REPUBLISH_INTERVAL));
+        if file_has_publishable_note(&entry.comment, entry.rating) {
+            deadline = deadline.min(
+                state
+                    .last_notes?
+                    .saturating_add(duration_nanos(KAD_NOTES_REPUBLISH_INTERVAL)),
+            );
+        }
+        // Preserve normal pruning of old filename terms, including on partials.
+        // A temporary global keyword deferral cannot be relied on after eviction.
+        if state.keyword_terms != crate::significant_keyword_words_unique(&entry.display_name) {
+            return None;
+        }
+        if entry.verified_complete {
+            for term in &state.keyword_terms {
+                let last = state.keywords.get(term)?;
+                deadline = deadline
+                    .min(last.saturating_add(duration_nanos(KAD_KEYWORD_REPUBLISH_INTERVAL)));
+            }
+        }
+        Some(deadline)
+    }
+
+    pub(crate) fn source_count_hint(&self) -> usize {
+        self.membership.as_ref().map_or(0, |(_, count)| *count)
+    }
+
+    /// Reconcile both publication maps even if today's tick cannot send.
+    /// The count and revision describe exactly the same locked snapshot.
+    pub(crate) fn reconcile_catalog(
+        &mut self,
+        catalog: &emulebb_ed2k::ed2k_transfer::IndexedSharedCatalog,
+        publication: &crate::shared_file_publication::SharedKadFilePublication,
+    ) -> usize {
+        if let Some((revision, count)) = &mut self.membership
+            && let Some(changes) = catalog.source_membership_changes(revision)
+        {
+            for (hash, added) in changes {
+                if added {
+                    *count += 1;
+                } else {
+                    *count -= 1;
+                    self.files.remove(hash);
+                    publication.forget(hash);
+                }
+            }
+            *revision = catalog.source_membership_revision();
+            return *count;
+        }
+
+        // A well-formed catalog already owns the exact source index. Do not
+        // allocate a second whole-library set for an initial or bulk snapshot.
+        let count = if let Some(keep) = catalog.indexed_source_filter() {
+            let count = catalog
+                .iter()
+                .filter(|entry| entry.is_share_source())
+                .count();
+            self.files.retain(|hash, _| keep(hash));
+            publication.retain_matching(keep);
+            count
+        } else {
+            // First-occurrence indexing cannot represent these exceptional
+            // rows. Preserve exact case-sensitive set semantics for them.
+            let keep: HashSet<&str> = catalog
+                .iter()
+                .filter(|entry| entry.is_share_source())
+                .map(|entry| entry.file_hash.as_str())
+                .collect();
+            self.files.retain(|hash, _| keep.contains(hash.as_str()));
+            publication.retain_matching(|hash| keep.contains(hash));
+            keep.len()
+        };
+        self.membership = Some((catalog.source_membership_revision(), count));
+        count
+    }
+
+    #[cfg(test)]
     pub(crate) fn retain_only_set(&mut self, keep: &HashSet<String>) {
         self.files.retain(|hash, _| keep.contains(hash));
     }
@@ -798,6 +972,49 @@ mod tests {
             previous = current;
         }
         assert_eq!(sched.files.len(), 1);
+    }
+
+    #[test]
+    fn buddy_port_reuse_rejects_pending_acks_and_preserves_other_publish_clocks() {
+        let mut sched = KadPublishSchedule::new();
+        let start = Instant::now();
+        let first = "198.51.100.10:4672".parse().unwrap();
+        let second = "198.51.100.10:4680".parse().unwrap();
+        sched.mark_keyword_published(HASH, KEYWORD, start);
+        sched.mark_notes_published(HASH, start);
+        let pending = sched.mark_source_published(HASH, start, Some(first));
+
+        // A delayed ACK can arrive after the original port is in use again.
+        let mut latest = pending;
+        let mut now = start;
+        for endpoint in [second, first].into_iter().cycle().take(32) {
+            now += Duration::from_secs(1);
+            assert!(sched.source_due(HASH, now, Some(endpoint)));
+            let previous = latest;
+            latest = sched.mark_source_published(HASH, now, Some(endpoint));
+            assert!(!sched.owns_source_attempt(HASH, pending));
+            assert!(!sched.owns_source_attempt(HASH, previous));
+            assert!(sched.owns_source_attempt(HASH, latest));
+            assert!(!sched.source_due(HASH, now, Some(endpoint)));
+        }
+        assert_eq!(sched.files.len(), 1);
+
+        // Direct reachability currently waits for the last relay's source deadline.
+        let direct = now + KAD_SOURCE_REPUBLISH_INTERVAL;
+        let tick = Duration::from_secs(1);
+        assert!(!sched.source_due(HASH, direct - tick, None));
+        assert!(sched.source_due(HASH, direct, None));
+        let open = sched.mark_source_published(HASH, direct, None);
+        assert!(!sched.owns_source_attempt(HASH, latest));
+        assert!(sched.owns_source_attempt(HASH, open));
+        assert!(!sched.source_due(HASH, direct, None));
+
+        let keyword = start + KAD_KEYWORD_REPUBLISH_INTERVAL;
+        let notes = start + KAD_NOTES_REPUBLISH_INTERVAL;
+        assert!(!sched.keyword_due(HASH, KEYWORD, keyword - tick));
+        assert!(sched.keyword_due(HASH, KEYWORD, keyword));
+        assert!(!sched.notes_due(HASH, notes - tick));
+        assert!(sched.notes_due(HASH, notes));
     }
 
     #[test]

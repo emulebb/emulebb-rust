@@ -538,6 +538,65 @@ impl SharedEligibility {
     }
 }
 
+/// The membership journal and the broader revision used to invalidate
+/// an idle publication scan. Rank is always read from the live catalog.
+#[derive(Clone, Debug)]
+pub struct ShareMembershipRevision {
+    epoch: Arc<()>,
+    sequence: u64,
+    publication_revision: u64,
+}
+
+// Keep a short delta for the publish owner, never a second catalog. A slow
+// reader, bulk replacement or ambiguous index falls back to an exact snapshot.
+const MEMBERSHIP_WINDOW: usize = 256;
+
+#[derive(Debug, Default)]
+struct ShareMembership {
+    epoch: Arc<()>,
+    sequence: u64,
+    publication_revision: u64,
+    ambiguous: bool,
+    changes: std::collections::VecDeque<(String, bool)>,
+}
+
+impl Clone for ShareMembership {
+    fn clone(&self) -> Self {
+        // The two catalogs may now diverge under the same sequence.
+        Self {
+            ambiguous: self.ambiguous,
+            ..Self::default()
+        }
+    }
+}
+
+impl ShareMembership {
+    fn reset(&mut self, ambiguous: bool) {
+        if Arc::get_mut(&mut self.epoch).is_none() {
+            self.epoch = Arc::new(());
+        }
+        self.ambiguous = ambiguous;
+        self.sequence = 0;
+        self.publication_revision = 0;
+        self.changes.clear();
+    }
+
+    fn changed(&mut self, entry: &Ed2kSharedEntry, added: bool) {
+        if Arc::get_mut(&mut self.epoch).is_some() {
+            return;
+        }
+        if self.ambiguous || self.sequence == u64::MAX {
+            self.reset(self.ambiguous);
+            return;
+        }
+        if self.changes.len() == MEMBERSHIP_WINDOW {
+            self.changes.pop_front();
+        }
+        self.changes.push_back((entry.file_hash.clone(), added));
+        self.sequence += 1;
+    }
+}
+
 /// Ordered shared-file catalog paired with an O(1) raw-hash index.
 ///
 /// `entries` is the ordered source of truth. `by_hash` is an ADDITIONAL lookup
@@ -562,6 +621,7 @@ pub struct IndexedSharedCatalog {
     entries: Vec<Ed2kSharedEntry>,
     by_hash: HashMap<[u8; 16], usize>,
     completed_verified_count: usize,
+    membership: ShareMembership,
     category_watch: Option<([u8; 16], u64)>,
     category_watch_sequence: Option<u64>,
     eligibility: Option<Arc<SharedEligibility>>,
@@ -574,6 +634,7 @@ impl Default for IndexedSharedCatalog {
             entries: Vec::new(),
             by_hash: HashMap::new(),
             completed_verified_count: 0,
+            membership: ShareMembership::default(),
             category_watch: None,
             category_watch_sequence: Some(0),
             eligibility: None,
@@ -583,6 +644,59 @@ impl Default for IndexedSharedCatalog {
 }
 
 impl IndexedSharedCatalog {
+    /// Capture this under the same catalog read lock as the corresponding
+    /// entries. Unobserved catalogs never allocate individual change records.
+    #[must_use]
+    pub fn source_membership_revision(&self) -> ShareMembershipRevision {
+        ShareMembershipRevision {
+            epoch: Arc::clone(&self.membership.epoch),
+            sequence: self.membership.sequence,
+            publication_revision: self.membership.publication_revision,
+        }
+    }
+
+    /// A hash can stay eligible while its filename, completion or note changes.
+    /// Upload accounting alone cannot make any publication clock due.
+    #[must_use]
+    pub fn publication_inputs_current(&self, previous: &ShareMembershipRevision) -> bool {
+        Arc::ptr_eq(&self.membership.epoch, &previous.epoch)
+            && previous.sequence == self.membership.sequence
+            && previous.publication_revision == self.membership.publication_revision
+    }
+
+    /// Use the existing hash index on a cold read or bulk replacement.
+    /// Duplicate or malformed rows need exact set semantics instead.
+    pub fn indexed_source_filter(&self) -> Option<impl Fn(&str) -> bool + '_> {
+        if self.membership.ambiguous {
+            return None;
+        }
+        Some(|value: &str| {
+            value
+                .parse::<Ed2kHash>()
+                .ok()
+                .and_then(|hash| self.entry_by_hash(&hash))
+                .is_some_and(|entry| entry.file_hash == value && entry.is_share_source())
+        })
+    }
+
+    /// Each included hash contributes one source. None requests a full resync.
+    pub fn source_membership_changes<'a>(
+        &'a self,
+        since: &ShareMembershipRevision,
+    ) -> Option<impl Iterator<Item = (&'a str, bool)> + use<'a>> {
+        if !Arc::ptr_eq(&self.membership.epoch, &since.epoch) {
+            return None;
+        }
+        let count = usize::try_from(self.membership.sequence.checked_sub(since.sequence)?).ok()?;
+        let history = &self.membership.changes;
+        let start = history.len().checked_sub(count)?;
+        Some(
+            history
+                .range(start..)
+                .map(|(hash, added)| (hash.as_str(), *added)),
+        )
+    }
+
     pub(super) fn set_accounting(
         &mut self,
         accounting: super::file_accounting::SharedFileAccounting,
@@ -670,7 +784,12 @@ impl IndexedSharedCatalog {
         }
     }
 
-    fn invalidate_category_watch(&mut self, hash: Option<[u8; 16]>) {
+    fn invalidate_entry_watchers(&mut self, hash: Option<[u8; 16]>) {
+        if let Some(next) = self.membership.publication_revision.checked_add(1) {
+            self.membership.publication_revision = next;
+        } else {
+            self.membership.reset(self.membership.ambiguous);
+        }
         if self
             .category_watch
             .is_some_and(|(watched, _)| hash.is_none_or(|key| key == watched))
@@ -686,6 +805,7 @@ impl IndexedSharedCatalog {
             entries,
             by_hash: HashMap::new(),
             completed_verified_count: 0,
+            membership: ShareMembership::default(),
             category_watch: None,
             category_watch_sequence: Some(0),
             eligibility: None,
@@ -710,13 +830,18 @@ impl IndexedSharedCatalog {
         self.by_hash.clear();
         self.by_hash.reserve(self.entries.len());
         self.completed_verified_count = 0;
+        self.membership.reset(false);
         for (idx, entry) in self.entries.iter().enumerate() {
             if entry.compatibility_hint {
                 continue;
             }
             self.completed_verified_count += usize::from(entry.verified_complete);
             if let Some(key) = Self::entry_hash_key(entry) {
-                self.by_hash.entry(key).or_insert(idx);
+                if *self.by_hash.entry(key).or_insert(idx) != idx {
+                    self.membership.ambiguous = true;
+                }
+            } else {
+                self.membership.ambiguous = true;
             }
         }
     }
@@ -749,15 +874,21 @@ impl IndexedSharedCatalog {
         if let Some(accounting) = &self.accounting {
             accounting.project(&mut entry);
         }
-        self.invalidate_category_watch(Self::entry_hash_key(&entry));
+        self.invalidate_entry_watchers(Self::entry_hash_key(&entry));
         let idx = self.entries.len();
         if !entry.compatibility_hint && entry.verified_complete {
             self.completed_verified_count += 1;
         }
-        if !entry.compatibility_hint
-            && let Some(key) = Self::entry_hash_key(&entry)
-        {
-            self.by_hash.entry(key).or_insert(idx);
+        if !entry.compatibility_hint {
+            if let Some(key) = Self::entry_hash_key(&entry)
+                && *self.by_hash.entry(key).or_insert(idx) == idx
+            {
+                if entry.is_servable() {
+                    self.membership.changed(&entry, true);
+                }
+            } else {
+                self.membership.reset(true);
+            }
         }
         self.entries.push(entry);
     }
@@ -765,14 +896,14 @@ impl IndexedSharedCatalog {
     /// Retain entries matching `keep`, then rebuild the index. Removal shifts every
     /// later `Vec` position, so the map is rebuilt wholesale rather than patched.
     pub fn retain(&mut self, keep: impl FnMut(&Ed2kSharedEntry) -> bool) {
-        self.invalidate_category_watch(None);
+        self.invalidate_entry_watchers(None);
         self.entries.retain(keep);
         self.rebuild_index();
     }
 
     /// Replace the whole ordered entry list and rebuild the index.
     pub fn replace_with(&mut self, entries: Vec<Ed2kSharedEntry>) {
-        self.invalidate_category_watch(None);
+        self.invalidate_entry_watchers(None);
         self.entries = entries;
         self.rebuild_index();
     }
@@ -781,7 +912,7 @@ impl IndexedSharedCatalog {
     /// Live partial progress wins over a persisted partial, while a verified
     /// complete copy wins over either. Preserve counters updated during the read.
     fn replace_rebuilt(&mut self, rebuilt: &mut Self) {
-        self.invalidate_category_watch(None);
+        self.invalidate_entry_watchers(None);
         for current in &self.entries {
             if current.compatibility_hint {
                 rebuilt.push(current.clone());
@@ -804,6 +935,8 @@ impl IndexedSharedCatalog {
                 rebuilt.push(current.clone());
             }
         }
+        self.membership.reset(rebuilt.membership.ambiguous);
+        rebuilt.membership.reset(false);
         self.entries = std::mem::take(&mut rebuilt.entries);
         self.by_hash = std::mem::take(&mut rebuilt.by_hash);
         self.completed_verified_count = rebuilt.completed_verified_count;
@@ -831,7 +964,7 @@ impl IndexedSharedCatalog {
         new_entry: Option<Ed2kSharedEntry>,
         dedup: impl FnOnce(Vec<Ed2kSharedEntry>) -> Vec<Ed2kSharedEntry>,
     ) {
-        self.invalidate_category_watch(None);
+        self.invalidate_entry_watchers(None);
         self.entries.retain(keep);
         if let Some(entry) = new_entry {
             self.entries.push(entry);
@@ -854,7 +987,7 @@ impl IndexedSharedCatalog {
         hash: &Ed2kHash,
         update: impl FnOnce(&mut Ed2kSharedEntry),
     ) -> bool {
-        self.invalidate_category_watch(Some(hash.0));
+        self.invalidate_entry_watchers(Some(hash.0));
         self.update_by_hash_inner(hash, update)
     }
 
@@ -874,7 +1007,12 @@ impl IndexedSharedCatalog {
     ) -> bool {
         if let Some(&idx) = self.by_hash.get(&hash.0) {
             let was_completed = self.entries[idx].verified_complete;
+            let was_source = self.entries[idx].is_share_source();
             update(&mut self.entries[idx]);
+            let is_source = self.entries[idx].is_share_source();
+            if was_source != is_source {
+                self.membership.changed(&self.entries[idx], is_source);
+            }
             let is_completed = self.entries[idx].verified_complete;
             match (was_completed, is_completed) {
                 (false, true) => self.completed_verified_count += 1,
@@ -921,7 +1059,7 @@ impl IndexedSharedCatalog {
             }
             entry
         });
-        self.invalidate_category_watch(Some(hash.0));
+        self.invalidate_entry_watchers(Some(hash.0));
         if let Some(entry) = new_entry.as_ref() {
             debug_assert!(!entry.compatibility_hint);
             debug_assert_eq!(Self::entry_hash_key(entry), Some(hash.0));
@@ -929,6 +1067,12 @@ impl IndexedSharedCatalog {
 
         match (self.by_hash.get(&hash.0).copied(), new_entry) {
             (Some(idx), Some(entry)) => {
+                let old = &self.entries[idx];
+                if old.file_hash != entry.file_hash {
+                    self.membership.reset(self.membership.ambiguous);
+                } else if old.is_share_source() != entry.is_share_source() {
+                    self.membership.changed(&entry, entry.is_share_source());
+                }
                 self.completed_verified_count = self
                     .completed_verified_count
                     .saturating_sub(usize::from(self.entries[idx].verified_complete))
@@ -936,12 +1080,18 @@ impl IndexedSharedCatalog {
                 self.entries[idx] = entry;
             }
             (None, Some(entry)) => {
+                if entry.is_share_source() {
+                    self.membership.changed(&entry, true);
+                }
                 let idx = self.entries.len();
                 self.completed_verified_count += usize::from(entry.verified_complete);
                 self.entries.push(entry);
                 self.by_hash.insert(hash.0, idx);
             }
             (Some(idx), None) => {
+                if self.entries[idx].is_share_source() {
+                    self.membership.changed(&self.entries[idx], false);
+                }
                 self.completed_verified_count = self
                     .completed_verified_count
                     .saturating_sub(usize::from(self.entries[idx].verified_complete));
@@ -968,7 +1118,7 @@ impl IndexedSharedCatalog {
     /// wholesale rebuild guarantees the index cannot drift regardless of what
     /// `mutate` does.
     pub fn mutate_all(&mut self, mutate: impl FnMut(&mut Ed2kSharedEntry)) {
-        self.invalidate_category_watch(None);
+        self.invalidate_entry_watchers(None);
         self.entries.iter_mut().for_each(mutate);
         self.rebuild_index();
     }
@@ -1266,6 +1416,12 @@ impl Ed2kSharedEntry {
     pub fn parsed_hash(&self) -> Result<Ed2kHash> {
         Ed2kHash::from_str(&self.file_hash)
             .with_context(|| format!("invalid ED2K hash in shared entry {}", self.file_hash))
+    }
+
+    /// Actual source membership excludes compatibility-only records.
+    #[must_use]
+    pub fn is_share_source(&self) -> bool {
+        !self.compatibility_hint && self.is_servable()
     }
 
     /// Whether this entry may be served to an inbound peer right now: a fully
@@ -1568,6 +1724,83 @@ mod indexed_catalog_tests {
         // Conservatively include the input allocation during conversion, one
         // maximum native-path candidate and fixed page/allocator headroom.
         assert!(input_range_bytes + output_bytes + 2 * 65_536 + 64 * 1024 < 4 * 1024 * 1024);
+    }
+
+    #[test]
+    fn membership_snapshot_tracks_only_real_transitions_and_rejects_ambiguous_history() {
+        let mut catalog = IndexedSharedCatalog::from_entries(vec![verified_entry(1)]);
+        let initial = catalog.source_membership_revision();
+        assert!(catalog.indexed_source_filter().unwrap()(
+            &catalog[0].file_hash
+        ));
+        let hash = catalog[0].parsed_hash().unwrap();
+        assert!(catalog.update_stats_by_hash(&hash, |entry| entry.all_time_uploaded_bytes += 1));
+        catalog.push(hint_entry(1));
+        assert_eq!(
+            catalog.source_membership_changes(&initial).unwrap().count(),
+            0
+        );
+        // The trailing EOF bit for an exact multiple is not a data part.
+        assert!(catalog.update_by_hash(&hash, |entry| {
+            entry.verified_complete = false;
+            entry.file_size = ED2K_PART_SIZE;
+            entry.complete_parts = vec![false, true];
+        }));
+        let after_withdrawal = catalog.source_membership_revision();
+        assert!(catalog.update_by_hash(&hash, |entry| entry.complete_parts[0] = true));
+        let key = catalog[0].file_hash.as_str();
+        assert_eq!(
+            catalog
+                .source_membership_changes(&initial)
+                .unwrap()
+                .collect::<Vec<_>>(),
+            [(key, false), (key, true)]
+        );
+        assert_eq!(
+            catalog
+                .source_membership_changes(&after_withdrawal)
+                .unwrap()
+                .collect::<Vec<_>>(),
+            [(key, true)]
+        );
+        assert!(
+            catalog
+                .clone()
+                .source_membership_changes(&initial)
+                .is_none()
+        );
+        catalog.push(verified_entry(1));
+        assert!(catalog.indexed_source_filter().is_none());
+        assert!(catalog.source_membership_changes(&initial).is_none());
+        let ambiguous = catalog.source_membership_revision();
+        catalog.push(verified_entry(2));
+        assert!(catalog.source_membership_changes(&ambiguous).is_none());
+        let before_rebuild = catalog.source_membership_revision();
+        catalog.replace_with(vec![verified_entry(2)]);
+        assert!(catalog.source_membership_changes(&before_rebuild).is_none());
+    }
+
+    #[test]
+    fn slow_membership_reader_resyncs_after_bounded_history_wrap() {
+        let mut catalog = IndexedSharedCatalog::default();
+        let old = catalog.source_membership_revision();
+        let mut latest = catalog.source_membership_revision();
+        for seq in 0..=MEMBERSHIP_WINDOW {
+            let mut entry = verified_entry(1);
+            entry.file_hash = format!("{seq:032X}");
+            catalog.push(entry);
+            assert_eq!(
+                catalog.source_membership_changes(&latest).unwrap().count(),
+                1
+            );
+            latest = catalog.source_membership_revision();
+        }
+        assert!(catalog.source_membership_changes(&old).is_none());
+        assert_eq!(catalog.membership.changes.len(), MEMBERSHIP_WINDOW);
+        assert_eq!(
+            catalog.source_membership_changes(&latest).unwrap().count(),
+            0
+        );
     }
 
     fn hex_hash(nibble: u8) -> String {

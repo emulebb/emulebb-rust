@@ -558,29 +558,53 @@ impl Ed2kTransferRuntime {
         hashes: &[[u8; 16]],
         complete_only: bool,
     ) -> anyhow::Result<Option<Vec<bool>>> {
+        self.admit_shared_selection(hashes, complete_only, |_, _| true)
+            .await
+    }
+
+    /// Admit a bounded batch against both storage authority and the current
+    /// catalog snapshot. Callers deriving wire metadata from a previous read
+    /// can reject withdrawn or replaced rows at the same admission point.
+    /// The predicate receives the input index and the current row, if any.
+    /// It must not perform I/O or take another lock.
+    pub async fn admit_shared_selection(
+        &self,
+        hashes: &[[u8; 16]],
+        complete_only: bool,
+        matches: impl Fn(usize, Option<&Ed2kSharedEntry>) -> bool,
+    ) -> anyhow::Result<Option<Vec<bool>>> {
         anyhow::ensure!(
             hashes.len() <= 200,
             "shared admission batch exceeds 200 hashes"
         );
-        let provider = self.shared_catalog.read().await.eligibility();
-        let Some(provider) = provider else {
-            return Ok(Some(vec![true; hashes.len()]));
+        let catalog = self.shared_catalog.read().await;
+        let Some(provider) = catalog.eligibility() else {
+            return Ok(Some(
+                hashes
+                    .iter()
+                    .enumerate()
+                    .map(|(i, hash)| {
+                        matches(i, catalog.entry_by_hash(&Ed2kHash::from_bytes(*hash)))
+                    })
+                    .collect(),
+            ));
         };
         let epoch = provider.epoch();
         let Some(stripes) = provider.stripe_snapshot(hashes) else {
             return Ok(None);
         };
         if !provider.requires_revalidation() {
-            let catalog = self.shared_catalog.read().await;
             let projected = hashes
                 .iter()
-                .map(|hash| {
+                .enumerate()
+                .map(|(i, hash)| {
                     catalog
                         .entry_by_hash(&Ed2kHash::from_bytes(*hash))
                         .map(|entry| {
                             !entry.compatibility_hint
                                 && entry.is_servable()
                                 && (!complete_only || entry.verified_complete)
+                                && matches(i, Some(entry))
                         })
                 })
                 .collect::<Option<Vec<_>>>();
@@ -590,6 +614,7 @@ impl Ed2kTransferRuntime {
                     .then_some(projected));
             }
         }
+        drop(catalog);
         {
             let mut allowed = Vec::with_capacity(hashes.len());
             let mut offset = 0;
@@ -617,6 +642,11 @@ impl Ed2kTransferRuntime {
             let catalog = self.shared_catalog.read().await;
             if !catalog.admit_revalidated_epoch(epoch, &stripes) {
                 return Ok(None);
+            }
+            for (i, (hash, admitted)) in hashes.iter().zip(&mut allowed).enumerate() {
+                if *admitted {
+                    *admitted = matches(i, catalog.entry_by_hash(&Ed2kHash::from_bytes(*hash)));
+                }
             }
             Ok(Some(allowed))
         }
