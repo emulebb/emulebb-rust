@@ -1939,6 +1939,54 @@ fn ed2k_network_config_passes_configured_kad_bootstrap_endpoints() {
 }
 
 #[tokio::test]
+async fn graceful_teardown_starts_before_reporting_shutdown_phases() {
+    use std::io::{BufRead, BufReader, Seek};
+    use tracing::instrument::WithSubscriber;
+
+    let core =
+        Arc::new(EmulebbCore::new_in_memory("test", FileIndex::in_memory().unwrap()).unwrap());
+    let mut log = tempfile::tempfile().unwrap();
+    let subscriber = tracing_subscriber::fmt()
+        .json()
+        .with_ansi(false)
+        .with_writer(log.try_clone().unwrap())
+        .finish();
+    graceful_teardown(&core)
+        .with_subscriber(subscriber)
+        .await
+        .unwrap();
+    log.rewind().unwrap();
+    let mut events = Vec::new();
+    for line in BufReader::new(log).lines() {
+        let event: serde_json::Value = serde_json::from_str(&line.unwrap()).unwrap();
+        let fields = &event["fields"];
+        match fields["message"].as_str() {
+            Some("running graceful network teardown") => {
+                assert_eq!(event["level"], "INFO");
+                events.push("start".to_owned());
+            }
+            Some("shutdown phase") => {
+                assert_eq!(fields["outcome"], "complete");
+                assert!(fields["elapsed_ms"].is_u64());
+                events.push(fields["phase"].as_str().unwrap().to_owned());
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(
+        events,
+        [
+            "start",
+            "persistence_admission",
+            "shared_monitor",
+            "upload_wait",
+            "kad_snapshot",
+            "network",
+        ]
+    );
+}
+
+#[tokio::test]
 async fn graceful_teardown_disconnects_and_is_idempotent() {
     // Mirrors what `run()` does after the REST server stops on any shutdown
     // trigger (REST shutdown, Ctrl-C, SIGTERM): the ordered network teardown

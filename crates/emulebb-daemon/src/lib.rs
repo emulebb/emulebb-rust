@@ -636,6 +636,9 @@ const SHUTDOWN_TEARDOWN_TIMEOUT: Duration = Duration::from_secs(10);
 /// Finish persistence before bounded network cleanup, including on failure.
 async fn graceful_teardown(core: &Arc<EmulebbCore>) -> Result<()> {
     core.begin_shutdown();
+    // Standalone and container lifecycle checks use this start record
+    // to order the shutdown request, phase outcomes and final completion.
+    info!("running graceful network teardown");
     let admission = shutdown::phase("persistence_admission", async {
         core.stop_persistence_admission()
     })
