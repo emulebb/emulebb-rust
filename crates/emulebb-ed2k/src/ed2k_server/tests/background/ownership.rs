@@ -396,3 +396,171 @@ async fn cancellation_revokes_a_queued_source_batch_before_releasing_its_reserva
             .is_err()
     );
 }
+
+async fn status_socket_during_tcp_search(keyword: bool) {
+    let (listener, status) = bind_status_poll_test_server().await;
+    let server = background_test_server(listener.local_addr().unwrap());
+    let state = Arc::new(RwLock::new(Ed2kServerState::default()));
+    let mut context = background_test_context(Arc::clone(&state), BUDGET);
+    context.session.udp_status_interval = Duration::from_millis(100);
+    let (handle, inbox) = new_ed2k_server_search_channel(1);
+    let inbox = Arc::new(Mutex::new(inbox));
+    let client = async {
+        let mut stream = login(&listener).await;
+        let cancel = CancellationToken::new();
+        let hash = Ed2kHash([0x73; 16]);
+        let search = async {
+            if keyword {
+                let outcome = search_keyword_via_background_session(
+                    &handle,
+                    "sample gamma",
+                    Default::default(),
+                    BUDGET,
+                    &cancel,
+                    None,
+                )
+                .await
+                .unwrap();
+                let Ed2kBackgroundKeywordSearchOutcome::Replied(rows) = outcome else {
+                    panic!("TCP keyword request timed out");
+                };
+                assert_eq!(rows.len(), 1);
+                assert_eq!(rows[0].file_hash, Ed2kHash([1; 16]));
+            } else {
+                let rows = search_source_via_background_session(&handle, hash, 42, BUDGET, &cancel)
+                    .await
+                    .unwrap();
+                assert_eq!(rows.len(), 1);
+                assert_eq!(rows[0].file_hash, hash);
+                assert_eq!(rows[0].source_server, Some(server.base_endpoint()));
+                assert_eq!(
+                    rows[0].tcp_port, 4662,
+                    "the TCP responder owns this request"
+                );
+            }
+        };
+        let reply = async {
+            let (opcode, body) = next_command(&mut stream).await;
+            if keyword {
+                assert_eq!(opcode, OP_SEARCHREQUEST);
+            } else {
+                assert!(matches!(opcode, OP_GETSOURCES | OP_GETSOURCES_OBFU));
+                assert_eq!(&body[..16], &hash.0);
+            }
+            let mut request = [0; 64];
+            let (len, target) = status.recv_from(&mut request).await.unwrap();
+            assert_eq!(len, 6);
+            assert_eq!(
+                &request[..2],
+                &[OP_EDONKEYPROT, crate::ed2k_server::OP_GLOBSERVSTATREQ]
+            );
+            let challenge = u32::from_le_bytes(request[2..6].try_into().unwrap());
+            let sources = |port: u16| {
+                let mut payload = hash.0.to_vec();
+                payload.extend_from_slice(&[1, 192, 0, 2, 42]);
+                payload.extend_from_slice(&port.to_le_bytes());
+                payload
+            };
+            let mut foreign = vec![OP_EDONKEYPROT];
+            if keyword {
+                foreign.push(OP_GLOBSEARCHRES);
+                let page = search_result_page_fixture(42, false);
+                foreign.extend_from_slice(&page[4..page.len() - 1]);
+            } else {
+                foreign.push(OP_GLOBFOUNDSOURCES);
+                foreign.extend_from_slice(&sources(4777));
+            }
+            // A malformed reply, then a valid one from the exact expected
+            // server and UDP port. A matched status is the receive barrier.
+            status.send_to(&foreign[..5], target).await.unwrap();
+            status.send_to(&foreign, target).await.unwrap();
+            let mut ack = vec![OP_EDONKEYPROT, OP_GLOBSERVSTATRES];
+            ack.extend_from_slice(&server_status_payload(challenge, 42, 20, Some(0)));
+            status.send_to(&ack, target).await.unwrap();
+            while state.read().await.server_users != Some(42) {
+                tokio::task::yield_now().await;
+            }
+            if keyword {
+                send_page(&mut stream, 1, false).await;
+            } else {
+                let packet = encode_packet(OP_FOUNDSOURCES, &sources(4662), false).unwrap();
+                stream.write_all(&packet).await.unwrap();
+            }
+        };
+        tokio::join!(search, reply);
+        context.session_cancel.cancel();
+        stream
+    };
+    let (exit, _stream) = tokio::time::timeout(BUDGET, async {
+        tokio::join!(run_test_server_session(&server, &context, &inbox), client)
+    })
+    .await
+    .unwrap();
+    assert_eq!(exit.unwrap(), ServerSessionExit::ContinueOrder);
+}
+
+#[tokio::test]
+async fn status_socket_cannot_complete_tcp_source_search_for_the_same_hash() {
+    status_socket_during_tcp_search(false).await;
+}
+
+#[tokio::test]
+async fn status_socket_cannot_complete_tcp_keyword_search() {
+    status_socket_during_tcp_search(true).await;
+}
+#[tokio::test]
+async fn status_socket_keeps_the_live_state_and_event_together_during_a_read() {
+    let (listener, udp) = bind_status_poll_test_server().await;
+    let server = background_test_server(listener.local_addr().unwrap());
+    let state = Arc::new(RwLock::new(Ed2kServerState::default()));
+    let mut context = background_test_context(Arc::clone(&state), BUDGET);
+    let (events, mut changes) = ed2k_server_list_event_channel();
+    context.session.server_list_events = Some(events);
+    context.session.udp_status_interval = Duration::from_millis(100);
+    let (_handle, inbox) = new_ed2k_server_search_channel(1);
+    let inbox = Arc::new(Mutex::new(inbox));
+    let reply = async {
+        let stream = login(&listener).await;
+        let mut probe = [0; 64];
+        let (len, target) = udp.recv_from(&mut probe).await.unwrap();
+        assert_eq!(len, 6);
+        assert_eq!(
+            &probe[..2],
+            &[OP_EDONKEYPROT, crate::ed2k_server::OP_GLOBSERVSTATREQ]
+        );
+        let challenge = u32::from_le_bytes(probe[2..6].try_into().unwrap());
+        let mut ack = vec![OP_EDONKEYPROT, OP_GLOBSERVSTATRES];
+        ack.extend_from_slice(&server_status_payload(challenge, 42, 20, Some(0)));
+
+        let snapshot = state.read().await;
+        let status = async {
+            while let Some(change) = changes.recv().await {
+                if let Ed2kServerListEvent::StatusUpdated {
+                    users,
+                    udp_evidence: Some(_),
+                    ..
+                } = change
+                {
+                    return users;
+                }
+            }
+            panic!("status sender closed");
+        };
+        tokio::pin!(status);
+        udp.send_to(&ack, target).await.unwrap();
+        tokio::time::timeout(Duration::from_millis(150), &mut status)
+            .await
+            .expect_err("a read cannot make the live update silently disappear");
+        drop(snapshot);
+        assert_eq!(status.await, 42);
+        assert_eq!(state.read().await.server_users, Some(42));
+        context.session_cancel.cancel();
+        stream
+    };
+    let (exit, _stream) = tokio::time::timeout(BUDGET, async {
+        tokio::join!(run_test_server_session(&server, &context, &inbox), reply)
+    })
+    .await
+    .unwrap();
+    assert_eq!(exit.unwrap(), ServerSessionExit::ContinueOrder);
+}

@@ -644,158 +644,6 @@ async fn background_source_search_cancel_stops_queued_wait() {
     assert!(results.is_empty());
 }
 
-#[tokio::test]
-async fn background_udp_source_search_preserves_responding_server() {
-    let mut server = test_udp_obfuscated_server();
-    let file_hash = Ed2kHash([0x73; 16]);
-    let source_ip = [10, 20, 30, 40];
-    let (response, receive_response) = tokio::sync::oneshot::channel();
-    let mut pending = Some(PendingBackgroundServerSearch::Source {
-        file_hash,
-        deadline: tokio::time::Instant::now() + Duration::from_secs(1),
-        response,
-    });
-    let state = Arc::new(RwLock::new(Ed2kServerState::default()));
-    let mut payload = Vec::new();
-    payload.extend_from_slice(&file_hash.0);
-    payload.push(1);
-    payload.extend_from_slice(&source_ip);
-    payload.extend_from_slice(&4662u16.to_le_bytes());
-    let response_port = server_udp_endpoint(&server).port();
-
-    handle_background_udp_packet(
-        &mut server,
-        &test_server_udp_packet(
-            OP_GLOBFOUNDSOURCES,
-            payload,
-            SocketAddr::from((Ipv4Addr::LOCALHOST, response_port)),
-        ),
-        &mut pending,
-        &state,
-        &mut None,
-        None,
-        0,
-        None,
-    )
-    .await
-    .unwrap();
-
-    let sources = receive_response.await.unwrap().unwrap();
-    assert_eq!(sources.len(), 1);
-    assert_eq!(sources[0].source_server, Some(server.base_endpoint()));
-}
-
-#[tokio::test]
-async fn background_udp_keyword_search_cannot_consume_pending_tcp_request() {
-    let mut server = test_udp_obfuscated_server();
-    let (response, _receive_response) = tokio::sync::oneshot::channel();
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
-    let mut pending = Some(PendingBackgroundServerSearch::Keyword {
-        query: "linux".to_string(),
-        deadline,
-        results: Vec::new(),
-        page_count: 0,
-        cancel: CancellationToken::new(),
-        result_sink: None,
-        response,
-    });
-    let state = Arc::new(RwLock::new(Ed2kServerState::default()));
-    let response_port = server_udp_endpoint(&server).port();
-
-    handle_background_udp_packet(
-        &mut server,
-        &test_server_udp_packet(
-            OP_GLOBSEARCHRES,
-            vec![1, 0, 0],
-            SocketAddr::from((Ipv4Addr::LOCALHOST, response_port)),
-        ),
-        &mut pending,
-        &state,
-        &mut None,
-        None,
-        0,
-        None,
-    )
-    .await
-    .unwrap();
-
-    let page = search_result_page_fixture(42, false);
-    handle_background_udp_packet(
-        &mut server,
-        &test_server_udp_packet(
-            OP_GLOBSEARCHRES,
-            page[4..page.len() - 1].to_vec(),
-            SocketAddr::from((Ipv4Addr::LOCALHOST, response_port)),
-        ),
-        &mut pending,
-        &state,
-        &mut None,
-        None,
-        0,
-        None,
-    )
-    .await
-    .unwrap();
-
-    match pending {
-        Some(PendingBackgroundServerSearch::Keyword {
-            query,
-            deadline: actual_deadline,
-            page_count,
-            ..
-        }) => {
-            assert_eq!(query, "linux");
-            assert_eq!(actual_deadline, deadline);
-            assert_eq!(page_count, 0);
-        }
-        other => panic!("UDP search reply consumed pending TCP search: {other:?}"),
-    }
-}
-
-#[tokio::test]
-async fn background_udp_source_search_keeps_pending_after_malformed_reply() {
-    let mut server = test_udp_obfuscated_server();
-    let file_hash = Ed2kHash([0x73; 16]);
-    let (response, _receive_response) = tokio::sync::oneshot::channel();
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
-    let mut pending = Some(PendingBackgroundServerSearch::Source {
-        file_hash,
-        deadline,
-        response,
-    });
-    let state = Arc::new(RwLock::new(Ed2kServerState::default()));
-    let response_port = server_udp_endpoint(&server).port();
-
-    handle_background_udp_packet(
-        &mut server,
-        &test_server_udp_packet(
-            OP_GLOBFOUNDSOURCES,
-            vec![1, 0, 0],
-            SocketAddr::from((Ipv4Addr::LOCALHOST, response_port)),
-        ),
-        &mut pending,
-        &state,
-        &mut None,
-        None,
-        0,
-        None,
-    )
-    .await
-    .unwrap();
-
-    match pending {
-        Some(PendingBackgroundServerSearch::Source {
-            file_hash: actual_hash,
-            deadline: actual_deadline,
-            ..
-        }) => {
-            assert_eq!(actual_hash, file_hash);
-            assert_eq!(actual_deadline, deadline);
-        }
-        other => panic!("malformed UDP source reply consumed pending search: {other:?}"),
-    }
-}
-
 fn server_status_payload(
     challenge: u32,
     users: u32,
@@ -833,7 +681,6 @@ async fn server_status_matching_challenge_records_users_files_and_udp_flags() {
     let state = Arc::new(RwLock::new(Ed2kServerState::default()));
     let challenge = 0x55AA_BEEF;
     let mut outstanding = Some(challenge);
-    let mut pending = None;
     let response_port = server.entry.port;
 
     handle_background_udp_packet(
@@ -843,15 +690,12 @@ async fn server_status_matching_challenge_records_users_files_and_udp_flags() {
             server_status_payload(challenge, 4242, 99000, Some(0x0000_0331)),
             SocketAddr::from((Ipv4Addr::LOCALHOST, response_port)),
         ),
-        &mut pending,
-        &state,
+        &mut *state.write().await,
         &mut outstanding,
         Some(u32::from_le_bytes([198, 51, 100, 9])),
         41,
         None,
-    )
-    .await
-    .unwrap();
+    );
 
     let guard = state.read().await;
     assert_eq!(guard.server_users, Some(4242));
@@ -867,7 +711,6 @@ async fn server_status_mismatched_challenge_is_discarded() {
     let mut server = test_udp_obfuscated_server();
     let state = Arc::new(RwLock::new(Ed2kServerState::default()));
     let mut outstanding = Some(0x55AA_0001);
-    let mut pending = None;
     let response_port = server.entry.port;
     let (events, mut event_inbox) = ed2k_server_list_event_channel();
 
@@ -879,15 +722,12 @@ async fn server_status_mismatched_challenge_is_discarded() {
             server_status_payload(0x55AA_0002, 5, 6, None),
             SocketAddr::from((Ipv4Addr::LOCALHOST, response_port)),
         ),
-        &mut pending,
-        &state,
+        &mut *state.write().await,
         &mut outstanding,
         None,
         0,
         Some(&events),
-    )
-    .await
-    .unwrap();
+    );
 
     let guard = state.read().await;
     assert_eq!(guard.server_users, None);
@@ -909,7 +749,6 @@ async fn server_status_refreshes_key_binding_ports_and_persistence_event() {
     let udp_flags = SERVER_UDP_FLAG_UDPOBFUSCATION | SERVER_UDP_FLAG_TCPOBFUSCATION;
     let udp_key = 0xAABB_CCDD;
     let mut outstanding = Some(challenge);
-    let mut pending = None;
     let response_port = server.entry.port;
     let (events, mut event_inbox) = ed2k_server_list_event_channel();
 
@@ -920,15 +759,12 @@ async fn server_status_refreshes_key_binding_ports_and_persistence_event() {
             extended_server_status_payload(challenge, udp_flags, udp_key),
             SocketAddr::from((Ipv4Addr::LOCALHOST, response_port)),
         ),
-        &mut pending,
-        &state,
+        &mut *state.write().await,
         &mut outstanding,
         Some(public_client_id),
         37,
         Some(&events),
-    )
-    .await
-    .unwrap();
+    );
 
     assert_eq!(server.entry.udp_flags, udp_flags);
     assert_eq!(server.entry.udp_key, udp_key);

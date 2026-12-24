@@ -7,23 +7,22 @@ use std::{
 
 use anyhow::{Context, Result};
 use tokio::{
-    sync::{RwLock, mpsc, oneshot},
+    sync::{mpsc, oneshot},
     time::Instant as TokioInstant,
 };
 use tokio_util::sync::CancellationToken;
-use tracing::{debug, warn};
+use tracing::debug;
 
 use emulebb_kad_proto::Ed2kHash;
 
 use super::packet_handler::CallbackRefusal;
 use super::{
     Ed2kFoundSource, Ed2kSearchFile, Ed2kServerSearchObservation, Ed2kServerState,
-    Ed2kServerUdpStatusEvidence, OP_CALLBACKREQUEST, OP_GLOBFOUNDSOURCES, OP_GLOBSEARCHRES,
-    OP_GLOBSERVSTATRES, OP_SEARCHREQUEST, OfferFilesPublishStats, ResolvedServerEntry,
-    SERVER_TCP_FLAG_LARGEFILES, SearchCriteria, ServerSession, ServerSessionPhase, ServerUdpPacket,
-    decode_udp_found_source_sets, encode_search_request_with_criteria, encode_source_request,
-    is_low_id, merge_found_sources, send_due_offer_files_advertisement, source_request_opcode,
-    supports_tcp_source_size, validate_found_sources, wait_for_offer_files_settle,
+    Ed2kServerUdpStatusEvidence, OP_CALLBACKREQUEST, OP_GLOBSERVSTATRES, OP_SEARCHREQUEST,
+    OfferFilesPublishStats, ResolvedServerEntry, SERVER_TCP_FLAG_LARGEFILES, SearchCriteria,
+    ServerSession, ServerSessionPhase, ServerUdpPacket, encode_search_request_with_criteria,
+    encode_source_request, is_low_id, send_due_offer_files_advertisement, source_request_opcode,
+    supports_tcp_source_size, wait_for_offer_files_settle,
 };
 use crate::ed2k_transfer::Ed2kSharedCatalog;
 
@@ -744,183 +743,94 @@ pub async fn publish_shared_catalog_via_background_session(
     }
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "packet dispatch keeps mutable protocol state explicit"
-)]
-pub(super) async fn handle_background_udp_packet(
+// Only status probes use this socket. TCP search state belongs to the
+// command stream and global UDP searches have separate sockets.
+pub(super) fn handle_background_udp_packet(
     server: &mut ResolvedServerEntry,
     packet: &ServerUdpPacket,
-    pending_background_search: &mut Option<PendingBackgroundServerSearch>,
-    state: &Arc<RwLock<Ed2kServerState>>,
+    state: &mut Ed2kServerState,
     server_status_challenge: &mut Option<u32>,
     public_client_id: Option<u32>,
     status_ping_ms: u32,
     server_list_events: Option<&super::Ed2kServerListEventSender>,
-) -> Result<()> {
-    if packet.evidence.peer().ip() != IpAddr::V4(server.ip) {
-        return Ok(());
+) {
+    if packet.opcode != OP_GLOBSERVSTATRES || packet.evidence.peer().ip() != IpAddr::V4(server.ip) {
+        return;
     }
-    match packet.opcode {
-        // WHY: this session sends keyword requests only over TCP. Global
-        // searches use their own UDP sockets. A datagram on the status socket
-        // cannot settle the pending TCP page or consume a source request.
-        OP_GLOBSEARCHRES => {}
-        OP_GLOBFOUNDSOURCES => {
-            let Some(pending) = pending_background_search.take() else {
-                return Ok(());
-            };
-            let (file_hash, deadline, response) = match pending {
-                Source {
-                    file_hash,
-                    deadline,
-                    response,
-                } => (file_hash, deadline, response),
-                other => {
-                    *pending_background_search = Some(other);
-                    return Ok(());
-                }
-            };
-            let mut aggregated_results = Vec::new();
-            let source_sets = match decode_udp_found_source_sets(&packet.payload) {
-                Ok(source_sets) => source_sets,
-                Err(error) => {
-                    // WHY: public ED2K UDP source replies are untrusted. Keep the pending
-                    // search alive so a later valid packet or the normal timeout decides it.
-                    warn!(
-                        "discarding malformed ED2K background UDP source-search response file_hash={} endpoint={}: {error}",
-                        file_hash,
-                        server.base_endpoint()
-                    );
-                    *pending_background_search = Some(Source {
-                        file_hash,
-                        deadline,
-                        response,
-                    });
-                    return Ok(());
-                }
-            };
-            for result in source_sets {
-                if result.file_hash != file_hash {
-                    warn!(
-                        "discarding mismatched ED2K background UDP source-search response requested_hash={} response_hash={} endpoint={}",
-                        file_hash,
-                        result.file_hash,
-                        server.base_endpoint()
-                    );
-                    *pending_background_search = Some(Source {
-                        file_hash,
-                        deadline,
-                        response,
-                    });
-                    return Ok(());
-                }
-                let results =
-                    super::annotate_found_sources_server(result.sources, server.base_endpoint());
-                if let Err(error) = validate_found_sources(&results, file_hash) {
-                    warn!(
-                        "discarding mismatched ED2K background UDP source-search response file_hash={} endpoint={}: {error}",
-                        file_hash,
-                        server.base_endpoint()
-                    );
-                    *pending_background_search = Some(Source {
-                        file_hash,
-                        deadline,
-                        response,
-                    });
-                    return Ok(());
-                }
-                merge_found_sources(&mut aggregated_results, results);
-            }
-            debug!(
-                "completed ED2K background UDP source search file_hash={} endpoint={} source=udp source_count={}",
-                file_hash,
-                server.base_endpoint(),
-                aggregated_results.len()
-            );
-            let _ = response.send(Ok(aggregated_results));
-        }
-        OP_GLOBSERVSTATRES => {
-            // eMule discards a status reply whose echoed challenge does not match
-            // the one we issued (replay/unsolicited guard, `UDPSocket.cpp`).
-            let Some(expected) = *server_status_challenge else {
-                return Ok(());
-            };
-            let Some(status) = super::server_status::decode_server_status_response(
-                &packet.payload,
-                expected,
-                server.entry.port,
-            ) else {
-                return Ok(());
-            };
-            *server_status_challenge = None;
-            let udp_key_ip = if status.udp_key == 0 {
-                0
-            } else {
-                public_client_id.unwrap_or_default()
-            };
-            server.entry.soft_files = status.soft_files;
-            server.entry.hard_files = status.hard_files;
-            server.entry.udp_flags = status.udp_flags;
-            server.entry.udp_key = status.udp_key;
-            server.entry.udp_key_ip = udp_key_ip;
-            if let Some(port) = status.obfuscation_port_tcp {
-                server.entry.obfuscation_port_tcp = port;
-            }
-            server.entry.obfuscation_port_udp = status.obfuscation_port_udp;
-            if let Ok(mut guard) = state.try_write() {
-                guard.server_users = Some(status.users);
-                guard.server_files = Some(status.files);
-                guard.server_max_users = Some(status.max_users);
-                guard.server_low_id_users = Some(status.low_id_users);
-                guard.server_ping_ms = Some(status_ping_ms);
-                guard.server_soft_files = Some(status.soft_files);
-                guard.server_hard_files = Some(status.hard_files);
-                guard.server_udp_flags = Some(status.udp_flags);
-                if let Some(port) = status.obfuscation_port_tcp {
-                    guard.server_obfuscation_port_tcp = (port != 0).then_some(port);
-                }
-                guard.server_obfuscation_port_udp =
-                    (status.obfuscation_port_udp != 0).then_some(status.obfuscation_port_udp);
-                guard.server_udp_key = (status.udp_key != 0).then_some(status.udp_key);
-                guard.server_udp_key_ip = (udp_key_ip != 0).then_some(udp_key_ip);
-            }
-            if let Some(sender) = server_list_events {
-                let _ = sender.send(super::Ed2kServerListEvent::StatusUpdated {
-                    endpoint: server.base_endpoint().to_string(),
-                    udp_evidence: Some(Ed2kServerUdpStatusEvidence::new(
-                        packet.evidence,
-                        status.challenge,
-                    )),
-                    users: status.users,
-                    files: status.files,
-                    max_users: status.max_users,
-                    low_id_users: status.low_id_users,
-                    ping_ms: status_ping_ms,
-                    soft_files: status.soft_files,
-                    hard_files: status.hard_files,
-                    udp_flags: status.udp_flags,
-                    udp_key: status.udp_key,
-                    udp_key_ip,
-                    obfuscation_port_tcp: status.obfuscation_port_tcp,
-                    obfuscation_port_udp: status.obfuscation_port_udp,
-                });
-            }
-            tracing::debug!(
-                "ED2K server UDP status from {} users={} files={} udp_flags=0x{:08X} udp_key_present={} udp_key_ip=0x{:08X} obf_tcp={} obf_udp={}",
-                packet.evidence.peer(),
-                status.users,
-                status.files,
-                status.udp_flags,
-                status.udp_key != 0,
-                udp_key_ip,
-                status.obfuscation_port_tcp.unwrap_or_default(),
-                status.obfuscation_port_udp,
-            );
-        }
-        _ => {}
+    // eMule discards a status reply whose echoed challenge does not match
+    // the one we issued (replay/unsolicited guard, `UDPSocket.cpp`).
+    let Some(expected) = *server_status_challenge else {
+        return;
+    };
+    let Some(status) = super::server_status::decode_server_status_response(
+        &packet.payload,
+        expected,
+        server.entry.port,
+    ) else {
+        return;
+    };
+    *server_status_challenge = None;
+    let udp_key_ip = if status.udp_key == 0 {
+        0
+    } else {
+        public_client_id.unwrap_or_default()
+    };
+    server.entry.soft_files = status.soft_files;
+    server.entry.hard_files = status.hard_files;
+    server.entry.udp_flags = status.udp_flags;
+    server.entry.udp_key = status.udp_key;
+    server.entry.udp_key_ip = udp_key_ip;
+    if let Some(port) = status.obfuscation_port_tcp {
+        server.entry.obfuscation_port_tcp = port;
     }
-    Ok(())
+    server.entry.obfuscation_port_udp = status.obfuscation_port_udp;
+    state.server_users = Some(status.users);
+    state.server_files = Some(status.files);
+    state.server_max_users = Some(status.max_users);
+    state.server_low_id_users = Some(status.low_id_users);
+    state.server_ping_ms = Some(status_ping_ms);
+    state.server_soft_files = Some(status.soft_files);
+    state.server_hard_files = Some(status.hard_files);
+    state.server_udp_flags = Some(status.udp_flags);
+    if let Some(port) = status.obfuscation_port_tcp {
+        state.server_obfuscation_port_tcp = (port != 0).then_some(port);
+    }
+    state.server_obfuscation_port_udp =
+        (status.obfuscation_port_udp != 0).then_some(status.obfuscation_port_udp);
+    state.server_udp_key = (status.udp_key != 0).then_some(status.udp_key);
+    state.server_udp_key_ip = (udp_key_ip != 0).then_some(udp_key_ip);
+    if let Some(sender) = server_list_events {
+        let _ = sender.send(super::Ed2kServerListEvent::StatusUpdated {
+            endpoint: server.base_endpoint().to_string(),
+            udp_evidence: Some(Ed2kServerUdpStatusEvidence::new(
+                packet.evidence,
+                status.challenge,
+            )),
+            users: status.users,
+            files: status.files,
+            max_users: status.max_users,
+            low_id_users: status.low_id_users,
+            ping_ms: status_ping_ms,
+            soft_files: status.soft_files,
+            hard_files: status.hard_files,
+            udp_flags: status.udp_flags,
+            udp_key: status.udp_key,
+            udp_key_ip,
+            obfuscation_port_tcp: status.obfuscation_port_tcp,
+            obfuscation_port_udp: status.obfuscation_port_udp,
+        });
+    }
+    tracing::debug!(
+        "ED2K server UDP status from {} users={} files={} udp_flags=0x{:08X} udp_key_present={} udp_key_ip=0x{:08X} obf_tcp={} obf_udp={}",
+        packet.evidence.peer(),
+        status.users,
+        status.files,
+        status.udp_flags,
+        status.udp_key != 0,
+        udp_key_ip,
+        status.obfuscation_port_tcp.unwrap_or_default(),
+        status.obfuscation_port_udp,
+    );
 }
 
 pub(super) fn fail_background_search_request(

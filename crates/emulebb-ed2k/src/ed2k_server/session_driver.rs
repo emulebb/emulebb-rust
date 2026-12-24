@@ -1110,31 +1110,43 @@ pub(super) async fn run_one_server_session(
                         }
                         // A server IP may host several instances. Only this connection's
                         // outstanding status endpoint can update its offer limits.
-                        if packet.opcode == super::OP_GLOBSERVSTATRES && !status_probe.is_some_and(|probe| {
-                            probe.endpoint == packet.evidence.peer()
-                                && probe.sent_at.elapsed() < SERVER_UDP_STATUS_TICK
-                                && probe.fallback_at.is_none_or(|at| TokioInstant::now() < at)
-                        }) {
+                        let Some(probe) = status_probe.filter(|probe| {
+                            packet.opcode == super::OP_GLOBSERVSTATRES
+                                && probe.endpoint == packet.evidence.peer()
+                                && packet.payload.starts_with(&probe.challenge.to_le_bytes())
+                        }) else {
+                            continue;
+                        };
+                        let status_ping_ms = u32::try_from(probe.sent_at.elapsed().as_millis()).unwrap_or(u32::MAX);
+                        // A concurrent status reader must not separate the event
+                        // from the live update. Recheck the grant after the wait.
+                        let mut state = tokio::select! {
+                            biased;
+                            () = context.session_cancel.cancelled() => continue,
+                            guard = context.state.write() => guard,
+                        };
+                        if superseded(false)
+                            || context.shutdown.load(std::sync::atomic::Ordering::Acquire)
+                            || context.public_ip.public_ip_cursor() != probe.cursor
+                            || probe.sent_at.elapsed() >= SERVER_UDP_STATUS_TICK
+                            || probe.fallback_at.is_some_and(|at| TokioInstant::now() >= at)
+                        {
                             continue;
                         }
-                        let mut challenge = status_probe.map(|probe| probe.challenge);
-                        let status_ping_ms = status_probe.map_or(0, |probe| {
-                            u32::try_from(probe.sent_at.elapsed().as_millis()).unwrap_or(u32::MAX)
-                        });
+                        let mut challenge = Some(probe.challenge);
                         handle_background_udp_packet(
                             &mut live_server,
                             &packet,
-                            &mut pending_background_search,
-                            &context.state,
+                            &mut state,
                             &mut challenge,
-                            status_probe
-                                .and_then(|probe| probe.cursor.address)
-                                .map(|ip| u32::from_le_bytes(ip.octets())),
+                            probe.cursor.address.map(|ip| u32::from_le_bytes(ip.octets())),
                             status_ping_ms,
                             context.server_list_events.as_ref(),
-                        ).await?;
+                        );
+                        drop(state);
                         // Only a decoded status with the correct challenge consumes it.
-                        if challenge.is_none() && status_probe.take().is_some() {
+                        if challenge.is_none() {
+                            status_probe = None;
                             session.observe_live_offer_limits(
                                 live_server.entry.soft_files, live_server.entry.hard_files,
                             ).await;

@@ -986,6 +986,10 @@ mod tests {
             assert_eq!(result.server_endpoint, server.base_endpoint());
             assert_eq!(result.request_opcode, opcode);
             assert_eq!(result.sources[0].file_hash, hash);
+            assert_eq!(
+                result.sources[0].source_server,
+                Some(server.base_endpoint())
+            );
         }
     }
 
