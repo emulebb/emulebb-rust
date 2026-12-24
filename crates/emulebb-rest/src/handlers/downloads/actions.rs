@@ -11,6 +11,24 @@ use serde::Serializer;
 struct Ids {
     ids: Vec<String>,
 }
+// A distinct request shape keeps a malformed retry from becoming a start.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Start {
+    Ordinary(Ids),
+    Delivery(DeliveryRetry),
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct DeliveryRetry {
+    retry_delivery: FailedDelivery,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FailedDelivery {
+    id: String,
+    generation: String,
+}
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Remove {
@@ -179,11 +197,25 @@ fn outcome(value: &DownloadControlResult, accepted_status: u16) -> Outcome {
 }
 
 pub(crate) async fn download_start(State(state): State<RestState>, body: Bytes) -> Response {
-    let ids = match parse_required_json_body::<Ids>(&body) {
-        Ok(value) => value.ids,
-        Err(error) => return *error,
-    };
-    apply(state, DownloadAction::Start, ids).await
+    match parse_required_json_body::<Start>(&body) {
+        Ok(Start::Ordinary(Ids { ids })) => apply(state, DownloadAction::Start, ids).await,
+        Ok(Start::Delivery(request)) => {
+            let FailedDelivery { id, generation } = request.retry_delivery;
+            let Ok(value) = generation.parse::<u64>() else {
+                return invalid("expected a decimal delivery generation");
+            };
+            if value == 0 || value > i64::MAX as u64 || value.to_string() != generation {
+                return invalid("expected a positive decimal i64 delivery generation");
+            }
+            apply(
+                state,
+                DownloadAction::RetryDelivery { generation: value },
+                vec![id],
+            )
+            .await
+        }
+        Err(error) => *error,
+    }
 }
 pub(crate) async fn download_stop(State(state): State<RestState>, body: Bytes) -> Response {
     let ids = match parse_required_json_body::<Ids>(&body) {

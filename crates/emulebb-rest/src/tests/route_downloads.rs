@@ -641,6 +641,39 @@ async fn combined_patch_returns_no_content_and_contradiction_is_atomic() {
 }
 
 #[tokio::test]
+async fn delivery_retry_never_falls_back_to_start_for_malformed_or_stopped_work() {
+    let app = test_router();
+    let id = create(&app, 0x5b, Some(16), "stopped").await["id"].clone();
+    let uri = "/api/v1/downloads/start";
+    for invalid in [
+        json!({"retryDelivery":null}),
+        json!({"retryDelivery":[id,"1"]}),
+        json!({"retryDelivery":{"id":id,"generation":1}}),
+        json!({"retryDelivery":{"id":id,"generation":"01"}}),
+        json!({"ids":[id],"retryDelivery":{"id":id,"generation":"1"}}),
+        json!({"retryDelivery":{"id":id,"generation":"9223372036854775808"}}),
+    ] {
+        assert_eq!(
+            request(&app, "POST", uri, Some(invalid)).await.0,
+            StatusCode::BAD_REQUEST
+        );
+    }
+    let retry = json!({"retryDelivery":{"id":id,"generation":"1"}});
+    let (status, result) = request(&app, "POST", uri, Some(retry)).await;
+    assert_eq!(status, StatusCode::MULTI_STATUS, "{result}");
+    assert_eq!(result["data"][0]["status"], "unchanged");
+    let (_, detail) = request(
+        &app,
+        "GET",
+        &format!("/api/v1/downloads/{}", id.as_str().unwrap()),
+        None,
+    )
+    .await;
+    assert_eq!(detail["data"]["state"], "stopped");
+    assert_eq!(detail["data"].get("deliveryRetry"), Some(&Value::Null));
+}
+
+#[tokio::test]
 async fn admitted_actions_return_ordered_multistatus_and_failed_items_have_typed_errors() {
     let app = test_router();
     create(&app, 0x35, None, "started").await;

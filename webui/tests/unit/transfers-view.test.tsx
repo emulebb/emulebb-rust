@@ -114,7 +114,7 @@ describe("DownloadsView", () => {
     const client = new RestClient();
     const download: DownloadSummary = { ...job("1", "Sample.bin"), state: "stopped", intent: "stopped", waitingReason: null };
     const detail: DownloadDetail = {
-      ...download, waitingDetail: null, payloadVerified: false, failure: null,
+      ...download, waitingDetail: null, deliveryRetry: null, payloadVerified: false, failure: null,
       delivery: { path: null, displayPath: null, state: "pending", ownership: "none" },
     };
     const sources = [
@@ -155,6 +155,32 @@ describe("DownloadsView", () => {
     expect(await screen.findByText(label)).toBeVisible();
   });
 
+  it.each(["manual", "automatic"] as const)("offers delivery controls for %s recovery", async (mode) => {
+    const client = new RestClient();
+    const generation = "9007199254740993";
+    const detail: DownloadDetail = {
+      ...job("1", "Sample.bin"), state: mode === "manual" ? "failed" : "delivering", waitingReason: null, waitingDetail: null,
+      payloadVerified: true, delivery: { path: null, displayPath: null, state: "pending", ownership: "none" },
+      deliveryRetry: mode === "manual" ? { mode, generation } : { mode },
+      failure: mode === "manual" ? { code: "DELIVERY_FAILED", message: "Destination unavailable", failedAt: 1 } : null,
+    };
+    vi.spyOn(client, "getPage").mockResolvedValue({ data: [detail], meta: { apiVersion: "v1", nextCursor: null, hasMore: false } });
+    vi.spyOn(client, "get").mockImplementation(async () => detail);
+    const post = vi.spyOn(client, "post").mockResolvedValue([{ id: "1", status: "accepted", httpStatus: 202 }]);
+    render(<DownloadsView categories={[]} client={client} run={async (operation) => { await operation(); }} refreshGeneration={0} />);
+    fireEvent.click(await screen.findByRole("button", { name: "Sample.bin" }));
+    if (mode === "manual") {
+      expect(await screen.findByText("Destination unavailable")).toBeVisible();
+      fireEvent.click(screen.getByRole("button", { name: "Retry delivery" }));
+      await waitFor(() => expect(post).toHaveBeenCalledOnce());
+      expect(post).toHaveBeenCalledWith("downloads/start", { retryDelivery: { id: "1", generation } });
+    } else {
+      expect(await screen.findByText("The daemon will retry automatically.")).toBeVisible();
+      expect(screen.queryByRole("button", { name: "Retry delivery" })).toBeNull();
+      expect(post).not.toHaveBeenCalled();
+    }
+  });
+
   it.each([
     ["storage-unavailable", 1800000000, "Download storage or free space is unavailable."],
     ["scheduler-capacity", null, "Ready to run when a download slot is free."],
@@ -162,7 +188,7 @@ describe("DownloadsView", () => {
     const client = new RestClient();
     const download: DownloadSummary = { ...job("1", "Sample.bin"), state: "queued", waitingReason: "resources" };
     const detail: DownloadDetail = {
-      ...download, waitingDetail: { code, nextEligibleAt }, payloadVerified: false, failure: null,
+      ...download, deliveryRetry: null, waitingDetail: { code, nextEligibleAt }, payloadVerified: false, failure: null,
       delivery: { path: null, displayPath: null, state: "pending", ownership: "none" },
     };
     vi.spyOn(client, "getPage").mockResolvedValue({ data: [download], meta: { apiVersion: "v1", nextCursor: null, hasMore: false } });

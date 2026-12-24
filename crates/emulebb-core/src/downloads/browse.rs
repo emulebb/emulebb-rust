@@ -7,9 +7,38 @@ pub struct DownloadDetail {
     #[serde(flatten)]
     pub summary: DownloadSummary,
     pub waiting_detail: Option<DownloadWaitingDetail>,
+    pub delivery_retry: Option<DownloadDeliveryRetry>,
     pub payload_verified: bool,
     pub delivery: DownloadDelivery,
     pub failure: Option<DownloadFailure>,
+}
+
+/// Only a verified, undelivered, started job may be awaiting delivery.
+#[derive(Debug, Serialize, PartialEq, Eq)]
+#[serde(tag = "mode", rename_all = "kebab-case")]
+pub enum DownloadDeliveryRetry {
+    Automatic,
+    Manual { generation: String },
+}
+
+impl DownloadDeliveryRetry {
+    fn for_job(job: &DownloadJobRecord, state: DownloadDeliveryState) -> Option<Self> {
+        if state != DownloadDeliveryState::Pending
+            || !job.payload_verified
+            || job.finalized_at_s.is_some()
+            || job.removed_at_s.is_some()
+            || job.intent != DownloadIntent::Started
+        {
+            return None;
+        }
+        match &job.storage_failure {
+            None => Some(Self::Automatic),
+            Some(error) if error.code() == "DELIVERY_FAILED" => Some(Self::Manual {
+                generation: job.token.generation.to_string(),
+            }),
+            _ => None,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -170,6 +199,7 @@ impl EmulebbCore {
             };
             let token = detail.job.token;
             let payload_verified = detail.job.payload_verified;
+            let delivery_retry = DownloadDeliveryRetry::for_job(&detail.job, delivery_state);
             let summary = live_download_summary(
                 &self.ed2k_transfers,
                 detail.job,
@@ -180,6 +210,7 @@ impl EmulebbCore {
             );
             Ok(DownloadDetail {
                 waiting_detail: summary.waiting_reason.map(|_| waiting.detail(token)),
+                delivery_retry,
                 summary,
                 payload_verified,
                 delivery: DownloadDelivery::from_native_path(

@@ -10,8 +10,8 @@ use serde::Serialize;
 mod browse;
 mod waiting;
 pub use browse::{
-    DownloadDelivery, DownloadDeliveryOwnership, DownloadDeliveryState, DownloadDetail,
-    DownloadFailure, DownloadPart, DownloadPartPage,
+    DownloadDelivery, DownloadDeliveryOwnership, DownloadDeliveryRetry, DownloadDeliveryState,
+    DownloadDetail, DownloadFailure, DownloadPart, DownloadPartPage,
 };
 pub(crate) use waiting::WaitingObservation;
 pub use waiting::{DownloadWaitingCode, DownloadWaitingDetail, DownloadWaitingReason};

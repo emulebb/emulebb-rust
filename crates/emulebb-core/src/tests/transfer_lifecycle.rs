@@ -1672,6 +1672,95 @@ async fn recorded_delivery_finalizes_after_restart_without_internal_storage() {
 }
 
 #[tokio::test]
+async fn delivery_retry_reopens_only_the_observed_failure_and_never_replaces_an_occupant() {
+    use crate::{DownloadAction, DownloadChange, DownloadDeliveryRetry};
+
+    let root = unique_runtime_dir("core-delivery-retry-exact-generation");
+    std::fs::create_dir_all(&root).unwrap();
+    let incoming = root.join("incoming-blocked");
+    std::fs::write(&incoming, b"temporary obstruction").unwrap();
+    let core = EmulebbCore::new(
+        "test",
+        FileIndex::open(&root.join("metadata.sqlite")).unwrap(),
+        root.join("transfers"),
+    )
+    .unwrap()
+    .with_incoming_dir(incoming.clone());
+    let payload = b"verified retry payload";
+    let token = ready_download_for_delivery(&core, &root, "Sample.bin", payload).await;
+    let id = token.job_id;
+    assert!(core.deliver_completed_download(token).await.is_err());
+    let failed = core.ed2k_transfers.download_job(id).await.unwrap().unwrap();
+    let generation = failed.token.generation;
+    assert!(failed.payload_verified);
+    drop(failed);
+    let detail = core.download_detail(id).await.unwrap().unwrap();
+    assert_eq!(detail.failure.as_ref().unwrap().code, "DELIVERY_FAILED");
+    assert_eq!(
+        detail.delivery_retry,
+        Some(DownloadDeliveryRetry::Manual {
+            generation: generation.to_string()
+        })
+    );
+    assert!(detail.payload_verified);
+    drop(detail);
+    let retry = async |generation| {
+        let batch = core
+            .control_downloads(DownloadAction::RetryDelivery { generation }, &[id])
+            .await
+            .unwrap();
+        batch.results()[0].outcome.unwrap()
+    };
+    assert_eq!(retry(token.generation).await, DownloadChange::Unchanged);
+    assert_eq!(core.maintain_download_delivery().await.unwrap(), 0);
+    std::fs::remove_file(&incoming).unwrap();
+    std::fs::create_dir_all(&incoming).unwrap();
+    let occupied = incoming.join("Sample.bin");
+    std::fs::write(&occupied, b"unrelated").unwrap();
+    assert_eq!(retry(generation).await, DownloadChange::Changed);
+    assert_eq!(retry(generation).await, DownloadChange::Unchanged);
+    assert!(
+        core.ed2k_transfers
+            .download_jobs_after(None, 1, true)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let detail = core.download_detail(id).await.unwrap().unwrap();
+    assert!(detail.payload_verified && detail.failure.is_none());
+    assert_eq!(
+        detail.summary.intent,
+        emulebb_metadata::DownloadIntent::Started
+    );
+    assert_eq!(
+        detail.delivery_retry,
+        Some(DownloadDeliveryRetry::Automatic)
+    );
+    drop(detail);
+    assert_eq!(core.maintain_download_delivery().await.unwrap(), 1);
+    let detail = core.download_detail(id).await.unwrap().unwrap();
+    assert_eq!(detail.summary.state, crate::DownloadState::Completed);
+    assert!(detail.delivery_retry.is_none());
+    assert_eq!(std::fs::read(&occupied).unwrap(), b"unrelated");
+    assert_eq!(
+        std::fs::read(incoming.join("Sample_01.bin")).unwrap(),
+        payload
+    );
+    drop(detail);
+    let done = core
+        .ed2k_transfers
+        .download_job(id)
+        .await
+        .unwrap()
+        .unwrap()
+        .token;
+    assert_eq!(retry(done.generation).await, DownloadChange::Unchanged);
+    assert_eq!(core.maintain_download_delivery().await.unwrap(), 0);
+    assert_eq!(std::fs::read_dir(&incoming).unwrap().count(), 2);
+    core.drain_persistence().await.unwrap();
+}
+
+#[tokio::test]
 async fn unfinished_delivery_failure_requires_explicit_start_after_restart() {
     let root = unique_runtime_dir("core-delivery-manual-storage-retry");
     std::fs::create_dir_all(&root).unwrap();

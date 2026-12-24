@@ -773,6 +773,16 @@ export function DownloadsView(props: DownloadsViewProps) {
         </>}
         <div><dt>Delivery</dt><dd>{details.delivery.state === "delivered" ? "Delivered" : "Pending"}
           {details.delivery.displayPath && <span class="download-delivery-path">{details.delivery.displayPath}</span>}</dd></div>
+        {details.deliveryRetry?.mode === "automatic" && <div><dt>Delivery retry</dt><dd>The daemon will retry automatically.</dd></div>}
+        {details.deliveryRetry?.mode === "manual" && <div><dt>Delivery retry</dt><dd>
+          Check the destination, then retry the verified file.{" "}
+          <button class="btn" type="button" onClick={() => {
+            const retry = details.deliveryRetry;
+            if (retry?.mode === "manual") void props.run(
+              () => props.client.retryDelivery(details.id, retry.generation), "Delivery request processed"
+            );
+          }}>Retry delivery</button>
+        </dd></div>}
         {details.failure && <div><dt>Failure</dt><dd>{details.failure.message}</dd></div>}
       </dl> : detailError ? <div class="notice alert alert-danger" role="alert">{detailError}</div>
         : <p role="status">Loading download details…</p>)}

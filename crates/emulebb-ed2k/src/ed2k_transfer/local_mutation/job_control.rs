@@ -26,6 +26,7 @@ enum Control<'a> {
         &'a Path,
         Option<&'a transfer::DownloadJobChangeObserver>,
     ),
+    RetryDelivery(JobToken, Option<&'a transfer::DownloadJobChangeObserver>),
     Begin(JobToken, Option<&'a Path>),
     End(
         JobToken,
@@ -55,6 +56,7 @@ enum OwnedControl {
         PathBuf,
         Option<transfer::DownloadJobChangeObserver>,
     ),
+    RetryDelivery(JobToken, Option<transfer::DownloadJobChangeObserver>),
     Begin(JobToken, Option<PathBuf>),
     End(
         JobToken,
@@ -106,7 +108,10 @@ impl LocalMutationRegistry {
                     withdrawal_path_charge(path)?;
                 }
             }
-            Control::End(..) | Control::Learn(..) | Control::Fail(..) => {}
+            Control::RetryDelivery(..)
+            | Control::End(..)
+            | Control::Learn(..)
+            | Control::Fail(..) => {}
         }
         // WHY: selection's caller cannot rebind its prepared peer until it
         // receives the committed successor. Reject a competing root writer
@@ -138,6 +143,9 @@ impl LocalMutationRegistry {
             ),
             Control::Start(token, path, observer) => {
                 OwnedControl::Start(token, path.to_owned(), observer.cloned())
+            }
+            Control::RetryDelivery(token, observer) => {
+                OwnedControl::RetryDelivery(token, observer.cloned())
             }
             Control::Begin(token, path) => OwnedControl::Begin(token, path.map(Path::to_owned)),
             Control::End(token, guard) => OwnedControl::End(token, guard),
@@ -177,6 +185,7 @@ impl LocalMutationRegistry {
                 let (hash, old_token) = match &change {
                     OwnedControl::Admit(request, ..) => (request.file_hash.clone(), None),
                     OwnedControl::Start(token, ..)
+                    | OwnedControl::RetryDelivery(token, _)
                     | OwnedControl::Begin(token, _)
                     | OwnedControl::End(token, _)
                     | OwnedControl::Learn(token, ..)
@@ -278,6 +287,16 @@ impl LocalMutationRegistry {
                             .start_download_job(*token, path)
                             .inspect_err(invalidate_uncertain_commit)?;
                         committed = value.as_ref().is_some_and(|job| job.token != *token);
+                        if committed && let Some(observer) = observer {
+                            observer(token.job_id);
+                        }
+                        ControlResult::Job(value)
+                    }
+                    OwnedControl::RetryDelivery(token, observer) => {
+                        let value = metadata
+                            .retry_failed_delivery(*token)
+                            .inspect_err(invalidate_uncertain_commit)?;
+                        committed = value.is_some();
                         if committed && let Some(observer) = observer {
                             observer(token.job_id);
                         }
@@ -472,6 +491,21 @@ impl transfer::Ed2kTransferRuntime {
             _ => unreachable!(),
         }))
     }
+    /// Reopen only the recorded delivery fault on this exact generation.
+    /// The next ordinary delivery pass owns all destination I/O.
+    pub async fn retry_failed_delivery(
+        &self,
+        token: JobToken,
+        observer: Option<transfer::DownloadJobChangeObserver>,
+    ) -> Result<bool> {
+        let receipt = self
+            .local_mutations
+            .submit_control(self, Control::RetryDelivery(token, observer.as_ref()))?
+            .await
+            .map_err(|_| LocalMutationError::Unknown)??;
+        Ok(receipt.job().is_some())
+    }
+
     /// Select healthy started work with a fresh callback fence. A missing path
     /// selects discovery only; it creates no logical or physical backing.
     pub async fn begin_download_job_execution(

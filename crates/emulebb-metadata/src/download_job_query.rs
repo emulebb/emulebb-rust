@@ -68,6 +68,7 @@ impl MetadataStore {
                 AND j.intent='started' AND j.removed_at_s IS NULL AND j.finalized_at_s IS NULL
                 AND j.storage_failure_code IS NULL AND j.delete_requested_at_s IS NULL
                 AND j.expected_size_bytes IS NOT NULL
+                AND (j.payload_complete=0 OR j.final_rehash_pending=1)
              LEFT JOIN known_files k ON k.id=j.known_file_id
              ORDER BY h.job_id",
         )?;

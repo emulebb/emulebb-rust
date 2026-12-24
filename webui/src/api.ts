@@ -198,6 +198,7 @@ export type DownloadDetail = DownloadSummary & {
     code: "network-unavailable" | "awaiting-sources" | "storage-unavailable" | "scheduler-capacity";
     nextEligibleAt: number | null;
   } | null;
+  deliveryRetry: { mode: "automatic" } | { mode: "manual"; generation: string } | null;
   payloadVerified: boolean;
   delivery: { path: string | null; displayPath: string | null; state: "pending" | "delivered"; ownership: "none" | "owned" | "unowned" };
   failure: { code: string; message: string; failedAt: number } | null;
@@ -887,6 +888,16 @@ export class RestClient {
   async controlDownloads(action: "start" | "stop" | "verify" | "remove", ids: string[], deleteData?: boolean): Promise<DownloadBatchItem[]> {
     const items = await this.post<DownloadBatchItem[]>(`downloads/${action}`,
       action === "remove" ? { ids, deleteData } : { ids });
+    return this.checkDownloadResults(items);
+  }
+
+  async retryDelivery(id: string, generation: string): Promise<DownloadBatchItem> {
+    const items = await this.post<DownloadBatchItem[]>("downloads/start", { retryDelivery: { id, generation } });
+    if (items.length !== 1 || items[0].id !== id) throw new Error("Unexpected delivery reply. Check the download status.");
+    return this.checkDownloadResults(items)[0];
+  }
+
+  private checkDownloadResults(items: DownloadBatchItem[]): DownloadBatchItem[] {
     const failed = items.filter((item) => item.status === "failed");
     if (failed.length) {
       const first = failed[0];
