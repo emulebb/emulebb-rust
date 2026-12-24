@@ -213,7 +213,12 @@ impl Ed2kTcpDiagnosticFrameWriter<'_, '_> {
         };
         let mut written = 0;
         while written < wire_chunk.len() {
-            match self.transport.stream.write(&wire_chunk[written..]).await {
+            match write_or_stop(
+                self.transport.write_stop.as_ref(),
+                self.transport.stream.write(&wire_chunk[written..]),
+            )
+            .await
+            {
                 Ok(0) => {
                     let error = io::Error::new(
                         io::ErrorKind::WriteZero,
@@ -290,6 +295,23 @@ pub(super) struct Ed2kTransport {
     /// Reusable ciphertext scratch for obfuscated sends, so every write does
     /// not allocate a fresh copy of the packet.
     write_buf: Vec<u8>,
+    /// A returning grant drains cooperatively. A peer that stops reading
+    /// must not pin file retirement while the listener owns the stream.
+    pub(super) write_stop: Option<tokio_util::sync::CancellationToken>,
+}
+
+async fn write_or_stop<T>(
+    stop: Option<&tokio_util::sync::CancellationToken>,
+    write: impl std::future::Future<Output = io::Result<T>>,
+) -> io::Result<T> {
+    let Some(stop) = stop else {
+        return write.await;
+    };
+    tokio::select! {
+        biased;
+        () = stop.cancelled() => Err(io::Error::new(io::ErrorKind::ConnectionAborted, "eD2k grant retired")),
+        result = write => result,
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -344,6 +366,7 @@ impl Ed2kTransport {
             #[cfg(feature = "packet-diagnostics")]
             diagnostic_peer_hash: None,
             write_buf: Vec::new(),
+            write_stop: None,
         }
     }
 
@@ -635,9 +658,13 @@ impl Ed2kTransport {
             self.write_buf.clear();
             self.write_buf.extend_from_slice(bytes);
             cipher.apply(&mut self.write_buf);
-            self.stream.write_all(&self.write_buf).await?;
+            write_or_stop(
+                self.write_stop.as_ref(),
+                self.stream.write_all(&self.write_buf),
+            )
+            .await?;
         } else {
-            self.stream.write_all(bytes).await?;
+            write_or_stop(self.write_stop.as_ref(), self.stream.write_all(bytes)).await?;
         }
         Ok(())
     }
@@ -847,6 +874,31 @@ mod tests {
     use super::super::OP_HELLO;
     use super::*;
     use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn queued_grant_cancellation_wins_over_a_stalled_or_writable_socket() {
+        let stop = tokio_util::sync::CancellationToken::new();
+        let write = write_or_stop(Some(&stop), std::future::pending::<io::Result<usize>>());
+        tokio::pin!(write);
+        tokio::select! {
+            biased;
+            result = &mut write => panic!("write completed before cancellation: {result:?}"),
+            () = std::future::ready(()) => stop.cancel(),
+        }
+        assert_eq!(
+            write.await.unwrap_err().kind(),
+            io::ErrorKind::ConnectionAborted
+        );
+        let (mut transport, peer) = transport_with_prefetched(Vec::new()).await;
+        transport.write_stop = Some(stop.clone());
+        assert!(transport.write_all(b"stale").await.is_err());
+        assert!(
+            transport
+                .write_all_diagnostic("test", peer.local_addr().unwrap(), "send", b"stale")
+                .await
+                .is_err()
+        );
+    }
 
     /// Build a plaintext transport whose `read_packet` consumes only the
     /// `prefetched` bytes (the cap/header validation happens before any payload

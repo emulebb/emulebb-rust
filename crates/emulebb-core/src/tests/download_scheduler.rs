@@ -1033,7 +1033,7 @@ async fn run_attempt_stops_immediately_when_pre_cancelled() {
     cancel.cancel();
 
     let result = core
-        .run_ed2k_download_attempt(&transfer, transfer.job_token(), &cancel, None)
+        .run_ed2k_download_attempt(&transfer, transfer.job_token(), &cancel, None, None)
         .await
         .unwrap();
     assert!(
@@ -1059,6 +1059,32 @@ fn hash_only_transfer_without_sources_remains_queued() {
 
 #[tokio::test]
 async fn explicit_link_source_dials_without_server_config() {
+    exercise_link_source_selection(LinkSourceCase::LinkOnly).await;
+}
+
+#[tokio::test]
+async fn queued_busy_waiter_does_not_hide_a_new_link_source_or_renew_its_ttl() {
+    exercise_link_source_selection(LinkSourceCase::Busy).await;
+}
+
+#[tokio::test]
+async fn queued_banned_waiter_does_not_hide_a_new_link_source() {
+    exercise_link_source_selection(LinkSourceCase::Banned).await;
+}
+
+#[tokio::test]
+async fn queued_detached_waiter_and_cooling_alternative_return_to_the_scheduler() {
+    exercise_link_source_selection(LinkSourceCase::Cooling).await;
+}
+
+enum LinkSourceCase {
+    LinkOnly,
+    Banned,
+    Busy,
+    Cooling,
+}
+
+async fn exercise_link_source_selection(case: LinkSourceCase) {
     let runtime_dir = unique_runtime_dir("emulebb-core-hash-only-explicit-source");
     let mut network = test_network_config_with_store(
         &runtime_dir,
@@ -1096,12 +1122,78 @@ async fn explicit_link_source_dials_without_server_config() {
     drop(download);
     let (guard, transfer) = core.select_download_execution(id).await.unwrap().unwrap();
     let cancel = CancellationToken::new();
+    let token = transfer.job_token();
+    let file = Ed2kHash::from_bytes([0x81; 16]);
+    let parked = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let endpoint = (Ipv4Addr::LOCALHOST, parked.local_addr().unwrap().port());
+    let stamp = tokio::time::Instant::now().into_std();
+    if matches!(case, LinkSourceCase::Busy | LinkSourceCase::Banned) {
+        let mut waiting = direct_test_source(file, endpoint.0, endpoint.1);
+        waiting.user_hash = Some([0x52; 16]);
+        let mut state = core.state.lock().await;
+        let registry = &mut state.download_source_registry;
+        registry.add_candidate(
+            stamp,
+            DownloadSourceCandidate {
+                file_hash: file,
+                source: waiting.clone(),
+                last_seen: stamp,
+            },
+        );
+        registry
+            .lease_best_for_file(stamp, Duration::ZERO, &waiting, file)
+            .unwrap();
+        let id = registry.source_lease_id(&waiting, file).unwrap().0;
+        assert!(registry.finish_reask(token, endpoint, id, Some(file), stamp));
+        if matches!(case, LinkSourceCase::Busy) {
+            let other = emulebb_metadata::JobToken {
+                generation: token.generation + 1,
+                ..token
+            };
+            state.active_download_peer_endpoints.insert(endpoint, other);
+        } else {
+            core.ed2k_transfers.ban_store().ban(None, waiting.user_hash);
+        }
+    }
+    if matches!(case, LinkSourceCase::Cooling) {
+        let link = direct_test_source(file, Ipv4Addr::LOCALHOST, source_port);
+        core.register_download_source_candidates(file, std::slice::from_ref(&link))
+            .await;
+        let (acquired, _, _) = core
+            .acquire_direct_download_source_leases(token, file, std::slice::from_ref(&link))
+            .await;
+        assert_eq!(acquired.len(), 1);
+        core.release_direct_download_source_leases(token, &[(link.ip, link.tcp_port)])
+            .await;
+        core.state
+            .lock()
+            .await
+            .active_download_peer_endpoints
+            .insert(endpoint, token);
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(2),
+            core.run_ed2k_download_attempt(&transfer, token, &cancel, None, None),
+        )
+        .await
+        .expect("pressure checks must not wait for a second peer's cooldown")
+        .unwrap();
+        assert_eq!(outcome, Some("downloading"));
+        assert_eq!(
+            core.state
+                .lock()
+                .await
+                .active_download_peer_endpoints
+                .get(&endpoint),
+            Some(&token)
+        );
+        return;
+    }
     let attempt_core = core.clone();
     let attempt_cancel = cancel.clone();
     let attempt = tokio::spawn(async move {
         let _guard = guard;
         attempt_core
-            .run_ed2k_download_attempt(&transfer, transfer.job_token(), &attempt_cancel, None)
+            .run_ed2k_download_attempt(&transfer, transfer.job_token(), &attempt_cancel, None, None)
             .await
     });
 
@@ -1109,6 +1201,22 @@ async fn explicit_link_source_dials_without_server_config() {
         .await
         .expect("explicit source should be dialed")
         .unwrap();
+    if matches!(case, LinkSourceCase::Busy | LinkSourceCase::Banned) {
+        let state = core.state.lock().await;
+        let registry = &state.download_source_registry;
+        assert_eq!(registry.ready_reask_sources(token, file, stamp).len(), 1);
+        let expired = stamp + Duration::from_secs(3600) + Duration::from_nanos(1);
+        assert!(
+            registry
+                .ready_reask_sources(token, file, expired)
+                .is_empty()
+        );
+        tokio::select! {
+            biased;
+            incoming = parked.accept() => panic!("attempted unavailable source: {incoming:?}"),
+            () = std::future::ready(()) => {},
+        }
+    }
     drop(stream);
     cancel.cancel();
     let _ = tokio::time::timeout(Duration::from_secs(5), attempt)

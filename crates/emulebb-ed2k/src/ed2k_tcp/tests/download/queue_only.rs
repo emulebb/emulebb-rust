@@ -384,6 +384,26 @@ async fn queued_peer_waits_past_read_timeout_for_late_accept_upload() {
 
 #[tokio::test]
 async fn clear_tcp_queue_session_negotiates_an_obfuscated_udp_reask() {
+    exercise_queued_grant(GrantEnd::Complete).await;
+}
+
+#[tokio::test]
+async fn queued_grant_listener_shutdown_flushes_the_received_prefix() {
+    exercise_queued_grant(GrantEnd::Disconnect).await;
+}
+
+#[tokio::test]
+async fn queued_grant_selection_drains_the_received_prefix_after_udp_stops() {
+    exercise_queued_grant(GrantEnd::Retire).await;
+}
+
+enum GrantEnd {
+    Complete,
+    Disconnect,
+    Retire,
+}
+
+async fn exercise_queued_grant(end: GrantEnd) {
     use crate::ed2k_client_udp::{
         OutboundReaskTarget, ReaskCommand, build_reask_file_ping_datagram, reask_command_channel,
     };
@@ -391,8 +411,9 @@ async fn clear_tcp_queue_session_negotiates_an_obfuscated_udp_reask() {
     const PEER_HASH: [u8; 16] = [0x42; 16];
     const SIZE: u64 = 32_768;
     let root = unique_test_dir("ed2k-clear-queue-keyed-reask");
-    let runtime = Ed2kTransferRuntime::load_or_create(&root).unwrap();
-    let file_hash = emulebb_kad_proto::Ed2kHash::from_bytes([0x5a; 16]);
+    let runtime = Arc::new(Ed2kTransferRuntime::load_or_create(&root).unwrap());
+    let payload = vec![0x5a; SIZE as usize];
+    let file_hash = emulebb_kad_proto::Ed2kHash::from_bytes(Md4::digest(&payload).into());
     let job = crate::ed2k_transfer::test_support::admit_download_job(
         &runtime,
         file_hash,
@@ -446,8 +467,10 @@ async fn clear_tcp_queue_session_negotiates_an_obfuscated_udp_reask() {
             .await
             .unwrap();
         stream.shutdown().await.unwrap();
+        listener
     });
     let (handle, mut commands) = reask_command_channel();
+    handle.bind_incoming_grants(&runtime);
     let outcome = download_file_from_peer(Ed2kPeerDownloadOptions {
         hello_udp_reachability: None,
         job_token: job.token,
@@ -489,11 +512,16 @@ async fn clear_tcp_queue_session_negotiates_an_obfuscated_udp_reask() {
         timeout: Duration::from_secs(3),
         upload_context: None,
         established_context: None,
-        reask_register: Some(handle),
+        reask_register: Some(handle.for_direct_lease(
+            job.token,
+            file_hash,
+            (test_bind_ip(), peer_addr.port()),
+            93,
+        )),
     })
     .await
     .unwrap();
-    server.await.unwrap();
+    let original_listener = server.await.unwrap();
     assert_eq!(outcome, Ed2kPeerDownloadOutcome::QueuedDetachedForUdpReask);
     let ReaskCommand::Register(args) = commands.try_recv().unwrap() else {
         panic!("expected the detached source registration");
@@ -518,6 +546,127 @@ async fn clear_tcp_queue_session_negotiates_an_obfuscated_udp_reask() {
     .expect("negotiated peer key should decrypt the UDP datagram");
     assert_eq!(plain[1], crate::ed2k_client_udp::OP_REASKFILEPING);
     assert_eq!(&plain[2..18], &file_hash.0);
+
+    // A real promotion connects back from an ephemeral port. Register
+    // the detached waiter, put a UDP reply in flight, then return on TCP.
+    use crate::ed2k_client_udp::{
+        ReaskEvent, ReaskService, reask_event_channel, runtime::apply_reask_command,
+    };
+    let authority = crate::reachability::ReachabilityRuntimeAuthority::new();
+    let mut service = ReaskService::new([0x11; 16], 4, authority.reader());
+    let (events, mut rx) = reask_event_channel();
+    let udp = args.endpoint;
+    assert_eq!(args.lease_id, Some(93));
+    apply_reask_command(&mut service, &events, ReaskCommand::Register(args));
+    let now = std::time::Instant::now();
+    assert!(service.mark_reask_sent(udp, None, now));
+    let inbound = TcpListener::bind((test_bind_ip(), 0)).await.unwrap();
+    let bound = inbound.local_addr().unwrap();
+    let (owner, stop) = start_single_listener_connection(
+        inbound,
+        test_dht().await,
+        Arc::new(RwLock::new(Ed2kServerState::default())),
+        Arc::new(Mutex::new(KadFirewallState::default())),
+        listener_secure_ident(),
+        Arc::clone(&runtime),
+        listener_hello_identity(),
+        crate::PortTestRegistry::new(),
+    );
+    let identity = Ed2kHelloIdentity {
+        user_hash: PEER_HASH,
+        tcp_port: peer_addr.port(),
+        udp_port: udp.1,
+        client_id: u32::from_le_bytes(test_bind_ip().octets()),
+        ..peer_hello_identity()
+    };
+    let mut peer = connect_peer_and_exchange_hello(bound, identity.clone()).await;
+    assert_ne!(peer.local_addr().unwrap(), peer_addr);
+    peer.write_all(&encode_accept_upload_req()).await.unwrap();
+    let claim = tokio::time::timeout(
+        crate::ed2k_tcp::ED2K_CONNECTION_IDLE_TIMEOUT,
+        commands.recv(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(matches!(claim, ReaskCommand::ClaimGrant(_)));
+    apply_reask_command(&mut service, &events, claim);
+    assert!(service.source(udp).is_none());
+    assert!(rx.try_recv().is_err());
+    let ack = [
+        OP_EMULEPROT,
+        crate::ed2k_client_udp::OP_REASKACK,
+        0,
+        0,
+        1,
+        0,
+    ];
+    assert!(matches!(
+        service.handle_inbound(&ack, SocketAddr::from(udp), now),
+        crate::ed2k_client_udp::ReaskInboundOutcome::Ignored(_)
+    ));
+    loop {
+        let frame = read_packet(&mut peer).await;
+        assert_ne!(frame[5], super::OP_STARTUPLOADREQ, "already granted");
+        if frame[5] == super::OP_REQUESTPARTS {
+            let (hash, ranges) = decode_request_parts_payload(&frame[6..], false).unwrap();
+            assert_eq!(hash, file_hash);
+            assert_eq!(ranges, vec![(0, SIZE)]);
+            break;
+        }
+    }
+    assert!(rx.try_recv().is_err());
+    if matches!(end, GrantEnd::Complete) {
+        let part = encode_sending_part(&file_hash, 0, SIZE, &payload, false).unwrap();
+        peer.write_all(&part).await.unwrap();
+        peer.shutdown().await.unwrap();
+        owner.await.unwrap();
+        assert!(runtime.manifest(job.token).await.unwrap().completed);
+    } else {
+        let prefix = &payload[..4096];
+        let part = encode_sending_part(&file_hash, 0, prefix.len() as u64, prefix, false).unwrap();
+        peer.write_all(&part).await.unwrap();
+        // A reply on this same ordered stream proves the prefix has been read.
+        peer.write_all(&encode_hello_request(&identity))
+            .await
+            .unwrap();
+        let _ = read_until_opcode(&mut peer, OP_EDONKEYPROT, OP_HELLOANSWER).await;
+        assert_eq!(
+            runtime.manifest(job.token).await.unwrap().pieces[0].bytes_written,
+            0
+        );
+        drop(commands);
+        if matches!(end, GrantEnd::Disconnect) {
+            stop.cancel();
+        } else {
+            assert!(handle.retire_execution(job.token).await.is_err());
+            assert_eq!(
+                runtime.manifest(job.token).await.unwrap().pieces[0].bytes_written,
+                4096
+            );
+        }
+        owner.await.unwrap();
+        let manifest = runtime.manifest(job.token).await.unwrap();
+        assert_eq!(manifest.pieces[0].bytes_written, 4096);
+        assert!(!manifest.completed);
+    }
+    let sources = runtime.live_download_sources(job.token);
+    assert_eq!(
+        sources.len(),
+        1,
+        "the returning port must not create a second source"
+    );
+    assert_eq!(sources[0].endpoint, peer_addr);
+    assert_eq!(sources[0].user_hash, Some(PEER_HASH));
+    tokio::select! {
+        biased;
+        result = original_listener.accept() => panic!("unexpected second TCP dial: {result:?}"),
+        () = std::future::ready(()) => {},
+    }
+    assert!(matches!(rx.try_recv(), Ok(ReaskEvent::SourceReleased {
+        job_token, endpoint, lease_id: Some(93), retry_tcp: None, ..
+    }) if job_token == job.token && endpoint == (test_bind_ip(), peer_addr.port())));
+    assert!(rx.try_recv().is_err());
 }
 
 #[tokio::test]

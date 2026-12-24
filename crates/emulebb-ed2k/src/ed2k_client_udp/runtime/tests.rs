@@ -685,6 +685,68 @@ fn direct_waiter(
 }
 
 #[tokio::test]
+async fn queued_grant_claim_serializes_with_expiry_and_retirement() {
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = Ed2kTransferRuntime::load_or_create(dir.path()).unwrap();
+    let (mut service, _lease) = service();
+    let (handle, mut commands) = reask_command_channel();
+    handle.bind_incoming_grants(&runtime);
+    let (events, mut receiver) = reask_event_channel();
+    let file = Ed2kHash([31; 16]);
+    let (_store, token) = admitted_job(file);
+    let now = reask_now();
+    let mut args = direct_waiter(token, file, now);
+    args.user_hash = Some([7; 16]);
+    let endpoint = args.endpoint;
+    let tcp = (endpoint.0, args.tcp_port);
+    apply_reask_command(&mut service, &events, ReaskCommand::Register(args.clone()));
+    assert!(runtime.queued_grants.claim(tcp, [0; 16]).await.is_none());
+    for (addr, hash) in [((tcp.0, tcp.1 + 1), [7; 16]), (tcp, [8; 16])] {
+        let (claim, ()) = tokio::join!(runtime.queued_grants.claim(addr, hash), async {
+            apply_reask_command(&mut service, &events, commands.recv().await.unwrap());
+        });
+        assert!(claim.is_none());
+        assert!(service.source(endpoint).is_some());
+    }
+
+    // A deadline that claimed the lease first prohibits an inbound handoff.
+    let due = now + crate::ed2k_client_udp::FILE_REASK_TIME;
+    let out = service.tick(due, REASK_REPLY_TIMEOUT, reask_info);
+    assert_eq!(out.retry_tcp.len(), 1);
+    let (late, ()) = tokio::join!(runtime.queued_grants.claim(tcp, [7; 16]), async {
+        apply_reask_command(&mut service, &events, commands.recv().await.unwrap());
+    });
+    assert!(late.is_none());
+    args.lease_id = Some(74);
+    args.last_tcp_file_request = Some(due);
+    apply_reask_command(&mut service, &events, ReaskCommand::Register(args));
+    let (claimed, ()) = tokio::join!(runtime.queued_grants.claim(tcp, [7; 16]), async {
+        apply_reask_command(&mut service, &events, commands.recv().await.unwrap());
+    });
+    let claim = claimed.unwrap();
+    assert_eq!(claim.source.lease_id, Some(74));
+    assert_eq!(service.source_count(), 0);
+    let mut drain = std::pin::pin!(handle.retire_execution(token));
+    tokio::select! {
+        result = &mut drain => panic!("retired before command receipt: {result:?}"),
+        command = commands.recv() => apply_reask_command(&mut service, &events, command.unwrap()),
+    }
+    tokio::select! {
+        result = &mut drain => panic!("retired before listener drain: {result:?}"),
+        () = claim.stop.cancelled() => {}
+    }
+    assert!(receiver.try_recv().is_err());
+    drop(claim);
+    drain.await.unwrap();
+    assert!(
+        matches!(receiver.try_recv(), Ok(ReaskEvent::SourceReleased {
+        endpoint: addr, lease_id: Some(74), retry_tcp: None, ..
+    }) if addr == tcp)
+    );
+    assert!(receiver.try_recv().is_err());
+}
+
+#[tokio::test]
 async fn queued_tcp_preference_is_direct_and_rechecks_alternate_file_and_peer_clocks() {
     use crate::ed2k_transfer::{SourceExchangePlan, test_support::admit_download_job};
     let root = tempfile::tempdir().unwrap();

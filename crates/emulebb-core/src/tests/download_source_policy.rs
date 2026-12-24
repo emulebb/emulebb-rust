@@ -1172,6 +1172,19 @@ async fn queued_swap_revalidates_ownership_and_keeps_the_original_retry_on_refus
             .await
             .is_none()
     );
+    let state = core.state.lock().await;
+    let sources = state
+        .download_source_registry
+        .ready_reask_sources(preferred.0, alternate, now);
+    assert_eq!(sources.len(), 1);
+    assert_eq!(sources[0].file_hash, alternate);
+    assert_eq!(sources[0].tcp_port, tcp.1);
+    assert!(
+        state
+            .download_source_registry
+            .ready_reask_sources(token, file, now)
+            .is_empty()
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -1246,6 +1259,14 @@ async fn queued_tcp_refresh_is_one_use_even_when_discovery_is_full() {
             .settle_reask_release(token, tcp, first, Some(file))
             .await
     );
+    let ready = core
+        .state
+        .lock()
+        .await
+        .download_source_registry
+        .ready_reask_sources(token, file, now);
+    assert_eq!(ready.len(), 1);
+    assert_eq!(ready[0].tcp_port, tcp.1);
     let (acquired, deferred, _) = core
         .acquire_direct_download_source_leases(token, file, &[other, source.clone()])
         .await;
@@ -1299,6 +1320,11 @@ async fn udp_fnf_dead_lists_the_exact_registered_source() {
         .insert((peer_ip, 41012), file_owner.token());
     core.dead_list_udp_fnf_source(file_owner.token(), file, (peer_ip, 41012), None, None)
         .await;
+    tokio::select! {
+        biased;
+        () = file_owner.notified() => {},
+        () = std::future::ready(()) => panic!("SourceDead must wake the original selection"),
+    }
     {
         let now = Instant::now();
         let state = core.state.lock().await;

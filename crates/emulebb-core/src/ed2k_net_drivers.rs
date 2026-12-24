@@ -316,13 +316,16 @@ async fn handle_reask_event(
                 return;
             }
             let Some(file_hash) = retry_tcp else {
+                if lease_id.is_some() {
+                    core.download_attempts.wake(job_token);
+                }
                 return;
             };
             let Ok(Some(transfer)) = core.selected_transfer(job_token).await else {
                 return;
             };
             if transfer.hash == file_hash.to_string()
-                && transfer.state == "downloading"
+                && super::should_retry_download_attempt_state(&transfer.state)
                 && !core.has_download_route(job_token, endpoint)
             {
                 if let Some(preferred) = preferred_swap

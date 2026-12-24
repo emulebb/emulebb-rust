@@ -114,6 +114,7 @@ pub(super) struct DownloadSessionState {
     pub(super) aich_hashset_answer_pending: bool,
     pub(super) hashset_requested_at: Option<Instant>,
     pub(super) upload_requested: bool,
+    pub(super) returning_grant_stop: Option<tokio_util::sync::CancellationToken>,
     /// The next queue-rank packet is solicited by OP_STARTUPLOADREQ (or by an
     /// accepted slot), matching MFC `m_fQueueRankPending`. Once consumed, ranks
     /// received while not downloading feed the unsolicited-rank flood guard.
@@ -217,6 +218,7 @@ impl DownloadSessionState {
             aich_hashset_answer_pending: false,
             hashset_requested_at: None,
             upload_requested: false,
+            returning_grant_stop: None,
             queue_rank_pending: false,
             upload_accepted: false,
             last_upload_grant_at: None,

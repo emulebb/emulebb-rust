@@ -335,9 +335,53 @@ impl DownloadSourceRegistry {
             .map(|candidate| candidate.source.clone())
     }
 
-    pub(crate) fn retire_ready_reask(&mut self, source: &Ed2kFoundSource, file: Ed2kHash) {
+    pub(crate) fn has_ready_reask(&self, token: JobToken, now: Instant) -> bool {
+        self.ready_reasks.iter().any(|((peer, file), owner)| {
+            *owner == token
+                && self.peers.get(peer).is_some_and(|entries| {
+                    entries
+                        .iter()
+                        .any(|item| item.file_hash == *file && !is_stale(item, now))
+                })
+        })
+    }
+
+    pub(crate) fn move_ready_reask(
+        &mut self,
+        source: &Ed2kFoundSource,
+        file: Ed2kHash,
+        target: JobToken,
+        hash: Ed2kHash,
+    ) {
+        let peer = DownloadPeerKey::from_source(source);
+        if self.ready_reasks.remove(&(peer.clone(), file)).is_some() {
+            self.ready_reasks.insert((peer, hash), target);
+        }
+    }
+
+    /// Retry known waiters even if discovery is full or the server no
+    /// longer advertises them. Normal candidate and transport gates follow.
+    pub(crate) fn ready_reask_sources(
+        &self,
+        token: JobToken,
+        file: Ed2kHash,
+        now: Instant,
+    ) -> Vec<Ed2kFoundSource> {
         self.ready_reasks
-            .remove(&(DownloadPeerKey::from_source(source), file));
+            .iter()
+            .filter(|((_, hash), owner)| *hash == file && **owner == token)
+            .filter_map(|((peer, _), _)| {
+                let mut source = self
+                    .peers
+                    .get(peer)?
+                    .iter()
+                    .find(|item| item.file_hash == file && !is_stale(item, now))?
+                    .source
+                    .clone();
+                source.file_hash = file;
+                Some(source)
+            })
+            .collect()
     }
 
     /// Settle only the captured lease. A refusal before socket admission did

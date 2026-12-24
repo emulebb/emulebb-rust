@@ -356,7 +356,39 @@ pub(super) fn spawn_single_listener_connection_with_port_test_registry(
     hello_identity: Ed2kHelloIdentity,
     port_test_registry: crate::PortTestRegistry,
 ) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(async move {
+    start_single_listener_connection(
+        listener,
+        dht,
+        server_state,
+        kad_firewall,
+        secure_ident,
+        transfer_runtime,
+        hello_identity,
+        port_test_registry,
+    )
+    .0
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "test helper mirrors the listener connection dependencies"
+)]
+pub(super) fn start_single_listener_connection(
+    listener: TcpListener,
+    dht: DhtNode,
+    server_state: Arc<RwLock<Ed2kServerState>>,
+    kad_firewall: Arc<Mutex<KadFirewallState>>,
+    secure_ident: Arc<Ed2kSecureIdent>,
+    transfer_runtime: Arc<Ed2kTransferRuntime>,
+    hello_identity: Ed2kHelloIdentity,
+    port_test_registry: crate::PortTestRegistry,
+) -> (
+    tokio::task::JoinHandle<()>,
+    tokio_util::sync::CancellationToken,
+) {
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let listener_stop = cancel.clone();
+    let owner = tokio::spawn(async move {
         let (stream, remote_addr) = listener.accept().await.unwrap();
         super::handle_connection(
             super::Ed2kSessionSource::Inbound(stream),
@@ -372,12 +404,13 @@ pub(super) fn spawn_single_listener_connection_with_port_test_registry(
                 buddy_registry: &crate::buddy_socket::BuddySocketRegistry::new(),
                 port_test_registry: &port_test_registry,
                 callback_sessions: callback_session_handle_for_test(),
-                cancel: &tokio_util::sync::CancellationToken::new(),
+                cancel: &listener_stop,
             },
         )
         .await
         .unwrap();
-    })
+    });
+    (owner, cancel)
 }
 
 pub(super) async fn connect_peer_and_exchange_hello(

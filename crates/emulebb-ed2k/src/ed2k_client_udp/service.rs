@@ -300,6 +300,33 @@ impl ReaskService {
         self.per_file.get(hash)?.get(endpoint.0, endpoint.1)
     }
 
+    /// A returning HighID uses a new source TCP port. Bind to the observed
+    /// address, HELLO listening port and the known hash together. Never
+    /// guess a file if an inconsistent registration offers two choices.
+    pub(crate) fn take_granted_waiter(
+        &mut self,
+        tcp: (Ipv4Addr, u16),
+        user_hash: [u8; 16],
+    ) -> Option<(ReaskSource, u64)> {
+        let mut matches = self
+            .endpoint_index
+            .range((tcp.0, 0)..=(tcp.0, u16::MAX))
+            .filter_map(|(&endpoint, _)| {
+                let source = self.source(endpoint)?;
+                let id = source.lease_id?;
+                (!source.low_id
+                    && source.tcp_eligible_at.is_some()
+                    && source.lease_endpoint == tcp
+                    && source.user_hash == Some(user_hash))
+                .then_some((endpoint, id))
+            });
+        let ((ip, port), id) = matches.next()?;
+        if matches.next().is_some() {
+            return None;
+        }
+        Some((self.remove_source(ip, port)?, id))
+    }
+
     pub(crate) fn source_token(
         &self,
         endpoint: (Ipv4Addr, u16),

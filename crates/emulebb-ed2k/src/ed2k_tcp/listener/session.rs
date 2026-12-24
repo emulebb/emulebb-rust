@@ -55,7 +55,7 @@ use super::super::obfuscation::should_obfuscate_client_udp;
 use super::super::{
     ED2K_CONNECTION_IDLE_TIMEOUT, EMULE_CRYPT_SUPPORTS, Ed2kHelloIdentity,
     Ed2kPeerConnectionOrigin, Ed2kPeerDispatcher, Ed2kSecureIdent, Ed2kTransport,
-    FirewallCheckUdpRequest, OP_AICHANSWER, OP_AICHFILEHASHREQ, OP_AICHREQUEST,
+    FirewallCheckUdpRequest, OP_ACCEPTUPLOADREQ, OP_AICHANSWER, OP_AICHFILEHASHREQ, OP_AICHREQUEST,
     OP_ASKSHAREDDENIEDANS, OP_ASKSHAREDDIRS, OP_ASKSHAREDDIRSANS, OP_ASKSHAREDFILES,
     OP_ASKSHAREDFILESANSWER, OP_ASKSHAREDFILESDIR, OP_ASKSHAREDFILESDIRANS, OP_BUDDYPING,
     OP_BUDDYPONG, OP_CALLBACK, OP_CANCELTRANSFER, OP_CHANGE_CLIENT_ID, OP_CHANGE_SLOT,
@@ -312,6 +312,7 @@ pub(in crate::ed2k_tcp) async fn handle_connection(
     }
     let mut peer_secure_ident = Ed2kPeerSecureIdentState::default();
     peer_secure_ident.server_state = Some(Arc::clone(server_state));
+    let mut grant_hello = None;
     let mut browse_peer = None;
     let mut requested_file_hash: Option<Ed2kHash> = None;
     let mut file_description = UploadFileDescription::default();
@@ -401,6 +402,7 @@ pub(in crate::ed2k_tcp) async fn handle_connection(
     let handshake_deadline = last_packet_at + ED2K_CONNECTION_IDLE_TIMEOUT;
     let mut pre_establishment_frames = 0_usize;
     let mut pre_establishment_bytes = 0_usize;
+    let mut returning = None;
     let result: Result<()> = tokio::select! {
         biased;
         () = cancel.cancelled() => Ok(()),
@@ -841,9 +843,36 @@ pub(in crate::ed2k_tcp) async fn handle_connection(
                     })?;
                     break Ok(());
                 }
-
+                // Keep only the last successfully negotiated inbound HELLO.
+                // The grant itself carries neither a file nor a user hash.
+                if transport.origin() == Ed2kPeerConnectionOrigin::InboundAccepted {
+                    grant_hello = Some(hello_profile);
+                }
+            }
+            (OP_EDONKEYPROT, OP_ACCEPTUPLOADREQ) if packet.payload.is_empty()
+                && !upload_queue.is_attached() && buddy_hold.is_none()
+                && requested_file_hash.is_none() =>
+            {
+                let (Some(hello), SocketAddr::V4(peer)) = (grant_hello.as_ref(), peer_addr) else {
+                    continue;
+                };
+                let tcp = (*peer.ip(), hello.identity.tcp_port);
+                let hash = hello.identity.user_hash;
+                if bound_user_hash != Some(hash)
+                    || transfer_runtime.is_client_banned(Some(*peer.ip()), Some(&hash))
+                {
+                    continue;
+                }
+                let Some(grant) = transfer_runtime.queued_grants.claim(tcp, hash).await else {
+                    continue;
+                };
+                // Leave this select before starting payload work. Abruptly
+                // dropping that future on disconnect would skip prefix flush.
+                returning = Some((grant, hello.clone(), packet, SocketAddr::from(tcp)));
+                break Ok(());
             }
             (OP_EDONKEYPROT, OP_HELLOANSWER) => {
+                grant_hello = None;
                 let hello_profile = decode_hello_answer_profile(&packet.payload)?;
                 peer_extended_requests.apply_hello_answer(&hello_profile);
                 if !outbound_hello_identity_matches(
@@ -1565,6 +1594,68 @@ pub(in crate::ed2k_tcp) async fn handle_connection(
         }
         }
     } => result,
+    };
+
+    let result = if let Some((mut grant, hello, packet, route)) = returning {
+        let token = grant.source.job_token;
+        let file = grant.source.file_hash;
+        let file_hex = file.to_string();
+        let hash = hello.identity.user_hash;
+        let mut connection = DownloadConnectionState::from_inbound_hello(
+            &hello,
+            &peer_secure_ident,
+            peer_secure_ident.challenge_for.is_some(),
+        );
+        let stop = grant.stop.clone();
+        let prepared = super::super::download::session::PreparedDownloadSession::returning_grant(
+            packet,
+            &connection,
+            hash,
+            hello.connect_options,
+            stop.clone(),
+            transfer_runtime.queued_source_bitmap(token, route, hash),
+        );
+        transport.write_stop = Some(stop.clone());
+        let download = drive_download_session(DownloadSessionOptions {
+            dispatcher: &mut transport,
+            peer_addr,
+            connection_route: crate::ed2k_transfer::DownloadConnectionRoute::DirectTcp,
+            route_source: Some(crate::ed2k_transfer::DownloadRouteSource::Endpoint(route)),
+            hello_identity: response_identity.clone(),
+            secure_ident: secure_ident.as_ref(),
+            transfer_runtime,
+            file_hash: file,
+            job_token: token,
+            file_hash_hex: &file_hex,
+            timeout: ED2K_CONNECTION_IDLE_TIMEOUT,
+            send_initial_requests: true,
+            source_exchange_plan: Default::default(),
+            initial_hello_complete: true,
+            initial_secure_ident_started: peer_secure_ident.challenge_for.is_some(),
+            peer_user_hash: Some(hash),
+            peer_connect_options: Some(hello.connect_options),
+            connection_state: Some(&mut connection),
+            prepared_state: Some(prepared),
+            established_context: Some(&established_context),
+            upload_facet: None,
+            upload_context: None,
+            reask_register: None,
+        });
+        tokio::pin!(download);
+        let outcome = tokio::select! {
+            biased;
+            () = cancel.cancelled() => {
+                stop.cancel();
+                download.await
+            }
+            outcome = &mut download => outcome,
+        };
+        if matches!(outcome, Ok(Ed2kPeerDownloadOutcome::FileNotFound)) {
+            grant.file_missing();
+        }
+        outcome.map(|_| ())
+    } else {
+        result
     };
 
     // Close the P2P transport before awaiting local upload/buddy bookkeeping.

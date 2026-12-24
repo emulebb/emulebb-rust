@@ -632,6 +632,22 @@ impl Ed2kTransferRuntime {
             .collect()
     }
 
+    pub(crate) fn queued_source_bitmap(
+        &self,
+        token: JobToken,
+        address: SocketAddr,
+        hash: [u8; 16],
+    ) -> Option<std::sync::Arc<[bool]>> {
+        let sources = self.download_sources.lock().ok()?;
+        let source = sources.get(&token)?.get(&address.to_string())?;
+        if source.user_hash != Some(hash)
+            || is_protocol_stale(source.part_bitmap_at?, Instant::now())
+        {
+            return None;
+        }
+        Some(source.part_bitmap.as_deref()?.into())
+    }
+
     /// Count distinct live reporters rather than treating every discovered
     /// address as a working source. A queued peer (including a full queue),
     /// recent payload or an established download route is valid for SX2.

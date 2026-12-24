@@ -39,6 +39,7 @@ pub(in crate::ed2k_tcp) struct ReadyDownloadBlocks<'a> {
     pub(in crate::ed2k_tcp) active_piece_request: &'a mut Option<ActiveDownloadPiece>,
     pub(in crate::ed2k_tcp) manifest: &'a mut ResidentManifest,
     pub(in crate::ed2k_tcp) peer_addr: SocketAddr,
+    pub(in crate::ed2k_tcp) source_addr: SocketAddr,
     pub(in crate::ed2k_tcp) transport_mode: Ed2kTransportMode,
     pub(in crate::ed2k_tcp) completed_block_count: &'a mut usize,
     pub(in crate::ed2k_tcp) session_payload_down: &'a mut u64,
@@ -60,6 +61,7 @@ pub(in crate::ed2k_tcp) async fn flush_ready_download_blocks(
         active_piece_request,
         manifest,
         peer_addr,
+        source_addr,
         transport_mode,
         completed_block_count,
         session_payload_down,
@@ -140,7 +142,7 @@ pub(in crate::ed2k_tcp) async fn flush_ready_download_blocks(
         transfer_runtime.note_download_payload_bytes(manifest.token, downloaded_bytes);
         transfer_runtime.note_download_source_bytes(
             manifest.token,
-            peer_addr,
+            source_addr,
             peer_user_hash,
             peer_connect_options,
             downloaded_bytes,
@@ -240,6 +242,7 @@ pub(in crate::ed2k_tcp) async fn flush_buffered_download_prefixes(
     active_piece_request: &mut Option<ActiveDownloadPiece>,
     manifest: &mut ResidentManifest,
     peer_addr: SocketAddr,
+    source_addr: SocketAddr,
     transport_mode: Ed2kTransportMode,
     peer_user_hash: Option<[u8; 16]>,
     peer_connect_options: Option<u8>,
@@ -320,7 +323,7 @@ pub(in crate::ed2k_tcp) async fn flush_buffered_download_prefixes(
         transfer_runtime.note_download_payload_bytes(manifest.token, end.saturating_sub(start));
         transfer_runtime.note_download_source_bytes(
             manifest.token,
-            peer_addr,
+            source_addr,
             peer_user_hash,
             peer_connect_options,
             end.saturating_sub(start),

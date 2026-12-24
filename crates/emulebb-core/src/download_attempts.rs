@@ -124,14 +124,15 @@ pub(crate) struct AttemptStats {
     pub selected: Vec<JobId>,
 }
 
-/// This guard owns only scalar controls. Drop needs neither an async runtime,
-/// Core state nor the task set that is currently executing the attempt.
+/// Selection also retains its own network sender through execution retirement.
+/// Drop needs neither an async runtime, Core state nor the running task set.
 pub(crate) struct DownloadAttemptGuard {
     control: Arc<DownloadAttemptControl>,
     token: JobToken,
     nonce: u64,
     cancel: CancellationToken,
     wake: Arc<tokio::sync::Notify>,
+    pub(crate) reask: Option<crate::ReaskSourceHandle>,
 }
 impl DownloadAttemptControl {
     /// Only useful preparations and fresh storage observations explain a resource wait.
@@ -185,6 +186,55 @@ impl DownloadAttemptControl {
             selected,
         }
     }
+    /// A detached queue position is worth keeping while the scheduler has
+    /// spare capacity. Never pin the last preparation slot, displace ready
+    /// work, or resist a reduced memory or concurrency budget.
+    pub(crate) fn can_keep_idle_waiter(&self, token: JobToken) -> bool {
+        let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let now = tokio::time::Instant::now();
+        if !state.entries.get(&token.job_id).is_some_and(|entry| {
+            entry.token == token
+                && entry.kind == Kind::Active
+                && !entry.cancel.is_cancelled()
+                && !entry.yielding
+        }) || state.entries.len() >= state.window.total
+            || state.window.preparing == 0
+        {
+            return false;
+        }
+        let mut active = 0;
+        for entry in state.entries.values() {
+            if entry.kind == Kind::Active {
+                active += 1;
+            } else if !entry.cancel.is_cancelled()
+                && entry
+                    .ready
+                    .as_ref()
+                    .is_some_and(|ready| ready.deadline.is_none_or(|deadline| deadline > now))
+            {
+                return false;
+            }
+        }
+        active <= state.active_limit()
+    }
+
+    /// The selected owner can be in a per-source cooldown when its queued
+    /// peer becomes ready. Use that owner's existing, latched notification.
+    pub(crate) async fn retry_notified(&self, token: JobToken) {
+        let wake = self
+            .state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .entries
+            .get(&token.job_id)
+            .filter(|entry| entry.token == token)
+            .map(|entry| Arc::clone(&entry.wake));
+        match wake {
+            Some(wake) => wake.notified().await,
+            None => std::future::pending::<()>().await,
+        }
+    }
+
     pub(crate) fn apply_admission_window(
         &self,
         window: crate::download_admission::AdmissionWindow,
@@ -321,6 +371,7 @@ impl DownloadAttemptControl {
             nonce,
             cancel,
             wake,
+            reask: None,
         })
     }
     pub(crate) fn owns(&self, token: JobToken) -> bool {

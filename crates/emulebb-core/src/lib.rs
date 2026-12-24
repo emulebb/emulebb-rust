@@ -1215,10 +1215,18 @@ impl EmulebbCore {
         job_token: emulebb_metadata::JobToken,
         cancel: &CancellationToken,
         prepared: Option<download_preparation::PreparedDownloadSource>,
+        reask: Option<&ReaskSourceHandle>,
     ) -> Result<Option<&'static str>> {
         let mut unused = prepared.as_ref().map(|ready| ready.reservation.clone());
         let result = self
-            .run_ed2k_download_attempt_inner(transfer, job_token, cancel, prepared, &mut unused)
+            .run_ed2k_download_attempt_inner(
+                transfer,
+                job_token,
+                cancel,
+                prepared,
+                &mut unused,
+                reask,
+            )
             .await;
         // WHY: early storage/config/cancellation exits must not strand the
         // already-probed source. The inner future drops its socket first.
@@ -1240,6 +1248,7 @@ impl EmulebbCore {
         cancel: &CancellationToken,
         mut prepared: Option<download_preparation::PreparedDownloadSource>,
         unused: &mut Option<download_preparation::PreparedSourceReservation>,
+        reask: Option<&ReaskSourceHandle>,
     ) -> Result<Option<&'static str>> {
         // Already cancelled before any work started (delete/pause raced the
         // queue): do nothing, don't touch state, don't retry.
@@ -1267,34 +1276,47 @@ impl EmulebbCore {
             size_bytes: transfer.size_bytes,
             preparation_id: None,
         };
+        let discover = || async {
+            let found = self
+                .acquire_ed2k_sources(
+                    network,
+                    &ed2k_source_batch::DownloadSourceTarget::from(&transfer),
+                    file_hash,
+                    cancel,
+                    should_refresh_ed2k_server_sources(0),
+                    true,
+                )
+                .await?;
+            self.register_download_source_candidates(file_hash, &found)
+                .await;
+            Ok::<_, anyhow::Error>(found)
+        };
         let mut sources = if let Some(ready) = prepared.as_ref() {
             vec![ready.reservation.source.clone()]
         } else {
-            self.acquire_ed2k_sources(
-                network,
-                &ed2k_source_batch::DownloadSourceTarget::from(&transfer),
-                file_hash,
-                cancel,
-                should_refresh_ed2k_server_sources(0),
-                true,
-            )
-            .await?
+            self.state
+                .lock()
+                .await
+                .download_source_registry
+                .ready_reask_sources(job_token, file_hash, tokio::time::Instant::now().into_std())
         };
-        if !network.ip_filter.is_empty() {
-            sources.retain(|source| !network.ip_filter.is_filtered(source.ip));
-        }
-        // Drop banned sources before connecting (eMule CDownloadQueue::CheckAndAddSource
-        // / PartFile.cpp:3239,4812 IsBannedClient gate on source add/merge), keyed by
-        // both the source IP and its advertised user hash with the 4h TTL.
+        // Only a newly observed source can extend a registry entry's TTL.
+        // Revalidate cached and prepared peers against current policy first.
         let ban_store = self.ed2k_transfers.ban_store();
-        sources.retain(|source| !ban_store.is_banned(Some(source.ip), source.user_hash.as_ref()));
+        sources.retain(|source| {
+            !network.ip_filter.is_filtered(source.ip)
+                && !ban_store.is_banned(Some(source.ip), source.user_hash.as_ref())
+        });
+        drop_self_sources(&mut sources, &self.own_ed2k_source_identity(network));
+        let mut ready_only = prepared.is_none() && !sources.is_empty();
+        if sources.is_empty() && prepared.is_none() {
+            sources = discover().await?;
+        }
         if sources.is_empty() {
             return Ok(Some(ed2k_download_state_without_sources(
                 transfer.size_bytes,
             )));
         }
-        self.register_download_source_candidates(file_hash, &sources)
-            .await;
         let hello_identity = self.ed2k_hello_identity(network);
         // Direct peer connect stays conservative (~15s); the LowID callback wait
         // gets eMule's full reach (ClientList.cpp:1059 SEC2MS(45)) so a firewalled
@@ -1335,7 +1357,7 @@ impl EmulebbCore {
             // CDownloadQueue::KademliaSearchFile types 3/5). Server-callback LowID
             // sources (no Kad buddy) keep the OP_CALLBACKREQUEST path below.
             detach_kad_buddy_sources_for_reask(
-                self.ed2k_reask_handle.lock().unwrap().clone().as_ref(),
+                reask,
                 job_token,
                 file_hash,
                 &sources,
@@ -1415,6 +1437,15 @@ impl EmulebbCore {
                     &candidate_direct_sources,
                 )
                 .await;
+            // A busy endpoint or an expired lease must not hide other
+            // sources. Fall through to ordinary discovery once per round.
+            if std::mem::take(&mut ready_only) && direct_sources.is_empty() {
+                sources = discover().await?;
+                if sources.is_empty() {
+                    break;
+                }
+                continue;
+            }
             if let Some(ready) = prepared.as_ref() {
                 direct_sources.insert(0, ready.reservation.source.clone());
             }
@@ -1488,7 +1519,7 @@ impl EmulebbCore {
                 );
                 // Captured per-call into each peer attempt so a queued + UDP-eligible
                 // source can detach onto the reask loop (None when reask is off).
-                let reask_register = self.ed2k_reask_handle.lock().unwrap().clone();
+                let reask_register = reask.cloned();
                 let reask_leases = reask_register.as_ref().map(|_| {
                     ordinary_leases
                         .iter()
@@ -1755,6 +1786,18 @@ impl EmulebbCore {
                 deferred_count,
             ) {
                 if let Some(delay) = deferred_retry_delay {
+                    // A detached owner must let the scheduler observe pressure
+                    // on its shared clock, even if a second candidate is cooling.
+                    if self
+                        .state
+                        .lock()
+                        .await
+                        .active_download_peer_endpoints
+                        .values()
+                        .any(|owner| *owner == job_token)
+                    {
+                        break;
+                    }
                     tracing::debug!(
                         "ED2K direct source retry deferred file_hash={} deferred_direct_sources={} retry_delay_ms={}",
                         transfer.hash,
@@ -1763,6 +1806,11 @@ impl EmulebbCore {
                     );
                     tokio::select! {
                         _ = tokio::time::sleep(delay) => {}
+                        () = self.download_attempts.retry_notified(job_token) => {
+                            // Refresh from the exact generation's ready list.
+                            self.download_attempts.wake(job_token);
+                            break;
+                        },
                         _ = cancel.cancelled() => return Ok(None),
                         () = self.ed2k_transfers.download_yield_notified(job_token) => return Ok(None),
                     }
@@ -1811,10 +1859,15 @@ impl EmulebbCore {
                     attempted_direct_endpoints.len()
                 );
                 if source_requery_round > 1 {
-                    tokio::time::sleep(Duration::from_secs(
-                        ED2K_DOWNLOAD_SOURCE_REQUERY_DELAY_SECS,
-                    ))
-                    .await;
+                    tokio::select! {
+                        () = tokio::time::sleep(Duration::from_secs(ED2K_DOWNLOAD_SOURCE_REQUERY_DELAY_SECS)) => {},
+                        () = cancel.cancelled() => return Ok(None),
+                        () = self.ed2k_transfers.download_yield_notified(job_token) => return Ok(None),
+                        () = self.download_attempts.retry_notified(job_token) => {
+                            self.download_attempts.wake(job_token);
+                            break;
+                        },
+                    }
                 }
 
                 match self
@@ -2173,7 +2226,7 @@ impl EmulebbCore {
         }
         state
             .download_source_registry
-            .retire_ready_reask(&source, file);
+            .move_ready_reask(&source, file, other, hash);
         Some(target)
     }
 
@@ -2321,6 +2374,9 @@ impl EmulebbCore {
             state.download_source_registry.release_endpoint(endpoint);
             (wanted_a4af_swap_target(&state, &source, file_hash), source)
         };
+        // SourceDead already settled this exact lease. The following
+        // SourceReleased is stale and cannot wake the selection for us.
+        self.download_attempts.wake(token);
         self.remove_persisted_download_source(token, file_hash, &source)
             .await;
         if let Some(target) = swap_target {

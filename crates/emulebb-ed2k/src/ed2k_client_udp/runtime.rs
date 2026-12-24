@@ -45,6 +45,7 @@ use crate::ipfilter::IpFilter;
 use crate::kad_firewall::KadFirewallState;
 use crate::port_test::PortTestRegistry;
 use crate::reachability::ExternalReachability;
+pub(crate) mod grant;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum TcpFirewallAuthority {
@@ -134,6 +135,8 @@ pub enum ReaskCommand {
     /// Detach a source that queued us (eMuleBB §4.1 `QueuedDetached` transition),
     /// carrying its endpoint + buddy knowledge ([`ReaskDetachArgs`]).
     Register(ReaskDetachArgs),
+    /// A matching TCP peer wants to resume on an inbound socket.
+    ClaimGrant(grant::GrantRequest),
     /// Ordered execution retirement after its registration producers have
     /// drained. The receipt covers source state and reply gates, not delivery
     /// of already emitted events to Core; those retain their old token fence.
@@ -230,7 +233,11 @@ struct DirectLease {
 
 /// Cloneable sender handle a download session uses to detach a queued source.
 #[derive(Debug, Clone)]
-pub struct ReaskSourceHandle(mpsc::Sender<ReaskCommand>, Option<DirectLease>);
+pub struct ReaskSourceHandle(
+    mpsc::Sender<ReaskCommand>,
+    Option<DirectLease>,
+    Arc<grant::ActiveGrants>,
+);
 
 impl ReaskSourceHandle {
     /// Drain every registration producer before calling this method. Completion
@@ -240,17 +247,22 @@ impl ReaskSourceHandle {
         &self,
         job_token: emulebb_metadata::JobToken,
     ) -> Result<(), &'static str> {
-        let (completed, completion) = oneshot::channel();
-        self.0
-            .send(ReaskCommand::Retire {
-                job_token,
-                completed,
-            })
-            .await
-            .map_err(|_| "reask command channel is closed")?;
-        completion
-            .await
-            .map_err(|_| "reask loop stopped before execution retirement")
+        let result = async {
+            let (completed, completion) = oneshot::channel();
+            self.0
+                .send(ReaskCommand::Retire {
+                    job_token,
+                    completed,
+                })
+                .await
+                .map_err(|_| "reask command channel is closed")?;
+            completion
+                .await
+                .map_err(|_| "reask loop stopped before execution retirement")
+        }
+        .await;
+        self.2.retire(job_token).await;
+        result
     }
 
     /// Bind this producer to the single Core reservation being transferred.
@@ -270,6 +282,7 @@ impl ReaskSourceHandle {
                 endpoint,
                 lease_id,
             }),
+            Arc::clone(&self.2),
         )
     }
 
@@ -384,7 +397,7 @@ impl ReaskSourceHandle {
 /// receiver to [`run_ed2k_udp_reask_loop`].
 pub fn reask_command_channel() -> (ReaskSourceHandle, ReaskCommandReceiver) {
     let (tx, rx) = mpsc::channel(REASK_COMMAND_CHANNEL_BOUND);
-    (ReaskSourceHandle(tx, None), rx)
+    (ReaskSourceHandle(tx, None, Arc::default()), rx)
 }
 
 /// A typed event the reask loop raises for core to act on (alert-style). Events
@@ -1218,12 +1231,13 @@ fn release_waiter(
 }
 
 /// Apply a download session's detach command to the reask source state.
-fn apply_reask_command(
+pub(crate) fn apply_reask_command(
     service: &mut ReaskService,
     events: &ReaskEventSender,
     command: ReaskCommand,
 ) {
     match command {
+        ReaskCommand::ClaimGrant(request) => request.handle(service, events),
         ReaskCommand::Retire {
             job_token,
             completed,

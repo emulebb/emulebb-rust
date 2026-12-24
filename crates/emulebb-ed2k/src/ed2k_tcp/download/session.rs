@@ -278,6 +278,41 @@ pub(in crate::ed2k_tcp) struct PreparedDownloadSession {
     metadata: std::collections::VecDeque<ReceivedDownloadPacket>,
 }
 
+impl PreparedDownloadSession {
+    /// The peer promoted a request it had already queued. Feed the actual
+    /// acceptance through the normal guard and scheduling path exactly once.
+    pub(in crate::ed2k_tcp) fn returning_grant(
+        packet: crate::ed2k_tcp::EmuleTcpPacket,
+        connection: &DownloadConnectionState,
+        peer_hash: [u8; 16],
+        connect_options: u8,
+        stop: tokio_util::sync::CancellationToken,
+        bitmap: Option<std::sync::Arc<[bool]>>,
+    ) -> Self {
+        let mut state = DownloadSessionState::new(
+            true,
+            true,
+            false,
+            Some(peer_hash),
+            Some(connect_options),
+            Some(connection),
+        );
+        state.returning_grant_stop = Some(stop);
+        state.upload_requested = true;
+        state.startup_file_requests_sent = bitmap.is_some();
+        state.startup_file_response_received = bitmap.is_some();
+        state.peer_part_bitmap = bitmap;
+        Self {
+            state,
+            metadata: [ReceivedDownloadPacket {
+                packet,
+                received_at: std::time::Instant::now(),
+            }]
+            .into(),
+        }
+    }
+}
+
 pub(in crate::ed2k_tcp) async fn drive_download_session(
     options: DownloadSessionOptions<'_>,
 ) -> Result<Ed2kPeerDownloadOutcome> {
@@ -317,10 +352,6 @@ pub(in crate::ed2k_tcp) async fn drive_download_session(
     let Some(scheduling_yield) = transfer_runtime.download_yield_signal(job_token) else {
         return Ok(Ed2kPeerDownloadOutcome::AcceptedButIncomplete);
     };
-    // WHY: one latched signal per peer wakes a redundant reader without a task
-    // or future allocation per outstanding block, and cannot lose verification
-    // that happens before the next read is registered.
-    let redundant_peer = tokio_util::sync::CancellationToken::new();
     anyhow::ensure!(
         manifest.file_hash == file_hash_hex,
         "download session hash differs from its captured job"
@@ -341,6 +372,19 @@ pub(in crate::ed2k_tcp) async fn drive_download_session(
             std::collections::VecDeque::new(),
         )
     };
+    // A queued HighID source may come back from an ephemeral port.
+    // Keep diagnostics and transport checks tied to the accepted socket,
+    // but attribute progress and eligibility to the verified queue owner.
+    let source_addr = match (session_state.returning_grant_stop.is_some(), route_source) {
+        (true, Some(crate::ed2k_transfer::DownloadRouteSource::Endpoint(source))) => source,
+        _ => peer_addr,
+    };
+    // A returning grant can be retired by the queue owner. Reuse the
+    // session's cooperative cancellation path so buffered prefixes flush.
+    let redundant_peer = session_state
+        .returning_grant_stop
+        .take()
+        .unwrap_or_default();
     session_state.source_exchange_plan = source_exchange_plan;
     if let Some(context) = established_context {
         session_state.peer_secure_ident.server_state =
@@ -741,7 +785,7 @@ pub(in crate::ed2k_tcp) async fn drive_download_session(
                     if let Some(software) = &hello_profile.client_software {
                         transfer_runtime.note_download_source_software(
                             job_token,
-                            peer_addr,
+                            source_addr,
                             software.clone(),
                         );
                         session_state.peer_client_software = software.clone();
@@ -841,7 +885,7 @@ pub(in crate::ed2k_tcp) async fn drive_download_session(
                     if let Some(software) = &hello_profile.client_software {
                         transfer_runtime.note_download_source_software(
                             job_token,
-                            peer_addr,
+                            source_addr,
                             software.clone(),
                         );
                     }
@@ -911,7 +955,7 @@ pub(in crate::ed2k_tcp) async fn drive_download_session(
                             cooldown_remaining,
                             ..
                         } = transfer_runtime.download_out_of_part_accept_guard(
-                            peer_addr,
+                            source_addr,
                             session_state.peer_user_hash,
                         )
                     {
@@ -926,7 +970,7 @@ pub(in crate::ed2k_tcp) async fn drive_download_session(
                         );
                         let suppression = transfer_runtime
                             .note_download_out_of_part_suppression(
-                                peer_addr,
+                                source_addr,
                                 session_state.peer_user_hash,
                             );
                         if suppression.newly_quarantined {
@@ -1182,7 +1226,7 @@ pub(in crate::ed2k_tcp) async fn drive_download_session(
                     remember_peer_file_name(
                         transfer_runtime,
                         job_token,
-                        peer_addr,
+                        source_addr,
                         &session_state,
                         &returned_file_name,
                     )
@@ -1190,7 +1234,7 @@ pub(in crate::ed2k_tcp) async fn drive_download_session(
                     record_filename_answer_availability(
                         transfer_runtime,
                         job_token,
-                        peer_addr,
+                        source_addr,
                         &mut session_state,
                         manifest.pieces.len(),
                         received_at,
@@ -1214,7 +1258,7 @@ pub(in crate::ed2k_tcp) async fn drive_download_session(
                     let bitmap = record_source_part_availability(
                         transfer_runtime,
                         job_token,
-                        peer_addr,
+                        source_addr,
                         &session_state,
                         availability,
                         manifest.pieces.len(),
@@ -1273,7 +1317,7 @@ pub(in crate::ed2k_tcp) async fn drive_download_session(
                                     Some(record_source_part_availability(
                                         transfer_runtime,
                                         job_token,
-                                        peer_addr,
+                                        source_addr,
                                         &session_state,
                                         availability,
                                         manifest.pieces.len(),
@@ -1329,7 +1373,7 @@ pub(in crate::ed2k_tcp) async fn drive_download_session(
                         remember_peer_file_name(
                             transfer_runtime,
                             job_token,
-                            peer_addr,
+                            source_addr,
                             &session_state,
                             returned_file_name,
                         )
@@ -1337,7 +1381,7 @@ pub(in crate::ed2k_tcp) async fn drive_download_session(
                         record_filename_answer_availability(
                             transfer_runtime,
                             job_token,
-                            peer_addr,
+                            source_addr,
                             &mut session_state,
                             manifest.pieces.len(),
                             received_at,
@@ -1391,7 +1435,7 @@ pub(in crate::ed2k_tcp) async fn drive_download_session(
                                     Some(record_source_part_availability(
                                         transfer_runtime,
                                         job_token,
-                                        peer_addr,
+                                        source_addr,
                                         &session_state,
                                         availability,
                                         manifest.pieces.len(),
@@ -1418,7 +1462,7 @@ pub(in crate::ed2k_tcp) async fn drive_download_session(
                         remember_peer_file_name(
                             transfer_runtime,
                             job_token,
-                            peer_addr,
+                            source_addr,
                             &session_state,
                             returned_file_name,
                         )
@@ -1426,7 +1470,7 @@ pub(in crate::ed2k_tcp) async fn drive_download_session(
                         record_filename_answer_availability(
                             transfer_runtime,
                             job_token,
-                            peer_addr,
+                            source_addr,
                             &mut session_state,
                             manifest.pieces.len(),
                             received_at,
@@ -1530,7 +1574,7 @@ pub(in crate::ed2k_tcp) async fn drive_download_session(
                     if !session_state.upload_accepted {
                         session_state.queued_until = Some(tokio::time::Instant::now() + QUEUE_RANK_GRACE);
                     }
-                    transfer_runtime.note_download_source_queue_rank(job_token, peer_addr, rank);
+                    transfer_runtime.note_download_source_queue_rank(job_token, source_addr, rank);
                     check_queue_rank_flood(
                         transfer_runtime,
                         peer_addr,
@@ -1551,7 +1595,7 @@ pub(in crate::ed2k_tcp) async fn drive_download_session(
                     }
                     transfer_runtime.note_download_source_queue_rank(
                         job_token,
-                        peer_addr,
+                        source_addr,
                         u32::from(rank),
                     );
                     check_queue_rank_flood(
@@ -1608,7 +1652,7 @@ pub(in crate::ed2k_tcp) async fn drive_download_session(
                         file_hash_hex,
                     );
                     let escalation = transfer_runtime.note_download_out_of_part(
-                        peer_addr,
+                        source_addr,
                         session_state.peer_user_hash,
                     );
                     match escalation.disposition {
@@ -1653,6 +1697,7 @@ pub(in crate::ed2k_tcp) async fn drive_download_session(
                         &mut session_state.active_piece_request,
                         &mut manifest,
                         peer_addr,
+                        source_addr,
                         transport.mode,
                         session_state.peer_user_hash,
                         session_state.peer_connect_options,
@@ -1876,6 +1921,7 @@ pub(in crate::ed2k_tcp) async fn drive_download_session(
                             manifest: &mut manifest,
                             session_state: &mut session_state,
                             peer_addr,
+                            source_addr,
                             packet: &packet,
                         })
                         .await?
@@ -1908,10 +1954,13 @@ pub(in crate::ed2k_tcp) async fn drive_download_session(
         *connection_state = session_state.connection_state();
     }
 
+    // A stopped write ends the stream with an error. Drain the accepted
+    // prefix as on a stopped read, then propagate the original outcome.
     if matches!(
         &session_result,
         Ok(Ed2kPeerDownloadOutcome::AcceptedButIncomplete)
-    ) {
+    ) || (session_result.is_err() && redundant_peer.is_cancelled())
+    {
         let teardown_peer_user_hash = session_state.peer_user_hash;
         let teardown_peer_connect_options = session_state.peer_connect_options;
         let teardown_credit_identity = session_state.credit_identity();
@@ -1922,6 +1971,7 @@ pub(in crate::ed2k_tcp) async fn drive_download_session(
             &mut session_state.active_piece_request,
             &mut manifest,
             peer_addr,
+            source_addr,
             transport.mode,
             teardown_peer_user_hash,
             teardown_peer_connect_options,

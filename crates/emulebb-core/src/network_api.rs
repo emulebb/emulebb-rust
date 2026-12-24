@@ -1358,6 +1358,7 @@ impl EmulebbCore {
             // `enable_udp_reask`.
             let (reask_handle, reask_commands) = reask_command_channel();
             if enable_udp_reask {
+                reask_handle.bind_incoming_grants(&self.ed2k_transfers);
                 *self.ed2k_reask_handle.lock().unwrap() = Some(reask_handle);
             }
             // Typed client-UDP loop->core event channel (libtorrent-alert style)

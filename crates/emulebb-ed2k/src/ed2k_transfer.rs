@@ -465,6 +465,7 @@ pub struct Ed2kTransferRuntime {
     /// detail. In-memory only (live session state, never persisted).
     download_sources: Arc<StdMutex<HashMap<JobToken, HashMap<String, Ed2kSourceActivity>>>>,
     download_routes: download_route::DownloadRoutes,
+    pub(crate) queued_grants: crate::ed2k_client_udp::runtime::grant::GrantInbox,
     /// Cross-connection download-source anti-abuse counters (queue-rank flood
     /// bad requests plus OP_OUTOFPARTREQS cooldown/quarantine state). MFC keeps
     /// these on its long-lived client object; Rust keeps the equivalent bounded
@@ -1045,6 +1046,7 @@ impl Ed2kTransferRuntime {
             download_activity: Arc::new(StdMutex::new(HashMap::new())),
             download_sources: Arc::new(StdMutex::new(HashMap::new())),
             download_routes: download_route::DownloadRoutes::default(),
+            queued_grants: Default::default(),
             download_abuse: Arc::new(parking_lot::Mutex::new(
                 download_abuse::DownloadAbuseTracker::default(),
             )),
