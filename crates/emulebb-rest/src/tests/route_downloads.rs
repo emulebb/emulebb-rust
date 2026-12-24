@@ -910,10 +910,107 @@ async fn download_source_ids_round_trip_routes_and_never_reuse_retired_rows() {
             .unwrap()
             .contains("no direct address")
     );
+    for (route, payload) in [
+        (hashless_path.clone(), json!({"scope":"peer"})),
+        (route_path(shared), json!({"scope":"ipv4"})),
+        (direct_path.clone(), json!({"scope":null})),
+        (direct_path.clone(), json!({"scope":"both"})),
+        (direct_path.clone(), json!({"scope":"identity"})),
+        (direct_path.clone(), json!({"scop":"peer"})),
+        (direct_path.clone(), json!([])),
+    ] {
+        let (status, error) = request(
+            &app,
+            "POST",
+            &format!("{route}/operations/ban"),
+            Some(payload),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{error}");
+        assert_eq!(error["error"]["code"], "INVALID_ARGUMENT");
+    }
+    let bans = "/api/v1/bans";
+    let (status, initial) = request(&app, "GET", bans, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(initial["data"], json!([]));
+    let control = |route: String, op: &str| format!("{route}/operations/{op}");
+    let (status, response) = request(
+        &app,
+        "POST",
+        &control(route_path(shared), "ban"),
+        Some(json!({"scope":"peer"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    assert_eq!(
+        response["data"],
+        json!({"ok":true,"scope":"peer","banned":true,"changed":true,"retiredUploads":0})
+    );
+    let (_, page) = request(&app, "GET", &format!("{bans}?limit=1"), None).await;
+    let peer = &page["data"][0];
+    assert_eq!(peer["scope"], "peer");
+    assert_eq!(peer["target"], shared_hash);
+    assert_eq!(peer["origin"], "downloadSource");
+    assert!((1..=14400).contains(&peer["expiresInSeconds"].as_u64().unwrap()));
+    let expired = format!("{bans}/{}/operations/revoke", peer["id"].as_str().unwrap());
+
+    let (status, response) = request(
+        &app,
+        "POST",
+        &control(direct_path.clone(), "ban"),
+        Some(json!({"scope":"ipv4"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    assert_eq!(response["data"]["scope"], "ipv4");
+    let (_, page) = request(&app, "GET", &format!("{bans}?limit=1"), None).await;
+    assert_eq!(page["meta"]["hasMore"], true);
+    let cursor = page["meta"]["nextCursor"].as_str().unwrap();
+    let (_, next) = request(
+        &app,
+        "GET",
+        &format!("{bans}?limit=1&cursor={cursor}"),
+        None,
+    )
+    .await;
+    assert_ne!(page["data"][0]["id"], next["data"][0]["id"]);
+    assert_eq!(next["meta"]["hasMore"], false);
+    let (_, outcome) = request(
+        &app,
+        "POST",
+        &control(direct_path.clone(), "unban"),
+        Some(json!({"scope":"peer"})),
+    )
+    .await;
+    assert_eq!(outcome["data"]["changed"], true);
+    assert_eq!(outcome["data"]["banned"], true);
+    assert_eq!(
+        request(&app, "POST", &expired, None).await.0,
+        StatusCode::NOT_FOUND
+    );
+    let (_, page) = request(&app, "GET", bans, None).await;
+    assert_eq!(page["data"].as_array().unwrap().len(), 1);
+    assert_eq!(page["data"][0]["scope"], "ipv4");
+    assert_eq!(page["data"][0]["target"], "192.0.2.0");
+
+    // Legacy callers omit the body. This refresh creates a new opaque ID.
     let (status, outcome) =
         request(&app, "POST", &format!("{direct_path}/operations/ban"), None).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(outcome["data"]["banned"], true);
+    assert_eq!(outcome["data"]["scope"], "both");
+    let (_, page) = request(&app, "GET", bans, None).await;
+    let listed = page["data"].as_array().unwrap();
+    assert_eq!(listed.len(), 2);
+    let identity = listed
+        .iter()
+        .find(|entry| entry["scope"] == "peer")
+        .unwrap();
+    let revoke = format!(
+        "{bans}/{}/operations/revoke",
+        identity["id"].as_str().unwrap()
+    );
+    assert_ne!(expired, revoke);
 
     let stale_path = route_path(shared);
     let remove = format!("{stale_path}/operations/remove");
@@ -948,6 +1045,28 @@ async fn download_source_ids_round_trip_routes_and_never_reuse_retired_rows() {
         request(&app, "GET", &hashless_path, None).await.0,
         StatusCode::OK
     );
+
+    let (status, reply) = request(&app, "POST", &revoke, Some(json!({}))).await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(
+        reply["data"],
+        json!({"ok":true,"revoked":true,"scope":"peer"})
+    );
+    assert_eq!(
+        request(&app, "POST", &revoke, None).await.0,
+        StatusCode::NOT_FOUND
+    );
+    let (_, page) = request(&app, "GET", bans, None).await;
+    assert_eq!(page["data"].as_array().unwrap().len(), 1);
+    assert_eq!(page["data"][0]["scope"], "ipv4");
+    let (_, reply) = request(
+        &app,
+        "POST",
+        &control(direct_path.clone(), "unban"),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(reply["data"]["banned"], false);
 
     insert(callback("198.51.100.21:4661"), Some(shared_hash));
     let (_, page) = request(&app, "GET", &collection, None).await;

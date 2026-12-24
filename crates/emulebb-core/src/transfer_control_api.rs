@@ -191,20 +191,32 @@ impl EmulebbCore {
         self.delete_friend(user_hash).await
     }
 
+    pub async fn change_download_source_ban(
+        &self,
+        id: emulebb_metadata::JobId,
+        source_id: DownloadSourceId,
+        scope: BanScope,
+        ban: bool,
+    ) -> Result<Option<BanOutcome>> {
+        let Some(source) = self.download_source(id, source_id).await? else {
+            return Ok(None);
+        };
+        let (ip, user_hash) = download_source_ban_keys(&source)?;
+        self.ed2k_transfers
+            .change_source_ban(ip, user_hash, scope, ban)
+            .await
+            .map(Some)
+    }
+
     pub async fn ban_download_source(
         &self,
         id: emulebb_metadata::JobId,
         source_id: DownloadSourceId,
     ) -> Result<Option<bool>> {
-        let Some(source) = self.download_source(id, source_id).await? else {
-            return Ok(None);
-        };
-        // Back the manual source ban with the enforced ban store (IP + user
-        // hash, 4h TTL) so the source is rejected on the next connect / source
-        // add (eMule CUpDownClient::Ban).
-        let (ip, user_hash) = download_source_ban_keys(&source)?;
-        self.ed2k_transfers.ban_client(ip, user_hash);
-        Ok(Some(true))
+        Ok(self
+            .change_download_source_ban(id, source_id, BanScope::Both, true)
+            .await?
+            .map(|outcome| outcome.banned))
     }
 
     pub async fn unban_download_source(
@@ -212,14 +224,10 @@ impl EmulebbCore {
         id: emulebb_metadata::JobId,
         source_id: DownloadSourceId,
     ) -> Result<Option<bool>> {
-        let Some(source) = self.download_source(id, source_id).await? else {
-            return Ok(None);
-        };
-        let (ip, user_hash) = download_source_ban_keys(&source)?;
-        self.ed2k_transfers
-            .ban_store()
-            .unban(ip, user_hash.as_ref());
-        Ok(Some(false))
+        Ok(self
+            .change_download_source_ban(id, source_id, BanScope::Both, false)
+            .await?
+            .map(|outcome| outcome.banned))
     }
 
     pub async fn remove_download_source(

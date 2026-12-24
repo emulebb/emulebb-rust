@@ -252,6 +252,11 @@ pub fn router_with_shutdown(
             "/api/v1/downloads/{id}/sources/{sourceId}/operations/unban",
             post(download_source_unban),
         )
+        .route("/api/v1/bans", get(client_bans))
+        .route(
+            "/api/v1/bans/{id}/operations/revoke",
+            post(revoke_client_ban),
+        )
         .route("/api/v1/uploads", get(uploads))
         .route("/api/v1/uploads/{id}", get(upload))
         .route(
@@ -290,10 +295,13 @@ pub fn router_with_shutdown(
             "/api/v1/upload-queue/{id}/operations/remove-friend",
             post(upload_remove_friend),
         )
-        .route("/api/v1/upload-queue/{id}/operations/ban", post(upload_ban))
+        .route(
+            "/api/v1/upload-queue/{id}/operations/ban",
+            post(upload_queue_ban),
+        )
         .route(
             "/api/v1/upload-queue/{id}/operations/unban",
-            post(upload_unban),
+            post(upload_queue_unban),
         )
         .route("/api/v1/logs", get(logs))
         .route("/api/v1/logs/operations/clear", post(clear_logs))

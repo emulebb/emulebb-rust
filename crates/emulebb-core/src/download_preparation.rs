@@ -231,10 +231,8 @@ impl EmulebbCore {
         let own = self.own_ed2k_source_identity(network);
         let bans = self.ed2k_transfers.ban_store();
         drop_self_sources(&mut discovered, &own);
-        discovered.retain(|source| {
-            !network.ip_filter.is_filtered(source.ip)
-                && !bans.is_banned(Some(source.ip), source.user_hash.as_ref())
-        });
+        discovered
+            .retain(|source| crate::source_allowed_by_policy(source, &network.ip_filter, &bans));
         for source in discovered {
             if cancel.is_cancelled() || shutdown.is_cancelled() {
                 break;
@@ -351,8 +349,7 @@ impl EmulebbCore {
                         .collect::<Vec<_>>();
                     drop_self_sources(&mut sources, &own);
                     sources.retain(|source| {
-                        !network.ip_filter.is_filtered(source.ip)
-                            && !bans.is_banned(Some(source.ip), source.user_hash.as_ref())
+                        crate::source_allowed_by_policy(source, &network.ip_filter, &bans)
                     });
                     sources.retain(|source| {
                         let deferred = preferences.repeatedly_empty(source);

@@ -128,7 +128,7 @@ impl UploadPromoteDriver {
         for promotion in grants {
             match promotion {
                 Ed2kUploadPendingPromotion::DirectDial(grant) => {
-                    if self.cancel.is_cancelled() {
+                    if self.cancel.is_cancelled() || grant.handle.is_cancelled() {
                         self.transfer_runtime
                             .release_upload_session(&grant.handle)
                             .await;
@@ -310,7 +310,7 @@ impl UploadPromoteDriver {
         let handle = grant.handle.clone();
         let peer = grant.peer.clone();
         let result = self.serve_promoted_upload(peer_endpoint, grant).await;
-        if self.cancel.is_cancelled() {
+        if self.cancel.is_cancelled() || handle.is_cancelled() {
             self.transfer_runtime.release_upload_session(&handle).await;
         } else if let Err(error) = result {
             debug!("outbound upload promote-connect to {peer_endpoint} failed: {error:#}");
@@ -320,7 +320,7 @@ impl UploadPromoteDriver {
             // oracle's failed TryToConnect path. The release is a no-op when the
             // session loop already released it.
             self.transfer_runtime
-                .note_failed_upload_promotion(&peer)
+                .note_failed_upload_promotion(&peer, &handle)
                 .await;
             self.transfer_runtime.release_upload_session(&handle).await;
         }

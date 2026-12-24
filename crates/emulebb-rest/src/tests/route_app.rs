@@ -1222,6 +1222,92 @@ async fn snapshot_returns_bounded_emulebb_polling_shape() {
 }
 
 #[tokio::test]
+async fn ban_management_requires_authentication_and_never_widens_malformed_scope() {
+    let app = test_router();
+    let id = "12345678-1234-4234-8234-123456789abc";
+    let revoke = format!("/api/v1/bans/{id}/operations/revoke");
+    for (method, uri) in [("GET", "/api/v1/bans"), ("POST", &revoke)] {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(method)
+                    .uri(uri)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    }
+    for query in [
+        "limit=0",
+        "limit=101",
+        "limit=1&limit=2",
+        "countTotal=true",
+        "cursor=bad",
+        &format!("cursor={}", hex::encode(format!("uploads|{id}"))),
+    ] {
+        let (status, _) = request(&app, "GET", &format!("/api/v1/bans?{query}"), None).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{query}");
+    }
+    for bad in ["not-a-uuid", &id.to_ascii_uppercase(), &id.replace('-', "")] {
+        let path = format!("/api/v1/bans/{bad}/operations/revoke");
+        assert_eq!(
+            request(&app, "POST", &path, None).await.0,
+            StatusCode::BAD_REQUEST
+        );
+    }
+    assert_eq!(
+        request(&app, "POST", &revoke, Some(json!({"scope":"ipv4"})))
+            .await
+            .0,
+        StatusCode::BAD_REQUEST
+    );
+    for collection in ["uploads", "upload-queue"] {
+        for operation in ["ban", "unban"] {
+            let url = format!("/api/v1/{collection}/{id}/operations/{operation}");
+            assert_eq!(
+                request(&app, "POST", &format!("{url}?scope=peer"), None)
+                    .await
+                    .0,
+                StatusCode::BAD_REQUEST
+            );
+            for body in [
+                r#"{"scope":"peer","scope":"ipv4"}"#,
+                r#"{"scope":null}"#,
+                r#"{"scope":"both"}"#,
+                r#"{"scope":"legacy"}"#,
+                r#"{"scope":{"ipv4":null}}"#,
+                r#"{"scope":["peer"]}"#,
+                r#"{"scope":""}"#,
+            ] {
+                let response = app
+                    .clone()
+                    .oneshot(
+                        Request::builder()
+                            .method("POST")
+                            .uri(&url)
+                            .header("X-API-Key", "secret")
+                            .header("Content-Type", "application/json")
+                            .body(Body::from(body))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{body}");
+            }
+            for payload in [json!({}), json!({"scope":"peer"}), json!({"scope":"ipv4"})] {
+                assert_eq!(
+                    request(&app, "POST", &url, Some(payload)).await.0,
+                    StatusCode::NOT_FOUND
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
 async fn upload_queue_cursors_are_scoped_and_departed_anchors_require_refresh() {
     let app = test_router();
     let id = "12345678-1234-4234-8234-123456789abc";

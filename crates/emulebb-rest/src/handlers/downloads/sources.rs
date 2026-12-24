@@ -1,5 +1,6 @@
 use super::*;
 use crate::ErrorCode;
+use crate::handlers::bans;
 use crate::handlers::peers::{PeerBrowseQuery, browse_page_response, browse_start_response};
 use crate::route_metadata::parse_peer_browse_id;
 use axum::extract::RawQuery;
@@ -9,8 +10,7 @@ enum Action {
     AddFriend,
     RemoveFriend,
     Remove,
-    Ban,
-    Unban,
+    Ban(emulebb_core::BanScope, bool),
 }
 async fn apply(
     State(state): State<RestState>,
@@ -41,16 +41,11 @@ async fn apply(
             .remove_download_source(id, source_id)
             .await
             .map(|value| value.map(|_| json!({"ok":true}))),
-        Action::Ban => state
+        Action::Ban(scope, ban) => state
             .core
-            .ban_download_source(id, source_id)
+            .change_download_source_ban(id, source_id, scope, ban)
             .await
-            .map(|value| value.map(|banned| json!({"ok":true,"banned":banned}))),
-        Action::Unban => state
-            .core
-            .unban_download_source(id, source_id)
-            .await
-            .map(|value| value.map(|banned| json!({"ok":true,"banned":banned}))),
+            .map(|value| value.map(bans::response)),
     };
     match result {
         Ok(Some(value)) => api_ok(value).into_response(),
@@ -147,12 +142,20 @@ pub(crate) async fn download_source_remove(
 pub(crate) async fn download_source_ban(
     state: State<RestState>,
     path: Path<(String, String)>,
+    body: axum::body::Bytes,
 ) -> Response {
-    apply(state, path, Action::Ban).await
+    match bans::parse_scope(&body) {
+        Ok(scope) => apply(state, path, Action::Ban(scope, true)).await,
+        Err(error) => *error,
+    }
 }
 pub(crate) async fn download_source_unban(
     state: State<RestState>,
     path: Path<(String, String)>,
+    body: axum::body::Bytes,
 ) -> Response {
-    apply(state, path, Action::Unban).await
+    match bans::parse_scope(&body) {
+        Ok(scope) => apply(state, path, Action::Ban(scope, false)).await,
+        Err(error) => *error,
+    }
 }

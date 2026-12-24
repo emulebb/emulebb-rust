@@ -404,7 +404,7 @@ impl ListenerUploadQueue {
                 }
                 Ok(ListenerQueuePoll::Continue)
             }
-            Ed2kUploadSessionStatus::Stale | Ed2kUploadSessionStatus::Rejected => {
+            status @ (Ed2kUploadSessionStatus::Stale | Ed2kUploadSessionStatus::Rejected) => {
                 // A genuinely-gone session (a demoted waiter past waiting_timeout, or
                 // a lost connection). `ever_granted` — not `granted_sent`, which is
                 // cleared on demote — is the was-granted vs never-granted distinction.
@@ -422,7 +422,9 @@ impl ListenerUploadQueue {
                 // never-granted (Rejected) peer gets nothing, matching the master --
                 // and so does a BANNED peer, whose recycle is dropped without the
                 // packet (oracle bRequeue=false, UploadQueue.cpp:2320-2321).
-                if self.should_send_out_of_part_reqs() {
+                if matches!(status, Ed2kUploadSessionStatus::Stale)
+                    && self.should_send_out_of_part_reqs()
+                {
                     let packet = encode_out_of_part_reqs();
                     let _ = transport
                         .write_all_diagnostic("listener", peer_addr, "out_of_part_reqs", &packet)

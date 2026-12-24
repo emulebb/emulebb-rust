@@ -238,6 +238,17 @@ impl PeerUploadFacet {
         peer_addr: SocketAddr,
         packet: &EmuleTcpPacket,
     ) -> Result<PeerUploadDispatch> {
+        // Outbound connections also receive requests while waiting for
+        // HELLOANSWER. An unbound upload must never bypass an identity ban.
+        if self.bound_user_hash.is_none()
+            && matches!(
+                (packet.protocol, packet.opcode),
+                (OP_EDONKEYPROT, OP_STARTUPLOADREQ | OP_REQUESTPARTS)
+                    | (OP_EMULEPROT, OP_REQUESTPARTS_I64)
+            )
+        {
+            return Ok(PeerUploadDispatch::ClosePeer);
+        }
         let string_encoding = Ed2kStringEncoding::from_unicode_support(self.peer_supports_unicode);
         let file_request_capabilities = PeerFileRequestCapabilities {
             string_encoding,
@@ -468,6 +479,9 @@ impl PeerUploadFacet {
                     }
                     UploadPayloadOutcome::Close => {
                         self.release(transfer_runtime).await;
+                        // A cancelled write may already have sent part of a
+                        // frame. Further dispatch would corrupt the byte stream.
+                        return Ok(PeerUploadDispatch::ClosePeer);
                     }
                 }
             }

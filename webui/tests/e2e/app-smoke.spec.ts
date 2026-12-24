@@ -1,6 +1,6 @@
 import { expect, test } from "@playwright/test";
 
-import { installMockApi, mockDownloadFixture, mockSnapshotFixture, type RecordedApiRequest } from "../fixtures/mockApi";
+import { installMockApi, mockDownloadFixture, mockSnapshotFixture, uploadFixture, type RecordedApiRequest } from "../fixtures/mockApi";
 import { emptySearchLocalEvidence } from "../fixtures/searchLocalEvidence";
 
 const longSharedRoot =
@@ -462,6 +462,75 @@ test("loads mocked dashboard data and navigates primary views", async ({ page })
   await expect(uploadQueue.getByRole("cell", { name: "0 B/s", exact: true })).toBeVisible();
 
   expect(requests.some((request) => request.path === "snapshot")).toBe(true);
+});
+
+test("scoped bans keep the other upload reachable and can be revoked after retirement", async ({ page }) => {
+  const fallback = installMockApi([]);
+  const identity = "ab".repeat(16);
+  const active = uploadFixture({ userHash: identity });
+  const placement = "12345678-1234-4234-8234-123456789aff";
+  const posts: Array<[string, unknown]> = [];
+  let retired = false;
+  let revoked = false;
+  let reads = 0;
+  await page.route("**/api/v1/**", async (route) => {
+    const request = route.request();
+    const url = new URL(request.url());
+    const path = url.pathname.slice("/api/v1/".length);
+    const meta = { apiVersion: "v1", nextCursor: null, hasMore: false };
+    if (request.method() === "GET" && path === "uploads") {
+      return route.fulfill({ json: { data: retired ? [] : [active], meta: { ...meta, total: retired ? 0 : 1 } } });
+    }
+    if (request.method() === "GET" && path === "bans") {
+      reads++;
+      expect(url.searchParams.get("limit")).toBe("100");
+      return route.fulfill({ json: { data: retired && !revoked ? [
+        { id: placement, scope: "peer", target: identity, origin: "upload", expiresInSeconds: 3600 }
+      ] : [], meta } });
+    }
+    if (request.method() === "POST" && path.endsWith("/operations/ban")) {
+      posts.push([path, request.postDataJSON()]);
+      retired = true;
+      return route.fulfill({ json: {
+        data: { ok: true, scope: request.postDataJSON().scope, banned: true, changed: true, retiredUploads: 1 }, meta
+      } });
+    }
+    if (request.method() === "POST" && path === `bans/${placement}/operations/revoke`) {
+      posts.push([path, request.postDataJSON()]);
+      revoked = true;
+      return route.fulfill({ json: { data: { ok: true, scope: "peer", revoked: true }, meta } });
+    }
+    return fallback(route);
+  });
+  await page.goto("/uploads");
+  const activeTable = page.getByRole("table", { name: "Active Uploads" });
+  const queue = page.getByRole("table", { name: "Upload Queue" });
+  const dialog = page.getByRole("dialog", { name: "Manage bans" });
+  await activeTable.getByRole("button", { name: "Manage bans" }).click();
+  await expect(dialog.getByText(identity)).toBeVisible();
+  await expect(dialog.getByText("Affects every peer on this address.")).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(dialog).toHaveCount(0);
+  expect(posts).toEqual([]);
+  await activeTable.getByRole("button", { name: "Manage bans" }).click();
+  await dialog.getByRole("button", { name: "Ban peer", exact: true }).click();
+  await expect(activeTable.getByRole("button", { name: "Manage bans" })).toHaveCount(0);
+  expect(posts).toEqual([[`uploads/${active.id}/operations/ban`, { scope: "peer" }]]);
+  expect(reads).toBe(0);
+
+  await page.getByText("Active bans", { exact: true }).click();
+  const bans = page.getByRole("table", { name: "Active bans" });
+  await expect(bans.getByText(identity)).toBeVisible();
+  page.once("dialog", (confirm) => confirm.accept());
+  await bans.getByRole("button", { name: "Revoke" }).click();
+  await expect(bans.getByText("No active bans on this page.")).toBeVisible();
+  expect(posts[1]).toEqual([`bans/${placement}/operations/revoke`, {}]);
+  await page.setViewportSize({ width: 390, height: 844 });
+  await queue.getByRole("button", { name: "Manage bans" }).click();
+  await expect(dialog.getByRole("button", { name: "Ban peer", exact: true })).toBeDisabled();
+  await expect(dialog.getByText("192.0.2.11")).toBeVisible();
+  await dialog.getByRole("button", { name: "Ban IPv4", exact: true }).click();
+  await expect.poll(() => posts[2]).toEqual(["upload-queue/12345678-1234-4234-8234-123456789abd/operations/ban", { scope: "ipv4" }]);
 });
 
 test("keeps catalog progress live while the dashboard snapshot is busy", async ({ page }) => {

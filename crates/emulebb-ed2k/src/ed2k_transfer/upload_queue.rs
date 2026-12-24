@@ -342,15 +342,21 @@ impl Ed2kUploadWorkGuard {
     /// Count the first admitted payload request in this upload stint once,
     /// across cloned handles and repeated request packets.
     pub(crate) fn claim_payload_acceptance(&self) -> bool {
-        !self.activity.accepted_payload.swap(true, Ordering::Relaxed)
+        !self.is_cancelled() && !self.activity.accepted_payload.swap(true, Ordering::Relaxed)
     }
 
     pub(crate) fn is_cancelled(&self) -> bool {
         self.cancel.is_cancelled()
     }
 
-    pub(crate) async fn cancelled(&self) {
-        self.cancel.cancelled().await;
+    /// A retired slot may race an immediately ready read, permit or socket.
+    /// Poll cancellation first, including when resuming a partial frame.
+    pub(crate) async fn while_active<F: Future>(&self, work: F) -> Option<F::Output> {
+        tokio::select! {
+            biased;
+            () = self.cancel.cancelled() => None,
+            value = work => Some(value),
+        }
     }
 
     pub(crate) fn note_wire_progress(&self, byte_count: u64) {
@@ -1160,6 +1166,9 @@ impl Ed2kUploadQueueState {
         handle: &Ed2kUploadSessionHandle,
         now: Instant,
     ) -> Option<Ed2kUploadWorkGuard> {
+        if handle.is_cancelled() || self.peer_is_banned(&handle.key.peer, now) {
+            return None;
+        }
         let session = self.sessions.get_mut(&handle.key)?;
         if session.connection_id != handle.connection_id
             || session.cancel.is_cancelled()
@@ -1190,11 +1199,20 @@ impl Ed2kUploadQueueState {
         refresh_activity: bool,
     ) -> Ed2kUploadSessionStatus {
         self.reap_expired_sessions(now);
+        let banned = self.peer_is_banned(&handle.key.peer, now);
+        if handle.is_cancelled() {
+            return Ed2kUploadSessionStatus::Stale;
+        }
         let Some(session) = self.sessions.get_mut(&handle.key) else {
             return Ed2kUploadSessionStatus::Stale;
         };
         if session.connection_id != handle.connection_id {
             return Ed2kUploadSessionStatus::Stale;
+        }
+        // Automatic cooldowns keep their wait position without promotion.
+        // Operator bans have already cancelled and retired matching rows.
+        if banned && session.phase != Ed2kUploadSessionPhase::Waiting {
+            return Ed2kUploadSessionStatus::Rejected;
         }
         if refresh_activity {
             session.connected = true;
@@ -1229,10 +1247,17 @@ impl Ed2kUploadQueueState {
         let Some(current) = self.sessions.get(&handle.key) else {
             return Ed2kUploadSessionStatus::Stale;
         };
-        if current.connection_id != handle.connection_id
+        if handle.is_cancelled()
+            || current.connection_id != handle.connection_id
             || (tcp_ask.is_some() && !Arc::ptr_eq(&current.activity, &handle.activity))
         {
             return Ed2kUploadSessionStatus::Stale;
+        }
+
+        if self.peer_is_banned(&handle.key.peer, now) || self.peer_is_banned(&peer, now) {
+            self.retire_session_key(&handle.key);
+            self.promote_waiters(now);
+            return Ed2kUploadSessionStatus::Rejected;
         }
 
         if let Some(collision) = self
@@ -1555,6 +1580,93 @@ impl Ed2kUploadQueueState {
             .set_churn_cooldown(peer.into(), false, budget, now);
     }
 
+    pub(super) fn promote_after_unban(&mut self, now: Instant) {
+        self.promote_waiters(now);
+    }
+
+    pub(super) fn change_upload_ban(
+        &mut self,
+        id: &str,
+        waiting: bool,
+        scope: crate::ban_store::BanScope,
+        ban: bool,
+        now: Instant,
+    ) -> anyhow::Result<Option<crate::ban_store::BanOutcome>> {
+        use crate::ban_store::{BanKeys, BanOrigin};
+        let Ok(row) = uuid::Uuid::try_parse(id) else {
+            return Ok(None);
+        };
+        let live = match self.client_identity(id, now) {
+            Some(peer) => {
+                if (peer.phase == Ed2kUploadSessionPhaseSnapshot::Waiting) != waiting {
+                    return Ok(None);
+                }
+                let ip = if let IpAddr::V4(ip) = peer.ip {
+                    Some(ip)
+                } else {
+                    None
+                };
+                Some(BanKeys::new(ip, peer.user_hash))
+            }
+            None => None,
+        };
+        let origin = if waiting {
+            BanOrigin::UploadQueue
+        } else {
+            BanOrigin::Upload
+        };
+        self.change_ban(live, origin, Some(row), scope, ban, now)
+    }
+
+    pub(super) fn change_ban(
+        &mut self,
+        live: Option<crate::ban_store::BanKeys>,
+        origin: crate::ban_store::BanOrigin,
+        row: Option<uuid::Uuid>,
+        scope: crate::ban_store::BanScope,
+        ban: bool,
+        now: Instant,
+    ) -> anyhow::Result<Option<crate::ban_store::BanOutcome>> {
+        let store = self
+            .ban_store
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("upload ban store unavailable"))?;
+        let Some((selected, mut outcome)) = store.operator(live, origin, row, scope, ban, now)?
+        else {
+            return Ok(None);
+        };
+        if ban {
+            // Retire a whole address in one pass. Disconnecting a session
+            // normally preserves its wait time, which a banned row forfeits.
+            let matches = |key: &Ed2kUploadSessionKey| {
+                selected.ip.is_some_and(|ip| key.peer.ip == IpAddr::V4(ip))
+                    || selected
+                        .peer
+                        .is_some_and(|hash| key.peer.user_hash == Some(hash))
+            };
+            let before = self.sessions.len();
+            self.sessions.retain(|key, session| {
+                if !matches(key) {
+                    return true;
+                }
+                if let Some(promotion) = &session.callback_promotion {
+                    promotion.cancel.cancel();
+                }
+                session.cancel.cancel();
+                false
+            });
+            self.waiting_order.retain(|key| !matches(key));
+            self.pending_promotions.retain(|key| !matches(key));
+            outcome.retired_uploads = before - self.sessions.len();
+        }
+        if outcome.changed {
+            self.promote_waiters(now);
+        }
+        tracing::info!(?origin, scope = ?outcome.scope, ban, changed = outcome.changed, banned = outcome.banned,
+            retired_uploads = outcome.retired_uploads, "applied operator client ban control");
+        Ok(Some(outcome))
+    }
+
     pub(super) fn release_client(
         &mut self,
         client_id: &str,
@@ -1793,6 +1905,20 @@ impl Ed2kUploadQueueState {
         let keys = std::mem::take(&mut self.pending_promotions);
         let mut promotions = Vec::new();
         for key in keys {
+            // Operator controls already removed their rows under this lock.
+            // An automatic ban may also arrive between promotion and dispatch.
+            if self.peer_is_banned(&key.peer, now) {
+                if let Some(session) = self.sessions.get_mut(&key) {
+                    if session.phase == Ed2kUploadSessionPhase::Waiting {
+                        if let Some(promotion) = session.callback_promotion.take() {
+                            promotion.cancel.cancel();
+                        }
+                    } else if !session.connected {
+                        self.retire_session_key(&key);
+                    }
+                }
+                continue;
+            }
             let Some(session) = self.sessions.get_mut(&key) else {
                 continue;
             };
@@ -2615,7 +2741,7 @@ impl Ed2kUploadQueueState {
             // drop the peer: it stays on the waiting list, just skipped for
             // promotion until the cooldown expires.
             let requeue = !force_drop
-                && !key.peer.banned
+                && !self.peer_is_banned(&key.peer, now)
                 && !self.reject_queue_admission(
                     &key,
                     file_priority_score,

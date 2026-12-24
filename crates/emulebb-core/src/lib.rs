@@ -16,6 +16,9 @@ pub use discovery_fetch::{
     DiscoveryRouteInterrupted, DiscoveryUrlPolicy, NODES_DAT_MAX_BYTES, SERVER_MET_MAX_BYTES,
     discovery_client_builder, fetch_discovery_bytes,
 };
+pub use emulebb_ed2k::ban_store::{
+    BanKey, BanOrigin, BanOutcome, BanScope, ClientBan, ClientBanPage,
+};
 #[cfg(test)]
 use emulebb_ed2k::config::Ed2kUploadQueueRuntimeConfig;
 #[cfg(test)]
@@ -1304,10 +1307,7 @@ impl EmulebbCore {
         // Only a newly observed source can extend a registry entry's TTL.
         // Revalidate cached and prepared peers against current policy first.
         let ban_store = self.ed2k_transfers.ban_store();
-        sources.retain(|source| {
-            !network.ip_filter.is_filtered(source.ip)
-                && !ban_store.is_banned(Some(source.ip), source.user_hash.as_ref())
-        });
+        sources.retain(|source| source_allowed_by_policy(source, &network.ip_filter, &ban_store));
         drop_self_sources(&mut sources, &self.own_ed2k_source_identity(network));
         let mut ready_only = prepared.is_none() && !sources.is_empty();
         if sources.is_empty() && prepared.is_none() {
@@ -2775,12 +2775,9 @@ impl EmulebbCore {
                         for (result_hash, mut result) in results_by_hash {
                             let wire_source_count = result.sources.len();
                             let mut results = std::mem::take(&mut result.sources);
-                            if !network.ip_filter.is_empty() {
-                                results.retain(|source| !network.ip_filter.is_filtered(source.ip));
-                            }
                             let ban_store = self.ed2k_transfers.ban_store();
                             results.retain(|source| {
-                                !ban_store.is_banned(Some(source.ip), source.user_hash.as_ref())
+                                source_allowed_by_policy(source, &network.ip_filter, &ban_store)
                             });
                             if let Some(batch_transfer) = claimed_batch.transfers.get(&result_hash)
                             {
@@ -2877,14 +2874,9 @@ impl EmulebbCore {
                         for (result_hash, results) in results_by_hash {
                             for mut result in results {
                                 let wire_source_count = result.sources.len();
-                                if !network.ip_filter.is_empty() {
-                                    result
-                                        .sources
-                                        .retain(|source| !network.ip_filter.is_filtered(source.ip));
-                                }
                                 let ban_store = self.ed2k_transfers.ban_store();
                                 result.sources.retain(|source| {
-                                    !ban_store.is_banned(Some(source.ip), source.user_hash.as_ref())
+                                    source_allowed_by_policy(source, &network.ip_filter, &ban_store)
                                 });
                                 if let Some(batch_transfer) = batch.transfers.get(&result_hash) {
                                     // WHY: retain the accepted UDP packet's receive
@@ -3026,13 +3018,8 @@ impl EmulebbCore {
         // dialed, so a banned / ip-filtered peer reflected back by a server or Kad
         // on an initial OR requery lookup can never be leased. Invariant: no
         // banned/filtered endpoint leaves acquire_ed2k_sources.
-        if !network.ip_filter.is_empty() {
-            sources.retain(|source| !network.ip_filter.is_filtered(source.ip));
-        }
-        let acquire_ban_store = self.ed2k_transfers.ban_store();
-        sources.retain(|source| {
-            !acquire_ban_store.is_banned(Some(source.ip), source.user_hash.as_ref())
-        });
+        let bans = self.ed2k_transfers.ban_store();
+        sources.retain(|source| source_allowed_by_policy(source, &network.ip_filter, &bans));
         for source in &sources {
             self.ed2k_transfers
                 .remember_discovered_source(
@@ -7811,6 +7798,17 @@ const ED2K_DOWNLOAD_KAD_SOURCE_RETRY_DELAY_MS: u64 = 500;
 const ED2K_DOWNLOAD_KAD_SOURCE_QUIET_DELAY_MS: u64 = 750;
 const ED2K_DOWNLOAD_SOURCE_REQUERY_ROUNDS: usize = 2;
 const ED2K_DOWNLOAD_SOURCE_REQUERY_DELAY_SECS: u64 = 5;
+
+/// A server LowID carries a client number in the address field. Filter the
+/// actual callback socket on admission. Kad routes can carry a real peer IP.
+fn source_allowed_by_policy(
+    source: &Ed2kFoundSource,
+    filter: &emulebb_ed2k::ipfilter::IpFilter,
+    bans: &emulebb_ed2k::ban_store::BanStore,
+) -> bool {
+    let ip = (!source.low_id || source.source_server.is_none()).then_some(source.ip);
+    !ip.is_some_and(|ip| filter.is_filtered(ip)) && !bans.is_banned(ip, source.user_hash.as_ref())
+}
 
 fn ed2k_download_state_without_sources(file_size: u64) -> &'static str {
     if file_size == 0 {

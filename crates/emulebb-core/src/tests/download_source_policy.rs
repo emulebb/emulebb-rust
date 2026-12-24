@@ -1,5 +1,48 @@
 use super::*;
 
+#[test]
+fn source_bans_and_ip_filter_never_treat_a_server_low_id_as_a_peer_address() {
+    use emulebb_ed2k::ban_store::BanStore;
+    let ip = std::net::Ipv4Addr::new(10, 8, 9, 0);
+    let direct = Ed2kFoundSource {
+        file_hash: Ed2kHash::from_bytes([10; 16]),
+        ip,
+        tcp_port: 4662,
+        client_id: u32::from_le_bytes(ip.octets()),
+        low_id: false,
+        obfuscated: true,
+        obfuscation_options: Some(1),
+        user_hash: Some([1; 16]),
+        source_server: Some("192.0.2.1:4661".parse().unwrap()),
+        buddy_id: None,
+        buddy_endpoint: None,
+        source_udp_port: None,
+    };
+    let callback = Ed2kFoundSource {
+        low_id: true,
+        user_hash: Some([2; 16]),
+        ..direct.clone()
+    };
+    let kad = Ed2kFoundSource {
+        source_server: None,
+        source_udp_port: Some(4672),
+        ..callback.clone()
+    };
+    let bans = BanStore::new();
+    let filter = IpFilter::parse("10.8.9.0 - 10.8.9.255", 127);
+    let allowed = |source, filter| crate::source_allowed_by_policy(source, filter, &bans);
+    assert!(!allowed(&direct, &filter));
+    assert!(allowed(&callback, &filter));
+    assert!(!allowed(&kad, &filter));
+    let empty = IpFilter::parse("", 127);
+    bans.ban(Some(ip), None);
+    assert!(!allowed(&direct, &empty));
+    assert!(allowed(&callback, &empty));
+    assert!(!allowed(&kad, &empty));
+    bans.ban(None, callback.user_hash);
+    assert!(!allowed(&callback, &empty));
+}
+
 pub(super) async fn write_sx2_fixture_frame(
     stream: &mut tokio::net::TcpStream,
     protocol: u8,

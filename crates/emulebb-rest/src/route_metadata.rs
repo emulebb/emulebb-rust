@@ -63,7 +63,9 @@ pub(crate) async fn validate_route_metadata(request: Request<Body>, next: Next) 
             && let Err(error) = parse_bounded_query_value(
                 value,
                 1,
-                if path == "/api/v1/downloads"
+                if path == "/api/v1/bans" {
+                    100
+                } else if path == "/api/v1/downloads"
                     || path.starts_with("/api/v1/downloads/")
                     || path.starts_with("/api/v1/library/")
                     || path.starts_with("/api/v1/searches")
@@ -402,6 +404,7 @@ fn validate_path_parameters(method: &str, path: &str) -> Result<(), Box<Response
             parse_peer_browse_id(&decode_path_parameter(browse_id, "browseId")?)?;
         }
         ("GET", ["uploads", client_id])
+        | ("POST", ["bans", client_id, "operations", "revoke"])
         | ("POST", ["uploads", client_id, "operations", _])
         | ("GET", ["upload-queue", client_id])
         | ("POST", ["upload-queue", client_id, "operations", _]) => {
@@ -619,7 +622,7 @@ fn route_query_fields(
             _ => NONE,
         }),
         ("GET", "/api/v1/servers") => Some(CURSOR_PAGE),
-        ("GET", "/api/v1/searches") => Some(SEARCH_PAGE),
+        ("GET", "/api/v1/searches" | "/api/v1/bans") => Some(SEARCH_PAGE),
         ("GET", "/api/v1/snapshot") => Some(SNAPSHOT),
         ("GET", "/api/v1/library/files") => Some(LIBRARY_FILES),
         ("GET", "/api/v1/uploads") => Some(CURSOR_PAGE),
@@ -677,6 +680,7 @@ fn route_query_fields_for_parameterized(
         | ("GET", ["downloads", _, "sources", _])
         | ("GET", ["uploads", _])
         | ("GET", ["upload-queue", _]) => Some(NONE),
+        ("POST", ["bans", _, "operations", "revoke"]) => Some(NONE),
         ("POST", ["nat", "operations", "refresh"])
         | ("POST", ["servers", _, "operations", "connect"])
         | ("POST", ["vpn-guard", "operations", "probe"])

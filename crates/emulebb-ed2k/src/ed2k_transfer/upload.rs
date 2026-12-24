@@ -673,11 +673,17 @@ impl Ed2kTransferRuntime {
     /// promote-connect could not be established (RUST-PAR-020 U-GAP3: the fork's
     /// failed-admission / no-socket removal, UploadQueue.cpp:330-339,841-856).
     /// Called from the promote-connect driver's failure path.
-    pub(crate) async fn note_failed_upload_promotion(&self, peer: &Ed2kUploadPeerIdentity) {
-        self.upload_queue
-            .lock()
-            .await
-            .note_failed_promotion(peer, Instant::now());
+    pub(crate) async fn note_failed_upload_promotion(
+        &self,
+        peer: &Ed2kUploadPeerIdentity,
+        handle: &Ed2kUploadSessionHandle,
+    ) {
+        let mut queue = self.upload_queue.lock().await;
+        // A grant cancelled while connect was pending is not a failed dial.
+        // Check under the retirement lock before charging an IP-wide cooldown.
+        if !handle.is_cancelled() {
+            queue.note_failed_promotion(peer, Instant::now());
+        }
     }
 
     /// Drain the granted-but-disconnected waiter promotions that need an
@@ -741,6 +747,55 @@ impl Ed2kTransferRuntime {
             connection_id,
             live_same_ip_connections,
         )
+    }
+
+    /// Resolve the row and phase, apply the operator decision and retire any
+    /// affected upload ownership without dropping the queue guard between steps.
+    pub async fn change_upload_ban(
+        &self,
+        id: &str,
+        waiting: bool,
+        scope: crate::ban_store::BanScope,
+        ban: bool,
+    ) -> anyhow::Result<Option<crate::ban_store::BanOutcome>> {
+        self.upload_queue
+            .lock()
+            .await
+            .change_upload_ban(id, waiting, scope, ban, Instant::now())
+    }
+
+    pub async fn change_source_ban(
+        &self,
+        ip: Option<std::net::Ipv4Addr>,
+        peer: Option<[u8; 16]>,
+        scope: crate::ban_store::BanScope,
+        ban: bool,
+    ) -> anyhow::Result<crate::ban_store::BanOutcome> {
+        use crate::ban_store::{BanKeys, BanOrigin};
+        self.upload_queue
+            .lock()
+            .await
+            .change_ban(
+                Some(BanKeys::new(ip, peer)),
+                BanOrigin::DownloadSource,
+                None,
+                scope,
+                ban,
+                Instant::now(),
+            )?
+            .ok_or_else(|| anyhow::anyhow!("missing download source identity"))
+    }
+
+    pub async fn revoke_client_ban(&self, id: uuid::Uuid) -> Option<crate::ban_store::BanKey> {
+        let mut queue = self.upload_queue.lock().await;
+        let key = self.ban_store.revoke(id)?;
+        queue.promote_after_unban(Instant::now());
+        let scope = match key {
+            crate::ban_store::BanKey::Ipv4(_) => "ipv4",
+            crate::ban_store::BanKey::Peer(_) => "peer",
+        };
+        tracing::info!(scope, "revoked a client ban");
+        Some(key)
     }
 
     /// Release one queue-visible upload client selected from REST management state.

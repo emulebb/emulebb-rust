@@ -314,6 +314,11 @@ fn route_body_fields(method: &str, path: &str) -> Option<&'static [&'static str]
         ("PATCH", ["library", "roots", _]) => Some(LIBRARY_ROOT_PATCH),
         ("POST", ["library", "scan"]) => Some(EMPTY),
         ("PATCH", ["downloads", _]) => Some(DOWNLOAD_PATCH),
+        ("POST", ["downloads", _, "sources", _, "operations", "ban" | "unban"])
+        | ("POST", ["uploads" | "upload-queue", _, "operations", "ban" | "unban"]) => {
+            Some(&["scope"])
+        }
+        ("POST", ["bans", _, "operations", "revoke"]) => Some(EMPTY),
         ("POST", ["downloads", _, "sources", _, "operations", _]) => Some(EMPTY),
         ("PATCH", ["library", "files", _]) => Some(LIBRARY_FILE_PATCH),
         ("PATCH", ["library", "ignores", "defaults", _]) => Some(SHARED_FILE_IGNORE_RULE),

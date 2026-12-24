@@ -499,6 +499,14 @@ export type UploadScoreBreakdown = {
   oldClientPenaltyApplied: boolean;
 };
 
+export type ClientBan = {
+  id: string;
+  scope: "peer" | "ipv4";
+  target: string;
+  origin: "automatic" | "upload" | "uploadQueue" | "downloadSource";
+  expiresInSeconds: number;
+};
+
 export type Upload = {
   id: string;
   userHash: string | null;

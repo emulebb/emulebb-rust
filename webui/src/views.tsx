@@ -38,6 +38,7 @@ import {
 } from "lucide-preact";
 import {
   Category,
+  ClientBan,
   SettingsSnapshot,
   DownloadDetail,
   DownloadSummary,
@@ -314,7 +315,7 @@ function ProgressLine(props: { label: string; completed?: number; total?: number
 }
 
 /** One independently paged evidence resource; refresh replaces its current page. */
-export function DownloadEvidence<T>(props: {
+export function PagedEvidence<T>(props: {
   path: string;
   label: string;
   client: RestClient;
@@ -787,7 +788,7 @@ export function DownloadsView(props: DownloadsViewProps) {
       </dl> : detailError ? <div class="notice alert alert-danger" role="alert">{detailError}</div>
         : <p role="status">Loading download details…</p>)}
       <div class="workflow-sections">
-        {showsDetailSection("sources") && <DownloadEvidence<DownloadSource> path={`downloads/${selectedId}/sources`} label="Sources" inline={phoneLayout} client={props.client} refreshGeneration={props.refreshGeneration} render={(sources) => <TableScroll label="Download sources" pinFirstColumn><table class="table table-vcenter card-table"><thead><tr><th>Source</th><th>Discovered via</th><th>Connection route</th><th>State</th><th>Rate</th><th>Client software</th><th>Address</th><th>Client ID type</th><th>Reported names</th><th>Actions</th></tr></thead><tbody>
+        {showsDetailSection("sources") && <PagedEvidence<DownloadSource> path={`downloads/${selectedId}/sources`} label="Sources" inline={phoneLayout} client={props.client} refreshGeneration={props.refreshGeneration} render={(sources) => <TableScroll label="Download sources" pinFirstColumn><table class="table table-vcenter card-table"><thead><tr><th>Source</th><th>Discovered via</th><th>Connection route</th><th>State</th><th>Rate</th><th>Client software</th><th>Address</th><th>Client ID type</th><th>Reported names</th><th>Actions</th></tr></thead><tbody>
           {sources.map((source) => {
             const peer = source.id;
             const path = `downloads/${selectedId}/sources/${encodeSegment(peer)}/operations`;
@@ -807,12 +808,13 @@ export function DownloadsView(props: DownloadsViewProps) {
             <td><div class="row-actions"><Action title={browseTitle} icon={<Search size={15} />} disabled={!canBrowse} onClick={browseSource} />
               <Action title="Add friend" icon={<UserPlus size={15} />} disabled={!source.userHash} onClick={() => void props.run(() => props.client.post(`${path}/add-friend`), "Friend added")} />
               <Action title="Remove source" icon={<Trash2 size={15} />} onClick={() => void props.run(() => props.client.post(`${path}/remove`), "Source removed")} />
-              <Action title="Ban" icon={<Ban size={15} />} disabled={source.lowId && !source.userHash} onClick={() => void props.run(() => props.client.post(`${path}/ban`), "Source banned")} /></div></td>
+              <BanControls key={`${path}-${source.userHash}-${source.address}`} client={props.client} run={props.run} path={path}
+                userHash={source.userHash} address={source.lowId ? undefined : source.address} /></div></td>
           </tr>; })}{sources.length === 0 && <EmptyRow colSpan={10} text="No sources for this download." />}
         </tbody></table></TableScroll>}>
           {browse && <SourceBrowsePanel key={`${browse.path}:${browse.request}`} path={browse.path} peer={browse.peer} client={props.client} close={() => setBrowse(null)} />}
-        </DownloadEvidence>}
-        {showsDetailSection("parts") && <DownloadEvidence<DownloadPart> path={`downloads/${selectedId}/parts`} label="Parts" inline={phoneLayout} client={props.client} refreshGeneration={props.refreshGeneration} render={(parts) => (
+        </PagedEvidence>}
+        {showsDetailSection("parts") && <PagedEvidence<DownloadPart> path={`downloads/${selectedId}/parts`} label="Parts" inline={phoneLayout} client={props.client} refreshGeneration={props.refreshGeneration} render={(parts) => (
           <TableScroll label="Download parts"><table class="table table-vcenter card-table">
             <thead><tr><th>Part index</th><th>Start byte</th><th>End byte</th><th>Size</th><th>Present</th><th>State</th></tr></thead>
             <tbody>{parts.map((part) => <tr key={part.index}>
@@ -821,7 +823,7 @@ export function DownloadsView(props: DownloadsViewProps) {
             </tr>)}{parts.length === 0 && <EmptyRow colSpan={6} text="No parts for this download." />}</tbody>
           </table></TableScroll>
         )} />}
-        {showsDetailSection("comments") && <DownloadEvidence<DownloadComment> path={`downloads/${selectedId}/comments`} label="Comments" inline={phoneLayout} client={props.client} refreshGeneration={props.refreshGeneration} render={(comments) => (
+        {showsDetailSection("comments") && <PagedEvidence<DownloadComment> path={`downloads/${selectedId}/comments`} label="Comments" inline={phoneLayout} client={props.client} refreshGeneration={props.refreshGeneration} render={(comments) => (
           <TableScroll label="Download comments"><table class="table table-vcenter card-table">
             <thead><tr><th>User</th><th>Source</th><th>File name</th><th>Rating</th><th>Comment</th></tr></thead>
             <tbody>{comments.map((entry, index) => <tr key={index}>
@@ -1968,6 +1970,103 @@ function QueuedHashTable(props: { files: NonNullable<LibraryScan["reloadProgress
   );
 }
 
+type BanProps = { client: RestClient; run: RunFunction };
+
+type BanTarget = BanProps & {
+  path: string;
+  userHash?: string | null;
+  address?: string;
+};
+
+function BanControls(props: BanTarget) {
+  const [open, setOpen] = useState(false);
+  // The two marker bytes alone are not a usable eD2K identity.
+  const raw = props.userHash ?? "";
+  const userHash = /^[0-9a-f]{32}$/i.test(raw)
+    && /[^0]/.test(raw.slice(0, 10) + raw.slice(12, 28) + raw.slice(30)) ? raw : undefined;
+  const address = props.address && props.address !== "0.0.0.0" && !props.address.includes(":")
+    ? props.address : undefined;
+  return <>
+    <button type="button" class="btn btn-icon btn-outline-secondary icon-button"
+      aria-haspopup="dialog" aria-label="Manage bans" title="Manage bans"
+      disabled={!userHash && !address} onClick={() => setOpen(true)}>
+      <Ban size={15} aria-hidden="true" />
+    </button>
+    {open && <BanDialog {...props} userHash={userHash} address={address} dismiss={() => setOpen(false)} />}
+  </>;
+}
+
+function BanDialog(props: BanTarget & { dismiss: () => void }) {
+  const ref = useRef<HTMLDialogElement>(null);
+  useLayoutEffect(() => {
+    const dialog = ref.current!;
+    dialog.showModal();
+    return () => dialog.close();
+  }, []);
+  const apply = (scope: ClientBan["scope"], ban: boolean) => {
+    const label = scope === "peer" ? "Peer" : "IPv4";
+    props.dismiss();
+    void props.run(
+      () => props.client.post(`${props.path}/${ban ? "ban" : "unban"}`, { scope }),
+      `${label} ban ${ban ? "applied" : "removed"}`
+    );
+  };
+  return <dialog ref={ref} class="ban-dialog" aria-label="Manage bans" onClose={props.dismiss}>
+    <h3>Manage bans</h3>
+    <p>Bans last four hours. Removing one leaves any other ban in effect.</p>
+    <section>
+      <h4>Peer identity</h4>
+      <code>{props.userHash ?? "No usable identity"}</code>
+      <div class="row-actions">
+        <button type="button" class="btn btn-danger" disabled={!props.userHash} onClick={() => apply("peer", true)}>Ban peer</button>
+        <button type="button" class="btn" disabled={!props.userHash} onClick={() => apply("peer", false)}>Unban peer</button>
+      </div>
+    </section>
+    <section>
+      <h4>IPv4 address</h4>
+      <code>{props.address ?? "No direct address"}</code>
+      {props.address && <p>Affects every peer on this address.</p>}
+      <div class="row-actions">
+        <button type="button" class="btn btn-danger" disabled={!props.address} onClick={() => apply("ipv4", true)}>Ban IPv4</button>
+        <button type="button" class="btn" disabled={!props.address} onClick={() => apply("ipv4", false)}>Unban IPv4</button>
+      </div>
+    </section>
+    <button type="button" class="btn" onClick={props.dismiss}>Close</button>
+  </dialog>;
+}
+
+const banOrigin = {
+  automatic: "Automatic", upload: "Upload", uploadQueue: "Upload queue", downloadSource: "Download source"
+} satisfies Record<ClientBan["origin"], string>;
+
+function ClientBans(props: BanProps & { refreshGeneration: number }) {
+  const revoke = (entry: ClientBan) => {
+    const label = entry.scope === "peer" ? "peer" : "IPv4";
+    if (window.confirm(`Revoke the ${label} ban for ${entry.target}? Other bans stay in effect.`)) {
+      void props.run(() => props.client.post(`bans/${encodeSegment(entry.id)}/operations/revoke`), "Ban revoked");
+    }
+  };
+  return <PagedEvidence<ClientBan> path="bans" label="Active bans" client={props.client}
+    refreshGeneration={props.refreshGeneration} render={(entries) =>
+      <TableScroll label="Active bans">
+        <table class="table table-vcenter card-table" aria-label="Active bans">
+          <thead><tr><th>Scope</th><th>Target</th><th>Origin</th><th>Time left</th><th>Actions</th></tr></thead>
+          <tbody>
+            {entries.map((entry) => <tr key={entry.id}>
+              <td>{entry.scope === "peer" ? "Peer" : "IPv4"}</td>
+              <td><code>{entry.target}</code></td>
+              <td>{banOrigin[entry.origin]}</td>
+              <td>{formatDurationMs(entry.expiresInSeconds * 1000)}</td>
+              <td><button type="button" class="btn btn-sm" onClick={() => revoke(entry)}>
+                <Shield size={15} aria-hidden="true" />Revoke
+              </button></td>
+            </tr>)}
+            {!entries.length && <EmptyRow colSpan={5} text="No active bans on this page." />}
+          </tbody>
+        </table>
+      </TableScroll>} />;
+}
+
 type UploadLane = "active" | "queue";
 
 type UploadRow = {
@@ -2078,6 +2177,7 @@ export function UploadsView(props: { refreshGeneration: number; client: RestClie
             <option value="file">File</option>
           </select>
         </div>
+        <ClientBans {...props} />
       </section>
       <UploadTable title="Active Uploads" rows={activeRows} basePath="uploads" client={props.client} run={props.run} selectedKey={selected?.key ?? ""} onSelect={setSelectedKey} />
       {active.error && <p class="notice alert alert-danger">Active uploads: {active.error}</p>}
@@ -2158,8 +2258,8 @@ function UploadTable(props: {
                       <Action title="Release slot" icon={<Play size={15} />} onClick={() => void props.run(() => props.client.post(`${props.basePath}/${encoded}/operations/release-slot`), "Upload slot released")} />
                       <Action title="Add friend" icon={<UserPlus size={15} />} onClick={() => void props.run(() => props.client.post(`${props.basePath}/${encoded}/operations/add-friend`), "Friend added")} />
                       <Action title="Remove friend" icon={<Trash2 size={15} />} onClick={() => void props.run(() => props.client.post(`${props.basePath}/${encoded}/operations/remove-friend`), "Friend removed")} />
-                      <Action title="Ban" icon={<Ban size={15} />} onClick={() => void props.run(() => props.client.post(`${props.basePath}/${encoded}/operations/ban`), "Client banned")} />
-                      <Action title="Unban" icon={<Shield size={15} />} onClick={() => void props.run(() => props.client.post(`${props.basePath}/${encoded}/operations/unban`), "Client unbanned")} />
+                      <BanControls key={`${encoded}-${upload.userHash}-${upload.address}`} client={props.client} run={props.run}
+                        path={`${props.basePath}/${encoded}/operations`} userHash={upload.userHash} address={upload.address} />
                       <Action title="Remove" icon={<Trash2 size={15} />} onClick={() => void props.run(() => props.client.post(`${props.basePath}/${encoded}/operations/remove`), "Upload client removed")} />
                     </div>
                   </td>

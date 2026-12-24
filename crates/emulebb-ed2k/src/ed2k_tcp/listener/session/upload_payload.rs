@@ -307,6 +307,9 @@ pub(in crate::ed2k_tcp) async fn serve_upload_payload(
         );
         return Ok(close_payload(peer_addr, "queueLeaseStale"));
     };
+    if work_guard.is_cancelled() {
+        return Ok(close_payload(peer_addr, "cancelledBeforeReader"));
+    }
     let verified_reader_open_start = Instant::now();
     let Some((shared, mut verified_reader)) = upload_queue
         .take_verified_reader(transfer_runtime, &requested)
@@ -446,17 +449,18 @@ pub(in crate::ed2k_tcp) async fn serve_upload_payload(
                 fragment_end.saturating_sub(fragment_start)
             };
             let payload_read_start = Instant::now();
-            let read_result = tokio::select! {
-                _ = work_guard.cancelled() => {
-                    return Ok(close_payload(peer_addr, "cancelledDuringRead"));
-                }
-                result = transfer_runtime.read_verified_range_with_reader(
+            let Some(read) = work_guard
+                .while_active(transfer_runtime.read_verified_range_with_reader(
                     &mut verified_reader,
                     fragment_start,
                     fragment_end,
                     read_ahead_bytes,
-                ) => result.context("failed to read verified upload fragment")?,
+                ))
+                .await
+            else {
+                return Ok(close_payload(peer_addr, "cancelledDuringRead"));
             };
+            let read_result = read.context("failed to read verified upload fragment")?;
             request_diag.payload_read_ms = request_diag.payload_read_ms.saturating_add(
                 u64::try_from(payload_read_start.elapsed().as_millis()).unwrap_or(u64::MAX),
             );
@@ -466,6 +470,9 @@ pub(in crate::ed2k_tcp) async fn serve_upload_payload(
                 request_diag.note_skip("unverifiedRange");
                 break;
             };
+            if work_guard.is_cancelled() {
+                return Ok(close_payload(peer_addr, "cancelledAfterRead"));
+            }
             // Count an accepted stint only when verified payload is ready;
             // empty, rejected and unavailable ranges remain request demand.
             transfer_runtime
@@ -496,28 +503,34 @@ pub(in crate::ed2k_tcp) async fn serve_upload_payload(
                         &reply.packet,
                     );
                     for chunk in reply.packet.chunks(send_chunk_len) {
-                        let reservation = transfer_runtime
-                            .reserve_upload_payload_budget(
+                        let Some(reservation) = work_guard
+                            .while_active(transfer_runtime.reserve_upload_payload_budget(
                                 u64::try_from(chunk.len()).unwrap_or(u64::MAX),
-                            )
-                            .await;
+                            ))
+                            .await
+                        else {
+                            return Ok(Some(close_payload(peer_addr, "cancelledBeforeThrottle")));
+                        };
                         if !reservation.delay.is_zero() {
                             let delay_ms =
                                 u64::try_from(reservation.delay.as_millis()).unwrap_or(u64::MAX);
                             request_diag.throttle_delay_ms =
                                 request_diag.throttle_delay_ms.saturating_add(delay_ms);
-                            tokio::select! {
-                                _ = work_guard.cancelled() => {
-                                    return Ok(Some(close_payload(peer_addr, "cancelledDuringThrottle")));
-                                }
-                                () = tokio::time::sleep(reservation.delay) => {}
+                            if work_guard
+                                .while_active(tokio::time::sleep(reservation.delay))
+                                .await
+                                .is_none()
+                            {
+                                return Ok(Some(close_payload(
+                                    peer_addr,
+                                    "cancelledDuringThrottle",
+                                )));
                             }
                         }
                         let before = frame_writer.wire_bytes_written();
-                        let write_result = tokio::select! {
-                            _ = work_guard.cancelled() => None,
-                            result = frame_writer.write_chunk(chunk) => Some(result),
-                        };
+                        let write_result = work_guard
+                            .while_active(frame_writer.write_chunk(chunk))
+                            .await;
                         let written = (frame_writer.wire_bytes_written() - before) as u64;
                         wire_bytes_written += written;
                         work_guard.note_wire_progress(written);

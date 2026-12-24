@@ -198,48 +198,6 @@ pub(crate) async fn upload_remove_friend(
     }
 }
 
-pub(crate) async fn upload_ban(
-    State(state): State<RestState>,
-    Path(id): Path<String>,
-) -> impl IntoResponse {
-    match state.core.ban_upload_client(&id).await {
-        Ok(Some(banned)) => api_ok(json!({"ok": true, "banned": banned})).into_response(),
-        Ok(None) => api_error(
-            StatusCode::NOT_FOUND,
-            ErrorCode::NotFound,
-            "upload client not found",
-        )
-        .into_response(),
-        Err(error) => api_error(
-            StatusCode::BAD_REQUEST,
-            ErrorCode::InvalidArgument,
-            error.to_string(),
-        )
-        .into_response(),
-    }
-}
-
-pub(crate) async fn upload_unban(
-    State(state): State<RestState>,
-    Path(id): Path<String>,
-) -> impl IntoResponse {
-    match state.core.unban_upload_client(&id).await {
-        Ok(Some(banned)) => api_ok(json!({"ok": true, "banned": banned})).into_response(),
-        Ok(None) => api_error(
-            StatusCode::NOT_FOUND,
-            ErrorCode::NotFound,
-            "upload client not found",
-        )
-        .into_response(),
-        Err(error) => api_error(
-            StatusCode::BAD_REQUEST,
-            ErrorCode::InvalidArgument,
-            error.to_string(),
-        )
-        .into_response(),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     #[test]
