@@ -1214,7 +1214,7 @@ test("transfer add form validates eD2K link batches", async ({ page }) => {
   await expect(transfersPanel.getByText(invalidLinkError)).toHaveCount(0);
   await expect(transfersPanel.getByText("Add links accepts at most 100 eD2K links.")).toHaveCount(0);
   await addLinks.click();
-  await expect(page.getByText("Downloads queued")).toBeVisible();
+  await expect(page.getByRole("list", { name: "Link results" })).toContainText("Sample.bin");
   const transferPost = requests.find((request) => request.method === "POST" && request.path === "downloads");
   expect(transferPost).toBeDefined();
   expect(JSON.parse(transferPost?.body ?? "{}")).toEqual({

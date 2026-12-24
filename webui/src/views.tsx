@@ -120,6 +120,68 @@ async function createDownloadWithChoice<T>(create: (redownload: boolean) => Prom
   }
 }
 
+type LinkOutcome = {
+  name: string;
+  status: "Queued" | "Already present" | "Canceled" | "Failed" | "Not attempted" | "Saved" | "Check downloads";
+  message?: string;
+  review?: string;
+};
+
+/** Only confirmed per-link failures are independent. A lost reply, overloaded
+ * listener or expired session stops this submission before the next write. */
+async function submitLinks(client: RestClient, links: string[], stopped: boolean, signal: AbortSignal) {
+  const rows: LinkOutcome[] = [];
+  const retry: string[] = [];
+  let stop = false;
+  for (const link of links) {
+    if (signal.aborted) throw new OperationCancelledError();
+    const valid = isEd2kFileLink(link);
+    const name = valid ? link.split("|", 3)[2].slice(0, 120) : "Invalid link";
+    if (stop) {
+      rows.push({ name, status: "Not attempted" });
+    } else if (!valid) {
+      rows.push({ name, status: "Failed", message: TRANSFER_ADD_LINK_TEXT_ERROR });
+    } else {
+      try {
+        const reply = await createDownloadWithChoice(async (redownload) => {
+          if (signal.aborted) throw new OperationCancelledError();
+          try {
+            return await client.postWithStatus<DownloadSummary>("downloads", {
+              source: { type: "ed2k-link", link }, intent: stopped ? "stopped" : "started", redownload,
+            }, signal);
+          } catch (caught) {
+            if (signal.aborted) throw new OperationCancelledError();
+            throw caught;
+          }
+        });
+        rows.push({ name, status: reply.status === 201 ? "Queued" : "Already present" });
+        continue;
+      } catch (caught) {
+        if (signal.aborted) throw new OperationCancelledError();
+        if (caught instanceof OperationCancelledError) {
+          rows.push({ name, status: "Canceled" });
+        } else {
+          const message = errorMessage(caught).slice(0, 400);
+          const rest = caught instanceof RestError ? caught : null;
+          stop = !rest || ![400, 409, 413, 422].includes(rest.status);
+          if (rest?.recovery === "committed") {
+            rows.push({ name, status: "Saved", message });
+            continue;
+          }
+          if (!rest || rest.recovery === "uncertain" || rest.status >= 500) {
+            // Keep uncertain inputs available to copy, outside the resubmit list.
+            rows.push({ name, status: "Check downloads", message, review: link });
+            continue;
+          }
+          rows.push({ name, status: "Failed", message });
+        }
+      }
+    }
+    retry.push(link);
+  }
+  return { rows, retry };
+}
+
 export function Overview(props: {
   snapshot: Snapshot | null;
   stats: Partial<Stats>;
@@ -403,6 +465,10 @@ export function useDownloads(props: DownloadsViewProps, options?: {
   const [handoff, setHandoff] = useState(() => readEd2kHandoff(window.location.hash));
   const [ed2kLinks, setEd2kLinks] = useState(handoff?.link ?? "");
   const [stoppedCreate, setStoppedCreate] = useState(false);
+  const [linkResults, setLinkResults] = useState<LinkOutcome[]>([]);
+  const [submittingLinks, setSubmittingLinks] = useState(false);
+  const linkController = useRef<AbortController | null>(null);
+  useLayoutEffect(() => () => linkController.current?.abort(), []);
   const [localSelectedId, setLocalSelectedId] = useState("");
   const selectedId = props.onSelectDownload ? props.downloadId ?? "" : localSelectedId;
   const [details, setDetails] = useState<DownloadDetail | null>(null);
@@ -440,7 +506,13 @@ export function useDownloads(props: DownloadsViewProps, options?: {
     const receive = () => {
       const next = readEd2kHandoff(window.location.hash);
       setHandoff(next);
-      if (next) setEd2kLinks(next.link);
+      if (next) {
+        linkController.current?.abort();
+        linkController.current = null;
+        setSubmittingLinks(false);
+        setLinkResults([]);
+        setEd2kLinks(next.link);
+      }
     };
     window.addEventListener("hashchange", receive);
     return () => window.removeEventListener("hashchange", receive);
@@ -467,13 +539,23 @@ export function useDownloads(props: DownloadsViewProps, options?: {
     const links = transferLinksFromText(ed2kLinks);
     if (!links.length) throw new Error("At least one eD2K link is required");
     if (linksError) throw new Error(linksError);
+    if (linkController.current) throw new OperationCancelledError();
+    const controller = new AbortController();
+    linkController.current = controller;
+    setSubmittingLinks(true);
+    setLinkResults([]);
     consumeHandoff();
-    // Separate creations preserve admitted results if a later input fails.
-    // Retrying the form returns unchanged duplicates for already-created jobs.
-    for (const link of links) await createDownloadWithChoice((redownload) => props.client.post("downloads", {
-      source: { type: "ed2k-link", link }, intent: stoppedCreate ? "stopped" : "started", redownload,
-    }));
-    setEd2kLinks("");
+    try {
+      const { rows, retry } = await submitLinks(props.client, links, stoppedCreate, controller.signal);
+      if (controller.signal.aborted) throw new OperationCancelledError();
+      setLinkResults(rows);
+      setEd2kLinks(retry.join("\n"));
+    } finally {
+      if (!controller.signal.aborted) {
+        linkController.current = null;
+        setSubmittingLinks(false);
+      }
+    }
   };
   const remove = (job: DownloadSummary, deleteData: boolean) => {
     if (!window.confirm(deleteData
@@ -488,7 +570,7 @@ export function useDownloads(props: DownloadsViewProps, options?: {
   return {
     view, setView, category, setCategory, cursor, page, loading, listError,
     handoff, ed2kLinks, setEd2kLinks, stoppedCreate, setStoppedCreate, selectedId,
-    details, detailError, selectDownload, linksError, consumeHandoff, changePage, createDownloads, remove
+    details, detailError, selectDownload, linksError, submittingLinks, linkResults, consumeHandoff, changePage, createDownloads, remove
   };
 }
 
@@ -515,7 +597,7 @@ export function DownloadsView(props: DownloadsViewProps) {
   const {
     view, setView, category, setCategory, cursor, page, loading, listError,
     handoff, ed2kLinks, setEd2kLinks, stoppedCreate, setStoppedCreate, selectedId,
-    details, detailError, selectDownload, linksError, consumeHandoff, changePage, createDownloads, remove
+    details, detailError, selectDownload, linksError, submittingLinks, linkResults, consumeHandoff, changePage, createDownloads, remove
   } = useDownloads(props, { initialView: "all", onSelectionChange: () => setBrowse(null) });
   const detailSection = detailSelection?.id === selectedId ? detailSelection.section : "info";
   const showsDetailSection = (section: DownloadDetailSection) => !phoneLayout || detailSection === section;
@@ -583,13 +665,21 @@ export function DownloadsView(props: DownloadsViewProps) {
       {!page && listError && <div class="notice alert alert-danger" role="alert">{listError}</div>}
       <div id="download-link-form" class="workflow-add-links" hidden={!linksOpen}>
         {handoff && <p class={handoff.error ? "field-error" : "text-secondary"}>{handoff.error ?? "Review the linked file and press Add links to queue it."}</p>}
-        <form class="form-row" onSubmit={(event) => { event.preventDefault(); void props.run(createDownloads, "Downloads queued"); }}>
-          <textarea class="form-control" aria-label="eD2K links" value={ed2kLinks} placeholder="One eD2K link per line" aria-invalid={linksError ? "true" : "false"} onInput={(event) => setEd2kLinks(event.currentTarget.value)} />
-          <label class="check"><input class="form-check-input" type="checkbox" checked={stoppedCreate} onInput={(event) => setStoppedCreate(event.currentTarget.checked)} />Stopped</label>
-          <button class="btn" type="submit" disabled={Boolean(linksError)}><Download size={16} />Add links</button>
+        <form class="form-row" onSubmit={(event) => { event.preventDefault(); void props.run(createDownloads, "Link results updated"); }}>
+          <textarea class="form-control" aria-label="eD2K links" value={ed2kLinks} disabled={submittingLinks}
+            placeholder="One eD2K link per line" aria-invalid={linksError ? "true" : "false"} onInput={(event) => setEd2kLinks(event.currentTarget.value)} />
+          <label class="check"><input class="form-check-input" type="checkbox" disabled={submittingLinks} checked={stoppedCreate} onInput={(event) => setStoppedCreate(event.currentTarget.checked)} />Stopped</label>
+          <button class="btn" type="submit" disabled={submittingLinks || Boolean(linksError) || !ed2kLinks.trim()}><Download size={16} />Add links</button>
           {handoff && <button class="btn" type="button" onClick={() => { consumeHandoff(); setEd2kLinks(""); }}>Cancel links</button>}
         </form>
         {linksError && <p class="field-error">{linksError}</p>}
+        {linkResults.length > 0 && <details class="subtle-row" open>
+          <summary><span role="status">{linkResults.filter((row) => row.status === "Queued").length} of {linkResults.length} queued</span></summary>
+          <ol aria-label="Link results">{linkResults.map((row, index) => <li key={index} style={{ overflowWrap: "anywhere" }}>
+            {row.name} · <strong>{row.status}</strong>{row.message && <> · {row.message}</>}
+            {row.review && <details><summary>Check before resubmitting</summary><code>{row.review}</code></details>}
+          </li>)}</ol>
+        </details>}
       </div>
       <TableScroll label="Downloads"><table class="table table-vcenter card-table workflow-table transfers-table" aria-label="Downloads"><thead><tr><th>Name</th><th>State</th><th>Progress</th><th>Speed</th><th title="Distinct sources observed with complete or partial copies">Seeds / Peers</th><th>Category</th>
         {columns.map((column) => <th key={column}>{downloadColumnLabels[column]}</th>)}<th class="download-table-actions">Actions</th></tr></thead><tbody>
@@ -3261,7 +3351,7 @@ function transferLinksValidationError(value: string): string | undefined {
   if (links.length > 100) {
     return "Add links accepts at most 100 eD2K links.";
   }
-  if (links.some((link) => !isEd2kFileLink(link))) {
+  if (!links.some(isEd2kFileLink)) {
     return TRANSFER_ADD_LINK_TEXT_ERROR;
   }
   return undefined;
