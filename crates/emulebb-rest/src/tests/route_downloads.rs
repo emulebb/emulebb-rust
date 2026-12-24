@@ -103,6 +103,31 @@ async fn create(app: &Router, hash: u8, size: Option<u64>, intent: &str) -> Valu
 }
 
 #[tokio::test]
+async fn waiting_detail_is_present_only_on_detail_and_only_queued_jobs_have_a_cause() {
+    let app = test_router();
+    for (hash, intent) in [(0x58, "started"), (0x59, "stopped")] {
+        let job = create(&app, hash, Some(16), intent).await;
+        assert!(job.get("waitingDetail").is_none());
+        let uri = format!("/api/v1/downloads/{}", job["id"].as_str().unwrap());
+        let (status, response) = request(&app, "GET", &uri, None).await;
+        assert_eq!(status, StatusCode::OK);
+        let detail = &response["data"];
+        assert_eq!(detail["waitingReason"], job["waitingReason"]);
+        let wait = detail.get("waitingDetail").unwrap();
+        if intent == "started" {
+            assert_eq!(detail["waitingReason"], "network");
+            assert_eq!(
+                *wait,
+                json!({"code": "network-unavailable", "nextEligibleAt": null})
+            );
+        } else {
+            assert_eq!(detail["state"], intent);
+            assert!(wait.is_null());
+        }
+    }
+}
+
+#[tokio::test]
 async fn download_stop_reports_committed_when_catalogue_publication_fails() {
     let root = unique_test_dir("committed-download-stop");
     let database = root.join("metadata.sqlite");

@@ -109,6 +109,13 @@ struct ReadyObservation {
     deadline: Option<tokio::time::Instant>,
 }
 
+/// Resource pressure evidenced by the scheduler for one exact job generation.
+#[derive(Clone, Copy)]
+pub(crate) enum ResourceWait {
+    Capacity,
+    Storage { eligible_at: tokio::time::Instant },
+}
+
 pub(crate) struct DisplacementOwner {
     pub token: JobToken,
     pub selected_at: Instant,
@@ -135,8 +142,13 @@ pub(crate) struct DownloadAttemptGuard {
     pub(crate) reask: Option<crate::ReaskSourceHandle>,
 }
 impl DownloadAttemptControl {
-    /// Only useful preparations and fresh storage observations explain a resource wait.
+    #[cfg(test)]
     pub(crate) fn resource_waiting_jobs(&self) -> Vec<JobToken> {
+        self.resource_waits().into_keys().collect()
+    }
+
+    /// Only useful preparations and fresh storage observations explain a resource wait.
+    pub(crate) fn resource_waits(&self) -> HashMap<JobToken, ResourceWait> {
         let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
         let now = tokio::time::Instant::now();
         state
@@ -150,9 +162,14 @@ impl DownloadAttemptControl {
                         .as_ref()
                         .is_some_and(|ready| ready.deadline.is_none_or(|deadline| deadline > now))
             })
-            .map(|entry| entry.token)
+            .map(|entry| (entry.token, ResourceWait::Capacity))
             .chain(state.storage_waits.iter().filter_map(|(token, observed)| {
-                (now.duration_since(*observed) < STORAGE_OBSERVATION_LIFETIME).then_some(*token)
+                (now.duration_since(*observed) < STORAGE_OBSERVATION_LIFETIME).then_some((
+                    *token,
+                    ResourceWait::Storage {
+                        eligible_at: *observed + STORAGE_RETRY_DELAY,
+                    },
+                ))
             }))
             .collect()
     }

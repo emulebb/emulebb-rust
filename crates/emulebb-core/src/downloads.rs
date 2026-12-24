@@ -13,8 +13,8 @@ pub use browse::{
     DownloadDelivery, DownloadDeliveryOwnership, DownloadDeliveryState, DownloadDetail,
     DownloadFailure, DownloadPart, DownloadPartPage,
 };
-pub use waiting::DownloadWaitingReason;
 pub(crate) use waiting::WaitingObservation;
+pub use waiting::{DownloadWaitingCode, DownloadWaitingDetail, DownloadWaitingReason};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case")]

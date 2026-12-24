@@ -112,7 +112,7 @@ describe("DownloadsView", () => {
     const client = new RestClient();
     const download: DownloadSummary = { ...job("1", "Sample.bin"), state: "stopped", intent: "stopped", waitingReason: null };
     const detail: DownloadDetail = {
-      ...download, payloadVerified: false, failure: null,
+      ...download, waitingDetail: null, payloadVerified: false, failure: null,
       delivery: { path: null, displayPath: null, state: "pending", ownership: "none" },
     };
     const sources = [
@@ -151,6 +151,25 @@ describe("DownloadsView", () => {
     vi.spyOn(client, "getPage").mockResolvedValue({ data: [{ ...job("1", "Sample.bin"), state: "queued", waitingReason }], meta: { apiVersion: "v1", nextCursor: null, hasMore: false } });
     render(<DownloadsView categories={[]} client={client} run={async (operation) => { await operation(); }} refreshGeneration={0} />);
     expect(await screen.findByText(label)).toBeVisible();
+  });
+
+  it.each([
+    ["storage-unavailable", 1800000000, "Download storage or free space is unavailable."],
+    ["scheduler-capacity", null, "Ready to run when a download slot is free."],
+  ] as const)("explains %s only in the selected job detail", async (code, nextEligibleAt, explanation) => {
+    const client = new RestClient();
+    const download: DownloadSummary = { ...job("1", "Sample.bin"), state: "queued", waitingReason: "resources" };
+    const detail: DownloadDetail = {
+      ...download, waitingDetail: { code, nextEligibleAt }, payloadVerified: false, failure: null,
+      delivery: { path: null, displayPath: null, state: "pending", ownership: "none" },
+    };
+    vi.spyOn(client, "getPage").mockResolvedValue({ data: [download], meta: { apiVersion: "v1", nextCursor: null, hasMore: false } });
+    vi.spyOn(client, "get").mockImplementation(async () => detail);
+    render(<DownloadsView categories={[]} client={client} run={async (operation) => { await operation(); }} refreshGeneration={0} />);
+    fireEvent.click(await screen.findByRole("button", { name: "Sample.bin" }));
+    expect(await screen.findByText(explanation)).toBeVisible();
+    if (nextEligibleAt === null) expect(screen.queryByText("Earliest retry")).toBeNull();
+    else expect(screen.getByText(new Date(nextEligibleAt * 1000).toLocaleString())).toBeVisible();
   });
 
   it("replaces the current page and preserves its cursor on refresh", async () => {

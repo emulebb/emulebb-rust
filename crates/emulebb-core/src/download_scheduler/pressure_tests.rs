@@ -448,6 +448,8 @@ async fn storage_pressure_releases_ready_source_and_retries_without_start() {
         detail.summary.waiting_reason,
         Some(DownloadWaitingReason::Resources)
     );
+    let wait = detail.waiting_detail.unwrap();
+    assert_eq!(wait.code, crate::DownloadWaitingCode::StorageUnavailable);
     drop(detail);
 
     std::fs::remove_file(&profile_probe).unwrap();

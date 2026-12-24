@@ -185,7 +185,8 @@ use download_attempts::DownloadAttemptControl;
 pub use downloads::{
     DownloadCommentPage, DownloadCounts, DownloadDelivery, DownloadDeliveryOwnership,
     DownloadDeliveryState, DownloadDetail, DownloadFailure, DownloadPage, DownloadPart,
-    DownloadPartPage, DownloadSourcePage, DownloadState, DownloadSummary, DownloadWaitingReason,
+    DownloadPartPage, DownloadSourcePage, DownloadState, DownloadSummary, DownloadWaitingCode,
+    DownloadWaitingDetail, DownloadWaitingReason,
 };
 mod download_source_registry;
 mod download_task_supervisor;

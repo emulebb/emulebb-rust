@@ -6,6 +6,7 @@ use super::*;
 pub struct DownloadDetail {
     #[serde(flatten)]
     pub summary: DownloadSummary,
+    pub waiting_detail: Option<DownloadWaitingDetail>,
     pub payload_verified: bool,
     pub delivery: DownloadDelivery,
     pub failure: Option<DownloadFailure>,
@@ -167,16 +168,20 @@ impl EmulebbCore {
                     DownloadDeliveryState::Delivered
                 }
             };
+            let token = detail.job.token;
+            let payload_verified = detail.job.payload_verified;
+            let summary = live_download_summary(
+                &self.ed2k_transfers,
+                detail.job,
+                category.map(|value| value.name.as_str()),
+                &running,
+                &verifying,
+                &waiting,
+            );
             Ok(DownloadDetail {
-                payload_verified: detail.job.payload_verified,
-                summary: live_download_summary(
-                    &self.ed2k_transfers,
-                    detail.job,
-                    category.map(|value| value.name.as_str()),
-                    &running,
-                    &verifying,
-                    &waiting,
-                ),
+                waiting_detail: summary.waiting_reason.map(|_| waiting.detail(token)),
+                summary,
+                payload_verified,
                 delivery: DownloadDelivery::from_native_path(
                     delivery_state,
                     ownership,

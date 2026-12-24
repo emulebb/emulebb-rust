@@ -666,6 +666,7 @@ export function DownloadsView(props: DownloadsViewProps) {
       </div>}
       {showsDetailSection("info") && (details ? <dl class="workflow-facts">
         <div><dt>State</dt><dd><DownloadStateLabel download={details} /></dd></div>
+        {details.state === "queued" && details.waitingDetail && <DownloadWaitFacts wait={details.waitingDetail} />}
         <div><dt>Progress</dt><dd>{phoneLayout && details.progress !== null &&
           <progress class="download-detail-progress" aria-label="Download progress" value={details.progress} max={1} />}
           {formatProgress(details)}</dd></div>
@@ -3545,6 +3546,19 @@ export function SourceCountPair({ counts }: { counts?: SourceCounts | null }) {
   return <>
     <span aria-hidden="true">{counts.completeSources} / {counts.partialSources}</span>
     <span class="visually-hidden">{counts.completeSources} seeds, {counts.partialSources} peers</span>
+  </>;
+}
+
+function DownloadWaitFacts({ wait }: { wait: NonNullable<DownloadDetail["waitingDetail"]> }) {
+  const causes = {
+    "network-unavailable": "Peer networking is unavailable.",
+    "awaiting-sources": "No available peer has confirmed a needed part.",
+    "storage-unavailable": "Download storage or free space is unavailable.",
+    "scheduler-capacity": "Ready to run when a download slot is free.",
+  };
+  return <>
+    <div><dt>Wait reason</dt><dd>{causes[wait.code]}</dd></div>
+    {wait.nextEligibleAt !== null && <div><dt>Earliest retry</dt><dd>{transferDate(wait.nextEligibleAt)}</dd></div>}
   </>;
 }
 

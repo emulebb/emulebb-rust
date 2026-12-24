@@ -167,6 +167,10 @@ export type DownloadSummary = {
   | { state: Exclude<DownloadState, "queued">; waitingReason: null });
 
 export type DownloadDetail = DownloadSummary & {
+  waitingDetail: {
+    code: "network-unavailable" | "awaiting-sources" | "storage-unavailable" | "scheduler-capacity";
+    nextEligibleAt: number | null;
+  } | null;
   payloadVerified: boolean;
   delivery: { path: string | null; displayPath: string | null; state: "pending" | "delivered"; ownership: "none" | "owned" | "unowned" };
   failure: { code: string; message: string; failedAt: number } | null;
