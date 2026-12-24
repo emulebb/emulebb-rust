@@ -635,18 +635,18 @@ const SHUTDOWN_TEARDOWN_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Finish persistence before bounded network cleanup, including on failure.
 async fn graceful_teardown(core: &Arc<EmulebbCore>) -> Result<()> {
-    info!("running graceful network teardown");
     core.begin_shutdown();
-    let admission = core.stop_persistence_admission();
-    let monitor = core.stop_shared_directory_monitor().await;
+    let admission = shutdown::phase("persistence_admission", async {
+        core.stop_persistence_admission()
+    })
+    .await;
+    let monitor = shutdown::phase("shared_monitor", core.stop_shared_directory_monitor()).await;
     let result = teardown_sequence(
         async {
-            let upload = core
-                .finish_upload_wait_checkpoint()
+            let upload = shutdown::phase("upload_wait", core.finish_upload_wait_checkpoint())
                 .await
                 .context("failed to persist final upload wait observations");
-            let kad = core
-                .finish_kad_persistence()
+            let kad = shutdown::phase("kad_snapshot", core.finish_kad_persistence())
                 .await
                 .context("failed to persist final Kad state");
             upload.and(kad)
@@ -664,21 +664,22 @@ async fn teardown_sequence(
     deadline: Duration,
 ) -> Result<()> {
     let snapshot = snapshot.await;
-    let cleanup = match tokio::time::timeout(deadline, cleanup).await {
-        Ok(result) => result,
-        Err(_) => {
-            tracing::warn!("graceful network teardown timed out; forcing shutdown");
-            Ok(())
-        }
-    };
+    let cleanup = shutdown::phase("network", async {
+        tokio::time::timeout(deadline, cleanup)
+            .await
+            .context("graceful network teardown exceeded its deadline")?
+    })
+    .await;
     snapshot.and(cleanup)
 }
 
 /// Drain even after a failed final snapshot or network cleanup.
-async fn finalize_daemon(core: &Arc<EmulebbCore>) -> Result<()> {
-    let teardown = graceful_teardown(core).await;
-    let drain = core
-        .drain_persistence()
+async fn finalize_daemon(core: &Arc<EmulebbCore>, stopped: Option<Result<()>>) -> Result<()> {
+    let teardown = match stopped {
+        Some(result) => result,
+        None => graceful_teardown(core).await,
+    };
+    let drain = shutdown::phase("persistence_drain", core.drain_persistence())
         .await
         .context("failed to drain persistence");
     teardown.and(drain)
@@ -861,194 +862,234 @@ async fn run_inner(
             .with_incoming_dir(incoming_dir),
     );
     let initial_generation = core.initial_p2p_generation();
-    let shutdown_error = Arc::new(std::sync::Mutex::new(None));
-    let run_result: Result<()> = async {
-    // WHY: keep synchronous profile/core startup intact, then honor a buffered
-    // process stop without publishing readiness. The existing finalizer owns the core.
-    if process_shutdown.as_mut().now_or_never().is_some() {
-        return Ok(());
-    }
-    // Download storage is reconciled only when selected. Durable cleanup runs
-    // in bounded pages after listener startup; history is never hydrated here.
-    let initial_shared_catalog_entries = core.hydrate_initial_shared_catalog().await?;
-    if process_shutdown.as_mut().now_or_never().is_some() {
-        return Ok(());
-    }
-    info!(
-        initial_shared_catalog_entries,
-        "hydrated validated initial shared catalog before REST startup"
-    );
-    let (shutdown_tx, shutdown_rx) = watch::channel(false);
-    // Keep an owned handle for the post-serve teardown; the router gets a clone.
-    let app = router_with_shutdown(
-        Arc::clone(&core),
-        RestServerSettings {
-            api_key: profile.rest.api_key.clone(),
-            web_root_dir: profile.web_root_dir()?,
-        },
-        Some(shutdown_tx.clone()),
-    );
-    let listener = rest_listener::bind(rest_bind_addr).await?;
-    let bound_addr = listener.local_addr()?;
-    let _listener_receipt = listener_receipt::ListenerReceipt::publish(
-        profile.profile_io_dir(),
-        bound_addr,
-        core.instance_id(),
-    )?;
-    let host_shutdown = if let Some(host) = host {
-        if host.shutdown.is_requested() {
-            return Ok(());
-        }
-        if host.ready.send(HostedReady { address: bound_addr, core: Arc::downgrade(&core) }).is_err() {
-            bail!("embedded host readiness receiver closed during startup");
-        }
-        Some(host.shutdown)
-    } else {
-        None
-    };
-    info!("emulebb-rust REST listening on {}", bound_addr);
-    spawn_regular_diagnostic_summary(Arc::clone(&core));
-
-    // Start the live auto-pickup monitor first, then hydrate the persisted
-    // catalog remainder in bounded pages before reconciling the directory tree.
-    // One validated cohort is already publishable, so network startup need not
-    // wait for a 100k-file catalog load or exhaustive filesystem scan.
-    let sharing_core = Arc::clone(&core);
-    let initial_shared_directory_reload = profile.initial_shared_directory_reload;
-    tokio::spawn(async move {
-        sharing_core.start_shared_directory_monitor().await;
-        match sharing_core.hydrate_shared_catalog().await {
-            Ok(hydrated) if hydrated > 0 => {
-                tracing::info!(hydrated, "background shared catalog hydration complete");
+    let mut stopped = None;
+    let run_result: Result<()> =
+        async {
+            // WHY: keep synchronous profile/core startup intact, then honor a buffered
+            // process stop without publishing readiness. The existing finalizer owns the core.
+            if process_shutdown.as_mut().now_or_never().is_some() {
+                return Ok(());
             }
-            Ok(_) => {}
-            Err(error) => {
-                tracing::warn!(%error, "background shared catalog hydration failed; continuing");
+            // Download storage is reconciled only when selected. Durable cleanup runs
+            // in bounded pages after listener startup; history is never hydrated here.
+            let initial_shared_catalog_entries = core.hydrate_initial_shared_catalog().await?;
+            if process_shutdown.as_mut().now_or_never().is_some() {
+                return Ok(());
             }
-        }
-        if !initial_shared_directory_reload {
-            tracing::info!("initial shared-directory reload disabled by daemon settings");
-            return;
-        }
-        if let Err(error) = sharing_core.reload_shared_directories_detached().await {
-            tracing::warn!(%error, "initial shared-directory scan failed; continuing");
-        }
-    });
-    // Resume hidden destructive-deletion cleanup and deliver
-    // completed-but-undelivered transfers in the background. A persisted
-    // sharing profile can carry tens of thousands of manifests, so the first
-    // sweep starts only after REST is bound and sharing workers have been
-    // scheduled. Later sweeps recover transient sharing/AV and destination
-    // failures without a restart.
-    let delivery_core = Arc::clone(&core);
-    tokio::spawn(async move {
-        loop {
-            if let Err(error)=delivery_core.maintain_download_cleanup().await {
-                tracing::warn!(%error,"download cleanup maintenance deferred");
-            }
-            if let Err(error) = delivery_core.maintain_download_delivery().await {
-                tracing::warn!(%error, "download delivery maintenance deferred");
-            }
-            tokio::time::sleep(std::time::Duration::from_secs(30)).await;
-        }
-    });
-    let route_monitor = vpn_guard_monitor.map(|monitor| {
-        tokio::spawn(vpn_guard_monitor::run(
-            Arc::clone(&core),
-            monitor,
-            inventory,
-            binding_interval,
-            shutdown_rx.clone(),
-        ))
-    });
-    if ed2k_network_configured {
-        let connect_core = Arc::clone(&core);
-        let mut connect_shutdown = shutdown_rx.clone();
-        tokio::spawn(async move {
-            // Bootstrap waits for REST readiness and an admitted P2P route.
-            if !discovery_bootstrap::initialize_discovery(
-                &connect_core, initial_generation, &mut connect_shutdown,
-            ).await {
-                return;
-            }
-            let settings = match connect_core.effective_settings().await {
-                Ok(settings) => settings,
-                Err(error) => {
-                    tracing::warn!(%error, "automatic connection requires coherent settings");
-                    return;
+            info!(
+                initial_shared_catalog_entries,
+                "hydrated validated initial shared catalog before REST startup"
+            );
+            let (shutdown_tx, shutdown_rx) = watch::channel(false);
+            // Keep an owned handle for the post-serve teardown; the router gets a clone.
+            let app = router_with_shutdown(
+                Arc::clone(&core),
+                RestServerSettings {
+                    api_key: profile.rest.api_key.clone(),
+                    web_root_dir: profile.web_root_dir()?,
+                },
+                Some(shutdown_tx.clone()),
+            );
+            let listener = rest_listener::bind(rest_bind_addr).await?;
+            let bound_addr = listener.local_addr()?;
+            let _listener_receipt = listener_receipt::ListenerReceipt::publish(
+                profile.profile_io_dir(),
+                bound_addr,
+                core.instance_id(),
+            )?;
+            let host_shutdown = if let Some(host) = host {
+                if host.shutdown.is_requested() {
+                    return Ok(());
                 }
-            };
-            if !settings.network.auto_connect { return; }
-            let first = connect_core.auto_connect_ed2k(initial_generation).await;
-            let interrupted = first.as_ref().is_err_and(retryable_automatic_startup);
-            let result = if interrupted {
-                info!("automatic ED2K/Kad startup waiting for route or gateway retry");
-                let Some(result) = retry_automatic_after_route_loss(
-                    &connect_core,
-                    initial_generation,
-                    &mut connect_shutdown,
-                    || connect_core.retry_auto_connect_ed2k(initial_generation),
-                ).await else {
-                    return;
-                };
-                result
+                if host
+                    .ready
+                    .send(HostedReady {
+                        address: bound_addr,
+                        core: Arc::downgrade(&core),
+                    })
+                    .is_err()
+                {
+                    bail!("embedded host readiness receiver closed during startup");
+                }
+                Some(host.shutdown)
             } else {
-                first
+                None
             };
-            match result {
-                Ok(status) => {
-                    info!(
-                        connected = status.connected,
-                        firewalled = status.firewalled.unwrap_or(false),
-                        "automatic ED2K/Kad startup complete"
-                    );
-                    // A manual runtime may have attached while the route was
-                    // absent. Only the original success owns popularity selection.
-                    if !interrupted {
-                        tokio::select! {
-                            biased;
-                            _ = connect_shutdown.wait_for(|stopping| *stopping) => {}
-                            () = connect_core.wait_for_p2p_stop(initial_generation) => {}
-                            () = connect_to_most_popular_server(&connect_core) => {}
+            info!("emulebb-rust REST listening on {}", bound_addr);
+            let mut background = tokio::task::JoinSet::new();
+            let mut summary_stop = shutdown_rx.clone();
+            let summary_core = Arc::clone(&core);
+            background.spawn(async move {
+                tokio::select! {
+                    biased;
+                    _ = summary_stop.wait_for(|stopping| *stopping) => {}
+                    () = regular_diagnostic_summary(&summary_core) => {}
+                }
+            });
+
+            // Start the live auto-pickup monitor first, then hydrate the persisted
+            // catalog remainder in bounded pages before reconciling the directory tree.
+            // One validated cohort is already publishable, so network startup need not
+            // wait for a 100k-file catalog load or exhaustive filesystem scan.
+            let sharing_core = Arc::clone(&core);
+            let initial_shared_directory_reload = profile.initial_shared_directory_reload;
+            background.spawn(async move {
+                    sharing_core.start_shared_directory_monitor().await;
+                    match sharing_core.hydrate_shared_catalog().await {
+                        Ok(hydrated) if hydrated > 0 => {
+                            tracing::info!(hydrated, "background shared catalog hydration complete");
+                        }
+                        Ok(_) => {}
+                        Err(error) => {
+                            tracing::warn!(%error, "background shared catalog hydration failed; continuing");
                         }
                     }
+                    if !initial_shared_directory_reload {
+                        tracing::info!("initial shared-directory reload disabled by daemon settings");
+                        return;
+                    }
+                    if let Err(error) = sharing_core.reload_shared_directories_detached().await {
+                        tracing::warn!(%error, "initial shared-directory scan failed; continuing");
+                    }
+                });
+            // Resume hidden destructive-deletion cleanup and deliver
+            // completed-but-undelivered transfers in the background. A persisted
+            // sharing profile can carry tens of thousands of manifests, so the first
+            // sweep starts only after REST is bound and sharing workers have been
+            // scheduled. Later sweeps recover transient sharing/AV and destination
+            // failures without a restart.
+            let delivery_core = Arc::clone(&core);
+            let mut delivery_stop = shutdown_rx.clone();
+            background.spawn(async move {
+                while !*delivery_stop.borrow_and_update() {
+                    if let Err(error) = delivery_core.maintain_download_cleanup().await {
+                        tracing::warn!(%error, "download cleanup maintenance deferred");
+                    }
+                    if *delivery_stop.borrow() {
+                        break;
+                    }
+                    if let Err(error) = delivery_core.maintain_download_delivery().await {
+                        tracing::warn!(%error, "download delivery maintenance deferred");
+                    }
+                    tokio::select! {
+                        biased;
+                        _ = delivery_stop.wait_for(|stopping| *stopping) => break,
+                        () = tokio::time::sleep(Duration::from_secs(30)) => {}
+                    }
                 }
-                Err(error) => tracing::warn!(
-                    %error,
-                    "automatic ED2K/Kad startup failed; REST connect remains available"
-                ),
+            });
+            let route_monitor = vpn_guard_monitor.map(|monitor| {
+                tokio::spawn(vpn_guard_monitor::run(
+                    Arc::clone(&core),
+                    monitor,
+                    inventory,
+                    binding_interval,
+                    shutdown_rx.clone(),
+                ))
+            });
+            if ed2k_network_configured {
+                let connect_core = Arc::clone(&core);
+                let mut discovery_stop = shutdown_rx.clone();
+                background.spawn(async move {
+                    let connect = automatic_startup(&connect_core, initial_generation, discovery_stop.clone());
+                    discovery_bootstrap::run_with_automatic_startup(
+                        &connect_core, initial_generation, &mut discovery_stop, connect,
+                    ).await;
+                });
             }
-        });
-    }
-    let shutdown_core = Arc::clone(&core);
-    let callback_error = Arc::clone(&shutdown_error);
-    let serve_result = axum::serve(listener, app)
-        .with_graceful_shutdown(async move {
-            shutdown::wait_for_shutdown(shutdown_rx, host_shutdown, process_shutdown).await;
-            // WHY: event streams must close for every shutdown source, and P2P
-            // teardown must not wait behind HTTP response draining.
-            shutdown_core.begin_shutdown();
-            shutdown_tx.send_replace(true);
-            // Join a retirement already holding Kad or NAT ownership before
-            // closing persistence admission and taking the final snapshot.
-            let joined = match route_monitor {
-                Some(task) => task.await.context("P2P route monitor failed"),
-                None => Ok(()),
-            };
-            if let Err(error) = joined.and(graceful_teardown(&shutdown_core).await) {
-                tracing::error!(%error, "graceful network teardown failed");
-                *callback_error.lock().unwrap() = Some(error);
-            }
-        })
+            let (served, retired) = shutdown::serve_and_drain(
+                listener,
+                app,
+                shutdown::wait_for_shutdown(shutdown_rx, host_shutdown, process_shutdown),
+                || {
+                    // Close stream and API admission synchronously, before any cleanup await.
+                    shutdown_tx.send_replace(true);
+                    core.begin_shutdown();
+                },
+                async {
+                    // Join route retirement before the final Kad snapshot. Network
+                    // disconnect cancels any automatic startup still in flight.
+                    let route = shutdown::phase("route_monitor", async {
+                        if let Some(task) = route_monitor {
+                            task.await.context("P2P route monitor failed")?;
+                        }
+                        Ok(())
+                    })
+                    .await;
+                    let network = graceful_teardown(&core).await;
+                    let workers =
+                        shutdown::phase("background_workers", shutdown::join_workers(background))
+                            .await;
+                    route.and(network).and(workers)
+                },
+            )
+            .await;
+            stopped = Some(retired);
+            served
+        }
         .await;
-    serve_result?;
-    Ok(())
-    }.await;
     // WHY: every exit after the owner can start must stop tasks and drain it,
     // including startup errors and hosted shutdown before readiness.
-    let final_result = finalize_daemon(&core).await;
-    let callback_result = shutdown_error.lock().unwrap().take().map_or(Ok(()), Err);
-    run_result.and(callback_result).and(final_result)
+    let final_result = finalize_daemon(&core, stopped).await;
+    run_result.and(final_result)
+}
+
+async fn automatic_startup(
+    connect_core: &EmulebbCore,
+    initial_generation: u64,
+    mut connect_shutdown: watch::Receiver<bool>,
+) {
+    let settings = match connect_core.effective_settings().await {
+        Ok(settings) => settings,
+        Err(error) => {
+            tracing::warn!(%error, "automatic connection requires coherent settings");
+            return;
+        }
+    };
+    if !settings.network.auto_connect {
+        return;
+    }
+    let first = connect_core.auto_connect_ed2k(initial_generation).await;
+    let interrupted = first.as_ref().is_err_and(retryable_automatic_startup);
+    let result = if interrupted {
+        info!("automatic ED2K/Kad startup waiting for route or gateway retry");
+        let Some(result) = retry_automatic_after_route_loss(
+            connect_core,
+            initial_generation,
+            &mut connect_shutdown,
+            || connect_core.retry_auto_connect_ed2k(initial_generation),
+        )
+        .await
+        else {
+            return;
+        };
+        result
+    } else {
+        first
+    };
+    match result {
+        Ok(status) => {
+            info!(
+                connected = status.connected,
+                firewalled = status.firewalled.unwrap_or(false),
+                "automatic ED2K/Kad startup complete"
+            );
+            // A manual runtime may have attached while the route was
+            // absent. Only the original success owns popularity selection.
+            if !interrupted {
+                tokio::select! {
+                    biased;
+                    _ = connect_shutdown.wait_for(|stopping| *stopping) => {}
+                    () = connect_core.wait_for_p2p_stop(initial_generation) => {}
+                    () = connect_to_most_popular_server(connect_core) => {}
+                }
+            }
+        }
+        Err(error) => tracing::warn!(
+            %error,
+            "automatic ED2K/Kad startup failed; REST connect remains available"
+        ),
+    }
 }
 
 // A provider can already be ready when an earlier provider timed out.
@@ -1207,21 +1248,15 @@ fn ranked_popular_enabled_servers(servers: Vec<ServerInfo>) -> Vec<ServerInfo> {
     servers
 }
 
-fn spawn_regular_diagnostic_summary(core: Arc<EmulebbCore>) {
-    tokio::spawn(async move {
-        if tracing::enabled!(tracing::Level::DEBUG) {
-            log_regular_diagnostic_summary(&core).await;
-        }
-        let mut interval = tokio::time::interval(REGULAR_DIAGNOSTIC_SUMMARY_INTERVAL);
-        interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
+async fn regular_diagnostic_summary(core: &EmulebbCore) {
+    let mut interval = tokio::time::interval(REGULAR_DIAGNOSTIC_SUMMARY_INTERVAL);
+    interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    loop {
         interval.tick().await;
-        loop {
-            interval.tick().await;
-            if tracing::enabled!(tracing::Level::DEBUG) {
-                log_regular_diagnostic_summary(&core).await;
-            }
+        if tracing::enabled!(tracing::Level::DEBUG) {
+            log_regular_diagnostic_summary(core).await;
         }
-    });
+    }
 }
 
 async fn log_regular_diagnostic_summary(core: &EmulebbCore) {

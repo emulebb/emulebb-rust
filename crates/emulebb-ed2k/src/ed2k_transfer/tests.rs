@@ -2369,6 +2369,67 @@ async fn final_shutdown_checkpoint_persists_acknowledged_progress_for_restart() 
 }
 
 #[tokio::test]
+async fn final_shutdown_checkpoint_persists_healthy_job_after_unavailable_jobs() {
+    let root = unique_test_dir("ed2k-transfer-shutdown-isolation");
+    let runtime = Ed2kTransferRuntime::load_or_create(&root).unwrap();
+    let [first, second, healthy] = [0x41, 0x42, 0x43].map(|tag| {
+        admit_download_job(
+            &runtime,
+            Ed2kHash::from_bytes([tag; 16]),
+            format!("sample-{tag}.bin"),
+            ED2K_EMBLOCK_SIZE * 2,
+        )
+    });
+    let block = vec![0xA5; usize::try_from(ED2K_EMBLOCK_SIZE).unwrap()];
+    for job in [&first, &second, &healthy] {
+        runtime.ensure_job(job).await.unwrap();
+        runtime
+            .append_piece_block(job.token, 0, 0, ED2K_EMBLOCK_SIZE, &block)
+            .await
+            .unwrap();
+    }
+
+    // The resident table visits exact tokens in order. Force both earlier
+    // jobs to reopen their payload while their backing directory is absent.
+    assert!(first.token < second.token && second.token < healthy.token);
+    let unavailable = [first.token, second.token].map(|token| {
+        runtime.invalidate_payload_handle(token);
+        let directory = runtime.transfer_dir(token.job_id).unwrap();
+        let parked = directory.with_extension("unavailable");
+        fs::rename(&directory, &parked).unwrap();
+        (directory, parked)
+    });
+    let error = runtime
+        .checkpoint_dirty_download_progress()
+        .await
+        .unwrap_err();
+    let failures = error
+        .downcast_ref::<super::DownloadCheckpointFailures>()
+        .unwrap();
+    assert_eq!(failures.checkpointed, 1);
+    assert_eq!(failures.failed, 2);
+    assert_eq!(failures.first_token, first.token);
+    assert!(error.is::<super::OwnedStorageUnavailable>());
+
+    for (directory, parked) in unavailable {
+        fs::rename(parked, directory).unwrap();
+    }
+    runtime.drain_local_mutations().await.unwrap();
+    drop(runtime);
+    let restarted = Ed2kTransferRuntime::load_or_create(&root).unwrap();
+    for token in [first.token, second.token] {
+        assert_eq!(
+            restarted.manifest(token).await.unwrap().pieces[0].bytes_written,
+            0
+        );
+    }
+    assert_eq!(
+        restarted.manifest(healthy.token).await.unwrap().pieces[0].bytes_written,
+        ED2K_EMBLOCK_SIZE
+    );
+}
+
+#[tokio::test]
 async fn batched_checkpoint_persists_pieces_dirtied_by_other_appends() {
     let root = unique_test_dir("ed2k-transfer-dirty-piece-tracking");
     let runtime = Ed2kTransferRuntime::load_or_create(&root).unwrap();

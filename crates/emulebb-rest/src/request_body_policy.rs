@@ -9,7 +9,8 @@ use crate::ErrorCode;
 use std::error::Error as _;
 
 use axum::{
-    body::{Body, Bytes, to_bytes},
+    body::{Body, Bytes, HttpBody, to_bytes},
+    extract::State,
     http::{Request, StatusCode, header},
     middleware::Next,
     response::{IntoResponse, Response},
@@ -29,7 +30,20 @@ impl BufferedApiRequestBody {
     }
 }
 
-pub(crate) async fn enforce_api_request_body_limit(request: Request<Body>, next: Next) -> Response {
+pub(crate) fn shutdown_response() -> Response {
+    api_error(
+        StatusCode::SERVICE_UNAVAILABLE,
+        ErrorCode::ServiceBusy,
+        "daemon shutdown in progress",
+    )
+    .into_response()
+}
+
+pub(crate) async fn enforce_api_request_body_limit(
+    State(stop): State<Option<tokio::sync::watch::Sender<bool>>>,
+    request: Request<Body>,
+    next: Next,
+) -> Response {
     let maximum = if request.uri().path() == "/api/v1/settings" {
         emulebb_settings::product::MAX_PATCH_BYTES
     } else {
@@ -40,7 +54,22 @@ pub(crate) async fn enforce_api_request_body_limit(request: Request<Body>, next:
     }
 
     let (mut parts, body) = request.into_parts();
-    let body = match to_bytes(body, maximum).await {
+    // An authenticated client still sending its body has not entered a
+    // handler. Do not hold shutdown open for more bytes. After dispatch,
+    // leave the handler (including the shutdown response) alone.
+    let buffered = if let Some(stop) = &stop
+        && !body.is_end_stream()
+    {
+        let mut stopping = stop.subscribe();
+        tokio::select! {
+            biased;
+            _ = stopping.wait_for(|requested| *requested) => return shutdown_response(),
+            result = to_bytes(body, maximum) => result,
+        }
+    } else {
+        to_bytes(body, maximum).await
+    };
+    let body = match buffered {
         Ok(body) => body,
         Err(error)
             if error
@@ -59,6 +88,9 @@ pub(crate) async fn enforce_api_request_body_limit(request: Request<Body>, next:
         }
     };
 
+    if stop.as_ref().is_some_and(|sender| *sender.borrow()) {
+        return shutdown_response();
+    }
     parts
         .extensions
         .insert(BufferedApiRequestBody(body.clone()));

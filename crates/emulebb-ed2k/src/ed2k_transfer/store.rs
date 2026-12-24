@@ -49,11 +49,31 @@ pub(super) enum CheckpointTarget {
     FinalDrain,
 }
 
+/// Outcome of a completed sweep with at least one failed job. The error
+/// chain retains the first cause, regardless of how many jobs failed.
+#[derive(Debug)]
+pub struct DownloadCheckpointFailures {
+    pub checkpointed: usize,
+    pub failed: usize,
+    pub first_token: JobToken,
+}
+
+impl std::fmt::Display for DownloadCheckpointFailures {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "final ED2K download checkpoints ({} persisted, {} failed, first failure for {:?})",
+            self.checkpointed, self.failed, self.first_token
+        )
+    }
+}
+
 impl Ed2kTransferRuntime {
     /// Flush and persist every cache-only download progress update.
     ///
     /// Callers must first quiesce or abort download writers so no new dirty
-    /// progress can race this final checkpoint.
+    /// progress can race this final checkpoint. Returns the number persisted
+    /// or an error with [`DownloadCheckpointFailures`] after trying every token.
     pub async fn checkpoint_dirty_download_progress(&self) -> Result<usize> {
         let dirty_tokens = self
             .manifest_checkpoint_state
@@ -64,14 +84,31 @@ impl Ed2kTransferRuntime {
             .map(|(token, _)| *token)
             .collect::<Vec<_>>();
         let mut checkpointed = 0;
+        let mut failed = 0;
+        let mut first_failure = None;
 
+        // WHY: One unavailable volume must not suppress unrelated checkpoints.
+        // Keep the exact generation checks and bound diagnostics to one cause.
         for token in dirty_tokens {
-            checkpointed += usize::from(
-                self.checkpoint_download_progress(token, CheckpointTarget::FinalDrain)
-                    .await?,
-            );
+            match self
+                .checkpoint_download_progress(token, CheckpointTarget::FinalDrain)
+                .await
+            {
+                Ok(persisted) => checkpointed += usize::from(persisted),
+                Err(error) => {
+                    failed += 1;
+                    first_failure.get_or_insert((token, error));
+                }
+            }
         }
 
+        if let Some((first_token, error)) = first_failure {
+            return Err(error.context(DownloadCheckpointFailures {
+                checkpointed,
+                failed,
+                first_token,
+            }));
+        }
         Ok(checkpointed)
     }
 

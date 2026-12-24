@@ -5,6 +5,9 @@ use std::{future::Future, io};
 use tokio::sync::watch;
 use tracing::{info, warn};
 
+mod drain;
+pub(crate) use drain::{join_workers, phase, serve_and_drain};
+
 #[cfg(unix)]
 use tokio::signal::unix::{Signal as SignalStream, SignalKind, signal};
 #[cfg(windows)]

@@ -1477,6 +1477,51 @@ async fn kad_disconnect_retires_transport_when_publish_cache_flush_fails() {
 }
 
 #[tokio::test]
+async fn shutdown_fences_delayed_manual_and_pending_automatic_starts() {
+    let root = unique_runtime_dir("shutdown-pending-peer-start");
+    let core = Arc::new(core_with_guarded_local_p2p(&root, false, true));
+    let gate = Arc::new(crate::network_api::KadStartupGate {
+        phase: crate::network_api::KadStartupPhase::AfterAttach,
+        ..Default::default()
+    });
+    *core.kad_startup_gate.lock().unwrap() = Some(Arc::clone(&gate));
+    let starting = {
+        let core = Arc::clone(&core);
+        tokio::spawn(async move { core.auto_connect_ed2k(core.initial_p2p_generation()).await })
+    };
+    tokio::time::timeout(Duration::from_secs(5), gate.entered.notified())
+        .await
+        .unwrap();
+    core.begin_shutdown();
+    core.finish_kad_persistence().await.unwrap();
+    gate.release.notify_one();
+    let result = tokio::time::timeout(Duration::from_secs(5), starting)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        result
+            .unwrap_err()
+            .downcast_ref::<crate::PersistenceError>(),
+        Some(crate::PersistenceError::Closing)
+    ));
+    assert!(!core.p2p_start_is_pending());
+    assert!(core.ed2k_runtime.lock().await.is_none());
+    *core.kad_startup_gate.lock().unwrap() = None;
+    core.disconnect_ed2k_after_persistence().await.unwrap();
+    // A delayed REST request now sees the new generation. It is still closed.
+    assert!(matches!(
+        core.connect_ed2k()
+            .await
+            .unwrap_err()
+            .downcast_ref::<crate::PersistenceError>(),
+        Some(crate::PersistenceError::Closing)
+    ));
+    assert!(core.ed2k_runtime.lock().await.is_none());
+    core.drain_persistence().await.unwrap();
+}
+
+#[tokio::test]
 async fn vpn_guard_cancels_startup_during_initial_nat_wait() {
     let root = unique_runtime_dir("vpn-startup-nat-cancellation");
     let core = Arc::new(core_with_guarded_local_p2p(&root, true, false));

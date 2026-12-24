@@ -302,7 +302,10 @@ pub fn router_with_shutdown(
         .route("/api/v1/{*path}", any(fallback))
         .layer(middleware::map_response(rewrite_method_not_allowed))
         .layer(middleware::from_fn(validate_route_metadata))
-        .layer(middleware::from_fn(enforce_api_request_body_limit))
+        .layer(middleware::from_fn_with_state(
+            state.shutdown.clone(),
+            enforce_api_request_body_limit,
+        ))
         .layer(middleware::from_fn_with_state(
             state.clone(),
             require_api_key,
@@ -340,11 +343,15 @@ fn protocol_fixture_router() -> Router<RestState> {
     Router::new()
 }
 
+fn shutdown_requested(state: &RestState) -> bool {
+    state.shutdown.as_ref().is_some_and(|stop| *stop.borrow())
+}
+
 async fn health(State(state): State<RestState>) -> impl IntoResponse {
-    let status = if state.core.app_info().lifecycle.state == "running" {
-        StatusCode::NO_CONTENT
-    } else {
+    let status = if state.core.is_shutting_down() || shutdown_requested(&state) {
         StatusCode::SERVICE_UNAVAILABLE
+    } else {
+        StatusCode::NO_CONTENT
     };
     (
         status,
@@ -364,11 +371,15 @@ async fn require_api_key(
         .headers()
         .get("X-API-Key")
         .and_then(|value| value.to_str().ok());
-    if supplied.is_some_and(|value| constant_time_eq(value, state.api_key.as_str())) {
-        next.run(request).await
-    } else {
-        unauthorized_api_key()
+    if !supplied.is_some_and(|value| constant_time_eq(value, state.api_key.as_str())) {
+        return unauthorized_api_key();
     }
+    // A request already on a keepalive connection can race Axum's graceful
+    // stop. Fence it before reading its body or invoking a handler.
+    if shutdown_requested(&state) {
+        return crate::request_body_policy::shutdown_response();
+    }
+    next.run(request).await
 }
 
 fn constant_time_eq(left: &str, right: &str) -> bool {

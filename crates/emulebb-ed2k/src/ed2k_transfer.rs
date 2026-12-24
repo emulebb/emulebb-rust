@@ -146,6 +146,7 @@ pub use shared_catalog::{CategoryCatalogDecision, CategoryRootMutation, category
 mod dirty_pieces;
 mod source_exchange;
 mod store;
+pub use store::DownloadCheckpointFailures;
 mod store_publication;
 
 pub use resident::{ResidentDraft, ResidentManifest};

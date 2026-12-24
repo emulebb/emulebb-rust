@@ -30,7 +30,8 @@ impl EmulebbCore {
         crate::shared_directories::seal_reload(self);
     }
 
-    pub(crate) fn is_shutting_down(&self) -> bool {
+    /// A lock-free readiness check that does not build an app capability list.
+    pub fn is_shutting_down(&self) -> bool {
         self.lifecycle.load(Ordering::SeqCst) == LIFECYCLE_SHUTTING_DOWN
     }
 

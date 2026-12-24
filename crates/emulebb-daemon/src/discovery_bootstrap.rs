@@ -1,4 +1,4 @@
-use std::{future::Future, sync::Arc, time::Duration};
+use std::{future::Future, time::Duration};
 
 use anyhow::Result;
 use emulebb_core::{
@@ -64,11 +64,14 @@ impl Discovery {
     }
 }
 
-pub(crate) async fn initialize_discovery(
-    core: &Arc<EmulebbCore>,
+/// The owning daemon worker joins both the initial connect and any discovery
+/// retries. A revoked attachment may still be retiring a gateway lease.
+pub(super) async fn run_with_automatic_startup(
+    core: &EmulebbCore,
     stop_generation: u64,
     shutdown: &mut watch::Receiver<bool>,
-) -> bool {
+    connect: impl Future<Output = ()>,
+) {
     let initial = Discovery {
         servers: Seed::Pending,
         kad: Seed::Pending,
@@ -76,26 +79,18 @@ pub(crate) async fn initialize_discovery(
     let Some(pending) =
         initialize_with(core, stop_generation, shutdown, || initial.seed(core)).await
     else {
-        return false;
+        return;
     };
-    if pending.pending() {
-        // Do not hold a usable server list or Kad runtime behind an unavailable
-        // first-run source. The old stop generation still owns this retry.
-        let core = Arc::clone(core);
-        let mut shutdown = shutdown.clone();
-        tokio::spawn(async move {
-            retry_pending(
-                &core,
-                stop_generation,
-                &mut shutdown,
-                pending,
-                FIRST_RETRY,
-                |state| state.seed(&core),
-            )
-            .await;
-        });
-    }
-    true
+    // A pending source must not hold up an already usable server list or Kad.
+    let retry = retry_pending(
+        core,
+        stop_generation,
+        shutdown,
+        pending,
+        FIRST_RETRY,
+        |state| state.seed(core),
+    );
+    tokio::join!(connect, retry);
 }
 
 async fn retry_pending<F, Fut>(

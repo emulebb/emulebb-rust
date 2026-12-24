@@ -50,7 +50,10 @@ fn counting_router(handler_calls: Arc<AtomicUsize>) -> Router {
                 }
             }),
         )
-        .layer(middleware::from_fn(enforce_api_request_body_limit))
+        .layer(middleware::from_fn_with_state(
+            None::<tokio::sync::watch::Sender<bool>>,
+            enforce_api_request_body_limit,
+        ))
 }
 
 async fn response_error_code(response: axum::response::Response) -> String {

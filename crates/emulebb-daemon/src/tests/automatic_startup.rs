@@ -147,6 +147,47 @@ async fn automatic_startup_retries_after_repeated_route_loss_and_preserves_kad_s
 }
 
 #[tokio::test]
+async fn shutdown_waits_for_in_flight_automatic_retry_retirement() {
+    let temporary = tempfile::tempdir().unwrap();
+    let core = loopback_core(temporary.path());
+    let generation = core.initial_p2p_generation();
+    let (sender, mut stop) = watch::channel(false);
+    let (entered, started) = oneshot::channel();
+    let (resume, held) = oneshot::channel();
+    let mut workers = tokio::task::JoinSet::new();
+    workers.spawn(async move {
+        let mut signals = Some((entered, held));
+        let result = retry_automatic_after_route_loss(&core, generation, &mut stop, || {
+            let (entered, held) = signals.take().expect("no further retries after shutdown");
+            async move {
+                entered.send(()).unwrap();
+                held.await.unwrap();
+                Err(AutomaticStartupRouteInterrupted.into())
+            }
+        })
+        .await;
+        assert!(result.is_none());
+    });
+    tokio::time::timeout(Duration::from_secs(5), started)
+        .await
+        .unwrap()
+        .unwrap();
+    sender.send_replace(true);
+    let drain = shutdown::join_workers(workers);
+    tokio::pin!(drain);
+    std::future::poll_fn(|cx| {
+        assert!(drain.as_mut().poll(cx).is_pending());
+        std::task::Poll::Ready(())
+    })
+    .await;
+    resume.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), drain)
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
 async fn automatic_startup_retry_honors_operator_disconnect_and_shutdown() {
     for process_shutdown in [false, true] {
         let temporary = tempfile::tempdir().unwrap();

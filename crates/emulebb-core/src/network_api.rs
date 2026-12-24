@@ -115,6 +115,22 @@ impl ConnectIntent {
             }
         }
     }
+
+    fn check_start(self, core: &EmulebbCore, generation: u64) -> Result<()> {
+        // An admitted manual REST action still needs the normal closing
+        // response. Automatic startup uses its cancellation outcome instead.
+        if core.is_shutting_down() {
+            if matches!(self, Self::Manual) {
+                return Err(crate::PersistenceError::Closing.into());
+            }
+            return Err(PeerStartupInterrupted::Cancelled.into());
+        }
+        ensure!(
+            core.initial_p2p_generation() == generation,
+            PeerStartupInterrupted::Cancelled
+        );
+        Ok(())
+    }
 }
 
 pub(super) struct PendingEd2kStartup {
@@ -559,10 +575,7 @@ impl EmulebbCore {
     ) -> Result<NetworkStatus> {
         let automatic_generation = intent.automatic_generation();
         let stop_generation = automatic_generation.unwrap_or_else(|| self.initial_p2p_generation());
-        ensure!(
-            self.initial_p2p_generation() == stop_generation,
-            PeerStartupInterrupted::Cancelled
-        );
+        intent.check_start(self, stop_generation)?;
         tracing::info!(
             endpoint = endpoint.unwrap_or("auto"),
             "ED2K connect requested"
@@ -636,11 +649,7 @@ impl EmulebbCore {
         // and keep runtime status and disconnect independent of the wait.
         let _start_serial = self.ed2k_startup_serial.lock().await;
         let runtime_guard = self.ed2k_runtime.lock().await;
-        ensure!(
-            self.initial_p2p_generation() == stop_generation
-                && (automatic_generation.is_none() || !self.is_shutting_down()),
-            PeerStartupInterrupted::Cancelled
-        );
+        intent.check_start(self, stop_generation)?;
         if retrying && runtime_guard.is_some() {
             drop(runtime_guard);
             return Ok(self.ed2k_status().await);
@@ -752,7 +761,7 @@ impl EmulebbCore {
             .context("P2P recovery has no admitted local route")?;
         let _start_serial = self.ed2k_startup_serial.lock().await;
         let runtime_guard = self.ed2k_runtime.lock().await;
-        if runtime_guard.is_some() {
+        if runtime_guard.is_some() || self.is_shutting_down() {
             return Ok(());
         }
         let server_enabled = recovery.server_enabled
@@ -853,9 +862,9 @@ impl EmulebbCore {
             .context("failed to configure the local eD2K client-UDP version")?;
         tracing::info!(client_udp_version, "configured eD2K client-UDP capability");
 
-        self.ed2k_download_tasks
-            .stop_and_drain(self.ed2k_transfers.checkpoint_dirty_download_progress())
-            .await;
+        // The drain logs checkpoint failures. An unavailable download volume
+        // must not block the next network generation.
+        let _ = self.finish_disconnected_download_tasks().await;
 
         let (search_handle, search_inbox) = new_ed2k_server_search_channel(32);
         let server_state = Arc::new(RwLock::new(Ed2kServerState::default()));
@@ -1065,6 +1074,12 @@ impl EmulebbCore {
         let mut runtime_guard = self.ed2k_runtime.lock().await;
         let config = self.bound_ed2k_config(&network).await;
         let kad_running = kad_network_enabled && self.state.lock().await.kad_requested;
+        if self.is_shutting_down() {
+            drop(runtime_guard);
+            return Err(startup_candidate
+                .rollback(crate::PersistenceError::Closing.into())
+                .await);
+        }
         if cancel.is_cancelled() || self.vpn_guard_status().startup_blocked {
             drop(runtime_guard);
             return Err(startup_candidate
@@ -1600,7 +1615,8 @@ impl EmulebbCore {
         if let Err(error) = runtime.nat.stop().await {
             tracing::warn!(%error, "revoked P2P runtime could not finish NAT retirement");
         }
-        self.finish_disconnected_download_tasks().await;
+        // Preserve route recovery after a reported checkpoint failure.
+        let _ = self.finish_disconnected_download_tasks().await;
         Some(recovery)
     }
 
@@ -1714,12 +1730,13 @@ impl EmulebbCore {
                 }
             }
         }
-        self.finish_disconnected_download_tasks().await;
+        self.finish_disconnected_download_tasks().await?;
         Ok(self.ed2k_status().await)
     }
 
-    async fn finish_disconnected_download_tasks(&self) {
-        self.ed2k_download_tasks
+    async fn finish_disconnected_download_tasks(&self) -> Result<()> {
+        let report = self
+            .ed2k_download_tasks
             .stop_and_drain(self.ed2k_transfers.checkpoint_dirty_download_progress())
             .await;
         // Release detached-reask and active-worker source leases only after every
@@ -1731,6 +1748,13 @@ impl EmulebbCore {
                 state.active_download_peer_endpoints.remove(&endpoint);
             }
         }
+        if let Err(error) = &report.checkpoint {
+            tracing::warn!(
+                forced_task_count = report.forced_task_count,
+                "failed to persist final ED2K download progress during shutdown: {error:#}"
+            );
+        }
+        report.checkpoint.map(|_| ())
     }
 }
 

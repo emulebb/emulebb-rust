@@ -718,18 +718,17 @@ async fn settings_after_persistence_shutdown_return_http_503() {
 }
 
 #[tokio::test]
-async fn event_stream_closes_without_replay_when_shutdown_is_already_requested() {
+async fn admitted_event_stream_closes_without_replay_when_shutdown_precedes_its_first_poll() {
     let core =
         Arc::new(EmulebbCore::new_in_memory("test", FileIndex::in_memory().unwrap()).unwrap());
     let (shutdown, _) = watch::channel(false);
-    shutdown.send_replace(true);
     let app = router_with_shutdown(
         core,
         RestServerSettings {
             api_key: "secret".to_owned(),
             web_root_dir: None,
         },
-        Some(shutdown),
+        Some(shutdown.clone()),
     );
     let response = app
         .oneshot(
@@ -742,6 +741,7 @@ async fn event_stream_closes_without_replay_when_shutdown_is_already_requested()
         )
         .await
         .unwrap();
+    shutdown.send_replace(true);
     assert_eq!(response.status(), StatusCode::OK);
     let body = tokio::time::timeout(
         std::time::Duration::from_secs(1),
@@ -836,6 +836,7 @@ async fn app_shutdown_requires_confirmation_and_signals_daemon() {
     assert!(!*shutdown_rx.borrow());
 
     let accepted = app
+        .clone()
         .oneshot(
             Request::builder()
                 .method("POST")
@@ -853,6 +854,25 @@ async fn app_shutdown_requires_confirmation_and_signals_daemon() {
     assert_eq!(value["data"]["ok"], true);
     assert!(shutdown_rx.changed().await.is_ok());
     assert!(*shutdown_rx.borrow());
+    for (uri, key, expected) in [
+        ("/healthz", "", StatusCode::SERVICE_UNAVAILABLE),
+        ("/api/v1/events", "secret", StatusCode::SERVICE_UNAVAILABLE),
+        ("/api/v1/app", "secret", StatusCode::SERVICE_UNAVAILABLE),
+        ("/api/v1/app", "wrong", StatusCode::UNAUTHORIZED),
+    ] {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(uri)
+                    .header("X-API-Key", key)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), expected, "{uri}");
+    }
 }
 
 #[tokio::test]

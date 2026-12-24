@@ -1128,6 +1128,22 @@ async fn process_signal_registration_failure_leaves_authenticated_rest_and_shutd
             .status(),
         reqwest::StatusCode::OK,
     );
+    // 100 Continue proves that Hyper polled the authenticated body. Leave
+    // that connection open while a second client requests shutdown.
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut partial = tokio::net::TcpStream::connect(&address).await.unwrap();
+    let headers = format!(
+        "POST /api/v1/app/shutdown HTTP/1.1\r\nHost: {address}\r\nX-API-Key: {PROCESS_SHUTDOWN_TEST_KEY}\r\nContent-Type: application/json\r\nExpect: 100-continue\r\nContent-Length: 24\r\n\r\n"
+    );
+    partial.write_all(headers.as_bytes()).await.unwrap();
+    let expected = b"HTTP/1.1 100 Continue\r\n\r\n";
+    let mut handshake = [0u8; 25];
+    tokio::time::timeout(deadline, partial.read_exact(&mut handshake))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&handshake, expected);
+    partial.write_all(b"{").await.unwrap();
     assert!(
         client
             .post(format!("{app}/shutdown"))
@@ -1145,6 +1161,12 @@ async fn process_signal_registration_failure_leaves_authenticated_rest_and_shutd
         .unwrap()
         .unwrap()
         .unwrap();
+    let mut reply = [0; 12];
+    tokio::time::timeout(deadline, partial.read_exact(&mut reply))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&reply, b"HTTP/1.1 503");
     daemon.join().unwrap();
     assert!(!receipt.exists());
     ProfileLease::acquire(root.path(), true).unwrap();
@@ -1960,7 +1982,7 @@ async fn teardown_sequence_finishes_snapshot_before_timeout_and_cleans_up_after_
         Duration::from_millis(20),
     )
     .await;
-    assert!(result.is_ok());
+    assert!(result.unwrap_err().is::<tokio::time::error::Elapsed>());
     assert_eq!(phase.load(Ordering::SeqCst), 2);
     let result = teardown_sequence(
         async { anyhow::bail!("injected snapshot failure") },
@@ -2024,7 +2046,7 @@ async fn daemon_finalization_drains_owner_and_stops_network_after_snapshot_sql_f
     let saved_revision = store.load_kad_routing_snapshot().unwrap().revision;
     let fault = rusqlite::Connection::open(profile.metadata_path()).unwrap();
     fault.execute_batch("CREATE TRIGGER fail_kad_checkpoint BEFORE UPDATE ON kad_routing_revision BEGIN SELECT RAISE(ABORT, 'injected checkpoint failure'); END;").unwrap();
-    let error = finalize_daemon(&core).await.unwrap_err();
+    let error = finalize_daemon(&core, None).await.unwrap_err();
     assert!(format!("{error:#}").contains("failed to persist final Kad state"));
     assert!(matches!(
         error.downcast_ref::<emulebb_core::PersistenceError>(),
