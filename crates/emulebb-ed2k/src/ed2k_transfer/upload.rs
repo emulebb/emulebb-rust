@@ -332,16 +332,42 @@ impl Ed2kTransferRuntime {
         );
     }
 
+    /// Read the already selected complete files under the caller's catalog
+    /// guard. Never wait on the upload queue or issue a peer query for a tag.
+    pub fn keyword_complete_sources(
+        &self,
+        catalog: &super::IndexedSharedCatalog,
+        files: &[(&str, u64)],
+    ) -> anyhow::Result<Vec<u32>> {
+        anyhow::ensure!(
+            files.len() <= 200,
+            "keyword source sample exceeds packet limit"
+        );
+        if files.is_empty() {
+            return Ok(Vec::new());
+        }
+        let Ok(queue) = self.upload_queue.try_lock() else {
+            return Ok(vec![1; files.len()]);
+        };
+        Ok(queue.keyword_complete_sources(catalog, files, Instant::now()))
+    }
+
     pub(crate) async fn observe_tcp_requester_file_state(
         &self,
         handle: &Ed2kUploadSessionHandle,
         part_status: Option<&[bool]>,
         complete_source_count: u16,
+        observation: Option<(Instant, super::ShareMembershipRevision)>,
     ) {
         self.upload_queue
             .lock()
             .await
-            .observe_tcp_requester_file_state(handle, part_status, complete_source_count);
+            .observe_tcp_requester_file_state(
+                handle,
+                part_status,
+                complete_source_count,
+                observation,
+            );
     }
 
     /// Purge upload-queue waiters whose requested file is no longer shared

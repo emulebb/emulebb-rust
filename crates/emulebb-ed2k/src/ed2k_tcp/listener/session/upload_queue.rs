@@ -118,6 +118,7 @@ impl ListenerUploadQueue {
                     handle,
                     state.part_status.as_deref(),
                     state.complete_source_count,
+                    state.observation.clone(),
                 )
                 .await;
             state.pending_observation = false;

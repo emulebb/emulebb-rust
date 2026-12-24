@@ -557,7 +557,8 @@ struct ShareMembership {
     sequence: u64,
     publication_revision: u64,
     ambiguous: bool,
-    changes: std::collections::VecDeque<(String, bool)>,
+    // None records a change in completion or size without adding or withdrawing a source.
+    changes: std::collections::VecDeque<(String, Option<bool>)>,
 }
 
 impl Clone for ShareMembership {
@@ -581,7 +582,7 @@ impl ShareMembership {
         self.changes.clear();
     }
 
-    fn changed(&mut self, entry: &Ed2kSharedEntry, added: bool) {
+    fn changed(&mut self, entry: &Ed2kSharedEntry, added: Option<bool>) {
         if Arc::get_mut(&mut self.epoch).is_some() {
             return;
         }
@@ -693,8 +694,41 @@ impl IndexedSharedCatalog {
         Some(
             history
                 .range(start..)
-                .map(|(hash, added)| (hash.as_str(), *added)),
+                .filter_map(|(hash, added)| added.map(|flag| (hash.as_str(), flag))),
         )
+    }
+
+    /// Build the last-change index lazily and at most once for a packet.
+    /// Ordinary unchanged reads do not allocate. The journal contains at
+    /// most MEMBERSHIP_WINDOW hashes, independent of peers and catalog size.
+    pub(super) fn current_source_observations(
+        &self,
+    ) -> impl FnMut(&ShareMembershipRevision, &str) -> bool + '_ {
+        let membership = &self.membership;
+        let mut recent = None;
+        move |since, hash| {
+            if !Arc::ptr_eq(&membership.epoch, &since.epoch) {
+                return false;
+            }
+            let Some(count) = membership.sequence.checked_sub(since.sequence) else {
+                return false;
+            };
+            if count == 0 {
+                return true;
+            }
+            if count > membership.changes.len() as u64 {
+                return false;
+            }
+            let offsets = recent.get_or_insert_with(|| {
+                let mut offsets =
+                    std::collections::HashMap::with_capacity(membership.changes.len());
+                for (index, (key, _)) in membership.changes.iter().rev().enumerate() {
+                    offsets.entry(key.as_str()).or_insert(index as u64);
+                }
+                offsets
+            });
+            offsets.get(hash).is_none_or(|&index| index >= count)
+        }
     }
 
     pub(super) fn set_accounting(
@@ -884,7 +918,7 @@ impl IndexedSharedCatalog {
                 && *self.by_hash.entry(key).or_insert(idx) == idx
             {
                 if entry.is_servable() {
-                    self.membership.changed(&entry, true);
+                    self.membership.changed(&entry, Some(true));
                 }
             } else {
                 self.membership.reset(true);
@@ -1007,11 +1041,17 @@ impl IndexedSharedCatalog {
     ) -> bool {
         if let Some(&idx) = self.by_hash.get(&hash.0) {
             let was_completed = self.entries[idx].verified_complete;
+            let was_size = self.entries[idx].file_size;
             let was_source = self.entries[idx].is_share_source();
             update(&mut self.entries[idx]);
             let is_source = self.entries[idx].is_share_source();
             if was_source != is_source {
-                self.membership.changed(&self.entries[idx], is_source);
+                self.membership.changed(&self.entries[idx], Some(is_source));
+            } else if is_source
+                && (was_completed != self.entries[idx].verified_complete
+                    || was_size != self.entries[idx].file_size)
+            {
+                self.membership.changed(&self.entries[idx], None);
             }
             let is_completed = self.entries[idx].verified_complete;
             match (was_completed, is_completed) {
@@ -1071,7 +1111,13 @@ impl IndexedSharedCatalog {
                 if old.file_hash != entry.file_hash {
                     self.membership.reset(self.membership.ambiguous);
                 } else if old.is_share_source() != entry.is_share_source() {
-                    self.membership.changed(&entry, entry.is_share_source());
+                    self.membership
+                        .changed(&entry, Some(entry.is_share_source()));
+                } else if entry.is_share_source()
+                    && (old.verified_complete != entry.verified_complete
+                        || old.file_size != entry.file_size)
+                {
+                    self.membership.changed(&entry, None);
                 }
                 self.completed_verified_count = self
                     .completed_verified_count
@@ -1081,7 +1127,7 @@ impl IndexedSharedCatalog {
             }
             (None, Some(entry)) => {
                 if entry.is_share_source() {
-                    self.membership.changed(&entry, true);
+                    self.membership.changed(&entry, Some(true));
                 }
                 let idx = self.entries.len();
                 self.completed_verified_count += usize::from(entry.verified_complete);
@@ -1090,7 +1136,7 @@ impl IndexedSharedCatalog {
             }
             (Some(idx), None) => {
                 if self.entries[idx].is_share_source() {
-                    self.membership.changed(&self.entries[idx], false);
+                    self.membership.changed(&self.entries[idx], Some(false));
                 }
                 self.completed_verified_count = self
                     .completed_verified_count
@@ -1724,6 +1770,125 @@ mod indexed_catalog_tests {
         // Conservatively include the input allocation during conversion, one
         // maximum native-path candidate and fixed page/allocator headroom.
         assert!(input_range_bytes + output_bytes + 2 * 65_536 + 64 * 1024 < 4 * 1024 * 1024);
+    }
+
+    #[test]
+    fn requester_history_sees_replacements_without_disturbing_publication_clocks() {
+        let mut catalog =
+            IndexedSharedCatalog::from_entries(vec![verified_entry(1), verified_entry(2)]);
+        let hash = catalog[0].parsed_hash().unwrap();
+        let other = catalog[1].parsed_hash().unwrap();
+        let start = catalog.source_membership_revision();
+        catalog.update_stats_by_hash(&hash, |item| item.all_time_uploaded_bytes += 1);
+        assert!(catalog.current_source_observations()(
+            &start,
+            &catalog[0].file_hash
+        ));
+        // Both the partial and the complete view are servable, but an earlier
+        // requester must not remain current through the file change.
+        catalog.update_by_hash(&hash, |item| {
+            item.verified_complete = false;
+            item.complete_parts = vec![true];
+        });
+        catalog.upsert_verified(hash, Some(verified_entry(1)));
+        let fresh = catalog.source_membership_revision();
+        catalog.upsert_verified(other, None);
+        let mut current = catalog.current_source_observations();
+        assert!(!current(&start, &hex_hash(1)));
+        assert!(current(&fresh, &hex_hash(1)));
+        assert!(!current(&fresh, &hex_hash(2)));
+        assert_eq!(
+            catalog
+                .source_membership_changes(&start)
+                .unwrap()
+                .collect::<Vec<_>>(),
+            [(hex_hash(2).as_str(), false)]
+        );
+    }
+
+    #[test]
+    fn hundred_thousand_shares_project_current_complete_sources_for_one_keyword_packet() {
+        use super::super::upload_queue::{
+            Ed2kUploadQueueState, Ed2kUploadSessionHandle, test_support_peer,
+        };
+        use std::time::{Duration, Instant};
+
+        let total = 100_000;
+        let template = verified_entry(1);
+        let mut catalog = IndexedSharedCatalog::from_entries(
+            (1..=total)
+                .map(|index| Ed2kSharedEntry {
+                    file_hash: format!("{index:032X}"),
+                    ..template.clone()
+                })
+                .collect(),
+        );
+        let mut queue = Ed2kUploadQueueState::new(Default::default());
+        let packet: Vec<_> = catalog
+            .iter()
+            .take(150)
+            .map(|row| (row.file_hash.clone(), row.file_size))
+            .collect();
+        let files = packet
+            .iter()
+            .map(|(hash, size)| (hash.as_str(), *size))
+            .collect::<Vec<_>>();
+        let first = &packet[0].0;
+        let handle = Ed2kUploadSessionHandle::new(test_support_peer(), first.clone(), 1);
+        let now = Instant::now();
+        queue.begin_session(handle.key().clone(), 1, now, 1, 1000, 1000, files[0].1);
+        assert_eq!(
+            queue.keyword_complete_sources(&catalog, &files, now),
+            vec![1; 150]
+        );
+        let start = Instant::now();
+        for _ in 0..1000 {
+            queue.observe_tcp_requester_file_state(
+                &handle,
+                Some(&[true]),
+                0,
+                Some((now, catalog.source_membership_revision())),
+            );
+        }
+        let updates = start.elapsed();
+        let start = Instant::now();
+        for _ in 0..1000 {
+            let counts = queue.keyword_complete_sources(&catalog, &files, now);
+            assert_eq!(counts[0], 2);
+            assert!(counts.iter().skip(1).all(|&count| count == 1));
+        }
+        let reads = start.elapsed();
+        let field = std::mem::size_of::<Option<(Instant, ShareMembershipRevision)>>();
+        eprintln!(
+            "100k keyword sources: stamp_bytes={field} updates_1000={updates:?} packets_1000={reads:?}"
+        );
+        let hash = first.parse().unwrap();
+        catalog.update_stats_by_hash(&hash, |row| row.all_time_uploaded_bytes += 1);
+        assert_eq!(queue.keyword_complete_sources(&catalog, &files, now)[0], 2);
+        let original = catalog.entry_by_hash(&hash).unwrap().clone();
+        let delayed = catalog.source_membership_revision();
+        catalog.upsert_verified(hash, None);
+        catalog.upsert_verified(hash, Some(original));
+        // A delayed TCP attachment carries its original observation revision.
+        queue.observe_tcp_requester_file_state(&handle, Some(&[true]), 9, Some((now, delayed)));
+        assert_eq!(queue.keyword_complete_sources(&catalog, &files, now)[0], 1);
+        let later = now + Duration::from_secs(1);
+        queue.observe_tcp_requester_file_state(
+            &handle,
+            Some(&[true]),
+            4,
+            Some((later, catalog.source_membership_revision())),
+        );
+        queue.observe_tcp_requester_file_state(
+            &handle,
+            Some(&[false]),
+            1,
+            Some((now, catalog.source_membership_revision())),
+        );
+        assert_eq!(
+            queue.keyword_complete_sources(&catalog, &files, later)[0],
+            4
+        );
     }
 
     #[test]

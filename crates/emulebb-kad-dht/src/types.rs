@@ -5,7 +5,7 @@ use std::net::{Ipv4Addr, SocketAddrV4};
 
 /// Highest plausible Kad keyword availability accepted by stock eMule.
 /// Larger values are discarded as invalid availability evidence.
-const MAX_KAD_KEYWORD_AVAILABILITY: u32 = 65_500;
+pub const MAX_KAD_KEYWORD_AVAILABILITY: u32 = 65_500;
 
 /// Why a Kad keyword/source/notes search could not start a traversal.
 ///

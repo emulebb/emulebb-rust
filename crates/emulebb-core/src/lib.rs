@@ -5403,6 +5403,7 @@ struct KadKeywordPublishCandidate {
     file_size: u64,
     aich_root: Option<String>,
     media: Ed2kMediaMetadata,
+    complete_sources: u32,
 }
 
 impl KadKeywordPublishCandidate {
@@ -5422,6 +5423,7 @@ impl KadKeywordPublishCandidate {
             file_size,
             aich_root,
             media: Ed2kMediaMetadata::default(),
+            complete_sources: 1,
         })
     }
 
@@ -5500,9 +5502,17 @@ async fn kad_keyword_publish_entries_for_shared_catalog_keyword(
 ) -> Result<Vec<(String, KeywordPublishEntry)>> {
     let shared_catalog = runtime.shared_catalog();
     let guard = shared_catalog.read().await;
-    let selected =
+    let mut selected =
         select_kad_keyword_files(&guard, now_unix_ms, triggering_file_hash, keyword, limit);
+    let files = selected
+        .iter()
+        .map(|entry| (entry.file_hash.as_str(), entry.file_size))
+        .collect::<Vec<_>>();
+    let estimates = runtime.keyword_complete_sources(&guard, &files)?;
     drop(guard);
+    for (entry, count) in selected.iter_mut().zip(estimates) {
+        entry.complete_sources = count;
+    }
     admit_kad_keyword_files(runtime, selected, triggering_file_hash, keyword, limit).await
 }
 
@@ -5909,21 +5919,8 @@ fn select_best_notes_publish_candidate_from_shared_entries<'a>(
 /// Self-inclusive complete-source count published as the Kad keyword
 /// `TAG_SOURCES` value.
 ///
-/// The oracle publishes `CKnownFile::m_nCompleteSourcesCount`
-/// (`CSearch::PreparePacketForTags`, Search.cpp:1479). The `CKnownFile`
-/// constructor seeds that counter to 1 (KnownFile.cpp:126) because we hold the
-/// complete file ourselves, and it only rises above 1 once source exchange
-/// reports other clients that hold every part — `acount.Add(m_nCompleteSourcesCount + 1)`,
-/// "plus 1 since we have the complete file too" (KnownFile.cpp:307-313). So the
-/// published count is self-inclusive: `other_complete_sources + 1`.
-///
-/// rust does not yet track other complete sources for shared library files, so
-/// the keyword-publish build site passes `other_complete_sources = 0` and the
-/// faithful published value is the self-only base of 1.
-fn keyword_publish_complete_source_count(other_complete_sources: u32) -> u32 {
-    other_complete_sources.saturating_add(1)
-}
-
+/// Completed files supply one local source. Upload queue estimates already
+/// include this copy and must never be combined with incoming Kad tag counts.
 fn kad_keyword_publish_entries_for_keyword(
     shared_files: &[KadKeywordPublishCandidate],
     keyword: &str,
@@ -5946,7 +5943,10 @@ fn kad_keyword_publish_entries_for_keyword(
         let mut tags = vec![
             Tag::filename(entry.display_name.clone()),
             Tag::filesize(entry.file_size),
-            Tag::sources(keyword_publish_complete_source_count(0)),
+            Tag::sources(match entry.complete_sources {
+                1..=emulebb_kad_dht::types::MAX_KAD_KEYWORD_AVAILABILITY => entry.complete_sources,
+                _ => 1,
+            }),
         ];
         if let Some(file_type) = ed2k_file_type_search_term(&entry.display_name) {
             tags.push(Tag::filetype(file_type));

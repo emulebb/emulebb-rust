@@ -433,12 +433,50 @@ fn keyword_publish_entries_start_at_triggering_file_and_wrap() {
 
 #[test]
 fn keyword_publish_source_count_is_self_inclusive() {
-    // Oracle `CKnownFile::m_nCompleteSourcesCount` counts ourselves as one
-    // complete source and adds any other known complete sources on top
-    // (KnownFile.cpp:126,313). A file with no other known complete sources
-    // publishes SOURCES = 1; N others publish SOURCES = N + 1.
-    assert_eq!(keyword_publish_complete_source_count(0), 1);
-    assert_eq!(keyword_publish_complete_source_count(4), 5);
+    let mut candidate = KadKeywordPublishCandidate::new(
+        Ed2kHash([7; 16]).to_string(),
+        "Ubuntu Sample.iso".into(),
+        4096,
+        None,
+    )
+    .unwrap();
+    for (observed, expected) in [
+        (0, 1),
+        (1, 1),
+        (2, 2),
+        (4, 4),
+        (65_500, 65_500),
+        (65_501, 1),
+        (65_535, 1),
+    ] {
+        candidate.complete_sources = observed;
+        let entries = kad_keyword_publish_entries_for_keyword(
+            std::slice::from_ref(&candidate),
+            "ubuntu",
+            1,
+            0,
+        );
+        use emulebb_kad_proto::{KadPacket, NodeId, PublishEntry, PublishKeyReq};
+        let publication = &entries[0].1;
+        assert!(publication.tags.contains(&Tag::sources(expected)));
+        let packet = KadPacket::PublishKeyReq(PublishKeyReq {
+            target: NodeId::from_bytes([0x22; 16]),
+            entries: vec![PublishEntry {
+                hash: publication.file_hash,
+                tags: publication.tags.clone(),
+            }],
+        });
+        let encoded = packet.encode().unwrap();
+        eprintln!("Kad keyword packet {expected} {encoded:02x?}");
+        let KadPacket::PublishKeyReq(request) = KadPacket::decode(&encoded).unwrap() else {
+            panic!("unexpected Kad packet");
+        };
+        // Inspect the received bytes through the search reader, which does not
+        // use the publisher's estimate or the upload queue.
+        let entry = request.entries.into_iter().next().unwrap();
+        let result = emulebb_kad_dht::SearchResult::from_tags(entry.hash, entry.tags);
+        assert_eq!(result.source_count, Some(expected));
+    }
 }
 
 #[test]
@@ -495,9 +533,7 @@ fn keyword_publish_entry_includes_stock_media_tags_and_omits_redundant_text() {
 
 #[test]
 fn keyword_publish_entry_publishes_self_inclusive_source_count() {
-    // rust tracks no other complete sources for shared files, so the built
-    // keyword entry carries the self-only TAG_SOURCES value of 1 rather than
-    // a hardcoded constant divorced from the oracle semantics.
+    // An unobserved complete file still supplies one local copy.
     let shared_files = vec![
         KadKeywordPublishCandidate::new(
             Ed2kHash::from_bytes([7_u8; 16]).to_string(),

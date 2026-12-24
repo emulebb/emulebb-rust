@@ -128,6 +128,36 @@ async fn reciprocity_uses_unique_ip_fallback_and_refreshes_selected_waiter() {
         .expect("selected waiter");
     assert_eq!(selected.requester_part_status, Some(vec![false, true]));
     assert_eq!(selected.requester_complete_source_count, Some(4));
+
+    // This shared file has no download job. Use the existing waiter's
+    // extended reask to drive the very next due keyword packet.
+    let catalog = runtime.shared_catalog();
+    let file = file_hash.to_string();
+    let counts = |view: &super::super::IndexedSharedCatalog| {
+        runtime
+            .keyword_complete_sources(view, &[(file.as_str(), ED2K_PART_SIZE + 1)])
+            .unwrap()
+    };
+    {
+        let view = catalog.read().await;
+        assert_eq!(counts(&view), [4]);
+    }
+    let complete =
+        encode_reask_file_ping(None, &file_hash, Some(&[true, true]), 0, PEER_UDP_VERSION);
+    for _ in 0..2 {
+        let ack = runtime
+            .reask_reciprocity_reply(&complete, from, OUR_PUBLIC_IP)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(ack.opcode, OP_REASKACK);
+        let view = catalog.read().await;
+        assert_eq!(counts(&view), [2]);
+    }
+    let restored = shared_entry(&file_hash);
+    catalog.write().await.replace_with(vec![restored]);
+    let view = catalog.read().await;
+    assert_eq!(counts(&view), [1]);
 }
 
 #[tokio::test]

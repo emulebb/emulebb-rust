@@ -636,9 +636,30 @@ struct Ed2kUploadSessionEntry {
     rate_meter: WindowedRateMeter,
     requester_part_status: Option<Vec<bool>>,
     requester_complete_source_count: Option<u16>,
+    // Only peer-supplied availability refreshes the estimate. Slot traffic
+    // and reattaching a cached filename request must not keep it alive.
+    requester_observation: Option<(Instant, super::ShareMembershipRevision)>,
 }
 
 impl Ed2kUploadSessionEntry {
+    fn clear_requester(&mut self) {
+        self.requester_part_status = None;
+        self.requester_complete_source_count = None;
+        self.requester_observation = None;
+    }
+
+    fn has_current_requester(&self, now: Instant, waiting_timeout: Duration) -> bool {
+        !self.cancel.is_cancelled()
+            && match self.phase {
+                Ed2kUploadSessionPhase::Waiting => {
+                    now.saturating_duration_since(self.last_activity) <= waiting_timeout
+                }
+                Ed2kUploadSessionPhase::Granted | Ed2kUploadSessionPhase::Uploading => {
+                    self.connected
+                }
+            }
+    }
+
     fn start_granted_stint(&mut self, now: Instant) {
         self.wait_before_grant = self.waiting_age_at(now);
         self.phase = Ed2kUploadSessionPhase::Granted;
@@ -959,6 +980,7 @@ impl Ed2kUploadQueueState {
                     || (existing_key.peer.ident_verified && !key.peer.ident_verified)
                 {
                     session.reset_wait_evidence(wait_origin(now, tcp_ask.as_ref()));
+                    session.clear_requester();
                 }
                 if existing_key.file_hash != key.file_hash {
                     session
@@ -1099,6 +1121,7 @@ impl Ed2kUploadQueueState {
                 rate_meter: WindowedRateMeter::new(PER_SLOT_RATE_WINDOW),
                 requester_part_status: None,
                 requester_complete_source_count: None,
+                requester_observation: None,
             },
         );
         self.observe_authenticated_tcp_ask(&key, tcp_ask, now);
@@ -1243,6 +1266,7 @@ impl Ed2kUploadQueueState {
             || (old_key.peer.ident_verified && !peer.ident_verified)
         {
             session.reset_wait_evidence(now);
+            session.clear_requester();
         }
         let low_id = peer.client_id.is_some_and(is_low_id_client_id);
         session.file_priority_score = file_priority_score;
@@ -1632,6 +1656,61 @@ impl Ed2kUploadQueueState {
             .unwrap_or(u32::MAX)
     }
 
+    /// Project only the selected completed keyword files. Queue admission
+    /// already keeps one session per peer (user hash, else IP and TCP port).
+    /// Borrow the current bitmaps and discard scratch after this packet.
+    pub(super) fn keyword_complete_sources(
+        &self,
+        catalog: &super::IndexedSharedCatalog,
+        files: &[(&str, u64)],
+        now: Instant,
+    ) -> Vec<u32> {
+        let selected = files
+            .iter()
+            .enumerate()
+            .map(|(index, &(hash, _))| (hash, index))
+            .collect::<HashMap<_, _>>();
+        let mut by_file = vec![Vec::new(); files.len()];
+        let max_age = self
+            .config
+            .waiting_timeout
+            .min(Duration::from_secs(DEFAULT_WAITING_TIMEOUT_SECS));
+        let mut is_current = catalog.current_source_observations();
+        for (key, session) in &self.sessions {
+            let Some(&index) = selected.get(key.file_hash.as_str()) else {
+                continue;
+            };
+            let Some((seen, revision)) = &session.requester_observation else {
+                continue;
+            };
+            let Some(parts) = session.requester_part_status.as_deref() else {
+                continue;
+            };
+            if session.file_size != files[index].1
+                || parts.is_empty()
+                || parts.len() as u64 != session.file_size.div_ceil(super::ED2K_PART_SIZE)
+                || now.saturating_duration_since(*seen) > max_age
+                || !session.has_current_requester(now, self.config.waiting_timeout)
+                || self.peer_is_banned(&key.peer, now)
+            {
+                continue;
+            }
+            // A withdrawal, replacement or lost journal invalidates an old
+            // report. Catalog accounting updates leave the identity intact.
+            if !is_current(revision, &key.file_hash) {
+                continue;
+            }
+            by_file[index].push((parts, session.requester_complete_source_count.unwrap_or(0)));
+        }
+        // Bound work even if every waiting peer supplied a maximum-size
+        // bitmap. Never estimate from an arbitrary subset of a file's peers.
+        let mut remaining_parts = 1_048_576;
+        by_file
+            .into_iter()
+            .map(|observations| estimate_complete_sources(&observations, &mut remaining_parts))
+            .collect()
+    }
+
     pub(super) fn visit_shared_file_sources(
         &self,
         file_hash: &str,
@@ -1639,19 +1718,10 @@ impl Ed2kUploadQueueState {
         mut visit: impl FnMut(&Ed2kUploadPeerIdentity, Option<&[bool]>) -> bool,
     ) {
         for (key, session) in &self.sessions {
-            if key.file_hash != file_hash || session.cancel.is_cancelled() {
-                continue;
-            }
-            let current = match session.phase {
-                Ed2kUploadSessionPhase::Waiting => {
-                    now.saturating_duration_since(session.last_activity)
-                        <= self.config.waiting_timeout
-                }
-                Ed2kUploadSessionPhase::Granted | Ed2kUploadSessionPhase::Uploading => {
-                    session.connected
-                }
-            };
-            if current && !visit(&key.peer, session.requester_part_status.as_deref()) {
+            if key.file_hash == file_hash
+                && session.has_current_requester(now, self.config.waiting_timeout)
+                && !visit(&key.peer, session.requester_part_status.as_deref())
+            {
                 break;
             }
         }
@@ -1662,16 +1732,25 @@ impl Ed2kUploadQueueState {
         handle: &Ed2kUploadSessionHandle,
         part_status: Option<&[bool]>,
         complete_source_count: u16,
+        observation: Option<(Instant, super::ShareMembershipRevision)>,
     ) {
         if let Some(session) = self.sessions.get_mut(&handle.key)
             && session.connected
             && session.connection_id == handle.connection_id
             && !session.cancel.is_cancelled()
         {
+            // A reattached TCP cache may trail a newer UDP reask.
+            if let (Some((previous, _)), Some((received, _))) =
+                (&session.requester_observation, &observation)
+                && previous > received
+            {
+                return;
+            }
             if session.requester_part_status.as_deref() != part_status {
                 session.requester_part_status = part_status.map(<[bool]>::to_vec);
             }
             session.requester_complete_source_count = Some(complete_source_count);
+            session.requester_observation = observation;
         }
     }
 
@@ -1682,6 +1761,7 @@ impl Ed2kUploadQueueState {
         client: &Ed2kWaitingReaskClient,
         requester_part_status: Option<Vec<bool>>,
         requester_complete_source_count: Option<u16>,
+        revision: Option<super::ShareMembershipRevision>,
         now: Instant,
     ) -> bool {
         let Some(session) = self.sessions.get_mut(&client.key) else {
@@ -1693,6 +1773,7 @@ impl Ed2kUploadQueueState {
         session.last_activity = now;
         session.requester_part_status = requester_part_status;
         session.requester_complete_source_count = requester_complete_source_count;
+        session.requester_observation = revision.map(|revision| (now, revision));
         true
     }
 
@@ -3347,6 +3428,48 @@ impl Ed2kUploadQueueState {
     }
 }
 
+/// KnownFile.cpp::UpdatePartsInfo uses the rarest part frequency plus
+/// ourselves as one sample, then the upper median (<20 reports) or the
+/// 75th percentile. Keep a zero report as a sample, like stock. Count
+/// physical part zero and exclude the exact-multiple protocol padding bit.
+fn estimate_complete_sources(observations: &[(&[bool], u16)], remaining_parts: &mut usize) -> u32 {
+    let Some((first, _)) = observations.first() else {
+        return 1;
+    };
+    let parts = first.len();
+    let cost = parts.saturating_mul(observations.len());
+    if parts == 0 || parts > usize::from(u16::MAX) || cost > *remaining_parts {
+        return 1;
+    }
+    *remaining_parts -= cost;
+    let mut availability = vec![0_u16; parts];
+    let mut reports = Vec::with_capacity(observations.len() + 1);
+    for &(bitmap, report) in observations {
+        for (count, &present) in availability.iter_mut().zip(bitmap) {
+            *count = count.saturating_add(u16::from(present));
+        }
+        // Both stock and aMule discard larger Kad availability values.
+        // Keep the bitmap evidence even when the peer reports an invalid count.
+        reports.push(
+            if u32::from(report) <= emulebb_kad_dht::types::MAX_KAD_KEYWORD_AVAILABILITY {
+                report
+            } else {
+                0
+            },
+        );
+    }
+    let local = availability
+        .into_iter()
+        .min()
+        .unwrap_or(0)
+        .saturating_add(1);
+    reports.push(local);
+    let n = reports.len();
+    let rank = if n < 20 { n / 2 } else { 3 * n / 4 };
+    let (_, estimate, _) = reports.select_nth_unstable(rank);
+    u32::from(local.max(*estimate)).min(emulebb_kad_dht::types::MAX_KAD_KEYWORD_AVAILABILITY)
+}
+
 /// Oracle same-client resolution (`CUpDownClient::Compare`,
 /// DownloadClient.cpp:275): when both peers present a user hash, the hash alone
 /// decides (two same-endpoint clients with different hashes stay distinct);
@@ -3481,6 +3604,131 @@ pub(super) fn test_support_peer() -> Ed2kUploadPeerIdentity {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn keyword_estimate_uses_rarest_physical_part_reports_and_packet_budget() {
+        let mut budget = 200;
+        assert_eq!(estimate_complete_sources(&[], &mut budget), 1);
+        let left: &[bool] = &[true, false];
+        let right: &[bool] = &[false, true];
+        assert_eq!(estimate_complete_sources(&[(right, 0); 3], &mut budget), 1);
+        assert_eq!(
+            estimate_complete_sources(&[(left, 0), (right, 0)], &mut budget),
+            2
+        );
+        assert_eq!(
+            estimate_complete_sources(&[(left, 2), (left, 3), (left, 99)], &mut budget),
+            3
+        );
+        assert_eq!(
+            estimate_complete_sources(&[(right, 65_500)], &mut budget),
+            65_500
+        );
+        assert_eq!(
+            estimate_complete_sources(&[(right, 65_501)], &mut budget),
+            1
+        );
+        assert_eq!(
+            estimate_complete_sources(&[(left, u16::MAX), (right, 0)], &mut budget),
+            2
+        );
+        // Discarding zero reports gives one outlier an artificial majority.
+        assert_eq!(
+            estimate_complete_sources(&[(right, 0), (right, 0), (right, 65_500)], &mut budget),
+            1
+        );
+        let mut reports = (1..=19).map(|n| (right, n)).collect::<Vec<_>>();
+        assert_eq!(estimate_complete_sources(&reports, &mut budget), 15);
+        reports.pop();
+        assert_eq!(estimate_complete_sources(&reports, &mut budget), 9);
+        let whole: &[bool] = &[true, true];
+        assert_eq!(estimate_complete_sources(&[(whole, 1); 3], &mut budget), 4);
+        let mut budget = 3;
+        assert_eq!(estimate_complete_sources(&[(whole, 1); 2], &mut budget), 1);
+        assert_eq!(budget, 3);
+        assert_eq!(estimate_complete_sources(&[(whole, 1)], &mut budget), 2);
+        assert_eq!(budget, 1);
+    }
+
+    #[test]
+    fn keyword_observations_replace_expire_and_never_follow_a_queue_file_switch() {
+        let mut queue = Ed2kUploadQueueState::new(Ed2kUploadQueueConfig::default());
+        let now = Instant::now();
+        let mut catalog = super::super::IndexedSharedCatalog::default();
+        let peer = test_support_peer();
+        let first = "45".repeat(16);
+        let second = "46".repeat(16);
+        let size = super::super::ED2K_PART_SIZE * 2;
+        let files = [(first.as_str(), size), (second.as_str(), size)];
+        let key = |file_hash: &String| Ed2kUploadSessionKey {
+            peer: peer.clone(),
+            file_hash: file_hash.clone(),
+        };
+        let handle = Ed2kUploadSessionHandle::new(peer.clone(), first.clone(), 1);
+        queue.begin_session(key(&first), 1, now, 1, 1000, 1000, size);
+        assert_eq!(
+            queue.keyword_complete_sources(&catalog, &files, now),
+            [1, 1]
+        );
+        let observe = |queue: &mut Ed2kUploadQueueState, bitmap: &[bool], report, revision| {
+            queue.observe_tcp_requester_file_state(&handle, Some(bitmap), report, revision);
+        };
+        let fresh = || Some((now, catalog.source_membership_revision()));
+        observe(&mut queue, &[false, true], 0, fresh());
+        assert_eq!(
+            queue.keyword_complete_sources(&catalog, &files, now),
+            [1, 1]
+        );
+        for _ in 0..2 {
+            observe(&mut queue, &[true, true], 0, fresh());
+            assert_eq!(
+                queue.keyword_complete_sources(&catalog, &files, now),
+                [2, 1]
+            );
+        }
+        observe(&mut queue, &[true, true], 10, None);
+        assert_eq!(
+            queue.keyword_complete_sources(&catalog, &files, now),
+            [1, 1]
+        );
+        observe(&mut queue, &[true], 10, fresh());
+        assert_eq!(
+            queue.keyword_complete_sources(&catalog, &files, now),
+            [1, 1]
+        );
+        observe(&mut queue, &[true, true], 3, fresh());
+        assert_eq!(
+            queue.keyword_complete_sources(&catalog, &files, now),
+            [3, 1]
+        );
+        assert_eq!(
+            queue.keyword_complete_sources(
+                &catalog,
+                &files,
+                now + Duration::from_secs(DEFAULT_WAITING_TIMEOUT_SECS + 1)
+            ),
+            [1, 1]
+        );
+        catalog.replace_with(Vec::new());
+        assert_eq!(
+            queue.keyword_complete_sources(&catalog, &files, now),
+            [1, 1]
+        );
+        observe(
+            &mut queue,
+            &[true, true],
+            3,
+            Some((now, catalog.source_membership_revision())),
+        );
+        queue.begin_session(key(&second), 1, now, 1, 1000, 1000, size);
+        let rebound = queue.sessions.get(&key(&second)).unwrap();
+        assert!(rebound.requester_part_status.is_none());
+        assert!(rebound.requester_complete_source_count.is_none());
+        assert_eq!(
+            queue.keyword_complete_sources(&catalog, &files, now),
+            [1, 1]
+        );
+    }
 
     #[test]
     fn counted_ranks_match_scheduler_order_and_preserve_saturated_sequence_ties() {

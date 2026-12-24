@@ -18,7 +18,7 @@ use crate::{
     },
     ed2k_transfer::{
         ED2K_LEGACY_FILE_SIZE_MAX, ED2K_PART_SIZE, Ed2kSharedEntry, Ed2kTransferRuntime,
-        Ed2kUploadPeerIdentity,
+        Ed2kUploadPeerIdentity, ShareMembershipRevision,
     },
 };
 
@@ -109,12 +109,32 @@ impl SourceExchangeRequester {
 /// Stock keeps this on the upload-client object and consults it when choosing
 /// useful SX peers. The complete-source count is retained alongside the bitmap
 /// because both fields belong to the same extended-request state update.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub(in crate::ed2k_tcp) struct RequesterFileState {
     pub(super) file_hash: Ed2kHash,
     pub(super) part_status: Option<Vec<bool>>,
     pub(super) complete_source_count: u16,
     pub(super) pending_observation: bool,
+    pub(super) observation: Option<(Instant, ShareMembershipRevision)>,
+}
+
+/// Stamp the received request before file lookup or an upload-queue wait.
+/// A later attachment cannot extend the age of these bits or move them
+/// across a withdrawal. Skip this optional estimate on catalog contention.
+fn requester_observation(
+    runtime: &Ed2kTransferRuntime,
+    file: &Ed2kHash,
+    version: u8,
+) -> Option<(Instant, ShareMembershipRevision)> {
+    if version == 0 {
+        return None;
+    }
+    let catalog = runtime.shared_catalog();
+    let catalog = catalog.try_read().ok()?;
+    catalog
+        .entry_by_hash(file)
+        .filter(|entry| entry.verified_complete)
+        .map(|_| (Instant::now(), catalog.source_membership_revision()))
 }
 
 impl RequesterFileState {
@@ -163,6 +183,8 @@ pub(in crate::ed2k_tcp) async fn handle_multipacket_ext2_request(
         Err(error) => return Err(error.into()),
     };
     let requested = requested_identifier.file_hash;
+    let observation =
+        requester_observation(transfer_runtime, &requested, peer.extended_requests_version);
     let Some(shared) = transfer_runtime
         .local_file_request_entry(&requested)
         .await?
@@ -211,6 +233,7 @@ pub(in crate::ed2k_tcp) async fn handle_multipacket_ext2_request(
                     part_status: ext_info.part_status,
                     complete_source_count: ext_info.complete_source_count,
                     pending_observation: true,
+                    observation: observation.clone(),
                 });
                 include_filename = true;
             }
@@ -316,6 +339,8 @@ pub(in crate::ed2k_tcp) async fn handle_multipacket_request(
     } else {
         None
     };
+    let observation =
+        requester_observation(transfer_runtime, &requested, peer.extended_requests_version);
     let Some(shared) = transfer_runtime
         .local_file_request_entry(&requested)
         .await?
@@ -364,6 +389,7 @@ pub(in crate::ed2k_tcp) async fn handle_multipacket_request(
                     part_status: ext_info.part_status,
                     complete_source_count: ext_info.complete_source_count,
                     pending_observation: true,
+                    observation: observation.clone(),
                 });
                 include_filename = true;
             }
@@ -482,6 +508,8 @@ pub(in crate::ed2k_tcp) async fn handle_request_filename(
     description: &mut UploadFileDescription,
 ) -> Result<Option<Ed2kHash>> {
     let requested = decode_file_hash_payload(payload)?;
+    let observation =
+        requester_observation(transfer_runtime, &requested, peer.extended_requests_version);
     let Some(shared) = transfer_runtime
         .local_file_request_entry(&requested)
         .await?
@@ -518,6 +546,7 @@ pub(in crate::ed2k_tcp) async fn handle_request_filename(
         part_status: ext_info.part_status,
         complete_source_count: ext_info.complete_source_count,
         pending_observation: true,
+        observation,
     });
     let reply =
         encode_request_filename_answer(&requested, &shared.display_name, peer.string_encoding)?;
@@ -1435,6 +1464,7 @@ mod tests {
                     part_status: Some(vec![marker == 0x22]),
                     complete_source_count: 0,
                     pending_observation: true,
+                    observation: requester_observation(&runtime, &hash, 2),
                 });
             }
             let _reply = queue
@@ -1467,6 +1497,7 @@ mod tests {
             part_status: Some(vec![false]),
             complete_source_count: 0,
             pending_observation: true,
+            observation: None,
         };
         let v2 = source_exchange_peers(&runtime, &hash, &shared, 2, requester, Some(&request))
             .await
@@ -1498,6 +1529,24 @@ mod tests {
         classic.push(0x07);
         let v4_packet = encode_answer_sources2(&hash, 4, &[source]).unwrap();
         assert_eq!(&v4_packet[25..], classic);
+
+        // The connected uploader reports the only additional complete copy.
+        // The other requester's empty map cannot raise this file's estimate.
+        let catalog = runtime.shared_catalog();
+        let files = [(shared.file_hash.as_str(), shared.file_size)];
+        {
+            let view = catalog.read().await;
+            assert_eq!(
+                runtime.keyword_complete_sources(&view, &files).unwrap(),
+                [2]
+            );
+        }
+        runtime.ban_client(Some(uploader), None);
+        let view = catalog.read().await;
+        assert_eq!(
+            runtime.keyword_complete_sources(&view, &files).unwrap(),
+            [1]
+        );
     }
 
     #[test]
@@ -1542,6 +1591,7 @@ mod tests {
             part_status: Some(vec![true, false]),
             complete_source_count: 17,
             pending_observation: true,
+            observation: None,
         };
 
         assert_eq!(
