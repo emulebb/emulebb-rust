@@ -1266,6 +1266,12 @@ async fn check_unavailable_incomplete_allocation(stop_while_unavailable: bool) {
         .unwrap()
         .unwrap();
     assert_eq!(offered.encode_part_status_body(), [2, 0, 1]);
+    assert!(
+        runtime
+            .partial_source_storage_available(&file_hash.to_string())
+            .await
+            .unwrap()
+    );
     // Losing the marker must also reject the next request on an open reader.
     let marker = super::metadata::transfer_directory_authority_marker_path(
         &allocation.path,
@@ -1319,8 +1325,19 @@ async fn check_unavailable_incomplete_allocation(stop_while_unavailable: bool) {
                 allocation.marker_id,
             );
             fs::copy(&marker, allocation.path.join(marker.file_name().unwrap())).unwrap();
+            if !stop_while_unavailable {
+                assert!(runtime.take_payload_handle(job.token).await.is_err());
+                assert!(!allocation.path.join(PAYLOAD_FILE_NAME).exists());
+                assert!(runtime.download_yield_requested(job.token));
+            }
             fs::write(allocation.path.join(PAYLOAD_FILE_NAME), &first_piece).unwrap();
         }
+        assert!(
+            !runtime
+                .partial_source_storage_available(&file_hash.to_string())
+                .await
+                .unwrap()
+        );
         let entry = runtime.local_entry(&file_hash).await.unwrap().unwrap();
         assert!(!entry.is_servable());
         assert!(entry.verified_ranges.is_empty());
@@ -1389,6 +1406,12 @@ async fn check_unavailable_incomplete_allocation(stop_while_unavailable: bool) {
         .await
         .unwrap()
         .unwrap();
+    assert!(
+        runtime
+            .partial_source_storage_available(&file_hash.to_string())
+            .await
+            .unwrap()
+    );
     assert_eq!(restored.encode_part_status_body(), [2, 0, 1]);
     assert_eq!(restored.verified_ranges, offered.verified_ranges);
     assert_eq!(
@@ -2095,6 +2118,135 @@ async fn two_peers_lease_distinct_blocks_from_the_same_part() {
     );
     let manifest = runtime.manifest(job.token).await.unwrap();
     assert_eq!(manifest.pieces[0].state, Ed2kTransferState::Missing);
+}
+
+#[tokio::test(start_paused = true)]
+async fn storage_loss_retires_cached_writer_without_losing_flushed_blocks_or_stalling_other_jobs() {
+    for cached in [true, false] {
+        let root = unique_test_dir("ed2k-transfer-storage-wait");
+        let runtime = Ed2kTransferRuntime::load_or_create(&root).unwrap();
+        let [offline, healthy] = [0x35, 0x36].map(|tag| {
+            admit_download_job(
+                &runtime,
+                Ed2kHash::from_bytes([tag; 16]),
+                format!("resume-{tag}.bin"),
+                32_768,
+            )
+        });
+        for job in [&offline, &healthy] {
+            drop(runtime.ensure_job(job).await.unwrap());
+            runtime
+                .append_piece_block(job.token, 0, 0, 8192, &[0x5a; 8192])
+                .await
+                .unwrap();
+            assert!(
+                runtime
+                    .payload_handles
+                    .lock()
+                    .unwrap()
+                    .contains_key(&job.token)
+            );
+            assert_eq!(
+                runtime
+                    .metadata
+                    .download_job(job.token.job_id)
+                    .unwrap()
+                    .unwrap()
+                    .checkpointed_bytes,
+                0
+            );
+        }
+        let storage = runtime
+            .metadata
+            .download_job(offline.token.job_id)
+            .unwrap()
+            .unwrap()
+            .storage
+            .unwrap();
+        let marker = super::metadata::transfer_directory_authority_marker_path(
+            &storage.path,
+            storage.marker_id,
+        );
+        let hidden = marker.with_extension("offline");
+        fs::rename(&marker, &hidden).unwrap();
+        if cached {
+            tokio::time::advance(std::time::Duration::from_secs(3)).await;
+        } else {
+            runtime.invalidate_payload_handle(offline.token);
+        }
+        let refused = runtime
+            .append_piece_block(offline.token, 0, 8192, 16384, &[0x6b; 8192])
+            .await;
+        assert!(
+            refused.is_err(),
+            "a hot writer must notice lost storage without another upload"
+        );
+        assert!(runtime.download_yield_requested(offline.token));
+        assert!(!runtime.download_yield_requested(healthy.token));
+        assert!(
+            !runtime
+                .payload_handles
+                .lock()
+                .unwrap()
+                .contains_key(&offline.token)
+        );
+        let payload = storage.path.join(PAYLOAD_FILE_NAME);
+        assert_eq!(fs::read(&payload).unwrap(), vec![0x5a; 8192]);
+        let next = runtime
+            .release_download_job_execution(offline.token)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_ne!(next, offline.token);
+        assert_eq!(
+            runtime
+                .metadata
+                .download_job(next.job_id)
+                .unwrap()
+                .unwrap()
+                .checkpointed_bytes,
+            8192
+        );
+        runtime
+            .append_piece_block(healthy.token, 0, 8192, 16384, &[0x6b; 8192])
+            .await
+            .unwrap();
+        runtime
+            .release_download_job_execution(healthy.token)
+            .await
+            .unwrap();
+        assert_eq!(
+            runtime
+                .metadata
+                .download_job(healthy.token.job_id)
+                .unwrap()
+                .unwrap()
+                .checkpointed_bytes,
+            16384
+        );
+        fs::rename(&hidden, &marker).unwrap();
+        let resumed = runtime
+            .begin_download_job_execution(next, Some(&root))
+            .await
+            .unwrap();
+        let mut descriptor = offline;
+        descriptor.token = resumed.as_ref().unwrap().token;
+        drop(resumed);
+        drop(runtime.ensure_job(&descriptor).await.unwrap());
+        runtime
+            .append_piece_block(descriptor.token, 0, 8192, 16384, &[0x7c; 8192])
+            .await
+            .unwrap();
+        runtime
+            .release_download_job_execution(descriptor.token)
+            .await
+            .unwrap();
+        assert_eq!(
+            fs::read(&payload).unwrap(),
+            [vec![0x5a; 8192], vec![0x7c; 8192]].concat()
+        );
+        runtime.drain_local_mutations().await.unwrap();
+    }
 }
 
 #[tokio::test]

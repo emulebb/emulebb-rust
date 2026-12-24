@@ -170,6 +170,9 @@ pub(crate) struct KadPublishSchedule {
     last_source_attempt: u64,
     last_source_ip: Option<std::net::Ipv4Addr>,
     retired_source_attempt: Option<u64>,
+    // At most one failed physical check per 2 s tick. Preserve a short
+    // cooldown for missing partials, with no per-catalog-entry allocation.
+    unavailable_partials: std::collections::VecDeque<([u8; 16], Instant)>,
 }
 
 impl KadPublishSchedule {
@@ -182,7 +185,25 @@ impl KadPublishSchedule {
             last_source_attempt: 0,
             last_source_ip: None,
             retired_source_attempt: None,
+            unavailable_partials: std::collections::VecDeque::new(),
         }
+    }
+
+    pub(crate) fn partial_probe_due(&self, hash: [u8; 16], now: Instant) -> bool {
+        !self
+            .unavailable_partials
+            .iter()
+            .any(|(other, until)| *other == hash && *until > now)
+    }
+
+    pub(crate) fn defer_unavailable_partial(&mut self, hash: [u8; 16], now: Instant) {
+        self.unavailable_partials
+            .retain(|(other, until)| *other != hash && *until > now);
+        if self.unavailable_partials.len() == 16 {
+            self.unavailable_partials.pop_front();
+        }
+        self.unavailable_partials
+            .push_back((hash, now + Duration::from_secs(30)));
     }
 
     fn monotonic_nanos(&self, at: Instant) -> i64 {
@@ -546,6 +567,22 @@ mod tests {
 
     const HASH: &str = "abc123";
     const KEYWORD: &str = "ubuntu";
+
+    #[test]
+    fn missing_partial_backoff_is_bounded_and_keeps_network_deadlines_free() {
+        let start = Instant::now();
+        let mut schedule = KadPublishSchedule::new();
+        for id in 0..=20 {
+            schedule.defer_unavailable_partial([id; 16], start);
+        }
+        assert_eq!(schedule.unavailable_partials.len(), 16);
+        assert!(schedule.partial_probe_due([0; 16], start));
+        assert!(!schedule.partial_probe_due([20; 16], start + Duration::from_secs(29)));
+        assert!(schedule.partial_probe_due([20; 16], start + Duration::from_secs(30)));
+        assert!(schedule.source_due(HASH, start, None));
+        assert!(schedule.keyword_due(HASH, KEYWORD, start));
+        assert!(schedule.notes_due(HASH, start));
+    }
 
     fn gate(
         kad_connected: bool,

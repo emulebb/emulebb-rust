@@ -87,7 +87,11 @@ impl LocalMutationRegistry {
                     );
                     storage.identity = Some(identity);
                 }
-                validate_storage(&storage)?;
+                if establish {
+                    validate_storage(&storage)?;
+                } else {
+                    validate_storage(&storage).map_err(transfer::OwnedStorageUnavailable)?;
+                }
                 // The short commit/publication fence starts only after physical
                 // work. Logical removal shares it without waiting this job's I/O
                 // guard, and a late allocation cannot resurrect a removed session.
@@ -136,6 +140,8 @@ impl LocalMutationRegistry {
                     transfer::store::JobStorageSession {
                         token,
                         storage: storage.clone(),
+                        storage_unavailable: false,
+                        payload_checked_at: None,
                         scheduling_yield: tokio_util::sync::CancellationToken::new(),
                         new_useful_parts,
                         aich_recovery,

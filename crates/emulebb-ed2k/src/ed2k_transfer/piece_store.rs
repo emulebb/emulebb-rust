@@ -398,26 +398,66 @@ impl Ed2kTransferRuntime {
                 "stale download job cannot open writable payload"
             );
         }
-        anyhow::ensure!(
-            self.job_storage
-                .lock()
-                .unwrap()
-                .get(&token.job_id)
-                .is_some_and(|session| session.token == token),
-            "payload writer belongs to an inactive job generation"
-        );
-        if let Some(file) = self.payload_handles.lock().unwrap().remove(&token) {
-            return Ok(file);
+        // Recheck ownership only on use, at most once per checkpoint
+        // interval for a cached handle. No idle volume probes or per-block
+        // filesystem lookups. Reopening always requires a fresh proof.
+        let now = tokio::time::Instant::now();
+        let (storage, cached) = {
+            let sessions = self
+                .active_job_session(token)
+                .context("payload writer belongs to an inactive job generation")?;
+            let session = &sessions[&token.job_id];
+            if session.storage_unavailable {
+                return Err(super::OwnedStorageUnavailable(anyhow::anyhow!(
+                    "download storage became unavailable"
+                ))
+                .into());
+            }
+            let file = self.payload_handles.lock().unwrap().remove(&token);
+            if session.payload_checked_at.is_some_and(|at| {
+                now.saturating_duration_since(at) < super::store::ED2K_RESUME_CHECKPOINT_INTERVAL
+            }) && let Some(file) = file
+            {
+                return Ok(file);
+            }
+            (session.storage.clone(), file)
+        };
+        let opened = tokio::task::spawn_blocking(move || -> Result<_> {
+            validate_storage(&storage).map_err(super::OwnedStorageUnavailable)?;
+            if let Some(file) = cached {
+                return Ok(file);
+            }
+            let path = long_path(&storage.path).join(PAYLOAD_FILE_NAME);
+            let file = std::fs::OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .read(true)
+                .write(true)
+                .open(&path);
+            validate_storage(&storage).map_err(super::OwnedStorageUnavailable)?;
+            file.map(tokio::fs::File::from_std)
+                .with_context(|| format!("failed to open piece store {}", path.display()))
+        })
+        .await
+        .context("payload open worker failed")?;
+        if let Err(error) = &opened
+            && error.is::<super::OwnedStorageUnavailable>()
+        {
+            self.record_unavailable_storage(token);
         }
-        let payload_path = self.transfer_dir(token.job_id)?.join(PAYLOAD_FILE_NAME);
-        tokio::fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .open(&payload_path)
-            .await
-            .with_context(|| format!("failed to open piece store {}", payload_path.display()))
+        let file = opened?;
+        let mut sessions = self
+            .active_job_session(token)
+            .context("payload session retired during open")?;
+        let session = sessions.get_mut(&token.job_id).expect("active session");
+        if session.storage_unavailable {
+            return Err(super::OwnedStorageUnavailable(anyhow::anyhow!(
+                "download storage became unavailable"
+            ))
+            .into());
+        }
+        session.payload_checked_at = Some(now);
+        Ok(file)
     }
 
     /// Return a payload handle taken with [`Self::take_payload_handle`] so the
@@ -432,7 +472,7 @@ impl Ed2kTransferRuntime {
         let storage = self.job_storage.lock().unwrap();
         if storage
             .get(&token.job_id)
-            .is_some_and(|session| session.token == token)
+            .is_some_and(|session| session.token == token && !session.storage_unavailable)
         {
             self.payload_handles.lock().unwrap().insert(token, file);
         }
@@ -877,9 +917,19 @@ impl Ed2kTransferRuntime {
         end: u64,
         data: &[u8],
     ) -> Result<(PieceWriteOutcome, super::ResidentManifest)> {
-        let (outcome, mut manifest) = self
+        let appended = self
             .append_piece_block_inner(token, piece_index, start, end, data)
-            .await?;
+            .await;
+        if appended
+            .as_ref()
+            .is_err_and(|error| error.is::<std::io::Error>())
+        {
+            // A cached handle can fail before its next scheduled proof. A
+            // local probe distinguishes loss of this allocation from a write
+            // error on a still-present volume. Preserve the actual I/O error.
+            let _ = self.partial_allocation_available(token).await;
+        }
+        let (outcome, mut manifest) = appended?;
         if manifest.final_rehash_pending {
             self.finalize_pending_transfer(token).await?;
             manifest = self.manifest(token).await?;

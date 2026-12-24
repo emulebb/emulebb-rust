@@ -48,6 +48,138 @@ async fn prepared() -> (EmulebbCore, DownloadAttemptGuard, JobToken) {
     (core, guard, token)
 }
 
+#[tokio::test(start_paused = true)]
+async fn missing_allocation_waits_for_original_storage_without_overriding_stop() {
+    for stop in [false, true] {
+        let (core, guard, token) = prepared().await;
+        let hash = guard.hash();
+        let (_ticks, mut clock) = watch::channel(());
+        let shutdown = CancellationToken::new();
+        let mut next = core
+            .retire_download_selection(&guard, &mut clock, &shutdown)
+            .await
+            .unwrap();
+        drop(guard);
+        let allocation = core
+            .ed2k_transfers
+            .download_job(token.job_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .storage
+            .clone()
+            .unwrap();
+        assert!(allocation.identity.is_some());
+        let parked = allocation.path.with_extension("detached");
+        std::fs::rename(&allocation.path, &parked).unwrap();
+        for foreign in [false, true] {
+            if foreign {
+                // A replacement path, even with copied authority markers,
+                // must not receive writes or acquire the old job.
+                std::fs::create_dir(&allocation.path).unwrap();
+                for entry in std::fs::read_dir(&parked).unwrap() {
+                    let entry = entry.unwrap();
+                    if entry.file_type().unwrap().is_file() {
+                        std::fs::copy(entry.path(), allocation.path.join(entry.file_name()))
+                            .unwrap();
+                    }
+                }
+            }
+            let guard = core.download_attempts.try_prepare(next, hash).unwrap();
+            assert_eq!(guard.was_waiting_for_storage(), foreign);
+            if foreign {
+                // Ordinary partial transfers check readiness before dialing.
+                // An unrelated mount with ample space must not clear the wait.
+                assert_eq!(
+                    core.check_download_storage_space(&guard, &shutdown)
+                        .await
+                        .unwrap(),
+                    DownloadStorageCapacity::Waiting
+                );
+                assert!(guard.was_waiting_for_storage());
+            }
+            core.run_selected_download(
+                guard,
+                DownloadPreparation::Finalization,
+                clock.clone(),
+                shutdown.clone(),
+            )
+            .await;
+            let job = core
+                .ed2k_transfers
+                .download_job(token.job_id)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(job.intent, DownloadIntent::Started);
+            assert!(
+                job.storage_failure.is_none(),
+                "a missing owned volume should remain retryable"
+            );
+            assert_eq!(job.storage.as_ref(), Some(&allocation));
+            if foreign {
+                assert_eq!(
+                    job.token, next,
+                    "a retry on foreign storage should perform no begin or end write"
+                );
+            } else {
+                assert!(job.token.generation > next.generation);
+            }
+            next = job.token;
+            drop(job);
+            assert!(
+                core.download_attempts
+                    .resource_waiting_jobs()
+                    .contains(&next)
+            );
+            assert!(matches!(
+                core.download_attempts.try_prepare(next, hash),
+                Err(AdmissionDenied::Busy)
+            ));
+            assert!(core.download_attempts.snapshot().is_empty());
+            tokio::time::advance(Duration::from_secs(5)).await;
+        }
+        if stop {
+            assert_eq!(
+                core.stop_download(token.job_id).await.unwrap(),
+                crate::DownloadChange::Changed
+            );
+        }
+        std::fs::rename(
+            &allocation.path,
+            allocation.path.with_extension("replacement"),
+        )
+        .unwrap();
+        std::fs::rename(&parked, &allocation.path).unwrap();
+        let selected = core.select_download_execution(token.job_id).await.unwrap();
+        if stop {
+            assert!(selected.is_none());
+        } else {
+            let (guard, _) = selected.unwrap();
+            assert_ne!(guard.token(), next);
+            core.retire_download_selection(&guard, &mut clock, &shutdown)
+                .await
+                .unwrap();
+        }
+        let job = core
+            .ed2k_transfers
+            .download_job(token.job_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(job.storage.as_ref(), Some(&allocation));
+        assert_eq!(
+            job.intent,
+            if stop {
+                DownloadIntent::Stopped
+            } else {
+                DownloadIntent::Started
+            }
+        );
+        assert!(job.storage_failure.is_none());
+    }
+}
+
 #[tokio::test]
 async fn unsuccessful_hydration_retires_begun_execution_and_only_faults_storage_errors() {
     use emulebb_ed2k::ed2k_transfer::LocalMutationError;

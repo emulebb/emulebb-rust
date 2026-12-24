@@ -13,7 +13,7 @@ use tokio_util::sync::CancellationToken;
 const MIB: u64 = 1024 * 1024;
 const MIN_AUTOMATIC_FLOOR: u64 = 64 * MIB;
 const MAX_AUTOMATIC_FLOOR: u64 = 1024 * MIB;
-const STORAGE_ADMISSION_DEADLINE: Duration = Duration::from_secs(8);
+pub(crate) const STORAGE_ADMISSION_DEADLINE: Duration = Duration::from_secs(8);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct DownloadStoragePaths {
@@ -254,6 +254,17 @@ impl EmulebbCore {
         &self,
         guard: &DownloadAttemptGuard,
     ) -> Result<DownloadStorageCapacity> {
+        // Revalidate the candidate before taking the shared reservation gate.
+        // A replacement volume may have plenty of free space. It must not
+        // clear the wait or trigger source acquisition for the original job.
+        if guard.was_waiting_for_storage()
+            && !self
+                .ed2k_transfers
+                .download_storage_ready_for_retry(guard.token())
+                .await?
+        {
+            return Ok(DownloadStorageCapacity::Waiting);
+        }
         let _admission = self.download_attempts.storage_admission.lock().await;
         if guard.cancellation().is_cancelled() {
             return Ok(DownloadStorageCapacity::Ineligible);

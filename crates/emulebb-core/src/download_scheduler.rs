@@ -574,6 +574,32 @@ impl EmulebbCore {
         Ok(())
     }
 
+    // Reprobe just this job before beginning another execution. A prolonged
+    // outage should not rewrite its generation at every storage retry.
+    async fn finalization_waiting_on_storage(
+        &self,
+        guard: &DownloadAttemptGuard,
+        shutdown: &CancellationToken,
+    ) -> bool {
+        if !guard.was_waiting_for_storage() {
+            return false;
+        }
+        let cancel = guard.cancellation();
+        tokio::select! {
+            biased;
+            () = shutdown.cancelled() => true,
+            () = cancel.cancelled() => true,
+            ready = tokio::time::timeout(crate::disk_guard::STORAGE_ADMISSION_DEADLINE, self.ed2k_transfers.download_storage_ready_for_retry(guard.token())) => match ready {
+                Err(_) => true,
+                Ok(Ok(ready)) => !ready,
+                Ok(Err(error)) => {
+                    tracing::debug!(job_id = %guard.token().job_id, %error, "storage retry preflight deferred");
+                    true
+                }
+            }
+        }
+    }
+
     pub(crate) async fn run_selected_download(
         &self,
         mut guard: DownloadAttemptGuard,
@@ -581,6 +607,18 @@ impl EmulebbCore {
         mut clock: watch::Receiver<()>,
         shutdown: CancellationToken,
     ) {
+        // Finalization skips the capacity probe used by payload admissions.
+        if matches!(&source, DownloadPreparation::Finalization)
+            && self
+                .finalization_waiting_on_storage(&guard, &shutdown)
+                .await
+        {
+            self.discard_download_preparation(&guard, source).await;
+            if !shutdown.is_cancelled() {
+                self.finish_download_for_storage(guard, None).await;
+            }
+            return;
+        }
         let uses_payload = matches!(
             &source,
             DownloadPreparation::Direct(_) | DownloadPreparation::Callback(_)
@@ -632,6 +670,18 @@ impl EmulebbCore {
             if let Some(ready) = callback.take() {
                 ready.cancel_and_settle().await;
             }
+        }
+        if result
+            .as_ref()
+            .is_err_and(|error| error.is::<emulebb_ed2k::ed2k_transfer::OwnedStorageUnavailable>())
+        {
+            if let Some(next) = self
+                .retire_download_selection(&guard, &mut clock, &shutdown)
+                .await
+            {
+                self.finish_download_for_storage(guard, Some(next)).await;
+            }
+            return;
         }
         let Some(transfer) = self
             .finish_download_hydration(&guard, result, &mut clock, &shutdown)
@@ -784,6 +834,9 @@ impl EmulebbCore {
         if let Some(ready) = prepared.take() {
             self.discard_prepared_source(ready).await;
         }
+        storage_deferred |= self
+            .ed2k_transfers
+            .download_storage_unavailable(guard.token());
         let retired_to = self
             .retire_download_selection(&guard, &mut clock, &shutdown)
             .await;

@@ -4341,6 +4341,7 @@ async fn publish_kad_due_shared_files(
     let mut notes_due_count = 0usize;
     let mut keyword_attempted = 0usize;
     let mut source_attempted = 0usize;
+    let mut skipped_partial = None;
     let mut notes_attempted = 0usize;
     let mut keyword_skipped_by_budget = 0usize;
     let mut source_skipped_by_budget = 0usize;
@@ -4432,11 +4433,24 @@ async fn publish_kad_due_shared_files(
         // starving source visibility after a large-library restart.
         if source_due {
             if source_attempted >= KAD_SOURCE_PUBLISH_BUDGET
+                || (!source_candidate.completed
+                    && (skipped_partial.is_some() || !schedule.partial_probe_due(file_hash.0, now)))
                 || available_publish_starts == 0
                 || publish_tasks.len() >= in_flight_budget
                 || !active_counts.can_start(KadSharedPublishKind::Source)
             {
                 source_skipped_by_budget += 1;
+            } else if !source_candidate.completed
+                && !runtime
+                    .transfer_runtime
+                    .partial_source_storage_available(&entry.file_hash)
+                    .await?
+            {
+                // One physical check per available SOURCE start. A detached
+                // part file must not consume its five-hour publish deadline
+                // or force a probe of every other part file on this tick.
+                schedule.defer_unavailable_partial(file_hash.0, now);
+                skipped_partial = Some(inspected);
             } else {
                 source_attempted += 1;
                 attempted_this_file = true;
@@ -4693,7 +4707,9 @@ async fn publish_kad_due_shared_files(
             attempted_files += 1;
         }
     }
-    schedule.advance_cursor(start, inspected, item_count);
+    // Resume past an unavailable part file even if the entire scan fits
+    // this window. Otherwise a small catalog can retry the same file forever.
+    schedule.advance_cursor(start, skipped_partial.unwrap_or(inspected), item_count);
     let budget_exhausted = (inspected >= KAD_SHARED_FILE_PUBLISH_SCAN_BUDGET
         && inspected < item_count)
         || publish_tasks.len() >= in_flight_budget

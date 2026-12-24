@@ -100,6 +100,23 @@ impl std::fmt::Debug for DownloadProgressObserver {
     }
 }
 
+/// A previously established job allocation is unavailable. Fresh allocation
+/// and checkpoint failures retain their separate durable failure semantics.
+#[derive(Debug)]
+pub struct OwnedStorageUnavailable(anyhow::Error);
+
+impl std::fmt::Display for OwnedStorageUnavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(&self.0, f)
+    }
+}
+
+impl std::error::Error for OwnedStorageUnavailable {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.0.source()
+    }
+}
+
 pub use local_mutation::StorageSpaceReservation;
 pub use local_mutation::capacity::{TransferPersistenceLimits, UploadReadPermit};
 pub use local_mutation::{

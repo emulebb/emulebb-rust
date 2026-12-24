@@ -501,7 +501,8 @@ impl transfer::Ed2kTransferRuntime {
         let _lifecycle = self.lock_lifecycle(token.job_id).await;
         let mut priority = None;
         loop {
-            self.checkpoint_download_progress(token).await?;
+            self.checkpoint_download_progress(token, transfer::store::CheckpointTarget::Retirement)
+                .await?;
             let revision = self.local_mutations.capacity_revision();
             let guard = self.lock_manifest(token).await;
             let submitted = self

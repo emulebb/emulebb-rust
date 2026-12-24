@@ -12,7 +12,7 @@ use super::{
     ED2K_EMBLOCK_SIZE, Ed2kResumeManifest, Ed2kTransferJob, Ed2kTransferRuntime, PAYLOAD_FILE_NAME,
 };
 
-const ED2K_RESUME_CHECKPOINT_INTERVAL: Duration = Duration::from_secs(2);
+pub(super) const ED2K_RESUME_CHECKPOINT_INTERVAL: Duration = Duration::from_secs(2);
 // Batch the durable mid-piece progress checkpoint: persist once per this many
 // received bytes (or on the interval above), instead of committing SQLite (a
 // WAL fsync under `synchronous = FULL`) for every 180 K block. The crash-loss
@@ -43,6 +43,12 @@ impl ServingView {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum CheckpointTarget {
+    Retirement,
+    FinalDrain,
+}
+
 impl Ed2kTransferRuntime {
     /// Flush and persist every cache-only download progress update.
     ///
@@ -60,7 +66,10 @@ impl Ed2kTransferRuntime {
         let mut checkpointed = 0;
 
         for token in dirty_tokens {
-            checkpointed += usize::from(self.checkpoint_download_progress(token).await?);
+            checkpointed += usize::from(
+                self.checkpoint_download_progress(token, CheckpointTarget::FinalDrain)
+                    .await?,
+            );
         }
 
         Ok(checkpointed)
@@ -68,7 +77,11 @@ impl Ed2kTransferRuntime {
 
     /// Checkpoint one quiesced selection without scanning or flushing another
     /// active job. Both shutdown and ordinary slot retirement use this path.
-    pub(super) async fn checkpoint_download_progress(&self, token: JobToken) -> Result<bool> {
+    pub(super) async fn checkpoint_download_progress(
+        &self,
+        token: JobToken,
+        target: CheckpointTarget,
+    ) -> Result<bool> {
         let manifest_guard = self.lock_manifest(token).await;
         let Some(current_piece) = self
             .manifest_checkpoint_state
@@ -89,11 +102,21 @@ impl Ed2kTransferRuntime {
             .with_context(|| {
                 format!("dirty ED2K download {token:?} is missing its cached manifest")
             })?;
-        // WHY: cached payload writes precede their row checkpoint, so restart
-        // cannot observe progress beyond cleanly written payload bytes.
-        let mut file = self.take_payload_handle(token).await?;
-        file.flush().await?;
-        self.store_payload_handle(token, file);
+        // As on explicit stop, a dirty entry is published only after its
+        // payload write has flushed. When retiring a disconnected writer we
+        // can persist those exact deltas without reopening a missing volume.
+        // A failed flush or metadata commit is still an error. The final
+        // shutdown sweep reports every unavailable writer to its caller.
+        match self.take_payload_handle(token).await {
+            Ok(mut file) => {
+                file.flush().await?;
+                self.store_payload_handle(token, file);
+            }
+            Err(error)
+                if matches!(target, CheckpointTarget::Retirement)
+                    && error.is::<super::OwnedStorageUnavailable>() => {}
+            Err(error) => return Err(error),
+        }
         self.store_manifest_piece_progress_unlocked(&manifest, current_piece, manifest_guard)
             .await
             .with_context(|| {
@@ -760,6 +783,8 @@ impl Ed2kTransferRuntime {
 pub(super) struct JobStorageSession {
     pub(super) token: JobToken,
     pub(super) storage: emulebb_metadata::DownloadJobStorage,
+    pub(super) storage_unavailable: bool,
+    pub(super) payload_checked_at: Option<tokio::time::Instant>,
     pub(super) scheduling_yield: tokio_util::sync::CancellationToken,
     pub(super) new_useful_parts: Arc<tokio::sync::Notify>,
     pub(super) aich_recovery: Arc<super::aich_demand::AichRecoveryWork>,
