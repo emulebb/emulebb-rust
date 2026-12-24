@@ -1743,14 +1743,20 @@ async fn run_kad_udp_key_public_ip_sync(
     recheck: Option<tokio::sync::watch::Sender<u64>>,
     shutdown: Arc<AtomicBool>,
 ) {
-    let mut observed = dht.public_ip_for_udp_keys();
-    let mut had_address = observed.is_some();
+    let mut observed = reachability.public_ip_cursor();
+    observed.address = dht.public_ip_for_udp_keys();
+    let mut had_address = observed.address.is_some();
     while !shutdown.load(Ordering::Acquire) {
-        let current = reachability.wait_for_public_ip_change(observed).await;
+        reachability.wait_for_public_ip_update(observed).await;
         let mut state = firewall.lock().await;
         if shutdown.load(Ordering::Acquire) {
             return;
         }
+        // A route can change again while this task waits for the firewall.
+        // Only install the most recent binding. Retain its revision across
+        // the asynchronous key update so a fast loss and return is seen.
+        let latest = reachability.public_ip_cursor();
+        let current = latest.address;
         // Invalidate helper reservations and verdicts under the same lock
         // used by incoming replies. A WAN change does not replace the sockets.
         let needs_recheck = had_address
@@ -1761,7 +1767,7 @@ async fn run_kad_udp_key_public_ip_sync(
         *state = KadFirewallState::default();
         dht.set_public_ip_for_udp_keys(current).await;
         drop(state);
-        observed = current;
+        observed = latest;
         had_address |= current.is_some();
         if needs_recheck
             && dht.is_running()

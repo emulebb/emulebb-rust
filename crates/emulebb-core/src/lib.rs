@@ -6469,7 +6469,11 @@ async fn handle_kad_local_store_packet(
                     if let Some(verified_udp_port) = summary.verified_udp_port {
                         runtime
                             .reachability_writer
-                            .set_peer_confirmed_udp_port_for_ip(verified_udp_port, binding.0);
+                            .set_peer_confirmed_udp_port_for_ip_at(
+                                verified_udp_port,
+                                binding.0,
+                                summary.completed_at,
+                            );
                     } else {
                         runtime.reachability_writer.clear_peer_confirmed_udp_port();
                     }

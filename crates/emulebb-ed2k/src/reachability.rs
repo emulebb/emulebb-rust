@@ -71,6 +71,41 @@ impl NatPortGrant {
     }
 }
 
+/// A single successful UDP round can be applied by the packet handler and
+/// by the round driver. Keep its original deadline through both paths.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct PeerUdpConfirmation {
+    port: u16,
+    completed_at: time::OffsetDateTime,
+    expires_at: Instant,
+}
+
+impl PeerUdpConfirmation {
+    fn from_round(port: u16, completed_at: time::OffsetDateTime, now: Instant) -> Option<Self> {
+        let ttl = time::SignedDuration::seconds(crate::kad_firewall::UDP_VERIFICATION_MAX_AGE_SECS);
+        let elapsed = time::OffsetDateTime::now_utc() - completed_at;
+        if port == 0 || elapsed < time::SignedDuration::ZERO || elapsed >= ttl {
+            return None;
+        }
+        let remaining = Duration::try_from(ttl - elapsed).ok()?;
+        Some(Self {
+            port,
+            completed_at,
+            expires_at: now + remaining,
+        })
+    }
+
+    fn is_current_at(self, now: Instant) -> bool {
+        // Monotonic time bounds clock adjustments. Wall time also advances
+        // during suspend on platforms whose monotonic clock pauses.
+        now < self.expires_at
+            && crate::kad_firewall::udp_proof_is_current(
+                self.completed_at,
+                time::OffsetDateTime::now_utc(),
+            )
+    }
+}
+
 /// Immutable point-in-time view of all external reachability evidence.
 ///
 /// Copy this once when one protocol message depends on more than one field. The
@@ -83,7 +118,7 @@ pub struct ReachabilitySnapshot {
     nat_mapped_udp_port: Option<NatPortGrant>,
     /// Kept separately so expiring stale peer verification reveals, rather than
     /// destroys, a concurrently refreshed NAT mapping.
-    peer_confirmed_udp_port: Option<u16>,
+    peer_confirmed_udp_port: Option<PeerUdpConfirmation>,
 }
 
 /// Effective external ports derived from one [`ReachabilitySnapshot`].
@@ -120,6 +155,14 @@ impl ReachabilitySnapshot {
         self.public_ip().map_or([0, 0, 0, 0], |ip| ip.octets())
     }
 
+    fn address_expiry(&self) -> Option<Instant> {
+        if self.server_public_ip.is_some() {
+            return None;
+        }
+        self.fallback_public_ip
+            .map(|observation| observation.expires_at)
+    }
+
     /// Whether a current server or STUN observation provides a public IP.
     pub fn is_known(self) -> bool {
         self.public_ip().is_some()
@@ -141,7 +184,7 @@ impl ReachabilitySnapshot {
     /// the given internal socket port (`CT_EMULE_UDPPORTS` / `ET_UDPPORT`).
     pub fn advertised_udp_port(self, internal_port: u16) -> u16 {
         self.peer_confirmed_udp_port
-            .unwrap_or_else(|| self.gateway_udp_port(internal_port))
+            .map_or_else(|| self.gateway_udp_port(internal_port), |proof| proof.port)
     }
 
     /// Use the current gateway grant, falling back to the bound UDP port.
@@ -184,10 +227,19 @@ pub trait PublicIpObserver: Send + Sync {
     fn observed(&self, ip: Ipv4Addr);
 }
 
+/// Last effective public address and its incarnation. The revision also
+/// captures a loss followed by restoration of the same address.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PublicIpCursor {
+    pub address: Option<Ipv4Addr>,
+    revision: u64,
+}
+
 #[derive(Default, Debug)]
 struct ReachabilityState {
     observer: Option<std::sync::Weak<dyn PublicIpObserver>>,
     address_changed: Arc<tokio::sync::Notify>,
+    address_revision: u64,
     snapshot: ReachabilitySnapshot,
     active_runtime_generation: Option<u64>,
     active_server_generation: Option<u64>,
@@ -198,12 +250,17 @@ struct ReachabilityState {
 impl ReachabilityState {
     // Gateway leases belong to the local route. Peer proof belongs to a
     // particular public endpoint and cannot survive its replacement.
-    fn address_updated(&mut self, previous: Option<Ipv4Addr>) {
-        if previous != self.snapshot.public_ip() {
+    fn address_updated(&mut self, previous: ReachabilitySnapshot) {
+        let changed = previous.public_ip() != self.snapshot.public_ip();
+        if changed {
+            self.address_revision = self.address_revision.wrapping_add(1);
             self.snapshot.peer_confirmed_udp_port = None;
         }
-        // A refresh of the same address also moves the fallback expiry.
-        self.address_changed.notify_waiters();
+        // A server-to-STUN handover can arm an expiry for the same IP.
+        // Shadowed STUN updates do not change an active server's lifetime.
+        if changed || previous.address_expiry() != self.snapshot.address_expiry() {
+            self.address_changed.notify_waiters();
+        }
     }
 
     fn expire_fallback(&mut self, now: Instant) {
@@ -212,7 +269,7 @@ impl ReachabilityState {
             .fallback_public_ip
             .is_some_and(|ip| now >= ip.expires_at)
         {
-            let previous = self.snapshot.public_ip();
+            let previous = self.snapshot;
             self.snapshot.fallback_public_ip = None;
             self.address_updated(previous);
         }
@@ -271,6 +328,9 @@ impl ExternalReachability {
                 snapshot.peer_confirmed_udp_port = None;
             }
         }
+        snapshot.peer_confirmed_udp_port = snapshot
+            .peer_confirmed_udp_port
+            .filter(|proof| proof.is_current_at(now));
         snapshot.nat_mapped_tcp_port = snapshot
             .nat_mapped_tcp_port
             .filter(|grant| grant.is_current_at(now));
@@ -285,22 +345,49 @@ impl ExternalReachability {
         self.snapshot().public_ip()
     }
 
-    /// Wait without polling for the effective public address to change.
-    /// A quiet STUN expiry is also a transition, even with no network traffic.
+    fn address_observation(&self) -> (PublicIpCursor, Option<Instant>) {
+        let state = self.inner.read();
+        let deadline = state.snapshot.address_expiry();
+        let expired = deadline.is_some_and(|at| Instant::now() >= at);
+        let address = if expired {
+            None
+        } else {
+            state.snapshot.public_ip()
+        };
+        (
+            PublicIpCursor {
+                address,
+                revision: state.address_revision,
+            },
+            if expired { None } else { deadline },
+        )
+    }
+
+    pub fn public_ip_cursor(&self) -> PublicIpCursor {
+        self.address_observation().0
+    }
+
+    /// Wait without polling for a change or a quiet STUN expiry.
     pub async fn wait_for_public_ip_change(&self, observed: Option<Ipv4Addr>) -> Option<Ipv4Addr> {
+        let mut cursor = self.public_ip_cursor();
+        cursor.address = observed;
+        self.wait_for_public_ip_update(cursor).await.address
+    }
+
+    /// Consumers holding derived state must retain the cursor across awaits
+    /// so coalescing an address round trip still invalidates their old proof.
+    pub async fn wait_for_public_ip_update(&self, observed: PublicIpCursor) -> PublicIpCursor {
         let signal = Arc::clone(&self.inner.read().address_changed);
         loop {
             let notified = signal.notified();
-            let current = self.snapshot();
-            if current.public_ip() != observed {
-                return current.public_ip();
+            let (current, deadline) = self.address_observation();
+            if current != observed {
+                return current;
             }
-            if current.server_public_ip.is_none()
-                && let Some(fallback) = current.fallback_public_ip
-            {
+            if let Some(deadline) = deadline {
                 tokio::select! {
                     () = notified => {},
-                    () = tokio::time::sleep_until(fallback.expires_at) => {},
+                    () = tokio::time::sleep_until(deadline) => {},
                 }
             } else {
                 notified.await;
@@ -360,6 +447,7 @@ impl ReachabilityRuntimeAuthority {
         state.observer = None;
         state.active_runtime_generation = Some(generation);
         state.active_server_generation = None;
+        state.address_revision = state.address_revision.wrapping_add(1);
         state.snapshot = ReachabilitySnapshot::default();
         state.address_changed.notify_waiters();
         ReachabilityRuntimeLease {
@@ -401,6 +489,7 @@ impl ReachabilityRuntimeLease {
         state.observer = None;
         state.active_runtime_generation = None;
         state.active_server_generation = None;
+        state.address_revision = state.address_revision.wrapping_add(1);
         state.snapshot = ReachabilitySnapshot::default();
         state.address_changed.notify_waiters();
         update_outcome(changed)
@@ -458,7 +547,7 @@ impl RuntimeReachabilityWriter {
             return ReachabilityUpdate::RejectedStale;
         }
         state.expire_fallback(now);
-        let previous_ip = state.snapshot.public_ip();
+        let previous_ip = state.snapshot;
         state.snapshot.fallback_public_ip = Some(StunPublicIpObservation {
             address: ip,
             observed_at_unix_secs: observed_at_unix_secs(age),
@@ -489,8 +578,12 @@ impl RuntimeReachabilityWriter {
 
     pub fn set_peer_confirmed_udp_port(&self, port: u16) -> ReachabilityUpdate {
         self.update(|snapshot| {
-            if let Some(port) = nonzero_port(Some(port)) {
-                snapshot.peer_confirmed_udp_port = Some(port);
+            if let Some(proof) = PeerUdpConfirmation::from_round(
+                port,
+                time::OffsetDateTime::now_utc(),
+                Instant::now(),
+            ) {
+                snapshot.peer_confirmed_udp_port = Some(proof);
             }
         })
     }
@@ -501,19 +594,50 @@ impl RuntimeReachabilityWriter {
         port: u16,
         expected_ip: Option<Ipv4Addr>,
     ) -> ReachabilityUpdate {
+        self.set_peer_confirmed_udp_port_for_ip_at(
+            port,
+            expected_ip,
+            time::OffsetDateTime::now_utc(),
+        )
+    }
+
+    /// Store the tester's completion time, including when a result is
+    /// delivered later or refined to prefer a reachable internal port.
+    pub fn set_peer_confirmed_udp_port_for_ip_at(
+        &self,
+        port: u16,
+        expected_ip: Option<Ipv4Addr>,
+        completed_at: time::OffsetDateTime,
+    ) -> ReachabilityUpdate {
         let mut state = self.inner.write();
         if state.active_runtime_generation != Some(self.runtime_generation) {
             return ReachabilityUpdate::RejectedStale;
         }
-        state.expire_fallback(Instant::now());
+        let now = Instant::now();
+        state.expire_fallback(now);
         if state.snapshot.public_ip() != expected_ip {
             return ReachabilityUpdate::RejectedStale;
         }
-        let before = state.snapshot.peer_confirmed_udp_port;
-        if port != 0 {
-            state.snapshot.peer_confirmed_udp_port = Some(port);
+        if port == 0 {
+            return ReachabilityUpdate::Unchanged;
         }
-        update_outcome(before != state.snapshot.peer_confirmed_udp_port)
+        let Some(mut proof) = PeerUdpConfirmation::from_round(port, completed_at, now) else {
+            return ReachabilityUpdate::RejectedStale;
+        };
+        let before = state.snapshot.peer_confirmed_udp_port;
+        if let Some(prior) = before {
+            if prior.completed_at > completed_at {
+                return ReachabilityUpdate::RejectedStale;
+            }
+            if prior.completed_at == completed_at {
+                if !prior.is_current_at(now) {
+                    return ReachabilityUpdate::RejectedStale;
+                }
+                proof.expires_at = prior.expires_at;
+            }
+        }
+        state.snapshot.peer_confirmed_udp_port = Some(proof);
+        update_outcome(before.is_none_or(|prior| prior.port != port || !prior.is_current_at(now)))
     }
 
     pub fn clear_peer_confirmed_udp_port(&self) -> ReachabilityUpdate {
@@ -555,7 +679,7 @@ impl ServerReachabilityLease {
         let changed = state.active_server_generation != Some(server_generation)
             || state.snapshot.server_public_ip.is_some();
         state.expire_fallback(Instant::now());
-        let previous = state.snapshot.public_ip();
+        let previous = state.snapshot;
         state.active_server_generation = Some(server_generation);
         state.snapshot.server_public_ip = None;
         state.address_updated(previous);
@@ -574,7 +698,7 @@ impl ServerReachabilityLease {
             return ReachabilityUpdate::RejectedStale;
         }
         state.expire_fallback(Instant::now());
-        let previous = state.snapshot.public_ip();
+        let previous = state.snapshot;
         let changed = state.snapshot.server_public_ip.take().is_some();
         state.address_updated(previous);
         state.active_server_generation = None;
@@ -617,7 +741,7 @@ impl ServerReachabilityWriter {
         state.expire_fallback(Instant::now());
         let before = state.snapshot;
         apply(&mut state.snapshot);
-        state.address_updated(before.public_ip());
+        state.address_updated(before);
         let outcome = update_outcome(state.snapshot != before);
         let observed = state.snapshot.server_public_ip;
         let observer = state.observer.clone();
@@ -647,10 +771,6 @@ fn update_outcome(changed: bool) -> ReachabilityUpdate {
     }
 }
 
-fn nonzero_port(port: Option<u16>) -> Option<u16> {
-    port.filter(|port| *port != 0)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -676,6 +796,80 @@ mod tests {
         assert_eq!(lease.activate(), ReachabilityUpdate::Changed);
         let writer = lease.writer();
         (lease, writer)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn coalesced_address_round_trip_still_invalidates_the_previous_route() {
+        let (authority, reader) = reachability_fixture();
+        let (_runtime, writer) = runtime_writer(&authority);
+        let (_lease, server) = active_server_writer(&writer);
+        let ip = Ipv4Addr::new(203, 0, 113, 1);
+        server.set_server_public_ip(ip);
+        let seen = reader.public_ip_cursor();
+        writer.set_peer_confirmed_udp_port(53000);
+        server.set_server_public_ip(Ipv4Addr::new(203, 0, 113, 2));
+        server.set_server_public_ip(ip);
+        let next = tokio::time::timeout(
+            Duration::from_secs(1),
+            reader.wait_for_public_ip_update(seen),
+        )
+        .await
+        .unwrap();
+        assert_ne!(next, seen);
+        assert_eq!(next.address, seen.address);
+        assert!(!reader.udp_port_is_peer_confirmed());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn idle_address_watcher_only_wakes_for_the_effective_ip_or_its_expiry() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::task::{Context, Poll, Wake, Waker};
+
+        #[derive(Default)]
+        struct Counter(AtomicUsize);
+        impl Wake for Counter {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        let (authority, reader) = reachability_fixture();
+        let (mut runtime, writer) = runtime_writer(&authority);
+        let (mut session, server) = active_server_writer(&writer);
+        let ip = Ipv4Addr::new(203, 0, 113, 2);
+        server.set_server_public_ip(ip);
+        assert_eq!(reader.wait_for_public_ip_change(None).await, Some(ip));
+        let counter = Arc::new(Counter::default());
+        let waker = Waker::from(Arc::clone(&counter));
+        let mut watcher = std::pin::pin!(reader.wait_for_public_ip_change(Some(ip)));
+        let mut poll = || watcher.as_mut().poll(&mut Context::from_waker(&waker));
+        assert_eq!(poll(), Poll::Pending);
+        // The former 250 ms loop woke 240 times a minute. Neither an idle
+        // minute nor redundant server or shadowed STUN evidence needs a poll.
+        tokio::time::advance(Duration::from_secs(60)).await;
+        for _ in 0..10 {
+            server.set_server_public_ip(ip);
+            writer.set_fallback_public_ip(ip);
+        }
+        assert_eq!(counter.0.load(Ordering::Relaxed), 0);
+        session.retire();
+        assert_eq!(counter.0.load(Ordering::Relaxed), 1);
+        assert_eq!(poll(), Poll::Pending);
+        tokio::time::advance(STUN_PUBLIC_IP_TTL).await;
+        assert_eq!(poll(), Poll::Ready(None));
+
+        let stopped = tokio::spawn({
+            let reader = reader.clone();
+            async move { reader.wait_for_public_ip_change(None).await }
+        });
+        tokio::task::yield_now().await;
+        stopped.abort();
+        assert!(stopped.await.unwrap_err().is_cancelled());
+        runtime.retire();
+        assert_eq!(
+            writer.set_fallback_public_ip(ip),
+            ReachabilityUpdate::RejectedStale
+        );
     }
 
     #[tokio::test(start_paused = true)]
@@ -914,6 +1108,58 @@ mod tests {
         assert!(reachability.udp_port_is_peer_confirmed());
         writer.clear_peer_confirmed_udp_port();
         assert_eq!(reachability.advertised_udp_port(4672), 4672);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn quiet_peer_proof_expires_without_another_round_and_exposes_the_latest_gateway_port() {
+        let (authority, reader) = reachability_fixture();
+        let (_runtime, writer) = runtime_writer(&authority);
+        let (_server_lease, server) = active_server_writer(&writer);
+        let ip = Ipv4Addr::new(203, 0, 113, 1);
+        server.set_server_public_ip(ip);
+        writer.set_nat_mapped_ports(None, NatPortGrant::new(45000, None));
+        let completed = time::OffsetDateTime::now_utc() - time::SignedDuration::seconds(1);
+        let repeat = |port| writer.set_peer_confirmed_udp_port_for_ip_at(port, Some(ip), completed);
+        assert_eq!(repeat(51000), ReachabilityUpdate::Changed);
+        let before = reader.snapshot();
+        tokio::time::advance(Duration::from_secs(60 * 60)).await;
+        writer.set_nat_mapped_ports(None, NatPortGrant::new(46000, None));
+        assert_eq!(repeat(51000), ReachabilityUpdate::Unchanged);
+        // A second reply can prefer the internal port without renewing its age.
+        assert_eq!(repeat(4672), ReachabilityUpdate::Changed);
+        assert_eq!(reader.advertised_udp_port(4672), 4672);
+        tokio::time::advance(Duration::from_secs(66 * 60)).await;
+        assert_eq!(reader.get(), Some(ip));
+        assert!(!reader.udp_port_is_peer_confirmed());
+        assert_eq!(reader.advertised_udp_port(4672), 46000);
+        assert_eq!(before.advertised_udp_port(4672), 51000);
+        assert_eq!(repeat(51000), ReachabilityUpdate::RejectedStale);
+        writer.set_peer_confirmed_udp_port_for_ip(52000, Some(ip));
+        assert_eq!(reader.advertised_udp_port(4672), 52000);
+        assert_eq!(repeat(51000), ReachabilityUpdate::RejectedStale);
+        assert_eq!(reader.advertised_udp_port(4672), 52000);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn delayed_udp_proof_only_gets_its_remaining_lifetime() {
+        let (authority, reader) = reachability_fixture();
+        let (_runtime, writer) = runtime_writer(&authority);
+        let now = time::OffsetDateTime::now_utc();
+        for age in [-60, 126 * 60] {
+            let completed = now - time::SignedDuration::seconds(age);
+            assert_eq!(
+                writer.set_peer_confirmed_udp_port_for_ip_at(50000, None, completed),
+                ReachabilityUpdate::RejectedStale
+            );
+        }
+        let completed = now - time::SignedDuration::minutes(125);
+        writer.set_peer_confirmed_udp_port_for_ip_at(51000, None, completed);
+        assert!(reader.udp_port_is_peer_confirmed());
+        tokio::time::advance(Duration::from_secs(60)).await;
+        assert_eq!(reader.advertised_udp_port(4672), 4672);
+        writer.set_peer_confirmed_udp_port_for_ip_at(52000, None, now);
+        tokio::time::advance(Duration::from_secs(125 * 60)).await;
+        assert_eq!(reader.advertised_udp_port(4672), 52000);
     }
 
     #[test]

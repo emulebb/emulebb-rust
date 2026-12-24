@@ -458,9 +458,11 @@ fn apply_kad_udp_firewall_check_result(
     match summary {
         Some(summary) if summary.open => {
             if let Some(verified_udp_port) = summary.verified_udp_port {
-                if reachability_writer
-                    .set_peer_confirmed_udp_port_for_ip(verified_udp_port, expected_ip)
-                    == ReachabilityUpdate::RejectedStale
+                if reachability_writer.set_peer_confirmed_udp_port_for_ip_at(
+                    verified_udp_port,
+                    expected_ip,
+                    summary.completed_at,
+                ) == ReachabilityUpdate::RejectedStale
                 {
                     return;
                 }

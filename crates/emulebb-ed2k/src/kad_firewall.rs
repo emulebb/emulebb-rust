@@ -83,7 +83,11 @@ const UDP_FIREWALL_CHECK_CLIENTS_TO_ASK: usize = 2;
 const UDP_VERIFICATION_INCONCLUSIVE_ROUND_LIMIT: u8 = 2;
 /// Maximum lifetime of a UDP verdict: aMule's two-hour recheck horizon plus its
 /// six-minute in-flight round deadline.
-const UDP_VERIFICATION_MAX_AGE_SECS: i64 = 2 * 60 * 60 + 6 * 60;
+pub(crate) const UDP_VERIFICATION_MAX_AGE_SECS: i64 = 2 * 60 * 60 + 6 * 60;
+
+pub(crate) fn udp_proof_is_current(verified_at: OffsetDateTime, now: OffsetDateTime) -> bool {
+    now >= verified_at && (now - verified_at).whole_seconds() < UDP_VERIFICATION_MAX_AGE_SECS
+}
 const EXTERNAL_PORT_DISCOVERY_REPORTERS: usize = 3;
 const INTERNAL_PORT_PREFERENCE_SECS: i64 = 10;
 
@@ -725,9 +729,9 @@ impl KadFirewallState {
     fn udp_verification_is_fresh(&self, now: OffsetDateTime) -> bool {
         self.udp_verified
             && self.udp_inconclusive_rounds < UDP_VERIFICATION_INCONCLUSIVE_ROUND_LIMIT
-            && self.udp_verified_at.is_some_and(|verified_at| {
-                (now - verified_at).whole_seconds() < UDP_VERIFICATION_MAX_AGE_SECS
-            })
+            && self
+                .udp_verified_at
+                .is_some_and(|verified_at| udp_proof_is_current(verified_at, now))
     }
 
     /// A fresh open (`true`) or closed (`false`) verdict for this exact binding.
@@ -738,12 +742,8 @@ impl KadFirewallState {
         binding: (Option<Ipv4Addr>, u64),
         now: OffsetDateTime,
     ) -> Option<bool> {
-        (self.udp_verified_binding == Some(binding)
-            && self
-                .udp_verified_at
-                .is_some_and(|verified_at| now >= verified_at)
-            && self.udp_verification_is_fresh(now))
-        .then_some(self.udp_open)
+        (self.udp_verified_binding == Some(binding) && self.udp_verification_is_fresh(now))
+            .then_some(self.udp_open)
     }
 
     /// Proof survives an ordinary recheck only while its address and socket
