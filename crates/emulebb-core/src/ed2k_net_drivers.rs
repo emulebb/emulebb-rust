@@ -225,11 +225,8 @@ pub(crate) async fn run_ed2k_nat_relogin(
     }
 }
 
-/// Re-engage consumer: drains [`ReaskEvent`]s the reask loop raises and reconnects
-/// the named transfer over TCP *now*, reusing the normal download attempt (whose
-/// job-attempt guard debounces duplicates). The loop only raises
-/// `SourceReady` when a source's queue rank is imminent, so this claims the slot
-/// instead of waiting for the periodic download cycle.
+/// Return released waiters to the normal job-attempt scheduler. Its job
+/// guard debounces multiple peers becoming eligible in one tick.
 pub(crate) async fn run_ed2k_reask_reengage(
     core: EmulebbCore,
     mut events: ReaskEventReceiver,
@@ -284,7 +281,11 @@ async fn handle_reask_event(
             file_hash,
             source_tcp_endpoint,
             source_user_hash,
+            lease_id,
         } => {
+            let Some(lease_id) = lease_id else {
+                return;
+            };
             // A detached source UDP-answered OP_FILENOTFOUND (oracle
             // UDPReaskFNF): dead-list the (source, file) pair for the 45-minute
             // block BEFORE the SourceReleased that follows frees its lease, so
@@ -294,33 +295,45 @@ async fn handle_reask_event(
                 file_hash,
                 source_tcp_endpoint,
                 source_user_hash,
+                Some(lease_id),
             )
             .await;
         }
         ReaskEvent::SourceReleased {
             job_token,
             endpoint,
+            lease_id,
+            retry_tcp,
+            preferred_swap,
         } => {
-            // The reask loop dropped a detached source: free the lease it kept
-            // (active_download_peer_endpoints + the registry) so the next
-            // download cycle — or the SourceReady that follows — can re-acquire
-            // and reconnect this endpoint over TCP. Without this the endpoint
-            // stays leased forever and acquire_direct_download_source_leases
-            // defers it, leaking the lease and killing re-engage. `endpoint` is
-            // the source's TCP endpoint (the loop carries core's lease key,
-            // RUST-PAR-017 DL-11), so it matches these TCP-keyed sets directly.
-            core.release_direct_download_source_leases(job_token, &[endpoint])
-                .await;
-        }
-        ReaskEvent::SourceReady {
-            file_hash,
-            job_token,
-        } => {
+            // Buddy discovery never owned a direct lease. Its imminent-rank
+            // signal can wake the job but must not release a TCP endpoint.
+            if let Some(id) = lease_id
+                && !core
+                    .settle_reask_release(job_token, endpoint, id, retry_tcp)
+                    .await
+            {
+                return;
+            }
+            let Some(file_hash) = retry_tcp else {
+                return;
+            };
             let Ok(Some(transfer)) = core.selected_transfer(job_token).await else {
                 return;
             };
-            if transfer.hash == file_hash.to_string() && transfer.state == "downloading" {
-                core.queue_ed2k_download_attempt(transfer);
+            if transfer.hash == file_hash.to_string()
+                && transfer.state == "downloading"
+                && !core.has_download_route(job_token, endpoint)
+            {
+                if let Some(preferred) = preferred_swap
+                    && let Some(target) = core
+                        .queued_swap_target(job_token, endpoint, file_hash, preferred)
+                        .await
+                {
+                    core.queue_ed2k_download_attempt(target);
+                } else {
+                    core.queue_ed2k_download_attempt(transfer);
+                }
             }
         }
     }

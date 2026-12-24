@@ -250,7 +250,7 @@ pub(in crate::ed2k_tcp) struct DownloadSessionOptions<'a> {
     pub(in crate::ed2k_tcp) file_hash_hex: &'a str,
     pub(in crate::ed2k_tcp) timeout: Duration,
     pub(in crate::ed2k_tcp) send_initial_requests: bool,
-    pub(in crate::ed2k_tcp) source_exchange_allowed: bool,
+    pub(in crate::ed2k_tcp) source_exchange_plan: crate::ed2k_transfer::SourceExchangePlan,
     pub(in crate::ed2k_tcp) initial_hello_complete: bool,
     pub(in crate::ed2k_tcp) initial_secure_ident_started: bool,
     pub(in crate::ed2k_tcp) peer_user_hash: Option<[u8; 16]>,
@@ -277,11 +277,6 @@ pub(in crate::ed2k_tcp) struct PreparedDownloadSession {
     state: DownloadSessionState,
     metadata: std::collections::VecDeque<ReceivedDownloadPacket>,
 }
-impl PreparedDownloadSession {
-    pub(in crate::ed2k_tcp) fn source_exchange_allowed(&self) -> bool {
-        self.state.source_exchange_allowed
-    }
-}
 
 pub(in crate::ed2k_tcp) async fn drive_download_session(
     options: DownloadSessionOptions<'_>,
@@ -299,7 +294,7 @@ pub(in crate::ed2k_tcp) async fn drive_download_session(
         file_hash_hex,
         timeout,
         send_initial_requests,
-        source_exchange_allowed,
+        source_exchange_plan,
         initial_hello_complete,
         initial_secure_ident_started,
         peer_user_hash,
@@ -338,7 +333,7 @@ pub(in crate::ed2k_tcp) async fn drive_download_session(
             DownloadSessionState::new(
                 initial_hello_complete,
                 initial_secure_ident_started,
-                source_exchange_allowed,
+                true,
                 peer_user_hash,
                 peer_connect_options,
                 connection_state.as_deref(),
@@ -346,6 +341,7 @@ pub(in crate::ed2k_tcp) async fn drive_download_session(
             std::collections::VecDeque::new(),
         )
     };
+    session_state.source_exchange_plan = source_exchange_plan;
     if let Some(context) = established_context {
         session_state.peer_secure_ident.server_state =
             Some(std::sync::Arc::clone(&context.server_state));
@@ -1948,10 +1944,7 @@ async fn remember_source_exchange_sources(
         return Ok(());
     }
 
-    transfer_runtime
-        .note_source_exchange_answer(job_token, std::time::Instant::now())
-        .await;
-
+    let mut accepted = false;
     for source in sources {
         let server = (source.server_ip != 0 && source.server_port != 0).then(|| {
             SocketAddr::from((
@@ -1991,6 +1984,12 @@ async fn remember_source_exchange_sources(
                 Some(emulebb_metadata::DownloadDiscoverySource::SourceExchange),
             )
             .await?;
+        accepted = true;
+    }
+    if accepted {
+        transfer_runtime
+            .note_source_exchange_answer(job_token, tokio::time::Instant::now().into_std())
+            .await;
     }
 
     Ok(())

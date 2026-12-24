@@ -68,6 +68,32 @@ pub(super) async fn advance_download_startup(step: DownloadStartupStep<'_>) -> R
         session_state.secure_ident_started = true;
     }
 
+    // Reserve only after HELLO has identified the peer and negotiated SX2.
+    // The same permit covers standalone, bundled, prepared and callback writes.
+    let source_exchange = if send_initial_requests
+        && session_state.hello_complete
+        && session_state.source_exchange_allowed
+        && session_state.remote_supports_source_exchange2
+        && !session_state.source_request_sent
+    {
+        let complete = session_state
+            .peer_part_bitmap
+            .as_deref()
+            .map(|parts| !parts.is_empty() && parts.iter().all(|part| *part));
+        let permit = transfer_runtime.reserve_source_exchange(
+            manifest.token,
+            peer_addr,
+            session_state.peer_user_hash,
+            session_state.source_exchange_plan.total,
+            complete,
+            tokio::time::Instant::now().into_std(),
+        );
+        session_state.source_exchange_allowed = permit.is_some();
+        permit
+    } else {
+        None
+    };
+
     if send_initial_requests
         && session_state.hello_complete
         && !session_state.startup_file_requests_sent
@@ -165,6 +191,7 @@ pub(super) async fn advance_download_startup(step: DownloadStartupStep<'_>) -> R
                     .with_context(|| format!("failed to send OP_SETREQFILEID to {peer_addr}"))?;
             }
         }
+        session_state.last_tcp_file_request = Some(tokio::time::Instant::now().into_std());
         session_state.startup_file_requests_sent = true;
     }
 
@@ -203,6 +230,10 @@ pub(super) async fn advance_download_startup(step: DownloadStartupStep<'_>) -> R
             .await
             .with_context(|| format!("failed to send OP_REQUESTSOURCES2 to {peer_addr}"))?;
         session_state.source_request_sent = true;
+    }
+    if let Some(permit) = source_exchange {
+        debug_assert!(session_state.source_request_sent);
+        permit.sent(tokio::time::Instant::now().into_std());
     }
 
     if send_initial_requests

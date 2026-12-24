@@ -218,15 +218,7 @@ impl Ed2kPreparedPeer {
         drop(self.preparation.take());
         let mut state = self.state.take().expect("prepared state has one owner");
         state.startup_file_requests_sent = true;
-        state.source_exchange_allowed = runtime
-            .should_request_source_exchange(
-                token,
-                peer_addr,
-                Some(self.availability.user_hash),
-                options.current_source_count,
-                std::time::Instant::now(),
-            )
-            .await;
+        state.source_exchange_allowed = true;
         remember_connected_peer_source(
             runtime,
             token,

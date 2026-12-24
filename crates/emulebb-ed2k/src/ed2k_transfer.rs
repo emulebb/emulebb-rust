@@ -213,7 +213,15 @@ pub use reask_reciprocity::{
     DiagnosticClientUdpQueuePressureError, DiagnosticClientUdpQueuePressureErrorKind,
     DiagnosticClientUdpQueuePressureReceipt,
 };
-use source_exchange::SourceExchangeState;
+use source_exchange::{SourceExchangeCounts, SourceExchangeRequest, SourceExchangeState};
+/// Snapshot of the selected file and the next live same-peer A4AF choice.
+/// Checked again at the UDP window and at the actual TCP write.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SourceExchangePlan {
+    pub(crate) total: usize,
+    pub(crate) alternate: Option<(JobToken, emulebb_kad_proto::Ed2kHash, usize)>,
+}
+
 pub(crate) use upload::Ed2kUploadTcpAsk;
 use upload_queue::Ed2kUploadQueueState;
 pub(crate) use upload_queue::is_low_id_client_id;
@@ -1318,22 +1326,77 @@ impl Ed2kTransferRuntime {
         self.download_coordinator.lock().set_config(config);
     }
 
-    pub(crate) async fn should_request_source_exchange(
+    pub(crate) fn reserve_source_exchange(
         &self,
         token: JobToken,
-        peer_addr: SocketAddr,
+        endpoint: SocketAddr,
         user_hash: Option<[u8; 16]>,
-        current_source_count: usize,
+        total: usize,
+        complete: Option<bool>,
         now: Instant,
-    ) -> bool {
-        let Some(_session) = self.active_job_session(token) else {
-            return false;
-        };
-        if !self.can_engage_file_source(current_source_count) {
-            return false;
+    ) -> Option<source_exchange::SourceExchangePermit> {
+        let _session = self.active_job_session(token)?;
+        let mut counts = self.source_exchange_counts(token, endpoint, user_hash, total, now);
+        if !self.can_engage_file_source(counts.total) {
+            return None;
         }
-        self.source_exchange
-            .should_request(token, peer_addr, user_hash, current_source_count, now)
+        if let Some(complete) = complete {
+            counts.complete = complete;
+        }
+        self.source_exchange.reserve(
+            SourceExchangeRequest {
+                token,
+                endpoint,
+                user_hash,
+                counts,
+            },
+            now,
+        )
+    }
+
+    /// Read-only preference in the direct UDP window. Only the eventual TCP
+    /// writer may reserve and charge a request. Buddy routes have no such gate.
+    pub(crate) fn source_exchange_preference(
+        &self,
+        token: JobToken,
+        endpoint: SocketAddr,
+        user_hash: Option<[u8; 16]>,
+        plan: SourceExchangePlan,
+        now: Instant,
+    ) -> Option<JobToken> {
+        let sessions = self.active_job_session(token)?;
+        let counts = self.source_exchange_counts(token, endpoint, user_hash, plan.total, now);
+        let current = SourceExchangeRequest {
+            token,
+            endpoint,
+            user_hash,
+            counts,
+        };
+        if self.can_engage_file_source(counts.total)
+            && self.source_exchange.can_request(current, now, None)
+        {
+            return Some(token);
+        }
+        let (other, _, total) = plan.alternate?;
+        // Both jobs share one storage registry. Check the second generation
+        // under the guard we already hold. Locking it again would deadlock
+        // the single UDP worker precisely when A4AF wins over the current file.
+        if sessions.get(&other.job_id)?.token != other {
+            return None;
+        }
+        let mut alternate = self.source_exchange_counts(other, endpoint, user_hash, total, now);
+        alternate.total = alternate.total.saturating_add(1);
+        alternate.valid = alternate.valid.saturating_add(1);
+        let request = SourceExchangeRequest {
+            token: other,
+            counts: alternate,
+            ..current
+        };
+        (self.can_engage_file_source(alternate.total)
+            && self
+                .source_exchange
+                .can_request(request, now, Some(counts.valid)))
+        .then_some(other)
     }
 
     pub(crate) async fn note_source_exchange_answer(&self, token: JobToken, now: Instant) {

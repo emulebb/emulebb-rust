@@ -165,6 +165,7 @@ fn tick_routes_the_ack_only_after_the_send_is_confirmed() {
             file_hash: file_hash(),
             endpoint: peer_v4(),
             lease_endpoint: peer_lease_v4(),
+            lease_id: None,
             source_user_hash: Some(PEER_HASH),
             ack_part_status: Some(ReaskAckPartStatus::CompleteSource),
             request_part_status: Some(vec![true, false]),
@@ -371,40 +372,20 @@ fn v4_ack_rejects_a_nonzero_part_count_mismatch_without_consuming_pending() {
 }
 
 #[test]
-fn tick_paced_suppresses_sends_when_the_udp_cap_denies_a_file() {
+fn denied_slot_suppresses_new_udp_sends_only() {
     let now = Instant::now();
     let (mut svc, _reachability) = service();
     let (_job_store, _job_token) = register(&mut svc, now);
-    let deny = |_h: &Ed2kHash, _n: usize| false;
-    let out = svc.tick_paced(
-        now,
-        Duration::from_secs(20),
-        |_| TransferReaskInfo {
-            file_size: None,
-            part_status: Some(vec![true, false]),
-            complete_source_count: 1,
-        },
-        &ReaskTickPacing {
-            rotate_offset: 0,
-            admit: Some(&deny),
-        },
-    );
+    let out = svc.tick_paced(now, Duration::from_secs(20), |_| None);
     assert!(out.send.is_empty());
 
-    let allow = |_h: &Ed2kHash, _n: usize| true;
-    let out = svc.tick_paced(
-        now,
-        Duration::from_secs(20),
-        |_| TransferReaskInfo {
+    let out = svc.tick_paced(now, Duration::from_secs(20), |_| {
+        Some(TransferReaskInfo {
             file_size: None,
             part_status: Some(vec![true, false]),
             complete_source_count: 1,
-        },
-        &ReaskTickPacing {
-            rotate_offset: 0,
-            admit: Some(&allow),
-        },
-    );
+        })
+    });
     assert_eq!(out.send.len(), 1);
 }
 
@@ -482,17 +463,16 @@ fn port_change_routes_all_three_reply_variants_to_the_original_source() {
             } if job_token == job && routed_hash == file_hash() && endpoint == peer_v4()
                 && lease_endpoint == peer_lease_v4() && action == expected
         ));
-        let set = &svc.per_file[&file_hash()];
-        assert!(set.pending_reask(peer_v4().0, peer_v4().1).is_none());
-        assert_eq!(
-            set.get(peer_v4().0, peer_v4().1)
-                .map(|source| source.remote_queue_full),
-            match expected {
-                ReaskAction::DropSource => None,
-                ReaskAction::QueueFull => Some(true),
-                _ => Some(false),
-            }
-        );
+        if expected == ReaskAction::DropSource {
+            assert!(!svc.per_file.contains_key(&file_hash()));
+            assert!(!svc.endpoint_index.contains_key(&peer_v4()));
+            assert!(svc.source(peer_v4()).is_none());
+        } else {
+            let set = &svc.per_file[&file_hash()];
+            assert!(set.pending_reask(peer_v4().0, peer_v4().1).is_none());
+            let source = set.get(peer_v4().0, peer_v4().1).unwrap();
+            assert_eq!(source.remote_queue_full, expected == ReaskAction::QueueFull);
+        }
         assert!(
             svc.per_file[&unrelated_hash]
                 .pending_reask(unrelated.0, unrelated.1)
@@ -636,6 +616,7 @@ fn file_not_found_drops_source_and_clears_routing() {
             file_hash: file_hash(),
             endpoint: peer_v4(),
             lease_endpoint: peer_lease_v4(),
+            lease_id: None,
             source_user_hash: Some(PEER_HASH),
             ack_part_status: None,
             request_part_status: None,

@@ -64,21 +64,11 @@ pub(in crate::ed2k_tcp) async fn drive_connected_download_files(
         file_outcomes: Vec::with_capacity(files.len()),
         terminal_error: None,
     };
+    let alternate = files
+        .get(1)
+        .map(|file| (file.job_token, file.file_hash, file.current_source_count));
     for (file_index, file) in files.into_iter().enumerate() {
         let file_hash_hex = file.file_hash.to_string();
-        let source_exchange_allowed = if let Some(prepared) = prepared.as_ref() {
-            prepared.source_exchange_allowed()
-        } else {
-            transfer_runtime
-                .should_request_source_exchange(
-                    file.job_token,
-                    peer_addr,
-                    peer_user_hash,
-                    file.current_source_count,
-                    std::time::Instant::now(),
-                )
-                .await
-        };
         if file_index != 0 {
             dump_ed2k_tcp_download_meta(
                 peer_addr,
@@ -102,7 +92,10 @@ pub(in crate::ed2k_tcp) async fn drive_connected_download_files(
             file_hash_hex: &file_hash_hex,
             timeout,
             send_initial_requests: true,
-            source_exchange_allowed,
+            source_exchange_plan: crate::ed2k_transfer::SourceExchangePlan {
+                total: file.current_source_count,
+                alternate: alternate.filter(|_| file_index == 0),
+            },
             initial_hello_complete: initially_prepared || file_index != 0,
             initial_secure_ident_started: initially_prepared || file_index != 0,
             peer_user_hash,

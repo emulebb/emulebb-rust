@@ -93,6 +93,9 @@ pub(crate) fn register_kad_buddy_source_for_reask(
         udp_version: source_udp_version,
         // Kad buddy sources have no direct TCP file request to timestamp, so the
         // first buddy-relayed UDP reask is due immediately.
+        source_exchange: None,
+        last_tcp_file_request: None,
+        lease_id: None,
         initial_reask_delay: Duration::ZERO,
         user_hash: source.user_hash,
         should_crypt: source.obfuscation_options.is_some(),

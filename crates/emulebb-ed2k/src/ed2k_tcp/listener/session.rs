@@ -794,7 +794,7 @@ pub(in crate::ed2k_tcp) async fn handle_connection(
                             file_hash_hex: &file_hash_hex,
                             timeout: ED2K_CONNECTION_IDLE_TIMEOUT,
                             send_initial_requests: true,
-                            source_exchange_allowed: true,
+                            source_exchange_plan: Default::default(),
                             initial_hello_complete: true,
                             initial_secure_ident_started: peer_secure_ident.challenge_for.is_some(),
                             peer_user_hash: Some(hello_profile.identity.user_hash),

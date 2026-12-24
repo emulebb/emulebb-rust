@@ -1489,6 +1489,12 @@ impl EmulebbCore {
                 // Captured per-call into each peer attempt so a queued + UDP-eligible
                 // source can detach onto the reask loop (None when reask is off).
                 let reask_register = self.ed2k_reask_handle.lock().unwrap().clone();
+                let reask_leases = reask_register.as_ref().map(|_| {
+                    ordinary_leases
+                        .iter()
+                        .map(|(source, lease)| (source_endpoint_key(source), lease.0))
+                        .collect::<std::collections::HashMap<_, _>>()
+                });
                 let egress_route = network.egress_route.clone();
                 if prepared
                     .as_ref()
@@ -1507,7 +1513,14 @@ impl EmulebbCore {
                         current_source_count: source_exchange_source_count,
                         upload_context: upload_context.clone(),
                         established_context: established_context.clone(),
-                        reask_register: reask_register.clone(),
+                        reask_register: reask_register.as_ref().map(|handle| {
+                            handle.for_direct_lease(
+                                job_token,
+                                file_hash,
+                                source_endpoint_key(&ready.reservation.source),
+                                ready.reservation.lease.0,
+                            )
+                        }),
                     };
                     let reservation = ready.reservation.clone();
                     let core = self.clone();
@@ -1553,7 +1566,11 @@ impl EmulebbCore {
                           file_name,
                           file_size,
                           connect_timeout| {
-                        let reask_register = reask_register.clone();
+                        let endpoint = source_endpoint_key(&source);
+                        let reask_register = reask_register.as_ref().and_then(|handle| {
+                            let lease = *reask_leases.as_ref()?.get(&endpoint)?;
+                            Some(handle.for_direct_lease(job_token, file_hash, endpoint, lease))
+                        });
                         let a4af_alternates = Arc::clone(&a4af_alternates);
                         let upload_context = upload_context.clone();
                         let established_context = established_context.clone();
@@ -1935,7 +1952,7 @@ impl EmulebbCore {
         // Opportunistic prune so the per-file count (and the candidate map) reflect
         // only live sources: stale candidates age out of the soft-cap check and the
         // map stays bounded over many requery rounds.
-        let now = Instant::now();
+        let now = tokio::time::Instant::now().into_std();
         state.download_source_registry.prune_stale_candidates(now);
         // Per-file source cap (eMule GetMaxSourcePerFileSoft > GetSourceCount):
         // a file stops engaging new sources past its soft cap. The coordinator
@@ -1954,7 +1971,9 @@ impl EmulebbCore {
                 continue;
             }
             let endpoint = source_endpoint_key(source);
-            if state.active_download_peer_endpoints.contains_key(&endpoint) {
+            if state.active_download_peer_endpoints.contains_key(&endpoint)
+                || self.has_download_route(token, endpoint)
+            {
                 // Candidate already engaged this round: a dedup skip, NOT a source
                 // drop. The MFC oracle emits source_dropped only on genuine srclist
                 // removal, so these skips are not surfaced (they inflated the count).
@@ -1969,6 +1988,9 @@ impl EmulebbCore {
             if !self
                 .ed2k_transfers
                 .can_engage_file_source(file_source_count)
+                && !state
+                    .download_source_registry
+                    .reask_ready(token, source, file_hash)
             {
                 // Soft cap reached: the file has enough live sources, so this
                 // candidate is left un-engaged (lease released, candidate retained).
@@ -2072,6 +2094,89 @@ impl EmulebbCore {
         }
     }
 
+    fn has_download_route(
+        &self,
+        token: emulebb_metadata::JobToken,
+        endpoint: (Ipv4Addr, u16),
+    ) -> bool {
+        use emulebb_ed2k::ed2k_transfer::{DownloadConnectionRoute, DownloadRouteSource};
+        self.ed2k_transfers.download_connection_route(
+            token,
+            DownloadRouteSource::Endpoint(std::net::SocketAddr::from(endpoint)),
+        ) != DownloadConnectionRoute::Idle
+    }
+
+    async fn settle_reask_release(
+        &self,
+        token: emulebb_metadata::JobToken,
+        endpoint: (Ipv4Addr, u16),
+        lease_id: u64,
+        retry: Option<Ed2kHash>,
+    ) -> bool {
+        let mut state = self.state.lock().await;
+        if state.active_download_peer_endpoints.get(&endpoint) != Some(&token)
+            || !state.download_source_registry.finish_reask(
+                token,
+                endpoint,
+                lease_id,
+                retry,
+                tokio::time::Instant::now().into_std(),
+            )
+        {
+            return false;
+        }
+        state.active_download_peer_endpoints.remove(&endpoint);
+        #[cfg(feature = "packet-diagnostics")]
+        crate::diag_sched::peer_lease(token, endpoint, "released-reask");
+        true
+    }
+
+    /// A queued A4AF suggestion is only a preference. Revalidate both
+    /// generations and all ordinary dial gates under the coordinator lock.
+    async fn queued_swap_target(
+        &self,
+        token: emulebb_metadata::JobToken,
+        endpoint: (Ipv4Addr, u16),
+        file: Ed2kHash,
+        (other, hash): (emulebb_metadata::JobToken, Ed2kHash),
+    ) -> Option<Transfer> {
+        let mut state = self.state.lock().await;
+        let now = Instant::now();
+        if state.active_download_peer_endpoints.contains_key(&endpoint)
+            || self.has_download_route(token, endpoint)
+            || self.has_download_route(other, endpoint)
+            || state.transfers.get(&file)?.job_token() != token
+        {
+            return None;
+        }
+        let target = state.transfers.get(&hash)?;
+        if target.job_token() != other || target.state != "downloading" {
+            return None;
+        }
+        let target = target.clone();
+        let registry = &state.download_source_registry;
+        let source = registry.ready_swap_source(token, endpoint, file, hash, now)?;
+        if !self
+            .ed2k_transfers
+            .can_engage_file_source(registry.candidate_count_for_file(now, hash))
+            || registry
+                .endpoint_retry_delay(
+                    now,
+                    ed2k_download_retry::ED2K_DIRECT_SOURCE_RETRY_COOLDOWN,
+                    &source,
+                    hash,
+                )
+                .is_some()
+            || state.ed2k_dead_sources.is_dead_source(now, hash, &source)
+        {
+            return None;
+        }
+        state
+            .download_source_registry
+            .retire_ready_reask(&source, file);
+        Some(target)
+    }
+
     async fn release_direct_download_source_leases(
         &self,
         token: emulebb_metadata::JobToken,
@@ -2172,6 +2277,7 @@ impl EmulebbCore {
         file_hash: Ed2kHash,
         source_tcp_endpoint: (Ipv4Addr, u16),
         source_user_hash: Option<[u8; 16]>,
+        lease_id: Option<u64>,
     ) -> bool {
         let (swap_target, source) = {
             let mut state = self.state.lock().await;
@@ -2179,6 +2285,11 @@ impl EmulebbCore {
                 .active_download_peer_endpoints
                 .get(&source_tcp_endpoint)
                 != Some(&token)
+                || lease_id.is_some_and(|id| {
+                    !state
+                        .download_source_registry
+                        .owns_reask(source_tcp_endpoint, id, file_hash)
+                })
             {
                 return false;
             }

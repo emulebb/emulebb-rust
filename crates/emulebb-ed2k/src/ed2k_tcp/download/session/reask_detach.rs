@@ -132,17 +132,18 @@ fn try_detach_queued_source_for_reask(
         // events address the lease core actually holds.
         tcp_port: v4.port(),
         udp_version: session_state.peer_udp_version,
-        // WHY: MFC stamps SetLastAskedTime() when the TCP file request is sent,
-        // so a queued source is not immediately reasked over UDP after the TCP
-        // queue-rank response detaches the socket.
+        source_exchange: session_state
+            .remote_supports_source_exchange2
+            .then_some(session_state.source_exchange_plan),
+        last_tcp_file_request: session_state.last_tcp_file_request,
+        lease_id: None,
         initial_reask_delay: queued_initial_reask_delay(),
         user_hash: session_state.peer_user_hash,
         should_crypt,
         low_id,
         buddy_endpoint: session_state.peer_buddy_endpoint,
         buddy_id: None,
-    });
-    true
+    })
 }
 
 #[cfg(test)]

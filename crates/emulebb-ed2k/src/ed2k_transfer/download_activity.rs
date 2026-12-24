@@ -632,6 +632,67 @@ impl Ed2kTransferRuntime {
             .collect()
     }
 
+    /// Count distinct live reporters rather than treating every discovered
+    /// address as a working source. A queued peer (including a full queue),
+    /// recent payload or an established download route is valid for SX2.
+    pub(super) fn source_exchange_counts(
+        &self,
+        token: JobToken,
+        endpoint: SocketAddr,
+        hash: Option<[u8; 16]>,
+        total_hint: usize,
+        now: Instant,
+    ) -> super::SourceExchangeCounts {
+        use super::{DownloadConnectionRoute, DownloadRouteSource, SourceExchangeCounts};
+        let mut counts = SourceExchangeCounts {
+            total: total_hint,
+            ..Default::default()
+        };
+        let Ok(sources) = self.download_sources.lock() else {
+            return counts;
+        };
+        let Some(peers) = sources.get(&token) else {
+            return counts;
+        };
+        let mut valid = std::collections::HashSet::new();
+        let mut latest = None;
+        let hash = hash.filter(|hash| *hash != [0; 16]);
+        let mut seen = 0usize;
+        for peer in peers
+            .values()
+            .filter(|peer| !is_protocol_stale(peer.last_seen_at, now))
+        {
+            seen += 1;
+            let known = peer.user_hash.filter(|hash| *hash != [0; 16]);
+            if peer.queue_rank.is_some()
+                || peer
+                    .last_payload_at
+                    .is_some_and(|last| !is_activity_stale(last, now))
+                || self
+                    .download_connection_route(token, DownloadRouteSource::Endpoint(peer.endpoint))
+                    != DownloadConnectionRoute::Idle
+            {
+                valid.insert((known, known.is_none().then_some(peer.endpoint)));
+            }
+            let matches = match (hash, known) {
+                (Some(want), Some(observed)) => want == observed,
+                _ => peer.endpoint == endpoint,
+            };
+            if matches
+                && let Some(received) = peer.part_bitmap_at
+                && !is_protocol_stale(received, now)
+                && latest.is_none_or(|last| received > last)
+                && let Some(parts) = peer.part_bitmap.as_ref()
+            {
+                latest = Some(received);
+                counts.complete = !parts.is_empty() && parts.iter().all(|part| *part);
+            }
+        }
+        counts.total = counts.total.max(seen);
+        counts.valid = valid.len();
+        counts
+    }
+
     pub fn observed_download_source_counts(
         &self,
         token: JobToken,

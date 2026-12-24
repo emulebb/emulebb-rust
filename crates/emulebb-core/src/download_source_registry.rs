@@ -6,6 +6,7 @@ use std::{
 
 use emulebb_ed2k::ed2k_server::Ed2kFoundSource;
 use emulebb_kad_proto::Ed2kHash;
+use emulebb_metadata::JobToken;
 
 /// Liveness TTL for a per-file source candidate. A candidate is "live" while it
 /// was last refreshed (re-seen on a requery / source-exchange round) within this
@@ -46,7 +47,7 @@ pub(crate) struct DownloadSourceCandidate {
 
 /// Unique reservation identity, independent of job generation and clock ticks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct DownloadSourceLeaseId(u64);
+pub(crate) struct DownloadSourceLeaseId(pub(crate) u64);
 
 #[derive(Debug)]
 struct SourceAttempt {
@@ -58,7 +59,10 @@ struct SourceAttempt {
 #[derive(Debug, Default)]
 pub(crate) struct DownloadSourceRegistry {
     peers: HashMap<DownloadPeerKey, Vec<DownloadSourceCandidate>>,
-    leased_peers: HashMap<DownloadPeerKey, DownloadSourceLeaseId>,
+    leased_peers: HashMap<DownloadPeerKey, (DownloadSourceLeaseId, Ed2kHash)>,
+    /// One ordinary refresh for a known waiter can pass the discovery cap.
+    /// The connection budget, cooldown, dead list and NNP hold still apply.
+    ready_reasks: HashMap<(DownloadPeerKey, Ed2kHash), JobToken>,
     next_lease: u64,
     /// Per-(endpoint, file) attempt stamps backing the anti-churn retry
     /// cooldown. WHY keyed by file and not by endpoint alone: the cooldown
@@ -106,9 +110,16 @@ impl DownloadSourceRegistry {
     /// actively worked and its lease is released through its own lifecycle.
     pub(crate) fn prune_stale_candidates(&mut self, now: Instant) {
         let mut removed: Vec<((Ipv4Addr, u16), Ed2kHash)> = Vec::new();
-        self.peers.retain(|_, candidates| {
+        self.peers.retain(|peer, candidates| {
             candidates.retain(|candidate| {
-                if is_stale(candidate, now) {
+                if is_stale(candidate, now)
+                    && !self
+                        .leased_peers
+                        .get(peer)
+                        .is_some_and(|(_, file)| *file == candidate.file_hash)
+                {
+                    self.ready_reasks
+                        .remove(&(peer.clone(), candidate.file_hash));
                     // Genuine source removal: the candidate aged out of the liveness
                     // window and is dropped from tracking. This is the rust analogue
                     // of the MFC oracle source_dropped (source removed from a part
@@ -229,7 +240,8 @@ impl DownloadSourceRegistry {
         }
         self.next_lease = self.next_lease.checked_add(1)?;
         let lease_id = DownloadSourceLeaseId(self.next_lease);
-        self.leased_peers.insert(peer_key, lease_id);
+        self.ready_reasks.remove(&(peer_key.clone(), file_hash));
+        self.leased_peers.insert(peer_key, (lease_id, file_hash));
         self.last_attempted_endpoints
             .insert((endpoint, file_hash), SourceAttempt { at: now, lease_id });
         Some(candidate.clone())
@@ -240,13 +252,92 @@ impl DownloadSourceRegistry {
         source: &Ed2kFoundSource,
         file_hash: Ed2kHash,
     ) -> Option<DownloadSourceLeaseId> {
-        let id = *self
+        let (id, held_file) = *self
             .leased_peers
             .get(&DownloadPeerKey::from_source(source))?;
-        let attempt = self
-            .last_attempted_endpoints
-            .get(&((source.ip, source.tcp_port), file_hash))?;
-        (attempt.lease_id == id).then_some(id)
+        (held_file == file_hash).then_some(id)
+    }
+
+    pub(crate) fn owns_reask(
+        &self,
+        endpoint: (Ipv4Addr, u16),
+        id: u64,
+        file_hash: Ed2kHash,
+    ) -> bool {
+        self.leased_peers.iter().any(|(peer, &(held, file))| {
+            held.0 == id && file == file_hash && (peer.ip, peer.tcp_port) == endpoint
+        })
+    }
+
+    /// A detached wait can outlive the per-endpoint attempt stamp. Consult
+    /// the actual lease, including its serial, instead of the cooldown cache.
+    pub(crate) fn finish_reask(
+        &mut self,
+        token: JobToken,
+        endpoint: (Ipv4Addr, u16),
+        id: u64,
+        retry: Option<Ed2kHash>,
+        now: Instant,
+    ) -> bool {
+        let Some((peer, &(_, file))) = self
+            .leased_peers
+            .iter()
+            .find(|(peer, (held, _))| held.0 == id && (peer.ip, peer.tcp_port) == endpoint)
+        else {
+            return false;
+        };
+        if retry.is_some_and(|hash| hash != file) {
+            return false;
+        }
+        let peer = peer.clone();
+        self.leased_peers.remove(&peer);
+        if retry.is_some()
+            && let Some(candidate) = self.peers.get_mut(&peer).and_then(|candidates| {
+                candidates
+                    .iter_mut()
+                    .find(|candidate| candidate.file_hash == file)
+            })
+        {
+            candidate.last_seen = now;
+            self.ready_reasks.insert((peer, file), token);
+        }
+        true
+    }
+
+    pub(crate) fn reask_ready(
+        &self,
+        token: JobToken,
+        source: &Ed2kFoundSource,
+        file: Ed2kHash,
+    ) -> bool {
+        self.ready_reasks
+            .get(&(DownloadPeerKey::from_source(source), file))
+            == Some(&token)
+    }
+
+    /// The waiter has been released, but the same endpoint may already
+    /// have been acquired by an incoming grant or an ordinary scheduler.
+    pub(crate) fn ready_swap_source(
+        &self,
+        token: JobToken,
+        endpoint: (Ipv4Addr, u16),
+        file: Ed2kHash,
+        other_file: Ed2kHash,
+        now: Instant,
+    ) -> Option<Ed2kFoundSource> {
+        let ((peer, _), _) = self.ready_reasks.iter().find(|((key, hash), owner)| {
+            (key.ip, key.tcp_port) == endpoint && *hash == file && **owner == token
+        })?;
+        self.peers
+            .get(peer)?
+            .iter()
+            .find(|candidate| candidate.file_hash == other_file && !is_stale(candidate, now))
+            .map(|candidate| candidate.source.clone())
+    }
+
+    pub(crate) fn retire_ready_reask(&mut self, source: &Ed2kFoundSource, file: Ed2kHash) {
+        self.ready_reasks
+            .remove(&(DownloadPeerKey::from_source(source), file));
     }
 
     /// Settle only the captured lease. A refusal before socket admission did
@@ -259,7 +350,7 @@ impl DownloadSourceRegistry {
         not_started: bool,
     ) -> bool {
         let peer = DownloadPeerKey::from_source(source);
-        if self.leased_peers.get(&peer) != Some(&id) {
+        if self.leased_peers.get(&peer) != Some(&(id, file_hash)) {
             return false;
         }
         self.leased_peers.remove(&peer);
@@ -449,6 +540,7 @@ impl DownloadSourceRegistry {
             self.peers.remove(&peer_key);
         }
         if removed {
+            self.ready_reasks.remove(&(peer_key, file_hash));
             self.nnp_holds
                 .remove(&((source.ip, source.tcp_port), file_hash));
         }
@@ -496,6 +588,7 @@ impl DownloadSourceRegistry {
             !candidates.is_empty()
         });
         // The cleared file's NNP holds and purge stamp go with its candidates.
+        self.ready_reasks.retain(|(_, file), _| *file != file_hash);
         self.nnp_holds.retain(|(_, file), _| *file != file_hash);
         self.last_nnp_purge.remove(&file_hash);
         // Release the lease of every peer that no longer has any candidate (it was
@@ -530,6 +623,7 @@ impl DownloadSourceRegistry {
             .map(|peer| (peer.ip, peer.tcp_port))
             .collect();
         self.leased_peers.clear();
+        self.ready_reasks.clear();
         cleared
     }
 }

@@ -11,7 +11,7 @@
 //! upload-queue state lives). This keeps the whole reask decision surface
 //! unit-testable without a runtime; the gated core wiring stays thin.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::net::{Ipv4Addr, SocketAddr};
 use std::time::{Duration, Instant};
 
@@ -42,6 +42,7 @@ pub(crate) enum ReaskInboundOutcome {
         /// ([`ReaskSource::lease_endpoint`]); any `SourceReleased` the caller
         /// emits for this reply must carry this, not the UDP `endpoint`.
         lease_endpoint: (Ipv4Addr, u16),
+        lease_id: Option<u64>,
         /// The source hash captured before applying the reply. `DropSource`
         /// removes the source from the reask set, so core cannot recover this
         /// identity afterward. Together with `lease_endpoint`, this lets core
@@ -138,39 +139,8 @@ pub(crate) struct ReaskTickOutput {
     /// Endpoints whose UDP reask timed out and the resulting action
     /// (`RetryUdp`/`RetryTcp`).
     pub timed_out: Vec<(SocketAddr, ReaskAction)>,
-}
-
-type ReaskAdmitFn<'a> = dyn Fn(&Ed2kHash, usize) -> bool + 'a;
-
-/// Global pacing/round-robin control for a reask tick, supplied by the caller
-/// (which wraps the shared download coordinator). Keeps the service I/O-free and
-/// the coordinator the single decision-maker: the service only rotates the file
-/// visit order and asks `admit` whether a file may emit reask pings this tick.
-pub(crate) struct ReaskTickPacing<'a> {
-    /// Round-robin start offset into the (sorted) file list for fairness
-    /// (eMule `CDownloadQueue::Process` `m_udcounter` rotation).
-    pub rotate_offset: usize,
-    /// Whether `file_hash` (currently holding `source_count` reask sources) may
-    /// emit reask pings this tick: the per-file UDP source cap
-    /// (`GetMaxSourcePerFileUDP > GetSourceCount`) AND the global reask pacing
-    /// floor. `None` = admit every file (the unbounded default tick).
-    pub admit: Option<&'a ReaskAdmitFn<'a>>,
-}
-
-impl ReaskTickPacing<'_> {
-    /// The unbounded pacing used by the plain [`ReaskService::tick`]: no
-    /// rotation, every file admitted (preserves the prior behavior exactly).
-    pub(crate) fn unbounded() -> Self {
-        Self {
-            rotate_offset: 0,
-            admit: None,
-        }
-    }
-
-    fn admit(&self, file_hash: &Ed2kHash, source_count: usize) -> bool {
-        self.admit
-            .is_none_or(|admit| admit(file_hash, source_count))
-    }
+    /// Direct waiters returned to Core, already removed from both indexes.
+    pub retry_tcp: Vec<ReaskSource>,
 }
 
 /// Transfer-level inputs the tick needs for one file's reask pings.
@@ -182,6 +152,55 @@ pub(crate) struct TransferReaskInfo {
     pub part_status: Option<Vec<bool>>,
     /// Our reported complete-source count for the file.
     pub complete_source_count: u16,
+}
+
+// The first failed UDP window hands a direct waiter back to TCP. Preserve
+// its real reply history across that handoff, otherwise repeated losses
+// could never reach the stock failure-ratio test. Never keep a lease alive.
+const RECENT_DIRECT_ROUTES: usize = 256;
+
+#[derive(Debug)]
+struct DirectHistory {
+    job: emulebb_metadata::JobToken,
+    file: Ed2kHash,
+    endpoint: (Ipv4Addr, u16),
+    tcp_port: u16,
+    user_hash: Option<[u8; 16]>,
+    version: u8,
+    total: u32,
+    failed: u32,
+    sample: Instant,
+}
+
+impl DirectHistory {
+    fn matches(&self, source: &ReaskSource) -> bool {
+        self.endpoint == source.endpoint
+            && self.tcp_port == source.lease_endpoint.1
+            && self.job == source.job_token
+            && self.file == source.file_hash
+            && self.user_hash == source.user_hash
+            && self.version == source.udp_version
+    }
+
+    fn remember(recent: &mut VecDeque<Self>, source: &ReaskSource) {
+        let Some(sample) = source.last_udp_sample else {
+            return;
+        };
+        if recent.len() == RECENT_DIRECT_ROUTES {
+            recent.pop_front();
+        }
+        recent.push_back(Self {
+            job: source.job_token,
+            file: source.file_hash,
+            endpoint: source.endpoint,
+            tcp_port: source.lease_endpoint.1,
+            user_hash: source.user_hash,
+            version: source.udp_version,
+            total: source.udp_total,
+            failed: source.udp_failed,
+            sample,
+        });
+    }
 }
 
 /// Owns the downloader-side reask state across all transfers.
@@ -196,6 +215,7 @@ pub(crate) struct ReaskService {
     endpoint_index: BTreeMap<(Ipv4Addr, u16), Ed2kHash>,
     /// Per-file detached reask sources.
     per_file: HashMap<Ed2kHash, ReaskSourceSet>,
+    recent_direct: VecDeque<DirectHistory>,
 }
 
 impl ReaskService {
@@ -210,7 +230,33 @@ impl ReaskService {
             public_ip,
             endpoint_index: BTreeMap::new(),
             per_file: HashMap::new(),
+            recent_direct: VecDeque::new(),
         }
+    }
+
+    /// Restore real route observations across a TCP refresh. Expiry uses
+    /// the last measured outcome, so local skips cannot renew a penalty.
+    pub(crate) fn restore_direct_history(&mut self, source: &mut ReaskSource, now: Instant) {
+        if source.low_id || source.tcp_eligible_at.is_none() {
+            return;
+        }
+        let Some(index) = self
+            .recent_direct
+            .iter()
+            .position(|item| item.matches(source))
+        else {
+            return;
+        };
+        let Some(item) = self.recent_direct.remove(index) else {
+            return;
+        };
+        if now.saturating_duration_since(item.sample) >= super::state::FILE_REASK_TIME * 2 {
+            return;
+        }
+        source.udp_total = item.total;
+        source.udp_failed = item.failed;
+        source.last_udp_sample = Some(item.sample);
+        source.fallback_tcp_only = super::state::should_fall_back_to_tcp(item.total, item.failed);
     }
 
     /// Register a queued source in detached reask state for `file_hash` (the
@@ -249,15 +295,16 @@ impl ReaskService {
             .is_some_and(|set| set.is_pending(endpoint.0, endpoint.1))
     }
 
+    pub(crate) fn source(&self, endpoint: (Ipv4Addr, u16)) -> Option<&ReaskSource> {
+        let hash = self.endpoint_index.get(&endpoint)?;
+        self.per_file.get(hash)?.get(endpoint.0, endpoint.1)
+    }
+
     pub(crate) fn source_token(
         &self,
         endpoint: (Ipv4Addr, u16),
     ) -> Option<emulebb_metadata::JobToken> {
-        let hash = self.endpoint_index.get(&endpoint)?;
-        self.per_file
-            .get(hash)?
-            .get(endpoint.0, endpoint.1)
-            .map(|source| source.job_token)
+        self.source(endpoint).map(|source| source.job_token)
     }
 
     /// Retire sources, pending replies and routing entries for exactly one
@@ -265,14 +312,15 @@ impl ReaskService {
     pub(crate) fn retire_execution(
         &mut self,
         token: emulebb_metadata::JobToken,
-        mut release: impl FnMut((Ipv4Addr, u16)),
+        mut release: impl FnMut(&ReaskSource),
     ) {
+        self.recent_direct.retain(|item| item.job != token);
         self.per_file.retain(|hash, set| {
-            set.retire_execution(token, |endpoint, lease| {
-                if self.endpoint_index.get(&endpoint) == Some(hash) {
-                    self.endpoint_index.remove(&endpoint);
+            set.retire_execution(token, |source| {
+                if self.endpoint_index.get(&source.endpoint) == Some(hash) {
+                    self.endpoint_index.remove(&source.endpoint);
                 }
-                release(lease);
+                release(source);
             });
             !set.is_empty()
         });
@@ -284,17 +332,14 @@ impl ReaskService {
     /// caller releases exactly the lease the loop really owned — and addresses
     /// it by the key core's bookkeeping uses, not the UDP routing endpoint
     /// (RUST-PAR-017 DL-11). `None` for an unknown endpoint.
-    pub(crate) fn remove_source(
-        &mut self,
-        ip: Ipv4Addr,
-        udp_port: u16,
-    ) -> Option<(emulebb_metadata::JobToken, (Ipv4Addr, u16))> {
+    pub(crate) fn remove_source(&mut self, ip: Ipv4Addr, udp_port: u16) -> Option<ReaskSource> {
         let file_hash = self.endpoint_index.remove(&(ip, udp_port))?;
-        let removed = self
-            .per_file
-            .get_mut(&file_hash)
-            .and_then(|set| set.remove(ip, udp_port));
-        removed.map(|source| (source.job_token, source.lease_endpoint))
+        let set = self.per_file.get_mut(&file_hash)?;
+        let removed = set.remove(ip, udp_port);
+        if set.is_empty() {
+            self.per_file.remove(&file_hash);
+        }
+        removed
     }
 
     /// Flag a registered source as No Needed Parts, routed by endpoint (a TCP
@@ -486,6 +531,7 @@ impl ReaskService {
             return ReaskInboundOutcome::Ignored(ReaskIgnoredReason::UnregisteredEndpoint);
         };
         let lease_endpoint = source.lease_endpoint;
+        let lease_id = source.lease_id;
         let job_token = source.job_token;
         let source_user_hash = source.user_hash;
         #[cfg(feature = "packet-diagnostics")]
@@ -515,11 +561,15 @@ impl ReaskService {
                         true,
                     )
                 });
+                if set.is_empty() {
+                    self.per_file.remove(&file_hash);
+                }
                 ReaskInboundOutcome::RoutedReply {
                     job_token,
                     file_hash,
                     endpoint: (ip, port),
                     lease_endpoint,
+                    lease_id,
                     source_user_hash,
                     ack_part_status,
                     request_part_status,
@@ -544,56 +594,54 @@ impl ReaskService {
         }
     }
 
-    /// Produce the per-tick work: due reask pings (using each file's transfer
-    /// info from `info_for`) and timed-out reasks. Producing send work does not
-    /// open a pending-reply gate; the caller must invoke [`Self::mark_reask_sent`]
-    /// only after the local socket reports success.
+    #[cfg(test)]
     pub(crate) fn tick(
         &mut self,
         now: Instant,
         reply_timeout: Duration,
-        info_for: impl FnMut(&Ed2kHash) -> TransferReaskInfo,
+        mut info_for: impl FnMut(&Ed2kHash) -> TransferReaskInfo,
     ) -> ReaskTickOutput {
-        self.tick_paced(now, reply_timeout, info_for, &ReaskTickPacing::unbounded())
+        self.tick_paced(now, reply_timeout, |hash| Some(info_for(hash)))
     }
 
-    /// Like [`tick`], but globally paces + round-robins reask sends across files
-    /// (eMule `CDownloadQueue::Process` `m_udcounter` rotation +
-    /// `SendNextUDPPacket`): files are visited in a rotated order seeded by
-    /// `pacing.rotate_offset` for fairness, and a file emits reask pings only
-    /// when `pacing.admit(file_hash, source_count)` allows it (the per-file UDP
-    /// source cap + global pacing floor live in the coordinator the caller
-    /// wraps). Timed-out reask accounting is never paced (it is bookkeeping, not
-    /// new outbound load).
+    /// Only due files compete for the global slot. No discovery budget is
+    /// consumed by a refresh of an already registered waiter.
+    pub(crate) fn due_file_hashes(&self, now: Instant) -> Vec<Ed2kHash> {
+        let mut files: Vec<_> = self
+            .per_file
+            .iter()
+            .filter(|(_, set)| set.has_due_source(now))
+            .map(|(hash, _)| *hash)
+            .collect();
+        files.sort_unstable_by_key(|hash| hash.0);
+        files
+    }
+
+    /// A missing slot suppresses new sends only. Ordinary deadlines and
+    /// reply bookkeeping must make progress even with no outbound capacity.
     pub(crate) fn tick_paced(
         &mut self,
         now: Instant,
         reply_timeout: Duration,
-        mut info_for: impl FnMut(&Ed2kHash) -> TransferReaskInfo,
-        pacing: &ReaskTickPacing<'_>,
+        mut admitted_info: impl FnMut(&Ed2kHash) -> Option<TransferReaskInfo>,
     ) -> ReaskTickOutput {
         let mut out = ReaskTickOutput::default();
-        // Deterministic, rotated file order so no file is starved when the global
-        // pacing floor admits only a subset per tick.
-        let mut file_hashes: Vec<Ed2kHash> = self.per_file.keys().copied().collect();
-        file_hashes.sort_unstable_by_key(|hash| hash.0);
-        let len = file_hashes.len();
-        for step in 0..len {
-            let index = (pacing.rotate_offset.wrapping_add(step)) % len;
-            let file_hash = file_hashes[index];
-            let Some(set) = self.per_file.get_mut(&file_hash) else {
-                continue;
-            };
-            // Timed-out reasks first (so a due+timed-out source reschedules cleanly).
+        self.per_file.retain(|file_hash, set| {
             for ((ip, port), action) in set.drain_timeouts(now, reply_timeout) {
                 out.timed_out
                     .push((SocketAddr::new(ip.into(), port), action));
             }
-            // Global pacing / per-file UDP cap gate.
-            if !pacing.admit(&file_hash, set.len()) {
-                continue;
+            set.drain_tcp_due(now, |source| {
+                self.endpoint_index.remove(&source.endpoint);
+                DirectHistory::remember(&mut self.recent_direct, &source);
+                out.retry_tcp.push(source);
+            });
+            if set.is_empty() {
+                return false;
             }
-            let info = info_for(&file_hash);
+            let Some(info) = admitted_info(file_hash) else {
+                return true;
+            };
             for send in set.due_datagrams(
                 info.file_size,
                 now,
@@ -601,9 +649,11 @@ impl ReaskService {
                 info.complete_source_count,
                 self.public_ip.octets(),
             ) {
+                set.consume_direct_window(send.source_endpoint);
                 out.send.push(send);
             }
-        }
+            true
+        });
         out
     }
 
@@ -611,8 +661,7 @@ impl ReaskService {
         self.per_file.values().map(ReaskSourceSet::len).sum()
     }
 
-    /// File hashes that currently have at least one detached reask source, so the
-    /// tick caller can pre-fetch each file's [`TransferReaskInfo`].
+    #[cfg(test)]
     pub(crate) fn registered_file_hashes(&self) -> Vec<Ed2kHash> {
         self.per_file
             .iter()

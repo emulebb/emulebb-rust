@@ -1100,6 +1100,177 @@ async fn fnf_dead_listed_relation_swaps_peer_to_other_file_and_blocks_readmissio
 }
 
 #[tokio::test]
+async fn queued_swap_revalidates_ownership_and_keeps_the_original_retry_on_refusal() {
+    let core = EmulebbCore::new_in_memory("test", FileIndex::in_memory().unwrap()).unwrap();
+    let file = Ed2kHash([0x8c; 16]);
+    let alternate = Ed2kHash([0x8d; 16]);
+    let current = a4af_test_transfer(&core, file, "downloading");
+    let other = a4af_test_transfer(&core, alternate, "paused");
+    let token = current.job_token();
+    let preferred = (other.job_token(), alternate);
+    let source = direct_test_source(file, Ipv4Addr::new(192, 0, 2, 39), 4662);
+    let tcp = (source.ip, source.tcp_port);
+    let now = Instant::now();
+    {
+        let mut state = core.state.lock().await;
+        state.transfers.insert(file, current);
+        state.transfers.insert(alternate, other);
+        let registry = &mut state.download_source_registry;
+        for hash in [file, alternate] {
+            registry.add_candidate(
+                now,
+                DownloadSourceCandidate {
+                    file_hash: hash,
+                    source: source.clone(),
+                    last_seen: now,
+                },
+            );
+        }
+        registry
+            .lease_best_for_file(now, Duration::ZERO, &source, file)
+            .unwrap();
+        let id = registry.source_lease_id(&source, file).unwrap().0;
+        assert!(registry.finish_reask(token, tcp, id, Some(file), now));
+    }
+    assert!(
+        core.queued_swap_target(token, tcp, file, preferred)
+            .await
+            .is_none()
+    );
+    {
+        let mut state = core.state.lock().await;
+        assert!(
+            state
+                .download_source_registry
+                .reask_ready(token, &source, file)
+        );
+        state.transfers.get_mut(&alternate).unwrap().state = "downloading".into();
+        state.active_download_peer_endpoints.insert(tcp, token);
+    }
+    assert!(
+        core.queued_swap_target(token, tcp, file, preferred)
+            .await
+            .is_none()
+    );
+    core.state
+        .lock()
+        .await
+        .active_download_peer_endpoints
+        .remove(&tcp);
+    assert!(
+        core.queued_swap_target(token, tcp, file, (token, alternate))
+            .await
+            .is_none()
+    );
+    let target = core
+        .queued_swap_target(token, tcp, file, preferred)
+        .await
+        .unwrap();
+    assert_eq!(target.job_token(), preferred.0);
+    assert!(
+        core.queued_swap_target(token, tcp, file, preferred)
+            .await
+            .is_none()
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn queued_tcp_refresh_is_one_use_even_when_discovery_is_full() {
+    let core = EmulebbCore::new_in_memory("test", FileIndex::in_memory().unwrap()).unwrap();
+    let file = Ed2kHash::from_bytes([0x8b; 16]);
+    let owner = a4af_test_owner(&core, file);
+    let token = owner.token();
+    let source = direct_test_source(file, Ipv4Addr::new(192, 0, 2, 37), 4662);
+    let other = direct_test_source(file, source.ip, 4663);
+    let tcp = (source.ip, source.tcp_port);
+    let start = tokio::time::Instant::now().into_std();
+    let first = {
+        let mut state = core.state.lock().await;
+        let registry = &mut state.download_source_registry;
+        registry.add_candidate(
+            start,
+            DownloadSourceCandidate {
+                file_hash: file,
+                source: source.clone(),
+                last_seen: start,
+            },
+        );
+        registry
+            .lease_best_for_file(start, Duration::ZERO, &source, file)
+            .unwrap();
+        let id = registry.source_lease_id(&source, file).unwrap().0;
+        state.active_download_peer_endpoints.insert(tcp, token);
+        id
+    };
+    // Healthy UDP refreshes may outlive the TCP attempt cooldown and
+    // candidate TTL. Advance the scheduler as well as the pruning clock.
+    tokio::time::advance(Duration::from_secs(2 * 60 * 60)).await;
+    let now = tokio::time::Instant::now().into_std();
+    {
+        let mut state = core.state.lock().await;
+        let registry = &mut state.download_source_registry;
+        registry.prune_stale_candidates(now);
+        registry.add_candidate(
+            now,
+            DownloadSourceCandidate {
+                file_hash: file,
+                source: other.clone(),
+                last_seen: now,
+            },
+        );
+        assert!(registry.owns_reask(tcp, first, file));
+    }
+    core.ed2k_transfers.apply_download_coordinator_config(
+        emulebb_ed2k::ed2k_transfer::Ed2kDownloadCoordinatorConfig {
+            max_sources_per_file: 1,
+            ..Default::default()
+        },
+    );
+    assert!(!core.ed2k_transfers.can_engage_file_source(2));
+    assert!(
+        !core
+            .settle_reask_release(token, (tcp.0, 4672), first, Some(file))
+            .await
+    );
+    assert!(
+        !core
+            .settle_reask_release(token, tcp, first, Some(Ed2kHash([1; 16])))
+            .await
+    );
+    assert!(
+        core.settle_reask_release(token, tcp, first, Some(file))
+            .await
+    );
+    assert!(
+        !core
+            .settle_reask_release(token, tcp, first, Some(file))
+            .await
+    );
+    let (acquired, deferred, _) = core
+        .acquire_direct_download_source_leases(token, file, &[other, source.clone()])
+        .await;
+    assert_eq!(acquired.len(), 1);
+    assert_eq!(acquired[0].tcp_port, tcp.1);
+    assert_eq!(deferred, 1);
+    assert!(
+        !core
+            .settle_reask_release(token, tcp, first, Some(file))
+            .await
+    );
+    assert!(
+        !core
+            .dead_list_udp_fnf_source(token, file, tcp, None, Some(first))
+            .await
+    );
+    let state = core.state.lock().await;
+    assert_eq!(state.active_download_peer_endpoints.get(&tcp), Some(&token));
+    let registry = &state.download_source_registry;
+    assert_ne!(registry.source_lease_id(&source, file).unwrap().0, first);
+    assert!(!registry.reask_ready(token, &source, file));
+    assert_eq!(registry.candidate_count_for_file(now, file), 2);
+}
+
+#[tokio::test]
 async fn udp_fnf_dead_lists_the_exact_registered_source() {
     // UDP reask FNF (oracle UDPReaskFNF): the loop carries the exact TCP lease
     // endpoint, so core dead-lists and drops that candidate even when another
@@ -1126,7 +1297,7 @@ async fn udp_fnf_dead_lists_the_exact_registered_source() {
         .await
         .active_download_peer_endpoints
         .insert((peer_ip, 41012), file_owner.token());
-    core.dead_list_udp_fnf_source(file_owner.token(), file, (peer_ip, 41012), None)
+    core.dead_list_udp_fnf_source(file_owner.token(), file, (peer_ip, 41012), None, None)
         .await;
     {
         let now = Instant::now();
@@ -1182,6 +1353,7 @@ async fn udp_fnf_dead_lists_the_exact_registered_source() {
         shared_ip_file,
         (shared_ip, 41013),
         None,
+        None,
     )
     .await;
     assert_eq!(
@@ -1228,6 +1400,7 @@ async fn udp_fnf_dead_lists_the_exact_registered_source() {
         reused_file,
         reused_endpoint,
         Some(selected_hash),
+        None,
     )
     .await;
     assert_eq!(

@@ -35,9 +35,7 @@ use super::dispatch::{
 };
 use super::dump::ClientUdpDumpOutcome;
 use super::registry::REASK_REPLY_TIMEOUT;
-use super::service::{
-    ReaskIgnoredReason, ReaskInboundOutcome, ReaskService, ReaskTickPacing, TransferReaskInfo,
-};
+use super::service::{ReaskIgnoredReason, ReaskInboundOutcome, ReaskService};
 use super::state::{ReaskAction, ReaskSource};
 use super::transport::{ClientUdpSendRole, send_client_udp_datagram};
 use crate::buddy_socket::{BuddySocketRegistry, OutboundBuddyToken};
@@ -195,12 +193,11 @@ pub struct ReaskDetachArgs {
     /// release never matches and the lease leaks (RUST-PAR-017 DL-11).
     pub tcp_port: u16,
     pub udp_version: u8,
-    /// Delay before the first detached UDP reask is due.
-    ///
-    /// `Duration::ZERO` is used for sources that have not just been asked over
-    /// TCP. TCP-queued sources pass `FILE_REASK_TIME`, because MFC stamps
-    /// `SetLastAskedTime()` when the TCP file request is sent and does not
-    /// immediately reask the same source over UDP.
+    pub source_exchange: Option<crate::ed2k_transfer::SourceExchangePlan>,
+    pub last_tcp_file_request: Option<Instant>,
+    pub lease_id: Option<u64>,
+    /// First UDP delay override (diagnostics) or the ordinary file interval.
+    /// Buddy sources have no direct TCP deadline and start immediately.
     pub initial_reask_delay: Duration,
     pub user_hash: Option<[u8; 16]>,
     pub should_crypt: bool,
@@ -223,9 +220,17 @@ pub struct DiagnosticQueuedSourceReask {
     pub source_udp_version: u8,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct DirectLease {
+    job_token: emulebb_metadata::JobToken,
+    file_hash: Ed2kHash,
+    endpoint: (Ipv4Addr, u16),
+    lease_id: u64,
+}
+
 /// Cloneable sender handle a download session uses to detach a queued source.
 #[derive(Debug, Clone)]
-pub struct ReaskSourceHandle(mpsc::Sender<ReaskCommand>);
+pub struct ReaskSourceHandle(mpsc::Sender<ReaskCommand>, Option<DirectLease>);
 
 impl ReaskSourceHandle {
     /// Drain every registration producer before calling this method. Completion
@@ -248,10 +253,41 @@ impl ReaskSourceHandle {
             .map_err(|_| "reask loop stopped before execution retirement")
     }
 
-    /// Detach a queued source onto UDP reask. Best-effort: a full/closed channel
-    /// silently drops the command (the source just stays on its TCP path).
-    pub(crate) fn detach(&self, args: ReaskDetachArgs) {
-        let _ = self.0.try_send(ReaskCommand::Register(args));
+    /// Bind this producer to the single Core reservation being transferred.
+    /// A different file visited on the same socket cannot inherit that lease.
+    pub fn for_direct_lease(
+        &self,
+        job_token: emulebb_metadata::JobToken,
+        file_hash: Ed2kHash,
+        endpoint: (Ipv4Addr, u16),
+        lease_id: u64,
+    ) -> Self {
+        Self(
+            self.0.clone(),
+            Some(DirectLease {
+                job_token,
+                file_hash,
+                endpoint,
+                lease_id,
+            }),
+        )
+    }
+
+    /// Only a registered waiter owns the lease. If the command channel cannot
+    /// accept it, the TCP attempt settles normally.
+    pub(crate) fn detach(&self, mut args: ReaskDetachArgs) -> bool {
+        if let Some(lease) = self.1 {
+            if (
+                args.job_token,
+                args.file_hash,
+                (args.endpoint.0, args.tcp_port),
+            ) != (lease.job_token, lease.file_hash, lease.endpoint)
+            {
+                return false;
+            }
+            args.lease_id = Some(lease.lease_id);
+        }
+        self.0.try_send(ReaskCommand::Register(args)).is_ok()
     }
 
     /// Register a firewalled LowID Kad source (oracle source types 3/5) directly
@@ -348,25 +384,22 @@ impl ReaskSourceHandle {
 /// receiver to [`run_ed2k_udp_reask_loop`].
 pub fn reask_command_channel() -> (ReaskSourceHandle, ReaskCommandReceiver) {
     let (tx, rx) = mpsc::channel(REASK_COMMAND_CHANNEL_BOUND);
-    (ReaskSourceHandle(tx), rx)
+    (ReaskSourceHandle(tx, None), rx)
 }
 
 /// A typed event the reask loop raises for core to act on (alert-style). Events
 /// flow loop -> core; commands flow core -> loop ([`ReaskCommand`]).
 #[derive(Debug, Clone)]
 pub enum ReaskEvent {
-    /// A detached source's UDP lease must be released back to core: its endpoint is
-    /// still held in core's `active_download_peer_endpoints` + download source
-    /// registry. The loop raises this whenever it drops a detached source, so core
-    /// frees the lease and a later cycle (or the following `SourceReady`) reconnects
-    /// it over TCP. Must precede the `SourceReady` for the same source.
-    ///
-    /// `endpoint` is the source's **TCP** endpoint (`ReaskDetachArgs::tcp_port`) —
-    /// the key core leased it under — NOT the UDP endpoint the loop routes on;
-    /// core matches it directly against its TCP-keyed lease sets.
+    /// Release the exact TCP lease, optionally waking the ordinary scheduler
+    /// for the same execution. One event prevents a stale release from issuing
+    /// a new dial against a replacement reservation.
     SourceReleased {
         job_token: emulebb_metadata::JobToken,
         endpoint: (Ipv4Addr, u16),
+        lease_id: Option<u64>,
+        retry_tcp: Option<Ed2kHash>,
+        preferred_swap: Option<(emulebb_metadata::JobToken, Ed2kHash)>,
     },
     /// A detached source UDP-answered `OP_FILENOTFOUND` for `file_hash` (oracle
     /// `CUpDownClient::UDPReaskFNF`, `DownloadClient.cpp:1774-1795`): besides the
@@ -379,13 +412,7 @@ pub enum ReaskEvent {
         file_hash: Ed2kHash,
         source_tcp_endpoint: (Ipv4Addr, u16),
         source_user_hash: Option<[u8; 16]>,
-    },
-    /// A queued source for `file_hash` reported a queue rank at/under the re-engage
-    /// threshold: a slot is imminent, so core reconnects over TCP now. The loop has
-    /// already removed the source + released its lease via a preceding `SourceReleased`.
-    SourceReady {
-        job_token: emulebb_metadata::JobToken,
-        file_hash: Ed2kHash,
+        lease_id: Option<u64>,
     },
     /// An inbound `OP_DIRECTCALLBACKREQ` arrived: a peer that cannot reach us over
     /// TCP (we are the firewalled LowID side that advertised direct UDP callback)
@@ -407,8 +434,8 @@ pub type ReaskEventReceiver = mpsc::UnboundedReceiver<ReaskEvent>;
 pub type ReaskEventSender = mpsc::UnboundedSender<ReaskEvent>;
 
 /// Create the reask-event channel: the sender goes to [`run_ed2k_udp_reask_loop`],
-/// the receiver to core's re-engage consumer. Unbounded because events are rare
-/// (only low-rank acks) and the loop must never block raising one.
+/// the receiver to core's re-engage consumer. The socket owner must never
+/// block on the scheduler when retiring a group of waiters.
 pub fn reask_event_channel() -> (ReaskEventSender, ReaskEventReceiver) {
     mpsc::unbounded_channel()
 }
@@ -502,6 +529,15 @@ pub async fn run_ed2k_udp_reask_loop(
             maybe = commands.recv() => {
                 let Some(command) = maybe else { break };
                 if !reask_enabled && !matches!(&command, ReaskCommand::Retire { .. }) {
+                    if let ReaskCommand::Register(args) = command {
+                        let _ = events.send(ReaskEvent::SourceReleased {
+                            job_token: args.job_token,
+                            endpoint: (args.endpoint.0, args.tcp_port),
+                            lease_id: args.lease_id,
+                            retry_tcp: None,
+                    preferred_swap: None,
+                        });
+                    }
                     continue;
                 }
                 // AnswerCallbackTcp needs async UDP I/O; the rest are sync.
@@ -543,7 +579,7 @@ pub async fn run_ed2k_udp_reask_loop(
                             (source.source_ip, source.source_tcp_port),
                             source.source_user_hash,
                             source.source_udp_version,
-                            Instant::now(),
+                            reask_now(),
                         );
                         if !armed {
                             let _ = completed.send(Err(
@@ -574,6 +610,9 @@ pub async fn run_ed2k_udp_reask_loop(
                 }
             }
             _ = ticker.tick(), if reask_enabled => {
+                if service.source_count() == 0 {
+                    continue;
+                }
                 let firewall =
                     current_tcp_firewall_verdict(&dht, &server_state, &kad_firewall).await;
                 drive_reask_tick(
@@ -615,31 +654,25 @@ async fn process_answer_callback_tcp(
 
 /// Decide the loop->core events for a routed downloader reply. Pure so the
 /// re-engage / lease-release ordering is unit-testable without socket I/O.
-///
-/// Invariant: a `SourceReleased` is always emitted *before* a `SourceReady` so
-/// core frees the held UDP lease before the re-engage attempt re-acquires it
-/// (else `acquire_direct_download_source_leases` defers it forever — the B1 leak).
 fn routed_reply_events(
     job_token: emulebb_metadata::JobToken,
     action: ReaskAction,
     file_hash: Ed2kHash,
     lease_endpoint: (Ipv4Addr, u16),
+    lease_id: Option<u64>,
     source_user_hash: Option<[u8; 16]>,
 ) -> Vec<ReaskEvent> {
     match action {
-        // Slot imminent: release the lease, then ask core to reconnect over TCP.
-        // The release carries the TCP lease key, not the UDP routing endpoint
-        // (core's lease sets are TCP-keyed; RUST-PAR-017 DL-11).
-        ReaskAction::UpdatedRank(rank) if rank <= REENGAGE_RANK_THRESHOLD => vec![
-            ReaskEvent::SourceReleased {
+        // Slot imminent. Core checks the lease before scheduling a retry.
+        ReaskAction::UpdatedRank(rank) if rank <= REENGAGE_RANK_THRESHOLD => {
+            vec![ReaskEvent::SourceReleased {
                 job_token,
                 endpoint: lease_endpoint,
-            },
-            ReaskEvent::SourceReady {
-                job_token,
-                file_hash,
-            },
-        ],
+                lease_id,
+                retry_tcp: Some(file_hash),
+                preferred_swap: None,
+            }]
+        }
         // Uploader no longer has the file (OP_FILENOTFOUND): dead-list it first
         // (oracle UDPReaskFNF AddDeadSource, DownloadClient.cpp:1781), then free
         // its lease. Order matters: the dead-list gate must be in place before
@@ -651,11 +684,15 @@ fn routed_reply_events(
                 job_token,
                 file_hash,
                 source_tcp_endpoint: lease_endpoint,
+                lease_id,
                 source_user_hash,
             },
             ReaskEvent::SourceReleased {
                 job_token,
                 endpoint: lease_endpoint,
+                lease_id,
+                retry_tcp: None,
+                preferred_swap: None,
             },
         ],
         // Still queued / transient: keep the source on UDP reask, lease unchanged.
@@ -783,7 +820,7 @@ async fn handle_inbound_datagram(
             from,
         )
     } else {
-        let received_at = Instant::now();
+        let received_at = reask_now();
         let outcome = service.handle_inbound(data, from, received_at);
         match outcome {
             ReaskInboundOutcome::RoutedReply {
@@ -791,6 +828,7 @@ async fn handle_inbound_datagram(
                 file_hash,
                 endpoint,
                 lease_endpoint,
+                lease_id,
                 source_user_hash,
                 ack_part_status,
                 request_part_status,
@@ -902,11 +940,9 @@ async fn handle_inbound_datagram(
                     action,
                     file_hash,
                     lease_endpoint,
+                    lease_id,
                     source_user_hash,
                 ) {
-                    if let ReaskEvent::SourceReady { file_hash, .. } = &event {
-                        trace!("ed2k udp reask: re-engage SourceReady for {file_hash}");
-                    }
                     delivered &= events.send(event).is_ok();
                 }
                 if delivered {
@@ -1145,6 +1181,42 @@ fn acknowledge_port_test(port_test_registry: &PortTestRegistry, from: SocketAddr
     acknowledged
 }
 
+fn reask_now() -> Instant {
+    tokio::time::Instant::now().into_std()
+}
+
+fn queued_tcp_preference(
+    source: &ReaskSource,
+    transfer_runtime: &Ed2kTransferRuntime,
+    now: Instant,
+) -> Option<emulebb_metadata::JobToken> {
+    if source.low_id || source.tcp_eligible_at.is_none() {
+        return None;
+    }
+    transfer_runtime.source_exchange_preference(
+        source.job_token,
+        SocketAddr::from(source.lease_endpoint),
+        source.user_hash,
+        source.source_exchange?,
+        now,
+    )
+}
+
+fn release_waiter(
+    events: &ReaskEventSender,
+    source: &ReaskSource,
+    retry: bool,
+    preferred_swap: Option<(emulebb_metadata::JobToken, Ed2kHash)>,
+) {
+    let _ = events.send(ReaskEvent::SourceReleased {
+        job_token: source.job_token,
+        endpoint: source.lease_endpoint,
+        lease_id: source.lease_id,
+        retry_tcp: retry.then_some(source.file_hash),
+        preferred_swap,
+    });
+}
+
 /// Apply a download session's detach command to the reask source state.
 fn apply_reask_command(
     service: &mut ReaskService,
@@ -1156,11 +1228,8 @@ fn apply_reask_command(
             job_token,
             completed,
         } => {
-            service.retire_execution(job_token, |endpoint| {
-                let _ = events.send(ReaskEvent::SourceReleased {
-                    job_token,
-                    endpoint,
-                });
+            service.retire_execution(job_token, |source| {
+                release_waiter(events, source, false, None)
             });
             let _ = completed.send(());
         }
@@ -1171,6 +1240,9 @@ fn apply_reask_command(
                 endpoint,
                 tcp_port,
                 udp_version,
+                source_exchange,
+                last_tcp_file_request,
+                lease_id,
                 initial_reask_delay,
                 user_hash,
                 should_crypt,
@@ -1178,14 +1250,31 @@ fn apply_reask_command(
                 buddy_endpoint,
                 buddy_id,
             } = args;
-            let now = Instant::now();
+            let now = reask_now();
             let mut source = ReaskSource::new(job_token, endpoint, file_hash, udp_version, now)
                 .with_lease_endpoint((endpoint.0, tcp_port));
-            source.next_reask = now + initial_reask_delay;
+            source.lease_id = lease_id;
+            source.source_exchange = source_exchange;
+            if low_id {
+                source.next_reask = now + initial_reask_delay;
+            } else {
+                source.start_direct_wait(last_tcp_file_request.unwrap_or(now));
+                source.next_reask = source.next_reask.min(now + initial_reask_delay);
+            }
+            // UDP replies have no file hash. Never reassign a pending gate
+            // (or reset its deadline) to a second registration.
+            if let Some(owner) = service.source(endpoint) {
+                if lease_id.is_some() && (owner.job_token, owner.lease_id) != (job_token, lease_id)
+                {
+                    release_waiter(events, &source, false, None);
+                }
+                return;
+            }
             if let Some(hash) = user_hash {
                 source = source.with_obfuscation(hash, should_crypt);
             }
             source = source.with_buddy(low_id, buddy_endpoint, buddy_id);
+            service.restore_direct_history(&mut source, now);
             #[cfg(feature = "packet-diagnostics")]
             let diagnostic_identity = source.diagnostic_identity();
             trace!(
@@ -1207,12 +1296,8 @@ fn apply_reask_command(
             // a Remove for an unknown endpoint must not free a lease core never gave
             // us. The release carries the source's TCP lease key, not the UDP
             // routing endpoint (core's lease sets are TCP-keyed).
-            if let Some((job_token, lease_endpoint)) = service.remove_source(endpoint.0, endpoint.1)
-            {
-                let _ = events.send(ReaskEvent::SourceReleased {
-                    job_token,
-                    endpoint: lease_endpoint,
-                });
+            if let Some(source) = service.remove_source(endpoint.0, endpoint.1) {
+                release_waiter(events, &source, false, None);
             }
         }
         ReaskCommand::MarkNoNeededParts {
@@ -1224,7 +1309,7 @@ fn apply_reask_command(
             }
             // NNP flag (oracle DS_NONEEDEDPARTS): double the source's reask
             // cadence. No event owed — the lease/registry hold is core-side.
-            service.mark_no_needed_parts(endpoint.0, endpoint.1, Instant::now());
+            service.mark_no_needed_parts(endpoint.0, endpoint.1, reask_now());
         }
         // Handled inline in the loop (needs async I/O); never routed here.
         ReaskCommand::AnswerCallbackTcp { .. } => {}
@@ -1255,67 +1340,50 @@ async fn drive_reask_tick(
     events: &ReaskEventSender,
     firewall: TcpFirewallVerdict,
 ) {
-    // Pre-fetch each file's reask info so the sync `tick` closure can look it up.
-    let mut info_by_file: std::collections::HashMap<Ed2kHash, TransferReaskInfo> =
-        std::collections::HashMap::new();
-    for file_hash in service.registered_file_hashes() {
-        let info = transfer_runtime.reask_transfer_info(&file_hash).await;
-        info_by_file.insert(file_hash, info);
-    }
-
-    // Global reask pacing / round-robin (eMule CDownloadQueue::Process
-    // m_udcounter + SendNextUDPPacket): the shared coordinator round-robins which
-    // file gets a reask slot this tick and enforces a global inter-reask floor,
-    // and gates each file on the per-file UDP source cap
-    // (GetMaxSourcePerFileUDP > GetSourceCount). `next_reask_file_slot` returns
-    // None when the global inter-reask floor has not elapsed; even then we never
-    // send beyond the per-file UDP cap, so the None branch still runs the paced
-    // tick with the `admit_udp` gate (rotate_offset 0) rather than the unbounded
-    // tick that would bypass the cap (master m_udcounter intent). The per-source
-    // 29-min due gate (due_datagrams) holds either way (paced only suppresses).
-    let registered_file_count = info_by_file.len();
-    let rotate_offset = transfer_runtime.next_reask_file_slot(registered_file_count);
-    let info_lookup = |file_hash: &Ed2kHash| {
-        info_by_file
-            .get(file_hash)
-            .cloned()
-            .unwrap_or(TransferReaskInfo {
-                file_size: None,
-                part_status: None,
-                complete_source_count: 0,
+    // Select one due file. Reading every transfer on every tick is wasteful on
+    // idle devices. A missing slot must still settle all ordinary deadlines.
+    let due = service.due_file_hashes(reask_now());
+    let mut admitted = if let Some(slot) = transfer_runtime.next_reask_file_slot(due.len()) {
+        let hash = due[slot];
+        Some((hash, transfer_runtime.reask_transfer_info(&hash).await))
+    } else {
+        None
+    };
+    let out = service.tick_paced(reask_now(), REASK_REPLY_TIMEOUT, |hash| {
+        admitted
+            .take_if(|(selected, _)| selected == hash)
+            .map(|(_, info)| info)
+    });
+    for source in out.retry_tcp {
+        // Recheck at eligibility. An intervening answer, file retirement
+        // or a new peer request may have changed the preferred target.
+        let preferred_swap = source
+            .source_exchange
+            .and_then(|plan| plan.alternate)
+            .filter(|(other, _, _)| {
+                queued_tcp_preference(&source, transfer_runtime, reask_now()) == Some(*other)
             })
-    };
-    let admit_udp = |_file_hash: &Ed2kHash, source_count: usize| {
-        transfer_runtime.can_reask_file_via_udp(source_count)
-    };
-    let out = service.tick_paced(
-        Instant::now(),
-        REASK_REPLY_TIMEOUT,
-        info_lookup,
-        &ReaskTickPacing {
-            rotate_offset: rotate_offset.unwrap_or(0),
-            admit: Some(&admit_udp),
-        },
-    );
-    for send in out.send {
-        dispatch_scheduled_reask(service, dht, send, firewall).await;
+            .map(|(token, file, _)| (token, file));
+        release_waiter(events, &source, true, preferred_swap);
     }
     for (addr, action) in out.timed_out {
         trace!("ed2k udp reask: reask to {addr} timed out: {action:?}");
-        // On RetryTcp the source exhausted its UDP-reask budget: drop it + release
-        // its lease so core's next cycle re-acquires it over TCP. (RetryUdp keeps reasking.)
         if matches!(action, ReaskAction::RetryTcp)
             && let SocketAddr::V4(v4) = addr
+            && let Some(source) = service.remove_source(*v4.ip(), v4.port())
         {
-            let endpoint = (*v4.ip(), v4.port());
-            if let Some((job_token, lease_endpoint)) = service.remove_source(endpoint.0, endpoint.1)
-            {
-                let _ = events.send(ReaskEvent::SourceReleased {
-                    job_token,
-                    endpoint: lease_endpoint,
-                });
-            }
+            release_waiter(events, &source, false, None);
         }
+    }
+    for send in out.send {
+        if let Some(source) = service.source(send.source_endpoint)
+            && queued_tcp_preference(source, transfer_runtime, reask_now()).is_some()
+        {
+            // Give the ordinary TCP scheduler the opportunity. Keep this
+            // lease and deadline, with no pending datagram or failure charge.
+            continue;
+        }
+        dispatch_scheduled_reask(service, dht, send, firewall).await;
     }
 }
 
@@ -1366,7 +1434,7 @@ async fn dispatch_scheduled_reask(
         source_endpoint,
         send.request_part_status,
         result,
-        Instant::now(),
+        reask_now(),
     ) {
         Ok(marked) => {
             debug_assert!(marked, "scheduled reask source disappeared during send");

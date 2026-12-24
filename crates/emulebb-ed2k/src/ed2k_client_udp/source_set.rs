@@ -30,14 +30,14 @@ impl ReaskSourceSet {
     pub(crate) fn retire_execution(
         &mut self,
         token: emulebb_metadata::JobToken,
-        mut release: impl FnMut((Ipv4Addr, u16), (Ipv4Addr, u16)),
+        mut release: impl FnMut(&ReaskSource),
     ) {
         self.sources.retain(|endpoint, source| {
             if source.job_token != token {
                 return true;
             }
             self.pending.take_reply(endpoint.0, endpoint.1);
-            release(*endpoint, source.lease_endpoint);
+            release(source);
             false
         });
     }
@@ -81,6 +81,35 @@ impl ReaskSourceSet {
         }
         source.next_reask = now;
         true
+    }
+
+    /// Deadline processing is independent of new UDP traffic and also
+    /// consumes pending gates, so a late ACK cannot resurrect a release.
+    pub(crate) fn drain_tcp_due(&mut self, now: Instant, mut release: impl FnMut(ReaskSource)) {
+        for ((ip, port), source) in self.sources.extract_if(|_, source| source.tcp_due(now)) {
+            self.pending.take_reply(ip, port);
+            release(source);
+        }
+    }
+
+    pub(crate) fn has_due_source(&self, now: Instant) -> bool {
+        self.sources.values().any(|source| {
+            source.is_due(now)
+                && !source.fallback_tcp_only
+                && !self
+                    .pending
+                    .is_pending(source.endpoint.0, source.endpoint.1)
+        })
+    }
+
+    /// One opportunity per direct refresh window, including local skips.
+    /// Only mark_reasked, after a real send, opens the peer's reply gate.
+    pub(crate) fn consume_direct_window(&mut self, endpoint: (Ipv4Addr, u16)) {
+        if let Some(source) = self.sources.get_mut(&endpoint)
+            && let Some(deadline) = source.tcp_eligible_at
+        {
+            source.next_reask = deadline;
+        }
     }
 
     /// Endpoints whose next reask is due *and* have no reply outstanding — the
@@ -227,6 +256,9 @@ impl ReaskSourceSet {
         // Anti-spoof correlation gate: only accept a reply we asked for.
         self.pending.take_reply(ip, udp_port)?;
         let source = self.sources.get_mut(&(ip, udp_port))?;
+        if source.tcp_due(now) {
+            return None;
+        }
         let action = apply_reask_reply(source, reply, now);
         if matches!(action, ReaskAction::DropSource) {
             self.sources.remove(&(ip, udp_port));

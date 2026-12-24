@@ -63,6 +63,7 @@ pub(super) async fn exchange_probe(
     for _ in 0..64 {
         if !requested && observed_profile.is_some() {
             request_metadata(transport, &options, &state).await?;
+            state.last_tcp_file_request = Some(tokio::time::Instant::now().into_std());
             requested = true;
         }
         // An accepted callback can already own a browse operation from the listener.
