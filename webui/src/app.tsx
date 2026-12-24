@@ -82,7 +82,7 @@ import { UpdateWarning } from "./components";
 import "@tabler/core/dist/css/tabler.min.css";
 import "./styles.css";
 import { SettingsView, type SettingsStatusCard } from "./settings";
-import { useRefreshRead } from "./useRefreshRead";
+import { PageVisible, useDownloadInvalidation, usePageVisible, useRefreshRead } from "./useRefreshRead";
 
 const API_KEY_STORAGE = "emulebb.webui.apiKey";
 const SNAPSHOT_LIMIT = 500;
@@ -243,6 +243,7 @@ export function App({ appearance }: { appearance: Appearance }) {
   }, [notice]);
   const [error, setError] = useState("");
   const [refreshError, setRefreshError] = useState("");
+  const [previewError, setPreviewError] = useState("");
   const snapshotUpdatedAt = useRef<Date | null>(null);
   const [supportingReadError, setSupportingReadError] = useState("");
   const [refreshGeneration, setRefreshGeneration] = useState(0);
@@ -277,6 +278,7 @@ export function App({ appearance }: { appearance: Appearance }) {
     setSearchError(null);
     setSearchSessionsError("");
     setRefreshError("");
+    setPreviewError("");
     setSupportingReadError("");
     setSearchSessionCursor(null);
     setSearchSessionNextCursor(null);
@@ -364,34 +366,48 @@ export function App({ appearance }: { appearance: Appearance }) {
     };
   }, [apiKey, authAttempt, resetProtectedState]);
 
+  const visible = usePageVisible();
+  const reading = visible && authState === "authenticated";
+  const showsPreview = !route.notFound && (tab === "overview" || tab === "network");
+  const downloadTarget = !reading || route.notFound ? null : showsPreview ? "preview" : tab === "downloads" ? "downloads" : null;
+  const { generation: downloadGeneration, invalidate, refreshNow } =
+    useDownloadInvalidation(downloadTarget, REFRESH_INTERVAL_MS, sessionSignal);
+
   const refresh = useCallback(() => {
     setRefreshGeneration((value) => value + 1);
-  }, []);
+    refreshNow();
+  }, [refreshNow]);
 
   const readSnapshot = useCallback(async (signal: AbortSignal) => {
-    const [snapshotResult, previewResult] = await Promise.allSettled([
-      client.get<Snapshot>(`snapshot?limit=${SNAPSHOT_LIMIT}`, signal),
-      client.getPage<DownloadSummary>("downloads?view=all&limit=12", signal)
-    ]);
-    if (signal.aborted) return;
-    if (snapshotResult.status === "fulfilled") {
-      const next = snapshotResult.value;
+    try {
+      const next = await client.get<Snapshot>(`snapshot?limit=${SNAPSHOT_LIMIT}`, signal);
+      if (signal.aborted) return;
       setSnapshot(next);
       snapshotUpdatedAt.current = new Date();
       setAppInfo((current) => current ?? next.app ?? null);
-    }
-    if (previewResult.status === "fulfilled") setDownloadPreview(previewResult.value.data);
-    if (snapshotResult.status === "rejected") {
+      setRefreshError("");
+    } catch (caught) {
+      if (signal.aborted) return;
       const lastUpdate = snapshotUpdatedAt.current;
-      const failure = errorMessage(snapshotResult.reason);
+      const failure = errorMessage(caught);
       setRefreshError(lastUpdate
         ? `Dashboard: ${failure}. Last dashboard update at ${lastUpdate.toLocaleTimeString()}`
         : `Dashboard: ${failure}`);
-    } else {
-      setRefreshError(previewResult.status === "rejected" ? errorMessage(previewResult.reason) : "");
     }
   }, []);
-  useRefreshRead(authState === "authenticated" ? readSnapshot : null, refreshGeneration);
+  useRefreshRead(reading ? readSnapshot : null, refreshGeneration);
+
+  const readPreview = useCallback(async (signal: AbortSignal) => {
+    try {
+      const result = await client.getPage<DownloadSummary>("downloads?view=all&limit=12", signal);
+      if (signal.aborted) return;
+      setDownloadPreview(result.data);
+      setPreviewError("");
+    } catch (caught) {
+      if (!signal.aborted) setPreviewError(errorMessage(caught));
+    }
+  }, []);
+  useRefreshRead(downloadTarget === "preview" ? readPreview : null, downloadGeneration);
 
   const readLibraryScan = useCallback(async (signal: AbortSignal) => {
     try {
@@ -405,15 +421,15 @@ export function App({ appearance }: { appearance: Appearance }) {
     }
   }, []);
   const showsLibraryScan = !route.notFound && (tab === "overview" || tab === "sharing");
-  useRefreshRead(authState === "authenticated" && showsLibraryScan ? readLibraryScan : null, refreshGeneration);
+  useRefreshRead(reading && showsLibraryScan ? readLibraryScan : null, refreshGeneration);
 
   useEffect(() => {
-    if (authState !== "authenticated") return;
-    // WHY: The periodic read picks up download events too, so event bursts cannot
-    // start extra reads or reorder rows between scheduled updates.
-    const timer = window.setInterval(refresh, REFRESH_INTERVAL_MS);
+    if (!reading) return;
+    const timer = window.setInterval(() => {
+      if (!document.hidden && !sessionSignal.aborted) setRefreshGeneration((value) => value + 1);
+    }, REFRESH_INTERVAL_MS);
     return () => window.clearInterval(timer);
-  }, [authState, refresh]);
+  }, [reading, sessionSignal]);
 
   const readCategories = useCallback(async (signal: AbortSignal) => {
     try {
@@ -427,10 +443,10 @@ export function App({ appearance }: { appearance: Appearance }) {
     }
   }, []);
   const showsCategorySelectors = tab === "downloads" || tab === "search";
-  useRefreshRead(authState === "authenticated" && showsCategorySelectors ? readCategories : null, refreshGeneration);
+  useRefreshRead(reading && showsCategorySelectors ? readCategories : null, refreshGeneration);
 
   useEffect(() => {
-    if (authState !== "authenticated" || tab !== "friends") {
+    if (!reading || tab !== "friends") {
       return;
     }
     let cancelled = false;
@@ -451,10 +467,10 @@ export function App({ appearance }: { appearance: Appearance }) {
     return () => {
       cancelled = true;
     };
-  }, [tab, refreshGeneration, authState]);
+  }, [tab, refreshGeneration, reading]);
 
   useEffect(() => {
-    if (authState !== "authenticated" || tab !== "sharing") {
+    if (!reading || tab !== "sharing") {
       return;
     }
     let cancelled = false;
@@ -475,7 +491,7 @@ export function App({ appearance }: { appearance: Appearance }) {
     return () => {
       cancelled = true;
     };
-  }, [tab, refreshGeneration, authState]);
+  }, [tab, refreshGeneration, reading]);
 
   const readsSettings = tab === "settings" || tab === "network";
   useEffect(() => {
@@ -529,7 +545,7 @@ export function App({ appearance }: { appearance: Appearance }) {
   }, [tab, authState, sessionSignal]);
 
   useEffect(() => {
-    if (authState !== "authenticated" || tab !== "diagnostics") {
+    if (!reading || tab !== "diagnostics") {
       return;
     }
     let cancelled = false;
@@ -556,10 +572,10 @@ export function App({ appearance }: { appearance: Appearance }) {
     return () => {
       cancelled = true;
     };
-  }, [tab, refreshGeneration, authState]);
+  }, [tab, refreshGeneration, reading]);
 
   useEffect(() => {
-    if (authState !== "authenticated" || tab !== "logs") {
+    if (!reading || tab !== "logs") {
       return;
     }
     let cancelled = false;
@@ -580,7 +596,7 @@ export function App({ appearance }: { appearance: Appearance }) {
     return () => {
       cancelled = true;
     };
-  }, [tab, refreshGeneration, authState]);
+  }, [tab, refreshGeneration, reading]);
 
   const forgetSearch = useCallback((searchId: string) => {
     setSearches((current) => current.filter((search) => search.id !== searchId));
@@ -626,20 +642,21 @@ export function App({ appearance }: { appearance: Appearance }) {
     setSearchError(failure ? { key: searchResultKey, message: errorMessage(failure.reason) } : null);
   }, [route.searchId, searchSort, searchOrder, selectedSearchCursor, searchResultKey, sessionSignal, forgetSearch]);
 
-  const searchActive = authState === "authenticated" && tab === "search";
+  const searchActive = reading && tab === "search";
   useRefreshRead(searchActive ? readSearchSessions : null, refreshGeneration);
   useRefreshRead(searchActive ? readSearchResults : null, refreshGeneration);
 
   const downloadSseEnabled = supportsDownloadSse(appInfo) || supportsDownloadSse(capabilities);
 
-  useEffect(() => {
-    if (authState !== "authenticated" || !downloadSseEnabled) {
+  useLayoutEffect(() => {
+    if (!reading || !downloadSseEnabled || sessionSignal.aborted) {
       setEventStreamStatus(pollingEventStreamStatus);
       return;
     }
     const controller = new AbortController();
     let closed = false;
     let lastEventId: string | undefined;
+    let epoch: string | undefined;
     let reconnectAttempts = 0;
     setEventStreamStatus({
       mode: "connecting",
@@ -651,7 +668,7 @@ export function App({ appearance }: { appearance: Appearance }) {
     });
 
     const runStream = async () => {
-      while (!closed) {
+      while (!closed && !sessionSignal.aborted) {
         try {
           setEventStreamStatus((status) => ({
             ...status,
@@ -663,6 +680,13 @@ export function App({ appearance }: { appearance: Appearance }) {
             retryIntervalMs: EVENT_STREAM_RETRY_MS
           }));
           await client.streamDownloadEvents((event: DownloadEvent, cursor?: string) => {
+            if (closed || sessionSignal.aborted || controller.signal.aborted || document.hidden) return;
+            // The initial baseline is covered by the visible read. Treat cursors
+            // as opaque, including IDs outside the exact JavaScript integer range.
+            const initial = event.type === "sync.reset" && event.reason === "initial";
+            const repeatedBaseline = event.epoch === epoch && cursor !== undefined && cursor === lastEventId;
+            if (!initial || (epoch !== undefined && !repeatedBaseline)) invalidate();
+            epoch = event.epoch;
             lastEventId = cursor ?? lastEventId;
             setEventStreamStatus({
               mode: "streaming",
@@ -676,7 +700,7 @@ export function App({ appearance }: { appearance: Appearance }) {
               retryIntervalMs: EVENT_STREAM_RETRY_MS
             });
           }, { signal: controller.signal, lastEventId });
-          if (!closed && !controller.signal.aborted) {
+          if (!closed && !sessionSignal.aborted && !controller.signal.aborted) {
             setEventStreamStatus((status) => ({
               ...status,
               mode: "reconnecting",
@@ -688,7 +712,7 @@ export function App({ appearance }: { appearance: Appearance }) {
             }));
           }
         } catch (streamError) {
-          if (closed || controller.signal.aborted) {
+          if (closed || sessionSignal.aborted || controller.signal.aborted) {
             return;
           }
           reconnectAttempts += 1;
@@ -712,7 +736,7 @@ export function App({ appearance }: { appearance: Appearance }) {
       closed = true;
       controller.abort();
     };
-  }, [apiKey, authState, downloadSseEnabled]);
+  }, [apiKey, reading, downloadSseEnabled, sessionSignal, invalidate]);
 
   const resetSession = () => {
     session.current.abort();
@@ -900,7 +924,7 @@ export function App({ appearance }: { appearance: Appearance }) {
     }
   };
   const downloadsProps = {
-    categories, client, run, refreshGeneration, downloadId: route.downloadId,
+    categories, client, run, refreshGeneration: downloadGeneration, downloadId: route.downloadId,
     onSelectDownload: (id: string | null) => navigate({ tab: "downloads", downloadId: id ?? undefined }),
     onDownloadRemoved: (id: string) => {
       if (sessionSignal.aborted) return;
@@ -974,7 +998,7 @@ export function App({ appearance }: { appearance: Appearance }) {
               <span><UploadCloud size={15} aria-hidden="true" /><span class="visually-hidden">Upload rate </span>{uploadRate}</span>
             </div>}
             {authState === "authenticated" && <UpdateWarning message={
-              refreshError || (showsLibraryScan ? libraryScanError : "") || (tab === "network" ? settingsReadError : "") || supportingReadError
+              refreshError || (showsPreview ? previewError : "") || (showsLibraryScan ? libraryScanError : "") || (tab === "network" ? settingsReadError : "") || supportingReadError
             } />}
             <div class="appearance-control" ref={appearanceControl}>
               <button type="button" class="header-icon" ref={appearanceButton} aria-label="Appearance" title="Appearance"
@@ -1015,7 +1039,7 @@ export function App({ appearance }: { appearance: Appearance }) {
             </section> : authState !== "authenticated" && authForm}
 
             {!route.notFound && authState === "authenticated" && (
-              <>
+              <PageVisible.Provider value={visible}>
                 {/* WHY: Keep feedback in a stable sibling so an action cannot remount the active view. */}
                 <div class="desktop-action-feedback">
                   {message && <div class="notice alert alert-success" role="status">{message}</div>}
@@ -1095,7 +1119,7 @@ export function App({ appearance }: { appearance: Appearance }) {
             )}
             {tab === "diagnostics" && <DiagnosticsView app={appInfo} capabilities={capabilities} runtimeDiagnostics={runtimeDiagnostics} eventStreamStatus={eventStreamStatus} client={client} run={run} focusStorage={settingsSectionTarget === "storage"} />}
                 {tab === "logs" && <LogsView logs={logs} client={client} run={run} />}
-              </>
+              </PageVisible.Provider>
             )}
           </div>
         </div>

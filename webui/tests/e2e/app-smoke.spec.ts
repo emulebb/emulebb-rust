@@ -158,6 +158,92 @@ test("Search refreshes download state on the exact claim and offers it again aft
   await expect(results.getByRole("button", { name: "Download", exact: true })).toHaveCount(2);
 });
 
+test("hidden views stop routine reads and refresh once on return without remounting selections", async ({ page }) => {
+  const requests: RecordedApiRequest[] = [];
+  await page.route("**/api/v1/**", installMockApi(requests));
+  await page.clock.install();
+  await page.goto("/downloads/1");
+  const row = page.locator(".selected-row").filter({ hasText: "Sample Transfer.bin" });
+  await expect(row).toBeVisible();
+  await expect(page.locator(".workflow-facts")).toContainText("25.0%");
+  const reads = (path: string) => requests.filter((r) => r.method === "GET" && r.path === path).length;
+  await expect.poll(() => reads("events")).toBe(1);
+  const visibility = async (hidden: boolean) => page.evaluate((value) => {
+    Object.defineProperty(document, "hidden", { configurable: true, value });
+    document.dispatchEvent(new Event("visibilitychange"));
+    document.dispatchEvent(new Event("visibilitychange"));
+  }, hidden);
+  await row.evaluate((item) => item.setAttribute("data-test-identity", "first"));
+  await visibility(true);
+  const count = requests.length;
+  await page.clock.fastForward(65_000);
+  expect(requests).toHaveLength(count);
+  await visibility(false);
+  await expect.poll(() => reads("downloads/1")).toBe(2);
+  await expect.poll(() => reads("events")).toBe(2);
+  await page.clock.fastForward(2_000);
+  for (const path of ["downloads", "downloads/1", "snapshot", "categories", "events"]) {
+    expect(reads(path), path).toBe(2);
+  }
+  expect(requests.some((r) => r.path === "downloads" && new URLSearchParams(r.query).get("limit") === "12")).toBe(false);
+  await expect(row).toHaveAttribute("data-test-identity", "first");
+  await visibility(true);
+  await page.getByRole("button", { name: "Log out" }).click();
+  await expect(page.getByRole("button", { name: "Connect", exact: true })).toBeVisible();
+  const afterLogout = requests.length;
+  await visibility(false);
+  await page.clock.fastForward(30_000);
+  expect(requests).toHaveLength(afterLogout);
+});
+
+test("download invalidations coalesce and resume from opaque cursors without refreshing unrelated reads", async ({ page }) => {
+  const requests: RecordedApiRequest[] = [];
+  const mock = installMockApi(requests);
+  const cursors: (string | undefined)[] = [];
+  let release: (() => void) | undefined;
+  let downloads = 0;
+  const epoch = "00000000-0000-4000-8000-000000000001";
+  const cursor = epoch + ":9007199254740993";
+  await page.route("**/api/v1/**", async (route) => {
+    const request = route.request();
+    const path = new URL(request.url()).pathname.slice("/api/v1/".length);
+    if (path === "events") {
+      cursors.push(request.headers()["last-event-id"]);
+      if (cursors.length > 2) return route.fulfill({ status: 503 });
+      const events = cursors.length === 1
+        ? Array.from({ length: 40 }, (_, index) => ({
+          id: index + 1, type: index % 2 ? "download.changed" : "download.removed", downloadId: "7", epoch,
+        }))
+        : [{ id: 0, type: "sync.reset", reason: "epoch-changed", epoch: "new-epoch" }];
+      return route.fulfill({ contentType: "text/event-stream", body: events.map((event, index) =>
+        `id: ${index === 39 ? cursor : event.epoch + ":" + event.id}\ndata: ${JSON.stringify(event)}\n\n`).join("") });
+    }
+    if (path === "downloads" && ++downloads === 2) await new Promise<void>((resolve) => { release = resolve; });
+    return mock(route);
+  });
+  await page.clock.install();
+  const waitForEvents = () => page.waitForResponse((response) => new URL(response.url()).pathname === "/api/v1/events");
+  const first = waitForEvents();
+  await page.goto("/downloads");
+  const row = page.getByRole("row").filter({ hasText: "Sample Transfer.bin" });
+  await expect(row).toBeVisible();
+  await (await first).finished();
+  await page.clock.fastForward(2_000);
+  await expect.poll(() => downloads).toBe(2);
+  const second = waitForEvents();
+  await page.clock.fastForward(1_200);
+  await (await second).finished();
+  expect(cursors).toEqual([undefined, cursor]);
+  await page.clock.fastForward(2_000);
+  expect(downloads).toBe(2);
+  release!();
+  await expect.poll(() => downloads).toBe(3);
+  await expect(row).toBeVisible();
+  for (const path of ["snapshot", "categories"]) expect(requests.filter((r) => r.path === path)).toHaveLength(1);
+  await page.clock.fastForward(10_000);
+  await expect.poll(() => downloads).toBe(4);
+});
+
 test("Search refresh keeps results visible and reads once per cadence despite event bursts", async ({ page }) => {
   const search = { id: "1", query: "Sample", status: "running", resultCount: 2 };
   const results = [

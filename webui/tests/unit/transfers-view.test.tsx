@@ -37,7 +37,9 @@ it("reads and filters an offline peer's stored browse before queueing a file", a
   expect(await screen.findByText("Canary.bin")).toBeVisible();
   expect(post).not.toHaveBeenCalled();
   fireEvent.input(screen.getByRole("textbox", { name: "Filter shared files" }), { target: { value: "canary" } });
-  await waitFor(() => expect(get).toHaveBeenCalledWith("peers/3/browse-snapshot?offset=0&limit=100&filter=canary"));
+  await waitFor(() => expect(get).toHaveBeenLastCalledWith("peers/3/browse-snapshot?offset=0&limit=100&filter=canary", expect.any(AbortSignal)));
+  expect(get.mock.calls[0][1]?.aborted).toBe(true);
+  expect(get.mock.calls.at(-1)?.[1]?.aborted).toBe(false);
   fireEvent.click(screen.getByRole("checkbox", { name: "Select Canary.bin" }));
   fireEvent.click(screen.getByRole("button", { name: "Queue selected (1)" }));
   await waitFor(() => expect(post).toHaveBeenCalledWith("downloads", {

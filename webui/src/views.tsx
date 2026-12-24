@@ -1,5 +1,5 @@
 import type { ComponentChildren } from "preact";
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "preact/hooks";
+import { useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from "preact/hooks";
 import { ReportedNameTooltip, SearchObservations } from "./searchObservations";
 import { SearchLocalLabels } from "./searchLocalEvidence";
 import {
@@ -7,7 +7,7 @@ import {
 } from "./searchDownloads";
 import { LibraryTags } from "./libraryTags";
 import { clearEd2kHandoff, isEd2kFileLink, readEd2kHandoff } from "./ed2kHandoff";
-import { useRefreshRead } from "./useRefreshRead";
+import { PageVisible, useRefreshRead } from "./useRefreshRead";
 import { readCategoryPage } from "./categoryPages";
 import { DiagnosticsStorage } from "./diagnosticsStorage";
 import { pathForDownload } from "./routes";
@@ -785,9 +785,11 @@ function SourceBrowsePanel(props: { path: string; peer: string; client: RestClie
     return () => { cancelled = true; };
   }, [props.client, props.path, request]);
 
+  const visible = useContext(PageVisible);
   useEffect(() => {
-    if (!browseId && (!props.snapshot || request)) return;
-    let cancelled = false;
+    if (!visible || (!browseId && (!props.snapshot || request))) return;
+    const controller = new AbortController();
+    const { signal } = controller;
     let timer: ReturnType<typeof setTimeout> | undefined;
     const loadPage = async () => {
       try {
@@ -796,26 +798,26 @@ function SourceBrowsePanel(props: { path: string; peer: string; client: RestClie
         if (directory) query.set("directory", directory);
         let value: PeerBrowseListing;
         if (browseId) {
-          value = await props.client.get<PeerBrowsePage>(`${props.path}/${encodeSegment(browseId)}?${query}`);
+          value = await props.client.get<PeerBrowsePage>(`${props.path}/${encodeSegment(browseId)}?${query}`, signal);
         } else {
-          const saved = await props.client.get<SavedPeerPage>(`${props.snapshot}?${query}`);
-          if (!cancelled) setSavedAt(saved.savedAt);
+          const saved = await props.client.get<SavedPeerPage>(`${props.snapshot}?${query}`, signal);
+          if (!signal.aborted) setSavedAt(saved.savedAt);
           value = { ...saved, status: "complete" };
         }
-        if (cancelled) return;
+        if (signal.aborted) return;
         setPage(value);
         if (value.status === "pending") timer = setTimeout(() => void loadPage(), 1_000);
       } catch (caught) {
-        if (!cancelled) setError(errorMessage(caught));
+        if (!signal.aborted) setError(errorMessage(caught));
       } finally {
-        if (!cancelled) setLoading(false);
+        if (!signal.aborted) setLoading(false);
       }
     };
     setLoading(true);
     setError("");
     void loadPage();
-    return () => { cancelled = true; clearTimeout(timer); };
-  }, [props.client, props.path, props.snapshot, request, browseId, offset, filter, directory]);
+    return () => { controller.abort(); clearTimeout(timer); };
+  }, [visible, props.client, props.path, props.snapshot, request, browseId, offset, filter, directory]);
 
   const fileKey = (file: BrowsedFile) => `${file.fileHash}:${file.sizeBytes}`;
   const toggle = (file: BrowsedFile) => setSelection((current) => {
@@ -3088,7 +3090,9 @@ function WelcomePeers(props: { client: RestClient; hash?: string; onBrowse: (pee
   const cursor = cursors[cursors.length - 1];
   const [page, setPage] = useState<CursorPage<KnownPeer> | null>(null);
   const [error, setError] = useState("");
+  const visible = useContext(PageVisible);
   useEffect(() => {
+    if (!visible) return;
     const controller = new AbortController();
     const signal = controller.signal;
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -3110,7 +3114,7 @@ function WelcomePeers(props: { client: RestClient; hash?: string; onBrowse: (pee
     };
     void read();
     return () => { controller.abort(); clearTimeout(timer); };
-  }, [props.client, props.hash, cursor]);
+  }, [visible, props.client, props.hash, cursor]);
   const navigate = (history: (string | null)[]) => {
     setPage(null);
     setError("");
