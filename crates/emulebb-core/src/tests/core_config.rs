@@ -259,6 +259,7 @@ async fn vpn_guard_revokes_standalone_global_search_without_an_installed_runtime
             attempted: true,
             succeeded: true,
             public_ip: Some(ip),
+            observed_at: Some(tokio::time::Instant::now()),
             ..Default::default()
         };
         vpn_guard::EgressProbeReport {
@@ -385,12 +386,14 @@ async fn vpn_guard_waits_for_verified_public_egress_and_rejects_stale_probes() {
             attempted: true,
             succeeded: true,
             public_ip: Some(Ipv4Addr::new(8, 8, 8, 8)),
+            observed_at: Some(tokio::time::Instant::now()),
             ..Default::default()
         },
         http: emulebb_ed2k::public_ip_probe::BoundProbeResult {
             attempted: true,
             succeeded: true,
             public_ip: Some(Ipv4Addr::new(8, 8, 8, 9)),
+            observed_at: Some(tokio::time::Instant::now()),
             ..Default::default()
         },
     };

@@ -4,9 +4,11 @@ use std::{
         Arc, Weak,
         atomic::{AtomicBool, Ordering},
     },
+    time::{Duration, SystemTime},
 };
 
 use tokio::sync::OnceCell;
+use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use emulebb_ed2k::NetworkInterface;
@@ -16,6 +18,10 @@ use emulebb_settings::product::{NetworkHostnameLookupValues, is_public_ipv4_rang
 use crate::{Ed2kNetworkConfig, VpnGuardConfig, VpnGuardProbeStatus, VpnGuardStatus};
 
 pub(crate) mod https_probe;
+
+// Leave room for the five-minute refresh and its full provider failover.
+// Both transports must still have fresh evidence when the round completes.
+const EVIDENCE_LIFETIME: Duration = Duration::from_secs(10 * 60);
 
 /// Latest bound egress-probe outcomes (STUN UDP + HTTPS TCP), mirroring eMuleBB's
 /// dual `PublicIpProbe`. Populated by the guard monitor's active egress probe and
@@ -31,7 +37,10 @@ pub struct EgressProbeReport {
 pub(crate) struct EgressProbeState {
     generation: u64,
     active_probe: Weak<OnceCell<()>>,
-    pub(crate) report: EgressProbeReport,
+    report: EgressProbeReport,
+    round_started: Option<SystemTime>,
+    // The older provider observation and the wall clock at the start of its round.
+    evidence: Option<(Instant, SystemTime)>,
     pub(crate) binding_cancel: CancellationToken,
     pub(crate) retry_probe_at: Option<tokio::time::Instant>,
     pub(crate) hostname_lookup: NetworkHostnameLookupValues,
@@ -91,6 +100,7 @@ impl EgressProbeState {
             return (self.generation, round);
         }
         self.generation += 1;
+        self.round_started = Some(SystemTime::now());
         let round = Arc::new(OnceCell::new());
         self.active_probe = Arc::downgrade(&round);
         (self.generation, round)
@@ -100,6 +110,8 @@ impl EgressProbeState {
         self.generation += 1;
         self.active_probe = Weak::new();
         self.report = EgressProbeReport::default();
+        self.round_started = None;
+        self.evidence = None;
         self.retry_probe_at = None;
         self.binding_cancel.cancel();
         self.binding_cancel = CancellationToken::new();
@@ -111,8 +123,57 @@ impl EgressProbeState {
             return false;
         }
         self.retry_probe_at = None;
+        let now = Instant::now();
+        let observed = |leg: &BoundProbeResult| {
+            leg.observed_at.filter(|at| {
+                leg.attempted && leg.succeeded && leg.public_ip.is_some() && *at <= now
+            })
+        };
+        self.evidence = observed(&report.stun)
+            .zip(observed(&report.http))
+            .map(|(udp, tcp)| udp.min(tcp))
+            .zip(self.round_started.take());
+        // A late or malformed round is a failed refresh, with the ordinary
+        // retry cadence. It must not install a timer already in the past.
+        if self.evidence_expired() {
+            self.evidence = None;
+        }
         self.report = report;
         true
+    }
+
+    pub(crate) fn evidence_deadline(&self) -> Option<Instant> {
+        let (oldest, started) = self.evidence?;
+        // Instant may stop during sleep. Wall time can shorten the grant but
+        // never extend it. A backwards jump past the start needs a fresh round.
+        let remaining = started
+            .elapsed()
+            .ok()
+            .and_then(|age| EVIDENCE_LIFETIME.checked_sub(age))
+            .unwrap_or_default();
+        Some((oldest + EVIDENCE_LIFETIME).min(Instant::now() + remaining))
+    }
+
+    pub(crate) fn evidence_expired(&self) -> bool {
+        self.evidence_deadline()
+            .is_some_and(|at| at <= Instant::now())
+    }
+
+    fn egress_block_reason(&self, guard: &VpnGuardConfig) -> Option<String> {
+        if guard.allowed_public_ip_cidrs.is_empty() {
+            return None;
+        }
+        egress_probe_block_reason(guard, &self.report).or_else(|| {
+            (self.evidence.is_none() || self.evidence_expired())
+                .then(|| "VPN Guard requires fresh bound STUN and HTTPS verification".to_owned())
+        })
+    }
+
+    pub(crate) fn verified_report(&self, guard: &VpnGuardConfig) -> Option<&EgressProbeReport> {
+        (guard.mode.is_blocking()
+            && !guard.allowed_public_ip_cidrs.is_empty()
+            && self.egress_block_reason(guard).is_none())
+        .then_some(&self.report)
     }
 }
 
@@ -143,8 +204,9 @@ fn probe_status(probe: &BoundProbeResult) -> VpnGuardProbeStatus {
 pub(crate) fn status(
     network: &Ed2kNetworkConfig,
     public_ip: Option<Ipv4Addr>,
-    report: &EgressProbeReport,
+    state: &EgressProbeState,
 ) -> VpnGuardStatus {
+    let report = &state.report;
     let guard = &network.vpn_guard;
     let blocking = guard.mode.is_blocking();
     let interface_block_reason = if blocking && !interface_confirmed(network) {
@@ -153,9 +215,7 @@ pub(crate) fn status(
         None
     };
     // The two pinned probe legs independently check the UDP and TCP exits.
-    let egress_block = blocking
-        .then(|| egress_probe_block_reason(guard, report))
-        .flatten();
+    let egress_block = blocking.then(|| state.egress_block_reason(guard)).flatten();
     // Reachability learned by the live runtime may disprove earlier probe evidence.
     let learned_block = blocking
         .then(|| public_ip_block_reason(guard, public_ip))
@@ -188,10 +248,7 @@ pub(crate) fn status(
 /// Bound egress verdict. With no CIDR gate there is nothing to verify (`None`).
 /// CIDR enforcement requires both pinned legs to report an allowlisted exit.
 /// The addresses may differ because TCP and UDP can use different allowed exits.
-pub(crate) fn egress_probe_block_reason(
-    guard: &VpnGuardConfig,
-    report: &EgressProbeReport,
-) -> Option<String> {
+fn egress_probe_block_reason(guard: &VpnGuardConfig, report: &EgressProbeReport) -> Option<String> {
     if guard.allowed_public_ip_cidrs.is_empty() {
         return None;
     }
@@ -284,6 +341,36 @@ mod tests {
             provider: "http://test/".to_string(),
             error: (!succeeded).then(|| "unreachable".to_string()),
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn vpn_guard_evidence_cannot_outlive_sleep_or_a_clock_reset() {
+        let guard = guard("8.8.8.0/24");
+        let report = || EgressProbeReport {
+            stun: probe(true, Some(Ipv4Addr::new(8, 8, 8, 8)), true),
+            http: probe(true, Some(Ipv4Addr::new(8, 8, 8, 9)), true),
+        };
+        let mut state = EgressProbeState::default();
+        let (ticket, _) = state.begin_or_join();
+        assert!(state.finish(ticket, report()));
+        assert!(state.verified_report(&guard).is_some());
+        let outage = Duration::from_secs(12 * 60 * 60);
+        let wall = SystemTime::now();
+        for start in [wall - outage, wall + outage] {
+            // No monotonic time elapses on the simulated sleeping host.
+            state.evidence.as_mut().unwrap().1 = start;
+            assert!(state.evidence_expired());
+            assert!(state.verified_report(&guard).is_none());
+        }
+        // A probe started before suspension cannot renew on wake.
+        let (ticket, _) = state.begin_or_join();
+        state.round_started = Some(wall - outage);
+        assert!(state.finish(ticket, report()));
+        assert!(state.verified_report(&guard).is_none());
+        assert!(state.evidence_deadline().is_none());
+        let (ticket, _) = state.begin_or_join();
+        assert!(state.finish(ticket, report()));
+        assert!(state.verified_report(&guard).is_some());
     }
 
     #[test]

@@ -598,17 +598,27 @@ mod tests {
             ..Default::default()
         };
         let udp = Ipv4Addr::new(8, 8, 8, 8);
-        state.report.stun = leg(udp);
+        let publish = |state: &mut EgressProbeState, tcp: Option<Ipv4Addr>| {
+            let (ticket, _) = state.begin_or_join();
+            assert!(state.finish(
+                ticket,
+                crate::vpn_guard::EgressProbeReport {
+                    stun: leg(udp),
+                    http: tcp.map(leg).unwrap_or_default(),
+                }
+            ));
+        };
+        publish(&mut state, None);
         assert_eq!(
             reuse_guard_stun(state.verified_stun_for(&binding), &writer),
             None
         );
-        state.report.http = leg(Ipv4Addr::new(1, 1, 1, 1));
+        publish(&mut state, Some(Ipv4Addr::new(1, 1, 1, 1)));
         assert_eq!(
             reuse_guard_stun(state.verified_stun_for(&binding), &writer),
             None
         );
-        state.report.http = leg(Ipv4Addr::new(8, 8, 8, 9));
+        publish(&mut state, Some(Ipv4Addr::new(8, 8, 8, 9)));
         for other in [
             EgressBinding::new(binding.address, EgressRoute::DirectSystemRoute),
             EgressBinding::new(Ipv4Addr::LOCALHOST, binding.route.clone()),

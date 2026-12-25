@@ -37,6 +37,7 @@ fn verified() -> EgressProbeReport {
         attempted: true,
         succeeded: true,
         public_ip: Some(Ipv4Addr::new(8, 8, 8, last)),
+        observed_at: Some(tokio::time::Instant::now()),
         ..Default::default()
     };
     EgressProbeReport {
@@ -47,9 +48,7 @@ fn verified() -> EgressProbeReport {
 
 fn recent_report() -> EgressProbeReport {
     let mut report = verified();
-    report.stun.observed_at = Some(tokio::time::Instant::now());
     report.stun.provider = "stun.invalid:3478".to_owned();
-    report.http.observed_at = Some(tokio::time::Instant::now());
     report.http.provider = "https://echo.invalid/".to_owned();
     report
 }
@@ -68,11 +67,11 @@ async fn vpn_guard_prefers_only_recent_verified_providers_on_the_current_binding
     };
     assert_cold();
     publish(recent_report());
-    tokio::time::advance(super::GUARD_PROVIDER_MAX_AGE / 2).await;
+    tokio::time::advance(std::time::Duration::from_secs(300)).await;
     let hints = providers();
     assert_eq!(hints.stun.as_deref(), Some("stun.invalid:3478"));
     assert_eq!(hints.https.as_deref(), Some("https://echo.invalid/"));
-    tokio::time::advance(super::GUARD_PROVIDER_MAX_AGE / 2).await;
+    tokio::time::advance(std::time::Duration::from_secs(300)).await;
     assert_cold();
 
     publish(recent_report());
@@ -155,9 +154,8 @@ async fn vpn_guard_inactive_cidr_gate_skips_providers() {
     }
 }
 
-#[tokio::test]
-async fn disallowed_live_exit_revokes_both_transports_before_the_next_inventory_tick() {
-    let root = crate::unique_runtime_dir("vpn-exit-change");
+fn loopback_guard_core(label: &str) -> EmulebbCore {
+    let root = crate::unique_runtime_dir(label);
     let mut network =
         crate::tests::test_network_config_with_store(&root, Default::default(), Default::default());
     network.bind_ip = Ipv4Addr::LOCALHOST;
@@ -172,13 +170,152 @@ async fn disallowed_live_exit_revokes_both_transports_before_the_next_inventory_
     network.nat_config.enabled = false;
     network.ed2k.enable_udp_reask = false;
     network.ed2k.server_endpoints = vec!["127.0.0.1:1".into()];
-    let core = EmulebbCore::new_with_network(
+    EmulebbCore::new_with_network(
         "test",
         FileIndex::in_memory().unwrap(),
         &root,
         Some(network),
     )
-    .unwrap();
+    .unwrap()
+}
+
+#[tokio::test(start_paused = true)]
+async fn vpn_guard_requires_fresh_timestamps_for_both_allowed_exits() {
+    use tokio::time::{Duration, Instant, advance};
+
+    let core = loopback_guard_core("vpn-expiry-age");
+    let oldest = Instant::now();
+    advance(Duration::from_secs(600)).await;
+    for stamp in [
+        None,
+        Some(oldest),
+        Some(Instant::now() + Duration::from_secs(1)),
+    ] {
+        for udp in [true, false] {
+            let ticket = core.begin_vpn_guard_probe().unwrap();
+            let mut report = verified();
+            let leg = if udp {
+                &mut report.stun
+            } else {
+                &mut report.http
+            };
+            leg.observed_at = stamp;
+            core.finish_vpn_guard_probe(ticket, report);
+            assert!(core.vpn_guard_status().startup_blocked);
+            assert!(!core.p2p_search_dispatch_ready());
+        }
+    }
+    let ticket = core.begin_vpn_guard_probe().unwrap();
+    let mut report = verified();
+    report.http.observed_at = Some(oldest + Duration::from_secs(1));
+    core.finish_vpn_guard_probe(ticket, report);
+    let (_, permit) = core.standalone_p2p_egress("test").unwrap();
+    advance(Duration::from_secs(1)).await;
+    assert!(core.vpn_guard_status().startup_blocked);
+    assert!(!core.p2p_search_dispatch_ready());
+    // Reading the status must not be responsible for retiring a permit.
+    assert!(!permit.is_cancelled());
+    core.update_vpn_guard_binding(true);
+    assert!(permit.is_cancelled());
+}
+
+#[tokio::test(start_paused = true)]
+async fn vpn_guard_rearms_on_success_and_expires_during_a_shared_stalled_refresh() {
+    use tokio::time::{Duration, advance};
+
+    let core = guarded_core(VpnMode::Block, true);
+    let ticket = core.begin_vpn_guard_probe().unwrap();
+    core.finish_vpn_guard_probe(ticket, verified());
+    let (_, permit) = core.automatic_startup_egress().unwrap();
+    let (stop, stopping) = tokio::sync::watch::channel(false);
+    let mut owner = std::pin::pin!(core.run_p2p_revocations_until_shutdown(stopping));
+    assert!(poll!(&mut owner).is_pending());
+
+    advance(Duration::from_secs(300)).await;
+    let ticket = core.begin_vpn_guard_probe().unwrap();
+    advance(Duration::from_secs(29)).await;
+    core.finish_vpn_guard_probe(ticket, verified());
+    // Deliberately deliver the first timer and the newer report together.
+    advance(Duration::from_secs(271)).await;
+    assert!(poll!(&mut owner).is_pending());
+    assert!(!permit.is_cancelled());
+
+    let mut refresh =
+        std::pin::pin!(core.run_guard_probe_with(|_, _, _, _| std::future::pending()));
+    let mut manual = std::pin::pin!(core.run_guard_probe_with(|_, _, _, _| async {
+        panic!("manual refresh must join the active round")
+    }));
+    assert!(poll!(&mut refresh).is_pending());
+    assert!(poll!(&mut manual).is_pending());
+    let late_ticket = core.begin_vpn_guard_probe().unwrap();
+    advance(Duration::from_secs(328)).await;
+    assert!(poll!(&mut owner).is_pending());
+    assert!(!permit.is_cancelled());
+    advance(Duration::from_secs(1)).await;
+    assert!(poll!(&mut owner).is_pending());
+    assert!(permit.is_cancelled());
+    assert!(poll!(&mut refresh).is_ready());
+    assert!(poll!(&mut manual).is_ready());
+    core.finish_vpn_guard_probe(late_ticket, verified());
+    assert!(core.vpn_guard_status().startup_blocked);
+
+    let ticket = core.begin_vpn_guard_probe().unwrap();
+    core.finish_vpn_guard_probe(ticket, verified());
+    assert!(core.p2p_search_dispatch_ready());
+    assert!(permit.is_cancelled());
+    stop.send(true).unwrap();
+    owner.await;
+}
+
+#[tokio::test]
+async fn vpn_guard_expiry_closes_both_transports_with_the_runtime_lock_held() {
+    let core = loopback_guard_core("vpn-expiry");
+    let ticket = core.begin_vpn_guard_probe().unwrap();
+    core.finish_vpn_guard_probe(ticket, verified());
+    core.connect_ed2k().await.unwrap();
+    core.disconnect_ed2k_server().await.unwrap();
+    let runtime = core.ed2k_runtime.lock().await;
+    let active = runtime.as_ref().unwrap();
+    assert!(active.dht.bind_addr().is_ok());
+    assert!(!active.listener_task.as_ref().unwrap().0.is_cancelled());
+
+    tokio::time::pause();
+    let (stop, stopping) = tokio::sync::watch::channel(false);
+    let mut owner = std::pin::pin!(core.run_p2p_revocations_until_shutdown(stopping));
+    assert!(poll!(&mut owner).is_pending());
+    tokio::time::advance(std::time::Duration::from_secs(601)).await;
+    assert!(poll!(&mut owner).is_pending());
+    assert!(active.shutdown.load(std::sync::atomic::Ordering::Acquire));
+    assert!(active.dht.bind_addr().is_err());
+    assert!(active.listener_task.as_ref().unwrap().0.is_cancelled());
+    stop.send(true).unwrap();
+    drop(runtime);
+    tokio::time::resume();
+    owner.await;
+    core.drain_persistence().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn vpn_guard_late_refresh_cannot_extend_an_expired_permit() {
+    let core = loopback_guard_core("vpn-expiry-late");
+    let ticket = core.begin_vpn_guard_probe().unwrap();
+    core.finish_vpn_guard_probe(ticket, verified());
+    let (_, permit) = core.standalone_p2p_egress("test").unwrap();
+    let late = core.begin_vpn_guard_probe().unwrap();
+    tokio::time::advance(std::time::Duration::from_secs(601)).await;
+    // The provider wakes before the timer or the inventory observer.
+    core.finish_vpn_guard_probe(late, verified());
+    assert!(permit.is_cancelled());
+    assert!(core.vpn_guard_status().startup_blocked);
+    let fresh = core.begin_vpn_guard_probe().unwrap();
+    core.finish_vpn_guard_probe(fresh, verified());
+    assert!(core.vpn_guard_status().egress_verified);
+    assert!(permit.is_cancelled());
+}
+
+#[tokio::test]
+async fn disallowed_live_exit_revokes_both_transports_before_the_next_inventory_tick() {
+    let core = loopback_guard_core("vpn-exit-change");
 
     for via_server in [true, false] {
         assert!(core.vpn_guard_status().startup_blocked);
