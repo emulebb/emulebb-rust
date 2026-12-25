@@ -173,16 +173,41 @@ async fn drain_keyword_udp_responses(
     }
 }
 
+async fn send_keyword_search_to_server(
+    socket: &tokio::net::UdpSocket,
+    server: &ResolvedServerEntry,
+    payloads: &UdpKeywordSearchPayloads,
+    attempt: usize,
+    server_count: usize,
+) -> Result<()> {
+    debug!(
+        "ED2K UDP keyword search attempt={}/{} endpoint={} name={}",
+        attempt,
+        server_count,
+        server.base_endpoint(),
+        server.entry.display_name()
+    );
+    let search_payload = if server.entry.udp_flags & SERVER_UDP_FLAG_LARGEFILES != 0 {
+        &payloads.large_file
+    } else {
+        &payloads.legacy
+    };
+    send_udp_keyword_search(socket, server, search_payload)
+        .await
+        .inspect_err(|error| {
+            warn!(
+                "failed to send ED2K UDP keyword search endpoint={}: {error}",
+                server.base_endpoint()
+            );
+        })
+}
+
 /// Executes ED2K global UDP keyword searches across configured servers.
 ///
 /// Stock eMule sends the local keyword search through the connected server TCP
 /// session and sends `OP_GLOBSEARCHREQ*` over UDP only to other servers. This
 /// helper implements that global UDP part without opening any extra TCP server
 /// login sessions.
-#[expect(
-    clippy::cognitive_complexity,
-    reason = "linear protocol orchestration flow"
-)]
 pub async fn search_keyword_udp_servers(
     options: Ed2kUdpKeywordSearchOptions<'_>,
 ) -> Result<Vec<Ed2kServerSearchObservation>> {
@@ -247,28 +272,19 @@ pub async fn search_keyword_udp_servers(
         if excluded_endpoint == Some(resolved_server.base_endpoint()) {
             continue;
         }
-        debug!(
-            "ED2K UDP keyword search attempt={}/{} endpoint={} name={}",
+        if let Err(error) = send_keyword_search_to_server(
+            &socket,
+            &resolved_server,
+            &search_payloads,
             attempt_index + 1,
             server_count,
-            resolved_server.base_endpoint(),
-            resolved_server.entry.display_name()
-        );
-        let search_payload = if resolved_server.entry.udp_flags & SERVER_UDP_FLAG_LARGEFILES != 0 {
-            &search_payloads.large_file
-        } else {
-            &search_payloads.legacy
-        };
-        if let Err(error) = send_udp_keyword_search(&socket, &resolved_server, search_payload).await
+        )
+        .await
         {
-            warn!(
-                "failed to send ED2K UDP keyword search endpoint={}: {error}",
-                resolved_server.base_endpoint()
-            );
             last_error = Some(error);
             continue;
         }
-        queried_servers.push(resolved_server.clone());
+        queried_servers.push(resolved_server);
 
         let pacing_deadline = TokioInstant::now() + UDP_KEYWORD_SERVER_WALK_INTERVAL;
         if let Some(error) = drain_keyword_udp_responses(

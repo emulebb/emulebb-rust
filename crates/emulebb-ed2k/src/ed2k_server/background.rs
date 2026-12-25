@@ -914,10 +914,69 @@ fn stop_callback_before_dispatch(
     None
 }
 
-#[expect(
-    clippy::cognitive_complexity,
-    reason = "linear protocol orchestration flow"
-)]
+async fn start_background_keyword_search(
+    session: &mut ServerSession,
+    query: String,
+    criteria: &SearchCriteria,
+    timeout: Duration,
+    cancel: CancellationToken,
+    result_sink: Option<mpsc::WeakSender<Ed2kServerSearchObservation>>,
+    response: oneshot::Sender<BackgroundKeywordSearchResponse>,
+) -> Result<Option<PendingBackgroundServerSearch>> {
+    if cancel.is_cancelled() {
+        let _ = response.send(Ok(Ed2kBackgroundKeywordSearchOutcome::Replied(Vec::new())));
+        return Ok(None);
+    }
+    let result_sink = result_sink.and_then(|sink| sink.upgrade());
+    let supports_64bit = session.server_flags.unwrap_or_default() & SERVER_TCP_FLAG_LARGEFILES != 0;
+    // WHY: legacy servers do not understand the 64-bit numeric search
+    // node. Stock eMule saturates oversized terms to UINT32_MAX for
+    // those peers instead of emitting an unsupported wire type.
+    let search_payload = match encode_search_request_with_criteria(&query, criteria, supports_64bit)
+    {
+        Ok(payload) => payload,
+        Err(error) => {
+            // A malformed query will fail on every server. Return
+            // its actual error and leave the healthy stream alone.
+            let _ = response.send(Err(BackgroundSearchFailure {
+                message: error.to_string(),
+                interrupted: false,
+            }));
+            return Ok(None);
+        }
+    };
+    if search_payload.is_empty() {
+        let _ = response.send(Ok(Ed2kBackgroundKeywordSearchOutcome::Replied(Vec::new())));
+        return Ok(None);
+    }
+    wait_for_offer_files_settle(session).await;
+    if cancel.is_cancelled() || response.is_closed() {
+        return Ok(None);
+    }
+    session.set_phase(
+        ServerSessionPhase::SearchActive,
+        format!("dispatching background keyword search query={query:?}"),
+    );
+    session
+        .send_packet(OP_SEARCHREQUEST, &search_payload)
+        .await?;
+    debug!(
+        endpoint = %session.endpoint,
+        trace_id = %session.trace_id,
+        role = %session.trace_role,
+        "sent ED2K background keyword search"
+    );
+    Ok(Some(Keyword {
+        query,
+        deadline: TokioInstant::now() + timeout,
+        results: Vec::new(),
+        page_count: 0,
+        cancel,
+        result_sink,
+        response,
+    }))
+}
+
 pub(super) async fn start_background_server_search(
     session: &mut ServerSession,
     context: BackgroundServerSearchContext<'_>,
@@ -932,62 +991,16 @@ pub(super) async fn start_background_server_search(
             result_sink,
             response,
         } => {
-            if cancel.is_cancelled() {
-                let _ = response.send(Ok(Ed2kBackgroundKeywordSearchOutcome::Replied(Vec::new())));
-                return Ok(None);
-            }
-            let result_sink = result_sink.and_then(|sink| sink.upgrade());
-            let supports_64bit =
-                session.server_flags.unwrap_or_default() & SERVER_TCP_FLAG_LARGEFILES != 0;
-            // WHY: legacy servers do not understand the 64-bit numeric search
-            // node. Stock eMule saturates oversized terms to UINT32_MAX for
-            // those peers instead of emitting an unsupported wire type.
-            let search_payload = match encode_search_request_with_criteria(
-                &query,
-                criteria.as_ref(),
-                supports_64bit,
-            ) {
-                Ok(payload) => payload,
-                Err(error) => {
-                    // A malformed query will fail on every server. Return
-                    // its actual error and leave the healthy stream alone.
-                    let _ = response.send(Err(BackgroundSearchFailure {
-                        message: error.to_string(),
-                        interrupted: false,
-                    }));
-                    return Ok(None);
-                }
-            };
-            if search_payload.is_empty() {
-                let _ = response.send(Ok(Ed2kBackgroundKeywordSearchOutcome::Replied(Vec::new())));
-                return Ok(None);
-            }
-            wait_for_offer_files_settle(session).await;
-            if cancel.is_cancelled() || response.is_closed() {
-                return Ok(None);
-            }
-            session.set_phase(
-                ServerSessionPhase::SearchActive,
-                format!("dispatching background keyword search query={query:?}"),
-            );
-            session
-                .send_packet(OP_SEARCHREQUEST, &search_payload)
-                .await?;
-            debug!(
-                endpoint = %session.endpoint,
-                trace_id = %session.trace_id,
-                role = %session.trace_role,
-                "sent ED2K background keyword search"
-            );
-            Ok(Some(Keyword {
+            start_background_keyword_search(
+                session,
                 query,
-                deadline: TokioInstant::now() + timeout,
-                results: Vec::new(),
-                page_count: 0,
+                &criteria,
+                timeout,
                 cancel,
                 result_sink,
                 response,
-            }))
+            )
+            .await
         }
         BackgroundServerSearchRequest::Source {
             file_hash,
