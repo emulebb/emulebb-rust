@@ -3,7 +3,10 @@ import importlib.util
 import json
 from pathlib import Path
 import shlex
+import subprocess
+import sys
 import unittest
+from unittest.mock import call, patch
 
 import yaml
 
@@ -11,9 +14,9 @@ ROOT = Path(__file__).resolve().parents[2]
 SPEC = importlib.util.spec_from_file_location("quality_parity", ROOT / "tools/rust_quality_gate.py")
 QUALITY = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(QUALITY)
-LOCK_SPEC = importlib.util.spec_from_file_location("branch_lock_scope", ROOT / "tools/branch_cargo_lock_scope.py")
-LOCK_SCOPE = importlib.util.module_from_spec(LOCK_SPEC)
-LOCK_SPEC.loader.exec_module(LOCK_SCOPE)
+sys.path.insert(0, str(ROOT / "tools"))
+import branch_cargo_lock_scope as LOCK_SCOPE
+import check_local_cargo_locks as LOCAL_LOCKS
 
 
 class CiParityTests(unittest.TestCase):
@@ -209,6 +212,12 @@ class CiParityTests(unittest.TestCase):
             ("workspace", "cargo metadata --locked --format-version 1 --filter-platform x86_64-unknown-linux-gnu > /dev/null"),
             ("fuzz", "cargo metadata --manifest-path fuzz/Cargo.toml --locked --format-version 1 --filter-platform x86_64-unknown-linux-gnu > /dev/null"),
         )
+        with patch.object(LOCAL_LOCKS.subprocess, "run") as run:
+            LOCAL_LOCKS.check_locks(["crates/emulebb-kad-net/Cargo.toml"])
+            self.assertEqual(run.call_args_list, [
+                call(shlex.split(command.removesuffix(" > /dev/null")), stdout=subprocess.DEVNULL, check=True)
+                for _, command in commands
+            ])
         self.assertLess(scope, rust)
         self.assertEqual(steps[scope]["env"]["BEFORE_SHA"], "${{ github.event.before }}")
         for key, command in commands:
@@ -218,6 +227,22 @@ class CiParityTests(unittest.TestCase):
                 self.assertLess(index, other_tools)
                 self.assertEqual(steps[index]["if"], f"steps.cargo-locks.outputs.{key} == 'true'")
                 self.assertNotIn("continue-on-error", steps[index])
+
+    def test_local_lock_checks_only_run_affected_resolution_and_propagate_failures(self):
+        with patch.object(LOCAL_LOCKS.subprocess, "run") as run:
+            LOCAL_LOCKS.check_locks(["README.md", "crates/emulebb-core/src/lib.rs"])
+            run.assert_not_called()
+            LOCAL_LOCKS.check_locks(["Cargo.lock"])
+            self.assertEqual(run.call_count, 1)
+            self.assertNotIn("--manifest-path", run.call_args.args[0])
+            run.reset_mock()
+            run.side_effect = subprocess.CalledProcessError(101, "cargo metadata")
+            with self.assertRaises(subprocess.CalledProcessError):
+                LOCAL_LOCKS.check_locks(["fuzz/Cargo.lock"])
+            self.assertEqual(run.call_count, 1)
+            self.assertIn("fuzz/Cargo.toml", run.call_args.args[0])
+            with self.assertRaises(ValueError):
+                LOCAL_LOCKS.check_locks({"unexpected": "shape"})
 
     def test_branch_lock_scope_checks_both_workspaces_for_shared_manifest_changes(self):
         cases = (
@@ -229,6 +254,7 @@ class CiParityTests(unittest.TestCase):
             (["crates/emulebb-ed2k/Cargo.toml"], (True, True)),
             ([".cargo/config.toml"], (True, True)),
             (["rust-toolchain.toml"], (True, True)),
+            (["tools/check_local_cargo_locks.py"], (True, True)),
         )
         for changes, expected in cases:
             with self.subTest(changes=changes):

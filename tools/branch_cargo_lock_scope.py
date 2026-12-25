@@ -20,7 +20,7 @@ def lock_scope(changes: list[str]) -> tuple[bool, bool]:
         (path.name == "Cargo.toml" and path.parts[0] != "fuzz")
         or path.as_posix() in {
             "rust-toolchain", "rust-toolchain.toml", ".github/workflows/branch-check.yml",
-            "tools/branch_cargo_lock_scope.py",
+            "tools/branch_cargo_lock_scope.py", "tools/check_local_cargo_locks.py",
         }
         or (path.parent.name == ".cargo" and path.name in {"config", "config.toml"})
         for path in map(PurePosixPath, changes)
