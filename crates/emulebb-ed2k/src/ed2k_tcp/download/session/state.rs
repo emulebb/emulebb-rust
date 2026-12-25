@@ -242,6 +242,14 @@ impl DownloadSessionState {
         }
     }
 
+    pub(super) fn part_response_timed_out(&self, now: Instant) -> bool {
+        self.upload_accepted
+            && self.queued_until.is_none()
+            && self
+                .part_response_deadline
+                .is_some_and(|deadline| now >= deadline)
+    }
+
     pub(super) fn connection_state(&self) -> DownloadConnectionState {
         DownloadConnectionState {
             peer_secure_ident: self.peer_secure_ident.clone(),
@@ -324,6 +332,35 @@ impl DownloadSessionState {
 mod tests {
     use super::*;
     use crate::ed2k_tcp::{Ed2kHelloIdentity, decode_hello_profile, encode_hello_request};
+
+    #[test]
+    fn payload_timeout_excludes_queue_waits_before_and_between_grants() {
+        let now = Instant::now();
+        let mut state = DownloadSessionState::new(true, false, false, None, None, None);
+        state.queued_until = Some(now);
+        assert!(!state.part_response_timed_out(now), "initial queue wait");
+        state.last_upload_grant_at = Some(now);
+        state.session_payload_down = 4096;
+        assert!(!state.part_response_timed_out(now), "returned to the queue");
+    }
+
+    #[test]
+    fn payload_timeout_needs_an_outstanding_request_at_its_deadline() {
+        let now = Instant::now();
+        let mut state = DownloadSessionState::new(true, false, false, None, None, None);
+        assert!(!state.part_response_timed_out(now), "waiting for metadata");
+        state.upload_accepted = true;
+        state.last_upload_grant_at = Some(now);
+        assert!(!state.part_response_timed_out(now), "no part requested");
+        let deadline = now + std::time::Duration::from_secs(10);
+        state.part_response_deadline = Some(deadline);
+        assert!(!state.part_response_timed_out(now));
+        assert!(state.part_response_timed_out(deadline), "first payload");
+        state.session_payload_down = 1024;
+        assert!(state.part_response_timed_out(deadline), "stalled payload");
+        state.part_response_deadline = None;
+        assert!(!state.part_response_timed_out(deadline), "request retired");
+    }
 
     fn inbound_peer_profile() -> DecodedHelloProfile {
         let packet = encode_hello_request(&Ed2kHelloIdentity {

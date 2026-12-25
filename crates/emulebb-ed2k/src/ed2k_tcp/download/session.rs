@@ -679,28 +679,26 @@ pub(in crate::ed2k_tcp) async fn drive_download_session(
                     if fallback_poll_delay.is_some() {
                         continue;
                     }
-                    if session_state.queued_until.is_some_and(|deadline| tokio::time::Instant::now() < deadline) {
+                    let now = tokio::time::Instant::now();
+                    if session_state.queued_until.is_some_and(|deadline| now < deadline) {
                         continue;
                     }
                     if !pending_part_requests.iter().any(|request| request.queued) {
                         session_state.part_response_deadline = None;
                     }
-                    if session_state.part_response_deadline
-                        .is_some_and(|deadline| tokio::time::Instant::now() < deadline)
-                    {
+                    if session_state.part_response_deadline.is_some_and(|deadline| now < deadline) {
                         continue;
                     }
-                    // A queued request exists only after its wire write. Partial
-                    // packet credit may precede a decompressed or flushed block.
-                    // Queue waits, local cancellations and EOF are not evidence.
-                    if session_state.hello_complete
-                        && connection_route == crate::ed2k_transfer::DownloadConnectionRoute::DirectTcp
-                        && session_state.upload_accepted
-                        && session_state.queued_until.is_none()
-                        && session_state.part_response_deadline.is_some()
-                        && session_state.session_payload_down == session_state.grant_payload_baseline
+                    // A payload timeout requires a part request already written to the wire.
+                    // Neither a queue wait nor local cancellation implicates the peer.
+                    let payload_timeout = session_state.part_response_timed_out(now)
                         && !scheduling_yield.is_cancelled()
-                        && !redundant_peer.is_cancelled()
+                        && !redundant_peer.is_cancelled();
+                    // Partial packet credit can precede a decompressed or flushed block.
+                    if session_state.hello_complete
+                        && payload_timeout
+                        && connection_route == crate::ed2k_transfer::DownloadConnectionRoute::DirectTcp
+                        && session_state.session_payload_down == session_state.grant_payload_baseline
                         && pending_compressed_parts.is_empty()
                         && pending_part_requests.iter().all(|request| request.received_end == request.start && request.buffered_credit_bytes == 0)
                     {
@@ -717,9 +715,7 @@ pub(in crate::ed2k_tcp) async fn drive_download_session(
                             "peer_timeout_incomplete",
                             || format!("file_hash={file_hash_hex}"),
                         );
-                        // WHY: the interval between grants is queue time,
-                        // so it cannot be charged as a payload stall.
-                        if session_state.upload_accepted || session_state.last_upload_grant_at.is_none() {
+                        if payload_timeout {
                             if session_state.session_payload_down == session_state.grant_payload_baseline {
                                 diag_bad_peer::download_first_payload_timeout(
                                     &peer_addr.to_string(),

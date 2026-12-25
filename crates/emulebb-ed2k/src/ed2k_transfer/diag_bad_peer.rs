@@ -398,10 +398,10 @@ pub(crate) fn repeat_file_request(
     emit("bad_peer", "repeat_file_request", "medium", keys, body);
 }
 
-/// `download_first_payload_timeout`: a download source we requested parts from
-/// sent no payload before the first-payload deadline elapsed (rust's
-/// `part_response_deadline` expiring while `session_payload_down == 0`), so we
-/// drop / requeue it. Mirrors MFC `CUpDownClient::CheckDownloadTimeout` -> bad_peer
+/// `download_first_payload_timeout` records an expired part request before
+/// the current grant has delivered any payload. A queue wait or metadata
+/// exchange alone cannot establish a payload timeout.
+/// Mirrors MFC `CUpDownClient::CheckDownloadTimeout` -> bad_peer
 /// `download_first_payload_timeout` (`action:"cancel_transfer"`, gated on
 /// `GetSessionPayloadDown()==0` + idle >= `kDownloadFirstPayloadTimeoutMs`). This
 /// is the download-side counterpart to the upload-path bad-peer events above;
@@ -425,9 +425,9 @@ pub(crate) fn download_first_payload_timeout(
     );
 }
 
-/// `download_idle_timeout`: a download source that HAD sent payload this session
-/// then stalled past the part-response deadline (`session_payload_down > 0`), so we
-/// drop / requeue it. Mirrors MFC `CUpDownClient::CheckDownloadTimeout` -> bad_peer
+/// `download_idle_timeout` records an expired part request after the
+/// current grant has already delivered some payload.
+/// Mirrors MFC `CUpDownClient::CheckDownloadTimeout` -> bad_peer
 /// `download_idle_timeout` (`action:"cancel_transfer"`), the mid-transfer-stall
 /// counterpart to `download_first_payload_timeout` (no payload at all).
 pub(crate) fn download_idle_timeout(peer: &str, peer_hash: Option<[u8; 16]>, file_hash: &str) {
