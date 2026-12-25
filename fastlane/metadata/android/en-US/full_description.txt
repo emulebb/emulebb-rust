@@ -1,0 +1,11 @@
+Run an eD2K and Kad client on an Android phone, tablet or TV. Start the foreground service from eMuleBB and manage it from your browser. Transfers can continue after you close the browser. Start the service again after a reboot.
+
+Search for files, follow download progress, set transfer limits and choose which folders to share. Completed downloads in the Incoming folder are shared automatically. Only download and share files you have permission to distribute.
+
+To get started, review the storage folders, tap Start and wait for Running. Copy the API key, then tap Open WebUI and enter the key. On a TV you can use a browser on another device on your trusted local network. Keep the key private. The WebUI listens on port 20017 on all IPv4 interfaces by default.
+
+You can use app storage or, on supported devices, grant all-files access to use shared folders. The profile and incomplete transfers stay in app storage. Uninstalling deletes this data.
+
+When a fresh profile needs peers, eMuleBB automatically requests community server and Kad node lists. Operators of these services and peers you contact can see your network address.
+
+This F-Droid build requires 64-bit ARM Android 9 or later. It uses a different signing key from the GitHub builds. Switching between them requires uninstalling first. Save any files you want to keep outside app storage before switching.

@@ -64,7 +64,7 @@ installing. [GitHub Releases](https://github.com/emulebb/emulebb-rust/releases)
 | **Alpine Linux** | x86_64, ARM64 | Alpine APK package and matching signing key |
 | **OpenWrt routers** | x86_64, ARM64 | OpenWrt APK for `x86/64` or `armsr/armv8` firmware |
 | **macOS** | Intel, Apple Silicon | Thin DMG for either CPU, or one Universal2 DMG |
-| **📱 Android phones, Android TV, and compatible Fire TV** | ARMv7, ARM64, x86_64 | One signed universal APK for Android 9 and newer, including compatible NVIDIA SHIELD and Fire OS devices |
+| **📱 Android phones, Android TV, and compatible Fire TV** | ARMv7, ARM64, x86_64 | Android 9+ APK for your CPU when listed, or the universal APK |
 | **Android command line** | ARM64, x86_64 | Native shell tar/zstd archive |
 | **Chromebook** | x64, ARM64 | Crostini DEB or static musl archive, or the signed APK on eligible ChromeOS devices. Check the setup guide for current testing coverage. |
 | **Docker on Linux** | amd64, arm64 | Debian 13 or Alpine OCI image on GitHub Container Registry |
@@ -78,6 +78,16 @@ unsigned and unnotarized. On Android, open the app and start its foreground
 service after installation or reboot.
 [Chromebook setup and storage](https://emulebb.org/emulebb-tooling/products/emulebb-rust/reference/GUIDE-DOWNLOADS-PLATFORMS/#chromebook)
 covers Crostini and ChromeOS Android, with separate profiles for each runtime.
+
+**Android APKs.** The 0.1.1 universal APK was about 192 MB. It included one
+native Rust library for each of three CPU architectures. Your device uses
+one. On the [0.1.2 development build](https://github.com/emulebb/emulebb-rust/commit/a4c9cc97acf6305315007a1130f8f6f84cae59d4),
+the signed APKs measured 52.3 MB for `arm64-v8a`, 39.2 MB for `armeabi-v7a`
+and 56.6 MB for `x86_64`. If you are unsure, choose the 136.2 MB universal APK.
+Install a newer GitHub APK over your existing GitHub app to keep the profile.
+The planned ARM64 F-Droid package uses a different key. Switching stores
+requires uninstalling first and deletes app data. Back up your files before
+switching.
 
 **Choose by evidence.** The Android APK passed on x86_64 emulators across
 API 28–37. The release notes identify qualification for each asset, including
@@ -200,5 +210,8 @@ paths, identifiers and logs. Review them before sharing publicly.
 
 ## License
 
-[GPL-2.0-only](LICENSE). Dependencies retain their own licenses; see
+[GPL-2.0-only](LICENSE) covers the app and its original
+[donkey launcher artwork](resources/icons/donkey-512.png). You may redistribute
+and modify them under that license. The Android launcher and store icon use
+the same 512 px PNG. Dependencies retain their own licenses. See the
 [third-party notices](THIRD-PARTY-LICENSES.md).

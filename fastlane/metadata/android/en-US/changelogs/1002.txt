@@ -1,0 +1,1 @@
+First F-Droid build for 64-bit ARM devices running Android 9 or later. This version improves recovery after a connection drops or your public IP address changes. It also reduces repeated port mapping attempts on networks where automatic port forwarding has never succeeded.

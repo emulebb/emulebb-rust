@@ -34,6 +34,11 @@ class BrandingTests(unittest.TestCase):
                 self.assertEqual((width or 256, height or 256), (size, size))
                 self.assertEqual(data[offset:offset + length], (ROOT / f"resources/icons/donkey-{size}.png").read_bytes())
 
+    def test_fdroid_icon_uses_the_approved_launcher_artwork(self):
+        image = (ROOT / "resources/icons/donkey-512.png").read_bytes()
+        self.assertEqual((ANDROID / "res/drawable-nodpi/donkey_launcher.png").read_bytes(), image)
+        self.assertEqual((ROOT / "fastlane/metadata/android/en-US/images/icon.png").read_bytes(), image)
+
     def test_android_launcher_and_notification_resources_resolve(self):
         application = ET.parse(ANDROID / "AndroidManifest.xml").getroot().find("application")
         self.assertEqual(application.get(ATTR + "icon"), "@mipmap/ic_launcher")
