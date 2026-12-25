@@ -150,6 +150,15 @@ def ensure_shellcheck(output: Path) -> Path:
     return target
 
 
+def rust_versions() -> dict[str, str]:
+    """Require the compiler and Cargo from the same managed toolchain."""
+    expected = tomllib.loads((ROOT / "rust-toolchain.toml").read_text(encoding="utf-8"))["toolchain"]["channel"]
+    return {
+        "rust": require_version("Rust", command_version(["rustc", "--version"], r"rustc (\S+)"), expected),
+        "cargo": require_version("Cargo", command_version(["cargo", "--version"], r"cargo (\S+)"), expected),
+    }
+
+
 def prepare_command(command: list[str], env: dict[str, str]) -> list[str]:
     """Check relevant tool versions and make ShellCheck coverage mandatory."""
     if command[0] == sys.executable:
@@ -162,11 +171,11 @@ def prepare_command(command: list[str], env: dict[str, str]) -> list[str]:
         require_version("Go", command_version(["go", "version"], r"go version go(\S+)"), TOOLCHAIN["go"])
         shellcheck = ensure_shellcheck(Path(env["EMULEBB_WORKSPACE_OUTPUT_ROOT"]))
         return [*command, f"-shellcheck={shellcheck}"]
-    elif command[:2] == ["cargo", "deny"]:
-        require_version("cargo-deny", command_version(["cargo", "deny", "--version"], r"cargo-deny (\S+)"), TOOLCHAIN["cargo_deny"])
     elif command[0] == "cargo":
-        expected = tomllib.loads((ROOT / "rust-toolchain.toml").read_text(encoding="utf-8"))["toolchain"]["channel"]
-        require_version("Rust", command_version(["rustc", "--version"], r"rustc (\S+)"), expected)
+        rust_versions()
+        if command[:2] == ["cargo", "deny"]:
+            require_version("cargo-deny", command_version(["cargo", "deny", "--version"], r"cargo-deny (\S+)"),
+                            TOOLCHAIN["cargo_deny"])
     return command
 
 
@@ -280,8 +289,7 @@ def environment_report(env: dict[str, str], *, scope: str = "full", require_nati
             versions[key] = require_version(key, command_version(command, pattern), TOOLCHAIN[key])
         versions["shellcheck"] = TOOLCHAIN["shellcheck"]["version"]
         versions["actionlint"] = TOOLCHAIN["actionlint"]
-    expected_rust = tomllib.loads((ROOT / "rust-toolchain.toml").read_text(encoding="utf-8"))["toolchain"]["channel"]
-    versions["rust"] = require_version("Rust", command_version(["rustc", "--version"], r"rustc (\S+)"), expected_rust)
+    versions.update(rust_versions())
     versions.update(node_versions())
     versions["python_packages"] = {line.split("==")[0]: require_version(line.split("==")[0], importlib.metadata.version(line.split("==")[0]), line.split("==")[1]) for line in (ROOT / "tools/requirements-ci.txt").read_text().splitlines() if "==" in line}
     report = {"scope": scope, "tools": versions, "inputs": report_inputs(env), "platform": platform.platform(),

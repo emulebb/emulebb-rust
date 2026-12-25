@@ -64,6 +64,25 @@ class CiEnvironmentTests(unittest.TestCase):
         installed = {name.strip() for name in setup[0]["with"]["components"].split(",")}
         self.assertEqual(installed, set(declared))
 
+    def test_cargo_commands_reject_mixed_toolchains(self):
+        version = ENV.tomllib.loads((ROOT / "rust-toolchain.toml").read_text())["toolchain"]["channel"]
+        for command in (["cargo", "check"], ["cargo", "deny", "check"]):
+            with self.subTest(command=command), \
+                    patch.object(ENV, "command_version", side_effect=[version, "0.1.0"]), \
+                    self.assertRaisesRegex(RuntimeError, "Cargo version mismatch"):
+                ENV.prepare_command(command, {})
+
+    def test_release_target_and_overrides_use_the_workspace_toolchain(self):
+        channel = ENV.tomllib.loads((ROOT / "rust-toolchain.toml").read_text())["toolchain"]["channel"]
+        workflow = yaml.safe_load((ROOT / ".github/workflows/release.yml").read_text())
+        steps = [step for job in workflow["jobs"].values() for step in job.get("steps", ())]
+        overrides = {step["env"]["RUSTUP_TOOLCHAIN"] for step in steps if "RUSTUP_TOOLCHAIN" in step.get("env", {})}
+        self.assertEqual(overrides, {channel})
+        installs = [line.split() for step in steps for line in step.get("run", "").splitlines()
+                    if "rustup target add --toolchain" in line]
+        self.assertIn(["rustup", "target", "add", "--toolchain", channel, "i686-pc-windows-msvc"], installs)
+
+
     def test_failed_version_child_preserves_exit_code_and_both_output_streams(self):
         command = [sys.executable, "-c",
                    "import sys; print('probing toolchain', flush=True); "
@@ -240,7 +259,9 @@ class CiEnvironmentTests(unittest.TestCase):
         commands = []
         def version(command, pattern):
             commands.append(command)
-            return {"rustc": rust, "go": ENV.TOOLCHAIN["go"], "cargo": ENV.TOOLCHAIN["cargo_deny"]}[command[0]]
+            if command == ["cargo", "deny", "--version"]:
+                return ENV.TOOLCHAIN["cargo_deny"]
+            return {"rustc": rust, "go": ENV.TOOLCHAIN["go"], "cargo": rust}[command[0]]
         with tempfile.TemporaryDirectory() as directory:
             with patch.object(ENV, "command_version", side_effect=version), patch.object(ENV, "ensure_shellcheck", return_value=Path("fixture-shellcheck")) as shellcheck, patch.object(ENV, "node_versions", return_value={"node": ENV.TOOLCHAIN["node"], "npm": ENV.TOOLCHAIN["npm"]}), patch.object(ENV, "report_inputs", return_value={"fixture": {"status": "matching"}}), patch.object(ENV.platform, "python_version", return_value=ENV.TOOLCHAIN["python"]), patch.object(ENV.importlib.metadata, "version", side_effect=packages.__getitem__):
                 report = ENV.environment_report({"EMULEBB_WORKSPACE_OUTPUT_ROOT": directory}, scope=scope)
@@ -250,9 +271,10 @@ class CiEnvironmentTests(unittest.TestCase):
 
     def test_quality_environment_never_downloads_or_executes_unrelated_tools(self):
         report, commands, downloads = self._report_for_scope("quality")
-        self.assertEqual(commands, [["rustc", "--version"]])
+        self.assertEqual(commands, [["rustc", "--version"], ["cargo", "--version"]])
         self.assertEqual(downloads, 0)
-        self.assertEqual(set(report["tools"]), {"python", "rust", "node", "npm", "python_packages"})
+        self.assertEqual(set(report["tools"]), {"python", "rust", "cargo", "node", "npm", "python_packages"})
+        self.assertEqual(report["tools"]["cargo"], report["tools"]["rust"])
         self.assertEqual(report["scope"], "quality")
         self.assertIsNone(report["shellcheck"])
         self.assertEqual(report["inputs"]["fixture"]["status"], "matching")
@@ -303,7 +325,9 @@ class CiEnvironmentTests(unittest.TestCase):
 
     def test_full_local_environment_keeps_all_tool_version_checks(self):
         report, commands, downloads = self._report_for_scope("full")
-        self.assertEqual(commands, [["go", "version"], ["cargo", "deny", "--version"], ["rustc", "--version"]])
+        self.assertEqual(commands, [["go", "version"], ["cargo", "deny", "--version"],
+                                    ["rustc", "--version"], ["cargo", "--version"]])
+        self.assertEqual(report["tools"]["cargo"], report["tools"]["rust"])
         self.assertEqual(downloads, 1)
         self.assertEqual(report["tools"]["go"], ENV.TOOLCHAIN["go"])
         self.assertEqual(report["tools"]["cargo_deny"], ENV.TOOLCHAIN["cargo_deny"])
