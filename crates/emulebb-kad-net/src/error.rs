@@ -22,6 +22,9 @@ pub enum NetError {
     /// for eD2K client-UDP traffic.
     #[error("Kad is stopped")]
     KadStopped,
+    /// A typed Kad datagram was addressed to its own UDP socket.
+    #[error("Kad target is the local UDP endpoint")]
+    LocalEndpoint,
     /// The local outbound rate limiter rejected the send attempt.
     #[error("rate limited")]
     RateLimited,

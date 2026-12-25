@@ -333,7 +333,11 @@ impl DhtNode {
                     outcome.expired += 1;
                     continue;
                 }
-                if contact.contact_type == ContactType::Dead {
+                if contact.contact_type == ContactType::Dead
+                    || contact.id == self.own_id()
+                    || self.inner.rpc.bound_endpoint()
+                        == Some(super::contact_helpers::addr_from_contact(&contact))
+                {
                     outcome.rejected += 1;
                     continue;
                 }

@@ -218,6 +218,10 @@ impl DhtNode {
                     expectations.insert(seed.endpoint, seed.expected_id);
                 }
             }
+            contacts.retain(|contact| {
+                contact.node_id != self.own_id()
+                    && self.inner.rpc.bound_endpoint() != Some(SocketAddr::V4(endpoint_of(contact)))
+            });
             // New ordinary candidates also take priority over hints left
             // pending at the end of the previous round.
             if !expectations.is_empty() {
@@ -352,6 +356,9 @@ impl DhtNode {
         expected: Option<NodeId>,
     ) -> bool {
         let addr = SocketAddr::new(IpAddr::V4(bc.ip), bc.udp_port);
+        if bc.node_id == self.own_id() || self.inner.rpc.bound_endpoint() == Some(addr) {
+            return false;
+        }
         let binding = {
             let _binding = self.inner.key_binding_gate.lock().await;
             let _sweep = self.bootstrap_sweep();
@@ -1341,6 +1348,35 @@ mod tests {
         })
         .await
         .unwrap()
+    }
+
+    #[tokio::test]
+    async fn local_udp_endpoint_referred_under_another_id_is_not_a_route() {
+        let node = empty_node().await;
+        let SocketAddr::V4(local) = node.bind_addr().unwrap() else {
+            unreachable!("test binds an IPv4 socket")
+        };
+        assert_ne!(local.port(), 0);
+        let id = NodeId::from_bytes([0x4b; 16]);
+        let reflected = Contact::new(id, *local.ip(), local.port(), 4662, 10);
+        {
+            let mut table = node.inner.routing_table.lock().await;
+            assert!(!super::add_referred_contact(
+                &mut table,
+                &node.inner.rpc,
+                reflected.clone()
+            ));
+            assert!(table.is_empty());
+        }
+        assert!(node.add_contact(reflected).await.is_err());
+        let sibling = UdpSocket::bind((*local.ip(), 0)).await.unwrap();
+        let port = sibling.local_addr().unwrap().port();
+        node.add_contact(Contact::new(id, *local.ip(), port, 4662, 10))
+            .await
+            .unwrap();
+        let seeds = node.routing_table_bootstrap_contacts().await;
+        assert_eq!(seeds.len(), 1);
+        assert_eq!(seeds[0].udp_port, port);
     }
 
     #[tokio::test]

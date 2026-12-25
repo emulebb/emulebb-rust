@@ -130,6 +130,11 @@ impl DhtNode {
     ) -> Result<(HelloRoutingMutation, bool), RoutingError> {
         let mut contact = contact;
         let addr = addr_from_contact(&contact);
+        // A stale seed can refer to our actual socket under a different ID.
+        // A sibling behind the same NAT can legitimately share just the IP.
+        if contact.id == self.own_id() || self.inner.rpc.bound_endpoint() == Some(addr) {
+            return Err(RoutingError::SelfContact);
+        }
         if observed_hello_addr.is_none()
             && contact.udp_key == KadUdpKey::ZERO
             && let Some(known_udp_key) = self.known_peer_key(addr)
@@ -505,6 +510,7 @@ fn log_routing_rejection(
 ) {
     match error {
         RoutingError::Sealed
+        | RoutingError::SelfContact
         | RoutingError::SenderKeyMismatch
         | RoutingError::HelloVersionRegression
         | RoutingError::LegacyHelloChanged => {}
@@ -1011,18 +1017,39 @@ mod tests {
         })
         .await
         .unwrap();
+        // Use a distinct listener so the self-send guard cannot hide a stale binding.
+        let peer = tokio::net::UdpSocket::bind(bind).await.unwrap();
+        let endpoint = peer.local_addr().unwrap();
         let previous = dht.udp_probe_binding();
         dht.set_running(false);
         dht.set_running(true);
         assert!(matches!(
             dht.send_packet_for_probe_binding(
-                dht.bind_addr().unwrap(),
+                endpoint,
                 &emulebb_kad_proto::KadPacket::FirewalledAckRes,
                 previous
             )
             .await,
             Err(DhtError::Net(emulebb_kad_net::NetError::RequestCancelled)),
         ));
+        let mut buf = [0u8; 64];
+        assert_eq!(
+            peer.try_recv_from(&mut buf).unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        dht.send_packet_for_probe_binding(
+            endpoint,
+            &emulebb_kad_proto::KadPacket::FirewalledAckRes,
+            dht.udp_probe_binding(),
+        )
+        .await
+        .unwrap();
+        let (_, from) =
+            tokio::time::timeout(std::time::Duration::from_secs(1), peer.recv_from(&mut buf))
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(from, dht.bind_addr().unwrap());
     }
 
     #[tokio::test]

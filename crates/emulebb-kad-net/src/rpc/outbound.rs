@@ -338,7 +338,14 @@ impl RpcManager {
         reply: Option<KadReplyTarget>,
         may_dispatch: &(dyn Fn() -> bool + Send + Sync),
     ) -> Result<(), NetError> {
-        if !self.kad_enabled() {
+        let rejection = if !self.kad_enabled() {
+            Some(("kad_stopped", NetError::KadStopped))
+        } else if self.bound_endpoint() == Some(addr) {
+            Some(("local_endpoint", NetError::LocalEndpoint))
+        } else {
+            None
+        };
+        if let Some((reason, error)) = rejection {
             dump_kad_udp_packet(
                 "send",
                 addr,
@@ -348,13 +355,13 @@ impl RpcManager {
                     request_id,
                     opcode: Some(packet.opcode()),
                     opcode_name: Some(opcode_name(packet.opcode())),
-                    drop_reason: Some("kad_stopped"),
-                    detail: Some(NetError::KadStopped.to_string()),
+                    drop_reason: Some(reason),
+                    detail: Some(error.to_string()),
                     outcome: KadUdpOutcome::SendRejected,
                     ..KadUdpDumpSummary::default()
                 },
             );
-            return Err(NetError::KadStopped);
+            return Err(error);
         }
         let budget_started = std::time::Instant::now();
         self.rate_limiter_for_class(work_class).acquire().await;

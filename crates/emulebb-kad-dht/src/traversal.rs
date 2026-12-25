@@ -302,6 +302,7 @@ struct LookupPhaseConfig<'a> {
     work_class: RpcWorkClass,
     cancel: &'a CancellationToken,
     ip_filter: Option<&'a KadIpFilter>,
+    local_endpoint: Option<SocketAddr>,
     res_contact_sink: Option<&'a KadResContactSink>,
 }
 
@@ -374,6 +375,7 @@ pub async fn run_traversal(
             work_class,
             cancel: &cancel,
             ip_filter: ip_filter.as_ref(),
+            local_endpoint: rpc.bound_endpoint(),
             res_contact_sink: res_contact_sink.as_ref(),
         },
     )
@@ -469,7 +471,8 @@ async fn run_lookup_phase(
     initial_candidates: Vec<TraversalContact>,
     config: LookupPhaseConfig<'_>,
 ) -> LookupPhaseResult {
-    let mut candidates = initial_traversal_candidates(initial_candidates, config.target);
+    let mut candidates =
+        initial_traversal_candidates(initial_candidates, config.target, config.local_endpoint);
     let mut seen: HashSet<NodeId> = candidates.iter().map(|c| c.contact.id).collect();
     let mut join_set = JoinSet::new();
     let mut last_lookup_response_at = None;
@@ -637,9 +640,11 @@ fn select_more_results_targets(
 fn initial_traversal_candidates(
     contacts: Vec<TraversalContact>,
     target: NodeId,
+    local_endpoint: Option<SocketAddr>,
 ) -> Vec<TraversalCandidate> {
     let mut candidates: Vec<TraversalCandidate> = contacts
         .into_iter()
+        .filter(|contact| Some(contact.addr) != local_endpoint)
         .map(|contact| TraversalCandidate {
             distance: target.distance(&contact.id),
             contact,
@@ -858,6 +863,7 @@ fn insert_response_contacts(
         responder_addr,
         max_contacts,
         config.ip_filter,
+        config.local_endpoint,
     ) else {
         trace!(
             "dropping RES from {} because it exceeds requested contact count",
@@ -1549,6 +1555,7 @@ fn sanitize_res_contacts(
     responder_addr: SocketAddr,
     max_contacts: usize,
     ip_filter: Option<&KadIpFilter>,
+    local_endpoint: Option<SocketAddr>,
 ) -> Option<Vec<ContactEntry>> {
     if contacts.len() > max_contacts {
         return None;
@@ -1565,6 +1572,7 @@ fn sanitize_res_contacts(
     let mut sanitized = Vec::with_capacity(contacts.len());
     for entry in contacts {
         if entry.node_id == NodeId::ZERO
+            || local_endpoint == Some(SocketAddr::from((entry.ip_addr(), entry.udp_port)))
             || !contact_endpoint_allowed(entry.ip_addr(), entry.udp_port, entry.version, ip_filter)
         {
             continue;

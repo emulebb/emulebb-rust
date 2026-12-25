@@ -36,6 +36,25 @@ async fn node() -> DhtNode {
 }
 
 #[tokio::test]
+async fn local_udp_endpoint_cannot_be_restored_after_a_rebind() {
+    let dht = node().await;
+    let SocketAddr::V4(local) = dht.bind_addr().unwrap() else {
+        unreachable!("test binds an IPv4 socket")
+    };
+    let mut stale = contact(1, *local.ip());
+    stale.udp_port = local.port();
+    let mut other = contact(2, Ipv4Addr::new(192, 0, 2, 2));
+    other.udp_port = local.port();
+    let records = [stale, other.clone()].map(|row| RoutingSnapshotContact::try_from(&row).unwrap());
+    let outcome = dht
+        .restore_routing_snapshot(&records, UNIX_EPOCH + Duration::from_secs(1_800_000_000))
+        .await
+        .unwrap();
+    assert_eq!((outcome.accepted, outcome.rejected), (1, 1));
+    assert_eq!(dht.routing_contacts().await[0].id, other.id);
+}
+
+#[tokio::test]
 async fn closed_transport_releases_udp_port_with_a_stale_node_handle() {
     let dht = node().await;
     dht.add_contact(contact(1, Ipv4Addr::new(192, 0, 2, 1)))

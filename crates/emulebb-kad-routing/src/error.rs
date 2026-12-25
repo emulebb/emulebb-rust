@@ -21,6 +21,9 @@ pub enum RoutingSplitDeniedReason {
 /// Routing-table insertion or split failures that matter for oracle parity.
 #[derive(Debug, thiserror::Error)]
 pub enum RoutingError {
+    /// An advertised node ID or UDP socket identifies this node.
+    #[error("Kad contact refers to the local node")]
+    SelfContact,
     /// The update did not prove the current sender-key binding.
     #[error("Kad contact update has a missing or mismatched sender key")]
     SenderKeyMismatch,

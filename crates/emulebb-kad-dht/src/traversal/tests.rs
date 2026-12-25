@@ -244,7 +244,9 @@ fn test_sanitize_res_contacts_rejects_overlarge_reply() {
         };
         3
     ];
-    assert!(sanitize_res_contacts(&contacts, "2.3.4.5:4672".parse().unwrap(), 2, None).is_none());
+    assert!(
+        sanitize_res_contacts(&contacts, "2.3.4.5:4672".parse().unwrap(), 2, None, None).is_none()
+    );
 }
 
 #[test]
@@ -285,11 +287,52 @@ fn test_sanitize_res_contacts_drops_kad1_and_dns_port_contacts() {
         },
     ];
 
-    let sanitized = sanitize_res_contacts(&contacts, "9.9.9.9:4672".parse().unwrap(), 10, None)
-        .expect("sanitized");
+    let sanitized =
+        sanitize_res_contacts(&contacts, "9.9.9.9:4672".parse().unwrap(), 10, None, None)
+            .expect("sanitized");
     assert_eq!(sanitized.len(), 2);
     assert_eq!(sanitized[0].ip_addr(), Ipv4Addr::new(7, 8, 9, 16));
     assert_eq!(sanitized[1].ip_addr(), Ipv4Addr::new(8, 9, 16, 17));
+}
+
+#[test]
+fn local_udp_endpoint_does_not_displace_a_sibling_from_a_lookup() {
+    let local = SocketAddr::from(([192, 0, 2, 11], 4672));
+    let peer = SocketAddr::from(([192, 0, 2, 11], 4673));
+    let distinct = NodeId::from_bytes([2; 16]);
+    let entries = [4672, 4673].map(|port| ContactEntry {
+        node_id: if port == 4672 {
+            NodeId::from_bytes([1; 16])
+        } else {
+            distinct
+        },
+        ip: u32::from_be_bytes([192, 0, 2, 11]),
+        udp_port: port,
+        tcp_port: 4662,
+        version: 10,
+    });
+    let accepted = sanitize_res_contacts(
+        &entries,
+        SocketAddr::from(([192, 0, 2, 10], 4672)),
+        2,
+        None,
+        Some(local),
+    )
+    .unwrap();
+    assert_eq!(accepted.len(), 1);
+    assert_eq!(accepted[0].node_id, distinct);
+    let seeds = [local, peer]
+        .into_iter()
+        .map(|addr| TraversalContact {
+            id: distinct,
+            addr,
+            tcp_port: 4662,
+            version: 10,
+        })
+        .collect();
+    let frontier = initial_traversal_candidates(seeds, NodeId::ZERO, Some(local));
+    assert_eq!(frontier.len(), 1);
+    assert_eq!(frontier[0].contact.addr, peer);
 }
 
 #[test]
@@ -322,14 +365,16 @@ fn test_sanitize_res_contacts_drops_ip_filtered_contacts() {
         "9.9.9.9:4672".parse().unwrap(),
         10,
         Some(&filter),
+        None,
     )
     .expect("sanitized");
     assert_eq!(sanitized.len(), 1, "the banned contact must be dropped");
     assert_eq!(sanitized[0].ip_addr(), Ipv4Addr::new(20, 21, 22, 23));
 
     // Without the hook, both contacts are kept (filter disabled).
-    let unfiltered = sanitize_res_contacts(&contacts, "9.9.9.9:4672".parse().unwrap(), 10, None)
-        .expect("sanitized");
+    let unfiltered =
+        sanitize_res_contacts(&contacts, "9.9.9.9:4672".parse().unwrap(), 10, None, None)
+            .expect("sanitized");
     assert_eq!(unfiltered.len(), 2);
 }
 
@@ -395,6 +440,7 @@ fn test_res_contacts_feed_the_addunfiltered_sink_as_they_arrive() {
         work_class: RpcWorkClass::Maintenance,
         cancel: &cancel,
         ip_filter: Some(&filter),
+        local_endpoint: None,
         res_contact_sink: Some(&sink),
     };
 
@@ -449,8 +495,9 @@ fn test_sanitize_res_contacts_filters_duplicate_ip_and_overpopulated_prefix() {
         },
     ];
 
-    let sanitized = sanitize_res_contacts(&contacts, "1.2.3.1:4672".parse().unwrap(), 10, None)
-        .expect("sanitized");
+    let sanitized =
+        sanitize_res_contacts(&contacts, "1.2.3.1:4672".parse().unwrap(), 10, None, None)
+            .expect("sanitized");
     assert_eq!(sanitized.len(), 1);
     assert_eq!(sanitized[0].ip_addr(), Ipv4Addr::new(1, 2, 3, 4));
 }
@@ -551,6 +598,7 @@ fn lookup_frontier_replaces_failed_slots_without_walks_past_healthy_peers() {
             })
             .collect(),
         NodeId::ZERO,
+        None,
     );
     let kind = TraversalKind::Store;
     assert_eq!(lookup_frontier(&candidates, &kind, 3).len(), 3);
@@ -1909,6 +1957,7 @@ fn more_results_diagnostics_count_responses_and_unique_contact_yield() {
         work_class: RpcWorkClass::Interactive,
         cancel: &cancel,
         ip_filter: None,
+        local_endpoint: None,
         res_contact_sink: None,
     };
     let more_asked = HashSet::from([responder_id]);
@@ -2107,12 +2156,20 @@ fn reask_more_target_admits_eleven_contacts_only_from_that_contact() {
             responder,
             KADEMLIA_FIND_VALUE_MORE as usize,
             None,
+            None,
         )
         .is_some()
     );
     // From an ordinary value-lookup contact: rejected (11 > KADEMLIA_FIND_VALUE).
     assert!(
-        sanitize_res_contacts(&contacts, responder, KADEMLIA_FIND_VALUE as usize, None).is_none()
+        sanitize_res_contacts(
+            &contacts,
+            responder,
+            KADEMLIA_FIND_VALUE as usize,
+            None,
+            None
+        )
+        .is_none()
     );
     let _ = target;
 }
