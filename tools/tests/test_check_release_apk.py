@@ -9,7 +9,7 @@ import tempfile
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from check_release_apk import check_apk_identity, check_peer_payload, expected_workflow
+from check_release_apk import check_apk_identity, check_peer_payload, check_standalone_payload, expected_workflow
 
 
 class ReleaseApkTests(unittest.TestCase):
@@ -38,6 +38,29 @@ class ReleaseApkTests(unittest.TestCase):
             "source": {name: {"commit": pin} for name, pin in self.materials.items()},
             "apk": {"path": f"emulebb-rust-v{self.version}-android-universal.apk", "sha256": "f" * 64},
         }
+
+    def test_standalone_apks_require_the_complete_manifest_bound_inventory(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            stem = f"emulebb-rust-v{self.version}-android-"
+            records = {}
+            for suffix in ("universal.apk", "universal.apk.manifest.json", "universal.sbom.spdx.json"):
+                (root / (stem + suffix)).touch()
+            for abi in ("arm64-v8a", "armeabi-v7a", "x86_64"):
+                raw = abi.encode()
+                path = root / f"{stem}{abi}.apk"
+                path.write_bytes(raw)
+                records[abi] = {"path": path.name, "sizeBytes": len(raw), "sha256": hashlib.sha256(raw).hexdigest()}
+            check_standalone_payload(root, {"standaloneApks": records}, version=self.version)
+            with self.assertRaisesRegex(RuntimeError, "all three"):
+                check_standalone_payload(root, {"standaloneApks": {}}, version=self.version)
+            records["x86_64"]["path"] = "../other.apk"
+            with self.assertRaisesRegex(RuntimeError, "path or size"):
+                check_standalone_payload(root, {"standaloneApks": records}, version=self.version)
+            records["x86_64"]["path"] = path.name
+            path.write_bytes(b"B" * len(raw))
+            with self.assertRaisesRegex(RuntimeError, "bytes differ"):
+                check_standalone_payload(root, {"standaloneApks": records}, version=self.version)
 
     def test_rejects_wrong_independent_identity_after_harness_admission(self):
         check_apk_identity(self.manifest, **self.arguments)

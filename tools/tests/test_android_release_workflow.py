@@ -21,6 +21,13 @@ class AndroidReleaseWorkflowTests(unittest.TestCase):
     def test_current_android_release_graph_passes_policy(self):
         self.assertEqual(POLICY.check_release_android_packages(self.text), [])
 
+    def test_android_payload_contains_each_standalone_exactly_once(self):
+        for key in ("arm64_v8a_apk_path", "armeabi_v7a_apk_path", "x86_64_apk_path"):
+            with self.subTest(key=key):
+                changed = self.text.replace("steps.apk.outputs." + key, "steps.apk.outputs.apk_path")
+                self.assertIn("Signed APK upload must contain the universal APK, three standalones, manifest and SBOM",
+                              POLICY.check_release_android_packages(changed))
+
     def test_admission_must_use_the_selected_release_channel(self):
         workflow = self.text.replace('--channel "$RELEASE_CHANNEL" --universal-api28',
                                      '--channel nightly --universal-api28', 1)

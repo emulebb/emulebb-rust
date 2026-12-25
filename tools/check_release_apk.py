@@ -13,6 +13,7 @@ import re
 import runpy
 
 from release_publish import (
+    ANDROID_STANDALONES,
     COMMIT_SHA_RE,
     ROOT,
     SHA256_RE,
@@ -46,6 +47,28 @@ def check_apk_identity(
     # metadata. The separate producer output binds those bytes beyond the manifest.
     if apk.get("path") != expected_name or apk.get("sha256") != apk_sha256:
         raise RuntimeError("Signed APK does not match the producer's independent payload digest")
+
+
+def check_standalone_payload(root: Path, value: dict, *, version: str) -> None:
+    """Require the complete producer inventory before starting any emulator."""
+    records = value.get("standaloneApks")
+    stem = f"emulebb-rust-v{version}-android-"
+    if not isinstance(records, dict) or set(records) != ANDROID_STANDALONES.keys():
+        raise RuntimeError("Signed APK delivery requires all three standalone APKs")
+    expected = {stem + suffix for suffix in ("universal.apk", "universal.apk.manifest.json", "universal.sbom.spdx.json")}
+    for abi, record in records.items():
+        path = root / f"{stem}{abi}.apk"
+        expected.add(path.name)
+        if (not isinstance(record, dict) or record.get("path") != path.name
+                or type(record.get("sizeBytes")) is not int or record["sizeBytes"] <= 0
+                or not path.is_file() or path.is_symlink() or path.stat().st_size != record["sizeBytes"]):
+            raise RuntimeError(f"Standalone APK path or size differs for {abi}")
+        with path.open("rb") as stream:
+            if hashlib.file_digest(stream, "sha256").hexdigest() != record.get("sha256"):
+                raise RuntimeError(f"Standalone APK bytes differ for {abi}")
+    if {path.name for path in root.iterdir()} != expected:
+        raise RuntimeError("Signed APK delivery contains unexpected or missing files")
+
 
 
 def expected_workflow(environment: Mapping[str, str], source_sha: str, producer_attempt: str, *,
@@ -175,6 +198,8 @@ def main() -> None:
                   expected_cert_sha256=args.signer_sha256, **contract)
     check_apk_identity(value, materials=materials, version=version, code=args.version_code,
                        apk_sha256=args.apk_sha256, workflow=workflow, channel=args.channel)
+    if args.universal_api28:
+        check_standalone_payload(args.payload, value, version=version)
     sbom_name = f"emulebb-rust-v{version}-android-universal.sbom.spdx.json"
     sbom = args.payload / sbom_name
     if value.get("sbom") != sbom_name or not sbom.is_file() or sbom.is_symlink():

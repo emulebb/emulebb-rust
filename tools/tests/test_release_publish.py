@@ -857,6 +857,25 @@ class TestReleaseDownloadGuidance(unittest.TestCase):
         self.assertIn("[Full changelog]", rendered)
         self.assertEqual(rendered.count("](https://"), 3)
 
+    def test_standalone_downloads_include_each_size_and_the_universal_fallback(self) -> None:
+        abis = ("arm64-v8a", "armeabi-v7a", "x86_64", "universal")
+        for channel in ("nightly", "stable"):
+            data = self.public_inventory(tuple(f"android-{abi}.apk" for abi in abis), channel)
+            data["apkUniversalApi28"] = True
+            for i, item in enumerate(data["artifacts"]):
+                item["sizeBytes"] = (i + 1) * 1_250_000
+            rendered = PUBLISH.release_download_guidance(data, {}, "candidate-manifest.json", quick_only=True)
+            for i, abi in enumerate(abis):
+                row, = [line for line in rendered.splitlines() if line.endswith(f"({(i + 1) * 1.25:.1f} MB) |")]
+                self.assertIn(f"-android-{abi}.apk)", row)
+                self.assertIn("Android 9+", row)
+            self.assertIn("unsure which to choose?", rendered)
+            for missing in abis:
+                broken = {**data, "artifacts": [item for item in data["artifacts"]
+                                               if not item["name"].endswith(f"-android-{missing}.apk")]}
+                with self.assertRaisesRegex(RuntimeError, "all three"):
+                    PUBLISH.release_download_guidance(broken, {}, "candidate-manifest.json")
+
     def test_nightly_android_api28_and_optional_download_labels_describe_qualified_targets(self) -> None:
         data = self.public_inventory(("android-universal.apk", "scoop.json", "nas-compose.zip"))
         data.update(channel="nightly", apkUniversalApi28=True, optionalDistributions={"scoop": {}, "nas": {}})

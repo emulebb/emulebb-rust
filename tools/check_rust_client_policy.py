@@ -2060,6 +2060,13 @@ def check_release_android_packages(workflow_text: str | None = None) -> list[str
         "producer_attempt": "${{ steps.apk.outputs.producer_attempt }}", "artifact_id": "${{ steps.payload.outputs.artifact-id }}",
     }:
         errors.append("Signed APK producer must expose exact package digests, upload ID and producing attempt")
+    uploads = [step.get("with", {}) for step in package.get("steps", [])
+               if step.get("id") == "payload" and step.get("uses", "").startswith("actions/upload-artifact@")]
+    outputs = ("apk_path", "arm64_v8a_apk_path", "armeabi_v7a_apk_path", "x86_64_apk_path",
+               "manifest_path", "sbom_path")
+    if (len(uploads) != 1 or uploads[0].get("if-no-files-found") != "error"
+            or str(uploads[0].get("path", "")).splitlines() != ["${{ steps.apk.outputs." + key + " }}" for key in outputs]):
+        errors.append("Signed APK upload must contain the universal APK, three standalones, manifest and SBOM")
     api28_assemble = jobs.get("assemble-android-api28-candidate", {})
     for name in ("prepare", "verify-source", "android-package", "android-apk-package", "android-apk-admission",
                  "android-apk-qualification", "assemble-android-api28-candidate"):

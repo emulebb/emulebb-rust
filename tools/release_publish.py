@@ -65,6 +65,13 @@ def expected_native_bsd_deferral(version: str) -> dict[str, str]:
     return {"openbsd-arm64": reason} if reason else {}
 
 
+ANDROID_STANDALONES = {
+    "arm64-v8a": "ARM64 · most phones and tablets",
+    "armeabi-v7a": "32-bit ARM · older devices and TVs",
+    "x86_64": "Intel or AMD 64-bit",
+}
+
+
 def android_version_code(now: datetime | None = None) -> int:
     """One UTC authority across manual and scheduled APK entrypoints."""
     code = int(((now or datetime.now(UTC)) - datetime(2020, 1, 1, tzinfo=UTC)).total_seconds())
@@ -473,12 +480,28 @@ def release_download_guidance(data: dict, layout: dict, candidate_name: str, *,
     # WHY: Builder has already validated the candidate manifest and package
     # proofs. Render its verified public filenames independently of evidence keys.
     apk = stem + "android-universal.apk"
+    standalones = {stem + f"android-{abi}.apk": (abi, label) for abi, label in ANDROID_STANDALONES.items()}
+    android_apks = {name for name in names if name.startswith(stem + "android-") and name.endswith(".apk")}
+    if android_apks - {apk} and (android_apks != {apk, *standalones} or data.get("apkUniversalApi28") is not True):
+        raise RuntimeError("Android downloads require a universal APK and all three matching standalone APKs")
     if apk in names:
-        apk_heading = native_heading if public_release else "Android application"
-        apk_platform = ("Android 9+ · ARMv7, ARM64 and x86_64" if data.get("apkUniversalApi28") is True
-                        else "Android 12+ · ARM64 and x86_64")
-        groups.setdefault(apk_heading, []).append((apk_platform, link(apk, "Signed universal APK")))
-        payloads.add(apk)
+        sizes = {item["name"]: item.get("sizeBytes") for item in data["artifacts"]}
+
+        def apk_link(name: str, label: str) -> str:
+            size = sizes[name]
+            suffix = f" ({size / 1_000_000:.1f} MB)" if type(size) is int and size > 0 else ""
+            return link(name, label) + suffix
+
+        rows = groups.setdefault(native_heading if public_release else "Android application", [])
+        if len(android_apks) > 1:
+            for name, (abi, label) in standalones.items():
+                rows.append((f"Android 9+ · {label}", apk_link(name, f"{abi} APK")))
+            rows.append(("Android 9+ · unsure which to choose?", apk_link(apk, "Signed universal APK")))
+        else:
+            apk_platform = ("Android 9+ · ARMv7, ARM64 and x86_64" if data.get("apkUniversalApi28") is True
+                            else "Android 12+ · ARM64 and x86_64")
+            rows.append((apk_platform, apk_link(apk, "Signed universal APK")))
+        payloads.update(android_apks)
     native_archive = re.compile(re.escape(stem) + r"android-([a-z0-9_]+(?:-[a-z0-9_]+)*)\.tar\.zst")
     android = [(match[1], name) for name in sorted(names) if (match := native_archive.fullmatch(name))]
     if android:

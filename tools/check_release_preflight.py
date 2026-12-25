@@ -291,7 +291,7 @@ from emule_workspace import bsd_candidate, release_candidate as owner
 from release_publish import stable_inventory
 
 apk = owner.ApkSourceContext(*sys.argv[4:6])
-context = owner.CandidateContext(sys.argv[3], "stable", {}, {}, apk_sources=apk)
+context = owner.CandidateContext(sys.argv[3], "stable", {}, {}, apk_sources=apk, apk_universal_api28=True)
 print(json.dumps({"assets": sorted(stable_inventory(owner, context)),
                   "lanes": sorted(bsd_candidate.native_bsd_release_lanes(context.version))}))
 """
