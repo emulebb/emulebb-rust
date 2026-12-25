@@ -34,16 +34,16 @@ review_disposition_note = "2026-09-27: implemented and wired the independent upn
 [[resolved_omissions]]
 id = "upload-duplicate-queued-intra-packet"
 area = "ed2k"
-stock_behavior = "eMule keeps accepted upload request keys in m_BlockRequests_keys while its disk-I/O queue owns them, so a duplicate in the same or immediately following OP_REQUESTPARTS packet is classified as upload_duplicate_queued_block_rejected; after dequeue it is classified against m_DoneBlocks_keys instead."
-rust_behavior = "IMPLEMENTED: every upload slot now retains accepted range keys with their request-packet generation. Duplicates in the current or immediately preceding generation return DuplicateQueued and emit upload_duplicate_queued_block_rejected; once that pending generation drains, the served-range history returns DuplicateDone. The state is cleared on file switch and slot recycle."
-reason = "A one-generation pending-key bridge preserves the oracle's asynchronous disk-queue classification across packet boundaries while retaining Rust's bounded synchronous payload serving model."
-compatibility = "Duplicate requests remain rejected without changing wire behavior. Diagnostic labels now distinguish queued from completed duplicates across packets like the maintained fork."
+stock_behavior = "eMule distinguishes requests still owned by the upload queue from blocks already moved to the done list. After delivery a repeat is complete even in the immediately following OP_REQUESTPARTS packet."
+rust_behavior = "IMPLEMENTED: pending ranges span the current and preceding packet. A fully sent range leaves the pending set and enters bounded served history. DuplicateQueued applies while pending and DuplicateDone applies after delivery. Both histories reset on file switch or slot recycle."
+reason = "Request generation bounds pending history. Completion of the entire range establishes its diagnostic state."
+compatibility = "Both types of duplicate are rejected. The diagnostic records distinguish pending and completed requests without changing wire behavior."
 disposition = "fixed"
 owner = "transfer-runtime"
 target = "implemented"
 beta_blocker = false
 review_disposition = "fix"
-review_disposition_note = "2026-09-27: added per-slot request generations, persistent bounded queued-range keys, runtime admission classification, and focused same-packet/cross-packet/drained/file-switch tests. No longer an active omission."
+review_disposition_note = "Only unresolved ranges retain the cross-packet queue classification."
 
 [[resolved_omissions]]
 id = "full-a4af-source-set-connection-hijacking"

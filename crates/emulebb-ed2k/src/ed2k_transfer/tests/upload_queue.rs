@@ -608,6 +608,13 @@ async fn upload_queue_classifies_queued_and_completed_duplicates_across_packets(
         "a duplicate within one request packet remains queued"
     );
     assert_eq!(
+        runtime.note_upload_range_request(&handle, 1024, 2048).await,
+        (
+            Ed2kUploadSessionStatus::Granted,
+            Ed2kUploadRangeAdmission::Accepted
+        )
+    );
+    assert_eq!(
         runtime.note_upload_range_served(&handle, 0, 1024).await,
         Ed2kUploadSessionStatus::Granted
     );
@@ -620,9 +627,17 @@ async fn upload_queue_classifies_queued_and_completed_duplicates_across_packets(
         runtime.note_upload_range_request(&handle, 0, 1024).await,
         (
             Ed2kUploadSessionStatus::Granted,
+            Ed2kUploadRangeAdmission::DuplicateDone
+        ),
+        "the delivered block is already complete on the next packet"
+    );
+    assert_eq!(
+        runtime.note_upload_range_request(&handle, 1024, 2048).await,
+        (
+            Ed2kUploadSessionStatus::Granted,
             Ed2kUploadRangeAdmission::DuplicateQueued
         ),
-        "the immediately following packet retains MFC pending-queue classification"
+        "the other block is still pending across the packet boundary"
     );
 
     assert_eq!(
@@ -635,7 +650,15 @@ async fn upload_queue_classifies_queued_and_completed_duplicates_across_packets(
             Ed2kUploadSessionStatus::Granted,
             Ed2kUploadRangeAdmission::DuplicateDone
         ),
-        "once the pending generation drains, later repeats are completed duplicates"
+        "completed history survives the pending generation"
+    );
+    assert_eq!(
+        runtime.note_upload_range_request(&handle, 1024, 2048).await,
+        (
+            Ed2kUploadSessionStatus::Granted,
+            Ed2kUploadRangeAdmission::Accepted
+        ),
+        "an unserved block can be retried after its pending generation drains"
     );
 
     let next_file_hash = Ed2kHash::from_bytes([0x36; 16]);

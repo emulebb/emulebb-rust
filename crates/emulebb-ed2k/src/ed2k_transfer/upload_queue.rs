@@ -627,11 +627,9 @@ struct Ed2kUploadSessionEntry {
     file_size: u64,
     uploaded_bytes: u64,
     upload_started_at: Option<Instant>,
-    /// Accepted request keys from the current and immediately preceding
-    /// OP_REQUESTPARTS packet. Rust serves synchronously, while MFC leaves these
-    /// keys in `m_BlockRequests_keys` until its disk-I/O thread dequeues them;
-    /// retaining one packet generation preserves the same cross-packet
-    /// duplicate-queued diagnostic classification.
+    /// Pending requests span this and the preceding OP_REQUESTPARTS packet.
+    /// Once a range is fully sent, the served history owns it, even if the
+    /// next request arrives before that generation expires.
     queued_ranges: Vec<Ed2kUploadQueuedRange>,
     request_generation: u64,
     served_ranges: VecDeque<Ed2kUploadServedRange>,
@@ -1464,6 +1462,9 @@ impl Ed2kUploadQueueState {
             return Ed2kUploadSessionStatus::Stale;
         }
         session.last_activity = now;
+        session
+            .queued_ranges
+            .retain(|range| range.start != start || range.end != end);
         if start < end
             && !session
                 .served_ranges
