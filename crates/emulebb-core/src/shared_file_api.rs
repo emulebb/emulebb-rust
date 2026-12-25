@@ -293,8 +293,8 @@ impl EmulebbCore {
                     .as_ref()
                     .and_then(|publication| publication.status(&hash))
             });
-            tracked.map_or_else(
-                || SharedFilePublishLane {
+            tracked.map_or(
+                SharedFilePublishLane {
                     state: SharedFilePublishState::Queued,
                     last_success_at: None,
                 },

@@ -50,7 +50,7 @@ jobs:
           ref: fc441bde5ecb3eb960be93e1cc6a880aff704cfc
           path: .ci/emulebb-libpcpnatpmp
       - name: Install pinned Rust with Clippy
-        uses: dtolnay/rust-toolchain@be52e43a62bf64eb2a436df752ae83cd2f34e88b # 1.100.1
+        uses: dtolnay/rust-toolchain@4c1076c8ca0c844a9e464ff36e47574445b0b40a # 1.101.0
         with:
           components: rustfmt, clippy
       - name: Verify locked workspace resolution before WebUI setup

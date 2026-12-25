@@ -776,7 +776,6 @@ name = "emulebb-kad-net"
 version = "0.1.2"
 dependencies = [
  "async-trait",
- "bytes",
  "emulebb-diagnostics",
  "emulebb-kad-proto",
  "md5",

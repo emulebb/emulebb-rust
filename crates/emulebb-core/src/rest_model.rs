@@ -789,58 +789,6 @@ fn observations_are_equivalent(
         && left.directory == right.directory
 }
 
-#[cfg(test)]
-mod search_result_name_tests {
-    use super::{SearchResult, SearchResultMedia, SearchResultObservation};
-    use time::OffsetDateTime;
-
-    fn observation(name: &str, origin: &str) -> SearchResultObservation {
-        SearchResultObservation {
-            origin: origin.to_string(),
-            reporter_endpoint: None,
-            name: name.to_string(),
-            size_bytes: Some(1024),
-            sources: 1,
-            complete_sources: 0,
-            source_client_id: None,
-            source_client_port: None,
-            file_type: "doc".to_string(),
-            media: SearchResultMedia::default(),
-            rating: None,
-            aich_hash: String::new(),
-            complete: false,
-            directory: String::new(),
-            observed_at: OffsetDateTime::now_utc(),
-        }
-    }
-
-    #[test]
-    fn search_display_name_uses_normalized_majority_and_retains_raw_observations() {
-        let mut alternate = observation("Wrong.bin", "server");
-        alternate.rating = Some(0);
-        let result = SearchResult::from_observations(
-            "search".to_string(),
-            "doc".to_string(),
-            "00112233445566778899aabbccddeeff".to_string(),
-            alternate,
-            [
-                observation("Caf%C3%A9.bin", "global"),
-                observation("Cafe\u{301}.bin", "kad"),
-            ],
-        );
-
-        assert_eq!(result.name, "Café.bin");
-        assert_eq!(result.rating, Some(0));
-        assert_eq!(result.observations.len(), 3);
-        assert!(
-            result
-                .observations
-                .iter()
-                .any(|observation| observation.name == "Caf%C3%A9.bin")
-        );
-    }
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct DownloadCreate {
@@ -1423,5 +1371,57 @@ impl Default for SearchResultDownloadCreate {
             intent: emulebb_metadata::DownloadIntent::Started,
             redownload: false,
         }
+    }
+}
+
+#[cfg(test)]
+mod search_result_name_tests {
+    use super::{SearchResult, SearchResultMedia, SearchResultObservation};
+    use time::OffsetDateTime;
+
+    fn observation(name: &str, origin: &str) -> SearchResultObservation {
+        SearchResultObservation {
+            origin: origin.to_string(),
+            reporter_endpoint: None,
+            name: name.to_string(),
+            size_bytes: Some(1024),
+            sources: 1,
+            complete_sources: 0,
+            source_client_id: None,
+            source_client_port: None,
+            file_type: "doc".to_string(),
+            media: SearchResultMedia::default(),
+            rating: None,
+            aich_hash: String::new(),
+            complete: false,
+            directory: String::new(),
+            observed_at: OffsetDateTime::now_utc(),
+        }
+    }
+
+    #[test]
+    fn search_display_name_uses_normalized_majority_and_retains_raw_observations() {
+        let mut alternate = observation("Wrong.bin", "server");
+        alternate.rating = Some(0);
+        let result = SearchResult::from_observations(
+            "search".to_string(),
+            "doc".to_string(),
+            "00112233445566778899aabbccddeeff".to_string(),
+            alternate,
+            [
+                observation("Caf%C3%A9.bin", "global"),
+                observation("Cafe\u{301}.bin", "kad"),
+            ],
+        );
+
+        assert_eq!(result.name, "Café.bin");
+        assert_eq!(result.rating, Some(0));
+        assert_eq!(result.observations.len(), 3);
+        assert!(
+            result
+                .observations
+                .iter()
+                .any(|observation| observation.name == "Caf%C3%A9.bin")
+        );
     }
 }

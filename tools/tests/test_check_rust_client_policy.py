@@ -40,12 +40,12 @@ class TestMaintainabilityAdvisories(unittest.TestCase):
     def test_toolchain_covers_the_exact_bsd_compiler_at_the_workspace_minimum(self) -> None:
         matches = CHECKER.toolchain_versions_match
         self.assertTrue(matches("1.98.1", "1.98", "1.98.1"))
-        self.assertTrue(matches("1.100.1", "1.98", "1.98.1"))
+        self.assertTrue(matches("1.101.0", "1.98", "1.98.1"))
         self.assertFalse(matches("stable", "1.98", "1.98.1"))
         self.assertFalse(matches("1.98.0", "1.98", "1.98.1"))
-        self.assertFalse(matches("1.100.1", "1.100", "1.98.1"))
-        self.assertFalse(matches("1.100.1", "1.98", "1.98"))
-        self.assertFalse(matches("1.100.1", "1.98", ""))
+        self.assertFalse(matches("1.101.0", "1.101", "1.98.1"))
+        self.assertFalse(matches("1.101.0", "1.98", "1.98"))
+        self.assertFalse(matches("1.101.0", "1.98", ""))
 
     def test_test_path_classification_covers_supported_layouts(self) -> None:
         self.assertTrue(CHECKER.is_test_path("crates/example/tests/scenario.rs"))

@@ -133,39 +133,6 @@ impl Ed2kOfferFilesPublication {
     }
 }
 
-#[cfg(test)]
-mod offer_files_publication_tests {
-    use emulebb_kad_proto::Ed2kHash;
-
-    use super::{Ed2kOfferFilePublishPhase, Ed2kOfferFilesPublication};
-
-    #[test]
-    fn failed_retry_preserves_last_success_until_session_reset() {
-        let publication = Ed2kOfferFilesPublication::default();
-        let hash = Ed2kHash([0x11; 16]);
-
-        publication.mark_publishing(&[hash]);
-        assert_eq!(
-            publication.status(&hash).expect("status").phase,
-            Ed2kOfferFilePublishPhase::Publishing
-        );
-
-        publication.mark_published(&[hash], 42);
-        publication.mark_queued(hash);
-        let queued = publication.status(&hash).expect("status");
-        assert_eq!(queued.phase, Ed2kOfferFilePublishPhase::Queued);
-        assert_eq!(queued.last_success_at_ms, Some(42));
-        publication.mark_publishing(&[hash]);
-        publication.mark_failed(&[hash]);
-        let failed = publication.status(&hash).expect("status");
-        assert_eq!(failed.phase, Ed2kOfferFilePublishPhase::Failed);
-        assert_eq!(failed.last_success_at_ms, Some(42));
-
-        publication.reset();
-        assert!(publication.status(&hash).is_none());
-    }
-}
-
 #[derive(Clone)]
 pub(super) struct ServerSessionActivation {
     state: watch::Receiver<ServerSessionActivationState>,
@@ -817,4 +784,37 @@ pub struct Ed2kServerLoopOptions {
     pub server_list_events: Option<Ed2kServerListEventSender>,
     /// Nonblocking dispatcher for peer sessions requested by the server.
     pub callback_sessions: crate::ed2k_tcp::Ed2kCallbackSessionHandle,
+}
+
+#[cfg(test)]
+mod offer_files_publication_tests {
+    use emulebb_kad_proto::Ed2kHash;
+
+    use super::{Ed2kOfferFilePublishPhase, Ed2kOfferFilesPublication};
+
+    #[test]
+    fn failed_retry_preserves_last_success_until_session_reset() {
+        let publication = Ed2kOfferFilesPublication::default();
+        let hash = Ed2kHash([0x11; 16]);
+
+        publication.mark_publishing(&[hash]);
+        assert_eq!(
+            publication.status(&hash).expect("status").phase,
+            Ed2kOfferFilePublishPhase::Publishing
+        );
+
+        publication.mark_published(&[hash], 42);
+        publication.mark_queued(hash);
+        let queued = publication.status(&hash).expect("status");
+        assert_eq!(queued.phase, Ed2kOfferFilePublishPhase::Queued);
+        assert_eq!(queued.last_success_at_ms, Some(42));
+        publication.mark_publishing(&[hash]);
+        publication.mark_failed(&[hash]);
+        let failed = publication.status(&hash).expect("status");
+        assert_eq!(failed.phase, Ed2kOfferFilePublishPhase::Failed);
+        assert_eq!(failed.last_success_at_ms, Some(42));
+
+        publication.reset();
+        assert!(publication.status(&hash).is_none());
+    }
 }
