@@ -290,12 +290,10 @@ use ed2k_source_batch::{
     select_ed2k_udp_source_batch,
 };
 use ed2k_sources::{
-    Ed2kServerCallbackRoute, OwnSourceIdentity, cancel_ed2k_direct_callback_request,
-    cancel_ed2k_server_callback_request, claim_ed2k_direct_callback_request,
+    Ed2kServerCallbackRoute, OwnSourceIdentity, cancel_ed2k_server_callback_request,
     claim_ed2k_server_callback_request, collect_kad_download_size, collect_kad_ed2k_sources,
-    commit_ed2k_direct_callback_request, commit_ed2k_server_callback_request,
-    direct_download_candidate_sources, drop_self_sources, ed2k_server_callback_permitted,
-    ed2k_server_callback_route, found_source_from_endpoint,
+    commit_ed2k_server_callback_request, direct_download_candidate_sources, drop_self_sources,
+    ed2k_server_callback_permitted, ed2k_server_callback_route, found_source_from_endpoint,
     global_udp_source_batch_server_attempts, global_udp_source_search_excluded_endpoint,
     hash_only_ed2k_search_query, kad_metadata_words, kad_source_result_to_ed2k_found_source,
     keyword_target, manifest_has_ed2k_transfer_progress, merge_download_sources,
@@ -3357,15 +3355,9 @@ impl EmulebbCore {
                     continue;
                 }
             };
-            let callback_cooldown_permit = {
-                let mut state = self.state.lock().await;
-                claim_ed2k_direct_callback_request(
-                    &mut state.ed2k_direct_callback_last_sent,
-                    dest,
-                    source_user_hash,
-                    Instant::now(),
-                )
-            };
+            let callback_cooldown_permit = self
+                .ed2k_transfers
+                .claim_direct_callback(dest, source_user_hash);
             let Some(callback_cooldown_permit) = callback_cooldown_permit else {
                 let _ = self
                     .ed2k_transfers
@@ -3381,13 +3373,7 @@ impl EmulebbCore {
                 .ed2k_transfers
                 .begin_callback_ticket_dispatch(callback_dispatch_permit)
             else {
-                let cooldown_cancelled = {
-                    let mut state = self.state.lock().await;
-                    cancel_ed2k_direct_callback_request(
-                        &mut state.ed2k_direct_callback_last_sent,
-                        callback_cooldown_permit,
-                    )
-                };
+                let cooldown_cancelled = callback_cooldown_permit.cancel();
                 tracing::debug!(
                     "direct UDP callback settled before dispatch file_hash={} source={dest} cooldown_cancelled={cooldown_cancelled}",
                     target.hash,
@@ -3416,14 +3402,7 @@ impl EmulebbCore {
                 Ok(DirectCallbackDispatchOutcome::Sent) => {
                     pending = true;
                     let ticket_outcome = callback_dispatch_guard.mark_dispatched();
-                    let cooldown_committed = {
-                        let mut state = self.state.lock().await;
-                        commit_ed2k_direct_callback_request(
-                            &mut state.ed2k_direct_callback_last_sent,
-                            callback_cooldown_permit,
-                            Instant::now(),
-                        )
-                    };
+                    let cooldown_committed = callback_cooldown_permit.commit();
                     tracing::debug!(
                         "sent OP_DIRECTCALLBACKREQ file_hash={} source={dest} our_tcp_port={our_tcp_port} ticket_outcome={ticket_outcome:?} cooldown_committed={cooldown_committed}",
                         target.hash,
@@ -3431,13 +3410,7 @@ impl EmulebbCore {
                 }
                 Ok(DirectCallbackDispatchOutcome::NotSent { reason }) => {
                     let ticket_cancelled = callback_dispatch_guard.cancel();
-                    let cooldown_cancelled = {
-                        let mut state = self.state.lock().await;
-                        cancel_ed2k_direct_callback_request(
-                            &mut state.ed2k_direct_callback_last_sent,
-                            callback_cooldown_permit,
-                        )
-                    };
+                    let cooldown_cancelled = callback_cooldown_permit.cancel();
                     tracing::warn!(
                         "OP_DIRECTCALLBACKREQ not sent file_hash={} source={dest} ticket_cancelled={ticket_cancelled} cooldown_cancelled={cooldown_cancelled}: {reason}",
                         target.hash,
@@ -3449,14 +3422,7 @@ impl EmulebbCore {
                     // admission and cooldown when cancellation, expiry, or worker
                     // loss cannot prove whether the datagram write started.
                     let ticket_outcome = callback_dispatch_guard.mark_dispatched();
-                    let cooldown_committed = {
-                        let mut state = self.state.lock().await;
-                        commit_ed2k_direct_callback_request(
-                            &mut state.ed2k_direct_callback_last_sent,
-                            callback_cooldown_permit,
-                            Instant::now(),
-                        )
-                    };
+                    let cooldown_committed = callback_cooldown_permit.commit();
                     tracing::warn!(
                         "OP_DIRECTCALLBACKREQ delivery unknown file_hash={} source={dest} ticket_outcome={ticket_outcome:?} cooldown_committed={cooldown_committed}: {error}",
                         target.hash,

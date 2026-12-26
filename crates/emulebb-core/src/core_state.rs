@@ -235,11 +235,6 @@ pub(crate) struct CoreState {
     /// per-client `MIN2MS(20)` retry gate.
     pub(crate) ed2k_server_callback_last_sent:
         HashMap<crate::ed2k_sources::Ed2kServerCallbackKey, Instant>,
-    /// Last settled `OP_DIRECTCALLBACKREQ` dispatch per direct route/peer,
-    /// keyed by (source UDP endpoint, user hash). One connect-back session can
-    /// negotiate every A4AF file, so file identity is deliberately absent.
-    pub(crate) ed2k_direct_callback_last_sent:
-        HashMap<crate::ed2k_sources::Ed2kDirectCallbackKey, Instant>,
     pub(crate) shared_directories: Vec<emulebb_metadata::MetadataSharedDirectoryRoot>,
     pub(crate) monitor_shared_hashes: HashMap<PathBuf, MonitoredSharedFile>,
     /// Operator or startup intent, retained while the bound peer transport recovers.
