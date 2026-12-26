@@ -1621,6 +1621,59 @@ async fn low_id_callback_intent_keeps_waiting_while_ready_peer_fills_base_slot()
 }
 
 #[tokio::test]
+async fn low_id_callback_loses_wire_authority_but_not_earned_turn_on_retirement() {
+    use crate::ed2k_transfer::{Ed2kUploadCallbackClaim, Ed2kUploadCallbackRoute};
+    let root = unique_test_dir("ed2k-upload-queue-lowid-callback-retirement");
+    let runtime = Ed2kTransferRuntime::load_or_create(&root).unwrap();
+    runtime.configure_upload_queue(one_slot_config()).await;
+    let owner = tokio_util::sync::CancellationToken::new();
+    runtime.attach_upload_listener(owner.clone()).await;
+    let file_hash = Ed2kHash::from_bytes([0x81; 16]);
+    super::super::test_support::seed_upload_queue_catalog(&runtime, &[file_hash]).await;
+
+    let (active, active_status) = runtime
+        .begin_upload_session(upload_peer(1, 0x51, 0x0A00_0051), &file_hash)
+        .await;
+    assert_eq!(active_status, Ed2kUploadSessionStatus::Granted);
+    let mut low_id = upload_peer(2, 0x52, 0x0000_0052);
+    low_id.friend_slot = true;
+    low_id.udp_port = Some(41_052);
+    low_id.supports_direct_udp_callback = true;
+    let (waiting, waiting_status) = runtime
+        .begin_upload_session(low_id.clone(), &file_hash)
+        .await;
+    assert_eq!(waiting_status, Ed2kUploadSessionStatus::Waiting { rank: 1 });
+    runtime.release_upload_session(&waiting).await;
+    runtime.release_upload_session(&active).await;
+    let promotions = runtime.take_pending_upload_promotions().await;
+    let [Ed2kUploadPendingPromotion::Callback(permit)] = promotions.as_slice() else {
+        panic!("expected a single callback permit")
+    };
+    let route = Ed2kUploadCallbackRoute::DirectUdp {
+        endpoint: std::net::SocketAddr::new(low_id.ip, 41_052),
+    };
+    assert!(runtime.begin_upload_callback_dispatch(permit, route).await);
+    let id = runtime.upload_queue_snapshot().await[0].id;
+    owner.cancel();
+    // Simulate an aborted listener before its final orderly drain.
+    runtime
+        .attach_upload_listener(tokio_util::sync::CancellationToken::new())
+        .await;
+    assert!(permit.cancellation_token().is_cancelled());
+    assert!(!runtime.begin_upload_callback_dispatch(permit, route).await);
+    assert!(matches!(
+        runtime
+            .claim_upload_callback_promotion(low_id.clone())
+            .await,
+        Ed2kUploadCallbackClaim::NotMatched
+    ));
+    assert!(runtime.take_pending_upload_promotions().await.is_empty());
+    let (_, status) = runtime.begin_upload_session(low_id, &file_hash).await;
+    assert_eq!(status, Ed2kUploadSessionStatus::Granted);
+    assert_eq!(runtime.upload_queue_snapshot().await[0].id, id);
+}
+
+#[tokio::test]
 async fn low_id_callback_timeout_retains_missed_turn_for_reask() {
     let root = unique_test_dir("ed2k-upload-queue-lowid-callback-timeout");
     let runtime = Ed2kTransferRuntime::load_or_create(&root).unwrap();

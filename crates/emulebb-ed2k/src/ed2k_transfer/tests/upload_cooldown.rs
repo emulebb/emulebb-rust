@@ -314,6 +314,74 @@ fn failed_promotion_keeps_a_same_address_sibling_eligible_for_a_free_slot() {
     );
 }
 
+#[test]
+fn local_listener_retirement_is_order_independent_and_preserves_slot_fairness() {
+    use tokio_util::sync::CancellationToken;
+    for active_first in [false, true] {
+        let mut state = Ed2kUploadQueueState::new(Ed2kUploadQueueConfig {
+            granted_timeout: Duration::from_secs(60),
+            ..cooldown_config()
+        });
+        let owner = CancellationToken::new();
+        state.attach_listener(owner.clone());
+        let now = Instant::now();
+        let end = now + Duration::from_secs(2);
+        let active_peer = upload_peer(1, 1, 0x0A00_0001);
+        let (active, grant) = begin(&mut state, active_peer.clone(), 1, now);
+        assert_eq!(grant, Ed2kUploadSessionStatus::Granted);
+        let (waiting, rank) = begin(&mut state, upload_peer(2, 2, 0x0A00_0002), 2, now);
+        assert_eq!(rank, Ed2kUploadSessionStatus::Waiting { rank: 1 });
+        let id = state
+            .snapshot(now)
+            .iter()
+            .find(|e| e.queue_rank == Some(1))
+            .unwrap()
+            .id;
+
+        owner.cancel();
+        let order = if active_first {
+            [&active, &waiting]
+        } else {
+            [&waiting, &active]
+        };
+        state.release_session(order[0], end);
+        // Exercise a racing promotion failure and a policy edit in the gap.
+        state.note_failed_promotion(&active_peer, end);
+        state.promote_after_unban(end);
+        state.release_session(order[1], end);
+        assert!(
+            state
+                .take_pending_promotions(end, Duration::from_secs(5), || 7)
+                .is_empty()
+        );
+        let retained = state.snapshot(end);
+        assert_eq!(retained.len(), 1);
+        assert_eq!(retained[0].id, id);
+        assert!(!retained[0].connected);
+        assert_eq!(retained[0].queue_rank, Some(1));
+        assert_eq!(retained[0].wait_time_ms, 2_000);
+
+        state.attach_listener(CancellationToken::new());
+        state.promote_after_unban(end);
+        let promoted = state.snapshot(end);
+        assert_eq!(promoted.len(), 1);
+        assert_eq!(promoted[0].id, id);
+        assert_eq!(promoted[0].queue_rank, None);
+        assert_eq!(promoted[0].wait_time_ms, 2_000);
+
+        // The restored listener already promoted the waiter. Release
+        // that active grant and cross the normal slot-opening interval.
+        let retry_at = end + Duration::from_secs(1);
+        assert!(state.release_client(&id.to_string(), false, retry_at));
+        let (_, retry) = begin(&mut state, active_peer, 9, retry_at);
+        assert_eq!(
+            retry,
+            Ed2kUploadSessionStatus::Granted,
+            "local loss cannot seed churn"
+        );
+    }
+}
+
 /// RUST-PAR-021 GAP2: an ACTIVE upload slot torn down young (<= 30 s) after
 /// serving little (<= 1 MB) while a replacement waiter was denied its turn is the
 /// "grabbed a slot then bailed" churn signal, so the peer is put on the churn

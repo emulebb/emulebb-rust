@@ -117,6 +117,9 @@ pub async fn run_ed2k_listener(options: Ed2kListenerOptions) {
     // were opened by this listener, including its outbound helpers.
     let cancel = cancel.child_token();
     let _cancel_on_drop = cancel.clone().drop_guard();
+    transfer_runtime
+        .attach_upload_listener(cancel.clone())
+        .await;
     let mut children = JoinSet::new();
     children.spawn(callback::run_callback_session_supervisor(
         callback_session_inbox,
@@ -285,6 +288,7 @@ pub async fn run_ed2k_listener(options: Ed2kListenerOptions) {
     }
     cancel.cancel();
     drop(listener);
+    transfer_runtime.detach_cancelled_upload_listener().await;
     while let Some(result) = children.join_next().await {
         if let Err(error) = result {
             debug!("eD2k listener child failed during retirement: {error}");

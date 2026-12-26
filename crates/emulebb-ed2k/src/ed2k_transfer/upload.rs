@@ -88,6 +88,14 @@ impl Ed2kSecureIdentBindOutcome {
 }
 
 impl Ed2kTransferRuntime {
+    pub(crate) async fn attach_upload_listener(&self, cancel: tokio_util::sync::CancellationToken) {
+        self.upload_queue.lock().await.attach_listener(cancel);
+    }
+
+    pub(crate) async fn detach_cancelled_upload_listener(&self) {
+        self.upload_queue.lock().await.detach_cancelled_listener();
+    }
+
     /// Apply inbound uploader queue policy to the live runtime.
     pub async fn apply_upload_queue_policy(&self, policy: &Ed2kUploadQueueRuntimeConfig) {
         self.upload_queue

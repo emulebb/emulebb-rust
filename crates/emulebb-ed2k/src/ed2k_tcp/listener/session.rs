@@ -405,9 +405,13 @@ pub(in crate::ed2k_tcp) async fn handle_connection(
     let mut pre_establishment_frames = 0_usize;
     let mut pre_establishment_bytes = 0_usize;
     let mut returning = None;
+    let mut local_retirement = false;
     let result: Result<()> = tokio::select! {
         biased;
-        () = cancel.cancelled() => Ok(()),
+        () = cancel.cancelled() => {
+            local_retirement = true;
+            Ok(())
+        },
         result = async {
         loop {
         let now = tokio::time::Instant::now();
@@ -1678,6 +1682,9 @@ pub(in crate::ed2k_tcp) async fn handle_connection(
     drop(transport);
     if let Some(grant) = pending_promoted_grant.take() {
         transfer_runtime.release_upload_session(&grant.handle).await;
+    }
+    if local_retirement {
+        upload_queue.note_close_reason("local_retirement");
     }
     upload_queue.release(transfer_runtime).await;
     // The attachment detaches only its own generation on every exit,

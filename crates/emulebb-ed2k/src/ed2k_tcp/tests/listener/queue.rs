@@ -165,6 +165,55 @@ async fn listener_merges_info_and_infoanswer_into_the_live_reask_identity() {
 }
 
 #[tokio::test]
+async fn listener_retirement_preserves_the_waiter_behind_a_short_upload() {
+    let mut runtime = ListenerTestRuntime::new(
+        "ed2k-upload-listener-local-retirement",
+        listener_test_identity(0x22, 0x1234_5678, 41001, 41000),
+        [0x3D; 16],
+        0x1122_3344,
+    )
+    .await;
+    runtime.use_one_slot_upload_queue().await;
+    let file = runtime
+        .seed_verified_upload_file("waiting.bin", vec![0x51; 4096])
+        .await;
+    let (cancel, listener) = runtime.spawn_owned_listener();
+    let uploader = connect_peer_until_upload_accepted(
+        runtime.peer_addr,
+        listener_test_identity(0x31, 0x0102_0304, 4661, 4665),
+        &file.file_hash,
+    )
+    .await;
+    let waiter = connect_peer_until_queue_rank(
+        runtime.peer_addr,
+        listener_test_identity(0x32, 0x0506_0708, 4662, 4666),
+        &file.file_hash,
+        1,
+    )
+    .await;
+    let before = runtime.transfer_runtime.upload_queue_snapshot().await;
+    let id = before.iter().find(|e| e.queue_rank == Some(1)).unwrap().id;
+    // Let the real one-second slot-opening pacer admit a replacement.
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    cancel.cancel();
+    tokio::time::timeout(Duration::from_secs(5), listener)
+        .await
+        .unwrap()
+        .unwrap();
+    let after = runtime.transfer_runtime.upload_queue_snapshot().await;
+    assert_eq!(
+        after.len(),
+        1,
+        "lost the remaining waiter on local stop: {after:?}"
+    );
+    assert_eq!(after[0].id, id);
+    assert_eq!(after[0].queue_rank, Some(1));
+    assert!(after[0].wait_time_ms >= 1000);
+    assert!(!after[0].connected);
+    drop((uploader, waiter));
+}
+
+#[tokio::test]
 async fn listener_upload_queue_promotes_waiter_after_disconnect() {
     let mut runtime = ListenerTestRuntime::new(
         "ed2k-upload-listener-queue-disconnect",

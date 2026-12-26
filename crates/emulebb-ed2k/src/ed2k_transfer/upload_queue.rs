@@ -730,6 +730,9 @@ pub(super) struct Ed2kUploadQueueState {
     pub(super) peer_connections: super::Ed2kPeerConnectionRegistry,
     config: Ed2kUploadQueueConfig,
     shared_catalog: Option<std::sync::Weak<tokio::sync::RwLock<super::IndexedSharedCatalog>>>,
+    /// None after the owning listener stops. Snapshots and policy edits
+    /// must not issue promotions while a replacement is pending.
+    listener: Option<CancellationToken>,
     sessions: HashMap<Ed2kUploadSessionKey, Ed2kUploadSessionEntry>,
     waiting_order: Vec<Ed2kUploadSessionKey>,
     wait_checkpoints: UploadWaitCheckpointState,
@@ -766,6 +769,7 @@ impl Ed2kUploadQueueState {
             peer_connections: super::Ed2kPeerConnectionRegistry::default(),
             config,
             shared_catalog: None,
+            listener: Some(CancellationToken::new()),
             sessions: HashMap::new(),
             waiting_order: Vec::new(),
             wait_checkpoints: UploadWaitCheckpointState::default(),
@@ -779,6 +783,52 @@ impl Ed2kUploadQueueState {
             ban_store: None,
             aggregate_rate_meter: WindowedRateMeter::new(AGGREGATE_RATE_WINDOW),
         }
+    }
+
+    // The listener and every child use the same cancellation tree. Even
+    // when cleanup order is reversed, the queue sees local retirement
+    // before interpreting a slot release as a peer failure. The next
+    // listener starts only after the previous owner has drained.
+    pub(super) fn attach_listener(&mut self, cancel: CancellationToken) {
+        self.detach_cancelled_listener();
+        self.listener = Some(cancel);
+    }
+
+    /// Revoke wire ownership at most once per cancelled listener. A local
+    /// shutdown is neither a missed request nor a reason to advance rank.
+    pub(super) fn detach_cancelled_listener(&mut self) -> bool {
+        let Some(listener) = &self.listener else {
+            return true;
+        };
+        if !listener.is_cancelled() {
+            return false;
+        }
+        self.listener = None;
+        self.pending_promotions.clear();
+        self.sessions.retain(|_, session| {
+            if let Some(promotion) = session.callback_promotion.as_mut() {
+                promotion.cancel.cancel();
+                if promotion.route.take().is_some() || session.callback_promotion_suppressed {
+                    // Keep the earned missed turn for an ordinary reask,
+                    // never permission to claim the previous route's HELLO.
+                    promotion.deadline = None;
+                    session.callback_promotion_suppressed = true;
+                } else {
+                    // The old listener never dispatched this callback.
+                    session.callback_promotion = None;
+                }
+            }
+            if session.phase != Ed2kUploadSessionPhase::Waiting {
+                session.cancel.cancel();
+                return false;
+            }
+            session.connected = false;
+            session.promotion_deadline = None;
+            true
+        });
+        // Active entries have already left waiting_order. Keep each
+        // waiter's identity, clock, known routes and stable tie-breaker.
+        true
     }
 
     pub(super) fn set_shared_catalog(&mut self, catalog: &super::Ed2kSharedCatalog) {
@@ -902,6 +952,9 @@ impl Ed2kUploadQueueState {
         live_same_ip_connections: usize,
         tcp_ask: Option<Ed2kUploadTcpAsk>,
     ) -> Ed2kUploadSessionStatus {
+        if self.detach_cancelled_listener() {
+            return Ed2kUploadSessionStatus::Rejected;
+        }
         self.reap_expired_sessions(now);
         // Banned-peer admission gate (master `AddClientToQueue`, UploadQueue.cpp:1854
         // `if (client->IsBanned()) return;`): a banned client is refused BEFORE any
@@ -1518,6 +1571,9 @@ impl Ed2kUploadQueueState {
     /// and ages out via the waiting timeout (MAX_PURGEQUEUETIME,
     /// UploadQueue.cpp:223) unless the peer re-asks first.
     pub(super) fn release_session(&mut self, handle: &Ed2kUploadSessionHandle, now: Instant) {
+        if self.detach_cancelled_listener() {
+            return;
+        }
         let Some(session) = self.sessions.get_mut(&handle.key) else {
             return;
         };
@@ -1573,7 +1629,7 @@ impl Ed2kUploadQueueState {
     /// attempts without ever accepting an upload connection stops winning
     /// selection. The outbound connection failure supplies this signal.
     pub(super) fn note_failed_promotion(&mut self, peer: &Ed2kUploadPeerIdentity, now: Instant) {
-        if peer.friend_slot {
+        if self.detach_cancelled_listener() || peer.friend_slot {
             return;
         }
         let budget = self.config.upload_limit_bytes_per_sec;
@@ -1900,7 +1956,7 @@ impl Ed2kUploadQueueState {
         connect_timeout: Duration,
         mut next_connection_id: impl FnMut() -> u64,
     ) -> Vec<Ed2kUploadPendingPromotion> {
-        if self.pending_promotions.is_empty() {
+        if self.detach_cancelled_listener() || self.pending_promotions.is_empty() {
             return Vec::new();
         }
         let keys = std::mem::take(&mut self.pending_promotions);
@@ -2581,6 +2637,9 @@ impl Ed2kUploadQueueState {
     }
 
     fn reap_expired_sessions(&mut self, now: Instant) {
+        // Retire active slots before evaluating idle, churn or strike
+        // penalties. The normal waiting timeout still applies offline.
+        self.detach_cancelled_listener();
         self.observe_wire_progress(now);
         self.refresh_elastic_underfill(now);
         let replacement_waiting = self.unbanned_waiters(now).next().is_some();
@@ -3021,6 +3080,9 @@ impl Ed2kUploadQueueState {
     }
 
     fn promote_waiters(&mut self, now: Instant) {
+        if self.detach_cancelled_listener() {
+            return;
+        }
         self.refresh_elastic_underfill(now);
         // Bound each maintenance pass to one new callback attempt. Retained
         // missed-turn entitlements do not block later passes from selecting a

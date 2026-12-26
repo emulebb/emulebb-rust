@@ -225,6 +225,42 @@ impl ListenerTestRuntime {
         (handle, cancel, task)
     }
 
+    /// Run the production accept loop and its shutdown barrier, including
+    /// the promote driver. Individual session fixtures do not own the queue.
+    pub(super) fn spawn_owned_listener(
+        &mut self,
+    ) -> (
+        tokio_util::sync::CancellationToken,
+        tokio::task::JoinHandle<()>,
+    ) {
+        use crate::ed2k_tcp::{Ed2kListenerOptions, run_ed2k_listener};
+        let (callback_sessions, callback_session_inbox) = ed2k_callback_session_channel();
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let task = tokio::spawn(run_ed2k_listener(Ed2kListenerOptions {
+            egress_route: crate::networking::EgressRoute::StrictInterface,
+            listener: Arc::new(self.listener.take().expect("listener already spawned")),
+            dht: self.dht.clone(),
+            server_state: Arc::clone(&self.server_state),
+            server_search: self.server_search.clone(),
+            kad_firewall: Arc::clone(&self.kad_firewall),
+            secure_ident: Arc::clone(&self.secure_ident),
+            transfer_runtime: Arc::clone(&self.transfer_runtime),
+            hello_identity: self.hello_identity.clone(),
+            cancel: cancel.clone(),
+            ip_filter: crate::ipfilter::IpFilter::default(),
+            reachability: crate::reachability::ReachabilityRuntimeAuthority::new().reader(),
+            buddy_registry: self.buddy_registry.clone(),
+            port_test_registry: crate::PortTestRegistry::new(),
+            callback_sessions,
+            callback_session_inbox,
+            callback_timeout: crate::ed2k_tcp::ED2K_CONNECTION_IDLE_TIMEOUT,
+            detect_tcp_error_flooder: false,
+            tcp_error_flooder_interval: Duration::from_secs(30),
+            tcp_error_flooder_threshold: 10,
+        }));
+        (cancel, task)
+    }
+
     pub(super) fn spawn_listener_connections(
         &mut self,
         connection_count: usize,
