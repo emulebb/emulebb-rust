@@ -13,7 +13,7 @@ use emulebb_kad_dht::DhtNode;
 use crate::ed2k_server::Ed2kServerState;
 use crate::ed2k_transfer::Ed2kTransferRuntime;
 
-use super::callback_crypt::{Attempt, AuthorizedDial, Credentials, RequestKey};
+use super::callback_crypt::{Attempt, AuthorizedDial, BuddyCallbacks, Credentials, RequestKey};
 use super::codec::{KadCallbackRequest, decode_kad_callback_payload};
 use super::dump::dump_ed2k_tcp_helper_meta;
 use super::hello::{
@@ -550,12 +550,13 @@ pub(crate) async fn kad_callback_is_authorized(
 ///
 /// Shared by the inbound listener session and the outbound buddy link so the two
 /// acceptance surfaces cannot diverge.
-pub(crate) async fn complete_authorized_kad_callback(
+pub(super) async fn complete_authorized_kad_callback(
     dht: &DhtNode,
     transfer_runtime: &Ed2kTransferRuntime,
     callback_sessions: &super::Ed2kCallbackSessionHandle,
     callback: &KadCallbackRequest,
     source: &str,
+    held: Option<&mut BuddyCallbacks>,
 ) -> bool {
     // Recheck after decode. The ingress paths also gate before parsing to
     // preserve stock's request-local handling of malformed callbacks while Kad
@@ -580,22 +581,25 @@ pub(crate) async fn complete_authorized_kad_callback(
         return false;
     };
     let requester = SocketAddr::V4(key.endpoint);
-    let identity = match callback.credentials {
-        Some(inline) => Some(inline),
+    let known = match callback.credentials {
+        Some(_) => None,
         None => transfer_runtime
             .known_callback_identity(requester)
             .await
             .map(|(hash, options)| Credentials { hash, options }),
     };
-    let attempt = Attempt::new(key.file, generation);
-    if !attempt.pending() {
+    let dial = match held {
+        Some(link) => link.callback(key, callback.credentials, known, generation),
+        None => Some(AuthorizedDial {
+            key,
+            identity: callback.credentials.or(known),
+            attempt: Attempt::new(key.file, generation),
+        }),
+    };
+    let Some(dial) = dial.filter(|dial| dial.attempt.pending()) else {
         return false;
-    }
-    match callback_sessions.try_start_kad(AuthorizedDial {
-        key,
-        identity,
-        attempt,
-    }) {
+    };
+    match callback_sessions.try_start_kad(dial) {
         Ok(()) => true,
         Err(error) => {
             debug!("Kad firewalled-callback dispatch to {requester} failed: {error}");
@@ -905,8 +909,15 @@ mod tests {
 
         assert!(dht.is_running());
         assert!(
-            complete_authorized_kad_callback(&dht, &runtime, &callback_sessions, &request, "test",)
-                .await
+            complete_authorized_kad_callback(
+                &dht,
+                &runtime,
+                &callback_sessions,
+                &request,
+                "test",
+                None
+            )
+            .await
         );
 
         dht.set_running(false);
@@ -917,6 +928,7 @@ mod tests {
                 &callback_sessions,
                 &request,
                 "test",
+                None,
             )
             .await
         );

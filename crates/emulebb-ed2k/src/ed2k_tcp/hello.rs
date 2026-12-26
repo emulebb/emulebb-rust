@@ -24,6 +24,11 @@ use super::{
     TAGTYPE_UINT32, TAGTYPE_UINT64, encode_packet,
 };
 
+// Shared aMule capability. This separate bitfield has no relationship
+// to bit 12 of CT_EMULE_MISCOPTIONS2 (direct UDP callback).
+const CT_MOD_MISCOPTIONS: u8 = 0xaa;
+const MOD_MISCOPT_KADCALLBACK_CRYPT: u32 = 1 << 12;
+
 pub(super) fn encode_hello_request(identity: &Ed2kHelloIdentity) -> Vec<u8> {
     encode_hello_request_with_share_policy(identity, false)
 }
@@ -148,7 +153,7 @@ fn append_recent_emule_hello_tags(
     // +2 tag bump (CT_EMULE_BUDDYIP + CT_EMULE_BUDDYUDP).
     let buddy = hello_buddy_snapshot();
     let mod_version = identity.advertisement.mod_version.as_deref();
-    let mut tag_count = 6 + u32::from(mod_version.is_some());
+    let mut tag_count = 7 + u32::from(mod_version.is_some());
     if buddy.is_some() {
         tag_count += 2;
     }
@@ -185,6 +190,7 @@ fn append_recent_emule_hello_tags(
         CT_EMULE_MISCOPTIONS2,
         emule_misc_options2(identity.connect_options, identity.direct_udp_callback),
     );
+    push_ed2k_u32_tag(payload, CT_MOD_MISCOPTIONS, MOD_MISCOPT_KADCALLBACK_CRYPT);
     push_ed2k_u32_tag(payload, CT_EMULE_VERSION, emule_version_tag());
 }
 
@@ -521,6 +527,7 @@ pub(super) struct DecodedHelloProfile {
     /// TCP-connect back instead of relying on a server/buddy callback. Consumed
     /// by the LowID upload-promote direct-callback path.
     pub(super) supports_direct_udp_callback: bool,
+    pub(super) relays_callback_crypt: bool,
     pub(super) connect_options: u8,
     pub(super) gpl_evildoer: bool,
     pub(super) misc_options1: MiscOptions1,
@@ -635,6 +642,7 @@ fn decode_hello_profile_from_type_payload(type_payload: &[u8]) -> Result<Decoded
     let mut supports_file_identifiers = false;
     let mut supports_large_files = false;
     let mut supports_direct_udp_callback = false;
+    let mut relays_callback_crypt = false;
     let mut connect_options = 0;
     let mut gpl_evildoer = false;
     let mut misc_options1 = MiscOptions1::default();
@@ -670,6 +678,11 @@ fn decode_hello_profile_from_type_payload(type_payload: &[u8]) -> Result<Decoded
             connect_options = decode_misc_options2_connect_options(misc_options2);
             supports_ext_multipacket = ((misc_options2 >> 5) & 1) != 0;
             supports_large_files = ((misc_options2 >> 4) & 1) != 0;
+        }
+        if tag.tag_name == Some(CT_MOD_MISCOPTIONS)
+            && let Some(bits) = decode_hello_tag_u32(&tag)
+        {
+            relays_callback_crypt = bits & MOD_MISCOPT_KADCALLBACK_CRYPT != 0;
         }
         if tag.tag_name == Some(CT_EMULE_MISCOPTIONS1)
             && let Some(misc_options1_value) = decode_hello_tag_u32(&tag)
@@ -729,6 +742,7 @@ fn decode_hello_profile_from_type_payload(type_payload: &[u8]) -> Result<Decoded
         supports_file_identifiers,
         supports_large_files,
         supports_direct_udp_callback,
+        relays_callback_crypt,
         connect_options,
         gpl_evildoer,
         misc_options1,

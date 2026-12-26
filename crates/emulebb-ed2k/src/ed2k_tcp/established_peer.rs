@@ -203,6 +203,7 @@ pub(in crate::ed2k_tcp) async fn handle_established_kad_callback(
         &context.callback_sessions,
         &callback,
         source,
+        None,
     )
     .await;
     Ok(Some(callback))

@@ -40,6 +40,7 @@ use emulebb_kad_proto::NodeId;
 use parking_lot::{Mutex, MutexGuard};
 use std::net::Ipv4Addr;
 use std::sync::Arc;
+use tokio_util::sync::{CancellationToken, DropGuard};
 
 // Drop excess relays instead of growing an unbounded queue behind a slow client.
 const MAX_PENDING_RELAYS: usize = 32;
@@ -62,11 +63,11 @@ pub struct ExpectedInboundBuddy {
 /// The outbound buddy (the buddy we acquired because *we* are firewalled). The
 /// held socket lives in the outbound buddy task; the registry tracks identity so
 /// "is this peer our buddy" checks and eviction are centralized.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug)]
 struct OutboundBuddy {
-    ip: Ipv4Addr,
-    user_hash: [u8; 16],
-    generation: u64,
+    token: OutboundBuddyToken,
+    revoked: CancellationToken,
+    _revoke: DropGuard,
 }
 
 /// Identity-safe lease for one registered outbound buddy link.
@@ -117,10 +118,11 @@ impl BuddySocketRegistry {
             user_hash,
             generation: inner.next_outbound_generation,
         };
+        let revoked = CancellationToken::new();
         inner.outbound = Some(OutboundBuddy {
-            ip,
-            user_hash,
-            generation: token.generation,
+            token,
+            _revoke: revoked.clone().drop_guard(),
+            revoked,
         });
         token
     }
@@ -134,11 +136,10 @@ impl BuddySocketRegistry {
     /// Returns whether the matching slot was removed.
     pub(crate) fn evict_outbound_if(&self, token: OutboundBuddyToken) -> bool {
         let mut inner = self.lock();
-        let matches = inner.outbound.is_some_and(|buddy| {
-            buddy.ip == token.ip
-                && buddy.user_hash == token.user_hash
-                && buddy.generation == token.generation
-        });
+        let matches = inner
+            .outbound
+            .as_ref()
+            .is_some_and(|buddy| buddy.token == token);
         if matches {
             inner.outbound = None;
         }
@@ -148,11 +149,20 @@ impl BuddySocketRegistry {
     /// Whether `token` still owns the current outbound buddy slot.
     #[must_use]
     pub(crate) fn is_current_outbound(&self, token: OutboundBuddyToken) -> bool {
-        self.lock().outbound.is_some_and(|buddy| {
-            buddy.ip == token.ip
-                && buddy.user_hash == token.user_hash
-                && buddy.generation == token.generation
-        })
+        self.lock()
+            .outbound
+            .as_ref()
+            .is_some_and(|buddy| buddy.token == token)
+    }
+
+    /// A replacement (even with identical credentials) revokes pending
+    /// callback work synchronously. A child cannot cancel the registry.
+    pub(crate) fn outbound_lease(&self, token: OutboundBuddyToken) -> Option<CancellationToken> {
+        self.lock()
+            .outbound
+            .as_ref()
+            .filter(|buddy| buddy.token == token)
+            .map(|buddy| buddy.revoked.child_token())
     }
 
     /// Whether a peer (by IP + user hash) is our outbound buddy. Mirrors the
@@ -161,7 +171,8 @@ impl BuddySocketRegistry {
     pub fn is_outbound_buddy(&self, ip: Ipv4Addr, user_hash: [u8; 16]) -> bool {
         self.lock()
             .outbound
-            .is_some_and(|buddy| buddy.ip == ip && buddy.user_hash == user_hash)
+            .as_ref()
+            .is_some_and(|buddy| buddy.token.ip == ip && buddy.token.user_hash == user_hash)
     }
 
     /// Whether we currently hold an outbound buddy.
@@ -671,7 +682,12 @@ mod tests {
         let registry = BuddySocketRegistry::new();
         let ip = Ipv4Addr::new(192, 0, 2, 50);
         let first = registry.register_outbound(ip, [0x77; 16]);
+        let retired = registry.outbound_lease(first).unwrap();
         let replacement = registry.register_outbound(ip, [0x77; 16]);
+        assert!(retired.is_cancelled());
+        assert!(registry.outbound_lease(first).is_none());
+        let current = registry.outbound_lease(replacement).unwrap();
+        assert!(!current.is_cancelled());
 
         assert!(!registry.is_current_outbound(first));
         assert!(registry.is_current_outbound(replacement));

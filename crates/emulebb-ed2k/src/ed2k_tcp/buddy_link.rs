@@ -36,6 +36,7 @@ use crate::buddy_socket::{BuddySocketRegistry, OutboundBuddyToken};
 use crate::ed2k_transfer::Ed2kTransferRuntime;
 
 use super::buddy_liveness::BuddyLiveness;
+use super::callback_crypt::{BuddyCallbacks, RequestKey};
 use super::codec::decode_reask_callback_tcp_payload;
 use super::firewall_helper::{
     complete_authorized_kad_callback, decode_kad_callback_if_running, is_connection_shutdown_error,
@@ -49,7 +50,7 @@ use super::{
     Ed2kCallbackSessionHandle, Ed2kHelloIdentity, OP_BUDDYPING, OP_BUDDYPONG, OP_CALLBACK,
     OP_EDONKEYPROT, OP_EMULEINFO, OP_EMULEINFOANSWER, OP_EMULEPROT, OP_HELLO, OP_HELLOANSWER,
     OP_REASKCALLBACKTCP, PeerHelloUdpReachability, current_peer_hello_identity,
-    current_peer_hello_udp_port, decode_kad_callback_payload,
+    current_peer_hello_udp_port,
 };
 use crate::ed2k_client_udp::ReaskSourceHandle;
 
@@ -147,7 +148,7 @@ pub async fn run_outbound_buddy_link(
         () = cancel.cancelled() => return Ok(BuddyLinkEnd::Cancelled),
         result = connect => result,
     };
-    let mut transport = match connected {
+    let (mut transport, relays_identity) = match connected {
         Err(error) if error.is::<PeerTcpConnectRefused>() => {
             debug!("outbound Kad buddy candidate {buddy_addr} refused TCP: {error:#}");
             return Ok(BuddyLinkEnd::CandidateRefused);
@@ -180,6 +181,7 @@ pub async fn run_outbound_buddy_link(
         reask_handle.as_ref(),
         &registry,
         registry_token,
+        relays_identity,
         &cancel,
     )
     .await;
@@ -232,8 +234,17 @@ async fn drive_buddy_link(
     reask_handle: Option<&ReaskSourceHandle>,
     registry: &BuddySocketRegistry,
     registry_token: OutboundBuddyToken,
+    relays_identity: bool,
     cancel: &CancellationToken,
 ) -> Result<BuddyLinkEnd> {
+    let Some(lease) = registry.outbound_lease(registry_token) else {
+        return Ok(BuddyLinkEnd::Replaced);
+    };
+    let mut callbacks = BuddyCallbacks::new(
+        lease.clone(),
+        relays_identity,
+        hello_identity.connect_options,
+    );
     let mut liveness = BuddyLiveness::new(tokio::time::Instant::now());
     loop {
         if !registry.is_current_outbound(registry_token) {
@@ -245,6 +256,7 @@ async fn drive_buddy_link(
             // is no longer warranted (HighID / Kad-disconnect); stop the keepalive
             // and drop the socket so the remote helper's buddy slot is freed.
             () = cancel.cancelled() => return Ok(BuddyLinkEnd::Cancelled),
+            () = lease.cancelled() => return Ok(BuddyLinkEnd::Replaced),
             () = tokio::time::sleep_until(liveness.receive_deadline()) => {
                 return Ok(BuddyLinkEnd::ReceiveTimedOut);
             }
@@ -282,6 +294,7 @@ async fn drive_buddy_link(
                             callback_sessions,
                             reask_handle,
                             Some(registry_token),
+                            &mut callbacks,
                             packet,
                         )
                         .await? {
@@ -329,23 +342,19 @@ async fn handle_buddy_packet(
     callback_sessions: &Ed2kCallbackSessionHandle,
     reask_handle: Option<&ReaskSourceHandle>,
     buddy_token: Option<OutboundBuddyToken>,
+    callbacks: &mut BuddyCallbacks,
     packet: EmuleTcpPacket,
 ) -> Result<BuddyPacketActivity> {
     match (packet.protocol, packet.opcode) {
         (OP_EMULEPROT, OP_CALLBACK) => {
             let source = format!("buddy {buddy_addr}");
-            if let Err(error) = decode_kad_callback_payload(&packet.payload) {
-                if dht.is_running() {
-                    return Err(error);
+            let callback = match decode_kad_callback_if_running(dht, &packet.payload, &source) {
+                Ok(Some(callback)) => callback,
+                Ok(None) => return Ok(BuddyPacketActivity::None),
+                Err(error) => {
+                    debug!("ignoring malformed {source} OP_CALLBACK: {error:#}");
+                    return Ok(BuddyPacketActivity::None);
                 }
-                debug!(
-                    "ignoring malformed {source} OP_CALLBACK while Kad is not running: {error:#}"
-                );
-                return Ok(BuddyPacketActivity::None);
-            }
-            let Some(callback) = decode_kad_callback_if_running(dht, &packet.payload, &source)?
-            else {
-                return Ok(BuddyPacketActivity::Received);
             };
             debug!(
                 "buddy {buddy_addr} relayed OP_CALLBACK file_hash={} requester={}:{}",
@@ -363,6 +372,7 @@ async fn handle_buddy_packet(
                 callback_sessions,
                 &callback,
                 &source,
+                Some(callbacks),
             )
             .await;
             Ok(BuddyPacketActivity::Received)
@@ -373,6 +383,26 @@ async fn handle_buddy_packet(
             // endpoint + the requested file; answer it over UDP exactly as an
             // inbound OP_REASKFILEPING (oracle ListenSocket.cpp OP_REASKCALLBACKTCP).
             match decode_reask_callback_tcp_payload(&packet.payload) {
+                // A zero hash starts a forwarded control. Never send a
+                // file-missing reply or mistake the UDP port for a TCP one.
+                Ok(reask) if reask.file_hash.0 == [0; 16] => {
+                    let Some((key, identity)) =
+                        RequestKey::companion(reask.dest_ip, &reask.forwarded_reask)
+                    else {
+                        return Ok(BuddyPacketActivity::None);
+                    };
+                    let Some(generation) = dht.running_lease() else {
+                        return Ok(BuddyPacketActivity::None);
+                    };
+                    if buddy_token.is_none() || !transfer_runtime.owns_file(&key.file).await {
+                        return Ok(BuddyPacketActivity::None);
+                    }
+                    if let Some(dial) = callbacks.companion(key, identity, generation)
+                        && let Err(error) = callback_sessions.try_start_kad(dial)
+                    {
+                        debug!("Kad companion callback dispatch failed: {error}");
+                    }
+                }
                 Ok(reask) => {
                     if let (Some(handle), Some(buddy_token)) = (reask_handle, buddy_token) {
                         let dest = SocketAddr::new(IpAddr::V4(reask.dest_ip), reask.dest_port);
@@ -484,7 +514,7 @@ async fn connect_and_hello_buddy(
     hello_udp_reachability: Option<&PeerHelloUdpReachability>,
     hello_identity: &Ed2kHelloIdentity,
     timeout: Duration,
-) -> Result<Ed2kTransport> {
+) -> Result<(Ed2kTransport, bool)> {
     let mut transport = Ed2kTransport::connect_outgoing(
         "kad_buddy",
         binding,
@@ -508,7 +538,7 @@ async fn connect_and_hello_buddy(
     // Drive the hello exchange to completion and verify the peer's advertised
     // identity before granting it the privileged outbound-buddy registry slot.
     let deadline = tokio::time::Instant::now() + timeout.min(Duration::from_secs(5));
-    let mut verified_identity = false;
+    let mut verified_relay = None;
     while tokio::time::Instant::now() < deadline {
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         let packet = match tokio::time::timeout(
@@ -544,7 +574,7 @@ async fn connect_and_hello_buddy(
                             format!("failed to reply to OP_HELLO from buddy {buddy_addr}")
                         })?;
                 }
-                verified_identity = true;
+                verified_relay = Some(profile.relays_callback_crypt);
                 break;
             }
             (OP_EDONKEYPROT, OP_HELLOANSWER) => {
@@ -554,7 +584,7 @@ async fn connect_and_hello_buddy(
                     profile.identity.user_hash == buddy_user_hash,
                     "buddy OP_HELLOANSWER identity does not match FINDBUDDY_RES"
                 );
-                verified_identity = true;
+                verified_relay = Some(profile.relays_callback_crypt);
                 break;
             }
             (OP_EMULEPROT, OP_EMULEINFOANSWER) => {}
@@ -574,12 +604,9 @@ async fn connect_and_hello_buddy(
         }
     }
 
-    anyhow::ensure!(
-        verified_identity,
-        "buddy closed or timed out before verified HELLO identity"
-    );
-
-    Ok(transport)
+    let relays_identity =
+        verified_relay.context("buddy closed or timed out before verified HELLO identity")?;
+    Ok((transport, relays_identity))
 }
 
 #[cfg(test)]
@@ -600,8 +627,8 @@ mod tests {
         OP_HELLO, OP_REASKCALLBACKTCP, encode_hello_answer, encode_packet,
     };
     use super::{
-        BuddyLinkEnd, BuddyPacketActivity, connect_and_hello_buddy, drive_buddy_link,
-        handle_buddy_packet,
+        BuddyCallbacks, BuddyLinkEnd, BuddyPacketActivity, connect_and_hello_buddy,
+        drive_buddy_link, handle_buddy_packet,
     };
     use crate::buddy_socket::BuddySocketRegistry;
     use crate::ed2k_transfer::Ed2kTransferRuntime;
@@ -695,6 +722,19 @@ mod tests {
         CancellationToken,
         BuddySocketRegistry,
     ) {
+        let (driver, peer, cancel, registry, _) = spawn_buddy_driver_for_file(None).await;
+        (driver, peer, cancel, registry)
+    }
+
+    async fn spawn_buddy_driver_for_file(
+        file: Option<emulebb_kad_proto::Ed2kHash>,
+    ) -> (
+        tokio::task::JoinHandle<anyhow::Result<BuddyLinkEnd>>,
+        Ed2kTransport,
+        CancellationToken,
+        BuddySocketRegistry,
+        super::super::Ed2kCallbackSessionInbox,
+    ) {
         let bind_ip = crate::test_bind_ip();
         let listener = TcpListener::bind((bind_ip, 0)).await.unwrap();
         let buddy_addr = listener.local_addr().unwrap();
@@ -725,6 +765,15 @@ mod tests {
         let temp_dir = tempfile::tempdir().unwrap();
         let transfer_runtime =
             Arc::new(Ed2kTransferRuntime::load_or_create(temp_dir.path()).unwrap());
+        if let Some(file) = file {
+            let job = crate::ed2k_transfer::test_support::admit_download_job(
+                &transfer_runtime,
+                file,
+                "offered".into(),
+                1,
+            );
+            drop(transfer_runtime.ensure_job(&job).await.unwrap());
+        }
         let (callback_sessions, callback_session_inbox) =
             super::super::ed2k_callback_session_channel();
         let cancel = CancellationToken::new();
@@ -734,7 +783,6 @@ mod tests {
         let driver_registry = registry.clone();
         let driver = tokio::spawn(async move {
             let _temp_dir = temp_dir;
-            let _callback_session_inbox = callback_session_inbox;
             drive_buddy_link(
                 &mut transport,
                 buddy_addr,
@@ -746,12 +794,83 @@ mod tests {
                 None,
                 &driver_registry,
                 token,
+                false,
                 &driver_cancel,
             )
             .await
         });
         tokio::task::yield_now().await;
-        (driver, peer, cancel, registry)
+        (driver, peer, cancel, registry, callback_session_inbox)
+    }
+
+    #[tokio::test]
+    async fn buddy_callback_companion_and_legacy_requests_converge_without_udp_reasks() {
+        let file = emulebb_kad_proto::Ed2kHash::from_bytes(*b"ABCDEFGHIJKLMNOP");
+        let (driver, mut peer, cancel, _registry, mut inbox) =
+            spawn_buddy_driver_for_file(Some(file)).await;
+
+        // Real C5 9A from a stock forwarder, with a different UDP port
+        // and IP hint. Only the observed address and embedded TCP port count.
+        let mut extra = vec![203, 0, 113, 7];
+        extra.extend_from_slice(&26001u16.to_le_bytes());
+        extra.extend_from_slice(&[0; 16]);
+        extra.push(0xad);
+        extra.extend_from_slice(b"0123456789ABCDEF");
+        extra.push(7);
+        extra.extend_from_slice(&file.0);
+        extra.extend_from_slice(&[9, 8, 7, 6]);
+        extra.extend_from_slice(&46001u16.to_le_bytes());
+        extra.extend_from_slice(&[0xE8, 2, 8, 3]);
+
+        let mut callback = vec![!0xabu8; 16];
+        callback.extend_from_slice(&file.to_kad_uint128_wire_bytes());
+        callback.extend_from_slice(&[7, 113, 0, 203]);
+        callback.extend_from_slice(&46001u16.to_le_bytes());
+        let mut invalid = callback.clone();
+        invalid[8] ^= 1;
+
+        // Synchronize through the normal ping reply, not a sleep. An
+        // unknown control, short callback and invalid proof cannot dial.
+        let mut unknown = extra.clone();
+        unknown[22] = 0xef;
+        let mut first = true;
+        for (opcode, data) in [
+            (OP_REASKCALLBACKTCP, unknown.as_slice()),
+            (OP_CALLBACK, &callback[..37]),
+            (OP_REASKCALLBACKTCP, &extra),
+            (OP_CALLBACK, &invalid),
+            (OP_BUDDYPING, &[]),
+            (OP_CALLBACK, &callback),
+            (OP_CALLBACK, &callback),
+            (OP_REASKCALLBACKTCP, &extra),
+            (OP_BUDDYPING, &[]),
+        ] {
+            peer.write_all(&encode_packet(OP_EMULEPROT, opcode, data))
+                .await
+                .unwrap();
+            if opcode == OP_BUDDYPING {
+                let packet = tokio::time::timeout(Duration::from_secs(3), peer.read_packet())
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(packet.opcode, OP_BUDDYPONG);
+                if first {
+                    assert!(inbox.try_recv_for_test().is_err());
+                    first = false;
+                }
+            }
+        }
+        let request = inbox.try_recv_for_test().unwrap();
+        assert_eq!(
+            request.peer_addr,
+            SocketAddr::from(([203, 0, 113, 7], 46001))
+        );
+        assert_eq!(request.expected_user_hash, Some(*b"0123456789ABCDEF"));
+        assert_eq!(request.peer_connect_options, Some(7));
+        assert!(inbox.try_recv_for_test().is_err());
+        cancel.cancel();
+        assert_eq!(driver.await.unwrap().unwrap(), BuddyLinkEnd::Cancelled);
     }
 
     #[tokio::test]
@@ -765,7 +884,7 @@ mod tests {
             buddy_hello_identity(expected_hash),
         ));
 
-        connect_and_hello_buddy(
+        let (_, relays_identity) = connect_and_hello_buddy(
             crate::networking::EgressBinding::new(
                 bind_ip,
                 crate::networking::EgressRoute::StrictInterface,
@@ -779,6 +898,7 @@ mod tests {
         )
         .await
         .unwrap();
+        assert!(relays_identity);
         peer.await.unwrap();
     }
 
@@ -852,6 +972,7 @@ mod tests {
                 &callback_sessions,
                 None,
                 None,
+                &mut BuddyCallbacks::new(CancellationToken::new(), false, 0),
                 EmuleTcpPacket {
                     protocol: OP_EMULEPROT,
                     opcode: OP_CALLBACK,
@@ -877,12 +998,8 @@ mod tests {
 
     #[tokio::test]
     async fn replaced_buddy_link_rejects_further_packets() {
-        let (driver, mut peer, _cancel, registry) = spawn_buddy_driver().await;
+        let (driver, _peer, _cancel, registry) = spawn_buddy_driver().await;
         let replacement = registry.register_outbound(crate::test_bind_ip(), [0x44; 16]);
-        peer.write_all(&encode_packet(OP_EMULEPROT, OP_BUDDYPING, &[]))
-            .await
-            .unwrap();
-
         assert_eq!(driver.await.unwrap().unwrap(), BuddyLinkEnd::Replaced);
         assert!(registry.is_current_outbound(replacement));
     }
