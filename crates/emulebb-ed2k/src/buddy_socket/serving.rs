@@ -370,22 +370,23 @@ impl ServedBuddies {
     }
 
     fn usable(&mut self, generation: u64) -> bool {
+        self.eligibility(generation) == BuddyEligibility::Current
+    }
+
+    fn eligibility(&mut self, generation: u64) -> BuddyEligibility {
         let Some(slot) = self.get_mut(generation) else {
-            return false;
+            return BuddyEligibility::Revoked;
         };
-        if slot.expired(Instant::now()) {
+        let state = if slot.expired(Instant::now()) {
             self.totals.expired = self.totals.expired.saturating_add(1);
+            BuddyEligibility::Revoked
+        } else {
+            (slot.eligible)()
+        };
+        if state == BuddyEligibility::Revoked {
             self.remove(generation);
-            return false;
         }
-        match (slot.eligible)() {
-            BuddyEligibility::Current => true,
-            BuddyEligibility::Busy => false,
-            BuddyEligibility::Revoked => {
-                self.remove(generation);
-                false
-            }
-        }
+        state
     }
 }
 

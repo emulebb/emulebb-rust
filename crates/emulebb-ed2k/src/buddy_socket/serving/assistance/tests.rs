@@ -544,6 +544,86 @@ async fn buddy_requires_current_keyed_owner_to_refresh_a_nat_observation() {
     dht.close_transport();
 }
 
+// A route can be revoked while the writer is parked. No registry sweep,
+// new packet or REST poll should be required to notice it.
+async fn stalled_writer_rechecks_owner(introduction: bool, revoked: bool) {
+    use std::sync::atomic::{AtomicU8, Ordering};
+
+    let f = fixture(80);
+    let mut one = f.attach(1, Some(0x40));
+    let mut two = f.attach(2, None);
+    let verdict = Arc::new(AtomicU8::new(0));
+    let observed = Arc::clone(&verdict);
+    f.registry
+        .lock()
+        .serving
+        .get_mut(one.generation)
+        .unwrap()
+        .eligible = Box::new(move || match observed.load(Ordering::Acquire) {
+        0 => BuddyEligibility::Current,
+        1 => BuddyEligibility::Busy,
+        _ => BuddyEligibility::Revoked,
+    });
+    if introduction {
+        assert!(matches!(
+            f.enqueue(&requester(1, 165, 0x40)),
+            Admission::Queued
+        ));
+    } else {
+        assert!(
+            f.registry
+                .relay_to_inbound(served(1, None).0.buddy_id, vec![1])
+        );
+    }
+    let delivery = one.next_delivery().await.unwrap();
+    let (ready, held) = tokio::sync::oneshot::channel::<()>();
+    let resumed = std::cell::Cell::new(false);
+    let mut write = std::pin::pin!(one.write_until(
+        &delivery,
+        Instant::now() + Duration::from_secs(120),
+        async {
+            held.await.unwrap();
+            resumed.set(true);
+        },
+    ));
+    tokio::select! {biased; _=&mut write=>panic!("write should be pending"), ()=async{}=>{}}
+    verdict.store(if revoked { 2 } else { 1 }, Ordering::Release);
+    ready.send(()).unwrap();
+    if revoked {
+        assert!(write.await.is_none(), "revoked Buddy writer resumed");
+        assert!(!resumed.get());
+        assert_eq!(f.registry.serving_status(&f.transfers, true).active, 1);
+    } else {
+        tokio::select! {biased; _=&mut write=>panic!("busy guard cannot permit a write or retire the socket"), ()=async{}=>{}}
+        assert!(!resumed.get());
+        verdict.store(0, Ordering::Release);
+        assert_eq!(write.await, Some(()));
+        assert!(resumed.get());
+        assert_eq!(f.registry.serving_status(&f.transfers, true).active, 2);
+    }
+    assert!(
+        f.registry
+            .relay_to_inbound(served(2, None).0.buddy_id, vec![2])
+    );
+    assert_eq!(two.next_relay().await, Some(vec![2]));
+}
+
+#[tokio::test(start_paused = true)]
+async fn buddy_blocked_writer_revoked_classic() {
+    stalled_writer_rechecks_owner(false, true).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn buddy_blocked_writer_revoked_introduction() {
+    stalled_writer_rechecks_owner(true, true).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn buddy_blocked_writer_waits_for_a_busy_guard() {
+    stalled_writer_rechecks_owner(false, false).await;
+    stalled_writer_rechecks_owner(true, false).await;
+}
+
 #[tokio::test(start_paused = true)]
 async fn buddy_queued_introduction_expires_during_backpressure() {
     let f = fixture(80);

@@ -1,7 +1,9 @@
 //! NAT rendezvous belongs to one live served connection. Neither an offer
 //! nor retaining the same address across reconnects transfers authority.
 
-use super::{BuddySocketRegistry, InboundBuddyAttachment, ServedBuddies, ServedBuddy};
+use super::{
+    BuddyEligibility, BuddySocketRegistry, InboundBuddyAttachment, ServedBuddies, ServedBuddy,
+};
 use crate::ed2k_client_udp::rendezvous::{self, Failure, Request, Requester, Response, TRANSPORTS};
 use crate::ed2k_transfer::Ed2kTransferRuntime;
 use crate::{ban_store::BanStore, ipfilter::IpFilter};
@@ -72,20 +74,40 @@ impl Delivery {
 /// A writer can become writable in the same poll in which its timer expires.
 async fn authorized_write<T>(
     deadline: Instant,
-    mut current: impl FnMut() -> bool,
+    mut current: impl FnMut() -> BuddyEligibility,
     write: impl std::future::Future<Output = T>,
 ) -> Option<T> {
+    use std::ops::ControlFlow::{Break, Continue};
+    use std::task::Poll;
+
     let mut write = std::pin::pin!(write);
-    tokio::select! {
-        biased;
-        () = tokio::time::sleep_until(deadline) => None,
-        result = std::future::poll_fn(|cx| {
-            if Instant::now() >= deadline || !current() {
-                return std::task::Poll::Ready(None);
+    let guarded = async {
+        loop {
+            let step = std::future::poll_fn(|cx| {
+                if Instant::now() >= deadline {
+                    return Poll::Ready(Break(None));
+                }
+                match current() {
+                    BuddyEligibility::Current => {
+                        write.as_mut().poll(cx).map(|done| Break(Some(done)))
+                    }
+                    BuddyEligibility::Revoked => Poll::Ready(Break(None)),
+                    BuddyEligibility::Busy => Poll::Ready(Continue(())),
+                }
+            })
+            .await;
+            if let Break(result) = step {
+                return result;
             }
-            write.as_mut().poll(cx).map(Some)
-        }) => result,
-    }
+            // Core uses try_lock. A contended verdict grants no permission,
+            // but closing a partially written session here loses a healthy Buddy.
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    };
+    tokio::time::timeout_at(deadline, guarded)
+        .await
+        .ok()
+        .flatten()
 }
 
 impl InboundBuddyAttachment {
@@ -99,16 +121,22 @@ impl InboundBuddyAttachment {
             read_deadline.min(received.monotonic + QUEUE_VALIDITY)
         });
         let allowed = || {
-            let Some(request) = delivery.requester() else {
-                return true;
-            };
-            !delivery.stale(Instant::now())
-                && self
-                    .registry
-                    .lock()
-                    .serving
-                    .get_mut(self.generation)
-                    .is_some_and(|slot| slot.assist.allowed(request))
+            let mut inner = self.registry.lock();
+            let serving = &mut inner.serving;
+            let state = serving.eligibility(self.generation);
+            if state != BuddyEligibility::Current {
+                return state;
+            }
+            if delivery.stale(Instant::now())
+                || delivery.requester().is_some_and(|request| {
+                    !serving
+                        .get_mut(self.generation)
+                        .is_some_and(|slot| slot.assist.allowed(request))
+                })
+            {
+                return BuddyEligibility::Revoked;
+            }
+            BuddyEligibility::Current
         };
         let result = self
             .while_current(authorized_write(deadline, allowed, write))
@@ -229,7 +257,13 @@ impl Signal {
             biased;
             ()=cancel.cancelled()=>false,
             ()=self.endpoint_revision.cancelled()=>false,
-            sent=authorized_write(self.expires, || self.created.valid(Instant::now(),SEND_WINDOW) && current(), write)=>sent.unwrap_or(false),
+            sent = authorized_write(self.expires, || {
+                if self.created.valid(Instant::now(), SEND_WINDOW) && current() {
+                    BuddyEligibility::Current
+                } else {
+                    BuddyEligibility::Revoked
+                }
+            }, write) => sent.unwrap_or(false),
         }
     }
 }
