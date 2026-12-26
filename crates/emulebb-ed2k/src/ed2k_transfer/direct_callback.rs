@@ -12,6 +12,8 @@ use parking_lot::Mutex;
 use super::Ed2kTransferRuntime;
 
 const ED2K_DIRECT_CALLBACK_COOLDOWN: Duration = Duration::from_secs(45);
+// As with Kad relay waits, never displace an active peer to admit another.
+const MAX_RECENT_PEERS: usize = 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct DirectPeer {
@@ -59,7 +61,7 @@ impl DirectCallbacks {
         let mut last_sent = self.last_sent.lock();
         last_sent
             .retain(|_, at| now.saturating_duration_since(*at) < ED2K_DIRECT_CALLBACK_COOLDOWN);
-        if last_sent.contains_key(&peer) {
+        if last_sent.len() >= MAX_RECENT_PEERS || last_sent.contains_key(&peer) {
             return None;
         }
         last_sent.insert(peer, now);
@@ -100,6 +102,33 @@ impl Ed2kDirectCallbackPermit<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn direct_callback_budget_never_evicts_an_active_wait() {
+        let callbacks = DirectCallbacks::default();
+        let now = Instant::now();
+        let udp = "198.51.100.40:4672".parse().unwrap();
+        let mut first = None;
+        for i in 1..=MAX_RECENT_PEERS {
+            let claim = callbacks
+                .claim_at(udp, (i as u128).to_le_bytes(), now)
+                .unwrap();
+            if i == 1 {
+                first = Some(claim);
+            }
+        }
+        let next = [0xFF; 16];
+        assert!(callbacks.claim_at(udp, next, now).is_none());
+        assert!(callbacks.claim_at(udp, 1_u128.to_le_bytes(), now).is_none());
+        assert_eq!(callbacks.last_sent.lock().len(), MAX_RECENT_PEERS);
+        assert!(first.unwrap().cancel());
+        let old = callbacks.claim_at(udp, next, now).unwrap();
+        let later = now + ED2K_DIRECT_CALLBACK_COOLDOWN;
+        let replacement = callbacks.claim_at(udp, next, later).unwrap();
+        assert_eq!(callbacks.last_sent.lock().len(), 1);
+        assert!(!old.commit_at(later + Duration::from_secs(1)));
+        assert!(replacement.cancel());
+    }
 
     #[test]
     fn direct_callback_claim_is_peer_scoped_and_settles_from_dispatch_time() {

@@ -233,13 +233,7 @@ impl UploadPromoteDriver {
             UploadCallbackAction::DirectUdp { endpoint } => {
                 // The armed waiter can take its turn on the returning HELLO.
                 // Never let a reservation alone suppress a usable direct route.
-                if permit.peer.user_hash.is_some_and(|hash| {
-                    self.transfer_runtime.has_callback_for_upload(
-                        SocketAddr::new(permit.peer.ip, permit.peer.tcp_port),
-                        hash,
-                        Some(endpoint),
-                    )
-                }) {
+                if self.has_direct_callback(endpoint, &permit) {
                     return;
                 }
                 self.dispatch_direct_callback(endpoint, permit).await;
@@ -394,11 +388,34 @@ impl UploadPromoteDriver {
         }
     }
 
+    fn has_direct_callback(&self, endpoint: SocketAddr, permit: &Ed2kUploadCallbackPermit) -> bool {
+        permit.peer.user_hash.is_some_and(|hash| {
+            self.transfer_runtime.has_callback_for_upload(
+                SocketAddr::new(permit.peer.ip, permit.peer.tcp_port),
+                hash,
+                Some(endpoint),
+            )
+        })
+    }
+
     async fn dispatch_direct_callback(
         &self,
         endpoint: SocketAddr,
         permit: Ed2kUploadCallbackPermit,
     ) {
+        let Some(wait) = self
+            .transfer_runtime
+            .claim_direct_callback(endpoint, permit.peer.user_hash.unwrap_or_default())
+        else {
+            // A download can acquire the route between the initial lookup
+            // and this claim. A cooldown by itself never authorizes a HELLO.
+            if !self.has_direct_callback(endpoint, &permit) {
+                self.transfer_runtime
+                    .cancel_upload_callback_known_not_sent(&permit)
+                    .await;
+            }
+            return;
+        };
         let our_tcp_port = self
             .reachability
             .advertised_tcp_port(self.hello_identity.tcp_port);
@@ -429,17 +446,22 @@ impl UploadPromoteDriver {
         let _ = cancel_on_drop.disarm();
         match outcome {
             Ok(DirectCallbackDispatchOutcome::Sent) => {
-                debug!("sent OP_DIRECTCALLBACKREQ to promote LowID waiter {endpoint}")
+                wait.commit();
+                debug!("sent OP_DIRECTCALLBACKREQ to promote LowID waiter {endpoint}");
             }
             Ok(DirectCallbackDispatchOutcome::NotSent { reason }) => {
+                wait.cancel();
                 debug!("OP_DIRECTCALLBACKREQ to {endpoint} was not sent: {reason}");
                 self.transfer_runtime
                     .cancel_upload_callback_known_not_sent(&permit)
                     .await;
             }
-            Err(error) => debug!(
-                "OP_DIRECTCALLBACKREQ delivery to {endpoint} is unknown; retaining callback entitlement: {error:#}"
-            ),
+            Err(error) => {
+                wait.commit();
+                debug!(
+                    "OP_DIRECTCALLBACKREQ delivery to {endpoint} is unknown, retaining callback entitlement: {error:#}"
+                );
+            }
         }
     }
 

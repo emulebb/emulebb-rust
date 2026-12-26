@@ -559,6 +559,12 @@ enum CallbackPath {
     Buddy,
     PendingDirect,
     ChangedPort,
+    Cooldown,
+}
+
+#[tokio::test]
+async fn suppressed_low_id_callback_requires_an_ordinary_reask_without_a_live_ticket() {
+    check_low_id_upload_callback(0, 0, CallbackPath::Cooldown).await;
 }
 
 #[tokio::test]
@@ -893,6 +899,15 @@ async fn check_low_id_upload_callback(local_required: u8, peer_required: u8, pat
             Ed2kCallbackDispatchOutcome::Armed
         );
     }
+    if path == CallbackPath::Cooldown {
+        assert!(
+            runtime
+                .transfer_runtime
+                .claim_direct_callback(callback_udp.local_addr().unwrap(), callback_hello.user_hash)
+                .unwrap()
+                .commit()
+        );
+    }
     reachability_lease.retire();
     runtime
         .transfer_runtime
@@ -902,6 +917,39 @@ async fn check_low_id_upload_callback(local_required: u8, peer_required: u8, pat
     driver.promote_pending_once(&mut workers).await;
     let mut datagram = [0; 96];
     let required = local_required != 0 || peer_required != 0;
+    if path == CallbackPath::Cooldown {
+        assert!(workers.is_empty());
+        assert!(
+            tokio::time::timeout(
+                Duration::from_millis(100),
+                callback_udp.recv_from(&mut datagram)
+            )
+            .await
+            .is_err(),
+            "a peer still in cooldown must not receive a second promotion"
+        );
+        let id = runtime.transfer_runtime.upload_queue_snapshot().await[0].id;
+        assert!(matches!(
+            runtime
+                .transfer_runtime
+                .claim_upload_callback_promotion(callback_peer.clone())
+                .await,
+            crate::ed2k_transfer::Ed2kUploadCallbackClaim::NotMatched
+        ));
+        let (_, status) = runtime
+            .transfer_runtime
+            .begin_upload_session(callback_peer, &file.file_hash)
+            .await;
+        assert_eq!(
+            status,
+            crate::ed2k_transfer::Ed2kUploadSessionStatus::Granted
+        );
+        assert_eq!(
+            runtime.transfer_runtime.upload_queue_snapshot().await[0].id,
+            id
+        );
+        return;
+    }
     if required && !via_buddy {
         assert_eq!(workers.len(), 1);
         let command = tokio::time::timeout(
@@ -1060,6 +1108,34 @@ async fn check_low_id_upload_callback(local_required: u8, peer_required: u8, pat
             parse_inbound_reask_datagram(&datagram[..len], [0; 4], &callback_hello.user_hash, 4),
             Some(InboundReaskMessage::DirectCallbackReq(request)) if request.tcp_port == 41002
         ));
+        // The upload went first. A download for this route must leave
+        // the peer's single callback opportunity alone, even across files.
+        let udp = callback_udp.local_addr().unwrap();
+        let hash = callback_hello.user_hash;
+        assert!(
+            runtime
+                .transfer_runtime
+                .claim_direct_callback(udp, hash)
+                .is_none(),
+            "upload dispatch must cover the next matching download callback"
+        );
+        let changed = SocketAddr::new(udp.ip(), if udp.port() == 4665 { 4666 } else { 4665 });
+        assert!(
+            runtime
+                .transfer_runtime
+                .claim_direct_callback(changed, hash)
+                .unwrap()
+                .cancel()
+        );
+        let mut other_hash = hash;
+        other_hash[0] ^= 1;
+        assert!(
+            runtime
+                .transfer_runtime
+                .claim_direct_callback(udp, other_hash)
+                .unwrap()
+                .cancel()
+        );
     }
 
     let server = runtime.spawn_listener_loop();
