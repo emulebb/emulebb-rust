@@ -231,6 +231,17 @@ impl UploadPromoteDriver {
 
         match action {
             UploadCallbackAction::DirectUdp { endpoint } => {
+                // The armed waiter can take its turn on the returning HELLO.
+                // Never let a reservation alone suppress a usable direct route.
+                if permit.peer.user_hash.is_some_and(|hash| {
+                    self.transfer_runtime.has_callback_for_upload(
+                        SocketAddr::new(permit.peer.ip, permit.peer.tcp_port),
+                        hash,
+                        Some(endpoint),
+                    )
+                }) {
+                    return;
+                }
                 self.dispatch_direct_callback(endpoint, permit).await;
             }
             UploadCallbackAction::Server {
@@ -348,11 +359,11 @@ impl UploadPromoteDriver {
                 .await;
             return;
         }
-        // A matching download dispatch can satisfy both directions at HELLO.
-        // Never emit another request or manufacture a download reservation.
+        // The listener grants an armed upload before driving downloads.
+        // A matching download dispatch can bring back the required HELLO.
         if self
             .transfer_runtime
-            .has_callback_for_upload(source.peer, source.user_hash)
+            .has_callback_for_upload(source.peer, source.user_hash, None)
         {
             return;
         }

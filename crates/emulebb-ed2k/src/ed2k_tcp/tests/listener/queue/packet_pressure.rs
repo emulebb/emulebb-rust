@@ -141,7 +141,7 @@ async fn callback_survives_packet_writer_pressure() {
         let resume =
             matches!(mode.as_str(), "stalled" | "full").then(|| stall_writer(mode == "full"));
         let started = Instant::now();
-        super::check_low_id_upload_callback(0, 0, false).await;
+        super::check_low_id_upload_callback(0, 0, super::CallbackPath::Direct).await;
         let elapsed = started.elapsed();
         if let Some(resume) = resume {
             assert_eq!(writer_health().records_written, 1);

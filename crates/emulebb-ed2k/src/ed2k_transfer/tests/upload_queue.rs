@@ -1702,6 +1702,63 @@ async fn low_id_callback_loses_wire_authority_but_not_earned_turn_on_retirement(
 }
 
 #[tokio::test]
+async fn callback_settlement_at_expiry_distinguishes_unsent_from_a_late_return() {
+    use crate::ed2k_transfer::{Ed2kUploadCallbackClaim, Ed2kUploadCallbackRoute};
+
+    for unsent in [true, false] {
+        let root = unique_test_dir("ed2k-upload-callback-settlement");
+        let runtime = Ed2kTransferRuntime::load_or_create(&root).unwrap();
+        runtime.configure_upload_queue(one_slot_config()).await;
+        let file = Ed2kHash::from_bytes([0x81; 16]);
+        super::super::test_support::seed_upload_queue_catalog(&runtime, &[file]).await;
+        let mut peer = upload_peer(2, 0x52, 0x52);
+        peer.udp_port = Some(41_052);
+        peer.supports_direct_udp_callback = true;
+        let (holder, _) = runtime
+            .begin_upload_session(upload_peer(1, 0x51, 0x0A00_0051), &file)
+            .await;
+        let (waiting, status) = runtime.begin_upload_session(peer.clone(), &file).await;
+        assert_eq!(status, Ed2kUploadSessionStatus::Waiting { rank: 1 });
+        runtime.release_upload_session(&waiting).await;
+        runtime.release_upload_session(&holder).await;
+
+        // Settle the dispatch while its original 30-second queue turn is still live.
+        let promotions = runtime
+            .take_pending_upload_promotions_with_timeout(std::time::Duration::from_secs(10))
+            .await;
+        let [Ed2kUploadPendingPromotion::Callback(permit)] = promotions.as_slice() else {
+            panic!("expected a single callback permit")
+        };
+        let route = Ed2kUploadCallbackRoute::DirectUdp {
+            endpoint: std::net::SocketAddr::new(peer.ip, 41_052),
+        };
+        assert!(runtime.begin_upload_callback_dispatch(permit, route).await);
+        let id = runtime.upload_queue_snapshot().await[0].id;
+        let mut queue = runtime.upload_queue.lock().await;
+        let now = permit.expires_at;
+        let retired = unsent && queue.cancel_callback_known_not_sent(permit, now);
+        if unsent {
+            assert!(!queue.cancel_callback_known_not_sent(permit, now));
+        }
+        let claim = queue.claim_callback_promotion(peer.clone(), now, 7, 0);
+        drop(queue);
+        if unsent {
+            assert!(
+                matches!(claim, Ed2kUploadCallbackClaim::NotMatched),
+                "a known non-send must revoke the late HELLO"
+            );
+            assert!(retired);
+            let (_, status) = runtime.begin_upload_session(peer, &file).await;
+            assert_eq!(status, Ed2kUploadSessionStatus::Granted);
+        } else {
+            assert!(matches!(claim, Ed2kUploadCallbackClaim::Granted(_)));
+        }
+        assert!(permit.cancellation_token().is_cancelled());
+        assert_eq!(runtime.upload_queue_snapshot().await[0].id, id);
+    }
+}
+
+#[tokio::test]
 async fn low_id_callback_timeout_retains_missed_turn_for_reask() {
     let root = unique_test_dir("ed2k-upload-queue-lowid-callback-timeout");
     let runtime = Ed2kTransferRuntime::load_or_create(&root).unwrap();

@@ -2090,8 +2090,9 @@ impl Ed2kUploadQueueState {
     }
 
     /// Settle a callback that was proven unsent or refused by the server.
-    /// Only the matching live epoch can be changed; a late result cannot
-    /// disturb a successful HELLO claim or a newer callback generation.
+    /// A timed-out callback keeps its route for a possible late HELLO.
+    /// Remove that authority if the sender subsequently proves non-delivery,
+    /// but leave an earned turn available for an ordinary reask.
     pub(super) fn cancel_callback_known_not_sent(
         &mut self,
         permit: &Ed2kUploadCallbackPermit,
@@ -2104,10 +2105,13 @@ impl Ed2kUploadQueueState {
         let Some(promotion) = session.callback_promotion.as_mut() else {
             return false;
         };
+        let pending = match promotion.deadline {
+            Some(deadline) => deadline == permit.expires_at && !promotion.cancel.is_cancelled(),
+            None => now >= permit.expires_at && promotion.route.is_some(),
+        };
         if session.phase != Ed2kUploadSessionPhase::Waiting
             || promotion.generation != permit.generation
-            || promotion.deadline != Some(permit.expires_at)
-            || promotion.cancel.is_cancelled()
+            || !pending
         {
             return false;
         }

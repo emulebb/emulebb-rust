@@ -553,32 +553,46 @@ async fn listener_upload_queue_dials_disconnected_waiter_for_slot_grant() {
 #[cfg(feature = "packet-diagnostics")]
 mod packet_pressure;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CallbackPath {
+    Direct,
+    Buddy,
+    PendingDirect,
+    ChangedPort,
+}
+
+#[tokio::test]
+async fn direct_callback_for_download_also_promotes_only_the_matching_waiter() {
+    check_low_id_upload_callback(0, 0, CallbackPath::PendingDirect).await;
+    check_low_id_upload_callback(0, 0, CallbackPath::ChangedPort).await;
+}
+
 #[tokio::test]
 async fn optional_low_id_callback_survives_address_loss_and_claims_at_hello() {
-    check_low_id_upload_callback(0, 0, false).await;
+    check_low_id_upload_callback(0, 0, CallbackPath::Direct).await;
 }
 
 #[tokio::test]
 async fn required_low_id_callback_uses_shared_server_after_address_loss() {
     use crate::ed2k_tcp::EMULE_CRYPT_REQUIRES;
 
-    check_low_id_upload_callback(EMULE_CRYPT_REQUIRES, 0, false).await;
-    check_low_id_upload_callback(0, EMULE_CRYPT_REQUIRES, false).await;
+    check_low_id_upload_callback(EMULE_CRYPT_REQUIRES, 0, CallbackPath::Direct).await;
+    check_low_id_upload_callback(0, EMULE_CRYPT_REQUIRES, CallbackPath::Direct).await;
 }
 
 #[tokio::test]
 async fn kad_buddy_callback_requests_the_source_file_and_grants_the_original_upload() {
-    check_low_id_upload_callback(0, 0, true).await;
+    check_low_id_upload_callback(0, 0, CallbackPath::Buddy).await;
 }
 
 #[tokio::test]
 async fn kad_buddy_callback_sends_companion_first_only_when_crypt_is_required() {
     use crate::ed2k_tcp::EMULE_CRYPT_REQUIRES;
-    check_low_id_upload_callback(0, EMULE_CRYPT_REQUIRES, true).await;
-    check_low_id_upload_callback(EMULE_CRYPT_REQUIRES, 0, true).await;
+    check_low_id_upload_callback(0, EMULE_CRYPT_REQUIRES, CallbackPath::Buddy).await;
+    check_low_id_upload_callback(EMULE_CRYPT_REQUIRES, 0, CallbackPath::Buddy).await;
 }
 
-async fn check_low_id_upload_callback(local_required: u8, peer_required: u8, via_buddy: bool) {
+async fn check_low_id_upload_callback(local_required: u8, peer_required: u8, path: CallbackPath) {
     use crate::{
         ed2k_client_udp::{InboundReaskMessage, parse_inbound_reask_datagram},
         ed2k_server::{Ed2kServerState, new_ed2k_server_search_channel},
@@ -586,6 +600,7 @@ async fn check_low_id_upload_callback(local_required: u8, peer_required: u8, via
         reachability::ReachabilityRuntimeAuthority,
     };
 
+    let via_buddy = path == CallbackPath::Buddy;
     let mut runtime = ListenerTestRuntime::new(
         "ed2k-upload-listener-lowid-callback-hello",
         with_obfuscation(listener_test_identity(0x74, 0x4455_6677, 41002, 41003)),
@@ -825,6 +840,59 @@ async fn check_low_id_upload_callback(local_required: u8, peer_required: u8, via
             .await,
         None
     );
+    if matches!(
+        path,
+        CallbackPath::PendingDirect | CallbackPath::ChangedPort
+    ) {
+        let mut udp = callback_udp.local_addr().unwrap();
+        if path == CallbackPath::ChangedPort {
+            udp.set_port(if udp.port() == 4665 { 4666 } else { 4665 });
+        }
+        let job = crate::ed2k_transfer::test_support::admit_download_job(
+            &runtime.transfer_runtime,
+            source_file,
+            "from-waiter.bin".into(),
+            4096,
+        );
+        let request = Ed2kCallbackTicketRequest::direct_udp(
+            udp,
+            callback_hello.client_id,
+            callback_hello.user_hash,
+            callback_hello.tcp_port,
+            Ed2kCallbackDownload {
+                preparation_id: None,
+                job_token: job.token,
+                file_hash: source_file,
+                display_name: "from-waiter.bin".into(),
+                file_size: 4096,
+                source: Ed2kSourceHint {
+                    ip: callback_peer.ip.to_string(),
+                    tcp_port: callback_peer.tcp_port,
+                    user_hash: Some(hex::encode(callback_hello.user_hash)),
+                    connect_options: Some(callback_peer.connect_options),
+                    file_comment: String::new(),
+                    file_rating: 0,
+                },
+            },
+            Duration::from_secs(45),
+        )
+        .unwrap();
+        let reservation = runtime
+            .transfer_runtime
+            .reserve_callback_ticket(request)
+            .await
+            .unwrap();
+        let Ed2kCallbackReservation::Dispatch(permit) = reservation else {
+            panic!("missing download dispatch")
+        };
+        assert_eq!(
+            runtime
+                .transfer_runtime
+                .mark_callback_ticket_dispatched(permit)
+                .await,
+            Ed2kCallbackDispatchOutcome::Armed
+        );
+    }
     reachability_lease.retire();
     runtime
         .transfer_runtime
@@ -966,6 +1034,17 @@ async fn check_low_id_upload_callback(local_required: u8, peer_required: u8, via
                 .unwrap_err()
                 .kind(),
             std::io::ErrorKind::WouldBlock
+        );
+    } else if path == CallbackPath::PendingDirect {
+        assert!(workers.is_empty());
+        assert!(
+            tokio::time::timeout(
+                Duration::from_millis(100),
+                callback_udp.recv_from(&mut datagram)
+            )
+            .await
+            .is_err(),
+            "the existing download callback already solicited this peer"
         );
     } else {
         assert!(workers.is_empty());

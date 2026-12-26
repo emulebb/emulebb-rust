@@ -1247,7 +1247,12 @@ impl Ed2kTransferRuntime {
 
     /// A returning identified download peer can also collect a waiting
     /// upload. An expired or unsent reservation cannot stand in for a send.
-    pub(crate) fn has_callback_for_upload(&self, peer: SocketAddr, user_hash: [u8; 16]) -> bool {
+    pub(crate) fn has_callback_for_upload(
+        &self,
+        peer: SocketAddr,
+        user_hash: [u8; 16],
+        direct: Option<SocketAddr>,
+    ) -> bool {
         let IpAddr::V4(ip) = peer.ip() else {
             return false;
         };
@@ -1257,6 +1262,11 @@ impl Ed2kTransferRuntime {
             ticket.peer.source_ip == Some(ip)
                 && ticket.peer.source_tcp_port == peer.port()
                 && ticket.peer.expected_user_hash == Some(user_hash)
+                // A new direct UDP port is an independent route even when
+                // the peer's hash, address and advertised TCP port are unchanged.
+                && direct.is_none_or(|source_endpoint| {
+                    ticket.route == Ed2kCallbackRoute::DirectUdp { source_endpoint }
+                })
                 && matches!(
                     ticket.state,
                     CallbackTicketState::Dispatching
