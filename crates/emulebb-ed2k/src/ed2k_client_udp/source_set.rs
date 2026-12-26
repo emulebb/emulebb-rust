@@ -92,13 +92,18 @@ impl ReaskSourceSet {
         }
     }
 
-    pub(crate) fn has_due_source(&self, now: Instant) -> bool {
+    pub(crate) fn has_due_source(
+        &self,
+        now: Instant,
+        available: impl Fn((Ipv4Addr, u16)) -> bool,
+    ) -> bool {
         self.sources.values().any(|source| {
             source.is_due(now)
                 && !source.fallback_tcp_only
                 && !self
                     .pending
                     .is_pending(source.endpoint.0, source.endpoint.1)
+                && available(source.endpoint)
         })
     }
 

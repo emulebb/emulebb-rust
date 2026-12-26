@@ -204,6 +204,10 @@ impl DirectHistory {
     }
 }
 
+// One file per 30 s tick. Two full source batches can overlap at the
+// inclusive 30 s reply deadline. Never evict a live route to admit a send.
+const MAX_REPLY_WINDOWS: usize = 2 * crate::ed2k_transfer::MAX_SOURCES_FILE_UDP;
+
 /// Owns the downloader-side reask state across all transfers.
 #[derive(Debug)]
 pub(crate) struct ReaskService {
@@ -214,6 +218,9 @@ pub(crate) struct ReaskService {
     public_ip: ExternalReachability,
     /// Global routes ordered by address for exact and unique-IP reply lookup.
     endpoint_index: BTreeMap<(Ipv4Addr, u16), Ed2kHash>,
+    /// A sent request can still yield an untagged or duplicate reply after
+    /// its owner leaves. Keep only the source address and original deadline.
+    reply_windows: BTreeMap<(Ipv4Addr, u16), Instant>,
     /// Per-file detached reask sources.
     per_file: HashMap<Ed2kHash, ReaskSourceSet>,
     recent_direct: VecDeque<DirectHistory>,
@@ -230,6 +237,7 @@ impl ReaskService {
             our_udp_version,
             public_ip,
             endpoint_index: BTreeMap::new(),
+            reply_windows: BTreeMap::new(),
             per_file: HashMap::new(),
             recent_direct: VecDeque::new(),
         }
@@ -419,20 +427,31 @@ impl ReaskService {
         let Some(file_hash) = self.endpoint_index.get(&source_endpoint).copied() else {
             return false;
         };
-        self.per_file.get_mut(&file_hash).is_some_and(|set| {
+        if self.reply_windows.len() >= MAX_REPLY_WINDOWS
+            || self.reply_windows.contains_key(&source_endpoint)
+        {
+            return false;
+        }
+        let marked = self.per_file.get_mut(&file_hash).is_some_and(|set| {
             set.mark_reasked(
                 source_endpoint.0,
                 source_endpoint.1,
                 request_part_status,
                 now,
             )
-        })
+        });
+        if marked {
+            self.reply_windows
+                .insert(source_endpoint, now + REASK_REPLY_TIMEOUT);
+        }
+        marked
     }
 
     fn reply_source(
         &self,
         ip: Ipv4Addr,
         port: u16,
+        now: Instant,
     ) -> Result<((Ipv4Addr, u16), Ed2kHash), ReaskIgnoredReason> {
         if let Some(&file_hash) = self.endpoint_index.get(&(ip, port)) {
             return Ok(((ip, port), file_hash));
@@ -444,7 +463,14 @@ impl ReaskService {
         let Some((&endpoint, &file_hash)) = sources.next() else {
             return Err(ReaskIgnoredReason::UnregisteredEndpoint);
         };
-        if sources.next().is_some() {
+        // A retired source can reply from its original or a translated port.
+        // Neither identifies the survivor. Exact ownership above still wins.
+        if sources.next().is_some()
+            || self
+                .reply_windows
+                .range((ip, 0)..=(ip, u16::MAX))
+                .any(|(&other, &until)| other != endpoint && now <= until)
+        {
             return Err(ReaskIgnoredReason::AmbiguousSourceIp);
         }
         Ok((endpoint, file_hash))
@@ -489,7 +515,7 @@ impl ReaskService {
             return ReaskInboundOutcome::Ignored(ReaskIgnoredReason::CallbackControlReply);
         }
         let reply_route = if frame.is_reask_reply() {
-            let (endpoint, file_hash) = match self.reply_source(ip, port) {
+            let (endpoint, file_hash) = match self.reply_source(ip, port, now) {
                 Ok(route) => route,
                 Err(reason) => return ReaskInboundOutcome::Ignored(reason),
             };
@@ -650,10 +676,22 @@ impl ReaskService {
     /// Only due files compete for the global slot. No discovery budget is
     /// consumed by a refresh of an already registered waiter.
     pub(crate) fn due_file_hashes(&self, now: Instant) -> Vec<Ed2kHash> {
+        // A full window must not spend the global file slot or fetch part status.
+        if self.reply_windows.len() >= MAX_REPLY_WINDOWS
+            && self.reply_windows.values().all(|&until| now <= until)
+        {
+            return Vec::new();
+        }
         let mut files: Vec<_> = self
             .per_file
             .iter()
-            .filter(|(_, set)| set.has_due_source(now))
+            .filter(|(_, set)| {
+                set.has_due_source(now, |endpoint| {
+                    self.reply_windows
+                        .get(&endpoint)
+                        .is_none_or(|&until| now > until)
+                })
+            })
             .map(|(hash, _)| *hash)
             .collect();
         files.sort_unstable_by_key(|hash| hash.0);
@@ -669,6 +707,8 @@ impl ReaskService {
         mut admitted_info: impl FnMut(&Ed2kHash) -> Option<TransferReaskInfo>,
     ) -> ReaskTickOutput {
         let mut out = ReaskTickOutput::default();
+        self.reply_windows.retain(|_, until| now <= *until);
+        let available = MAX_REPLY_WINDOWS.saturating_sub(self.reply_windows.len());
         self.per_file.retain(|file_hash, set| {
             for ((ip, port), action) in set.drain_timeouts(now, reply_timeout) {
                 out.timed_out
@@ -682,6 +722,9 @@ impl ReaskService {
             if set.is_empty() {
                 return false;
             }
+            if out.send.len() >= available {
+                return true;
+            }
             let Some(info) = admitted_info(file_hash) else {
                 return true;
             };
@@ -692,6 +735,11 @@ impl ReaskService {
                 info.complete_source_count,
                 self.public_ip.octets(),
             ) {
+                if out.send.len() >= available
+                    || self.reply_windows.contains_key(&send.source_endpoint)
+                {
+                    continue;
+                }
                 set.consume_direct_window(send.source_endpoint);
                 out.send.push(send);
             }

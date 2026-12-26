@@ -48,10 +48,16 @@ fn service() -> (ReaskService, ReachabilityRuntimeLease) {
 }
 
 fn admitted_job() -> (emulebb_metadata::MetadataStore, emulebb_metadata::JobToken) {
+    admitted_for_file(file_hash())
+}
+
+fn admitted_for_file(
+    hash: Ed2kHash,
+) -> (emulebb_metadata::MetadataStore, emulebb_metadata::JobToken) {
     let store = emulebb_metadata::MetadataStore::in_memory().unwrap();
     let token = store
         .admit_download_job(&emulebb_metadata::DownloadJobRequest {
-            file_hash: file_hash().to_string(),
+            file_hash: hash.to_string(),
             display_name: "reask.bin".to_owned(),
             expected_size_bytes: Some(16),
             category_id: None,
@@ -559,6 +565,174 @@ fn exact_endpoint_outranks_port_fallback_even_when_only_the_other_peer_is_pendin
         unchanged(&svc, second, true);
         unchanged(&svc, unrelated, true);
     }
+}
+
+#[test]
+fn retired_reask_cannot_settle_a_different_peer_behind_the_same_ip() {
+    use super::super::codec::{OP_FILENOTFOUND, OP_QUEUEFULL, OP_REASKACK};
+    use crate::ed2k_wire::OP_EMULEPROT;
+
+    let retired = (peer_v4().0, 5701);
+    let changed = (peer_v4().0, 5702);
+    let earlier = Instant::now();
+    let now = earlier + Duration::from_secs(1);
+    let file = Ed2kHash([0xbc; 16]);
+    let (store, old) = admitted_job();
+    let (_other_store, other) = admitted_for_file(file);
+    let next = store
+        .begin_download_job_execution(old, None)
+        .unwrap()
+        .unwrap()
+        .token;
+    let gone = [OP_EMULEPROT, OP_FILENOTFOUND];
+    let full = [OP_EMULEPROT, OP_QUEUEFULL];
+    let rank = [OP_EMULEPROT, OP_REASKACK, 0, 0, 29, 0];
+    for end_job in [false, true] {
+        let (mut svc, _reachability) = service();
+        let (retired_file, previous) = if end_job {
+            (file_hash(), old)
+        } else {
+            (file, other)
+        };
+        svc.register_source(
+            retired_file,
+            ReaskSource::new(previous, retired, retired_file, 4, earlier),
+        );
+        svc.register_source(
+            file_hash(),
+            ReaskSource::new(next, peer_v4(), file_hash(), 4, now)
+                .with_lease_endpoint(peer_lease_v4()),
+        );
+        assert!(svc.mark_reask_sent(retired, None, earlier));
+        assert!(svc.mark_reask_sent(peer_v4(), None, now));
+        if end_job {
+            svc.retire_execution(old, |source| assert_eq!(source.endpoint, retired));
+        } else {
+            assert!(svc.remove_source(retired.0, retired.1).is_some());
+        }
+        assert_eq!(svc.source_count(), 1);
+        assert!(svc.source(retired).is_none());
+        for from in [retired, changed] {
+            for packet in [&gone[..], &full, &rank] {
+                assert_eq!(
+                    svc.handle_inbound(
+                        packet,
+                        SocketAddr::from(from),
+                        earlier + REASK_REPLY_TIMEOUT
+                    ),
+                    ReaskInboundOutcome::Ignored(ReaskIgnoredReason::AmbiguousSourceIp),
+                    "late reply settled the surviving request"
+                );
+            }
+        }
+        let survivor = svc.source(peer_v4()).unwrap();
+        assert_eq!(survivor.job_token, next);
+        assert_eq!(survivor.last_rank, None);
+        assert!(!survivor.remote_queue_full);
+        let (from, received) = if end_job {
+            // A port change is safe again as soon as the earlier window ends.
+            (
+                SocketAddr::from(changed),
+                earlier + REASK_REPLY_TIMEOUT + Duration::from_millis(1),
+            )
+        } else {
+            (peer_addr(), earlier + REASK_REPLY_TIMEOUT)
+        };
+        assert!(matches!(
+            svc.handle_inbound(&rank, from, received),
+            ReaskInboundOutcome::RoutedReply { job_token, endpoint, lease_endpoint,
+                action: ReaskAction::UpdatedRank(29), .. }
+                if endpoint == peer_v4() && lease_endpoint == peer_lease_v4() && job_token == next
+        ));
+    }
+}
+
+#[test]
+fn retired_reask_keeps_only_the_original_reply_window_across_endpoint_reuse() {
+    use super::super::codec::OP_FILENOTFOUND;
+    use crate::ed2k_wire::OP_EMULEPROT;
+
+    let now = Instant::now();
+    let deadline = now + REASK_REPLY_TIMEOUT;
+    let (mut svc, _reachability) = service();
+    let (_store, _) = register(&mut svc, now);
+    assert!(svc.mark_reask_sent(peer_v4(), None, now));
+    let gone = [OP_EMULEPROT, OP_FILENOTFOUND];
+    assert!(matches!(
+        svc.handle_inbound(&gone, peer_addr(), now),
+        ReaskInboundOutcome::RoutedReply {
+            action: ReaskAction::DropSource,
+            ..
+        }
+    ));
+    let next = Ed2kHash([0xee; 16]);
+    let (_next_store, token) = admitted_for_file(next);
+    svc.register_source(next, ReaskSource::new(token, peer_v4(), next, 4, now));
+    let info = |_: &Ed2kHash| TransferReaskInfo {
+        file_size: None,
+        part_status: None,
+        complete_source_count: 0,
+    };
+    assert!(svc.due_file_hashes(deadline).is_empty());
+    assert!(
+        svc.tick(deadline, REASK_REPLY_TIMEOUT, info)
+            .send
+            .is_empty()
+    );
+    assert_eq!(
+        svc.handle_inbound(&gone, peer_addr(), deadline),
+        ReaskInboundOutcome::Ignored(ReaskIgnoredReason::UnsolicitedReply)
+    );
+    let later = deadline + Duration::from_millis(1);
+    assert_eq!(svc.due_file_hashes(later), vec![next]);
+    let out = svc.tick(later, REASK_REPLY_TIMEOUT, info);
+    assert!(out.timed_out.is_empty());
+    assert_eq!(out.send.len(), 1);
+    assert_eq!(out.send[0].source_endpoint, peer_v4());
+    assert_eq!(svc.source(peer_v4()).unwrap().udp_failed, 0);
+}
+
+#[test]
+fn retired_reask_pressure_defers_only_unsent_work_without_charging_a_timeout() {
+    let now = Instant::now();
+    let (mut svc, _reachability) = service();
+    let (_store, token) = admitted_job();
+    let info = |_: &Ed2kHash| TransferReaskInfo {
+        file_size: None,
+        part_status: None,
+        complete_source_count: 0,
+    };
+    for i in 0..=MAX_REPLY_WINDOWS {
+        let endpoint = (peer_v4().0, 6000 + u16::try_from(i).unwrap());
+        svc.register_source(
+            file_hash(),
+            ReaskSource::new(token, endpoint, file_hash(), 3, now),
+        );
+    }
+    let out = svc.tick(now, REASK_REPLY_TIMEOUT, info);
+    assert_eq!(out.send.len(), MAX_REPLY_WINDOWS);
+    for send in out.send {
+        let (ip, port) = send.source_endpoint;
+        assert!(svc.mark_reask_sent((ip, port), None, now));
+        assert!(svc.remove_source(ip, port).is_some());
+    }
+    assert_eq!(svc.source_count(), 1);
+    assert!(svc.due_file_hashes(now).is_empty());
+    let deferred = svc.tick_paced(now, REASK_REPLY_TIMEOUT, |_| panic!("no global slot"));
+    assert!(deferred.send.is_empty());
+    assert!(svc.tick(now, REASK_REPLY_TIMEOUT, info).send.is_empty());
+    let out = svc.tick(
+        now + REASK_REPLY_TIMEOUT + Duration::from_millis(1),
+        REASK_REPLY_TIMEOUT,
+        info,
+    );
+    assert!(out.timed_out.is_empty());
+    assert_eq!(out.send.len(), 1);
+    assert_eq!(
+        svc.source(out.send[0].source_endpoint).unwrap().udp_failed,
+        0
+    );
+    assert!(svc.reply_windows.is_empty());
 }
 
 #[test]
