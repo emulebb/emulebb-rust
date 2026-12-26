@@ -136,7 +136,7 @@ pub(crate) fn monitor_config(
 pub(crate) async fn run(
     core: Arc<EmulebbCore>,
     monitor: VpnGuardRuntimeMonitor,
-    inventory: impl Fn() -> anyhow::Result<RouteInventory> + Send + Sync,
+    inventory: impl Fn() -> anyhow::Result<RouteInventory> + Send + Sync + 'static,
     interval: Duration,
     mut shutdown: watch::Receiver<bool>,
 ) {
@@ -149,7 +149,7 @@ pub(crate) async fn run(
         tokio::select! {
             biased;
             _ = shutdown.wait_for(|stopping| *stopping) => {}
-            () = check_binding(&core, monitor, &inventory, interval) => {}
+            () = check_binding(&core, monitor, Arc::new(inventory), interval) => {}
             () = refresh_egress(&core), if verify_egress => {}
         }
     };
@@ -174,7 +174,7 @@ async fn refresh_egress(core: &EmulebbCore) {
 async fn check_binding(
     core: &EmulebbCore,
     mut monitor: VpnGuardRuntimeMonitor,
-    inventory: &(impl Fn() -> anyhow::Result<RouteInventory> + Sync),
+    inventory: Arc<impl Fn() -> anyhow::Result<RouteInventory> + Send + Sync + 'static>,
     interval: Duration,
 ) {
     let mut ticks = tokio::time::interval(interval);
@@ -207,7 +207,28 @@ async fn check_binding(
             }
         };
         let revision = monitor.routes.as_ref().map(HostedRouteChanges::revision);
-        let snapshot = inventory();
+        // Native adapter enumeration is synchronous. Keep exactly one sample
+        // in flight and never let it block revocation, probing or shutdown.
+        let host = Arc::clone(&inventory);
+        let mut sample = tokio::task::spawn_blocking(move || host());
+        let snapshot = tokio::select! {
+            biased;
+            () = lease.wait_for_expiry(interval) => {
+                // This path only withdraws. Discard both the outstanding
+                // assignment and the inventory straddling its expiry. On
+                // recovery read the current route before accepting any port.
+                pending = None;
+                delay = interval;
+                retry_at = tokio::time::Instant::now();
+                core.publish_observed_p2p_endpoints(
+                    None, None, false, false, AssignmentStatus::Expired, None,
+                );
+                let _ = sample.await;
+                ticks.reset_immediately();
+                continue;
+            }
+            result = &mut sample => result.map_err(anyhow::Error::from).and_then(|snapshot| snapshot),
+        };
         let result = snapshot.as_ref().ok().and_then(|snapshot| {
             let binding = monitor.selection.admit(&snapshot.interfaces).ok()?;
             let confirmed = binding_confirmed(

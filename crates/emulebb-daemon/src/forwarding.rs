@@ -334,6 +334,22 @@ impl Lease {
         self.active.as_ref().map(|v| v.deadline)
     }
 
+    /// Enforce the assigned port's own deadline even if the host is still
+    /// enumerating interfaces. Recheck wall time at the usual route cadence
+    /// because the monotonic clock may have paused during host suspend.
+    pub async fn wait_for_expiry(&mut self, interval: Duration) {
+        loop {
+            let Some(deadline) = self.deadline() else {
+                return std::future::pending().await;
+            };
+            let now = Instant::now();
+            if self.expire(unix_ms(), now) {
+                return;
+            }
+            tokio::time::sleep_until(deadline.min(now + interval)).await;
+        }
+    }
+
     pub fn expire(&mut self, now_ms: u64, now: Instant) -> bool {
         if self.active.as_ref().is_some_and(|active| {
             now >= active.deadline || now_ms >= active.expires_ms || now_ms < active.observed_ms

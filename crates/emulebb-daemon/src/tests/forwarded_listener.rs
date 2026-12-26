@@ -20,6 +20,10 @@ fn reserve_pair() -> (TcpListener, UdpSocket) {
 }
 
 async fn replace_file(dir: &Path, port: u16, previous: &mut u64) {
+    issue_lease(dir, port, previous, 120_000).await;
+}
+
+async fn issue_lease(dir: &Path, port: u16, previous: &mut u64, validity_ms: u64) {
     let now = loop {
         let now = forwarding::unix_ms();
         if now > *previous {
@@ -32,7 +36,7 @@ async fn replace_file(dir: &Path, port: u16, previous: &mut u64) {
     write!(
         tmp,
         r#"{{"port":{port},"issuedAtUnixMs":{now},"expiresAtUnixMs":{}}}"#,
-        now + 120_000
+        now + validity_ms
     )
     .unwrap();
     tmp.persist(dir.join("lease.json")).unwrap();
@@ -76,7 +80,7 @@ async fn active(core: &EmulebbCore, endpoint: SocketAddr) {
     assert!(UdpSocket::bind(endpoint).is_err());
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn externally_assigned_port_rotates_and_revalidates_on_the_same_tunnel() {
     let root = tempfile::tempdir().unwrap();
     let forwarding_dir = root.path().join("forwarding");
@@ -165,9 +169,25 @@ async fn externally_assigned_port_rotates_and_revalidates_on_the_same_tunnel() {
         is_loopback: false,
         has_default_route: false,
     });
+    // A synchronous OS inventory can stall independently of the tunnel.
+    // The test controls exactly one sample and keeps the controller outside
+    // the worker pool. Dropping the sender on panic also unblocks the sample.
+    type Pause = (
+        tokio::sync::oneshot::Sender<()>,
+        std::sync::mpsc::Receiver<()>,
+    );
+    let pause = Arc::new(Mutex::new(None::<Pause>));
     let inventory = {
         let routes = Arc::clone(&path);
+        let pause = Arc::clone(&pause);
         move || {
+            let one = pause.lock().unwrap().take();
+            if let Some((entered, resume)) = one {
+                let _ = entered.send(());
+                // This safeguard must work even if the regression blocks
+                // the runtime's own timer driver.
+                let _ = resume.recv_timeout(Duration::from_secs(12));
+            }
             Ok(RouteInventory {
                 interfaces: routes.lock().unwrap().clone(),
                 ..Default::default()
@@ -232,6 +252,53 @@ async fn externally_assigned_port_rotates_and_revalidates_on_the_same_tunnel() {
     drop(second_pair);
     active(&core, second).await;
     assert!(UdpSocket::bind(first).is_ok());
+
+    // Expiry cannot depend on a new successful interface inventory. Leave the
+    // next refresh blocked while checking both the guard and real sockets.
+    issue_lease(&forwarding_dir, first.port(), &mut last, 3_000).await;
+    active(&core, first).await;
+    let (entered, paused) = tokio::sync::oneshot::channel();
+    let (resume, blocked) = std::sync::mpsc::channel();
+    *pause.lock().unwrap() = Some((entered, blocked));
+    tokio::time::timeout(Duration::from_secs(2), paused)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(forwarding::unix_ms() < last + 3_000);
+    let withdrawn = tokio::time::timeout(
+        Duration::from_secs(8),
+        wait_for(&core, |s| {
+            s.forwarded_port.status == AssignmentStatus::Expired
+                && s.forwarded_port.port.is_none()
+                && s.endpoints.is_empty()
+        }),
+    )
+    .await;
+    assert!(
+        withdrawn.is_ok(),
+        "lease expiry waited for the blocked host inventory"
+    );
+    assert!(core.vpn_guard_status().startup_blocked);
+    // Guard withdrawal is synchronous. The listener tasks then drain in
+    // the existing retirement supervisor. Require both real sockets to
+    // become available together *before* releasing the stalled inventory.
+    let released = tokio::time::timeout(Duration::from_secs(4), async {
+        loop {
+            if let (Ok(tcp), Ok(udp)) = (TcpListener::bind(first), UdpSocket::bind(first)) {
+                break (tcp, udp);
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the revoked listeners did not finish draining");
+    assert!(core.connect_ed2k().await.is_err());
+    drop(released);
+    assert!(
+        resume.send(()).is_ok(),
+        "lease expiry waited for the blocked host inventory"
+    );
+    // Only a fresh grant can restore the same listeners.
 
     replace_file(&forwarding_dir, first.port(), &mut last).await;
     active(&core, first).await;
