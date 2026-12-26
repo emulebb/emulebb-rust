@@ -21,6 +21,7 @@ use super::{
 
 /// Owns the UPnP grants of one NAT runtime.
 pub struct MiniupnpcPortMappingProvider {
+    strict_interface: bool,
     route_lost: Arc<AtomicBool>,
     marker: String,
     owned: Arc<Mutex<Vec<OwnedGateway>>>,
@@ -29,9 +30,30 @@ pub struct MiniupnpcPortMappingProvider {
 impl Default for MiniupnpcPortMappingProvider {
     fn default() -> Self {
         Self {
+            strict_interface: false,
             route_lost: Arc::default(),
             marker: format!("emulebb-{:016x}", rand::random::<u64>()),
             owned: Arc::default(),
+        }
+    }
+}
+
+#[derive(Debug)]
+pub(super) struct UnpinnableUpnp;
+
+impl std::fmt::Display for UnpinnableUpnp {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("UPnP cannot pin gateway HTTP to the selected interface. Use PCP/NAT-PMP or manage forwarding externally.")
+    }
+}
+
+impl std::error::Error for UnpinnableUpnp {}
+
+impl MiniupnpcPortMappingProvider {
+    pub(super) fn for_strict_interface() -> Self {
+        Self {
+            strict_interface: true,
+            ..Self::default()
         }
     }
 }
@@ -111,6 +133,11 @@ impl PortMappingProvider for MiniupnpcPortMappingProvider {
             return Ok(());
         }
 
+        // Setting the multicast source does not constrain HTTP description,
+        // control or cleanup traffic. Stop before the first discovery packet.
+        if self.strict_interface {
+            return Err(UnpinnableUpnp.into());
+        }
         info!(
             "UPnP backend {} starting discovery: bind_ip={} igd_ip={} mappings={}",
             self.backend(),

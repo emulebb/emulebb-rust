@@ -414,6 +414,23 @@ pub fn built_in_port_mapping_providers() -> Vec<Arc<dyn PortMappingProvider>> {
     ]
 }
 
+/// Build providers with the same routing requirements as the P2P sockets.
+#[must_use]
+pub fn port_mapping_providers_for(
+    binding: crate::networking::EgressBinding,
+) -> Vec<Arc<dyn PortMappingProvider>> {
+    if matches!(
+        binding.route,
+        crate::networking::EgressRoute::DirectSystemRoute
+    ) {
+        return built_in_port_mapping_providers();
+    }
+    vec![
+        Arc::new(PcpNatPmpPortMappingProvider::for_binding(Some(binding))),
+        Arc::new(MiniupnpcPortMappingProvider::for_strict_interface()),
+    ]
+}
+
 /// Builder for one NAT manager instance.
 pub struct NatManagerBuilder {
     retry_history: NatRetryHistory,

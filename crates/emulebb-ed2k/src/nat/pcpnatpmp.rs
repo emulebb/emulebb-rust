@@ -12,7 +12,8 @@ use std::{
 use anyhow::{Context, Result, anyhow, bail};
 use async_trait::async_trait;
 use emulebb_pcpnatpmp::{
-    Client, MappingInfo, MappingRequest, ServerSelection, TransportProtocol as PcpTransportProtocol,
+    Client, ConfigureSocket, MappingInfo, MappingRequest, ServerSelection,
+    TransportProtocol as PcpTransportProtocol,
 };
 use tokio::{sync::RwLock, task, time::Instant};
 use tracing::{info, warn};
@@ -21,6 +22,7 @@ use super::{
     MappedEndpoint, MappingExposure, MappingLease, MappingSpec, NatBackend, NatConfig, NatStatus,
     PortMappingProvider, SelectedGateway, TransportProtocol,
 };
+use crate::networking::EgressBinding;
 
 const PCP_PORT: u16 = 5351;
 
@@ -72,13 +74,33 @@ struct OwnedMapping {
 
 #[derive(Default)]
 struct WorkerState {
+    binding: Option<EgressBinding>,
     route_lost: Arc<AtomicBool>,
     route: Option<(Ipv4Addr, ServerSelection)>,
     active: Vec<OwnedMapping>,
 }
 
 impl WorkerState {
+    fn check_route(&self, source: Ipv4Addr) -> Result<Option<u32>> {
+        if self.route_lost.load(Ordering::Acquire) {
+            bail!("PCP/NAT-PMP route retired");
+        }
+        let Some(binding) = &self.binding else {
+            return Ok(None);
+        };
+        if binding.address != source {
+            bail!("PCP/NAT-PMP source differs from the admitted P2P interface");
+        }
+        binding.interface_index("PCP/NAT-PMP control")
+    }
+
     fn release_all(&mut self, timeout: Duration) {
+        if let Some((source, _)) = self.route
+            && self.check_route(source).is_err()
+        {
+            // The old gateway address may now identify a different router.
+            self.route_lost.store(true, Ordering::Release);
+        }
         for mut mapping in self.active.drain(..).rev() {
             mapping.client.release_all(timeout);
         }
@@ -92,6 +114,7 @@ impl WorkerState {
         lifetime: u32,
         timeout: Duration,
     ) -> Result<MappingInfo> {
+        let index = self.check_route(request.source_ip)?;
         let mut prior = self.active.iter_mut().find(|entry| entry.spec == *spec);
         if let Some(entry) = prior.as_deref_mut()
             && !entry.terminal
@@ -109,10 +132,20 @@ impl WorkerState {
         // WHY: pcp_wait drives every timer in its context, including grants
         // omitted from a retry. Give TCP and UDP independent contexts on the
         // same worker so neither can renew or consume the other's response.
-        let mut client = Client::new_for_route(
+        let configure = index.map(|index| {
+            let pin: ConfigureSocket = Arc::new(move |sock| {
+                emulebb_kad_dht::socket_opts::pin_egress_to_interface(
+                    socket2::SockRef::from(&sock),
+                    Some(index),
+                )
+            });
+            pin
+        });
+        let mut client = Client::new_with_socket_config(
             request.source_ip,
             request.selection,
             Arc::clone(&self.route_lost),
+            configure,
         )?;
         let info = map_spec(&mut client, lifetime, request.source_ip, timeout, spec)?;
         let entry = OwnedMapping {
@@ -138,12 +171,18 @@ pub struct PcpNatPmpPortMappingProvider {
 
 impl Default for PcpNatPmpPortMappingProvider {
     fn default() -> Self {
+        Self::for_binding(None)
+    }
+}
+
+impl PcpNatPmpPortMappingProvider {
+    pub(super) fn for_binding(binding: Option<EgressBinding>) -> Self {
         let (sender, receiver) = mpsc::channel();
         let route_lost = Arc::default();
         let worker_route = Arc::clone(&route_lost);
         let worker = thread::Builder::new()
             .name("emulebb-pcpnatpmp".to_string())
-            .spawn(move || worker_loop(receiver, worker_route))
+            .spawn(move || worker_loop(receiver, worker_route, binding))
             .expect("failed to start libpcpnatpmp worker");
         Self {
             route_lost,
@@ -249,8 +288,13 @@ impl PortMappingProvider for PcpNatPmpPortMappingProvider {
     }
 }
 
-fn worker_loop(receiver: mpsc::Receiver<WorkerCommand>, route_lost: Arc<AtomicBool>) {
+fn worker_loop(
+    receiver: mpsc::Receiver<WorkerCommand>,
+    route_lost: Arc<AtomicBool>,
+    binding: Option<EgressBinding>,
+) {
     let mut state = WorkerState {
+        binding,
         route_lost,
         ..WorkerState::default()
     };
@@ -302,6 +346,7 @@ fn reconcile_selected(
     fingerprint: MappingFingerprint,
 ) -> Result<ReconcileOutcome> {
     let timeout = Duration::from_secs(config.discovery_timeout_secs.max(1));
+    state.check_route(fingerprint.source_ip)?;
     let route = (fingerprint.source_ip, fingerprint.selection);
     if state.route.is_some_and(|previous| previous != route) {
         state.release_all(timeout);
@@ -309,6 +354,7 @@ fn reconcile_selected(
     state.route = Some(route);
     let initial = state.active.is_empty();
     let result = refresh_mappings(state, config, &fingerprint, timeout);
+    state.check_route(fingerprint.source_ip)?;
     if initial && result.is_err() {
         state.release_all(Duration::from_millis(250));
     }

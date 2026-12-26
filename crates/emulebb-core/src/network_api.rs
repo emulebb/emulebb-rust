@@ -899,7 +899,12 @@ impl EmulebbCore {
                 NatManagerBuilder::new(network.nat_config.clone())
                     .with_retry_history(self.vpn_guard_egress.borrow().nat_history.clone())
                     .with_mappings(ed2k_nat_mappings(&network))
-                    .with_providers(built_in_port_mapping_providers())
+                    .with_providers(emulebb_ed2k::nat::port_mapping_providers_for(
+                        emulebb_ed2k::networking::EgressBinding::new(
+                            network.bind_ip,
+                            network.egress_route.clone(),
+                        ),
+                    ))
                     .with_reachability(Arc::new(emulebb_ed2k::nat::NatPortPublisher::new(
                         reachability_lease.writer(),
                         network.listen_port,

@@ -14,6 +14,19 @@ use std::{
 
 use anyhow::{Context, Result, anyhow, bail};
 use emulebb_pcpnatpmp_sys as sys;
+#[cfg(unix)]
+use std::os::fd::AsFd;
+#[cfg(windows)]
+use std::os::windows::io::AsSocket;
+
+/// Borrowed descriptor for configuring a mapping socket before its first packet.
+#[cfg(unix)]
+pub type ControlSocket<'a> = std::os::fd::BorrowedFd<'a>;
+#[cfg(windows)]
+pub type ControlSocket<'a> = std::os::windows::io::BorrowedSocket<'a>;
+
+/// The admitted route owner applies the same pin as the peer listeners.
+pub type ConfigureSocket = Arc<dyn Fn(ControlSocket<'_>) -> io::Result<()> + Send + Sync>;
 
 const AF_INET: u16 = 2;
 const IPPROTO_TCP: u8 = 6;
@@ -142,6 +155,7 @@ pub struct Client {
     explicit_server: Option<SocketAddrV4>,
     nat_pmp_fallback: Option<NatPmpFallback>,
     superseded: bool,
+    configure: Option<ConfigureSocket>,
 }
 
 impl Client {
@@ -156,6 +170,16 @@ impl Client {
         source_ip: Ipv4Addr,
         selection: ServerSelection,
         route_lost: Arc<AtomicBool>,
+    ) -> Result<Self> {
+        Self::new_with_socket_config(source_ip, selection, route_lost, None)
+    }
+
+    /// Configure the native socket and any explicit fallback before use.
+    pub fn new_with_socket_config(
+        source_ip: Ipv4Addr,
+        selection: ServerSelection,
+        route_lost: Arc<AtomicBool>,
+        configure: Option<ConfigureSocket>,
     ) -> Result<Self> {
         if route_lost.load(Ordering::Acquire) {
             bail!("PCP route retired");
@@ -180,7 +204,34 @@ impl Client {
             bail!("libpcpnatpmp failed to initialize a client context");
         }
 
+        if let Some(setup) = &configure {
+            // SAFETY: initialization succeeded with the default socket vtable.
+            // The context owns its socket until termination. Borrow only for setup.
+            let handle = unsafe { sys::pcp_get_socket(raw) };
+            #[cfg(unix)]
+            let invalid = handle < 0;
+            #[cfg(windows)]
+            let invalid = handle == usize::MAX;
+            if invalid {
+                // SAFETY: initialization transferred this context to us.
+                unsafe { sys::pcp_terminate(raw, 0) };
+                bail!("native PCP/NAT-PMP control socket unavailable");
+            }
+            // SAFETY: the validated handle stays live for the setup call.
+            #[cfg(unix)]
+            let socket = unsafe { ControlSocket::borrow_raw(handle) };
+            // SAFETY: same ownership and lifetime as on Unix.
+            #[cfg(windows)]
+            let socket = unsafe { ControlSocket::borrow_raw(handle as _) };
+            if let Err(error) = setup(socket) {
+                // SAFETY: this context is still exclusively owned here. Do not
+                // pulse native timers when the selected pin was rejected.
+                unsafe { sys::pcp_terminate(raw, 0) };
+                return Err(error).context("pin native PCP/NAT-PMP control socket");
+            }
+        }
         let client = Self {
+            configure,
             route_lost,
             raw,
             flows: Vec::new(),
@@ -265,7 +316,7 @@ impl Client {
                     );
                 }
                 let native_error = error.to_string();
-                let mut fallback = NatPmpFallback::connect(self.source_ip, server, timeout, Arc::clone(&self.route_lost))
+                let mut fallback = NatPmpFallback::connect(self.source_ip, server, timeout, Arc::clone(&self.route_lost), self.configure.as_ref())
                     .with_context(|| {
                         format!(
                             "native PCP/NAT-PMP failed ({native_error}); direct NAT-PMP fallback could not initialize"
@@ -343,10 +394,18 @@ impl NatPmpFallback {
         server: SocketAddrV4,
         timeout: Duration,
         route_lost: Arc<AtomicBool>,
+        configure: Option<&ConfigureSocket>,
     ) -> Result<Self> {
         let socket = UdpSocket::bind(SocketAddrV4::new(source_ip, 0)).with_context(|| {
             format!("failed to bind direct NAT-PMP socket to source {source_ip}")
         })?;
+        if let Some(setup) = configure {
+            #[cfg(unix)]
+            let control = socket.as_fd();
+            #[cfg(windows)]
+            let control = socket.as_socket();
+            setup(control).context("pin direct NAT-PMP control socket")?;
+        }
         socket
             .connect(server)
             .with_context(|| format!("failed to connect direct NAT-PMP socket to {server}"))?;
@@ -684,6 +743,45 @@ mod tests {
         thread,
         time::Duration,
     };
+
+    #[test]
+    fn a_rejected_control_socket_pin_permits_neither_native_nor_direct_datagrams() {
+        let witness = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let std::net::SocketAddr::V4(endpoint) = witness.local_addr().unwrap() else {
+            unreachable!()
+        };
+        let reject: super::ConfigureSocket =
+            Arc::new(|_| Err(std::io::ErrorKind::PermissionDenied.into()));
+        for error in [
+            Client::new_with_socket_config(
+                Ipv4Addr::LOCALHOST,
+                ServerSelection::Explicit(endpoint),
+                Arc::default(),
+                Some(Arc::clone(&reject)),
+            )
+            .err()
+            .unwrap(),
+            super::NatPmpFallback::connect(
+                Ipv4Addr::LOCALHOST,
+                endpoint,
+                Duration::from_secs(1),
+                Arc::default(),
+                Some(&reject),
+            )
+            .err()
+            .unwrap(),
+        ] {
+            assert_eq!(
+                error.downcast_ref::<std::io::Error>().unwrap().kind(),
+                std::io::ErrorKind::PermissionDenied
+            );
+        }
+        witness.set_nonblocking(true).unwrap();
+        assert_eq!(
+            witness.recv_from(&mut [0; 96]).unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+    }
 
     #[test]
     fn sockaddr_preserves_ipv4_network_bytes_and_port() {

@@ -144,6 +144,7 @@ pub(super) fn add_refused(error: &emulebb_miniupnpc::AddPortMappingError) -> boo
 
 pub(super) fn permanent_refusal(error: &anyhow::Error) -> bool {
     error.is::<emulebb_pcpnatpmp::MappingRefusal>()
+        || error.is::<super::miniupnpc::UnpinnableUpnp>()
         || error.is::<emulebb_miniupnpc::MappingLookupRefusal>()
         || error
             .downcast_ref::<emulebb_miniupnpc::AddPortMappingError>()
@@ -459,6 +460,7 @@ pub(super) async fn reconcile_once(
                     || error.is::<emulebb_pcpnatpmp::TerminalMappingFailure>()
                     || error.is::<InvalidatedMapping>();
                 if eligible
+                    && !error.is::<super::miniupnpc::UnpinnableUpnp>()
                     && mapping_failure
                     && mappings
                         .iter()

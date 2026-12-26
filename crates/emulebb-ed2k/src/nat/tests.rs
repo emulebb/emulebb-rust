@@ -213,6 +213,40 @@ fn built_in_providers_use_explicit_backend_ids() {
 }
 
 #[tokio::test]
+async fn a_missing_selected_interface_cannot_fall_back_to_either_gateway() {
+    use crate::networking::{EgressBinding, EgressRoute};
+    let source = std::net::Ipv4Addr::LOCALHOST;
+    let binding = EgressBinding::new(source, EgressRoute::UnavailableInterface);
+    let config = NatConfig {
+        enabled: true,
+        bind_ip: Some(source.to_string()),
+        pcp_server_ip: Some(source.to_string()),
+        igd_ip: Some(source.to_string()),
+        ..NatConfig::default()
+    };
+    let mut mapping = sample_mapping();
+    mapping.local_addr.set_ip(source.into());
+    for provider in port_mapping_providers_for(binding) {
+        let status = Arc::new(RwLock::new(NatStatus::default()));
+        let error = provider
+            .reconcile(&config, std::slice::from_ref(&mapping), Arc::clone(&status))
+            .await
+            .unwrap_err();
+        match provider.backend() {
+            NatBackend::PcpNatpmp => {
+                assert!(error.to_string().contains("not admitted"), "{error:#}")
+            }
+            NatBackend::Upnp => {
+                assert!(error.is::<super::miniupnpc::UnpinnableUpnp>());
+                assert!(retry::permanent_refusal(&error));
+            }
+        }
+        assert!(status.read().await.mappings.is_empty());
+        provider.release(&config).await.unwrap();
+    }
+}
+
+#[tokio::test]
 async fn disabled_start_records_config_status_without_task() {
     let provider = Arc::new(FakeProvider {
         grant_secs: None,

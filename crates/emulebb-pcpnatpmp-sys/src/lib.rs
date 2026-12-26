@@ -75,6 +75,10 @@ pub struct pcp_flow_info_t {
 }
 
 unsafe extern "C" {
+    #[cfg(windows)]
+    pub fn pcp_get_socket(ctx: *mut pcp_ctx_t) -> usize;
+    #[cfg(unix)]
+    pub fn pcp_get_socket(ctx: *mut pcp_ctx_t) -> c_int;
     pub fn pcp_init_for_source(
         autodiscovery: u8,
         socket_vt: *mut c_void,
