@@ -666,13 +666,38 @@ async fn check_low_id_upload_callback(local_required: u8, peer_required: u8, via
     let source_file = Ed2kHash::from_bytes(*b"ABCDEFGHIJKLMNOP");
     let kad_receiver = if via_buddy {
         let receiver = runtime.bootstrap_promotion_kad(&callback_udp).await;
-        let job = crate::ed2k_transfer::test_support::admit_download_job(
-            &runtime.transfer_runtime,
-            source_file,
-            "from-waiter.bin".into(),
-            4096,
-        );
-        drop(runtime.transfer_runtime.ensure_job(&job).await.unwrap());
+        let token = if local_required | peer_required == 0 {
+            // The production scheduler discovers sources before a usable
+            // route earns the download any execution or payload allocation.
+            let admission = runtime
+                .transfer_runtime
+                .admit_download_job(
+                    &emulebb_metadata::DownloadJobRequest {
+                        file_hash: source_file.to_string(),
+                        display_name: "from-waiter.bin".into(),
+                        expected_size_bytes: Some(4096),
+                        category_id: None,
+                        intent: emulebb_metadata::DownloadIntent::Started,
+                        piece_size: crate::ed2k_transfer::ED2K_PART_SIZE,
+                    },
+                    false,
+                    &Default::default(),
+                    None,
+                )
+                .await
+                .unwrap();
+            assert!(admission.job.storage.is_none());
+            admission.job.token
+        } else {
+            let job = crate::ed2k_transfer::test_support::admit_download_job(
+                &runtime.transfer_runtime,
+                source_file,
+                "from-waiter.bin".into(),
+                4096,
+            );
+            drop(runtime.transfer_runtime.ensure_job(&job).await.unwrap());
+            job.token
+        };
         let source = crate::ed2k_server::Ed2kFoundSource {
             file_hash: source_file,
             ip: test_bind_ip(),
@@ -692,11 +717,12 @@ async fn check_low_id_upload_callback(local_required: u8, peer_required: u8, via
         assert!(
             runtime
                 .upload_buddy_source(&callback_peer, &filter)
+                .await
                 .is_none()
         );
         runtime
             .remember_discovered_source(
-                job.token,
+                token,
                 &source,
                 Some(emulebb_metadata::DownloadDiscoverySource::Kad),
             )
@@ -705,12 +731,14 @@ async fn check_low_id_upload_callback(local_required: u8, peer_required: u8, via
         assert!(
             runtime
                 .upload_buddy_source(&callback_peer, &filter)
+                .await
                 .is_some()
         );
         let busy = runtime.track_peer_endpoint((test_bind_ip(), callback_peer.tcp_port).into());
         assert!(
             runtime
                 .upload_buddy_source(&callback_peer, &filter)
+                .await
                 .is_none()
         );
         drop(busy);
@@ -718,11 +746,12 @@ async fn check_low_id_upload_callback(local_required: u8, peer_required: u8, via
         assert!(
             runtime
                 .upload_buddy_source(&callback_peer, &filter)
+                .await
                 .is_none()
         );
         runtime
             .remember_discovered_source(
-                job.token,
+                token,
                 &source,
                 Some(emulebb_metadata::DownloadDiscoverySource::Kad),
             )

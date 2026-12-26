@@ -102,7 +102,14 @@ impl BuddySources {
             return;
         }
         let entries = self.peers.entry(route.user_hash).or_default();
-        // Do not keep an older generation of the same job as a fallback.
+        // A late discovery for a retired job may not evict evidence from
+        // its successor. Two independent files remain separate candidates.
+        if entries.iter().any(|entry| {
+            entry.route.job.job_id == route.job.job_id
+                && entry.route.job.generation > route.job.generation
+        }) {
+            return;
+        }
         entries
             .retain(|entry| entry.route.job.job_id != route.job.job_id && entry.fresh(now, wall));
         if entries.len() == MAX_FILES_PER_PEER {
@@ -142,46 +149,89 @@ impl Ed2kTransferRuntime {
         let Some(route) = UploadBuddySource::from_source(job, source) else {
             return;
         };
-        let Some(_session) = self.active_job_session(job) else {
-            return;
-        };
+        // Discovery precedes storage selection. Retain the observation as
+        // evidence only. The promotion worker checks its exact started job
+        // before it can authorize any callback, including after a stop.
         self.buddy_sources
             .lock()
             .remember(route, Instant::now(), SystemTime::now());
     }
 
-    pub(crate) fn upload_buddy_source(
+    pub(crate) fn has_upload_buddy_candidate(&self, peer: &Ed2kUploadPeerIdentity) -> bool {
+        peer.user_hash.is_some_and(|hash| {
+            self.buddy_sources
+                .lock()
+                .peers
+                .get(&hash)
+                .is_some_and(|entries| entries.iter().any(|entry| entry.route.matches(peer)))
+        })
+    }
+
+    /// Check at most four observations for one actual promotion. No lookup
+    /// in the poll loop or for every source in a discovery response.
+    pub(crate) async fn upload_buddy_source(
         &self,
         peer: &Ed2kUploadPeerIdentity,
         filter: &IpFilter,
     ) -> Option<UploadBuddySource> {
         let IpAddr::V4(ip) = peer.ip else { return None };
+        let hash = peer.user_hash?;
+        let endpoint = SocketAddr::new(peer.ip, peer.tcp_port);
         let bans = self.ban_store();
-        if filter.is_filtered(ip)
-            || bans.is_banned(Some(ip), peer.user_hash.as_ref())
-            || peer.banned
-            || peer.ident_bad_guy
-        {
+        let allowed = || {
+            !filter.is_filtered(ip)
+                && !bans.is_banned(Some(ip), Some(&hash))
+                && !peer.banned
+                && !peer.ident_bad_guy
+                && !self.peer_connections.endpoint_in_use(endpoint)
+        };
+        if !allowed() {
+            return None;
+        }
+        let now = Instant::now();
+        let wall = SystemTime::now();
+        let mut checked: Vec<_> = self
+            .buddy_sources
+            .lock()
+            .peers
+            .get(&hash)?
+            .iter()
+            .filter(|entry| entry.fresh(now, wall) && entry.route.matches(peer))
+            .map(|entry| (entry.route, false))
+            .collect();
+        for (route, current) in &mut checked {
+            // The same hash can be removed and added again. A lookup by
+            // content alone would give stale observations a new owner.
+            *current = self
+                .with_current_started_download(route.job, route.source_file, || ())
+                .await
+                .ok()?
+                .is_some();
+        }
+        if !allowed() {
             return None;
         }
         let source = {
-            // Same order as admission. Neither lock crosses I/O or an await.
             let jobs = self.job_storage.lock().ok()?;
-            self.buddy_sources.lock().select(
-                peer.user_hash?,
-                Instant::now(),
-                SystemTime::now(),
-                |route| {
-                    route.matches(peer)
-                        && jobs.get(&route.job.job_id).is_some_and(|session| {
-                            session.token == route.job && !session.storage_unavailable
-                        })
-                },
-            )?
+            let routes = self.buddy_sources.lock();
+            let now = Instant::now();
+            let wall = SystemTime::now();
+            // Refuse a different or conflicting route arriving during a read.
+            if routes.peers.get(&hash)?.iter().any(|entry| {
+                entry.fresh(now, wall)
+                    && entry.route.matches(peer)
+                    && !checked.iter().any(|(route, _)| entry.route == *route)
+            }) {
+                return None;
+            }
+            routes.select(hash, now, wall, |route| {
+                checked.contains(&(*route, true))
+                    && jobs.get(&route.job.job_id).is_none_or(|session| {
+                        session.token == route.job && !session.storage_unavailable
+                    })
+            })?
         };
-        (KadCallbackSender::relay_allowed(source.relay, ip, filter, &bans)
-            && !self.peer_connections.endpoint_in_use(source.peer))
-        .then_some(source)
+        KadCallbackSender::relay_allowed(source.relay, ip, filter, &bans).then_some(source)
     }
 }
 

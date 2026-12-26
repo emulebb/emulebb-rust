@@ -179,7 +179,7 @@ impl UploadPromoteDriver {
             self.reachability.get().is_some(),
         )
         .is_some();
-        let mut action = plan_upload_callback(&permit.peer, routes, udp_allowed);
+        let action = plan_upload_callback(&permit.peer, routes, udp_allowed);
         if action == UploadCallbackAction::Unavailable
             && !routes.we_are_firewalled
             && permit
@@ -188,12 +188,14 @@ impl UploadPromoteDriver {
                 .is_some_and(|id| id != 0 && is_low_id_client_id(id))
             && self.dht.is_running()
             && self.dht.is_bootstrapped()
-            && let Some(source) = self
+            && self
                 .transfer_runtime
-                .upload_buddy_source(&permit.peer, &self.ip_filter)
-            && self.buddy_destination(source, &permit.peer).compatible()
+                .has_upload_buddy_candidate(&permit.peer)
         {
-            action = UploadCallbackAction::KadBuddy(source);
+            // Exact job validation can wait for metadata capacity. Leave
+            // the poll loop free for unrelated sessions while it runs.
+            workers.spawn(Arc::clone(self).dispatch_buddy_callback(permit));
+            return;
         }
         let armed_route = match action {
             UploadCallbackAction::DirectUdp { endpoint } => {
@@ -207,10 +209,6 @@ impl UploadPromoteDriver {
                 endpoint,
                 session_generation,
                 client_id,
-            },
-            UploadCallbackAction::KadBuddy(source) => Ed2kUploadCallbackRoute::KadBuddy {
-                endpoint: source.peer,
-                user_hash: source.user_hash,
             },
             UploadCallbackAction::Unavailable => {
                 debug!(
@@ -254,9 +252,6 @@ impl UploadPromoteDriver {
                     self.cancel.clone(),
                 ));
             }
-            UploadCallbackAction::KadBuddy(source) => {
-                workers.spawn(Arc::clone(self).dispatch_buddy_callback(permit, source));
-            }
             UploadCallbackAction::Unavailable => unreachable!("handled before route arming"),
         }
     }
@@ -291,16 +286,54 @@ impl UploadPromoteDriver {
         }
     }
 
+    async fn arm_buddy_callback(
+        &self,
+        permit: &Ed2kUploadCallbackPermit,
+    ) -> Option<UploadBuddySource> {
+        let source = self
+            .transfer_runtime
+            .upload_buddy_source(&permit.peer, &self.ip_filter)
+            .await?;
+        if !self.buddy_destination(source, &permit.peer).compatible() {
+            return None;
+        }
+        let route = Ed2kUploadCallbackRoute::KadBuddy {
+            endpoint: source.peer,
+            user_hash: source.user_hash,
+        };
+        if !self
+            .transfer_runtime
+            .begin_upload_callback_dispatch(permit, route)
+            .await
+        {
+            return None;
+        }
+        let current = self
+            .transfer_runtime
+            .upload_buddy_source(&permit.peer, &self.ip_filter)
+            .await?;
+        (current == source).then_some(source)
+    }
+
     /// A callback cannot claim an upload slot until the expected peer actually
     /// reconnects. Revalidate the independent source file after arming as well
     /// as the server/Kad TCP verdict and the bound UDP generation.
-    async fn dispatch_buddy_callback(
-        self: Arc<Self>,
-        permit: Ed2kUploadCallbackPermit,
-        source: UploadBuddySource,
-    ) {
-        let routes = self.callback_route_snapshot().await;
+    async fn dispatch_buddy_callback(self: Arc<Self>, permit: Ed2kUploadCallbackPermit) {
         let cancel = permit.cancellation_token();
+        let source = tokio::select! {
+            biased;
+            () = self.cancel.cancelled() => None,
+            () = cancel.cancelled() => None,
+            () = tokio::time::sleep_until(permit.expires_at.into()) => None,
+            source = self.arm_buddy_callback(&permit) => source,
+        };
+        let Some(source) = source else {
+            self.transfer_runtime
+                .cancel_upload_callback_known_not_sent(&permit)
+                .await;
+            return;
+        };
+        let routes = self.callback_route_snapshot().await;
         let can_return = !routes.we_are_firewalled
             && (routes.shared_server.is_some()
                 || self.kad_firewall.lock().await.tcp_firewalled() == Some(false));
@@ -309,10 +342,6 @@ impl UploadPromoteDriver {
             || !can_return
             || !self.dht.is_running()
             || !self.dht.is_bootstrapped()
-            || self
-                .transfer_runtime
-                .upload_buddy_source(&permit.peer, &self.ip_filter)
-                != Some(source)
         {
             self.transfer_runtime
                 .cancel_upload_callback_known_not_sent(&permit)
@@ -587,8 +616,6 @@ enum UploadCallbackAction {
         session_generation: u64,
         client_id: u32,
     },
-    /// Match a detached peer to one corroborated, active Kad download.
-    KadBuddy(UploadBuddySource),
     /// No callback route is currently usable. The queue retains the waiter and
     /// its missed-turn entitlement for a future maintenance pass/reask.
     Unavailable,
@@ -882,6 +909,100 @@ mod tests {
         state.session_generation = 7;
         state.connected = false;
         assert_eq!(shared_server_callback_route(&state), None);
+    }
+
+    #[tokio::test]
+    async fn buddy_promotion_checks_unallocated_source_generations_and_independent_routes() {
+        use emulebb_metadata::{DownloadDiscoverySource::Kad, DownloadIntent, DownloadJobRequest};
+        let root = tempfile::tempdir().unwrap();
+        let runtime = Ed2kTransferRuntime::load_or_create(root.path()).unwrap();
+        let peer = low_id_waiter(false, Some(4672));
+        let filter = crate::ipfilter::IpFilter::default();
+        let first = Ed2kHash::from_bytes([0x56; 16]);
+        let second = Ed2kHash::from_bytes([0x78; 16]);
+        let source = |file_hash, id: u8| crate::ed2k_server::Ed2kFoundSource {
+            file_hash,
+            ip: Ipv4Addr::new(198, 51, 100, 7),
+            tcp_port: peer.tcp_port,
+            client_id: 7,
+            low_id: true,
+            obfuscated: false,
+            obfuscation_options: Some(1),
+            user_hash: peer.user_hash,
+            source_server: None,
+            buddy_id: Some([id; 16]),
+            buddy_endpoint: Some((Ipv4Addr::new(203, 0, 113, id), 45678)),
+            source_udp_port: Some(4672),
+        };
+        let admit = async |hash: Ed2kHash| {
+            let created = runtime
+                .admit_download_job(
+                    &DownloadJobRequest {
+                        file_hash: hash.to_string(),
+                        display_name: format!("{hash}.bin"),
+                        expected_size_bytes: Some(4096),
+                        category_id: None,
+                        intent: DownloadIntent::Started,
+                        piece_size: crate::ed2k_transfer::ED2K_PART_SIZE,
+                    },
+                    false,
+                    &Default::default(),
+                    None,
+                )
+                .await
+                .unwrap();
+            assert!(created.job.storage.is_none());
+            created.job.token
+        };
+        let a = admit(first).await;
+        let b = admit(second).await;
+        let choose = async || runtime.upload_buddy_source(&peer, &filter).await;
+        // A matching endpoint alone cannot link one job to another file.
+        runtime
+            .remember_discovered_source(a, &source(second, 1), Some(Kad))
+            .await
+            .unwrap();
+        assert!(choose().await.is_none());
+        runtime
+            .remember_discovered_source(a, &source(first, 1), Some(Kad))
+            .await
+            .unwrap();
+        assert_eq!(choose().await.unwrap().source_file, first);
+        runtime
+            .remember_discovered_source(b, &source(second, 2), Some(Kad))
+            .await
+            .unwrap();
+        assert!(choose().await.is_none(), "two different active relays");
+        assert!(runtime.stop_download_job(b, None).await.unwrap());
+        assert_eq!(choose().await.unwrap().source_file, first);
+        assert!(
+            runtime
+                .download_job(a.job_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .storage
+                .is_none()
+        );
+        assert!(runtime.stop_download_job(a, None).await.unwrap());
+        assert!(choose().await.is_none());
+        let stopped = runtime.download_job(a.job_id).await.unwrap().unwrap().token;
+        let started = runtime
+            .start_download_job(stopped, root.path(), None)
+            .await
+            .unwrap();
+        let replacement = started.as_ref().unwrap().token;
+        assert_ne!(replacement, a);
+        assert!(choose().await.is_none(), "a restart needs fresh evidence");
+        runtime
+            .remember_discovered_source(replacement, &source(first, 3), Some(Kad))
+            .await
+            .unwrap();
+        runtime
+            .remember_discovered_source(a, &source(first, 1), Some(Kad))
+            .await
+            .unwrap();
+        assert_eq!(choose().await.unwrap().buddy_id, [3; 16]);
     }
 
     #[tokio::test]
