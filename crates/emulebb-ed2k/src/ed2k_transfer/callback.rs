@@ -1234,6 +1234,15 @@ impl Drop for Ed2kCallbackSessionClaim {
 }
 
 impl Ed2kTransferRuntime {
+    /// Retire callback admission after the old peer runtime drains. Keep
+    /// the monotonic ticket and claim counters so an old dispatch, ACK or
+    /// guard drop cannot settle a replacement with the same peer identity.
+    /// Job authority, independently learned routes and peer throttles survive.
+    pub fn retire_callback_tickets(&self) {
+        self.callback_tickets.lock().unwrap().tickets.clear();
+        self.callback_preparations.defer_pending();
+    }
+
     /// IncomingBuddy also excludes a known client without a socket. Only
     /// the source's advertised endpoint identifies it. Servers, UDP ports
     /// and relay endpoints must never masquerade as the source.
@@ -1559,6 +1568,52 @@ mod tests {
         assert!(runtime.try_reserve_kad_tcp_helper(tcp).is_some());
         assert!(runtime.cancel_callback_ticket(permit).await);
         assert!(runtime.try_reserve_inbound_buddy(tcp).is_some());
+    }
+
+    #[tokio::test]
+    async fn retiring_a_route_invalidates_late_hello_claim_and_dispatch_only_for_the_old_generation()
+     {
+        let runtime =
+            Ed2kTransferRuntime::load_or_create(&unique_test_dir("callback-drain")).unwrap();
+        let server = "192.0.2.10:4661".parse().unwrap();
+        let remote = hello(Some(server), 17, [0x55; 16]);
+        let ticket = || server_request(&runtime.metadata, server, 17, 1);
+        let permit = dispatch_permit(runtime.reserve_callback_ticket(ticket()).await.unwrap());
+        let late = runtime.begin_callback_ticket_dispatch(permit).unwrap();
+        let old = runtime
+            .lease_callback_tickets(remote)
+            .await
+            .unwrap()
+            .unwrap();
+        let mut pending = runtime
+            .prepare_callback_download(download(&runtime.metadata, 2), Duration::from_secs(45))
+            .unwrap();
+        runtime.retire_callback_tickets();
+        assert!(matches!(
+            pending.availability().await.unwrap(),
+            super::super::Ed2kCallbackPreparationOutcome::Deferred
+        ));
+        assert!(
+            runtime
+                .lease_callback_tickets(remote)
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        let permit = dispatch_permit(runtime.reserve_callback_ticket(ticket()).await.unwrap());
+        let next = runtime.begin_callback_ticket_dispatch(permit).unwrap();
+        assert_ne!(late.ticket_id(), next.ticket_id());
+        drop(late);
+        assert_eq!(next.mark_dispatched(), Ed2kCallbackDispatchOutcome::Armed);
+        let current = runtime
+            .lease_callback_tickets(remote)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_ne!(old.token.generation, current.token.generation);
+        assert!(runtime.release_callback_claim(&old.token).await.is_err());
+        runtime.commit_callback_claim(&current.token).await.unwrap();
     }
 
     #[tokio::test]

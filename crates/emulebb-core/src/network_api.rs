@@ -871,6 +871,9 @@ impl EmulebbCore {
         // The drain logs checkpoint failures. An unavailable download volume
         // must not block the next network generation.
         let _ = self.finish_disconnected_download_tasks().await;
+        // This start owns the serial barrier. A late dispatch from a stopped
+        // listener cannot authorize incoming sessions on the replacement.
+        self.ed2k_transfers.retire_callback_tickets();
 
         let (search_handle, search_inbox) = new_ed2k_server_search_channel(32);
         let server_state = Arc::new(RwLock::new(Ed2kServerState::default()));
@@ -1628,6 +1631,9 @@ impl EmulebbCore {
         }
         // Preserve route recovery after a reported checkpoint failure.
         let _ = self.finish_disconnected_download_tasks().await;
+        // Release held admissions even while offline. This owner still holds
+        // the startup barrier and has drained the old callback producers.
+        self.ed2k_transfers.retire_callback_tickets();
         Some(recovery)
     }
 

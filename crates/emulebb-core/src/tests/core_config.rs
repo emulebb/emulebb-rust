@@ -1819,8 +1819,68 @@ async fn automatic_route_replacement_retires_io_and_keeps_operator_intent() {
             EgressRoute::DirectSystemRoute,
         ))
     };
+    use emulebb_ed2k::ed2k_transfer::{
+        Ed2kCallbackDispatchOutcome, Ed2kCallbackDownload, Ed2kCallbackReservation,
+        Ed2kCallbackTicketRequest, Ed2kSourceHint,
+    };
+    let hash = emulebb_kad_proto::Ed2kHash::from_bytes([0x7e; 16]);
+    let job = core
+        .metadata_store
+        .admit_download_job(&emulebb_metadata::DownloadJobRequest {
+            file_hash: hash.to_string(),
+            display_name: "retained.bin".into(),
+            expected_size_bytes: Some(1024),
+            category_id: None,
+            intent: emulebb_metadata::DownloadIntent::Stopped,
+            piece_size: 9_728_000,
+        })
+        .unwrap()
+        .job;
+    let endpoint = "192.0.2.1:4662".parse().unwrap();
+    let callback = || {
+        Ed2kCallbackTicketRequest::direct_udp(
+            "192.0.2.1:4672".parse().unwrap(),
+            17,
+            [0x49; 16],
+            4662,
+            Ed2kCallbackDownload {
+                preparation_id: None,
+                job_token: job.token,
+                file_hash: hash,
+                display_name: "retained.bin".into(),
+                file_size: 1024,
+                source: Ed2kSourceHint {
+                    ip: "192.0.2.1".into(),
+                    tcp_port: 4662,
+                    user_hash: None,
+                    connect_options: None,
+                    file_comment: String::new(),
+                    file_rating: 0,
+                },
+            },
+            Duration::from_secs(120),
+        )
+        .unwrap()
+    };
     for cycle in 0..100 {
         let (old, permit) = core.standalone_p2p_egress("test").unwrap();
+        let Ed2kCallbackReservation::Dispatch(callback_permit) = core
+            .ed2k_transfers
+            .reserve_callback_ticket(callback())
+            .await
+            .unwrap()
+        else {
+            panic!("old route retained a ticket")
+        };
+        let dispatch = core
+            .ed2k_transfers
+            .begin_callback_ticket_dispatch(callback_permit)
+            .unwrap();
+        assert!(
+            core.ed2k_transfers
+                .try_reserve_inbound_buddy(endpoint)
+                .is_none()
+        );
         let runtime = core.ed2k_runtime.lock().await;
         let active = runtime.as_ref().unwrap();
         let writer = active.reachability.lock().writer();
@@ -1877,6 +1937,16 @@ async fn automatic_route_replacement_retires_io_and_keeps_operator_intent() {
         })
         .await
         .expect("replacement peer runtime");
+        assert_eq!(
+            dispatch.mark_dispatched(),
+            Ed2kCallbackDispatchOutcome::Settled,
+            "old callback survived route cycle {cycle}"
+        );
+        assert!(
+            core.ed2k_transfers
+                .try_reserve_inbound_buddy(endpoint)
+                .is_some()
+        );
         assert_eq!(
             Arc::strong_count(&nat),
             1,
