@@ -654,6 +654,7 @@ dependencies = [
  "emulebb-ed2k",
  "emulebb-index",
  "emulebb-kad-dht",
+ "emulebb-kad-proto",
  "emulebb-metadata",
  "emulebb-rest",
  "emulebb-settings",

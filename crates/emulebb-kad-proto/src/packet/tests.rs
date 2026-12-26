@@ -743,6 +743,51 @@ fn test_search_res_decodes_legacy_cp1252_strings() {
     assert_eq!(search_res.results[0].tags[0], Tag::filename("Tést"));
 }
 
+fn stock_keyword_entry() -> (KadPacket, Vec<u8>) {
+    // Stock Search.cpp writes the keyword target unchanged, then a count
+    // and a CUInt128 for each file. A symmetric hash hides word reversal.
+    let target = [0x91, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
+    let canonical = [
+        0x89, 0xbb, 0xfa, 0x54, 0xdd, 0x63, 0x3d, 0x67, 0x2a, 0xc1, 0x1e, 0x8f, 0x33, 0xf4, 0x7f,
+        0xd7,
+    ];
+    let mut bytes = vec![0xe4, 0x43];
+    bytes.extend_from_slice(&target);
+    bytes.extend_from_slice(&[
+        1, 0, 0x54, 0xfa, 0xbb, 0x89, 0x67, 0x3d, 0x63, 0xdd, 0x8f, 0x1e, 0xc1, 0x2a, 0xd7, 0x7f,
+        0xf4, 0x33,
+    ]);
+    bytes.extend_from_slice(&[1, 2, 1, 0, 1, 1, 0, b'x']);
+    (
+        KadPacket::PublishKeyReq(PublishKeyReq {
+            target: NodeId::from_bytes(target),
+            entries: vec![PublishEntry {
+                hash: Ed2kHash::from_bytes(canonical),
+                tags: vec![Tag::filename("x")],
+            }],
+        }),
+        bytes,
+    )
+}
+
+#[test]
+fn keyword_entry_encodes_stock_file_identity() {
+    let (packet, bytes) = stock_keyword_entry();
+    assert_eq!(packet.encode().unwrap(), bytes);
+}
+
+#[test]
+fn keyword_entry_decodes_stock_file_identity() {
+    let (packet, bytes) = stock_keyword_entry();
+    let KadPacket::PublishKeyReq(expected) = packet else {
+        unreachable!()
+    };
+    let KadPacket::PublishKeyReq(decoded) = KadPacket::decode(&bytes).unwrap() else {
+        panic!("unexpected opcode")
+    };
+    assert_eq!(decoded, expected);
+}
+
 #[test]
 fn test_publish_key_req_roundtrip() {
     let entry = PublishEntry {

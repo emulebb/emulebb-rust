@@ -43,11 +43,6 @@ fn old_profile(profile: &Path, version: i64) -> Connection {
     database
         .pragma_update(None, "wal_autocheckpoint", 0)
         .unwrap();
-    if version == SCHEMA_VERSION - 2 {
-        database
-            .execute_batch("DROP INDEX download_jobs_live_storage_identity_idx")
-            .unwrap();
-    }
     database
         .execute_batch("DROP TABLE profile_compatibility")
         .unwrap();
@@ -69,6 +64,10 @@ fn backup_reads_wal_and_applying_a_skipped_version_preserves_settings_and_identi
     let profile = temp.path();
     let source = SCHEMA_VERSION - 2;
     let database = old_profile(profile, source);
+    // Only the synthetic migration in this test recreates this index.
+    database
+        .execute_batch("DROP INDEX download_jobs_live_storage_identity_idx")
+        .unwrap();
     let identity = |connection: &Connection| -> String {
         connection
             .query_row("SELECT uuid FROM profile", [], |row| row.get(0))
@@ -314,6 +313,112 @@ fn unsupported_and_failed_upgrade_leave_the_profile_in_its_source_format() {
 }
 
 #[test]
+fn schema_150_canonicalizes_keyword_ids_and_preserves_identity_settings_and_backup() {
+    let temp = tempfile::tempdir().unwrap();
+    let profile = temp.path();
+    let database = old_profile(profile, 150);
+    database.execute_batch(ENSURE_COMPATIBILITY_TABLE).unwrap();
+    database
+        .execute(
+            "INSERT INTO profile_compatibility (id, stable_schema) VALUES (1,150)",
+            [],
+        )
+        .unwrap();
+    let overrides =
+        r#"{"network":{"p2p":{"tcpPort":45678,"udpPort":45679},"nat":{"enabled":false}}}"#;
+    database
+        .execute(
+            "UPDATE app_settings SET overrides_json = ? WHERE id=1",
+            [overrides],
+        )
+        .unwrap();
+    let wire = [3_u8, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12];
+    let canonical = [0_u8, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
+    database.execute(
+        "INSERT INTO known_files(id,ed2k_hash,display_name,first_seen_at_s,last_seen_at_s,updated_at_s)
+         VALUES (23,?1,'matching file',0,0,0)", [canonical],
+    ).unwrap();
+    // Both sides of a key swap, a separate size, and a symmetric control.
+    for (id, size, hash, known) in [
+        (5_i64, 64_u64, wire, None),
+        (7, 64, canonical, Some(23_i64)),
+        (9, 65, wire, None),
+        (11, 64, [42; 16], None),
+    ] {
+        database
+            .execute(
+                "INSERT INTO kad_keyword_publishes (id, target_node_id, size_bytes, ed2k_hash,
+               known_file_id, raw_tags, publisher_observations, load, observed_at_s)
+             VALUES (?1, zeroblob(16), ?2, ?3, ?4, ?5, X'00', ?1, ?1)",
+                (id, size.to_le_bytes(), hash, known, [id as u8]),
+            )
+            .unwrap();
+    }
+    let identity = profile_identity(&database).unwrap();
+    drop(database);
+
+    let prepared = prepare_owned(
+        profile,
+        "stable",
+        migrations::MIN_SUPPORTED_SCHEMA,
+        migrations::STEPS,
+    )
+    .unwrap();
+    let backup = backup_directory(profile, prepared.pending.as_ref().unwrap().id);
+    prepared.finish(profile).unwrap();
+    for (directory, expected) in [(backup.as_path(), 150), (profile, SCHEMA_VERSION)] {
+        let db = existing_database(directory).unwrap().unwrap();
+        assert_eq!(schema_version(&db).unwrap(), expected);
+        assert_eq!(profile_identity(&db).unwrap(), identity);
+        assert_eq!(
+            db.query_row(
+                "SELECT overrides_json FROM app_settings WHERE id=1",
+                [],
+                |row| row.get::<_, String>(0)
+            )
+            .unwrap(),
+            overrides
+        );
+        assert_eq!(
+            read_compatibility(&db).unwrap().unwrap().stable_schema,
+            expected
+        );
+        let upgraded = expected != 150;
+        for (id, original, corrected) in [
+            (5, wire, canonical),
+            (7, canonical, wire),
+            (9, wire, canonical),
+            (11, [42; 16], [42; 16]),
+        ] {
+            let hash = if upgraded { corrected } else { original };
+            let (actual, known, tags, votes, load, observed) = db.query_row(
+                "SELECT ed2k_hash,known_file_id,raw_tags,publisher_observations,load,observed_at_s
+                 FROM kad_keyword_publishes WHERE id = ?1", [id], |row|
+                Ok((row.get::<_, [u8;16]>(0)?, row.get::<_, Option<i64>>(1)?, row.get::<_, Vec<u8>>(2)?,
+                    row.get::<_, Vec<u8>>(3)?, row.get::<_, i64>(4)?, row.get::<_, i64>(5)?)),
+            ).unwrap();
+            assert_eq!(actual, hash);
+            assert_eq!(known, (hash == canonical).then_some(23));
+            assert_eq!(tags, [id as u8]);
+            assert_eq!(votes, [0]);
+            assert_eq!((load, observed), (id, id));
+        }
+    }
+
+    let loaded = crate::DaemonProfile::load_for_import(profile.to_owned()).unwrap();
+    let network = loaded
+        .open_metadata_store()
+        .unwrap()
+        .load_app_settings()
+        .unwrap()
+        .saved
+        .values()
+        .network;
+    assert_eq!((network.p2p.tcp_port, network.p2p.udp_port), (45678, 45679));
+    assert!(!network.nat.enabled);
+}
+
+#[test]
 fn schema_149_upgrade_preserves_current_settings_and_leaves_a_restorable_backup() {
     let temp = tempfile::tempdir().unwrap();
     let profile = temp.path().join("current");
@@ -387,7 +492,6 @@ fn retained_schema_147_and_148_profiles_preserve_bootstrap_overrides_and_outcome
         let temp = tempfile::tempdir().unwrap();
         let profile = temp.path();
         let database = old_profile(profile, version);
-        // The synthetic fixture removes one index for its own injected step.
         database
             .execute_batch(
                 "DROP INDEX IF EXISTS download_jobs_live_storage_identity_idx;

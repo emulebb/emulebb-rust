@@ -340,6 +340,10 @@ pub struct LegacySearchRes {
 #[brw(little)]
 #[derive(Debug, Clone, PartialEq)]
 pub struct PublishEntry {
+    // WHY: eMule and aMule write each keyword file ID as CUInt128.
+    // The index and transfer owner require canonical eD2K bytes.
+    #[br(map = Ed2kHash::from_kad_uint128_wire_bytes)]
+    #[bw(map = |hash: &Ed2kHash| hash.to_kad_uint128_wire_bytes())]
     pub hash: Ed2kHash,
     #[br(temp)]
     #[bw(try_calc = wire_count_u8("PublishEntry.tags", tags.len()))]
