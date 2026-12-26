@@ -24,6 +24,7 @@ use crate::{
     reachability::ExternalReachability,
 };
 
+use super::super::callback_crypt::{Attempt, AuthorizedDial};
 use super::super::{Ed2kHelloIdentity, Ed2kSecureIdent, Ed2kTransport};
 use super::session::{Ed2kConnectionContext, Ed2kSessionSource, handle_connection};
 
@@ -82,7 +83,12 @@ impl fmt::Display for Ed2kCallbackDispatchError {
 
 impl std::error::Error for Ed2kCallbackDispatchError {}
 
-type PendingCallback = (Ed2kCallbackSessionRequest, Ed2kPeerEndpointGuard);
+#[derive(Debug)]
+struct PendingCallback {
+    request: Ed2kCallbackSessionRequest,
+    _queued: Ed2kPeerEndpointGuard,
+    attempt: Option<Attempt>,
+}
 
 /// Cloneable producer for the listener-owned callback-session supervisor.
 #[derive(Debug, Clone)]
@@ -103,9 +109,35 @@ impl Ed2kCallbackSessionHandle {
         &self,
         request: Ed2kCallbackSessionRequest,
     ) -> Result<(), Ed2kCallbackDispatchError> {
+        self.enqueue(request, None)
+    }
+
+    pub(in crate::ed2k_tcp) fn try_start_kad(
+        &self,
+        dial: AuthorizedDial,
+    ) -> Result<(), Ed2kCallbackDispatchError> {
+        let request = Ed2kCallbackSessionRequest {
+            peer_addr: SocketAddr::V4(dial.key.endpoint),
+            expected_user_hash: dial.identity.map(|id| id.hash),
+            peer_connect_options: dial.identity.map(|id| id.options),
+            timeout: super::super::ED2K_CONNECTION_IDLE_TIMEOUT,
+            origin: Ed2kCallbackSessionOrigin::Kad,
+        };
+        self.enqueue(request, Some(dial.attempt))
+    }
+
+    fn enqueue(
+        &self,
+        request: Ed2kCallbackSessionRequest,
+        attempt: Option<Attempt>,
+    ) -> Result<(), Ed2kCallbackDispatchError> {
         let queued = self.registry.known_client(request.peer_addr);
         self.sender
-            .try_send((request, queued))
+            .try_send(PendingCallback {
+                request,
+                _queued: queued,
+                attempt,
+            })
             .map_err(|error| match error {
                 mpsc::error::TrySendError::Full(_) => Ed2kCallbackDispatchError::Full,
                 mpsc::error::TrySendError::Closed(_) => Ed2kCallbackDispatchError::Unavailable,
@@ -124,7 +156,7 @@ impl Ed2kCallbackSessionInbox {
     pub(in crate::ed2k_tcp) fn try_recv_for_test(
         &mut self,
     ) -> Result<Ed2kCallbackSessionRequest, mpsc::error::TryRecvError> {
-        self.receiver.try_recv().map(|(request, _)| request)
+        self.receiver.try_recv().map(|pending| pending.request)
     }
 }
 
@@ -186,12 +218,8 @@ pub(in crate::ed2k_tcp) async fn run_callback_session_supervisor(
                 if inbox_open && sessions.len() < CALLBACK_SESSION_CAPACITY =>
             {
                 match command {
-                    Some((request, queued)) => {
-                        let session_runtime = runtime.clone();
-                        sessions.spawn(async move {
-                            let _pending = queued;
-                            serve_callback_session(session_runtime, request).await
-                        });
+                    Some(command) => {
+                        sessions.spawn(serve_pending(runtime.clone(), command));
                     }
                     None => inbox_open = false,
                 }
@@ -217,10 +245,40 @@ fn record_callback_result(joined: Result<anyhow::Result<()>, tokio::task::JoinEr
     }
 }
 
+async fn serve_pending(
+    runtime: Ed2kCallbackSessionRuntime,
+    command: PendingCallback,
+) -> anyhow::Result<()> {
+    let PendingCallback {
+        request,
+        _queued,
+        attempt,
+    } = command;
+    let Some(attempt) = attempt else {
+        return serve_callback_session(runtime, request, None).await;
+    };
+    tokio::select! {
+        biased;
+        () = attempt.retired() => Ok(()),
+        result = serve_callback_session(runtime, request, Some(attempt.clone())) => result,
+    }
+}
+
 async fn serve_callback_session(
     runtime: Ed2kCallbackSessionRuntime,
     request: Ed2kCallbackSessionRequest,
+    attempt: Option<Attempt>,
 ) -> anyhow::Result<()> {
+    // A queued request can outlive the file, a Kad restart or the
+    // authorization that permitted a pending handshake.
+    if let Some(attempt) = &attempt
+        && (!attempt.pending()
+            || !runtime.transfer_runtime.owns_file(&attempt.file).await
+            || !attempt.pending()
+            || !runtime.dht.is_running())
+    {
+        return Ok(());
+    }
     if let Err(rejection) =
         callback_request_admission(&runtime.ip_filter, &runtime.transfer_runtime, &request)
     {
@@ -259,6 +317,7 @@ async fn serve_callback_session(
         Ed2kSessionSource::CallbackUpload {
             transport: Box::new(transport),
             expected_user_hash: request.expected_user_hash,
+            attempt,
         },
         request.peer_addr,
         Ed2kConnectionContext {
@@ -463,6 +522,120 @@ mod tests {
         drop(inbox);
         assert!(runtime.try_reserve_inbound_buddy(first).is_some());
     }
+    #[tokio::test]
+    async fn kad_callback_fences_queued_and_inflight_dials_but_releases_verified_hello() {
+        use crate::ed2k_tcp::{
+            Ed2kTransportMode, OP_EDONKEYPROT, OP_EMULEPROT, OP_HELLO, OP_PUBLICIP_ANSWER,
+            OP_PUBLICIP_REQ,
+            callback_crypt::{Credentials, RequestKey},
+            encode_hello_answer,
+        };
+        use emulebb_kad_proto::Ed2kHash;
+
+        async fn request_echo(transport: &mut Ed2kTransport) {
+            transport
+                .write_all(&[OP_EMULEPROT, 1, 0, 0, 0, OP_PUBLICIP_REQ])
+                .await
+                .unwrap();
+            tokio::time::timeout(Duration::from_secs(3), async {
+                while let Some(packet) = transport.read_packet().await.unwrap() {
+                    if (packet.protocol, packet.opcode) == (OP_EMULEPROT, OP_PUBLICIP_ANSWER) {
+                        return;
+                    }
+                }
+                panic!("established client connection closed early")
+            })
+            .await
+            .unwrap();
+        }
+
+        let peer = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let target = peer.local_addr().unwrap();
+        let (_root, mut runtime) = session_runtime(IpFilter::default()).await;
+        runtime.egress_route = crate::networking::EgressRoute::DirectSystemRoute;
+        runtime.hello_identity.connect_options = 3;
+        let hash = [0x75; 16];
+        let file = Ed2kHash::from_bytes(*b"ABCDEFGHIJKLMNOP");
+        let key = RequestKey::new(Ipv4Addr::LOCALHOST, target.port(), file).unwrap();
+        let (handle, mut inbox) = ed2k_callback_session_channel();
+        let dht = runtime.dht.clone();
+        let enqueue = || {
+            handle
+                .try_start_kad(AuthorizedDial {
+                    key,
+                    identity: Some(Credentials { hash, options: 7 }),
+                    attempt: Attempt::new(key.file, dht.running_lease().unwrap()),
+                })
+                .unwrap();
+        };
+        let pause = || {
+            dht.set_running(false);
+            dht.set_running(true);
+        };
+
+        // A file withdrawn after enqueue no longer authorizes a dial.
+        enqueue();
+        serve_pending(runtime.clone(), inbox.receiver.try_recv().unwrap())
+            .await
+            .unwrap();
+        let transfer = &runtime.transfer_runtime;
+        let job = crate::ed2k_transfer::test_support::admit_download_job(
+            transfer,
+            file,
+            "offered".into(),
+            1,
+        );
+        drop(transfer.ensure_job(&job).await.unwrap());
+        enqueue();
+        pause();
+        serve_pending(runtime.clone(), inbox.receiver.try_recv().unwrap())
+            .await
+            .unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), peer.accept())
+                .await
+                .is_err()
+        );
+
+        for established in [false, true] {
+            enqueue();
+            let task = tokio::spawn(serve_pending(
+                runtime.clone(),
+                inbox.receiver.try_recv().unwrap(),
+            ));
+            let mut transport = tokio::time::timeout(Duration::from_secs(3), async {
+                let (stream, _) = peer.accept().await.unwrap();
+                let mut client = Ed2kTransport::accept(stream, Some(hash)).await.unwrap();
+                assert_eq!(client.mode, Ed2kTransportMode::Obfuscated);
+                let hello = client.read_packet().await.unwrap().unwrap();
+                assert_eq!((hello.protocol, hello.opcode), (OP_EDONKEYPROT, OP_HELLO));
+                client
+            })
+            .await
+            .unwrap();
+            if established {
+                transport
+                    .write_all(&encode_hello_answer(&Ed2kHelloIdentity {
+                        user_hash: hash,
+                        tcp_port: target.port(),
+                        ..runtime.hello_identity.clone()
+                    }))
+                    .await
+                    .unwrap();
+                request_echo(&mut transport).await;
+            }
+            pause();
+            if established {
+                request_echo(&mut transport).await;
+                runtime.cancel.cancel();
+            }
+            tokio::time::timeout(Duration::from_secs(3), task)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+        }
+    }
 
     #[tokio::test]
     async fn revoked_supervisor_closes_connected_callback_and_denies_queued_work() {
@@ -528,7 +701,7 @@ mod tests {
             let mut request = request();
             request.peer_addr = peer_addr;
             request.origin = origin;
-            serve_callback_session(runtime.clone(), request)
+            serve_callback_session(runtime.clone(), request, None)
                 .await
                 .unwrap();
         }
@@ -552,7 +725,9 @@ mod tests {
         request.peer_addr = peer_addr;
         request.expected_user_hash = Some(banned_hash);
 
-        serve_callback_session(runtime, request).await.unwrap();
+        serve_callback_session(runtime, request, None)
+            .await
+            .unwrap();
 
         assert!(
             tokio::time::timeout(Duration::from_millis(100), peer.accept())

@@ -109,6 +109,16 @@ impl Ed2kTransferRuntime {
         upload_queue_policy_from_config(self.upload_queue.lock().await.config())
     }
 
+    pub(crate) async fn known_callback_identity(
+        &self,
+        endpoint: std::net::SocketAddr,
+    ) -> Option<([u8; 16], u8)> {
+        self.upload_queue
+            .lock()
+            .await
+            .callback_identity(endpoint, Instant::now())
+    }
+
     /// Return the current rate-aware upload slot capacity state.
     pub async fn upload_queue_capacity_snapshot(&self) -> Ed2kUploadQueueCapacitySnapshot {
         self.upload_queue

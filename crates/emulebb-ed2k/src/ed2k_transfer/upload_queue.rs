@@ -1764,6 +1764,31 @@ impl Ed2kUploadQueueState {
         true
     }
 
+    /// Only an unambiguous live HELLO at this exact TCP endpoint can
+    /// supply the identity omitted by a legacy callback. Never use an
+    /// IP-only match or a LowID number. Admission still checks bans.
+    pub(super) fn callback_identity(
+        &self,
+        endpoint: SocketAddr,
+        now: Instant,
+    ) -> Option<([u8; 16], u8)> {
+        let mut peers = self.sessions.iter().filter_map(|(key, session)| {
+            let peer = &key.peer;
+            (peer.ip == endpoint.ip()
+                && peer.tcp_port == endpoint.port()
+                && session.has_current_requester(now, self.config.waiting_timeout))
+            .then_some(peer)
+        });
+        let peer = peers.next()?;
+        let hash = peer
+            .user_hash
+            .filter(emulebb_metadata::has_usable_peer_user_hash)?;
+        let options = peer.connect_options;
+        peers
+            .all(|other| other.user_hash == Some(hash) && other.connect_options == options)
+            .then_some((hash, options))
+    }
+
     /// Locate a waiting client with stock `GetWaitingClientByIP_UDP(..., true)`
     /// semantics: prefer an exact `(IP, UDP port)` match, otherwise accept the
     /// sole waiter on that IP, and report ambiguity when multiple candidates

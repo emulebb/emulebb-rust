@@ -497,6 +497,38 @@ fn kad_callback_decodes_stock_buddy_forward_shape() {
     assert_eq!(callback.peer_ip, Ipv4Addr::new(203, 0, 113, 77));
     assert_eq!(callback.peer_tcp_port, 4662);
     assert_eq!(callback.trailing_len, 1);
+    assert!(callback.credentials.is_none());
+    payload.truncate(38);
+    payload.push(7);
+    payload.extend_from_slice(b"0123456789ABCDEF");
+    assert!(
+        decode_kad_callback_payload(&payload[..54])
+            .unwrap()
+            .credentials
+            .is_none()
+    );
+    payload.extend_from_slice(&[0xd7, 1, 0x70]);
+    let fields = decode_kad_callback_payload(&payload)
+        .unwrap()
+        .credentials
+        .unwrap();
+    assert_eq!(fields.options, 7);
+    assert_eq!(&fields.hash, b"0123456789ABCDEF");
+    payload[39..55].fill(0);
+    assert!(
+        decode_kad_callback_payload(&payload)
+            .unwrap()
+            .credentials
+            .is_some(),
+        "an unusable mandatory identity cannot authorize plaintext"
+    );
+    payload[38] = 3;
+    assert!(
+        decode_kad_callback_payload(&payload)
+            .unwrap()
+            .credentials
+            .is_none()
+    );
     assert!(decode_kad_callback_payload(&payload[..37]).is_err());
 }
 

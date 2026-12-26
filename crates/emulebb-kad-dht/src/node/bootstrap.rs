@@ -141,6 +141,17 @@ impl DhtNode {
         }
     }
 
+    /// Lease for work admitted in the current Kad generation, such as
+    /// a callback awaiting the requester's HELLO. A stop or loss of the
+    /// last bootstrapped route revokes it, including a fast stop/start.
+    /// Cancelling the child cannot stop the DHT.
+    #[must_use]
+    pub fn running_lease(&self) -> Option<CancellationToken> {
+        self.bootstrap_generation()
+            .ok()
+            .map(|current| current.child_token())
+    }
+
     fn bootstrap_generation(&self) -> Result<CancellationToken, DhtError> {
         let sweep = self.bootstrap_sweep();
         self.check_bootstrap_generation(&sweep.generation)?;

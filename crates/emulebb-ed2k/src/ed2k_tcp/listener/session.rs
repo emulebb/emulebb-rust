@@ -100,6 +100,7 @@ pub(in crate::ed2k_tcp) enum Ed2kSessionSource {
         /// not an authenticated session identity; HELLOANSWER remains the
         /// authoritative live identity.
         expected_user_hash: Option<[u8; 16]>,
+        attempt: Option<super::super::callback_crypt::Attempt>,
     },
     PromotedUpload {
         // Boxed: the established transport dwarfs the plain inbound socket
@@ -204,6 +205,7 @@ pub(in crate::ed2k_tcp) async fn handle_connection(
         server_state: Arc::clone(server_state),
     };
     let mut outbound_expected_user_hash = None;
+    let mut pending_callback = None;
     let (transport, mut pending_promoted_grant, mut session_phase, connection_origin) = match source
     {
         Ed2kSessionSource::Inbound(stream, accepted_at) => {
@@ -254,6 +256,7 @@ pub(in crate::ed2k_tcp) async fn handle_connection(
         Ed2kSessionSource::CallbackUpload {
             transport,
             expected_user_hash,
+            attempt,
         } => {
             dump_ed2k_tcp_listener_meta(
                 peer_addr,
@@ -262,6 +265,7 @@ pub(in crate::ed2k_tcp) async fn handle_connection(
                 || "adopting outbound callback transport".to_string(),
             );
             outbound_expected_user_hash = expected_user_hash;
+            pending_callback = attempt;
             (
                 *transport,
                 None,
@@ -560,6 +564,9 @@ pub(in crate::ed2k_tcp) async fn handle_connection(
                     hello_profile.identity.user_hash,
                     peer_addr,
                 ) {
+                    break Ok(());
+                }
+                if pending_callback.take().is_some_and(|attempt| !attempt.establish()) {
                     break Ok(());
                 }
                 if !apply_peer_hello_profile(
@@ -899,6 +906,9 @@ pub(in crate::ed2k_tcp) async fn handle_connection(
                     hello_profile.identity.user_hash,
                     peer_addr,
                 ) {
+                    break Ok(());
+                }
+                if pending_callback.take().is_some_and(|attempt| !attempt.establish()) {
                     break Ok(());
                 }
                 if !apply_peer_hello_profile(

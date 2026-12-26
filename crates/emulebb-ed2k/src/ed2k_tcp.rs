@@ -42,6 +42,7 @@ mod aich_salvage;
 pub(crate) mod browse;
 mod buddy_link;
 mod buddy_liveness;
+mod callback_crypt;
 pub(crate) mod client_software;
 mod codec;
 mod diag_event;

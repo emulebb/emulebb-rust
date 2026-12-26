@@ -778,6 +778,24 @@ async fn check_low_id_upload_callback(local_required: u8, peer_required: u8, via
         .transfer_runtime
         .release_upload_session(&waiting)
         .await;
+    let endpoint = SocketAddr::new(callback_peer.ip, callback_peer.tcp_port);
+    assert_eq!(
+        runtime
+            .transfer_runtime
+            .known_callback_identity(endpoint)
+            .await,
+        Some((callback_hello.user_hash, callback_peer.connect_options))
+    );
+    assert_eq!(
+        runtime
+            .transfer_runtime
+            .known_callback_identity(SocketAddr::new(
+                callback_peer.ip,
+                callback_peer.tcp_port + 1
+            ))
+            .await,
+        None
+    );
     reachability_lease.retire();
     runtime
         .transfer_runtime
