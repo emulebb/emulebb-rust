@@ -147,6 +147,7 @@ pub async fn run_ed2k_listener(options: Ed2kListenerOptions) {
     children.spawn(
         super::upload_promote::UploadPromoteDriver {
             dht: dht.clone(),
+            ip_filter: ip_filter.clone(),
             server_state: Arc::clone(&server_state),
             server_search,
             kad_firewall: Arc::clone(&kad_firewall),

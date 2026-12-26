@@ -55,6 +55,14 @@ impl Ed2kPeerConnectionRegistry {
             .unwrap_or_default()
     }
 
+    pub(super) fn endpoint_in_use(&self, endpoint: SocketAddr) -> bool {
+        self.inner
+            .lock()
+            .by_endpoint
+            .get(&endpoint)
+            .is_some_and(|slot| slot.peers != 0 || slot.helper.is_some() || slot.buddy)
+    }
+
     fn hold(&self, endpoint: SocketAddr, role: EndpointRole) -> Ed2kPeerEndpointGuard {
         Ed2kPeerEndpointGuard {
             registry: self.clone(),

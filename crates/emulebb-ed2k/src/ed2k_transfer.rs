@@ -46,6 +46,10 @@ mod block_lease;
 pub use block_lease::Ed2kRarePartOpportunity;
 pub(crate) use block_lease::{DownloadPiecePreference, ED2K_RARE_PART_EVIDENCE_MAX_AGE};
 mod callback;
+mod kad_callback;
+pub use kad_callback::{KadCallbackDispatch, KadCallbackSender, build_kad_callback_req};
+mod buddy_source;
+pub(crate) use buddy_source::UploadBuddySource;
 mod catalog;
 mod category_cache;
 pub use category_cache::{
@@ -402,6 +406,8 @@ pub struct Ed2kTransferRuntime {
     shared_catalog_hydration_pending: AtomicBool,
     servable_shared_hash_cache: Arc<StdMutex<ServableSharedHashCache>>,
     callback_tickets: Arc<StdMutex<callback::CallbackTicketStore>>,
+    kad_callbacks: KadCallbackSender,
+    buddy_sources: parking_lot::Mutex<buddy_source::BuddySources>,
     callback_preparations: Arc<callback_preparation::CallbackPreparations>,
     /// Exact job I/O locks. Generations of one job drain before physical reuse;
     /// a removed job's slow cleanup never locks a newer same-content job.
@@ -1021,6 +1027,8 @@ impl Ed2kTransferRuntime {
             shared_catalog_hydration_pending: AtomicBool::new(hydration_pending),
             servable_shared_hash_cache: Arc::new(StdMutex::new(ServableSharedHashCache::default())),
             callback_tickets: Arc::new(StdMutex::new(callback::CallbackTicketStore::default())),
+            kad_callbacks: KadCallbackSender::default(),
+            buddy_sources: parking_lot::Mutex::default(),
             callback_preparations: Arc::new(callback_preparation::CallbackPreparations::default()),
             manifest_locks: Arc::new(StdMutex::new(HashMap::new())),
             content_locks: Arc::new(StdMutex::new(HashMap::new())),

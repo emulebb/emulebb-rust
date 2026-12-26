@@ -555,18 +555,23 @@ mod packet_pressure;
 
 #[tokio::test]
 async fn optional_low_id_callback_survives_address_loss_and_claims_at_hello() {
-    check_low_id_callback_after_address_loss(0, 0).await;
+    check_low_id_upload_callback(0, 0, false).await;
 }
 
 #[tokio::test]
 async fn required_low_id_callback_uses_shared_server_after_address_loss() {
     use crate::ed2k_tcp::EMULE_CRYPT_REQUIRES;
 
-    check_low_id_callback_after_address_loss(EMULE_CRYPT_REQUIRES, 0).await;
-    check_low_id_callback_after_address_loss(0, EMULE_CRYPT_REQUIRES).await;
+    check_low_id_upload_callback(EMULE_CRYPT_REQUIRES, 0, false).await;
+    check_low_id_upload_callback(0, EMULE_CRYPT_REQUIRES, false).await;
 }
 
-async fn check_low_id_callback_after_address_loss(local_required: u8, peer_required: u8) {
+#[tokio::test]
+async fn kad_buddy_callback_requests_the_source_file_and_grants_the_original_upload() {
+    check_low_id_upload_callback(0, 0, true).await;
+}
+
+async fn check_low_id_upload_callback(local_required: u8, peer_required: u8, via_buddy: bool) {
     use crate::{
         ed2k_client_udp::{InboundReaskMessage, parse_inbound_reask_datagram},
         ed2k_server::{Ed2kServerState, new_ed2k_server_search_channel},
@@ -597,6 +602,7 @@ async fn check_low_id_callback_after_address_loss(local_required: u8, peer_requi
         user_hash: Some([0x84; 16]),
         client_id: Some(0x0A00_0084),
         server_endpoint: None,
+        buddy_endpoint: None,
         friend_slot: false,
         ident_verified: false,
         ident_bad_guy: false,
@@ -615,7 +621,7 @@ async fn check_low_id_callback_after_address_loss(local_required: u8, peer_requi
         .unwrap();
     let callback_hello = with_obfuscation(Ed2kHelloIdentity {
         advertisement: Default::default(),
-        direct_udp_callback: true,
+        direct_udp_callback: !via_buddy,
         ..listener_test_identity(
             0x85,
             0x0000_0085,
@@ -634,7 +640,8 @@ async fn check_low_id_callback_after_address_loss(local_required: u8, peer_requi
         connect_options: callback_hello.connect_options | peer_required,
         user_hash: Some(callback_hello.user_hash),
         client_id: Some(callback_hello.client_id),
-        server_endpoint: Some(shared_server),
+        server_endpoint: (!via_buddy).then_some(shared_server),
+        buddy_endpoint: via_buddy.then(|| callback_udp.local_addr().unwrap()),
         friend_slot: false,
         ident_verified: false,
         ident_bad_guy: false,
@@ -643,10 +650,80 @@ async fn check_low_id_callback_after_address_loss(local_required: u8, peer_requi
         emule_version: 0x99,
         is_emule_client: true,
         kad_port: 0,
-        supports_direct_udp_callback: true,
+        supports_direct_udp_callback: !via_buddy,
         firewall_context: Default::default(),
         client_software: None,
         stock_software: Default::default(),
+    };
+
+    let source_file = Ed2kHash::from_bytes([0xa4; 16]);
+    let kad_receiver = if via_buddy {
+        let receiver = runtime.bootstrap_promotion_kad(&callback_udp).await;
+        let job = crate::ed2k_transfer::test_support::admit_download_job(
+            &runtime.transfer_runtime,
+            source_file,
+            "from-waiter.bin".into(),
+            4096,
+        );
+        drop(runtime.transfer_runtime.ensure_job(&job).await.unwrap());
+        let source = crate::ed2k_server::Ed2kFoundSource {
+            file_hash: source_file,
+            ip: test_bind_ip(),
+            tcp_port: callback_hello.tcp_port,
+            client_id: u32::from(test_bind_ip()),
+            low_id: true,
+            obfuscated: false,
+            obfuscation_options: None,
+            user_hash: callback_peer.user_hash,
+            source_server: None,
+            buddy_id: Some([0x35; 16]),
+            buddy_endpoint: Some((test_bind_ip(), callback_hello.udp_port)),
+            source_udp_port: None,
+        };
+        let runtime = &runtime.transfer_runtime;
+        let filter = crate::ipfilter::IpFilter::default();
+        assert!(
+            runtime
+                .upload_buddy_source(&callback_peer, &filter)
+                .is_none()
+        );
+        runtime
+            .remember_discovered_source(
+                job.token,
+                &source,
+                Some(emulebb_metadata::DownloadDiscoverySource::Kad),
+            )
+            .await
+            .unwrap();
+        assert!(
+            runtime
+                .upload_buddy_source(&callback_peer, &filter)
+                .is_some()
+        );
+        let busy = runtime.track_peer_endpoint((test_bind_ip(), callback_peer.tcp_port).into());
+        assert!(
+            runtime
+                .upload_buddy_source(&callback_peer, &filter)
+                .is_none()
+        );
+        drop(busy);
+        runtime.retire_callback_tickets();
+        assert!(
+            runtime
+                .upload_buddy_source(&callback_peer, &filter)
+                .is_none()
+        );
+        runtime
+            .remember_discovered_source(
+                job.token,
+                &source,
+                Some(emulebb_metadata::DownloadDiscoverySource::Kad),
+            )
+            .await
+            .unwrap();
+        Some(receiver)
+    } else {
+        None
     };
 
     let reachability = ReachabilityRuntimeAuthority::new();
@@ -666,6 +743,13 @@ async fn check_low_id_callback_after_address_loss(local_required: u8, peer_requi
         connected: true,
         session_generation: 7,
         ..Ed2kServerState::default()
+    };
+    // Another ordinary peer will request the free slot while the relay is silent.
+    let next_waiter = Ed2kUploadPeerIdentity {
+        ip: IpAddr::V4(Ipv4Addr::new(192, 0, 2, 3)),
+        user_hash: Some([0x66; 16]),
+        client_id: Some(0x0a00_0066),
+        ..active_peer.clone()
     };
     let (active, active_status) = runtime
         .transfer_runtime
@@ -721,19 +805,96 @@ async fn check_low_id_callback_after_address_loss(local_required: u8, peer_requi
         ));
         return;
     }
-    assert!(workers.is_empty());
-    let (len, _) = tokio::time::timeout(
-        Duration::from_secs(5),
-        callback_udp.recv_from(&mut datagram),
-    )
-    .await
-    .expect("the optional callback must be sent after address loss")
-    .unwrap();
-    assert_eq!(datagram[0], OP_EMULEPROT);
-    assert!(matches!(
-        parse_inbound_reask_datagram(&datagram[..len], [0; 4], &callback_hello.user_hash, 4),
-        Some(InboundReaskMessage::DirectCallbackReq(request)) if request.tcp_port == 41002
-    ));
+    if let Some(receiver) = kad_receiver {
+        assert_eq!(workers.len(), 1);
+        workers.join_next().await.unwrap().unwrap();
+        let (len, from) = tokio::time::timeout(
+            Duration::from_secs(5),
+            callback_udp.recv_from(&mut datagram),
+        )
+        .await
+        .expect("a queued LowID source must receive a Kad callback")
+        .unwrap();
+        assert_eq!(from, driver.dht.bind_addr().unwrap());
+        assert_eq!(&datagram[..2], &[0xe4, 0x52]);
+        assert_eq!(len, 36);
+        receiver.abort();
+        let KadPacket::CallbackReq(request) = KadPacket::decode(&datagram[..len]).unwrap() else {
+            panic!("expected a callback through the Buddy")
+        };
+        assert_eq!(request.buddy_id, NodeId::from_bytes([0x35; 16]));
+        assert_eq!(request.file_hash, source_file);
+        assert_ne!(request.file_hash, file.file_hash);
+        assert_eq!(request.tcp_port, 41002);
+        // The initial callback is on the wire. Introduce the other peer
+        // only now, so its score cannot affect the original selection.
+        let (ready, status) = runtime
+            .transfer_runtime
+            .begin_upload_session(next_waiter, &file.file_hash)
+            .await;
+        assert_eq!(
+            status,
+            crate::ed2k_transfer::Ed2kUploadSessionStatus::Granted
+        );
+        assert_eq!(
+            runtime
+                .transfer_runtime
+                .poll_upload_session(&ready, false)
+                .await,
+            crate::ed2k_transfer::Ed2kUploadSessionStatus::Granted
+        );
+        assert!(
+            runtime
+                .transfer_runtime
+                .upload_queue_snapshot()
+                .await
+                .iter()
+                .any(|entry| entry.user_hash == callback_peer.user_hash
+                    && entry.phase == Ed2kUploadSessionPhaseSnapshot::Waiting
+                    && !entry.connected)
+        );
+        // Wrong HELLO evidence must leave the original permit available.
+        for (i, mut foreign) in [callback_peer.clone(), callback_peer.clone()]
+            .into_iter()
+            .enumerate()
+        {
+            if i == 0 {
+                foreign.tcp_port += 1;
+            } else {
+                foreign.user_hash = Some([0x73; 16]);
+            }
+            assert!(matches!(
+                runtime
+                    .transfer_runtime
+                    .claim_upload_callback_promotion(foreign)
+                    .await,
+                crate::ed2k_transfer::Ed2kUploadCallbackClaim::NotMatched
+            ));
+        }
+        driver.promote_pending_once(&mut workers).await;
+        assert!(workers.is_empty());
+        assert_eq!(
+            callback_udp
+                .try_recv_from(&mut datagram)
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+    } else {
+        assert!(workers.is_empty());
+        let (len, _) = tokio::time::timeout(
+            Duration::from_secs(5),
+            callback_udp.recv_from(&mut datagram),
+        )
+        .await
+        .expect("the optional callback must be sent after address loss")
+        .unwrap();
+        assert_eq!(datagram[0], OP_EMULEPROT);
+        assert!(matches!(
+            parse_inbound_reask_datagram(&datagram[..len], [0; 4], &callback_hello.user_hash, 4),
+            Some(InboundReaskMessage::DirectCallbackReq(request)) if request.tcp_port == 41002
+        ));
+    }
 
     let server = runtime.spawn_listener_loop();
     let mut callback_stream = TcpStream::connect(runtime.peer_addr).await.unwrap();

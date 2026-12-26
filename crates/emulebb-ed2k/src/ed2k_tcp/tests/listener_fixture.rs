@@ -118,6 +118,69 @@ impl ListenerTestRuntime {
         }
     }
 
+    /// Bootstrap the same shared UDP socket the promotion driver will use.
+    /// The local responder supplies one contact and no other route.
+    pub(super) async fn bootstrap_promotion_kad(
+        &mut self,
+        relay: &tokio::net::UdpSocket,
+    ) -> tokio::task::JoinHandle<()> {
+        use emulebb_kad_proto::packet::{BootstrapRes, Res};
+        self.dht = DhtNode::new(DhtConfig {
+            bind_addr: Some(test_bind_addr()),
+            node_id: self.dht.own_id(),
+            nodes_text: Some(relay.local_addr().unwrap().to_string()),
+            bootstrap_min_routing_contacts: 1,
+            obfuscation_enabled: false,
+            ..DhtConfig::default()
+        })
+        .await
+        .unwrap();
+        let receiver = self.dht.start();
+        let respond = async {
+            let mut buffer = [0; 1500];
+            let (size, client) = relay.recv_from(&mut buffer).await.unwrap();
+            assert_eq!(client, self.dht.bind_addr().unwrap());
+            assert!(matches!(
+                KadPacket::decode(&buffer[..size]).unwrap(),
+                KadPacket::BootstrapReq
+            ));
+            let sender_id = NodeId::from_bytes([0x62; 16]);
+            let reply = KadPacket::BootstrapRes(BootstrapRes {
+                sender_id,
+                sender_tcp_port: 4662,
+                sender_version: 9,
+                contacts: vec![],
+            });
+            relay
+                .send_to(&reply.encode().unwrap(), client)
+                .await
+                .unwrap();
+            let (size, from) = relay.recv_from(&mut buffer).await.unwrap();
+            assert_eq!(from, client);
+            let KadPacket::Req(req) = KadPacket::decode(&buffer[..size]).unwrap() else {
+                panic!("expected Kad bootstrap self lookup")
+            };
+            assert_eq!(req.recipient_id, sender_id);
+            assert_eq!(req.target, self.dht.own_id());
+            let reply = KadPacket::Res(Res {
+                target: req.target,
+                contacts: vec![],
+            });
+            relay
+                .send_to(&reply.encode().unwrap(), client)
+                .await
+                .unwrap();
+        };
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(self.dht.bootstrap(), respond)
+        })
+        .await
+        .unwrap();
+        result.unwrap();
+        assert!(self.dht.is_bootstrapped());
+        receiver
+    }
+
     pub(super) fn set_kad_running(&self, running: bool) {
         self.dht.set_running(running);
     }
@@ -175,6 +238,7 @@ impl ListenerTestRuntime {
         Arc::new(crate::ed2k_tcp::upload_promote::UploadPromoteDriver {
             egress_route: crate::networking::EgressRoute::StrictInterface,
             dht: self.dht.clone(),
+            ip_filter: crate::ipfilter::IpFilter::default(),
             server_state: Arc::clone(&self.server_state),
             server_search: self.server_search.clone(),
             kad_firewall: Arc::clone(&self.kad_firewall),

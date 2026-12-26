@@ -37,7 +37,7 @@ use crate::{
     ed2k_transfer::{
         Ed2kTransferRuntime, Ed2kUploadCallbackPermit, Ed2kUploadCallbackRoute,
         Ed2kUploadGrantedPromotion, Ed2kUploadPeerIdentity, Ed2kUploadPendingPromotion,
-        is_low_id_client_id,
+        KadCallbackDispatch, UploadBuddySource, build_kad_callback_req, is_low_id_client_id,
     },
     kad_firewall::KadFirewallState,
 };
@@ -45,7 +45,7 @@ use crate::{
 use super::listener::{Ed2kConnectionContext, Ed2kSessionSource, handle_connection};
 use super::{
     ED2K_CONNECTION_IDLE_TIMEOUT, ED2K_UPLOAD_QUEUE_POLL_INTERVAL, EMULE_CRYPT_REQUESTS,
-    EMULE_CRYPT_SUPPORTS, Ed2kHelloIdentity, Ed2kSecureIdent, Ed2kTransport,
+    EMULE_CRYPT_REQUIRES, EMULE_CRYPT_SUPPORTS, Ed2kHelloIdentity, Ed2kSecureIdent, Ed2kTransport,
 };
 
 /// Long-lived promote-connect driver, cloned from the eD2k listener runtime so
@@ -53,6 +53,7 @@ use super::{
 /// dispatch context.
 pub(in crate::ed2k_tcp) struct UploadPromoteDriver {
     pub(in crate::ed2k_tcp) dht: DhtNode,
+    pub(in crate::ed2k_tcp) ip_filter: crate::ipfilter::IpFilter,
     pub(in crate::ed2k_tcp) server_state: Arc<RwLock<Ed2kServerState>>,
     pub(in crate::ed2k_tcp) server_search: Ed2kServerSearchHandle,
     pub(in crate::ed2k_tcp) kad_firewall: Arc<Mutex<KadFirewallState>>,
@@ -177,7 +178,26 @@ impl UploadPromoteDriver {
             self.reachability.get().is_some(),
         )
         .is_some();
-        let action = plan_upload_callback(&permit.peer, routes, udp_allowed);
+        let mut action = plan_upload_callback(&permit.peer, routes, udp_allowed);
+        if action == UploadCallbackAction::Unavailable
+            && !routes.we_are_firewalled
+            && permit
+                .peer
+                .client_id
+                .is_some_and(|id| id != 0 && is_low_id_client_id(id))
+            && self.dht.is_running()
+            && self.dht.is_bootstrapped()
+            && let Some(source) = self
+                .transfer_runtime
+                .upload_buddy_source(&permit.peer, &self.ip_filter)
+            && (self.hello_identity.connect_options
+                | permit.peer.connect_options
+                | source.connect_options)
+                & EMULE_CRYPT_REQUIRES
+                == 0
+        {
+            action = UploadCallbackAction::KadBuddy(source);
+        }
         let armed_route = match action {
             UploadCallbackAction::DirectUdp { endpoint } => {
                 Ed2kUploadCallbackRoute::DirectUdp { endpoint }
@@ -190,6 +210,10 @@ impl UploadPromoteDriver {
                 endpoint,
                 session_generation,
                 client_id,
+            },
+            UploadCallbackAction::KadBuddy(source) => Ed2kUploadCallbackRoute::KadBuddy {
+                endpoint: source.peer,
+                user_hash: source.user_hash,
             },
             UploadCallbackAction::Unavailable => {
                 debug!(
@@ -233,6 +257,9 @@ impl UploadPromoteDriver {
                     self.cancel.clone(),
                 ));
             }
+            UploadCallbackAction::KadBuddy(source) => {
+                workers.spawn(Arc::clone(self).dispatch_buddy_callback(permit, source));
+            }
             UploadCallbackAction::Unavailable => unreachable!("handled before route arming"),
         }
     }
@@ -250,6 +277,69 @@ impl UploadPromoteDriver {
         UploadCallbackRouteSnapshot {
             we_are_firewalled: effective_tcp_firewalled(server_firewalled, kad_firewalled),
             shared_server,
+        }
+    }
+
+    /// A callback cannot claim an upload slot until the expected peer actually
+    /// reconnects. Revalidate the independent source file after arming as well
+    /// as the server/Kad TCP verdict and the bound UDP generation.
+    async fn dispatch_buddy_callback(
+        self: Arc<Self>,
+        permit: Ed2kUploadCallbackPermit,
+        source: UploadBuddySource,
+    ) {
+        let routes = self.callback_route_snapshot().await;
+        let cancel = permit.cancellation_token();
+        let can_return = !routes.we_are_firewalled
+            && (routes.shared_server.is_some()
+                || self.kad_firewall.lock().await.tcp_firewalled() == Some(false));
+        if self.cancel.is_cancelled()
+            || cancel.is_cancelled()
+            || !can_return
+            || !self.dht.is_running()
+            || !self.dht.is_bootstrapped()
+            || self
+                .transfer_runtime
+                .upload_buddy_source(&permit.peer, &self.ip_filter)
+                != Some(source)
+        {
+            self.transfer_runtime
+                .cancel_upload_callback_known_not_sent(&permit)
+                .await;
+            return;
+        }
+        // A matching download dispatch can satisfy both directions at HELLO.
+        // Never emit another request or manufacture a download reservation.
+        if self
+            .transfer_runtime
+            .has_callback_for_upload(source.peer, source.user_hash)
+        {
+            return;
+        }
+        let port = self
+            .reachability
+            .advertised_tcp_port(self.hello_identity.tcp_port);
+        let request = build_kad_callback_req(source.buddy_id, source.source_file, port);
+        let dispatch = tokio::select! {
+            biased;
+            () = self.cancel.cancelled() => return,
+            result = self.transfer_runtime.kad_callback_sender().send(
+                &self.dht, source.relay, request, permit.expires_at, &cancel,
+            ) => result,
+        };
+        match dispatch {
+            KadCallbackDispatch::KnownNotSent(reason) => {
+                debug!("Kad promotion callback not sent: {reason}");
+                self.transfer_runtime
+                    .cancel_upload_callback_known_not_sent(&permit)
+                    .await;
+            }
+            KadCallbackDispatch::Sent { .. } => {
+                debug!("sent Kad callback for a waiting LowID uploader")
+            }
+            KadCallbackDispatch::DeliveryUnknown(reason) => {
+                debug!("Kad promotion callback delivery uncertain: {reason}")
+            }
         }
     }
 
@@ -486,14 +576,15 @@ enum UploadCallbackAction {
         session_generation: u64,
         client_id: u32,
     },
+    /// Match a detached peer to one corroborated, active Kad download.
+    KadBuddy(UploadBuddySource),
     /// No callback route is currently usable. The queue retains the waiter and
     /// its missed-turn entitlement for a future maintenance pass/reask.
     Unavailable,
 }
 
-/// Prefer the master's direct-UDP callback lane, then fall back to the exact
-/// shared server session. LowID-to-LowID is impossible because neither route
-/// can return a TCP connection when our own current verdict is firewalled.
+/// Prefer a permitted direct request, then the exact shared server session.
+/// Only an unavailable result permits a separate verified Buddy lookup.
 fn plan_upload_callback(
     peer: &Ed2kUploadPeerIdentity,
     routes: UploadCallbackRouteSnapshot,
@@ -585,6 +676,7 @@ mod tests {
             // LowID client id (< 0x0100_0000): not directly dialable.
             client_id: Some(0x0000_1234),
             server_endpoint: None,
+            buddy_endpoint: None,
             friend_slot: false,
             ident_verified: false,
             ident_bad_guy: false,

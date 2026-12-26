@@ -174,6 +174,9 @@ pub(crate) struct Ed2kUploadPeerIdentity {
     /// connect back through our live server only while both clients share this
     /// exact endpoint. Excluded from identity eq/hash.
     pub server_endpoint: Option<SocketAddr>,
+    /// A HELLO may corroborate a Kad route but cannot supply the Buddy ID.
+    /// This mutable route evidence never participates in identity equality.
+    pub buddy_endpoint: Option<SocketAddr>,
     /// Whether local policy has granted this peer the stock friend-slot fast path.
     pub friend_slot: bool,
     /// Whether the peer's secure-ident signature was RSA-verified (eMule
@@ -380,6 +383,10 @@ impl Drop for Ed2kUploadWorkGuard {
 pub(crate) enum Ed2kUploadCallbackRoute {
     DirectUdp {
         endpoint: SocketAddr,
+    },
+    KadBuddy {
+        endpoint: SocketAddr,
+        user_hash: [u8; 16],
     },
     Server {
         endpoint: SocketAddr,
@@ -3686,6 +3693,16 @@ fn callback_route_is_valid_for_peer(
                 && !endpoint.ip().is_unspecified()
                 && endpoint.port() != 0
         }
+        Ed2kUploadCallbackRoute::KadBuddy {
+            endpoint,
+            user_hash,
+        } => {
+            emulebb_metadata::has_usable_peer_user_hash(&user_hash)
+                && peer.user_hash == Some(user_hash)
+                && endpoint == SocketAddr::new(peer.ip, peer.tcp_port)
+                && endpoint.port() != 0
+                && !endpoint.ip().is_unspecified()
+        }
         Ed2kUploadCallbackRoute::Server {
             endpoint,
             client_id,
@@ -3703,6 +3720,14 @@ fn callback_route_matches_hello(
     expected: &Ed2kUploadPeerIdentity,
     observed: &Ed2kUploadPeerIdentity,
 ) -> bool {
+    if let Ed2kUploadCallbackRoute::KadBuddy {
+        endpoint,
+        user_hash,
+    } = route
+    {
+        return observed.user_hash == Some(user_hash)
+            && SocketAddr::new(observed.ip, observed.tcp_port) == endpoint;
+    }
     if let Some(expected_hash) = expected.user_hash.filter(|hash| *hash != [0; 16]) {
         return observed.user_hash == Some(expected_hash);
     }
@@ -3710,6 +3735,7 @@ fn callback_route_matches_hello(
         Ed2kUploadCallbackRoute::DirectUdp { endpoint } => {
             observed.ip == endpoint.ip() && observed.tcp_port == expected.tcp_port
         }
+        Ed2kUploadCallbackRoute::KadBuddy { .. } => false,
         Ed2kUploadCallbackRoute::Server {
             endpoint,
             client_id,
@@ -3775,6 +3801,7 @@ pub(super) fn test_support_peer() -> Ed2kUploadPeerIdentity {
         user_hash: Some([1; 16]),
         client_id: Some(0x0102_0304),
         server_endpoint: None,
+        buddy_endpoint: None,
         friend_slot: false,
         ident_verified: false,
         ident_bad_guy: false,

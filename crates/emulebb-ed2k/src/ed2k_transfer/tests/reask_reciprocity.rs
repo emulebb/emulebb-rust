@@ -64,6 +64,7 @@ fn reasking_peer_with_identity(
         user_hash: Some(user_hash),
         client_id: Some(client_id),
         server_endpoint: None,
+        buddy_endpoint: None,
         friend_slot: false,
         ident_verified: false,
         ident_bad_guy: false,

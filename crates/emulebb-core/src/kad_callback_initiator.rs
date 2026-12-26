@@ -36,10 +36,10 @@ use emulebb_ed2k::{
     ed2k_server::Ed2kFoundSource,
     ed2k_transfer::{
         Ed2kCallbackDispatchGuard, Ed2kCallbackReservation, Ed2kCallbackTicketRequest,
+        KadCallbackDispatch, KadCallbackSender, build_kad_callback_req,
     },
 };
-use emulebb_kad_dht::{DhtNode, KadCallbackSearchDispatchOutcome, KadReplyTarget, RpcWorkClass};
-use emulebb_kad_proto::{CallbackReq, Ed2kHash, KadPacket, NodeId};
+use emulebb_kad_dht::{KadCallbackSearchDispatchOutcome, RpcWorkClass};
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
@@ -152,12 +152,6 @@ pub(crate) fn commit_kad_callback_request(
     true
 }
 
-enum KadCallbackDispatch {
-    Sent { request_count: usize },
-    KnownNotSent(String),
-    DeliveryUnknown(String),
-}
-
 struct KadCallbackDispatchContext {
     guard: Ed2kCallbackDispatchGuard,
     cooldown: KadCallbackCooldownPermit,
@@ -165,73 +159,6 @@ struct KadCallbackDispatchContext {
     buddy_peer: Option<SocketAddr>,
     transfer_hash: String,
     our_tcp_port: u16,
-}
-
-async fn send_direct_kad_callback(
-    dht: &DhtNode,
-    buddy_peer: SocketAddr,
-    request: CallbackReq,
-    deadline: Instant,
-    cancel: &CancellationToken,
-) -> KadCallbackDispatch {
-    if cancel.is_cancelled() {
-        return KadCallbackDispatch::KnownNotSent(
-            "Kad callback cancelled before direct dispatch".to_string(),
-        );
-    }
-    if Instant::now() >= deadline {
-        return KadCallbackDispatch::KnownNotSent(
-            "Kad callback ticket expired before direct dispatch".to_string(),
-        );
-    }
-
-    let packet = KadPacket::CallbackReq(request);
-    // A published buddy endpoint has no negotiated transport identity.
-    // Stock sends this route clear, independently of any cached peer keys.
-    let send = dht.send_reply(KadReplyTarget::plaintext(buddy_peer), &packet);
-    tokio::pin!(send);
-    tokio::select! {
-        biased;
-        outcome = &mut send => match outcome {
-            Ok(()) => KadCallbackDispatch::Sent { request_count: 1 },
-            Err(error) => KadCallbackDispatch::KnownNotSent(error.to_string()),
-        },
-        () = cancel.cancelled() => KadCallbackDispatch::DeliveryUnknown(
-            "Kad callback cancelled after direct dispatch began".to_string(),
-        ),
-        () = tokio::time::sleep_until(deadline.into()) => KadCallbackDispatch::DeliveryUnknown(
-            "Kad callback deadline elapsed after direct dispatch began".to_string(),
-        ),
-    }
-}
-
-/// Build the `KADEMLIA_CALLBACK_REQ` (`0x52`) body for the direct callback,
-/// byte-identical to oracle `BaseClient.cpp` `CCS_KADCALLBACK`:
-/// `[buddy_id u128][file_hash u128][our_tcp_port u16]`.
-///
-/// - `buddy_id` is the firewalled source's published buddy id (`FT_BUDDYHASH`,
-///   the ID it used to find its buddy). The oracle writes it via
-///   `WriteUInt128(GetBuddyID())`, which serializes the `CUInt128`'s raw storage
-///   (populated by `md4cpy` from the hex string), i.e. the exact `FT_BUDDYHASH`
-///   bytes. So we pass the 16 buddy bytes straight into `NodeId`.
-/// - `file_hash` remains in canonical MD4 order here. The Kad packet codec owns
-///   the stock `CUInt128` per-word conversion at the wire boundary; callers do
-///   not carry wire-ordered hashes through application state.
-/// - `tcp_port` is our advertised external eD2k TCP port (the address the source
-///   connects back to). The oracle uses `thePrefs.GetPort()`; behind NAT/UPnP the
-///   externally reachable port is what the source must dial, so we pass the
-///   advertised port.
-#[must_use]
-pub(crate) fn build_kad_callback_req(
-    buddy_id: [u8; 16],
-    file_hash: Ed2kHash,
-    our_tcp_port: u16,
-) -> CallbackReq {
-    CallbackReq {
-        buddy_id: NodeId::from_bytes(buddy_id),
-        file_hash,
-        tcp_port: our_tcp_port,
-    }
 }
 
 impl EmulebbCore {
@@ -348,6 +275,16 @@ impl EmulebbCore {
                 continue;
             };
             let buddy_endpoint = normalized_buddy_endpoint(source);
+            if buddy_endpoint.is_some_and(|relay| {
+                !KadCallbackSender::relay_allowed(
+                    relay,
+                    source.ip,
+                    &network.ip_filter,
+                    &self.ed2k_transfers.ban_store(),
+                )
+            }) {
+                continue;
+            }
             let source_peer = SocketAddr::new(IpAddr::V4(source.ip), source.tcp_port);
             let callback_download = target.download_for_source(source);
             let callback_ticket = match Ed2kCallbackTicketRequest::kad_buddy(
@@ -481,9 +418,11 @@ impl EmulebbCore {
                 });
                 continue;
             };
-            let dispatch =
-                send_direct_kad_callback(&dht, buddy_peer, request, callback_deadline, cancel)
-                    .await;
+            let dispatch = self
+                .ed2k_transfers
+                .kad_callback_sender()
+                .send(&dht, buddy_peer, request, callback_deadline, cancel)
+                .await;
             pending |= !matches!(&dispatch, KadCallbackDispatch::KnownNotSent(_));
             self.settle_kad_callback_dispatch(context, dispatch).await;
         }
@@ -494,7 +433,8 @@ impl EmulebbCore {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use emulebb_kad_proto::KadPacket;
+    use emulebb_kad_dht::DhtNode;
+    use emulebb_kad_proto::{Ed2kHash, KadPacket, NodeId};
     use std::net::Ipv4Addr;
 
     fn buddy_source(file_hash: Ed2kHash) -> Ed2kFoundSource {
@@ -672,14 +612,16 @@ mod tests {
 
         let request = build_kad_callback_req([0x33; 16], Ed2kHash::from_bytes([0x6b; 16]), 4662);
         let expected = KadPacket::CallbackReq(request.clone()).encode().unwrap();
-        let result = send_direct_kad_callback(
-            &dht,
-            buddy_addr,
-            request,
-            Instant::now() + Duration::from_secs(2),
-            &CancellationToken::new(),
-        )
-        .await;
+        let sender = KadCallbackSender::default();
+        let result = sender
+            .send(
+                &dht,
+                buddy_addr,
+                request,
+                Instant::now() + Duration::from_secs(2),
+                &CancellationToken::new(),
+            )
+            .await;
         assert!(matches!(
             result,
             KadCallbackDispatch::Sent { request_count: 1 }
@@ -690,6 +632,22 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(&wire[..length], expected);
+        // A second source file, target ID or transport port cannot bypass the receiver's flood interval.
+        let next = build_kad_callback_req([0x63; 16], Ed2kHash::from_bytes([0x9a; 16]), 4662);
+        let refused = sender
+            .send(
+                &dht,
+                other.local_addr().unwrap(),
+                next,
+                Instant::now() + Duration::from_secs(2),
+                &CancellationToken::new(),
+            )
+            .await;
+        assert!(matches!(refused, KadCallbackDispatch::KnownNotSent(_)));
+        assert_eq!(
+            other.try_recv(&mut wire).unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
     }
 
     #[test]

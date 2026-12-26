@@ -1881,6 +1881,7 @@ pub(in crate::ed2k_tcp) fn upload_peer_identity_from_socket(
         user_hash: None,
         client_id: None,
         server_endpoint: None,
+        buddy_endpoint: None,
         friend_slot: false,
         ident_verified: false,
         ident_bad_guy: false,
@@ -1919,6 +1920,9 @@ fn upload_peer_identity_from_hello(
         user_hash: (remote_hello.user_hash != [0; 16]).then_some(remote_hello.user_hash),
         client_id: Some(remote_hello.client_id),
         server_endpoint: remote_hello.server_endpoint,
+        buddy_endpoint: profile
+            .buddy
+            .map(|buddy| SocketAddr::from((buddy.ip, buddy.udp_port))),
         friend_slot: false,
         ident_verified: false,
         ident_bad_guy: false,

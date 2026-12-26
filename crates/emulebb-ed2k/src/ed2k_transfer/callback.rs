@@ -1240,7 +1240,30 @@ impl Ed2kTransferRuntime {
     /// Job authority, independently learned routes and peer throttles survive.
     pub fn retire_callback_tickets(&self) {
         self.callback_tickets.lock().unwrap().tickets.clear();
+        *self.buddy_sources.lock() = Default::default();
         self.callback_preparations.defer_pending();
+    }
+
+    /// A returning identified download peer can also collect a waiting
+    /// upload. An expired or unsent reservation cannot stand in for a send.
+    pub(crate) fn has_callback_for_upload(&self, peer: SocketAddr, user_hash: [u8; 16]) -> bool {
+        let IpAddr::V4(ip) = peer.ip() else {
+            return false;
+        };
+        let mut callbacks = self.callback_tickets.lock().unwrap();
+        callbacks.reap(Instant::now());
+        callbacks.tickets.iter().any(|ticket| {
+            ticket.peer.source_ip == Some(ip)
+                && ticket.peer.source_tcp_port == peer.port()
+                && ticket.peer.expected_user_hash == Some(user_hash)
+                && matches!(
+                    ticket.state,
+                    CallbackTicketState::Dispatching
+                        | CallbackTicketState::Armed
+                        | CallbackTicketState::Leased { .. }
+                        | CallbackTicketState::SessionOwned { .. }
+                )
+        })
     }
 
     /// IncomingBuddy also excludes a known client without a socket. Only

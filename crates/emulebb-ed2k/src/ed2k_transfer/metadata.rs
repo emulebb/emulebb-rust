@@ -476,6 +476,11 @@ impl Ed2kTransferRuntime {
         if source.tcp_port == 0 {
             return Ok(());
         }
+        if discovery_source == Some(DownloadDiscoverySource::Kad) {
+            // Serverless LowIDs cannot be reconstructed from an on-disk
+            // server namespace. Keep just the live generation's evidence.
+            self.remember_buddy_source(token, source);
+        }
         let server = match source.source_server {
             Some(SocketAddr::V4(server)) if server.port() != 0 && !server.ip().is_unspecified() => {
                 Some(server)
