@@ -479,6 +479,7 @@ async fn kad_callback_req_relays_op_callback_down_held_buddy_socket() {
         buddy_id,
         file_hash,
         tcp_port: requester_tcp,
+        crypt: None,
     };
     let from = SocketAddr::new(IpAddr::V4(requester_ip), 5000);
 
@@ -489,12 +490,8 @@ async fn kad_callback_req_relays_op_callback_down_held_buddy_socket() {
         .next_relay()
         .await
         .expect("relay frame delivered to held buddy socket");
-    let expected = emulebb_ed2k::ed2k_tcp::encode_kad_callback_relay_frame(
-        buddy_id.0,
-        &file_hash,
-        requester_ip,
-        requester_tcp,
-    );
+    let expected =
+        emulebb_ed2k::ed2k_tcp::encode_kad_callback_relay_frame(buddy_id.0, &req, requester_ip);
     assert_eq!(relayed, expected);
 }
 
@@ -521,6 +518,7 @@ async fn kad_callback_req_without_held_socket_does_not_relay() {
         buddy_id,
         file_hash: Ed2kHash::from_bytes([0xC5; 16]),
         tcp_port: 4662,
+        crypt: None,
     };
     let from = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 10)), 5000);
     // Must not panic and must not relay (no attached socket).

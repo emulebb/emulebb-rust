@@ -819,6 +819,7 @@ mod tests {
             buddy_id: target,
             file_hash: Ed2kHash::from_bytes([0x44; 16]),
             tcp_port: 4662,
+            crypt: None,
         }
     }
 

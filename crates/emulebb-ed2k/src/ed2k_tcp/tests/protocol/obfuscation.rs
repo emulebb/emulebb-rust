@@ -1,6 +1,29 @@
 use super::*;
 
 #[test]
+fn outgoing_obfuscation_requires_mutual_support_and_identity_without_plaintext_downgrade() {
+    use crate::ed2k_tcp::obfuscation::should_enable_outgoing_obfuscation as mode;
+    let hash = Some([0x44; 16]);
+    for (our, peer) in [(0x01, 0x05), (0x05, 0x01), (0x07, 0x01), (0x01, 0x07)] {
+        assert!(mode(our, hash, Some(peer)).unwrap());
+        assert!(mode(our, None, Some(peer)).is_err());
+        assert!(mode(our, Some([0; 16]), Some(peer)).is_err());
+    }
+    for (our, peer) in [
+        (0x07, None),
+        (0x07, Some(0)),
+        (0, Some(0x07)),
+        (0x03, Some(0x04)),
+        (0x04, Some(0x03)),
+    ] {
+        assert!(mode(our, hash, peer).is_err());
+    }
+    assert!(!mode(0x01, hash, Some(0x01)).unwrap());
+    assert!(!mode(0x03, None, Some(0x03)).unwrap());
+    assert!(mode(0x03, hash, Some(0x01)).unwrap());
+}
+
+#[test]
 fn incoming_obfuscation_handshake_roundtrip_encrypts_followup_packets() {
     let user_hash = [0x44; 16];
     let random_key_part = [0x11, 0x22, 0x33, 0x44];

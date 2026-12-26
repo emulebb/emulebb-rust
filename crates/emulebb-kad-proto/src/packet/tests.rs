@@ -1145,6 +1145,45 @@ fn test_find_buddy_res_roundtrip_with_connect_options() {
 }
 
 #[test]
+fn callback_req_extension_is_optional_word_order_independent_and_bounded() {
+    let request = CallbackReq {
+        buddy_id: NodeId::from_bytes([0x56; 16]),
+        file_hash: Ed2kHash::from_bytes([0x12; 16]),
+        tcp_port: 0x3456,
+        crypt: None,
+    };
+    let classic = KadPacket::CallbackReq(request.clone()).encode().unwrap();
+    assert_eq!(classic.len(), 36);
+    let mut raw = classic.clone();
+    // Simulate an old writer's nonzero address hint. It is never trusted or copied.
+    raw.extend_from_slice(&[192, 0, 2, 5, 0x07]);
+    let hash: [u8; 16] = std::array::from_fn(|n| 0x20 + n as u8);
+    raw.extend_from_slice(&hash);
+    for len in classic.len()..raw.len() {
+        let KadPacket::CallbackReq(short) = KadPacket::decode(&raw[..len]).unwrap() else {
+            panic!("expected classic callback")
+        };
+        assert_eq!(short, request);
+    }
+    for count in [0, 5, 256, 257] {
+        let mut frame = raw.clone();
+        frame.resize(raw.len() + count, 0x4a);
+        let decoded = KadPacket::decode(&frame).unwrap();
+        let KadPacket::CallbackReq(req) = &decoded else {
+            panic!("expected a callback")
+        };
+        let crypt = req.crypt.as_ref().unwrap();
+        assert_eq!(crypt.user_hash, hash);
+        assert_eq!(crypt.connect_options, 0x07);
+        frame[36..40].fill(0);
+        if count > 256 {
+            frame.truncate(raw.len());
+        }
+        assert_eq!(decoded.encode().unwrap(), frame);
+    }
+}
+
+#[test]
 fn test_callback_req_roundtrip() {
     let file_hash = Ed2kHash::from_bytes([
         0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 0x70, 0x80, 0x90, 0xA0, 0xB0, 0xC0, 0xD0, 0xE0, 0xF0,
@@ -1154,6 +1193,7 @@ fn test_callback_req_roundtrip() {
         buddy_id: NodeId::from_bytes([0x51; 16]),
         file_hash,
         tcp_port: 4662,
+        crypt: None,
     });
     let encoded = pkt.encode().unwrap();
     assert_eq!(

@@ -26,9 +26,9 @@ pub use hash::{Ed2kHash, KadUdpKey};
 pub use kad_text::kad_lowercase;
 pub use node_id::NodeId;
 pub use packet::{
-    BootstrapRes, CallbackReq, ContactEntry, FindBuddyReq, FindBuddyRes, FirewallUdp,
-    Firewalled2Req, FirewalledAckRes, FirewalledReq, FirewalledRes, HelloReq, HelloRes,
-    HelloResAck, KadPacket, LegacyPublishRes, LegacySearchKind, LegacySearchNotesReq,
+    BootstrapRes, CallbackCrypt, CallbackReq, ContactEntry, FindBuddyReq, FindBuddyRes,
+    FirewallUdp, Firewalled2Req, FirewalledAckRes, FirewalledReq, FirewalledRes, HelloReq,
+    HelloRes, HelloResAck, KadPacket, LegacyPublishRes, LegacySearchKind, LegacySearchNotesReq,
     LegacySearchReq, LegacySearchRes, Ping, Pong, PublishEntry, PublishKeyReq, PublishNotesReq,
     PublishRes, PublishResAck, PublishSourceReq, Req, Res, SearchKeyReq, SearchNotesReq, SearchRes,
     SearchResultEntry, SearchSourceReq, pack_kad_packet,

@@ -57,9 +57,13 @@ fn find_source_uses_value_lookup_and_callback_packet() {
         buddy_id: target,
         file_hash: Ed2kHash::from_bytes([0xA4; 16]),
         tcp_port: 4662,
+        crypt: None,
     };
     let kind = TraversalKind::FindSource {
-        request: request.clone(),
+        request: CallbackReq {
+            crypt: Some(emulebb_kad_proto::CallbackCrypt::new(0x07, [0x42; 16])),
+            ..request.clone()
+        },
     };
 
     assert_eq!(req_count_for_kind(&kind), KADEMLIA_FIND_VALUE);
@@ -67,6 +71,7 @@ fn find_source_uses_value_lookup_and_callback_packet() {
         panic!("expected KADEMLIA_CALLBACK_REQ");
     };
     assert_eq!(sent, request);
+    assert_eq!(KadPacket::CallbackReq(sent).encode().unwrap().len(), 36);
 }
 
 #[test]

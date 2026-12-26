@@ -390,6 +390,7 @@ mod tests {
             buddy_id: registration.buddy_id,
             file_hash: file(),
             tcp_port: 4662,
+            crypt: None,
         })
         .encode()
         .unwrap();

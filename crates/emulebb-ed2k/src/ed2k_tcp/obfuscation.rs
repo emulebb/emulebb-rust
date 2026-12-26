@@ -78,28 +78,19 @@ pub(super) fn should_enable_outgoing_obfuscation(
     peer_user_hash: Option<[u8; 16]>,
     peer_connect_options: Option<u8>,
 ) -> Result<bool> {
-    let Some(connect_options) = peer_connect_options else {
-        return Ok(false);
-    };
-    let local_supports_crypt_layer = local_connect_options & EMULE_CRYPT_SUPPORTS != 0;
-    let supports_crypt_layer = connect_options & EMULE_CRYPT_SUPPORTS != 0;
-    let requests_crypt_layer = connect_options & EMULE_CRYPT_REQUESTS != 0;
-    let requires_crypt_layer = connect_options & EMULE_CRYPT_REQUIRES != 0;
-
-    if requires_crypt_layer && !local_supports_crypt_layer {
-        anyhow::bail!("peer requires eD2k TCP obfuscation but local obfuscation is disabled");
-    }
-
-    if requires_crypt_layer && (!supports_crypt_layer || peer_user_hash.is_none()) {
+    let options = peer_connect_options.unwrap_or_default();
+    let required = (local_connect_options | options) & EMULE_CRYPT_REQUIRES != 0;
+    let both_support = local_connect_options & options & EMULE_CRYPT_SUPPORTS != 0;
+    let identified = peer_user_hash
+        .as_ref()
+        .is_some_and(emulebb_metadata::has_usable_peer_user_hash);
+    if required && (!both_support || !identified) {
         anyhow::bail!(
-            "peer requires eD2k TCP obfuscation without advertising usable support metadata"
+            "required eD2k TCP obfuscation needs mutual support and a usable peer identity"
         );
     }
-
-    Ok(local_supports_crypt_layer
-        && supports_crypt_layer
-        && peer_user_hash.is_some()
-        && (requests_crypt_layer || local_connect_options & EMULE_CRYPT_REQUESTS != 0))
+    let requested = (local_connect_options | options) & EMULE_CRYPT_REQUESTS != 0;
+    Ok(both_support && identified && (requested || required))
 }
 
 fn random_non_protocol_marker() -> u8 {

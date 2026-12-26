@@ -1253,7 +1253,12 @@ fn search_phase_packet(kind: &TraversalKind, target: NodeId, contact_version: u8
         // target id + own client hash + own TCP port, sent to each
         // tolerance-passing responded contact as the walk progresses.
         TraversalKind::FindBuddy { request, .. } => KadPacket::FindBuddyReq(request.clone()),
-        TraversalKind::FindSource { request } => KadPacket::CallbackReq(request.clone()),
+        // FINDSOURCE queries multiple candidates. Only the known relay
+        // may see our requester identity.
+        TraversalKind::FindSource { request } => KadPacket::CallbackReq(CallbackReq {
+            crypt: None,
+            ..request.clone()
+        }),
         TraversalKind::FindNode | TraversalKind::Store => unreachable!(),
     }
 }

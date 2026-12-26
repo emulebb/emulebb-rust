@@ -7,9 +7,9 @@ use crate::node_id::NodeId;
 use crate::tag::{StringDecodeMode, Tag};
 
 use super::types::{
-    CallbackReq, FindBuddyReq, FindBuddyRes, LegacyPublishRes, LegacySearchKind, LegacySearchReq,
-    LegacySearchRes, PublishRes, PublishSourceReq, SearchKeyReq, SearchRes, SearchResultEntry,
-    SearchSourceReq, TAG_MIN_PACKET_SIZE, ensure_counted_vector_fits,
+    CallbackCrypt, CallbackReq, FindBuddyReq, FindBuddyRes, LegacyPublishRes, LegacySearchKind,
+    LegacySearchReq, LegacySearchRes, PublishRes, PublishSourceReq, SearchKeyReq, SearchRes,
+    SearchResultEntry, SearchSourceReq, TAG_MIN_PACKET_SIZE, ensure_counted_vector_fits,
 };
 
 const SEARCH_RESULT_ENTRY_MIN_PACKET_SIZE: usize = 17;
@@ -194,6 +194,10 @@ pub(super) fn read_callback_req(cursor: &mut Cursor<&[u8]>) -> Result<CallbackRe
         buddy_id: BinReaderExt::read_le::<NodeId>(cursor)?,
         file_hash: read_kad_uint128_hash(cursor)?,
         tcp_port: BinReaderExt::read_le::<u16>(cursor)?,
+        crypt: cursor
+            .get_ref()
+            .get(cursor.position() as usize + 4..)
+            .and_then(CallbackCrypt::from_suffix),
     })
 }
 
@@ -204,6 +208,12 @@ pub(super) fn write_callback_req(
     cursor.write_le(&packet.buddy_id)?;
     write_kad_uint128_hash(cursor, &packet.file_hash)?;
     cursor.write_le(&packet.tcp_port)?;
+    if let Some(crypt) = &packet.crypt {
+        cursor.write_le(&0u32)?;
+        cursor.write_all(&[crypt.connect_options])?;
+        cursor.write_all(&crypt.user_hash)?;
+        cursor.write_all(crypt.tail())?;
+    }
     Ok(())
 }
 

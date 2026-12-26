@@ -534,6 +534,50 @@ pub struct CallbackReq {
     pub buddy_id: NodeId,
     pub file_hash: Ed2kHash,
     pub tcp_port: u16,
+    pub crypt: Option<CallbackCrypt>,
+}
+
+/// Optional callback credentials carried by aMule and compatible Buddies.
+/// Only the two endpoints interpret the raw user hash and connect options.
+/// A relay copies the bounded suffix without interpreting future TLVs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CallbackCrypt {
+    pub connect_options: u8,
+    pub user_hash: [u8; 16],
+    tail: Vec<u8>,
+}
+
+impl CallbackCrypt {
+    const MAX_TAIL: usize = 256;
+
+    pub fn new(connect_options: u8, user_hash: [u8; 16]) -> Self {
+        Self {
+            connect_options,
+            user_hash,
+            tail: Vec::new(),
+        }
+    }
+
+    /// Starts at the options byte, after the four reserved request bytes
+    /// (absent in the relayed TCP body). Partial suffixes are legacy.
+    pub fn from_suffix(bytes: &[u8]) -> Option<Self> {
+        let (fields, tail) = bytes.split_at_checked(17)?;
+        let mut result = Self::new(fields[0], fields[1..].try_into().ok()?);
+        if tail.len() <= Self::MAX_TAIL {
+            result.tail.extend_from_slice(tail);
+        }
+        Some(result)
+    }
+
+    pub(super) fn tail(&self) -> &[u8] {
+        &self.tail
+    }
+
+    pub fn append_to(&self, bytes: &mut Vec<u8>) {
+        bytes.push(self.connect_options);
+        bytes.extend_from_slice(&self.user_hash);
+        bytes.extend_from_slice(&self.tail);
+    }
 }
 
 // ── Ping / Pong ──────────────────────────────────────────────────────────────

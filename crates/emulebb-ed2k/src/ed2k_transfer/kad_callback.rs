@@ -54,6 +54,7 @@ pub fn build_kad_callback_req(
         buddy_id: NodeId::from_bytes(buddy_id),
         file_hash,
         tcp_port: our_tcp_port,
+        crypt: None,
     }
 }
 

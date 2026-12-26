@@ -651,12 +651,7 @@ impl BuddySocketRegistry {
             return None;
         }
         self.enqueue(request.buddy_id, requester, RelayKind::Callback, |id| {
-            crate::ed2k_tcp::encode_kad_callback_relay_frame(
-                id.0,
-                &request.file_hash,
-                requester,
-                request.tcp_port,
-            )
+            crate::ed2k_tcp::encode_kad_callback_relay_frame(id.0, request, requester)
         })
     }
 

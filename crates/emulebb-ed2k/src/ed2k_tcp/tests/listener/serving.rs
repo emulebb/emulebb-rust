@@ -56,6 +56,8 @@ async fn two_inbound_buddy_sessions_route_independently_through_one_listener() {
                 buddy_id: id.buddy_id,
                 file_hash: Ed2kHash::from_bytes([suffix; 16]),
                 tcp_port: 4662,
+                crypt: (suffix == 10)
+                    .then(|| emulebb_kad_proto::CallbackCrypt::new(0x07, [0x43; 16])),
             },
             Ipv4Addr::new(192, 0, 2, suffix),
         )
@@ -67,10 +69,17 @@ async fn two_inbound_buddy_sessions_route_independently_through_one_listener() {
         )
         .await
         .unwrap();
-        assert_eq!(&packet[..6], &[0xc5, 39, 0, 0, 0, 0x99]);
+        let len = if suffix == 10 { 56 } else { 39 };
+        assert_eq!(&packet[..6], &[0xc5, len, 0, 0, 0, 0x99]);
         assert_eq!(&packet[6..22], &id.buddy_id.0);
         assert_eq!(&packet[22..38], &[suffix; 16]);
-        assert_eq!(&packet[38..], &[suffix, 2, 0, 192, 0x36, 0x12]);
+        assert_eq!(&packet[38..44], &[suffix, 2, 0, 192, 0x36, 0x12]);
+        if suffix == 10 {
+            assert_eq!(packet[44], 0x07);
+            assert_eq!(&packet[45..], &[0x43; 16]);
+        } else {
+            assert_eq!(packet.len(), 44);
+        }
     }
     let (mut a, mut b) = tokio::join!(connect(first), connect(second));
     assert_eq!(status().active, 2);
@@ -88,7 +97,7 @@ async fn two_inbound_buddy_sessions_route_independently_through_one_listener() {
     received(&mut next, first, 8).await;
     assert_eq!(
         (status().active, status().written, status().forwarded_bytes),
-        (2, 4, 176)
+        (2, 4, 193)
     );
     b.shutdown().await.unwrap();
     next.shutdown().await.unwrap();
