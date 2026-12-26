@@ -834,7 +834,11 @@ async fn handle_inbound_datagram(
         )
     } else {
         let received_at = reask_now();
-        let outcome = service.handle_inbound(data, from, received_at);
+        let outcome = service.handle_inbound_with_control(data, from, received_at, |ip| {
+            transfer_runtime
+                .kad_callback_sender()
+                .take_control_reply(ip, received_at)
+        });
         match outcome {
             ReaskInboundOutcome::RoutedReply {
                 job_token,
@@ -1183,6 +1187,7 @@ fn ignored_reason_disposition(
             Some(reason.reason().to_string()),
         ),
         ReaskIgnoredReason::UnregisteredEndpoint
+        | ReaskIgnoredReason::CallbackControlReply
         | ReaskIgnoredReason::AmbiguousSourceIp
         | ReaskIgnoredReason::MissingSourceSet
         | ReaskIgnoredReason::UnsolicitedReply => (

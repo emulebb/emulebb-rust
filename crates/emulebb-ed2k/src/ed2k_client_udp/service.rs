@@ -27,7 +27,7 @@ use super::state::ReaskDiagnosticIdentity;
 use super::state::{ReaskAction, ReaskReply, ReaskSource};
 use crate::reachability::ExternalReachability;
 
-/// What the caller must do after [`ReaskService::handle_inbound`].
+/// What the caller must do after [`ReaskService::handle_inbound_with_control`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ReaskInboundOutcome {
     /// The runtime combines the reply with `lease_id` before notifying Core.
@@ -108,6 +108,7 @@ pub(crate) enum ReaskInboundOutcome {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ReaskIgnoredReason {
     NonIpv4,
+    CallbackControlReply,
     Parse(InboundReaskParseError),
     UnregisteredEndpoint,
     AmbiguousSourceIp,
@@ -119,6 +120,7 @@ impl ReaskIgnoredReason {
     pub(crate) const fn reason(&self) -> &'static str {
         match self {
             Self::NonIpv4 => "non_ipv4",
+            Self::CallbackControlReply => "callback_control_reply",
             Self::Parse(error) => error.reason(),
             Self::UnregisteredEndpoint => "unregistered_endpoint",
             Self::AmbiguousSourceIp => "ambiguous_source_ip",
@@ -448,13 +450,25 @@ impl ReaskService {
         Ok((endpoint, file_hash))
     }
 
-    /// Route a downloader reply to its registered source or hand an inbound
-    /// request back for the caller to answer.
+    #[cfg(test)]
     pub(crate) fn handle_inbound(
         &mut self,
         datagram: &[u8],
         from: SocketAddr,
         now: Instant,
+    ) -> ReaskInboundOutcome {
+        self.handle_inbound_with_control(datagram, from, now, |_| false)
+    }
+
+    /// Route a downloader reply or hand an inbound request to its owner.
+    /// Check the old Buddy control response after UDP decoding, before
+    /// touching any scheduled file reask at the same address.
+    pub(crate) fn handle_inbound_with_control(
+        &mut self,
+        datagram: &[u8],
+        from: SocketAddr,
+        now: Instant,
+        take_control_reply: impl FnOnce(Ipv4Addr) -> bool,
     ) -> ReaskInboundOutcome {
         let SocketAddr::V4(v4) = from else {
             return ReaskInboundOutcome::Ignored(ReaskIgnoredReason::NonIpv4);
@@ -470,6 +484,9 @@ impl ReaskService {
                 body: body.to_vec(),
                 from,
             };
+        }
+        if frame.is_file_not_found() && take_control_reply(ip) {
+            return ReaskInboundOutcome::Ignored(ReaskIgnoredReason::CallbackControlReply);
         }
         let reply_route = if frame.is_reask_reply() {
             let (endpoint, file_hash) = match self.reply_source(ip, port) {

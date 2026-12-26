@@ -627,6 +627,16 @@ fn file_not_found_drops_source_and_clears_routing() {
         now
     ));
     let fnf = vec![0xC5u8, 0x92];
+    // A legacy response to the companion reaches this UDP socket first.
+    // It must leave the real reask and source intact for the next reply.
+    let ignored = svc.handle_inbound_with_control(&fnf, peer_addr(), now, |ip| {
+        assert_eq!(std::net::IpAddr::V4(ip), peer_addr().ip());
+        true
+    });
+    assert_eq!(
+        ignored,
+        ReaskInboundOutcome::Ignored(ReaskIgnoredReason::CallbackControlReply)
+    );
     let outcome = svc.handle_inbound(&fnf, peer_addr(), now);
     assert_eq!(
         outcome,

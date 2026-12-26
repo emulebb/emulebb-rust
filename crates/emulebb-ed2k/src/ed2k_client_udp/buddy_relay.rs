@@ -38,6 +38,28 @@ use crate::buddy_socket::BuddySocketRegistry;
 use crate::ed2k_transfer::Ed2kTransferRuntime;
 use crate::ed2k_wire::{OP_EMULEPROT, OP_REASKCALLBACKTCP};
 
+/// aMule KadCallbackCrypt: use the ordinary reask Buddy ID order and
+/// *raw* file and user hashes. The target uses the embedded TCP port,
+/// never the requester's UDP source port observed by the relay.
+pub(crate) async fn send_callback_companion(
+    dht: &DhtNode,
+    relay: SocketAddr,
+    request: &emulebb_kad_proto::CallbackReq,
+    crypt: &emulebb_kad_proto::CallbackCrypt,
+) -> Result<(), emulebb_kad_dht::DhtError> {
+    let mut body = Vec::with_capacity(72);
+    body.extend_from_slice(&request.buddy_id.to_be_bytes());
+    body.extend_from_slice(&[0; 16]);
+    body.push(0xad);
+    body.extend_from_slice(&crypt.user_hash);
+    body.push(crypt.connect_options);
+    body.extend_from_slice(&request.file_hash.0);
+    body.extend_from_slice(&[0; 4]);
+    body.extend_from_slice(&request.tcp_port.to_le_bytes());
+    let packet = super::outbound::plaintext_callback(body, request.file_hash);
+    send_client_udp_datagram(dht, relay, ClientUdpSendRole::BuddyRelayRequest, &packet).await
+}
+
 /// Build the `OP_REASKCALLBACKTCP` TCP frame a buddy forwards to the firewalled
 /// client it serves, from the decoded inbound `OP_REASKCALLBACKUDP` and the
 /// requester's UDP source endpoint.

@@ -47,7 +47,9 @@ pub use block_lease::Ed2kRarePartOpportunity;
 pub(crate) use block_lease::{DownloadPiecePreference, ED2K_RARE_PART_EVIDENCE_MAX_AGE};
 mod callback;
 mod kad_callback;
-pub use kad_callback::{KadCallbackDispatch, KadCallbackSender, build_kad_callback_req};
+pub use kad_callback::{
+    KadCallbackDestination, KadCallbackDispatch, KadCallbackSender, build_kad_callback_req,
+};
 mod buddy_source;
 pub(crate) use buddy_source::UploadBuddySource;
 mod catalog;

@@ -37,7 +37,8 @@ use crate::{
     ed2k_transfer::{
         Ed2kTransferRuntime, Ed2kUploadCallbackPermit, Ed2kUploadCallbackRoute,
         Ed2kUploadGrantedPromotion, Ed2kUploadPeerIdentity, Ed2kUploadPendingPromotion,
-        KadCallbackDispatch, UploadBuddySource, build_kad_callback_req, is_low_id_client_id,
+        KadCallbackDestination, KadCallbackDispatch, UploadBuddySource, build_kad_callback_req,
+        is_low_id_client_id,
     },
     kad_firewall::KadFirewallState,
 };
@@ -45,7 +46,7 @@ use crate::{
 use super::listener::{Ed2kConnectionContext, Ed2kSessionSource, handle_connection};
 use super::{
     ED2K_CONNECTION_IDLE_TIMEOUT, ED2K_UPLOAD_QUEUE_POLL_INTERVAL, EMULE_CRYPT_REQUESTS,
-    EMULE_CRYPT_REQUIRES, EMULE_CRYPT_SUPPORTS, Ed2kHelloIdentity, Ed2kSecureIdent, Ed2kTransport,
+    EMULE_CRYPT_SUPPORTS, Ed2kHelloIdentity, Ed2kSecureIdent, Ed2kTransport,
 };
 
 /// Long-lived promote-connect driver, cloned from the eD2k listener runtime so
@@ -190,11 +191,7 @@ impl UploadPromoteDriver {
             && let Some(source) = self
                 .transfer_runtime
                 .upload_buddy_source(&permit.peer, &self.ip_filter)
-            && (self.hello_identity.connect_options
-                | permit.peer.connect_options
-                | source.connect_options)
-                & EMULE_CRYPT_REQUIRES
-                == 0
+            && self.buddy_destination(source, &permit.peer).compatible()
         {
             action = UploadCallbackAction::KadBuddy(source);
         }
@@ -280,6 +277,20 @@ impl UploadPromoteDriver {
         }
     }
 
+    fn buddy_destination(
+        &self,
+        source: UploadBuddySource,
+        peer: &Ed2kUploadPeerIdentity,
+    ) -> KadCallbackDestination {
+        KadCallbackDestination {
+            relay: source.relay,
+            source: source.peer.ip(),
+            requester_hash: self.hello_identity.user_hash,
+            requester_options: self.hello_identity.connect_options,
+            source_options: source.connect_options | peer.connect_options,
+        }
+    }
+
     /// A callback cannot claim an upload slot until the expected peer actually
     /// reconnects. Revalidate the independent source file after arming as well
     /// as the server/Kad TCP verdict and the bound UDP generation.
@@ -324,7 +335,7 @@ impl UploadPromoteDriver {
             biased;
             () = self.cancel.cancelled() => return,
             result = self.transfer_runtime.kad_callback_sender().send(
-                &self.dht, source.relay, request, permit.expires_at, &cancel,
+                &self.dht, self.buddy_destination(source, &permit.peer), request, permit.expires_at, &cancel,
             ) => result,
         };
         match dispatch {

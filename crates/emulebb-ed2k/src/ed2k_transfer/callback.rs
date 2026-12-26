@@ -1241,6 +1241,7 @@ impl Ed2kTransferRuntime {
     pub fn retire_callback_tickets(&self) {
         self.callback_tickets.lock().unwrap().tickets.clear();
         *self.buddy_sources.lock() = Default::default();
+        self.kad_callback_sender().retire_control_replies();
         self.callback_preparations.defer_pending();
     }
 

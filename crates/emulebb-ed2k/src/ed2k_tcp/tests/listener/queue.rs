@@ -571,6 +571,13 @@ async fn kad_buddy_callback_requests_the_source_file_and_grants_the_original_upl
     check_low_id_upload_callback(0, 0, true).await;
 }
 
+#[tokio::test]
+async fn kad_buddy_callback_sends_companion_first_only_when_crypt_is_required() {
+    use crate::ed2k_tcp::EMULE_CRYPT_REQUIRES;
+    check_low_id_upload_callback(0, EMULE_CRYPT_REQUIRES, true).await;
+    check_low_id_upload_callback(EMULE_CRYPT_REQUIRES, 0, true).await;
+}
+
 async fn check_low_id_upload_callback(local_required: u8, peer_required: u8, via_buddy: bool) {
     use crate::{
         ed2k_client_udp::{InboundReaskMessage, parse_inbound_reask_datagram},
@@ -656,7 +663,7 @@ async fn check_low_id_upload_callback(local_required: u8, peer_required: u8, via
         stock_software: Default::default(),
     };
 
-    let source_file = Ed2kHash::from_bytes([0xa4; 16]);
+    let source_file = Ed2kHash::from_bytes(*b"ABCDEFGHIJKLMNOP");
     let kad_receiver = if via_buddy {
         let receiver = runtime.bootstrap_promotion_kad(&callback_udp).await;
         let job = crate::ed2k_transfer::test_support::admit_download_job(
@@ -676,7 +683,7 @@ async fn check_low_id_upload_callback(local_required: u8, peer_required: u8, via
             obfuscation_options: None,
             user_hash: callback_peer.user_hash,
             source_server: None,
-            buddy_id: Some([0x35; 16]),
+            buddy_id: Some(*b"0123456789ABCDEF"),
             buddy_endpoint: Some((test_bind_ip(), callback_hello.udp_port)),
             source_udp_port: None,
         };
@@ -778,8 +785,9 @@ async fn check_low_id_upload_callback(local_required: u8, peer_required: u8, via
         .await;
     let mut workers = tokio::task::JoinSet::new();
     driver.promote_pending_once(&mut workers).await;
-    let mut datagram = [0; 64];
-    if local_required != 0 || peer_required != 0 {
+    let mut datagram = [0; 96];
+    let required = local_required != 0 || peer_required != 0;
+    if required && !via_buddy {
         assert_eq!(workers.len(), 1);
         let command = tokio::time::timeout(
             Duration::from_secs(5),
@@ -808,6 +816,26 @@ async fn check_low_id_upload_callback(local_required: u8, peer_required: u8, via
     if let Some(receiver) = kad_receiver {
         assert_eq!(workers.len(), 1);
         workers.join_next().await.unwrap().unwrap();
+        if required {
+            let (len, from) = tokio::time::timeout(
+                Duration::from_secs(5),
+                callback_udp.recv_from(&mut datagram),
+            )
+            .await
+            .expect("missing companion")
+            .unwrap();
+            assert_eq!(from, driver.dht.bind_addr().unwrap());
+            assert_eq!(len, 74);
+            assert_eq!(&datagram[..2], &[0xc5, 0x94]);
+            assert_eq!(&datagram[2..18], b"32107654BA98FEDC");
+            assert_eq!(&datagram[18..34], &[0; 16]);
+            assert_eq!(datagram[34], 0xad);
+            assert_eq!(&datagram[35..51], &driver.hello_identity.user_hash);
+            assert_eq!(datagram[51], 3 | local_required);
+            assert_eq!(&datagram[52..68], b"ABCDEFGHIJKLMNOP");
+            assert_eq!(&datagram[68..72], &[0; 4]);
+            assert_eq!(&datagram[72..74], &41002u16.to_le_bytes());
+        }
         let (len, from) = tokio::time::timeout(
             Duration::from_secs(5),
             callback_udp.recv_from(&mut datagram),
@@ -817,12 +845,24 @@ async fn check_low_id_upload_callback(local_required: u8, peer_required: u8, via
         .unwrap();
         assert_eq!(from, driver.dht.bind_addr().unwrap());
         assert_eq!(&datagram[..2], &[0xe4, 0x52]);
-        assert_eq!(len, 36);
+        assert_eq!(len, 57);
+        assert_eq!(&datagram[2..18], b"0123456789ABCDEF");
+        assert_eq!(&datagram[18..34], b"DCBAHGFELKJIPONM");
+        assert_eq!(&datagram[36..40], &[0; 4]);
+        assert_eq!(datagram[40], 3 | local_required);
+        assert_eq!(&datagram[41..57], &driver.hello_identity.user_hash);
+        assert_eq!(
+            runtime
+                .transfer_runtime
+                .kad_callback_sender()
+                .take_control_reply(test_bind_ip(), std::time::Instant::now()),
+            required
+        );
         receiver.abort();
         let KadPacket::CallbackReq(request) = KadPacket::decode(&datagram[..len]).unwrap() else {
             panic!("expected a callback through the Buddy")
         };
-        assert_eq!(request.buddy_id, NodeId::from_bytes([0x35; 16]));
+        assert_eq!(request.buddy_id, NodeId::from_bytes(*b"0123456789ABCDEF"));
         assert_eq!(request.file_hash, source_file);
         assert_ne!(request.file_hash, file.file_hash);
         assert_eq!(request.tcp_port, 41002);
@@ -897,6 +937,25 @@ async fn check_low_id_upload_callback(local_required: u8, peer_required: u8, via
     }
 
     let server = runtime.spawn_listener_loop();
+    if via_buddy && required {
+        let mut transport = connect_obfuscated_peer_and_exchange_hello(
+            runtime.peer_addr,
+            driver.hello_identity.user_hash,
+            callback_hello,
+        )
+        .await;
+        wait_for_transport_upload_accept_timeout(&mut transport).await;
+        let end = u64::try_from(file.payload.len()).unwrap();
+        request_transport_upload_parts(&mut transport, &file.file_hash, &[(0, end)]).await;
+        assert_eq!(
+            read_transport_upload_bytes(&mut transport, &file.file_hash, 0, end)
+                .await
+                .0,
+            file.payload,
+        );
+        server.abort();
+        return;
+    }
     let mut callback_stream = TcpStream::connect(runtime.peer_addr).await.unwrap();
     callback_stream
         .write_all(&encode_hello_request(&callback_hello))

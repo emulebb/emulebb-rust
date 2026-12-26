@@ -10,7 +10,8 @@
 //! role rust already has ([`crate::handle_kad_callback_req`]) and to the
 //! firewalled-self buddy-acquisition path.
 //!
-//! Oracle references (wire parity is LOCKED — do not change the byte layout):
+//! Stock prefix (unchanged) followed only on the direct route by optional
+//! aMule KadCallbackCrypt fields for an obfuscation-capable requester:
 //! - `srchybrid/BaseClient.cpp` `CUpDownClient::TryToConnect` `CCS_KADCALLBACK`
 //!   branch (lines ~1517-1531): the direct callback taken when
 //!   `GetBuddyIP()`/`GetBuddyPort()` are known. It serializes
@@ -36,7 +37,7 @@ use emulebb_ed2k::{
     ed2k_server::Ed2kFoundSource,
     ed2k_transfer::{
         Ed2kCallbackDispatchGuard, Ed2kCallbackReservation, Ed2kCallbackTicketRequest,
-        KadCallbackDispatch, KadCallbackSender, build_kad_callback_req,
+        KadCallbackDestination, KadCallbackDispatch, KadCallbackSender, build_kad_callback_req,
     },
 };
 use emulebb_kad_dht::{KadCallbackSearchDispatchOutcome, RpcWorkClass};
@@ -275,6 +276,16 @@ impl EmulebbCore {
                 continue;
             };
             let buddy_endpoint = normalized_buddy_endpoint(source);
+            let destination = buddy_endpoint.map(|relay| KadCallbackDestination {
+                relay,
+                source: IpAddr::V4(source.ip),
+                requester_hash: network.user_hash,
+                requester_options: super::emule_connect_options(network.ed2k.obfuscation_enabled),
+                source_options: source.obfuscation_options.unwrap_or_default(),
+            });
+            if destination.is_some_and(|route| !route.compatible()) {
+                continue;
+            }
             if buddy_endpoint.is_some_and(|relay| {
                 !KadCallbackSender::relay_allowed(
                     relay,
@@ -385,7 +396,7 @@ impl EmulebbCore {
                 transfer_hash: target.hash.to_string(),
                 our_tcp_port,
             };
-            let Some(buddy_peer) = buddy_endpoint else {
+            let Some(destination) = destination else {
                 let core = self.clone();
                 let dht = dht.clone();
                 let cancel = cancel.clone();
@@ -421,7 +432,7 @@ impl EmulebbCore {
             let dispatch = self
                 .ed2k_transfers
                 .kad_callback_sender()
-                .send(&dht, buddy_peer, request, callback_deadline, cancel)
+                .send(&dht, destination, request, callback_deadline, cancel)
                 .await;
             pending |= !matches!(&dispatch, KadCallbackDispatch::KnownNotSent(_));
             self.settle_kad_callback_dispatch(context, dispatch).await;
@@ -613,10 +624,17 @@ mod tests {
         let request = build_kad_callback_req([0x33; 16], Ed2kHash::from_bytes([0x6b; 16]), 4662);
         let expected = KadPacket::CallbackReq(request.clone()).encode().unwrap();
         let sender = KadCallbackSender::default();
+        let route = KadCallbackDestination {
+            relay: buddy_addr,
+            source: bind.0.into(),
+            requester_hash: [0x35; 16],
+            requester_options: 0,
+            source_options: 0,
+        };
         let result = sender
             .send(
                 &dht,
-                buddy_addr,
+                route,
                 request,
                 Instant::now() + Duration::from_secs(2),
                 &CancellationToken::new(),
@@ -637,7 +655,10 @@ mod tests {
         let refused = sender
             .send(
                 &dht,
-                other.local_addr().unwrap(),
+                KadCallbackDestination {
+                    relay: other.local_addr().unwrap(),
+                    ..route
+                },
                 next,
                 Instant::now() + Duration::from_secs(2),
                 &CancellationToken::new(),

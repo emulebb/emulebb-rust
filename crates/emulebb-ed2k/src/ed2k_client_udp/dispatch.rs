@@ -122,6 +122,10 @@ pub(super) fn decode_client_udp_frame<'a>(
 }
 
 impl ClientUdpFrame<'_> {
+    pub(super) fn is_file_not_found(&self) -> bool {
+        self.0.len() == 2 && self.0[1] == OP_FILENOTFOUND
+    }
+
     pub(super) fn is_reask_reply(&self) -> bool {
         matches!(self.0[1], OP_REASKACK | OP_QUEUEFULL | OP_FILENOTFOUND)
     }

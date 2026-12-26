@@ -2,17 +2,19 @@
 //! A FINDSOURCE walk has no single known relay and keeps its own traversal budget.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     net::{IpAddr, Ipv4Addr, SocketAddr},
     time::{Duration, Instant},
 };
 
 use emulebb_kad_dht::{DhtNode, KadReplyTarget};
-use emulebb_kad_proto::{CallbackReq, Ed2kHash, KadPacket, NodeId};
+use emulebb_kad_proto::{CallbackCrypt, CallbackReq, Ed2kHash, KadPacket, NodeId};
 use parking_lot::Mutex;
 use tokio_util::sync::CancellationToken;
 
 use super::Ed2kTransferRuntime;
+use crate::ed2k_client_udp::buddy_relay::send_callback_companion;
+use crate::ed2k_tcp::{EMULE_CRYPT_REQUIRES, EMULE_CRYPT_SUPPORTS};
 use crate::{ban_store::BanStore, ipfilter::IpFilter};
 
 // Stock PacketTracking allows one 0x52 per requesting address per minute.
@@ -58,9 +60,75 @@ pub fn build_kad_callback_req(
     }
 }
 
+/// Both callback directions use the same relay budget, local HELLO identity
+/// and target policy. A discovery walk never has this single destination.
+#[derive(Clone, Copy)]
+pub struct KadCallbackDestination {
+    pub relay: SocketAddr,
+    pub source: IpAddr,
+    pub requester_hash: [u8; 16],
+    pub requester_options: u8,
+    pub source_options: u8,
+}
+
+impl KadCallbackDestination {
+    fn required(self) -> bool {
+        (self.requester_options | self.source_options) & EMULE_CRYPT_REQUIRES != 0
+    }
+
+    fn credentials(self) -> Option<CallbackCrypt> {
+        let supports = self.requester_options & EMULE_CRYPT_SUPPORTS != 0;
+        (supports && emulebb_metadata::has_usable_peer_user_hash(&self.requester_hash))
+            .then(|| CallbackCrypt::new(self.requester_options, self.requester_hash))
+    }
+
+    pub fn compatible(self) -> bool {
+        !self.required()
+            || (self.source_options & EMULE_CRYPT_SUPPORTS != 0 && self.credentials().is_some())
+    }
+}
+
+// A legacy target answers the zero-hash control reask with FILENOTFOUND.
+// Its public UDP port may be translated. Protect one reply per IP for the
+// same interval as aMule KadCallbackCrypt::SentReasks.
+const CONTROL_REPLY_WINDOW: Duration = Duration::from_secs(30);
+const MAX_CONTROL_REPLIES: usize = 64;
+
+#[derive(Default, Debug)]
+struct ControlReplies(VecDeque<(Ipv4Addr, Instant)>);
+
+impl ControlReplies {
+    fn note(&mut self, ip: Ipv4Addr, sent: Instant) {
+        if ip.is_unspecified() {
+            return;
+        }
+        self.0.retain(|&(address, at)| {
+            address != ip && sent.saturating_duration_since(at) < CONTROL_REPLY_WINDOW
+        });
+        if self.0.len() == MAX_CONTROL_REPLIES {
+            self.0.pop_front();
+        }
+        self.0.push_back((ip, sent));
+    }
+
+    fn take(&mut self, ip: Ipv4Addr, received: Instant) -> bool {
+        let Some(i) = self
+            .0
+            .iter()
+            .position(|&(address, at)| address == ip && at <= received)
+        else {
+            return false;
+        };
+        self.0
+            .remove(i)
+            .is_some_and(|(_, at)| received.duration_since(at) < CONTROL_REPLY_WINDOW)
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct KadCallbackSender {
     recent: Mutex<HashMap<Ipv4Addr, Instant>>,
+    controls: Mutex<ControlReplies>,
 }
 
 impl Ed2kTransferRuntime {
@@ -70,6 +138,14 @@ impl Ed2kTransferRuntime {
 }
 
 impl KadCallbackSender {
+    pub(crate) fn take_control_reply(&self, source: Ipv4Addr, received: Instant) -> bool {
+        self.controls.lock().take(source, received)
+    }
+
+    pub(super) fn retire_control_replies(&self) {
+        self.controls.lock().0.clear();
+    }
+
     pub fn relay_allowed(
         endpoint: SocketAddr,
         source: Ipv4Addr,
@@ -124,14 +200,23 @@ impl KadCallbackSender {
     pub async fn send(
         &self,
         dht: &DhtNode,
-        buddy_peer: SocketAddr,
-        request: CallbackReq,
+        destination: KadCallbackDestination,
+        mut request: CallbackReq,
         deadline: Instant,
         cancel: &CancellationToken,
     ) -> KadCallbackDispatch {
-        let IpAddr::V4(relay) = buddy_peer.ip() else {
-            return KadCallbackDispatch::KnownNotSent("Kad callback needs an IPv4 relay".into());
+        let buddy_peer = destination.relay;
+        let (IpAddr::V4(relay), IpAddr::V4(source)) = (buddy_peer.ip(), destination.source) else {
+            return KadCallbackDispatch::KnownNotSent(
+                "Kad callback needs an IPv4 relay and source".into(),
+            );
         };
+        if !destination.compatible() {
+            return KadCallbackDispatch::KnownNotSent(
+                "Kad callback cannot satisfy the required TCP obfuscation policy".into(),
+            );
+        }
+        request.crypt = destination.credentials();
         let now = Instant::now();
         if cancel.is_cancelled() || now >= deadline {
             return KadCallbackDispatch::KnownNotSent(
@@ -140,6 +225,33 @@ impl KadCallbackSender {
         }
         if !self.claim(relay, now) {
             return KadCallbackDispatch::KnownNotSent("Kad callback relay is paced".into());
+        }
+
+        // Register *before* the socket write. A reply can arrive before the
+        // write future is polled to completion on another worker. Once the
+        // companion may have left, keep the relay's charge even if 0x52 fails.
+        let mut charged = false;
+        if let Some(crypt) = request.crypt.as_ref().filter(|_| destination.required()) {
+            self.controls.lock().note(source, now);
+            let companion = send_callback_companion(dht, buddy_peer, &request, crypt);
+            let sent = tokio::select! {
+                biased;
+                () = cancel.cancelled() => None,
+                () = tokio::time::sleep_until(deadline.into()) => None,
+                result = companion => Some(result),
+            };
+            if let Some(Err(error)) = sent {
+                self.controls.lock().0.retain(|row| *row != (source, now));
+                let failed = KadCallbackDispatch::KnownNotSent(error.to_string());
+                self.settle(relay, now, &failed, Instant::now());
+                return failed;
+            }
+            if sent.is_none() || cancel.is_cancelled() || Instant::now() >= deadline {
+                return KadCallbackDispatch::KnownNotSent(
+                    "Kad callback retired during companion dispatch".into(),
+                );
+            }
+            charged = true;
         }
 
         let packet = KadPacket::CallbackReq(request);
@@ -160,7 +272,9 @@ impl KadCallbackSender {
                 "Kad callback deadline elapsed after direct dispatch began".into(),
             ),
         };
-        self.settle(relay, now, &outcome, Instant::now());
+        if !charged || !matches!(outcome, KadCallbackDispatch::KnownNotSent(_)) {
+            self.settle(relay, now, &outcome, Instant::now());
+        }
         outcome
     }
 }
@@ -168,6 +282,55 @@ impl KadCallbackSender {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn kad_callback_companion_reply_one_shot_is_bounded_and_generation_local() {
+        let now = Instant::now();
+        let sender = KadCallbackSender::default();
+        let ip = Ipv4Addr::LOCALHOST;
+        sender.controls.lock().note(ip, now);
+        sender
+            .controls
+            .lock()
+            .note(ip, now + Duration::from_secs(1));
+        assert!(!sender.take_control_reply(ip, now));
+        assert!(!sender.take_control_reply(Ipv4Addr::BROADCAST, now + Duration::from_secs(3)));
+        assert!(sender.take_control_reply(ip, now + CONTROL_REPLY_WINDOW));
+        assert!(!sender.take_control_reply(ip, now + CONTROL_REPLY_WINDOW));
+        sender.controls.lock().note(ip, now);
+        assert!(!sender.take_control_reply(ip, now + CONTROL_REPLY_WINDOW));
+        for n in 1..=(MAX_CONTROL_REPLIES + 1) as u32 {
+            sender.controls.lock().note(n.into(), now);
+        }
+        assert!(!sender.take_control_reply(1.into(), now));
+        assert_eq!(sender.controls.lock().0.len(), MAX_CONTROL_REPLIES);
+        sender.retire_control_replies();
+        assert!(!sender.take_control_reply(2.into(), now));
+    }
+
+    #[test]
+    fn kad_callback_companion_requires_supported_policy_and_usable_local_identity() {
+        let ip = Ipv4Addr::LOCALHOST;
+        let mut route = KadCallbackDestination {
+            relay: (ip, 4672).into(),
+            source: ip.into(),
+            requester_hash: [0x19; 16],
+            requester_options: 0,
+            source_options: 7,
+        };
+        assert!(!route.compatible());
+        route.requester_options = 3;
+        assert!(route.compatible());
+        route.requester_hash = [0; 16];
+        assert!(!route.compatible());
+        route.requester_hash = [0x30; 16];
+        route.requester_options = 7;
+        route.source_options = 0;
+        assert!(!route.compatible());
+        route.requester_options = 0;
+        assert!(route.compatible());
+        assert!(route.credentials().is_none());
+    }
 
     #[test]
     fn callback_relay_checks_the_destination_separately_from_the_source() {

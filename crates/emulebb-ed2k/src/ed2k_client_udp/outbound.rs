@@ -235,6 +235,10 @@ pub(crate) fn build_reask_callback_udp_packet(
         complete_source_count,
         our_udp_version,
     );
+    plaintext_callback(body, *file_hash)
+}
+
+pub(super) fn plaintext_callback(body: Vec<u8>, file_hash: Ed2kHash) -> ClientUdpDatagram {
     let mut datagram = Vec::with_capacity(2 + body.len());
     datagram.push(OP_EMULEPROT);
     datagram.push(OP_REASKCALLBACKUDP);
@@ -245,7 +249,7 @@ pub(crate) fn build_reask_callback_udp_packet(
         opcode: OP_REASKCALLBACKUDP,
         payload: body,
         obfuscated: false,
-        file_hash: Some(*file_hash),
+        file_hash: Some(file_hash),
     }
 }
 
