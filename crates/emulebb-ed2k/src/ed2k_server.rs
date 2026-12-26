@@ -78,12 +78,12 @@ use background::{
     handle_background_udp_packet, log_search_result_page, start_background_server_search,
 };
 pub use background::{
-    Ed2kBackgroundCallbackDispatchOutcome, Ed2kBackgroundKeywordSearchOutcome,
-    Ed2kBackgroundSearchInterrupted, Ed2kServerSearchHandle, Ed2kServerSearchInbox,
-    Ed2kServerSourceBatchTarget, Ed2kServerSourceSearchResult, new_ed2k_server_search_channel,
-    publish_shared_catalog_via_background_session, request_callback_via_background_session,
-    search_keyword_via_background_session, search_source_batch_via_background_session,
-    search_source_via_background_session,
+    Ed2kBackgroundCallbackDispatchOutcome, Ed2kBackgroundCallbackTarget,
+    Ed2kBackgroundKeywordSearchOutcome, Ed2kBackgroundSearchInterrupted, Ed2kServerSearchHandle,
+    Ed2kServerSearchInbox, Ed2kServerSourceBatchTarget, Ed2kServerSourceSearchResult,
+    new_ed2k_server_search_channel, publish_shared_catalog_via_background_session,
+    request_callback_via_background_session, search_keyword_via_background_session,
+    search_source_batch_via_background_session, search_source_via_background_session,
 };
 use diagnostics::{
     dump_ed2k_server_callback_applied, dump_ed2k_server_ident_applied, dump_ed2k_server_loop_meta,

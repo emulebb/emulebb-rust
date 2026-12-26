@@ -1271,6 +1271,36 @@ impl Ed2kTransferRuntime {
         self.callback_preparations.defer_pending();
     }
 
+    /// A server refusal receipt is independent of the HELLO lease. Only an
+    /// exact, unclaimed download can share its request with a waiting upload.
+    pub(crate) fn matches_pending_server_callback(
+        &self,
+        id: Ed2kCallbackTicketId,
+        server_endpoint: SocketAddr,
+        client_id: u32,
+        tcp_port: u16,
+        user_hash: [u8; 16],
+        now: Instant,
+    ) -> bool {
+        self.callback_tickets
+            .lock()
+            .unwrap()
+            .tickets
+            .iter()
+            .any(|ticket| {
+                ticket.id == id
+                    && ticket.expires_at > now
+                    && ticket.route == Ed2kCallbackRoute::Server { server_endpoint }
+                    && ticket.peer.client_id == client_id
+                    && ticket.peer.source_tcp_port == tcp_port
+                    && ticket.peer.expected_user_hash == Some(user_hash)
+                    && matches!(
+                        ticket.state,
+                        CallbackTicketState::Dispatching | CallbackTicketState::Armed
+                    )
+            })
+    }
+
     /// A returning identified download peer can also collect a waiting
     /// upload. An expired or unsent reservation cannot stand in for a send.
     pub(crate) async fn share_callback_for_upload(

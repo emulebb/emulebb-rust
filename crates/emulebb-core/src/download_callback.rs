@@ -410,7 +410,11 @@ impl EmulebbCore {
                             handle,
                             expected_server_endpoint,
                             expected_session_generation,
-                            source.client_id,
+                            emulebb_ed2k::ed2k_server::Ed2kBackgroundCallbackTarget::download(
+                                source.client_id,
+                                &self.ed2k_transfers,
+                                callback_dispatch_guard.ticket_id(),
+                            ),
                             callback_deadline,
                             cancel,
                         )

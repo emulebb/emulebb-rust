@@ -194,7 +194,7 @@ impl Ed2kServerSearchInbox {
         let BackgroundServerSearchRequest::Callback {
             expected_server_endpoint,
             expected_session_generation,
-            client_id,
+            target,
             started,
             response,
             ..
@@ -209,16 +209,113 @@ impl Ed2kServerSearchInbox {
         (
             expected_server_endpoint,
             expected_session_generation,
-            client_id,
+            target.client_id,
         )
+    }
+}
+
+/// Provenance for deduplicating opposite transfer directions on one login.
+/// Protocol-only callers without an active owner retain independent sends.
+#[derive(Debug)]
+pub struct Ed2kBackgroundCallbackTarget {
+    pub(super) client_id: u32,
+    owner: Option<CallbackOwner>,
+}
+
+#[derive(Debug)]
+enum CallbackOwner {
+    Upload {
+        hash: [u8; 16],
+        tcp: u16,
+        cancel: CancellationToken,
+    },
+    Download {
+        transfers: std::sync::Weak<crate::ed2k_transfer::Ed2kTransferRuntime>,
+        ticket: crate::ed2k_transfer::Ed2kCallbackTicketId,
+    },
+}
+
+impl From<u32> for Ed2kBackgroundCallbackTarget {
+    fn from(client_id: u32) -> Self {
+        Self {
+            client_id,
+            owner: None,
+        }
+    }
+}
+
+impl Ed2kBackgroundCallbackTarget {
+    pub(crate) fn upload(
+        client_id: u32,
+        hash: Option<[u8; 16]>,
+        tcp: u16,
+        cancel: &CancellationToken,
+    ) -> Self {
+        let owner = hash
+            .filter(emulebb_metadata::has_usable_peer_user_hash)
+            .filter(|_| tcp != 0)
+            .map(|hash| CallbackOwner::Upload {
+                hash,
+                tcp,
+                cancel: cancel.clone(),
+            });
+        Self { client_id, owner }
+    }
+
+    /// Reference the live ticket. A receipt for an earlier HELLO can remain
+    /// in the server's refusal window after the transfer has already begun.
+    pub fn download(
+        client_id: u32,
+        transfers: &Arc<crate::ed2k_transfer::Ed2kTransferRuntime>,
+        ticket: crate::ed2k_transfer::Ed2kCallbackTicketId,
+    ) -> Self {
+        Self {
+            client_id,
+            owner: Some(CallbackOwner::Download {
+                transfers: Arc::downgrade(transfers),
+                ticket,
+            }),
+        }
+    }
+
+    fn shares_live_peer(&self, other: &Self, server: SocketAddr, now: Instant) -> bool {
+        if self.client_id != other.client_id {
+            return false;
+        }
+        let (Some(left), Some(right)) = (&self.owner, &other.owner) else {
+            return false;
+        };
+        match (left, right) {
+            (
+                CallbackOwner::Upload { hash, tcp, cancel },
+                CallbackOwner::Download { transfers, ticket },
+            )
+            | (
+                CallbackOwner::Download { transfers, ticket },
+                CallbackOwner::Upload { hash, tcp, cancel },
+            ) => {
+                !cancel.is_cancelled()
+                    && transfers.upgrade().is_some_and(|runtime| {
+                        runtime.matches_pending_server_callback(
+                            *ticket,
+                            server,
+                            self.client_id,
+                            *tcp,
+                            *hash,
+                            now,
+                        )
+                    })
+            }
+            _ => false,
+        }
     }
 }
 
 /// Whether a background-session callback command reached the server socket.
 #[derive(Debug)]
 pub enum Ed2kBackgroundCallbackDispatchOutcome {
-    /// The complete `OP_CALLBACKREQUEST` frame was written. The receipt
-    /// resolves successfully only for an attributable server refusal.
+    /// The client completed one frame write, possibly shared between a
+    /// download and an upload. Only an attributable refusal resolves the receipt.
     Sent { refusal: oneshot::Receiver<()> },
     /// The command was proven not to have reached a server session.
     NotSent { reason: String },
@@ -238,9 +335,25 @@ pub(super) struct BackgroundCallbackRequests {
 
 #[derive(Debug)]
 struct PendingCallbackRefusal {
-    client_id: u32,
+    target: Ed2kBackgroundCallbackTarget,
+    generation: u64,
     deadline: TokioInstant,
     refusal: Option<oneshot::Sender<()>>,
+    joined: Option<oneshot::Sender<()>>,
+}
+
+impl PendingCallbackRefusal {
+    fn notify(&mut self) -> bool {
+        let first = self
+            .refusal
+            .take()
+            .is_some_and(|sender| sender.send(()).is_ok());
+        let second = self
+            .joined
+            .take()
+            .is_some_and(|sender| sender.send(()).is_ok());
+        first || second
+    }
 }
 
 impl BackgroundCallbackRequests {
@@ -257,9 +370,40 @@ impl BackgroundCallbackRequests {
         }
     }
 
+    /// Join only a confirmed send on this exact login. The two owners
+    /// keep separate deadlines and each gets its own attributable refusal.
+    fn join(
+        &mut self,
+        target: &Ed2kBackgroundCallbackTarget,
+        endpoint: SocketAddr,
+        generation: u64,
+        deadline: TokioInstant,
+        now: TokioInstant,
+    ) -> Option<oneshot::Receiver<()>> {
+        self.expire(now);
+        let sent = self.pending.iter_mut().find(|entry| {
+            entry.generation == generation
+                && entry.joined.is_none()
+                && entry.refusal.as_ref().is_some_and(|tx| !tx.is_closed())
+                && entry
+                    .target
+                    .shares_live_peer(target, endpoint, now.into_std())
+        })?;
+        let (notify, refusal) = oneshot::channel();
+        sent.joined = Some(notify);
+        sent.deadline = sent.deadline.max(deadline);
+        // Extending an existing physical request cannot resolve uncertainty
+        // about another write, even after the first owner stops waiting.
+        if let Some(until) = &mut self.untagged_ambiguous_until {
+            *until = (*until).max(sent.deadline);
+        }
+        Some(refusal)
+    }
+
     fn record(
         &mut self,
-        client_id: u32,
+        target: Ed2kBackgroundCallbackTarget,
+        generation: u64,
         deadline: TokioInstant,
         refusal: oneshot::Sender<()>,
         now: TokioInstant,
@@ -279,11 +423,12 @@ impl BackgroundCallbackRequests {
         if let Some(existing) = self
             .pending
             .iter_mut()
-            .find(|entry| entry.client_id == client_id)
+            .find(|entry| entry.target.client_id == target.client_id)
         {
             // A target ID alone cannot separate two attempts to the same peer.
             existing.deadline = existing.deadline.max(deadline);
             existing.refusal = None;
+            existing.joined = None;
             return;
         }
         if self.pending.len() == MAX_TRACKED_CALLBACKS {
@@ -294,7 +439,9 @@ impl BackgroundCallbackRequests {
             return;
         }
         self.pending.push(PendingCallbackRefusal {
-            client_id,
+            target,
+            generation,
+            joined: None,
             deadline,
             refusal: Some(refusal),
         });
@@ -302,21 +449,20 @@ impl BackgroundCallbackRequests {
 
     pub(super) fn refuse(&mut self, refusal: CallbackRefusal, now: TokioInstant) -> bool {
         self.expire(now);
-        let sender = match refusal {
+        match refusal {
             CallbackRefusal::Untagged
                 if self.untagged_ambiguous_until.is_none() && self.pending.len() == 1 =>
             {
-                self.pending.pop().and_then(|entry| entry.refusal)
+                self.pending.pop().is_some_and(|mut entry| entry.notify())
             }
-            CallbackRefusal::Untagged => None,
+            CallbackRefusal::Untagged => false,
             CallbackRefusal::Target(client_id) => self
                 .pending
                 .iter_mut()
-                .find(|entry| entry.client_id == client_id)
+                .find(|entry| entry.target.client_id == client_id)
                 // Keep the target through its deadline to guard an early retry.
-                .and_then(|entry| entry.refusal.take()),
-        };
-        sender.is_some_and(|sender| sender.send(()).is_ok())
+                .is_some_and(PendingCallbackRefusal::notify),
+        }
     }
 }
 
@@ -372,7 +518,7 @@ pub(super) enum BackgroundServerSearchRequest {
     Callback {
         expected_server_endpoint: SocketAddr,
         expected_session_generation: u64,
-        client_id: u32,
+        target: Ed2kBackgroundCallbackTarget,
         deadline: TokioInstant,
         cancel: CancellationToken,
         started: oneshot::Sender<()>,
@@ -632,10 +778,12 @@ pub async fn request_callback_via_background_session(
     handle: &Ed2kServerSearchHandle,
     expected_server_endpoint: SocketAddr,
     expected_session_generation: u64,
-    client_id: u32,
+    target: impl Into<Ed2kBackgroundCallbackTarget>,
     deadline: Instant,
     cancel: &CancellationToken,
 ) -> Result<Ed2kBackgroundCallbackDispatchOutcome> {
+    let target = target.into();
+    let client_id = target.client_id;
     if client_id == 0 || !is_low_id(client_id) {
         return Ok(Ed2kBackgroundCallbackDispatchOutcome::NotSent {
             reason: format!(
@@ -662,7 +810,7 @@ pub async fn request_callback_via_background_session(
         started,
         expected_server_endpoint,
         expected_session_generation,
-        client_id,
+        target,
         deadline,
         cancel: cancel.clone(),
         response,
@@ -1076,12 +1224,13 @@ pub(super) async fn start_background_server_search(
         BackgroundServerSearchRequest::Callback {
             expected_server_endpoint,
             expected_session_generation,
-            client_id,
+            target,
             deadline,
             cancel,
             started,
             response,
         } => {
+            let client_id = target.client_id;
             let Some(response) = stop_callback_before_dispatch(
                 &cancel,
                 deadline,
@@ -1141,6 +1290,20 @@ pub(super) async fn start_background_server_search(
             {
                 return Ok(None);
             }
+            if let Some(refusal) = session.callback_requests.join(
+                &target,
+                expected_server_endpoint,
+                expected_session_generation,
+                deadline,
+                TokioInstant::now(),
+            ) {
+                debug!(
+                    "shared confirmed ED2K callback client_id={client_id} endpoint={} generation={expected_session_generation}",
+                    session.endpoint
+                );
+                let _ = response.send(Ok(refusal));
+                return Ok(None);
+            }
             session.set_phase(
                 ServerSessionPhase::SearchActive,
                 format!("dispatching background callback request client_id={client_id}"),
@@ -1157,9 +1320,13 @@ pub(super) async fn start_background_server_search(
                 client_id, session.endpoint, session.trace_id, session.trace_role
             );
             let (refuse, refusal) = oneshot::channel();
-            session
-                .callback_requests
-                .record(client_id, deadline, refuse, TokioInstant::now());
+            session.callback_requests.record(
+                target,
+                expected_session_generation,
+                deadline,
+                refuse,
+                TokioInstant::now(),
+            );
             let _ = response.send(Ok(refusal));
             Ok(None)
         }
@@ -1334,7 +1501,7 @@ mod callback_dispatch_tests {
                 started: oneshot::channel().0,
                 expected_server_endpoint: expected_server_endpoint(),
                 expected_session_generation: 1,
-                client_id: 0x1111,
+                target: 0x1111u32.into(),
                 deadline: TokioInstant::now() + Duration::from_secs(1),
                 cancel: CancellationToken::new(),
                 response,
@@ -1397,8 +1564,8 @@ mod callback_dispatch_tests {
         let mut requests = BackgroundCallbackRequests::default();
         let (refuse_first, mut first) = oneshot::channel();
         let (refuse_second, mut second) = oneshot::channel();
-        requests.record(7, early, refuse_first, now);
-        requests.record(8, late, refuse_second, now);
+        requests.record(7u32.into(), 7, early, refuse_first, now);
+        requests.record(8u32.into(), 7, late, refuse_second, now);
 
         assert!(!requests.refuse(CallbackRefusal::Untagged, now));
         assert!(!requests.refuse(CallbackRefusal::Untagged, early));
@@ -1409,7 +1576,13 @@ mod callback_dispatch_tests {
         assert_eq!(second.try_recv(), Ok(()));
 
         let (refuse_third, mut third) = oneshot::channel();
-        requests.record(9, late + Duration::from_secs(1), refuse_third, late);
+        requests.record(
+            9u32.into(),
+            7,
+            late + Duration::from_secs(1),
+            refuse_third,
+            late,
+        );
         assert!(requests.refuse(CallbackRefusal::Untagged, late));
         assert_eq!(third.try_recv(), Ok(()));
     }
@@ -1421,8 +1594,8 @@ mod callback_dispatch_tests {
         let mut requests = BackgroundCallbackRequests::default();
         let (refuse_first, mut first) = oneshot::channel();
         let (refuse_second, mut second) = oneshot::channel();
-        requests.record(7, deadline, refuse_first, now);
-        requests.record(8, deadline, refuse_second, now);
+        requests.record(7u32.into(), 7, deadline, refuse_first, now);
+        requests.record(8u32.into(), 7, deadline, refuse_second, now);
 
         assert!(requests.refuse(CallbackRefusal::Target(7), now));
         assert_eq!(first.try_recv(), Ok(()));
@@ -1430,7 +1603,7 @@ mod callback_dispatch_tests {
         assert_eq!(second.try_recv(), Err(oneshot::error::TryRecvError::Empty));
 
         let (refuse_retry, mut retry) = oneshot::channel();
-        requests.record(7, deadline, refuse_retry, now);
+        requests.record(7u32.into(), 7, deadline, refuse_retry, now);
         assert!(!requests.refuse(CallbackRefusal::Target(7), now));
         assert_eq!(retry.try_recv(), Err(oneshot::error::TryRecvError::Closed));
         assert!(requests.refuse(CallbackRefusal::Target(8), now));
@@ -1444,14 +1617,20 @@ mod callback_dispatch_tests {
         let later = deadline + Duration::from_secs(1);
         let mut requests = BackgroundCallbackRequests::default();
         for client_id in 1..=MAX_TRACKED_CALLBACKS as u32 + 1 {
-            requests.record(client_id, deadline, oneshot::channel().0, now);
+            requests.record(client_id.into(), 7, deadline, oneshot::channel().0, now);
         }
-        requests.record(1, later, oneshot::channel().0, now);
+        requests.record(1u32.into(), 7, later, oneshot::channel().0, now);
         assert!(!requests.refuse(CallbackRefusal::Target(1), deadline));
         assert!(!requests.refuse(CallbackRefusal::Untagged, deadline));
 
         let (refuse, mut reply) = oneshot::channel();
-        requests.record(1, later + Duration::from_secs(1), refuse, later);
+        requests.record(
+            1u32.into(),
+            7,
+            later + Duration::from_secs(1),
+            refuse,
+            later,
+        );
         assert!(requests.refuse(CallbackRefusal::Target(1), later));
         assert_eq!(reply.try_recv(), Ok(()));
     }

@@ -109,6 +109,228 @@ async fn read_source_request_frame(peer: &mut TcpStream) -> (u8, Vec<u8>) {
     (header[5], payload)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum CallbackOverlap {
+    Same,
+    UnknownHash,
+    ChangedHash,
+    ChangedPort,
+    Returned,
+    Retired,
+    Unidentified,
+}
+
+#[tokio::test]
+async fn shared_background_callback_delivers_one_frame_and_both_refusals() {
+    for upload_first in [false, true] {
+        check_shared_callback(upload_first, CallbackOverlap::Same).await;
+    }
+}
+
+#[tokio::test]
+async fn shared_background_callback_needs_two_matching_live_owners() {
+    for case in [
+        CallbackOverlap::UnknownHash,
+        CallbackOverlap::ChangedHash,
+        CallbackOverlap::ChangedPort,
+        CallbackOverlap::Returned,
+        CallbackOverlap::Retired,
+        CallbackOverlap::Unidentified,
+    ] {
+        check_shared_callback(case == CallbackOverlap::Retired, case).await;
+    }
+}
+
+async fn check_shared_callback(upload_first: bool, case: CallbackOverlap) {
+    use crate::ed2k_server::Ed2kBackgroundCallbackTarget;
+    use crate::ed2k_server::{
+        Ed2kBackgroundCallbackDispatchOutcome, request_callback_via_background_session,
+    };
+    use crate::ed2k_transfer::{
+        Ed2kCallbackDownload, Ed2kCallbackReservation, Ed2kCallbackTicketRequest, Ed2kSourceHint,
+        Ed2kTransferRuntime, test_support::admit_download_job,
+    };
+
+    let live_endpoint = SocketAddr::from((Ipv4Addr::new(203, 0, 113, 10), 4661));
+    let generation = 7;
+    let id = 0x0012_3456_u32;
+    let user_hash = [0x58; 16];
+    let (mut session, mut wire) = connected_background_test_session().await;
+    mark_background_session_connected(
+        &mut session,
+        live_endpoint,
+        generation,
+        u32::from_le_bytes([198, 51, 100, 2]),
+    )
+    .await;
+    let server = background_test_server(live_endpoint);
+    let shared_catalog = Arc::new(RwLock::new(IndexedSharedCatalog::default()));
+    let root = crate::paths::unique_test_dir("ed2k-same-server-callback");
+    let transfers = Arc::new(Ed2kTransferRuntime::load_or_create(&root).unwrap());
+    let file_hash = Ed2kHash::from_bytes([0x7a; 16]);
+    let job = admit_download_job(&transfers, file_hash, "callback.bin".into(), 4096);
+    let request = Ed2kCallbackTicketRequest::server(
+        live_endpoint,
+        id,
+        Some(user_hash),
+        4662,
+        Ed2kCallbackDownload {
+            preparation_id: None,
+            job_token: job.token,
+            file_hash,
+            display_name: "callback.bin".into(),
+            file_size: 4096,
+            source: Ed2kSourceHint {
+                ip: "192.0.2.4".into(),
+                tcp_port: 4662,
+                user_hash: Some(hex::encode(user_hash)),
+                connect_options: None,
+                file_comment: String::new(),
+                file_rating: 0,
+            },
+        },
+        Duration::from_secs(30),
+    )
+    .unwrap();
+    let Ed2kCallbackReservation::Dispatch(permit) =
+        transfers.reserve_callback_ticket(request).await.unwrap()
+    else {
+        panic!("missing server dispatch")
+    };
+    let mut download = Some(transfers.begin_callback_ticket_dispatch(permit).unwrap());
+    let upload = CancellationToken::new();
+    let fetch = CancellationToken::new();
+    let (handle, mut inbox) = new_ed2k_server_search_channel(2);
+    let mut receipts = Vec::new();
+    for sending_upload in [upload_first, !upload_first] {
+        let cancel = if sending_upload { &upload } else { &fetch };
+        let target = if case == CallbackOverlap::Unidentified {
+            id.into()
+        } else if sending_upload {
+            let hash = match case {
+                CallbackOverlap::UnknownHash => None,
+                CallbackOverlap::ChangedHash => Some([0x59; 16]),
+                _ => Some(user_hash),
+            };
+            let tcp = if case == CallbackOverlap::ChangedPort {
+                4663
+            } else {
+                4662
+            };
+            Ed2kBackgroundCallbackTarget::upload(id, hash, tcp, cancel)
+        } else {
+            Ed2kBackgroundCallbackTarget::download(
+                id,
+                &transfers,
+                download.as_ref().unwrap().ticket_id(),
+            )
+        };
+        let request = request_callback_via_background_session(
+            &handle,
+            live_endpoint,
+            generation,
+            target,
+            std::time::Instant::now() + Duration::from_secs(10),
+            cancel,
+        );
+        let write = async {
+            let command = inbox.recv(false).await.unwrap();
+            let pending = start_background_server_search(
+                &mut session,
+                BackgroundServerSearchContext {
+                    server: &server,
+                    pending_deadline: None,
+                    connect_options: 0,
+                    shared_catalog: &shared_catalog,
+                    bind_ip: crate::test_bind_ip(),
+                    tcp_port: 4662,
+                },
+                command,
+            )
+            .await
+            .unwrap();
+            assert!(pending.is_none());
+        };
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(request, write)
+        })
+        .await
+        .unwrap();
+        let Ed2kBackgroundCallbackDispatchOutcome::Sent { refusal } = result.unwrap() else {
+            panic!("missing callback confirmation")
+        };
+        receipts.push(refusal);
+        if !sending_upload {
+            download.take().unwrap().mark_dispatched();
+            if case == CallbackOverlap::Returned {
+                let claimed = transfers
+                    .lease_callback_tickets(crate::ed2k_transfer::Ed2kCallbackHelloIdentity {
+                        user_hash,
+                        client_id: id,
+                        server_endpoint: Some(live_endpoint),
+                        peer_ip: None,
+                        tcp_port: 4662,
+                    })
+                    .await
+                    .unwrap();
+                assert!(claimed.is_some());
+            }
+        } else if case == CallbackOverlap::Retired {
+            upload.cancel();
+        }
+    }
+    assert_eq!(
+        read_source_request_frame(&mut wire).await,
+        (OP_CALLBACKREQUEST, id.to_le_bytes().to_vec())
+    );
+    session
+        .socket_for_test()
+        .shutdown(std::net::Shutdown::Write)
+        .unwrap();
+    let mut following = Vec::new();
+    tokio::time::timeout(Duration::from_secs(5), wire.read_to_end(&mut following))
+        .await
+        .unwrap()
+        .unwrap();
+    if case != CallbackOverlap::Same {
+        // A real second request must keep refusal attribution ambiguous.
+        assert_eq!(following.len(), 10, "{case:?}");
+        assert_eq!(following[5], OP_CALLBACKREQUEST);
+        assert_eq!(&following[6..], &id.to_le_bytes());
+    } else {
+        assert!(
+            following.is_empty(),
+            "one live login sent a second callback to the same identified waiter"
+        );
+    }
+    let context = background_test_context(Arc::clone(&session.state), Duration::from_secs(1));
+    handle_test_server_packet(
+        &mut session,
+        Ed2kPacket {
+            opcode: OP_CALLBACK_FAIL,
+            payload: if upload_first {
+                vec![0x56, 0x34, 0x12, 0, 5]
+            } else {
+                Vec::new()
+            },
+        },
+        &context,
+        false,
+    )
+    .await
+    .unwrap();
+    for mut refusal in receipts {
+        if case == CallbackOverlap::Same {
+            assert_eq!(refusal.try_recv(), Ok(()));
+        } else {
+            assert_eq!(
+                refusal.try_recv(),
+                Err(oneshot::error::TryRecvError::Closed)
+            );
+        }
+    }
+}
+
 #[tokio::test]
 async fn background_callback_writes_only_on_the_expected_server_generation() {
     assert_background_callback_refused(Vec::new()).await;
@@ -150,7 +372,7 @@ async fn assert_background_callback_refused(refusal_payload: Vec<u8>) {
             started,
             expected_server_endpoint: live_endpoint,
             expected_session_generation: generation,
-            client_id: target_low_id,
+            target: target_low_id.into(),
             deadline: TokioInstant::now() + Duration::from_secs(1),
             cancel: CancellationToken::new(),
             response,
@@ -224,7 +446,7 @@ async fn background_callback_rejects_a_stale_or_ineligible_route_without_writing
                 started: oneshot::channel().0,
                 expected_server_endpoint: expected_endpoint,
                 expected_session_generation: expected_generation,
-                client_id: 0x0012_3456,
+                target: 0x0012_3456u32.into(),
                 deadline: TokioInstant::now() + Duration::from_secs(1),
                 cancel: CancellationToken::new(),
                 response,

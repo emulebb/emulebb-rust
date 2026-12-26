@@ -31,8 +31,8 @@ use crate::{
     buddy_socket::BuddySocketRegistry,
     ed2k_client_udp::{DirectCallbackArgs, DirectCallbackDispatchOutcome, DirectCallbackSender},
     ed2k_server::{
-        Ed2kBackgroundCallbackDispatchOutcome, Ed2kServerSearchHandle, Ed2kServerState,
-        request_callback_via_background_session,
+        Ed2kBackgroundCallbackDispatchOutcome, Ed2kBackgroundCallbackTarget,
+        Ed2kServerSearchHandle, Ed2kServerState, request_callback_via_background_session,
     },
     ed2k_transfer::{
         Ed2kTransferRuntime, Ed2kUploadCallbackPermit, Ed2kUploadCallbackRoute,
@@ -577,14 +577,16 @@ async fn dispatch_server_upload_callback(
             &server_search,
             endpoint,
             session_generation,
-            client_id,
+            Ed2kBackgroundCallbackTarget::upload(client_id, permit.peer.user_hash, permit.peer.tcp_port, &cancel),
             permit.expires_at,
             &cancel,
         ) => result,
     };
     match outcome {
         Ok(Ed2kBackgroundCallbackDispatchOutcome::Sent { refusal }) => {
-            debug!("sent OP_CALLBACKREQUEST via shared server {endpoint} for LowID {client_id}");
+            debug!(
+                "confirmed OP_CALLBACKREQUEST via shared server {endpoint} for LowID {client_id}"
+            );
             let refusal = tokio::select! {
                 biased;
                 () = runtime_cancel.cancelled() => {

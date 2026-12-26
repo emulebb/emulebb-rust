@@ -687,9 +687,9 @@ pub(super) async fn run_one_server_session(
                                 session.endpoint,
                                 session.trace_id
                             ),
-                            BackgroundServerSearchRequest::Callback { client_id, .. } => debug!(
+                            BackgroundServerSearchRequest::Callback { target, .. } => debug!(
                                 "queued ED2K background callback request client_id={} endpoint={} trace_id={} awaiting login",
-                                client_id,
+                                target.client_id,
                                 session.endpoint,
                                 session.trace_id
                             ),
