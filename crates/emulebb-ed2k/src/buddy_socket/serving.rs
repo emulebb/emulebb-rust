@@ -9,6 +9,10 @@ use tokio::sync::mpsc::{Sender, error::TrySendError};
 use tokio::time::Instant;
 use tokio_util::sync::{CancellationToken, DropGuard};
 
+mod assistance;
+mod limits;
+use assistance::{Assistance, Delivery};
+
 /// Availability of the selected route for one offered relationship.
 /// Transient lock contention cannot grant access or evict an unrelated peer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -45,6 +49,7 @@ struct ServedBuddy {
     eligible: Box<dyn Fn() -> BuddyEligibility + Send + Sync>,
     socket: Option<InboundBuddySocket>,
     traffic: RelayBudget,
+    assist: Assistance,
 }
 
 impl std::fmt::Debug for ServedBuddy {
@@ -72,22 +77,24 @@ impl ServedBuddy {
 
 #[derive(Debug)]
 struct InboundBuddySocket {
-    sender: Sender<Vec<u8>>,
+    sender: Sender<Delivery>,
+    revoked: CancellationToken,
     _revoke: DropGuard,
     attached_at: Instant,
 }
 
-/// Only the two existing classic control families enter the held socket.
-/// Limit the incoming Kad callback per requester *and* per served client.
+/// Limit each control family independently, sharing the slot byte budget.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RelayKind {
     Callback,
     Reask,
+    Rendezvous,
 }
 
 #[derive(Default, Debug)]
 struct RelayBudget {
     senders: Vec<Requester>,
+    introductions: ByteBudget,
     bytes: ByteBudget,
 }
 
@@ -103,6 +110,14 @@ impl RelayBudget {
     fn admit(&mut self, ip: Ipv4Addr, kind: RelayKind, now: Instant, size: usize) -> bool {
         if !self.bytes.permits(now, size, SLOT_BYTES) {
             return false;
+        }
+        if kind == RelayKind::Rendezvous {
+            // A rendezvous does not spend the peer's classic callback quota.
+            if !self.introductions.permits(now, 1, 48) {
+                return false;
+            }
+            self.introductions.used += 1;
+            return true;
         }
         let recent = |at: Instant| now.saturating_duration_since(at) < RELAY_WINDOW;
         let sender = if let Some(index) = self.senders.iter().position(|s| s.ip == ip) {
@@ -141,6 +156,7 @@ impl RelayBudget {
                 }
                 sender.reasks += 1;
             }
+            RelayKind::Rendezvous => unreachable!("separate introduction budget"),
         }
         true
     }
@@ -165,6 +181,25 @@ impl ByteBudget {
     }
 }
 
+/// Counts for this network installation. A write confirms only the
+/// intermediary's send to the associated Buddy stream.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RendezvousStatus {
+    pub received: u64,
+    pub queued: u64,
+    pub written: u64,
+    pub hints: u64,
+    pub punches: u64,
+    pub failures: u64,
+    pub incompatible: u64,
+    pub refused: u64,
+    pub unknown: u64,
+    pub limited: u64,
+    pub malformed: u64,
+    pub expired: u64,
+}
+
 /// Only counts and ages are exposed. No peer addresses, hashes or Buddy IDs.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -184,6 +219,16 @@ pub struct BuddyServingStatus {
     pub limited: u64,
     pub written: u64,
     pub forwarded_bytes: u64,
+    pub rendezvous: RendezvousStatus,
+}
+
+impl BuddyServingStatus {
+    fn record_limit(&mut self, kind: RelayKind) {
+        self.limited = self.limited.saturating_add(1);
+        if kind == RelayKind::Rendezvous {
+            self.rendezvous.limited = self.rendezvous.limited.saturating_add(1);
+        }
+    }
 }
 
 #[derive(Default, Debug)]
@@ -192,11 +237,14 @@ pub(super) struct ServedBuddies {
     next_generation: u64,
     totals: BuddyServingStatus,
     traffic: ByteBudget,
+    limits: limits::Limits,
 }
 
 impl ServedBuddies {
     fn sweep(&mut self, now: Instant) {
-        self.slots.retain(|slot| {
+        self.limits.prune(now);
+        self.slots.retain_mut(|slot| {
+            slot.assist.prune(now);
             if slot.expired(now) {
                 self.totals.expired = self.totals.expired.saturating_add(1);
                 return false;
@@ -220,6 +268,7 @@ impl ServedBuddies {
         id: ExpectedInboundBuddy,
         port: u16,
         transfers: &Ed2kTransferRuntime,
+        assist: Assistance,
         eligible: impl Fn() -> BuddyEligibility + Send + Sync + 'static,
     ) -> Result<u64, BuddyRefusal> {
         let now = Instant::now();
@@ -240,7 +289,19 @@ impl ServedBuddies {
         }) {
             return Err(BuddyRefusal::Conflict);
         }
-        if self.available(transfers) == 0 {
+        // aMule KadServedBuddyPolicy.h reserves the last third for
+        // transport-capable peers when this daemon can actually help them.
+        // Existing slots are never displaced. Small budgets reserve zero.
+        let cap = serving_capacity(transfers.concurrent_connection_cap());
+        let reserved = assist.relays
+            && assist.transports == 0
+            && self
+                .slots
+                .iter()
+                .filter(|s| s.assist.transports == 0)
+                .count()
+                >= cap - cap / 3;
+        if reserved || self.available(transfers) == 0 {
             return Err(BuddyRefusal::Capacity);
         }
         let endpoint = transfers
@@ -257,6 +318,7 @@ impl ServedBuddies {
             eligible: Box::new(eligible),
             socket: None,
             traffic: RelayBudget::default(),
+            assist,
         });
         Ok(generation)
     }
@@ -357,7 +419,7 @@ pub struct InboundBuddyAttachment {
     registry: BuddySocketRegistry,
     generation: u64,
     pub buddy_id: NodeId,
-    receiver: tokio::sync::mpsc::Receiver<Vec<u8>>,
+    receiver: tokio::sync::mpsc::Receiver<Delivery>,
     revoked: CancellationToken,
 }
 
@@ -383,15 +445,37 @@ impl InboundBuddyAttachment {
     /// Check the exact generation again after queueing. A temporarily
     /// unavailable verdict must never authorize stale traffic.
     pub async fn next_relay(&mut self) -> Option<Vec<u8>> {
+        self.next_delivery().await.map(|frame| frame.bytes)
+    }
+
+    pub(crate) async fn next_delivery(&mut self) -> Option<Delivery> {
         loop {
             let frame = tokio::select! {
                 biased;
                 () = self.revoked.cancelled() => return None,
                 frame = self.receiver.recv() => frame?,
             };
-            if self.registry.lock().serving.usable(self.generation) {
-                return Some(frame);
+            let mut inner = self.registry.lock();
+            let serving = &mut inner.serving;
+            if !serving.usable(self.generation) {
+                continue;
             }
+            if let Some(request) = frame.requester() {
+                let counts = &mut serving.totals.rendezvous;
+                if frame.stale(Instant::now()) {
+                    counts.expired = counts.expired.saturating_add(1);
+                    continue;
+                }
+                if !serving
+                    .slots
+                    .iter()
+                    .any(|slot| slot.generation == self.generation && slot.assist.allowed(request))
+                {
+                    counts.refused = counts.refused.saturating_add(1);
+                    continue;
+                }
+            }
+            return Some(frame);
         }
     }
 
@@ -424,10 +508,21 @@ impl BuddySocketRegistry {
         transfers: &Ed2kTransferRuntime,
         eligible: impl Fn() -> BuddyEligibility + Send + Sync + 'static,
     ) -> Result<InboundBuddyReservation, BuddyRefusal> {
+        self.reserve_with_assistance(identity, port, transfers, Assistance::default(), eligible)
+    }
+
+    fn reserve_with_assistance(
+        &self,
+        identity: ExpectedInboundBuddy,
+        port: u16,
+        transfers: &Ed2kTransferRuntime,
+        assist: Assistance,
+        eligible: impl Fn() -> BuddyEligibility + Send + Sync + 'static,
+    ) -> Result<InboundBuddyReservation, BuddyRefusal> {
         let mut inner = self.lock();
         let serving = &mut inner.serving;
         let generation = serving
-            .reserve(identity, port, transfers, eligible)
+            .reserve(identity, port, transfers, assist, eligible)
             .inspect_err(|_| {
                 serving.totals.refused = serving.totals.refused.saturating_add(1);
             })?;
@@ -450,7 +545,9 @@ impl BuddySocketRegistry {
     }
 
     pub fn clear_inbound(&self) {
-        self.lock().serving.slots.clear();
+        let mut inner = self.lock();
+        inner.serving.slots.clear();
+        inner.serving.limits = limits::Limits::default();
     }
 
     /// Called on the existing Kad maintenance tick, also checked on demand.
@@ -530,6 +627,7 @@ impl BuddySocketRegistry {
         let revoked = CancellationToken::new();
         slot.socket = Some(InboundBuddySocket {
             sender,
+            revoked: revoked.clone(),
             attached_at: Instant::now(),
             _revoke: revoked.clone().drop_guard(),
         });
@@ -581,7 +679,7 @@ impl BuddySocketRegistry {
     ) -> Option<SocketAddr> {
         let mut inner = self.lock();
         let serving = &mut inner.serving;
-        let result = serving.forward(id, from, kind, encode);
+        let result = serving.forward(id, from, kind, |matched| Delivery::classic(encode(matched)));
         if result.is_none() {
             serving.totals.dropped = serving.totals.dropped.saturating_add(1);
         }
@@ -600,7 +698,7 @@ impl BuddySocketRegistry {
     }
 
     #[cfg(test)]
-    pub(crate) fn attach_inbound(&self, buddy_id: NodeId, sender: Sender<Vec<u8>>) -> bool {
+    pub(crate) fn attach_inbound(&self, buddy_id: NodeId, sender: Sender<Delivery>) -> bool {
         let dir = tempfile::tempdir().unwrap();
         let transfers = Ed2kTransferRuntime::load_or_create(dir.path()).unwrap();
         let identity = ExpectedInboundBuddy {
@@ -615,10 +713,12 @@ impl BuddySocketRegistry {
         if !offer.commit() {
             return false;
         }
+        let revoked = CancellationToken::new();
         self.lock().serving.get_mut(generation).unwrap().socket = Some(InboundBuddySocket {
             sender,
             attached_at: Instant::now(),
-            _revoke: CancellationToken::new().drop_guard(),
+            _revoke: revoked.clone().drop_guard(),
+            revoked,
         });
         true
     }
@@ -630,7 +730,7 @@ impl ServedBuddies {
         id: NodeId,
         from: Ipv4Addr,
         kind: RelayKind,
-        encode: impl FnOnce(NodeId) -> Vec<u8>,
+        encode: impl FnOnce(NodeId) -> Delivery,
     ) -> Option<SocketAddr> {
         if !usable_address(from) {
             return None;
@@ -652,7 +752,7 @@ impl ServedBuddies {
         let permit = match sender.try_reserve() {
             Ok(permit) => permit,
             Err(TrySendError::Full(())) => {
-                self.totals.limited = self.totals.limited.saturating_add(1);
+                self.totals.record_limit(kind);
                 return None;
             }
             Err(TrySendError::Closed(())) => {
@@ -662,11 +762,11 @@ impl ServedBuddies {
         };
         let frame = encode(slot.identity.buddy_id);
         let now = Instant::now();
-        let len = frame.len();
+        let len = frame.bytes.len();
         if !self.traffic.permits(now, len, MAX_SERVED * SLOT_BYTES)
             || !slot.traffic.admit(from, kind, now, len)
         {
-            self.totals.limited = self.totals.limited.saturating_add(1);
+            self.totals.record_limit(kind);
             return None;
         }
         permit.send(frame);
@@ -675,6 +775,7 @@ impl ServedBuddies {
         let count = match kind {
             RelayKind::Callback => &mut self.totals.callbacks,
             RelayKind::Reask => &mut self.totals.reasks,
+            RelayKind::Rendezvous => &mut self.totals.rendezvous.queued,
         };
         *count = count.saturating_add(1);
         Some(slot.endpoint.endpoint())

@@ -1020,10 +1020,37 @@ async fn handle_inbound_datagram(
                 return;
             }
             ReaskInboundOutcome::BuddyRelay { callback, from } => {
-                // The relay forwards the post-buddy-id tail verbatim (oracle
-                // ClientUDPSocket.cpp memcpy(packet+16)), so our udp_version does not
-                // gate it.
-                if super::buddy_relay::relay_buddy_reask_callback(buddy_registry, &callback, from) {
+                // Only the shared extended envelope is rebuilt. A classic
+                // bitmap or a companion request keeps its original bytes.
+                if super::rendezvous::is_rendezvous(&callback) {
+                    let SocketAddr::V4(address) = from else {
+                        return;
+                    };
+                    let request = super::rendezvous::Request::parse(
+                        &callback,
+                        address,
+                        data.len(),
+                        data.first() != Some(&crate::ed2k_wire::OP_EMULEPROT),
+                    );
+                    if buddy_registry
+                        .deliver_rendezvous(dht, request, transfer_runtime, our_user_hash)
+                        .await
+                    {
+                        (
+                            ClientUdpDumpOutcome::Accepted,
+                            Some("rendezvous_queued".to_string()),
+                        )
+                    } else {
+                        (
+                            ClientUdpDumpOutcome::Dropped,
+                            Some("rendezvous_refused".to_string()),
+                        )
+                    }
+                } else if super::buddy_relay::relay_buddy_reask_callback(
+                    buddy_registry,
+                    &callback,
+                    from,
+                ) {
                     (
                         ClientUdpDumpOutcome::Accepted,
                         Some("buddy_relayed".to_string()),

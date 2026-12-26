@@ -68,8 +68,17 @@ pub(crate) struct OutboundReaskTarget {
 /// Wrap an opcode body in the `[OP_EMULEPROT][opcode]` header, then obfuscate or
 /// leave plaintext per `target`.
 fn frame_packet(opcode: u8, body: &[u8], target: &OutboundReaskTarget) -> ClientUdpDatagram {
+    frame_with_marker(OP_EMULEPROT, opcode, body, target)
+}
+
+pub(super) fn frame_with_marker(
+    marker: u8,
+    opcode: u8,
+    body: &[u8],
+    target: &OutboundReaskTarget,
+) -> ClientUdpDatagram {
     let mut plain = Vec::with_capacity(2 + body.len());
-    plain.push(OP_EMULEPROT);
+    plain.push(marker);
     plain.push(opcode);
     plain.extend_from_slice(body);
     // Stock falls back to plaintext for optional obfuscation when the
@@ -83,7 +92,7 @@ fn frame_packet(opcode: u8, body: &[u8], target: &OutboundReaskTarget) -> Client
     };
     ClientUdpDatagram {
         bytes,
-        protocol_marker: OP_EMULEPROT,
+        protocol_marker: marker,
         opcode,
         payload: body.to_vec(),
         obfuscated,

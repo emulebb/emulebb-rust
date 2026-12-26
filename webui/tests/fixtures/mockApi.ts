@@ -457,7 +457,9 @@ function dataFor(method: string, path: string): unknown {
         diagnostics: {
           readiness: "ready",
           buddyServing: { eligible: true, capacity: 8, active: 2, pending: 1, available: 5, oldestSecs: 70,
-            admitted: 3, refused: 1, expired: 0, callbacks: 3, reasks: 1, dropped: 2, limited: 1, written: 3, forwardedBytes: 120 },
+            admitted: 3, refused: 1, expired: 0, callbacks: 3, reasks: 1, dropped: 2, limited: 1, written: 3, forwardedBytes: 120,
+          rendezvous: { received: 12, queued: 5, written: 4, hints: 2, punches: 2, failures: 2,
+            incompatible: 2, refused: 1, unknown: 1, limited: 2, malformed: 1, expired: 1 } },
           forwardedPort: { source: "configured", status: "configured", port: null, bindConflict: false,
           lastConfirmedAtUnixSecs: null, lastChangedAtUnixSecs: null },
           egress: {

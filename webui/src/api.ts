@@ -795,6 +795,20 @@ export type BuddyServingStatus = {
   forwardedBytes: number;
   dropped: number;
   limited: number;
+  rendezvous: {
+    received: number;
+    queued: number;
+    written: number;
+    hints: number;
+    punches: number;
+    failures: number;
+    incompatible: number;
+    refused: number;
+    unknown: number;
+    limited: number;
+    malformed: number;
+    expired: number;
+  };
 };
 
 export type NetworkDiagnostics = {

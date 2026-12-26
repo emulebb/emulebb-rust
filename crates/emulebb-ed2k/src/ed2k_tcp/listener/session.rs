@@ -443,26 +443,26 @@ pub(in crate::ed2k_tcp) async fn handle_connection(
                     .await?;
                     continue;
                 }
-                relay = hold.attachment.next_relay() => {
+                relay = hold.attachment.next_delivery() => {
                     match relay {
                         Some(frame) => {
-                            let written = hold.attachment.while_current(tokio::time::timeout_at(
+                            let written = hold.attachment.write_until(&frame,
                                 deadline,
                                 transport.write_all_diagnostic(
                                     "listener",
                                     peer_addr,
                                     "buddy_callback_relay",
-                                    &frame,
+                                    &frame.bytes,
                                 ),
-                            )).await;
+                            ).await;
                             // A cancelled partial frame cannot be followed by another packet.
-                            let Some(Ok(written)) = written else {
+                            let Some(written) = written else {
                                 break Ok(());
                             };
                             written.with_context(|| {
                                 format!("failed to relay OP_CALLBACK to buddy {peer_addr}")
                             })?;
-                            hold.attachment.record_write(frame.len());
+                            hold.attachment.completed(dht, &frame).await;
                             continue;
                         }
                         // Registry dropped the sender (buddy relation cleared).
@@ -612,6 +612,7 @@ pub(in crate::ed2k_tcp) async fn handle_connection(
                     && let Some(attachment) = buddy_registry.attach_expected(
                         peer, hello_profile.identity.user_hash, accepted_at)
                 {
+                    attachment.observe_peer_crypt(hello_profile.connect_options);
                     let buddy_id = attachment.buddy_id;
                     crate::diag_event::kad_buddy_socket_attached(
                         peer_addr,

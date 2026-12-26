@@ -369,7 +369,20 @@ async fn buddy_rendezvous_reaches_the_committed_connection() {
     };
     assert!(
         registry
-            .reserve_inbound(id, 4662, &transfers)
+            .reserve_served_client(
+                &emulebb_kad_proto::FindBuddyReq {
+                    buddy_id: id.buddy_id,
+                    client_hash: emulebb_kad_proto::Ed2kHash::from_bytes(id.user_hash),
+                    tcp_port: 4662,
+                    connect_options: None,
+                    extensions: Vec::new()
+                },
+                std::net::SocketAddrV4::new(id.ip, 4672),
+                Some(0),
+                &IpFilter::default(),
+                &transfers,
+                || crate::buddy_socket::BuddyEligibility::Current
+            )
             .unwrap()
             .commit()
     );
@@ -413,7 +426,76 @@ async fn buddy_rendezvous_reaches_the_committed_connection() {
         &frame[..12],
         &[0xc5, 67, 0, 0, 0, 0x9a, 198, 51, 100, 7, 0x40, 0x12]
     );
-    assert_eq!(&frame[12..], &request[18..]);
+    assert_eq!(&frame[12..62], &request[18..68]);
+    // The documentation address stays as the observed UDP source only.
+    // Never hand it back as a globally routable third-party endpoint.
+    assert_eq!(&frame[62..68], &[0; 6]);
+    assert_eq!(&frame[68..], &request[74..]);
+    let counters = registry.serving_status(&transfers, true);
+    assert_eq!(counters.reasks, 0);
+    assert_eq!(counters.rendezvous.queued, 1);
+    assert_eq!(counters.rendezvous.written, 0);
+    assert_eq!(counters.rendezvous.hints, 0);
+
+    // The same authoritative path must work after the existing UDP
+    // deobfuscator, and keep the independent 0xAD supplement opaque.
+    let source = "198.51.100.8:4672".parse().unwrap();
+    let wrapped = crate::ed2k_client_udp_obfuscation::obfuscate_client_udp(
+        &[0x10; 16],
+        [198, 51, 100, 8],
+        &request,
+    );
+    let mut companion = request[..35].to_vec();
+    companion[34] = 0xad;
+    companion.extend_from_slice(&[0x65; 16]);
+    companion.push(3);
+    let filter = IpFilter::default();
+    let port_test = PortTestRegistry::new();
+    for (payload, enabled) in [
+        (&request[..36], true),
+        (&wrapped[..], false),
+        (&wrapped[..], true),
+        (&companion[..], true),
+    ] {
+        handle_inbound_datagram(
+            &mut svc,
+            &dht,
+            &transfers,
+            &events,
+            &filter,
+            &registry,
+            &port_test,
+            enabled,
+            [0x10; 16],
+            4,
+            [203, 0, 113, 9],
+            payload,
+            source,
+        )
+        .await;
+    }
+    let protected = tokio::time::timeout(Duration::from_secs(2), link.next_delivery())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(protected.requester().unwrap().obfuscated);
+    assert_eq!(&protected.bytes[12..], &frame[12..]);
+    let supplement = tokio::time::timeout(Duration::from_secs(2), link.next_delivery())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(supplement.requester().is_none());
+    assert_eq!(&supplement.bytes[12..], &companion[18..]);
+    let counts = registry.serving_status(&transfers, true);
+    assert_eq!(counts.reasks, 1);
+    assert_eq!(
+        (
+            counts.rendezvous.received,
+            counts.rendezvous.malformed,
+            counts.rendezvous.queued
+        ),
+        (3, 1, 2)
+    );
 }
 
 #[tokio::test]

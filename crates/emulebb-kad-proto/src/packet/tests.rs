@@ -1055,8 +1055,28 @@ fn test_find_buddy_req_roundtrip() {
         buddy_id: NodeId::from_bytes([0x21; 16]),
         client_hash,
         tcp_port: 4662,
+        connect_options: None,
+        extensions: Vec::new(),
     });
     let encoded = pkt.encode().unwrap();
+    assert_eq!(encoded.len(), 36, "legacy header and 34-byte body");
+    let mut extended = encoded.clone();
+    extended.extend_from_slice(&[0xc3, 0x7f, 1, 0xf2]);
+    let updated = KadPacket::decode(&extended).unwrap();
+    assert_eq!(updated.encode().unwrap(), extended);
+    let KadPacket::FindBuddyReq(req) = updated else {
+        panic!("wrong opcode");
+    };
+    assert_eq!(req.connect_options, Some(0xc3));
+    assert_eq!(req.extensions, &[0x7f, 1, 0xf2]);
+    extended.resize(37 + FindBuddyReq::MAX_EXTENSIONS + 1, 0);
+    let KadPacket::FindBuddyReq(mut req) = KadPacket::decode(&extended).unwrap() else {
+        panic!("wrong opcode");
+    };
+    assert_eq!(req.connect_options, Some(0xc3));
+    assert!(req.extensions.is_empty());
+    req.extensions = vec![1; FindBuddyReq::MAX_EXTENSIONS + 1];
+    assert!(KadPacket::FindBuddyReq(req).encode().is_err());
     assert_eq!(
         &encoded[18..34],
         &[

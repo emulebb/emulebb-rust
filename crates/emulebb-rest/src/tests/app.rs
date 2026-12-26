@@ -911,6 +911,22 @@ async fn network_returns_runtime_binding_status_directly() {
     ] {
         assert_eq!(serving[field], 0, "{field}");
     }
+    for field in [
+        "received",
+        "queued",
+        "written",
+        "hints",
+        "punches",
+        "failures",
+        "incompatible",
+        "refused",
+        "unknown",
+        "limited",
+        "malformed",
+        "expired",
+    ] {
+        assert_eq!(serving["rendezvous"][field], 0, "rendezvous.{field}");
+    }
 }
 
 #[tokio::test]

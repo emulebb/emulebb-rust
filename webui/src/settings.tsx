@@ -56,6 +56,7 @@ export function SettingsView(props: {
   const diagnostics = props.networkStatus?.diagnostics;
   const assignment = diagnostics?.forwardedPort;
   const serving = diagnostics?.buddyServing;
+  const rendezvous = serving?.rendezvous;
   const binding = props.networkStatus?.binding;
   const ready = fields?.every((field) => draft[field.key]);
   const dirty = ready && JSON.stringify(draft) !== JSON.stringify(baseline);
@@ -167,6 +168,14 @@ export function SettingsView(props: {
         <Metric label="Pending offers" value={String(serving.pending)} />
         <Metric label="Buddy signals written" value={String(serving.written)} />
         <Metric label="Buddy requests dropped" value={serving.dropped + " (" + serving.limited + " rate limited)"} />
+      </div>}
+      {rendezvous && rendezvous.received > 0 && <div class="view-grid compact-grid">
+        <Metric label="Rendezvous forwarded" value={rendezvous.written + " of " + rendezvous.received + " requests"} />
+        <Metric label="Endpoint hints sent" value={String(rendezvous.hints)} />
+        <Metric label="Hole punches sent" value={String(rendezvous.punches)} />
+        <Metric label="Incompatible transports" value={String(rendezvous.incompatible)} />
+        <Metric label="Malformed or expired" value={String(rendezvous.malformed + rendezvous.expired)} />
+        <Metric label="Rendezvous rate limited" value={String(rendezvous.limited)} />
       </div>}
       {diagnostics?.endpoints.map((endpoint) => <div class="view-grid compact-grid" key={endpoint.role + ':' + endpoint.localAddress}>
         <Metric label={endpoint.role === "ed2k_peer_tcp" ? "eD2K peer TCP listener" : "Kad UDP listener"} value={endpoint.localAddress} />

@@ -30,7 +30,7 @@ pub use emulebb_ed2k::long_path::{long_path, normal_path_display};
 use emulebb_ed2k::{
     DirectCallbackArgs, DirectCallbackDispatchOutcome, DirectCallbackSender, NatManager,
     NatManagerBuilder, PortTestRegistry, ReaskSourceHandle,
-    buddy_socket::{BuddyEligibility, BuddyRefusal, BuddySocketRegistry, ExpectedInboundBuddy},
+    buddy_socket::{BuddyEligibility, BuddyRefusal, BuddySocketRegistry},
     config::{Ed2kRuntimeConfig, parse_server_endpoint},
     configure_local_client_udp_version,
     ed2k_server::{
@@ -6391,6 +6391,9 @@ fn build_kad_find_buddy_request(
         buddy_id: buddy_search_target(own_id),
         client_hash: Ed2kHash::from_bytes(user_hash),
         tcp_port: reachability.advertised_tcp_port(internal_tcp_port),
+        // The local peer has no NAT traversal transport to advertise.
+        connect_options: None,
+        extensions: Vec::new(),
     })
 }
 
@@ -7117,6 +7120,13 @@ async fn handle_kad_local_store_packet(
             send_file_publish_response(dht, reply, req.target, outcome).await;
         }
         KadPacket::FindBuddyReq(req) if network.kad_buddy_enabled => {
+            if let SocketAddr::V4(address) = from
+                && buddy_registry
+                    .refresh_served_endpoint(dht, &req, address, receiver_verify_key_valid)
+                    .await
+            {
+                return Ok(());
+            }
             handle_kad_find_buddy_req(
                 runtime,
                 reply,
@@ -7378,13 +7388,14 @@ async fn handle_kad_find_buddy_req(
             buddy_eligibility(&dht, &reachability, &server, &firewall, binding)
         }
     };
-    let reservation = match buddy_registry.reserve_checked(
-        ExpectedInboundBuddy {
-            ip: buddy_ip,
-            user_hash: req.client_hash.0,
-            buddy_id: req.buddy_id,
-        },
-        req.tcp_port,
+    let reservation = match buddy_registry.reserve_served_client(
+        &req,
+        SocketAddrV4::new(buddy_ip, from.port()),
+        network
+            .ed2k
+            .enable_udp_reask
+            .then(|| emule_connect_options(network.ed2k.obfuscation_enabled)),
+        &network.ip_filter,
         transfer_runtime,
         guard,
     ) {

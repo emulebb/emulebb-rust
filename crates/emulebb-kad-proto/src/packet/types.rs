@@ -500,6 +500,15 @@ pub struct FindBuddyReq {
     pub buddy_id: NodeId,
     pub client_hash: Ed2kHash,
     pub tcp_port: u16,
+    /// aMule's optional 35th byte, including requester NAT transport bits.
+    pub connect_options: Option<u8>,
+    /// Bounded, untrusted extension block on keyed served-client refreshes.
+    pub extensions: Vec<u8>,
+}
+
+impl FindBuddyReq {
+    /// Maximum trailing extension data aMule will pass to a hint reader.
+    pub const MAX_EXTENSIONS: usize = 128;
 }
 
 /// Buddy-discovery response returned by the selected relay candidate.

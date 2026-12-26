@@ -114,10 +114,24 @@ pub(super) fn write_legacy_search_res(
 }
 
 pub(super) fn read_find_buddy_req(cursor: &mut Cursor<&[u8]>) -> Result<FindBuddyReq, ProtoError> {
+    let buddy_id = BinReaderExt::read_le::<NodeId>(cursor)?;
+    let client_hash = read_kad_uint128_hash(cursor)?;
+    let tcp_port = BinReaderExt::read_le::<u16>(cursor)?;
+    let mut tail = &cursor.get_ref()[cursor.position() as usize..];
+    let connect_options = tail.split_off_first().copied();
+    // Oversized optional data must never allocate a packet-sized slot.
+    let extensions = if tail.len() <= FindBuddyReq::MAX_EXTENSIONS {
+        tail.to_vec()
+    } else {
+        Vec::new()
+    };
+    cursor.set_position(cursor.get_ref().len() as u64);
     Ok(FindBuddyReq {
-        buddy_id: BinReaderExt::read_le::<NodeId>(cursor)?,
-        client_hash: read_kad_uint128_hash(cursor)?,
-        tcp_port: BinReaderExt::read_le::<u16>(cursor)?,
+        buddy_id,
+        client_hash,
+        tcp_port,
+        connect_options,
+        extensions,
     })
 }
 
@@ -128,6 +142,19 @@ pub(super) fn write_find_buddy_req(
     cursor.write_le(&packet.buddy_id)?;
     write_kad_uint128_hash(cursor, &packet.client_hash)?;
     cursor.write_le(&packet.tcp_port)?;
+    if packet.extensions.len() > FindBuddyReq::MAX_EXTENSIONS
+        || (packet.connect_options.is_none() && !packet.extensions.is_empty())
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "invalid FINDBUDDY request extensions",
+        )
+        .into());
+    }
+    if let Some(options) = packet.connect_options {
+        cursor.write_le(&options)?;
+        cursor.write_all(&packet.extensions)?;
+    }
     Ok(())
 }
 

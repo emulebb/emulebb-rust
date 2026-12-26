@@ -2181,6 +2181,8 @@ fn find_buddy_request(target: NodeId) -> FindBuddyReq {
         buddy_id: target,
         client_hash: Ed2kHash::from_bytes([0xC1; 16]),
         tcp_port: 4662,
+        connect_options: None,
+        extensions: Vec::new(),
     }
 }
 

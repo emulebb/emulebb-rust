@@ -1,3 +1,4 @@
+use emulebb_ed2k::buddy_socket::ExpectedInboundBuddy;
 use emulebb_ed2k::{Ed2kFileLinkSourceHint, Ed2kFileLinkSourceHost, NatConfig, ipfilter::IpFilter};
 use emulebb_index::IndexedFile;
 use emulebb_kad_proto::{NodeId, Tag, TagValue};

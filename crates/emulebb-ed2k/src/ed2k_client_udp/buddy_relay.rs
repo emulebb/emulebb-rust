@@ -364,7 +364,8 @@ mod tests {
         ));
         let frame = relay_rx
             .try_recv()
-            .expect("a relayed OP_REASKCALLBACKTCP frame");
+            .expect("a relayed OP_REASKCALLBACKTCP frame")
+            .bytes;
         assert_eq!(frame[0], OP_EMULEPROT);
         assert_eq!(frame[5], OP_REASKCALLBACKTCP);
         let body = &frame[6..];
@@ -376,7 +377,7 @@ mod tests {
         let mut mismatch = callback(&[]);
         mismatch.buddy_id = Ed2kHash::from_bytes(KAD_BUDDY_ID);
         assert!(relay_buddy_reask_callback(&registry, &mismatch, requester));
-        let second = relay_rx.try_recv().unwrap();
+        let second = relay_rx.try_recv().unwrap().bytes;
         assert_eq!(&second[6..28], &frame[6..28]);
         mismatch.buddy_id = Ed2kHash::from_bytes([0x99; 16]);
         assert!(!relay_buddy_reask_callback(&registry, &mismatch, requester));

@@ -33,7 +33,7 @@
 mod serving;
 pub use serving::{
     BuddyEligibility, BuddyRefusal, BuddyServingStatus, InboundBuddyAttachment,
-    InboundBuddyReservation,
+    InboundBuddyReservation, RendezvousStatus,
 };
 
 use emulebb_kad_proto::NodeId;
@@ -616,7 +616,7 @@ mod tests {
         assert!(!registry.relay_to_inbound(buddy_id(0x55), vec![1, 2, 3]));
         // Matching buddy_id delivers the exact frame.
         assert!(registry.relay_to_inbound(buddy_id(0x22), vec![9, 8, 7]));
-        assert_eq!(rx.try_recv().unwrap(), vec![9, 8, 7]);
+        assert_eq!(rx.try_recv().unwrap().bytes, vec![9, 8, 7]);
     }
 
     #[test]
