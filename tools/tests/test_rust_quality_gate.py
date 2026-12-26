@@ -113,6 +113,17 @@ class TestDiagnosticsGate(unittest.TestCase):
         self.assertNotIn("egress-audit", command)
         self.assertIn("--locked", command)
 
+    def test_diagnostics_compiles_the_gated_protocol_tests(self) -> None:
+        _, command = QUALITY_GATE.diagnostics_step()
+        self.assertEqual(command[:2], ["cargo", "check"])
+        self.assertIn("--tests", command)
+        self.assertEqual(command[command.index("--bin") + 1], "emulebb-rust-diagnostics")
+        packages = {command[i + 1] for i, argument in enumerate(command) if argument == "-p"}
+        self.assertEqual(packages, {
+            "emulebb-daemon", "emulebb-ed2k", "emulebb-core", "emulebb-rest",
+            "emulebb-kad-net", "emulebb-kad-dht", "emulebb-diagnostics",
+        })
+
     def test_quick_gate_includes_diagnostics(self) -> None:
         labels = [label for label, _ in QUALITY_GATE.commands_for_gate("quick")]
         self.assertIn("packet diagnostics binary", labels)
