@@ -136,6 +136,7 @@ fn nat_pmp_error(operation: &str, result: u16) -> anyhow::Error {
 struct ActiveFlow {
     raw: *mut sys::pcp_flow_t,
     request: MappingRequest,
+    nat_pmp_server: Option<SocketAddrV4>,
 }
 
 struct NatPmpFallback {
@@ -299,7 +300,16 @@ impl Client {
         let result = wait_for_mapping(flow, request.protocol, timeout);
         match result {
             Ok(info) => {
-                self.flows.push(ActiveFlow { raw: flow, request });
+                let nat_pmp_server =
+                    (info.protocol_version == ProtocolVersion::NatPmpV0).then(|| {
+                        self.explicit_server
+                            .unwrap_or_else(|| SocketAddrV4::new(info.server_ip, 5351))
+                    });
+                self.flows.push(ActiveFlow {
+                    raw: flow,
+                    request,
+                    nat_pmp_server,
+                });
                 Ok(info)
             }
             Err(error) => {
@@ -355,20 +365,58 @@ impl Client {
         if self.route_lost.load(Ordering::Acquire) {
             bail!("PCP route retired");
         }
+        // NAT-PMP mapping replies contain a port but no address. The native
+        // implementation reuses the address from its initial announcement.
+        // Recheck it on the same admitted gateway within the renewal budget.
+        let refresh = |server| -> Result<_> {
+            let deadline = Instant::now() + timeout;
+            let next = NatPmpFallback::connect(
+                self.source_ip,
+                server,
+                timeout,
+                Arc::clone(&self.route_lost),
+                self.configure.as_ref(),
+            )?;
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() || self.route_lost.load(Ordering::Acquire) {
+                bail!("NAT-PMP renewal interrupted during public-address request");
+            }
+            Ok((next, remaining))
+        };
         if let Some(fallback) = self.nat_pmp_fallback.as_mut() {
-            let flow = fallback
-                .flows
-                .get_mut(index)
-                .context("unknown NAT-PMP grant")?;
-            flow.lifetime_secs = lifetime_secs;
-            let request = *flow;
-            return fallback.map(request, timeout);
+            let mut request = *fallback.flows.get(index).context("unknown NAT-PMP grant")?;
+            request.lifetime_secs = lifetime_secs;
+            // Retain the previous socket until completion. NAT-PMP has no
+            // transaction ID, so late datagrams must go to the old socket.
+            let (next, remaining) = refresh(fallback.server)?;
+            let grant = next.map(request, remaining)?;
+            fallback.socket = next.socket;
+            fallback.public_ip = next.public_ip;
+            request.preferred_external_port = grant.external_addr.port();
+            fallback.flows[index] = request;
+            return Ok(grant);
         }
         let flow = self.flows.get_mut(index).context("unknown PCP grant")?;
+        let (confirmed, timeout) = match flow.nat_pmp_server {
+            Some(server) => {
+                let (query, remaining) = refresh(server)?;
+                (Some((query.server, query.public_ip)), remaining)
+            }
+            None => (None, timeout),
+        };
         flow.request.lifetime_secs = lifetime_secs;
         // SAFETY: this retained flow remains owned by the live context.
         unsafe { sys::pcp_flow_set_lifetime(flow.raw, lifetime_secs) };
-        wait_for_mapping(flow.raw, flow.request.protocol, timeout)
+        let mut grant = wait_for_mapping(flow.raw, flow.request.protocol, timeout)?;
+        if let Some((server, address)) = confirmed {
+            if grant.server_ip != *server.ip()
+                || grant.protocol_version != ProtocolVersion::NatPmpV0
+            {
+                bail!("NAT-PMP renewal changed gateway or protocol");
+            }
+            grant.external_addr.set_ip(address);
+        }
+        Ok(grant)
     }
 
     /// Transfer ownership to a newly granted replacement. A final native
@@ -421,6 +469,9 @@ impl NatPmpFallback {
                 packet[8], packet[9], packet[10], packet[11],
             )))
         })?;
+        if response.is_unspecified() || response.is_multicast() || response.is_broadcast() {
+            bail!("NAT-PMP public-address response is unusable");
+        }
         Ok(Self {
             route_lost,
             socket,
@@ -436,7 +487,11 @@ impl NatPmpFallback {
         timeout: Duration,
     ) -> Result<MappingInfo> {
         let info = self.map(request, timeout)?;
-        self.flows.push(request);
+        // RFC 6886 §3.3: request the last external port when renewing.
+        self.flows.push(MappingRequest {
+            preferred_external_port: info.external_addr.port(),
+            ..request
+        });
         Ok(info)
     }
 
@@ -463,6 +518,9 @@ impl NatPmpFallback {
                 u32::from_be_bytes([packet[12], packet[13], packet[14], packet[15]]),
             )))
         })?;
+        if request.lifetime_secs != 0 && (response.0 == 0 || response.1 == 0) {
+            bail!("NAT-PMP gateway returned no usable lease");
+        }
         Ok(MappingInfo {
             server_ip: *self.server.ip(),
             internal_addr: request.internal_addr,
@@ -955,6 +1013,39 @@ mod tests {
     }
 
     #[test]
+    fn native_renewal_refreshes_the_public_address_and_translated_port() {
+        check_nat_pmp_rotation(MockProtocol::RotatingNative);
+    }
+
+    #[test]
+    fn direct_renewal_refreshes_the_public_address_and_translated_port() {
+        check_nat_pmp_rotation(MockProtocol::RotatingDirect);
+    }
+
+    fn check_nat_pmp_rotation(protocol: MockProtocol) {
+        let observed = observe_mock_server(protocol, |endpoint, _| {
+            let mut client =
+                Client::new(Ipv4Addr::LOCALHOST, ServerSelection::Explicit(endpoint)).unwrap();
+            let grant = client
+                .map(mapping_request(), Duration::from_millis(500))
+                .unwrap();
+            assert_eq!(
+                client.nat_pmp_fallback.is_some(),
+                matches!(protocol, MockProtocol::RotatingDirect)
+            );
+            assert_eq!(grant.external_addr.to_string(), "203.0.113.11:45001");
+            let renewed = client.renew(0, 120, Duration::from_secs(1)).unwrap();
+            assert_eq!(renewed.external_addr.to_string(), "203.0.113.12:45002");
+            let again = client.renew(0, 120, Duration::from_secs(1)).unwrap();
+            assert_eq!(again.external_addr.to_string(), "203.0.113.13:45003");
+            client.release_all(Duration::from_millis(250));
+        });
+        assert_eq!(observed.suggested, [41000, 45001, 45002]);
+        assert_eq!(observed.deletes.len(), 1);
+        assert_eq!(&observed.deletes[0][4..8], &[0xa0, 0x28, 0, 0]);
+    }
+
+    #[test]
     fn direct_nat_pmp_fallback_releases_only_its_retained_mapping() {
         let delete_requests = with_mock_server(MockProtocol::NatPmpV0DirectOnly, |endpoint, _| {
             let mut client =
@@ -996,6 +1087,8 @@ mod tests {
         PcpV2,
         NatPmpV0,
         NatPmpV0DirectOnly,
+        RotatingDirect,
+        RotatingNative,
     }
 
     fn with_mock_server(
@@ -1009,6 +1102,7 @@ mod tests {
     struct ObservedMappings {
         deletes: Vec<[u8; 12]>,
         pcp: Vec<(u8, u16, u32)>,
+        suggested: Vec<u16>,
     }
 
     fn observe_mock_server(
@@ -1049,6 +1143,21 @@ mod tests {
                             observed.deletes.push(packet);
                         }
                         let mut response = mock_response(test_protocol, request);
+                        if matches!(
+                            test_protocol,
+                            MockProtocol::RotatingDirect | MockProtocol::RotatingNative
+                        ) {
+                            if response.len() == 12 {
+                                response[11] = 11 + observed.suggested.len() as u8;
+                            } else if response.len() == 16 && request[8..12] != [0; 4] {
+                                observed
+                                    .suggested
+                                    .push(u16::from_be_bytes([request[6], request[7]]));
+                                response[10..12].copy_from_slice(
+                                    &(45_000 + observed.suggested.len() as u16).to_be_bytes(),
+                                );
+                            }
+                        }
                         if response.len() == 16
                             && response[0] == 0
                             && request[8..12] != [0; 4]
@@ -1086,8 +1195,8 @@ mod tests {
     fn mock_response(test_protocol: MockProtocol, request: &[u8]) -> Vec<u8> {
         match test_protocol {
             MockProtocol::PcpV2 => pcp_v2_response(request),
-            MockProtocol::NatPmpV0 => nat_pmp_response(request),
-            MockProtocol::NatPmpV0DirectOnly => {
+            MockProtocol::NatPmpV0 | MockProtocol::RotatingNative => nat_pmp_response(request),
+            MockProtocol::NatPmpV0DirectOnly | MockProtocol::RotatingDirect => {
                 if request.first() == Some(&0) {
                     nat_pmp_response(request)
                 } else {
