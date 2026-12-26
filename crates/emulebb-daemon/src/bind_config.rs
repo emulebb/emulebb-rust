@@ -135,6 +135,21 @@ impl DaemonProfile {
 }
 
 impl P2pBindSelection {
+    /// Exclude both the persisted selector and the native route identity.
+    /// A replacement or renamed tunnel can temporarily match only one.
+    pub(crate) fn separate_interface(
+        &self,
+        interface: &NetworkInterface,
+        selector: Option<&str>,
+    ) -> bool {
+        selector.is_some_and(|s| !matches_interface(interface, s.trim()))
+            && match self {
+                Self::Interface { selector, .. } => !matches_interface(interface, selector),
+                Self::AdmittedInterface { key, .. } => !matches_interface(interface, key),
+                _ => false,
+            }
+    }
+
     pub(crate) fn retain_native_selection(&mut self, binding: &EgressBinding) {
         let EgressRoute::AdmittedInterface(id) = &binding.route else {
             return;
@@ -296,10 +311,7 @@ fn admit_interface(
     ))
 }
 
-fn find_unique_interface<'a>(
-    interfaces: &'a [NetworkInterface],
-    selector: &str,
-) -> Result<&'a NetworkInterface> {
+fn matches_interface(interface: &NetworkInterface, selector: &str) -> bool {
     let matches_selector = |candidate: &str| {
         if cfg!(windows) {
             candidate.eq_ignore_ascii_case(selector)
@@ -307,13 +319,20 @@ fn find_unique_interface<'a>(
             candidate == selector
         }
     };
-    let mut matches = interfaces.iter().filter(|interface| {
-        matches_selector(&interface.name)
-            || interface
-                .routing_id
-                .as_ref()
-                .is_some_and(|id| matches_selector(id.key()))
-    });
+    matches_selector(&interface.name)
+        || interface
+            .routing_id
+            .as_ref()
+            .is_some_and(|id| matches_selector(id.key()))
+}
+
+fn find_unique_interface<'a>(
+    interfaces: &'a [NetworkInterface],
+    selector: &str,
+) -> Result<&'a NetworkInterface> {
+    let mut matches = interfaces
+        .iter()
+        .filter(|interface| matches_interface(interface, selector));
     let interface =
         matches
             .next()

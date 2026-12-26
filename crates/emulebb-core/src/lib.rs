@@ -338,9 +338,9 @@ use local_search_response::send_local_search_response;
 use local_search_response::split_stock_search_responses;
 pub use network_binding::NetworkBindingStatus;
 pub use network_diagnostics::{
-    Ed2kServerVerdict, EndpointDiagnostics, EndpointRole, GatewayGrantDiagnostics,
-    InboundDiagnostics, NetworkDiagnostics, NetworkEgressDiagnostics, NetworkReadiness,
-    PublicIpObservation, PublicIpObservationSource,
+    AssignmentStatus, Ed2kServerVerdict, EndpointDiagnostics, EndpointRole,
+    ForwardedPortDiagnostics, GatewayGrantDiagnostics, InboundDiagnostics, NetworkDiagnostics,
+    NetworkEgressDiagnostics, NetworkReadiness, PublicIpObservation, PublicIpObservationSource,
 };
 use network_status_defaults::{ed2k_starting_status, ed2k_stopped_status, kad_starting_status};
 use search_query::{SearchNetworkMethod, search_criteria_from_request};
@@ -832,10 +832,38 @@ impl EmulebbCore {
             .unwrap_or_else(|| transfer_root.clone());
         let ed2k_reachability_authority = Arc::new(ReachabilityRuntimeAuthority::new());
         let ed2k_reachability = ed2k_reachability_authority.reader();
-        let egress_state = vpn_guard::EgressProbeState::with_hostname_lookup(
+        let mut egress_state = vpn_guard::EgressProbeState::with_hostname_lookup(
             ed2k_network.as_ref(),
             core_state.settings.values().network.hostname_lookup.clone(),
         );
+        let source = core_state
+            .settings
+            .values()
+            .network
+            .p2p
+            .forwarded_port_source;
+        if source.is_external() {
+            if let Some(configured) = ed2k_network.as_ref() {
+                anyhow::ensure!(
+                    !configured.nat_config.enabled
+                        && !configured.nat_config.require_initial_mapping
+                        && configured.nat_config.external_ip_override.is_none()
+                        && configured.vpn_guard.mode.is_blocking()
+                        && configured
+                            .p2p_bind_interface
+                            .as_deref()
+                            .is_some_and(|name| !name.trim().is_empty()),
+                    "externally assigned P2P ports require an exclusive guarded interface"
+                );
+                if let Some(bound) = configured.vpn_interface_bound_runtime.as_ref() {
+                    bound.store(false, std::sync::atomic::Ordering::SeqCst);
+                }
+            }
+            // Even an already available tunnel must wait for a fresh assignment.
+            egress_state.binding = network_binding::CurrentP2pBinding::Waiting;
+            egress_state.forwarded_port.source = source;
+            egress_state.forwarded_port.status = AssignmentStatus::Waiting;
+        }
         Ok(Self {
             started_at: Instant::now(),
             instance_id: uuid::Uuid::new_v4().simple().to_string().into(),

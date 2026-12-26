@@ -661,6 +661,7 @@ dependencies = [
  "find-msvc-tools",
  "futures-util",
  "hex",
+ "libc",
  "reqwest",
  "rusqlite",
  "rustix",
@@ -676,6 +677,7 @@ dependencies = [
  "tracing-appender",
  "tracing-subscriber",
  "uuid",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]

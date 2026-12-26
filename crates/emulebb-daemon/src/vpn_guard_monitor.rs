@@ -1,6 +1,7 @@
 use std::{collections::BTreeSet, net::Ipv4Addr, sync::Arc, time::Duration};
 
-use crate::bind_config::P2pBindSelection;
+use crate::{bind_config::P2pBindSelection, forwarding};
+use emulebb_core::AssignmentStatus;
 use emulebb_core::{EmulebbCore, vpn_guard::binding_confirmed};
 use emulebb_ed2k::networking::{EgressBinding, EgressRoute, RouteInventory};
 use tokio::{sync::watch, time::MissedTickBehavior};
@@ -19,6 +20,7 @@ pub struct HostedRouteChanges(Arc<std::sync::Mutex<HostedRouteState>>);
 struct HostedRouteState {
     revision: u64,
     core: std::sync::Weak<EmulebbCore>,
+    management: Option<crate::rest_listener::ManagementAddresses>,
 }
 
 impl HostedRouteChanges {
@@ -41,6 +43,9 @@ impl HostedRouteChanges {
             return;
         }
         state.revision = state.revision.wrapping_add(1);
+        if let Some(acl) = state.management.take() {
+            acl.clear();
+        }
         if let Some(core) = state.core.upgrade() {
             core.publish_p2p_binding(None, None, false);
         }
@@ -49,6 +54,9 @@ impl HostedRouteChanges {
     /// Install the weak target before startup can open any P2P sockets.
     pub(crate) fn attach(&self, core: &Arc<EmulebbCore>, sampled: u64) -> bool {
         let mut state = self.state();
+        if let Some(acl) = state.management.take() {
+            acl.clear();
+        }
         state.core = Arc::downgrade(core);
         if sampled == state.revision {
             return true;
@@ -64,6 +72,8 @@ pub(crate) struct VpnGuardRuntimeMonitor {
     nat_bind_ip: Option<String>,
     path: BTreeSet<AdapterPath>,
     routes: Option<HostedRouteChanges>,
+    pub(crate) forwarding: Option<forwarding::Reader>,
+    pub(crate) management: Option<crate::rest_listener::ManagementAddresses>,
 }
 
 #[derive(Debug, PartialOrd, Ord, PartialEq, Eq)]
@@ -118,6 +128,8 @@ pub(crate) fn monitor_config(
         nat_bind_ip,
         path,
         routes,
+        forwarding: None,
+        management: None,
     }
 }
 
@@ -167,30 +179,141 @@ async fn check_binding(
 ) {
     let mut ticks = tokio::time::interval(interval);
     ticks.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    let reader = monitor.forwarding.take();
+    let mut pending: Option<std::pin::Pin<Box<_>>> = None;
+    let mut lease = forwarding::Lease::default();
+    let mut previous = None;
+    // A file from before startup may belong to the previous tunnel.
+    // Establish the cutoff on the first valid inventory as on replacement.
+    let mut lost = true;
+    let mut retry_at = tokio::time::Instant::now();
+    let mut delay = interval;
     loop {
-        ticks.tick().await;
+        let deadline = lease.deadline();
+        // Keep inventory and lease expiry responsive while reading the
+        // control endpoint. At most one read is outstanding.
+        let completion = tokio::select! {
+            biased;
+            _ = ticks.tick() => None,
+            () = tokio::time::sleep_until(deadline.unwrap_or_else(tokio::time::Instant::now)), if deadline.is_some() => None,
+            result = async {
+                match &mut pending {
+                    Some(read) => read.await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                pending = None;
+                Some(result)
+            }
+        };
         let revision = monitor.routes.as_ref().map(HostedRouteChanges::revision);
-        let result = inventory().and_then(|snapshot| {
-            let binding = monitor.selection.admit(&snapshot.interfaces)?;
+        let snapshot = inventory();
+        let result = snapshot.as_ref().ok().and_then(|snapshot| {
+            let binding = monitor.selection.admit(&snapshot.interfaces).ok()?;
             let confirmed = binding_confirmed(
                 &binding,
                 monitor.bind_interface.as_deref(),
                 &snapshot.interfaces,
             );
-            let path = selected_path(&binding, &snapshot);
-            Ok((binding, confirmed, path))
+            let path = selected_path(&binding, snapshot);
+            Some((binding, confirmed, path))
         });
         // Inventory can overlap a host callback. Keep only the commit under
         // the same lock as revocation, including adapter identity and path.
-        let current = monitor.routes.as_ref().map(HostedRouteChanges::state);
+        let mut current = monitor.routes.as_ref().map(HostedRouteChanges::state);
         if current.as_ref().map(|state| state.revision) != revision {
             continue;
         }
+        // Never publish a management path from a superseded inventory.
+        // Register under the same guard so a subsequent host notification
+        // can synchronously withdraw it along with the P2P route.
+        if let Some(acl) = &monitor.management {
+            if let Some(state) = &mut current {
+                state.management.get_or_insert_with(|| acl.clone());
+            }
+            match &snapshot {
+                Ok(current) => acl.refresh(
+                    &current.interfaces,
+                    &monitor.selection,
+                    monitor.bind_interface.as_deref(),
+                ),
+                Err(_) => acl.clear(),
+            }
+        }
         match result {
-            Ok((binding, confirmed, path)) => {
+            Some((binding, confirmed, path)) => {
                 monitor.selection.retain_native_selection(&binding);
                 let changed = monitor.path != path;
                 monitor.path = path;
+                if let Some(reader) = &reader {
+                    let now = tokio::time::Instant::now();
+                    let wall = forwarding::unix_ms();
+                    if !confirmed {
+                        pending = None;
+                        previous = None;
+                        lost = true;
+                        lease.reset(wall);
+                        core.publish_p2p_binding(None, None, false);
+                        continue;
+                    }
+                    // A new sample after every completed read fences an
+                    // address change while the local control service was slow.
+                    let identity = (binding.clone(), revision);
+                    let replaced =
+                        lost || changed || previous.as_ref().is_some_and(|old| old != &identity);
+                    previous = Some(identity);
+                    lost = false;
+                    let expired = lease.expire(wall, now);
+                    let decision = if replaced {
+                        pending = None;
+                        lease.reset(wall);
+                        delay = interval;
+                        retry_at = now;
+                        Some((AssignmentStatus::Waiting, None))
+                    } else if expired {
+                        // An in-flight control reply may predate a suspend.
+                        // Retire the old owner before admitting a new sample,
+                        // even when the provider reuses the same number.
+                        pending = None;
+                        delay = interval;
+                        retry_at = now;
+                        Some((AssignmentStatus::Expired, None))
+                    } else if let Some(result) = completion {
+                        let decision = lease.admit(result, wall, now);
+                        // Maintain prompt revalidation while leased. Back off
+                        // persistent input errors when no lease remains.
+                        delay = if decision.1.is_some()
+                            || matches!(
+                                decision.0,
+                                AssignmentStatus::Missing | AssignmentStatus::Expired
+                            ) {
+                            interval
+                        } else {
+                            (delay * 2).min(Duration::from_secs(60))
+                        };
+                        retry_at = now + delay.saturating_sub(interval);
+                        Some(decision)
+                    } else {
+                        None
+                    };
+                    if let Some((status, port)) = decision {
+                        core.publish_observed_p2p_endpoints(
+                            Some(binding),
+                            None,
+                            true,
+                            replaced,
+                            status,
+                            port,
+                        );
+                    }
+                    if pending.is_none()
+                        && (completion.is_none() || replaced || expired)
+                        && now >= retry_at
+                    {
+                        pending = Some(Box::pin(reader.read()));
+                    }
+                    continue;
+                }
                 core.publish_observed_p2p_binding(
                     Some(binding),
                     monitor.nat_bind_ip.as_deref(),
@@ -198,8 +321,12 @@ async fn check_binding(
                     changed,
                 );
             }
-            Err(_) => {
+            None => {
                 monitor.path.clear();
+                pending = None;
+                previous = None;
+                lost = true;
+                lease.reset(forwarding::unix_ms());
                 core.publish_p2p_binding(None, monitor.nat_bind_ip.as_deref(), false);
             }
         }

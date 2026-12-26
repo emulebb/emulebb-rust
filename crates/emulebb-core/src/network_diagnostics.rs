@@ -119,10 +119,39 @@ pub struct EndpointDiagnostics {
     pub inbound: InboundDiagnostics,
 }
 
+/// Forwarding ownership is independent of inbound reachability evidence.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AssignmentStatus {
+    #[default]
+    Configured,
+    Waiting,
+    Assigned,
+    RefreshDelayed,
+    Missing,
+    Expired,
+    Invalid,
+    Unauthorized,
+    ManagementConflict,
+    RouteUnavailable,
+}
+
+#[derive(Debug, Clone, Copy, Default, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ForwardedPortDiagnostics {
+    pub source: emulebb_settings::product::ForwardedPortSource,
+    pub status: AssignmentStatus,
+    pub port: Option<std::num::NonZeroU16>,
+    pub last_confirmed_at_unix_secs: Option<u64>,
+    pub last_changed_at_unix_secs: Option<u64>,
+    pub bind_conflict: bool,
+}
+
 #[derive(Debug, Clone, Default, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NetworkDiagnostics {
     pub readiness: NetworkReadiness,
+    pub forwarded_port: ForwardedPortDiagnostics,
     pub egress: NetworkEgressDiagnostics,
     pub ed2k_server_verdict: Ed2kServerVerdict,
     pub endpoints: Vec<EndpointDiagnostics>,
@@ -136,6 +165,11 @@ pub(crate) struct NetworkLocalEndpoints {
 }
 
 impl EmulebbCore {
+    // Do not retain a watch read lock while computing readiness.
+    fn forwarded_port_diagnostics(&self) -> ForwardedPortDiagnostics {
+        self.vpn_guard_egress.borrow().forwarded_port
+    }
+
     /// Return current network diagnostics without waiting on router I/O.
     pub async fn network_diagnostics(&self) -> NetworkDiagnostics {
         if self.ed2k_network.is_none() {
@@ -154,6 +188,7 @@ impl EmulebbCore {
             NetworkReadiness::WaitingForBinding | NetworkReadiness::BlockedByVpnGuard
         ) {
             return NetworkDiagnostics {
+                forwarded_port: self.forwarded_port_diagnostics(),
                 readiness: inactive,
                 ..Default::default()
             };
@@ -163,6 +198,7 @@ impl EmulebbCore {
             let runtime = self.ed2k_runtime.lock().await;
             let Some(runtime) = runtime.as_ref() else {
                 return NetworkDiagnostics {
+                    forwarded_port: self.forwarded_port_diagnostics(),
                     readiness: self.inactive_network_readiness(),
                     ..Default::default()
                 };
@@ -200,6 +236,10 @@ impl EmulebbCore {
             };
             (connected, verdict, self.ed2k_reachability.snapshot())
         };
+        // The assignment and the running listeners must come from one
+        // owner. A concurrent replacement retires the previous owner
+        // under the same watch lock before publishing the new assignment.
+        let forwarded_port = self.forwarded_port_diagnostics();
         let inactive = self.inactive_network_readiness();
         if shutdown.load(Ordering::Acquire)
             || matches!(
@@ -208,6 +248,7 @@ impl EmulebbCore {
             )
         {
             return NetworkDiagnostics {
+                forwarded_port: self.forwarded_port_diagnostics(),
                 readiness: inactive,
                 ..Default::default()
             };
@@ -238,6 +279,7 @@ impl EmulebbCore {
             egress.ed2k_server = None;
         }
         NetworkDiagnostics {
+            forwarded_port,
             readiness: NetworkReadiness::Ready,
             egress,
             ed2k_server_verdict: server_verdict,

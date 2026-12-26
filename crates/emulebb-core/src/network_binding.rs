@@ -385,6 +385,34 @@ impl EmulebbCore {
         vpn_confirmed: bool,
         route_changed: bool,
     ) {
+        self.publish_observed_p2p_endpoints(
+            binding,
+            configured_nat_bind_ip,
+            vpn_confirmed,
+            route_changed,
+            crate::AssignmentStatus::RouteUnavailable,
+            None,
+        );
+    }
+
+    /// Immutable for the lifetime of this daemon, like the configured ports.
+    pub fn forwarded_port_source(&self) -> emulebb_settings::product::ForwardedPortSource {
+        self.vpn_guard_egress.borrow().forwarded_port.source
+    }
+
+    /// The route monitor is the sole publisher. Commit the interface and any
+    /// assigned peer port together. A route-only update can always revoke,
+    /// but can never restore the saved listeners in external mode.
+    pub fn publish_observed_p2p_endpoints(
+        &self,
+        binding: Option<EgressBinding>,
+        configured_nat_bind_ip: Option<&str>,
+        vpn_confirmed: bool,
+        route_changed: bool,
+        assignment: crate::AssignmentStatus,
+        port: Option<std::num::NonZeroU16>,
+    ) {
+        use crate::AssignmentStatus;
         let Some(configured) = self.ed2k_network.as_ref() else {
             return;
         };
@@ -403,12 +431,45 @@ impl EmulebbCore {
                         _ => false,
                     }
             });
+            let external = state.forwarded_port.source.is_external();
+            let port = port.filter(|port| {
+                external
+                    && binding.is_some()
+                    && vpn_confirmed
+                    && (assignment == AssignmentStatus::Assigned
+                        || (assignment == AssignmentStatus::RefreshDelayed
+                            && !route_changed
+                            && state.forwarded_port.port == Some(*port)))
+            });
+            let binding = binding.filter(|_| !external || port.is_some());
+            if external {
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .ok()
+                    .map(|elapsed| elapsed.as_secs());
+                if port != state.forwarded_port.port {
+                    state.forwarded_port.last_changed_at_unix_secs = now;
+                    state.forwarded_port.bind_conflict = false;
+                }
+                if port.is_some() && assignment == AssignmentStatus::Assigned {
+                    state.forwarded_port.last_confirmed_at_unix_secs = now;
+                }
+                state.forwarded_port.port = port;
+                state.forwarded_port.status = match (assignment, port) {
+                    (AssignmentStatus::Assigned, None) => AssignmentStatus::RouteUnavailable,
+                    _ => assignment,
+                };
+            }
             let current = self.current_p2p_network(state);
             let changed = match (current, binding) {
                 (Some(current), Some(binding)) => {
                     route_changed
                         || current.bind_ip != binding.address
                         || current.egress_route != binding.route
+                        || port.is_some_and(|port| {
+                            current.listen_port != port.get()
+                                || current.kad_bind_addr.port() != port.get()
+                        })
                 }
                 (None, None) => false,
                 _ => true,
@@ -423,6 +484,7 @@ impl EmulebbCore {
                     });
 
             if changed {
+                state.forwarded_port.bind_conflict = false;
                 // Cancel native cleanup before revoking the runtime. A gateway
                 // URL on the new route may identify a completely different IGD.
                 if let Some(nat) = std::mem::take(&mut state.route_nat).upgrade() {
@@ -436,6 +498,11 @@ impl EmulebbCore {
                         network.bind_ip = binding.address;
                         network.egress_route = binding.route.clone();
                         network.kad_bind_addr.set_ip(binding.address.into());
+                        if let Some(port) = port {
+                            network.listen_port = port.get();
+                            network.ed2k.listen_port = Some(port.get());
+                            network.kad_bind_addr.set_port(port.get());
+                        }
                         network.nat_config.bind_ip = Some(
                             configured_nat_bind_ip
                                 .map_or_else(|| binding.address.to_string(), str::to_owned),
@@ -451,6 +518,25 @@ impl EmulebbCore {
                 self.invalidate_binding_probe(state);
             }
             self.revoke_guarded_p2p_if_blocked(configured, state) || changed || bound_changed
+        });
+    }
+
+    pub(crate) fn record_forwarded_bind_conflict(
+        &self,
+        network: &Arc<crate::Ed2kNetworkConfig>,
+        conflict: bool,
+    ) {
+        self.vpn_guard_egress.send_if_modified(|state| {
+            // Diagnostic only. Do not wake recovery or let an old bind result
+            // overwrite a newer assignment, including an A -> B -> A rotation.
+            if state.forwarded_port.source.is_external()
+                && self
+                    .current_p2p_network(state)
+                    .is_some_and(|current| Arc::ptr_eq(current, network))
+            {
+                state.forwarded_port.bind_conflict = conflict;
+            }
+            false
         });
     }
 
@@ -630,6 +716,14 @@ impl EmulebbCore {
         };
         let state = self.vpn_guard_egress.borrow();
         let mut status = vpn_guard::status(network, self.ed2k_reachability.get(), &state);
+        if state.forwarded_port.source.is_external() && state.forwarded_port.port.is_none() {
+            status.startup_blocked = true;
+            status.egress_verified = false;
+            if state.forwarded_port.status != crate::AssignmentStatus::RouteUnavailable {
+                status.startup_block_reason =
+                    "Waiting for a valid externally forwarded port".into();
+            }
+        }
         if state
             .p2p
             .as_ref()

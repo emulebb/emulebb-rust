@@ -6,6 +6,9 @@ use std::net::SocketAddr;
 /// timeout handling, and the oracle-shaped flood tracker.
 #[derive(Debug, thiserror::Error)]
 pub enum NetError {
+    /// Binding the shared UDP port failed before interface pinning.
+    #[error("UDP bind failed: {0}")]
+    Bind(#[source] std::io::Error),
     /// Raw socket I/O failed while reading or writing a datagram.
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
@@ -40,4 +43,27 @@ pub enum NetError {
     /// The oracle-style packet tracker rejected this peer as currently flooded.
     #[error("peer {0} is flood-blocked")]
     FloodBlocked(std::net::IpAddr),
+}
+
+impl NetError {
+    /// Distinguish an unavailable listener from socket option failures.
+    pub fn bind_error_kind(&self) -> Option<std::io::ErrorKind> {
+        match self {
+            Self::Bind(error) => Some(error.kind()),
+            _ => None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::NetError;
+    use std::io::ErrorKind;
+
+    #[test]
+    fn a_denied_bind_is_distinct_from_a_denied_interface_pin() {
+        let kind = ErrorKind::PermissionDenied;
+        assert_eq!(NetError::Bind(kind.into()).bind_error_kind(), Some(kind));
+        assert_eq!(NetError::Io(kind.into()).bind_error_kind(), None);
+    }
 }

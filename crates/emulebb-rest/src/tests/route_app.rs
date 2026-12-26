@@ -366,6 +366,55 @@ async fn stale_settings_revision_returns_conflict_without_mutation() {
 }
 
 #[tokio::test]
+async fn settings_external_port_source_requires_an_atomic_guarded_configuration() {
+    for source in ["gluetun", "leaseFile"] {
+        let (app, core, database, sql) = atomic_settings_router();
+        let before = saved_settings_row(&sql);
+        for invalid in [source, "unknown"] {
+            let (status, _) = atomic_settings_response(
+                &app,
+                "PATCH",
+                json!({"expectedRevision":"1",
+                    "set":{"network":{"p2p":{"forwardedPortSource":invalid}}}
+                }),
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+            assert_eq!(saved_settings_row(&sql), before);
+        }
+        let (status, updated) = atomic_settings_response(&app, "PATCH", json!({"expectedRevision":"1","set":{
+            "network":{"p2p":{"forwardedPortSource":source,"bindInterface":"tun0"},"nat":{"enabled":false}},
+            "security":{"vpnGuard":{"mode":"block"}}
+        }})).await;
+        assert_eq!(status, StatusCode::OK, "{updated}");
+        assert_eq!(
+            updated["data"]["effective"]["network"]["p2p"]["forwardedPortSource"],
+            "configured"
+        );
+        assert_eq!(
+            updated["data"]["saved"]["network"]["p2p"]["forwardedPortSource"],
+            json!({"mode":"custom","value":source})
+        );
+        drop(app);
+        core.drain_persistence().await.unwrap();
+        drop(core);
+        let restored = EmulebbCore::new(
+            "test",
+            FileIndex::open(database).unwrap(),
+            unique_test_dir("external-port-restart"),
+        )
+        .unwrap();
+        let values = restored.effective_settings().await.unwrap();
+        assert_eq!(json!(values.network.p2p.forwarded_port_source), source);
+        assert_eq!(
+            (values.network.p2p.tcp_port, values.network.p2p.udp_port),
+            (20019, 20020)
+        );
+        restored.drain_persistence().await.unwrap();
+    }
+}
+
+#[tokio::test]
 async fn settings_wire_identity_rejects_unknown_values_and_resets_independently() {
     let (app, _, _, sql) = atomic_settings_router();
     let before = saved_settings_row(&sql);

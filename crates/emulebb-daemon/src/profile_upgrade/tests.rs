@@ -313,6 +313,75 @@ fn unsupported_and_failed_upgrade_leave_the_profile_in_its_source_format() {
 }
 
 #[test]
+fn schema_151_preserves_port_and_mapping_ownership_on_the_backed_up_upgrade() {
+    use emulebb_settings::product::ForwardedPortSource;
+    let temp = tempfile::tempdir().unwrap();
+    let profile = temp.path();
+    let database = old_profile(profile, 151);
+    database.execute_batch(ENSURE_COMPATIBILITY_TABLE).unwrap();
+    database
+        .execute(
+            "INSERT INTO profile_compatibility (id, stable_schema) VALUES (1,151)",
+            [],
+        )
+        .unwrap();
+    let overrides =
+        r#"{"network":{"p2p":{"tcpPort":45678,"udpPort":45679},"nat":{"enabled":false}}}"#;
+    database
+        .execute(
+            "UPDATE app_settings SET overrides_json = ? WHERE id=1",
+            [overrides],
+        )
+        .unwrap();
+    let identity = profile_identity(&database).unwrap();
+    drop(database);
+
+    let prepared = prepare_owned(
+        profile,
+        "stable",
+        migrations::MIN_SUPPORTED_SCHEMA,
+        migrations::STEPS,
+    )
+    .unwrap();
+    let backup = backup_directory(profile, prepared.pending.as_ref().unwrap().id);
+    prepared.finish(profile).unwrap();
+    for (directory, expected) in [(backup.as_path(), 151), (profile, SCHEMA_VERSION)] {
+        let db = existing_database(directory).unwrap().unwrap();
+        assert_eq!(schema_version(&db).unwrap(), expected);
+        assert_eq!(profile_identity(&db).unwrap(), identity);
+        assert_eq!(
+            db.query_row(
+                "SELECT overrides_json FROM app_settings WHERE id=1",
+                [],
+                |row| row.get::<_, String>(0)
+            )
+            .unwrap(),
+            overrides
+        );
+        assert_eq!(
+            read_compatibility(&db).unwrap().unwrap().stable_schema,
+            expected
+        );
+    }
+
+    let loaded = crate::DaemonProfile::load_for_import(profile.to_owned()).unwrap();
+    let network = loaded
+        .open_metadata_store()
+        .unwrap()
+        .load_app_settings()
+        .unwrap()
+        .saved
+        .values()
+        .network;
+    assert_eq!(
+        network.p2p.forwarded_port_source,
+        ForwardedPortSource::Configured
+    );
+    assert_eq!((network.p2p.tcp_port, network.p2p.udp_port), (45678, 45679));
+    assert!(!network.nat.enabled);
+}
+
+#[test]
 fn schema_150_canonicalizes_keyword_ids_and_preserves_identity_settings_and_backup() {
     let temp = tempfile::tempdir().unwrap();
     let profile = temp.path();

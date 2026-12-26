@@ -1,6 +1,6 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "preact/hooks";
 import { RefreshCw, Save } from "lucide-preact";
-import { RestClient, RestError, type IpFilterStatus, type NatStatus, type NetworkReadiness, type NetworkStatus, type VpnGuardStatus } from "./api";
+import { RestClient, RestError, type ForwardedPortDiagnostics, type IpFilterStatus, type NatStatus, type NetworkReadiness, type NetworkStatus, type VpnGuardStatus } from "./api";
 import { OperationCancelledError, type RunFunction } from "./views";
 import { errorMessage } from "./format";
 import { Metric } from "./components";
@@ -54,6 +54,8 @@ export function SettingsView(props: {
 
   const mappings = props.natStatus?.mappings?.length;
   const diagnostics = props.networkStatus?.diagnostics;
+  const assignment = diagnostics?.forwardedPort;
+  const binding = props.networkStatus?.binding;
   const ready = fields?.every((field) => draft[field.key]);
   const dirty = ready && JSON.stringify(draft) !== JSON.stringify(baseline);
   const errors = new Map<string, string>();
@@ -141,17 +143,30 @@ export function SettingsView(props: {
       {props.statusReadErrors.network && <p role="alert" class="field-error">{props.statusReadErrors.network}</p>}
       <div class="view-grid compact-grid">
         <Metric label="P2P readiness" value={diagnostics ? networkReadinessLabel[diagnostics.readiness] : "Unknown"} />
-        <Metric label="Interface" value={props.networkStatus ? props.networkStatus.binding?.activeInterfaceName || "Default" : "Unknown"} />
+        <Metric label="Interface" value={binding?.resolveResult === "waiting"
+          ? "Waiting for " + (binding.configuredInterfaceName || binding.configuredInterfaceId || "selected interface")
+          : binding?.activeInterfaceName || binding?.activeInterfaceId || (props.networkStatus ? "Default" : "Unknown")} />
         <Metric label="eD2K server ID" value={diagnostics?.ed2kServerVerdict === "high_id" ? "High ID" : diagnostics?.ed2kServerVerdict === "low_id" ? "Low ID" : "Unknown"} />
         {diagnostics?.egress.ed2kServer && <Metric label="eD2K server-observed IPv4" value={diagnostics.egress.ed2kServer.publicIp} />}
         {diagnostics?.egress.stun && <Metric label="STUN outbound IPv4" value={diagnostics.egress.stun.publicIp} />}
       </div>
+      {assignment && <div class="view-grid compact-grid">
+        <Metric label="Port source" value={assignmentSource[assignment.source]} />
+        {assignment.source !== "configured" && <>
+          <Metric label="Assignment" value={assignmentReason[assignment.status]} />
+          <Metric label="Assigned peer port" value={assignment.port === null ? "None" : String(assignment.port)} />
+          {assignment.lastChangedAtUnixSecs !== null && <Metric label="Last port change" value={localTime(assignment.lastChangedAtUnixSecs)} />}
+          {assignment.lastConfirmedAtUnixSecs !== null && <Metric label="Last assignment check" value={localTime(assignment.lastConfirmedAtUnixSecs)} />}
+          {assignment.bindConflict && <p role="status" class="field-error">Port in use or restricted. Check that the daemon can bind both TCP and UDP on the tunnel. Automatic startup will retry.</p>}
+        </>}
+      </div>}
       {diagnostics?.endpoints.map((endpoint) => <div class="view-grid compact-grid" key={endpoint.role + ':' + endpoint.localAddress}>
         <Metric label={endpoint.role === "ed2k_peer_tcp" ? "eD2K peer TCP listener" : "Kad UDP listener"} value={endpoint.localAddress} />
         <Metric label="Advertised port" value={String(endpoint.advertisedPort)} />
         <Metric label="Inbound reachability" value={endpoint.inbound.status === "peer_verified"
           ? `Peer verified ${endpoint.inbound.externalAddress}`
           : "Unknown"} />
+        {endpoint.inbound.status === "peer_verified" && <Metric label="Last inbound verification" value={localTime(endpoint.inbound.observedAtUnixSecs)} />}
       </div>)}
     </div>
     <div class="settings-control-section" data-settings-section="nat" tabIndex={-1}><h3>NAT status</h3>
@@ -194,6 +209,25 @@ export function SettingsView(props: {
         <button class="btn" type="button" aria-label={`Open ${item.uiSection}`} onClick={() => props.openSection(item.name)}>Open</button></div>)}
     </div></div>}
   </section>;
+}
+
+const assignmentSource: Record<ForwardedPortDiagnostics["source"], string> = {
+  configured: "Configured listeners", gluetun: "Gluetun", leaseFile: "External lease file"
+};
+
+const assignmentReason: Record<ForwardedPortDiagnostics["status"], string> = {
+  configured: "Configured", waiting: "Waiting for a fresh assignment", assigned: "Assigned",
+  refresh_delayed: "Refresh delayed. Check the forwarding service.",
+  missing: "No assignment. Check provider forwarding and the mounted files.",
+  expired: "Stale assignment. Renew it for the current tunnel.",
+  invalid: "Invalid assignment. Supply one port and check the input format.",
+  unauthorized: "Access denied. Check file permissions and the control role.",
+  management_conflict: "Port conflicts with a management listener.",
+  route_unavailable: "Waiting for the selected tunnel"
+};
+
+function localTime(seconds: number) {
+  return new Date(seconds * 1000).toLocaleString();
 }
 
 const networkReadinessLabel: Record<NetworkReadiness, string> = {
@@ -241,12 +275,17 @@ function SettingEditor(props: { field: SettingField; draft: SettingDraft; busy: 
     if (volumeReserve && value === 0) return "Automatic";
     if (field.rule.kind === "wireIdentity" && value === "emulebbRust") return "eMuleBB Rust";
     if (field.rule.kind === "wireIdentity" && value === "stockEmule072a") return "Stock eMule 0.72a";
+    if (field.rule.kind === "forwardedPortSource" && typeof value === "string" && Object.hasOwn(assignmentSource, value)) {
+      return assignmentSource[value as ForwardedPortDiagnostics["source"]];
+    }
     return displayValue(value);
   };
   const change = (text: string) => props.onChange({ ...draft, text });
   return <fieldset class="setting-editor" disabled={props.busy}>
     <legend>{label} {field.application === "restart" && <span class="setting-badge">Restart</span>}</legend>
     <code class="setting-key">{field.key}</code>
+    {field.rule.kind === "forwardedPortSource" && draft.text !== "configured" &&
+      <small>Use a selected tunnel interface with VPN Guard set to Block. Disable automatic mapping and clear its initial requirement and external IP override. Both listeners will wait for one assigned port. Saved TCP and UDP values stay unchanged.</small>}
     <label class="check"><input class="form-check-input" type="checkbox" checked={draft.mode === "default"}
       aria-label={`Use default for ${label}`} onInput={(event) => props.onChange(event.currentTarget.checked
         ? { mode: "default", text: settingText(field.defaultValue), unset: field.defaultValue === null }

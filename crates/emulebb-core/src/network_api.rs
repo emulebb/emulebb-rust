@@ -84,6 +84,23 @@ impl std::fmt::Display for PeerStartupInterrupted {
 
 impl std::error::Error for PeerStartupInterrupted {}
 
+// Windows exclusions and Unix privileged ports can deny a particular
+// assignment. A new grant can recover without relaxing the route policy.
+fn forwarded_bind_conflict(error: &anyhow::Error) -> bool {
+    use std::io::ErrorKind;
+    let kind = match error.downcast_ref::<emulebb_kad_dht::DhtError>() {
+        Some(emulebb_kad_dht::DhtError::Net(net)) => net.bind_error_kind(),
+        Some(_) => None,
+        None => error
+            .downcast_ref::<std::io::Error>()
+            .map(std::io::Error::kind),
+    };
+    matches!(
+        kind,
+        Some(ErrorKind::AddrInUse | ErrorKind::PermissionDenied)
+    )
+}
+
 // WHY: the OS can withdraw an address before the next inventory refresh.
 // Only classify socket operations here. Port conflicts, configuration and
 // persistence failures must remain visible to the operator.
@@ -849,7 +866,19 @@ impl EmulebbCore {
             kad_enabled: kad_network_enabled,
             server_enabled,
         } = startup;
-        let network = network.as_ref().clone();
+        let admitted = network;
+        let external = self.forwarded_port_source().is_external();
+        let bind_failure = |error: anyhow::Error| {
+            if external && forwarded_bind_conflict(&error) {
+                // A forwarded port is temporary. Preserve the original bind
+                // error for manual callers and retry automatic startup.
+                self.record_forwarded_bind_conflict(&admitted, true);
+                error.context(PeerStartupInterrupted::BindingUnavailable)
+            } else {
+                startup_socket_error(error)
+            }
+        };
+        let network = admitted.as_ref().clone();
         ensure!(
             !self.vpn_guard_status().startup_blocked,
             PeerStartupInterrupted::GuardBlocked
@@ -952,7 +981,7 @@ impl EmulebbCore {
             })
             .await
             .context("failed to initialize Kad runtime for ED2K listener")
-            .map_err(startup_socket_error)?;
+            .map_err(bind_failure)?;
             pending_dht.0 = Some(dht.clone());
             // Stock checks the IP policy at UDP ingress and again for referrals
             // carried inside a reply. Both use the live filter and shared bans.
@@ -973,7 +1002,7 @@ impl EmulebbCore {
             socket
                 .bind(ed2k_bind_addr)
                 .with_context(|| format!("failed to bind eD2k TCP listener on {ed2k_bind_addr}"))
-                .map_err(startup_socket_error)?;
+                .map_err(bind_failure)?;
             // The listening socket also sends traffic before accept returns.
             emulebb_kad_dht::socket_opts::pin_egress_to_interface(
                 socket2::SockRef::from(&socket),
@@ -1059,8 +1088,11 @@ impl EmulebbCore {
                 socket
                     .listen(1024)
                     .context("failed to listen for eD2K peers")
-                    .map_err(startup_socket_error)?,
+                    .map_err(bind_failure)?,
             );
+            if external {
+                self.record_forwarded_bind_conflict(&admitted, false);
+            }
             let local_endpoints = network_diagnostics::NetworkLocalEndpoints {
                 ed2k_peer_tcp: ed2k_listener
                     .local_addr()
@@ -1849,8 +1881,13 @@ mod ed2k_startup_candidate_tests {
             let error = startup_socket_error(anyhow::Error::new(io).context("bind TCP"));
             assert_eq!(error.is::<PeerStartupInterrupted>(), transient, "{kind:?}");
             assert_eq!(error.downcast_ref::<std::io::Error>().unwrap().kind(), kind);
+            assert_eq!(
+                forwarded_bind_conflict(&error),
+                matches!(kind, ErrorKind::AddrInUse | ErrorKind::PermissionDenied)
+            );
             let kad = emulebb_kad_dht::DhtError::Net(std::io::Error::from(kind).into());
-            let error = startup_socket_error(anyhow::Error::new(kad).context("bind UDP"));
+            let error = startup_socket_error(anyhow::Error::new(kad).context("UDP socket options"));
+            assert!(!forwarded_bind_conflict(&error));
             assert_eq!(error.is::<PeerStartupInterrupted>(), transient, "{kind:?}");
         }
     }

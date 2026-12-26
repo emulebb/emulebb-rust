@@ -769,8 +769,19 @@ type NetworkEgressObservation = {
   observedAtUnixSecs: number | null;
 };
 
+export type ForwardedPortDiagnostics = {
+  source: "configured" | "gluetun" | "leaseFile";
+  status: "configured" | "waiting" | "assigned" | "refresh_delayed" | "missing" | "expired"
+    | "invalid" | "unauthorized" | "management_conflict" | "route_unavailable";
+  port: number | null;
+  lastConfirmedAtUnixSecs: number | null;
+  lastChangedAtUnixSecs: number | null;
+  bindConflict: boolean;
+};
+
 export type NetworkDiagnostics = {
   readiness: NetworkReadiness;
+  forwardedPort: ForwardedPortDiagnostics;
   egress: { ed2kServer: NetworkEgressObservation | null; stun: NetworkEgressObservation | null };
   ed2kServerVerdict: "unknown" | "high_id" | "low_id";
   endpoints: NetworkEndpointDiagnostics[];

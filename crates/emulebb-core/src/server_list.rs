@@ -148,6 +148,9 @@ impl ServerPlanPublisher {
         let mode = {
             let active = runtime.server_connect_plan.borrow();
             config.egress_route = active.config().egress_route.clone();
+            // The runtime may have adopted a VPN-assigned listener. Server
+            // list edits must never restore a dormant saved port.
+            config.listen_port = active.config().listen_port;
             config.dns = match &self.bindings.borrow().binding {
                 crate::network_binding::CurrentP2pBinding::Admitted(network)
                     if network.egress_route == config.egress_route =>

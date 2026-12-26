@@ -182,6 +182,23 @@ pub enum WireIdentity {
     StockEmule072a,
 }
 
+/// Selects who assigns the local peer listeners. Gateway mappings may
+/// translate a configured listener without changing the bound port.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ForwardedPortSource {
+    #[default]
+    Configured,
+    Gluetun,
+    LeaseFile,
+}
+
+impl ForwardedPortSource {
+    pub const fn is_external(self) -> bool {
+        !matches!(self, Self::Configured)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ApplyMode {
@@ -216,6 +233,7 @@ pub enum Rule {
     VpnMode,
     SharedFilesVisibility,
     WireIdentity,
+    ForwardedPortSource,
 }
 
 impl Rule {
@@ -246,7 +264,8 @@ setting_types!(
     Vec<Ipv4Net>,
     VpnMode,
     SharedFilesVisibility,
-    WireIdentity
+    WireIdentity,
+    ForwardedPortSource
 );
 impl<T: SettingType> SettingType for Option<T> {
     const NULLABLE: bool = true;
@@ -471,7 +490,11 @@ fn validate_field<T: SettingType>(
         return;
     }
     let valid = match rule {
-        Rule::Boolean | Rule::VpnMode | Rule::SharedFilesVisibility | Rule::WireIdentity => true,
+        Rule::Boolean
+        | Rule::VpnMode
+        | Rule::SharedFilesVisibility
+        | Rule::WireIdentity
+        | Rule::ForwardedPortSource => true,
         Rule::Integer { min, max, step } => value
             .as_u64()
             .is_some_and(|n| n >= min && n <= max && n % step == 0),
@@ -654,6 +677,30 @@ impl SettingsValues {
                 ValidationCode::Dependency,
                 "Blocking VPN guard requires an explicit bind address or interface.",
             );
+        }
+        if self.network.p2p.forwarded_port_source.is_external() {
+            let key = NetworkP2pValues::FORWARDED_PORT_SOURCE;
+            if !self.security.vpn_guard.mode.is_blocking()
+                || self.network.p2p.bind_interface.is_none()
+            {
+                issue(
+                    &mut issues,
+                    key,
+                    ValidationCode::Dependency,
+                    "Choose a P2P interface and set VPN Guard to Block for externally assigned ports.",
+                );
+            }
+            if self.network.nat.enabled
+                || self.network.nat.require_initial_mapping
+                || self.network.nat.external_ip_override.is_some()
+            {
+                issue(
+                    &mut issues,
+                    key,
+                    ValidationCode::Dependency,
+                    "Turn off automatic port mapping and its initial requirement and clear the external IP override when another service owns forwarding.",
+                );
+            }
         }
         if self.security.ip_filter.enabled && self.security.ip_filter.file_path.is_none() {
             issue(

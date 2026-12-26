@@ -41,6 +41,7 @@ pub use bind_config::NetworkStartupError;
 pub use offline_settings::{OfflineSettingsOperation, run_offline_settings};
 use runtime_settings::{KadRuntimePolicy, load_settings};
 mod discovery_bootstrap;
+mod forwarding;
 pub mod host_bootstrap;
 mod listener_receipt;
 pub mod logging;
@@ -918,6 +919,11 @@ async fn run_inner(
             );
             let listener = rest_listener::bind(rest_bind_addr).await?;
             let bound_addr = listener.local_addr()?;
+            let management = core.forwarded_port_source().is_external()
+                .then(rest_listener::ManagementAddresses::default);
+            // Only loopback until a current inventory admits the bridge.
+            // Profile and catalog initialization can outlive the initial route.
+            let listener = rest_listener::ControlListener(listener,management.clone());
             let _listener_receipt = listener_receipt::ListenerReceipt::publish(
                 profile.profile_io_dir(),
                 bound_addr,
@@ -1005,7 +1011,14 @@ async fn run_inner(
                     }
                 }
             });
-            let route_monitor = vpn_guard_monitor.map(|monitor| {
+            let route_monitor = vpn_guard_monitor.map(|mut monitor| {
+                let source = core.forwarded_port_source();
+                if source.is_external() {
+                    monitor.management = management;
+                    monitor.forwarding = Some(forwarding::Reader::new(
+                        source, profile.profile_io_dir(), bound_addr.port()
+                    ));
+                }
                 tokio::spawn(vpn_guard_monitor::run(
                     Arc::clone(&core),
                     monitor,

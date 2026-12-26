@@ -51,6 +51,7 @@ pub(crate) struct EgressProbeState {
     pub(crate) nat_history: emulebb_ed2k::nat::NatRetryHistory,
     pub(crate) route_nat: Weak<emulebb_ed2k::NatManager>,
     pub(crate) binding: crate::network_binding::CurrentP2pBinding,
+    pub(crate) forwarded_port: crate::ForwardedPortDiagnostics,
 }
 
 pub(crate) struct GuardedP2p {

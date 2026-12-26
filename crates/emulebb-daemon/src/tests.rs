@@ -5,6 +5,7 @@ use std::collections::BTreeSet;
 use std::io::Write;
 
 mod automatic_startup;
+mod forwarded_listener;
 
 fn metadata_store(profile: &DaemonProfile) -> MetadataStore {
     MetadataStore::open(profile.metadata_path()).unwrap()

@@ -27,6 +27,7 @@ export const settingsSurfaceFixture: SettingsSurface = {
     field("network.p2p.bindInterface", {
       kind: "text", minBytes: 1, maxBytes: 256, forbidControls: false, requireNonblank: true
     }, "restart", "none", true),
+    field("network.p2p.forwardedPortSource", { kind: "forwardedPortSource" }),
     field("network.p2p.tcpPort", integer(1, 65535), "restart", "port"),
     field("network.p2p.udpPort", integer(1, 65535), "restart", "port"),
     field("network.connections.maxConnections", integer(1, 2147483647), "live", "connections"),
@@ -47,7 +48,10 @@ export const settingsSurfaceFixture: SettingsSurface = {
     field("security.ipFilter.filePath", { kind: "path" }, "restart", "none", true)
   ],
   schemas: { SettingsValues: { type: "object", properties: {
-    network: { properties: { wireIdentity: { enum: ["emulebbRust", "stockEmule072a"] } } },
+    network: { properties: {
+      wireIdentity: { enum: ["emulebbRust", "stockEmule072a"] },
+      p2p: { properties: { forwardedPortSource: { enum: ["configured", "gluetun", "leaseFile"] } } }
+    } },
     security: { properties: { vpnGuard: { properties: { mode: { enum: ["off", "block"] } } } } }
   } } },
   bootstrap: ["bind_addr", "api_key", "web_root_dir"].map((key) => ({ path: `rest.${key}`, class: "bootstrapOnly", restartRequired: true,

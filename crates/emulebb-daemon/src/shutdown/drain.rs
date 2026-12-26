@@ -1,9 +1,10 @@
 //! Stop accepting HTTP work before waiting for the network or storage.
 
+use crate::rest_listener::ControlListener;
 use anyhow::{Context, Result};
 use std::future::Future;
 use std::time::Instant;
-use tokio::{net::TcpListener, sync::oneshot, task::JoinSet};
+use tokio::{sync::oneshot, task::JoinSet};
 
 pub(crate) async fn phase<T>(
     name: &'static str,
@@ -40,7 +41,7 @@ pub(crate) async fn join_workers(mut workers: JoinSet<()>) -> Result<()> {
 }
 
 pub(crate) async fn serve_and_drain(
-    listener: TcpListener,
+    listener: ControlListener,
     app: axum::Router,
     stop: impl Future<Output = ()>,
     close_admission: impl FnOnce(),
@@ -85,7 +86,7 @@ mod tests {
 
     #[tokio::test]
     async fn shutdown_response_and_listener_close_while_cleanup_is_held() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let (stop, mut requested) = tokio::sync::watch::channel(false);
         let app = Router::new().route(
@@ -100,7 +101,7 @@ mod tests {
         let closing = Arc::new(AtomicBool::new(false));
         let observed = Arc::clone(&closing);
         let daemon = tokio::spawn(serve_and_drain(
-            listener,
+            ControlListener(listener, None),
             app,
             async move {
                 requested.wait_for(|x| *x).await.unwrap();

@@ -152,7 +152,7 @@ settings; mutable client settings live in the profile database.
 Startup may fetch discovery inputs and start configured networking.
 
 **To upgrade**, stop the old daemon and start the new version with the same
-profile. Schema 151 opens directly. For schemas 147–150, the daemon backs up
+profile. Schema 152 opens directly. For schemas 147–151, the daemon backs up
 the database and any existing bootstrap TOML before upgrading the database
 and saved settings. The TOML stays unchanged. For earlier schemas, keep
 the original profile and start with a fresh one. The

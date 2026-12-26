@@ -238,6 +238,14 @@ async fn settings_surface_describes_settings_fields_and_section_resources() {
                 && field["application"] == "restart"
                 && field["defaultValue"] == "emulebbRust")
     );
+    assert!(
+        fields
+            .iter()
+            .any(|field| field["key"] == "network.p2p.forwardedPortSource"
+                && field["rule"]["kind"] == "forwardedPortSource"
+                && field["application"] == "restart"
+                && field["defaultValue"] == "configured")
+    );
     assert!(fields.iter().any(
         |field| field["key"] == "transfers.uploadLimitBytesPerSecond"
             && field["application"] == "live"
@@ -878,6 +886,11 @@ async fn network_returns_runtime_binding_status_directly() {
     assert!(value["data"]["ports"]["serverUdp"].is_null());
     assert_eq!(value["data"]["binding"]["resolveResult"], "default");
     assert_eq!(value["data"]["vpnGuard"]["enabled"], false);
+    let assignment = &value["data"]["diagnostics"]["forwardedPort"];
+    assert_eq!(assignment["source"], "configured");
+    assert_eq!(assignment["status"], "configured");
+    assert_eq!(assignment["bindConflict"], false);
+    assert!(assignment["port"].is_null());
 }
 
 #[tokio::test]

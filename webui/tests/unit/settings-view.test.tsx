@@ -55,6 +55,8 @@ describe("NAT status", () => {
         backend: "upnp", leaseKind: "finite", leaseExpiresInSecs: 60
       }] }, null, { diagnostics: {
         readiness: "ready", egress: { ed2kServer: null, stun: null }, ed2kServerVerdict: "high_id",
+        forwardedPort: { source: "configured", status: "configured", port: null, bindConflict: false,
+          lastConfirmedAtUnixSecs: null, lastChangedAtUnixSecs: null },
         endpoints: [{ role: "ed2k_peer_tcp", localAddress: "192.168.0.8:4662", advertisedPort: 14662,
           gatewayGrant: { backend: "upnp", externalAddress: "203.0.113.8:14662", leaseKind: "finite", leaseExpiresInSecs: 60 },
           inbound: { status: "unknown" } }],
@@ -65,6 +67,20 @@ describe("NAT status", () => {
     expect(screen.getByText("Inbound reachability").parentElement).toHaveTextContent("Unknown");
     expect(screen.getByText("eD2K server ID").parentElement).toHaveTextContent("High ID");
     expect(screen.getByText("Upstream NAT").parentElement).toHaveTextContent("Unknown");
+  });
+
+  it("distinguishes a blocked external assignment from a bound or verified endpoint", () => {
+    mount(settingsFixture(), { enabled: false }, null, { diagnostics: {
+      readiness: "starting", egress: { ed2kServer: null, stun: null }, ed2kServerVerdict: "unknown",
+      forwardedPort: { source: "gluetun", status: "assigned", port: 45678, bindConflict: true,
+        lastChangedAtUnixSecs: 1_800_000_000, lastConfirmedAtUnixSecs: 1_800_000_001 },
+      endpoints: []
+    } });
+    expect(screen.getByText("Port source").parentElement).toHaveTextContent("Gluetun");
+    expect(screen.getByText("Assigned peer port").parentElement).toHaveTextContent("45678");
+    expect(screen.getByText(/Port in use or restricted/)).toBeInTheDocument();
+    expect(screen.queryByText("Inbound reachability")).toBeNull();
+    expect(screen.queryByText("eD2K peer TCP listener")).toBeNull();
   });
 
   it.each<NatStatus>([
@@ -117,6 +133,19 @@ describe("canonical settings", () => {
     await waitFor(() => expect(screen.getByText("Saved changes require a daemon restart.")).toBeInTheDocument());
     expect(screen.getByText("Running: 20019")).toBeInTheDocument();
     expect(screen.getByText("Running: 20020")).toBeInTheDocument();
+  });
+
+  it("selects a port source without copying temporary grants into saved ports", async () => {
+    const { patch, session } = mount();
+    const source = screen.getByLabelText("Peer port source", { exact: true });
+    expect(source).toHaveDisplayValue("Configured listeners");
+    useCustom("Peer port source");
+    fireEvent.change(source, { target: { value: "leaseFile" } });
+    expect(screen.getByText(/Both listeners will wait/)).toBeInTheDocument();
+    save();
+    await waitFor(() => expect(patch).toHaveBeenCalledWith({
+      expectedRevision: "9007199254740993", set: { network: { p2p: { forwardedPortSource: "leaseFile" } } }
+    }, session.signal));
   });
 
   it("selects the stock client identity and shows it is pending restart", async () => {

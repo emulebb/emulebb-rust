@@ -456,6 +456,8 @@ function dataFor(method: string, path: string): unknown {
       return {
         diagnostics: {
           readiness: "ready",
+          forwardedPort: { source: "configured", status: "configured", port: null, bindConflict: false,
+          lastConfirmedAtUnixSecs: null, lastChangedAtUnixSecs: null },
           egress: {
             ed2kServer: { source: "ed2k_server", publicIp: "203.0.113.10", observedAtUnixSecs: 1_800_000_000 },
             stun: null
