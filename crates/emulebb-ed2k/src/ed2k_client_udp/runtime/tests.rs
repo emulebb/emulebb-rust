@@ -348,6 +348,74 @@ async fn reask_test_node() -> DhtNode {
     .unwrap()
 }
 
+// aMule's KadBuddyLifecycleIntegrationTest sends a zero-file reask with
+// a 0xA0 envelope. Enter through client UDP, including the stock Buddy ID
+// conversion, and inspect the actual held connection's outbound frame.
+#[tokio::test]
+async fn buddy_rendezvous_reaches_the_committed_connection() {
+    use crate::buddy_socket::ExpectedInboundBuddy;
+    use emulebb_kad_proto::NodeId;
+
+    let (mut svc, _lease) = service();
+    let (events, _replies) = reask_event_channel();
+    let dht = reask_test_node().await;
+    let root = tempfile::tempdir().unwrap();
+    let transfers = Ed2kTransferRuntime::load_or_create(root.path()).unwrap();
+    let registry = BuddySocketRegistry::new();
+    let id = ExpectedInboundBuddy {
+        ip: Ipv4Addr::new(192, 0, 2, 17),
+        buddy_id: NodeId::from_bytes(*b"0123456789abcdef"),
+        user_hash: [0x72; 16],
+    };
+    assert!(
+        registry
+            .reserve_inbound(id, 4662, &transfers)
+            .unwrap()
+            .commit()
+    );
+    let peer = transfers.track_peer_endpoint(SocketAddr::from((id.ip, 4662)));
+    let mut link = registry
+        .attach_expected(&peer, id.user_hash, tokio::time::Instant::now())
+        .unwrap();
+
+    let mut request = vec![0xc5, 0x94];
+    request.extend_from_slice(b"32107654ba98fedc");
+    request.extend_from_slice(&[0; 16]);
+    request.push(0xa0);
+    request.extend_from_slice(&[0x53; 16]);
+    request.push(0x40);
+    request.extend_from_slice(&[0x64; 16]);
+    request.extend_from_slice(&[198, 51, 100, 7, 0x34, 0x12, 2]);
+    request.extend_from_slice(&[0x7e, 1, 0x65]);
+    let from = "198.51.100.7:4672".parse().unwrap();
+    handle_inbound_datagram(
+        &mut svc,
+        &dht,
+        &transfers,
+        &events,
+        &IpFilter::default(),
+        &registry,
+        &PortTestRegistry::new(),
+        true,
+        [0x10; 16],
+        4,
+        [203, 0, 113, 9],
+        &request,
+        from,
+    )
+    .await;
+    let frame = tokio::time::timeout(Duration::from_secs(2), link.next_relay())
+        .await
+        .unwrap()
+        .unwrap();
+    // opcode + observed endpoint + 16 zero bytes + 34-byte core + tail + TLV
+    assert_eq!(
+        &frame[..12],
+        &[0xc5, 67, 0, 0, 0, 0x9a, 198, 51, 100, 7, 0x40, 0x12]
+    );
+    assert_eq!(&frame[12..], &request[18..]);
+}
+
 #[tokio::test]
 async fn replaced_buddy_answer_command_sends_no_udp_response() {
     use tokio::net::UdpSocket;
