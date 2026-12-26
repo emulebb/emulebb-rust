@@ -143,6 +143,143 @@ async fn source_publish_dispatch_omits_internal_port_after_same_binding_translat
     }
 }
 
+/// Suspend the actual source lookup between route admission and wire dispatch.
+async fn source_store_across_lookup(withdraw: bool) {
+    use emulebb_kad_proto::Res;
+    use emulebb_kad_routing::Contact;
+    use tokio::net::UdpSocket;
+
+    let mut runtime = publish_loop_fixture("kad-store-translation-change").await;
+    let authority = ReachabilityRuntimeAuthority::new();
+    let lease = authority.begin_runtime();
+    runtime.reachability = authority.reader();
+    let public = Ipv4Addr::new(198, 51, 100, 10);
+    lease.writer().set_fallback_public_ip(public);
+    let dht = &runtime.dht;
+    dht.set_public_ip_for_udp_keys(Some(public)).await;
+    let binding = dht.udp_probe_binding();
+    let local = dht.bind_addr().unwrap().port();
+    let external = if local == 51000 { 51001 } else { 51000 };
+    let helper = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 4));
+    let now = OffsetDateTime::now_utc();
+    let mut firewall = runtime.kad_firewall.lock().await;
+    assert!(firewall.begin_udp_check_for_binding(
+        [helper],
+        [local, external],
+        now,
+        binding,
+        tokio::time::Instant::now() + Duration::from_secs(30),
+    ));
+    let FirewallUdpPacketOutcome::Open(open) =
+        firewall.record_firewall_udp_packet(helper, 0, external, now)
+    else {
+        panic!("initial UDP proof")
+    };
+    lease
+        .writer()
+        .set_peer_confirmed_udp_port_for_ip_at(external, Some(public), open.completed_at);
+    let proof = firewall
+        .current_udp_peer_verification(binding, now)
+        .unwrap();
+    let (admitted, explicit) =
+        kad_hello::kad_source_udp_advertisement(dht, &runtime.reachability, &firewall, local);
+    assert!(admitted.is_some_and(|verdict| verdict.verified_port == Some(external)));
+    assert_eq!(explicit, None);
+    drop(firewall);
+
+    let peer = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let mut contact = Contact::new(
+        NodeId::from_bytes([4; 16]),
+        Ipv4Addr::LOCALHOST,
+        peer.local_addr().unwrap().port(),
+        4662,
+        4,
+    );
+    contact.verified = true;
+    contact.mark_alive();
+    dht.add_contact(contact).await.unwrap();
+    let driver = dht.start();
+    let tags = build_source_publish_tags(
+        explicit,
+        SourcePublishSettings {
+            tcp_port: 4662,
+            obfuscation_enabled: true,
+        },
+        1024,
+        SourcePublishReachability::DirectUdpCallback,
+        dht.own_id(),
+    );
+    let publish = dht.publish_source_while_route_is_current(
+        Ed2kHash::from_bytes(*b"1234567890abcdef"),
+        dht.own_id(),
+        tags,
+        RpcWorkClass::Publish,
+        1,
+        admitted.map(|proof| {
+            kad_hello::direct_source_guard(dht, &runtime.reachability, &runtime.kad_firewall, proof)
+        }),
+    );
+    let exercise = async {
+        tokio::pin!(publish);
+        let mut buf = [0; 1024];
+        let (len, sender) = tokio::select! {
+            result = &mut publish => panic!("source store finished before lookup: {result:?}"),
+            request = peer.recv_from(&mut buf) => request.unwrap(),
+        };
+        let KadPacket::Req(lookup) = KadPacket::decode(&buf[..len]).unwrap() else {
+            panic!("expected source routing lookup")
+        };
+        if withdraw {
+            let mut state = runtime.kad_firewall.lock().await;
+            assert!(state.retire_udp_peer_verification(proof));
+            lease.writer().retire_udp_peer_verification(proof);
+            assert_eq!(dht.udp_probe_binding(), binding);
+        }
+        let response = KadPacket::Res(Res {
+            target: lookup.target,
+            contacts: Vec::new(),
+        });
+        peer.send_to(&response.encode().unwrap(), sender)
+            .await
+            .unwrap();
+        tokio::select! {
+            result = &mut publish => {
+                assert!(withdraw && matches!(result, Err(DhtError::SearchBusy)));
+                assert_eq!(peer.try_recv_from(&mut buf).unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+            }
+            packet = peer.recv_from(&mut buf) => {
+                let (len, from) = packet.unwrap();
+                assert_eq!(from, sender);
+                let KadPacket::PublishSourceReq(store) = KadPacket::decode(&buf[..len]).unwrap() else {
+                    panic!("expected source store")
+                };
+                assert_eq!(store.target, lookup.target);
+                assert!(store.tags.iter().any(|tag| matches!((&tag.name, &tag.value),
+                    (TagName::Short(tag_name::SOURCETYPE), TagValue::U8(6)))));
+                assert!(!withdraw, "sent a type-6 store after losing the verified mapping during lookup");
+                let ack = KadPacket::PublishRes(PublishRes { target: store.target, load: 1, options: None });
+                peer.send_to(&ack.encode().unwrap(), sender).await.unwrap();
+                assert_eq!(publish.await.unwrap().acked_contacts, 1);
+            }
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(5), exercise)
+        .await
+        .unwrap();
+    assert_eq!(
+        dht.available_search_permits(),
+        dht.max_concurrent_searches()
+    );
+    dht.close_transport();
+    driver.await.unwrap();
+}
+
+#[tokio::test]
+async fn source_publish_rechecks_direct_udp_after_lookup() {
+    source_store_across_lookup(false).await;
+    source_store_across_lookup(true).await;
+}
+
 #[tokio::test]
 async fn kad_hello_does_not_advertise_closed_udp_for_a_previous_binding() {
     let mut runtime = publish_loop_fixture("kad-hello-category-binding").await;
@@ -831,12 +968,13 @@ fn busy_rollback_makes_publish_due_again_while_timeout_keeps_it_advanced() {
 }
 
 #[tokio::test]
-async fn retired_buddy_source_results_cannot_settle_replacement_advertisements() {
+async fn retired_source_results_cannot_settle_replacement_advertisements() {
     use crate::shared_file_publication::TrackedPublishPhase;
+    use emulebb_kad_dht::publish::SourcePublishGuard;
 
     let runtime = publish_loop_fixture("kad-buddy-source-settlement").await;
-    let [old_ack, old_busy, cancelled, live] =
-        [0x11, 0x22, 0x33, 0x44].map(|byte| Ed2kHash::from_bytes([byte; 16]).to_string());
+    let [old_ack, old_busy, cancelled, live, withdrawn] =
+        [0x11, 0x22, 0x33, 0x44, 0x66].map(|byte| Ed2kHash::from_bytes([byte; 16]).to_string());
     let old_endpoint = "198.51.100.10:4672".parse().unwrap();
     let new_endpoint = "198.51.100.10:4680".parse().unwrap();
     let at = Instant::now();
@@ -871,6 +1009,15 @@ async fn retired_buddy_source_results_cannot_settle_replacement_advertisements()
 
     let current_ack_attempt = start(&old_ack, new_endpoint, 70_000);
     let current_busy_attempt = start(&old_busy, new_endpoint, 70_000);
+    runtime.file_publication.source_started(&withdrawn);
+    let withdrawn_attempt = mark_kad_source_publish_started(
+        &runtime.metadata_store,
+        &mut schedule,
+        &withdrawn,
+        at,
+        72_000,
+        None,
+    );
     let mut tasks = JoinSet::new();
     let mut active = KadSharedPublishActiveCounts::default();
     for (file, attempt, retired, busy) in [
@@ -878,13 +1025,19 @@ async fn retired_buddy_source_results_cannot_settle_replacement_advertisements()
         (&old_ack, old_ack_attempt, true, false),
         (&old_busy, old_busy_attempt, true, true),
         (&cancelled, cancelled_attempt, true, false),
+        (&withdrawn, withdrawn_attempt, true, false),
         (&live, live_attempt, false, false),
     ] {
-        let relay = CancellationToken::new();
-        if retired {
-            // The task can have obtained an ACK before learning the route was retired.
-            relay.cancel();
-        }
+        // An ACK can arrive before the route is retired but be settled afterwards.
+        let guard = if file == &withdrawn {
+            SourcePublishGuard::Direct(Arc::new(|| false))
+        } else {
+            let relay = CancellationToken::new();
+            if retired {
+                relay.cancel();
+            }
+            SourcePublishGuard::Relay(relay)
+        };
         let file = file.clone();
         active.started(KadSharedPublishKind::Source);
         tasks.spawn(async move {
@@ -894,7 +1047,7 @@ async fn retired_buddy_source_results_cannot_settle_replacement_advertisements()
                 keyword: None,
                 source: Some(KadSourcePublishCompletion {
                     attempt,
-                    relay: Some(relay),
+                    guard: Some(guard),
                 }),
                 started_at: at,
                 result: if busy {
@@ -964,20 +1117,11 @@ async fn retired_buddy_source_results_cannot_settle_replacement_advertisements()
             .iter()
             .all(|row| row.file_hash != superseded)
     );
-    assert!(schedule.source_due(&cancelled, at, Some(old_endpoint)));
-    assert!(
-        persisted
-            .publishes
-            .iter()
-            .all(|row| row.file_hash != cancelled)
-    );
-    assert!(
-        runtime
-            .file_publication
-            .snapshot(&cancelled)
-            .source
-            .is_none()
-    );
+    for (file, endpoint) in [(&cancelled, Some(old_endpoint)), (&withdrawn, None)] {
+        assert!(schedule.source_due(file, at, endpoint));
+        assert!(persisted.publishes.iter().all(|row| &row.file_hash != file));
+        assert!(runtime.file_publication.snapshot(file).source.is_none());
+    }
     assert_eq!(
         runtime
             .file_publication

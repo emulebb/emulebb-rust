@@ -206,6 +206,28 @@ pub(crate) fn kad_source_udp_advertisement(
     (verdict, (!external_only).then_some(internal_port))
 }
 
+/// Recheck the exact UDP proof after lookup and any outbound budget wait.
+/// A busy state lock is retryable. Never block the dispatch path waiting for it.
+pub(crate) fn direct_source_guard(
+    dht: &DhtNode,
+    reachability: &ExternalReachability,
+    firewall: &Arc<Mutex<KadFirewallState>>,
+    admitted: CurrentKadUdpVerdict,
+) -> emulebb_kad_dht::publish::SourcePublishGuard {
+    let dht = dht.clone();
+    let reachability = reachability.clone();
+    let cursor = reachability.public_ip_cursor();
+    let firewall = Arc::clone(firewall);
+    emulebb_kad_dht::publish::SourcePublishGuard::Direct(Arc::new(move || {
+        let Ok(state) = firewall.try_lock() else {
+            return false;
+        };
+        admitted.open
+            && reachability.public_ip_cursor() == cursor
+            && current_kad_udp_verdict(&dht, &reachability, &state) == Some(admitted)
+    }))
+}
+
 pub(crate) async fn build_kad_hello_request(
     dht: &DhtNode,
     ed2k_listener: &TcpListener,

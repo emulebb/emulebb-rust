@@ -3811,7 +3811,7 @@ struct KadSharedPublishOutcome {
 #[derive(Debug)]
 struct KadSourcePublishCompletion {
     attempt: kad_publish_schedule::SourcePublishAttempt,
-    relay: Option<CancellationToken>,
+    guard: Option<emulebb_kad_dht::publish::SourcePublishGuard>,
 }
 
 #[derive(Debug)]
@@ -4640,7 +4640,7 @@ async fn publish_kad_due_shared_files(
                     };
                     let route_is_current = match source_reachability {
                         SourcePublishReachability::DirectUdpCallback => {
-                            current_verdict == verified_open
+                            verified_open.is_some() && current_verdict == verified_open
                         }
                         SourcePublishReachability::BuddyRelay { .. } => {
                             !current_verdict.is_some_and(|v| v.open)
@@ -4654,13 +4654,29 @@ async fn publish_kad_due_shared_files(
                         source_reachability,
                         own_kad_id,
                     );
-                    let publish = dht.publish_source_while_relay_is_live(
+                    let guard = match source_reachability {
+                        SourcePublishReachability::DirectUdpCallback => {
+                            verified_open.map(|proof| {
+                                kad_hello::direct_source_guard(
+                                    &dht,
+                                    &reachability,
+                                    &firewall,
+                                    proof,
+                                )
+                            })
+                        }
+                        SourcePublishReachability::BuddyRelay { .. } => buddy_lease
+                            .clone()
+                            .map(emulebb_kad_dht::publish::SourcePublishGuard::Relay),
+                        SourcePublishReachability::Open => None,
+                    };
+                    let publish = dht.publish_source_while_route_is_current(
                         file_hash,
                         source_publish_identity,
                         source_tags,
                         RpcWorkClass::Publish,
                         fanout,
-                        buddy_lease.clone(),
+                        guard.clone(),
                     );
                     let result = if !route_is_current {
                         // No store was sent. Retry against a usable route on a later tick.
@@ -4678,10 +4694,7 @@ async fn publish_kad_due_shared_files(
                         kind: KadSharedPublishKind::Source,
                         file_hashes: vec![file_hash_text],
                         keyword: None,
-                        source: Some(KadSourcePublishCompletion {
-                            attempt,
-                            relay: buddy_lease,
-                        }),
+                        source: Some(KadSourcePublishCompletion { attempt, guard }),
                         started_at,
                         result: match result {
                             Ok(stats) => Ok(stats),
@@ -5020,7 +5033,7 @@ async fn drain_completed_kad_publish_tasks(
             }
             // WHY: A verified route can supersede the old attempt before the
             // relay disconnects. Roll back only its own pending clock and UI.
-            if retired || source.relay.is_some_and(|lease| lease.is_cancelled()) {
+            if retired || source.guard.is_some_and(|guard| !guard.is_current()) {
                 Err(KadSharedPublishError::Busy)
             } else {
                 outcome.result
