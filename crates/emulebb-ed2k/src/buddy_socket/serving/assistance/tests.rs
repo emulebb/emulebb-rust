@@ -105,6 +105,54 @@ fn requester_with_tail(id: u8, source: u8, flags: u8, extra: &[u8]) -> Request {
     .unwrap()
 }
 
+#[tokio::test(start_paused = true)]
+async fn classic_relays_separate_endpoints_behind_one_address_without_opening_rendezvous() {
+    use emulebb_kad_proto::{CallbackCrypt, CallbackReq};
+
+    let f = fixture(80);
+    let mut link = f.attach(1, Some(0x81));
+    let (served, udp) = served(1, Some(0x81));
+    let ip = *udp.ip();
+    let other = SocketAddrV4::new(ip, udp.port() + 1);
+    let callback = |tcp_port, hash: Option<[u8; 16]>| {
+        f.registry.relay_callback(
+            &CallbackReq {
+                buddy_id: served.buddy_id,
+                file_hash: Ed2kHash::from_bytes([12; 16]),
+                tcp_port,
+                crypt: hash.map(|h| CallbackCrypt::new(3, h)),
+            },
+            ip,
+        )
+    };
+    assert!(callback(served.tcp_port, None).is_none());
+    assert!(callback(5010, Some(served.client_hash.0)).is_none());
+    assert!(callback(5010, None).is_some());
+    assert!(
+        callback(5011, None).is_none(),
+        "changing port cannot evade the sender budget"
+    );
+    let frame = link.next_relay().await.unwrap();
+    assert_eq!(&frame[42..44], &5010u16.to_le_bytes());
+
+    let reask = |address| f.registry.relay_reask(served.buddy_id, address, vec![7]);
+    assert!(!reask(udp));
+    assert!(reask(other));
+    assert_eq!(link.next_relay().await, Some(vec![7]));
+    let mut intro = requester(1, 2, 0x81);
+    intro.requester.address = other;
+    assert!(matches!(f.enqueue(&intro), Admission::Declined(None)));
+    assert!(link.receiver.try_recv().is_err());
+
+    tokio::time::advance(OBSERVATION_TTL).await;
+    assert!(
+        !reask(other),
+        "an expired observation cannot disambiguate UDP"
+    );
+    assert!(callback(5010, Some([0x66; 16])).is_some());
+    assert_eq!(f.registry.serving_status(&f.transfers, true).active, 1);
+}
+
 #[test]
 fn buddy_slot_reserve_depends_on_usable_local_forwarding_and_never_evicts() {
     for (connections, cap) in [(10, 1_u8), (20, 2), (30, 3), (80, 8), (500, 8)] {
@@ -191,7 +239,7 @@ async fn buddy_closing_or_delaying_one_relay_never_leaks_to_another() {
     // next ordinary request already waiting in the same slot still drains.
     assert!(
         f.registry
-            .relay_reask(one.buddy_id, *first.requester.address.ip(), vec![77])
+            .relay_reask(one.buddy_id, first.requester.address, vec![77])
     );
     tokio::time::advance(QUEUE_VALIDITY).await;
     assert_eq!(one.next_relay().await, Some(vec![77]));
@@ -257,10 +305,11 @@ async fn buddy_rendezvous_budgets_recover_with_no_effect_on_classic_control() {
         f.enqueue(&requester(2, 149, 0x80)),
         Admission::Queued
     ));
-    assert!(
-        f.registry
-            .relay_reask(one.buddy_id, Ipv4Addr::new(84, 81, 82, 148), vec![0x55])
-    );
+    assert!(f.registry.relay_reask(
+        one.buddy_id,
+        SocketAddrV4::new(Ipv4Addr::new(84, 81, 82, 148), 4668),
+        vec![0x55]
+    ));
     assert_eq!(one.next_relay().await, Some(vec![0x55]));
     assert_eq!(
         two.next_delivery().await.unwrap().requester().unwrap().hash,
@@ -279,10 +328,11 @@ async fn buddy_rendezvous_budgets_recover_with_no_effect_on_classic_control() {
     f.filter
         .reload_from("84.81.82.148 - 84.81.82.148 , 000 , test", 127);
     assert!(f.filter.is_filtered(Ipv4Addr::new(84, 81, 82, 148)));
-    assert!(
-        f.registry
-            .relay_reask(one.buddy_id, Ipv4Addr::new(84, 81, 82, 151), vec![0x56])
-    );
+    assert!(f.registry.relay_reask(
+        one.buddy_id,
+        SocketAddrV4::new(Ipv4Addr::new(84, 81, 82, 151), 4668),
+        vec![0x56]
+    ));
     assert_eq!(one.next_relay().await, Some(vec![0x56]));
     let status = f.registry.serving_status(&f.transfers, true);
     assert_eq!(status.rendezvous.refused, 3);

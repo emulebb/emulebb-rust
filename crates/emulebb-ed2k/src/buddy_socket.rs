@@ -292,7 +292,13 @@ mod tests {
         let mut healthy = attach(b);
         assert!(transfers.try_admit_inbound_connection().is_none());
         let sender = |i: u32| Ipv4Addr::from(0xc612_0001 + i);
-        let relay = |id, i| registry.relay_reask(id, sender(i), i.to_be_bytes().to_vec());
+        let relay = |id, i| {
+            registry.relay_reask(
+                id,
+                std::net::SocketAddrV4::new(sender(i), 4672),
+                i.to_be_bytes().to_vec(),
+            )
+        };
         for i in 0..u32::try_from(MAX_PENDING_RELAYS).unwrap() {
             assert!(relay(a.buddy_id, i));
         }

@@ -3,7 +3,7 @@
 use super::{BuddySocketRegistry, ExpectedInboundBuddy, MAX_PENDING_RELAYS};
 use crate::ed2k_transfer::{Ed2kPeerEndpointGuard, Ed2kTransferRuntime};
 use emulebb_kad_proto::NodeId;
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::time::Duration;
 use tokio::sync::mpsc::{Sender, error::TrySendError};
 use tokio::time::Instant;
@@ -86,9 +86,35 @@ struct InboundBuddySocket {
 /// Limit each control family independently, sharing the slot byte budget.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RelayKind {
-    Callback,
-    Reask,
+    Callback {
+        tcp_port: u16,
+        user_hash: Option<[u8; 16]>,
+    },
+    Reask {
+        udp_port: u16,
+    },
     Rendezvous,
+}
+
+impl RelayKind {
+    // Clients behind one NAT share a sender budget. Their classic
+    // requests can still identify different transport endpoints.
+    fn distinct_endpoint(self, slot: &ServedBuddy, from: Ipv4Addr) -> bool {
+        if slot.identity.ip != from {
+            return true;
+        }
+        match self {
+            Self::Callback {
+                tcp_port,
+                user_hash,
+            } => {
+                tcp_port != slot.endpoint.endpoint().port()
+                    && user_hash != Some(slot.identity.user_hash)
+            }
+            Self::Reask { udp_port } => slot.assist.distinct_udp_port(udp_port, Instant::now()),
+            Self::Rendezvous => false,
+        }
+    }
 }
 
 #[derive(Default, Debug)]
@@ -140,13 +166,13 @@ impl RelayBudget {
             self.senders.last_mut().expect("just added a requester")
         };
         match kind {
-            RelayKind::Callback => {
+            RelayKind::Callback { .. } => {
                 if sender.last_callback.is_some_and(recent) {
                     return false;
                 }
                 sender.last_callback = Some(now);
             }
-            RelayKind::Reask => {
+            RelayKind::Reask { .. } => {
                 if !recent(sender.reask_start) {
                     sender.reask_start = now;
                     sender.reasks = 0;
@@ -650,7 +676,11 @@ impl BuddySocketRegistry {
         if request.tcp_port == 0 || request.file_hash.0 == [0; 16] {
             return None;
         }
-        self.enqueue(request.buddy_id, requester, RelayKind::Callback, |id| {
+        let kind = RelayKind::Callback {
+            tcp_port: request.tcp_port,
+            user_hash: request.crypt.as_ref().map(|fields| fields.user_hash),
+        };
+        self.enqueue(request.buddy_id, requester, kind, |id| {
             crate::ed2k_tcp::encode_kad_callback_relay_frame(id.0, request, requester)
         })
     }
@@ -658,11 +688,16 @@ impl BuddySocketRegistry {
     pub(crate) fn relay_reask(
         &self,
         buddy_id: NodeId,
-        requester: Ipv4Addr,
+        requester: SocketAddrV4,
         frame: Vec<u8>,
     ) -> bool {
-        self.enqueue(buddy_id, requester, RelayKind::Reask, |_| frame)
-            .is_some()
+        let kind = RelayKind::Reask {
+            udp_port: requester.port(),
+        };
+        requester.port() != 0
+            && self
+                .enqueue(buddy_id, *requester.ip(), kind, |_| frame)
+                .is_some()
     }
 
     fn enqueue(
@@ -687,7 +722,10 @@ impl BuddySocketRegistry {
         let serial = self.lock().serving.totals.reasks;
         self.relay_reask(
             id,
-            Ipv4Addr::new(203, 0, 113, u8::try_from(serial + 1).unwrap()),
+            SocketAddrV4::new(
+                Ipv4Addr::new(203, 0, 113, u8::try_from(serial + 1).unwrap()),
+                4672,
+            ),
             frame,
         )
     }
@@ -739,7 +777,7 @@ impl ServedBuddies {
             return None;
         }
         let slot = &mut self.slots[index];
-        if slot.identity.ip == from {
+        if !kind.distinct_endpoint(slot, from) {
             return None;
         }
         let socket = slot.socket.as_ref()?;
@@ -768,8 +806,8 @@ impl ServedBuddies {
         slot.traffic.bytes.used += len;
         self.traffic.used += len;
         let count = match kind {
-            RelayKind::Callback => &mut self.totals.callbacks,
-            RelayKind::Reask => &mut self.totals.reasks,
+            RelayKind::Callback { .. } => &mut self.totals.callbacks,
+            RelayKind::Reask { .. } => &mut self.totals.reasks,
             RelayKind::Rendezvous => &mut self.totals.rendezvous.queued,
         };
         *count = count.saturating_add(1);

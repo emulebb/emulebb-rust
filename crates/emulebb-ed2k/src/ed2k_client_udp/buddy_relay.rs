@@ -151,9 +151,8 @@ pub(super) fn build_downloader_callback_origination(
 /// `OP_REASKCALLBACKTCP` frame (requester endpoint + file_hash/tail) down it.
 ///
 /// IPv4-only: a non-V4 requester is dropped (it can never be a client source).
-/// The buddy-id match is performed by [`BuddySocketRegistry::relay_to_inbound`],
-/// which only delivers when the held inbound buddy socket's id matches — exactly
-/// the oracle `md4equ(packet, buddy->GetBuddyID())` guard.
+/// Match the enrolled Buddy ID and check the requester's UDP endpoint
+/// under the same lock as the delivery budget.
 pub(super) fn relay_buddy_reask_callback(
     buddy_registry: &BuddySocketRegistry,
     callback: &super::codec::ReaskCallbackUdp,
@@ -170,7 +169,7 @@ pub(super) fn relay_buddy_reask_callback(
     // WHY: the registry keys the socket by the raw Kad FINDBUDDY_REQ ID.
     // Convert the canonical eD2K prefix back to that layout for lookup.
     let buddy_id = NodeId::from_be_bytes(callback.buddy_id.0);
-    if buddy_registry.relay_reask(buddy_id, *v4.ip(), frame) {
+    if buddy_registry.relay_reask(buddy_id, v4, frame) {
         trace!(
             "ed2k udp reask: relayed OP_REASKCALLBACKTCP to served buddy for requester {from} \
              (file {})",

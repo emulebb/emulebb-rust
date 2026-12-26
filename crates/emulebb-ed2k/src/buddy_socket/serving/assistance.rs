@@ -179,6 +179,11 @@ impl Assistance {
         }
     }
 
+    pub(super) fn distinct_udp_port(&self, port: u16, now: Instant) -> bool {
+        self.observed
+            .is_some_and(|(seen, stamp)| seen != port && stamp.valid(now, OBSERVATION_TTL))
+    }
+
     pub(super) fn allowed(&self, requester: Requester) -> bool {
         let ip = *requester.address.ip();
         !self.filter.is_filtered(ip)
