@@ -71,6 +71,63 @@ impl DhtNode {
         Ok(())
     }
 
+    /// Recent correlated traffic can defer an idle probe, never prove a public port.
+    #[must_use]
+    pub fn matched_response_count(&self) -> u64 {
+        self.inner.rpc.matched_response_count()
+    }
+
+    /// Ask one selected reporter how it saw our UDP source port. Some legacy
+    /// RPCs allow IP-only replies, but a port observation needs the exact peer.
+    pub async fn observe_udp_port(
+        &self,
+        reporter: SocketAddr,
+        timeout: Duration,
+        current: &(dyn Fn() -> bool + Send + Sync),
+    ) -> Option<u16> {
+        let SocketAddr::V4(endpoint) = reporter else {
+            return None;
+        };
+        let binding = self.udp_probe_binding();
+        let permitted = || {
+            current()
+                && self.is_running()
+                && self.udp_probe_binding() == binding
+                && !self
+                    .ip_filter()
+                    .is_some_and(|filter| filter(*endpoint.ip()))
+        };
+        if !permitted() {
+            return None;
+        }
+        // Include the outbound budget wait. A busy node should skip this
+        // sample instead of blocking the serial firewall requester.
+        let request = self.inner.rpc.request_with_class_and_metadata_when(
+            reporter,
+            &KadPacket::Ping,
+            emulebb_kad_proto::opcode::PONG,
+            timeout,
+            RpcWorkClass::Maintenance,
+            &permitted,
+        );
+        let reply = tokio::time::timeout(timeout, request).await.ok()?.ok()?;
+        if !self
+            .inner
+            .rpc
+            .datagram_key_epoch_matches(reply.reply_target())
+        {
+            return None;
+        }
+        match reply.packet {
+            KadPacket::Pong(pong)
+                if reply.from == reporter && pong.udp_port != 0 && permitted() =>
+            {
+                Some(pong.udp_port)
+            }
+            _ => None,
+        }
+    }
+
     /// Send one Kad request and wait for the exact response opcode.
     ///
     /// This is the transport-level escape hatch for protocol families such as

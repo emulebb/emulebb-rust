@@ -35,8 +35,11 @@ use emulebb_ed2k::{
     kad_firewall::{KadFirewallState, UdpFirewallCheckSummary},
     reachability::{ExternalReachability, ReachabilityUpdate, RuntimeReachabilityWriter},
 };
-use emulebb_kad_dht::{DhtNode, RpcWorkClass};
-use emulebb_kad_proto::{KadPacket, constants::K, opcode};
+use emulebb_kad_dht::DhtNode;
+use emulebb_kad_proto::constants::K;
+
+mod translated_port;
+use translated_port::PortWatch;
 
 use crate::{
     Ed2kNetworkConfig,
@@ -97,27 +100,44 @@ pub(crate) async fn run_kad_udp_firewall_check_loop(options: KadUdpFirewallCheck
         network.kad_udp_firewall_check_interval_secs,
     );
     let mut used_testers = HashMap::new();
+    let mut port_watch = PortWatch::new(
+        dht,
+        kad_firewall,
+        &options.reachability,
+        reachability_writer,
+        shutdown,
+    );
 
-    while let Some(binding) = schedule.next(dht, shutdown).await {
+    while let Some(binding) = tokio::select! {
+        biased;
+        binding = schedule.next(dht, shutdown) => binding,
+        binding = port_watch.wait_for_change() => Some(binding),
+    } {
         let current = || {
             !shutdown.load(Ordering::SeqCst)
                 && dht.is_running()
                 && dht.udp_probe_binding() == binding
         };
-        let outcome =
-            match run_kad_udp_firewall_check_round(&options, &mut used_testers, binding).await {
-                Ok(outcome) => outcome,
-                Err(error) => {
-                    tracing::debug!("Kad UDP firewall check round failed: {error:#}");
-                    let mut firewall = kad_firewall.lock().await;
-                    if current() {
-                        firewall.record_udp_check_inconclusive(format!(
-                            "Kad UDP firewall-check driver failed: {error:#}"
-                        ));
-                    }
-                    Round::DiscoveryFailed
+        let mut outcome = match run_kad_udp_firewall_check_round(
+            &options,
+            &mut used_testers,
+            binding,
+            &mut port_watch,
+        )
+        .await
+        {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                tracing::debug!("Kad UDP firewall check round failed: {error:#}");
+                let mut firewall = kad_firewall.lock().await;
+                if current() {
+                    firewall.record_udp_check_inconclusive(format!(
+                        "Kad UDP firewall-check driver failed: {error:#}"
+                    ));
                 }
-            };
+                Round::DiscoveryFailed
+            }
+        };
         {
             let mut firewall = kad_firewall.lock().await;
             if current() {
@@ -126,6 +146,7 @@ pub(crate) async fn run_kad_udp_firewall_check_loop(options: KadUdpFirewallCheck
                     reachability_writer,
                     OffsetDateTime::now_utc(),
                 );
+                outcome = port_watch.finish(&mut firewall, binding, outcome);
             }
         }
         schedule.finish(outcome, current);
@@ -137,6 +158,7 @@ async fn run_kad_udp_firewall_check_round(
     options: &KadUdpFirewallCheckOptions,
     used_testers: &mut HashMap<Ipv4Addr, tokio::time::Instant>,
     binding: ProbeBinding,
+    port_watch: &mut PortWatch<'_>,
 ) -> Result<Round> {
     let KadUdpFirewallCheckOptions {
         dht,
@@ -161,7 +183,10 @@ async fn run_kad_udp_firewall_check_round(
     };
     // No traversal seed is a local readiness condition. A completed referral
     // lookup that found nobody costs wire traffic and backs off separately.
-    if dht.closest_contacts(&dht.own_id(), 1).await.is_empty() || !binding_is_current() {
+    if !dht.is_bootstrapped()
+        || dht.closest_contacts(&dht.own_id(), 1).await.is_empty()
+        || !binding_is_current()
+    {
         return Ok(Round::AwaitingContact);
     }
     let mut helpers = tokio::select! {
@@ -173,8 +198,12 @@ async fn run_kad_udp_firewall_check_round(
     }
     let external_udp_port =
         discover_external_udp_port(dht, kad_firewall, bind_addr.ip(), &binding_is_current).await;
-    if !binding_is_current() {
-        return Ok(Round::AwaitingContact);
+    {
+        let mut firewall = kad_firewall.lock().await;
+        if !binding_is_current() {
+            return Ok(Round::AwaitingContact);
+        }
+        port_watch.discovered(&mut firewall, binding, external_udp_port);
     }
     let external_udp_port = if external_udp_port == internal_udp_port {
         0
@@ -375,18 +404,12 @@ async fn wait_for_udp_check_binding_change(is_current: &impl Fn() -> bool) {
     }
 }
 
-/// Sample only distinct known reporters. The later unsolicited probe tests
-/// reachability, whereas a PONG reports the source port of our outbound PING.
-async fn discover_external_udp_port(
-    dht: &DhtNode,
-    firewall: &Mutex<KadFirewallState>,
-    bind_ip: IpAddr,
-    current: &impl Fn() -> bool,
-) -> u16 {
+/// Use one vote per known Kad IPv4 address for discovery and maintenance.
+async fn port_reporters(dht: &DhtNode, bind_ip: IpAddr) -> Vec<SocketAddr> {
     let public_ip = dht.udp_probe_binding().0;
     let contacts = dht.closest_contacts(&dht.own_id(), K).await;
     let mut reporter_ips = HashSet::new();
-    let reporters = contacts
+    contacts
         .into_iter()
         .filter_map(|contact| {
             let ip = IpAddr::V4(contact.ip);
@@ -398,7 +421,18 @@ async fn discover_external_udp_port(
                 && reporter_ips.insert(ip))
             .then(|| SocketAddr::new(ip, contact.udp_port))
         })
-        .take(EXTERNAL_PORT_REPORTER_LIMIT);
+        .collect()
+}
+
+/// Sample only distinct known reporters. The later unsolicited probe tests
+/// reachability, whereas a PONG reports the source port of our outbound PING.
+async fn discover_external_udp_port(
+    dht: &DhtNode,
+    firewall: &Mutex<KadFirewallState>,
+    bind_ip: IpAddr,
+    current: &(dyn Fn() -> bool + Send + Sync),
+) -> u16 {
+    let reporters = port_reporters(dht, bind_ip).await;
     {
         let mut state = firewall.lock().await;
         if !current() {
@@ -406,29 +440,19 @@ async fn discover_external_udp_port(
         }
         state.begin_external_port_discovery(OffsetDateTime::now_utc());
     }
-    for reporter in reporters {
+    for reporter in reporters.into_iter().take(EXTERNAL_PORT_REPORTER_LIMIT) {
         if !current() {
             return 0;
         }
         let response = dht
-            .request_packet_with_class(
-                reporter,
-                &KadPacket::Ping,
-                opcode::PONG,
-                EXTERNAL_PORT_REPORT_TIMEOUT,
-                RpcWorkClass::Maintenance,
-            )
+            .observe_udp_port(reporter, EXTERNAL_PORT_REPORT_TIMEOUT, current)
             .await;
         let mut state = firewall.lock().await;
         if !current() {
             return 0;
         }
-        if let Ok(KadPacket::Pong(pong)) = response {
-            state.record_external_port_candidate(
-                reporter.ip(),
-                pong.udp_port,
-                OffsetDateTime::now_utc(),
-            );
+        if let Some(port) = response {
+            state.record_external_port_candidate(reporter.ip(), port, OffsetDateTime::now_utc());
         }
         if !state.needs_external_port_discovery() {
             return state.external_udp_port_for_request();
@@ -547,6 +571,99 @@ mod tests {
             external_udp_port,
             verified_udp_port: open.then(|| external_udp_port.unwrap_or(4672)),
         }
+    }
+
+    async fn observed_port_from_reporter(same_endpoint: bool, reported_port: u16) -> Option<u16> {
+        use emulebb_kad_dht::{DhtConfig, DhtNode};
+        use emulebb_kad_proto::{KadPacket, NodeId, Pong};
+        use emulebb_kad_routing::Contact;
+        use std::net::{Ipv4Addr, SocketAddr};
+        use tokio::{net::UdpSocket, sync::Mutex};
+
+        let bind = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
+        let dht = DhtNode::new(DhtConfig {
+            bind_addr: Some(bind),
+            obfuscation_enabled: false,
+            ..DhtConfig::default()
+        })
+        .await
+        .unwrap();
+        let reporter = UdpSocket::bind(bind).await.unwrap();
+        let other = UdpSocket::bind(bind).await.unwrap();
+        let contact = Contact::new(
+            NodeId::from_bytes([0x84; 16]),
+            Ipv4Addr::LOCALHOST,
+            reporter.local_addr().unwrap().port(),
+            4662,
+            8,
+        );
+        dht.add_contact(contact).await.unwrap();
+        let driver = dht.start();
+        let firewall = Mutex::new(KadFirewallState::default());
+        let answer = async {
+            let mut buffer = [0; 512];
+            let (length, sender) = tokio::time::timeout(
+                super::EXTERNAL_PORT_REPORT_TIMEOUT,
+                reporter.recv_from(&mut buffer),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert!(matches!(
+                KadPacket::decode(&buffer[..length]).unwrap(),
+                KadPacket::Ping
+            ));
+            let packet = KadPacket::Pong(Pong {
+                udp_port: reported_port,
+            });
+            let from = if same_endpoint { &reporter } else { &other };
+            from.send_to(&packet.encode().unwrap(), sender)
+                .await
+                .unwrap();
+        };
+        // As with a wildcard listener, the local fixture IP can be a reporter.
+        let (result, ()) = tokio::join!(
+            super::discover_external_udp_port(
+                &dht,
+                &firewall,
+                Ipv4Addr::UNSPECIFIED.into(),
+                &|| true
+            ),
+            answer,
+        );
+        assert_eq!(result, 0, "one report cannot settle port discovery");
+        dht.close_transport();
+        driver.await.unwrap();
+        firewall.into_inner().last_reported_external_udp_port
+    }
+
+    #[tokio::test]
+    async fn external_port_report_requires_the_queried_endpoint() {
+        assert_eq!(observed_port_from_reporter(true, 51000).await, Some(51000));
+        assert_eq!(observed_port_from_reporter(true, 0).await, None);
+        assert_eq!(
+            observed_port_from_reporter(false, 52000).await,
+            None,
+            "a response from a different UDP port is not the selected reporter"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn external_port_report_cannot_outlive_the_monotonic_inbound_proof() {
+        let now = OffsetDateTime::now_utc();
+        let binding = (Some("198.51.100.4".parse().unwrap()), 4);
+        let helper = "203.0.113.40".parse().unwrap();
+        let mut state = KadFirewallState::default();
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+        assert!(state.begin_udp_check_for_binding([helper], [4672, 51000], now, binding, deadline));
+        let _ = state.record_firewall_udp_packet(helper, 0, 51000, now);
+        // A slow wall clock cannot make HELLO and type-6 publication retain
+        // proof longer than the monotonic limit enforced on peer connections.
+        tokio::time::advance(std::time::Duration::from_secs(126 * 60 - 1)).await;
+        assert_eq!(state.current_udp_verdict(binding, now), Some(true));
+        tokio::time::advance(std::time::Duration::from_secs(1)).await;
+        assert_eq!(state.current_udp_verdict(binding, now), None);
+        assert!(state.current_udp_peer_verification(binding, now).is_none());
     }
 
     #[tokio::test(start_paused = true)]

@@ -25,6 +25,12 @@ impl RpcManager {
         self.inner.bound_endpoint
     }
 
+    /// Count replies matched to live requests without allocating a diagnostics snapshot.
+    #[must_use]
+    pub fn matched_response_count(&self) -> u64 {
+        self.inner.observability.lock().matched_response_count()
+    }
+
     /// Snapshot the current tracker and response-handling counters.
     #[must_use]
     pub fn observability(&self) -> RpcObservabilitySnapshot {

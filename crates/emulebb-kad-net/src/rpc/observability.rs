@@ -154,6 +154,13 @@ impl RpcObservabilityState {
         counters.last_sent_at = Some(OffsetDateTime::now_utc());
     }
 
+    pub(super) fn matched_response_count(&self) -> u64 {
+        self.response_opcodes
+            .values()
+            .map(|c| c.matched_pending)
+            .sum()
+    }
+
     pub(super) fn snapshot(
         &self,
         global_max_outbound_pps: u32,

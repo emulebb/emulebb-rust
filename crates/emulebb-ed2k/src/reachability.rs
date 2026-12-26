@@ -643,6 +643,24 @@ impl RuntimeReachabilityWriter {
         update_outcome(before.is_none_or(|prior| prior.port != port || !prior.is_current_at(now)))
     }
 
+    /// Withdraw only the translated peer proof that lost confirmation. A later
+    /// check can verify the same port again, independently of any gateway grant.
+    pub fn retire_udp_peer_verification(
+        &self,
+        expected: crate::kad_firewall::UdpPeerVerification,
+    ) -> ReachabilityUpdate {
+        self.update(|snapshot| {
+            if snapshot.public_ip() == Some(*expected.external_address.ip())
+                && snapshot.peer_confirmed_udp_port.is_some_and(|peer| {
+                    peer.port == expected.external_address.port()
+                        && peer.completed_at == expected.observed_at
+                })
+            {
+                snapshot.peer_confirmed_udp_port = None;
+            }
+        })
+    }
+
     pub fn clear_peer_confirmed_udp_port(&self) -> ReachabilityUpdate {
         self.update(|snapshot| snapshot.peer_confirmed_udp_port = None)
     }
