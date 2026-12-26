@@ -133,6 +133,42 @@ fn failed_native_flow_uses_a_fresh_request_after_the_recovery_deadline() {
 }
 
 #[test]
+fn delayed_nat_pmp_publication_preserves_the_original_wall_deadline() {
+    let server_ip = Ipv4Addr::LOCALHOST;
+    let request = fingerprint(SocketAddrV4::new(server_ip, 5351));
+    // One monotonic second, ninety wall seconds since the gateway granted
+    // sixty. This reply crossed a host suspend before publication.
+    let wall = std::time::SystemTime::now() - Duration::from_secs(90);
+    let mapping = MappingInfo {
+        server_ip,
+        internal_addr: SocketAddrV4::new(server_ip, 41000),
+        external_addr: SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 9), 42000),
+        protocol: PcpTransportProtocol::Tcp,
+        expires_at: std::time::Instant::now() + Duration::from_secs(59),
+        observed_wall: wall,
+        expires_wall: wall + Duration::from_secs(60),
+        protocol_version: emulebb_pcpnatpmp::ProtocolVersion::NatPmpV0,
+        result_code: 0,
+    };
+    let outcome = outcome_from_infos(
+        &NatConfig::default(),
+        &request.mappings[..1],
+        &[mapping],
+        vec![],
+        vec![],
+    )
+    .unwrap();
+    let status = NatStatus {
+        mappings: outcome.mappings,
+        ..NatStatus::default()
+    };
+    assert!(
+        status.snapshot().mappings.is_empty(),
+        "suspended grant remained current"
+    );
+}
+
+#[test]
 fn mismatched_preferred_gateway_or_version_cannot_displace_tcp_or_keep_old_udp() {
     use emulebb_pcpnatpmp::ProtocolVersion;
     let server_ip = Ipv4Addr::LOCALHOST;
@@ -143,6 +179,8 @@ fn mismatched_preferred_gateway_or_version_cannot_displace_tcp_or_keep_old_udp()
         external_addr: SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 9), 42000),
         protocol: PcpTransportProtocol::Tcp,
         expires_at: std::time::Instant::now() + Duration::from_secs(60),
+        observed_wall: std::time::SystemTime::now(),
+        expires_wall: std::time::SystemTime::now() + Duration::from_secs(60),
         protocol_version: ProtocolVersion::PcpV2,
         result_code: 0,
     };
@@ -322,9 +360,10 @@ fn exercise_translated_grants(native: bool, udp_port: u16) {
             } else {
                 5
             };
-            let MappingLease::Finite { expires_at } = mapping.lease else {
+            let MappingLease::Finite(_) = mapping.lease else {
                 panic!("expected a finite NAT-PMP grant");
             };
+            let expires_at = mapping.lease.valid_until().unwrap();
             let granted = Duration::from_secs(seconds);
             // The native library records expiry with whole-second precision.
             let precision = if native {

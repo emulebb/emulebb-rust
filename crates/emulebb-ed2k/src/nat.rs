@@ -35,7 +35,10 @@ pub use miniupnpc::MiniupnpcPortMappingProvider;
 pub use pcpnatpmp::PcpNatPmpPortMappingProvider;
 
 mod types {
-    use std::{net::SocketAddr, time::Duration};
+    use std::{
+        net::SocketAddr,
+        time::{Duration, SystemTime},
+    };
 
     use super::{Instant, NatBackend};
     use serde::{Deserialize, Serialize};
@@ -89,35 +92,87 @@ mod types {
         pub external_ip: Option<String>,
     }
 
+    /// One confirmation, bounded by both clocks. Preserve the original
+    /// observation through provider work, publication and server login.
+    /// Some OS monotonic clocks stop on suspend. A backward wall adjustment
+    /// cannot extend the monotonic lifetime or predate this observation.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct MappingDeadline {
+        monotonic: Instant,
+        observed: SystemTime,
+        expires: SystemTime,
+    }
+
+    impl MappingDeadline {
+        pub(crate) fn from_confirmation(
+            monotonic: Instant,
+            observed: SystemTime,
+            expires: SystemTime,
+        ) -> Self {
+            Self {
+                monotonic,
+                observed,
+                expires,
+            }
+        }
+
+        pub(crate) fn after(now: Instant, lifetime: Duration) -> Self {
+            let observed = SystemTime::now();
+            Self::from_confirmation(
+                now + lifetime,
+                observed,
+                observed.checked_add(lifetime).unwrap_or(observed),
+            )
+        }
+
+        pub(crate) fn remaining_at(self, now: Instant, wall: SystemTime) -> Duration {
+            if wall < self.observed {
+                return Duration::ZERO;
+            }
+            self.monotonic
+                .saturating_duration_since(now)
+                .min(self.expires.duration_since(wall).unwrap_or_default())
+        }
+
+        // The route monitor also samples every ten seconds. Check the wall
+        // clock only for a live timer. No gateway traffic runs at this rate.
+        pub(crate) fn next_check(self, now: Instant, wall: SystemTime) -> Instant {
+            now + self.remaining_at(now, wall).min(Duration::from_secs(10))
+        }
+    }
+
     /// Validity of one gateway mapping confirmation.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub enum MappingLease {
-        Finite {
-            expires_at: Instant,
-        },
+        Finite(MappingDeadline),
         Permanent,
         /// The gateway reported an active entry without a lease duration.
-        Unknown {
-            recheck_by: Instant,
-        },
+        Unknown(MappingDeadline),
     }
 
     impl MappingLease {
         #[must_use]
         pub fn finite(remaining: Duration) -> Self {
-            Self::Finite {
-                expires_at: Instant::now() + remaining,
+            Self::Finite(MappingDeadline::after(Instant::now(), remaining))
+        }
+
+        pub(crate) fn deadline(self) -> Option<MappingDeadline> {
+            match self {
+                Self::Finite(deadline) | Self::Unknown(deadline) => Some(deadline),
+                Self::Permanent => None,
             }
         }
 
-        /// Deadline after which this confirmation is no longer current.
+        /// Original monotonic upper bound for scheduling. Actual validity
+        /// additionally depends on the gateway confirmation's wall clock.
         #[must_use]
         pub fn valid_until(self) -> Option<Instant> {
-            match self {
-                Self::Finite { expires_at } => Some(expires_at),
-                Self::Permanent => None,
-                Self::Unknown { recheck_by } => Some(recheck_by),
-            }
+            self.deadline().map(|deadline| deadline.monotonic)
+        }
+
+        pub(crate) fn is_current_at(self, now: Instant, wall: SystemTime) -> bool {
+            self.deadline()
+                .is_none_or(|deadline| !deadline.remaining_at(now, wall).is_zero())
         }
     }
 
@@ -141,14 +196,17 @@ mod types {
     }
 
     impl MappedEndpoint {
-        fn snapshot(&self, now: Instant) -> MappedEndpointSnapshot {
+        fn snapshot(&self, now: Instant, wall: SystemTime) -> MappedEndpointSnapshot {
             let (lease_kind, lease_expires_in_secs) = match self.lease {
-                MappingLease::Finite { expires_at } => (
-                    MappingLeaseKind::Finite,
-                    Some(expires_at.saturating_duration_since(now).as_secs()),
-                ),
+                MappingLease::Finite(deadline) => {
+                    let remaining = deadline.remaining_at(now, wall);
+                    // Round a partial second up, as on initial publication
+                    // of an integral gateway lifetime.
+                    let seconds = remaining.as_secs() + u64::from(remaining.subsec_nanos() != 0);
+                    (MappingLeaseKind::Finite, Some(seconds))
+                }
                 MappingLease::Permanent => (MappingLeaseKind::Permanent, None),
-                MappingLease::Unknown { .. } => (MappingLeaseKind::Unknown, None),
+                MappingLease::Unknown(_) => (MappingLeaseKind::Unknown, None),
             };
             MappedEndpointSnapshot {
                 name: self.name.clone(),
@@ -162,9 +220,7 @@ mod types {
         }
 
         pub(super) fn is_current_at(&self, now: Instant) -> bool {
-            self.lease
-                .valid_until()
-                .is_none_or(|deadline| now < deadline)
+            self.lease.is_current_at(now, SystemTime::now())
         }
     }
 
@@ -231,6 +287,7 @@ mod types {
         #[must_use]
         pub fn snapshot(&self) -> NatStatusSnapshot {
             let now = Instant::now();
+            let wall = SystemTime::now();
             NatStatusSnapshot {
                 enabled: self.enabled,
                 gateway_discovered: self.gateway_discovered,
@@ -246,8 +303,8 @@ mod types {
                 mappings: self
                     .mappings
                     .iter()
-                    .filter(|mapping| mapping.is_current_at(now))
-                    .map(|mapping| mapping.snapshot(now))
+                    .filter(|mapping| mapping.lease.is_current_at(now, wall))
+                    .map(|mapping| mapping.snapshot(now, wall))
                     .collect(),
                 observed_external_addresses: self.observed_external_addresses.clone(),
                 last_refresh_unix_secs: self.last_refresh_unix_secs,
@@ -258,8 +315,9 @@ mod types {
 }
 
 pub use types::{
-    MappedEndpoint, MappedEndpointSnapshot, MappingExposure, MappingLease, MappingLeaseKind,
-    MappingSpec, NatStatus, NatStatusSnapshot, SelectedGateway, TransportProtocol,
+    MappedEndpoint, MappedEndpointSnapshot, MappingDeadline, MappingExposure, MappingLease,
+    MappingLeaseKind, MappingSpec, NatStatus, NatStatusSnapshot, SelectedGateway,
+    TransportProtocol,
 };
 
 /// NAT traversal configuration loaded from the daemon config.
@@ -389,7 +447,7 @@ impl ReachabilityStrategy for NatPortPublisher {
                     mapping.protocol == protocol && mapping.local_addr.port() == internal
                 })
                 .find_map(|mapping| {
-                    NatPortGrant::new(mapping.external_addr.port(), mapping.lease.valid_until())
+                    NatPortGrant::from_lease(mapping.external_addr.port(), mapping.lease)
                 })
         };
         self.writer.set_nat_mapped_ports(
@@ -688,6 +746,35 @@ struct ManagerLoopState {
     reachability: Arc<dyn ReachabilityStrategy>,
 }
 
+/// Idle discovery cooldowns and permanent denials need no periodic work.
+/// With timed grants, keep the scheduled renewal responsive to host sleep
+/// without polling a gateway or clearing individual retry histories.
+async fn wait_for_refresh(next: Option<Instant>, status: &RwLock<NatStatus>) {
+    let Some(at) = next else {
+        return std::future::pending().await;
+    };
+    let now = Instant::now();
+    if !status
+        .read()
+        .await
+        .mappings
+        .iter()
+        .any(|grant| grant.lease.deadline().is_some() && grant.is_current_at(now))
+    {
+        tokio::time::sleep_until(at).await;
+        return;
+    }
+    let wake = MappingDeadline::after(now, at.saturating_duration_since(now));
+    loop {
+        let now = Instant::now();
+        let check = wake.next_check(now, SystemTime::now());
+        if check <= now {
+            return;
+        }
+        tokio::time::sleep_until(check).await;
+    }
+}
+
 async fn run_manager_loop(
     state: ManagerLoopState,
     initial_tx: ReconcileReply,
@@ -796,14 +883,7 @@ async fn run_manager_loop(
                 Some(request) => Some(request),
                 None => break,
             },
-            () = async {
-                if let Some(deadline) = next_attempt {
-                    tokio::time::sleep_until(deadline).await;
-                } else {
-                    // All backends explicitly refused. Remain asleep until a command or stop.
-                    std::future::pending::<()>().await;
-                }
-            } => None,
+            () = wait_for_refresh(next_attempt, &status) => None,
         };
         manual = response.is_some();
     }

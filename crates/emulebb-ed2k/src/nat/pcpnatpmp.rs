@@ -19,8 +19,8 @@ use tokio::{sync::RwLock, task, time::Instant};
 use tracing::{info, warn};
 
 use super::{
-    MappedEndpoint, MappingExposure, MappingLease, MappingSpec, NatBackend, NatConfig, NatStatus,
-    PortMappingProvider, SelectedGateway, TransportProtocol,
+    MappedEndpoint, MappingDeadline, MappingExposure, MappingLease, MappingSpec, NatBackend,
+    NatConfig, NatStatus, PortMappingProvider, SelectedGateway, TransportProtocol,
 };
 use crate::networking::EgressBinding;
 
@@ -502,9 +502,11 @@ fn outcome_from_infos(
                 external_ip,
                 info.external_addr.port(),
             )),
-            lease: MappingLease::Finite {
-                expires_at: Instant::from_std(info.expires_at),
-            },
+            lease: MappingLease::Finite(MappingDeadline::from_confirmation(
+                Instant::from_std(info.expires_at),
+                info.observed_wall,
+                info.expires_wall,
+            )),
             backend: NatBackend::PcpNatpmp,
         });
     }

@@ -95,6 +95,10 @@ pub struct MappingInfo {
     pub protocol: TransportProtocol,
     /// Local monotonic deadline from this mapping's gateway response.
     pub expires_at: Instant,
+    /// Preserve the wall-clock limits before crossing the native worker
+    /// boundary. Monotonic time can pause during a host suspend.
+    pub observed_wall: SystemTime,
+    pub expires_wall: SystemTime,
     pub protocol_version: ProtocolVersion,
     pub result_code: u8,
 }
@@ -501,6 +505,10 @@ impl NatPmpFallback {
             TransportProtocol::Tcp => 2,
         };
         let packet = nat_pmp_mapping_packet(request);
+        // A response may have waited on the socket across a suspend.
+        // Start the budget with this request, not its eventual receipt.
+        let sent_at = Instant::now();
+        let observed_wall = SystemTime::now();
         let response = exchange(&self.socket, &packet, timeout, &self.route_lost, |packet| {
             if packet.len() < 16 || packet[0] != 0 || packet[1] != (opcode | 0x80) {
                 return None;
@@ -521,12 +529,15 @@ impl NatPmpFallback {
         if request.lifetime_secs != 0 && (response.0 == 0 || response.1 == 0) {
             bail!("NAT-PMP gateway returned no usable lease");
         }
+        let lifetime = Duration::from_secs(response.1.into());
         Ok(MappingInfo {
             server_ip: *self.server.ip(),
             internal_addr: request.internal_addr,
             external_addr: SocketAddrV4::new(self.public_ip, response.0),
             protocol: request.protocol,
-            expires_at: Instant::now() + Duration::from_secs(response.1.into()),
+            expires_at: sent_at + lifetime,
+            observed_wall,
+            expires_wall: observed_wall.checked_add(lifetime).unwrap_or(observed_wall),
             protocol_version: ProtocolVersion::NatPmpV0,
             result_code: 0,
         })
@@ -722,6 +733,8 @@ fn mapping_info(info: &sys::pcp_flow_info_t, protocol: TransportProtocol) -> Res
         external_addr: SocketAddrV4::new(external_ip, u16::from_be(info.ext_port)),
         protocol,
         expires_at,
+        observed_wall: now,
+        expires_wall: now.checked_add(remaining).unwrap_or(now),
         protocol_version,
         result_code: info.pcp_result_code,
     })

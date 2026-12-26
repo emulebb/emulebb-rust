@@ -3,7 +3,7 @@
 use super::{
     Arc, Duration, Instant, ManagerRetirement, MappedEndpoint, MappingExposure, MappingLease,
     MappingSpec, Mutex, NatBackend, NatConfig, NatStatus, Ordering, PortMappingProvider, Result,
-    RwLock, anyhow, bail,
+    RwLock, SystemTime, anyhow, bail,
 };
 
 const DISCOVERY_RETRY: Duration = Duration::from_secs(3600);
@@ -194,8 +194,8 @@ impl BackendHistory {
                 }
             }
         }
-        let renew =
-            (!status.mappings.is_empty()).then(|| next_mapping_refresh(config, status, now));
+        let renew = (!status.mappings.is_empty())
+            .then(|| next_mapping_refresh(config, status, now, SystemTime::now()));
         self.preferred
             .iter()
             .filter_map(|(_, retry)| retry.deadline())
@@ -208,6 +208,7 @@ pub(super) fn next_mapping_refresh(
     config: &NatConfig,
     status: &NatStatus,
     now: Instant,
+    wall: SystemTime,
 ) -> Instant {
     let renew_margin = Duration::from_secs(config.renew_margin_secs);
     let mut delay = Duration::from_secs(
@@ -216,8 +217,8 @@ pub(super) fn next_mapping_refresh(
             .max(30),
     );
     for mapping in &status.mappings {
-        if let Some(deadline) = mapping.lease.valid_until() {
-            let remaining = deadline.saturating_duration_since(now);
+        if let Some(deadline) = mapping.lease.deadline() {
+            let remaining = deadline.remaining_at(now, wall);
             delay = delay.min(remaining - renew_margin.min(remaining / 2));
         }
     }
@@ -256,7 +257,8 @@ fn retain_timed_grants(
         }
         if let Some(grant) = previous.mappings.iter().find(|mapping| {
             matches_spec(mapping, spec)
-                && matches!(mapping.lease, MappingLease::Finite { expires_at } if now < expires_at)
+                && matches!(mapping.lease, MappingLease::Finite(_))
+                && mapping.is_current_at(now)
         }) {
             current.mappings.push(grant.clone());
         }

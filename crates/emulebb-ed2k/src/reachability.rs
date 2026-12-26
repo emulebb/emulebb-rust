@@ -27,6 +27,7 @@ use std::num::NonZeroU16;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use crate::nat::{MappingDeadline, MappingLease};
 use parking_lot::RwLock;
 use tokio::time::Instant;
 
@@ -53,17 +54,28 @@ pub struct StunPublicIpObservation {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct NatPortGrant {
     port: NonZeroU16,
-    valid_until: Option<Instant>,
+    lease: MappingLease,
 }
 
 impl NatPortGrant {
     #[must_use]
     pub fn new(port: u16, valid_until: Option<Instant>) -> Option<Self> {
-        NonZeroU16::new(port).map(|port| Self { port, valid_until })
+        let now = Instant::now();
+        let lease = valid_until.map_or(MappingLease::Permanent, |at| {
+            MappingLease::Finite(MappingDeadline::after(
+                now,
+                at.saturating_duration_since(now),
+            ))
+        });
+        Self::from_lease(port, lease)
     }
 
-    fn is_current_at(self, now: Instant) -> bool {
-        self.valid_until.is_none_or(|deadline| now < deadline)
+    pub(crate) fn from_lease(port: u16, lease: MappingLease) -> Option<Self> {
+        NonZeroU16::new(port).map(|port| Self { port, lease })
+    }
+
+    fn is_current_at(self, now: Instant, wall: SystemTime) -> bool {
+        self.lease.is_current_at(now, wall)
     }
 
     fn port(self) -> u16 {
@@ -332,12 +344,13 @@ impl ExternalReachability {
         snapshot.peer_confirmed_udp_port = snapshot
             .peer_confirmed_udp_port
             .filter(|proof| proof.is_current_at(now));
+        let wall = SystemTime::now();
         snapshot.nat_mapped_tcp_port = snapshot
             .nat_mapped_tcp_port
-            .filter(|grant| grant.is_current_at(now));
+            .filter(|grant| grant.is_current_at(now, wall));
         snapshot.nat_mapped_udp_port = snapshot
             .nat_mapped_udp_port
-            .filter(|grant| grant.is_current_at(now));
+            .filter(|grant| grant.is_current_at(now, wall));
         snapshot
     }
 
@@ -783,7 +796,8 @@ impl ServerReachabilityWriter {
                 state.snapshot.nat_mapped_tcp_port
             };
             let now = Instant::now();
-            let grant = grant.filter(|grant| grant.is_current_at(now));
+            let wall = SystemTime::now();
+            let grant = grant.filter(|grant| grant.is_current_at(now, wall));
             let current = grant.map_or(bound, NatPortGrant::port);
             let wake = if current != advertised {
                 let Some(after) = relogin_after.filter(|after| *after > now) else {
@@ -791,7 +805,9 @@ impl ServerReachabilityWriter {
                 };
                 Some(after)
             } else if current != bound {
-                grant.and_then(|grant| grant.valid_until)
+                grant
+                    .and_then(|grant| grant.lease.deadline())
+                    .map(|deadline| deadline.next_check(now, wall))
             } else {
                 None
             };

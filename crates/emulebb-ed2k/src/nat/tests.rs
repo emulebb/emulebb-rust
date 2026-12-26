@@ -78,6 +78,105 @@ fn sample_mapping() -> MappingSpec {
 }
 
 #[tokio::test(start_paused = true)]
+async fn resumed_tunnel_drops_only_expired_grants_for_status_hello_and_server_login() {
+    // Model a clock that counted just one second of a 90-second suspend.
+    // TCP was granted 60 seconds and UDP 120, on the same listener number.
+    let second = Duration::from_secs(1);
+    let start = Instant::now();
+    let wall = SystemTime::now() - 90 * second;
+    let deadline =
+        |n: u32| MappingDeadline::from_confirmation(start + n * second, wall, wall + n * second);
+    let short = deadline(60);
+    assert_eq!(short.remaining_at(start, wall), 60 * second);
+    assert_eq!(short.next_check(start, wall), start + 10 * second);
+    assert_eq!(
+        short.remaining_at(start + second, wall + 45 * second),
+        15 * second
+    );
+    assert!(short.remaining_at(start + second, wall - second).is_zero());
+    assert!(
+        short
+            .remaining_at(start + 60 * second, wall + second)
+            .is_zero()
+    );
+    assert!(
+        short
+            .remaining_at(start + second, wall + 90 * second)
+            .is_zero()
+    );
+    assert!(!MappingLease::Unknown(short).is_current_at(start, wall + 90 * second));
+    assert!(MappingLease::Permanent.is_current_at(start, wall + 90 * second));
+
+    let authority = crate::reachability::ReachabilityRuntimeAuthority::new();
+    let reader = authority.reader();
+    let runtime = authority.begin_runtime();
+    let writer = runtime.writer();
+    let mut session = writer.begin_server_session().unwrap();
+    let _ = session.activate();
+    let login = session.writer();
+    let bound = 45678;
+    let publisher = NatPortPublisher::new(writer, bound, bound);
+    let mapping = |protocol: TransportProtocol, port: u16, seconds| MappedEndpoint {
+        name: format!("{protocol:?}"),
+        protocol,
+        local_addr: ([192, 0, 2, 7], bound).into(),
+        external_addr: ([203, 0, 113, 7], port).into(),
+        lease: MappingLease::Finite(deadline(seconds)),
+        backend: NatBackend::PcpNatpmp,
+    };
+    let mut status = NatStatus {
+        mappings: vec![
+            mapping(TransportProtocol::Tcp, 51000, 60),
+            mapping(TransportProtocol::Udp, 51000, 120),
+        ],
+        ..NatStatus::default()
+    };
+    tokio::time::advance(second).await;
+    let visible = status.snapshot().mappings;
+    assert_eq!(visible.len(), 1);
+    assert_eq!(visible[0].protocol, TransportProtocol::Udp);
+    assert!(visible[0].lease_expires_in_secs.unwrap() <= 30);
+    // A delayed native reconcile completing after resume cannot reset either
+    // deadline when the port publisher takes ownership.
+    publisher.on_nat_status_changed(status.clone()).await;
+    assert_eq!(reader.advertised_tcp_port(bound), bound);
+    assert_eq!(reader.advertised_udp_port(bound), 51000);
+    assert_eq!(
+        tokio::time::timeout(
+            second,
+            login.wait_for_callback_port_change(bound, 51000, None)
+        )
+        .await
+        .unwrap(),
+        Some(bound)
+    );
+    status.mappings[0] = mapping(TransportProtocol::Tcp, 52000, 120);
+    // A partially aged grant may still be useful, but scheduling from its
+    // monotonic upper bound here would miss the remaining renewal window.
+    assert_eq!(
+        retry::next_mapping_refresh(
+            &NatConfig::default(),
+            &status,
+            start + second,
+            wall + 90 * second
+        ),
+        start + 16 * second
+    );
+    publisher.on_nat_status_changed(status).await;
+    assert_eq!(reader.advertised_tcp_port(bound), 52000);
+    assert_eq!(reader.advertised_udp_port(bound), 51000);
+    assert_eq!(
+        tokio::time::timeout(
+            second,
+            login.wait_for_callback_port_change(bound, bound, None)
+        )
+        .await
+        .unwrap(),
+        Some(52000)
+    );
+}
+
+#[tokio::test(start_paused = true)]
 async fn nat_port_publisher_keeps_renewed_short_grant_past_original_deadline() {
     let provider = Arc::new(FakeProvider {
         grant_secs: Some(6),
@@ -170,11 +269,12 @@ async fn short_grant_renews_before_expiry_and_expires_after_renewal_failure() {
 fn renewal_uses_earliest_grant() {
     let config = NatConfig::default();
     let now = Instant::now();
+    let wall = SystemTime::now();
     let mut preferred = sample_mapping();
     preferred.exposure = MappingExposure::Preferred;
     let mut status = NatStatus::default();
     assert_eq!(
-        retry::next_mapping_refresh(&config, &status, now),
+        retry::next_mapping_refresh(&config, &status, now, wall),
         now + Duration::from_secs(3300)
     );
 
@@ -183,13 +283,15 @@ fn renewal_uses_earliest_grant() {
         protocol: preferred.protocol,
         local_addr: preferred.local_addr,
         external_addr: preferred.local_addr,
-        lease: MappingLease::Finite {
-            expires_at: now + Duration::from_secs(8),
-        },
+        lease: MappingLease::Finite(MappingDeadline::from_confirmation(
+            now + Duration::from_secs(8),
+            wall,
+            wall + Duration::from_secs(8),
+        )),
         backend: NatBackend::PcpNatpmp,
     });
     assert_eq!(
-        retry::next_mapping_refresh(&config, &status, now),
+        retry::next_mapping_refresh(&config, &status, now, wall),
         now + Duration::from_secs(4)
     );
 }

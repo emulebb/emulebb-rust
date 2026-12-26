@@ -15,8 +15,8 @@ use tokio::{sync::RwLock, task, time::Instant};
 use tracing::{debug, info, warn};
 
 use super::{
-    MappedEndpoint, MappingExposure, MappingLease, MappingSpec, NatBackend, NatConfig, NatStatus,
-    PortMappingProvider, SelectedGateway, TransportProtocol,
+    MappedEndpoint, MappingDeadline, MappingExposure, MappingLease, MappingSpec, NatBackend,
+    NatConfig, NatStatus, PortMappingProvider, SelectedGateway, TransportProtocol,
 };
 
 /// Owns the UPnP grants of one NAT runtime.
@@ -450,11 +450,8 @@ fn ensure_mapping(
         Err(error) if error.code == Some(501) => {
             route_available(route_lost)?;
             let requested = config.lease_duration_secs;
-            let attempted_at = Instant::now();
-            (
-                add(Some(requested)),
-                observed_lease(Some(requested), attempted_at),
-            )
+            let requested_lease = observed_lease(Some(requested), Instant::now());
+            (add(Some(requested)), requested_lease)
         }
         result => (result, MappingLease::Permanent),
     };
@@ -489,12 +486,11 @@ const UNKNOWN_LEASE_VALIDITY: Duration = Duration::from_secs(60);
 fn observed_lease(lease_secs: Option<u32>, now: Instant) -> MappingLease {
     match lease_secs {
         Some(0) => MappingLease::Permanent,
-        Some(seconds) => MappingLease::Finite {
-            expires_at: now + Duration::from_secs(seconds.into()),
-        },
-        None => MappingLease::Unknown {
-            recheck_by: now + UNKNOWN_LEASE_VALIDITY,
-        },
+        Some(seconds) => MappingLease::Finite(MappingDeadline::after(
+            now,
+            Duration::from_secs(seconds.into()),
+        )),
+        None => MappingLease::Unknown(MappingDeadline::after(now, UNKNOWN_LEASE_VALIDITY)),
     }
 }
 
@@ -698,16 +694,13 @@ mod tests {
     #[test]
     fn upnp_observation_distinguishes_finite_permanent_and_unknown_leases() {
         let now = Instant::now();
-        assert_eq!(
-            observed_lease(Some(12), now),
-            MappingLease::Finite {
-                expires_at: now + Duration::from_secs(12)
-            }
-        );
+        let finite = observed_lease(Some(12), now);
+        assert!(matches!(finite, MappingLease::Finite(_)));
+        assert_eq!(finite.valid_until(), Some(now + Duration::from_secs(12)));
         assert_eq!(observed_lease(Some(0), now), MappingLease::Permanent);
-        assert!(
-            matches!(observed_lease(None, now), MappingLease::Unknown { recheck_by } if recheck_by > now)
-        );
+        let unknown = observed_lease(None, now);
+        assert!(matches!(unknown, MappingLease::Unknown(_)));
+        assert!(unknown.valid_until().unwrap() > now);
     }
 
     fn vpn_mapping_spec(local_addr: &str) -> MappingSpec {
