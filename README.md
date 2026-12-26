@@ -79,11 +79,8 @@ service after installation or reboot.
 [Chromebook setup and storage](https://emulebb.org/emulebb-tooling/products/emulebb-rust/reference/GUIDE-DOWNLOADS-PLATFORMS/#chromebook)
 covers Crostini and ChromeOS Android, with separate profiles for each runtime.
 
-**Android APKs.** The 0.1.1 universal APK was about 192 MB. It included one
-native Rust library for each of three CPU architectures. Your device uses
-one. On the [0.1.2 development build](https://github.com/emulebb/emulebb-rust/commit/a4c9cc97acf6305315007a1130f8f6f84cae59d4),
-the signed APKs measured 52.3 MB for `arm64-v8a`, 39.2 MB for `armeabi-v7a`
-and 56.6 MB for `x86_64`. If you are unsure, choose the 136.2 MB universal APK.
+**Android APKs.** For 0.1.2, choose the APK that matches your Android system
+(`arm64-v8a`, `armeabi-v7a` or `x86_64`). If you are unsure, choose the universal APK.
 Install a newer GitHub APK over your existing GitHub app to keep the profile.
 The planned ARM64 F-Droid package uses a different key. Switching stores
 requires uninstalling first and deletes app data. Back up your files before
