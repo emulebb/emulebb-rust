@@ -560,11 +560,27 @@ enum CallbackPath {
     PendingDirect,
     ChangedPort,
     Cooldown,
+    FailedDownload,
+    SentDownload,
+    UncertainDownload,
+    ClaimedDownload,
 }
 
 #[tokio::test]
 async fn suppressed_low_id_callback_requires_an_ordinary_reask_without_a_live_ticket() {
     check_low_id_upload_callback(0, 0, CallbackPath::Cooldown).await;
+}
+
+#[tokio::test]
+async fn shared_low_id_callback_follows_the_actual_download_send() {
+    check_low_id_upload_callback(0, 0, CallbackPath::FailedDownload).await;
+    check_low_id_upload_callback(0, 0, CallbackPath::SentDownload).await;
+    check_low_id_upload_callback(0, 0, CallbackPath::UncertainDownload).await;
+}
+
+#[tokio::test]
+async fn shared_low_id_callback_cannot_reuse_a_download_hello_already_claimed() {
+    check_low_id_upload_callback(0, 0, CallbackPath::ClaimedDownload).await;
 }
 
 #[tokio::test]
@@ -846,9 +862,16 @@ async fn check_low_id_upload_callback(local_required: u8, peer_required: u8, pat
             .await,
         None
     );
+    let mut pending_guard = None;
+    let mut _active_download = None;
     if matches!(
         path,
-        CallbackPath::PendingDirect | CallbackPath::ChangedPort
+        CallbackPath::PendingDirect
+            | CallbackPath::ChangedPort
+            | CallbackPath::FailedDownload
+            | CallbackPath::SentDownload
+            | CallbackPath::UncertainDownload
+            | CallbackPath::ClaimedDownload
     ) {
         let mut udp = callback_udp.local_addr().unwrap();
         if path == CallbackPath::ChangedPort {
@@ -891,13 +914,42 @@ async fn check_low_id_upload_callback(local_required: u8, peer_required: u8, pat
         let Ed2kCallbackReservation::Dispatch(permit) = reservation else {
             panic!("missing download dispatch")
         };
-        assert_eq!(
-            runtime
-                .transfer_runtime
-                .mark_callback_ticket_dispatched(permit)
-                .await,
-            Ed2kCallbackDispatchOutcome::Armed
-        );
+        if matches!(
+            path,
+            CallbackPath::SentDownload
+                | CallbackPath::FailedDownload
+                | CallbackPath::UncertainDownload
+        ) {
+            pending_guard = Some(
+                runtime
+                    .transfer_runtime
+                    .begin_callback_ticket_dispatch(permit)
+                    .unwrap(),
+            );
+        } else {
+            assert_eq!(
+                runtime
+                    .transfer_runtime
+                    .mark_callback_ticket_dispatched(permit)
+                    .await,
+                Ed2kCallbackDispatchOutcome::Armed
+            );
+        }
+        if path == CallbackPath::ClaimedDownload {
+            _active_download = Some(
+                runtime
+                    .transfer_runtime
+                    .claim_callback_session(crate::ed2k_transfer::Ed2kCallbackHelloIdentity {
+                        user_hash: callback_hello.user_hash,
+                        client_id: callback_hello.client_id,
+                        server_endpoint: None,
+                        peer_ip: Some(test_bind_ip()),
+                        tcp_port: callback_hello.tcp_port,
+                    })
+                    .unwrap()
+                    .expect("the download must already own this HELLO"),
+            );
+        }
     }
     if path == CallbackPath::Cooldown {
         assert!(
@@ -917,7 +969,20 @@ async fn check_low_id_upload_callback(local_required: u8, peer_required: u8, pat
     driver.promote_pending_once(&mut workers).await;
     let mut datagram = [0; 96];
     let required = local_required != 0 || peer_required != 0;
-    if path == CallbackPath::Cooldown {
+    if let Some(guard) = pending_guard {
+        match path {
+            CallbackPath::FailedDownload => assert!(guard.cancel()),
+            CallbackPath::SentDownload => {
+                assert_eq!(guard.mark_dispatched(), Ed2kCallbackDispatchOutcome::Armed)
+            }
+            CallbackPath::UncertainDownload => drop(guard),
+            _ => unreachable!(),
+        }
+    }
+    if matches!(
+        path,
+        CallbackPath::Cooldown | CallbackPath::FailedDownload | CallbackPath::ClaimedDownload
+    ) {
         assert!(workers.is_empty());
         assert!(
             tokio::time::timeout(
@@ -929,13 +994,16 @@ async fn check_low_id_upload_callback(local_required: u8, peer_required: u8, pat
             "a peer still in cooldown must not receive a second promotion"
         );
         let id = runtime.transfer_runtime.upload_queue_snapshot().await[0].id;
-        assert!(matches!(
-            runtime
-                .transfer_runtime
-                .claim_upload_callback_promotion(callback_peer.clone())
-                .await,
-            crate::ed2k_transfer::Ed2kUploadCallbackClaim::NotMatched
-        ));
+        assert!(
+            matches!(
+                runtime
+                    .transfer_runtime
+                    .claim_upload_callback_promotion(callback_peer.clone())
+                    .await,
+                crate::ed2k_transfer::Ed2kUploadCallbackClaim::NotMatched
+            ),
+            "known unsent or suppressed callback cannot claim a HELLO"
+        );
         let (_, status) = runtime
             .transfer_runtime
             .begin_upload_session(callback_peer, &file.file_hash)
@@ -1083,7 +1151,10 @@ async fn check_low_id_upload_callback(local_required: u8, peer_required: u8, pat
                 .kind(),
             std::io::ErrorKind::WouldBlock
         );
-    } else if path == CallbackPath::PendingDirect {
+    } else if matches!(
+        path,
+        CallbackPath::PendingDirect | CallbackPath::SentDownload | CallbackPath::UncertainDownload
+    ) {
         assert!(workers.is_empty());
         assert!(
             tokio::time::timeout(

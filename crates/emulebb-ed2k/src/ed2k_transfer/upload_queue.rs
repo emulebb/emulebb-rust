@@ -11,6 +11,7 @@ use std::{
 
 use tokio_util::sync::CancellationToken;
 
+use super::callback::SharedCallback;
 use super::{upload::Ed2kUploadTcpAsk, upload_cooldown::UploadCooldownTracker};
 use crate::ban_store::BanStore;
 
@@ -685,6 +686,13 @@ struct Ed2kUploadCallbackPromotion {
     deadline: Option<Instant>,
     cancel: CancellationToken,
     route: Option<Ed2kUploadCallbackRoute>,
+    shared: Option<SharedCallback>,
+}
+
+impl Ed2kUploadCallbackPromotion {
+    fn rejected(&self) -> bool {
+        self.shared.as_ref().is_some_and(SharedCallback::rejected)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2089,6 +2097,23 @@ impl Ed2kUploadQueueState {
         true
     }
 
+    /// Bind only the original wait to the result of the shared send.
+    pub(super) fn share_callback(
+        &mut self,
+        permit: &Ed2kUploadCallbackPermit,
+        shared: SharedCallback,
+    ) {
+        if let Some(promotion) = self
+            .sessions
+            .get_mut(&permit.key)
+            .and_then(|session| session.callback_promotion.as_mut())
+            && promotion.generation == permit.generation
+            && promotion.route.is_some()
+        {
+            promotion.shared = Some(shared);
+        }
+    }
+
     /// Settle a callback that was proven unsent or refused by the server.
     /// A timed-out callback keeps its route for a possible late HELLO.
     /// Remove that authority if the sender subsequently proves non-delivery,
@@ -2138,6 +2163,7 @@ impl Ed2kUploadQueueState {
         let Some(old_key) = self.sessions.iter().find_map(|(key, session)| {
             let promotion = session.callback_promotion.as_ref()?;
             (session.phase == Ed2kUploadSessionPhase::Waiting
+                && !promotion.rejected()
                 && promotion.route.is_some_and(|route| {
                     callback_route_matches_hello(route, &key.peer, &observed_peer)
                 }))
@@ -2695,8 +2721,10 @@ impl Ed2kUploadQueueState {
                     && session
                         .callback_promotion
                         .as_ref()
-                        .and_then(|promotion| promotion.deadline)
-                        .is_some_and(|deadline| deadline <= now)
+                        .is_some_and(|promotion| {
+                            promotion.rejected()
+                                || promotion.deadline.is_some_and(|deadline| deadline <= now)
+                        })
             })
             .map(|(key, _session)| key.clone())
             .collect::<Vec<_>>();
@@ -2707,6 +2735,10 @@ impl Ed2kUploadQueueState {
             let Some(promotion) = session.callback_promotion.as_mut() else {
                 continue;
             };
+            if promotion.rejected() {
+                promotion.route = None;
+                promotion.shared = None;
+            }
             promotion.cancel.cancel();
             promotion.deadline = None;
             session.callback_promotion_suppressed = true;
@@ -3152,6 +3184,7 @@ impl Ed2kUploadQueueState {
                     deadline: None,
                     cancel: CancellationToken::new(),
                     route: None,
+                    shared: None,
                 });
                 if !self.pending_promotions.contains(&next_key) {
                     self.pending_promotions.push(next_key);

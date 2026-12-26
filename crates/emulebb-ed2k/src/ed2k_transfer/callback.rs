@@ -60,6 +60,22 @@ impl From<CallbackTicketReadyState> for CallbackTicketState {
     }
 }
 
+/// One failure receipt for a download request which is also expected to
+/// bring back a waiting uploader. Allocate it only on actual overlap.
+/// Silence or an interrupted send cannot prove non-delivery.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(super) struct SharedCallback(Arc<std::sync::OnceLock<()>>);
+
+impl SharedCallback {
+    fn reject(self) {
+        let _ = self.0.set(());
+    }
+
+    pub(super) fn rejected(&self) -> bool {
+        self.0.get().is_some()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct CallbackTicketRecord {
     id: Ed2kCallbackTicketId,
@@ -69,6 +85,7 @@ struct CallbackTicketRecord {
     expires_at: Instant,
     redispatch_lifetime: Duration,
     cancel_restores_needs_dispatch: bool,
+    shared_upload: Option<SharedCallback>,
     state: CallbackTicketState,
 }
 
@@ -440,6 +457,7 @@ impl CallbackTicketStore {
                     expires_at,
                     redispatch_lifetime: request.valid_for,
                     cancel_restores_needs_dispatch: false,
+                    shared_upload: None,
                     state: CallbackTicketState::SessionOwned {
                         generation,
                         prior_state: CallbackTicketReadyState::Armed,
@@ -470,6 +488,7 @@ impl CallbackTicketStore {
                 self.download_capacity,
             )?;
             ticket.id = id;
+            ticket.shared_upload = None;
             ticket.expires_at = expires_at;
             ticket.redispatch_lifetime = request.valid_for;
             ticket.cancel_restores_needs_dispatch = true;
@@ -515,6 +534,7 @@ impl CallbackTicketStore {
             expires_at,
             redispatch_lifetime: request.valid_for,
             cancel_restores_needs_dispatch: false,
+            shared_upload: None,
             state: CallbackTicketState::Reserved,
         });
         Ok(Ed2kCallbackReservation::Dispatch(
@@ -691,6 +711,9 @@ impl CallbackTicketStore {
                     | CallbackTicketState::SessionOwned { prior_state, .. }
                         if *prior_state == CallbackTicketReadyState::Dispatching =>
                     {
+                        if let Some(shared) = ticket.shared_upload.take() {
+                            shared.reject();
+                        }
                         *prior_state = CallbackTicketReadyState::Reserved;
                     }
                     _ => {}
@@ -723,6 +746,9 @@ impl CallbackTicketStore {
     }
 
     fn cancel_unclaimed(&mut self, index: usize, now: Instant) {
+        if let Some(shared) = self.tickets[index].shared_upload.take() {
+            shared.reject();
+        }
         if self.tickets[index].cancel_restores_needs_dispatch {
             if let Some(deadline) = now.checked_add(self.tickets[index].redispatch_lifetime) {
                 self.tickets[index].expires_at = deadline;
@@ -1247,8 +1273,9 @@ impl Ed2kTransferRuntime {
 
     /// A returning identified download peer can also collect a waiting
     /// upload. An expired or unsent reservation cannot stand in for a send.
-    pub(crate) fn has_callback_for_upload(
+    pub(crate) async fn share_callback_for_upload(
         &self,
+        permit: &super::Ed2kUploadCallbackPermit,
         peer: SocketAddr,
         user_hash: [u8; 16],
         direct: Option<SocketAddr>,
@@ -1256,9 +1283,11 @@ impl Ed2kTransferRuntime {
         let IpAddr::V4(ip) = peer.ip() else {
             return false;
         };
+        // Serialize with HELLO admission. Never await with the ticket store locked.
+        let mut queue = self.upload_queue.lock().await;
         let mut callbacks = self.callback_tickets.lock().unwrap();
         callbacks.reap(Instant::now());
-        callbacks.tickets.iter().any(|ticket| {
+        let Some(ticket) = callbacks.tickets.iter_mut().find(|ticket| {
             ticket.peer.source_ip == Some(ip)
                 && ticket.peer.source_tcp_port == peer.port()
                 && ticket.peer.expected_user_hash == Some(user_hash)
@@ -1274,7 +1303,22 @@ impl Ed2kTransferRuntime {
                         | CallbackTicketState::Leased { .. }
                         | CallbackTicketState::SessionOwned { .. }
                 )
-        })
+        }) else {
+            return false;
+        };
+        if matches!(
+            ticket.state,
+            CallbackTicketState::Leased { .. } | CallbackTicketState::SessionOwned { .. }
+        ) {
+            // The listener has already given this HELLO to the download.
+            // Do not dial again or let an unrelated HELLO collect the turn.
+            drop(callbacks);
+            queue.cancel_callback_known_not_sent(permit, Instant::now());
+            return true;
+        }
+        let shared = ticket.shared_upload.get_or_insert_default().clone();
+        queue.share_callback(permit, shared);
+        true
     }
 
     /// IncomingBuddy also excludes a known client without a socket. Only

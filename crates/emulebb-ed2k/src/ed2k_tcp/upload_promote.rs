@@ -233,7 +233,7 @@ impl UploadPromoteDriver {
             UploadCallbackAction::DirectUdp { endpoint } => {
                 // The armed waiter can take its turn on the returning HELLO.
                 // Never let a reservation alone suppress a usable direct route.
-                if self.has_direct_callback(endpoint, &permit) {
+                if self.share_direct_callback(endpoint, &permit).await {
                     return;
                 }
                 self.dispatch_direct_callback(endpoint, permit).await;
@@ -357,7 +357,8 @@ impl UploadPromoteDriver {
         // A matching download dispatch can bring back the required HELLO.
         if self
             .transfer_runtime
-            .has_callback_for_upload(source.peer, source.user_hash, None)
+            .share_callback_for_upload(&permit, source.peer, source.user_hash, None)
+            .await
         {
             return;
         }
@@ -388,14 +389,22 @@ impl UploadPromoteDriver {
         }
     }
 
-    fn has_direct_callback(&self, endpoint: SocketAddr, permit: &Ed2kUploadCallbackPermit) -> bool {
-        permit.peer.user_hash.is_some_and(|hash| {
-            self.transfer_runtime.has_callback_for_upload(
+    async fn share_direct_callback(
+        &self,
+        endpoint: SocketAddr,
+        permit: &Ed2kUploadCallbackPermit,
+    ) -> bool {
+        let Some(hash) = permit.peer.user_hash else {
+            return false;
+        };
+        self.transfer_runtime
+            .share_callback_for_upload(
+                permit,
                 SocketAddr::new(permit.peer.ip, permit.peer.tcp_port),
                 hash,
                 Some(endpoint),
             )
-        })
+            .await
     }
 
     async fn dispatch_direct_callback(
@@ -409,7 +418,7 @@ impl UploadPromoteDriver {
         else {
             // A download can acquire the route between the initial lookup
             // and this claim. A cooldown by itself never authorizes a HELLO.
-            if !self.has_direct_callback(endpoint, &permit) {
+            if !self.share_direct_callback(endpoint, &permit).await {
                 self.transfer_runtime
                     .cancel_upload_callback_known_not_sent(&permit)
                     .await;
