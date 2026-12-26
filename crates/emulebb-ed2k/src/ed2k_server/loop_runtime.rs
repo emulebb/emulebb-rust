@@ -1740,6 +1740,10 @@ mod tests {
         for &client_id in assignments {
             establish_login_with_id(&mut peer, client_id).await;
         }
+        assert_deferred_without_publication(&mut peer).await;
+    }
+
+    async fn assert_deferred_without_publication(peer: &mut TcpStream) {
         let mut byte = [0];
         let read = timeout(Duration::from_secs(2), peer.read(&mut byte))
             .await
@@ -1751,6 +1755,63 @@ mod tests {
                     .is_err_and(|error| error.kind() == std::io::ErrorKind::ConnectionReset),
             "deferred session must close before startup: {read:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn smart_id_accepts_the_first_cold_automatic_low_id_without_seeking_a_better_server() {
+        let first = TcpListener::bind((crate::test_bind_ip(), 0)).await.unwrap();
+        let second = TcpListener::bind((crate::test_bind_ip(), 0)).await.unwrap();
+        let endpoint = first.local_addr().unwrap();
+        let config = test_config(
+            vec![
+                endpoint.to_string(),
+                second.local_addr().unwrap().to_string(),
+            ],
+            true,
+        );
+        let runtime = spawn_test_server_loop(Ed2kServerConnectPlan::new(
+            config,
+            Ed2kServerConnectMode::Automatic,
+        ));
+        let mut peer = accept_login(first).await;
+        establish_login_with_id(&mut peer, 9).await;
+        wait_for_connected_endpoint(&runtime.state, endpoint).await;
+        assert_eq!(runtime.state.read().await.client_id, Some(9));
+        assert!(
+            timeout(Duration::from_millis(100), second.accept())
+                .await
+                .is_err()
+        );
+        stop_test_server_loop(runtime).await;
+    }
+
+    #[tokio::test]
+    async fn smart_id_keeps_an_in_flight_automatic_high_id_candidate_after_deferring_low_id() {
+        let (runtime, _seed) = seed_smart_id().await;
+        let low = TcpListener::bind((crate::test_bind_ip(), 0)).await.unwrap();
+        let high = TcpListener::bind((crate::test_bind_ip(), 0)).await.unwrap();
+        let endpoint = high.local_addr().unwrap();
+        let config = test_config(
+            vec![low.local_addr().unwrap().to_string(), endpoint.to_string()],
+            false,
+        );
+        runtime.plan.send_replace(Ed2kServerConnectPlan::new(
+            config,
+            Ed2kServerConnectMode::Automatic,
+        ));
+        // No replies until both servers received a login. A second dial
+        // to the winning endpoint cannot satisfy this test.
+        let (mut loser, mut winner) = tokio::join!(accept_login(low), accept_login(high));
+        establish_login_with_id(&mut loser, 0).await;
+        establish_login_with_id(&mut loser, 7).await;
+        assert_deferred_without_publication(&mut loser).await;
+        assert_ne!(runtime.state.read().await.client_id, Some(7));
+        let id = u32::from_le_bytes([0x44, 0x33, 0x22, 0x11]);
+        establish_login_with_id(&mut winner, id).await;
+        wait_for_connected_endpoint(&runtime.state, endpoint).await;
+        assert_eq!(runtime.state.read().await.client_id, Some(id));
+        assert_eq!(runtime.reachability.octets(), id.to_le_bytes());
+        stop_test_server_loop(runtime).await;
     }
 
     #[tokio::test]

@@ -41,6 +41,13 @@ fn lost_route_does_not_reopen_a_reused_gateway_address() {
 }
 
 fn with_gateway<T>(operation: impl FnOnce(&str) -> T) -> (T, Vec<SoapRequest>) {
+    with_gateway_entry(None, operation)
+}
+
+fn with_gateway_entry<T>(
+    mut entry: Option<GatewayEntry>,
+    operation: impl FnOnce(&str) -> T,
+) -> (T, Vec<SoapRequest>) {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     listener.set_nonblocking(true).unwrap();
     let origin = format!("http://{}", listener.local_addr().unwrap());
@@ -51,7 +58,7 @@ fn with_gateway<T>(operation: impl FnOnce(&str) -> T) -> (T, Vec<SoapRequest>) {
         while stopped.try_recv() == Err(mpsc::TryRecvError::Empty) {
             assert!(Instant::now() < deadline, "UPnP fixture did not stop");
             match listener.accept() {
-                Ok((stream, _)) => serve_request(stream, &mut requests),
+                Ok((stream, _)) => serve_request(stream, &mut requests, entry.as_mut()),
                 Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                     thread::sleep(Duration::from_millis(5));
                 }
@@ -243,7 +250,11 @@ fn denied_upnp_renewal_with_readable_owned_entry_stays_denied() {
     );
 }
 
-fn serve_request(mut stream: TcpStream, requests: &mut Vec<SoapRequest>) {
+fn serve_request(
+    mut stream: TcpStream,
+    requests: &mut Vec<SoapRequest>,
+    mut entry: Option<&mut GatewayEntry>,
+) {
     stream.set_nonblocking(false).unwrap();
     stream
         .set_read_timeout(Some(Duration::from_secs(2)))
@@ -280,6 +291,7 @@ fn serve_request(mut stream: TcpStream, requests: &mut Vec<SoapRequest>) {
     assert!(content_length <= 4096);
     let mut body = vec![0; content_length];
     reader.read_exact(&mut body).unwrap();
+    let mut fault: Option<u16> = None;
     let response = if request.starts_with("GET /root.xml ") {
         format!(
             "<root><device><serviceList><service><serviceType>{SERVICE}</serviceType><controlURL>/control</controlURL></service></serviceList></device></root>"
@@ -309,7 +321,17 @@ fn serve_request(mut stream: TcpStream, requests: &mut Vec<SoapRequest>) {
                     TransportProtocol::Udp
                 };
                 requests.push((action.clone(), port, protocol));
-                if action != "GetSpecificPortMappingEntry" {
+                if let Some(control) = entry.take() {
+                    control
+                        .reply(&action, &body, port, protocol)
+                        .unwrap_or_else(|code| {
+                            fault = Some(code);
+                            String::new()
+                        })
+                } else if action != "GetSpecificPortMappingEntry" {
+                    if action == "AddPortMapping" {
+                        fault = Some(606);
+                    }
                     String::new()
                 } else {
                     let description = if matches!(
@@ -332,8 +354,10 @@ fn serve_request(mut stream: TcpStream, requests: &mut Vec<SoapRequest>) {
             }
             _ => panic!("unexpected SOAP action {action}"),
         };
-        let payload = if action == "AddPortMapping" {
-            "<s:Fault><detail><UPnPError xmlns=\"urn:schemas-upnp-org:control-1-0\"><errorCode>606</errorCode><errorDescription>Action not authorized</errorDescription></UPnPError></detail></s:Fault>".to_owned()
+        let payload = if let Some(code) = fault {
+            format!(
+                r#"<s:Fault><detail><UPnPError xmlns="urn:schemas-upnp-org:control-1-0"><errorCode>{code}</errorCode><errorDescription>Gateway error</errorDescription></UPnPError></detail></s:Fault>"#
+            )
         } else {
             format!("<u:{action}Response xmlns:u=\"{SERVICE}\">{fields}</u:{action}Response>")
         };
@@ -341,7 +365,7 @@ fn serve_request(mut stream: TcpStream, requests: &mut Vec<SoapRequest>) {
             "<s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\"><s:Body>{payload}</s:Body></s:Envelope>"
         )
     };
-    let status = if action == "AddPortMapping" {
+    let status = if fault.is_some() {
         "500 Internal Server Error"
     } else {
         "200 OK"
@@ -352,4 +376,176 @@ fn serve_request(mut stream: TcpStream, requests: &mut Vec<SoapRequest>) {
         response.len()
     )
     .unwrap();
+}
+
+// A deliberately local experiment. The previous HighID session already had
+// one owned TCP grant. Model a silently lost entry on that exact gateway.
+// The control response and an independent loopback TCP challenge can disagree.
+#[derive(Clone)]
+struct GatewayEntry {
+    listener: std::sync::Arc<socket2::Socket>,
+    address: std::net::SocketAddrV4,
+    state: EntryState,
+    open_on_add: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EntryState {
+    Owned,
+    Missing,
+    Foreign,
+    Unsupported,
+}
+
+impl GatewayEntry {
+    fn new(state: EntryState, open_on_add: bool) -> Self {
+        use socket2::{Domain, Socket, Type};
+        let listener = Socket::new(Domain::IPV4, Type::STREAM, None).unwrap();
+        listener
+            .bind(&std::net::SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0).into())
+            .unwrap();
+        let address = listener.local_addr().unwrap().as_socket_ipv4().unwrap();
+        if state == EntryState::Owned {
+            listener.listen(4).unwrap();
+        }
+        Self {
+            listener: std::sync::Arc::new(listener),
+            address,
+            state,
+            open_on_add,
+        }
+    }
+
+    fn reply(
+        &mut self,
+        action: &str,
+        body: &str,
+        port: u16,
+        protocol: TransportProtocol,
+    ) -> Result<String, u16> {
+        assert_eq!(self.address.port(), port);
+        assert_eq!(protocol, TransportProtocol::Tcp);
+        if action == "AddPortMapping" {
+            assert!(self.state == EntryState::Missing);
+            assert!(body.contains(&format!("<NewInternalPort>{port}</NewInternalPort>")));
+            assert!(body.contains("<NewInternalClient>127.0.0.1</NewInternalClient>"));
+            assert!(body.contains(MARKER));
+            if self.open_on_add {
+                self.listener.listen(4).unwrap();
+            }
+            self.state = EntryState::Owned;
+            return Ok(String::new());
+        }
+        assert_eq!(action, "GetSpecificPortMappingEntry");
+        let owner = match self.state {
+            EntryState::Missing => return Err(714),
+            EntryState::Unsupported => return Err(606),
+            EntryState::Foreign => "another-client",
+            EntryState::Owned => MARKER,
+        };
+        Ok(format!(
+            "<NewInternalPort>{port}</NewInternalPort><NewInternalClient>127.0.0.1</NewInternalClient><NewEnabled>1</NewEnabled><NewPortMappingDescription>{owner}</NewPortMappingDescription><NewLeaseDuration>12</NewLeaseDuration>"
+        ))
+    }
+
+    fn probe(&self) -> bool {
+        // The socket remains bound for the whole experiment. Until a grant
+        // opens it, no other process can take the port and answer the probe.
+        let Ok(mut witness) =
+            TcpStream::connect_timeout(&self.address.into(), Duration::from_millis(500))
+        else {
+            return false;
+        };
+        let challenge = uuid::Uuid::new_v4();
+        witness
+            .set_write_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        witness.write_all(challenge.as_bytes()).unwrap();
+        let (stream, _) = self.listener.accept().unwrap();
+        let mut peer = TcpStream::from(stream);
+        peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let mut actual = [0; 16];
+        peer.read_exact(&mut actual).unwrap();
+        assert_eq!(&actual, challenge.as_bytes());
+        true
+    }
+}
+
+#[test]
+fn smart_id_existing_gateway_check_is_useful_only_after_proven_tcp_grant_loss() {
+    use super::super::{MappingExposure, MappingSpec, NatBackend};
+    use EntryState::{Foreign, Missing, Owned, Unsupported};
+    // Compare reachability at the next candidate login, before the normal
+    // renewal. The scheduled control also has to recover at renewal.
+    for (state, early, opens, before, after, adds) in [
+        (Missing, false, true, false, true, 1),
+        (Missing, true, true, true, true, 1),
+        (Missing, true, false, false, false, 1),
+        (Owned, true, true, true, true, 0),
+        (Foreign, true, true, false, false, 0),
+        (Unsupported, true, true, false, false, 0),
+    ] {
+        let fixture = GatewayEntry::new(state, opens);
+        let port = fixture.address.port();
+        let spec = MappingSpec {
+            name: "ed2k_tcp".into(),
+            protocol: TransportProtocol::Tcp,
+            exposure: MappingExposure::Required,
+            preferred_external_port: Some(port),
+            local_addr: fixture.address.into(),
+        };
+        let mut owned = vec![MappingReceipt {
+            protocol: TransportProtocol::Tcp,
+            external_port: port,
+            internal_addr: fixture.address,
+        }];
+        let ((), requests) = with_gateway_entry(Some(fixture.clone()), |origin| {
+            let gateway = gateway_from_url(&format!("{origin}/root.xml"))
+                .unwrap()
+                .unwrap();
+            let config = NatConfig {
+                bind_ip: Some("127.0.0.1".into()),
+                ..NatConfig::default()
+            };
+            let mut renew = || {
+                let outcome = super::reconcile_blocking(
+                    NatBackend::Upnp,
+                    &config,
+                    std::slice::from_ref(&spec),
+                    &gateway,
+                    &mut owned,
+                    MARKER,
+                    &false.into(),
+                )
+                .unwrap();
+                assert_eq!(outcome.mappings.len(), 1);
+            };
+
+            // One optional read on the existing owner. Do not renew
+            // a healthy mapping or overwrite an unverified one.
+            if early && matches!(gateway.get_specific_port_mapping(port, "TCP"), Ok(None)) {
+                renew();
+            }
+            assert_eq!(fixture.probe(), before);
+            if !early {
+                renew();
+            }
+            assert_eq!(fixture.probe(), after);
+        });
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|(action, _, _)| action == "AddPortMapping")
+                .count(),
+            adds
+        );
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|(action, _, _)| action == "GetSpecificPortMappingEntry")
+                .count(),
+            usize::from(early) + 2 * adds
+        );
+        assert_eq!(requests.len(), usize::from(early) + 3 * adds);
+    }
 }
