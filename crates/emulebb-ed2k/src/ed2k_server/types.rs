@@ -316,6 +316,9 @@ pub(super) struct ServerSessionContext {
     pub(super) keepalive_interval: Option<Duration>,
     pub(super) connect_timeout: Duration,
     pub(super) rotation_interval: Option<Duration>,
+    /// Armed only by a mapping-triggered reconnect. The selected replacement
+    /// records its deadline, which subsequent sessions share.
+    pub(super) callback_relogin_after: Option<Arc<std::sync::OnceLock<tokio::time::Instant>>>,
     pub(super) shutdown: Arc<AtomicBool>,
     /// Cancels only this connection attempt/session when its live plan is
     /// superseded; distinct from whole-runtime shutdown.

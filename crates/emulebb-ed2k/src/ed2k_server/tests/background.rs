@@ -971,6 +971,7 @@ fn background_test_context(
         keepalive_interval: None,
         connect_timeout,
         rotation_interval: None,
+        callback_relogin_after: None,
         shutdown: Arc::new(AtomicBool::new(false)),
         session_cancel: CancellationToken::new(),
         public_ip: reachability_authority.reader(),

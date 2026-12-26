@@ -283,7 +283,7 @@ use ed2k_direct_download_types::{
 };
 use ed2k_file_type::ed2k_file_type_search_term;
 use ed2k_net_drivers::{
-    ed2k_nat_mappings, run_ed2k_nat_relogin, run_ed2k_public_ip_probe, run_ed2k_reask_reengage,
+    ed2k_nat_mappings, run_ed2k_public_ip_probe, run_ed2k_reask_reengage,
     run_ed2k_server_list_events, run_ed2k_stun_mapping_sample,
 };
 pub use ed2k_publish_diagnostics::Ed2kPublishDiagnostics;

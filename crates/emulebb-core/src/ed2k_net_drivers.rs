@@ -1,14 +1,8 @@
 //! Background eD2k network reachability/sync drivers.
 //!
-//! The spawned loops that keep the eD2k network reachable: the STUN public-IP
-//! fallback probe, the one-shot NAT mapping-behavior health probe, the
-//! advertised TCP/UDP external-port sync (with rate-limited reactive re-login),
-//! and the UDP-reask re-engage consumer; plus the URL fetch helper used for
-//! server.met / nodes.dat import and the eD2k NAT mapping spec builder. Moved
-//! verbatim out of `lib.rs` during the maintainability restructuring; they
-//! carry no behavior beyond what they had inline. Re-exported `pub(crate)` from
-//! the crate root so the network-startup spawn sites, the URL-import handlers,
-//! and the test module reach them by their bare names.
+//! The STUN public-IP fallback, mapping-behavior probe, UDP reask consumer,
+//! server-list feedback and helpers for discovery imports and NAT mappings.
+//! Only the eD2k session that advertised a callback port can refresh its login.
 
 use std::{
     net::{IpAddr, Ipv4Addr, SocketAddr},
@@ -19,9 +13,7 @@ use std::{
     time::Duration,
 };
 
-use emulebb_ed2k::ed2k_server::{
-    Ed2kServerControlHandle, Ed2kServerListEvent, Ed2kServerListEventReceiver,
-};
+use emulebb_ed2k::ed2k_server::{Ed2kServerListEvent, Ed2kServerListEventReceiver};
 use emulebb_ed2k::ed2k_tcp::{
     Ed2kCallbackSessionHandle, Ed2kCallbackSessionOrigin, Ed2kCallbackSessionRequest,
 };
@@ -116,10 +108,6 @@ fn next_stun_refresh(success: bool) -> tokio::time::Instant {
     };
     tokio::time::Instant::now() + Duration::from_secs(secs)
 }
-/// Minimum spacing between reactive server re-logins triggered by an advertised
-/// external-port change, so a flapping UPnP mapping cannot spam server reconnects
-/// (server-ban-safe, in the spirit of the live-wire ≤1-connect/5min guard).
-const ED2K_RELOGIN_MIN_INTERVAL: Duration = Duration::from_secs(300);
 
 /// STUN-probe the data-plane egress and refresh independent fallback public-IP
 /// evidence. The reask obfuscation key is our public IP (eMule
@@ -189,39 +177,6 @@ pub(crate) async fn run_ed2k_stun_mapping_sample(
         StunEndpointComparison::Inconclusive => tracing::debug!(
             "STUN UDP probe: no comparison available from two distinct IPv4 destinations"
         ),
-    }
-}
-
-/// Request a rate-limited server re-login when the advertised callback port changes.
-pub(crate) async fn run_ed2k_nat_relogin(
-    reachability: ExternalReachability,
-    server_control: Ed2kServerControlHandle,
-    internal_tcp_port: u16,
-    shutdown: Arc<AtomicBool>,
-) {
-    // Baseline = the external port already mapped by the awaited initial reconcile
-    // (the port the first login announced); only a *later* remap is a change worth
-    // re-logging for, rate-limited so a flapping mapping cannot spam reconnects.
-    let mut last_advertised_tcp = reachability.advertised_tcp_port(internal_tcp_port);
-    let mut last_relogin: Option<std::time::Instant> = None;
-    while !shutdown.load(Ordering::Relaxed) {
-        // Reactive re-login: if the advertised TCP port (the HighID callback port)
-        // changed and the rate limit allows, signal the server loop to reconnect.
-        let advertised_tcp = reachability.advertised_tcp_port(internal_tcp_port);
-        if advertised_tcp != last_advertised_tcp {
-            let now = std::time::Instant::now();
-            let allowed = last_relogin
-                .is_none_or(|previous| now.duration_since(previous) >= ED2K_RELOGIN_MIN_INTERVAL);
-            if allowed {
-                tracing::info!(
-                    "ED2K advertised TCP port changed {last_advertised_tcp} -> {advertised_tcp}; requesting server re-login"
-                );
-                server_control.request_reconnect();
-                last_relogin = Some(now);
-                last_advertised_tcp = advertised_tcp;
-            }
-        }
-        tokio::time::sleep(Duration::from_secs(10)).await;
     }
 }
 

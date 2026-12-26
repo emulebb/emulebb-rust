@@ -1147,21 +1147,12 @@ impl EmulebbCore {
             Arc::clone(&shutdown),
             ED2K_BAN_PRUNE_INTERVAL,
         )));
-        // "Reconnect now" signal: the NAT watcher fires it when the
-        // external port changes (UPnP ready / remapped) so the server loop re-logs
-        // in with the new HighID callback port instead of waiting for a reconnect.
+        // The server lane owns callback-port changes. This control channel
+        // remains available for explicit enable, retry and retirement.
         let (server_control, server_control_rx) = ed2k_server_control_channel(server_enabled);
         let next_connect_plan = Ed2kServerConnectPlan::new(config.clone(), mode);
         let (server_connect_plan, server_connect_plan_rx) =
             tokio::sync::watch::channel(next_connect_plan);
-        // NAT publishes directly after each grant. Only server re-login remains
-        // on its separate, rate-limited schedule.
-        tasks.push(tokio::spawn(run_ed2k_nat_relogin(
-            self.ed2k_reachability.clone(),
-            server_control.clone(),
-            network.listen_port,
-            Arc::clone(&shutdown),
-        )));
         // Always drive the bootstrap self-lookup, not only when explicit bootstrap
         // nodes are configured: the routing table can be populated from an imported
         // nodes.dat alone, and eMule (`CKademlia::Process`) bootstraps off the

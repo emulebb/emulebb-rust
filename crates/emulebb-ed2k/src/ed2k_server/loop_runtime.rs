@@ -106,7 +106,7 @@ async fn run_server_loop(options: Ed2kServerLoopOptions, udp_status_interval: Du
     let initial_plan = server_connect_plan.borrow().clone();
     let initial_config = initial_plan.config();
     let (poll_sessions, selected_session) = watch::channel(None);
-    let session_context_base = ServerSessionContext {
+    let mut session_context_base = ServerSessionContext {
         bind_ip,
         egress_route: initial_config.egress_route.clone(),
         nat,
@@ -126,6 +126,7 @@ async fn run_server_loop(options: Ed2kServerLoopOptions, udp_status_interval: Du
         connect_timeout: Duration::from_secs(initial_config.server_connect_timeout_secs.max(1)),
         rotation_interval: (initial_config.session_rotation_secs > 0)
             .then(|| Duration::from_secs(initial_config.session_rotation_secs)),
+        callback_relogin_after: None,
         shutdown: Arc::clone(&shutdown),
         session_cancel: CancellationToken::new(),
         public_ip,
@@ -226,20 +227,22 @@ async fn run_server_loop(options: Ed2kServerLoopOptions, udp_status_interval: Du
             )
             .await;
             search_inbox.lock().await.retire().await;
-            match outcome {
+            let reconnect = match outcome {
                 ParallelServerCycleOutcome::Shutdown => break,
                 ParallelServerCycleOutcome::PlanChanged => continue,
                 ParallelServerCycleOutcome::Exhausted
-                | ParallelServerCycleOutcome::SessionEnded
-                | ParallelServerCycleOutcome::ReconnectRequested => {}
-            }
-            if matches!(outcome, ParallelServerCycleOutcome::ReconnectRequested)
-                && !server_enabled.load(Ordering::SeqCst)
-            {
+                | ParallelServerCycleOutcome::SessionEnded => false,
+                ParallelServerCycleOutcome::ReconnectRequested => true,
+                ParallelServerCycleOutcome::CallbackPortChanged => {
+                    session_context_base.callback_relogin_after = Some(Arc::default());
+                    true
+                }
+            };
+            if reconnect && !server_enabled.load(Ordering::SeqCst) {
                 continue;
             }
             if !reconnect_enabled {
-                if matches!(outcome, ParallelServerCycleOutcome::ReconnectRequested) {
+                if reconnect {
                     continue;
                 }
                 info!(
@@ -252,11 +255,8 @@ async fn run_server_loop(options: Ed2kServerLoopOptions, udp_status_interval: Du
                 }
                 break;
             }
-            let delay = if matches!(
-                outcome,
-                ParallelServerCycleOutcome::SessionEnded
-                    | ParallelServerCycleOutcome::ReconnectRequested
-            ) {
+            let delay = if reconnect || matches!(outcome, ParallelServerCycleOutcome::SessionEnded)
+            {
                 ESTABLISHED_SESSION_RECONNECT_DELAY
             } else {
                 failed_attempt_reconnect_delay
@@ -324,7 +324,14 @@ async fn run_server_loop(options: Ed2kServerLoopOptions, udp_status_interval: Du
                                 continue 'server_loop;
                             }
                         }
-                        ControlledServerSessionOutcome::ReconnectRequested => {
+                        ControlledServerSessionOutcome::ReconnectRequested
+                        | ControlledServerSessionOutcome::Finished {
+                            result: Ok(ServerSessionExit::CallbackPortChanged),
+                            ..
+                        } => {
+                            if matches!(outcome, ControlledServerSessionOutcome::Finished { .. }) {
+                                session_context_base.callback_relogin_after = Some(Arc::default());
+                            }
                             clear_server_connection_state(&state).await;
                             if !server_enabled.load(Ordering::SeqCst) {
                                 continue 'server_loop;
@@ -664,6 +671,7 @@ enum ParallelServerCycleOutcome {
     Exhausted,
     SessionEnded,
     PlanChanged,
+    CallbackPortChanged,
     ReconnectRequested,
     Shutdown,
 }
@@ -839,7 +847,10 @@ where
                 Ok(Ok(ServerSessionExit::IntentionalShutdown)) => {
                     return ParallelServerCycleOutcome::Shutdown;
                 }
-                Ok(Ok(ServerSessionExit::ContinueOrder)) => {}
+                // Only the activated winner can observe a callback change.
+                Ok(Ok(
+                    ServerSessionExit::ContinueOrder | ServerSessionExit::CallbackPortChanged,
+                )) => {}
                 // A failed probe is not a failed server while its clear
                 // endpoint is still eligible in the next pass.
                 Ok(Err(_)) if can_fall_back => {}
@@ -1031,6 +1042,9 @@ async fn mirror_winning_server_session(
             let mut outcome = match winner.task.join().await {
                 Ok(Ok(ServerSessionExit::IntentionalShutdown)) => {
                     ParallelServerCycleOutcome::Shutdown
+                }
+                Ok(Ok(ServerSessionExit::CallbackPortChanged)) => {
+                    ParallelServerCycleOutcome::CallbackPortChanged
                 }
                 Ok(Ok(ServerSessionExit::ContinueOrder)) => {
                     ParallelServerCycleOutcome::SessionEnded
@@ -1440,6 +1454,10 @@ mod tests {
     }
 
     async fn accept_login_on(listener: &TcpListener) -> TcpStream {
+        accept_login_with_port(listener).await.0
+    }
+
+    async fn accept_login_with_port(listener: &TcpListener) -> (TcpStream, u16) {
         let (mut stream, _) = timeout(Duration::from_secs(5), listener.accept())
             .await
             .expect("server loop should connect")
@@ -1454,7 +1472,87 @@ mod tests {
             usize::try_from(u32::from_le_bytes(header[1..5].try_into().unwrap())).unwrap() - 1;
         let mut payload = vec![0; payload_len];
         stream.read_exact(&mut payload).await.unwrap();
-        stream
+        (
+            stream,
+            u16::from_le_bytes(payload[20..22].try_into().unwrap()),
+        )
+    }
+
+    #[tokio::test]
+    async fn serial_login_refreshes_its_callback_port_only_after_admission() {
+        verify_callback_port_refresh(false).await;
+    }
+
+    #[tokio::test]
+    async fn parallel_winner_refreshes_its_callback_port_only_after_admission() {
+        verify_callback_port_refresh(true).await;
+    }
+
+    // Each path needs its own runtime. The virtual advances of one case
+    // must not reduce the next case's real-clock connect budget.
+    async fn verify_callback_port_refresh(parallel: bool) {
+        use crate::reachability::NatPortGrant;
+
+        let listener = TcpListener::bind((crate::test_bind_ip(), 0)).await.unwrap();
+        let endpoint = listener.local_addr().unwrap();
+        let mut config = test_config(vec![endpoint.to_string()], !parallel);
+        config.reconnect_enabled = false;
+        // Dial deadlines use the real monotonic clock. Keep that separate
+        // budget above the virtual time advanced for the grant timer.
+        config.server_connect_timeout_secs = 600;
+        let mode = if parallel {
+            // Trigger the parallel admission path without a second network peer.
+            config.obfuscation_enabled = true;
+            Ed2kServerConnectMode::Automatic
+        } else {
+            Ed2kServerConnectMode::Directed(endpoint.to_string())
+        };
+        let runtime = spawn_test_server_loop(Ed2kServerConnectPlan::new(config, mode));
+        let writer = runtime.reachability_lease.writer();
+        if parallel {
+            reject_encrypted_probe(&listener).await;
+        }
+        let (mut first, port) = accept_login_with_port(&listener).await;
+        assert_eq!(port, 4662);
+        writer.set_nat_mapped_ports(NatPortGrant::new(41001, None), None);
+        // The mapping arrived after sending OP_LOGINREQUEST but before
+        // OP_IDCHANGE. Never cancel a pending attempt on that evidence.
+        assert!(
+            timeout(Duration::from_millis(120), listener.accept())
+                .await
+                .is_err()
+        );
+        establish_login(&mut first).await;
+        let (mut second, port) = accept_login_with_port(&listener).await;
+        assert_eq!(port, 41001);
+        // A slow replacement must not consume part of the cooldown.
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(20)).await;
+        tokio::time::resume();
+        establish_login(&mut second).await;
+        wait_for_connected_endpoint(&runtime.state, endpoint).await;
+
+        tokio::time::pause();
+        writer.set_nat_mapped_ports(NatPortGrant::new(41002, None), None);
+        tokio::time::advance(Duration::from_secs(285)).await;
+        tokio::task::yield_now().await;
+        tokio::time::resume();
+        assert!(
+            timeout(Duration::from_millis(120), listener.accept())
+                .await
+                .is_err(),
+            "slow login consumed the callback cooldown"
+        );
+        writer.set_nat_mapped_ports(NatPortGrant::new(41003, None), None);
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(16)).await;
+        tokio::task::yield_now().await;
+        tokio::time::resume();
+        let (mut third, port) = accept_login_with_port(&listener).await;
+        assert_eq!(port, 41003);
+        establish_login(&mut third).await;
+        wait_for_connected_endpoint(&runtime.state, endpoint).await;
+        stop_test_server_loop(runtime).await;
     }
 
     #[tokio::test]
@@ -2235,6 +2333,7 @@ mod tests {
             keepalive_interval: None,
             connect_timeout: Duration::from_secs(2),
             rotation_interval: None,
+            callback_relogin_after: None,
             shutdown: Arc::new(AtomicBool::new(false)),
             session_cancel: CancellationToken::new(),
             public_ip: authority.reader(),

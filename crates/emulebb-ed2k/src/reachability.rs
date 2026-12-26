@@ -239,6 +239,7 @@ pub struct PublicIpCursor {
 struct ReachabilityState {
     observer: Option<std::sync::Weak<dyn PublicIpObserver>>,
     address_changed: Arc<tokio::sync::Notify>,
+    callback_changed: Arc<tokio::sync::Notify>,
     address_revision: u64,
     snapshot: ReachabilitySnapshot,
     active_runtime_generation: Option<u64>,
@@ -450,6 +451,7 @@ impl ReachabilityRuntimeAuthority {
         state.address_revision = state.address_revision.wrapping_add(1);
         state.snapshot = ReachabilitySnapshot::default();
         state.address_changed.notify_waiters();
+        state.callback_changed.notify_waiters();
         ReachabilityRuntimeLease {
             inner: Arc::clone(&self.inner),
             generation: Some(generation),
@@ -492,6 +494,7 @@ impl ReachabilityRuntimeLease {
         state.address_revision = state.address_revision.wrapping_add(1);
         state.snapshot = ReachabilitySnapshot::default();
         state.address_changed.notify_waiters();
+        state.callback_changed.notify_waiters();
         update_outcome(changed)
     }
 }
@@ -651,6 +654,10 @@ impl RuntimeReachabilityWriter {
         }
         let before = state.snapshot;
         apply(&mut state.snapshot);
+        if state.snapshot.nat_mapped_tcp_port != before.nat_mapped_tcp_port {
+            // Renewal can move the deadline without changing the advertised port.
+            state.callback_changed.notify_waiters();
+        }
         update_outcome(state.snapshot != before)
     }
 }
@@ -682,6 +689,7 @@ impl ServerReachabilityLease {
         let previous = state.snapshot;
         state.active_server_generation = Some(server_generation);
         state.snapshot.server_public_ip = None;
+        state.callback_changed.notify_waiters();
         state.address_updated(previous);
         update_outcome(changed)
     }
@@ -702,6 +710,7 @@ impl ServerReachabilityLease {
         let changed = state.snapshot.server_public_ip.take().is_some();
         state.address_updated(previous);
         state.active_server_generation = None;
+        state.callback_changed.notify_waiters();
         update_outcome(changed)
     }
 }
@@ -731,11 +740,57 @@ impl ServerReachabilityWriter {
         self.update(|snapshot| snapshot.server_public_ip = None)
     }
 
+    fn owns_session(&self, state: &ReachabilityState) -> bool {
+        state.active_runtime_generation == Some(self.runtime_generation)
+            && state.active_server_generation == Some(self.server_generation)
+    }
+
+    /// The selected login alone may refresh its advertised port. Revocation
+    /// wins even during the cooldown. A quiet grant can expire without a write.
+    pub(crate) async fn wait_for_callback_port_change(
+        &self,
+        bound: u16,
+        advertised: u16,
+        relogin_after: Option<Instant>,
+    ) -> Option<u16> {
+        let signal = Arc::clone(&self.inner.read().callback_changed);
+        loop {
+            // Register before reading the grant to avoid losing a renewal.
+            let notified = signal.notified();
+            let grant = {
+                let state = self.inner.read();
+                if !self.owns_session(&state) {
+                    return None;
+                }
+                state.snapshot.nat_mapped_tcp_port
+            };
+            let now = Instant::now();
+            let grant = grant.filter(|grant| grant.is_current_at(now));
+            let current = grant.map_or(bound, NatPortGrant::port);
+            let wake = if current != advertised {
+                let Some(after) = relogin_after.filter(|after| *after > now) else {
+                    return Some(current);
+                };
+                Some(after)
+            } else if current != bound {
+                grant.and_then(|grant| grant.valid_until)
+            } else {
+                None
+            };
+            if let Some(deadline) = wake {
+                tokio::select! {
+                    () = notified => {},
+                    () = tokio::time::sleep_until(deadline) => {},
+                }
+            } else {
+                notified.await;
+            }
+        }
+    }
+
     fn update(&self, apply: impl FnOnce(&mut ReachabilitySnapshot)) -> ReachabilityUpdate {
         let mut state = self.inner.write();
-        if state.active_runtime_generation != Some(self.runtime_generation)
-            || state.active_server_generation != Some(self.server_generation)
-        {
+        if !self.owns_session(&state) {
             return ReachabilityUpdate::RejectedStale;
         }
         state.expire_fallback(Instant::now());
@@ -1074,6 +1129,43 @@ mod tests {
         assert_eq!(r.advertised_udp_port(4672), 51000);
         writer.set_nat_mapped_ports(NatPortGrant::new(45000, None), None);
         assert_eq!(r.advertised_udp_port(4672), 4672);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn callback_port_watch_tracks_renewals_expiry_and_replacement() {
+        let (authority, _) = reachability_fixture();
+        let (_runtime, writer) = runtime_writer(&authority);
+        let (_lease, server) = active_server_writer(&writer);
+        let start = Instant::now();
+        let grant = |secs| NatPortGrant::new(45000, Some(start + Duration::from_secs(secs)));
+        writer.set_nat_mapped_ports(grant(30), None);
+        let change = server.wait_for_callback_port_change(4662, 45000, None);
+        tokio::pin!(change);
+        let second = Duration::from_secs(1);
+        assert!(tokio::time::timeout(second, &mut change).await.is_err());
+        writer.set_nat_mapped_ports(grant(4), None);
+        assert!(tokio::time::timeout(second, &mut change).await.is_err());
+        writer.set_nat_mapped_ports(grant(6), NatPortGrant::new(46000, None));
+        // A renewal of the same port must neither reconnect nor leave the
+        // old timer armed, even when its first deadline was much later.
+        assert!(tokio::time::timeout(3 * second, &mut change).await.is_err());
+        assert_eq!(
+            tokio::time::timeout(2 * second, change).await.unwrap(),
+            Some(4662)
+        );
+
+        let changed = server.wait_for_callback_port_change(4662, 4662, None);
+        tokio::pin!(changed);
+        assert!(tokio::time::timeout(second, &mut changed).await.is_err());
+        let (_next_lease, next) = active_server_writer(&writer);
+        assert_eq!(tokio::time::timeout(second, changed).await.unwrap(), None);
+
+        writer.set_nat_mapped_ports(NatPortGrant::new(42000, None), None);
+        let delayed = next.wait_for_callback_port_change(4662, 4662, Some(start + 300 * second));
+        tokio::pin!(delayed);
+        assert!(tokio::time::timeout(second, &mut delayed).await.is_err());
+        let _replacement = authority.begin_runtime();
+        assert_eq!(tokio::time::timeout(second, delayed).await.unwrap(), None);
     }
 
     #[tokio::test(start_paused = true)]

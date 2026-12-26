@@ -35,6 +35,7 @@ use super::{
 /// Check UDP status eligibility independently of the operator's idle TCP timeout.
 pub(super) const SERVER_UDP_STATUS_TICK: std::time::Duration = std::time::Duration::from_secs(60);
 const SERVER_CRYPT_PING_FALLBACK_DELAY: std::time::Duration = std::time::Duration::from_secs(20);
+const CALLBACK_RELOGIN_INTERVAL: std::time::Duration = std::time::Duration::from_secs(300);
 // Only a competing keyword request starts this grace period. Expiry retires
 // the stream, never assumes that a delayed page is safe to attribute.
 const KEYWORD_REPLY_DRAIN: std::time::Duration = std::time::Duration::from_secs(1);
@@ -53,6 +54,7 @@ struct ServerStatusProbe {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum ServerSessionExit {
     ContinueOrder,
+    CallbackPortChanged,
     IntentionalShutdown,
 }
 
@@ -80,7 +82,7 @@ async fn connect_server_transport(
     observed_external_ip: Option<&str>,
     offer_files_mode: &OfferFilesHandshakeMode,
     fixed_mode: Option<ServerTransportMode>,
-) -> Result<(ServerSession, ResolvedServerEntry)> {
+) -> Result<(ServerSession, ResolvedServerEntry, u16)> {
     let server = &candidates.primary;
     if let Some(mode) = fixed_mode {
         return connect_server_transport_attempt(
@@ -139,7 +141,7 @@ async fn connect_server_transport_attempt(
     observed_external_ip: Option<&str>,
     mode: ServerTransportMode,
     offer_files_mode: &OfferFilesHandshakeMode,
-) -> std::result::Result<(ServerSession, ResolvedServerEntry), ServerTransportAttemptError> {
+) -> std::result::Result<(ServerSession, ResolvedServerEntry, u16), ServerTransportAttemptError> {
     // Stock eMule's CONSERVTIMEOUT covers the whole pending connection attempt,
     // including connect, crypt negotiation, and CS_WAITFORLOGIN. A transport
     // fallback is a fresh attempt and therefore receives a fresh budget.
@@ -228,7 +230,7 @@ async fn connect_server_transport_attempt(
         ServerSessionPhase::AwaitingIdChange,
         "login request sent; awaiting OP_IDCHANGE",
     );
-    Ok((session, server))
+    Ok((session, server, login_identity.tcp_port))
 }
 
 async fn dial_server_candidates(
@@ -341,7 +343,7 @@ pub(super) async fn run_one_server_session(
             reason: "disabled by client setting".to_string(),
         }
     };
-    let (mut session, selected_server) = tokio::select! {
+    let (mut session, selected_server, login_port) = tokio::select! {
         biased;
         () = context.session_cancel.cancelled() => {
             clear_server_connection_state(&context.state).await;
@@ -385,6 +387,20 @@ pub(super) async fn run_one_server_session(
     let mut drain_deadline = None;
     let mut status_probe: Option<ServerStatusProbe> = None;
     let mut poll_lease = None;
+    // The winning transport owns its actual OP_LOGINREQUEST port. Do not
+    // sample a new baseline after the handshake or miss an intervening grant.
+    let callback_change = async {
+        // The session loop first polls this after login and winner selection.
+        // Start the cooldown on acceptance of the replacement, once across
+        // all later attempts. A long dial cannot shorten the five minutes.
+        let after = context.callback_relogin_after.as_ref().map(|deadline| {
+            *deadline.get_or_init(|| TokioInstant::now() + CALLBACK_RELOGIN_INTERVAL)
+        });
+        reachability_writer
+            .wait_for_callback_port_change(context.hello_identity.tcp_port, login_port, after)
+            .await
+    };
+    tokio::pin!(callback_change);
     // Anchor the timer once so a stream of TCP packets and background
     // commands cannot postpone status indefinitely.
     let mut status_tick = tokio::time::interval_at(
@@ -448,6 +464,21 @@ pub(super) async fn run_one_server_session(
                     () = wait_for_resolver_retirement(candidates), if pending_login_deadline.is_some() => {}
                 }
             } => continue,
+            // Login acceptance includes selection of the winner and any
+            // route revocation observed during the handshake.
+            changed = &mut callback_change, if poll_lease.is_some() => {
+                let failure = BackgroundSearchFailure::interrupted(
+                    "ED2K callback port or route changed during the server session",
+                );
+                fail_background_search_request(&mut queued_background_search, &failure);
+                fail_pending_background_search(&mut pending_background_search, &failure);
+                clear_server_connection_state(&context.state).await;
+                let Some(port) = changed else {
+                    return Ok(ServerSessionExit::IntentionalShutdown);
+                };
+                info!(login_port, port, "ED2K callback port changed during the selected session");
+                return Ok(ServerSessionExit::CallbackPortChanged);
+            }
             _ = tokio::time::sleep(PENDING_LOGIN_SHUTDOWN_POLL_INTERVAL), if !session.login_accepted => {
                 // The shutdown flag is atomic rather than a Notify. Poll only
                 // while login is pending so shutdown cannot be held hostage by

@@ -2411,6 +2411,100 @@ async fn raw_search_evidence_counts_once_survives_filters_and_freezes_terminal_m
 }
 
 #[tokio::test]
+async fn late_mapping_does_not_retry_a_disconnected_server_when_auto_reconnect_is_off() {
+    use super::download_source_policy::{read_sx2_fixture_frame, write_sx2_fixture_frame};
+    use emulebb_ed2k::{networking::EgressRoute, reachability::NatPortGrant};
+
+    let loopback = (Ipv4Addr::LOCALHOST, 0);
+    let listener = TcpListener::bind(loopback).await.unwrap();
+    let endpoint = listener.local_addr().unwrap();
+    let root = unique_runtime_dir("ed2k-disconnected-late-nat-grant");
+    let mut network = test_network_config_with_store(
+        &root,
+        KadLocalStoreConfig::default(),
+        SnoopQueueConfig::default(),
+    );
+    network.egress_route = EgressRoute::DirectSystemRoute;
+    network.vpn_guard.mode = emulebb_settings::product::VpnMode::Off;
+    network.bind_ip = Ipv4Addr::LOCALHOST;
+    network.p2p_bind_ip = Some(Ipv4Addr::LOCALHOST);
+    network.listen_port = 0;
+    network.kad_bind_addr = SocketAddr::from(loopback);
+    // No gateway or STUN probes. Publish a grant through the current runtime's writer.
+    network.nat_config.enabled = false;
+    network.ed2k.enable_udp_reask = false;
+    network.ed2k.egress_route = EgressRoute::DirectSystemRoute;
+    network.ed2k.reconnect_enabled = false;
+    network.ed2k.safe_server_connect = true;
+    network.ed2k.obfuscation_enabled = false;
+    network.ed2k.server_entries.clear();
+    network.ed2k.server_endpoints = vec![endpoint.to_string()];
+    let core = EmulebbCore::new_with_network(
+        "test",
+        test_index_with_settings(
+            FileIndex::in_memory().unwrap(),
+            serde_json::json!({"network": {"kadEnabled": false, "servers": {"autoReconnect": false}}}),
+        ),
+        root.join("transfers"),
+        Some(network),
+    )
+    .unwrap();
+
+    let login = || async {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let (protocol, opcode, payload) = read_sx2_fixture_frame(&mut stream).await;
+        assert_eq!((protocol, opcode), (0xE3, 0x01));
+        let port = u16::from_le_bytes(payload[20..22].try_into().unwrap());
+        write_sx2_fixture_frame(&mut stream, 0xE3, 0x40, &[127, 0, 0, 1]).await;
+        while core.connected_ed2k_server_endpoint().await != Some(endpoint) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        (stream, port)
+    };
+    let budget = Duration::from_secs(5);
+    core.connect_ed2k().await.unwrap();
+    let (stream, initial) = tokio::time::timeout(budget, login()).await.unwrap();
+    let writer = {
+        let runtime = core.ed2k_runtime.lock().await;
+        let runtime = runtime.as_ref().unwrap();
+        assert!(
+            !runtime
+                .server_connect_plan
+                .borrow()
+                .config()
+                .reconnect_enabled
+        );
+        runtime.reachability.lock().writer()
+    };
+    drop(stream);
+    tokio::time::timeout(budget, async {
+        while core.connected_ed2k_server_endpoint().await.is_some() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the server lane should be waiting for an explicit retry");
+
+    let mapped = if initial == 41000 { 41001 } else { 41000 };
+    tokio::time::pause();
+    writer.set_nat_mapped_ports(NatPortGrant::new(mapped, None), None);
+    tokio::time::advance(Duration::from_secs(11)).await;
+    tokio::task::yield_now().await;
+    tokio::time::resume();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(300), listener.accept())
+            .await
+            .is_err(),
+        "a late mapping alone started a new server login"
+    );
+
+    core.connect_ed2k().await.unwrap();
+    let (_stream, port) = tokio::time::timeout(budget, login()).await.unwrap();
+    assert_eq!(port, mapped);
+    core.disconnect_ed2k().await.unwrap();
+}
+
+#[tokio::test]
 async fn search_state_survives_core_restart_and_downloads_result() {
     use super::download_source_policy::{read_sx2_fixture_frame, write_sx2_fixture_frame};
     use emulebb_ed2k::networking::EgressRoute;
