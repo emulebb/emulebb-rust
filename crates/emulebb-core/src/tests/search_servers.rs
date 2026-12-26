@@ -1315,6 +1315,7 @@ async fn install_test_server_plan_runtime(
     let (server_connect_plan, server_connect_plan_rx) =
         tokio::sync::watch::channel(Ed2kServerConnectPlan::new(initial_config, mode));
     *core.ed2k_runtime.lock().await = Some(Ed2kRuntime {
+        buddy_registry: crate::BuddySocketRegistry::new(),
         local_endpoints: None,
         search_handle,
         server_state: Arc::new(RwLock::new(server_state)),
@@ -1673,6 +1674,7 @@ async fn explicit_server_connect_targets_running_server_loop() {
     );
 
     *core.ed2k_runtime.lock().await = Some(Ed2kRuntime {
+        buddy_registry: crate::BuddySocketRegistry::new(),
         local_endpoints: None,
         search_handle,
         server_state: Arc::new(RwLock::new(Ed2kServerState::default())),
@@ -1772,6 +1774,7 @@ async fn explicit_server_connect_to_live_endpoint_is_idempotent() {
     }));
 
     *core.ed2k_runtime.lock().await = Some(Ed2kRuntime {
+        buddy_registry: crate::BuddySocketRegistry::new(),
         local_endpoints: None,
         search_handle,
         server_state,

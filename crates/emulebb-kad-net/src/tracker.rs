@@ -30,6 +30,9 @@ pub struct PacketTracker {
 const MASSIVE_FLOOD_BAN: Duration = Duration::from_secs(60 * 60);
 /// Aggregate bound for live buckets and bans between maintenance passes.
 const MAX_TRACKER_ENTRIES: usize = 64 * 1024;
+// aMule PacketTracking.cpp charges this aggregate once per served slot.
+// The registry separately enforces one per sender and target per minute.
+const CALLBACK_CEILING: u32 = 8;
 
 /// Continuous token-bucket state for one (IP, opcode) request stream (oracle
 /// `TrackedRequestIn_Struct`).
@@ -243,7 +246,7 @@ impl PacketTracker {
             ),
             (
                 PacketTrackerBucket::CallbackReq,
-                PacketTrackerLimit::new(1, request_window),
+                PacketTrackerLimit::new(CALLBACK_CEILING, request_window),
             ),
             (
                 PacketTrackerBucket::PingReq,
@@ -434,7 +437,7 @@ mod tests {
             let fresh = Instant::now();
             let idle = fresh - Duration::from_secs(61);
             let blocked = key("192.0.2.1", PacketTrackerBucket::CallbackReq);
-            for _ in 0..5 {
+            for _ in 0..=4 * CALLBACK_CEILING {
                 self.record_and_check_at(blocked, idle);
             }
             assert!(self.is_banned(blocked.ip));
@@ -521,7 +524,9 @@ mod tests {
             PacketTracker::new(20, 50, Duration::from_secs(1), Duration::from_secs(60));
         let now = Instant::now();
         let flood = key("192.0.2.2", PacketTrackerBucket::CallbackReq);
-        assert!(tracker.record_and_check_at(flood, now).allowed);
+        for _ in 0..CALLBACK_CEILING {
+            assert!(tracker.record_and_check_at(flood, now).allowed);
+        }
         for offset in 1..MAX_TRACKER_ENTRIES {
             let ip = std::net::Ipv4Addr::from(0x0A00_0000 + u32::try_from(offset).unwrap());
             assert!(
@@ -541,7 +546,7 @@ mod tests {
             tracker.record_and_check_at(newcomer, now).action,
             PacketTrackerAction::CapacityDrop
         );
-        for _ in 0..3 {
+        for _ in 0..3 * CALLBACK_CEILING {
             assert_eq!(
                 tracker.record_and_check_at(flood, now).action,
                 PacketTrackerAction::Drop
@@ -578,7 +583,7 @@ mod tests {
     }
 
     #[test]
-    fn every_same_tick_packet_spends_its_oracle_bucket_budget() {
+    fn every_same_tick_packet_spends_its_bucket_budget() {
         use PacketTrackerBucket::*;
 
         for (bucket, budget) in [
@@ -593,7 +598,7 @@ mod tests {
             (PublishNotesReq, 2),
             (FirewalledReq, 2),
             (FindBuddyReq, 2),
-            (CallbackReq, 1),
+            (CallbackReq, CALLBACK_CEILING),
             (PingReq, 2),
             (SearchRes, 50),
             (Default, 20),
@@ -769,11 +774,13 @@ mod tests {
                 .allowed
         );
 
-        assert!(
-            tracker
-                .record_and_check(key("1.2.3.6", PacketTrackerBucket::CallbackReq))
-                .allowed
-        );
+        for _ in 0..CALLBACK_CEILING {
+            assert!(
+                tracker
+                    .record_and_check(key("1.2.3.6", PacketTrackerBucket::CallbackReq))
+                    .allowed
+            );
+        }
         assert!(
             !tracker
                 .record_and_check(key("1.2.3.6", PacketTrackerBucket::CallbackReq))
@@ -833,28 +840,25 @@ mod tests {
 
     #[test]
     fn token_bucket_bans_at_massive_flood_threshold() {
-        // CallbackReq: 1 per minute -> cap 60000ms, cost 60000ms. The massive
-        // threshold is tokens < -3*cap = -180000, reached once the deficit
-        // exceeds three full windows.
+        // The threshold is reached once the deficit exceeds three windows.
         let mut tracker =
             PacketTracker::new(20, 50, Duration::from_secs(1), Duration::from_secs(60));
         let addr = key("8.8.8.8", PacketTrackerBucket::CallbackReq);
-        // Packet 1: starts at cap-cost = 0 -> Allow.
-        assert_eq!(
-            tracker.record_with_attribution(addr, true).action,
-            PacketTrackerAction::Allow
-        );
-        // Packets 2..=4: tokens go -60000, -120000, -180000. -180000 is NOT
-        // strictly below -180000, so still an ordinary drop.
-        for _ in 0..3 {
+        let now = Instant::now();
+        for _ in 0..CALLBACK_CEILING {
             assert_eq!(
-                tracker.record_with_attribution(addr, true).action,
+                tracker.record_and_check_at(addr, now).action,
+                PacketTrackerAction::Allow
+            );
+        }
+        for _ in 0..3 * CALLBACK_CEILING {
+            assert_eq!(
+                tracker.record_and_check_at(addr, now).action,
                 PacketTrackerAction::Drop
             );
         }
-        // Packet 5: tokens -240000 < -180000 -> massive flood, ban the IP.
         assert_eq!(
-            tracker.record_with_attribution(addr, true).action,
+            tracker.record_and_check_at(addr, now).action,
             PacketTrackerAction::MassiveDrop
         );
         // The IP is now flood-banned (oracle AddBannedClient), so further

@@ -30,7 +30,7 @@ pub use emulebb_ed2k::long_path::{long_path, normal_path_display};
 use emulebb_ed2k::{
     DirectCallbackArgs, DirectCallbackDispatchOutcome, DirectCallbackSender, NatManager,
     NatManagerBuilder, PortTestRegistry, ReaskSourceHandle,
-    buddy_socket::{BuddySocketRegistry, ExpectedInboundBuddy},
+    buddy_socket::{BuddyEligibility, BuddyRefusal, BuddySocketRegistry, ExpectedInboundBuddy},
     config::{Ed2kRuntimeConfig, parse_server_endpoint},
     configure_local_client_udp_version,
     ed2k_server::{
@@ -53,8 +53,7 @@ use emulebb_ed2k::{
         Ed2kPeerDownloadOutcome, Ed2kPeerDownloadReport, Ed2kPeerUploadContext, Ed2kSecureIdent,
         HelloBuddySnapshot, OutboundBuddyLinkOptions, PeerHelloUdpReachability,
         download_files_from_peer, ed2k_callback_session_channel, emule_connect_options,
-        encode_kad_callback_relay_frame, run_ed2k_listener, run_outbound_buddy_link,
-        set_live_hello_buddy_snapshot,
+        run_ed2k_listener, run_outbound_buddy_link, set_live_hello_buddy_snapshot,
     },
     ed2k_transfer::{
         ED2K_CALLBACK_TICKET_MAX_LIFETIME, ED2K_PART_SIZE, Ed2kCallbackReservation,
@@ -311,8 +310,7 @@ use ed2k_sources::{
     select_kad_download_size, significant_keyword_words,
 };
 use kad_buddy::{
-    BuddyNeedInput, FindBuddyReqRefusal, INCOMING_BUDDY_ATTACH_TIMEOUT_SECS, IncomingBuddy,
-    KadBuddyState, OutgoingBuddy, OutgoingBuddyBinding, buddy_search_target,
+    BuddyNeedInput, KadBuddyState, OutgoingBuddy, OutgoingBuddyBinding, buddy_search_target,
     find_buddy_res_matches, synchronized_outgoing_buddy_binding,
 };
 use kad_hello::{
@@ -413,6 +411,7 @@ const ED2K_NAT_INITIAL_RECONCILE_TIMEOUT: Duration = Duration::from_secs(20);
 const ED2K_SERVER_RETIRE_TIMEOUT: Duration = Duration::from_secs(2);
 
 struct Ed2kRuntime {
+    buddy_registry: BuddySocketRegistry,
     local_endpoints: Option<network_diagnostics::NetworkLocalEndpoints>,
     search_handle: Ed2kServerSearchHandle,
     server_state: Arc<RwLock<Ed2kServerState>>,
@@ -6243,24 +6242,11 @@ async fn run_kad_buddy_loop(runtime: KadBuddyRuntime, shutdown: Arc<AtomicBool>)
         );
 
         let now = OffsetDateTime::now_utc();
+        runtime.buddy_registry.reconcile_served();
         let search_binding = {
             let mut state = runtime.kad_buddy.lock().await;
-            if state.invalidate_incoming_binding(outgoing_buddy_binding(
-                &runtime.dht,
-                &runtime.reachability,
-            )) {
-                runtime.buddy_registry.clear_inbound();
-            }
-            // Drop buddies we no longer need (became reachable / firewalled),
-            // mirroring the oracle ClientList buddy upkeep.
             if state.release_buddies_if_unneeded(need) {
                 tracing::debug!("released a Kad buddy relationship (conditions changed)");
-                // Mirror the state drop onto the held sockets: if we became
-                // firewalled we can no longer serve an incoming buddy, and if we
-                // became reachable we no longer need our outbound buddy.
-                if need.tcp_firewalled {
-                    runtime.buddy_registry.clear_inbound();
-                }
                 if !need.needs_buddy() {
                     runtime.buddy_registry.evict_outbound();
                     // LOWID-G8: tear down the persistent outbound buddy link (and
@@ -6273,21 +6259,6 @@ async fn run_kad_buddy_loop(runtime: KadBuddyRuntime, shutdown: Arc<AtomicBool>)
                         cancel.cancel();
                     }
                 }
-            }
-            // LOWID-G2: expire an incoming-buddy claim whose buddy never attached
-            // a TCP session (or whose held session ended and never returned), so a
-            // later FINDBUDDY_REQ is answerable again. While a buddy session is
-            // attached (registry holds an inbound socket) the claim is kept.
-            if runtime.buddy_registry.clear_inbound_if(|attached| {
-                state.reconcile_incoming_buddy(
-                    attached,
-                    now,
-                    time::SignedDuration::seconds(INCOMING_BUDDY_ATTACH_TIMEOUT_SECS),
-                )
-            }) {
-                tracing::debug!(
-                    "released a stale incoming Kad buddy claim (no attached buddy session)"
-                );
             }
             let Some(binding) = binding else {
                 continue;
@@ -6305,7 +6276,6 @@ async fn run_kad_buddy_loop(runtime: KadBuddyRuntime, shutdown: Arc<AtomicBool>)
         searches.spawn(async move { run_kad_buddy_search(&search_runtime, search_binding).await });
     }
     let mut state = runtime.kad_buddy.lock().await;
-    state.invalidate_incoming_binding(None);
     runtime.buddy_registry.clear_inbound();
     state.clear_outgoing_buddy();
     if let Some(cancel) = runtime.buddy_link_cancel.lock().unwrap().take() {
@@ -6622,7 +6592,6 @@ async fn handle_kad_local_store_packet(
     let ed2k_listener = &runtime.ed2k_listener;
     let server_state = &runtime.server_state;
     let kad_firewall = &runtime.kad_firewall;
-    let kad_buddy = &runtime.kad_buddy;
     let buddy_registry = &runtime.buddy_registry;
     let network = &runtime.network;
     let reply = received.reply_target();
@@ -7147,7 +7116,7 @@ async fn handle_kad_local_store_packet(
             };
             send_file_publish_response(dht, reply, req.target, outcome).await;
         }
-        KadPacket::FindBuddyReq(req) => {
+        KadPacket::FindBuddyReq(req) if network.kad_buddy_enabled => {
             handle_kad_find_buddy_req(
                 runtime,
                 reply,
@@ -7159,19 +7128,16 @@ async fn handle_kad_local_store_packet(
             )
             .await?;
         }
-        KadPacket::FindBuddyRes(res) => {
+        KadPacket::FindBuddyRes(res) if network.kad_buddy_enabled => {
             handle_kad_find_buddy_res(runtime, from, res, links).await;
         }
-        KadPacket::CallbackReq(req) => {
+        KadPacket::CallbackReq(req) if network.kad_buddy_enabled => {
+            if let IpAddr::V4(ip) = from.ip()
+                && runtime.transfer_runtime.is_client_banned(Some(ip), None)
             {
-                let mut state = kad_buddy.lock().await;
-                if state
-                    .invalidate_incoming_binding(outgoing_buddy_binding(dht, &runtime.reachability))
-                {
-                    buddy_registry.clear_inbound();
-                }
+                return Ok(());
             }
-            handle_kad_callback_req(kad_buddy, buddy_registry, from, &req).await;
+            handle_kad_callback_req(buddy_registry, from, &req);
         }
         KadPacket::Res(res) => {
             // Oracle Process_KADEMLIA2_RES top check: a KADEMLIA2_RES whose target
@@ -7267,6 +7233,44 @@ fn find_buddy_res_connect_options(
     requester_has_udp_key.then(|| emule_connect_options(obfuscation_enabled))
 }
 
+/// A Kad TCP verdict takes precedence over the current eD2K server. Serving
+/// needs positive proof for both transports. The more permissive heuristic
+/// used to decide whether to seek our own Buddy remains separate.
+fn buddy_eligibility(
+    dht: &DhtNode,
+    reachability: &ExternalReachability,
+    server: &RwLock<Ed2kServerState>,
+    firewall: &Mutex<KadFirewallState>,
+    binding: OutgoingBuddyBinding,
+) -> BuddyEligibility {
+    if !dht.is_running() || outgoing_buddy_binding(dht, reachability) != Some(binding) {
+        return BuddyEligibility::Revoked;
+    }
+    let tcp = {
+        let Ok(state) = firewall.try_lock() else {
+            return BuddyEligibility::Busy;
+        };
+        if state.current_udp_verdict(binding, OffsetDateTime::now_utc()) != Some(true) {
+            return BuddyEligibility::Revoked;
+        }
+        state.tcp_firewalled()
+    };
+    let tcp = match tcp {
+        Some(value) => Some(value),
+        None => {
+            let Ok(state) = server.try_read() else {
+                return BuddyEligibility::Busy;
+            };
+            state.tcp_firewalled().filter(|_| state.connected)
+        }
+    };
+    if tcp == Some(false) {
+        BuddyEligibility::Current
+    } else {
+        BuddyEligibility::Revoked
+    }
+}
+
 async fn handle_kad_find_buddy_req(
     runtime: &KadLocalStoreRuntime,
     reply: KadReplyTarget,
@@ -7278,7 +7282,6 @@ async fn handle_kad_find_buddy_req(
         ed2k_listener,
         server_state,
         kad_firewall,
-        kad_buddy,
         buddy_registry,
         reachability,
         network,
@@ -7349,42 +7352,33 @@ async fn handle_kad_find_buddy_req(
         return Ok(());
     }
 
-    {
-        let mut state = kad_buddy.lock().await;
-        let current = outgoing_buddy_binding(dht, reachability);
-        if state.invalidate_incoming_binding(current) {
-            buddy_registry.clear_inbound();
-        }
-        if current != binding {
-            return Ok(());
-        }
-        match state.can_accept_incoming_buddy(self_firewalled) {
-            Ok(()) => {}
-            Err(FindBuddyReqRefusal::SelfFirewalled) => {
-                diag_kad_event::buddy_request(
-                    diag_kad_event::KadBuddyRequestDecision::SelfFirewalled,
-                    from,
-                    diagnostic_state,
-                );
-                tracing::debug!("ignoring Kad FINDBUDDY_REQ from {from}: we are firewalled");
-                return Ok(());
-            }
-            Err(FindBuddyReqRefusal::AlreadyHaveBuddy) => {
-                diag_kad_event::buddy_request(
-                    diag_kad_event::KadBuddyRequestDecision::AlreadyHaveBuddy,
-                    from,
-                    diagnostic_state,
-                );
-                tracing::debug!("ignoring Kad FINDBUDDY_REQ from {from}: already serving a buddy");
-                return Ok(());
-            }
-        }
-    }
-
-    let Some(binding) = binding else {
+    let Some(binding) = binding.filter(|_| !self_firewalled) else {
+        diag_kad_event::buddy_request(
+            diag_kad_event::KadBuddyRequestDecision::SelfFirewalled,
+            from,
+            diagnostic_state,
+        );
         return Ok(());
     };
-    let Some(reservation) = buddy_registry.reserve_inbound(
+    if req.client_hash.0 == network.user_hash || req.tcp_port == 0 {
+        return Ok(());
+    }
+    let guard = {
+        let dht = dht.clone();
+        let reachability = reachability.clone();
+        let server = Arc::clone(server_state);
+        let firewall = Arc::clone(kad_firewall);
+        let filter = network.ip_filter.clone();
+        let bans = transfer_runtime.ban_store();
+        let hash = req.client_hash.0;
+        move || {
+            if filter.is_filtered(buddy_ip) || bans.is_banned(Some(buddy_ip), Some(&hash)) {
+                return BuddyEligibility::Revoked;
+            }
+            buddy_eligibility(&dht, &reachability, &server, &firewall, binding)
+        }
+    };
+    let reservation = match buddy_registry.reserve_checked(
         ExpectedInboundBuddy {
             ip: buddy_ip,
             user_hash: req.client_hash.0,
@@ -7392,13 +7386,19 @@ async fn handle_kad_find_buddy_req(
         },
         req.tcp_port,
         transfer_runtime,
-    ) else {
-        diag_kad_event::buddy_request(
-            diag_kad_event::KadBuddyRequestDecision::ActivePeer,
-            from,
-            diagnostic_state,
-        );
-        return Ok(());
+        guard,
+    ) {
+        Ok(reservation) => reservation,
+        Err(reason) => {
+            use diag_kad_event::KadBuddyRequestDecision as Decision;
+            let decision = match reason {
+                BuddyRefusal::Capacity => Decision::Capacity,
+                BuddyRefusal::Conflict => Decision::ActivePeer,
+                BuddyRefusal::Ineligible => Decision::SelfFirewalled,
+            };
+            diag_kad_event::buddy_request(decision, from, diagnostic_state);
+            return Ok(());
+        }
     };
 
     let response = FindBuddyRes {
@@ -7418,7 +7418,9 @@ async fn handle_kad_find_buddy_req(
     // Sending and cancellation require no state lock. The reservation rolls
     // back its own generation on every failure, including a fast attachment.
     if let Err(error) = dht
-        .send_reply(reply, &KadPacket::FindBuddyRes(response))
+        .send_reply_when(reply, &KadPacket::FindBuddyRes(response), &|| {
+            reservation.is_current()
+        })
         .await
     {
         diag_kad_event::buddy_request(
@@ -7429,26 +7431,8 @@ async fn handle_kad_find_buddy_req(
         return Err(error).with_context(|| format!("failed to send Kad FINDBUDDY_RES to {from}"));
     }
 
-    {
-        let mut state = kad_buddy.lock().await;
-        if outgoing_buddy_binding(dht, reachability) != Some(binding) {
-            return Ok(());
-        }
-        let buddy = IncomingBuddy {
-            binding,
-            client_hash: req.client_hash,
-            buddy_id: req.buddy_id,
-            tcp_addr: SocketAddr::new(from.ip(), req.tcp_port),
-            udp_addr: from,
-            registered_at: OffsetDateTime::now_utc(),
-        };
-        if state.accept_incoming_buddy(false, buddy.clone()).is_err() {
-            return Ok(());
-        }
-        if !reservation.commit() {
-            state.release_incoming_buddy(&buddy);
-            return Ok(());
-        }
+    if !reservation.commit() {
+        return Ok(());
     }
     diag_kad_event::buddy_request(
         diag_kad_event::KadBuddyRequestDecision::Accepted,
@@ -7720,92 +7704,26 @@ fn buddy_hello_identity(
     }
 }
 
-/// Inbound `KADEMLIA_CALLBACK_REQ` (a peer wants us to relay a callback to the
-/// firewalled client we are a buddy for).
-///
-/// Mirrors `Process_KADEMLIA_CALLBACK_REQ`: relay an `OP_CALLBACK` to the
-/// buddied client over the persistent buddy TCP connection
-/// (`pBuddy->socket->SendPacket`). We encode the relay frame
-/// `[uCheck u128][uFile u128][uIP u32][uTCP u16]` — `uCheck` is the inbound
-/// check id echoed verbatim, `uIP` is the callback requester's UDP source IP,
-/// `uTCP` its advertised TCP port — and push it down the held inbound buddy
-/// socket via the buddy-socket registry.
-async fn handle_kad_callback_req(
-    kad_buddy: &Arc<Mutex<KadBuddyState>>,
-    buddy_registry: &BuddySocketRegistry,
-    from: SocketAddr,
-    req: &CallbackReq,
-) {
-    // Confirm the request is for the firewalled client we serve as a buddy (the
-    // echoed check id must match the buddy we registered). The oracle relays to
-    // its single buddy; matching the registered id is strictly safer.
-    let buddy_tcp_addr = {
-        let state = kad_buddy.lock().await;
-        match state.callback_relay_target(req.buddy_id) {
-            Some(buddy) => buddy.tcp_addr,
-            None => {
-                diag_kad_event::buddy_callback(
-                    diag_kad_event::KadBuddyCallbackDecision::NoMatchingBuddy,
-                    from,
-                    req.buddy_id,
-                    &req.file_hash.to_string(),
-                    req.tcp_port,
-                    None,
-                );
-                tracing::debug!(
-                    "dropping Kad CALLBACK_REQ from {from}: no buddied client matches buddy_id"
-                );
-                return;
-            }
-        }
+/// Route a classic Kad callback to the current owner. The registry rechecks
+/// the reservation, limiter and live destination before it queues any bytes.
+fn handle_kad_callback_req(registry: &BuddySocketRegistry, from: SocketAddr, req: &CallbackReq) {
+    use diag_kad_event::KadBuddyCallbackDecision as Decision;
+    let (decision, target) = match from.ip() {
+        IpAddr::V6(_) => (Decision::NonIpv4Requester, None),
+        IpAddr::V4(ip) => match registry.relay_callback(req, ip) {
+            Some(target) => (Decision::Relayed, Some(target)),
+            None if registry.knows_inbound(req.buddy_id) => (Decision::HeldSocketUnavailable, None),
+            None => (Decision::NoMatchingBuddy, None),
+        },
     };
-
-    // The callback requester's IP is the UDP source of this request; we are
-    // IPv4-only.
-    let IpAddr::V4(requester_ip) = from.ip() else {
-        diag_kad_event::buddy_callback(
-            diag_kad_event::KadBuddyCallbackDecision::NonIpv4Requester,
-            from,
-            req.buddy_id,
-            &req.file_hash.to_string(),
-            req.tcp_port,
-            Some(buddy_tcp_addr),
-        );
-        tracing::debug!("dropping Kad CALLBACK_REQ from {from}: non-IPv4 requester");
-        return;
-    };
-
-    let frame =
-        encode_kad_callback_relay_frame(req.buddy_id.0, &req.file_hash, requester_ip, req.tcp_port);
-    if buddy_registry.relay_to_inbound(req.buddy_id, frame) {
-        diag_kad_event::buddy_callback(
-            diag_kad_event::KadBuddyCallbackDecision::Relayed,
-            from,
-            req.buddy_id,
-            &req.file_hash.to_string(),
-            req.tcp_port,
-            Some(buddy_tcp_addr),
-        );
-        tracing::debug!(
-            "relayed Kad OP_CALLBACK to buddied client {buddy_tcp_addr} for requester \
-             {requester_ip}:{} (file_hash={})",
-            req.tcp_port,
-            req.file_hash
-        );
-    } else {
-        diag_kad_event::buddy_callback(
-            diag_kad_event::KadBuddyCallbackDecision::HeldSocketUnavailable,
-            from,
-            req.buddy_id,
-            &req.file_hash.to_string(),
-            req.tcp_port,
-            Some(buddy_tcp_addr),
-        );
-        tracing::debug!(
-            "Kad CALLBACK_REQ from {from} matched buddy {buddy_tcp_addr} but no held buddy socket \
-             is attached yet; dropping (buddy will reconnect)"
-        );
-    }
+    diag_kad_event::buddy_callback(
+        decision,
+        from,
+        req.buddy_id,
+        &req.file_hash.to_string(),
+        req.tcp_port,
+        target,
+    );
 }
 
 async fn record_kad_snoop_entry(snoop_queue: &Arc<Mutex<SnoopQueue>>, entry: SnoopEntry) {

@@ -891,6 +891,26 @@ async fn network_returns_runtime_binding_status_directly() {
     assert_eq!(assignment["status"], "configured");
     assert_eq!(assignment["bindConflict"], false);
     assert!(assignment["port"].is_null());
+    let serving = &value["data"]["diagnostics"]["buddyServing"];
+    assert_eq!(serving["eligible"], false);
+    for field in [
+        "capacity",
+        "active",
+        "pending",
+        "available",
+        "oldestSecs",
+        "admitted",
+        "refused",
+        "expired",
+        "callbacks",
+        "reasks",
+        "written",
+        "forwardedBytes",
+        "dropped",
+        "limited",
+    ] {
+        assert_eq!(serving[field], 0, "{field}");
+    }
 }
 
 #[tokio::test]

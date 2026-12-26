@@ -35,7 +35,7 @@ pub(crate) enum KadBuddyRequestDecision {
     ActivePeer,
     SelfEndpoint,
     SelfFirewalled,
-    AlreadyHaveBuddy,
+    Capacity,
     ResponseSendFailed,
 }
 
@@ -148,11 +148,11 @@ impl KadBuddyRequestDecision {
                 "self_firewalled",
                 "low",
             ),
-            Self::AlreadyHaveBuddy => (
+            Self::Capacity => (
                 "buddy_request_refused",
                 "refuse",
                 "refused",
-                "already_serving_buddy",
+                "serving_capacity",
                 "low",
             ),
             Self::ResponseSendFailed => (
@@ -966,10 +966,10 @@ mod tests {
                 "self_endpoint",
             ),
             (
-                KadBuddyRequestDecision::AlreadyHaveBuddy,
+                KadBuddyRequestDecision::Capacity,
                 "buddy_request_refused",
                 "refused",
-                "already_serving_buddy",
+                "serving_capacity",
             ),
             (
                 KadBuddyRequestDecision::ResponseSendFailed,

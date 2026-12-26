@@ -36,6 +36,20 @@ impl DhtNode {
         Ok(())
     }
 
+    /// Gate an interactive reply on an association still being current at dispatch.
+    pub async fn send_reply_when(
+        &self,
+        target: KadReplyTarget,
+        packet: &KadPacket,
+        may_dispatch: &(dyn Fn() -> bool + Send + Sync),
+    ) -> Result<(), DhtError> {
+        self.inner
+            .rpc
+            .send_reply_when(target, packet, RpcWorkClass::Interactive, may_dispatch)
+            .await?;
+        Ok(())
+    }
+
     /// Send a packet without waiting for a response.
     pub async fn send_packet(&self, addr: SocketAddr, packet: &KadPacket) -> Result<(), DhtError> {
         self.send_packet_with_class(addr, packet, RpcWorkClass::Interactive)

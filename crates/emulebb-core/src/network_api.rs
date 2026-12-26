@@ -1542,6 +1542,7 @@ impl EmulebbCore {
         }
         pending_dht.0.take();
         *runtime_guard = Some(Ed2kRuntime {
+            buddy_registry,
             local_endpoints: Some(local_endpoints),
             search_handle,
             server_state,
@@ -1744,6 +1745,7 @@ impl EmulebbCore {
             let _abort_on_drop = AbortNetworkOnDrop(handles);
             runtime.reachability.lock().retire();
             runtime.shutdown.store(true, Ordering::SeqCst);
+            runtime.buddy_registry.clear_inbound();
             self.ed2k_download_tasks.quiesce_now();
             runtime.dht.close_transport();
             if let Some((cancel, _)) = &runtime.listener_task {

@@ -141,11 +141,14 @@ pub(super) fn relay_buddy_reask_callback(
         trace!("ed2k udp reask: dropping OP_REASKCALLBACKUDP from non-IPv4 requester {from}");
         return false;
     };
+    if v4.port() == 0 {
+        return false;
+    }
     let frame = encode_reask_callback_tcp_relay(callback, *v4.ip(), v4.port());
     // WHY: the registry keys the socket by the raw Kad FINDBUDDY_REQ ID.
     // Convert the canonical eD2K prefix back to that layout for lookup.
     let buddy_id = NodeId::from_be_bytes(callback.buddy_id.0);
-    if buddy_registry.relay_to_inbound(buddy_id, frame) {
+    if buddy_registry.relay_reask(buddy_id, *v4.ip(), frame) {
         trace!(
             "ed2k udp reask: relayed OP_REASKCALLBACKTCP to served buddy for requester {from} \
              (file {})",
@@ -368,10 +371,13 @@ mod tests {
         assert_eq!(u16::from_le_bytes(body[4..6].try_into().unwrap()), 4672);
         assert_eq!(&body[6..22], &file().0);
 
-        // Mismatching buddy-id -> nothing relayed.
+        // The alternate layout must select the same owner. Registration
+        // refuses any other slot colliding through either representation.
         let mut mismatch = callback(&[]);
         mismatch.buddy_id = Ed2kHash::from_bytes(KAD_BUDDY_ID);
-        assert!(!relay_buddy_reask_callback(&registry, &mismatch, requester));
+        assert!(relay_buddy_reask_callback(&registry, &mismatch, requester));
+        let second = relay_rx.try_recv().unwrap();
+        assert_eq!(&second[6..28], &frame[6..28]);
         mismatch.buddy_id = Ed2kHash::from_bytes([0x99; 16]);
         assert!(!relay_buddy_reask_callback(&registry, &mismatch, requester));
         assert!(

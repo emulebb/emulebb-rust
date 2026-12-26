@@ -55,6 +55,7 @@ export function SettingsView(props: {
   const mappings = props.natStatus?.mappings?.length;
   const diagnostics = props.networkStatus?.diagnostics;
   const assignment = diagnostics?.forwardedPort;
+  const serving = diagnostics?.buddyServing;
   const binding = props.networkStatus?.binding;
   const ready = fields?.every((field) => draft[field.key]);
   const dirty = ready && JSON.stringify(draft) !== JSON.stringify(baseline);
@@ -159,6 +160,13 @@ export function SettingsView(props: {
           {assignment.lastConfirmedAtUnixSecs !== null && <Metric label="Last assignment check" value={localTime(assignment.lastConfirmedAtUnixSecs)} />}
           {assignment.bindConflict && <p role="status" class="field-error">Port in use or restricted. Check that the daemon can bind both TCP and UDP on the tunnel. Automatic startup will retry.</p>}
         </>}
+      </div>}
+      {serving && serving.capacity > 0 && <div class="view-grid compact-grid">
+        <Metric label="Serving Kad Buddies" value={serving.active + " / " + serving.capacity} />
+        <Metric label="Available slots" value={serving.eligible ? String(serving.available) : "Awaiting reachability"} />
+        <Metric label="Pending offers" value={String(serving.pending)} />
+        <Metric label="Buddy signals written" value={String(serving.written)} />
+        <Metric label="Buddy requests dropped" value={serving.dropped + " (" + serving.limited + " rate limited)"} />
       </div>}
       {diagnostics?.endpoints.map((endpoint) => <div class="view-grid compact-grid" key={endpoint.role + ':' + endpoint.localAddress}>
         <Metric label={endpoint.role === "ed2k_peer_tcp" ? "eD2K peer TCP listener" : "Kad UDP listener"} value={endpoint.localAddress} />

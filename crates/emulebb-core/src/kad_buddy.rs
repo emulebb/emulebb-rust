@@ -8,10 +8,9 @@
 //! to the buddy, which relays it to the firewalled node, which TCP-connects out
 //! to the requester (the standard firewalled callback).
 //!
-//! This module holds the protocol-faithful *decisions and state*; the network
-//! drivers (UDP dispatch arms, the buddy-management task, and the TCP callback
-//! completion) live in the core runtime and the eD2k client-TCP layer. Keeping
-//! the policy here makes every oracle-parity rule independently unit-testable.
+//! This module tracks the single Buddy we seek and the offers we receive.
+//! The independent clients we serve belong to the eD2K socket registry.
+//! It owns each reservation from the first reply until the connection ends.
 //!
 //! Oracle references (do not modify):
 //! - `srchybrid/kademlia/net/KademliaUDPListener.cpp`
@@ -67,19 +66,6 @@ pub(crate) fn source_publish_buddy_ips(tags: &[Tag]) -> impl Iterator<Item = Ipv
 /// oracle `MIN2S(20)` cadence on `m_tNextFindBuddy`.
 pub const FIND_BUDDY_RETRY_SECS: i64 = 1_200;
 
-/// Bounded window we keep an accepted incoming-buddy claim while no buddy TCP
-/// session is attached, before releasing the slot so a later `FINDBUDDY_REQ` can
-/// be answered again (LOWID-G2).
-///
-/// The oracle's served buddy is a normal `CUpDownClient` (`KS_INCOMING_BUDDY`),
-/// cleared on the next `CClientList::Process` once its buddy socket is gone
-/// (`ClientList.cpp:736-748`); there is no dedicated incoming-buddy timer, so we
-/// bound the unconnected/abandoned claim by the Kad-wide staleness delay
-/// `KADEMLIADISCONNECTDELAY` (`MIN2S(20)`, `Opcodes.h`). That is comfortably
-/// longer than any buddy connect attempt, so a genuine buddy always attaches
-/// first, yet short enough that an abandoned slot is reusable within one window.
-pub const INCOMING_BUDDY_ATTACH_TIMEOUT_SECS: i64 = 20 * 60;
-
 /// The local reachability decision used to own an outgoing buddy relationship.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BuddyNeedInput {
@@ -123,29 +109,6 @@ pub fn buddy_search_target(own_id: NodeId) -> NodeId {
 #[must_use]
 pub fn find_buddy_res_matches(own_id: NodeId, echoed_buddy_id: NodeId) -> bool {
     buddy_search_target(own_id) == echoed_buddy_id
-}
-
-/// A client we have agreed to be a buddy for (oracle `IncomingBuddy`).
-///
-/// We hold this so an inbound `KADEMLIA_CALLBACK_REQ` whose `buddy_id` matches
-/// can be relayed to the right firewalled client.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct IncomingBuddy {
-    /// Local address and socket epoch that admitted this relay.
-    pub(crate) binding: OutgoingBuddyBinding,
-    /// The firewalled client's contact id (its eD2k user hash, sent as the
-    /// `client_hash`/`userID` field of the `FINDBUDDY_REQ`).
-    pub client_hash: Ed2kHash,
-    /// The buddy-search id the firewalled client used (the `buddy_id` field of
-    /// its `FINDBUDDY_REQ`). Callback requests echo this so we can match.
-    pub buddy_id: NodeId,
-    /// The firewalled client's TCP endpoint (its source IP + advertised TCP
-    /// port) for the relay/callback bookkeeping.
-    pub tcp_addr: SocketAddr,
-    /// The firewalled client's Kad UDP endpoint (request source address).
-    pub udp_addr: SocketAddr,
-    /// When the buddy relationship was registered.
-    pub registered_at: OffsetDateTime,
 }
 
 /// A buddy we acquired because *we* are firewalled (oracle `RequestBuddy`).
@@ -213,13 +176,9 @@ impl OutgoingBuddyRefusals {
     }
 }
 
-/// Process-local buddy/callback subsystem state.
+/// Process-local state for acquiring our own Buddy.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct KadBuddyState {
-    /// The single client we are currently a buddy for. The oracle is a buddy for
-    /// at most one client at a time (`GetBuddyStatus() == Connected` short-circuits
-    /// `Process_KADEMLIA_FINDBUDDY_REQ`).
-    incoming: Option<IncomingBuddy>,
     /// The buddy we acquired for ourselves while firewalled. Also at most one.
     outgoing: Option<OutgoingBuddy>,
     outgoing_connecting: bool,
@@ -230,33 +189,12 @@ pub struct KadBuddyState {
     last_search: Option<(OffsetDateTime, OutgoingBuddyBinding)>,
     /// Start of continuous missing UDP proof for this binding.
     unverified_since: Option<(OutgoingBuddyBinding, Instant)>,
-    /// Liveness watermark for the [`Self::incoming`] claim: the last time we
-    /// either registered it or observed its buddy TCP session attached. Drives
-    /// the LOWID-G2 expiry of a claim whose buddy never connects, or whose held
-    /// session ended and never returned.
-    incoming_attach_watermark: Option<OffsetDateTime>,
-}
-
-/// Why an inbound `FINDBUDDY_REQ` was refused (so the caller knows to stay
-/// silent, matching the oracle's early `return`s without a response).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum FindBuddyReqRefusal {
-    /// We are firewalled ourselves, so we cannot serve as a relay.
-    SelfFirewalled,
-    /// We already have an incoming buddy (the oracle serves only one).
-    AlreadyHaveBuddy,
 }
 
 impl KadBuddyState {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
-    }
-
-    /// True when we already serve a client as its buddy.
-    #[must_use]
-    pub fn has_incoming_buddy(&self) -> bool {
-        self.incoming.is_some()
     }
 
     /// True when we already hold a buddy of our own.
@@ -291,137 +229,14 @@ impl KadBuddyState {
         self.publication_cancel.clone()
     }
 
-    /// Release any buddy relationships that are no longer warranted, mirroring
-    /// the oracle `ClientList` upkeep: when we are no longer firewalled we do not
-    /// need a buddy of our own (the oracle drops `m_pBuddy`), and we stop
-    /// serving as a buddy for others once we ourselves become firewalled (the
-    /// oracle refuses new buddy requests in that state). Returns `true` when a
-    /// relationship was dropped so the caller can log/refresh.
+    /// On recovery we stop using our own Buddy. The serving table checks
+    /// its independent eligibility on the same maintenance tick.
     pub fn release_buddies_if_unneeded(&mut self, need: BuddyNeedInput) -> bool {
-        let mut changed = false;
         if !need.needs_buddy() && (self.outgoing.is_some() || self.outgoing_connecting) {
             self.clear_outgoing_buddy();
-            changed = true;
-        }
-        // If we became firewalled we can no longer relay for an incoming buddy.
-        if need.tcp_firewalled && self.has_incoming_buddy() {
-            self.incoming = None;
-            self.incoming_attach_watermark = None;
-            changed = true;
-        }
-        changed
-    }
-
-    /// Reconcile the incoming-buddy claim against whether a buddy TCP session is
-    /// currently attached (LOWID-G2).
-    ///
-    /// While a session is attached the liveness watermark is refreshed and the
-    /// claim is kept. With no session attached, the claim is released once the
-    /// watermark is older than `timeout`, so a buddy that never TCP-connects — or
-    /// whose held session ended without re-attaching — no longer blocks later
-    /// `FINDBUDDY_REQ`s (the oracle clears the served buddy on the next `Process`
-    /// once its socket is gone, `ClientList.cpp:736-748`). Returns `true` when the
-    /// claim was released so the caller can also drop the registry expectation.
-    pub fn reconcile_incoming_buddy(
-        &mut self,
-        attached: bool,
-        now: OffsetDateTime,
-        timeout: SignedDuration,
-    ) -> bool {
-        if self.incoming.is_none() {
-            return false;
-        }
-        if attached {
-            self.incoming_attach_watermark = Some(now);
-            return false;
-        }
-        let stale = match self.incoming_attach_watermark {
-            Some(watermark) => now - watermark >= timeout,
-            None => true,
-        };
-        if stale {
-            self.incoming = None;
-            self.incoming_attach_watermark = None;
-        }
-        stale
-    }
-
-    /// Retire a served buddy as soon as the address or UDP socket epoch
-    /// changes, including while the new address is still being installed.
-    pub(crate) fn invalidate_incoming_binding(
-        &mut self,
-        binding: Option<OutgoingBuddyBinding>,
-    ) -> bool {
-        if self
-            .incoming
-            .as_ref()
-            .is_some_and(|buddy| Some(buddy.binding) != binding)
-        {
-            self.incoming = None;
-            self.incoming_attach_watermark = None;
             return true;
         }
         false
-    }
-
-    pub(crate) fn can_accept_incoming_buddy(
-        &self,
-        self_firewalled: bool,
-    ) -> Result<(), FindBuddyReqRefusal> {
-        if self_firewalled {
-            return Err(FindBuddyReqRefusal::SelfFirewalled);
-        }
-        if self.incoming.is_some() {
-            return Err(FindBuddyReqRefusal::AlreadyHaveBuddy);
-        }
-        Ok(())
-    }
-
-    /// Decide whether to accept an inbound `FINDBUDDY_REQ` and become this
-    /// client's buddy.
-    ///
-    /// Mirrors `Process_KADEMLIA_FINDBUDDY_REQ`: refuse (silently) if we are
-    /// firewalled ourselves, or if we already have a buddy. On acceptance the
-    /// caller registers the [`IncomingBuddy`] and replies `FINDBUDDY_RES`.
-    ///
-    /// # Errors
-    ///
-    /// Returns the [`FindBuddyReqRefusal`] reason when the request must be
-    /// ignored without a response.
-    pub fn accept_incoming_buddy(
-        &mut self,
-        self_firewalled: bool,
-        buddy: IncomingBuddy,
-    ) -> Result<(), FindBuddyReqRefusal> {
-        self.can_accept_incoming_buddy(self_firewalled)?;
-        // Start the LOWID-G2 liveness watermark at registration; it is refreshed
-        // once a buddy TCP session attaches (`reconcile_incoming_buddy`).
-        self.incoming_attach_watermark = Some(buddy.registered_at);
-        self.incoming = Some(buddy);
-        Ok(())
-    }
-
-    /// Roll back only our own claim when the reservation was concurrently
-    /// revoked while the reply was in flight.
-    pub fn release_incoming_buddy(&mut self, buddy: &IncomingBuddy) {
-        if self.incoming.as_ref() == Some(buddy) {
-            self.incoming = None;
-            self.incoming_attach_watermark = None;
-        }
-    }
-
-    /// Look up the incoming buddy a `CALLBACK_REQ` should be relayed to.
-    ///
-    /// The oracle relays any callback to its single current buddy
-    /// (`Process_KADEMLIA_CALLBACK_REQ` uses `GetBuddy()` directly and only
-    /// `JOHNTODO`-comments the buddy-id filter). We additionally require the
-    /// echoed `buddy_id` to match the buddy we registered, which is strictly
-    /// safer and never rejects a well-formed stock callback.
-    #[must_use]
-    pub fn callback_relay_target(&self, callback_buddy_id: NodeId) -> Option<&IncomingBuddy> {
-        self.incoming
-            .as_ref()
-            .filter(|buddy| buddy.buddy_id == callback_buddy_id)
     }
 
     /// Evaluate one sample of outbound reachability. An absent binding means the
@@ -682,170 +497,6 @@ mod tests {
         );
     }
 
-    fn incoming(buddy_id: NodeId) -> IncomingBuddy {
-        IncomingBuddy {
-            binding: (None, 3),
-            client_hash: Ed2kHash::from_bytes([0x11; 16]),
-            buddy_id,
-            tcp_addr: addr(5, 4662),
-            udp_addr: addr(5, 4672),
-            registered_at: OffsetDateTime::now_utc(),
-        }
-    }
-
-    #[test]
-    fn incoming_buddy_ownership_ends_on_address_change_or_binding_replacement() {
-        for current in [None, Some((None, 4)), Some((Some(Ipv4Addr::LOCALHOST), 3))] {
-            let mut state = KadBuddyState::new();
-            state
-                .accept_incoming_buddy(false, incoming(NodeId::from_bytes([0x62; 16])))
-                .unwrap();
-            assert!(!state.invalidate_incoming_binding(Some((None, 3))));
-            assert!(state.invalidate_incoming_binding(current));
-            assert!(!state.has_incoming_buddy());
-        }
-    }
-
-    #[test]
-    fn accept_incoming_buddy_refuses_when_self_firewalled() {
-        let mut state = KadBuddyState::new();
-        let result = state.accept_incoming_buddy(true, incoming(NodeId::from_bytes([0x22; 16])));
-        assert_eq!(result, Err(FindBuddyReqRefusal::SelfFirewalled));
-        assert!(!state.has_incoming_buddy());
-    }
-
-    #[test]
-    fn accept_incoming_buddy_refuses_second_buddy() {
-        let mut state = KadBuddyState::new();
-        state
-            .accept_incoming_buddy(false, incoming(NodeId::from_bytes([0x22; 16])))
-            .unwrap();
-        let result = state.accept_incoming_buddy(false, incoming(NodeId::from_bytes([0x33; 16])));
-        assert_eq!(result, Err(FindBuddyReqRefusal::AlreadyHaveBuddy));
-    }
-
-    #[test]
-    fn release_incoming_buddy_frees_slot_after_failed_send() {
-        // Mirrors the lib.rs FINDBUDDY_RES send-failure rollback: an accepted
-        // buddy whose response could not be sent must be released so the slot is
-        // reusable instead of permanently held.
-        let mut state = KadBuddyState::new();
-        let buddy = incoming(NodeId::from_bytes([0x22; 16]));
-        state.accept_incoming_buddy(false, buddy.clone()).unwrap();
-        assert!(state.has_incoming_buddy());
-
-        state.release_incoming_buddy(&buddy);
-        assert!(!state.has_incoming_buddy());
-
-        // A later request can now be accepted again.
-        assert!(
-            state
-                .accept_incoming_buddy(false, incoming(NodeId::from_bytes([0x33; 16])))
-                .is_ok()
-        );
-    }
-
-    #[test]
-    fn incoming_claim_expires_when_no_session_attaches() {
-        // LOWID-G2 (a): a buddy that never TCP-connects must not hold the slot
-        // forever; after the attach window the claim is released and re-answerable.
-        let timeout = SignedDuration::seconds(INCOMING_BUDDY_ATTACH_TIMEOUT_SECS);
-        let t0 = OffsetDateTime::now_utc();
-        let mut buddy = incoming(NodeId::from_bytes([0x22; 16]));
-        buddy.registered_at = t0;
-        let mut state = KadBuddyState::new();
-        state.accept_incoming_buddy(false, buddy).unwrap();
-
-        // Not yet stale: still held.
-        assert!(!state.reconcile_incoming_buddy(
-            false,
-            t0 + timeout - SignedDuration::seconds(1),
-            timeout
-        ));
-        assert!(state.has_incoming_buddy());
-
-        // At the window: released.
-        assert!(state.reconcile_incoming_buddy(false, t0 + timeout, timeout));
-        assert!(!state.has_incoming_buddy());
-
-        // A later request can be accepted again.
-        assert!(
-            state
-                .accept_incoming_buddy(false, incoming(NodeId::from_bytes([0x33; 16])))
-                .is_ok()
-        );
-    }
-
-    #[test]
-    fn incoming_claim_kept_while_attached_then_released_after_session_end() {
-        // LOWID-G2 (b): while a buddy TCP session is attached the claim is kept
-        // indefinitely; once the held session ends and never returns, the claim is
-        // released within one window (measured from the last attached observation).
-        let timeout = SignedDuration::seconds(INCOMING_BUDDY_ATTACH_TIMEOUT_SECS);
-        let t0 = OffsetDateTime::now_utc();
-        let mut buddy = incoming(NodeId::from_bytes([0x22; 16]));
-        buddy.registered_at = t0;
-        let mut state = KadBuddyState::new();
-        state.accept_incoming_buddy(false, buddy).unwrap();
-
-        // Attached far past the original registration: refreshed, never expired.
-        let attached_at = t0 + timeout + SignedDuration::hours(1);
-        assert!(!state.reconcile_incoming_buddy(true, attached_at, timeout));
-        assert!(state.has_incoming_buddy());
-
-        // Session still alive shortly after: not expired even though registration
-        // is now ancient (watermark tracks the last attached observation).
-        assert!(!state.reconcile_incoming_buddy(
-            false,
-            attached_at + SignedDuration::seconds(30),
-            timeout
-        ));
-        assert!(state.has_incoming_buddy());
-
-        // Session gone for a full window without re-attaching: released.
-        assert!(state.reconcile_incoming_buddy(false, attached_at + timeout, timeout));
-        assert!(!state.has_incoming_buddy());
-    }
-
-    #[test]
-    fn reconcile_incoming_buddy_is_noop_without_a_claim() {
-        let mut state = KadBuddyState::new();
-        assert!(!state.reconcile_incoming_buddy(
-            false,
-            OffsetDateTime::now_utc(),
-            SignedDuration::seconds(INCOMING_BUDDY_ATTACH_TIMEOUT_SECS)
-        ));
-    }
-
-    #[test]
-    fn release_incoming_buddy_keeps_a_different_buddy() {
-        // A rollback must not clobber a buddy slot that was meanwhile re-claimed
-        // by a different relationship.
-        let mut state = KadBuddyState::new();
-        let stale = incoming(NodeId::from_bytes([0x22; 16]));
-        let current = incoming(NodeId::from_bytes([0x33; 16]));
-        state.accept_incoming_buddy(false, current.clone()).unwrap();
-        state.release_incoming_buddy(&stale);
-        assert!(state.has_incoming_buddy());
-        assert!(state.callback_relay_target(current.buddy_id).is_some());
-    }
-
-    #[test]
-    fn callback_relay_matches_registered_buddy_id_only() {
-        let buddy_id = NodeId::from_bytes([0x44; 16]);
-        let mut state = KadBuddyState::new();
-        assert!(state.callback_relay_target(buddy_id).is_none());
-        state
-            .accept_incoming_buddy(false, incoming(buddy_id))
-            .unwrap();
-        assert!(state.callback_relay_target(buddy_id).is_some());
-        assert!(
-            state
-                .callback_relay_target(NodeId::from_bytes([0x99; 16]))
-                .is_none()
-        );
-    }
-
     fn outgoing() -> OutgoingBuddy {
         OutgoingBuddy {
             client_hash: Ed2kHash::from_bytes([0x55; 16]),
@@ -1044,29 +695,6 @@ mod tests {
         assert!(!state.has_outgoing_buddy());
         assert!(state.should_search(need, now));
         assert!(!state.should_search(not_needed, now));
-    }
-
-    #[test]
-    fn release_drops_incoming_buddy_when_we_become_firewalled() {
-        let mut state = KadBuddyState::new();
-        state
-            .accept_incoming_buddy(false, incoming(NodeId::from_bytes([0x22; 16])))
-            .unwrap();
-        let reachable = BuddyNeedInput {
-            tcp_firewalled: false,
-            udp_requires_relay: false,
-            kad_connected: true,
-        };
-        assert!(!state.release_buddies_if_unneeded(reachable));
-        assert!(state.has_incoming_buddy());
-
-        let firewalled = BuddyNeedInput {
-            tcp_firewalled: true,
-            udp_requires_relay: true,
-            kad_connected: true,
-        };
-        assert!(state.release_buddies_if_unneeded(firewalled));
-        assert!(!state.has_incoming_buddy());
     }
 
     #[test]

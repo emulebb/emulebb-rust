@@ -4,6 +4,98 @@ use crate::ed2k_transfer::Ed2kTransferState;
 const LARGE_BROWSE_FILES: usize = 100_000;
 const BROWSE_FIXTURE_FILE_SIZE: u64 = 32;
 
+// The two fixtures need distinct IPv4 source addresses. Linux and
+// Windows route all of 127/8 over loopback without adding an alias.
+#[cfg(any(target_os = "linux", windows))]
+#[tokio::test]
+async fn two_inbound_buddy_sessions_route_independently_through_one_listener() {
+    use crate::buddy_socket::ExpectedInboundBuddy;
+    use emulebb_kad_proto::CallbackReq;
+
+    let mut runtime = ListenerTestRuntime::new(
+        "two-held-buddies",
+        listener_hello_identity(),
+        [0x3c; 16],
+        0x1122_3344,
+    )
+    .await;
+    let address = runtime.peer_addr;
+    let task = runtime.spawn_listener_connections(3);
+    let registry = &runtime.buddy_registry;
+    let make = |suffix: u8| ExpectedInboundBuddy {
+        ip: Ipv4Addr::new(127, 0, 0, suffix),
+        user_hash: [0x30 + suffix; 16],
+        buddy_id: NodeId::from_bytes([0x50 + suffix; 16]),
+    };
+    let (first, second) = (make(1), make(2));
+    let transfers = &*runtime.transfer_runtime;
+    let status = || registry.serving_status(transfers, true);
+    let connect = |id: ExpectedInboundBuddy| async move {
+        let mut peer = peer_hello_identity();
+        peer.client_id = 7;
+        peer.user_hash = id.user_hash;
+        assert!(
+            registry
+                .reserve_inbound(id, peer.tcp_port, transfers)
+                .unwrap()
+                .commit()
+        );
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.bind(SocketAddr::from((id.ip, 0))).unwrap();
+        let mut stream = socket.connect(address).await.unwrap();
+        stream
+            .write_all(&encode_hello_request(&peer))
+            .await
+            .unwrap();
+        read_until_opcode(&mut stream, OP_EDONKEYPROT, OP_HELLOANSWER).await;
+        stream
+    };
+    let send = |id: ExpectedInboundBuddy, suffix: u8| {
+        registry.relay_callback(
+            &CallbackReq {
+                buddy_id: id.buddy_id,
+                file_hash: Ed2kHash::from_bytes([suffix; 16]),
+                tcp_port: 4662,
+            },
+            Ipv4Addr::new(192, 0, 2, suffix),
+        )
+    };
+    async fn received(stream: &mut TcpStream, id: ExpectedInboundBuddy, suffix: u8) {
+        let packet = tokio::time::timeout(
+            Duration::from_secs(5),
+            read_until_opcode(stream, OP_EMULEPROT, OP_CALLBACK),
+        )
+        .await
+        .unwrap();
+        assert_eq!(&packet[..6], &[0xc5, 39, 0, 0, 0, 0x99]);
+        assert_eq!(&packet[6..22], &id.buddy_id.0);
+        assert_eq!(&packet[22..38], &[suffix; 16]);
+        assert_eq!(&packet[38..], &[suffix, 2, 0, 192, 0x36, 0x12]);
+    }
+    let (mut a, mut b) = tokio::join!(connect(first), connect(second));
+    assert_eq!(status().active, 2);
+    assert!(send(second, 9).is_some());
+    assert!(send(first, 7).is_some());
+    tokio::join!(received(&mut a, first, 7), received(&mut b, second, 9));
+    a.shutdown().await.unwrap();
+    a.read_to_end(&mut Vec::new()).await.unwrap();
+    assert_eq!(status().active, 1);
+    assert!(send(first, 8).is_none());
+    assert!(send(second, 10).is_some());
+    received(&mut b, second, 10).await;
+    let mut next = connect(first).await;
+    assert!(send(first, 8).is_some());
+    received(&mut next, first, 8).await;
+    assert_eq!(
+        (status().active, status().written, status().forwarded_bytes),
+        (2, 4, 176)
+    );
+    b.shutdown().await.unwrap();
+    next.shutdown().await.unwrap();
+    task.await.unwrap();
+    assert_eq!(status().active, 0);
+}
+
 #[tokio::test]
 async fn held_inbound_buddy_expires_unless_received_activity_is_valid() {
     use crate::buddy_socket::ExpectedInboundBuddy;
@@ -15,7 +107,8 @@ async fn held_inbound_buddy_expires_unless_received_activity_is_valid() {
         0x1122_3344,
     )
     .await;
-    let peer = peer_hello_identity();
+    let mut peer = peer_hello_identity();
+    peer.client_id = 7;
     let ip = test_bind_ip();
     assert!(
         runtime
@@ -82,8 +175,35 @@ async fn held_inbound_buddy_expires_unless_received_activity_is_valid() {
         .unwrap();
     assert!(!runtime.buddy_registry.has_inbound());
 
-    let mut successor = connect_peer_and_exchange_hello(runtime.peer_addr, peer).await;
+    // After a disconnect only a new accepted offer can claim a new socket.
+    assert!(
+        runtime
+            .buddy_registry
+            .reserve_inbound(
+                ExpectedInboundBuddy {
+                    ip,
+                    user_hash: peer.user_hash,
+                    buddy_id: NodeId::from_bytes([0x25; 16])
+                },
+                peer.tcp_port,
+                &runtime.transfer_runtime
+            )
+            .unwrap()
+            .commit()
+    );
+    let mut successor = connect_peer_and_exchange_hello(runtime.peer_addr, peer.clone()).await;
     assert!(runtime.buddy_registry.has_inbound());
+    // A retained upload or browse stream must lose Buddy privileges when
+    // its peer reports HighID. A later HELLO cannot reclaim the role.
+    for id in [0x1020_3040, 7] {
+        peer.client_id = id;
+        successor
+            .write_all(&encode_hello_request(&peer))
+            .await
+            .unwrap();
+        let _ = read_until_opcode(&mut successor, OP_EDONKEYPROT, OP_HELLOANSWER).await;
+        assert!(!runtime.buddy_registry.has_inbound());
+    }
     successor.shutdown().await.unwrap();
     successor.read_to_end(&mut Vec::new()).await.unwrap();
     task.await.unwrap();

@@ -55,6 +55,8 @@ describe("NAT status", () => {
         backend: "upnp", leaseKind: "finite", leaseExpiresInSecs: 60
       }] }, null, { diagnostics: {
         readiness: "ready", egress: { ed2kServer: null, stun: null }, ed2kServerVerdict: "high_id",
+        buddyServing: { eligible: true, capacity: 8, active: 2, pending: 1, available: 5, oldestSecs: 70,
+          admitted: 3, refused: 1, expired: 0, callbacks: 3, reasks: 1, dropped: 2, limited: 1, written: 3, forwardedBytes: 120 },
         forwardedPort: { source: "configured", status: "configured", port: null, bindConflict: false,
           lastConfirmedAtUnixSecs: null, lastChangedAtUnixSecs: null },
         endpoints: [{ role: "ed2k_peer_tcp", localAddress: "192.168.0.8:4662", advertisedPort: 14662,
@@ -62,6 +64,10 @@ describe("NAT status", () => {
           inbound: { status: "unknown" } }],
       } });
     expect(screen.getByText("Granted mappings").parentElement).toHaveTextContent("1");
+    expect(screen.getByText("Serving Kad Buddies").parentElement).toHaveTextContent("2 / 8");
+    expect(screen.getByText("Available slots").parentElement).toHaveTextContent("5");
+    expect(screen.getByText("Buddy signals written").parentElement).toHaveTextContent("3");
+    expect(screen.getByText("Buddy requests dropped").parentElement).toHaveTextContent("2 (1 rate limited)");
     expect(screen.getByText("TCP mapping").parentElement).toHaveTextContent("192.168.0.8:4662 → 203.0.113.8:14662");
     expect(screen.getByText("Lease at last check").parentElement).toHaveTextContent("60 s remaining");
     expect(screen.getByText("Inbound reachability").parentElement).toHaveTextContent("Unknown");
@@ -72,6 +78,8 @@ describe("NAT status", () => {
   it("distinguishes a blocked external assignment from a bound or verified endpoint", () => {
     mount(settingsFixture(), { enabled: false }, null, { diagnostics: {
       readiness: "starting", egress: { ed2kServer: null, stun: null }, ed2kServerVerdict: "unknown",
+      buddyServing: { eligible: false, capacity: 0, active: 0, pending: 0, available: 0, oldestSecs: 0,
+        admitted: 0, refused: 0, expired: 0, callbacks: 0, reasks: 0, dropped: 0, limited: 0, written: 0, forwardedBytes: 0 },
       forwardedPort: { source: "gluetun", status: "assigned", port: 45678, bindConflict: true,
         lastChangedAtUnixSecs: 1_800_000_000, lastConfirmedAtUnixSecs: 1_800_000_001 },
       endpoints: []

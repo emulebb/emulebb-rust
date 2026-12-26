@@ -449,22 +449,6 @@ async fn kad_callback_req_relays_op_callback_down_held_buddy_socket() {
     let requester_tcp = 4662u16;
     let firewalled_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 30)), 4662);
 
-    let mut state = KadBuddyState::new();
-    state
-        .accept_incoming_buddy(
-            false,
-            IncomingBuddy {
-                binding: (None, 1),
-                client_hash: Ed2kHash::from_bytes([0x11; 16]),
-                buddy_id,
-                tcp_addr: firewalled_addr,
-                udp_addr: firewalled_addr,
-                registered_at: time::OffsetDateTime::now_utc(),
-            },
-        )
-        .unwrap();
-    let kad_buddy = Arc::new(Mutex::new(state));
-
     // Simulate the held inbound buddy session: attach a relay writer.
     let registry = BuddySocketRegistry::new();
     let transfers =
@@ -476,7 +460,7 @@ async fn kad_callback_req_relays_op_callback_down_held_buddy_socket() {
     };
     assert!(
         registry
-            .reserve_inbound(expected, 4662, &transfers)
+            .reserve_checked(expected, 4662, &transfers, || BuddyEligibility::Current)
             .unwrap()
             .commit()
     );
@@ -497,15 +481,19 @@ async fn kad_callback_req_relays_op_callback_down_held_buddy_socket() {
     };
     let from = SocketAddr::new(IpAddr::V4(requester_ip), 5000);
 
-    handle_kad_callback_req(&kad_buddy, &registry, from, &req).await;
+    handle_kad_callback_req(&registry, from, &req);
 
     // The exact OP_CALLBACK relay frame must be pushed down the held socket.
     let relayed = attachment
         .next_relay()
         .await
         .expect("relay frame delivered to held buddy socket");
-    let expected =
-        encode_kad_callback_relay_frame(buddy_id.0, &file_hash, requester_ip, requester_tcp);
+    let expected = emulebb_ed2k::ed2k_tcp::encode_kad_callback_relay_frame(
+        buddy_id.0,
+        &file_hash,
+        requester_ip,
+        requester_tcp,
+    );
     assert_eq!(relayed, expected);
 }
 
@@ -514,24 +502,20 @@ async fn kad_callback_req_without_held_socket_does_not_relay() {
     use emulebb_ed2k::buddy_socket::BuddySocketRegistry;
 
     let buddy_id = NodeId::from_bytes([0x88; 16]);
-    let firewalled_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 31)), 4662);
-    let mut state = KadBuddyState::new();
-    state
-        .accept_incoming_buddy(
-            false,
-            IncomingBuddy {
-                binding: (None, 1),
-                client_hash: Ed2kHash::from_bytes([0x22; 16]),
-                buddy_id,
-                tcp_addr: firewalled_addr,
-                udp_addr: firewalled_addr,
-                registered_at: time::OffsetDateTime::now_utc(),
-            },
-        )
-        .unwrap();
-    let kad_buddy = Arc::new(Mutex::new(state));
-    // No inbound socket attached -> the matched callback cannot be relayed.
     let registry = BuddySocketRegistry::new();
+    let transfers =
+        Ed2kTransferRuntime::load_or_create(&unique_runtime_dir("buddy-no-link")).unwrap();
+    let offer = ExpectedInboundBuddy {
+        ip: Ipv4Addr::new(192, 0, 2, 31),
+        user_hash: [0x22; 16],
+        buddy_id,
+    };
+    assert!(
+        registry
+            .reserve_checked(offer, 4662, &transfers, || BuddyEligibility::Current)
+            .unwrap()
+            .commit()
+    );
     let req = CallbackReq {
         buddy_id,
         file_hash: Ed2kHash::from_bytes([0xC5; 16]),
@@ -539,7 +523,9 @@ async fn kad_callback_req_without_held_socket_does_not_relay() {
     };
     let from = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 10)), 5000);
     // Must not panic and must not relay (no attached socket).
-    handle_kad_callback_req(&kad_buddy, &registry, from, &req).await;
+    handle_kad_callback_req(&registry, from, &req);
+    assert!(registry.knows_inbound(buddy_id));
+    assert_eq!(registry.serving_status(&transfers, true).callbacks, 0);
     assert!(!registry.has_inbound());
 }
 
@@ -568,6 +554,7 @@ async fn ed2k_shared_catalog_publish_waits_for_connected_server() {
     let dht_task = dht.start();
 
     *core.ed2k_runtime.lock().await = Some(Ed2kRuntime {
+        buddy_registry: crate::BuddySocketRegistry::new(),
         local_endpoints: None,
         search_handle,
         server_state: Arc::new(RwLock::new(Ed2kServerState::default())),

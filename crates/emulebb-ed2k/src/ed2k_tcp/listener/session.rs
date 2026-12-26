@@ -433,7 +433,6 @@ pub(in crate::ed2k_tcp) async fn handle_connection(
         let deadline = now + read_timeout;
         let input = if let Some(hold) = buddy_hold.as_mut() {
             tokio::select! {
-                biased;
                 event = port_test_events.recv() => {
                     handle_udp_port_test_event(
                         event,
@@ -463,6 +462,7 @@ pub(in crate::ed2k_tcp) async fn handle_connection(
                             written.with_context(|| {
                                 format!("failed to relay OP_CALLBACK to buddy {peer_addr}")
                             })?;
+                            hold.attachment.record_write(frame.len());
                             continue;
                         }
                         // Registry dropped the sender (buddy relation cleared).
@@ -588,6 +588,11 @@ pub(in crate::ed2k_tcp) async fn handle_connection(
                     );
                 }
                 peer_identity = EstablishedPeerIdentity::from_hello(&hello_profile);
+                if buddy_hold.as_ref().is_some_and(|hold|
+                    !peer_identity.is_low_id() ||
+                    !hold.attachment.still_matches(hello_profile.identity.user_hash)) {
+                    buddy_hold = None;
+                }
                 let peer = transport.browse.negotiate_hello(&hello_profile);
                 peer.bind(transfer_runtime, hello_profile.identity.user_hash, peer_addr, &mut transport.browse.session);
                 browse_peer = Some(peer);
@@ -601,34 +606,34 @@ pub(in crate::ed2k_tcp) async fn handle_connection(
                 // a buddy for, hold the session open and register a relay writer so
                 // handle_kad_callback_req can push OP_CALLBACK down it (oracle
                 // KS_INCOMING_BUDDY connecting -> KS_CONNECTED_BUDDY).
-                if fresh_hello && buddy_hold.is_none()
+                if fresh_hello && peer_identity.is_low_id() && buddy_hold.is_none()
                     && let Ed2kPeerConnectionOrigin::InboundAccepted(accepted_at) = connection_origin
                     && let Some(peer) = inbound_endpoint.as_ref()
                     && let Some(attachment) = buddy_registry.attach_expected(
                         peer, hello_profile.identity.user_hash, accepted_at)
                 {
                     let buddy_id = attachment.buddy_id;
-                        crate::diag_event::kad_buddy_socket_attached(
-                            peer_addr,
-                            hello_profile.identity.user_hash,
-                            buddy_id,
-                            hello_profile.identity.tcp_port,
-                        );
-                        info!(
-                            "holding inbound Kad buddy session for {peer_addr} \
-                                     (buddy_id={buddy_id})"
-                        );
-                        buddy_hold = Some(InboundBuddyHold {
-                            attachment,
-                            liveness: super::super::buddy_liveness::BuddyLiveness::new(
-                                tokio::time::Instant::now(),
-                            ),
-                            // LOWID-G9b: the oracle arms the ping/pong marker when
-                            // the buddy client object is created (ctor), so the
-                            // first pong is gated ~13 min out, not answered
-                            // immediately. Seed the watermark at hold creation.
-                            last_buddy_pingpong_at: Some(std::time::Instant::now()),
-                        });
+                    crate::diag_event::kad_buddy_socket_attached(
+                        peer_addr,
+                        hello_profile.identity.user_hash,
+                        buddy_id,
+                        hello_profile.identity.tcp_port,
+                    );
+                    info!(
+                        "holding inbound Kad buddy session for {peer_addr} \
+                                 (buddy_id={buddy_id})"
+                    );
+                    buddy_hold = Some(InboundBuddyHold {
+                        attachment,
+                        liveness: super::super::buddy_liveness::BuddyLiveness::new(
+                            tokio::time::Instant::now(),
+                        ),
+                        // LOWID-G9b: the oracle arms the ping/pong marker when
+                        // the buddy client object is created (ctor), so the
+                        // first pong is gated ~13 min out, not answered
+                        // immediately. Seed the watermark at hold creation.
+                        last_buddy_pingpong_at: Some(std::time::Instant::now()),
+                    });
                 }
                 response_identity = current_hello_identity().await;
                 for reply in build_hello_responses_with_share_policy(
@@ -922,6 +927,11 @@ pub(in crate::ed2k_tcp) async fn handle_connection(
                     );
                 }
                 peer_identity = EstablishedPeerIdentity::from_hello(&hello_profile);
+                if buddy_hold.as_ref().is_some_and(|hold|
+                    !peer_identity.is_low_id() ||
+                    !hold.attachment.still_matches(hello_profile.identity.user_hash)) {
+                    buddy_hold = None;
+                }
                 let peer = transport.browse.negotiate_hello(&hello_profile);
                 peer.bind(transfer_runtime, hello_profile.identity.user_hash, peer_addr, &mut transport.browse.session);
                 browse_peer = Some(peer);
@@ -1158,6 +1168,9 @@ pub(in crate::ed2k_tcp) async fn handle_connection(
                     ),
                 );
                 if applied.accepted {
+                    if !peer_identity.is_low_id() {
+                        buddy_hold = None;
+                    }
                     peer_identity.apply_to_upload_identity(&mut peer_upload_identity);
                     let _ = upload_queue
                         .refresh_peer_state(transfer_runtime, &peer_upload_identity)

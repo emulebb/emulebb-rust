@@ -152,6 +152,7 @@ pub struct ForwardedPortDiagnostics {
 pub struct NetworkDiagnostics {
     pub readiness: NetworkReadiness,
     pub forwarded_port: ForwardedPortDiagnostics,
+    pub buddy_serving: emulebb_ed2k::buddy_socket::BuddyServingStatus,
     pub egress: NetworkEgressDiagnostics,
     pub ed2k_server_verdict: Ed2kServerVerdict,
     pub endpoints: Vec<EndpointDiagnostics>,
@@ -194,7 +195,7 @@ impl EmulebbCore {
             };
         }
 
-        let (local, dht, firewall, nat, server, server_control, shutdown) = {
+        let (local, dht, firewall, nat, server, server_control, shutdown, buddies) = {
             let runtime = self.ed2k_runtime.lock().await;
             let Some(runtime) = runtime.as_ref() else {
                 return NetworkDiagnostics {
@@ -211,6 +212,7 @@ impl EmulebbCore {
                 Arc::clone(&runtime.server_state),
                 runtime.server_control.clone(),
                 Arc::clone(&runtime.shutdown),
+                runtime.buddy_registry.clone(),
             )
         };
 
@@ -235,6 +237,21 @@ impl EmulebbCore {
                 None => Ed2kServerVerdict::Unknown,
             };
             (connected, verdict, self.ed2k_reachability.snapshot())
+        };
+        // Use the same current, independent reachability gates as admission.
+        // Snapshot only the serving role, never our own acquired Buddy.
+        let eligible =
+            crate::outgoing_buddy_binding(&dht, &self.ed2k_reachability).is_some_and(|binding| {
+                crate::buddy_eligibility(&dht, &self.ed2k_reachability, &server, &firewall, binding)
+                    == crate::BuddyEligibility::Current
+            });
+        let buddy_serving = if self
+            .admitted_ed2k_network()
+            .is_some_and(|n| n.kad_buddy_enabled)
+        {
+            buddies.serving_status(&self.ed2k_transfers, eligible)
+        } else {
+            Default::default()
         };
         // The assignment and the running listeners must come from one
         // owner. A concurrent replacement retires the previous owner
@@ -280,6 +297,7 @@ impl EmulebbCore {
         }
         NetworkDiagnostics {
             forwarded_port,
+            buddy_serving,
             readiness: NetworkReadiness::Ready,
             egress,
             ed2k_server_verdict: server_verdict,

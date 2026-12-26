@@ -550,6 +550,7 @@ async fn direct_callback_preparation_dispatches_udp_routes_without_hydration_or_
     dht.set_running(true);
     let (search_handle, _search_inbox) = new_ed2k_server_search_channel(1);
     *core.ed2k_runtime.lock().await = Some(Ed2kRuntime {
+        buddy_registry: crate::BuddySocketRegistry::new(),
         local_endpoints: None,
         search_handle,
         server_state: Arc::new(RwLock::new(Ed2kServerState::default())),

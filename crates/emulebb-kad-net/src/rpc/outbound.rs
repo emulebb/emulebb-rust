@@ -318,13 +318,26 @@ impl RpcManager {
         packet: &KadPacket,
         work_class: RpcWorkClass,
     ) -> Result<(), NetError> {
+        self.send_reply_when(target, packet, work_class, &|| true)
+            .await
+    }
+
+    /// Retain the request's receiver key and recheck the caller's reservation
+    /// after any wait for the outbound work or bandwidth budget.
+    pub async fn send_reply_when(
+        &self,
+        target: KadReplyTarget,
+        packet: &KadPacket,
+        work_class: RpcWorkClass,
+        may_dispatch: &(dyn Fn() -> bool + Send + Sync),
+    ) -> Result<(), NetError> {
         self.send_with_class_for_request(
             target.addr,
             packet,
             work_class,
             None,
             Some(target),
-            &|| true,
+            may_dispatch,
         )
         .await
     }

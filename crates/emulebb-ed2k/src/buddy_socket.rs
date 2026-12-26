@@ -8,10 +8,9 @@
 //! registry is the single place that holds the long-lived buddy socket handles
 //! without owning the sockets themselves.
 //!
-//! The oracle holds exactly one of each (`ClientList::m_pBuddy` is the single
-//! outgoing buddy; an `IncomingBuddy` short-circuits once one is served), so the
-//! registry stores at most one inbound slot (a peer we serve) and one outbound
-//! slot (the buddy we acquired while firewalled).
+//! Each firewalled peer sees one classic connection. As in aMule's
+//! KadServedBuddyPolicy, a reachable node may hold several of those,
+//! independently of the single Buddy it obtains when firewalled.
 //!
 //! Ownership split:
 //! - The held socket lives in its task (the listener session for the inbound
@@ -31,14 +30,16 @@
 //! - `srchybrid/kademlia/net/KademliaUDPListener.cpp`
 //!   `Process_KADEMLIA_CALLBACK_REQ` (`pBuddy->socket->SendPacket`).
 
-use crate::ed2k_transfer::{Ed2kPeerEndpointGuard, Ed2kTransferRuntime};
-use std::net::{Ipv4Addr, SocketAddr};
-use std::sync::Arc;
+mod serving;
+pub use serving::{
+    BuddyEligibility, BuddyRefusal, BuddyServingStatus, InboundBuddyAttachment,
+    InboundBuddyReservation,
+};
 
 use emulebb_kad_proto::NodeId;
 use parking_lot::{Mutex, MutexGuard};
-use tokio::sync::mpsc::{Sender, error::TrySendError};
-use tokio_util::sync::{CancellationToken, DropGuard};
+use std::net::Ipv4Addr;
+use std::sync::Arc;
 
 // Drop excess relays instead of growing an unbounded queue behind a slow client.
 const MAX_PENDING_RELAYS: usize = 32;
@@ -56,108 +57,6 @@ pub struct ExpectedInboundBuddy {
     pub user_hash: [u8; 16],
     /// The buddy-search id the firewalled client used; callback requests echo it.
     pub buddy_id: NodeId,
-}
-
-/// The attached inbound buddy socket: a writer onto the held listener session.
-#[derive(Debug)]
-struct InboundBuddySocket {
-    buddy_id: NodeId,
-    sender: Sender<Vec<u8>>,
-    _revoke: DropGuard,
-    generation: u64,
-}
-
-#[derive(Debug)]
-struct InboundExpectation {
-    identity: ExpectedInboundBuddy,
-    endpoint: Ed2kPeerEndpointGuard,
-    since: tokio::time::Instant,
-    generation: u64,
-}
-
-/// Own the expectation while the positive UDP reply is in flight. An interrupted
-/// send must also retire a TCP attach racing the reply.
-#[must_use]
-pub struct InboundBuddyReservation {
-    registry: BuddySocketRegistry,
-    generation: u64,
-    committed: bool,
-}
-
-impl InboundBuddyReservation {
-    /// Keep the claim only if a network reset has not already revoked it.
-    #[must_use]
-    pub fn commit(mut self) -> bool {
-        self.committed = self
-            .registry
-            .lock()
-            .expected_inbound
-            .as_ref()
-            .is_some_and(|expected| expected.generation == self.generation);
-        self.committed
-    }
-}
-
-impl Drop for InboundBuddyReservation {
-    fn drop(&mut self) {
-        if self.committed {
-            return;
-        }
-        let mut inner = self.registry.lock();
-        if inner
-            .expected_inbound
-            .as_ref()
-            .is_some_and(|expected| expected.generation == self.generation)
-        {
-            inner.clear_inbound();
-        }
-    }
-}
-
-/// The attached listener session owns both the receiver and its exact writer.
-#[derive(Debug)]
-pub struct InboundBuddyAttachment {
-    registry: BuddySocketRegistry,
-    generation: u64,
-    pub buddy_id: NodeId,
-    receiver: tokio::sync::mpsc::Receiver<Vec<u8>>,
-    revoked: CancellationToken,
-}
-
-impl InboundBuddyAttachment {
-    /// Dropping a channel sender alone still delivers buffered frames.
-    /// Retiring a generation must invalidate even queued work.
-    pub async fn next_relay(&mut self) -> Option<Vec<u8>> {
-        tokio::select! {
-            biased;
-            () = self.revoked.cancelled() => None,
-            frame = self.receiver.recv() => frame,
-        }
-    }
-
-    pub(crate) async fn while_current<T>(
-        &self,
-        operation: impl std::future::Future<Output = T>,
-    ) -> Option<T> {
-        tokio::select! {
-            biased;
-            () = self.revoked.cancelled() => None,
-            result = operation => Some(result),
-        }
-    }
-}
-
-impl Drop for InboundBuddyAttachment {
-    fn drop(&mut self) {
-        let mut inner = self.registry.lock();
-        if inner
-            .inbound
-            .as_ref()
-            .is_some_and(|socket| socket.generation == self.generation)
-        {
-            inner.inbound = None;
-        }
-    }
 }
 
 /// The outbound buddy (the buddy we acquired because *we* are firewalled). The
@@ -184,23 +83,9 @@ pub struct OutboundBuddyToken {
 
 #[derive(Debug, Default)]
 struct RegistryInner {
-    expected_inbound: Option<InboundExpectation>,
-    next_inbound_generation: u64,
-    inbound: Option<InboundBuddySocket>,
+    serving: serving::ServedBuddies,
     outbound: Option<OutboundBuddy>,
     next_outbound_generation: u64,
-}
-
-impl RegistryInner {
-    fn clear_inbound(&mut self) {
-        self.expected_inbound = None;
-        self.inbound = None;
-    }
-
-    fn next_generation(&mut self) -> u64 {
-        self.next_inbound_generation = self.next_inbound_generation.wrapping_add(1);
-        self.next_inbound_generation
-    }
 }
 
 /// Shared, cheaply-cloneable handle to the single buddy-socket registry.
@@ -217,131 +102,6 @@ impl BuddySocketRegistry {
 
     fn lock(&self) -> MutexGuard<'_, RegistryInner> {
         self.inner.lock()
-    }
-
-    /// Claim the exact advertised peer endpoint before replying. The TCP
-    /// listener can safely recognize a fast connection even during the send.
-    pub fn reserve_inbound(
-        &self,
-        identity: ExpectedInboundBuddy,
-        port: u16,
-        transfers: &Ed2kTransferRuntime,
-    ) -> Option<InboundBuddyReservation> {
-        let endpoint =
-            transfers.try_reserve_inbound_buddy(SocketAddr::from((identity.ip, port)))?;
-        let mut inner = self.lock();
-        if inner.expected_inbound.is_some() || inner.inbound.is_some() {
-            return None;
-        }
-        let generation = inner.next_generation();
-        inner.expected_inbound = Some(InboundExpectation {
-            identity,
-            endpoint,
-            since: tokio::time::Instant::now(),
-            generation,
-        });
-        Some(InboundBuddyReservation {
-            registry: self.clone(),
-            generation,
-            committed: false,
-        })
-    }
-
-    /// Clear the expectation, attached writer and peer endpoint together.
-    pub fn clear_inbound(&self) {
-        self.lock().clear_inbound();
-    }
-
-    /// Synchronize a nonblocking expiry decision with attachment and detach.
-    pub fn clear_inbound_if(&self, expired: impl FnOnce(bool) -> bool) -> bool {
-        let mut inner = self.lock();
-        if !expired(inner.inbound.is_some()) {
-            return false;
-        }
-        inner.clear_inbound();
-        true
-    }
-
-    /// Never promote a pre-existing peer or a different user behind the same
-    /// public IPv4. Match the observed IP and advertised TCP port, never the
-    /// ephemeral port on the inbound connection.
-    pub fn attach_expected(
-        &self,
-        peer: &Ed2kPeerEndpointGuard,
-        user_hash: [u8; 16],
-        accepted_at: tokio::time::Instant,
-    ) -> Option<InboundBuddyAttachment> {
-        let mut inner = self.lock();
-        let expected = inner.expected_inbound.as_ref()?;
-        if inner.inbound.is_some()
-            || !expected.endpoint.permits_buddy_peer(peer)
-            || expected.identity.user_hash != user_hash
-            || accepted_at < expected.since
-        {
-            return None;
-        }
-        let buddy_id = expected.identity.buddy_id;
-        let generation = inner.next_generation();
-        let (sender, receiver) = tokio::sync::mpsc::channel(MAX_PENDING_RELAYS);
-        let revoked = CancellationToken::new();
-        inner.inbound = Some(InboundBuddySocket {
-            buddy_id,
-            sender,
-            generation,
-            _revoke: revoked.clone().drop_guard(),
-        });
-        Some(InboundBuddyAttachment {
-            registry: self.clone(),
-            generation,
-            buddy_id,
-            receiver,
-            revoked,
-        })
-    }
-
-    #[cfg(test)]
-    pub(crate) fn attach_inbound(&self, buddy_id: NodeId, sender: Sender<Vec<u8>>) -> bool {
-        let mut inner = self.lock();
-        if inner.inbound.is_some() {
-            return false;
-        }
-        let generation = inner.next_generation();
-        inner.inbound = Some(InboundBuddySocket {
-            buddy_id,
-            sender,
-            generation,
-            _revoke: CancellationToken::new().drop_guard(),
-        });
-        true
-    }
-
-    /// Push a framed packet down the held inbound buddy socket, keyed on the
-    /// callback `buddy_id`. Returns `true` when an attached socket matched and
-    /// accepted the bytes (oracle `pBuddy->socket->SendPacket`). A closed
-    /// receiver (session gone) drops the stale socket and returns `false`.
-    #[must_use]
-    pub fn relay_to_inbound(&self, buddy_id: NodeId, frame: Vec<u8>) -> bool {
-        let mut inner = self.lock();
-        let Some(socket) = inner.inbound.as_ref() else {
-            return false;
-        };
-        if socket.buddy_id != buddy_id {
-            return false;
-        }
-        match socket.sender.try_send(frame) {
-            Ok(()) => true,
-            Err(TrySendError::Full(_)) => false,
-            Err(TrySendError::Closed(_)) => {
-                inner.inbound = None;
-                false
-            }
-        }
-    }
-
-    /// Whether we currently hold an attached inbound buddy socket.
-    #[must_use]
-    pub fn has_inbound(&self) -> bool {
-        self.lock().inbound.is_some()
     }
 
     /// Register the outbound buddy we acquired while firewalled (oracle
@@ -414,6 +174,8 @@ impl BuddySocketRegistry {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ed2k_transfer::Ed2kTransferRuntime;
+    use std::net::SocketAddr;
     use tokio::sync::mpsc;
 
     fn buddy_id(byte: u8) -> NodeId {
@@ -467,6 +229,10 @@ mod tests {
         assert!(registry.attach_expected(&peer, [0x99; 16], now).is_none());
         let mut fast = registry.attach_expected(&peer, id.user_hash, now).unwrap();
         assert!(registry.attach_expected(&peer, id.user_hash, now).is_none());
+        assert!(
+            !registry.relay_to_inbound(id.buddy_id, vec![7]),
+            "an uncommitted offer cannot relay"
+        );
         assert!(transfers.try_reserve_kad_tcp_helper(remote).is_none());
         // A cancelled send rolls back even a fast attachment.
         drop(reservation);
@@ -474,6 +240,274 @@ mod tests {
         drop(peer);
         assert!(!registry.has_inbound());
         assert!(transfers.try_reserve_kad_tcp_helper(remote).is_some());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn two_slots_under_a_tight_socket_cap_survive_a_day_of_requester_churn() {
+        let registry = BuddySocketRegistry::new();
+        let transfers = transfers();
+        transfers.apply_download_coordinator_config(
+            crate::ed2k_transfer::Ed2kDownloadCoordinatorConfig {
+                max_connections: 20,
+                ..Default::default()
+            },
+        );
+        let mut sockets: Vec<_> = (0..20)
+            .map(|_| transfers.try_admit_inbound_connection().unwrap())
+            .collect();
+        let make = |i: u8| expected(Ipv4Addr::new(192, 0, 2, i), i, i + 10);
+        let (a, b, c) = (make(1), make(2), make(3));
+        let reserve = |id| registry.reserve_inbound(id, 4662, &transfers);
+        let attach = |id: ExpectedInboundBuddy| {
+            registry
+                .attach_expected(
+                    &transfers.track_peer_endpoint(SocketAddr::from((id.ip, 4662))),
+                    id.user_hash,
+                    tokio::time::Instant::now(),
+                )
+                .unwrap()
+        };
+        assert!(
+            reserve(a).is_none(),
+            "ordinary sockets already fill the cap"
+        );
+        sockets.truncate(18);
+        assert!(reserve(a).unwrap().commit());
+        assert!(reserve(b).unwrap().commit());
+        assert!(reserve(c).is_none(), "offers consume the last two slots");
+        sockets.push(transfers.try_admit_inbound_connection().unwrap());
+        let mut slow = attach(a);
+        sockets.push(transfers.try_admit_inbound_connection().unwrap());
+        let mut healthy = attach(b);
+        assert!(transfers.try_admit_inbound_connection().is_none());
+        let sender = |i: u32| Ipv4Addr::from(0xc612_0001 + i);
+        let relay = |id, i| registry.relay_reask(id, sender(i), i.to_be_bytes().to_vec());
+        for i in 0..u32::try_from(MAX_PENDING_RELAYS).unwrap() {
+            assert!(relay(a.buddy_id, i));
+        }
+        // Fill the finite sender table. A later window must recycle entries.
+        for i in 0..256 {
+            assert!(relay(b.buddy_id, i));
+            assert_eq!(healthy.next_relay().await.unwrap(), i.to_be_bytes());
+            healthy.record_write(4);
+        }
+        assert!(!relay(b.buddy_id, 256));
+        for minute in 1..=1440 {
+            tokio::time::advance(std::time::Duration::from_secs(60)).await;
+            registry.reconcile_served();
+            assert!(!relay(a.buddy_id, minute));
+            for i in (256 + minute * 8)..(264 + minute * 8) {
+                assert!(relay(b.buddy_id, i));
+                assert_eq!(healthy.next_relay().await.unwrap(), i.to_be_bytes());
+                healthy.record_write(4);
+            }
+        }
+        let status = registry.serving_status(&transfers, true);
+        assert_eq!(
+            (status.capacity, status.active, status.available),
+            (2, 2, 0)
+        );
+        assert_eq!((status.oldest_secs, status.limited), (86400, 1441));
+        assert_eq!(status.written, 256 + 1440 * 8);
+        assert_eq!(status.forwarded_bytes, status.written * 4);
+        registry.clear_inbound();
+        assert!(slow.next_relay().await.is_none());
+        assert!(healthy.next_relay().await.is_none());
+        sockets.truncate(18);
+        assert_eq!(registry.serving_status(&transfers, true).available, 2);
+        assert!(reserve(c).unwrap().commit());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn independent_slots_isolate_backpressure_expiry_replay_and_disconnect() {
+        let registry = BuddySocketRegistry::new();
+        let transfers = transfers();
+        let make = |i: u8| expected(Ipv4Addr::new(192, 0, 2, i), i, i + 10);
+        let register = |id| registry.reserve_inbound(id, 4662, &transfers);
+        let attach = |id: ExpectedInboundBuddy| {
+            registry
+                .attach_expected(
+                    &transfers.track_peer_endpoint(SocketAddr::from((id.ip, 4662))),
+                    id.user_hash,
+                    tokio::time::Instant::now(),
+                )
+                .unwrap()
+        };
+        let (a, b, c) = (make(1), make(2), make(3));
+        let offer = register(a).unwrap();
+        let first = attach(a);
+        assert!(!registry.relay_to_inbound(a.buddy_id, vec![1]));
+        assert!(register(b).unwrap().commit());
+        let mut second = attach(b);
+        assert!(offer.commit());
+        assert!(register(c).unwrap().commit());
+        for _ in 0..MAX_PENDING_RELAYS {
+            assert!(registry.relay_to_inbound(a.buddy_id, vec![1]));
+        }
+        assert!(!registry.relay_to_inbound(a.buddy_id, vec![2]));
+        assert!(registry.relay_to_inbound(b.buddy_id, vec![3]));
+        assert_eq!(second.next_relay().await, Some(vec![3]));
+        let before = registry.serving_status(&transfers, true);
+        assert_eq!((before.active, before.pending, before.limited), (2, 1, 1));
+        assert_eq!(before.available, before.capacity - 3);
+        tokio::time::advance(std::time::Duration::from_secs(120)).await;
+        registry.reconcile_served();
+        let after = registry.serving_status(&transfers, true);
+        assert_eq!((after.active, after.pending, after.expired), (2, 0, 1));
+        drop(first);
+        assert!(!registry.relay_to_inbound(a.buddy_id, vec![4]));
+        assert!(register(a).unwrap().commit());
+        let mut replacement = attach(a);
+        assert!(registry.relay_to_inbound(a.buddy_id, vec![5]));
+        assert_eq!(replacement.next_relay().await, Some(vec![5]));
+        assert!(registry.relay_to_inbound(b.buddy_id, vec![6]));
+        assert_eq!(second.next_relay().await, Some(vec![6]));
+        registry.clear_inbound();
+        assert_eq!(replacement.next_relay().await, None);
+        assert_eq!(second.next_relay().await, None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn callback_quota_is_scoped_to_the_slot_not_the_id_layout() {
+        use emulebb_kad_proto::{CallbackReq, Ed2kHash};
+        let registry = BuddySocketRegistry::new();
+        let transfers = transfers();
+        let requester = Ipv4Addr::new(198, 51, 100, 15);
+        let hold = |id: ExpectedInboundBuddy| {
+            assert!(
+                registry
+                    .reserve_inbound(id, 4662, &transfers)
+                    .unwrap()
+                    .commit()
+            );
+            registry
+                .attach_expected(
+                    &transfers.track_peer_endpoint(SocketAddr::from((id.ip, 4662))),
+                    id.user_hash,
+                    tokio::time::Instant::now(),
+                )
+                .unwrap()
+        };
+        let mut a = expected(Ipv4Addr::new(192, 0, 2, 41), 1, 3);
+        a.buddy_id = NodeId::from_bytes(*b"0123456789abcdef");
+        let b = expected(Ipv4Addr::new(192, 0, 2, 42), 2, 4);
+        let mut first = hold(a);
+        let mut second = hold(b);
+        let swapped = NodeId::from_be_bytes(a.buddy_id.0);
+        let other = expected(Ipv4Addr::new(192, 0, 2, 43), 8, 9);
+        for blocked in [
+            ExpectedInboundBuddy { ip: a.ip, ..other },
+            ExpectedInboundBuddy {
+                user_hash: b.user_hash,
+                ..other
+            },
+            ExpectedInboundBuddy {
+                buddy_id: swapped,
+                ..other
+            },
+            ExpectedInboundBuddy {
+                buddy_id: a.buddy_id,
+                ..other
+            },
+            ExpectedInboundBuddy {
+                buddy_id: NodeId::ZERO,
+                ..other
+            },
+            ExpectedInboundBuddy {
+                user_hash: [0; 16],
+                ..other
+            },
+        ] {
+            assert!(
+                registry
+                    .reserve_inbound(blocked, 4669, &transfers)
+                    .is_none()
+            );
+        }
+        let send = |id| {
+            registry.relay_callback(
+                &CallbackReq {
+                    buddy_id: id,
+                    file_hash: Ed2kHash::from_bytes([0x76; 16]),
+                    tcp_port: 4662,
+                },
+                requester,
+            )
+        };
+        assert_eq!(send(swapped), Some(SocketAddr::from((a.ip, 4662))));
+        assert_eq!(&first.next_relay().await.unwrap()[6..22], &a.buddy_id.0);
+        assert_eq!(send(a.buddy_id), None);
+        assert_eq!(send(b.buddy_id), Some(SocketAddr::from((b.ip, 4662))));
+        assert_eq!(&second.next_relay().await.unwrap()[6..22], &b.buddy_id.0);
+        tokio::time::advance(std::time::Duration::from_secs(60)).await;
+        assert!(send(a.buddy_id).is_some());
+        assert_eq!(registry.serving_status(&transfers, true).callbacks, 3);
+    }
+
+    #[test]
+    fn pending_slots_share_the_socket_budget_and_outbound_registration_survives_revocation() {
+        let registry = BuddySocketRegistry::new();
+        let transfers = transfers();
+        let cap = registry.serving_status(&transfers, true).capacity;
+        assert!((1..=8).contains(&cap));
+        let link = registry.register_outbound(Ipv4Addr::new(203, 0, 113, 32), [97; 16]);
+        for i in 1..=u8::try_from(cap).unwrap() {
+            let peer = expected(Ipv4Addr::new(198, 51, 100, i), i, i + 30);
+            assert!(
+                registry
+                    .reserve_inbound(peer, 4662, &transfers)
+                    .unwrap()
+                    .commit()
+            );
+        }
+        let extra = expected(Ipv4Addr::new(198, 51, 100, 70), 70, 90);
+        assert!(matches!(
+            registry.reserve_checked(extra, 4662, &transfers, || BuddyEligibility::Current),
+            Err(BuddyRefusal::Capacity)
+        ));
+        assert_eq!(registry.serving_status(&transfers, true).available, 0);
+        registry.clear_inbound();
+        assert!(registry.is_current_outbound(link));
+        transfers.ban_client(None, Some(extra.user_hash));
+        assert!(registry.reserve_inbound(extra, 4662, &transfers).is_none());
+        assert_eq!(registry.serving_status(&transfers, true).available, cap);
+    }
+
+    #[tokio::test]
+    async fn route_and_eligibility_are_rechecked_on_commit_and_dequeue() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let registry = BuddySocketRegistry::new();
+        let transfers = transfers();
+        let id = expected(Ipv4Addr::new(198, 51, 100, 9), 2, 3);
+        let route = Arc::new(AtomicBool::new(true));
+        let reserve = || {
+            let route = Arc::clone(&route);
+            registry
+                .reserve_checked(id, 4662, &transfers, move || {
+                    if route.load(Ordering::Acquire) {
+                        BuddyEligibility::Current
+                    } else {
+                        BuddyEligibility::Revoked
+                    }
+                })
+                .unwrap()
+        };
+        let late = reserve();
+        route.store(false, Ordering::Release);
+        assert!(!late.commit());
+        route.store(true, Ordering::Release);
+        assert!(reserve().commit());
+        let mut link = registry
+            .attach_expected(
+                &transfers.track_peer_endpoint(SocketAddr::from((id.ip, 4662))),
+                id.user_hash,
+                tokio::time::Instant::now(),
+            )
+            .unwrap();
+        assert!(registry.relay_to_inbound(id.buddy_id, vec![7]));
+        route.store(false, Ordering::Release);
+        assert_eq!(link.next_relay().await, None);
+        assert!(!registry.has_inbound());
     }
 
     #[tokio::test(start_paused = true)]
@@ -527,8 +561,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn stale_cleanup_cannot_release_replacement_with_same_endpoint_and_buddy_id() {
+    #[tokio::test]
+    async fn stale_cleanup_cannot_release_replacement_with_same_endpoint_and_buddy_id() {
         let registry = BuddySocketRegistry::new();
         let transfers = transfers();
         let ip = Ipv4Addr::new(198, 51, 100, 9);
@@ -552,14 +586,23 @@ mod tests {
         assert!(!stale.commit());
         drop(old);
         assert!(registry.has_inbound());
-        assert!(!registry.clear_inbound_if(|attached| !attached));
+        registry.reconcile_served();
+        assert!(registry.has_inbound());
         drop(first);
+        assert!(
+            registry
+                .attach_expected(
+                    &transfers.track_peer_endpoint(remote),
+                    id.user_hash,
+                    tokio::time::Instant::now()
+                )
+                .is_none()
+        );
+        assert!(reserve().commit());
         let mut second = attach();
         assert!(registry.relay_to_inbound(id.buddy_id, vec![7]));
-        assert_eq!(second.receiver.try_recv().unwrap(), vec![7]);
+        assert_eq!(second.next_relay().await.unwrap(), vec![7]);
         drop(second);
-        assert!(transfers.try_reserve_kad_tcp_helper(remote).is_none());
-        assert!(registry.clear_inbound_if(|attached| !attached));
         assert!(transfers.try_reserve_kad_tcp_helper(remote).is_some());
     }
 

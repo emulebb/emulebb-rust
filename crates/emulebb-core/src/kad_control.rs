@@ -13,6 +13,7 @@ impl EmulebbCore {
             let changed = runtime.dht.is_running() != running;
             runtime.dht.set_running(running);
             if !running {
+                runtime.buddy_registry.clear_inbound();
                 firewall.cancel_tcp_recheck();
                 firewall.cancel_udp_check();
             }

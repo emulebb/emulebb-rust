@@ -779,9 +779,28 @@ export type ForwardedPortDiagnostics = {
   bindConflict: boolean;
 };
 
+export type BuddyServingStatus = {
+  eligible: boolean;
+  capacity: number;
+  active: number;
+  pending: number;
+  available: number;
+  oldestSecs: number;
+  admitted: number;
+  refused: number;
+  expired: number;
+  callbacks: number;
+  reasks: number;
+  written: number;
+  forwardedBytes: number;
+  dropped: number;
+  limited: number;
+};
+
 export type NetworkDiagnostics = {
   readiness: NetworkReadiness;
   forwardedPort: ForwardedPortDiagnostics;
+  buddyServing: BuddyServingStatus;
   egress: { ed2kServer: NetworkEgressObservation | null; stun: NetworkEgressObservation | null };
   ed2kServerVerdict: "unknown" | "high_id" | "low_id";
   endpoints: NetworkEndpointDiagnostics[];

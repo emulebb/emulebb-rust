@@ -137,7 +137,7 @@ async fn kad_bootstrap_hello_and_buddy_advertise_reachable_ports() {
     let mut inbound = dht.subscribe_packets();
     let dht_task = dht.start();
     let reachability = core.ed2k_reachability_authority.begin_runtime();
-    let runtime = KadLocalStoreRuntime {
+    let mut runtime = KadLocalStoreRuntime {
         dht,
         local_store: Arc::new(Mutex::new(KadLocalStore::new(config))),
         publish_cache_checkpoint: Arc::default(),
@@ -357,20 +357,60 @@ async fn kad_bootstrap_hello_and_buddy_advertise_reachable_ports() {
     handle_kad_local_store_packet(&runtime, received.clone(), &mut JoinSet::new())
         .await
         .unwrap();
-    assert!(!runtime.kad_buddy.lock().await.has_incoming_buddy());
+    assert_eq!(
+        runtime
+            .buddy_registry
+            .serving_status(&runtime.transfer_runtime, true)
+            .pending,
+        0
+    );
     assert!(
         tokio::time::timeout(Duration::from_millis(80), peer.recv_from(&mut [0; 1024]))
             .await
             .is_err()
     );
     drop(holder);
+    // No affirmative TCP verdict yet. An open listener alone is insufficient.
+    handle_kad_local_store_packet(&runtime, received.clone(), &mut JoinSet::new())
+        .await
+        .unwrap();
+    assert!(
+        runtime
+            .transfer_runtime
+            .try_reserve_kad_tcp_helper(remote)
+            .is_some()
+    );
+    {
+        let mut server = runtime.server_state.write().await;
+        server.connected = true;
+        server.client_id = Some(u32::from_le_bytes(public_ip.octets()));
+    }
+    runtime.network.kad_buddy_enabled = false;
+    handle_kad_local_store_packet(&runtime, received.clone(), &mut JoinSet::new())
+        .await
+        .unwrap();
+    assert!(
+        runtime
+            .transfer_runtime
+            .try_reserve_kad_tcp_helper(remote)
+            .is_some()
+    );
+    assert!(matches!(peer.try_recv_from(&mut [0; 1024]), Err(error)
+        if error.kind() == std::io::ErrorKind::WouldBlock));
+    runtime.network.kad_buddy_enabled = true;
     runtime
         .reachability_writer
         .set_fallback_public_ip(replacement_ip);
     handle_kad_local_store_packet(&runtime, received.clone(), &mut JoinSet::new())
         .await
         .unwrap();
-    assert!(!runtime.kad_buddy.lock().await.has_incoming_buddy());
+    assert_eq!(
+        runtime
+            .buddy_registry
+            .serving_status(&runtime.transfer_runtime, true)
+            .pending,
+        0
+    );
     runtime
         .reachability_writer
         .set_fallback_public_ip(public_ip);
@@ -391,6 +431,27 @@ async fn kad_bootstrap_hello_and_buddy_advertise_reachable_ports() {
     let connection = tokio::net::TcpStream::connect(endpoint).await.unwrap();
     let (_, accepted_from) = mapped_listener.accept().await.unwrap();
     assert_eq!(accepted_from, connection.local_addr().unwrap());
+    let status = runtime
+        .buddy_registry
+        .serving_status(&runtime.transfer_runtime, true);
+    assert_eq!((status.pending, status.active), (1, 0));
+    runtime
+        .reachability_writer
+        .set_fallback_public_ip(replacement_ip);
+    runtime.buddy_registry.reconcile_served();
+    assert_eq!(
+        runtime
+            .buddy_registry
+            .serving_status(&runtime.transfer_runtime, true)
+            .pending,
+        0
+    );
+    assert!(
+        runtime
+            .transfer_runtime
+            .try_reserve_kad_tcp_helper(remote)
+            .is_some()
+    );
     dht_task.abort();
 }
 
