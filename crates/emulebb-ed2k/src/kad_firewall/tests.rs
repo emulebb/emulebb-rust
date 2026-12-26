@@ -927,7 +927,20 @@ fn buddy_relay_fixture_prepares_only_reachability_state() {
         prepared_at - SignedDuration::seconds(1),
     );
 
-    state.prepare_buddy_relay_fixture(prepared_at);
+    let ip = Some("198.51.100.14".parse().unwrap());
+    let binding = (ip, 42);
+    state.prepare_buddy_relay_fixture(binding, prepared_at);
+
+    assert!(!state.udp_check_in_progress());
+    assert_eq!(state.current_udp_verdict(binding, prepared_at), Some(true));
+    assert!(
+        state
+            .current_udp_peer_verification(binding, prepared_at)
+            .is_none()
+    );
+    assert_eq!(state.current_udp_verdict((None, 0), prepared_at), None);
+    assert_eq!(state.current_udp_verdict((None, 42), prepared_at), None);
+    assert_eq!(state.current_udp_verdict((ip, 43), prepared_at), None);
 
     assert_eq!(state.tcp_firewalled(), Some(false));
     assert!(!state.tcp_recheck_in_progress());

@@ -811,17 +811,23 @@ impl KadFirewallState {
     /// handler. The harness must still drive the real FINDBUDDY request, held
     /// TCP buddy session, CALLBACK request, and OP_CALLBACK relay on wire.
     #[cfg(feature = "packet-diagnostics")]
-    pub fn prepare_buddy_relay_fixture(&mut self, prepared_at: OffsetDateTime) {
+    pub fn prepare_buddy_relay_fixture(
+        &mut self,
+        binding: (Option<Ipv4Addr>, u64),
+        prepared_at: OffsetDateTime,
+    ) {
+        self.cancel_udp_check();
         self.udp_open = true;
         self.udp_verified = true;
         self.udp_verified_at = Some(prepared_at);
         self.udp_verified_since = Some(Instant::now());
-        self.udp_verified_binding = None;
+        // Supply a current verdict for admission, never a peer's public
+        // endpoint observation. The next socket epoch must prove itself.
+        self.udp_verified_binding = Some(binding);
         self.udp_peer_verification = None;
         self.udp_inconclusive_rounds = 0;
         self.last_udp_check_succeeded_at = Some(prepared_at);
         self.last_udp_check_failed_at = None;
-        self.active_round = None;
 
         self.tcp_firewalled_verdict = Some(false);
         self.tcp_recheck_active = false;
