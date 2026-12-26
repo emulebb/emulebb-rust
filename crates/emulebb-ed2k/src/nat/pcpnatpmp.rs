@@ -55,10 +55,19 @@ struct MappingFingerprint {
     mappings: Vec<MappingSpec>,
 }
 
+#[derive(Debug)]
+pub(super) struct RetainedRenewal;
+
+impl std::fmt::Display for RetainedRenewal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("renewal of retained PCP/NAT-PMP lease failed")
+    }
+}
+
 struct OwnedMapping {
     spec: MappingSpec,
     client: Client,
-    refused: bool,
+    terminal: bool,
 }
 
 #[derive(Default)]
@@ -85,15 +94,16 @@ impl WorkerState {
     ) -> Result<MappingInfo> {
         let mut prior = self.active.iter_mut().find(|entry| entry.spec == *spec);
         if let Some(entry) = prior.as_deref_mut()
-            && !entry.refused
+            && !entry.terminal
         {
             let result = entry.client.renew(0, lifetime, timeout);
-            // A terminal native flow cannot be rearmed by setting its lifetime.
-            // Keep ownership until shutdown or an explicit retry succeeds.
-            entry.refused = result
-                .as_ref()
-                .is_err_and(|error| error.is::<emulebb_pcpnatpmp::MappingRefusal>());
-            return result;
+            // Changing the lifetime cannot revive a failed native flow.
+            // Retry policy independently gates when the next request may run.
+            entry.terminal = result.as_ref().is_err_and(|error| {
+                error.is::<emulebb_pcpnatpmp::MappingRefusal>()
+                    || error.is::<emulebb_pcpnatpmp::TerminalMappingFailure>()
+            });
+            return result.context(RetainedRenewal);
         }
 
         // WHY: pcp_wait drives every timer in its context, including grants
@@ -108,10 +118,10 @@ impl WorkerState {
         let entry = OwnedMapping {
             spec: spec.clone(),
             client,
-            refused: false,
+            terminal: false,
         };
         if let Some(prior) = prior {
-            *prior = entry;
+            std::mem::replace(prior, entry).client.retire_replaced();
         } else {
             self.active.push(entry);
         }
@@ -328,6 +338,12 @@ fn refresh_mappings(
                     successful_specs.push(spec.clone());
                 }
                 Err(error) if exposure == MappingExposure::Preferred => {
+                    // Keep the native refusal classification on a UDP-only retry.
+                    if request.mappings.len() == 1 {
+                        return Err(error).with_context(|| {
+                            format!("preferred PCP/NAT-PMP mapping {} failed", spec.name)
+                        });
+                    }
                     if error.is::<emulebb_pcpnatpmp::MappingRefusal>() {
                         refused_mappings.push(spec.clone());
                     }

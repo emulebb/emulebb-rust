@@ -72,6 +72,8 @@ pub(super) struct History {
 struct BackendHistory {
     required: Retry,
     preferred: Vec<(MappingSpec, Retry)>,
+    // Independent wake-up while required mappings are unavailable.
+    partial_at: Option<Instant>,
 }
 
 #[derive(Default)]
@@ -125,6 +127,17 @@ impl Retry {
     }
 }
 
+/// A gateway lookup proved that the old mapping is no longer usable.
+/// Preserve that evidence even when the replacement request also failed.
+#[derive(Debug)]
+pub(super) struct InvalidatedMapping(pub(super) MappingSpec);
+
+impl std::fmt::Display for InvalidatedMapping {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "gateway invalidated the prior {} mapping", self.0.name)
+    }
+}
+
 pub(super) fn add_refused(error: &emulebb_miniupnpc::AddPortMappingError) -> bool {
     matches!(error.code, Some(401 | 606))
 }
@@ -164,14 +177,13 @@ impl BackendHistory {
         requested
     }
 
-    fn accepted(
+    fn record_preferred(
         &mut self,
         config: &NatConfig,
         requested: &[MappingSpec],
         status: &NatStatus,
         now: Instant,
     ) -> Option<Instant> {
-        self.required.success();
         for (spec, retry) in &mut self.preferred {
             if requested.contains(spec) {
                 if has_current_mapping(spec, status, now) {
@@ -225,7 +237,7 @@ fn has_current_mapping(spec: &MappingSpec, status: &NatStatus, now: Instant) -> 
     })
 }
 
-fn retain_preferred_grants(
+fn retain_timed_grants(
     specs: &[MappingSpec],
     previous: &NatStatus,
     current: &mut NatStatus,
@@ -238,10 +250,7 @@ fn retain_preferred_grants(
         return;
     }
     for spec in specs {
-        if spec.exposure != MappingExposure::Preferred
-            || current.invalidated_mappings.contains(spec)
-            || has_current_mapping(spec, current, now)
-        {
+        if current.invalidated_mappings.contains(spec) || has_current_mapping(spec, current, now) {
             continue;
         }
         if let Some(grant) = previous.mappings.iter().find(|mapping| {
@@ -269,7 +278,19 @@ pub(super) async fn reconcile_once(
     order.sort_by_key(|backend| Some(*backend) != owner);
     let mut errors = Vec::new();
     let mut wakeups = Vec::new();
-    for backend in order {
+    // A mapping-specific TCP refusal is not a gateway outage. Let the
+    // selected backend maintain UDP only after trying all full candidates.
+    // Never start two competing partial owners, or accept UDP for strict startup.
+    let mut partial = None;
+    let mut candidates = order.into_iter();
+    loop {
+        let (backend, preferred_only) = match candidates.next() {
+            Some(full) => (full, false),
+            None => match partial.take() {
+                Some(degraded) => (degraded, true),
+                None => break,
+            },
+        };
         if retirement.is_requested() {
             return (Err(anyhow!("NAT manager has stopped")), None);
         }
@@ -285,19 +306,39 @@ pub(super) async fn reconcile_once(
             NatBackend::PcpNatpmp => &mut state.pcp,
         };
         let now = Instant::now();
-        if !manual && !history.required.ready(now) {
+        let eligible = owner.map_or(!config.require_initial_mapping, |current| {
+            current == backend
+        });
+        if preferred_only {
+            let Some(due) = history.partial_at else {
+                continue;
+            };
+            if !manual && due > now {
+                wakeups.push(due);
+                continue;
+            }
+        } else if !manual && !history.required.ready(now) {
+            if eligible && history.partial_at.is_some() {
+                partial.get_or_insert(backend);
+            }
             errors.push(format!("{backend}: automatic retry deferred"));
             wakeups.extend(history.required.deadline());
             continue;
         }
-        let requested = history.request(mappings, manual, now);
+        let mut requested = history.request(mappings, manual, now);
+        if preferred_only {
+            requested.retain(|spec| spec.exposure == MappingExposure::Preferred);
+        }
         if requested.is_empty() {
-            wakeups.extend(
-                history
-                    .preferred
-                    .iter()
-                    .filter_map(|(_, retry)| retry.deadline()),
-            );
+            let next = history
+                .preferred
+                .iter()
+                .filter_map(|(_, retry)| retry.deadline())
+                .min();
+            if preferred_only {
+                history.partial_at = next;
+            }
+            wakeups.extend(next);
             errors.push(format!("{backend}: all mappings deferred"));
             continue;
         }
@@ -314,7 +355,8 @@ pub(super) async fn reconcile_once(
         if retirement.is_requested() {
             // WHY: a late grant cannot satisfy strict startup. Cool just the
             // attempted provider so an untouched fallback can run next.
-            if !retirement.route_lost.load(Ordering::Acquire)
+            if !preferred_only
+                && !retirement.route_lost.load(Ordering::Acquire)
                 && (retirement.initial_timeout.load(Ordering::Acquire) || result.is_err())
             {
                 history
@@ -329,19 +371,46 @@ pub(super) async fn reconcile_once(
             return (Err(anyhow!("NAT manager has stopped")), None);
         }
         snapshot.mappings.retain(|mapping| {
-            if mapping.backend != backend {
+            if mapping.backend != backend
+                || !requested.iter().any(|spec| matches_spec(mapping, spec))
+            {
                 return false;
             }
             if mapping.external_addr.port() != 0 && mapping.is_current_at(now) {
                 return true;
             }
-            if let Some(spec) = requested.iter().find(|spec| {
-                spec.exposure == MappingExposure::Preferred && matches_spec(mapping, spec)
-            }) {
+            if let Some(spec) = requested.iter().find(|spec| matches_spec(mapping, spec)) {
                 snapshot.invalidated_mappings.push(spec.clone());
             }
             false
         });
+        if preferred_only {
+            if let Err(error) = result {
+                if permanent_refusal(&error) {
+                    snapshot.refused_mappings.clone_from(&requested);
+                }
+                snapshot.mappings.clear();
+                errors.push(format!("{backend} preferred: {error:#}"));
+            }
+            history.partial_at = history.record_preferred(config, &requested, &snapshot, now);
+            wakeups.extend(history.partial_at);
+            if snapshot.mappings.is_empty() {
+                live.mappings.retain(|grant| {
+                    grant.lease.valid_until().is_some()
+                        && grant.is_current_at(now)
+                        && !snapshot
+                            .invalidated_mappings
+                            .iter()
+                            .any(|spec| matches_spec(grant, spec))
+                });
+            } else {
+                retain_timed_grants(mappings, &live, &mut snapshot, now);
+                *live = snapshot;
+            }
+            // The required mapping still failed. No strict success, TCP
+            // cooldown reset or fallback promotion from an independent UDP grant.
+            continue;
+        }
         let result = result.and_then(|()| {
             if let Some(missing) = requested.iter().find(|spec| {
                 spec.exposure == MappingExposure::Required
@@ -356,13 +425,50 @@ pub(super) async fn reconcile_once(
                 // WHY: a failed or deferred renewal need not revoke a live
                 // UDP lease. Schedule from fresh evidence first so retaining
                 // its original expiry cannot reset the retry or renew it.
-                let next = history.accepted(config, &requested, &snapshot, now);
-                retain_preferred_grants(mappings, &live, &mut snapshot, now);
+                history.required.success();
+                history.partial_at = None;
+                let next = history.record_preferred(config, &requested, &snapshot, now);
+                retain_timed_grants(mappings, &live, &mut snapshot, now);
                 *live = snapshot;
                 return (Ok(()), next);
             }
             Err(error) => {
-                history.required.failed(now, permanent_refusal(&error));
+                if live.backend == Some(backend) {
+                    if let Some(InvalidatedMapping(spec)) =
+                        error.downcast_ref::<InvalidatedMapping>()
+                    {
+                        snapshot.invalidated_mappings.push(spec.clone());
+                    }
+                    live.mappings.retain(|mapping| {
+                        mapping.lease.valid_until().is_some()
+                            && mapping.is_current_at(now)
+                            && !snapshot
+                                .invalidated_mappings
+                                .iter()
+                                .any(|spec| matches_spec(mapping, spec))
+                    });
+                }
+                let refused = permanent_refusal(&error);
+                history.required.failed(now, refused);
+                let mapping_failure = refused
+                    || !snapshot.invalidated_mappings.is_empty()
+                    || error.is::<emulebb_miniupnpc::AddPortMappingError>()
+                    // A retained TCP lease can time out even as UDP renewals
+                    // still work. This is separate from initial discovery.
+                    || error.is::<super::pcpnatpmp::RetainedRenewal>()
+                    || error.is::<emulebb_pcpnatpmp::TerminalMappingFailure>()
+                    || error.is::<InvalidatedMapping>();
+                if eligible
+                    && mapping_failure
+                    && mappings
+                        .iter()
+                        .any(|spec| spec.exposure == MappingExposure::Preferred)
+                {
+                    history.partial_at.get_or_insert(now);
+                    partial.get_or_insert(backend);
+                } else {
+                    history.partial_at = None;
+                }
                 wakeups.extend(history.required.deadline());
                 errors.push(format!("{backend}: {error:#}"));
             }

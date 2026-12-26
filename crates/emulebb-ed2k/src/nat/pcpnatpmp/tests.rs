@@ -26,6 +26,113 @@ fn fingerprint(endpoint: SocketAddrV4) -> MappingFingerprint {
 }
 
 #[test]
+fn failed_native_flow_uses_a_fresh_request_after_the_recovery_deadline() {
+    for error_code in [11, 12] {
+        // CANNOT_PROVIDE_EXTERNAL, ADDRESS_MISMATCH
+        let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_millis(100)))
+            .unwrap();
+        let SocketAddr::V4(endpoint) = socket.local_addr().unwrap() else {
+            unreachable!()
+        };
+        let phase = Arc::new(std::sync::atomic::AtomicU8::new(0));
+        let router_phase = Arc::clone(&phase);
+        let (stop, stopped) = mpsc::channel::<()>();
+        let router = thread::spawn(move || {
+            let mut events = Vec::new();
+            let mut buf = [0_u8; 1100];
+            while matches!(stopped.try_recv(), Err(mpsc::TryRecvError::Empty)) {
+                let (size, addr) = match socket.recv_from(&mut buf) {
+                    Ok(received) => received,
+                    Err(err)
+                        if matches!(
+                            err.kind(),
+                            ErrorKind::WouldBlock
+                                | ErrorKind::TimedOut
+                                | ErrorKind::ConnectionReset
+                        ) =>
+                    {
+                        continue;
+                    }
+                    Err(err) => panic!("local PCP socket: {err}"),
+                };
+                if size < 60 || buf[..2] != [2, 1] {
+                    continue;
+                }
+                let phase = router_phase.load(Ordering::SeqCst);
+                let protocol = buf[36];
+                let deleting = buf[4..8] == [0; 4];
+                let nonce: [u8; 12] = buf[24..36].try_into().unwrap();
+                events.push((phase, protocol, deleting, nonce));
+                buf[1] |= 128;
+                buf[3] = if phase == 1 && protocol == 6 && !deleting {
+                    error_code
+                } else {
+                    0
+                };
+                buf[8..24].fill(0);
+                buf[11] = 1;
+                let external: u16 = if phase >= 2 && protocol == 6 {
+                    45001
+                } else {
+                    45000
+                };
+                buf[42..44].copy_from_slice(&external.to_be_bytes());
+                buf[44..54].fill(0);
+                buf[54..60].copy_from_slice(&[255, 255, 203, 0, 113, 9]);
+                socket.send_to(&buf[..size], addr).unwrap();
+            }
+            events
+        });
+        let mut request = fingerprint(endpoint);
+        request.mappings[1].local_addr.set_port(41000);
+        let config = NatConfig {
+            discovery_timeout_secs: 1,
+            ..NatConfig::default()
+        };
+        let mut owner = WorkerState::default();
+        let first = reconcile_selected(&mut owner, &config, request.clone()).unwrap();
+        assert_eq!(first.mappings[0].external_addr.port(), 45000);
+        phase.store(1, Ordering::SeqCst);
+        let failure = reconcile_selected(&mut owner, &config, request.clone()).unwrap_err();
+        assert!(
+            !failure.is::<emulebb_pcpnatpmp::MappingRefusal>(),
+            "{failure:#}"
+        );
+        // The scheduler owns the delay. Simulate its next permitted attempt.
+        phase.store(2, Ordering::SeqCst);
+        let recovered = reconcile_selected(&mut owner, &config, request).unwrap();
+        assert_eq!(recovered.mappings[0].external_addr.port(), 45001);
+        assert_eq!(recovered.mappings[1].external_addr.port(), 45000);
+        phase.store(3, Ordering::SeqCst);
+        owner.release_all(Duration::from_secs(1));
+        stop.send(()).unwrap();
+        let events = router.join().unwrap();
+        let nonce = |round, transport| {
+            events
+                .iter()
+                .find(|e| (e.0, e.1, e.2) == (round, transport, false))
+                .unwrap()
+                .3
+        };
+        assert_ne!(nonce(0, 6), nonce(2, 6));
+        assert_eq!(nonce(0, 17), nonce(2, 17));
+        assert!(
+            events.iter().all(|e| !e.2 || e.0 == 3),
+            "late delete: {events:?}"
+        );
+        for proto in [6, 17] {
+            assert!(
+                events
+                    .iter()
+                    .any(|e| e.2 && e.1 == proto && e.3 == nonce(2, proto))
+            );
+        }
+    }
+}
+
+#[test]
 fn mismatched_preferred_gateway_or_version_cannot_displace_tcp_or_keep_old_udp() {
     use emulebb_pcpnatpmp::ProtocolVersion;
     let server_ip = Ipv4Addr::LOCALHOST;
@@ -72,15 +179,22 @@ fn mismatched_preferred_gateway_or_version_cannot_displace_tcp_or_keep_old_udp()
 
 #[test]
 fn translated_nat_pmp_grants_recover_and_cleanup_preserves_unrelated_mappings() {
-    exercise_translated_grants(false);
+    exercise_translated_grants(false, 41001);
 }
 
 #[test]
 fn tcp_only_renewal_cannot_pulse_an_idle_native_udp_flow() {
-    exercise_translated_grants(true);
+    exercise_translated_grants(true, 41001);
 }
 
-fn exercise_translated_grants(native: bool) {
+#[test]
+fn same_peer_number_keeps_native_and_direct_nat_pmp_leases_separate() {
+    for native in [true, false] {
+        exercise_translated_grants(native, 41000);
+    }
+}
+
+fn exercise_translated_grants(native: bool, udp_port: u16) {
     let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     socket
         .set_read_timeout(Some(Duration::from_millis(100)))
@@ -171,7 +285,8 @@ fn exercise_translated_grants(native: bool) {
         discovery_timeout_secs: 1,
         ..NatConfig::default()
     };
-    let fingerprint = fingerprint(endpoint);
+    let mut fingerprint = fingerprint(endpoint);
+    fingerprint.mappings[1].local_addr.set_port(udp_port);
     let mut state = WorkerState::default();
     let rounds = if native {
         [(8, true), (9, false), (10, false), (11, true)]
@@ -231,7 +346,7 @@ fn exercise_translated_grants(native: bool) {
     deletes.sort_unstable();
     assert_eq!(
         deletes,
-        [(1, 41001, 4, expected_udp), (2, 41000, 4, expected_udp)]
+        [(1, udp_port, 4, expected_udp), (2, 41000, 4, expected_udp)]
     );
     assert_eq!(active, BTreeSet::from(unrelated));
 }

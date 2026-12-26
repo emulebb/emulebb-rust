@@ -329,6 +329,11 @@ fn reconcile_blocking(
                             owned.retain(|receipt| *receipt != candidate);
                         }
                     }
+                    let error = if check.invalidated {
+                        error.context(super::retry::InvalidatedMapping(spec.clone()))
+                    } else {
+                        error
+                    };
                     return Err(error)
                         .with_context(|| format!("required UPnP mapping {} failed", spec.name));
                 }

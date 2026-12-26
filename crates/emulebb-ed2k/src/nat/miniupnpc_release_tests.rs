@@ -14,6 +14,9 @@ use super::{
 const SERVICE: &str = "urn:schemas-upnp-org:service:WANIPConnection:1";
 const OWNED_PORT: u16 = 41000;
 const REPLACED_PORT: u16 = 41001;
+const UDP_OWNED: u16 = 41002;
+const CONFLICT: u16 = 41003;
+type SoapRequest = (String, u16, TransportProtocol);
 const MARKER: &str = "emulebb-fixture-owner";
 
 #[test]
@@ -37,7 +40,7 @@ fn lost_route_does_not_reopen_a_reused_gateway_address() {
     release_gateway(owner, MARKER, &true.into()).unwrap();
 }
 
-fn with_gateway<T>(operation: impl FnOnce(&str) -> T) -> (T, Vec<(String, u16)>) {
+fn with_gateway<T>(operation: impl FnOnce(&str) -> T) -> (T, Vec<SoapRequest>) {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     listener.set_nonblocking(true).unwrap();
     let origin = format!("http://{}", listener.local_addr().unwrap());
@@ -90,10 +93,106 @@ fn native_upnp_release_deletes_only_a_current_owned_grant() {
     assert_eq!(
         requests,
         [
-            ("GetSpecificPortMappingEntry".into(), OWNED_PORT),
-            ("DeletePortMapping".into(), OWNED_PORT),
-            ("GetSpecificPortMappingEntry".into(), REPLACED_PORT),
+            (
+                "GetSpecificPortMappingEntry".into(),
+                OWNED_PORT,
+                TransportProtocol::Tcp
+            ),
+            (
+                "DeletePortMapping".into(),
+                OWNED_PORT,
+                TransportProtocol::Tcp
+            ),
+            (
+                "GetSpecificPortMappingEntry".into(),
+                REPLACED_PORT,
+                TransportProtocol::Tcp
+            ),
         ],
+    );
+}
+
+#[test]
+fn upnp_cleanup_checks_each_protocol_even_when_the_ports_match() {
+    use TransportProtocol::{Tcp, Udp};
+    let (released, requests) = with_gateway(|origin| {
+        let receipts = [OWNED_PORT, UDP_OWNED]
+            .into_iter()
+            .flat_map(|external_port| {
+                [Tcp, Udp].map(|protocol| MappingReceipt {
+                    protocol,
+                    external_port,
+                    internal_addr: "192.0.2.10:4662".parse().unwrap(),
+                })
+            })
+            .collect();
+        release_gateway(
+            OwnedGateway {
+                identity: GatewayIdentity {
+                    root_description_url: format!("{origin}/root.xml"),
+                    control_url: format!("{origin}/control"),
+                    service_type: SERVICE.into(),
+                },
+                receipts,
+            },
+            MARKER,
+            &false.into(),
+        )
+    });
+    released.unwrap();
+    let deleted: Vec<_> = requests
+        .iter()
+        .filter(|(op, _, _)| op == "DeletePortMapping")
+        .map(|(_, port, protocol)| (*port, *protocol))
+        .collect();
+    assert_eq!(deleted.len(), 2);
+    assert!(deleted.contains(&(OWNED_PORT, Tcp)));
+    assert!(deleted.contains(&(UDP_OWNED, Udp)));
+    assert_eq!(requests.len(), 6);
+}
+
+#[test]
+fn upnp_replaced_required_entry_carries_revocation_on_error() {
+    use super::super::{MappingExposure, MappingSpec, NatBackend, retry::InvalidatedMapping};
+    let spec = MappingSpec {
+        name: "ed2k_tcp".into(),
+        protocol: TransportProtocol::Tcp,
+        local_addr: "192.0.2.10:4662".parse().unwrap(),
+        exposure: MappingExposure::Required,
+        preferred_external_port: Some(CONFLICT),
+    };
+    let (error, requests) = with_gateway(|origin| {
+        let gateway = gateway_from_url(&format!("{origin}/root.xml"))
+            .unwrap()
+            .unwrap();
+        super::reconcile_blocking(
+            NatBackend::Upnp,
+            &NatConfig {
+                bind_ip: Some("192.0.2.10".into()),
+                ..NatConfig::default()
+            },
+            std::slice::from_ref(&spec),
+            &gateway,
+            &mut Vec::new(),
+            MARKER,
+            &false.into(),
+        )
+        .err()
+        .expect("a foreign endpoint cannot be overwritten")
+    });
+    assert_eq!(
+        error
+            .downcast_ref::<InvalidatedMapping>()
+            .map(|reason| &reason.0),
+        Some(&spec)
+    );
+    assert_eq!(
+        requests,
+        [(
+            "GetSpecificPortMappingEntry".into(),
+            CONFLICT,
+            TransportProtocol::Tcp
+        )]
     );
 }
 
@@ -129,14 +228,22 @@ fn denied_upnp_renewal_with_readable_owned_entry_stays_denied() {
     assert_eq!(
         requests,
         [
-            ("GetSpecificPortMappingEntry".into(), OWNED_PORT),
-            ("AddPortMapping".into(), OWNED_PORT),
-            ("GetSpecificPortMappingEntry".into(), OWNED_PORT),
+            (
+                "GetSpecificPortMappingEntry".into(),
+                OWNED_PORT,
+                TransportProtocol::Tcp
+            ),
+            ("AddPortMapping".into(), OWNED_PORT, TransportProtocol::Tcp),
+            (
+                "GetSpecificPortMappingEntry".into(),
+                OWNED_PORT,
+                TransportProtocol::Tcp
+            ),
         ],
     );
 }
 
-fn serve_request(mut stream: TcpStream, requests: &mut Vec<(String, u16)>) {
+fn serve_request(mut stream: TcpStream, requests: &mut Vec<SoapRequest>) {
     stream.set_nonblocking(false).unwrap();
     stream
         .set_read_timeout(Some(Duration::from_secs(2)))
@@ -195,17 +302,31 @@ fn serve_request(mut stream: TcpStream, requests: &mut Vec<(String, u16)>) {
                     .0
                     .parse()
                     .unwrap();
-                requests.push((action.clone(), port));
+                let protocol = if body.contains("<NewProtocol>TCP</NewProtocol>") {
+                    TransportProtocol::Tcp
+                } else {
+                    assert!(body.contains("<NewProtocol>UDP</NewProtocol>"));
+                    TransportProtocol::Udp
+                };
+                requests.push((action.clone(), port, protocol));
                 if action != "GetSpecificPortMappingEntry" {
                     String::new()
                 } else {
-                    let description = if port == OWNED_PORT {
+                    let description = if matches!(
+                        (port, protocol),
+                        (OWNED_PORT, TransportProtocol::Tcp) | (UDP_OWNED, TransportProtocol::Udp)
+                    ) {
                         MARKER
                     } else {
                         "another-client"
                     };
+                    let address = if port == CONFLICT {
+                        "192.0.2.11"
+                    } else {
+                        "192.0.2.10"
+                    };
                     format!(
-                        "<NewInternalPort>4662</NewInternalPort><NewInternalClient>192.0.2.10</NewInternalClient><NewEnabled>1</NewEnabled><NewPortMappingDescription>{description}</NewPortMappingDescription><NewLeaseDuration>12</NewLeaseDuration>"
+                        "<NewInternalPort>4662</NewInternalPort><NewInternalClient>{address}</NewInternalClient><NewEnabled>1</NewEnabled><NewPortMappingDescription>{description}</NewPortMappingDescription><NewLeaseDuration>12</NewLeaseDuration>"
                     )
                 }
             }

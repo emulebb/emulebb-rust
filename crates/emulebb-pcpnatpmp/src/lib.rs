@@ -98,6 +98,19 @@ impl std::fmt::Display for MappingRefusal {
 
 impl std::error::Error for MappingRefusal {}
 
+/// The native flow cannot be renewed again, but the gateway has not
+/// permanently denied future requests. A fresh context can recover it.
+#[derive(Debug)]
+pub struct TerminalMappingFailure(String);
+
+impl std::fmt::Display for TerminalMappingFailure {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(formatter)
+    }
+}
+
+impl std::error::Error for TerminalMappingFailure {}
+
 fn nat_pmp_error(operation: &str, result: u16) -> anyhow::Error {
     let message = format!("NAT-PMP {operation} failed with result code {result}");
     // RFC 6886: unsupported version, not authorized, unsupported opcode.
@@ -128,6 +141,7 @@ pub struct Client {
     source_ip: Ipv4Addr,
     explicit_server: Option<SocketAddrV4>,
     nat_pmp_fallback: Option<NatPmpFallback>,
+    superseded: bool,
 }
 
 impl Client {
@@ -176,6 +190,7 @@ impl Client {
                 ServerSelection::Explicit(endpoint) => Some(endpoint),
             },
             nat_pmp_fallback: None,
+            superseded: false,
         };
         if let ServerSelection::Explicit(endpoint) = selection {
             let mut server = sockaddr(endpoint);
@@ -303,6 +318,12 @@ impl Client {
         // SAFETY: this retained flow remains owned by the live context.
         unsafe { sys::pcp_flow_set_lifetime(flow.raw, lifetime_secs) };
         wait_for_mapping(flow.raw, flow.request.protocol, timeout)
+    }
+
+    /// Transfer ownership to a newly granted replacement. A final native
+    /// delete could remove that replacement on the same NAT-PMP tuple.
+    pub fn retire_replaced(mut self) {
+        self.superseded = true;
     }
 
     /// Deletes every retained mapping and releases its native flow.
@@ -480,7 +501,7 @@ fn exchange<T>(
 
 impl Drop for Client {
     fn drop(&mut self) {
-        let close_flows = i32::from(!self.route_lost.load(Ordering::Acquire));
+        let close_flows = i32::from(!self.superseded && !self.route_lost.load(Ordering::Acquire));
         // SAFETY: the client uniquely owns this live context. Passing zero
         // frees the flows and sockets without a last network delete pulse.
         unsafe { sys::pcp_terminate(self.raw, close_flows) };
@@ -534,6 +555,9 @@ fn wait_for_mapping(
             .all(|info| matches!(info.pcp_result_code, 1 | 2 | 4 | 5 | 9))
     {
         return Err(MappingRefusal(message).into());
+    }
+    if state == sys::PCP_STATE_FAILED {
+        return Err(TerminalMappingFailure(message).into());
     }
     Err(anyhow!(message))
 }
@@ -744,6 +768,50 @@ mod tests {
     }
 
     #[test]
+    fn pcp_shared_peer_port_maps_and_deletes_each_transport_independently() {
+        let observed = observe_mock_server(MockProtocol::PcpV2, |endpoint, _| {
+            let client =
+                || Client::new(Ipv4Addr::LOCALHOST, ServerSelection::Explicit(endpoint)).unwrap();
+            let mut tcp = client();
+            let mut udp = client();
+            for (owner, protocol) in [
+                (&mut tcp, TransportProtocol::Tcp),
+                (&mut udp, TransportProtocol::Udp),
+            ] {
+                let grant = owner
+                    .map(
+                        MappingRequest {
+                            protocol,
+                            ..mapping_request()
+                        },
+                        Duration::from_secs(2),
+                    )
+                    .unwrap();
+                assert_eq!(grant.protocol, protocol);
+                assert_eq!(grant.protocol_version, ProtocolVersion::PcpV2);
+                assert_eq!(grant.external_addr.port(), 41_000);
+            }
+            tcp.release_all(Duration::from_millis(250));
+            let renewed = udp.renew(0, 180, Duration::from_secs(2)).unwrap();
+            assert_eq!(renewed.external_addr.port(), 41_000);
+            udp.release_all(Duration::from_millis(250));
+        });
+        assert!(observed.deletes.is_empty());
+        let mut operations = observed.pcp;
+        operations.dedup();
+        assert_eq!(
+            operations,
+            [
+                (6, 41_000, 120),
+                (17, 41_000, 120),
+                (6, 41_000, 0),
+                (17, 41_000, 180),
+                (17, 41_000, 0),
+            ]
+        );
+    }
+
+    #[test]
     fn deterministic_server_proves_nat_pmp_v0_fallback() {
         let _ = with_mock_server(MockProtocol::NatPmpV0, |endpoint, _| {
             let mut client =
@@ -836,6 +904,19 @@ mod tests {
         test_protocol: MockProtocol,
         test: impl FnOnce(SocketAddrV4, &AtomicBool),
     ) -> Vec<[u8; 12]> {
+        observe_mock_server(test_protocol, test).deletes
+    }
+
+    #[derive(Default)]
+    struct ObservedMappings {
+        deletes: Vec<[u8; 12]>,
+        pcp: Vec<(u8, u16, u32)>,
+    }
+
+    fn observe_mock_server(
+        test_protocol: MockProtocol,
+        test: impl FnOnce(SocketAddrV4, &AtomicBool),
+    ) -> ObservedMappings {
         let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         socket
             .set_read_timeout(Some(Duration::from_millis(100)))
@@ -850,17 +931,24 @@ mod tests {
         let thread_refuse = Arc::clone(&refuse);
         let worker = thread::spawn(move || {
             let mut buffer = [0_u8; 1100];
-            let mut delete_requests = Vec::new();
+            let mut observed = ObservedMappings::default();
             while !thread_stop.load(Ordering::Relaxed) {
                 match socket.recv_from(&mut buffer) {
                     Ok((size, peer)) => {
                         let request = &buffer[..size];
+                        if request.len() >= 60 && request[..2] == [2, 1] {
+                            observed.pcp.push((
+                                request[36],
+                                u16::from_be_bytes([request[40], request[41]]),
+                                u32::from_be_bytes(request[4..8].try_into().unwrap()),
+                            ));
+                        }
                         if let Ok(packet) = <[u8; 12]>::try_from(request)
                             && packet[0] == 0
                             && matches!(packet[1], 1 | 2)
                             && packet[8..12] == [0; 4]
                         {
-                            delete_requests.push(packet);
+                            observed.deletes.push(packet);
                         }
                         let mut response = mock_response(test_protocol, request);
                         if response.len() == 16
@@ -885,7 +973,7 @@ mod tests {
                     Err(error) => panic!("mock PCP server receive failed: {error}"),
                 }
             }
-            delete_requests
+            observed
         });
 
         test(endpoint, &refuse);

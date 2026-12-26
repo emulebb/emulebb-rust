@@ -9,6 +9,7 @@ struct Gateway {
     missing: AtomicBool,
     optional_denied: AtomicBool,
     invalidated: AtomicBool,
+    lost_tcp: AtomicBool,
     lost: AtomicBool,
     permanent: AtomicBool,
     releasing: tokio::sync::Notify,
@@ -32,6 +33,7 @@ impl Gateway {
             missing: AtomicBool::new(false),
             optional_denied: AtomicBool::new(false),
             invalidated: AtomicBool::new(false),
+            lost_tcp: AtomicBool::new(false),
             lost: AtomicBool::new(false),
             permanent: AtomicBool::new(false),
             releasing: Default::default(),
@@ -70,7 +72,11 @@ impl PortMappingProvider for Gateway {
         if self.slow.load(Ordering::SeqCst) {
             tokio::time::sleep(Duration::from_secs(21)).await;
         }
-        if self.denied.load(Ordering::SeqCst) {
+        if self.denied.load(Ordering::SeqCst)
+            && mappings
+                .iter()
+                .any(|spec| spec.exposure == MappingExposure::Required)
+        {
             self.fake.reconcile_calls.fetch_add(1, Ordering::SeqCst);
             return Err(emulebb_miniupnpc::AddPortMappingError {
                 code: Some(606),
@@ -81,6 +87,24 @@ impl PortMappingProvider for Gateway {
         self.fake
             .reconcile(config, mappings, Arc::clone(&status))
             .await?;
+        if self.lost_tcp.load(Ordering::SeqCst)
+            && let Some(tcp) = mappings
+                .iter()
+                .find(|spec| spec.protocol == TransportProtocol::Tcp)
+        {
+            let mut snapshot = status.write().await;
+            if self.backend() == NatBackend::Upnp {
+                snapshot.mappings.clear();
+                snapshot.invalidated_mappings.push(tcp.clone());
+                bail!("mapping no longer belongs to this client");
+            }
+            let bad = snapshot
+                .mappings
+                .iter_mut()
+                .find(|mapping| mapping.protocol == TransportProtocol::Tcp)
+                .unwrap();
+            bad.external_addr.set_port(0);
+        }
         if self.permanent.load(Ordering::SeqCst) {
             for mapping in &mut status.write().await.mappings {
                 mapping.lease = MappingLease::Permanent;
@@ -235,15 +259,17 @@ async fn partial_renewal_keeps_the_original_udp_deadline_and_recovery_schedule()
     let mut nat = manager(NatRetryHistory::default(), &[&pcp]);
     let internal = nat.mappings[1].local_addr.port();
     let translated = 42_000;
+    nat.mappings[0].preferred_external_port = Some(translated);
     nat.mappings[1].preferred_external_port = Some(translated);
     let authority = crate::reachability::ReachabilityRuntimeAuthority::new();
     let lease = authority.begin_runtime();
     let reader = authority.reader();
-    nat.reachability = Arc::new(NatPortPublisher::new(lease.writer(), 4662, internal));
+    nat.reachability = Arc::new(NatPortPublisher::new(lease.writer(), internal, internal));
 
     nat.start().await.unwrap();
     let udp = nat.status().await.mappings[1].clone();
     assert_eq!(reader.advertised_udp_port(internal), translated);
+    assert_eq!(reader.advertised_tcp_port(internal), translated);
     pcp.missing.store(true, Ordering::SeqCst);
     advance(60).await;
     assert_eq!(nat.status().await.mappings[1], udp);
@@ -254,6 +280,7 @@ async fn partial_renewal_keeps_the_original_udp_deadline_and_recovery_schedule()
     assert_eq!(nat.status().await.mappings[1], udp);
     advance(1).await;
     assert_eq!(reader.advertised_udp_port(internal), internal);
+    assert_eq!(reader.advertised_tcp_port(internal), translated);
     assert_eq!(nat.status().await.mappings.len(), 1);
 
     pcp.missing.store(false, Ordering::SeqCst);
@@ -263,6 +290,136 @@ async fn partial_renewal_keeps_the_original_udp_deadline_and_recovery_schedule()
     assert_eq!(pcp.udp_attempts(), 4);
     assert_eq!(reader.advertised_udp_port(internal), translated);
     nat.stop().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn lost_tcp_grant_is_withdrawn_before_expiry_but_a_timeout_retains_it() {
+    for backend in [NatBackend::Upnp, NatBackend::PcpNatpmp] {
+        let gateway = Gateway::new(backend);
+        let mut nat = manager(NatRetryHistory::default(), &[&gateway]);
+        let internal = nat.mappings[0].local_addr.port();
+        assert_eq!(internal, nat.mappings[1].local_addr.port());
+        let mapped = 42_421;
+        for spec in &mut nat.mappings {
+            spec.preferred_external_port = Some(mapped);
+        }
+        let authority = crate::reachability::ReachabilityRuntimeAuthority::new();
+        let lease = authority.begin_runtime();
+        let reader = authority.reader();
+        nat.reachability = Arc::new(NatPortPublisher::new(lease.writer(), internal, internal));
+        let ports = || {
+            (
+                reader.advertised_tcp_port(internal),
+                reader.advertised_udp_port(internal),
+            )
+        };
+        nat.start().await.unwrap();
+        assert_eq!(ports(), (mapped, mapped));
+        gateway.fail(1);
+        advance(60).await;
+        assert_eq!(ports(), (mapped, mapped), "a timeout is not a revocation");
+        gateway.lost_tcp.store(true, Ordering::SeqCst);
+        advance(30).await;
+        assert_eq!(
+            ports(),
+            (internal, mapped),
+            "{backend} confirmed TCP removal"
+        );
+        let status = nat.status().await;
+        assert!(status.last_error.is_some());
+        assert_eq!(status.mappings.len(), 1);
+        assert_eq!(status.mappings[0].protocol, TransportProtocol::Udp);
+        gateway.lost_tcp.store(false, Ordering::SeqCst);
+        nat.reconcile_now().await.unwrap();
+        assert_eq!(ports(), (mapped, mapped));
+        nat.stop().await.unwrap();
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn denied_tcp_does_not_starve_a_working_udp_or_rearm_tcp() {
+    for backend in [NatBackend::Upnp, NatBackend::PcpNatpmp] {
+        let gateway = Gateway::new(backend);
+        let mut nat = manager(NatRetryHistory::default(), &[&gateway]);
+        let internal = nat.mappings[0].local_addr.port();
+        for spec in &mut nat.mappings {
+            spec.preferred_external_port = Some(42_222);
+        }
+        let authority = crate::reachability::ReachabilityRuntimeAuthority::new();
+        let lease = authority.begin_runtime();
+        let reader = authority.reader();
+        nat.reachability = Arc::new(NatPortPublisher::new(lease.writer(), internal, internal));
+        nat.start().await.unwrap();
+        gateway.denied.store(true, Ordering::SeqCst);
+        advance(60).await;
+        assert_eq!(gateway.udp_attempts(), 2);
+        assert_eq!(
+            reader.advertised_tcp_port(internal),
+            42_222,
+            "refusal alone does not revoke a current grant"
+        );
+        for round in 3..=6 {
+            advance(60).await;
+            assert_eq!(gateway.udp_attempts(), round);
+            assert_eq!(
+                gateway.attempts(),
+                round + 1,
+                "TCP refusal must stay latched"
+            );
+            let status = nat.status().await;
+            assert!(status.last_error.is_some());
+            assert_eq!(status.mappings.len(), 1);
+            assert_eq!(reader.advertised_tcp_port(internal), internal);
+            assert_eq!(reader.advertised_udp_port(internal), 42_222);
+        }
+        gateway.missing.store(true, Ordering::SeqCst);
+        gateway.optional_denied.store(true, Ordering::SeqCst);
+        advance(60).await;
+        assert_eq!(gateway.udp_attempts(), 7);
+        advance(7200).await;
+        assert_eq!(gateway.attempts(), 8);
+        assert!(nat.status().await.mappings.is_empty());
+        assert_eq!(reader.advertised_udp_port(internal), internal);
+        gateway.denied.store(false, Ordering::SeqCst);
+        gateway.missing.store(false, Ordering::SeqCst);
+        nat.reconcile_now().await.unwrap();
+        assert_eq!(reader.advertised_tcp_port(internal), 42_222);
+        assert_eq!(reader.advertised_udp_port(internal), 42_222);
+        nat.stop().await.unwrap();
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn denied_tcp_prefers_a_full_fallback_and_respects_strict_startup() {
+    let primary = Gateway::new(NatBackend::Upnp);
+    let fallback = Gateway::new(NatBackend::PcpNatpmp);
+    primary.denied.store(true, Ordering::SeqCst);
+    let mut best_effort = manager(NatRetryHistory::default(), &[&primary, &fallback]);
+    best_effort.config.require_initial_mapping = false;
+    best_effort.start().await.unwrap();
+    assert_eq!(
+        best_effort.status().await.backend,
+        Some(NatBackend::PcpNatpmp)
+    );
+    assert_eq!(primary.udp_attempts(), 0);
+    best_effort.stop().await.unwrap();
+
+    let strict = manager(NatRetryHistory::default(), &[&primary]);
+    strict.start().await.unwrap_err();
+    assert_eq!(primary.udp_attempts(), 0);
+    strict.stop().await.unwrap();
+
+    let mut optional = manager(NatRetryHistory::default(), &[&primary]);
+    optional.config.require_initial_mapping = false;
+    optional.start().await.unwrap_err();
+    assert_eq!(primary.udp_attempts(), 1);
+    assert_eq!(
+        optional.status().await.mappings[0].protocol,
+        TransportProtocol::Udp
+    );
+    advance(60).await;
+    assert_eq!(primary.udp_attempts(), 2);
+    optional.stop().await.unwrap();
 }
 
 #[tokio::test(start_paused = true)]

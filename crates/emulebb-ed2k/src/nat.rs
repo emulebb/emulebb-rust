@@ -707,6 +707,9 @@ async fn run_manager_loop(
             backend_order_display(&config.backend_order),
             requested_mappings_display(&mappings)
         );
+        // A failed renewal can carry authoritative evidence of a removed
+        // mapping. Compare against the grants we actually advertised.
+        let previous = status.read().await.mappings.clone();
         let (result, next_attempt) = reconcile_once(
             &config,
             &mappings,
@@ -757,14 +760,7 @@ async fn run_manager_loop(
                 guard.external_ip_override = config.external_ip_override.clone();
                 guard.last_error = Some(error.to_string());
                 guard.last_refresh_unix_secs = Some(now);
-                // A permanent grant has no deadline to retire it after its
-                // gateway stops confirming it. Keep timed grants only until expiry.
-                let observed = Instant::now();
-                let before = guard.mappings.len();
-                guard.mappings.retain(|mapping| {
-                    mapping.lease.valid_until().is_some() && mapping.is_current_at(observed)
-                });
-                let changed = (guard.mappings.len() != before).then(|| guard.clone());
+                let changed = (guard.mappings != previous).then(|| guard.clone());
                 drop(guard);
                 if let Some(current) = changed
                     && !retirement.is_requested()
