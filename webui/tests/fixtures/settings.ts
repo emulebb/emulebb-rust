@@ -28,6 +28,7 @@ export const settingsSurfaceFixture: SettingsSurface = {
       kind: "text", minBytes: 1, maxBytes: 256, forbidControls: false, requireNonblank: true
     }, "restart", "none", true),
     field("network.p2p.tcpPort", integer(1, 65535), "restart", "port"),
+    field("network.p2p.udpPort", integer(1, 65535), "restart", "port"),
     field("network.connections.maxConnections", integer(1, 2147483647), "live", "connections"),
     field("network.servers.keepaliveMinutes", integer(0, 1440), "restart", "whole minutes"),
     field("network.servers.safeConnect", { kind: "boolean" }),

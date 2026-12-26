@@ -290,6 +290,62 @@ async fn settings_patch_saves_restart_values_and_applies_only_admitted_live_valu
 }
 
 #[tokio::test]
+async fn settings_keep_shared_and_distinct_peer_ports_after_restart() {
+    for udp in [45678, 45679] {
+        let (app, core, database, _) = atomic_settings_router();
+        let (status, updated) = atomic_settings_response(
+            &app,
+            "PATCH",
+            json!({
+                "expectedRevision": "1", "set": {"network": {
+                    "p2p": {"tcpPort": 45678, "udpPort": udp},
+                    "nat": {"enabled": false}
+                }}
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{updated}");
+        assert_eq!(updated["meta"]["settingsRevision"], "2");
+        let network = &updated["data"]["saved"]["network"];
+        assert_eq!(
+            network["p2p"]["tcpPort"],
+            json!({"mode": "custom", "value": 45678})
+        );
+        assert_eq!(
+            network["p2p"]["udpPort"],
+            json!({"mode": "custom", "value": udp})
+        );
+        assert_eq!(network["nat"]["enabled"]["value"], false);
+        let effective = &updated["data"]["effective"]["network"]["p2p"];
+        assert_eq!(effective["tcpPort"], 20019);
+        assert_eq!(effective["udpPort"], 20020);
+        let pending = updated["data"]["application"]["pendingRestart"]
+            .as_array()
+            .unwrap();
+        for key in [
+            "network.p2p.tcpPort",
+            "network.p2p.udpPort",
+            "network.nat.enabled",
+        ] {
+            assert!(pending.contains(&json!(key)));
+        }
+        drop(app);
+        core.drain_persistence().await.unwrap();
+        drop(core);
+        let restored = EmulebbCore::new(
+            "test",
+            FileIndex::open(database).unwrap(),
+            unique_test_dir("ports-restart"),
+        )
+        .unwrap();
+        let values = restored.effective_settings().await.unwrap().network;
+        assert_eq!((values.p2p.tcp_port, values.p2p.udp_port), (45678, udp));
+        assert!(!values.nat.enabled);
+        restored.drain_persistence().await.unwrap();
+    }
+}
+
+#[tokio::test]
 async fn stale_settings_revision_returns_conflict_without_mutation() {
     let (app, core, _, sql) = atomic_settings_router();
     let change = json!({"expectedRevision":"1","set":{"transfers":{"upload":{"baseSlots":4}}}});

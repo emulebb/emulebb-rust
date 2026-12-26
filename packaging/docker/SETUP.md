@@ -31,6 +31,36 @@ For LAN access, set `EMULEBB_WEBUI_BIND` to the Docker host's LAN IPv4 address i
 
 The direct example publishes TCP `20019` and UDP `20020`. Set `EMULEBB_PEER_BIND` to a specific host IPv4 address to narrow their exposure. For Internet inbound peers, allow these ports in the host firewall and forward the matching TCP and UDP ports through your router if your connection permits it. Keep the WebUI port private.
 
+### One port for TCP and UDP
+
+If your router or VPN forwards both protocols on one number, open **Settings → Network**.
+For example, enter `45678` for **TCP listening port**, then select **Copy TCP port to UDP**.
+The copy sets the UDP value once. Both fields remain independently editable.
+If the forward is configured on the router or by a VPN client, disable
+`network.nat.enabled` to avoid competing mapping requests. Save and restart the daemon.
+Check the running listener addresses in **Network status**.
+
+In the direct example, change the two peer entries under `ports` to
+`45678:45678/tcp` and `45678:45678/udp`. Keep the WebUI entry separate and private.
+The UDP socket serves both Kad and eD2K clients. Replies to outgoing server
+queries use a separate, temporary local socket and need no additional forward.
+
+For a headless setup, get the current `meta.settingsRevision` from
+`GET /api/v1/settings`. Use that revision in a single authenticated
+`PATCH /api/v1/settings` request. This example assumes the forward is already managed.
+
+```json
+{
+  "expectedRevision": "1",
+  "set": {
+    "network": {
+      "p2p": { "tcpPort": 45678, "udpPort": 45678 },
+      "nat": { "enabled": false }
+    }
+  }
+}
+```
+
 ## Gluetun with a custom OpenVPN profile
 
 Use `compose.gluetun.example.yaml` on a Linux Docker engine with `/dev/net/tun` available. Run the commands from the directory containing the YAML and `.env` files. Gluetun owns the tunnel capability, firewall, and published WebUI port. Compose waits for Gluetun's own health check before starting eMuleBB in its network namespace.
@@ -94,6 +124,39 @@ docker compose -f compose.gluetun.example.yaml exec emulebb-rust \
 ```
 
 Publishing TCP `20017` on Gluetun provides authenticated WebUI access. Inbound peer connectivity requires a compatible port assignment from the VPN provider, matching eMuleBB listener settings, and the corresponding tunnel firewall rule in Gluetun. Confirm the provider route before relying on inbound peers.
+
+### Forwarding through the tunnel
+
+Keep `network_mode: service:gluetun`. Do not publish peer ports on the Docker
+host for VPN traffic. A static VPN forward needs the matching tunnel input
+rule in Gluetun (`FIREWALL_VPN_INPUT_PORTS` for a manually managed assignment).
+Keep the management port out of that rule. When Gluetun owns forwarding,
+let it maintain the tunnel rule. Only one component should manage the lease.
+
+For [hide.me dynamic forwarding](https://hide.me/en/help/how-do-i-activate-dynamic-port-forwarding/),
+enable forwarding on the VPN connection first. On manually configured
+connections, follow hide.me's instructions for the `@pf` username suffix.
+Use VPN Guard in Block mode, select the tunnel interface and permit the local
+TCP and UDP listener numbers through the tunnel firewall. If eMuleBB owns the leases,
+leave Gluetun port forwarding off. Set `network.nat.enabled` to `true` and
+use `["pcp-natpmp"]` for `network.nat.backendOrder`. If automatic discovery
+cannot find the VPN gateway, use only a confirmed tunnel gateway IPv4 address
+for `network.nat.pcpServerIp`. Never point this at the physical LAN router.
+Leave UPnP off on a pinned interface. Its gateway HTTP requests cannot
+be confined to that interface. The VPN gateway can translate TCP and UDP to
+different public numbers even with equal local ports. A translated grant
+does not require changing the local listener.
+
+If another process instead assigns a new **listening** port, update both
+settings together and restart after the assignment changes. A provider can
+forward only TCP, only UDP or neither. Verify the two protocols separately
+after a reconnect. Check the actual listeners, the advertised ports, and the
+grant and remaining lifetime for each daemon-managed mapping. An eD2K High ID
+confirms the server's TCP verdict. Check Kad's TCP and UDP firewall states
+separately. A working tunnel or a gateway grant alone cannot establish either.
+For High ID with firewalled UDP, check UDP coverage and the tunnel firewall.
+For open UDP with Low ID, check the TCP forward and server login. A provider
+without inbound forwarding can still allow outbound transfers.
 
 ## Storage, upgrades, and continuous operation
 

@@ -1286,6 +1286,62 @@ async fn conflicting_peer_socket_is_detected_before_nat_start() {
 }
 
 #[tokio::test]
+async fn shared_peer_port_requires_both_sockets_and_loses_proof_when_guard_closes() {
+    use crate::{EndpointRole, InboundDiagnostics, NetworkReadiness};
+    let root = unique_runtime_dir("one-peer-port");
+    // TCP ephemeral allocation may repeatedly choose UDP-excluded port
+    // ranges on Windows. Sample across the range and hold both sockets.
+    let (tcp, udp) = (0..64)
+        .find_map(|slot| {
+            let port = 20_000 + ((std::process::id() % 27_000 + 997 * slot) % 27_000) as u16;
+            let tcp = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, port)).ok()?;
+            let udp = std::net::UdpSocket::bind(tcp.local_addr().ok()?).ok()?;
+            Some((tcp, udp))
+        })
+        .expect("one available TCP and UDP pair");
+    let endpoint = tcp.local_addr().unwrap();
+    let core = guarded_local_p2p_with_settings(&root, false, true, |network| {
+        network.kad_bind_addr = endpoint;
+        network.listen_port = endpoint.port();
+        network.ed2k.listen_port = Some(endpoint.port());
+    });
+    let error = core.connect_ed2k().await.unwrap_err();
+    assert!(error.to_string().contains("Kad runtime"), "{error:#}");
+    assert!(core.ed2k_runtime.lock().await.is_none());
+    drop(udp);
+    let error = core.connect_ed2k().await.unwrap_err();
+    assert!(error.to_string().contains("TCP listener"), "{error:#}");
+    assert!(core.network_diagnostics().await.endpoints.is_empty());
+    drop(tcp);
+    core.connect_ed2k().await.unwrap();
+    core.disconnect_ed2k_server().await.unwrap();
+    let state = core.network_diagnostics().await;
+    assert_eq!(state.readiness, NetworkReadiness::Ready);
+    assert_eq!(state.endpoints.len(), 2);
+    for role in [EndpointRole::Ed2kPeerTcp, EndpointRole::KadUdp] {
+        let socket = state
+            .endpoints
+            .iter()
+            .find(|info| info.role == role)
+            .unwrap();
+        assert_eq!(socket.local_address, endpoint);
+        assert_eq!(socket.advertised_port, endpoint.port());
+        assert!(socket.gateway_grant.is_none());
+        assert_eq!(socket.inbound, InboundDiagnostics::Unknown);
+    }
+    let peer = tokio::net::TcpStream::connect(endpoint).await.unwrap();
+    let dht = core.ed2k_runtime.lock().await.as_ref().unwrap().dht.clone();
+    assert_eq!(dht.bind_addr().unwrap(), endpoint);
+    assert!(std::net::UdpSocket::bind(endpoint).is_err());
+    core.update_vpn_guard_binding(false);
+    assert!(core.network_diagnostics().await.endpoints.is_empty());
+    assert!(dht.bind_addr().is_err());
+    drop(peer);
+    core.disconnect_ed2k().await.unwrap();
+    core.drain_persistence().await.unwrap();
+}
+
+#[tokio::test]
 async fn cancelled_actual_startup_before_install_retires_owner_handoff() {
     let root = unique_runtime_dir("kad-startup-cancel");
     let mut network = test_network_config_with_store(

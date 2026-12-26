@@ -117,6 +117,8 @@ export function settingsPatch(snapshot: SettingsSnapshot, fields: SettingField[]
 
 export function settingLabel(key: string): string {
   if (key === "network.wireIdentity") return "Client identity";
+  if (key === "network.p2p.tcpPort") return "TCP listening port";
+  if (key === "network.p2p.udpPort") return "UDP listening port";
   return key.split(".").slice(1).map((part) => {
     const words = part.replace(/([a-z0-9])([A-Z])/g, "$1 $2").toLowerCase();
     return (words[0].toUpperCase() + words.slice(1)).replace(/\bip\b/gi, "IP").replace(/\bdns\b/gi, "DNS")

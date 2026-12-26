@@ -129,6 +129,9 @@ export function SettingsView(props: {
       <div class="settings-grid">
         {surface.fields.filter((field) => field.key.startsWith(group + ".")).map((field) => <SettingEditor key={field.key} field={field}
           draft={draft[field.key]} busy={busy} error={errors.get(field.key) ?? issues[field.key]}
+          tcpPort={field.key === "network.p2p.udpPort" && draft["network.p2p.tcpPort"]
+            ? errors.has("network.p2p.tcpPort") || issues["network.p2p.tcpPort"] ? null : draft["network.p2p.tcpPort"].text
+            : undefined}
           running={settingAt(snapshot.data.effective, field.key) as SettingsValue}
           saved={savedSetting(snapshot.data.saved, field.key).value}
           schema={fieldSchema(surface, field.key)} onChange={(item) => update(field.key, item)} />)}
@@ -160,6 +163,13 @@ export function SettingsView(props: {
         <Metric label="Granted mappings" value={mappings?.toString() ?? "Unknown"} />
         <Metric label="Upstream NAT" value={upstreamNatStatus(props.natStatus)} />
       </div>
+      {props.natStatus?.mappings?.map((grant) => <div class="view-grid compact-grid" key={grant.protocol + ":" + grant.localAddr}>
+        <Metric label={grant.protocol.toUpperCase() + " mapping"} value={grant.localAddr + " → " + grant.externalAddr} />
+        <Metric label="Provider" value={grant.backend === "upnp" ? "UPnP" : props.natStatus?.protocol || "PCP / NAT-PMP"} />
+        <Metric label="Lease at last check" value={grant.leaseKind === "finite"
+          ? grant.leaseExpiresInSecs + " s remaining" : grant.leaseKind === "permanent" ? "Permanent" : "Unknown"} />
+      </div>)}
+      {props.natStatus?.lastError && <p class="field-error" role="status">{props.natStatus.lastError}</p>}
       <button class="btn" type="button" onClick={props.refreshNat}>Refresh NAT</button>
     </div>
     <div class="settings-control-section" data-settings-section="vpnGuard" tabIndex={-1}><h3>VPN Guard</h3>
@@ -220,7 +230,7 @@ function fieldSchema(surface: SettingsSurface, key: string): Record<string, unkn
 }
 
 function SettingEditor(props: { field: SettingField; draft: SettingDraft; busy: boolean; error?: string; running: SettingsValue;
-  saved: SettingsValue; schema: Record<string, unknown>; onChange: (draft: SettingDraft) => void }) {
+  tcpPort?: string | null | undefined; saved: SettingsValue; schema: Record<string, unknown>; onChange: (draft: SettingDraft) => void }) {
   const { field, draft } = props;
   const label = settingLabel(field.key);
   const volumeReserve = ["storage.minFreeProfileBytes", "storage.minFreeTempBytes", "storage.minFreeIncomingBytes"].includes(field.key);
@@ -251,6 +261,10 @@ function SettingEditor(props: { field: SettingField; draft: SettingDraft; busy: 
         onChange={(event) => change(event.currentTarget.value)}>{values.map((value) => <option value={value} key={value}>{valueLabel(value)}</option>)}</select></label>
       : <label><span>{label}</span><input class="form-control" aria-label={label} aria-invalid={props.error ? "true" : "false"}
         inputMode={field.rule.kind === "integer" ? "numeric" : "text"} disabled={disabled} value={draft.text} onInput={(event) => change(event.currentTarget.value)} /></label>}
+    {props.tcpPort !== undefined && <button type="button" class="btn" disabled={props.busy || props.tcpPort === null}
+      onClick={() => { if (props.tcpPort) props.onChange({ mode: "custom", text: props.tcpPort, unset: false }); }}>
+      Copy TCP port to UDP
+    </button>}
     <small>Default: {valueLabel(field.defaultValue)}{field.unit !== "none" && !volumeReserve && ` · ${field.unit}`}</small>
     {JSON.stringify(props.running) !== JSON.stringify(props.saved) && <small>Running: {valueLabel(props.running)}</small>}
     {props.error && <span class="field-error" role="alert">{props.error}</span>}

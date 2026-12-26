@@ -60,6 +60,8 @@ describe("NAT status", () => {
           inbound: { status: "unknown" } }],
       } });
     expect(screen.getByText("Granted mappings").parentElement).toHaveTextContent("1");
+    expect(screen.getByText("TCP mapping").parentElement).toHaveTextContent("192.168.0.8:4662 → 203.0.113.8:14662");
+    expect(screen.getByText("Lease at last check").parentElement).toHaveTextContent("60 s remaining");
     expect(screen.getByText("Inbound reachability").parentElement).toHaveTextContent("Unknown");
     expect(screen.getByText("eD2K server ID").parentElement).toHaveTextContent("High ID");
     expect(screen.getByText("Upstream NAT").parentElement).toHaveTextContent("Unknown");
@@ -91,6 +93,30 @@ describe("canonical settings", () => {
     expect(parseSetting(field, { ...draft, text })).toBe(text);
     expect(parseSetting(field, { ...draft, text: "\ufeff" })).toBe("\ufeff");
     expect(parseSetting(field, { ...draft, unset: true })).toBeNull();
+  });
+
+  it("copies a validated TCP port once and saves two independent settings in one revision", async () => {
+    const { patch, session } = mount();
+    const copy = screen.getByRole("button", { name: "Copy TCP port to UDP" });
+    useCustom("TCP listening port");
+    fill("TCP listening port", "65536");
+    expect(copy).toBeDisabled();
+    fill("TCP listening port", "45678");
+    fireEvent.click(copy);
+    const udp = screen.getByLabelText("UDP listening port", { exact: true });
+    expect(udp).toBeEnabled();
+    expect(udp).toHaveValue("45678");
+    fill("TCP listening port", "45679");
+    expect(udp).toHaveValue("45678");
+    fill("TCP listening port", "45678");
+    save();
+    await waitFor(() => expect(patch).toHaveBeenCalledWith({
+      expectedRevision: "9007199254740993", set: { network: { p2p: { tcpPort: 45678, udpPort: 45678 } } }
+    }, session.signal));
+    expect(patch).toHaveBeenCalledTimes(1);
+    await waitFor(() => expect(screen.getByText("Saved changes require a daemon restart.")).toBeInTheDocument());
+    expect(screen.getByText("Running: 20019")).toBeInTheDocument();
+    expect(screen.getByText("Running: 20020")).toBeInTheDocument();
   });
 
   it("selects the stock client identity and shows it is pending restart", async () => {
