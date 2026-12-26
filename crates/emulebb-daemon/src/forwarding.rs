@@ -317,9 +317,9 @@ pub(super) fn unix_ms() -> u64 {
 }
 
 impl Lease {
-    pub fn reset(&mut self, now_ms: u64) {
+    pub fn reset(&mut self, through_ms: u64) {
         self.retire();
-        self.retired_through_ms = Some(self.retired_through_ms.unwrap_or_default().max(now_ms));
+        self.retired_through_ms = Some(self.retired_through_ms.unwrap_or_default().max(through_ms));
     }
 
     fn retire(&mut self) {
@@ -395,8 +395,14 @@ impl Lease {
             }
         };
         let expires_ms = if let Some(file) = value.validity {
+            if file.expires <= now_ms {
+                // A missed short renewal still superseded all older grants.
+                // Do not advance beyond its issue time: a separate fresh
+                // replacement may already be waiting behind this sample.
+                self.reset(file.issued);
+                return (Expired, None);
+            }
             if file.issued > now_ms
-                || file.expires <= now_ms
                 || self
                     .retired_through_ms
                     .is_some_and(|cut| file.issued <= cut)

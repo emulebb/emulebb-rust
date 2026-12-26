@@ -97,6 +97,42 @@ fn retired_generation_requires_fresh_input_even_for_the_same_port() {
 }
 
 #[test]
+fn expired_replacement_retires_older_unseen_assignments() {
+    let now = Instant::now();
+    let mut lease = Lease::default();
+    lease.reset(100);
+    assert_eq!(lease.decide(file(45000, 110, 300), 115, now).0, Assigned);
+
+    // Two grants arrived between polls. Only the latest is observed, just
+    // after its short lifetime elapsed. A delayed copy of the intermediate
+    // one still has time left but no longer owns either listener.
+    let latest = file(45002, 150, 160);
+    assert_eq!(lease.decide(latest, 170, now), (Expired, None));
+    assert_eq!(lease.deadline(), None);
+    let delayed = file(45001, 130, 240);
+    assert_eq!(
+        lease.decide(delayed, 171, now),
+        (Expired, None),
+        "an older lease replaced a later expired assignment"
+    );
+    assert_eq!(
+        lease.decide(file(45001, 150, 240), 172, now),
+        (Expired, None)
+    );
+    assert_eq!(
+        lease.decide(file(45002, 165, 320), 173, now),
+        (Assigned, NonZeroU16::new(45002))
+    );
+    // An older expired file also cannot roll the cutoff backwards.
+    assert_eq!(lease.decide(latest, 180, now), (Expired, None));
+    assert_eq!(
+        lease.decide(file(45003, 164, 340), 181, now),
+        (Expired, None)
+    );
+    assert_eq!(lease.decide(file(45003, 190, 340), 191, now).0, Assigned);
+}
+
+#[test]
 fn transient_control_error_uses_only_remaining_freshness_and_denial_revokes_immediately() {
     let now = Instant::now();
     let mut lease = Lease::default();
