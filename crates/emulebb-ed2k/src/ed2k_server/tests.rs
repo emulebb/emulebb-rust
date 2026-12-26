@@ -455,6 +455,84 @@ async fn zero_id_preserves_last_successful_id_for_the_next_login() {
 }
 
 #[tokio::test]
+async fn only_the_accepted_server_enables_kernel_tcp_keepalive() {
+    let (mut session, mut peer, _events, context, authority) = connected_id_change_fixture().await;
+    let reachability = active_server_reachability(&authority);
+    assert!(context.keepalive_interval.is_none());
+    session.socket_for_test().set_keepalive(false).unwrap();
+    for id in [0, 0x0102_0304] {
+        handle_server_packet(
+            &mut session,
+            id_change_packet(id, 0, None),
+            &context,
+            &reachability.writer,
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            session.socket_for_test().keepalive().unwrap(),
+            id != 0,
+            "kernel probes should start only with the first accepted login"
+        );
+    }
+    read_single_offer_file(&mut peer, 0x0102_0304).await;
+    assert!(context.keepalive_interval.is_none());
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))]
+    {
+        let socket = session.socket_for_test();
+        assert_eq!(
+            socket.tcp_keepalive_time().unwrap(),
+            std::time::Duration::from_secs(300)
+        );
+        assert_eq!(
+            socket.tcp_keepalive_interval().unwrap(),
+            std::time::Duration::from_secs(30)
+        );
+        assert_eq!(socket.tcp_keepalive_retries().unwrap(), 4);
+    }
+
+    // Even a new assigned ID on the same socket must not reapply options.
+    session.socket_for_test().set_keepalive(false).unwrap();
+    handle_server_packet(
+        &mut session,
+        id_change_packet(0x0102_0305, 0, None),
+        &context,
+        &reachability.writer,
+        false,
+    )
+    .await
+    .unwrap();
+    assert!(!session.socket_for_test().keepalive().unwrap());
+}
+
+#[tokio::test]
+async fn retired_server_login_never_enables_kernel_tcp_keepalive() {
+    let (mut session, _peer, _events, context, authority) = connected_id_change_fixture().await;
+    let reachability = active_server_reachability(&authority);
+    session.socket_for_test().set_keepalive(false).unwrap();
+    let _replacement = authority.begin_runtime();
+    let error = handle_server_packet(
+        &mut session,
+        id_change_packet(0x0102_0304, 0, None),
+        &context,
+        &reachability.writer,
+        false,
+    )
+    .await
+    .unwrap_err();
+    assert!(error.to_string().contains("route retired during login"));
+    assert!(!session.socket_for_test().keepalive().unwrap());
+}
+
+#[tokio::test]
 async fn redundant_same_id_idchange_does_not_rerun_connected_startup() {
     let (mut session, mut peer, mut events, context, reachability_authority) =
         connected_id_change_fixture().await;

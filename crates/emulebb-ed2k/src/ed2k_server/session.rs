@@ -291,6 +291,31 @@ impl Drop for ServerSession {
 }
 
 impl ServerSession {
+    /// Detect a lost TCP path even when the server has no application
+    /// traffic. Independent of the optional empty OP_OFFERFILES timer.
+    pub(super) fn enable_dead_peer_detection(&self) {
+        let probes = socket2::TcpKeepalive::new().with_time(Duration::from_secs(300));
+        // On targets without per-socket tuning socket2 still enables
+        // SO_KEEPALIVE and leaves any unsupported intervals to the OS.
+        #[cfg(any(
+            windows,
+            target_os = "linux",
+            target_os = "android",
+            target_os = "macos",
+            target_os = "freebsd",
+            target_os = "netbsd",
+            target_os = "dragonfly"
+        ))]
+        let probes = probes
+            .with_interval(Duration::from_secs(30))
+            .with_retries(4);
+        if let Err(error) = socket2::SockRef::from(&self.stream).set_tcp_keepalive(&probes) {
+            // Some kernels accept only a subset. A local tuning failure is
+            // not evidence against a server that just accepted our login.
+            debug!(%error, endpoint = %self.endpoint, "could not apply all server TCP keepalive options");
+        }
+    }
+
     pub(super) async fn connect(
         binding: crate::networking::EgressBinding,
         endpoint: SocketAddr,
@@ -571,6 +596,11 @@ impl ServerSession {
             server_list_requested: false,
             phase: ServerSessionPhase::Connecting,
         })
+    }
+
+    #[cfg(test)]
+    pub(super) fn socket_for_test(&self) -> socket2::SockRef<'_> {
+        socket2::SockRef::from(&self.stream)
     }
 
     #[cfg(test)]

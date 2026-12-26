@@ -153,8 +153,9 @@ pub(super) async fn handle_server_packet(
             // refresh flags/public-IP state. Only a real client-ID reassignment
             // (for example LowID-to-HighID) re-emits ConnectSucceeded and
             // republishes the offer-file catalog.
+            let first_login = !session.login_accepted;
             let connected_transition =
-                !session.login_accepted || session.assigned_client_id != Some(id_change.client_id);
+                first_login || session.assigned_client_id != Some(id_change.client_id);
             info!(
                 "ED2K server assigned client_id={} high_id={} server_flags={} reported_client_ip={}",
                 id_change.client_id,
@@ -196,6 +197,9 @@ pub(super) async fn handle_server_packet(
                 || context.session_cancel.is_cancelled()
             {
                 bail!("ED2K server route retired during login");
+            }
+            if first_login {
+                session.enable_dead_peer_detection();
             }
             context
                 .last_client_id
