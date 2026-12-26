@@ -88,6 +88,8 @@ pub(super) struct Attempt {
     state: Arc<AtomicU8>,
     generation: CancellationToken,
     cancel: CancellationToken,
+    // Only the plain attempt and its one late upgrade share this gate.
+    handoff: Option<Arc<tokio::sync::Mutex<()>>>,
     issued: Instant,
     wall: SystemTime,
 }
@@ -99,6 +101,7 @@ impl Attempt {
             state: Arc::new(AtomicU8::new(PENDING)),
             generation,
             cancel: CancellationToken::new(),
+            handoff: None,
             issued: Instant::now(),
             wall: SystemTime::now(),
         }
@@ -122,6 +125,11 @@ impl Attempt {
         }
         self.cancel.cancel();
         true
+    }
+
+    pub(super) async fn begin_dial(&self) -> Option<tokio::sync::OwnedMutexGuard<()>> {
+        let gate = self.handoff.as_ref()?;
+        Some(Arc::clone(gate).lock_owned().await)
     }
 
     pub(super) fn pending(&self) -> bool {
@@ -247,16 +255,20 @@ impl BuddyCallbacks {
             }
             return None;
         };
-        match &entry.state {
+        let handoff = match &entry.state {
             Entry::Early(_) | Entry::Issued => return None,
             Entry::Plain(first) if !first.replace() => return None,
-            Entry::Plain(_) | Entry::AwaitingIdentity => {}
-        }
+            Entry::Plain(first) => first.handoff.clone(),
+            Entry::AwaitingIdentity => None,
+        };
         entry.state = Entry::Issued;
         Some(AuthorizedDial {
             key,
             identity: Some(identity),
-            attempt: Attempt::for_link(key.file, generation, &self.cancel),
+            attempt: Attempt {
+                handoff,
+                ..Attempt::for_link(key.file, generation, &self.cancel)
+            },
         })
     }
 
@@ -291,8 +303,9 @@ impl BuddyCallbacks {
             }
             return None;
         }
-        let attempt = Attempt::for_link(key.file, generation.clone(), &self.cancel);
+        let mut attempt = Attempt::for_link(key.file, generation.clone(), &self.cancel);
         let entry = if identity.is_none() {
+            attempt.handoff = Some(Arc::new(tokio::sync::Mutex::new(())));
             Entry::Plain(attempt.clone())
         } else {
             Entry::Issued

@@ -269,6 +269,13 @@ async fn serve_callback_session(
     request: Ed2kCallbackSessionRequest,
     attempt: Option<Attempt>,
 ) -> anyhow::Result<()> {
+    // A replacement may be scheduled before the old task observes
+    // cancellation. Release its transport and endpoint before starting
+    // the upgraded attempt, even across executor threads.
+    let _handoff = match &attempt {
+        Some(attempt) => attempt.begin_dial().await,
+        None => None,
+    };
     // A queued request can outlive the file, a Kad restart or the
     // authorization that permitted a pending handshake.
     if let Some(attempt) = &attempt
@@ -290,9 +297,19 @@ async fn serve_callback_session(
         );
         return Ok(());
     }
-    let _endpoint = runtime
-        .transfer_runtime
-        .track_peer_endpoint(request.peer_addr);
+    let _endpoint = if attempt.is_some() {
+        let Some(claim) = runtime
+            .transfer_runtime
+            .try_reserve_kad_callback(request.peer_addr)
+        else {
+            return Ok(());
+        };
+        claim
+    } else {
+        runtime
+            .transfer_runtime
+            .track_peer_endpoint(request.peer_addr)
+    };
     let transport = tokio::select! {
         biased;
         () = runtime.cancel.cancelled() => return Ok(()),
@@ -522,6 +539,102 @@ mod tests {
         drop(inbox);
         assert!(runtime.try_reserve_inbound_buddy(first).is_some());
     }
+    #[tokio::test]
+    async fn kad_callback_upgrade_waits_for_plain_transport_and_rejects_a_second_dial() {
+        use crate::ed2k_tcp::{
+            Ed2kTransportMode, OP_HELLO,
+            callback_crypt::{BuddyCallbacks, Credentials, RequestKey},
+        };
+        use emulebb_kad_proto::Ed2kHash;
+
+        let peer = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let port = peer.local_addr().unwrap().port();
+        let (_root, mut runtime) = session_runtime(IpFilter::default()).await;
+        runtime.egress_route = crate::networking::EgressRoute::DirectSystemRoute;
+        runtime.hello_identity.connect_options = 3;
+        let file = Ed2kHash::from_bytes(*b"ABCDEFGHIJKLMNOP");
+        let job = crate::ed2k_transfer::test_support::admit_download_job(
+            &runtime.transfer_runtime,
+            file,
+            "offered".into(),
+            1,
+        );
+        drop(runtime.transfer_runtime.ensure_job(&job).await.unwrap());
+        let key = RequestKey::new(Ipv4Addr::LOCALHOST, port, file).unwrap();
+        let fields = Credentials {
+            hash: *b"0123456789ABCDEF",
+            options: 7,
+        };
+        let generation = || runtime.dht.running_lease().unwrap();
+        let mut requests = BuddyCallbacks::new(CancellationToken::new(), false, 3);
+        let (handle, mut inbox) = ed2k_callback_session_channel();
+        let mut prepare = |dial| {
+            handle.try_start_kad(dial).unwrap();
+            Box::pin(serve_pending(
+                runtime.clone(),
+                inbox.receiver.try_recv().unwrap(),
+            ))
+        };
+        let peer = &peer;
+        let receive = |mode| async move {
+            let (stream, _) = peer.accept().await.unwrap();
+            let mut socket = Ed2kTransport::accept(stream, Some(fields.hash))
+                .await
+                .unwrap();
+            assert_eq!(socket.mode, mode);
+            assert_eq!(
+                socket.read_packet().await.unwrap().unwrap().opcode,
+                OP_HELLO
+            );
+            socket
+        };
+
+        let mut plain = prepare(requests.callback(key, None, None, generation()).unwrap());
+        let first = tokio::select! {
+            result = &mut plain => panic!("first callback ended early: {result:?}"),
+            socket = tokio::time::timeout(Duration::from_secs(3),receive(Ed2kTransportMode::Plaintext)) => socket.unwrap(),
+        };
+        let mut replacement = prepare(requests.companion(key, fields, generation()).unwrap());
+        // Leave the old task unpolled even though it has been cancelled.
+        // The supervisor may run the replacement on another thread first.
+        tokio::select! {
+            result = &mut replacement => panic!("lost the encrypted upgrade: {result:?}"),
+            result = tokio::time::timeout(Duration::from_millis(120), peer.accept()) =>
+                assert!(result.is_err(), "old callback still owned a live socket"),
+        }
+        plain.await.unwrap();
+        drop(first);
+        let _current = tokio::select! {
+            result = &mut replacement => panic!("encrypted callback ended early: {result:?}"),
+            socket = tokio::time::timeout(Duration::from_secs(3),receive(Ed2kTransportMode::Obfuscated)) => socket.unwrap(),
+        };
+
+        // A different admission surface has no shared companion cache.
+        // It must still respect the active dial at this endpoint.
+        let duplicate = prepare(AuthorizedDial {
+            key,
+            identity: Some(fields),
+            attempt: Attempt::new(key.file, generation()),
+        });
+        tokio::time::timeout(Duration::from_secs(2), duplicate)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), peer.accept())
+                .await
+                .is_err()
+        );
+        runtime.dht.set_running(false);
+        replacement.await.unwrap();
+        assert!(
+            runtime
+                .transfer_runtime
+                .try_reserve_kad_tcp_helper(SocketAddr::V4(key.endpoint))
+                .is_some()
+        );
+    }
+
     #[tokio::test]
     async fn kad_callback_fences_queued_and_inflight_dials_but_releases_verified_hello() {
         use crate::ed2k_tcp::{

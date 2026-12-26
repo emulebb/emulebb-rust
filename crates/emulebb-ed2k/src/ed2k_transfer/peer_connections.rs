@@ -28,7 +28,11 @@ struct EndpointUse {
 
 impl EndpointUse {
     fn idle(&self) -> bool {
-        self.peers == 0 && self.known_clients == 0 && self.helper.is_none() && !self.buddy
+        self.known_clients == 0 && !self.occupied()
+    }
+
+    fn occupied(&self) -> bool {
+        self.peers != 0 || self.helper.is_some() || self.buddy
     }
 }
 
@@ -60,7 +64,7 @@ impl Ed2kPeerConnectionRegistry {
             .lock()
             .by_endpoint
             .get(&endpoint)
-            .is_some_and(|slot| slot.peers != 0 || slot.helper.is_some() || slot.buddy)
+            .is_some_and(EndpointUse::occupied)
     }
 
     fn hold(&self, endpoint: SocketAddr, role: EndpointRole) -> Ed2kPeerEndpointGuard {
@@ -98,10 +102,23 @@ impl Ed2kPeerConnectionRegistry {
         self.hold(endpoint, EndpointRole::Peer)
     }
 
+    /// Two OP_CALLBACKs on different control sockets may describe the
+    /// same dial. Test and take its peer claim under one lock. Waiting
+    /// clients (including this command) have no live TCP ownership.
+    fn callback(&self, endpoint: SocketAddr) -> Option<Ed2kPeerEndpointGuard> {
+        let mut inner = self.inner.lock();
+        let slot = inner.by_endpoint.entry(endpoint).or_default();
+        if slot.occupied() {
+            return None;
+        }
+        slot.peers = 1;
+        Some(self.hold(endpoint, EndpointRole::Peer))
+    }
+
     fn helper(&self, endpoint: SocketAddr) -> Option<Ed2kPeerEndpointGuard> {
         let mut inner = self.inner.lock();
         let slot = inner.by_endpoint.entry(endpoint).or_default();
-        if slot.peers != 0 || slot.helper.is_some() || slot.buddy {
+        if slot.occupied() {
             return None;
         }
         let cancel = CancellationToken::new();
@@ -199,6 +216,13 @@ impl super::Ed2kTransferRuntime {
         self.peer_connections.peer(endpoint)
     }
 
+    pub(crate) fn try_reserve_kad_callback(
+        &self,
+        endpoint: SocketAddr,
+    ) -> Option<Ed2kPeerEndpointGuard> {
+        self.peer_connections.callback(endpoint)
+    }
+
     /// Hold for a leased source, including a TCP waiter detached to UDP.
     pub fn track_download_client(&self, endpoint: SocketAddr) -> Ed2kPeerEndpointGuard {
         self.peer_connections.known_client(endpoint)
@@ -259,6 +283,32 @@ mod tests {
         drop(other);
         assert_eq!(registry.count(first_ip), 0);
         assert_eq!(registry.count(second_ip), 0);
+    }
+
+    #[test]
+    fn kad_callback_owns_only_a_free_endpoint_until_the_session_ends() {
+        let registry = Ed2kPeerConnectionRegistry::default();
+        let endpoint = "192.0.2.9:4662".parse().unwrap();
+        let buddy = registry.buddy(endpoint).unwrap();
+        assert!(registry.callback(endpoint).is_none());
+        drop(buddy);
+        let known = registry.known_client(endpoint);
+        let helper = registry.helper(endpoint).unwrap();
+        assert!(registry.callback(endpoint).is_none());
+        drop(helper);
+        let owned = registry.callback(endpoint).unwrap();
+        assert!(registry.callback(endpoint).is_none());
+        assert!(registry.helper(endpoint).is_none());
+        assert!(
+            registry
+                .callback("192.0.2.9:4663".parse().unwrap())
+                .is_some()
+        );
+        drop(owned);
+        let transfer = registry.peer(endpoint);
+        assert!(registry.callback(endpoint).is_none());
+        drop((transfer, known));
+        assert!(registry.inner.lock().by_endpoint.is_empty());
     }
 
     #[test]
