@@ -495,7 +495,9 @@ pub(crate) fn kad_source_result_to_ed2k_found_source(
     let direct_callback_only = result.source_type == 6;
     let firewalled_buddy = result.is_firewalled_buddy_source();
     let buddy_endpoint = match (result.buddy_ip, result.buddy_port) {
-        (Some(buddy_ip), buddy_port) if firewalled_buddy && buddy_port != 0 => {
+        (Some(buddy_ip), buddy_port)
+            if firewalled_buddy && !buddy_ip.is_unspecified() && buddy_port != 0 =>
+        {
             Some((buddy_ip, buddy_port))
         }
         _ => None,
@@ -815,18 +817,25 @@ pub(crate) fn merge_download_sources(
     target: &mut Vec<Ed2kFoundSource>,
     incoming: Vec<Ed2kFoundSource>,
 ) {
+    // Keep peer identity separate from acquisition. A known LowID peer can
+    // supply two independent Kad routes, each with its own complete offer.
+    let route_key = |source: &Ed2kFoundSource| {
+        let key = source_key(source);
+        let direct = matches!(key, Ed2kFoundSourceKey::HashedLowId { .. })
+            && source.is_direct_callback_source();
+        (key, direct)
+    };
     let mut seen = target
         .iter()
-        .map(source_key)
-        .collect::<HashSet<Ed2kFoundSourceKey>>();
+        .enumerate()
+        .map(|(index, source)| (route_key(source), index))
+        .collect::<HashMap<_, _>>();
     for source in incoming {
-        if seen.insert(source_key(&source)) {
+        let index = *seen.entry(route_key(&source)).or_insert(target.len());
+        if index == target.len() {
             target.push(source);
-        } else if let Some(existing) = target
-            .iter_mut()
-            .find(|existing| source_key(existing) == source_key(&source))
-        {
-            existing.merge_discovery_metadata_from(&source);
+        } else {
+            target[index].merge_discovery_metadata_from(&source);
         }
     }
 }

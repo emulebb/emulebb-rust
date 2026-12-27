@@ -1354,6 +1354,7 @@ impl EmulebbCore {
 
         let mut attempted_direct_endpoints = HashSet::new();
         let mut requested_callback_sources = HashSet::new();
+        let mut paired_direct_attempts = HashSet::new();
         let mut had_direct_sources = false;
         let mut accepted_incomplete_peers = 0u32;
         let mut last_direct_error: Option<anyhow::Error> = None;
@@ -1376,16 +1377,47 @@ impl EmulebbCore {
                 return Ok(None);
             }
             sort_download_sources(&mut sources);
-            // A firewalled LowID Kad source whose Kad buddy is known is reasked via
-            // its buddy (OP_REASKCALLBACKUDP), not through an eD2k-server callback:
-            // detach it straight onto the UDP reask loop (oracle
-            // CDownloadQueue::KademliaSearchFile types 3/5). Server-callback LowID
-            // sources (no Kad buddy) keep the OP_CALLBACKREQUEST path below.
+            // For two independent Kad advertisements, try the direct route
+            // once in this attempt. The ticket owns the actual reply window.
+            self.send_ed2k_direct_callbacks(
+                network,
+                &callback_target,
+                &sources,
+                Some(&paired_direct_attempts),
+                callback_window,
+                cancel,
+            )
+            .await;
+            if cancel.is_cancelled() {
+                return Ok(None);
+            }
+            let mut pending_direct = HashSet::new();
+            if sources
+                .iter()
+                .any(|s| s.buddy_id.is_some() && s.user_hash.is_some())
+            {
+                pending_direct = self
+                    .ed2k_transfers
+                    .pending_direct_callback_hashes(job_token, file_hash);
+                for source in &sources {
+                    if source.buddy_id.is_some()
+                        && let Some(hash) = source.user_hash
+                        && pending_direct.contains(&hash)
+                    {
+                        paired_direct_attempts.insert(hash);
+                    }
+                }
+            }
+            // Register the usual reask only when no direct request owns the
+            // peer. The callback reservation below rechecks ownership atomically.
             detach_kad_buddy_sources_for_reask(
                 reask,
                 job_token,
                 file_hash,
-                &sources,
+                sources.iter().filter(|s| {
+                    s.user_hash
+                        .is_none_or(|peer| !pending_direct.contains(&peer))
+                }),
                 &mut requested_callback_sources,
             );
             // Originate the outbound Kad callback for firewalled buddy sources,
@@ -1403,23 +1435,6 @@ impl EmulebbCore {
                 callback_window,
                 cancel,
                 &mut kad_findsource_tasks,
-            )
-            .await;
-            if cancel.is_cancelled() {
-                return Ok(None);
-            }
-            // Originate direct UDP callbacks for firewalled type-6 sources
-            // (oracle CCS_DIRECTCALLBACK, the first-core setting LowID connect
-            // path): send OP_DIRECTCALLBACKREQ to the source's Kad UDP endpoint
-            // so it TCP-connects back to us. This precedes and excludes the
-            // server-callback path below, exactly as MFC's TryToConnect orders
-            // direct callback (5) before server callback (6).
-            self.send_ed2k_direct_callbacks(
-                network,
-                &callback_target,
-                &sources,
-                callback_window,
-                cancel,
             )
             .await;
             if cancel.is_cancelled() {
@@ -3269,6 +3284,7 @@ impl EmulebbCore {
         network: &Ed2kNetworkConfig,
         target: &download_callback::CallbackDownloadTarget,
         sources: &[Ed2kFoundSource],
+        tried: Option<&HashSet<[u8; 16]>>,
         callback_window: Duration,
         cancel: &CancellationToken,
     ) -> bool {
@@ -3295,12 +3311,12 @@ impl EmulebbCore {
         let our_user_hash = network.user_hash;
         let our_connect_options = emule_connect_options(network.ed2k.obfuscation_enabled);
         let mut pending = false;
-        for source in sources
-            .iter()
-            .filter(|source| source.is_direct_callback_source())
-        {
+        for source in sources {
             if cancel.is_cancelled() {
                 return pending;
+            }
+            if !source.is_direct_callback_source() {
+                continue;
             }
             let Some(source_udp_port) = source.source_udp_port else {
                 continue;
@@ -3314,6 +3330,9 @@ impl EmulebbCore {
                 );
                 continue;
             };
+            if tried.is_some_and(|attempts| attempts.contains(&source_user_hash)) {
+                continue;
+            }
             let dest = SocketAddr::new(IpAddr::V4(source.ip), source_udp_port);
             let callback_download = target.download_for_source(source);
             let callback_ticket = match Ed2kCallbackTicketRequest::direct_udp(

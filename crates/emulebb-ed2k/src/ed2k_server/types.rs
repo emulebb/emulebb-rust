@@ -639,6 +639,19 @@ impl Ed2kFoundSource {
     pub fn merge_discovery_metadata_from(&mut self, incoming: &Self) {
         let key = self.identity_key();
         debug_assert_eq!(key, incoming.identity_key());
+        if matches!(key, Ed2kFoundSourceKey::HashedLowId { .. }) {
+            // An entry hash identifies a peer, not a route. IP, UDP port,
+            // crypt flags and relay must all come from one advertisement.
+            // A complete offer for the same Buddy can replace FINDSOURCE.
+            if self.file_hash == incoming.file_hash
+                && self.buddy_endpoint.is_none()
+                && self.buddy_id == incoming.buddy_id
+                && incoming.has_kad_buddy_reask_target()
+            {
+                self.clone_from(incoming);
+            }
+            return;
+        }
         // An anonymous endpoint can represent several peers. Keep the first
         // whole offer, including any buddy tuple and its flags.
         if matches!(

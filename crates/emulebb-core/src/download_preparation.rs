@@ -1,7 +1,7 @@
 //! Bounded waiting-job discovery and availability before hydration.
 use crate::{
-    EmulebbCore, download_attempts::DownloadAttemptGuard, drop_self_sources,
-    ed2k_source_batch::DownloadSourceTarget, found_source_from_endpoint,
+    EmulebbCore, download_attempts::DownloadAttemptGuard, download_callback::CallbackPreparation,
+    drop_self_sources, ed2k_source_batch::DownloadSourceTarget, found_source_from_endpoint,
 };
 use anyhow::{Context, Result};
 use emulebb_ed2k::{
@@ -43,6 +43,43 @@ pub(crate) enum DownloadPreparation {
     Direct(PreparedDownloadSource),
     Callback(Box<crate::download_callback::PreparedCallbackSource>),
     Finalization,
+}
+
+/// Pair only the two independent hashed Kad offers. Keep discovery order
+/// between peers so a silent direct endpoint cannot push its Buddy behind
+/// every other peer's callback deadline.
+pub(crate) fn kad_callback_routes(
+    sources: &[Ed2kFoundSource],
+) -> Vec<(&Ed2kFoundSource, Option<&Ed2kFoundSource>)> {
+    let mut routes = Vec::new();
+    let mut index = std::collections::HashMap::new();
+    for source in sources {
+        // Anonymous Buddy offers are usable for reasks only.
+        let Some(hash) = source.user_hash else {
+            continue;
+        };
+        if !source.low_id || source.source_server.is_some() {
+            continue;
+        }
+        let direct = source.is_direct_callback_source();
+        if !direct && source.buddy_id.is_none() {
+            continue;
+        }
+        let slot = *index.entry(hash).or_insert(routes.len());
+        if slot == routes.len() {
+            routes.push((source, None));
+        } else {
+            let (primary, alternate) = &mut routes[slot];
+            if direct != primary.is_direct_callback_source() && alternate.is_none() {
+                *alternate = Some(if direct {
+                    std::mem::replace(primary, source)
+                } else {
+                    source
+                });
+            }
+        }
+    }
+    routes
 }
 
 impl EmulebbCore {
@@ -233,16 +270,22 @@ impl EmulebbCore {
         drop_self_sources(&mut discovered, &own);
         discovered
             .retain(|source| crate::source_allowed_by_policy(source, &network.ip_filter, &bans));
-        for source in discovered {
-            if cancel.is_cancelled() || shutdown.is_cancelled() {
-                break;
-            }
-            if let Some(prepared) = self
-                .prepare_callback_source(guard, &source, &parts.verified_parts, shutdown)
-                .await
-                .context("prepare a discovered callback source")?
-            {
-                return Ok(DownloadPreparation::Callback(Box::new(prepared)));
+        for (primary, alternate) in kad_callback_routes(&discovered) {
+            for source in std::iter::once(primary).chain(alternate) {
+                if cancel.is_cancelled() || shutdown.is_cancelled() {
+                    return Ok(DownloadPreparation::Waiting);
+                }
+                match self
+                    .prepare_callback_source(guard, source, &parts.verified_parts, shutdown)
+                    .await
+                    .context("prepare a discovered callback source")?
+                {
+                    CallbackPreparation::Ready(prepared) => {
+                        return Ok(DownloadPreparation::Callback(prepared));
+                    }
+                    CallbackPreparation::SkipAlternate => break,
+                    CallbackPreparation::TryNext => {}
+                }
             }
         }
         let mut after = 0;
@@ -272,11 +315,11 @@ impl EmulebbCore {
                     std::slice::from_ref(&source),
                 )
                 .await;
-                if let Some(prepared) = self
+                if let CallbackPreparation::Ready(prepared) = self
                     .prepare_callback_source(guard, &source, &parts.verified_parts, shutdown)
                     .await?
                 {
-                    return Ok(DownloadPreparation::Callback(Box::new(prepared)));
+                    return Ok(DownloadPreparation::Callback(prepared));
                 }
             }
         }

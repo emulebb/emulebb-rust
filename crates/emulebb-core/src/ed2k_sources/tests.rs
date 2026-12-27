@@ -241,6 +241,106 @@ fn anonymous_kad_buddy_source(udp_port: u16) -> SourceResult {
 }
 
 #[test]
+fn alternate_kad_routes_keep_both_complete_offers_in_either_order() {
+    let mut direct = kad_source(4672);
+    direct.source_type = 6;
+    direct.obfuscation_options = Some(0x0b);
+    let mut buddy = anonymous_kad_buddy_source(4682);
+    buddy.source_id = direct.source_id;
+    buddy.ip = Ipv4Addr::new(198, 51, 100, 46);
+    buddy.tcp_port = 4663;
+    buddy.obfuscation_options = Some(0x07);
+    let via_udp = kad_source_result_to_ed2k_found_source(direct.clone()).unwrap();
+    for kind in [3, 5] {
+        buddy.source_type = kind;
+        let via_buddy = kad_source_result_to_ed2k_found_source(buddy.clone()).unwrap();
+        assert_eq!(via_udp.identity_key(), via_buddy.identity_key());
+        for (first, second) in [(&direct, &buddy), (&buddy, &direct)] {
+            let mut sources = Vec::new();
+            for report in [first, second, second, first] {
+                admit_kad_download_source(&mut sources, report.clone());
+            }
+            assert_eq!(
+                sources.len(),
+                2,
+                "a peer has two independently learned Kad routes"
+            );
+            assert!(sources.contains(&via_udp));
+            assert!(sources.contains(&via_buddy));
+            assert!(sources.iter().all(|source| !source.is_direct_dialable()));
+
+            // Repeated advertisements must not grow either route or silently
+            // graft the new flags and return port onto a different observation.
+            for port in 5000..5100 {
+                let mut later = second.clone();
+                later.udp_port = port;
+                later.obfuscation_options = Some(0x0f);
+                admit_kad_download_source(&mut sources, later);
+            }
+            assert_eq!(sources.len(), 2);
+            assert!(sources.contains(&via_udp));
+            assert!(sources.contains(&via_buddy));
+        }
+    }
+}
+
+#[test]
+fn alternate_kad_routes_never_invent_a_buddy_or_downgrade_a_complete_offer() {
+    let mut first = anonymous_kad_buddy_source(0);
+    first.source_id = kad_source(4672).source_id;
+    first.buddy_ip = None;
+    first.buddy_port = 0;
+    let mut other = anonymous_kad_buddy_source(4682);
+    other.source_id = first.source_id;
+    other.buddy_id = Some([0x44; 16]);
+    other.obfuscation_options = Some(0x07);
+    let mut matching = other.clone();
+    matching.buddy_id = first.buddy_id;
+    let mut sources = Vec::new();
+    admit_kad_download_source(&mut sources, first.clone());
+    let look_up = sources[0].clone();
+    assert!(crate::kad_callback_initiator::kad_callback_key(&look_up).is_some());
+    admit_kad_download_source(&mut sources, other.clone());
+    assert_eq!(
+        sources,
+        [look_up],
+        "another Buddy cannot complete the first ID"
+    );
+    admit_kad_download_source(&mut sources, matching.clone());
+    admit_kad_download_source(&mut sources, first);
+    admit_kad_download_source(&mut sources, other);
+    let complete = kad_source_result_to_ed2k_found_source(matching).unwrap();
+    assert_eq!(sources, [complete]);
+}
+
+#[test]
+fn alternate_kad_routes_try_the_known_peer_before_the_next_deadline() {
+    let mut direct = kad_source(4672);
+    direct.source_type = 6;
+    direct.obfuscation_options = Some(0x0b);
+    let direct = kad_source_result_to_ed2k_found_source(direct).unwrap();
+    let mut buddy =
+        kad_source_result_to_ed2k_found_source(anonymous_kad_buddy_source(4682)).unwrap();
+    let anonymous = buddy.clone();
+    buddy.user_hash = direct.user_hash;
+    let mut independent = buddy.clone();
+    independent.user_hash = Some([0x63; 16]);
+
+    for (first, last) in [(&direct, &buddy), (&buddy, &direct)] {
+        let offers = [
+            first.clone(),
+            independent.clone(),
+            anonymous.clone(),
+            last.clone(),
+        ];
+        assert_eq!(
+            crate::download_preparation::kad_callback_routes(&offers),
+            [(&direct, Some(&buddy)), (&independent, None)]
+        );
+    }
+}
+
+#[test]
 fn anonymous_kad_buddy_and_direct_callback_offers_stay_separate_in_both_orders() {
     let buddy = kad_source_result_to_ed2k_found_source(anonymous_kad_buddy_source(4682)).unwrap();
     let mut direct = kad_source(4672);

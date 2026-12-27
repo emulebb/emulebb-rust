@@ -49,6 +49,13 @@ use crate::{
 use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 
+/// Only a route failure can justify contacting the same peer again.
+pub(crate) enum CallbackPreparation {
+    Ready(Box<PreparedCallbackSource>),
+    SkipAlternate,
+    TryNext,
+}
+
 /// Core owns admission; the listener owns the socket until its settlement receipt.
 pub(crate) struct PreparedCallbackSource {
     preparation: Ed2kCallbackPreparation,
@@ -102,26 +109,26 @@ impl EmulebbCore {
         source: &Ed2kFoundSource,
         verified_parts: &[bool],
         shutdown: &CancellationToken,
-    ) -> anyhow::Result<Option<PreparedCallbackSource>> {
+    ) -> anyhow::Result<CallbackPreparation> {
         let admitted = self.admitted_ed2k_network();
         let Some(network) = admitted.as_deref() else {
-            return Ok(None);
+            return Ok(CallbackPreparation::TryNext);
         };
         let Some(job) = self
             .ed2k_transfers
             .download_job(guard.token().job_id)
             .await?
         else {
-            return Ok(None);
+            return Ok(CallbackPreparation::TryNext);
         };
         if job.token != guard.token()
             || guard.cancellation().is_cancelled()
             || shutdown.is_cancelled()
         {
-            return Ok(None);
+            return Ok(CallbackPreparation::TryNext);
         }
         let Some(size_bytes) = job.expected_size_bytes else {
-            return Ok(None);
+            return Ok(CallbackPreparation::TryNext);
         };
         let mut target = CallbackDownloadTarget {
             token: guard.token(),
@@ -145,7 +152,7 @@ impl EmulebbCore {
         target.preparation_id = preparation.download().preparation_id;
         let dispatch_cancel = guard.cancellation().child_token();
         let mut findsource_tasks = tokio::task::JoinSet::new();
-        let mut skipped = false;
+        let mut skip_alternate = false;
         let result: anyhow::Result<Option<_>> = async {
             let dispatch = async {
                 let pending = if crate::kad_callback_initiator::is_kad_callback_candidate(source) {
@@ -163,6 +170,7 @@ impl EmulebbCore {
                         network,
                         &target,
                         std::slice::from_ref(source),
+                        None,
                         window,
                         &dispatch_cancel,
                     )
@@ -205,14 +213,20 @@ impl EmulebbCore {
                             availability.observed_at,
                         ));
                         if !useful {
+                            skip_alternate = true;
                             preparation.skip()?;
-                            skipped = true;
                         }
                         Ok(proof)
                     }
                     Ed2kCallbackPreparationOutcome::FileNotFound
                     | Ed2kCallbackPreparationOutcome::Incomplete
-                    | Ed2kCallbackPreparationOutcome::Deferred => Ok(None),
+                    | Ed2kCallbackPreparationOutcome::Deferred => {
+                        // A local deferral (including route retirement) and a
+                        // file probe on the returning TCP session both end this
+                        // pass. Neither indicates an unreachable UDP route.
+                        skip_alternate = true;
+                        Ok(None)
+                    }
                 }
             }
         }
@@ -222,25 +236,31 @@ impl EmulebbCore {
         dispatch_cancel.cancel();
         while findsource_tasks.join_next().await.is_some() {}
         if let Ok(Some((user_hash, peer, available_parts, observed_at))) = result {
-            return Ok(Some(PreparedCallbackSource {
-                preparation,
-                admission_deadline,
-                user_hash,
-                peer,
-                available_parts,
-                observed_at,
-                file_size: size_bytes,
-                rare_opportunity: None,
-            }));
+            return Ok(CallbackPreparation::Ready(Box::new(
+                PreparedCallbackSource {
+                    preparation,
+                    admission_deadline,
+                    user_hash,
+                    peer,
+                    available_parts,
+                    observed_at,
+                    file_size: size_bytes,
+                    rare_opportunity: None,
+                },
+            )));
         }
-        if !skipped {
+        if !skip_alternate {
             preparation.cancel();
         }
         let _ = preparation.completed().await;
         if let Err(error) = result {
             tracing::debug!(job_id = %guard.token().job_id, %error, "callback source preparation deferred");
         }
-        Ok(None)
+        Ok(if skip_alternate {
+            CallbackPreparation::SkipAlternate
+        } else {
+            CallbackPreparation::TryNext
+        })
     }
 }
 

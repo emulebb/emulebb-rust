@@ -633,6 +633,7 @@ async fn direct_callback_preparation_dispatches_udp_routes_without_hydration_or_
         &network,
         &target,
         std::slice::from_ref(&source),
+        None,
         Duration::from_secs(5),
         &CancellationToken::new(),
     )
@@ -767,8 +768,13 @@ async fn direct_callback_preparation_dispatches_udp_routes_without_hydration_or_
     assert!(core.state.lock().await.transfers.is_empty());
     drop(job);
     drop(preparation);
-    for shutdown_requested in [false, true] {
-        source.user_hash = Some([if shutdown_requested { 0x56 } else { 0x55 }; 16]);
+    use crate::download_callback::CallbackPreparation;
+    for (identity, shutdown_requested, retire) in [
+        (0x55, false, false),
+        (0x56, true, false),
+        (0x57, false, true),
+    ] {
+        source.user_hash = Some([identity; 16]);
         source.source_udp_port = Some(source_udp_port);
         source.source_server = None;
         source.obfuscation_options = Some(0x08);
@@ -792,7 +798,9 @@ async fn direct_callback_preparation_dispatches_udp_routes_without_hydration_or_
                 .unwrap();
             assert!(job.storage.is_none());
             assert_eq!(job.token, token);
-            if shutdown_requested {
+            if retire {
+                core.ed2k_transfers.retire_callback_tickets();
+            } else if shutdown_requested {
                 shutdown.cancel();
             } else {
                 cancel.cancel();
@@ -803,7 +811,13 @@ async fn direct_callback_preparation_dispatches_udp_routes_without_hydration_or_
         })
         .await
         .unwrap();
-        assert!(prepared.unwrap().is_none());
+        let decision = prepared.unwrap();
+        if retire {
+            // No follow-up on the old binding after its owner defers the request.
+            assert!(matches!(decision, CallbackPreparation::SkipAlternate));
+        } else {
+            assert!(matches!(decision, CallbackPreparation::TryNext));
+        }
         assert_eq!(
             core.ed2k_transfers
                 .download_resource_snapshot()
@@ -832,14 +846,16 @@ async fn direct_callback_preparation_dispatches_udp_routes_without_hydration_or_
         .try_prepare(token, file_hash)
         .unwrap();
     assert!(
-        tokio::time::timeout(
-            Duration::from_secs(1),
-            core.prepare_callback_source(&guard, &source, &[false], &CancellationToken::new(),)
-        )
-        .await
-        .unwrap()
-        .unwrap()
-        .is_none(),
+        matches!(
+            tokio::time::timeout(
+                Duration::from_secs(1),
+                core.prepare_callback_source(&guard, &source, &[false], &CancellationToken::new(),)
+            )
+            .await
+            .unwrap()
+            .unwrap(),
+            crate::download_callback::CallbackPreparation::TryNext
+        ),
         "unavailable routes must not occupy preparation until timeout"
     );
 }

@@ -89,6 +89,29 @@ struct CallbackTicketRecord {
     state: CallbackTicketState,
 }
 
+impl CallbackTicketRecord {
+    fn owns_alternate(&self, request: &Ed2kCallbackTicketRequest) -> bool {
+        self.state != CallbackTicketState::NeedsDispatch
+            && matches!(
+                (&self.route, &request.route),
+                (
+                    Ed2kCallbackRoute::DirectUdp { .. },
+                    Ed2kCallbackRoute::KadBuddy { .. }
+                ) | (
+                    Ed2kCallbackRoute::KadBuddy { .. },
+                    Ed2kCallbackRoute::DirectUdp { .. }
+                )
+            )
+            && self.peer.expected_user_hash.is_some()
+            && self.peer.expected_user_hash == request.peer.expected_user_hash
+            && self.downloads.iter().any(|owned| {
+                owned.job_token == request.download.job_token
+                    && owned.file_hash == request.download.file_hash
+                    && owned.preparation_id == request.download.preparation_id
+            })
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CallbackFallbackKey {
     Server {
@@ -407,6 +430,18 @@ impl CallbackTicketStore {
         let expires_at = now
             .checked_add(request.valid_for)
             .ok_or(Ed2kCallbackTicketError::DeadlineOverflow)?;
+
+        // A second advertisement for the same live request is not A4AF.
+        // Keep the original dispatch, source hint and deadline unchanged.
+        if let Some(owner) = self
+            .tickets
+            .iter()
+            .find(|ticket| ticket.owns_alternate(&request))
+        {
+            return Ok(Ed2kCallbackReservation::Joined {
+                ticket_id: owner.id,
+            });
+        }
 
         if let Some(generation) = self.active_session_generation_for(&request.route, &request.peer)
         {
@@ -1271,6 +1306,39 @@ impl Ed2kTransferRuntime {
         self.callback_preparations.defer_pending();
     }
 
+    /// Snapshot active direct UDP requests for this hydrated job. A known
+    /// Buddy remains an alternative until the dispatch settles or expires.
+    #[must_use]
+    pub fn pending_direct_callback_hashes(
+        &self,
+        job_token: emulebb_metadata::JobToken,
+        file_hash: emulebb_kad_proto::Ed2kHash,
+    ) -> HashSet<[u8; 16]> {
+        let mut store = self.callback_tickets.lock().unwrap();
+        store.reap(Instant::now());
+        store
+            .tickets
+            .iter()
+            .filter_map(|ticket| {
+                if !matches!(ticket.route, Ed2kCallbackRoute::DirectUdp { .. })
+                    || ticket.state == CallbackTicketState::NeedsDispatch
+                {
+                    return None;
+                }
+                let user_hash = ticket.peer.expected_user_hash?;
+                ticket
+                    .downloads
+                    .iter()
+                    .any(|owned| {
+                        owned.job_token == job_token
+                            && owned.file_hash == file_hash
+                            && owned.preparation_id.is_none()
+                    })
+                    .then_some(user_hash)
+            })
+            .collect()
+    }
+
     /// A server refusal receipt is independent of the HELLO lease. Only an
     /// exact, unclaimed download can share its request with a waiting upload.
     pub(crate) fn matches_pending_server_callback(
@@ -1997,6 +2065,143 @@ mod tests {
             store.tickets[0].downloads,
             vec![download(&metadata, 1), download(&metadata, 2)]
         );
+    }
+
+    fn alternate_kad_requests(
+        metadata: &emulebb_metadata::MetadataStore,
+    ) -> [Ed2kCallbackTicketRequest; 2] {
+        let peer = [0x44; 16];
+        let direct = direct_request(metadata, "192.0.2.1:4672".parse().unwrap(), peer, 1);
+        let mut via_buddy = direct.download.clone();
+        via_buddy.source.ip = "198.51.100.4".to_string();
+        via_buddy.source.tcp_port = 4663;
+        via_buddy.source.connect_options = Some(0x07);
+        let buddy = Ed2kCallbackTicketRequest::kad_buddy(
+            [0x22; 16],
+            Some("198.51.100.5:4673".parse().unwrap()),
+            23,
+            peer,
+            Ipv4Addr::new(198, 51, 100, 4),
+            4663,
+            via_buddy,
+            Duration::from_secs(45),
+        )
+        .unwrap();
+        [direct, buddy]
+    }
+
+    #[test]
+    fn alternate_kad_routes_preserve_one_live_claim_and_its_original_deadline() {
+        let metadata = emulebb_metadata::MetadataStore::in_memory().unwrap();
+        let now = Instant::now();
+        let [direct, buddy] = alternate_kad_requests(&metadata);
+        for (first, second) in [(&direct, &buddy), (&buddy, &direct)] {
+            let mut store = CallbackTicketStore::default();
+            let permit = dispatch_permit(store.reserve(first.clone(), now).unwrap());
+            let id = permit.ticket_id;
+            let join = |store: &mut CallbackTicketStore, at: Instant| {
+                assert_eq!(
+                    store.reserve(second.clone(), at).unwrap(),
+                    Ed2kCallbackReservation::Joined { ticket_id: id },
+                    "an alternate must not dispatch behind a live owner"
+                );
+                assert_eq!(store.tickets.len(), 1);
+                assert_eq!(store.tickets[0].route, first.route);
+                assert_eq!(store.tickets[0].peer, first.peer);
+                assert_eq!(store.tickets[0].downloads, [first.download.clone()]);
+            };
+            join(&mut store, now);
+            assert!(store.begin_dispatch(&permit, now));
+            let settled = now + Duration::from_secs(50);
+            join(&mut store, settled);
+            assert_eq!(
+                store.mark_dispatched(permit, settled),
+                Ed2kCallbackDispatchOutcome::Armed
+            );
+            let deadline = settled + first.valid_for;
+            join(&mut store, deadline - Duration::from_millis(1));
+            let next = dispatch_permit(store.reserve(second.clone(), deadline).unwrap());
+            assert_ne!(next.ticket_id, id);
+            assert_eq!(store.tickets.len(), 1);
+            assert_eq!(store.tickets[0].route, second.route);
+            assert_eq!(store.tickets[0].downloads, [second.download.clone()]);
+        }
+    }
+
+    #[test]
+    fn alternate_kad_routes_respect_leases_and_leave_unrelated_requests_alone() {
+        let metadata = emulebb_metadata::MetadataStore::in_memory().unwrap();
+        let now = Instant::now();
+        let [direct, buddy] = alternate_kad_requests(&metadata);
+        let mut store = CallbackTicketStore::default();
+        let first = dispatch_permit(store.reserve(direct, now).unwrap());
+        assert!(
+            store
+                .lease(hello(None, 17, [0x45; 16]), now)
+                .unwrap()
+                .is_none()
+        );
+        let lease = store
+            .lease(hello(None, 17, [0x44; 16]), now)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            store.reserve(buddy.clone(), now).unwrap(),
+            Ed2kCallbackReservation::Joined {
+                ticket_id: first.ticket_id
+            }
+        );
+        store.release(&lease.token, now).unwrap();
+        let mut next_file = buddy.clone();
+        next_file.download = download(&metadata, 2);
+        let independent = dispatch_permit(store.reserve(next_file, now).unwrap());
+        assert!(store.cancel(independent, now));
+        let mut other_peer = buddy.clone();
+        other_peer.peer.expected_user_hash = Some([0x45; 16]);
+        let other = dispatch_permit(store.reserve(other_peer, now).unwrap());
+        assert!(store.cancel(other, now));
+        assert!(store.cancel(first, now));
+        let _fallback = dispatch_permit(store.reserve(buddy, now).unwrap());
+    }
+
+    #[tokio::test]
+    async fn alternate_kad_routes_end_pending_ownership_without_crossing_preparations() {
+        let runtime =
+            Ed2kTransferRuntime::load_or_create(&unique_test_dir("alternate-kad-owners")).unwrap();
+        let [mut direct, mut buddy] = alternate_kad_requests(&runtime.metadata);
+        let token = direct.download.job_token;
+        let hash = direct.download.file_hash;
+        let pending = || runtime.pending_direct_callback_hashes(token, hash);
+        let first = dispatch_permit(
+            runtime
+                .reserve_callback_ticket(direct.clone())
+                .await
+                .unwrap(),
+        );
+        assert_eq!(pending(), HashSet::from([[0x44; 16]]));
+        assert!(
+            runtime
+                .pending_direct_callback_hashes(token, download(&runtime.metadata, 2).file_hash)
+                .is_empty()
+        );
+        assert!(runtime.cancel_callback_ticket(first).await);
+        assert!(pending().is_empty());
+
+        let first = runtime
+            .prepare_callback_download(direct.download, direct.valid_for)
+            .unwrap();
+        direct.download = first.download().clone();
+        let permit = dispatch_permit(runtime.reserve_callback_ticket(direct).await.unwrap());
+        let guard = runtime.begin_callback_ticket_dispatch(permit).unwrap();
+        assert_eq!(guard.mark_dispatched(), Ed2kCallbackDispatchOutcome::Armed);
+        assert!(pending().is_empty());
+        drop(first);
+        let next = runtime
+            .prepare_callback_download(buddy.download, buddy.valid_for)
+            .unwrap();
+        buddy.download = next.download().clone();
+        let permit = dispatch_permit(runtime.reserve_callback_ticket(buddy).await.unwrap());
+        assert!(runtime.cancel_callback_ticket(permit).await);
     }
 
     #[test]
