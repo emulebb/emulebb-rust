@@ -2108,7 +2108,10 @@ mod tests {
                 assert_eq!(store.tickets.len(), 1);
                 assert_eq!(store.tickets[0].route, first.route);
                 assert_eq!(store.tickets[0].peer, first.peer);
-                assert_eq!(store.tickets[0].downloads, [first.download.clone()]);
+                assert_eq!(
+                    store.tickets[0].downloads.as_slice(),
+                    std::slice::from_ref(&first.download)
+                );
             };
             join(&mut store, now);
             assert!(store.begin_dispatch(&permit, now));
@@ -2124,7 +2127,10 @@ mod tests {
             assert_ne!(next.ticket_id, id);
             assert_eq!(store.tickets.len(), 1);
             assert_eq!(store.tickets[0].route, second.route);
-            assert_eq!(store.tickets[0].downloads, [second.download.clone()]);
+            assert_eq!(
+                store.tickets[0].downloads.as_slice(),
+                std::slice::from_ref(&second.download)
+            );
         }
     }
 
