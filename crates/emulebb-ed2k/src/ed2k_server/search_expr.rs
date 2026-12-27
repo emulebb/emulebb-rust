@@ -95,12 +95,6 @@ fn wire_file_type(file_type: &str) -> Option<String> {
     })
 }
 
-#[derive(Clone, Copy)]
-enum SearchTarget {
-    Server,
-    Kad,
-}
-
 pub(super) fn encode_search_request(term: &str) -> Result<Vec<u8>> {
     encode_search_request_with_criteria(term, &SearchCriteria::default(), false)
 }
@@ -114,15 +108,14 @@ pub(super) fn encode_search_request(term: &str) -> Result<Vec<u8>> {
 /// self-contained predicate and lets the receiver and caller verify identical
 /// semantics for quoted and boolean expressions.
 pub fn encode_kad_search_expression(term: &str, criteria: &SearchCriteria) -> Result<Vec<u8>> {
-    encode_search_payload(term, criteria, true, SearchTarget::Kad)
+    encode_search_request_with_criteria(term, criteria, true)
 }
 
-/// Return the filename terms when the parsed keyword expression is a pure AND
-/// tree. Kad uses this shape to choose a rarer primary lookup key without
-/// changing the full restrictive expression. OR/NOT expressions return
-/// `None`, matching eMule's refusal to rearrange those trees.
+/// Return filename terms, including phrase delimiters, for a pure AND tree.
+/// Kad can prefer a rarer unquoted term as its lookup key. OR/NOT trees
+/// return `None` because changing their primary key can exclude valid results.
 pub fn flat_and_search_terms(term: &str) -> Result<Option<Vec<String>>> {
-    let expression = parse_search_expression(term, SearchTarget::Kad)?;
+    let expression = parse_search_expression(term)?;
     Ok(expression.as_ref().and_then(flatten_and_terms))
 }
 
@@ -137,16 +130,7 @@ pub(super) fn encode_search_request_with_criteria(
     criteria: &SearchCriteria,
     supports_64bit: bool,
 ) -> Result<Vec<u8>> {
-    encode_search_payload(term, criteria, supports_64bit, SearchTarget::Server)
-}
-
-fn encode_search_payload(
-    term: &str,
-    criteria: &SearchCriteria,
-    supports_64bit: bool,
-    target: SearchTarget,
-) -> Result<Vec<u8>> {
-    let keyword_expression = parse_search_expression(term, target)?;
+    let keyword_expression = parse_search_expression(term)?;
     let keyword = encode_keyword_payload(keyword_expression.as_ref())?;
 
     // Build the constraint node blobs in the oracle's emitted-leaf order. eMule
@@ -400,8 +384,8 @@ fn collect_flat_and_terms(expression: &SearchExprNode, terms: &mut Vec<String>) 
     }
 }
 
-fn parse_search_expression(input: &str, target: SearchTarget) -> Result<Option<SearchExprNode>> {
-    let tokens = tokenize_search_expression(input, target)?;
+fn parse_search_expression(input: &str) -> Result<Option<SearchExprNode>> {
+    let tokens = tokenize_search_expression(input)?;
     if tokens.is_empty() {
         return Ok(None);
     }
@@ -415,10 +399,10 @@ fn parse_search_expression(input: &str, target: SearchTarget) -> Result<Option<S
 
 #[cfg(feature = "fuzzing")]
 pub(super) fn fuzz_parse_search_expression(input: &str) {
-    let _ = parse_search_expression(input, SearchTarget::Server);
+    let _ = parse_search_expression(input);
 }
 
-fn tokenize_search_expression(input: &str, target: SearchTarget) -> Result<Vec<SearchToken>> {
+fn tokenize_search_expression(input: &str) -> Result<Vec<SearchToken>> {
     let mut tokens = Vec::new();
     let mut chars = input.chars().peekable();
     while let Some(ch) = chars.peek().copied() {
@@ -450,14 +434,9 @@ fn tokenize_search_expression(input: &str, target: SearchTarget) -> Result<Vec<S
                 }
                 let phrase = phrase.trim();
                 if !phrase.is_empty() {
-                    // WHY: AND flattening loses phrase boundaries unless the server
-                    // token keeps its quotes (stock Scanner.l). Kad uses bare terms
-                    // for both its lookup key and its restrictive expression.
-                    let value = match target {
-                        SearchTarget::Server => format!("\"{phrase}\""),
-                        SearchTarget::Kad => phrase.to_string(),
-                    };
-                    tokens.push(SearchToken::Term(value));
+                    // Both server and Kad receivers use the quotes to distinguish
+                    // a phrase from independent words after AND flattening.
+                    tokens.push(SearchToken::Term(format!("\"{phrase}\"")));
                 }
             }
             _ => {
@@ -631,15 +610,28 @@ mod criteria_tests {
     }
 
     #[test]
-    fn kad_lookup_and_restrictive_payload_keep_unquoted_terms() {
+    fn kad_quoted_phrases_survive_boolean_operators() {
+        let criteria = SearchCriteria::default();
+        let encode = |query| encode_kad_search_expression(query, &criteria).unwrap();
+        assert_eq!(encode("\"red pine\""), b"\x01\x0a\x00\"red pine\"");
+        assert_eq!(encode("red pine"), b"\x01\x08\x00red pine");
+        assert_eq!(encode("song \"\""), kw("song"));
+        assert_eq!(
+            encode("\"red pine\" NOT trailer"),
+            b"\x00\x02\x01\x0a\x00\"red pine\"\x01\x07\x00trailer"
+        );
+    }
+
+    #[test]
+    fn kad_lookup_terms_and_restrictive_payload_preserve_phrase_boundaries() {
         let query = "\"Alpha OR Beta\" Gamma";
         assert_eq!(
             flat_and_search_terms(query).unwrap(),
-            Some(vec!["Alpha OR Beta".to_string(), "Gamma".to_string()])
+            Some(vec!["\"Alpha OR Beta\"".to_string(), "Gamma".to_string()])
         );
         assert_eq!(
             encode_kad_search_expression(query, &SearchCriteria::default()).unwrap(),
-            kw("Alpha OR Beta Gamma")
+            kw("\"Alpha OR Beta\" Gamma")
         );
         assert!(flat_and_search_terms("\"Alpha Beta").is_err());
         assert!(encode_kad_search_expression("\"Alpha Beta", &SearchCriteria::default()).is_err());

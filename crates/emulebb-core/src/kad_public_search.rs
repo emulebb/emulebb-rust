@@ -283,6 +283,34 @@ mod tests {
     }
 
     #[test]
+    fn kad_quoted_phrase_matches_adjacent_words_in_an_alternate_name() {
+        let (wire, key) = kad_public_search_request(&request("\"Red Pine\"")).unwrap();
+        assert_eq!(key, "red");
+        assert_eq!(wire.target, keyword_hash_target(&key));
+        let mut result = KadSearchResult::from_tags(
+            Ed2kHash::from_bytes([1; 16]),
+            vec![
+                // Stock SearchList rechecks the literal phrase on each name.
+                Tag::filename("Red.Pine.mkv"),
+                Tag::filename("Red Other Pine.mkv"),
+                Tag::filename("Red PINE.mkv"),
+                Tag::filename("Pine Red.mkv"),
+                Tag::filename("TooRed Pine.mkv"),
+                Tag::filesize(1_024),
+            ],
+        );
+        retain_matching_keyword_names(&mut result, &key, &wire.restrictive_payload);
+        assert_eq!(result.names, ["Red PINE.mkv"]);
+    }
+
+    #[test]
+    fn kad_quoted_single_word_is_not_a_rearrangement_candidate() {
+        let (wire, key) = kad_public_search_request(&request("the \"exceptionallylong\"")).unwrap();
+        assert_eq!(key, "the");
+        assert_eq!(wire.target, keyword_hash_target("the"));
+    }
+
+    #[test]
     fn kad_public_search_request_carries_query_and_filters() {
         let mut request = request("Alpha Beta");
         request.extension = "mp3".to_string();
