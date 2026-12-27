@@ -177,11 +177,17 @@ pub(crate) fn download_source_from_record(
     let (server, low_id) = match entry.route {
         Some(MetadataDownloadSourceRoute::ServerLowId { server, .. }) => (Some(server), true),
         Some(MetadataDownloadSourceRoute::DirectWithServer(server)) => (Some(server), false),
-        None => (None, false),
+        None => (
+            None,
+            matches!(
+                entry.identity,
+                Some(emulebb_metadata::DownloadRouteSource::KadLowId(_))
+            ),
+        ),
     };
     let endpoint = format!("{}:{}", source.ip, source.tcp_port);
-    // A server callback uses its server and LowID. Its stored IPv4 can be
-    // derived from the ID alone, so it cannot identify a direct endpoint.
+    // Neither a server-local LowID nor a reported Kad callback address
+    // gives the operator a dialable TCP endpoint.
     let (address, port, user_name) = if low_id {
         (String::new(), 0, String::new())
     } else {
@@ -241,14 +247,24 @@ pub(crate) fn download_source_from_record(
 pub(crate) fn apply_download_source_stats(
     runtime: &emulebb_ed2k::ed2k_transfer::Ed2kTransferRuntime,
     token: emulebb_metadata::JobToken,
+    owner: Option<emulebb_metadata::DownloadRouteSource>,
     source: &mut DownloadSource,
     live_text_bytes: &mut usize,
 ) -> Result<()> {
-    if source.banned || source.low_id {
+    let Some(owner) = owner else { return Ok(()) };
+    if source.banned
+        || (source.low_id
+            && source.connection_route
+                == emulebb_ed2k::ed2k_transfer::DownloadConnectionRoute::Idle)
+    {
         return Ok(());
     }
-    runtime.with_live_download_source_stats(token, &source.endpoint, |live| {
+    runtime.with_live_download_source_stats(token, owner, |live| {
         let Some(live) = live else {
+            if source.low_id {
+                source.download_state = "connected".to_owned();
+                source.status = "connected".to_owned();
+            }
             return Ok(());
         };
         if let Some(software) = live.client_software {

@@ -178,6 +178,7 @@ pub use catalog::{
 };
 pub(crate) use completion_rehash::mark_final_rehash_pending;
 pub use deliver::{DeliveryPreflightError, Ed2kDeliveryOutcome};
+pub(crate) use download_activity::DownloadActivityPeer;
 use download_activity::{Ed2kDownloadActivity, Ed2kSourceActivity};
 pub use download_activity::{Ed2kLiveSource, Ed2kLiveSourceStats, Ed2kObservedSourceCounts};
 mod download_route;
@@ -475,10 +476,10 @@ pub struct Ed2kTransferRuntime {
     aich_persist_barrier: Arc<StdMutex<Option<Arc<aich_trust::AichPersistBarrier>>>>,
     download_activity: Arc<StdMutex<HashMap<JobToken, Ed2kDownloadActivity>>>,
     empty_grants: Arc<parking_lot::Mutex<empty_grants::EmptyGrants>>,
-    /// Live per-source download state keyed by file hash -> peer endpoint, used
-    /// to surface sourcesTransferring/partsAvailable and live transfer-source
-    /// detail. In-memory only (live session state, never persisted).
-    download_sources: Arc<StdMutex<HashMap<JobToken, HashMap<String, Ed2kSourceActivity>>>>,
+    /// One activity entry per execution and admitted owner, including
+    /// firewalled clients that return on temporary TCP ports.
+    download_sources:
+        Arc<StdMutex<HashMap<JobToken, HashMap<DownloadRouteSource, Ed2kSourceActivity>>>>,
     download_routes: download_route::DownloadRoutes,
     pub(crate) queued_grants: crate::ed2k_client_udp::runtime::grant::GrantInbox,
     /// Cross-connection download-source anti-abuse counters (queue-rank flood

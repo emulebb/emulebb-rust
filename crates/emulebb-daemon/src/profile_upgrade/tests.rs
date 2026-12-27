@@ -312,12 +312,107 @@ fn unsupported_and_failed_upgrade_leave_the_profile_in_its_source_format() {
     assert_eq!(fs::read_dir(profile).unwrap().count(), before);
 }
 
+fn prior_source_profile(profile: &Path, revision: i64) -> Connection {
+    let db = old_profile(profile, revision);
+    db.execute_batch(include_str!("../../tests/fixtures/pre_153_sources.sql"))
+        .unwrap();
+    db
+}
+
+#[test]
+fn schema_152_keeps_direct_server_and_availability_identities_in_the_backup_and_live_profile() {
+    let temp = tempfile::tempdir().unwrap();
+    let profile = temp.path();
+    let db = prior_source_profile(profile, 152);
+    db.execute_batch(ENSURE_COMPATIBILITY_TABLE).unwrap();
+    db.execute_batch(
+        "INSERT INTO profile_compatibility(id, stable_schema) VALUES (1,152);
+         UPDATE app_settings SET overrides_json='{}' WHERE id=1;
+         INSERT INTO known_files(id,ed2k_hash,display_name,first_seen_at_s,last_seen_at_s,updated_at_s)
+           VALUES (1,x'102132435465768798A9BACBDCEDFE0F','Sample.bin',0,0,0);
+         INSERT INTO download_jobs(id,known_file_id,expected_size_bytes,display_name,part_size_bytes,
+           part_count,delivery_state,created_at_s,updated_at_s) VALUES (7,1,16,'Sample.bin',16,1,'pending',0,0);
+         INSERT INTO download_job_sources(id,job_id,ip,tcp_port,low_client_id,server_ip,server_port,
+           user_hash,discovery_source,file_comment,first_seen_at_s,last_seen_at_s)
+           VALUES (11,7,'192.0.2.8',4662,NULL,NULL,NULL,x'33333333333333333333333333333333',3,'direct',unixepoch()-10,unixepoch()),
+                  (13,7,'192.0.2.8',4662,8,3221225991,4661,NULL,1,'server',unixepoch()-11,unixepoch());
+         INSERT INTO download_job_source_availability
+           SELECT 7,id,0,zeroblob(16),user_hash,16,1,x'01',unixepoch() FROM download_job_sources WHERE id=11;"
+    ).unwrap();
+    let identity = profile_identity(&db).unwrap();
+    drop(db);
+    let prepared = prepare_owned(
+        profile,
+        "stable",
+        migrations::MIN_SUPPORTED_SCHEMA,
+        migrations::STEPS,
+    )
+    .unwrap();
+    let backup = backup_directory(profile, prepared.pending.as_ref().unwrap().id);
+    prepared.finish(profile).unwrap();
+    for (directory, expected) in [(backup.as_path(), 152), (profile, SCHEMA_VERSION)] {
+        let db = existing_database(directory).unwrap().unwrap();
+        assert_eq!(schema_version(&db).unwrap(), expected);
+        assert_eq!(profile_identity(&db).unwrap(), identity);
+        let count = |sql| {
+            db.query_row::<i64, _, _>(sql, [], |row| row.get(0))
+                .unwrap()
+        };
+        assert_eq!(
+            count(
+                "SELECT COUNT(*) FROM download_job_sources WHERE job_id=7 AND
+            ((id=11 AND file_comment='direct' AND low_client_id IS NULL AND discovery_source=3)
+            OR (id=13 AND file_comment='server' AND low_client_id=8 AND server_port=4661))"
+            ),
+            2
+        );
+        assert_eq!(
+            count(
+                "SELECT COUNT(*) FROM download_job_source_availability a
+            JOIN download_job_sources s ON s.job_id=a.job_id AND a.source_id=s.id
+            WHERE s.id=11 AND a.observed_user_hash=s.user_hash AND a.part_status=x'01'"
+            ),
+            1
+        );
+        assert_eq!(count("SELECT COUNT(*) FROM pragma_foreign_key_check"), 0);
+        assert_eq!(
+            count(
+                "SELECT COUNT(*) FROM pragma_table_info('download_job_sources') WHERE name='kad_low_id'"
+            ),
+            i64::from(expected != 152)
+        );
+        if expected != 152 {
+            assert_eq!(
+                count("SELECT COUNT(*) FROM download_job_sources WHERE kad_low_id=0"),
+                2
+            );
+            assert_eq!(
+                count(
+                    "SELECT COUNT(*) FROM sqlite_schema WHERE name='download_job_sources_kad_idx'"
+                ),
+                1
+            );
+        }
+    }
+    assert!(
+        prepare_owned(
+            profile,
+            "stable",
+            migrations::MIN_SUPPORTED_SCHEMA,
+            migrations::STEPS
+        )
+        .unwrap()
+        .pending
+        .is_none()
+    );
+}
+
 #[test]
 fn schema_151_preserves_port_and_mapping_ownership_on_the_backed_up_upgrade() {
     use emulebb_settings::product::ForwardedPortSource;
     let temp = tempfile::tempdir().unwrap();
     let profile = temp.path();
-    let database = old_profile(profile, 151);
+    let database = prior_source_profile(profile, 151);
     database.execute_batch(ENSURE_COMPATIBILITY_TABLE).unwrap();
     database
         .execute(
@@ -385,7 +480,7 @@ fn schema_151_preserves_port_and_mapping_ownership_on_the_backed_up_upgrade() {
 fn schema_150_canonicalizes_keyword_ids_and_preserves_identity_settings_and_backup() {
     let temp = tempfile::tempdir().unwrap();
     let profile = temp.path();
-    let database = old_profile(profile, 150);
+    let database = prior_source_profile(profile, 150);
     database.execute_batch(ENSURE_COMPATIBILITY_TABLE).unwrap();
     database
         .execute(
@@ -491,7 +586,7 @@ fn schema_150_canonicalizes_keyword_ids_and_preserves_identity_settings_and_back
 fn schema_149_upgrade_preserves_current_settings_and_leaves_a_restorable_backup() {
     let temp = tempfile::tempdir().unwrap();
     let profile = temp.path().join("current");
-    let database = old_profile(&profile, 149);
+    let database = prior_source_profile(&profile, 149);
     database
         .execute(
             "UPDATE app_settings SET overrides_json = ? WHERE id=1",
@@ -560,7 +655,7 @@ fn retained_schema_147_and_148_profiles_preserve_bootstrap_overrides_and_outcome
     for version in [147, 148] {
         let temp = tempfile::tempdir().unwrap();
         let profile = temp.path();
-        let database = old_profile(profile, version);
+        let database = prior_source_profile(profile, version);
         database
             .execute_batch(
                 "DROP INDEX IF EXISTS download_jobs_live_storage_identity_idx;

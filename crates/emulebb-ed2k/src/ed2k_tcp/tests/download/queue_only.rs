@@ -707,7 +707,7 @@ async fn exercise_queued_grant(end: GrantEnd) {
         1,
         "the returning port must not create a second source"
     );
-    assert_eq!(sources[0].endpoint, peer_addr);
+    assert_eq!(sources[0].owner, peer_addr.into());
     assert_eq!(sources[0].user_hash, Some(PEER_HASH));
     tokio::select! {
         biased;

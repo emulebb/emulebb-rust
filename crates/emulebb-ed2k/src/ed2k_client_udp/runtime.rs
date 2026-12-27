@@ -40,7 +40,7 @@ use super::state::{ReaskAction, ReaskSource};
 use super::transport::{ClientUdpSendRole, send_client_udp_datagram};
 use crate::buddy_socket::{BuddySocketRegistry, OutboundBuddyToken};
 use crate::ed2k_server::Ed2kServerState;
-use crate::ed2k_transfer::Ed2kTransferRuntime;
+use crate::ed2k_transfer::{DownloadRouteSource, Ed2kTransferRuntime};
 use crate::ipfilter::IpFilter;
 use crate::kad_firewall::KadFirewallState;
 use crate::port_test::PortTestRegistry;
@@ -846,6 +846,7 @@ async fn handle_inbound_datagram(
                 endpoint,
                 lease_endpoint,
                 lease_id,
+                low_id,
                 source_user_hash,
                 ack_part_status,
                 request_part_status,
@@ -872,8 +873,20 @@ async fn handle_inbound_datagram(
                 let mut no_needed_parts_after = None;
                 #[cfg(feature = "packet-diagnostics")]
                 let mut queue_rank_applied = false;
-                if let ReaskAction::UpdatedRank(rank) = action {
-                    let peer = SocketAddr::new(lease_endpoint.0.into(), lease_endpoint.1);
+                // A matched UDP reply renews its waiter, but it cannot
+                // establish that a firewalled peer accepts TCP connections.
+                // A hashless Buddy keeps its reask without acquiring a
+                // direct endpoint or claiming another peer's activity.
+                let owner = if low_id {
+                    source_user_hash
+                        .filter(emulebb_metadata::has_usable_peer_user_hash)
+                        .map(DownloadRouteSource::KadLowId)
+                } else {
+                    Some(DownloadRouteSource::Endpoint(SocketAddr::from(
+                        lease_endpoint,
+                    )))
+                };
+                if let (ReaskAction::UpdatedRank(rank), Some(peer)) = (action, owner) {
                     let _queue_rank_applied = transfer_runtime.note_download_source_queue_rank(
                         job_token,
                         peer,

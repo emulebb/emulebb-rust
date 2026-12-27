@@ -1267,6 +1267,42 @@ mod tests {
                 vec![true, false],
             ));
         }
+        // Even with live payload, HELLO and bitmap evidence, neither
+        // callback owner may enter an SX2 answer as a direct peer.
+        use crate::ed2k_transfer::{DownloadActivityPeer, DownloadRouteSource};
+        for (owner, id) in [
+            (DownloadRouteSource::KadLowId([0x61; 16]), 0x61),
+            (
+                DownloadRouteSource::ServerLowId {
+                    server: SocketAddr::from((address(6), 4661)),
+                    client_id: 42,
+                },
+                0x62,
+            ),
+        ] {
+            let socket = SocketAddr::from((address(id), 52000));
+            let peer = DownloadActivityPeer::new(owner, socket);
+            runtime.note_download_source_bytes(job.token, peer, Some([id; 16]), Some(3), 1024);
+            assert!(runtime.note_download_source_part_bitmap_at(
+                job.token,
+                owner,
+                Some([id; 16]),
+                Some(3),
+                vec![true, false],
+                std::time::Instant::now()
+            ));
+            assert!(
+                runtime
+                    .queued_source_bitmap(job.token, socket, [id; 16])
+                    .is_none()
+            );
+            runtime.with_live_download_source_stats(job.token, owner, |source| {
+                let source = source.unwrap();
+                assert!(source.transferring);
+                assert_eq!(source.available_parts, 1);
+            });
+        }
+        assert_eq!(runtime.live_download_source_count(job.token), 4);
         // The stale hash on a recorded endpoint cannot ban a different live peer.
         runtime.ban_client(None, Some([0x42; 16]));
         let requester = SourceExchangeRequester {

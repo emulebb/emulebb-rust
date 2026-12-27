@@ -42,6 +42,9 @@ pub(crate) enum ReaskInboundOutcome {
         /// emits for this reply must carry this, not the UDP `endpoint`.
         lease_endpoint: (Ipv4Addr, u16),
         lease_id: Option<u64>,
+        /// A Kad reply uses the source's hash for activity. Its lease key
+        /// is for scheduling only and must never enter an SX response.
+        low_id: bool,
         /// The source hash captured before applying the reply. `DropSource`
         /// removes the source from the reask set, so core cannot recover this
         /// identity afterward. Together with `lease_endpoint`, this lets core
@@ -603,6 +606,7 @@ impl ReaskService {
         let lease_id = source.lease_id;
         let job_token = source.job_token;
         let source_user_hash = source.user_hash;
+        let low_id = source.low_id;
         #[cfg(feature = "packet-diagnostics")]
         let diagnostic_identity = source.diagnostic_identity();
         match set.apply_reply(ip, port, reply, now) {
@@ -639,6 +643,7 @@ impl ReaskService {
                     endpoint: (ip, port),
                     lease_endpoint,
                     lease_id,
+                    low_id,
                     source_user_hash,
                     ack_part_status,
                     request_part_status,

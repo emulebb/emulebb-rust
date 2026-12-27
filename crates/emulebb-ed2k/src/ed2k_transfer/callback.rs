@@ -986,8 +986,7 @@ impl CallbackTicketStore {
         &mut self,
         token: &CallbackSessionToken,
         now: Instant,
-    ) -> Result<Option<(Ed2kCallbackDownload, Option<DownloadRouteSource>)>, Ed2kCallbackClaimError>
-    {
+    ) -> Result<Option<(Ed2kCallbackDownload, DownloadRouteSource)>, Ed2kCallbackClaimError> {
         self.reap(now);
         if !self.session_token_is_current(token) {
             return Err(Ed2kCallbackClaimError::StaleClaim);
@@ -1006,16 +1005,16 @@ impl CallbackTicketStore {
                 let download = ticket.downloads.first()?.clone();
                 let source = match ticket.route {
                     Ed2kCallbackRoute::Server { server_endpoint } => {
-                        Some(DownloadRouteSource::ServerLowId {
+                        DownloadRouteSource::ServerLowId {
                             server: server_endpoint,
                             client_id: ticket.peer.client_id,
-                        })
+                        }
                     }
-                    // An incoming TCP socket has an ephemeral remote port.
-                    // Attribute it to the candidate that requested the callback.
-                    _ => download.source.ip.parse().ok().map(|ip| {
-                        DownloadRouteSource::Endpoint(SocketAddr::new(ip, download.source.tcp_port))
-                    }),
+                    // Both Kad routes require a matching hash at reservation
+                    // and HELLO. Neither gives us a dialable TCP endpoint.
+                    Ed2kCallbackRoute::KadBuddy { .. } | Ed2kCallbackRoute::DirectUdp { .. } => {
+                        DownloadRouteSource::KadLowId(ticket.peer.expected_user_hash?)
+                    }
                 };
                 Some((download, source))
             }))
@@ -1239,8 +1238,7 @@ impl Ed2kCallbackSessionClaim {
     /// Return the next peer-centric callback download without consuming it.
     pub(crate) fn current(
         &self,
-    ) -> Result<Option<(Ed2kCallbackDownload, Option<DownloadRouteSource>)>, Ed2kCallbackClaimError>
-    {
+    ) -> Result<Option<(Ed2kCallbackDownload, DownloadRouteSource)>, Ed2kCallbackClaimError> {
         let token = self
             .token
             .as_ref()
@@ -2556,12 +2554,12 @@ mod tests {
         );
         assert_eq!(
             claim.current().unwrap(),
-            Some((download(&metadata, 1), Some(key)))
+            Some((download(&metadata, 1), key))
         );
         claim.acknowledge_download(&download(&metadata, 1)).unwrap();
         assert_eq!(
             claim.current().unwrap(),
-            Some((download(&metadata, 2), Some(key)))
+            Some((download(&metadata, 2), key))
         );
         assert_eq!(
             claim.connection_route(),

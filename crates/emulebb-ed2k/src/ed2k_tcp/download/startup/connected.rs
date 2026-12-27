@@ -82,9 +82,7 @@ pub(in crate::ed2k_tcp) async fn drive_connected_download_files(
             dispatcher: &mut *transport,
             peer_addr,
             connection_route: crate::ed2k_transfer::DownloadConnectionRoute::DirectTcp,
-            route_source: Some(crate::ed2k_transfer::DownloadRouteSource::Endpoint(
-                peer_addr,
-            )),
+            route_source: peer_addr.into(),
             hello_identity: hello_identity.clone(),
             secure_ident,
             transfer_runtime,

@@ -287,20 +287,11 @@ impl EmulebbCore {
         live_text_bytes: &mut usize,
     ) -> Result<crate::DownloadSource> {
         use emulebb_ed2k::ed2k_transfer::DownloadRouteSource;
-        let route_key = match row.route {
-            Some(emulebb_metadata::MetadataDownloadSourceRoute::ServerLowId {
-                client_id,
-                server,
-            }) => Some(DownloadRouteSource::ServerLowId {
-                server: server.into(),
-                client_id,
-            }),
-            _ => row.source.ip.parse().ok().map(|ip| {
-                DownloadRouteSource::Endpoint(std::net::SocketAddr::new(ip, row.source.tcp_port))
-            }),
-        };
-        let ip = match row.route {
-            Some(emulebb_metadata::MetadataDownloadSourceRoute::ServerLowId { .. }) => None,
+        let route_key = row.identity;
+        // A server LowID may contain a synthetic IP derived from its client
+        // ID. Kad discovery, including a callback, supplies an actual IP.
+        let ip = match route_key {
+            Some(DownloadRouteSource::ServerLowId { .. }) => None,
             _ => crate::parse_ban_ip(&row.source.ip),
         };
         let banned = self.ed2k_transfers.ban_store().is_banned(
@@ -324,6 +315,7 @@ impl EmulebbCore {
         crate::apply_download_source_stats(
             &self.ed2k_transfers,
             token,
+            route_key,
             &mut source,
             live_text_bytes,
         )?;
@@ -458,10 +450,13 @@ impl EmulebbCore {
         let projected = page.try_project(bytes, |page| {
             let mut comments = Vec::with_capacity(consumed);
             for row in page.comments.into_iter().take(consumed) {
-                let endpoint = format!("{}:{}", row.ip, row.tcp_port);
+                let endpoint = (!row.low_id).then(|| format!("{}:{}", row.ip, row.tcp_port));
                 comments.push(crate::TransferComment {
-                    source: row.user_hash.unwrap_or_else(|| endpoint.clone()),
-                    user_name: Some(endpoint),
+                    source: row
+                        .user_hash
+                        .or_else(|| endpoint.clone())
+                        .unwrap_or_else(|| row.id.to_string()),
+                    user_name: endpoint,
                     file_name: job.display_name.clone(),
                     comment: row.comment,
                     rating: row.rating,

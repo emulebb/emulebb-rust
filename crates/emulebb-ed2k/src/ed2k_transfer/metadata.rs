@@ -10,9 +10,9 @@ use std::{
 use anyhow::{Context, Result, ensure};
 use emulebb_kad_proto::Ed2kHash;
 use emulebb_metadata::{
-    DownloadDiscoverySource, JobToken, MetadataDownloadPeerDelta, MetadataDownloadSourceRoute,
-    MetadataLocalShareEntry, MetadataSharedFilePage, MetadataSharedFileQuery,
-    MetadataVerifiedLocalContent, NativeFileFingerprint,
+    DownloadDiscoverySource, DownloadRouteSource, JobToken, MetadataDownloadPeerDelta,
+    MetadataDownloadSourceRoute, MetadataLocalShareEntry, MetadataSharedFilePage,
+    MetadataSharedFileQuery, MetadataVerifiedLocalContent, NativeFileFingerprint,
 };
 use time::OffsetDateTime;
 use uuid::Uuid;
@@ -47,6 +47,45 @@ pub struct DownloadExecutionProjection {
     _category: tokio::sync::OwnedRwLockReadGuard<()>,
     _content: ScopedLockGuard<String>,
     _io: ScopedLockGuard<emulebb_metadata::JobId>,
+}
+
+fn file_name_observation(
+    source: Option<&Ed2kSourceHint>,
+    raw_name: &str,
+    client_software: Option<&str>,
+    origin: &str,
+    reporter_endpoint: Option<&str>,
+) -> Result<emulebb_metadata::MetadataTransferFileNameObservation> {
+    ensure!(
+        raw_name.len() <= 65_536
+            && client_software.is_none_or(|value| value.len() <= 65_536)
+            && origin.len() <= 64
+            && reporter_endpoint.is_none_or(|value| value.len() <= 256),
+        "source filename observation exceeds command allowance"
+    );
+    ensure!(
+        source.is_none_or(|value| value.ip.len() <= 45
+            && value.user_hash.as_ref().is_none_or(|hash| hash.len() == 32)
+            && value.file_comment.len() <= 65_536),
+        "source metadata exceeds command allowance"
+    );
+    let raw_name = raw_name.trim();
+    let normalized_name = normalize_ed2k_file_name(raw_name);
+    ensure!(
+        !normalized_name.is_empty(),
+        "source filename must not be empty"
+    );
+    Ok(emulebb_metadata::MetadataTransferFileNameObservation {
+        source_ip: source.map(|value| value.ip.clone()),
+        source_tcp_port: source.map(|value| value.tcp_port),
+        user_hash: source.and_then(|value| value.user_hash.clone()),
+        client_software: client_software.unwrap_or_default().to_owned(),
+        origin: if origin.is_empty() { "peer" } else { origin }.to_owned(),
+        reporter_endpoint: reporter_endpoint.map(str::to_owned),
+        raw_name: raw_name.to_owned(),
+        normalized_name,
+        observed_at_s: OffsetDateTime::now_utc().unix_timestamp(),
+    })
 }
 
 impl Ed2kTransferRuntime {
@@ -216,41 +255,42 @@ impl Ed2kTransferRuntime {
         origin: &str,
         reporter_endpoint: Option<&str>,
     ) -> Result<()> {
-        ensure!(
-            raw_name.len() <= 65_536
-                && client_software.is_none_or(|value| value.len() <= 65_536)
-                && origin.len() <= 64
-                && reporter_endpoint.is_none_or(|value| value.len() <= 256),
-            "source filename observation exceeds command allowance"
-        );
-        ensure!(
-            source.as_ref().is_none_or(|value| value.ip.len() <= 45
-                && value.user_hash.as_ref().is_none_or(|hash| hash.len() == 32)
-                && value.file_comment.len() <= 65_536),
-            "source metadata exceeds command allowance"
-        );
-        let raw_name = raw_name.trim();
-        let normalized_name = normalize_ed2k_file_name(raw_name);
-        ensure!(
-            !normalized_name.is_empty(),
-            "source filename must not be empty"
-        );
-        let observation = emulebb_metadata::MetadataTransferFileNameObservation {
-            source_ip: source.as_ref().map(|value| value.ip.clone()),
-            source_tcp_port: source.as_ref().map(|value| value.tcp_port),
-            user_hash: source.as_ref().and_then(|value| value.user_hash.clone()),
-            client_software: client_software.unwrap_or_default().to_owned(),
-            origin: if origin.is_empty() { "peer" } else { origin }.to_owned(),
-            reporter_endpoint: reporter_endpoint.map(str::to_owned),
-            raw_name: raw_name.to_owned(),
-            normalized_name,
-            observed_at_s: OffsetDateTime::now_utc().unix_timestamp(),
-        };
+        let observation = file_name_observation(
+            source.as_ref(),
+            raw_name,
+            client_software,
+            origin,
+            reporter_endpoint,
+        )?;
         self.apply_peer_delta(
             token,
             emulebb_metadata::MetadataDownloadPeerDelta::ObserveName {
                 observation,
                 source: source.map(source_to_metadata),
+            },
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// Callback reports belong to the admitted hash. Recording a source
+    /// endpoint here would make the accepted TCP port a future dial target.
+    pub(crate) async fn remember_callback_file_name(
+        &self,
+        token: JobToken,
+        user_hash: Option<[u8; 16]>,
+        raw_name: &str,
+        software: Option<&str>,
+    ) -> Result<()> {
+        let mut observation = file_name_observation(None, raw_name, software, "peer", None)?;
+        observation.user_hash = user_hash
+            .filter(emulebb_metadata::has_usable_peer_user_hash)
+            .map(hex::encode);
+        self.apply_peer_delta(
+            token,
+            MetadataDownloadPeerDelta::ObserveName {
+                observation,
+                source: None,
             },
         )
         .await?;
@@ -466,7 +506,7 @@ impl Ed2kTransferRuntime {
         Ok(())
     }
 
-    /// Retain source identities that can be reconstructed for a later connection.
+    /// Retain discovery separately from permission to dial or retry.
     pub async fn remember_discovered_source(
         &self,
         token: JobToken,
@@ -477,8 +517,7 @@ impl Ed2kTransferRuntime {
             return Ok(());
         }
         if discovery_source == Some(DownloadDiscoverySource::Kad) {
-            // Serverless LowIDs cannot be reconstructed from an on-disk
-            // server namespace. Keep just the live generation's evidence.
+            // Keep Buddy and callback contact details in this generation only.
             self.remember_buddy_source(token, source);
         }
         let server = match source.source_server {
@@ -489,6 +528,36 @@ impl Ed2kTransferRuntime {
         };
         let route = if source.low_id {
             let Some(server) = server else {
+                if discovery_source == Some(DownloadDiscoverySource::Kad)
+                    && source.source_server.is_none()
+                    && !source.ip.is_unspecified()
+                    && (source.has_kad_buddy_reask_target() || source.is_direct_callback_source())
+                    && let Some(user_hash) = source
+                        .user_hash
+                        .filter(emulebb_metadata::has_usable_peer_user_hash)
+                {
+                    let limit = self
+                        .download_coordinator
+                        .lock()
+                        .config()
+                        .max_source_per_file_soft();
+                    // Zero disables scheduling limits, not the bound on
+                    // remembered callback identities.
+                    let limit = match limit {
+                        0 => super::download_coordinator::MAX_SOURCES_FILE_SOFT,
+                        soft => soft,
+                    };
+                    self.apply_peer_delta(
+                        token,
+                        MetadataDownloadPeerDelta::KadLowId {
+                            ip: source.ip,
+                            tcp_port: source.tcp_port,
+                            user_hash,
+                            limit,
+                        },
+                    )
+                    .await?;
+                }
                 return Ok(());
             };
             if source.client_id == 0 || source.client_id >= 0x0100_0000 {
@@ -558,6 +627,31 @@ impl Ed2kTransferRuntime {
             },
         )
         .await?;
+        Ok(())
+    }
+
+    /// Only update the existing callback owner. The incoming remote port
+    /// is an ephemeral transport detail and is intentionally absent here.
+    pub(crate) async fn remember_callback_reply(
+        &self,
+        token: JobToken,
+        owner: DownloadRouteSource,
+        user_hash: Option<[u8; 16]>,
+        connect_options: Option<u8>,
+        description: Option<(String, u8)>,
+    ) -> Result<()> {
+        if let Some(user_hash) = user_hash.filter(emulebb_metadata::has_usable_peer_user_hash) {
+            self.apply_peer_delta(
+                token,
+                MetadataDownloadPeerDelta::CallbackReply {
+                    owner,
+                    user_hash,
+                    connect_options,
+                    description,
+                },
+            )
+            .await?;
+        }
         Ok(())
     }
 

@@ -714,6 +714,30 @@ async fn inbound_ticketed_callback_recovers_aich_after_file_switch() {
     for job in [&first_hash_job, &second_hash_job] {
         runtime.transfer_runtime.ensure_job(job).await.unwrap();
     }
+    // One real, initially hashless LowID. Its return port is not a source.
+    runtime
+        .transfer_runtime
+        .remember_discovered_source(
+            second_hash_job.token,
+            &crate::ed2k_server::Ed2kFoundSource {
+                file_hash: second_hash,
+                ip: Ipv4Addr::from(peer_client_id),
+                tcp_port: peer_tcp_port,
+                client_id: peer_client_id,
+                low_id: true,
+                obfuscated: false,
+                obfuscation_options: None,
+                user_hash: None,
+                source_server: Some(server_endpoint),
+                buddy_id: None,
+                buddy_endpoint: None,
+                source_udp_port: None,
+            },
+            Some(emulebb_metadata::DownloadDiscoverySource::ServerTcp),
+        )
+        .await
+        .unwrap();
+
     runtime
         .transfer_runtime
         .reconcile_aich_root(second_hash_job.token, Some(root))
@@ -836,6 +860,14 @@ async fn inbound_ticketed_callback_recovers_aich_after_file_switch() {
                 .download_connection_route(first_hash_job.token, source),
             DownloadConnectionRoute::Idle
         );
+        stream
+            .write_all(&encode_packet(
+                OP_EMULEPROT,
+                OP_FILEDESC,
+                &[5, 2, 0, 0, 0, b'o', b'k'],
+            ))
+            .await
+            .unwrap();
         stream.write_all(&encode_accept_upload_req()).await.unwrap();
         let mut recovery_sent = false;
         loop {
@@ -898,6 +930,39 @@ async fn inbound_ticketed_callback_recovers_aich_after_file_switch() {
         .payload_path(second_hash_job.token.job_id)
         .unwrap();
     assert_eq!(tokio::fs::read(path).await.unwrap(), payload);
+    let mut direct = Vec::new();
+    runtime.transfer_runtime.visit_live_source_protocol(
+        second_hash_job.token,
+        |endpoint, _, _, _| {
+            direct.push(endpoint);
+            true
+        },
+    );
+    let page = runtime
+        .transfer_runtime
+        .download_sources_after(second_hash_job.token, 0, 3)
+        .await
+        .unwrap();
+    assert!(
+        direct.is_empty() && page.sources.len() == 1,
+        "return socket exposed for SX {direct:?}, {} durable sources",
+        page.sources.len()
+    );
+    let row = &page.sources[0];
+    assert!(
+        matches!(row.route, Some(emulebb_metadata::MetadataDownloadSourceRoute::ServerLowId { client_id, .. }) if client_id == peer_client_id)
+    );
+    assert_eq!(row.source.user_hash, Some(hex::encode(peer_user_hash)));
+    assert_eq!(
+        (row.source.file_comment.as_str(), row.source.file_rating),
+        ("ok", 5)
+    );
+    assert!(
+        row.reported_file_names
+            .iter()
+            .any(|name| name.raw_name == "second.bin")
+    );
+    drop(page);
     drop(stream);
     listener_task.await.unwrap();
 }

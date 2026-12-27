@@ -1,5 +1,5 @@
 import { expect, test, type Page } from "@playwright/test";
-import type { DownloadSummary, SearchItem, SearchResult } from "../../src/api";
+import type { DownloadSource, DownloadSummary, SearchItem, SearchResult } from "../../src/api";
 import { installMockApi, mockDownloadFixture, type RecordedApiRequest } from "../fixtures/mockApi";
 import { emptySearchLocalEvidence } from "../fixtures/searchLocalEvidence";
 
@@ -228,6 +228,51 @@ for (const width of [320, 390]) {
     await expect(table).toBeVisible();
     await nav.getByRole("button", { name: "More", exact: true }).click();
     await expect(page.getByRole("navigation", { name: "More views" }).getByRole("link", { name: "Settings", exact: true })).toHaveAttribute("href", "/settings");
+  });
+}
+
+for (const [layout, width] of [["desktop", 1280], ["phone workflow", 390]] as const) {
+  test(`${layout} keeps Kad discovery when a Buddy callback retires`, async ({ page }) => {
+    await page.setViewportSize({ width, height: 720 });
+    await page.addInitScript(() => sessionStorage.setItem("emulebb.webui.apiKey", "sample-key"));
+    await page.clock.install();
+    const mock = installMockApi([]);
+    const callback: DownloadSource = {
+      id: "17", userHash: "53".repeat(16), userName: "", address: "", port: 0, lowId: true,
+      discoverySource: "kad", connectionRoute: "kadBuddyCallback", downloadState: "downloading",
+      downloadRateBytesPerSecond: 2048, viewSharedFiles: false, sharedFilesRequestPending: false,
+      clientSoftware: "aMule", reportedFileNames: [], reportedFileNamesHasMore: false
+    };
+    await page.route("**/api/v1/**", (route) => {
+      if (new URL(route.request().url()).pathname === "/api/v1/downloads/1/sources") {
+        return route.fulfill({ json: { data: [callback], meta } });
+      }
+      return mock(route);
+    });
+    await page.goto("/downloads/1");
+    const details = page.locator("section.panel").filter({ has: page.getByRole("heading", { name: "Download details" }) });
+    if (layout === "desktop") {
+      await details.locator("summary").filter({ hasText: /^Sources$/ }).click();
+    } else {
+      await details.getByRole("button", { name: "Sources", exact: true }).click();
+    }
+    const source = details.getByRole("row").filter({ has: page.getByRole("cell", { name: "17", exact: true }) });
+    const cell = (name: string) => source.getByRole("cell", { name, exact: true });
+    await expect(cell("Kad")).toBeVisible();
+    await expect(cell("Low ID")).toBeVisible();
+    await expect(cell("Kad buddy callback")).toBeVisible();
+    await expect(source.getByRole("button", { name: "Shared-file browsing unavailable" })).toBeDisabled();
+    await expectNoOverflow(page);
+
+    callback.connectionRoute = "idle";
+    callback.downloadState = "remembered";
+    callback.downloadRateBytesPerSecond = 0;
+    await page.clock.fastForward(10_000);
+    await expect(cell("Idle")).toBeVisible();
+    await expect(cell("Kad")).toBeVisible();
+    await expect(cell("Low ID")).toBeVisible();
+    await expect(source.getByRole("button", { name: "Shared-file browsing unavailable" })).toBeDisabled();
+    await expectNoOverflow(page);
   });
 }
 

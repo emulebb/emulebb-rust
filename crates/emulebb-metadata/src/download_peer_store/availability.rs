@@ -63,7 +63,7 @@ pub(super) fn store(
              THEN 1+(expected_size_bytes-1)/part_size_bytes ELSE 0 END,
              EXISTS(SELECT 1 FROM download_job_sources s
                  JOIN download_job_source_availability a ON a.job_id=s.job_id AND a.source_id=s.id
-                 WHERE s.job_id=?1 AND s.ip=?3 AND s.tcp_port=?4 AND s.low_client_id IS NULL
+                 WHERE s.job_id=?1 AND s.ip=?3 AND s.tcp_port=?4 AND s.low_client_id IS NULL AND s.kad_low_id=0
                    AND a.execution_generation=?2 AND a.session_id=?5 AND a.observed_at_s>?6)
              FROM download_jobs WHERE id=?1 AND execution_generation=?2 AND storage_failure_code IS NULL",
             params![token.job_id, generation, source.ip, source.tcp_port, session.as_slice(), observed],
@@ -88,7 +88,7 @@ pub(super) fn store(
     };
     let source_id: i64 = tx.query_row(
         "SELECT id FROM download_job_sources WHERE job_id=?1 AND ip=?2 AND tcp_port=?3
-         AND low_client_id IS NULL",
+         AND low_client_id IS NULL AND kad_low_id=0",
         params![token.job_id, source.ip, source.tcp_port],
         |row| row.get(0),
     )?;

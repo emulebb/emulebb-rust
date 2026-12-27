@@ -265,7 +265,7 @@ impl EmulebbCore {
         };
         transfer.sources = transfer
             .sources
-            .max(self.ed2k_transfers.live_download_sources(token).len() as u32);
+            .max(self.ed2k_transfers.live_download_source_count(token));
         transfer.sources_transferring = self.ed2k_transfers.transferring_source_count(token);
         let speed_bps = self.ed2k_transfers.download_speed_bytes_per_sec(token);
         transfer.download_speed_ki_bps = speed_bps as f64 / 1024.0;

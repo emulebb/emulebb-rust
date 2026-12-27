@@ -1664,7 +1664,7 @@ pub(in crate::ed2k_tcp) async fn handle_connection(
             dispatcher: &mut transport,
             peer_addr,
             connection_route: crate::ed2k_transfer::DownloadConnectionRoute::DirectTcp,
-            route_source: Some(crate::ed2k_transfer::DownloadRouteSource::Endpoint(route)),
+            route_source: route.into(),
             hello_identity: response_identity.clone(),
             secure_ident: secure_ident.as_ref(),
             transfer_runtime,

@@ -620,6 +620,70 @@ async fn direct_callback_preparation_dispatches_udp_routes_without_hydration_or_
         source_udp_port: Some(source_udp_port),
     };
 
+    // A firewalled source can be discovered through multiple independent
+    // Kad routes. Neither the advertised TCP number nor an accepted socket
+    // makes it a direct source.
+    {
+        use emulebb_metadata::DownloadDiscoverySource::Kad;
+        // A zero source setting means unlimited scheduling. It must
+        // still accept a callback and keep a bounded diagnostic row.
+        core.ed2k_transfers.apply_download_coordinator_config(
+            emulebb_ed2k::ed2k_transfer::Ed2kDownloadCoordinatorConfig {
+                max_sources_per_file: 0,
+                ..Default::default()
+            },
+        );
+        let mut relayed = source.clone();
+        relayed.buddy_id = Some([0x34; 16]);
+        relayed.buddy_endpoint = Some((Ipv4Addr::LOCALHOST, 4672));
+        relayed.obfuscation_options = Some(0x03);
+        let mut id = None;
+        for candidate in [&source, &relayed] {
+            core.ed2k_transfers
+                .remember_discovered_source(token, candidate, Some(Kad))
+                .await
+                .unwrap();
+            let page = core
+                .download_sources_page(job_id, 0, 2)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(page.sources.len(), 1, "missing serverless Kad source");
+            let row = &page.sources[0];
+            assert_eq!(row.discovery_source, Some(Kad));
+            assert_eq!(row.user_hash, Some(hex::encode([0x53; 16])));
+            assert!(
+                row.low_id
+                    && !row.view_shared_files
+                    && row.address.is_empty()
+                    && row.server_ip.is_empty()
+            );
+            assert_eq!((row.port, row.server_port), (0, 0));
+            assert_eq!(
+                row.connection_route,
+                emulebb_ed2k::ed2k_transfer::DownloadConnectionRoute::Idle
+            );
+            assert_eq!(*id.get_or_insert(row.id), row.id);
+            drop(page);
+            let detail = core
+                .download_source(job_id, id.unwrap())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(detail.id, id.unwrap());
+            assert!(detail.low_id && !detail.view_shared_files);
+            core.ed2k_transfers
+                .apply_download_coordinator_config(Default::default());
+        }
+        assert!(
+            core.ed2k_transfers
+                .download_source_endpoints_after(token, 0, 1)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+
     let baseline = core
         .ed2k_transfers
         .download_resource_snapshot()

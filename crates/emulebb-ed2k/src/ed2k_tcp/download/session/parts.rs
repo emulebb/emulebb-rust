@@ -21,7 +21,7 @@ use crate::{
         decode_sending_part_payload, dump_ed2k_tcp_download_meta, encode_packet,
         inflate_compressed_part_fragment,
     },
-    ed2k_transfer::{Ed2kTransferRuntime, ResidentManifest, diag_bad_peer},
+    ed2k_transfer::{DownloadActivityPeer, Ed2kTransferRuntime, ResidentManifest, diag_bad_peer},
 };
 
 use super::{
@@ -43,7 +43,7 @@ pub(super) struct DownloadPartPacket<'a> {
     pub(super) manifest: &'a mut ResidentManifest,
     pub(super) session_state: &'a mut DownloadSessionState,
     pub(super) peer_addr: SocketAddr,
-    pub(super) source_addr: SocketAddr,
+    pub(super) source: DownloadActivityPeer,
     pub(super) packet: &'a EmuleTcpPacket,
 }
 
@@ -60,7 +60,7 @@ pub(super) async fn handle_download_part_packet(
         manifest,
         session_state,
         peer_addr,
-        source_addr,
+        source,
         packet,
     } = part_packet;
     let transport_mode = transport.mode;
@@ -286,7 +286,7 @@ pub(super) async fn handle_download_part_packet(
             manifest,
             session_state,
             peer_addr,
-            source_addr,
+            source,
             transport_mode,
         })
         .await?;
@@ -462,7 +462,7 @@ pub(super) async fn handle_download_part_packet(
             manifest,
             session_state,
             peer_addr,
-            source_addr,
+            source,
             transport_mode,
         })
         .await?;
@@ -565,7 +565,7 @@ struct FlushDownloadBlocks<'a> {
     manifest: &'a mut ResidentManifest,
     session_state: &'a mut DownloadSessionState,
     peer_addr: SocketAddr,
-    source_addr: SocketAddr,
+    source: DownloadActivityPeer,
     transport_mode: Ed2kTransportMode,
 }
 
@@ -577,7 +577,7 @@ async fn flush_download_blocks(blocks: FlushDownloadBlocks<'_>) -> Result<()> {
         manifest,
         session_state,
         peer_addr,
-        source_addr,
+        source,
         transport_mode,
     } = blocks;
     let peer_user_hash = session_state.peer_user_hash;
@@ -590,7 +590,7 @@ async fn flush_download_blocks(blocks: FlushDownloadBlocks<'_>) -> Result<()> {
         active_piece_request: &mut session_state.active_piece_request,
         manifest,
         peer_addr,
-        source_addr,
+        source,
         transport_mode,
         completed_block_count: &mut session_state.completed_block_count,
         session_payload_down: &mut session_state.session_payload_down,

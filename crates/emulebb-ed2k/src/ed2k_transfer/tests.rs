@@ -139,8 +139,8 @@ async fn source_diagnostic_stats_borrow_software_and_keep_execution_identity() {
     let software = String::from("Sample Client");
     let original = software.as_ptr();
     runtime.note_download_source_software(job.token, peer, software);
-    let endpoint = peer.to_string();
-    runtime.with_live_download_source_stats(job.token, &endpoint, |source| {
+    let owner = peer.into();
+    runtime.with_live_download_source_stats(job.token, owner, |source| {
         let source = source.unwrap();
         assert_eq!(source.available_parts, 1);
         assert_eq!(source.client_software, Some("Sample Client"));
@@ -148,11 +148,12 @@ async fn source_diagnostic_stats_borrow_software_and_keep_execution_identity() {
     });
     let mut other = job.token;
     other.generation += 1;
-    assert!(runtime.with_live_download_source_stats(other, &endpoint, |source| source.is_none()));
-    assert!(
-        runtime.with_live_download_source_stats(job.token, "192.0.2.38:4662", |source| source
-            .is_none())
-    );
+    assert!(runtime.with_live_download_source_stats(other, owner, |source| source.is_none()));
+    assert!(runtime.with_live_download_source_stats(
+        job.token,
+        "192.0.2.38:4662".parse::<SocketAddr>().unwrap().into(),
+        |source| source.is_none()
+    ));
     runtime.drain_local_mutations().await.unwrap();
 }
 
@@ -318,17 +319,17 @@ async fn source_protocol_state_outlives_activity_and_is_eventually_evicted() {
             "protocol state must survive activity expiry"
         );
         assert!(
-            peers.contains_key(&fresh_peer.to_string()),
+            peers.contains_key(&fresh_peer.into()),
             "fresh peer retained"
         );
         assert!(
-            peers.contains_key(&stale_peer.to_string()),
+            peers.contains_key(&stale_peer.into()),
             "inactive peer protocol state retained"
         );
     }
     let live = runtime.live_download_sources_at(file_hash, later);
     assert_eq!(live.len(), 1);
-    assert_eq!(live[0].endpoint, fresh_peer);
+    assert_eq!(live[0].owner, fresh_peer.into());
 
     let newest_peer = SocketAddr::from((Ipv4Addr::new(10, 0, 0, 3), 4662));
     let after_protocol_expiry = now + Duration::from_secs(40 * 60 + 1);
@@ -342,9 +343,9 @@ async fn source_protocol_state_outlives_activity_and_is_eventually_evicted() {
     );
     let sources = runtime.download_sources.lock().unwrap();
     let peers = sources.get(&file_hash).expect("file entry present");
-    assert!(!peers.contains_key(&stale_peer.to_string()));
-    assert!(peers.contains_key(&fresh_peer.to_string()));
-    assert!(peers.contains_key(&newest_peer.to_string()));
+    assert!(!peers.contains_key(&stale_peer.into()));
+    assert!(peers.contains_key(&fresh_peer.into()));
+    assert!(peers.contains_key(&newest_peer.into()));
 }
 
 #[tokio::test]
@@ -410,12 +411,12 @@ async fn a_new_useful_reask_bitmap_only_wakes_its_selected_generation_once() {
         ED2K_PART_SIZE + 1,
     );
     runtime.ensure_job(&job).await.unwrap();
-    let peer = "192.0.2.1:4662".parse().unwrap();
+    let peer: SocketAddr = "192.0.2.1:4662".parse().unwrap();
     let start = Instant::now();
     let note = |seconds, bitmap: Vec<bool>| {
         runtime.note_download_source_reask_bitmap(
             job.token,
-            peer,
+            peer.into(),
             bitmap,
             start + Duration::from_secs(seconds),
             Some(&[true, false]),

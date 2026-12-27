@@ -177,14 +177,18 @@ async fn scheduling_protection_uses_current_reporters_progress_and_endgame_at_fu
     drop(runtime.ensure_job(&job).await.unwrap());
     let now = Instant::now();
     for (last, identity) in [(1, [1; 16]), (2, [1; 16])] {
-        assert!(runtime.note_download_source_part_bitmap_at(
-            job.token,
-            format!("192.0.2.{last}:4662").parse().unwrap(),
-            Some(identity),
-            None,
-            vec![true, false, false],
-            now
-        ));
+        assert!(
+            runtime.note_download_source_part_bitmap_at(
+                job.token,
+                format!("192.0.2.{last}:4662")
+                    .parse::<std::net::SocketAddr>()
+                    .unwrap(),
+                Some(identity),
+                None,
+                vec![true, false, false],
+                now
+            )
+        );
     }
     assert!(
         !runtime
@@ -216,7 +220,7 @@ async fn scheduling_protection_uses_current_reporters_progress_and_endgame_at_fu
     );
     assert!(runtime.note_download_source_part_bitmap_at(
         job.token,
-        "192.0.2.3:4662".parse().unwrap(),
+        "192.0.2.3:4662".parse::<std::net::SocketAddr>().unwrap(),
         Some([2; 16]),
         None,
         vec![true, false, false],

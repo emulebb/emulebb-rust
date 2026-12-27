@@ -59,7 +59,7 @@ impl MetadataStore {
         let mut stmt = conn.prepare_cached(
             "WITH hints AS MATERIALIZED (
                 SELECT s.job_id FROM download_job_sources s INDEXED BY download_job_sources_identity_idx
-                WHERE s.job_id>?1 AND s.low_client_id IS NULL
+                WHERE s.job_id>?1 AND s.low_client_id IS NULL AND s.kad_low_id=0
                 ORDER BY s.job_id LIMIT ?2
              )
              SELECT DISTINCT h.job_id,j.id,j.execution_generation,k.ed2k_hash,

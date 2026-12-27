@@ -1098,6 +1098,77 @@ async fn four_udp_losses_survive_tcp_handoffs_then_a_quiet_route_recovers() {
     );
 }
 
+#[tokio::test]
+async fn buddy_reask_ack_never_advertises_a_direct_source() {
+    use crate::ed2k_client_udp::registry::ReaskPartStatusSnapshot;
+    use crate::ed2k_transfer::{DownloadRouteSource, test_support::admit_download_job};
+    let dht = reask_test_node().await;
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = Ed2kTransferRuntime::load_or_create(dir.path()).unwrap();
+    let file = Ed2kHash([0x73; 16]);
+    let job = admit_download_job(&runtime, file, "reask.bin".into(), 16);
+    drop(runtime.ensure_job(&job).await.unwrap());
+    let (mut svc, _reachability) = service();
+    let (events, mut rx) = reask_event_channel();
+    let user = [0x42; 16];
+    let mut advertised = Vec::new();
+    for (last, low_id, hash) in [
+        (10, true, Some(user)),
+        (11, true, None),
+        (12, false, Some([0x43; 16])),
+    ] {
+        let now = reask_now();
+        let mut args = direct_waiter(job.token, file, now);
+        args.endpoint.0 = Ipv4Addr::new(198, 51, 100, last);
+        let udp = args.endpoint;
+        args.initial_reask_delay = Duration::ZERO;
+        args.user_hash = hash;
+        if low_id {
+            args.low_id = true;
+            args.lease_id = None;
+            args.last_tcp_file_request = None;
+            args.buddy_endpoint = Some((Ipv4Addr::new(192, 0, 2, last), 4672));
+            args.buddy_id = Some([last; 16]);
+        }
+        apply_reask_command(&mut svc, &events, ReaskCommand::Register(args));
+        let snapshot = ReaskPartStatusSnapshot::new(Some(16), &[false]);
+        assert!(svc.mark_reask_sent(udp, Some(snapshot), reask_now()));
+        deliver_rank_ack(&mut svc, &dht, &runtime, &events, [0x10; 16], udp, 27).await;
+        assert_eq!(svc.source(udp).unwrap().last_rank, Some(27));
+        assert!(rx.try_recv().is_err());
+        advertised.clear();
+        runtime.visit_live_source_protocol(job.token, |ep, _, _, _| {
+            advertised.push(ep);
+            true
+        });
+        if low_id {
+            assert!(
+                advertised.is_empty(),
+                "Buddy ACK exposed {advertised:?} as directly reachable"
+            );
+        } else {
+            assert_eq!(advertised, [SocketAddr::from((udp.0, 4662))]);
+        }
+    }
+    assert_eq!(runtime.live_download_source_count(job.token), 2);
+    runtime.with_live_download_source_stats(
+        job.token,
+        DownloadRouteSource::KadLowId(user),
+        |stats| {
+            let stats = stats.unwrap();
+            assert_eq!(stats.queue_rank, Some(27));
+            assert_eq!(stats.available_parts, 1);
+        },
+    );
+    let sources = runtime.live_download_sources(job.token);
+    assert!(
+        sources
+            .iter()
+            .any(|source| source.owner == DownloadRouteSource::KadLowId(user)
+                && source.user_hash == Some(user))
+    );
+}
+
 #[tokio::test(start_paused = true)]
 async fn queued_grant_ranks_renew_the_direct_deadline_then_retry_once_without_a_grant() {
     use crate::ed2k_client_udp::FILE_REASK_TIME;

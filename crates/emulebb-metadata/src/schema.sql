@@ -934,12 +934,18 @@ CREATE TABLE download_job_sources (
     first_seen_at_s INTEGER NOT NULL CHECK(first_seen_at_s >= 0),
     last_seen_at_s INTEGER NOT NULL CHECK(last_seen_at_s >= 0),
     last_outcome TEXT NOT NULL DEFAULT '',
+    kad_low_id INTEGER NOT NULL DEFAULT 0 CHECK(
+        kad_low_id = 0 OR (kad_low_id = 1 AND user_hash IS NOT NULL
+            AND low_client_id IS NULL AND server_ip IS NULL AND discovery_source IS 3)),
     CHECK((server_ip IS NULL) = (server_port IS NULL)),
     CHECK(low_client_id IS NULL OR server_ip IS NOT NULL)
 ) STRICT;
 
 CREATE UNIQUE INDEX download_job_sources_identity_idx
-ON download_job_sources(job_id, ip, tcp_port) WHERE low_client_id IS NULL;
+ON download_job_sources(job_id, ip, tcp_port) WHERE low_client_id IS NULL AND kad_low_id=0;
+
+CREATE UNIQUE INDEX download_job_sources_kad_idx
+ON download_job_sources(job_id, user_hash) WHERE kad_low_id=1;
 
 CREATE UNIQUE INDEX download_job_sources_callback_idx
 ON download_job_sources(job_id, server_ip, server_port, low_client_id)
