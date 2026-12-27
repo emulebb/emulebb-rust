@@ -30,6 +30,86 @@ async fn publish_loop_fixture(scratch_name: &str) -> KadPublishLoopRuntime {
     }
 }
 
+fn confirm_kad_listener(firewall: &mut KadFirewallState) {
+    let now = OffsetDateTime::now_utc();
+    firewall.begin_tcp_recheck(now);
+    for address in [Ipv4Addr::new(192, 0, 2, 1), Ipv4Addr::new(198, 51, 100, 2)] {
+        let ip = IpAddr::V4(address);
+        assert!(firewall.try_begin_tcp_firewall_probe(ip, now));
+        assert!(firewall.record_tcp_open_ack(ip, tokio::time::Instant::now(), now));
+    }
+    assert_eq!(firewall.tcp_firewalled(), Some(false));
+}
+
+#[tokio::test]
+async fn source_publish_tcp_does_not_assume_a_bound_listener_is_open() {
+    let runtime = publish_loop_fixture("kad-publish-unchecked").await;
+    assert_ne!(runtime.ed2k_listener.local_addr().unwrap().port(), 0);
+    let (gate, _) = kad_publish_gate_input(&runtime).await;
+    assert!(gate.tcp_firewalled);
+    assert!(!gate.udp_open && !gate.buddy_connected);
+
+    // Server HighID still proves the common listener if the Kad check fails.
+    let now = OffsetDateTime::now_utc();
+    let mut firewall = runtime.kad_firewall.lock().await;
+    firewall.begin_tcp_recheck(now);
+    firewall.finish_tcp_recheck(now);
+    assert_eq!(firewall.tcp_firewalled(), Some(true));
+    drop(firewall);
+    runtime.server_state.write().await.client_id = Some(0x0102_0304);
+    assert!(!kad_publish_gate_input(&runtime).await.0.tcp_firewalled);
+}
+
+#[tokio::test]
+async fn source_publish_tcp_accepts_kad_proof_even_with_a_server_low_id() {
+    let runtime = publish_loop_fixture("kad-publish-server-low").await;
+    runtime.server_state.write().await.client_id = Some(1);
+    assert!(kad_publish_gate_input(&runtime).await.0.tcp_firewalled);
+    confirm_kad_listener(&mut *runtime.kad_firewall.lock().await);
+    let (gate, _) = kad_publish_gate_input(&runtime).await;
+    assert!(!gate.tcp_firewalled);
+    assert!(!gate.udp_open && !gate.buddy_connected);
+    // This is a Kad publication decision. Same-server callbacks still see LowID.
+    assert_eq!(
+        runtime.server_state.read().await.tcp_firewalled(),
+        Some(true)
+    );
+}
+
+#[tokio::test]
+async fn source_publish_tcp_rechecks_proof_and_endpoint_before_dispatch() {
+    use emulebb_ed2k::reachability::NatPortGrant;
+
+    let mut runtime = publish_loop_fixture("kad-publish-withdrawal").await;
+    let authority = ReachabilityRuntimeAuthority::new();
+    let lease = authority.begin_runtime();
+    runtime.reachability = authority.reader();
+    let writer = lease.writer();
+    let bound = runtime.ed2k_listener.local_addr().unwrap().port();
+    let mapped = if bound == 50000 { 50001 } else { 50000 };
+    let original = Ipv4Addr::new(192, 0, 2, 24);
+    writer.set_fallback_public_ip(original);
+    let cursor = runtime.reachability.public_ip_cursor();
+    let guard = open_source_guard(&runtime, cursor, bound, bound, None);
+    runtime.server_state.write().await.client_id = Some(0x0102_0304);
+    assert!(guard.is_current());
+    runtime.server_state.write().await.client_id = Some(1);
+    assert!(!guard.is_current());
+    confirm_kad_listener(&mut *runtime.kad_firewall.lock().await);
+    assert!(guard.is_current());
+    {
+        let _busy = runtime.kad_firewall.lock().await;
+        assert!(!guard.is_current());
+    }
+    writer.set_nat_mapped_ports(NatPortGrant::new(mapped, None), None);
+    assert!(!guard.is_current());
+    let replacement = open_source_guard(&runtime, cursor, bound, mapped, None);
+    assert!(replacement.is_current());
+    writer.set_fallback_public_ip(Ipv4Addr::new(192, 0, 2, 25));
+    writer.set_fallback_public_ip(original);
+    assert!(!replacement.is_current());
+}
+
 #[tokio::test]
 async fn source_publish_gate_requires_current_udp_binding() {
     let mut runtime = publish_loop_fixture("kad-source-publish-binding").await;
@@ -92,7 +172,10 @@ async fn source_publish_dispatch_omits_internal_port_after_same_binding_translat
         53_000
     };
     let helper = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2));
-    let mut firewall = runtime.kad_firewall.lock().await;
+    let tcp = runtime.ed2k_listener.local_addr().unwrap().port();
+    runtime.server_state.write().await.client_id = Some(0x0102_0304);
+    let cursor = runtime.reachability.public_ip_cursor();
+    let mut previous_guard = None;
     let mut admitted_verdict = None;
 
     for (verified_port, expected_explicit_port) in [
@@ -100,6 +183,7 @@ async fn source_publish_dispatch_omits_internal_port_after_same_binding_translat
         (external_port, None),
         (internal_port, Some(internal_port)),
     ] {
+        let mut firewall = runtime.kad_firewall.lock().await;
         let now = OffsetDateTime::now_utc();
         assert!(firewall.begin_udp_check_for_binding(
             [helper],
@@ -140,11 +224,17 @@ async fn source_publish_dispatch_omits_internal_port_after_same_binding_translat
             _ => None,
         });
         assert_eq!(advertised_port, expected_explicit_port);
+        drop(firewall);
+        let guard = open_source_guard(&runtime, cursor, tcp, tcp, Some(verified_port));
+        assert!(guard.is_current());
+        if let Some(previous) = previous_guard.replace(guard) {
+            assert!(!previous.is_current());
+        }
     }
 }
 
 /// Suspend the actual source lookup between route admission and wire dispatch.
-async fn source_store_across_lookup(withdraw: bool) {
+async fn source_store_across_lookup(route: SourcePublishReachability, withdraw: bool) {
     use emulebb_kad_proto::Res;
     use emulebb_kad_routing::Contact;
     use tokio::net::UdpSocket;
@@ -199,14 +289,40 @@ async fn source_store_across_lookup(withdraw: bool) {
     contact.mark_alive();
     dht.add_contact(contact).await.unwrap();
     let driver = dht.start();
+    let tcp = runtime.ed2k_listener.local_addr().unwrap().port();
+    let (guard, expected_type) = match route {
+        SourcePublishReachability::Open => {
+            runtime.server_state.write().await.client_id = Some(0x0102_0304);
+            (
+                open_source_guard(
+                    &runtime,
+                    runtime.reachability.public_ip_cursor(),
+                    tcp,
+                    tcp,
+                    Some(external),
+                ),
+                1,
+            )
+        }
+        SourcePublishReachability::DirectUdpCallback => (
+            kad_hello::direct_source_guard(
+                dht,
+                &runtime.reachability,
+                &runtime.kad_firewall,
+                admitted.unwrap(),
+            ),
+            6,
+        ),
+        SourcePublishReachability::BuddyRelay { .. } => unreachable!(),
+    };
     let tags = build_source_publish_tags(
         explicit,
         SourcePublishSettings {
-            tcp_port: 4662,
+            tcp_port: tcp,
             obfuscation_enabled: true,
         },
         1024,
-        SourcePublishReachability::DirectUdpCallback,
+        route,
         dht.own_id(),
     );
     let publish = dht.publish_source_while_route_is_current(
@@ -215,9 +331,7 @@ async fn source_store_across_lookup(withdraw: bool) {
         tags,
         RpcWorkClass::Publish,
         1,
-        admitted.map(|proof| {
-            kad_hello::direct_source_guard(dht, &runtime.reachability, &runtime.kad_firewall, proof)
-        }),
+        Some(guard),
     );
     let exercise = async {
         tokio::pin!(publish);
@@ -229,7 +343,9 @@ async fn source_store_across_lookup(withdraw: bool) {
         let KadPacket::Req(lookup) = KadPacket::decode(&buf[..len]).unwrap() else {
             panic!("expected source routing lookup")
         };
-        if withdraw {
+        if withdraw && route == SourcePublishReachability::Open {
+            runtime.server_state.write().await.client_id = Some(1);
+        } else if withdraw {
             let mut state = runtime.kad_firewall.lock().await;
             assert!(state.retire_udp_peer_verification(proof));
             lease.writer().retire_udp_peer_verification(proof);
@@ -255,8 +371,8 @@ async fn source_store_across_lookup(withdraw: bool) {
                 };
                 assert_eq!(store.target, lookup.target);
                 assert!(store.tags.iter().any(|tag| matches!((&tag.name, &tag.value),
-                    (TagName::Short(tag_name::SOURCETYPE), TagValue::U8(6)))));
-                assert!(!withdraw, "sent a type-6 store after losing the verified mapping during lookup");
+                    (TagName::Short(tag_name::SOURCETYPE), TagValue::U8(kind)) if *kind == expected_type)));
+                assert!(!withdraw, "sent a stale {route:?} store after losing proof during lookup");
                 let ack = KadPacket::PublishRes(PublishRes { target: store.target, load: 1, options: None });
                 peer.send_to(&ack.encode().unwrap(), sender).await.unwrap();
                 assert_eq!(publish.await.unwrap().acked_contacts, 1);
@@ -276,8 +392,14 @@ async fn source_store_across_lookup(withdraw: bool) {
 
 #[tokio::test]
 async fn source_publish_rechecks_direct_udp_after_lookup() {
-    source_store_across_lookup(false).await;
-    source_store_across_lookup(true).await;
+    source_store_across_lookup(SourcePublishReachability::DirectUdpCallback, false).await;
+    source_store_across_lookup(SourcePublishReachability::DirectUdpCallback, true).await;
+}
+
+#[tokio::test]
+async fn source_publish_tcp_rechecks_high_id_after_lookup() {
+    source_store_across_lookup(SourcePublishReachability::Open, false).await;
+    source_store_across_lookup(SourcePublishReachability::Open, true).await;
 }
 
 #[tokio::test]

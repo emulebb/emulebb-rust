@@ -262,8 +262,9 @@ fn test_server_control_handle() -> Ed2kServerControlHandle {
 }
 
 #[test]
-fn tcp_reachability_keeps_ed2k_and_kad_authority_distinct() {
-    assert!(resolve_ed2k_tcp_firewalled(Some(true), Some(false), false));
+fn kad_tcp_verdict_remains_independent_of_the_source_publish_route() {
+    assert!(source_tcp_open(Some(false), Some(true)));
+    assert!(resolve_kad_tcp_firewalled(Some(true), Some(false), false));
     assert!(!resolve_kad_tcp_firewalled(Some(false), Some(true), true));
     assert!(resolve_kad_tcp_firewalled(None, Some(true), false));
     assert!(!resolve_kad_tcp_firewalled(None, None, false));

@@ -4222,6 +4222,42 @@ fn rollback_kad_publish_admission_on_busy(
     }
 }
 
+/// Only a current HighID or the independent Kad connect-backs can establish
+/// TCP for a source advertisement. A negative verdict cannot veto the other
+/// network's positive proof (stock CemuleApp::IsFirewalled).
+fn source_tcp_open(server: Option<bool>, kad: Option<bool>) -> bool {
+    server == Some(false) || kad == Some(false)
+}
+
+/// A direct source may wait behind a lookup and send limits. Recheck its
+/// published socket without waiting for locks on the dispatch path.
+fn open_source_guard(
+    runtime: &KadPublishLoopRuntime,
+    cursor: emulebb_ed2k::reachability::PublicIpCursor,
+    bound: u16,
+    advertised: u16,
+    verified_udp_port: Option<u16>,
+) -> emulebb_kad_dht::publish::SourcePublishGuard {
+    let dht = runtime.dht.clone();
+    let server = Arc::clone(&runtime.server_state);
+    let firewall = Arc::clone(&runtime.kad_firewall);
+    let reachability = runtime.reachability.clone();
+    emulebb_kad_dht::publish::SourcePublishGuard::Direct(Arc::new(move || {
+        let server = server.try_read().ok().and_then(|s| s.tcp_firewalled());
+        let Ok(state) = firewall.try_lock() else {
+            return false;
+        };
+        // A direct source still carries a UDP port unless translation was
+        // verified. Do not send the previous tag selection after a remap.
+        source_tcp_open(server, state.tcp_firewalled())
+            && reachability.public_ip_cursor() == cursor
+            && reachability.advertised_tcp_port(bound) == advertised
+            && kad_hello::current_kad_udp_verdict(&dht, &reachability, &state)
+                .and_then(|v| v.verified_port)
+                == verified_udp_port
+    }))
+}
+
 /// Build the master `CSharedFileList::Publish` firewall/buddy gate input from the
 /// current firewall + buddy state.
 async fn kad_publish_gate_input(
@@ -4231,16 +4267,13 @@ async fn kad_publish_gate_input(
     Option<kad_hello::CurrentKadUdpVerdict>,
 ) {
     let kad_connected = runtime.dht.is_bootstrapped();
-    let tcp_firewalled = current_ed2k_tcp_firewalled(
-        &runtime.ed2k_listener,
-        &runtime.server_state,
-        &runtime.kad_firewall,
-    )
-    .await;
-    let verified_open = {
+    let server = runtime.server_state.read().await.tcp_firewalled();
+    let (tcp_firewalled, verified_open) = {
         let firewall = runtime.kad_firewall.lock().await;
-        kad_hello::current_kad_udp_verdict(&runtime.dht, &runtime.reachability, &firewall)
-            .filter(|verdict| verdict.open)
+        let open =
+            kad_hello::current_kad_udp_verdict(&runtime.dht, &runtime.reachability, &firewall)
+                .filter(|verdict| verdict.open);
+        (!source_tcp_open(server, firewall.tcp_firewalled()), open)
     };
     let buddy_connected = runtime.kad_buddy.lock().await.has_outgoing_buddy();
     (
@@ -4369,11 +4402,11 @@ async fn publish_kad_due_shared_files(
 
     let network = &runtime.network;
     let internal_udp_port = runtime.dht.bind_addr()?.port();
+    let internal_tcp_port = runtime.ed2k_listener.local_addr()?.port();
+    let source_address = runtime.reachability.public_ip_cursor();
     let source_publish_identity = source_publish_client_hash(network.user_hash);
     let source_publish_settings = SourcePublishSettings {
-        tcp_port: runtime
-            .reachability
-            .advertised_tcp_port(runtime.ed2k_listener.local_addr()?.port()),
+        tcp_port: runtime.reachability.advertised_tcp_port(internal_tcp_port),
         obfuscation_enabled: network.ed2k.obfuscation_enabled,
     };
     // Select the oracle STOREFILE publish branch from the live firewall/buddy
@@ -4399,7 +4432,7 @@ async fn publish_kad_due_shared_files(
             buddy.outgoing_publication_lease(),
         )
     };
-    schedule.observe_source_ip(runtime.reachability.get());
+    schedule.observe_source_ip(source_address.address);
     if let Some(route) = source_publish_reachability {
         // Never use an unverified port observation to wake the source queue.
         let port = verified_open
@@ -4636,6 +4669,16 @@ async fn publish_kad_due_shared_files(
                 runtime.file_publication.source_started(&file_hash_text);
                 available_publish_starts = available_publish_starts.saturating_sub(1);
                 active_counts.started(KadSharedPublishKind::Source);
+                let tcp_guard =
+                    (source_reachability == SourcePublishReachability::Open).then(|| {
+                        open_source_guard(
+                            runtime,
+                            source_address,
+                            internal_tcp_port,
+                            source_publish_settings.tcp_port,
+                            verified_open.and_then(|v| v.verified_port),
+                        )
+                    });
                 let buddy_lease = buddy_publication_lease.clone();
                 let reachability = runtime.reachability.clone();
                 let firewall = Arc::clone(&runtime.kad_firewall);
@@ -4656,7 +4699,10 @@ async fn publish_kad_due_shared_files(
                         SourcePublishReachability::BuddyRelay { .. } => {
                             !current_verdict.is_some_and(|v| v.open)
                         }
-                        SourcePublishReachability::Open => true,
+                        SourcePublishReachability::Open => {
+                            current_verdict.and_then(|v| v.verified_port)
+                                == verified_open.and_then(|v| v.verified_port)
+                        }
                     };
                     let source_tags = build_source_publish_tags(
                         explicit_udp_port,
@@ -4679,7 +4725,7 @@ async fn publish_kad_due_shared_files(
                         SourcePublishReachability::BuddyRelay { .. } => buddy_lease
                             .clone()
                             .map(emulebb_kad_dht::publish::SourcePublishGuard::Relay),
-                        SourcePublishReachability::Open => None,
+                        SourcePublishReachability::Open => tcp_guard,
                     };
                     let publish = dht.publish_source_while_route_is_current(
                         file_hash,
@@ -6382,16 +6428,6 @@ fn build_kad_find_buddy_request(
     })
 }
 
-/// Resolves TCP reachability for an eD2K operation, where the connected
-/// server's HighID/LowID assignment is authoritative.
-fn resolve_ed2k_tcp_firewalled(
-    server_verdict: Option<bool>,
-    kad_verdict: Option<bool>,
-    listener_unusable: bool,
-) -> bool {
-    server_verdict.or(kad_verdict).unwrap_or(listener_unusable)
-}
-
 /// Resolves TCP reachability for a Kad operation, where Kad's own firewall
 /// recheck is authoritative independently of an eD2K server assignment.
 pub(crate) fn resolve_kad_tcp_firewalled(
@@ -6400,20 +6436,6 @@ pub(crate) fn resolve_kad_tcp_firewalled(
     listener_unusable: bool,
 ) -> bool {
     kad_verdict.or(server_verdict).unwrap_or(listener_unusable)
-}
-
-async fn current_ed2k_tcp_firewalled(
-    ed2k_listener: &TcpListener,
-    server_state: &Arc<RwLock<Ed2kServerState>>,
-    kad_firewall: &Arc<Mutex<KadFirewallState>>,
-) -> bool {
-    let server_verdict = server_state.read().await.tcp_firewalled();
-    let kad_verdict = kad_firewall.lock().await.tcp_firewalled();
-    let listener_unusable = ed2k_listener
-        .local_addr()
-        .map(|addr| addr.port() == 0)
-        .unwrap_or(true);
-    resolve_ed2k_tcp_firewalled(server_verdict, kad_verdict, listener_unusable)
 }
 
 async fn current_kad_tcp_firewalled(
