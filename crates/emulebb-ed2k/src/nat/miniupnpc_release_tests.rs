@@ -184,8 +184,7 @@ fn upnp_replaced_required_entry_carries_revocation_on_error() {
             MARKER,
             &false.into(),
         )
-        .err()
-        .expect("a foreign endpoint cannot be overwritten")
+        .expect_err("a foreign endpoint cannot be overwritten")
     });
     assert_eq!(
         error
