@@ -460,6 +460,10 @@ pub struct FirewalledReq {
 #[brw(little)]
 pub struct Firewalled2Req {
     pub tcp_port: u16,
+    // WHY: FirewalledCheck writes GetClientHash() as CUInt128. RequestTCP
+    // needs the canonical eD2K user hash for the return connection.
+    #[br(map = Ed2kHash::from_kad_uint128_wire_bytes)]
+    #[bw(map = |hash: &Ed2kHash| hash.to_kad_uint128_wire_bytes())]
     pub user_hash: Ed2kHash,
     pub connect_options: u8,
 }

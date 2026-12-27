@@ -912,35 +912,39 @@ fn firewalled_req_rejects_stock_exact_size_trailing_bytes() {
     assert!(KadPacket::decode(&bytes).is_err());
 }
 
-#[test]
-fn test_firewalled2_req_roundtrip() {
-    let pkt = KadPacket::Firewalled2Req(Firewalled2Req {
+fn stock_firewalled2_req() -> (Firewalled2Req, [u8; 21]) {
+    // eMule and aMule write the user hash as a CUInt128 between
+    // the little-endian TCP port and the one-byte connect options.
+    let request = Firewalled2Req {
         tcp_port: 4662,
-        user_hash: Ed2kHash::from_bytes([0x11; 16]),
+        user_hash: Ed2kHash::from_bytes([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]),
         connect_options: 0x07,
-    });
-    let pkt2 = roundtrip(&pkt);
-    if let KadPacket::Firewalled2Req(f) = pkt2 {
-        assert_eq!(f.tcp_port, 4662);
-        assert_eq!(f.user_hash, Ed2kHash::from_bytes([0x11; 16]));
-        assert_eq!(f.connect_options, 0x07);
-    } else {
-        panic!("wrong type");
-    }
+    };
+    let bytes = [
+        0xe4, 0x53, 0x36, 0x12, 3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12, 0x07,
+    ];
+    (request, bytes)
 }
 
 #[test]
-fn firewalled2_req_tolerates_stock_min_size_trailing_bytes() {
-    let mut bytes = vec![0xE4, opcode::FIREWALLED2_REQ];
-    bytes.extend_from_slice(&4662u16.to_le_bytes());
-    bytes.extend_from_slice(&[0x11; 16]);
-    bytes.push(0x07);
-    bytes.push(0xAA);
+fn firewalled2_req_encodes_stock_client_identity() {
+    let (request, bytes) = stock_firewalled2_req();
+    assert_eq!(KadPacket::Firewalled2Req(request).encode().unwrap(), bytes);
+}
 
-    assert!(matches!(
-        KadPacket::decode(&bytes).unwrap(),
-        KadPacket::Firewalled2Req(_)
-    ));
+#[test]
+fn firewalled2_req_recovers_stock_callback_identity() {
+    let (expected, bytes) = stock_firewalled2_req();
+    assert!(KadPacket::decode(&bytes[..20]).is_err());
+    // Both native readers accept additional bytes after the required 19.
+    let mut extended = bytes.to_vec();
+    extended.push(0xaa);
+    for packet in [bytes.as_slice(), &extended] {
+        let KadPacket::Firewalled2Req(request) = KadPacket::decode(packet).unwrap() else {
+            panic!("expected a TCP firewall request");
+        };
+        assert_eq!(request, expected);
+    }
 }
 
 #[test]

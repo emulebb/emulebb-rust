@@ -173,11 +173,12 @@ async fn modern_kad_firewall_responder_requires_receiver_proof_and_honors_mapped
         None,
     );
     let root = unique_runtime_dir("kad-keyed-tcp-recheck");
-    let network = test_network_config_with_store(
+    let mut network = test_network_config_with_store(
         &root,
         KadLocalStoreConfig::default(),
         SnoopQueueConfig::default(),
     );
+    network.user_hash = *b"0123456789abcdef";
     let helper_runtime = KadLocalStoreRuntime {
         dht: helper,
         local_store: Arc::new(Mutex::new(KadLocalStore::new(
@@ -287,6 +288,7 @@ async fn modern_kad_firewall_responder_requires_receiver_proof_and_honors_mapped
                 panic!("expected a TCP firewall request");
             };
             assert_eq!(request.tcp_port, expected_port);
+            assert_eq!(request.user_hash.0, network.user_hash);
             handle_kad_local_store_packet(&helper_runtime, received, &mut links)
                 .await
                 .unwrap();
