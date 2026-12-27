@@ -200,32 +200,17 @@ pub(crate) fn kad_source_udp_advertisement(
     internal_port: u16,
 ) -> (Option<CurrentKadUdpVerdict>, Option<u16>) {
     let verdict = current_kad_udp_verdict(dht, reachability, firewall);
+    (verdict, explicit_source_udp_port(verdict, internal_port))
+}
+
+pub(crate) fn explicit_source_udp_port(
+    verdict: Option<CurrentKadUdpVerdict>,
+    internal_port: u16,
+) -> Option<u16> {
     let external_only = verdict
         .and_then(|proof| proof.verified_port)
         .is_some_and(|port| port != internal_port);
-    (verdict, (!external_only).then_some(internal_port))
-}
-
-/// Recheck the exact UDP proof after lookup and any outbound budget wait.
-/// A busy state lock is retryable. Never block the dispatch path waiting for it.
-pub(crate) fn direct_source_guard(
-    dht: &DhtNode,
-    reachability: &ExternalReachability,
-    firewall: &Arc<Mutex<KadFirewallState>>,
-    admitted: CurrentKadUdpVerdict,
-) -> emulebb_kad_dht::publish::SourcePublishGuard {
-    let dht = dht.clone();
-    let reachability = reachability.clone();
-    let cursor = reachability.public_ip_cursor();
-    let firewall = Arc::clone(firewall);
-    emulebb_kad_dht::publish::SourcePublishGuard::Direct(Arc::new(move || {
-        let Ok(state) = firewall.try_lock() else {
-            return false;
-        };
-        admitted.open
-            && reachability.public_ip_cursor() == cursor
-            && current_kad_udp_verdict(&dht, &reachability, &state) == Some(admitted)
-    }))
+    (!external_only).then_some(internal_port)
 }
 
 pub(crate) async fn build_kad_hello_request(

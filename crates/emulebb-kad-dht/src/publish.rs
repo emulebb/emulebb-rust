@@ -30,27 +30,23 @@ use tokio_util::sync::CancellationToken;
 /// A source store can lose its callback route while waiting for a lookup or
 /// send budget. Check the live route again at each actual UDP dispatch.
 #[derive(Clone)]
-pub enum SourcePublishGuard {
-    Relay(CancellationToken),
-    Direct(std::sync::Arc<dyn Fn() -> bool + Send + Sync>),
-}
+pub struct SourcePublishGuard(std::sync::Arc<dyn Fn() -> bool + Send + Sync>);
 
 impl SourcePublishGuard {
     #[must_use]
+    pub fn new(check: impl Fn() -> bool + Send + Sync + 'static) -> Self {
+        Self(std::sync::Arc::new(check))
+    }
+
+    #[must_use]
     pub fn is_current(&self) -> bool {
-        match self {
-            Self::Relay(lease) => !lease.is_cancelled(),
-            Self::Direct(available) => available(),
-        }
+        (self.0)()
     }
 }
 
 impl std::fmt::Debug for SourcePublishGuard {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self {
-            Self::Relay(_) => "Relay",
-            Self::Direct(_) => "Direct",
-        })
+        f.write_str("SourcePublishGuard")
     }
 }
 

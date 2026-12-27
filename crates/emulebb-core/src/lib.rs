@@ -3822,7 +3822,7 @@ struct KadSharedPublishOutcome {
 #[derive(Debug)]
 struct KadSourcePublishCompletion {
     attempt: kad_publish_schedule::SourcePublishAttempt,
-    guard: Option<emulebb_kad_dht::publish::SourcePublishGuard>,
+    guard: emulebb_kad_dht::publish::SourcePublishGuard,
 }
 
 #[derive(Debug)]
@@ -4229,33 +4229,51 @@ fn source_tcp_open(server: Option<bool>, kad: Option<bool>) -> bool {
     server == Some(false) || kad == Some(false)
 }
 
-/// A direct source may wait behind a lookup and send limits. Recheck its
-/// published socket without waiting for locks on the dispatch path.
-fn open_source_guard(
+/// Evidence that makes this particular source record usable. Every form
+/// carries SOURCEPORT, including both types of LowID callback.
+#[derive(Clone)]
+enum SourceRouteProof {
+    Open { verified_udp_port: Option<u16> },
+    DirectUdp(kad_hello::CurrentKadUdpVerdict),
+    Buddy(CancellationToken),
+}
+
+/// A lookup or an outbound budget wait may outlive the address, TCP grant
+/// or callback path. Check all three before dispatch and when settling an ACK.
+/// A busy lock defers the attempt without blocking the UDP sender.
+fn source_publish_guard(
     runtime: &KadPublishLoopRuntime,
     cursor: emulebb_ed2k::reachability::PublicIpCursor,
     bound: u16,
     advertised: u16,
-    verified_udp_port: Option<u16>,
+    proof: SourceRouteProof,
 ) -> emulebb_kad_dht::publish::SourcePublishGuard {
     let dht = runtime.dht.clone();
     let server = Arc::clone(&runtime.server_state);
     let firewall = Arc::clone(&runtime.kad_firewall);
     let reachability = runtime.reachability.clone();
-    emulebb_kad_dht::publish::SourcePublishGuard::Direct(Arc::new(move || {
-        let server = server.try_read().ok().and_then(|s| s.tcp_firewalled());
+    emulebb_kad_dht::publish::SourcePublishGuard::new(move || {
+        if reachability.public_ip_cursor() != cursor
+            || reachability.advertised_tcp_port(bound) != advertised
+        {
+            return false;
+        }
         let Ok(state) = firewall.try_lock() else {
             return false;
         };
-        // A direct source still carries a UDP port unless translation was
-        // verified. Do not send the previous tag selection after a remap.
-        source_tcp_open(server, state.tcp_firewalled())
-            && reachability.public_ip_cursor() == cursor
-            && reachability.advertised_tcp_port(bound) == advertised
-            && kad_hello::current_kad_udp_verdict(&dht, &reachability, &state)
-                .and_then(|v| v.verified_port)
-                == verified_udp_port
-    }))
+        let current = kad_hello::current_kad_udp_verdict(&dht, &reachability, &state);
+        match &proof {
+            SourceRouteProof::Open { verified_udp_port } => {
+                let server = server.try_read().ok().and_then(|s| s.tcp_firewalled());
+                source_tcp_open(server, state.tcp_firewalled())
+                    && current.and_then(|v| v.verified_port) == *verified_udp_port
+            }
+            SourceRouteProof::DirectUdp(admitted) => admitted.open && current == Some(*admitted),
+            SourceRouteProof::Buddy(lease) => {
+                !lease.is_cancelled() && !current.is_some_and(|v| v.open)
+            }
+        }
+    })
 }
 
 /// Build the master `CSharedFileList::Publish` firewall/buddy gate input from the
@@ -4414,24 +4432,34 @@ async fn publish_kad_due_shared_files(
     // `None` = firewalled with neither relay path usable right now (e.g. the
     // buddy dropped after the gate check); source publishes skip this cycle,
     // mirroring the oracle's PrepareToStop for that state.
-    let (source_publish_reachability, buddy_publication_lease) = if !gate.tcp_firewalled {
-        (Some(SourcePublishReachability::Open), None)
-    } else if gate.udp_open {
-        (Some(SourcePublishReachability::DirectUdpCallback), None)
+    let source_route = if !gate.tcp_firewalled {
+        Some((
+            SourcePublishReachability::Open,
+            SourceRouteProof::Open {
+                verified_udp_port: verified_open.and_then(|v| v.verified_port),
+            },
+        ))
+    } else if let Some(udp) = verified_open {
+        Some((
+            SourcePublishReachability::DirectUdpCallback,
+            SourceRouteProof::DirectUdp(udp),
+        ))
     } else {
         let buddy = runtime.kad_buddy.lock().await;
-        (
-            buddy
-                .outgoing_buddy_udp_endpoint()
-                .map(
-                    |(buddy_ip, buddy_kad_port)| SourcePublishReachability::BuddyRelay {
+        buddy
+            .outgoing_buddy_udp_endpoint()
+            .zip(buddy.outgoing_publication_lease())
+            .map(|((buddy_ip, buddy_kad_port), lease)| {
+                (
+                    SourcePublishReachability::BuddyRelay {
                         buddy_ip,
                         buddy_kad_port,
                     },
-                ),
-            buddy.outgoing_publication_lease(),
-        )
+                    SourceRouteProof::Buddy(lease),
+                )
+            })
     };
+    let source_publish_reachability = source_route.as_ref().map(|(route, _)| *route);
     schedule.observe_source_ip(source_address.address);
     if let Some(route) = source_publish_reachability {
         // Never use an unverified port observation to wake the source queue.
@@ -4651,7 +4679,8 @@ async fn publish_kad_due_shared_files(
                 }
                 source_attempted += 1;
                 attempted_this_file = true;
-                let source_reachability = source_publish_reachability
+                let (source_reachability, proof) = source_route
+                    .clone()
                     .expect("source_due implies a usable publish reachability");
                 let file_size = entry.file_size;
                 let dht = runtime.dht.clone();
@@ -4669,41 +4698,20 @@ async fn publish_kad_due_shared_files(
                 runtime.file_publication.source_started(&file_hash_text);
                 available_publish_starts = available_publish_starts.saturating_sub(1);
                 active_counts.started(KadSharedPublishKind::Source);
-                let tcp_guard =
-                    (source_reachability == SourcePublishReachability::Open).then(|| {
-                        open_source_guard(
-                            runtime,
-                            source_address,
-                            internal_tcp_port,
-                            source_publish_settings.tcp_port,
-                            verified_open.and_then(|v| v.verified_port),
-                        )
-                    });
-                let buddy_lease = buddy_publication_lease.clone();
-                let reachability = runtime.reachability.clone();
-                let firewall = Arc::clone(&runtime.kad_firewall);
+                let buddy_lease = match &proof {
+                    SourceRouteProof::Buddy(lease) => Some(lease.clone()),
+                    _ => None,
+                };
+                let guard = source_publish_guard(
+                    runtime,
+                    source_address,
+                    internal_tcp_port,
+                    source_publish_settings.tcp_port,
+                    proof,
+                );
+                let explicit_udp_port =
+                    kad_hello::explicit_source_udp_port(verified_open, internal_udp_port);
                 publish_tasks.spawn(async move {
-                    let (current_verdict, explicit_udp_port) = {
-                        let firewall = firewall.lock().await;
-                        kad_hello::kad_source_udp_advertisement(
-                            &dht,
-                            &reachability,
-                            &firewall,
-                            internal_udp_port,
-                        )
-                    };
-                    let route_is_current = match source_reachability {
-                        SourcePublishReachability::DirectUdpCallback => {
-                            verified_open.is_some() && current_verdict == verified_open
-                        }
-                        SourcePublishReachability::BuddyRelay { .. } => {
-                            !current_verdict.is_some_and(|v| v.open)
-                        }
-                        SourcePublishReachability::Open => {
-                            current_verdict.and_then(|v| v.verified_port)
-                                == verified_open.and_then(|v| v.verified_port)
-                        }
-                    };
                     let source_tags = build_source_publish_tags(
                         explicit_udp_port,
                         source_publish_settings,
@@ -4711,31 +4719,15 @@ async fn publish_kad_due_shared_files(
                         source_reachability,
                         own_kad_id,
                     );
-                    let guard = match source_reachability {
-                        SourcePublishReachability::DirectUdpCallback => {
-                            verified_open.map(|proof| {
-                                kad_hello::direct_source_guard(
-                                    &dht,
-                                    &reachability,
-                                    &firewall,
-                                    proof,
-                                )
-                            })
-                        }
-                        SourcePublishReachability::BuddyRelay { .. } => buddy_lease
-                            .clone()
-                            .map(emulebb_kad_dht::publish::SourcePublishGuard::Relay),
-                        SourcePublishReachability::Open => tcp_guard,
-                    };
                     let publish = dht.publish_source_while_route_is_current(
                         file_hash,
                         source_publish_identity,
                         source_tags,
                         RpcWorkClass::Publish,
                         fanout,
-                        guard.clone(),
+                        Some(guard.clone()),
                     );
-                    let result = if !route_is_current {
+                    let result = if !guard.is_current() {
                         // No store was sent. Retry against a usable route on a later tick.
                         Err(DhtError::SearchBusy)
                     } else if let Some(lease) = buddy_lease.as_ref() {
@@ -5090,7 +5082,7 @@ async fn drain_completed_kad_publish_tasks(
             }
             // WHY: A verified route can supersede the old attempt before the
             // relay disconnects. Roll back only its own pending clock and UI.
-            if retired || source.guard.is_some_and(|guard| !guard.is_current()) {
+            if retired || !source.guard.is_current() {
                 Err(KadSharedPublishError::Busy)
             } else {
                 outcome.result
