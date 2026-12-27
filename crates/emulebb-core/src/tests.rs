@@ -245,6 +245,48 @@ mod server_reads;
 mod transfer_lifecycle;
 mod upload_pages;
 
+/// Answer the real UDP bootstrap request and the following self lookup.
+async fn answer_bootstrap_and_self_lookup(
+    socket: &tokio::net::UdpSocket,
+    node: &DhtNode,
+    peer_id: NodeId,
+) {
+    use emulebb_kad_proto::{BootstrapRes, KadPacket, Res};
+
+    let mut buf = [0; 512];
+    let (n, from) = socket.recv_from(&mut buf).await.unwrap();
+    assert_eq!(from, node.bind_addr().unwrap());
+    assert!(matches!(
+        KadPacket::decode(&buf[..n]).unwrap(),
+        KadPacket::BootstrapReq
+    ));
+    let message = KadPacket::BootstrapRes(BootstrapRes {
+        sender_id: peer_id,
+        sender_tcp_port: 4662,
+        sender_version: 5,
+        contacts: vec![],
+    });
+    socket
+        .send_to(&message.encode().unwrap(), from)
+        .await
+        .unwrap();
+    let (n, lookup_from) = socket.recv_from(&mut buf).await.unwrap();
+    assert_eq!(lookup_from, from);
+    let KadPacket::Req(req) = KadPacket::decode(&buf[..n]).unwrap() else {
+        panic!("expected a fresh self lookup");
+    };
+    assert_eq!(req.recipient_id, peer_id);
+    assert_eq!(req.target, node.own_id());
+    let answer = KadPacket::Res(Res {
+        target: req.target,
+        contacts: vec![],
+    });
+    socket
+        .send_to(&answer.encode().unwrap(), from)
+        .await
+        .unwrap();
+}
+
 fn test_server_connect_plan_sender() -> tokio::sync::watch::Sender<Ed2kServerConnectPlan> {
     tokio::sync::watch::channel(Ed2kServerConnectPlan::new(
         Ed2kRuntimeConfig::default(),

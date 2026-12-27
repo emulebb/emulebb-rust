@@ -2023,10 +2023,6 @@ async fn vpn_guard_revokes_peer_only_runtime_before_waiting_for_its_lock() {
 
 #[tokio::test]
 async fn vpn_guard_rebootstraps_from_fresh_replies_after_twelve_hours_offline() {
-    use emulebb_kad_proto::{
-        KadPacket, NodeId,
-        packet::{BootstrapRes, Res},
-    };
     use emulebb_kad_routing::Contact;
     use tokio::net::UdpSocket;
 
@@ -2116,37 +2112,7 @@ async fn vpn_guard_rebootstraps_from_fresh_replies_after_twelve_hours_offline() 
     // Observe the daemon's own two-second bootstrap task. The test never
     // triggers discovery, resume, import or a manual bootstrap request.
     tokio::time::timeout(Duration::from_secs(8), async {
-        let (n, from) = socket.recv_from(&mut buf).await.unwrap();
-        assert_eq!(from, replacement.bind_addr().unwrap());
-        assert!(matches!(
-            KadPacket::decode(&buf[..n]).unwrap(),
-            KadPacket::BootstrapReq
-        ));
-        let message = KadPacket::BootstrapRes(BootstrapRes {
-            sender_id: peer_id,
-            sender_tcp_port: 4662,
-            sender_version: 5,
-            contacts: vec![],
-        });
-        socket
-            .send_to(&message.encode().unwrap(), from)
-            .await
-            .unwrap();
-        let (n, lookup_from) = socket.recv_from(&mut buf).await.unwrap();
-        assert_eq!(lookup_from, from);
-        let KadPacket::Req(req) = KadPacket::decode(&buf[..n]).unwrap() else {
-            panic!("expected a fresh self lookup");
-        };
-        assert_eq!(req.recipient_id, peer_id);
-        assert_eq!(req.target, replacement.own_id());
-        let answer = KadPacket::Res(Res {
-            target: req.target,
-            contacts: vec![],
-        });
-        socket
-            .send_to(&answer.encode().unwrap(), from)
-            .await
-            .unwrap();
+        answer_bootstrap_and_self_lookup(&socket, &replacement, peer_id).await;
         while !replacement.is_bootstrapped() {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }

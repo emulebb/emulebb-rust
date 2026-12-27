@@ -1,3 +1,5 @@
+mod rotation;
+
 use super::*;
 use emulebb_kad_proto::{TagName, tag_name};
 
@@ -9,6 +11,8 @@ async fn publish_loop_fixture(scratch_name: &str) -> KadPublishLoopRuntime {
         reachability: core.ed2k_reachability.clone(),
         dht: DhtNode::new(DhtConfig {
             bind_addr: Some(bind),
+            // This fixture bootstraps only against the single loopback index.
+            bootstrap_min_routing_contacts: 1,
             ..Default::default()
         })
         .await

@@ -1,6 +1,6 @@
 use super::*;
 
-fn ranked_publication_fixture(sequence: usize) -> Ed2kSharedEntry {
+pub(super) fn ranked_publication_fixture(sequence: usize) -> Ed2kSharedEntry {
     Ed2kSharedEntry {
         file_hash: format!("{sequence:032X}"),
         display_name: format!("Alpha.file.{sequence:06}.iso"),
