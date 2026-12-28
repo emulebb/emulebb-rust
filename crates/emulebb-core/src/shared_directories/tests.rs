@@ -2,7 +2,6 @@ use super::*;
 use emulebb_index::FileIndex;
 use emulebb_metadata::MetadataFileImportRecord;
 use std::fs;
-use std::sync::atomic::AtomicU64;
 
 #[tokio::test]
 async fn watched_root_recovery_reconciles_deletion_and_creation_without_scanning_sibling() {
@@ -214,13 +213,13 @@ async fn background_scan_reports_failure_and_clears_it_on_retry() {
 
 /// Allocate a unique scratch directory under the system temp root.
 fn scratch_dir(label: &str) -> PathBuf {
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
-    let unique = COUNTER.fetch_add(1, Ordering::Relaxed);
+    // A retained profile can outlive its process and the OS can reuse the PID.
+    // Claim a fresh directory exclusively, even when a previous run failed.
     let dir = std::env::temp_dir().join(format!(
-        "emulebb-shared-scan-{label}-{}-{unique}",
-        std::process::id(),
+        "emulebb-shared-scan-{label}-{}",
+        uuid::Uuid::new_v4().simple(),
     ));
-    fs::create_dir_all(&dir).expect("create scratch dir");
+    fs::create_dir(&dir).expect("reserve fresh scratch dir");
     dir
 }
 
