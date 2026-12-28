@@ -31,6 +31,8 @@ impl EmulebbCore {
                     connection.1.as_deref(),
                 );
                 server.priority = entry.normalized_priority().to_string();
+                server.obfuscation_tcp_port =
+                    (entry.obfuscation_port_tcp != 0).then_some(entry.obfuscation_port_tcp);
                 server.enabled = !state.disabled_servers.contains(&endpoint);
                 apply_server_update(&mut server, state.server_control_overrides.get(&endpoint));
                 server_map.insert(endpoint, server);

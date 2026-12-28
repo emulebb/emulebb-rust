@@ -169,7 +169,7 @@ pub(super) fn decode_server_status_response(
     } else {
         0
     };
-    let (mut obfuscation_port_udp, mut obfuscation_port_tcp, udp_key) = if payload.len() >= 40 {
+    let (mut obfuscation_port_udp, tcp_hint, udp_key) = if payload.len() >= 40 {
         (
             u16::from_le_bytes(payload[32..34].try_into().ok()?),
             u16::from_le_bytes(payload[34..36].try_into().ok()?),
@@ -178,9 +178,11 @@ pub(super) fn decode_server_status_response(
     } else {
         (0, 0, 0)
     };
-    if obfuscation_port_tcp == 0 && udp_flags & super::SERVER_UDP_FLAG_TCPOBFUSCATION != 0 {
-        obfuscation_port_tcp = server_port;
-    }
+    // Some servers fill in the alternate port even with its listener
+    // disabled. An unflagged hint can neither establish TCP support nor
+    // clear the port learned from an actual encrypted login.
+    let obfuscation_port_tcp = (udp_flags & super::SERVER_UDP_FLAG_TCPOBFUSCATION != 0)
+        .then_some(if tcp_hint == 0 { server_port } else { tcp_hint });
     if obfuscation_port_udp == 0 && udp_flags & super::SERVER_UDP_FLAG_UDPOBFUSCATION != 0 {
         obfuscation_port_udp = server_port.checked_add(12).unwrap_or_default();
     }
@@ -194,8 +196,7 @@ pub(super) fn decode_server_status_response(
         udp_flags,
         low_id_users,
         obfuscation_port_udp,
-        obfuscation_port_tcp: (obfuscation_port_tcp != 0 || payload.len() >= 40)
-            .then_some(obfuscation_port_tcp),
+        obfuscation_port_tcp,
         udp_key,
     })
 }

@@ -1301,6 +1301,7 @@ pub(super) async fn clear_server_connection_state(state: &Arc<RwLock<Ed2kServerS
     guard.login_callback = None;
     guard.client_id = None;
     guard.server_flags = None;
+    guard.server_obfuscation_port_tcp = None;
     guard.offer_files_mode = None;
     guard.offer_files_batch_max = None;
     guard.offer_files_min_interval_ms = None;

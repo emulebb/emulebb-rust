@@ -1008,6 +1008,110 @@ async fn server_status_mismatched_challenge_is_discarded() {
     );
 }
 
+#[test]
+fn server_status_tcp_hints_require_tcp_support_across_preferred_sweeps() {
+    use crate::ed2k_server::obfuscation::ServerTcpHistory;
+    use ServerTransportMode::{Obfuscated, Plaintext};
+
+    const BASE: u16 = 4661;
+    const OTHER: u16 = 5565;
+    const KEY: u32 = 0x1122_3344;
+    let challenge = 0x1357_2468;
+    for (tcp_flag, hint, expected_hint) in [
+        (false, OTHER, None),
+        (false, 0, None),
+        (true, OTHER, Some(OTHER)),
+        (true, 0, Some(BASE)),
+    ] {
+        let flags = SERVER_UDP_FLAG_UDPOBFUSCATION
+            | if tcp_flag {
+                SERVER_UDP_FLAG_TCPOBFUSCATION
+            } else {
+                0
+            };
+        let mut payload = extended_server_status_payload(challenge, flags, KEY);
+        payload[34..36].copy_from_slice(&hint.to_le_bytes());
+        for (known, tried) in [
+            (None, false),
+            (None, true),
+            (Some(BASE), true),
+            (Some(4777), true),
+        ] {
+            let mut server = test_server(known.unwrap_or(0), 0);
+            let key = server.entry.base_endpoint_text();
+            let history = ServerTcpHistory::default();
+            if let Some(port) = known {
+                history.record_accepted(&key, port);
+            } else if tried {
+                history.record_dial(&key);
+            }
+            let (events, mut inbox) = ed2k_server_list_event_channel();
+            let mut state = Ed2kServerState {
+                server_obfuscation_port_tcp: known,
+                ..Default::default()
+            };
+            let mut pending = Some(challenge);
+            handle_background_udp_packet(
+                &mut server,
+                &test_server_udp_packet(
+                    OP_GLOBSERVSTATRES,
+                    payload.clone(),
+                    SocketAddr::from((Ipv4Addr::LOCALHOST, BASE)),
+                ),
+                &mut state,
+                &mut pending,
+                Some(u32::from_le_bytes([198, 51, 100, 9])),
+                15,
+                Some(&events),
+            );
+            assert_eq!(pending, None);
+            let Ed2kServerListEvent::StatusUpdated {
+                obfuscation_port_tcp,
+                udp_flags,
+                udp_key,
+                obfuscation_port_udp,
+                ..
+            } = inbox.try_recv().unwrap()
+            else {
+                panic!("matched status event")
+            };
+            assert_eq!(
+                (udp_flags, udp_key, obfuscation_port_udp),
+                (flags, KEY, 4675)
+            );
+            let expected = expected_hint.or(known);
+            assert_eq!(server.entry.obfuscation_port_tcp, expected.unwrap_or(0));
+            assert_eq!(state.server_obfuscation_port_tcp, expected);
+            assert_eq!(obfuscation_port_tcp, expected_hint);
+
+            // Rebuild each sweep from the directory. An unflagged UDP port
+            // cannot undo a failed probe or redirect a proven connection.
+            for sweep in 0..2 {
+                let mut candidate = test_server(obfuscation_port_tcp.unwrap_or(0), flags);
+                history.apply(std::slice::from_mut(&mut candidate.entry));
+                assert_eq!(
+                    candidate.transport_endpoint(true).port(),
+                    expected.unwrap_or(BASE)
+                );
+                let preferred = if expected.is_some() || (!tried && sweep == 0) {
+                    vec![Obfuscated, Plaintext]
+                } else {
+                    vec![Plaintext]
+                };
+                assert_eq!(server_transport_attempts(0x03, &candidate), preferred);
+                assert_eq!(
+                    server_transport_attempts(0x07, &candidate),
+                    vec![Obfuscated]
+                );
+                assert_eq!(server_transport_attempts(0, &candidate), vec![Plaintext]);
+                if preferred[0] == Obfuscated {
+                    history.record_dial(&key);
+                }
+            }
+        }
+    }
+}
+
 #[tokio::test]
 async fn server_status_refreshes_key_binding_ports_and_persistence_event() {
     let mut server = test_server(0, 0);

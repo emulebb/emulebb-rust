@@ -608,6 +608,63 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn detached_status_cannot_replace_a_confirmed_tcp_port_without_support() {
+        let (base_port, plain, _crypt) = bind_plain_and_crypt_ports().await;
+        let mut server = plain_server(base_port);
+        server.entry.obfuscation_port_tcp = 4777;
+        let client = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let (events, mut inbox) = ed2k_server_list_event_channel();
+        let responder = async {
+            let mut buffer = [0u8; 256];
+            let (len, addr) = plain.recv_from(&mut buffer).await.unwrap();
+            assert_eq!(len, 6);
+            assert_eq!(buffer[..2], [OP_EDONKEYPROT, OP_GLOBSERVSTATREQ]);
+            let challenge = u32::from_le_bytes(buffer[2..6].try_into().unwrap());
+            let mut reply = status_reply(challenge, 123);
+            reply.resize(42, 0);
+            reply[36..38].copy_from_slice(&5565u16.to_le_bytes());
+            plain.send_to(&reply, addr).await.unwrap();
+            let (_, addr) = plain.recv_from(&mut buffer).await.unwrap();
+            assert_eq!(buffer[..2], [OP_EDONKEYPROT, OP_SERVER_DESC_REQ]);
+            let challenge = u32::from_le_bytes(buffer[2..6].try_into().unwrap());
+            plain
+                .send_to(&tagged_description_reply(challenge, "Server"), addr)
+                .await
+                .unwrap();
+        };
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(4), async {
+            tokio::join!(
+                poll_one_server_with_timeouts(
+                    &client,
+                    &mut server,
+                    || None,
+                    false,
+                    &events,
+                    Duration::from_secs(1),
+                    Duration::from_secs(1)
+                ),
+                responder
+            )
+        })
+        .await
+        .unwrap();
+        result.unwrap();
+        assert_eq!(server.entry.obfuscation_port_tcp, 4777);
+        assert!(matches!(
+            inbox.try_recv().unwrap(),
+            Ed2kServerListEvent::StatusUpdated {
+                users: 123,
+                obfuscation_port_tcp: None,
+                ..
+            }
+        ));
+        assert!(matches!(
+            inbox.try_recv().unwrap(),
+            Ed2kServerListEvent::MetadataUpdated { .. }
+        ));
+    }
+
+    #[tokio::test]
     async fn detached_poll_ignores_stale_and_unrelated_udp_replies() {
         let (base_port, plain, _crypt) = bind_plain_and_crypt_ports().await;
         let mut server = plain_server(base_port);

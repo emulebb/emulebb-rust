@@ -1228,7 +1228,7 @@ async fn server_udp_status_persists_and_stale_keys_are_not_reused() {
             37,
             111,
             222,
-            0x30,
+            0x430,
             0x1122_3344,
             key_ip_client_id,
             Some(4711),
@@ -1253,7 +1253,7 @@ async fn server_udp_status_persists_and_stale_keys_are_not_reused() {
     assert_eq!(persisted.ping, 37);
     assert_eq!(persisted.soft_files, 111);
     assert_eq!(persisted.hard_files, 222);
-    assert_eq!(persisted.udp_flags, Some(0x30));
+    assert_eq!(persisted.udp_flags, Some(0x430));
     assert_eq!(persisted.udp_key, Some(0x1122_3344));
     assert_eq!(persisted.udp_key_ip, Some(key_ip_client_id));
     assert_eq!(persisted.obfuscation_tcp_port, Some(4711));
@@ -1567,6 +1567,50 @@ async fn core_settings_do_not_republish_or_overwrite_ed2k_server_policy() {
 }
 
 #[tokio::test]
+async fn server_status_without_tcp_evidence_preserves_the_configured_transport() {
+    let root = unique_runtime_dir("configured-tcp-before-server-feedback");
+    let mut network = test_network_config_with_store(
+        &root,
+        KadLocalStoreConfig::default(),
+        SnoopQueueConfig::default(),
+    );
+    let endpoint = "seed.example:4661";
+    network.ed2k.server_entries = vec![emulebb_ed2k::config::Ed2kServerEntry {
+        host: "seed.example".into(),
+        port: 4661,
+        obfuscation_port_tcp: 4777,
+        ..Default::default()
+    }];
+    network.ed2k.server_endpoints.clear();
+    let base = network.ed2k.clone();
+    let core = EmulebbCore::new_with_network(
+        "test",
+        FileIndex::in_memory().unwrap(),
+        &root,
+        Some(network),
+    )
+    .unwrap();
+    let before = core.server(endpoint).await.unwrap();
+    let list = core.servers().await;
+    core.note_ed2k_server_status(endpoint, 1, 2, 0, 0, 1, 0, 0, 0, 0, 0, None, 0)
+        .await
+        .unwrap();
+    let stored = core.metadata_store.load_servers().unwrap();
+    assert_eq!(stored.len(), 1);
+    assert_eq!(stored[0].obfuscation_tcp_port, Some(4777));
+    assert_eq!(before.obfuscation_tcp_port, Some(4777));
+    assert_eq!(
+        list.iter()
+            .find(|row| row.endpoint == endpoint)
+            .unwrap()
+            .obfuscation_tcp_port,
+        Some(4777)
+    );
+    let plan = core.effective_ed2k_config(&base).await;
+    assert_eq!(plan.server_entries[0].obfuscation_port_tcp, 4777);
+}
+
+#[tokio::test]
 async fn server_status_metadata_refreshes_the_live_plan_in_place() {
     let transfer_root = unique_runtime_dir("emulebb-core-server-status-live-plan");
     let mut network = test_network_config_with_store(
@@ -1604,7 +1648,7 @@ async fn server_status_metadata_refreshes_the_live_plan_in_place() {
             42,
             100_000,
             120_000,
-            0x30,
+            0x430,
             0,
             0,
             Some(4711),
@@ -1622,7 +1666,7 @@ async fn server_status_metadata_refreshes_the_live_plan_in_place() {
         .iter()
         .find(|entry| entry.host == "203.0.113.72" && entry.port == 4661)
         .expect("status-updated server should remain eligible");
-    assert_eq!(entry.udp_flags, 0x30);
+    assert_eq!(entry.udp_flags, 0x430);
     assert_eq!(entry.obfuscation_port_tcp, 4711);
     assert_eq!(entry.obfuscation_port_udp, 4723);
     assert_eq!(

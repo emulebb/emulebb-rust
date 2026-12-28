@@ -2129,6 +2129,53 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn directed_login_never_inherits_the_last_servers_verified_tcp_port() {
+        let first = TcpListener::bind((crate::test_bind_ip(), 0)).await.unwrap();
+        let second = TcpListener::bind((crate::test_bind_ip(), 0)).await.unwrap();
+        let crypt = TcpListener::bind((crate::test_bind_ip(), 0)).await.unwrap();
+        let first_addr = first.local_addr().unwrap();
+        let second_addr = second.local_addr().unwrap();
+        let crypt_port = crypt.local_addr().unwrap().port();
+        let mut config = test_config(vec![first_addr.to_string(), second_addr.to_string()], true);
+        config.obfuscation_enabled = true;
+        config.server_entries.push(crate::config::Ed2kServerEntry {
+            host: first_addr.ip().to_string(),
+            port: first_addr.port(),
+            obfuscation_port_tcp: crypt_port,
+            ..Default::default()
+        });
+        let runtime = spawn_test_server_loop(Ed2kServerConnectPlan::new(
+            config.clone(),
+            Ed2kServerConnectMode::Directed(first_addr.to_string()),
+        ));
+        let (mut stream, mut send_cipher, _, _) = timeout(
+            Duration::from_secs(5),
+            crate::ed2k_server::tests::accept_obfuscated_login(crypt),
+        )
+        .await
+        .unwrap();
+        let mut assignment = encode_packet(OP_IDCHANGE, &[0x10, 0x20, 0x30, 0x40], false).unwrap();
+        send_cipher.apply(&mut assignment);
+        stream.write_all(&assignment).await.unwrap();
+        wait_for_connected_endpoint(&runtime.state, first_addr).await;
+        assert_eq!(
+            runtime.state.read().await.server_obfuscation_port_tcp,
+            Some(crypt_port)
+        );
+
+        runtime.plan.send_replace(Ed2kServerConnectPlan::new(
+            config,
+            Ed2kServerConnectMode::Directed(second_addr.to_string()),
+        ));
+        reject_encrypted_probe(&second).await;
+        let mut plain = accept_login_on(&second).await;
+        establish_login(&mut plain).await;
+        wait_for_connected_endpoint(&runtime.state, second_addr).await;
+        assert_eq!(runtime.state.read().await.server_obfuscation_port_tcp, None);
+        stop_test_server_loop(runtime).await;
+    }
+
+    #[tokio::test]
     async fn speculative_ordinary_port_is_dialled_once_across_automatic_and_directed_sweeps() {
         for (safe, directed, udp_metadata) in [
             (true, false, true),

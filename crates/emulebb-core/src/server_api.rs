@@ -33,6 +33,8 @@ impl EmulebbCore {
                         None,
                     );
                     server.priority = entry.normalized_priority().to_string();
+                    server.obfuscation_tcp_port =
+                        (entry.obfuscation_port_tcp != 0).then_some(entry.obfuscation_port_tcp);
                     server
                 } else {
                     let configured = network
