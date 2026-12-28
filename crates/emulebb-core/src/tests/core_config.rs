@@ -185,6 +185,43 @@ fn ip_filter_reload_status_reflects_live_reparsed_ranges() {
 }
 
 #[tokio::test]
+async fn network_readiness_uses_the_admitted_enable_flags_until_restart() {
+    use crate::NetworkReadiness::{Disabled, Stopped};
+
+    for (ed2k, kad, expected) in [
+        (false, false, Disabled),
+        (false, true, Stopped),
+        (true, false, Stopped),
+    ] {
+        let root = unique_runtime_dir("network-readiness-enable");
+        let network = test_network_config_with_store(&root, Default::default(), Default::default());
+        let index = test_index_with_settings(
+            FileIndex::in_memory().unwrap(),
+            serde_json::json!({"network":{"ed2kEnabled":ed2k, "kadEnabled":kad}}),
+        );
+        let core = EmulebbCore::new_with_network("test", index, &root, Some(network)).unwrap();
+        assert_eq!(core.network_diagnostics().await.readiness, expected);
+        let enable = !ed2k && !kad;
+        let saved = update_test_settings(
+            &core,
+            serde_json::json!({"network":{"ed2kEnabled":enable, "kadEnabled":enable}}),
+        )
+        .await;
+        assert!(
+            !saved
+                .value()
+                .data()
+                .application()
+                .pending_restart()
+                .is_empty()
+        );
+        drop(saved);
+        assert_eq!(core.network_diagnostics().await.readiness, expected);
+        core.drain_persistence().await.unwrap();
+    }
+}
+
+#[tokio::test]
 async fn network_enable_changes_require_restart_before_runtime_admission() {
     let index = test_index_with_settings(
         FileIndex::in_memory().unwrap(),

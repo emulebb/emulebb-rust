@@ -173,15 +173,8 @@ impl EmulebbCore {
 
     /// Return current network diagnostics without waiting on router I/O.
     pub async fn network_diagnostics(&self) -> NetworkDiagnostics {
-        if self.ed2k_network.is_none() {
+        if self.ed2k_network.is_none() || !self.p2p_enabled_at_startup {
             return NetworkDiagnostics::default();
-        }
-        {
-            let state = self.state.lock().await;
-            let enabled = &state.settings.values().network;
-            if !enabled.ed2k_enabled && !enabled.kad_enabled {
-                return NetworkDiagnostics::default();
-            }
         }
         let inactive = self.inactive_network_readiness();
         if matches!(

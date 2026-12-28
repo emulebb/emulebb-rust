@@ -510,6 +510,9 @@ pub struct EmulebbCore {
     lifecycle: Arc<std::sync::atomic::AtomicU8>,
     server_mutation_gate: Arc<Mutex<()>>,
     ed2k_network: Option<Arc<Ed2kNetworkConfig>>,
+    /// Both enable flags take effect at startup. Network status must not wait on
+    /// unrelated persistence holding the mutable core state.
+    p2p_enabled_at_startup: bool,
     kad_local_store: Option<Arc<Mutex<KadLocalStore>>>,
     kad_publish_cache_writer: Arc<kad_publish_cache::KadPublishCacheWriter>,
     kad_snoop_queue: Option<Arc<Mutex<SnoopQueue>>>,
@@ -718,6 +721,8 @@ impl EmulebbCore {
             })
             .collect::<Vec<_>>();
         let core_state = profile_state::load_core_state(&metadata_store, shared_directories)?;
+        let network_settings = &core_state.settings.values().network;
+        let p2p_enabled_at_startup = network_settings.ed2k_enabled || network_settings.kad_enabled;
         let ordinary_download_limit = core_state
             .settings
             .values()
@@ -878,6 +883,7 @@ impl EmulebbCore {
             lifecycle: Arc::new(std::sync::atomic::AtomicU8::new(0)),
             server_mutation_gate: Arc::new(Mutex::new(())),
             ed2k_network: ed2k_network.map(Arc::new),
+            p2p_enabled_at_startup,
             kad_local_store,
             kad_publish_cache_writer: Arc::default(),
             kad_snoop_queue,

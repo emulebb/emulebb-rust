@@ -56,9 +56,17 @@ async fn creation_after_disconnect(linked: bool) {
     assert_eq!(rows[0].data.parent_search_id, parent);
     assert_eq!(rows[0].data.status, "queued");
     caller.abort();
+    // A stalled publication must not prevent operators from checking VPN or listener state.
+    let diagnostics = tokio::time::timeout(
+        std::time::Duration::from_secs(1),
+        core.network_diagnostics(),
+    )
+    .await;
     *owner.publication_gate.lock().unwrap() = None;
     gate.release.notify_one();
     wait_for_slots(&owner, 0).await;
+    let diagnostics = diagnostics.expect("network status waited for search publication");
+    assert_eq!(diagnostics.readiness, crate::NetworkReadiness::Stopped);
     let id = rows[0].id.to_string();
     assert_eq!(
         core.metadata_store
