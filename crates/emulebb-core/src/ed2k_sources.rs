@@ -18,7 +18,7 @@ use std::{
 use emulebb_ed2k::{
     config::Ed2kRuntimeConfig,
     ed2k_server::{Ed2kFoundSource, Ed2kFoundSourceKey, Ed2kSearchFile},
-    ed2k_transfer::Ed2kResumeManifest,
+    ed2k_transfer::{Ed2kResumeManifest, Ed2kServerCallbackReceipt},
 };
 use emulebb_kad_dht::{DhtNode, RpcWorkClass, SearchResult as KadSearchResult, SourceResult};
 pub(crate) use emulebb_kad_proto::kad_lowercase as kad_keyword_lowercase;
@@ -49,61 +49,96 @@ pub(crate) struct Ed2kServerCallbackKey {
 }
 
 #[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Ed2kServerCallbackAttempt {
+    sent_at: Instant,
+    global: Option<Ed2kServerCallbackReceipt>,
+}
+
+pub(crate) type Ed2kServerCallbackCooldowns =
+    HashMap<Ed2kServerCallbackKey, Ed2kServerCallbackAttempt>;
+
+#[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Ed2kServerCallbackCooldownPermit {
     key: Ed2kServerCallbackKey,
     claimed_at: Instant,
+    previous: Option<Ed2kServerCallbackAttempt>,
 }
 
 pub(crate) fn claim_ed2k_server_callback_request(
-    last_sent: &mut HashMap<Ed2kServerCallbackKey, Instant>,
+    last_sent: &mut Ed2kServerCallbackCooldowns,
     server_endpoint: SocketAddr,
     client_id: u32,
+    connected_source: Option<&Ed2kFoundSource>,
     now: Instant,
 ) -> Option<Ed2kServerCallbackCooldownPermit> {
-    last_sent.retain(|_, sent_at| {
-        now.saturating_duration_since(*sent_at) < ED2K_SERVER_CALLBACK_COOLDOWN
+    last_sent.retain(|_, attempt| {
+        now.saturating_duration_since(attempt.sent_at) < ED2K_SERVER_CALLBACK_COOLDOWN
     });
     let key = Ed2kServerCallbackKey {
         server_endpoint,
         client_id,
     };
-    if last_sent.get(&key).is_some_and(|sent_at| {
-        now.saturating_duration_since(*sent_at) < ED2K_SERVER_CALLBACK_COOLDOWN
-    }) {
-        return None;
+    if let Some(previous) = last_sent.get(&key) {
+        // Only a silent foreign request may give way to the owning TCP
+        // server. A pending join, refusal or contact cannot unlock it.
+        let source = connected_source?;
+        if !previous
+            .global
+            .as_ref()?
+            .expired_without_peer(source.tcp_port, source.user_hash)
+        {
+            return None;
+        }
     }
-    last_sent.insert(key.clone(), now);
+    let previous = last_sent.insert(
+        key.clone(),
+        Ed2kServerCallbackAttempt {
+            sent_at: now,
+            global: None,
+        },
+    );
     Some(Ed2kServerCallbackCooldownPermit {
         key,
         claimed_at: now,
+        previous,
     })
 }
 
-/// Roll back one callback cooldown only when it still belongs to this exact
-/// pre-dispatch claim. A stale failure cannot clear a newer successful send.
+/// Roll back only a proven-unsent attempt. The previous UDP send is still
+/// throttled and a later connected opportunity may try again.
 pub(crate) fn cancel_ed2k_server_callback_request(
-    last_sent: &mut HashMap<Ed2kServerCallbackKey, Instant>,
+    last_sent: &mut Ed2kServerCallbackCooldowns,
     permit: Ed2kServerCallbackCooldownPermit,
 ) -> bool {
-    if last_sent.get(&permit.key) != Some(&permit.claimed_at) {
+    if last_sent.get(&permit.key).map(|attempt| attempt.sent_at) != Some(permit.claimed_at) {
         return false;
     }
-    last_sent.remove(&permit.key);
+    if let Some(previous) = permit.previous {
+        last_sent.insert(permit.key, previous);
+    } else {
+        last_sent.remove(&permit.key);
+    }
     true
 }
 
-/// Start the peer retry interval when dispatch was sent or became ambiguous.
-/// The linear permit prevents an older settlement from refreshing a newer
-/// callback claim for the same server-local peer.
+/// Start the peer retry interval on a successful or ambiguous dispatch.
+/// Store a receipt only for a successful local global-UDP write.
 pub(crate) fn commit_ed2k_server_callback_request(
-    last_sent: &mut HashMap<Ed2kServerCallbackKey, Instant>,
+    last_sent: &mut Ed2kServerCallbackCooldowns,
     permit: Ed2kServerCallbackCooldownPermit,
+    global: Option<Ed2kServerCallbackReceipt>,
     now: Instant,
 ) -> bool {
-    if last_sent.get(&permit.key) != Some(&permit.claimed_at) {
+    if last_sent.get(&permit.key).map(|attempt| attempt.sent_at) != Some(permit.claimed_at) {
         return false;
     }
-    last_sent.insert(permit.key, now);
+    last_sent.insert(
+        permit.key,
+        Ed2kServerCallbackAttempt {
+            sent_at: now,
+            global,
+        },
+    );
     true
 }
 

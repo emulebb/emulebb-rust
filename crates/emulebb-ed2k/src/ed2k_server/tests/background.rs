@@ -117,8 +117,14 @@ enum CallbackOverlap {
     ChangedHash,
     ChangedPort,
     Returned,
+    ClaimedWhileQueued,
     Retired,
     Unidentified,
+}
+
+#[tokio::test]
+async fn late_hello_owns_the_download_before_a_queued_server_write() {
+    check_shared_callback(false, CallbackOverlap::ClaimedWhileQueued).await;
 }
 
 #[tokio::test]
@@ -236,6 +242,27 @@ async fn check_shared_callback(upload_first: bool, case: CallbackOverlap) {
         );
         let write = async {
             let command = inbox.recv(false).await.unwrap();
+            if case == CallbackOverlap::ClaimedWhileQueued {
+                assert!(!sending_upload);
+                let claim = transfers
+                    .lease_callback_tickets(crate::ed2k_transfer::Ed2kCallbackHelloIdentity {
+                        user_hash,
+                        client_id: id,
+                        server_endpoint: Some(live_endpoint),
+                        peer_ip: None,
+                        tcp_port: 4662,
+                    })
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(claim.downloads.len(), 1);
+                assert_eq!(claim.downloads[0].file_hash, file_hash);
+                // Even a short lease released before dispatch is evidence of contact.
+                transfers
+                    .release_callback_claim(&claim.token)
+                    .await
+                    .unwrap();
+            }
             let pending = start_background_server_search(
                 &mut session,
                 BackgroundServerSearchContext {
@@ -257,6 +284,24 @@ async fn check_shared_callback(upload_first: bool, case: CallbackOverlap) {
         })
         .await
         .unwrap();
+        if case == CallbackOverlap::ClaimedWhileQueued {
+            assert!(matches!(
+                result.unwrap(),
+                Ed2kBackgroundCallbackDispatchOutcome::NotSent { .. }
+            ));
+            assert!(download.take().unwrap().cancel());
+            session
+                .socket_for_test()
+                .shutdown(std::net::Shutdown::Write)
+                .unwrap();
+            let mut frames = Vec::new();
+            tokio::time::timeout(Duration::from_secs(5), wire.read_to_end(&mut frames))
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(frames.is_empty());
+            return;
+        }
         let Ed2kBackgroundCallbackDispatchOutcome::Sent { refusal } = result.unwrap() else {
             panic!("missing callback confirmation")
         };

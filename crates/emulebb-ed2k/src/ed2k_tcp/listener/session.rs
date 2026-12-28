@@ -589,6 +589,10 @@ pub(in crate::ed2k_tcp) async fn handle_connection(
                 }
                 let advertised = SocketAddr::new(peer_addr.ip(), hello_profile.identity.tcp_port);
                 let fresh_hello = session_phase == PeerSessionPhase::AwaitingInboundHello;
+                let callback_peer = callback_hello_identity(peer_addr, &hello_profile);
+                if fresh_hello {
+                    transfer_runtime.observe_server_callback_hello(callback_peer);
+                }
                 if matches!(connection_origin, Ed2kPeerConnectionOrigin::InboundAccepted(_)) {
                     rebind_inbound_endpoint(
                         transfer_runtime, advertised, &mut inbound_endpoint, &mut buddy_hold,
@@ -729,10 +733,7 @@ pub(in crate::ed2k_tcp) async fn handle_connection(
                 let callback_session = if upload_callback_claimed {
                     None
                 } else {
-                    match transfer_runtime.claim_callback_session(callback_hello_identity(
-                        peer_addr,
-                        &hello_profile,
-                    )) {
+                    match transfer_runtime.claim_callback_session(callback_peer) {
                         Ok(callback_session) => callback_session,
                         Err(error) => {
                             break Err(anyhow::anyhow!(

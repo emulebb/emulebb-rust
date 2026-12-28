@@ -277,10 +277,11 @@ async fn solicited_sx2_low_ids_dispatch_to_their_own_servers() {
     ));
 }
 
+mod server_callback;
+
 #[tokio::test]
 async fn named_server_callback_refusal_advances_only_the_matching_download() {
     use crate::download_preparation::DownloadPreparation;
-    use emulebb_ed2k::networking::EgressRoute;
 
     const ORIGINAL: u32 = 0x1234;
     const FALLBACK: u32 = 0x1235;
@@ -296,39 +297,8 @@ async fn named_server_callback_refusal_advances_only_the_matching_download() {
     let any_loopback = (Ipv4Addr::LOCALHOST, 0);
     let server_listener = TcpListener::bind(any_loopback).await.unwrap();
     let server = server_listener.local_addr().unwrap();
-    let peer_probe = TcpListener::bind(any_loopback).await.unwrap();
-    let requester = peer_probe.local_addr().unwrap();
-    drop(peer_probe);
-    let root = unique_runtime_dir("ed2k-named-server-callback-refusal");
-    let mut network = test_network_config_with_store(
-        &root,
-        KadLocalStoreConfig::default(),
-        SnoopQueueConfig::default(),
-    );
-    network.bind_ip = Ipv4Addr::LOCALHOST;
-    network.p2p_bind_ip = Some(Ipv4Addr::LOCALHOST);
-    network.kad_bind_addr = SocketAddr::from(any_loopback);
-    network.listen_port = requester.port();
-    network.egress_route = EgressRoute::DirectSystemRoute;
-    network.nat_config.enabled = false;
-    network.vpn_guard.mode = emulebb_settings::product::VpnMode::Off;
-    network.ed2k.egress_route = EgressRoute::DirectSystemRoute;
-    network.ed2k.listen_port = Some(requester.port());
-    network.ed2k.server_entries.clear();
-    network.ed2k.server_endpoints = vec![server.to_string()];
-    network.ed2k.callback_timeout_secs = 12;
-    network.ed2k.connect_timeout_secs = 12;
-    network.ed2k.obfuscation_enabled = false;
-    let core = EmulebbCore::new_with_network(
-        "test",
-        test_index_with_settings(
-            FileIndex::in_memory().unwrap(),
-            serde_json::json!({"network": {"kadEnabled": false}}),
-        ),
-        &root,
-        Some(network),
-    )
-    .unwrap();
+    let (core, requester) =
+        server_callback::requester_core("ed2k-named-server-callback-refusal", &[server]).await;
 
     let file_a = Ed2kHash::from_bytes([0x51; 16]);
     let file_b = Ed2kHash::from_bytes([0x52; 16]);
@@ -471,28 +441,15 @@ async fn named_server_callback_refusal_advances_only_the_matching_download() {
         )
         .await;
 
-        let mut survivor = tokio::net::TcpStream::connect(requester).await.unwrap();
-        let mut hello = vec![16]; // OP_HELLO hash length
-        hello.extend_from_slice(&SURVIVOR_HASH);
-        hello.extend_from_slice(&SURVIVOR.to_le_bytes());
-        hello.extend_from_slice(&SURVIVOR_PORT.to_le_bytes());
-        hello.extend_from_slice(&0_u32.to_le_bytes()); // legacy peer, no tags
-        hello.extend_from_slice(&Ipv4Addr::LOCALHOST.octets());
-        hello.extend_from_slice(&server.port().to_le_bytes());
-        write_sx2_fixture_frame(&mut survivor, 0xE3, 0x01, &hello).await;
-        loop {
-            let (protocol, opcode, payload) = read_sx2_fixture_frame(&mut survivor).await;
-            if (protocol, opcode) == (0xE3, 0x58) {
-                assert_eq!(&payload[..16], &file_b.0);
-                break;
-            }
-        }
-        let name = b"Sample.bin";
-        let mut filename = file_b.0.to_vec();
-        filename.extend_from_slice(&(name.len() as u16).to_le_bytes());
-        filename.extend_from_slice(name);
-        write_sx2_fixture_frame(&mut survivor, 0xE3, 0x59, &filename).await;
-        survivor
+        server_callback::return_peer(
+            requester,
+            server,
+            SURVIVOR,
+            SURVIVOR_HASH,
+            SURVIVOR_PORT,
+            file_b,
+        )
+        .await
     };
     let shutdown = CancellationToken::new();
     let (first, second, _survivor) = tokio::time::timeout(Duration::from_secs(10), async {

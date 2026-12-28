@@ -233,8 +233,7 @@ pub(crate) struct CoreState {
     /// peer, keyed by (server endpoint, client id). The peer-scoped gate covers
     /// every A4AF file joined to that callback session and mirrors eMule's
     /// per-client `MIN2MS(20)` retry gate.
-    pub(crate) ed2k_server_callback_last_sent:
-        HashMap<crate::ed2k_sources::Ed2kServerCallbackKey, Instant>,
+    pub(crate) ed2k_server_callback_last_sent: crate::ed2k_sources::Ed2kServerCallbackCooldowns,
     pub(crate) shared_directories: Vec<emulebb_metadata::MetadataSharedDirectoryRoot>,
     pub(crate) monitor_shared_hashes: HashMap<PathBuf, MonitoredSharedFile>,
     /// Operator or startup intent, retained while the bound peer transport recovers.

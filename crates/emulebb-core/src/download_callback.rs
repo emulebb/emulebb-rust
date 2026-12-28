@@ -374,12 +374,16 @@ impl EmulebbCore {
                 return false;
             }
         };
+        let receipt = callback_dispatch_permit
+            .server_receipt()
+            .expect("a server reservation always carries its own receipt");
         let callback_cooldown_permit = {
             let mut state = self.state.lock().await;
             claim_ed2k_server_callback_request(
                 &mut state.ed2k_server_callback_last_sent,
                 source_server,
                 source.client_id,
+                (callback_route == Ed2kServerCallbackRoute::BackgroundSession).then_some(source),
                 Instant::now(),
             )
         };
@@ -402,10 +406,20 @@ impl EmulebbCore {
         else {
             let cooldown_cancelled = {
                 let mut state = self.state.lock().await;
-                cancel_ed2k_server_callback_request(
-                    &mut state.ed2k_server_callback_last_sent,
-                    callback_cooldown_permit,
-                )
+                if receipt.peer_returned() {
+                    commit_ed2k_server_callback_request(
+                        &mut state.ed2k_server_callback_last_sent,
+                        callback_cooldown_permit,
+                        None,
+                        Instant::now(),
+                    );
+                    false
+                } else {
+                    cancel_ed2k_server_callback_request(
+                        &mut state.ed2k_server_callback_last_sent,
+                        callback_cooldown_permit,
+                    )
+                }
             };
             tracing::debug!(
                 "ED2K server callback settled before dispatch file_hash={} client_id={} source_server={} cooldown_cancelled={}",
@@ -419,7 +433,9 @@ impl EmulebbCore {
             return true;
         };
         let callback_deadline = callback_dispatch_guard.expires_at();
-        let callback_dispatch = if Instant::now() >= callback_deadline {
+        let callback_dispatch = if receipt.peer_returned() {
+            Ed2kServerCallbackDispatch::KnownNotSent("matching peer already returned".to_owned())
+        } else if Instant::now() >= callback_deadline {
             Ed2kServerCallbackDispatch::KnownNotSent(
                 "ED2K callback ticket expired before route dispatch".to_string(),
             )
@@ -506,6 +522,7 @@ impl EmulebbCore {
                     commit_ed2k_server_callback_request(
                         &mut state.ed2k_server_callback_last_sent,
                         callback_cooldown_permit,
+                        (callback_route == Ed2kServerCallbackRoute::GlobalUdp).then_some(receipt),
                         Instant::now(),
                     )
                 };
@@ -533,6 +550,17 @@ impl EmulebbCore {
                 let ticket_cancelled = callback_dispatch_guard.cancel();
                 let cooldown_cancelled = {
                     let mut state = self.state.lock().await;
+                    if receipt.peer_returned() {
+                        // A late global HELLO won the queued TCP dispatch. Keep
+                        // its preparation and spend the opportunity exactly once.
+                        commit_ed2k_server_callback_request(
+                            &mut state.ed2k_server_callback_last_sent,
+                            callback_cooldown_permit,
+                            None,
+                            Instant::now(),
+                        );
+                        return true;
+                    }
                     cancel_ed2k_server_callback_request(
                         &mut state.ed2k_server_callback_last_sent,
                         callback_cooldown_permit,
@@ -558,6 +586,7 @@ impl EmulebbCore {
                     commit_ed2k_server_callback_request(
                         &mut state.ed2k_server_callback_last_sent,
                         callback_cooldown_permit,
+                        None,
                         Instant::now(),
                     )
                 };

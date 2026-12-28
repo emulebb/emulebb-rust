@@ -558,6 +558,7 @@ enum CallbackPath {
     Direct,
     Buddy,
     PendingDirect,
+    ServerDownload,
     ChangedPort,
     Cooldown,
     FailedDownload,
@@ -569,6 +570,11 @@ enum CallbackPath {
 #[tokio::test]
 async fn suppressed_low_id_callback_requires_an_ordinary_reask_without_a_live_ticket() {
     check_low_id_upload_callback(0, 0, CallbackPath::Cooldown).await;
+}
+
+#[tokio::test]
+async fn upload_owned_hello_settles_server_silence_without_consuming_download() {
+    check_low_id_upload_callback(0, 0, CallbackPath::ServerDownload).await;
 }
 
 #[tokio::test]
@@ -863,10 +869,12 @@ async fn check_low_id_upload_callback(local_required: u8, peer_required: u8, pat
         None
     );
     let mut pending_guard = None;
+    let mut server_return = None;
     let mut _active_download = None;
     if matches!(
         path,
         CallbackPath::PendingDirect
+            | CallbackPath::ServerDownload
             | CallbackPath::ChangedPort
             | CallbackPath::FailedDownload
             | CallbackPath::SentDownload
@@ -883,28 +891,40 @@ async fn check_low_id_upload_callback(local_required: u8, peer_required: u8, pat
             "from-waiter.bin".into(),
             4096,
         );
-        let request = Ed2kCallbackTicketRequest::direct_udp(
-            udp,
-            callback_hello.client_id,
-            callback_hello.user_hash,
-            callback_hello.tcp_port,
-            Ed2kCallbackDownload {
-                preparation_id: None,
-                job_token: job.token,
-                file_hash: source_file,
-                display_name: "from-waiter.bin".into(),
-                file_size: 4096,
-                source: Ed2kSourceHint {
-                    ip: callback_peer.ip.to_string(),
-                    tcp_port: callback_peer.tcp_port,
-                    user_hash: Some(hex::encode(callback_hello.user_hash)),
-                    connect_options: Some(callback_peer.connect_options),
-                    file_comment: String::new(),
-                    file_rating: 0,
-                },
+        let download = Ed2kCallbackDownload {
+            preparation_id: None,
+            job_token: job.token,
+            file_hash: source_file,
+            display_name: "from-waiter.bin".into(),
+            file_size: 4096,
+            source: Ed2kSourceHint {
+                ip: callback_peer.ip.to_string(),
+                tcp_port: callback_peer.tcp_port,
+                user_hash: Some(hex::encode(callback_hello.user_hash)),
+                connect_options: Some(callback_peer.connect_options),
+                file_comment: String::new(),
+                file_rating: 0,
             },
-            Duration::from_secs(45),
-        )
+        };
+        let request = if path == CallbackPath::ServerDownload {
+            Ed2kCallbackTicketRequest::server(
+                shared_server,
+                callback_hello.client_id,
+                Some(callback_hello.user_hash),
+                callback_hello.tcp_port,
+                download,
+                Duration::from_secs(45),
+            )
+        } else {
+            Ed2kCallbackTicketRequest::direct_udp(
+                udp,
+                callback_hello.client_id,
+                callback_hello.user_hash,
+                callback_hello.tcp_port,
+                download,
+                Duration::from_secs(45),
+            )
+        }
         .unwrap();
         let reservation = runtime
             .transfer_runtime
@@ -914,7 +934,15 @@ async fn check_low_id_upload_callback(local_required: u8, peer_required: u8, pat
         let Ed2kCallbackReservation::Dispatch(permit) = reservation else {
             panic!("missing download dispatch")
         };
-        if matches!(
+        if path == CallbackPath::ServerDownload {
+            let receipt = permit.server_receipt().unwrap();
+            let guard = runtime
+                .transfer_runtime
+                .begin_callback_ticket_dispatch(permit)
+                .unwrap();
+            server_return = Some((guard.ticket_id(), receipt));
+            assert_eq!(guard.mark_dispatched(), Ed2kCallbackDispatchOutcome::Armed);
+        } else if matches!(
             path,
             CallbackPath::SentDownload
                 | CallbackPath::FailedDownload
@@ -1243,6 +1271,23 @@ async fn check_low_id_upload_callback(local_required: u8, peer_required: u8, pat
         6,
         "callback HELLO must receive OP_ACCEPTUPLOADREQ without OP_STARTUPLOADREQ"
     );
+    if let Some((ticket, receipt)) = server_return {
+        assert!(
+            receipt.peer_returned(),
+            "the upload received the matching HELLO"
+        );
+        assert!(
+            runtime.transfer_runtime.matches_pending_server_callback(
+                ticket,
+                shared_server,
+                callback_hello.client_id,
+                callback_hello.tcp_port,
+                callback_hello.user_hash,
+                std::time::Instant::now(),
+            ),
+            "the upload must not take the queued download"
+        );
+    }
     let snapshot = runtime.transfer_runtime.upload_queue_snapshot().await;
     assert!(snapshot.iter().any(|entry| {
         entry.user_hash == Some(callback_hello.user_hash)

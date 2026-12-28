@@ -167,7 +167,7 @@ mod upload_cooldown;
 mod upload_queue;
 
 pub(crate) use block_lease::Ed2kDownloadBlockLease;
-pub use callback::Ed2kCallbackDispatchGuard;
+pub use callback::{Ed2kCallbackDispatchGuard, Ed2kServerCallbackReceipt};
 mod callback_preparation;
 pub use callback_preparation::{
     Ed2kCallbackPreparation, Ed2kCallbackPreparationId, Ed2kCallbackPreparationOutcome,

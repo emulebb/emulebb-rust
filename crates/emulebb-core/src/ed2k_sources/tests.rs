@@ -421,12 +421,14 @@ fn server_callback_claim_is_peer_scoped_for_a4af_and_uses_twenty_minute_gate() {
     let server_a = "192.0.2.1:4661".parse().unwrap();
     let server_b = "192.0.2.2:4661".parse().unwrap();
 
-    let first = claim_ed2k_server_callback_request(&mut last_sent, server_a, 0x1234, now).unwrap();
+    let first =
+        claim_ed2k_server_callback_request(&mut last_sent, server_a, 0x1234, None, now).unwrap();
     assert!(
         claim_ed2k_server_callback_request(
             &mut last_sent,
             server_a,
             0x1234,
+            None,
             now + Duration::from_secs(30)
         )
         .is_none()
@@ -436,6 +438,7 @@ fn server_callback_claim_is_peer_scoped_for_a4af_and_uses_twenty_minute_gate() {
             &mut last_sent,
             server_b,
             0x1234,
+            None,
             now + Duration::from_secs(30)
         )
         .is_some()
@@ -445,6 +448,7 @@ fn server_callback_claim_is_peer_scoped_for_a4af_and_uses_twenty_minute_gate() {
             &mut last_sent,
             server_a,
             0x5678,
+            None,
             now + Duration::from_secs(30)
         )
         .is_some()
@@ -453,6 +457,7 @@ fn server_callback_claim_is_peer_scoped_for_a4af_and_uses_twenty_minute_gate() {
     assert!(commit_ed2k_server_callback_request(
         &mut last_sent,
         first,
+        None,
         committed_at,
     ));
     assert!(
@@ -460,6 +465,7 @@ fn server_callback_claim_is_peer_scoped_for_a4af_and_uses_twenty_minute_gate() {
             &mut last_sent,
             server_a,
             0x1234,
+            None,
             now + ED2K_SERVER_CALLBACK_COOLDOWN
         )
         .is_none()
@@ -469,6 +475,7 @@ fn server_callback_claim_is_peer_scoped_for_a4af_and_uses_twenty_minute_gate() {
             &mut last_sent,
             server_a,
             0x1234,
+            None,
             committed_at + ED2K_SERVER_CALLBACK_COOLDOWN
         )
         .is_some()
@@ -480,13 +487,15 @@ fn server_callback_cooldown_cancel_releases_exact_linear_claim() {
     let mut last_sent = HashMap::new();
     let now = Instant::now();
     let server = "192.0.2.1:4661".parse().unwrap();
-    let first = claim_ed2k_server_callback_request(&mut last_sent, server, 0x1234, now).unwrap();
+    let first =
+        claim_ed2k_server_callback_request(&mut last_sent, server, 0x1234, None, now).unwrap();
 
     assert!(cancel_ed2k_server_callback_request(&mut last_sent, first));
     let replacement = claim_ed2k_server_callback_request(
         &mut last_sent,
         server,
         0x1234,
+        None,
         now + Duration::from_secs(1),
     )
     .unwrap();
@@ -495,6 +504,7 @@ fn server_callback_cooldown_cancel_releases_exact_linear_claim() {
             &mut last_sent,
             server,
             0x1234,
+            None,
             now + Duration::from_secs(2),
         )
         .is_none()
@@ -508,6 +518,7 @@ fn server_callback_cooldown_cancel_releases_exact_linear_claim() {
             &mut last_sent,
             server,
             0x1234,
+            None,
             now + Duration::from_secs(3),
         )
         .is_some()

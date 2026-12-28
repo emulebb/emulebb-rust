@@ -278,6 +278,22 @@ impl Ed2kBackgroundCallbackTarget {
         }
     }
 
+    fn needs_dispatch(&self, server: SocketAddr) -> bool {
+        match &self.owner {
+            Some(CallbackOwner::Download { transfers, ticket }) => {
+                transfers.upgrade().is_some_and(|runtime| {
+                    runtime.server_callback_needs_dispatch(
+                        *ticket,
+                        server,
+                        self.client_id,
+                        Instant::now(),
+                    )
+                })
+            }
+            _ => true,
+        }
+    }
+
     fn shares_live_peer(&self, other: &Self, server: SocketAddr, now: Instant) -> bool {
         if self.client_id != other.client_id {
             return false;
@@ -1286,6 +1302,7 @@ pub(super) async fn start_background_server_search(
                     .write_budget
                     .as_ref()
                     .is_some_and(|(retired, _)| retired.is_cancelled())
+                || !target.needs_dispatch(expected_server_endpoint)
                 || started.send(()).is_err()
             {
                 return Ok(None);
