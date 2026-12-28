@@ -56,12 +56,17 @@ impl std::fmt::Display for Ed2kBackgroundSearchInterrupted {
 
 impl std::error::Error for Ed2kBackgroundSearchInterrupted {}
 
-/// Terminal outcome of a keyword search that ran on a live background server
-/// session. A timeout is distinct from a valid zero-result reply.
+/// Outcome on the connected server. A valid final page can be empty.
+/// Partial outcomes retain the pages already emitted as observations.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Ed2kBackgroundKeywordSearchOutcome {
     Replied(Vec<Ed2kSearchFile>),
+    /// No valid page arrived before the original query deadline.
     TimedOut,
+    /// At least one page arrived but the next one missed that deadline.
+    ContinuationTimedOut(Vec<Ed2kSearchFile>),
+    /// The server offered more pages after the last permitted follow-up.
+    PageLimitReached(Vec<Ed2kSearchFile>),
 }
 
 /// Failure detail carried on the background response channels. `interrupted`
@@ -1037,7 +1042,9 @@ pub(super) fn fail_pending_background_search(
                 if failure.interrupted {
                     let _ = response.send(Err(failure.clone()));
                 } else if page_count > 0 {
-                    let _ = response.send(Ok(Ed2kBackgroundKeywordSearchOutcome::Replied(results)));
+                    let _ = response.send(Ok(
+                        Ed2kBackgroundKeywordSearchOutcome::ContinuationTimedOut(results),
+                    ));
                 } else {
                     let _ = response.send(Ok(Ed2kBackgroundKeywordSearchOutcome::TimedOut));
                 }

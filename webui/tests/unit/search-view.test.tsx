@@ -301,6 +301,38 @@ describe("SearchView", () => {
     expect(selectSearchPage).toHaveBeenCalledWith(null);
   });
 
+  it("explains incomplete server coverage without hiding retained results", () => {
+    const search: SearchItem = {
+      id: "7", query: "sample", status: "completed", resolvedMethod: "global", resultCount: 1
+    };
+    const page: CursorPage<SearchResult> = {
+      data: [{ id: "11", hash: "11".repeat(16), displayName: "Found.bin", sizeBytes: "4096",
+        rating: null, reportedSourceCounts: null, local: emptySearchLocalEvidence }],
+      meta: { apiVersion: "v1", nextCursor: null, hasMore: false }
+    };
+    const client = new RestClient();
+    const scenario = (statusReason: string | null) => {
+      const item = { ...search, statusReason };
+      return <TestSearchView searches={[item]} selectedSearch={item} selectedSearchId={item.id}
+        resultPage={page} resultCursor={null} sessionCursor={null} sessionNextCursor={null}
+        selectSearchSessionsPage={vi.fn()} categories={[]} client={client} run={async () => {}}
+        selectSearch={vi.fn()} searchSort="sources" searchOrder="desc" selectSearchSort={vi.fn()}
+        selectSearchPage={vi.fn()} onSearchCreated={vi.fn()} onSearchDeleted={vi.fn()} onSearchesCleared={vi.fn()} />;
+    };
+    const view = render(scenario("server-continuation-timeout"));
+    expect(screen.getByText(/The next page timed out/)).toBeVisible();
+    expect(screen.getByText("server-continuation-timeout")).toBeInTheDocument();
+    expect(screen.getByText("Found.bin")).toBeVisible();
+    view.rerender(scenario("server-page-limit"));
+    expect(screen.getByText(/more than six pages/)).toBeVisible();
+    expect(screen.getByText("Found.bin")).toBeVisible();
+    view.rerender(scenario("server-timeout"));
+    expect(screen.getByText(/did not answer the search/)).toBeVisible();
+    view.rerender(scenario(null));
+    expect(screen.queryByText(/Partial server results|did not answer the search/)).toBeNull();
+    expect(screen.getByText("Found.bin")).toBeVisible();
+  });
+
   it("presents search provenance and manages result ordering and sessions", async () => {
     const client = new RestClient();
     const deleteRequest = vi.spyOn(client, "delete").mockResolvedValue({});

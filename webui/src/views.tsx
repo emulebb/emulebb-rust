@@ -1051,6 +1051,15 @@ function SearchType({ type }: { type?: string }) {
   return <span class="search-result-type"><Icon size={15} aria-hidden="true" />{type || "—"}</span>;
 }
 
+function incompleteServerResults(reason?: string | null) {
+  switch (reason) {
+    case "server-timeout": return "The connected server did not answer the search.";
+    case "server-continuation-timeout": return "Partial server results. The next page timed out.";
+    case "server-page-limit": return "Partial server results. The server offered more than six pages.";
+    default: return null;
+  }
+}
+
 export function SearchView(props: SearchViewProps) {
   const [query, setQuery] = useState("");
   const [parentSearchId, setParentSearchId] = useState<string | null>(null);
@@ -1157,6 +1166,9 @@ export function SearchView(props: SearchViewProps) {
   const searchQueryError = searchQueryValidationError(query);
   const searchSizeError = searchSizeValidationError(minSizeBytes, maxSizeBytes);
   const displayedStatus = displayedSearch?.status ?? "unknown";
+  const serverCoverage = displayedStatus === "completed"
+    ? incompleteServerResults(displayedSearch?.statusReason)
+    : null;
   const searchProgress = displayedSearch?.progress;
   const searchPhaseLabel = searchProgress?.phase
     ? searchProgress.phase.replace(/-/g, " ")
@@ -1328,6 +1340,7 @@ export function SearchView(props: SearchViewProps) {
           )}
         </div>
       )}
+      {serverCoverage && <p class="subtle-row" role="status">{serverCoverage}</p>}
       {(orderedSearches.length > 0 || displayedSearch != null || props.sessionCursor) && <div class="workflow-sections">
         <details class="workflow-disclosure">
           <summary>Session actions</summary>

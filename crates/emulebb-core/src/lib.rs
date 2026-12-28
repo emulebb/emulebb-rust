@@ -1148,6 +1148,14 @@ impl EmulebbCore {
                     );
                 }
             }
+            // Results have already been observed. Preserve the reason through
+            // the optional global UDP phase without replaying rows or requeuing.
+            Ok(Ed2kBackgroundKeywordSearchOutcome::ContinuationTimedOut(_)) => {
+                status_reason = Some("server-continuation-timeout");
+            }
+            Ok(Ed2kBackgroundKeywordSearchOutcome::PageLimitReached(_)) => {
+                status_reason = Some("server-page-limit");
+            }
             Ok(Ed2kBackgroundKeywordSearchOutcome::TimedOut) => {
                 status_reason = Some("server-timeout");
                 tracing::warn!(
@@ -2703,7 +2711,11 @@ impl EmulebbCore {
             )
             .await
             {
-                Ok(Ed2kBackgroundKeywordSearchOutcome::Replied(results)) => {
+                Ok(
+                    Ed2kBackgroundKeywordSearchOutcome::Replied(results)
+                    | Ed2kBackgroundKeywordSearchOutcome::ContinuationTimedOut(results)
+                    | Ed2kBackgroundKeywordSearchOutcome::PageLimitReached(results),
+                ) => {
                     if let Some(candidate) = select_ed2k_download_size(&results, file_hash) {
                         learned = Some(candidate);
                         tracing::debug!(

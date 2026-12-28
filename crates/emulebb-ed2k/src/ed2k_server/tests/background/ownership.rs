@@ -46,6 +46,10 @@ enum LatePage {
 }
 
 async fn test_late_page(cancel_first: bool, continuation: bool, late: Option<LatePage>) {
+    // Advance most of the original on-wire budget before page one.
+    // A fresh deadline for page two would exceed the outer test budget.
+    const WINDOW: Duration = Duration::from_secs(30);
+    let expire_continuation = continuation && !cancel_first;
     let listener = TcpListener::bind((crate::test_bind_ip(), 0)).await.unwrap();
     let server = background_test_server(listener.local_addr().unwrap());
     let context = background_test_context(Arc::default(), BUDGET);
@@ -54,39 +58,58 @@ async fn test_late_page(cancel_first: bool, continuation: bool, late: Option<Lat
     let client = async {
         let mut stream = login(&listener).await;
         let cancel = CancellationToken::new();
+        let (first_sink, mut first_observations) = tokio::sync::mpsc::channel(2);
         let first = search_keyword_via_background_session(
             &handle,
             "sample alpha",
             Default::default(),
             if cancel_first {
                 BUDGET
+            } else if expire_continuation {
+                WINDOW
             } else {
                 Duration::from_millis(200)
             },
             &cancel,
-            None,
+            Some(first_sink),
         );
         let reply = async {
             assert_eq!(next_command(&mut stream).await.0, OP_SEARCHREQUEST);
             if continuation {
+                if expire_continuation {
+                    tokio::time::pause();
+                    tokio::time::advance(WINDOW - Duration::from_secs(1)).await;
+                    tokio::time::resume();
+                }
                 send_page(&mut stream, 1, true).await;
                 assert_eq!(
                     next_command(&mut stream).await,
                     (OP_QUERY_MORE_RESULT, Vec::new())
                 );
+                if expire_continuation {
+                    tokio::time::pause();
+                    tokio::time::advance(Duration::from_secs(1)).await;
+                    tokio::time::resume();
+                }
             }
             if cancel_first {
                 cancel.cancel();
             }
         };
         let (first, ()) = tokio::join!(first, reply);
+        if continuation {
+            let first_row = first_observations.try_recv().unwrap();
+            assert_eq!(first_row.file.file_hash, Ed2kHash([1; 16]));
+        }
+        assert!(first_observations.try_recv().is_err());
         if cancel_first {
             assert_eq!(
                 first.unwrap(),
                 Ed2kBackgroundKeywordSearchOutcome::Replied(Vec::new())
             );
         } else if continuation {
-            let Ed2kBackgroundKeywordSearchOutcome::Replied(files) = first.unwrap() else {
+            let Ed2kBackgroundKeywordSearchOutcome::ContinuationTimedOut(files) = first.unwrap()
+            else {
                 panic!("timeout discarded completed pages");
             };
             assert_eq!(files.len(), 1);
@@ -140,7 +163,15 @@ async fn test_late_page(cancel_first: bool, continuation: bool, late: Option<Lat
                         next_command(&mut stream).await,
                         (OP_QUERY_MORE_RESULT, Vec::new())
                     );
-                    send_page(&mut stream, 4, false).await;
+                    if continuation {
+                        let empty = empty_search_result_page(false);
+                        stream
+                            .write_all(&encode_packet(OP_SEARCHRESULT, &empty, false).unwrap())
+                            .await
+                            .unwrap();
+                    } else {
+                        send_page(&mut stream, 4, false).await;
+                    }
                 }
             }
         };
@@ -150,8 +181,8 @@ async fn test_late_page(cancel_first: bool, continuation: bool, late: Option<Lat
                 panic!("second query did not receive its own reply");
             };
             let expected: &[u8] = match page {
-                LatePage::Row { .. } => &[3],
-                LatePage::Empty => &[3, 4],
+                LatePage::Empty if !continuation => &[3, 4],
+                _ => &[3],
             };
             assert_eq!(files.len(), expected.len());
             for (file, &marker) in files.iter().zip(expected) {
@@ -168,7 +199,12 @@ async fn test_late_page(cancel_first: bool, continuation: bool, late: Option<Lat
         assert!(observations.try_recv().is_err());
         stream
     };
-    let (exit, _stream) = tokio::time::timeout(BUDGET, async {
+    let budget = if expire_continuation {
+        WINDOW + BUDGET
+    } else {
+        BUDGET
+    };
+    let (exit, _stream) = tokio::time::timeout(budget, async {
         tokio::join!(run_test_server_session(&server, &context, &inbox), client)
     })
     .await
@@ -180,8 +216,25 @@ async fn test_late_page(cancel_first: bool, continuation: bool, late: Option<Lat
 async fn late_page_cannot_complete_or_page_the_next_query() {
     for more in [true, false] {
         test_late_page(true, false, Some(LatePage::Row { more })).await;
-        test_late_page(false, true, Some(LatePage::Row { more })).await;
     }
+}
+
+// Each advance needs a fresh Tokio clock. The next real TCP login would
+// otherwise start with a std::time deadline already behind that clock.
+#[tokio::test]
+async fn late_final_continuation_cannot_complete_the_next_query() {
+    test_late_page(false, true, Some(LatePage::Row { more: false })).await;
+}
+
+#[tokio::test]
+async fn late_nonfinal_continuation_cannot_page_the_next_query() {
+    test_late_page(false, true, Some(LatePage::Row { more: true })).await;
+}
+
+#[tokio::test]
+async fn expired_or_cancelled_continuation_is_distinct_from_an_empty_final_page() {
+    test_late_page(true, true, Some(LatePage::Empty)).await;
+    test_late_page(false, true, Some(LatePage::Empty)).await;
 }
 
 #[tokio::test]

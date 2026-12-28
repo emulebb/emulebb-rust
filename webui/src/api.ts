@@ -368,6 +368,7 @@ export type SearchItem = {
   parentSearchId?: string | null;
   query?: string;
   status?: "queued" | "running" | "completed" | "error" | "stopped";
+  /** A completed session can still have incomplete connected-server coverage. */
   statusReason?: string | null;
   requestedMethod?: string;
   resolvedMethod?: string | null;

@@ -3081,6 +3081,12 @@ async fn probe_keyword_search_sends_only_five_more_requests() {
 
 #[tokio::test]
 async fn connected_keyword_search_keeps_six_pages_and_requests_more_only_five_times() {
+    for more_on_last in [true, false] {
+        verify_connected_page_limit(more_on_last).await;
+    }
+}
+
+async fn verify_connected_page_limit(more_on_last: bool) {
     let listener = TcpListener::bind((crate::test_bind_ip(), 0)).await.unwrap();
     let endpoint = listener.local_addr().unwrap();
     let server_task = tokio::spawn(async move {
@@ -3103,7 +3109,7 @@ async fn connected_keyword_search_keeps_six_pages_and_requests_more_only_five_ti
                 .unwrap();
             let reply = encode_packet(
                 OP_SEARCHRESULT,
-                &search_result_page_fixture(page, true),
+                &search_result_page_fixture(page, page < 6 || more_on_last),
                 false,
             )
             .unwrap();
@@ -3152,8 +3158,10 @@ async fn connected_keyword_search_keeps_six_pages_and_requests_more_only_five_ti
         result
     };
     let (_, result) = tokio::join!(run_test_server_session(&server, &context, &inbox), search);
-    let Ed2kBackgroundKeywordSearchOutcome::Replied(rows) = result.unwrap() else {
-        panic!("expected accumulated result pages");
+    let rows = match (more_on_last, result.unwrap()) {
+        (true, Ed2kBackgroundKeywordSearchOutcome::PageLimitReached(rows))
+        | (false, Ed2kBackgroundKeywordSearchOutcome::Replied(rows)) => rows,
+        other => panic!("unexpected terminal page outcome {other:?}"),
     };
     assert_eq!(
         rows.into_iter()

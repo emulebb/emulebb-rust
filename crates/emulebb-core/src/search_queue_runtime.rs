@@ -53,8 +53,8 @@ pub(crate) enum Ed2kServerSearchOutcome {
     NotConnected,
     /// The global UDP phase lost its guard approval or its bound route.
     GlobalUdpBlocked(&'static str),
-    /// The search ran on a live session. `status_reason` preserves a missing
-    /// connected-server reply without changing the MFC-compatible completed status.
+    /// The search finished on a live session. A missing first page or an
+    /// incomplete set of connected-server pages has a specific reason.
     Completed { status_reason: Option<&'static str> },
 }
 

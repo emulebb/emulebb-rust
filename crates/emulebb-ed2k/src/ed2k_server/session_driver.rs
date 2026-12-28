@@ -836,9 +836,12 @@ pub(super) async fn run_one_server_session(
                                 result_sink.as_ref(), server.base_endpoint(), &page.files,
                             ).await;
                             page_count += 1;
+                            if cancel.is_cancelled() || response.is_closed() {
+                                continue;
+                            }
                             let request_more = page.should_request_more(page_count);
                             results.extend(page.files);
-                            if request_more && !cancel.is_cancelled() && !response.is_closed() {
+                            if request_more {
                                 session.set_phase(
                                     ServerSessionPhase::AwaitingMore,
                                     format!(
@@ -872,9 +875,14 @@ pub(super) async fn run_one_server_session(
                                 results.len(),
                                 page_count
                             );
-                            let _ = response.send(Ok(
-                                Ed2kBackgroundKeywordSearchOutcome::Replied(results),
-                            ));
+                            // The limit is only partial when the last permitted
+                            // page actually advertises more results.
+                            let outcome = if page.more_results_available {
+                                Ed2kBackgroundKeywordSearchOutcome::PageLimitReached(results)
+                            } else {
+                                Ed2kBackgroundKeywordSearchOutcome::Replied(results)
+                            };
+                            let _ = response.send(Ok(outcome));
                             continue;
                         }
                         (OP_FOUNDSOURCES | OP_FOUNDSOURCES_OBFU, PendingBackgroundServerSearch::Source {
