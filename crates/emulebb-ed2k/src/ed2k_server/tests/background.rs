@@ -1163,6 +1163,39 @@ fn matched_short_status_selects_the_stock_tcp_port_only_with_support() {
     }
 }
 
+#[test]
+fn server_status_trailer_is_not_public_address_evidence() {
+    for known_ip in [None, Some(u32::from_le_bytes([198, 51, 100, 9]))] {
+        let mut server = test_server(0, 0);
+        let mut state = Ed2kServerState::default();
+        let challenge = 0x55aa_1357;
+        let mut outstanding = Some(challenge);
+        let mut payload =
+            extended_server_status_payload(challenge, SERVER_UDP_FLAG_UDPOBFUSCATION, 42);
+        assert_eq!(payload.len(), 40);
+        // Some servers append their own IPv4 address. No trailer meaning is negotiated.
+        payload.extend_from_slice(&[203, 0, 113, 12]);
+        let response = test_server_udp_packet(
+            OP_GLOBSERVSTATRES,
+            payload,
+            SocketAddr::from((Ipv4Addr::LOCALHOST, server.entry.port)),
+        );
+        handle_background_udp_packet(
+            &mut server,
+            &response,
+            &mut state,
+            &mut outstanding,
+            known_ip,
+            37,
+            None,
+        );
+        assert_eq!(outstanding, None);
+        assert_eq!(state.server_udp_key, Some(42));
+        assert_eq!(state.server_udp_key_ip, known_ip);
+        assert_eq!(server.entry.udp_key_ip, known_ip.unwrap_or_default());
+    }
+}
+
 #[tokio::test]
 async fn server_status_refreshes_key_binding_ports_and_persistence_event() {
     let mut server = test_server(0, 0);
