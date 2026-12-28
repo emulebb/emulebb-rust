@@ -290,6 +290,11 @@ impl EmulebbCore {
         {
             return false;
         }
+        // Keep the endpoint that owned the attempt through route and ticket
+        // admission. A global callback must not borrow a replacement route.
+        let callback = self
+            .ed2k_reachability
+            .callback_endpoint(network.listen_port);
         // Oracle CanDoCallback forbids a firewalled requester asking its server
         // to relay to another LowID peer. Apply the same gate to both routes.
         let self_tcp_firewalled = self.ed2k_self_tcp_firewalled().await;
@@ -457,29 +462,34 @@ impl EmulebbCore {
                     }
                 }
                 Ed2kServerCallbackRoute::GlobalUdp => {
-                    let reachability = self.ed2k_reachability.snapshot();
-                    match reachability.public_ip() {
-                        Some(requester_public_ip) => {
-                            match request_callback_via_udp_server(Ed2kUdpCallbackRequestOptions {
+                    let unsent =
+                        |reason: &str| Ed2kServerCallbackDispatch::KnownNotSent(reason.to_owned());
+                    if let Some(requester_public_ip) = callback.public_ip() {
+                        let request =
+                            request_callback_via_udp_server(Ed2kUdpCallbackRequestOptions {
                                 bind_ip: network.bind_ip,
                                 config,
                                 requester_public_ip,
-                                requester_tcp_port: reachability
-                                    .advertised_tcp_port(network.listen_port),
+                                requester_tcp_port: callback.tcp_port(),
                                 server_endpoint: source_server,
                                 target_client_id: source.client_id,
-                            })
-                            .await
-                            {
-                                Ok(()) => Ed2kServerCallbackDispatch::Sent { refusal: None },
-                                Err(error) => {
-                                    Ed2kServerCallbackDispatch::KnownNotSent(error.to_string())
-                                }
+                            });
+                        // Lookup and binding can wait. The only write is a
+                        // cancel-safe UDP send_to with no await after it.
+                        tokio::select! {
+                            biased;
+                            () = cancel.cancelled() => unsent("ED2K global callback cancelled"),
+                            () = tokio::time::sleep_until(callback_deadline.into()) => {
+                                unsent("ED2K global callback ticket expired")
                             }
+                            () = callback.changed() => unsent("ED2K global callback endpoint changed"),
+                            result = request => match result {
+                                Ok(()) => Ed2kServerCallbackDispatch::Sent { refusal: None },
+                                Err(error) => Ed2kServerCallbackDispatch::KnownNotSent(error.to_string()),
+                            },
                         }
-                        None => Ed2kServerCallbackDispatch::KnownNotSent(
-                            "ED2K global callback requires a known public IPv4".to_string(),
-                        ),
+                    } else {
+                        unsent("ED2K global callback requires a known public IPv4")
                     }
                 }
                 Ed2kServerCallbackRoute::Unavailable => Ed2kServerCallbackDispatch::KnownNotSent(

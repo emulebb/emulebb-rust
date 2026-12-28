@@ -750,21 +750,73 @@ async fn direct_callback_preparation_dispatches_udp_routes_without_hydration_or_
         server_endpoints: vec![server_endpoint.to_string()],
         ..network.ed2k.clone()
     };
-    core.ed2k_runtime
+    let writer = core
+        .ed2k_runtime
         .lock()
         .await
         .as_ref()
         .unwrap()
         .reachability
         .lock()
-        .writer()
-        .set_fallback_public_ip(Ipv4Addr::LOCALHOST);
+        .writer();
+    writer.set_fallback_public_ip(Ipv4Addr::LOCALHOST);
     target.preparation_id = None;
     let preparation = core
         .ed2k_transfers
         .prepare_callback_download(target.download_for_source(&source), Duration::from_secs(5))
         .unwrap();
     target.preparation_id = preparation.download().preparation_id;
+    // Stop after the first cancellation gate, while the request is
+    // waiting to claim its per-server LowID cooldown. The very next
+    // attempt uses the same peer and job, so consuming a cooldown or
+    // leaving an armed ticket will suppress a valid callback below.
+    #[derive(Clone, Copy, Debug)]
+    enum Change {
+        Cancel,
+        Address,
+        Mapping,
+    }
+    for change in [Change::Cancel, Change::Address, Change::Mapping] {
+        let blocked = core.state.lock().await;
+        let pending_cancel = CancellationToken::new();
+        let dispatch = core.send_ed2k_server_callback(
+            &network,
+            &target,
+            &source,
+            Duration::from_secs(5),
+            &pending_cancel,
+            &config,
+        );
+        tokio::pin!(dispatch);
+        tokio::select! {
+            biased;
+            _ = &mut dispatch => panic!("sent without the callback claim"),
+            () = std::future::ready(()) => {}
+        }
+        match change {
+            Change::Cancel => pending_cancel.cancel(),
+            Change::Address => {
+                writer.set_fallback_public_ip(Ipv4Addr::new(192, 0, 2, 55));
+                writer.set_fallback_public_ip(Ipv4Addr::LOCALHOST);
+            }
+            Change::Mapping => {
+                writer.set_nat_mapped_ports(
+                    emulebb_ed2k::reachability::NatPortGrant::new(45679, None),
+                    None,
+                );
+            }
+        }
+        drop(blocked);
+        let armed = dispatch.await;
+        assert!(
+            tokio::time::timeout(Duration::from_millis(30), receiver.recv_from(&mut datagram))
+                .await
+                .is_err(),
+            "stale global UDP callback after {change:?}"
+        );
+        assert!(!armed, "unsent global callback was armed after {change:?}");
+    }
+
     let cancel = CancellationToken::new();
     core.send_ed2k_server_callback(
         &network,
@@ -780,7 +832,7 @@ async fn direct_callback_preparation_dispatches_udp_routes_without_hydration_or_
         .unwrap()
         .unwrap();
     let mut expected = vec![0xE3, 0x9C, 127, 0, 0, 1];
-    expected.extend_from_slice(&network.listen_port.to_le_bytes());
+    expected.extend_from_slice(&45679_u16.to_le_bytes());
     expected.extend_from_slice(&source.client_id.to_le_bytes());
     assert_eq!(&datagram[..len], expected);
     core.send_ed2k_server_callback(
@@ -815,6 +867,7 @@ async fn direct_callback_preparation_dispatches_udp_routes_without_hydration_or_
             .is_err(),
         "cancelled callback must not dispatch"
     );
+    writer.set_nat_mapped_ports(None, None);
     let job = core
         .ed2k_transfers
         .download_job(job_id)
