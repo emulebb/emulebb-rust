@@ -180,6 +180,27 @@ impl Publisher {
 }
 
 #[tokio::test]
+async fn standalone_ident_limits_bound_classic_offers_without_negotiation_tags() {
+    // Same six-file catalogs and independent limits as aMule #3107.
+    for (soft, hard, batches) in [(4, 100, &[4][..]), (5, 3, &[2, 2, 1][..])] {
+        let mut test = Publisher::login(6).await;
+        let mut payload = vec![0u8; 22];
+        payload.extend_from_slice(&2u32.to_le_bytes());
+        push_server_ident_numeric_u32(&mut payload, ST_SOFTFILES, soft);
+        push_server_ident_numeric_u32(&mut payload, ST_HARDFILES, hard);
+        test.receive(OP_SERVERIDENT, &payload).await;
+        assert!(test.session.offer_files_publish_due());
+        test.drain((hard - 1) as usize).await;
+        assert_eq!(test.packets, batches);
+        assert_eq!(test.indexed.len(), soft as usize);
+        let state = test.session.state.read().await;
+        assert_eq!(state.offer_files_mode.as_deref(), Some("legacy"));
+        assert_eq!(state.server_soft_files, Some(soft));
+        assert_eq!(state.server_hard_files, Some(hard));
+    }
+}
+
+#[tokio::test]
 async fn late_small_limit_recovers_every_hash_without_accelerating() {
     let mut test = Publisher::login(401).await;
     let deadline = test.session.offer_files_negotiation_deadline.unwrap();

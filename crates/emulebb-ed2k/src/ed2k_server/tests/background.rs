@@ -1112,6 +1112,57 @@ fn server_status_tcp_hints_require_tcp_support_across_preferred_sweeps() {
     }
 }
 
+#[test]
+fn matched_short_status_selects_the_stock_tcp_port_only_with_support() {
+    const TCP: u32 = SERVER_UDP_FLAG_TCPOBFUSCATION;
+    const BASE: u16 = 4661;
+    let mut server = test_server(0, 0);
+    let mut state = Ed2kServerState::default();
+    let (events, mut inbox) = ed2k_server_list_event_channel();
+
+    // A 12-byte reply has no flags. Stock eMule uses the base TCP port
+    // when a short reply does contain the support flag but lacks ports.
+    for (challenge, length, flags, hint, update, effective) in [
+        (1, 40, TCP, 5565_u16, Some(5565), 5565),
+        (2, 12, 0, 0, None, 5565),
+        (3, 32, 0, 0, None, 5565),
+        (4, 32, TCP, 0, Some(BASE), BASE),
+        (5, 40, TCP, 5566, Some(5566), 5566),
+        (6, 40, TCP, 0, Some(BASE), BASE),
+    ] {
+        let mut payload = extended_server_status_payload(challenge, flags, 0);
+        payload[34..36].copy_from_slice(&hint.to_le_bytes());
+        payload.truncate(length);
+        let mut pending = Some(challenge);
+        handle_background_udp_packet(
+            &mut server,
+            &test_server_udp_packet(
+                OP_GLOBSERVSTATRES,
+                payload,
+                SocketAddr::from((Ipv4Addr::LOCALHOST, BASE)),
+            ),
+            &mut state,
+            &mut pending,
+            None,
+            15,
+            Some(&events),
+        );
+        assert_eq!(pending, None);
+        let Ed2kServerListEvent::StatusUpdated {
+            obfuscation_port_tcp,
+            ..
+        } = inbox.try_recv().unwrap()
+        else {
+            panic!("matched status event")
+        };
+        assert_eq!(obfuscation_port_tcp, update);
+        assert_eq!(state.server_obfuscation_port_tcp, Some(effective));
+        assert_eq!(server.entry.obfuscation_port_tcp, effective);
+        assert_eq!(server.transport_endpoint(true).port(), effective);
+        assert_eq!(server.transport_endpoint(false).port(), BASE);
+    }
+}
+
 #[tokio::test]
 async fn server_status_refreshes_key_binding_ports_and_persistence_event() {
     let mut server = test_server(0, 0);
