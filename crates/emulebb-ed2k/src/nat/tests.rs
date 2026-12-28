@@ -115,6 +115,8 @@ async fn resumed_tunnel_drops_only_expired_grants_for_status_hello_and_server_lo
     let _ = session.activate();
     let login = session.writer();
     let bound = 45678;
+    writer.set_nat_mapped_ports(crate::reachability::NatPortGrant::new(51000, None), None);
+    let mapped = reader.callback_endpoint(bound);
     let publisher = NatPortPublisher::new(writer, bound, bound);
     let mapping = |protocol: TransportProtocol, port: u16, seconds| MappedEndpoint {
         name: format!("{protocol:?}"),
@@ -142,14 +144,12 @@ async fn resumed_tunnel_drops_only_expired_grants_for_status_hello_and_server_lo
     assert_eq!(reader.advertised_tcp_port(bound), bound);
     assert_eq!(reader.advertised_udp_port(bound), 51000);
     assert_eq!(
-        tokio::time::timeout(
-            second,
-            login.wait_for_callback_port_change(bound, 51000, None)
-        )
-        .await
-        .unwrap(),
+        tokio::time::timeout(second, login.wait_for_callback_port_change(&mapped, None))
+            .await
+            .unwrap(),
         Some(bound)
     );
+    let fallback = reader.callback_endpoint(bound);
     status.mappings[0] = mapping(TransportProtocol::Tcp, 52000, 120);
     // A partially aged grant may still be useful, but scheduling from its
     // monotonic upper bound here would miss the remaining renewal window.
@@ -166,12 +166,9 @@ async fn resumed_tunnel_drops_only_expired_grants_for_status_hello_and_server_lo
     assert_eq!(reader.advertised_tcp_port(bound), 52000);
     assert_eq!(reader.advertised_udp_port(bound), 51000);
     assert_eq!(
-        tokio::time::timeout(
-            second,
-            login.wait_for_callback_port_change(bound, bound, None)
-        )
-        .await
-        .unwrap(),
+        tokio::time::timeout(second, login.wait_for_callback_port_change(&fallback, None))
+            .await
+            .unwrap(),
         Some(52000)
     );
 }

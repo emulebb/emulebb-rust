@@ -93,12 +93,9 @@ async fn source_publish_tcp_rechecks_proof_and_endpoint_before_dispatch() {
     let mapped = if bound == 50000 { 50001 } else { 50000 };
     let original = Ipv4Addr::new(192, 0, 2, 24);
     writer.set_fallback_public_ip(original);
-    let cursor = runtime.reachability.public_ip_cursor();
     let guard = source_publish_guard(
         &runtime,
-        cursor,
-        bound,
-        bound,
+        runtime.reachability.callback_endpoint(bound),
         SourceRouteProof::Open {
             verified_udp_port: None,
         },
@@ -117,9 +114,7 @@ async fn source_publish_tcp_rechecks_proof_and_endpoint_before_dispatch() {
     assert!(!guard.is_current());
     let replacement = source_publish_guard(
         &runtime,
-        cursor,
-        bound,
-        mapped,
+        runtime.reachability.callback_endpoint(bound),
         SourceRouteProof::Open {
             verified_udp_port: None,
         },
@@ -194,7 +189,6 @@ async fn source_publish_dispatch_omits_internal_port_after_same_binding_translat
     let helper = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2));
     let tcp = runtime.ed2k_listener.local_addr().unwrap().port();
     runtime.server_state.write().await.client_id = Some(0x0102_0304);
-    let cursor = runtime.reachability.public_ip_cursor();
     let mut previous_guard = None;
     let mut admitted_verdict = None;
 
@@ -247,9 +241,7 @@ async fn source_publish_dispatch_omits_internal_port_after_same_binding_translat
         drop(firewall);
         let guard = source_publish_guard(
             &runtime,
-            cursor,
-            tcp,
-            tcp,
+            runtime.reachability.callback_endpoint(tcp),
             SourceRouteProof::Open {
                 verified_udp_port: Some(verified_port),
             },
@@ -266,6 +258,7 @@ enum DuringLookup {
     Stable,
     Withdraw,
     RemapTcp,
+    ReuseTcp,
 }
 
 /// Suspend the actual source lookup between route admission and wire dispatch.
@@ -354,9 +347,7 @@ async fn source_store_across_lookup(route: SourcePublishReachability, change: Du
     };
     let guard = source_publish_guard(
         &runtime,
-        runtime.reachability.public_ip_cursor(),
-        tcp,
-        tcp,
+        runtime.reachability.callback_endpoint(tcp),
         route_proof,
     );
     let tags = build_source_publish_tags(
@@ -390,12 +381,16 @@ async fn source_store_across_lookup(route: SourcePublishReachability, change: Du
         let withdraw = change != DuringLookup::Stable;
         match change {
             DuringLookup::Stable => {}
-            DuringLookup::RemapTcp => {
+            DuringLookup::RemapTcp | DuringLookup::ReuseTcp => {
                 let remapped = if tcp == 52000 { 52001 } else { 52000 };
                 lease
                     .writer()
                     .set_nat_mapped_ports(NatPortGrant::new(remapped, None), None);
                 assert_eq!(runtime.reachability.advertised_tcp_port(tcp), remapped);
+                if change == DuringLookup::ReuseTcp {
+                    lease.writer().set_nat_mapped_ports(None, None);
+                    assert_eq!(runtime.reachability.advertised_tcp_port(tcp), tcp);
+                }
                 assert_eq!(dht.udp_probe_binding(), binding);
             }
             DuringLookup::Withdraw if via_buddy => relay.cancel(),
@@ -463,6 +458,7 @@ async fn source_publish_tcp_rechecks_high_id_after_lookup() {
         DuringLookup::Stable,
         DuringLookup::Withdraw,
         DuringLookup::RemapTcp,
+        DuringLookup::ReuseTcp,
     ] {
         source_store_across_lookup(SourcePublishReachability::Open, change).await;
     }
@@ -470,11 +466,9 @@ async fn source_publish_tcp_rechecks_high_id_after_lookup() {
 
 #[tokio::test]
 async fn source_publish_remap_with_direct_udp() {
-    source_store_across_lookup(
-        SourcePublishReachability::DirectUdpCallback,
-        DuringLookup::RemapTcp,
-    )
-    .await;
+    for change in [DuringLookup::RemapTcp, DuringLookup::ReuseTcp] {
+        source_store_across_lookup(SourcePublishReachability::DirectUdpCallback, change).await;
+    }
 }
 
 #[tokio::test]
@@ -487,6 +481,7 @@ async fn source_publish_remap_with_buddy() {
         DuringLookup::Stable,
         DuringLookup::Withdraw,
         DuringLookup::RemapTcp,
+        DuringLookup::ReuseTcp,
     ] {
         source_store_across_lookup(route, change).await;
     }

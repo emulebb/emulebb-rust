@@ -224,7 +224,7 @@ impl EmulebbCore {
         let (server_connected, server_verdict, reachability) = {
             let state = server.read().await;
             let connected = server_control.is_enabled() && state.connected;
-            let verdict = match connected.then(|| state.tcp_firewalled()).flatten() {
+            let verdict = match connected.then(|| state.assigned_low_id()).flatten() {
                 Some(false) => Ed2kServerVerdict::HighId,
                 Some(true) => Ed2kServerVerdict::LowId,
                 None => Ed2kServerVerdict::Unknown,

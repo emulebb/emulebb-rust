@@ -201,6 +201,8 @@ pub struct Ed2kServerState {
     pub endpoint: Option<SocketAddr>,
     /// Server-assigned client ID from `OP_IDCHANGE`.
     pub client_id: Option<u32>,
+    /// The TCP assignment carried by the winning OP_LOGINREQUEST.
+    pub login_callback: Option<crate::reachability::CallbackEndpoint>,
     /// Last reported TCP capability flags from the server.
     pub server_flags: Option<u32>,
     /// Last reported server user count.
@@ -254,10 +256,21 @@ pub struct Ed2kServerState {
 }
 
 impl Ed2kServerState {
-    /// Returns whether the oracle-style HighID/LowID result says TCP is firewalled.
+    /// The ID assigned by the connected server remains valid for identity
+    /// and status reporting during the bounded listener refresh delay.
+    #[must_use]
+    pub fn assigned_low_id(&self) -> Option<bool> {
+        self.client_id.map(is_low_id)
+    }
+
+    /// A previous login cannot establish reachability of a new TCP grant.
     #[must_use]
     pub fn tcp_firewalled(&self) -> Option<bool> {
-        self.client_id.map(is_low_id)
+        self.assigned_low_id().filter(|_| {
+            self.login_callback
+                .as_ref()
+                .is_none_or(|login| login.tcp_assignment_current())
+        })
     }
 }
 

@@ -31,6 +31,7 @@ use super::{
     send_due_offer_files_advertisement, server_transport_attempts, server_udp_endpoint,
     start_background_server_search, validate_found_sources,
 };
+use crate::reachability::CallbackEndpoint;
 
 /// Check UDP status eligibility independently of the operator's idle TCP timeout.
 pub(super) const SERVER_UDP_STATUS_TICK: std::time::Duration = std::time::Duration::from_secs(60);
@@ -82,7 +83,7 @@ async fn connect_server_transport(
     observed_external_ip: Option<&str>,
     offer_files_mode: &OfferFilesHandshakeMode,
     fixed_mode: Option<ServerTransportMode>,
-) -> Result<(ServerSession, ResolvedServerEntry, u16)> {
+) -> Result<(ServerSession, ResolvedServerEntry, CallbackEndpoint)> {
     let server = &candidates.primary;
     if let Some(mode) = fixed_mode {
         return connect_server_transport_attempt(
@@ -141,7 +142,10 @@ async fn connect_server_transport_attempt(
     observed_external_ip: Option<&str>,
     mode: ServerTransportMode,
     offer_files_mode: &OfferFilesHandshakeMode,
-) -> std::result::Result<(ServerSession, ResolvedServerEntry, u16), ServerTransportAttemptError> {
+) -> std::result::Result<
+    (ServerSession, ResolvedServerEntry, CallbackEndpoint),
+    ServerTransportAttemptError,
+> {
     // Stock eMule's CONSERVTIMEOUT covers the whole pending connection attempt,
     // including connect, crypt negotiation, and CS_WAITFORLOGIN. A transport
     // fallback is a fresh attempt and therefore receives a fresh budget.
@@ -152,12 +156,11 @@ async fn connect_server_transport_attempt(
     login_identity.client_id = context
         .last_client_id
         .load(std::sync::atomic::Ordering::Relaxed);
-    let ports = context
+    let (login_endpoint, snapshot) = context
         .public_ip
-        .snapshot()
-        .advertised_ports(login_identity.tcp_port, login_identity.udp_port);
-    login_identity.tcp_port = ports.tcp;
-    login_identity.udp_port = ports.udp;
+        .callback_endpoint_and_snapshot(login_identity.tcp_port);
+    login_identity.tcp_port = login_endpoint.tcp_port();
+    login_identity.udp_port = snapshot.advertised_udp_port(login_identity.udp_port);
     let (mut session, server) =
         dial_server_candidates(candidates, context, mode, pending_login_deadline).await?;
     let trace_id = session.trace_id;
@@ -230,7 +233,7 @@ async fn connect_server_transport_attempt(
         ServerSessionPhase::AwaitingIdChange,
         "login request sent; awaiting OP_IDCHANGE",
     );
-    Ok((session, server, login_identity.tcp_port))
+    Ok((session, server, login_endpoint))
 }
 
 async fn dial_server_candidates(
@@ -343,7 +346,7 @@ pub(super) async fn run_one_server_session(
             reason: "disabled by client setting".to_string(),
         }
     };
-    let (mut session, selected_server, login_port) = tokio::select! {
+    let (mut session, selected_server, login_endpoint) = tokio::select! {
         biased;
         () = context.session_cancel.cancelled() => {
             clear_server_connection_state(&context.state).await;
@@ -371,6 +374,7 @@ pub(super) async fn run_one_server_session(
     {
         let mut guard = context.state.write().await;
         guard.endpoint = Some(server.base_endpoint());
+        guard.login_callback = Some(login_endpoint.clone());
         guard.connected = false;
         guard.client_id = None;
         guard.server_flags = None;
@@ -397,7 +401,7 @@ pub(super) async fn run_one_server_session(
             *deadline.get_or_init(|| TokioInstant::now() + CALLBACK_RELOGIN_INTERVAL)
         });
         reachability_writer
-            .wait_for_callback_port_change(context.hello_identity.tcp_port, login_port, after)
+            .wait_for_callback_port_change(&login_endpoint, after)
             .await
     };
     tokio::pin!(callback_change);
@@ -476,7 +480,7 @@ pub(super) async fn run_one_server_session(
                 let Some(port) = changed else {
                     return Ok(ServerSessionExit::IntentionalShutdown);
                 };
-                info!(login_port, port, "ED2K callback port changed during the selected session");
+                info!(login_port = login_endpoint.tcp_port(), port, "ED2K callback assignment changed during the selected session");
                 return Ok(ServerSessionExit::CallbackPortChanged);
             }
             _ = tokio::time::sleep(PENDING_LOGIN_SHUTDOWN_POLL_INTERVAL), if !session.login_accepted => {
@@ -1294,6 +1298,7 @@ pub(super) async fn clear_server_connection_state(state: &Arc<RwLock<Ed2kServerS
     guard.connecting = false;
     guard.connected = false;
     guard.endpoint = None;
+    guard.login_callback = None;
     guard.client_id = None;
     guard.server_flags = None;
     guard.offer_files_mode = None;

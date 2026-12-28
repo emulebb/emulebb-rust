@@ -262,7 +262,14 @@ impl CallbackEndpoint {
     }
 
     pub fn is_current(&self) -> bool {
-        self.reader.callback_binding() == (self.address, self.grant)
+        let (address, grant, _) = self.reader.callback_binding();
+        (address, grant) == (self.address, self.grant)
+    }
+
+    /// The server supplies its own public IP during login. Only a change
+    /// in the TCP assignment can invalidate the callback port it tested.
+    pub(crate) fn tcp_assignment_current(&self) -> bool {
+        self.reader.callback_binding().1 == self.grant
     }
 
     /// Wake on address or runtime replacement, TCP translation or quiet
@@ -270,9 +277,7 @@ impl CallbackEndpoint {
     pub async fn changed(&self) {
         tokio::select! {
             _ = self.reader.wait_for_public_ip_update(self.address) => {}
-            _ = ReachabilityState::wait_for_callback_port(
-                &self.reader.inner, None, self.bound, self.tcp_port(), None, Some(self.grant),
-            ) => {}
+            _ = ReachabilityState::wait_for_callback_port(&self.reader.inner, None, self, None) => {}
         }
     }
 }
@@ -347,10 +352,8 @@ impl ReachabilityState {
     async fn wait_for_callback_port(
         inner: &RwLock<Self>,
         session: Option<&ServerReachabilityWriter>,
-        bound: u16,
-        advertised: u16,
+        target: &CallbackEndpoint,
         relogin_after: Option<Instant>,
-        pending: Option<TcpGrantCursor>,
     ) -> Option<u16> {
         let signal = Arc::clone(&inner.read().callback_changed);
         loop {
@@ -367,21 +370,17 @@ impl ReachabilityState {
             let wall = SystemTime::now();
             let grant = grant.filter(|grant| grant.is_current_at(now, wall));
             let mapped = grant.map(NatPortGrant::port);
-            let current = mapped.unwrap_or(bound);
-            if pending.is_some_and(|cursor| cursor != (TcpGrantCursor { mapped, revision })) {
-                return Some(current);
-            }
-            let wake = if current != advertised {
+            let current = mapped.unwrap_or(target.bound);
+            let observed = TcpGrantCursor { mapped, revision };
+            let wake = if observed != target.grant {
                 let Some(after) = relogin_after.filter(|after| *after > now) else {
                     return Some(current);
                 };
                 Some(after)
-            } else if current != bound || pending.is_some() {
+            } else {
                 grant
                     .and_then(|grant| grant.lease.deadline())
                     .map(|deadline| deadline.next_check(now, wall))
-            } else {
-                None
             };
             if let Some(deadline) = wake {
                 tokio::select! {
@@ -550,7 +549,7 @@ impl ExternalReachability {
         self.snapshot().advertised_udp_port(internal_port)
     }
 
-    fn callback_binding(&self) -> (PublicIpCursor, TcpGrantCursor) {
+    fn callback_binding(&self) -> (PublicIpCursor, TcpGrantCursor, ReachabilitySnapshot) {
         let (snapshot, revision, tcp_revision) = self.snapshot_with_revisions();
         let address = PublicIpCursor {
             address: snapshot.public_ip(),
@@ -560,19 +559,29 @@ impl ExternalReachability {
             mapped: snapshot.nat_mapped_tcp_port.map(NatPortGrant::port),
             revision: tcp_revision,
         };
-        (address, grant)
+        (address, grant, snapshot)
     }
 
     /// Retain one public address incarnation and TCP grant before waiting
     /// for a callback ticket, relay or discovery result.
     pub fn callback_endpoint(&self, bound: u16) -> CallbackEndpoint {
-        let (address, grant) = self.callback_binding();
-        CallbackEndpoint {
+        self.callback_endpoint_and_snapshot(bound).0
+    }
+
+    /// OP_LOGINREQUEST takes both ports from the same snapshot. Retain
+    /// the original TCP assignment while the handshake is in flight.
+    pub(crate) fn callback_endpoint_and_snapshot(
+        &self,
+        bound: u16,
+    ) -> (CallbackEndpoint, ReachabilitySnapshot) {
+        let (address, grant, snapshot) = self.callback_binding();
+        let endpoint = CallbackEndpoint {
             reader: self.clone(),
             address,
             bound,
             grant,
-        }
+        };
+        (endpoint, snapshot)
     }
 }
 
@@ -600,6 +609,7 @@ impl ReachabilityRuntimeAuthority {
         state.active_runtime_generation = Some(generation);
         state.active_server_generation = None;
         state.address_revision = state.address_revision.wrapping_add(1);
+        state.tcp_revision = state.tcp_revision.wrapping_add(1);
         state.snapshot = ReachabilitySnapshot::default();
         state.address_changed.notify_waiters();
         state.callback_changed.notify_waiters();
@@ -643,6 +653,7 @@ impl ReachabilityRuntimeLease {
         state.active_runtime_generation = None;
         state.active_server_generation = None;
         state.address_revision = state.address_revision.wrapping_add(1);
+        state.tcp_revision = state.tcp_revision.wrapping_add(1);
         state.snapshot = ReachabilitySnapshot::default();
         state.address_changed.notify_waiters();
         state.callback_changed.notify_waiters();
@@ -931,19 +942,14 @@ impl ServerReachabilityWriter {
     /// wins even during the cooldown. A quiet grant can expire without a write.
     pub(crate) async fn wait_for_callback_port_change(
         &self,
-        bound: u16,
-        advertised: u16,
+        target: &CallbackEndpoint,
         relogin_after: Option<Instant>,
     ) -> Option<u16> {
-        ReachabilityState::wait_for_callback_port(
-            &self.inner,
-            Some(self),
-            bound,
-            advertised,
-            relogin_after,
-            None,
-        )
-        .await
+        if !Arc::ptr_eq(&self.inner, &target.reader.inner) {
+            return None;
+        }
+        ReachabilityState::wait_for_callback_port(&self.inner, Some(self), target, relogin_after)
+            .await
     }
 
     fn update(&self, apply: impl FnOnce(&mut ReachabilitySnapshot)) -> ReachabilityUpdate {
@@ -1297,7 +1303,8 @@ mod tests {
         let start = Instant::now();
         let grant = |secs| NatPortGrant::new(45000, Some(start + Duration::from_secs(secs)));
         writer.set_nat_mapped_ports(grant(30), None);
-        let change = server.wait_for_callback_port_change(4662, 45000, None);
+        let login = authority.reader().callback_endpoint(4662);
+        let change = server.wait_for_callback_port_change(&login, None);
         tokio::pin!(change);
         let second = Duration::from_secs(1);
         assert!(tokio::time::timeout(second, &mut change).await.is_err());
@@ -1312,14 +1319,15 @@ mod tests {
             Some(4662)
         );
 
-        let changed = server.wait_for_callback_port_change(4662, 4662, None);
+        let fallback = authority.reader().callback_endpoint(4662);
+        let changed = server.wait_for_callback_port_change(&fallback, None);
         tokio::pin!(changed);
         assert!(tokio::time::timeout(second, &mut changed).await.is_err());
         let (_next_lease, next) = active_server_writer(&writer);
         assert_eq!(tokio::time::timeout(second, changed).await.unwrap(), None);
 
         writer.set_nat_mapped_ports(NatPortGrant::new(42000, None), None);
-        let delayed = next.wait_for_callback_port_change(4662, 4662, Some(start + 300 * second));
+        let delayed = next.wait_for_callback_port_change(&fallback, Some(start + 300 * second));
         tokio::pin!(delayed);
         assert!(tokio::time::timeout(second, &mut delayed).await.is_err());
         let _replacement = authority.begin_runtime();
@@ -1353,6 +1361,7 @@ mod tests {
         writer.set_fallback_public_ip(Ipv4Addr::new(198, 51, 100, 11));
         writer.set_fallback_public_ip(address);
         assert!(!restored.is_current());
+        assert!(restored.tcp_assignment_current());
         tokio::time::timeout(second, restored.changed())
             .await
             .unwrap();
@@ -1360,6 +1369,7 @@ mod tests {
         let replacement = authority.begin_runtime();
         replacement.writer().set_fallback_public_ip(address);
         assert!(!restored.is_current());
+        assert!(!restored.tcp_assignment_current());
         tokio::time::timeout(second, restored.changed())
             .await
             .unwrap();

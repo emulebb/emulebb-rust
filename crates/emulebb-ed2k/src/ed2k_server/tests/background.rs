@@ -2187,6 +2187,7 @@ async fn valid_id_after_zero_accepts_the_still_pending_login() {
         })
         .await
         .expect("a valid ID after zero should accept the pending login");
+        assert_eq!(snapshot.tcp_firewalled(), Some(false));
         shutdown.store(true, std::sync::atomic::Ordering::Relaxed);
         snapshot
     };
@@ -2202,7 +2203,10 @@ async fn valid_id_after_zero_accepts_the_still_pending_login() {
         snapshot.client_id,
         Some(u32::from_le_bytes([0x10, 0x20, 0x30, 0x40]))
     );
-    assert_eq!(snapshot.tcp_firewalled(), Some(false));
+    // The test session has released its runtime lease. A saved identity
+    // still describes that session, but it cannot vouch for the next one.
+    assert_eq!(snapshot.assigned_low_id(), Some(false));
+    assert_eq!(snapshot.tcp_firewalled(), None);
     server_task.abort();
 }
 

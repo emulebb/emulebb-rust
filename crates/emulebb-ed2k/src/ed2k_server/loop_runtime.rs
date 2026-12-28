@@ -1531,8 +1531,31 @@ mod tests {
         tokio::time::resume();
         establish_login(&mut second).await;
         wait_for_connected_endpoint(&runtime.state, endpoint).await;
-
+        let client_id = runtime.state.read().await.client_id;
+        assert!(client_id.is_some());
+        let check_listener = |state: &Ed2kServerState, expected| {
+            assert!(state.connected);
+            assert_eq!(state.client_id, client_id);
+            assert_eq!(
+                state.tcp_firewalled(),
+                expected,
+                "login proof crossed assignments"
+            );
+        };
+        check_listener(&*runtime.state.read().await, Some(false));
+        writer.set_nat_mapped_ports(
+            NatPortGrant::new(
+                41001,
+                Some(tokio::time::Instant::now() + Duration::from_secs(600)),
+            ),
+            NatPortGrant::new(42002, None),
+        );
+        check_listener(&*runtime.state.read().await, Some(false));
         tokio::time::pause();
+        writer.set_nat_mapped_ports(NatPortGrant::new(41002, None), None);
+        check_listener(&*runtime.state.read().await, None);
+        writer.set_nat_mapped_ports(NatPortGrant::new(41001, None), None);
+        check_listener(&*runtime.state.read().await, None);
         writer.set_nat_mapped_ports(NatPortGrant::new(41002, None), None);
         tokio::time::advance(Duration::from_secs(285)).await;
         tokio::task::yield_now().await;
@@ -1552,6 +1575,7 @@ mod tests {
         assert_eq!(port, 41003);
         establish_login(&mut third).await;
         wait_for_connected_endpoint(&runtime.state, endpoint).await;
+        check_listener(&*runtime.state.read().await, Some(false));
         stop_test_server_loop(runtime).await;
     }
 

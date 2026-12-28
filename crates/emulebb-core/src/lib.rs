@@ -3544,7 +3544,7 @@ impl EmulebbCore {
             running: true,
             connected: state.connected,
             peer_count: u32::from(state.connected),
-            firewalled: state.connected.then(|| state.tcp_firewalled()).flatten(),
+            firewalled: state.connected.then(|| state.assigned_low_id()).flatten(),
             bootstrapping: None,
             bootstrap_progress: None,
             contact_count: None,
@@ -4236,9 +4236,7 @@ enum SourceRouteProof {
 /// A busy lock defers the attempt without blocking the UDP sender.
 fn source_publish_guard(
     runtime: &KadPublishLoopRuntime,
-    cursor: emulebb_ed2k::reachability::PublicIpCursor,
-    bound: u16,
-    advertised: u16,
+    endpoint: emulebb_ed2k::reachability::CallbackEndpoint,
     proof: SourceRouteProof,
 ) -> emulebb_kad_dht::publish::SourcePublishGuard {
     let dht = runtime.dht.clone();
@@ -4246,9 +4244,7 @@ fn source_publish_guard(
     let firewall = Arc::clone(&runtime.kad_firewall);
     let reachability = runtime.reachability.clone();
     emulebb_kad_dht::publish::SourcePublishGuard::new(move || {
-        if reachability.public_ip_cursor() != cursor
-            || reachability.advertised_tcp_port(bound) != advertised
-        {
+        if !endpoint.is_current() {
             return false;
         }
         let Ok(state) = firewall.try_lock() else {
@@ -4414,10 +4410,10 @@ async fn publish_kad_due_shared_files(
     let network = &runtime.network;
     let internal_udp_port = runtime.dht.bind_addr()?.port();
     let internal_tcp_port = runtime.ed2k_listener.local_addr()?.port();
-    let source_address = runtime.reachability.public_ip_cursor();
+    let source_endpoint = runtime.reachability.callback_endpoint(internal_tcp_port);
     let source_publish_identity = source_publish_client_hash(network.user_hash);
     let source_publish_settings = SourcePublishSettings {
-        tcp_port: runtime.reachability.advertised_tcp_port(internal_tcp_port),
+        tcp_port: source_endpoint.tcp_port(),
         obfuscation_enabled: network.ed2k.obfuscation_enabled,
     };
     // Select the oracle STOREFILE publish branch from the live firewall/buddy
@@ -4453,7 +4449,7 @@ async fn publish_kad_due_shared_files(
             })
     };
     let source_publish_reachability = source_route.as_ref().map(|(route, _)| *route);
-    schedule.observe_source_ip(source_address.address);
+    schedule.observe_source_ip(source_endpoint.public_ip());
     if let Some(route) = source_publish_reachability {
         // Never use an unverified port observation to wake the source queue.
         let port = verified_open
@@ -4695,13 +4691,7 @@ async fn publish_kad_due_shared_files(
                     SourceRouteProof::Buddy(lease) => Some(lease.clone()),
                     _ => None,
                 };
-                let guard = source_publish_guard(
-                    runtime,
-                    source_address,
-                    internal_tcp_port,
-                    source_publish_settings.tcp_port,
-                    proof,
-                );
+                let guard = source_publish_guard(runtime, source_endpoint.clone(), proof);
                 let explicit_udp_port =
                     kad_hello::explicit_source_udp_port(verified_open, internal_udp_port);
                 publish_tasks.spawn(async move {

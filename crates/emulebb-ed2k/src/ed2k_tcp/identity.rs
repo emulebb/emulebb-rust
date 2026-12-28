@@ -396,7 +396,7 @@ async fn live_server_high_id_ipv4(
     let state = server_state?.read().await;
     state
         .client_id
-        .filter(|_| state.connected && state.tcp_firewalled() == Some(false))
+        .filter(|_| state.connected && state.assigned_low_id() == Some(false))
         .map(|id| Ipv4Addr::from(id.to_le_bytes()))
 }
 
