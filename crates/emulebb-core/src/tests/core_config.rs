@@ -1308,12 +1308,37 @@ async fn shared_peer_port_requires_both_sockets_and_loses_proof_when_guard_close
         network.listen_port = endpoint.port();
         network.ed2k.listen_port = Some(endpoint.port());
     });
+    let require_conflict = |error: &anyhow::Error, listener: &str| {
+        let kind = error
+            .chain()
+            .find_map(|cause| cause.downcast_ref::<std::io::Error>())
+            .expect("listener error retains its I/O cause")
+            .kind();
+        assert!(
+            matches!(
+                kind,
+                std::io::ErrorKind::AddrInUse | std::io::ErrorKind::PermissionDenied
+            ),
+            "{error:#}"
+        );
+        // The manual REST operation exposes only the outer context.
+        let message = error.to_string();
+        assert!(
+            message.contains(listener),
+            "missing failed listener in {message}"
+        );
+        assert!(
+            message.contains(&kind.to_string()),
+            "missing bind reason in {message}"
+        );
+    };
     let error = core.connect_ed2k().await.unwrap_err();
     assert!(error.to_string().contains("Kad runtime"), "{error:#}");
+    require_conflict(&error, &format!("UDP port {}", endpoint.port()));
     assert!(core.ed2k_runtime.lock().await.is_none());
     drop(udp);
     let error = core.connect_ed2k().await.unwrap_err();
-    assert!(error.to_string().contains("TCP listener"), "{error:#}");
+    require_conflict(&error, &format!("TCP listener on {endpoint}"));
     assert!(core.network_diagnostics().await.endpoints.is_empty());
     drop(tcp);
     core.connect_ed2k().await.unwrap();

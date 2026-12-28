@@ -84,19 +84,22 @@ impl std::fmt::Display for PeerStartupInterrupted {
 
 impl std::error::Error for PeerStartupInterrupted {}
 
-// Windows exclusions and Unix privileged ports can deny a particular
-// assignment. A new grant can recover without relaxing the route policy.
-fn forwarded_bind_conflict(error: &anyhow::Error) -> bool {
-    use std::io::ErrorKind;
-    let kind = match error.downcast_ref::<emulebb_kad_dht::DhtError>() {
+fn listener_bind_kind(error: &anyhow::Error) -> Option<std::io::ErrorKind> {
+    match error.downcast_ref::<emulebb_kad_dht::DhtError>() {
         Some(emulebb_kad_dht::DhtError::Net(net)) => net.bind_error_kind(),
         Some(_) => None,
         None => error
             .downcast_ref::<std::io::Error>()
             .map(std::io::Error::kind),
-    };
+    }
+}
+
+// Windows exclusions and Unix privileged ports can deny a particular
+// assignment. A new grant can recover without relaxing the route policy.
+fn forwarded_bind_conflict(error: &anyhow::Error) -> bool {
+    use std::io::ErrorKind;
     matches!(
-        kind,
+        listener_bind_kind(error),
         Some(ErrorKind::AddrInUse | ErrorKind::PermissionDenied)
     )
 }
@@ -868,15 +871,21 @@ impl EmulebbCore {
         } = startup;
         let admitted = network;
         let external = self.forwarded_port_source().is_external();
-        let bind_failure = |error: anyhow::Error| {
-            if external && forwarded_bind_conflict(&error) {
-                // A forwarded port is temporary. Preserve the original bind
-                // error for manual callers and retry automatic startup.
+        let bind_failure = |error: anyhow::Error, operation: String| {
+            // Manual connect returns only the outer context. Keep the local
+            // listener and OS category there without copying arbitrary causes.
+            let message = match listener_bind_kind(&error) {
+                Some(kind) => format!("{operation}: {kind}"),
+                None => operation,
+            };
+            let classified = if external && forwarded_bind_conflict(&error) {
                 self.record_forwarded_bind_conflict(&admitted, true);
                 error.context(PeerStartupInterrupted::BindingUnavailable)
             } else {
                 startup_socket_error(error)
-            }
+            };
+            // Keep typed interruption and I/O causes for automatic recovery.
+            classified.context(message)
         };
         let network = admitted.as_ref().clone();
         ensure!(
@@ -980,8 +989,15 @@ impl EmulebbCore {
                 ..DhtConfig::default()
             })
             .await
-            .context("failed to initialize Kad runtime for ED2K listener")
-            .map_err(bind_failure)?;
+            .map_err(|error| {
+                bind_failure(
+                    error.into(),
+                    format!(
+                        "failed to initialize Kad runtime for ED2K listener: UDP port {}",
+                        network.kad_bind_addr.port()
+                    ),
+                )
+            })?;
             pending_dht.0 = Some(dht.clone());
             // Stock checks the IP policy at UDP ingress and again for referrals
             // carried inside a reply. Both use the live filter and shared bans.
@@ -999,10 +1015,12 @@ impl EmulebbCore {
             let socket = tokio::net::TcpSocket::new_v4()?;
             #[cfg(not(windows))]
             socket.set_reuseaddr(true)?;
-            socket
-                .bind(ed2k_bind_addr)
-                .with_context(|| format!("failed to bind eD2k TCP listener on {ed2k_bind_addr}"))
-                .map_err(bind_failure)?;
+            socket.bind(ed2k_bind_addr).map_err(|error| {
+                bind_failure(
+                    error.into(),
+                    format!("failed to bind eD2k TCP listener on {ed2k_bind_addr}"),
+                )
+            })?;
             // The listening socket also sends traffic before accept returns.
             emulebb_kad_dht::socket_opts::pin_egress_to_interface(
                 socket2::SockRef::from(&socket),
@@ -1084,12 +1102,15 @@ impl EmulebbCore {
                 !self.vpn_guard_status().startup_blocked,
                 PeerStartupInterrupted::GuardBlocked
             );
-            let ed2k_listener = Arc::new(
-                socket
-                    .listen(1024)
-                    .context("failed to listen for eD2K peers")
-                    .map_err(bind_failure)?,
-            );
+            let ed2k_listener = Arc::new(socket.listen(1024).map_err(|error| {
+                bind_failure(
+                    error.into(),
+                    format!(
+                        "failed to listen for eD2K peers on TCP port {}",
+                        network.listen_port
+                    ),
+                )
+            })?);
             if external {
                 self.record_forwarded_bind_conflict(&admitted, false);
             }
