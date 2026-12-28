@@ -17,65 +17,42 @@ impl EmulebbCore {
     pub async fn servers(&self) -> Vec<ServerInfo> {
         let connection = self.ed2k_server_connection_view().await;
         let state = self.state.lock().await;
+        // Match the directory's case-insensitive host and port. A saved row
+        // takes precedence over a differently cased startup entry.
         let mut server_map = BTreeMap::<String, ServerInfo>::new();
         if let Some(network) = self.ed2k_network.as_ref() {
             for entry in &network.ed2k.server_entries {
-                let endpoint = format!("{}:{}", entry.host, entry.port);
-                let mut server = server_info_from_parts(
-                    &entry.host,
-                    entry.port,
-                    entry.name.as_deref(),
-                    entry.description.as_deref(),
-                    entry.static_server,
-                    connection.0.as_deref(),
-                    connection.1.as_deref(),
-                );
-                server.priority = entry.normalized_priority().to_string();
-                server.obfuscation_tcp_port =
-                    (entry.obfuscation_port_tcp != 0).then_some(entry.obfuscation_port_tcp);
-                server.enabled = !state.disabled_servers.contains(&endpoint);
-                apply_server_update(&mut server, state.server_control_overrides.get(&endpoint));
-                server_map.insert(endpoint, server);
+                let server = crate::views::configured_server_info(entry);
+                server_map.insert(server.endpoint.to_ascii_lowercase(), server);
             }
             for endpoint in &network.ed2k.server_endpoints {
-                if server_map.contains_key(endpoint) {
-                    continue;
-                }
-                if let Ok((address, port)) = parse_server_endpoint(endpoint) {
-                    let mut server = server_info_from_parts(
-                        &address,
-                        port,
-                        None,
-                        None,
-                        true,
-                        connection.0.as_deref(),
-                        connection.1.as_deref(),
-                    );
-                    server.enabled = !state.disabled_servers.contains(endpoint);
-                    apply_server_update(&mut server, state.server_control_overrides.get(endpoint));
-                    server_map.insert(endpoint.clone(), server);
+                if let std::collections::btree_map::Entry::Vacant(slot) =
+                    server_map.entry(endpoint.to_ascii_lowercase())
+                    && let Ok((address, port)) = parse_server_endpoint(endpoint)
+                {
+                    let server =
+                        server_info_from_parts(&address, port, None, None, true, None, None);
+                    slot.insert(server);
                 }
             }
         }
         for (endpoint, server) in &state.servers {
-            let mut server = server.clone();
-            server.enabled = !state.disabled_servers.contains(endpoint);
-            apply_server_update(&mut server, state.server_control_overrides.get(endpoint));
-            apply_server_connection_flags(
-                &mut server,
-                connection.0.as_deref(),
-                connection.1.as_deref(),
-            );
-            server_map.insert(endpoint.clone(), server);
-        }
-        if let Some(endpoint) = connection.0.as_deref().or(connection.1.as_deref())
-            && let Some(server) = server_map.get_mut(endpoint)
-        {
-            apply_server_live_details(server, &connection.2);
+            server_map.insert(endpoint.to_ascii_lowercase(), server.clone());
         }
         server_map
             .into_values()
             .map(|mut server| {
+                server.enabled = !state.disabled_servers.contains(&server.endpoint);
+                let update = state.server_control_overrides.get(&server.endpoint);
+                apply_server_update(&mut server, update);
+                apply_server_connection_flags(
+                    &mut server,
+                    connection.0.as_deref(),
+                    connection.1.as_deref(),
+                );
+                if server.current {
+                    apply_server_live_details(&mut server, &connection.2);
+                }
                 self.apply_hostname_to_server(&mut server);
                 server
             })

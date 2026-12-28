@@ -720,9 +720,8 @@ where
     let public_state = &context.state;
     {
         let mut state = public_state.write().await;
+        state.retire_session();
         state.connecting = true;
-        state.connected = false;
-        state.endpoint = None;
     }
     let max_attempts = max_simultaneous_server_attempts(
         server_connect_plan.borrow().config().safe_server_connect,
@@ -2665,6 +2664,49 @@ mod tests {
         })
         .await
         .expect("status should reach the selected server");
+    }
+
+    #[tokio::test]
+    async fn automatic_sequential_login_retires_the_failed_candidates_metadata() {
+        let first = TcpListener::bind((crate::test_bind_ip(), 0)).await.unwrap();
+        let second = TcpListener::bind((crate::test_bind_ip(), 0)).await.unwrap();
+        let endpoint = second.local_addr().unwrap();
+        let mut config = test_config(
+            vec![
+                first.local_addr().unwrap().to_string(),
+                endpoint.to_string(),
+            ],
+            true,
+        );
+        config.reconnect_enabled = false;
+        let runtime = spawn_test_server_loop(Ed2kServerConnectPlan::new(
+            config,
+            Ed2kServerConnectMode::Automatic,
+        ));
+        let mut failed = accept_login(first).await;
+        send_pre_login_metadata(&mut failed, "First", "17.6", "alpha.example").await;
+        send_server_status(&mut failed, 11, 101).await;
+        wait_for_server_status(&runtime, 11, 101).await;
+        assert_eq!(
+            runtime.state.read().await.server_name.as_deref(),
+            Some("First")
+        );
+        drop(failed);
+
+        let mut selected = accept_login(second).await;
+        {
+            let state = runtime.state.read().await;
+            assert_eq!(state.endpoint, Some(endpoint));
+            assert!(state.connecting);
+            assert_eq!((state.server_users, state.server_files), (None, None));
+            assert!(state.server_name.is_none() && state.server_dynamic_host.is_none());
+        }
+        establish_login(&mut selected).await;
+        wait_for_connected_endpoint(&runtime.state, endpoint).await;
+        send_server_status(&mut selected, 44, 404).await;
+        wait_for_server_status(&runtime, 44, 404).await;
+        assert!(runtime.state.read().await.server_version.is_none());
+        stop_test_server_loop(runtime).await;
     }
 
     #[tokio::test]

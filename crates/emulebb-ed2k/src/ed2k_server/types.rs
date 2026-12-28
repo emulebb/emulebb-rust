@@ -193,6 +193,8 @@ impl ServerSessionActivator {
 pub struct Ed2kServerState {
     /// Currently connected server endpoint, if any.
     pub endpoint: Option<SocketAddr>,
+    /// Configured directory identity, independent of DNS and the transport port.
+    pub directory_key: Option<Arc<str>>,
     /// Server-assigned client ID from `OP_IDCHANGE`.
     pub client_id: Option<u32>,
     /// The TCP assignment carried by the winning OP_LOGINREQUEST.
@@ -250,6 +252,17 @@ pub struct Ed2kServerState {
 }
 
 impl Ed2kServerState {
+    /// Reset the live view under the same lock that selects the next server.
+    /// Invalidate copies held by publication readers. A retired handle must
+    /// never refer to the new session's files.
+    pub(super) fn retire_session(&mut self) {
+        self.offer_files_publication.reset();
+        *self = Self {
+            session_generation: self.session_generation,
+            ..Self::default()
+        };
+    }
+
     /// The ID assigned by the connected server remains valid for identity
     /// and status reporting during the bounded listener refresh delay.
     #[must_use]

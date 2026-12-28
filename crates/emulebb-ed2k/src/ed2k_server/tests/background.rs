@@ -1166,6 +1166,9 @@ fn matched_short_status_selects_the_stock_tcp_port_only_with_support() {
 #[tokio::test]
 async fn server_status_refreshes_key_binding_ports_and_persistence_event() {
     let mut server = test_server(0, 0);
+    // DNS can resolve a named server to the same address as a numeric row.
+    // The UDP peer authenticates the reply, the configured key owns the event.
+    server.entry.host = "pool.example".into();
     let state = Arc::new(RwLock::new(Ed2kServerState::default()));
     let challenge = 0x1357_2468;
     let public_client_id = u32::from_le_bytes([198, 51, 100, 9]);
@@ -1206,7 +1209,7 @@ async fn server_status_refreshes_key_binding_ports_and_persistence_event() {
     assert_eq!(
         event_inbox.try_recv().unwrap(),
         Ed2kServerListEvent::StatusUpdated {
-            endpoint: server.base_endpoint().to_string(),
+            endpoint: format!("pool.example:{response_port}"),
             udp_evidence: Some(Ed2kServerUdpStatusEvidence::new(
                 Ed2kServerUdpEvidence::new(
                     1,

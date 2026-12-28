@@ -469,9 +469,10 @@ impl ServerSession {
         );
         {
             let mut guard = state.write().await;
+            guard.retire_session();
             guard.connecting = true;
-            guard.connected = false;
             guard.endpoint = Some(base);
+            guard.directory_key = Some(Arc::from(directory_key.as_str()));
         }
         let stream = match async {
             let socket = TcpSocket::new_v4().map_err(|error| {
@@ -549,8 +550,7 @@ impl ServerSession {
                 );
                 let mut guard = state.write().await;
                 if guard.connecting && guard.endpoint == Some(base) {
-                    guard.connecting = false;
-                    guard.endpoint = None;
+                    guard.retire_session();
                 }
                 return Err(error);
             }
@@ -1957,7 +1957,18 @@ mod tests {
 
     #[tokio::test]
     async fn server_connect_rolls_back_connecting_state_on_setup_failure() {
-        let state = Arc::new(RwLock::new(Ed2kServerState::default()));
+        let state = Arc::new(RwLock::new(Ed2kServerState {
+            server_name: Some("previous".into()),
+            server_udp_key: Some(1),
+            server_obfuscation_port_udp: Some(4665),
+            server_auxiliary_ports: vec![4662],
+            server_soft_files: Some(75),
+            session_generation: 42,
+            ..Default::default()
+        }));
+        let previous = state.read().await.offer_files_publication.clone();
+        let file = emulebb_kad_proto::Ed2kHash([1; 16]);
+        previous.mark_queued(file);
         let endpoint = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 4661);
 
         let err = ServerSession::connect(
@@ -1994,6 +2005,16 @@ mod tests {
         );
         assert!(!guard.connected);
         assert!(guard.endpoint.is_none());
+        assert!(guard.directory_key.is_none());
+        assert!(guard.server_name.is_none());
+        assert!(guard.server_udp_key.is_none());
+        assert!(guard.server_obfuscation_port_udp.is_none());
+        assert!(guard.server_auxiliary_ports.is_empty());
+        assert!(guard.server_soft_files.is_none());
+        assert_eq!(guard.session_generation, 42);
+        assert!(previous.status(&file).is_none());
+        previous.mark_queued(file);
+        assert!(guard.offer_files_publication.status(&file).is_none());
     }
 
     #[tokio::test]

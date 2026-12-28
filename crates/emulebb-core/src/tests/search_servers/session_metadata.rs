@@ -1,0 +1,385 @@
+//! Session and directory ownership through the real Core feedback consumer.
+use super::super::download_source_policy::{
+    read_sx2_fixture_frame as read_frame, write_sx2_fixture_frame as send,
+};
+use super::*;
+use emulebb_ed2k::networking::EgressRoute;
+use tokio::{
+    net::TcpStream,
+    time::{sleep, timeout},
+};
+
+const BUDGET: Duration = Duration::from_secs(10);
+const POLL: Duration = Duration::from_millis(10);
+
+async fn server_pair(label: &str) -> (EmulebbCore, [TcpListener; 2], std::path::PathBuf) {
+    let root = unique_runtime_dir(label);
+    let database = root.join("profile.sqlite");
+    let mut network = test_network_config_with_store(
+        &root,
+        KadLocalStoreConfig::default(),
+        SnoopQueueConfig::default(),
+    );
+    let loopback = (Ipv4Addr::LOCALHOST, 0);
+    let listeners = [
+        TcpListener::bind(loopback).await.unwrap(),
+        TcpListener::bind(loopback).await.unwrap(),
+    ];
+    // No public bootstrap, gateway probes, STUN, or automatic reconnect.
+    network.egress_route = EgressRoute::DirectSystemRoute;
+    network.vpn_guard.mode = emulebb_settings::product::VpnMode::Off;
+    network.bind_ip = Ipv4Addr::LOCALHOST;
+    network.p2p_bind_ip = Some(Ipv4Addr::LOCALHOST);
+    network.listen_port = 0;
+    network.kad_bind_addr = SocketAddr::from(loopback);
+    network.nat_config.enabled = false;
+    network.ed2k.enable_udp_reask = false;
+    network.ed2k.egress_route = EgressRoute::DirectSystemRoute;
+    network.ed2k.reconnect_enabled = false;
+    network.ed2k.safe_server_connect = false;
+    network.ed2k.obfuscation_enabled = false;
+    network.ed2k.server_endpoints = listeners
+        .iter()
+        .map(|listener| listener.local_addr().unwrap().to_string())
+        .collect();
+    let core = EmulebbCore::new_with_network(
+        "test",
+        test_index_with_settings(
+            FileIndex::open(&database).unwrap(),
+            serde_json::json!({"network": {"kadEnabled": false, "servers": {"autoReconnect": false, "safeConnect": false}}}),
+        ),
+        root.join("transfers"),
+        Some(network),
+    ).unwrap();
+    for (listener, name) in listeners.iter().zip(["Saved A", "Saved B"]) {
+        let endpoint = listener.local_addr().unwrap();
+        core.import_server_resource(&emulebb_metadata::MetadataServerImport {
+            address: endpoint.ip().to_string(),
+            port: endpoint.port(),
+            name: Some(name.into()),
+        })
+        .await
+        .unwrap();
+    }
+    (core, listeners, database)
+}
+
+async fn login(listener: &TcpListener) -> TcpStream {
+    let (mut stream, _) = listener.accept().await.unwrap();
+    let (protocol, opcode, _) = read_frame(&mut stream).await;
+    assert_eq!((protocol, opcode), (0xe3, 0x01));
+    stream
+}
+
+async fn accept_login(core: &EmulebbCore, stream: &mut TcpStream, listener: &TcpListener) {
+    send(stream, 0xe3, 0x40, &[127, 0, 0, 1]).await;
+    let address = listener.local_addr().unwrap();
+    while core.connected_ed2k_server_endpoint().await != Some(address) {
+        sleep(POLL).await;
+    }
+}
+
+async fn banner(stream: &mut TcpStream, value: &str) {
+    let mut payload = u16::try_from(value.len()).unwrap().to_le_bytes().to_vec();
+    payload.extend_from_slice(value.as_bytes());
+    send(stream, 0xe3, 0x38, &payload).await;
+}
+
+async fn identify(stream: &mut TcpStream, fields: &[(u8, &str)], limits: &[(u8, u32)]) {
+    let mut payload = vec![0u8; 22];
+    let count = u32::try_from(fields.len() + limits.len()).unwrap();
+    payload.extend_from_slice(&count.to_le_bytes());
+    for &(tag, value) in fields {
+        payload.extend_from_slice(&[2, 1, 0, tag]);
+        payload.extend_from_slice(&u16::try_from(value.len()).unwrap().to_le_bytes());
+        payload.extend_from_slice(value.as_bytes());
+    }
+    for &(tag, value) in limits {
+        payload.extend_from_slice(&[3, 1, 0, tag]);
+        payload.extend_from_slice(&value.to_le_bytes());
+    }
+    send(stream, 0xe3, 0x41, &payload).await;
+}
+
+async fn status(stream: &mut TcpStream, users: u32, files: u32) {
+    let payload = [users.to_le_bytes(), files.to_le_bytes()].concat();
+    send(stream, 0xe3, 0x34, &payload).await;
+}
+
+async fn wait_for_saved(core: &EmulebbCore, id: i64, name: &str, version: &str) {
+    loop {
+        let row = core.server_by_id(id).await.unwrap().unwrap();
+        if row.server.name == name && row.server.version == version {
+            return;
+        }
+        drop(row);
+        sleep(POLL).await;
+    }
+}
+
+fn assert_beta(row: &ServerInfo, name: &str, version: &str) {
+    assert!(row.current);
+    assert_eq!((row.name.as_str(), row.version.as_str()), (name, version));
+    assert!(row.description.is_empty());
+    assert!(row.dyn_ip.is_empty());
+    assert_eq!((row.users, row.files), (7, 77));
+    assert_eq!((row.soft_files, row.hard_files), (400, 600));
+}
+
+#[tokio::test]
+async fn directed_switch_never_projects_or_saves_the_previous_servers_metadata() {
+    let (core, [first, second], database) = server_pair("directed-metadata").await;
+    let a = first.local_addr().unwrap().to_string();
+    let b = second.local_addr().unwrap().to_string();
+    let a_id = saved_server_id(&core, &a).await;
+    let b_id = saved_server_id(&core, &b).await;
+    core.note_ed2k_server_status(&b, 7, 77, 80, 3, 15, 400, 600, 0, 0, 0, None, 0)
+        .await
+        .unwrap();
+    timeout(BUDGET, async {
+        core.connect_ed2k_server(&a).await.unwrap().unwrap();
+        let mut alpha = login(&first).await;
+        accept_login(&core, &mut alpha, &first).await;
+        status(&mut alpha, 11, 101).await;
+        identify(
+            &mut alpha,
+            &[(1, "Alpha"), (0x0b, "Only A")],
+            &[(0x88, 1500), (0x89, 2000)],
+        )
+        .await;
+        banner(&mut alpha, "Server Version: 17.6\r\n[emDynIP: localhost]").await;
+        wait_for_saved(&core, a_id, "Alpha", "17.6").await;
+        let live = core.server(&a).await.unwrap();
+        assert_eq!((live.users, live.files), (11, 101));
+        assert_eq!(live.dyn_ip, "localhost");
+        assert_eq!(live.description, "Only A");
+        assert_eq!((live.soft_files, live.hard_files), (1500, 2000));
+
+        core.connect_ed2k_server(&b).await.unwrap().unwrap();
+        let mut beta = login(&second).await;
+        let dialing = core.server(&b).await.unwrap();
+        assert!(dialing.connecting);
+        assert_beta(&dialing, "Saved B", "");
+        let item = core.server_resource(b_id).await.unwrap().unwrap();
+        assert_beta(&item.server, "Saved B", "");
+        drop(item);
+        let page = core.server_resource_page(Default::default()).await.unwrap();
+        let row = page
+            .servers
+            .iter()
+            .find(|r| r.server.endpoint == b)
+            .unwrap();
+        assert_beta(&row.server, "Saved B", "");
+        drop(page);
+        let summary = core.server_connection_summary().await.unwrap();
+        assert_beta(summary.current.as_ref().unwrap(), "Saved B", "");
+        drop(summary);
+        accept_login(&core, &mut beta, &second).await;
+        assert_beta(&core.server(&b).await.unwrap(), "Saved B", "");
+        // A status already validated for A can finish after B takes over.
+        core.note_ed2k_server_status(&a, 44, 404, 50, 0, 3, 800, 900, 0, 0, 0, None, 0)
+            .await
+            .unwrap();
+        assert_eq!(core.server(&a).await.unwrap().files, 404);
+        banner(&mut beta, "Server Version: 2.1").await;
+        wait_for_saved(&core, b_id, "Saved B", "2.1").await;
+        assert_beta(&core.server(&b).await.unwrap(), "Saved B", "2.1");
+        let config = core
+            .effective_ed2k_config(&Ed2kRuntimeConfig::default())
+            .await;
+        let next = config
+            .server_entries
+            .iter()
+            .find(|entry| entry.port == dialing.port)
+            .unwrap();
+        assert!(next.dynamic_host.is_none());
+        assert_eq!((next.soft_files, next.hard_files), (400, 600));
+        identify(&mut beta, &[(1, "Beta")], &[]).await;
+        wait_for_saved(&core, b_id, "Beta", "2.1").await;
+        assert_beta(&core.server(&b).await.unwrap(), "Beta", "2.1");
+        core.connect_ed2k_server(&a).await.unwrap().unwrap();
+        let mut again = login(&first).await;
+        accept_login(&core, &mut again, &first).await;
+        let selected = core.server(&a).await.unwrap();
+        assert_eq!(selected.name, "Alpha");
+        assert_eq!(selected.version, "17.6");
+        assert_eq!(selected.dyn_ip, "localhost");
+        assert_eq!((selected.users, selected.files), (44, 404));
+        assert!(!core.server(&b).await.unwrap().current);
+        core.disconnect_ed2k().await.unwrap();
+    })
+    .await
+    .expect("directed metadata switch");
+    drop(core);
+
+    let saved = FileIndex::open(&database)
+        .unwrap()
+        .metadata_store()
+        .load_servers()
+        .unwrap();
+    let b = saved.iter().find(|row| row.endpoint() == b).unwrap();
+    assert_eq!(b.name, "Beta");
+    assert_eq!(b.version, "2.1");
+    assert!(b.description.is_empty() && b.dynamic_host.is_empty());
+    assert_eq!(
+        (b.users, b.files, b.soft_files, b.hard_files),
+        (7, 77, 400, 600)
+    );
+    let a = saved.iter().find(|row| row.endpoint() == a).unwrap();
+    assert_eq!(a.dynamic_host, "localhost");
+    assert_eq!(a.files, 404);
+}
+
+#[tokio::test]
+async fn failed_login_counts_do_not_survive_a_retry_on_the_same_endpoint() {
+    let (core, [listener, _other], _) = server_pair("failed-login-metadata").await;
+    let endpoint = listener.local_addr().unwrap().to_string();
+    timeout(BUDGET, async {
+        core.connect_ed2k_server(&endpoint).await.unwrap().unwrap();
+        let mut first = login(&listener).await;
+        status(&mut first, 11, 101).await;
+        while core.server(&endpoint).await.unwrap().files != 101 {
+            sleep(POLL).await;
+        }
+        drop(first);
+        while core.server(&endpoint).await.unwrap().current {
+            sleep(POLL).await;
+        }
+        core.connect_ed2k_server(&endpoint).await.unwrap().unwrap();
+        let mut retry = login(&listener).await;
+        accept_login(&core, &mut retry, &listener).await;
+        let row = core.server(&endpoint).await.unwrap();
+        assert_eq!((row.users, row.files), (0, 0));
+        core.disconnect_ed2k().await.unwrap();
+    })
+    .await
+    .expect("failed login and fresh retry");
+}
+
+#[tokio::test]
+async fn only_the_selected_login_supplies_initial_and_later_counts() {
+    let (core, [first, second], _) = server_pair("winner-status").await;
+    let b = second.local_addr().unwrap().to_string();
+    let id = saved_server_id(&core, &b).await;
+    timeout(BUDGET, async {
+        core.connect_ed2k().await.unwrap();
+        let (mut loser, mut winner) = tokio::join!(login(&first), login(&second));
+        status(&mut loser, 11, 101).await;
+        status(&mut winner, 22, 202).await;
+        status(&mut winner, 33, 303).await;
+        send(&mut winner, 0xe3, 0x34, &[1, 2, 3]).await;
+        identify(&mut winner, &[(1, "Winning")], &[]).await;
+        accept_login(&core, &mut winner, &second).await;
+        // The version is a barrier after activation and pending metadata replay.
+        banner(&mut winner, "Server Version: 2.2").await;
+        loop {
+            let row = core.server(&b).await.unwrap();
+            if row.version == "2.2" && row.name == "Winning" {
+                break;
+            }
+            sleep(POLL).await;
+        }
+        let initial = core.server_resource(id).await.unwrap().unwrap();
+        assert_eq!((initial.server.users, initial.server.files), (33, 303));
+        drop(initial);
+        status(&mut winner, 44, 404).await;
+        while core.server(&b).await.unwrap().files != 404 {
+            sleep(POLL).await;
+        }
+        let updated = core.server_resource(id).await.unwrap().unwrap();
+        assert_eq!((updated.server.users, updated.server.files), (44, 404));
+        drop(updated);
+        core.disconnect_ed2k().await.unwrap();
+    })
+    .await
+    .expect("two pending logins and one selected server");
+}
+
+#[tokio::test]
+async fn resolved_socket_cannot_select_a_different_directory_row_or_persist_live_details() {
+    let root = unique_runtime_dir("server-alias-feedback");
+    let mut network = test_network_config_with_store(
+        &root,
+        KadLocalStoreConfig::default(),
+        SnoopQueueConfig::default(),
+    );
+    let alias = "Pool.Example:4661";
+    let numeric = "192.0.2.47:4661";
+    network.ed2k.server_entries = vec![emulebb_ed2k::config::Ed2kServerEntry {
+        host: "Pool.Example".into(),
+        port: 4661,
+        soft_files: 120,
+        hard_files: 500,
+        dynamic_host: Some("saved.example".into()),
+        obfuscation_port_tcp: 4665,
+        ..Default::default()
+    }];
+    let core = EmulebbCore::new_with_network(
+        "test",
+        FileIndex::in_memory().unwrap(),
+        &root,
+        Some(network),
+    )
+    .unwrap();
+    core.note_ed2k_server_metadata(alias, Some("Saved".into()), None, None, None, Vec::new())
+        .await
+        .unwrap();
+    core.import_server_resource(&emulebb_metadata::MetadataServerImport {
+        address: "192.0.2.47".into(),
+        port: 4661,
+        name: Some("Numeric".into()),
+    })
+    .await
+    .unwrap();
+    let _runtime = install_test_server_plan_runtime(
+        &core,
+        Ed2kServerConnectMode::Directed(alias.into()),
+        Ed2kServerState {
+            endpoint: Some(numeric.parse().unwrap()),
+            directory_key: Some("pool.example:4661".into()),
+            connected: true,
+            session_generation: 1,
+            server_name: Some("Live only".into()),
+            server_users: Some(11),
+            server_dynamic_host: Some("live.example".into()),
+            server_soft_files: Some(999),
+            ..Default::default()
+        },
+    )
+    .await;
+    assert!(!core.server(numeric).await.unwrap().current);
+    let live = core.server(alias).await.unwrap();
+    assert!(live.current);
+    assert_eq!(live.name, "Live only");
+    let current = core
+        .servers()
+        .await
+        .into_iter()
+        .filter(|s| s.current)
+        .collect::<Vec<_>>();
+    assert_eq!(current.len(), 1);
+    assert_eq!(current[0].endpoint, alias);
+    let summary = core.server_connection_summary().await.unwrap();
+    assert_eq!(summary.current.as_ref().unwrap().name, "Live only");
+    drop(summary);
+    core.note_ed2k_server_metadata(alias, None, None, None, Some("2.1".into()), Vec::new())
+        .await
+        .unwrap();
+    core.note_ed2k_server_connect_succeeded(alias, Some(4711))
+        .await;
+    let rows = core.metadata_store.load_servers().unwrap();
+    let saved = rows.iter().find(|s| s.endpoint() == alias).unwrap();
+    assert_eq!(saved.name, "Saved");
+    assert_eq!(saved.version, "2.1");
+    assert_eq!(saved.dynamic_host, "saved.example");
+    assert_eq!(saved.obfuscation_tcp_port, Some(4711));
+    assert_eq!(
+        (saved.users, saved.soft_files, saved.hard_files),
+        (0, 120, 500)
+    );
+    assert_eq!(
+        rows.iter().find(|s| s.endpoint() == numeric).unwrap().name,
+        "Numeric"
+    );
+    core.disconnect_ed2k().await.unwrap();
+}

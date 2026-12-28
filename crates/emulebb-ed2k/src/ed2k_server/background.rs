@@ -965,7 +965,7 @@ pub(super) fn handle_background_udp_packet(
     state.server_udp_key_ip = (udp_key_ip != 0).then_some(udp_key_ip);
     if let Some(sender) = server_list_events {
         let _ = sender.send(super::Ed2kServerListEvent::StatusUpdated {
-            endpoint: server.base_endpoint().to_string(),
+            endpoint: server.entry.base_endpoint_text(),
             udp_evidence: Some(Ed2kServerUdpStatusEvidence::new(
                 packet.evidence,
                 status.challenge,

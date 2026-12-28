@@ -1161,6 +1161,9 @@ pub(super) async fn run_one_server_session(
                             guard = context.state.write() => guard,
                         };
                         if superseded(false)
+                            || !state.connected
+                            || state.session_generation != session.trace_id
+                            || state.endpoint != Some(live_server.base_endpoint())
                             || context.shutdown.load(std::sync::atomic::Ordering::Acquire)
                             || context.public_ip.public_ip_cursor() != probe.cursor
                             || probe.sent_at.elapsed() >= SERVER_UDP_STATUS_TICK
@@ -1294,18 +1297,5 @@ pub(super) async fn run_one_server_session(
 }
 
 pub(super) async fn clear_server_connection_state(state: &Arc<RwLock<Ed2kServerState>>) {
-    let mut guard = state.write().await;
-    guard.connecting = false;
-    guard.connected = false;
-    guard.endpoint = None;
-    guard.login_callback = None;
-    guard.client_id = None;
-    guard.server_flags = None;
-    guard.server_obfuscation_port_tcp = None;
-    guard.offer_files_mode = None;
-    guard.offer_files_batch_max = None;
-    guard.offer_files_min_interval_ms = None;
-    guard.offer_files_fallback_reason = None;
-    guard.offer_files_progress = Default::default();
-    guard.offer_files_publication.reset();
+    state.write().await.retire_session();
 }

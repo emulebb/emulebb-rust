@@ -1,6 +1,8 @@
 use super::*;
 use emulebb_metadata::MetadataServerUpdate;
 
+mod session_metadata;
+
 async fn saved_server_id(core: &EmulebbCore, endpoint: &str) -> i64 {
     core.server_page(Default::default())
         .await

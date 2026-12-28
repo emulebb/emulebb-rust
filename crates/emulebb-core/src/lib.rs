@@ -3485,7 +3485,14 @@ impl EmulebbCore {
             Arc::clone(&runtime.server_state)
         };
         let state = server_state.read().await;
-        let endpoint = state.endpoint.map(|endpoint| endpoint.to_string());
+        // A hostname and a separate numeric row can resolve to the same socket.
+        // Only the configured row owns the live presentation.
+        let endpoint = state.endpoint.map(|socket| {
+            state
+                .directory_key
+                .as_deref()
+                .map_or_else(|| socket.to_string(), str::to_owned)
+        });
         let connected = state.connected.then(|| endpoint.clone()).flatten();
         let connecting = state.connecting.then_some(endpoint).flatten();
         let live = ServerLiveDetails {

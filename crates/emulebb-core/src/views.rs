@@ -338,6 +338,30 @@ pub(crate) fn validate_shared_file_comment_rating(
     }
 }
 
+pub(crate) fn configured_server_info(entry: &emulebb_ed2k::config::Ed2kServerEntry) -> ServerInfo {
+    let mut server = server_info_from_parts(
+        &entry.host,
+        entry.port,
+        entry.name.as_deref(),
+        entry.description.as_deref(),
+        entry.static_server,
+        None,
+        None,
+    );
+    server.priority = entry.normalized_priority().to_string();
+    server.dyn_ip = entry.dynamic_host.clone().unwrap_or_default();
+    server.soft_files = u64::from(entry.soft_files);
+    server.hard_files = u64::from(entry.hard_files);
+    server.udp_flags = (entry.udp_flags != 0).then_some(entry.udp_flags);
+    server.udp_key = (entry.udp_key != 0).then_some(entry.udp_key);
+    server.udp_key_ip = (entry.udp_key_ip != 0).then_some(entry.udp_key_ip);
+    server.obfuscation_tcp_port =
+        (entry.obfuscation_port_tcp != 0).then_some(entry.obfuscation_port_tcp);
+    server.obfuscation_udp_port =
+        (entry.obfuscation_port_udp != 0).then_some(entry.obfuscation_port_udp);
+    server
+}
+
 pub(crate) fn server_info_from_parts(
     address: &str,
     port: u16,
@@ -348,8 +372,8 @@ pub(crate) fn server_info_from_parts(
     connecting_endpoint: Option<&str>,
 ) -> ServerInfo {
     let endpoint = format!("{address}:{port}");
-    let connected = connected_endpoint.is_some_and(|connected| connected == endpoint);
-    let connecting = connecting_endpoint.is_some_and(|connecting| connecting == endpoint);
+    let connected = connected_endpoint.is_some_and(|other| other.eq_ignore_ascii_case(&endpoint));
+    let connecting = connecting_endpoint.is_some_and(|other| other.eq_ignore_ascii_case(&endpoint));
     let current = connected || connecting;
     ServerInfo {
         address: address.to_string(),
@@ -413,8 +437,10 @@ pub(crate) fn apply_server_connection_flags(
     connected_endpoint: Option<&str>,
     connecting_endpoint: Option<&str>,
 ) {
-    server.connected = connected_endpoint.is_some_and(|connected| connected == server.endpoint);
-    server.connecting = connecting_endpoint.is_some_and(|connecting| connecting == server.endpoint);
+    server.connected =
+        connected_endpoint.is_some_and(|other| other.eq_ignore_ascii_case(&server.endpoint));
+    server.connecting =
+        connecting_endpoint.is_some_and(|other| other.eq_ignore_ascii_case(&server.endpoint));
     server.current = server.connected || server.connecting;
 }
 
