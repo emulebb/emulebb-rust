@@ -1,6 +1,6 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "preact/hooks";
 import { RefreshCw, Save } from "lucide-preact";
-import { RestClient, RestError, type ForwardedPortDiagnostics, type IpFilterStatus, type NatStatus, type NetworkReadiness, type NetworkStatus, type VpnGuardStatus } from "./api";
+import { RestClient, RestError, type ForwardedPortDiagnostics, type IpFilterStatus, type KadFirewallVerdict, type NatStatus, type NetworkReadiness, type NetworkStatus, type VpnGuardStatus } from "./api";
 import { OperationCancelledError, type RunFunction } from "./views";
 import { errorMessage } from "./format";
 import { Metric } from "./components";
@@ -149,9 +149,12 @@ export function SettingsView(props: {
           ? "Waiting for " + (binding.configuredInterfaceName || binding.configuredInterfaceId || "selected interface")
           : binding?.activeInterfaceName || binding?.activeInterfaceId || (props.networkStatus ? "Default" : "Unknown")} />
         <Metric label="eD2K server ID" value={diagnostics?.ed2kServerVerdict === "high_id" ? "High ID" : diagnostics?.ed2kServerVerdict === "low_id" ? "Low ID" : "Unknown"} />
+        <Metric label="Kad TCP" value={kadVerdictLabel[diagnostics?.kadTcpVerdict ?? "unknown"]} />
+        <Metric label="Kad UDP" value={kadVerdictLabel[diagnostics?.kadUdpVerdict ?? "unknown"]} />
         {diagnostics?.egress.ed2kServer && <Metric label="eD2K server-observed IPv4" value={diagnostics.egress.ed2kServer.publicIp} />}
         {diagnostics?.egress.stun && <Metric label="STUN outbound IPv4" value={diagnostics.egress.stun.publicIp} />}
       </div>
+      {diagnostics?.ed2kCallbackRefreshPending && <p role="status">The TCP port assignment changed. The server ID applies to the previous assignment until the next login.</p>}
       {assignment && <div class="view-grid compact-grid">
         <Metric label="Port source" value={assignmentSource[assignment.source]} />
         {assignment.source !== "configured" && <>
@@ -180,7 +183,7 @@ export function SettingsView(props: {
       {diagnostics?.endpoints.map((endpoint) => <div class="view-grid compact-grid" key={endpoint.role + ':' + endpoint.localAddress}>
         <Metric label={endpoint.role === "ed2k_peer_tcp" ? "eD2K peer TCP listener" : "Kad UDP listener"} value={endpoint.localAddress} />
         <Metric label="Advertised port" value={String(endpoint.advertisedPort)} />
-        <Metric label="Inbound reachability" value={endpoint.inbound.status === "peer_verified"
+        <Metric label="Peer-reported endpoint" value={endpoint.inbound.status === "peer_verified"
           ? `Peer verified ${endpoint.inbound.externalAddress}`
           : "Unknown"} />
         {endpoint.inbound.status === "peer_verified" && <Metric label="Last inbound verification" value={localTime(endpoint.inbound.observedAtUnixSecs)} />}
@@ -246,6 +249,10 @@ const assignmentReason: Record<ForwardedPortDiagnostics["status"], string> = {
 function localTime(seconds: number) {
   return new Date(seconds * 1000).toLocaleString();
 }
+
+const kadVerdictLabel: Record<KadFirewallVerdict, string> = {
+  unknown: "Unknown", open: "Open", firewalled: "Firewalled"
+};
 
 const networkReadinessLabel: Record<NetworkReadiness, string> = {
   disabled: "Disabled",

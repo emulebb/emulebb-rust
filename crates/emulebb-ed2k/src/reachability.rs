@@ -22,7 +22,7 @@
 //!   by `(ip, udp_port)` (UDP). [`advertised_tcp_port`]/[`advertised_udp_port`]
 //!   return the learned external port when known, else the given internal port.
 
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, SocketAddrV4};
 use std::num::NonZeroU16;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -185,6 +185,16 @@ impl ReachabilitySnapshot {
         self.peer_confirmed_udp_port.is_some()
     }
 
+    /// A still-current peer observation must identify this exact UDP
+    /// endpoint. A matching local port or gateway grant alone is insufficient.
+    #[must_use]
+    pub fn peer_confirms_udp_endpoint(self, endpoint: SocketAddrV4) -> bool {
+        self.public_ip() == Some(*endpoint.ip())
+            && self
+                .peer_confirmed_udp_port
+                .is_some_and(|proof| proof.port == endpoint.port())
+    }
+
     /// The eD2k TCP port to advertise: the learned external port when known, else
     /// the given internal socket port (hello `tcp_port` / server login port).
     pub fn advertised_tcp_port(self, internal_port: u16) -> u16 {
@@ -269,7 +279,7 @@ impl CallbackEndpoint {
     /// The server supplies its own public IP during login. Only a change
     /// in the TCP assignment can invalidate the callback port it tested.
     pub(crate) fn tcp_assignment_current(&self) -> bool {
-        self.reader.callback_binding().1 == self.grant
+        self.reader.snapshot_for_server_login(Some(self)).1
     }
 
     /// Wake on address or runtime replacement, TCP translation or quiet
@@ -436,6 +446,22 @@ impl ExternalReachability {
     /// Copy one coherent point-in-time view of every reachability fact.
     pub fn snapshot(&self) -> ReachabilitySnapshot {
         self.snapshot_with_revisions().0
+    }
+
+    /// Sample advertised ports and the validity of a retained TCP login
+    /// under one read. The server supplies its own address during login, so
+    /// only the TCP assignment can invalidate the port it checked. Without
+    /// a retained login there is no obsolete callback port to refresh.
+    #[must_use]
+    pub fn snapshot_for_server_login(
+        &self,
+        login: Option<&CallbackEndpoint>,
+    ) -> (ReachabilitySnapshot, bool) {
+        let (_, grant, snapshot) = self.callback_binding();
+        let current = login.is_none_or(|login| {
+            Arc::ptr_eq(&self.inner, &login.reader.inner) && grant == login.grant
+        });
+        (snapshot, current)
     }
 
     fn snapshot_with_revisions(&self) -> (ReachabilitySnapshot, u64, u64) {
@@ -1362,6 +1388,10 @@ mod tests {
         writer.set_fallback_public_ip(address);
         assert!(!restored.is_current());
         assert!(restored.tcp_assignment_current());
+        assert!(reader.snapshot_for_server_login(Some(&restored)).1);
+        let other = ReachabilityRuntimeAuthority::new();
+        assert!(!other.reader().snapshot_for_server_login(Some(&restored)).1);
+        assert!(other.reader().snapshot_for_server_login(None).1);
         tokio::time::timeout(second, restored.changed())
             .await
             .unwrap();
@@ -1370,6 +1400,7 @@ mod tests {
         replacement.writer().set_fallback_public_ip(address);
         assert!(!restored.is_current());
         assert!(!restored.tcp_assignment_current());
+        assert!(!reader.snapshot_for_server_login(Some(&restored)).1);
         tokio::time::timeout(second, restored.changed())
             .await
             .unwrap();

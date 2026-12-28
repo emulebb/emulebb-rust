@@ -35,6 +35,28 @@ pub enum Ed2kServerVerdict {
     LowId,
 }
 
+/// One Kad transport's own evidence. A listener, lease or server ID
+/// cannot supply an independent Kad verdict.
+#[derive(Debug, Clone, Copy, Default, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum KadFirewallVerdict {
+    #[default]
+    Unknown,
+    Open,
+    Firewalled,
+}
+
+impl KadFirewallVerdict {
+    #[must_use]
+    pub fn from_firewalled(firewalled: Option<bool>) -> Self {
+        match firewalled {
+            Some(true) => Self::Firewalled,
+            Some(false) => Self::Open,
+            None => Self::Unknown,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PublicIpObservationSource {
@@ -155,6 +177,9 @@ pub struct NetworkDiagnostics {
     pub buddy_serving: emulebb_ed2k::buddy_socket::BuddyServingStatus,
     pub egress: NetworkEgressDiagnostics,
     pub ed2k_server_verdict: Ed2kServerVerdict,
+    pub ed2k_callback_refresh_pending: bool,
+    pub kad_tcp_verdict: KadFirewallVerdict,
+    pub kad_udp_verdict: KadFirewallVerdict,
     pub endpoints: Vec<EndpointDiagnostics>,
 }
 
@@ -210,18 +235,7 @@ impl EmulebbCore {
         };
 
         let nat = nat.status().await.snapshot();
-        let peer_verification = {
-            let firewall = firewall.lock().await;
-            if dht.is_running() {
-                firewall.current_udp_peer_verification(
-                    dht.udp_probe_binding(),
-                    OffsetDateTime::now_utc(),
-                )
-            } else {
-                None
-            }
-        };
-        let (server_connected, server_verdict, reachability) = {
+        let (server_connected, server_verdict, login) = {
             let state = server.read().await;
             let connected = server_control.is_enabled() && state.connected;
             let verdict = match connected.then(|| state.assigned_low_id()).flatten() {
@@ -229,8 +243,38 @@ impl EmulebbCore {
                 Some(true) => Ed2kServerVerdict::LowId,
                 None => Ed2kServerVerdict::Unknown,
             };
-            (connected, verdict, self.ed2k_reachability.snapshot())
+            (connected, verdict, state.login_callback.clone())
         };
+        let state = firewall.lock().await;
+        // Resolve a port change after the last await without nesting the
+        // server and Kad locks or treating the server's IP as a new port.
+        let (reachability, current_login) = self
+            .ed2k_reachability
+            .snapshot_for_server_login(login.as_ref());
+        let ed2k_callback_refresh_pending =
+            server_verdict != Ed2kServerVerdict::Unknown && !current_login;
+        let binding = dht.udp_probe_binding();
+        let (kad_tcp_verdict, kad_udp_verdict, peer_verification) =
+            if dht.is_running() && binding.0 == reachability.public_ip() {
+                let now = OffsetDateTime::now_utc();
+                let (udp, proof) = kad_udp_evidence(
+                    reachability,
+                    state.current_udp_verdict(binding, now),
+                    state.current_udp_peer_verification(binding, now),
+                );
+                (
+                    KadFirewallVerdict::from_firewalled(state.tcp_firewalled()),
+                    udp,
+                    proof,
+                )
+            } else {
+                (
+                    KadFirewallVerdict::Unknown,
+                    KadFirewallVerdict::Unknown,
+                    None,
+                )
+            };
+        drop(state);
         // Use the same current, independent reachability gates as admission.
         // Snapshot only the serving role, never our own acquired Buddy.
         let eligible =
@@ -294,6 +338,9 @@ impl EmulebbCore {
             readiness: NetworkReadiness::Ready,
             egress,
             ed2k_server_verdict: server_verdict,
+            ed2k_callback_refresh_pending,
+            kad_tcp_verdict,
+            kad_udp_verdict,
             endpoints,
         }
     }
@@ -310,6 +357,22 @@ impl EmulebbCore {
             NetworkReadiness::Stopped
         }
     }
+}
+
+fn kad_udp_evidence(
+    reachability: ReachabilitySnapshot,
+    open: Option<bool>,
+    proof: Option<UdpPeerVerification>,
+) -> (KadFirewallVerdict, Option<UdpPeerVerification>) {
+    // A rapid address round trip can leave the old Kad epoch visible
+    // briefly while the address watcher waits for the firewall lock.
+    if proof.is_some_and(|proof| !reachability.peer_confirms_udp_endpoint(proof.external_address)) {
+        return (KadFirewallVerdict::Unknown, None);
+    }
+    (
+        KadFirewallVerdict::from_firewalled(open.map(|open| !open)),
+        proof,
+    )
 }
 
 fn endpoint_diagnostics(
@@ -347,8 +410,7 @@ fn endpoint_diagnostics(
     let mut inbound = InboundDiagnostics::Unknown;
     if role == EndpointRole::KadUdp
         && let Some(proof) = peer_verification
-        && reachability.public_ip() == Some(*proof.external_address.ip())
-        && advertised_port == proof.external_address.port()
+        && reachability.peer_confirms_udp_endpoint(proof.external_address)
         && let Ok(observed_at_unix_secs) = u64::try_from(proof.observed_at.unix_timestamp())
     {
         inbound = InboundDiagnostics::PeerVerified {
@@ -421,6 +483,9 @@ mod tests {
                 },
                 "egress": {"ed2kServer": null, "stun": null},
                 "ed2kServerVerdict": "unknown",
+                "ed2kCallbackRefreshPending": false,
+                "kadTcpVerdict": "unknown",
+                "kadUdpVerdict": "unknown",
                 "endpoints": [],
             })
         );
@@ -453,6 +518,10 @@ mod tests {
         ));
         let proof = firewall.current_udp_peer_verification((Some(public_ip), 3), now);
         assert!(proof.is_some());
+        let open = firewall.current_udp_verdict((Some(public_ip), 3), now);
+        let (verdict, observed) = kad_udp_evidence(reachability.snapshot(), open, proof);
+        assert_eq!(verdict, KadFirewallVerdict::Open);
+        assert!(observed.is_some());
         assert!(
             firewall
                 .current_udp_peer_verification((Some(public_ip), 4), now)
@@ -490,7 +559,19 @@ mod tests {
         assert_eq!(inbound["observedAtUnixSecs"], now.unix_timestamp());
 
         nat.mappings[0].local_addr = local_address;
-        writer.clear_peer_confirmed_udp_port();
+        // A fallback round trip invalidates peer proof synchronously. Even a
+        // live gateway mapping of the very same port cannot revive that proof.
+        writer.set_nat_mapped_ports(
+            None,
+            emulebb_ed2k::reachability::NatPortGrant::new(4987, None),
+        );
+        assert!(reachability.udp_port_is_peer_confirmed());
+        writer.set_fallback_public_ip(Ipv4Addr::new(198, 51, 100, 11));
+        writer.set_fallback_public_ip(public_ip);
+        assert!(!reachability.udp_port_is_peer_confirmed());
+        let (verdict, observed) = kad_udp_evidence(reachability.snapshot(), open, proof);
+        assert_eq!(verdict, KadFirewallVerdict::Unknown);
+        assert!(observed.is_none());
         let endpoint = endpoint_diagnostics(
             EndpointRole::KadUdp,
             local_address,
@@ -499,6 +580,7 @@ mod tests {
             proof,
         );
         assert!(endpoint.gateway_grant.is_some());
+        assert_eq!(endpoint.advertised_port, 4987);
         assert_eq!(endpoint.inbound, InboundDiagnostics::Unknown);
     }
 }

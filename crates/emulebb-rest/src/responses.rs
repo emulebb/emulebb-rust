@@ -8,8 +8,8 @@ use anyhow::Result;
 use emulebb_core::ed2k_file_extension;
 use emulebb_core::{
     AppInfo, AppLifecycle, BUILD_ARCHITECTURE, BUILD_CHANNEL, BUILD_FLAVOR, BUILD_SOURCE_REVISION,
-    EmulebbCore, NatStatusSnapshot, NetworkBindingStatus, NetworkDiagnostics, NetworkStatus,
-    Search, SearchSpec, ServerInfo, Status, TransferStats, TransferThroughputStats,
+    EmulebbCore, KadFirewallVerdict, NatStatusSnapshot, NetworkBindingStatus, NetworkDiagnostics,
+    NetworkStatus, Search, SearchSpec, ServerInfo, Status, TransferStats, TransferThroughputStats,
     UploadPolicyMetrics, VpnGuardProbeStatus, VpnGuardStatus,
 };
 use serde_json::{Value, json};
@@ -98,7 +98,7 @@ pub(crate) fn stats_response(
         "ed2kHighId": ed2k_high_id,
         "kadRunning": status.kad.running,
         "kadConnected": kad_connected,
-        "kadFirewallState": firewall_state(status.kad.firewalled)
+        "kadFirewallState": KadFirewallVerdict::from_firewalled(status.kad.firewalled)
     })
 }
 
@@ -290,7 +290,7 @@ fn kad_response(kad: &NetworkStatus, network: &Value, blocked: bool) -> Value {
     json!({
         "running": kad.running,
         "connected": kad.connected,
-        "firewallState": firewall_state(kad.firewalled),
+        "firewallState": KadFirewallVerdict::from_firewalled(kad.firewalled),
         "bootstrapping": kad.bootstrapping.unwrap_or(false),
         "bootstrapProgress": kad.bootstrap_progress,
         "contactCount": contact_count,
@@ -403,14 +403,6 @@ pub(crate) fn server_status_value(
         "ed2kIdState": ed2k_id_state(status.ed2k.connected, status.ed2k.firewalled),
         "serverCount": summary.total
     })
-}
-
-fn firewall_state(firewalled: Option<bool>) -> &'static str {
-    match firewalled {
-        Some(true) => "firewalled",
-        Some(false) => "open",
-        None => "unknown",
-    }
 }
 
 fn ed2k_id_state(connected: bool, firewalled: Option<bool>) -> &'static str {
@@ -619,7 +611,28 @@ mod tests {
         assert_eq!(value["ports"]["udp"], 0);
         assert_eq!(value["binding"]["resolveResult"], "default");
         assert_eq!(value["diagnostics"]["readiness"], "disabled");
+        assert_eq!(value["diagnostics"]["ed2kCallbackRefreshPending"], false);
+        assert_eq!(value["diagnostics"]["kadTcpVerdict"], "unknown");
+        assert_eq!(value["diagnostics"]["kadUdpVerdict"], "unknown");
         assert_eq!(value["diagnostics"]["endpoints"], json!([]));
+    }
+
+    #[test]
+    fn server_id_and_two_kad_verdicts_are_independent() {
+        use emulebb_core::{Ed2kServerVerdict, KadFirewallVerdict};
+        let diagnostics = NetworkDiagnostics {
+            ed2k_server_verdict: Ed2kServerVerdict::HighId,
+            ed2k_callback_refresh_pending: true,
+            kad_tcp_verdict: KadFirewallVerdict::Firewalled,
+            kad_udp_verdict: KadFirewallVerdict::Open,
+            ..NetworkDiagnostics::default()
+        };
+        let value = network_response(None, &VpnGuardStatus::off(), &diagnostics);
+        let fields = &value["diagnostics"];
+        assert_eq!(fields["ed2kServerVerdict"], "high_id");
+        assert_eq!(fields["ed2kCallbackRefreshPending"], true);
+        assert_eq!(fields["kadTcpVerdict"], "firewalled");
+        assert_eq!(fields["kadUdpVerdict"], "open");
     }
 
     #[test]

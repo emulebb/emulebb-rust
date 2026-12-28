@@ -335,8 +335,9 @@ use local_search_response::split_stock_search_responses;
 pub use network_binding::NetworkBindingStatus;
 pub use network_diagnostics::{
     AssignmentStatus, Ed2kServerVerdict, EndpointDiagnostics, EndpointRole,
-    ForwardedPortDiagnostics, GatewayGrantDiagnostics, InboundDiagnostics, NetworkDiagnostics,
-    NetworkEgressDiagnostics, NetworkReadiness, PublicIpObservation, PublicIpObservationSource,
+    ForwardedPortDiagnostics, GatewayGrantDiagnostics, InboundDiagnostics, KadFirewallVerdict,
+    NetworkDiagnostics, NetworkEgressDiagnostics, NetworkReadiness, PublicIpObservation,
+    PublicIpObservationSource,
 };
 use network_status_defaults::{ed2k_starting_status, ed2k_stopped_status, kad_starting_status};
 use search_query::{SearchNetworkMethod, search_criteria_from_request};

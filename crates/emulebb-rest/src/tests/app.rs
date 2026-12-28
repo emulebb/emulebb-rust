@@ -886,6 +886,12 @@ async fn network_returns_runtime_binding_status_directly() {
     assert!(value["data"]["ports"]["serverUdp"].is_null());
     assert_eq!(value["data"]["binding"]["resolveResult"], "default");
     assert_eq!(value["data"]["vpnGuard"]["enabled"], false);
+    assert_eq!(
+        value["data"]["diagnostics"]["ed2kCallbackRefreshPending"],
+        false
+    );
+    assert_eq!(value["data"]["diagnostics"]["kadTcpVerdict"], "unknown");
+    assert_eq!(value["data"]["diagnostics"]["kadUdpVerdict"], "unknown");
     let assignment = &value["data"]["diagnostics"]["forwardedPort"];
     assert_eq!(assignment["source"], "configured");
     assert_eq!(assignment["status"], "configured");

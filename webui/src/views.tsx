@@ -250,7 +250,7 @@ export function Overview(props: {
           <strong>{lifecycleLabel(props.snapshot?.status?.lifecycle)}</strong>
           <span>Server</span>
           <strong>{connectedServers > 0 ? "connected" : "disconnected"}</strong>
-          <span>Kad firewall</span>
+          <span>Kad UDP firewall</span>
           <strong>{firewallLabel(props.kad.firewalled)}</strong>
           <span>Shared bytes</span>
           <strong>n/a</strong>
@@ -2725,8 +2725,8 @@ export function ServersView(props: { status: Status; client: RestClient; run: Ru
       </div>
       <div class="notice alert alert-info" role="status">
         Server network: {connectionLabel}.
-        {connected && ed2kIdState === "low" && " Connected, but inbound TCP is not reachable; downloads and searches still work, while callbacks may be slower. Enable UPnP in Settings or forward the shown TCP/UDP ports to try for HighID."}
-        {connected && ed2kIdState === "high" && " Inbound TCP reachability is confirmed."}
+        {connected && ed2kIdState === "low" && " Downloads and searches can continue. Check the advertised TCP port in Settings → Network status and allow inbound TCP on that port through your router or VPN."}
+        {connected && ed2kIdState === "high" && " The server assigned HighID at login. Check Kad TCP and UDP separately in Settings → Network status."}
         {connected && ed2kIdState === "unknown" && " The server has not supplied a usable eD2K ID state."}
         {!connected && servers.length === 0 && " Import server.met or add a server before connecting."}
       </div>
@@ -2896,7 +2896,7 @@ export function KadView(props: { kad: KadStatus; client: RestClient; run: RunFun
         <strong>{props.kad.running ? "yes" : "no"}</strong>
         <span>Connected</span>
         <strong>{props.kad.connected ? "yes" : "no"}</strong>
-        <span>Firewall</span>
+        <span>UDP firewall</span>
         <strong>{firewallLabel(props.kad.firewalled)}</strong>
         <span>Bootstrapping</span>
         <strong>{yesNo(props.kad.bootstrapping)}</strong>

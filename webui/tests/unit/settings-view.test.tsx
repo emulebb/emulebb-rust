@@ -55,6 +55,7 @@ describe("NAT status", () => {
         backend: "upnp", leaseKind: "finite", leaseExpiresInSecs: 60
       }] }, null, { diagnostics: {
         readiness: "ready", egress: { ed2kServer: null, stun: null }, ed2kServerVerdict: "high_id",
+        ed2kCallbackRefreshPending: true, kadTcpVerdict: "firewalled", kadUdpVerdict: "open",
         buddyServing: { eligible: true, capacity: 8, active: 2, pending: 1, available: 5, oldestSecs: 70,
           admitted: 3, refused: 1, expired: 0, callbacks: 3, reasks: 1, dropped: 2, limited: 1, written: 3, forwardedBytes: 120,
           rendezvous: { received: 12, queued: 5, written: 4, hints: 2, punches: 2, failures: 2,
@@ -75,7 +76,10 @@ describe("NAT status", () => {
     expect(screen.getByText("Malformed or expired").parentElement).toHaveTextContent("2");
     expect(screen.getByText("TCP mapping").parentElement).toHaveTextContent("192.168.0.8:4662 → 203.0.113.8:14662");
     expect(screen.getByText("Lease at last check").parentElement).toHaveTextContent("60 s remaining");
-    expect(screen.getByText("Inbound reachability").parentElement).toHaveTextContent("Unknown");
+    expect(screen.getByText("Peer-reported endpoint").parentElement).toHaveTextContent("Unknown");
+    expect(screen.getByText("Kad TCP").parentElement).toHaveTextContent("Firewalled");
+    expect(screen.getByText("Kad UDP").parentElement).toHaveTextContent("Open");
+    expect(screen.getByText(/server ID applies to the previous assignment/)).toBeInTheDocument();
     expect(screen.getByText("eD2K server ID").parentElement).toHaveTextContent("High ID");
     expect(screen.getByText("Upstream NAT").parentElement).toHaveTextContent("Unknown");
   });
@@ -83,6 +87,7 @@ describe("NAT status", () => {
   it("distinguishes a blocked external assignment from a bound or verified endpoint", () => {
     mount(settingsFixture(), { enabled: false }, null, { diagnostics: {
       readiness: "starting", egress: { ed2kServer: null, stun: null }, ed2kServerVerdict: "unknown",
+      ed2kCallbackRefreshPending: false, kadTcpVerdict: "unknown", kadUdpVerdict: "unknown",
       buddyServing: { eligible: false, capacity: 0, active: 0, pending: 0, available: 0, oldestSecs: 0,
         admitted: 0, refused: 0, expired: 0, callbacks: 0, reasks: 0, dropped: 0, limited: 0, written: 0, forwardedBytes: 0,
           rendezvous: { received: 0, queued: 0, written: 0, hints: 0, punches: 0, failures: 0,
@@ -94,7 +99,10 @@ describe("NAT status", () => {
     expect(screen.getByText("Port source").parentElement).toHaveTextContent("Gluetun");
     expect(screen.getByText("Assigned peer port").parentElement).toHaveTextContent("45678");
     expect(screen.getByText(/Port in use or restricted/)).toBeInTheDocument();
-    expect(screen.queryByText("Inbound reachability")).toBeNull();
+    expect(screen.queryByText("Peer-reported endpoint")).toBeNull();
+    expect(screen.getByText("Kad TCP").parentElement).toHaveTextContent("Unknown");
+    expect(screen.getByText("Kad UDP").parentElement).toHaveTextContent("Unknown");
+    expect(screen.queryByText(/server ID applies to the previous assignment/)).toBeNull();
     expect(screen.queryByText("Rendezvous forwarded")).toBeNull();
     expect(screen.queryByText("eD2K peer TCP listener")).toBeNull();
   });

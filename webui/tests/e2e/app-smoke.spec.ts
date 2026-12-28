@@ -1070,6 +1070,8 @@ test("runs the complete server, Kad, search, download, and reconnect workflow", 
   await expect(page.getByText("server.met imported; the server list is ready")).toBeVisible();
   await serversPanel.locator("tbody tr", { hasText: "192.0.2.10:4661" }).getByTitle("Connect").click();
   await expect(serversPanel.getByText(/Server network: LowID/)).toBeVisible();
+  await expect(serversPanel.getByText(/advertised TCP port in Settings/)).toBeVisible();
+  await expect(serversPanel.getByText(/Enable UPnP/)).toHaveCount(0);
   await expect(page.getByRole("navigation", { name: "Primary views" }).getByRole("link", { name: "Servers" })).toHaveAccessibleDescription("LowID");
 
   await page.getByRole("link", { name: "Kad", exact: true }).click();

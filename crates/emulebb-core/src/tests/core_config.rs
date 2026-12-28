@@ -1327,7 +1327,9 @@ async fn conflicting_peer_socket_is_detected_before_nat_start() {
 
 #[tokio::test]
 async fn shared_peer_port_requires_both_sockets_and_loses_proof_when_guard_closes() {
-    use crate::{EndpointRole, InboundDiagnostics, NetworkReadiness};
+    use crate::{
+        Ed2kServerVerdict, EndpointRole, InboundDiagnostics, KadFirewallVerdict, NetworkReadiness,
+    };
     let root = unique_runtime_dir("one-peer-port");
     // TCP ephemeral allocation may repeatedly choose UDP-excluded port
     // ranges on Windows. Sample across the range and hold both sockets.
@@ -1383,6 +1385,8 @@ async fn shared_peer_port_requires_both_sockets_and_loses_proof_when_guard_close
     let state = core.network_diagnostics().await;
     assert_eq!(state.readiness, NetworkReadiness::Ready);
     assert_eq!(state.endpoints.len(), 2);
+    assert_eq!(state.kad_tcp_verdict, KadFirewallVerdict::Unknown);
+    assert_eq!(state.kad_udp_verdict, KadFirewallVerdict::Unknown);
     for role in [EndpointRole::Ed2kPeerTcp, EndpointRole::KadUdp] {
         let socket = state
             .endpoints
@@ -1395,11 +1399,84 @@ async fn shared_peer_port_requires_both_sockets_and_loses_proof_when_guard_close
         assert_eq!(socket.inbound, InboundDiagnostics::Unknown);
     }
     let peer = tokio::net::TcpStream::connect(endpoint).await.unwrap();
-    let dht = core.ed2k_runtime.lock().await.as_ref().unwrap().dht.clone();
+    core.set_kad_running(true).await;
+    let (dht, firewall, writer, server, control) = {
+        let owner = core.ed2k_runtime.lock().await;
+        let runtime = owner.as_ref().unwrap();
+        (
+            runtime.dht.clone(),
+            Arc::clone(&runtime.kad_firewall),
+            runtime.reachability.lock().writer(),
+            Arc::clone(&runtime.server_state),
+            runtime.server_control.clone(),
+        )
+    };
     assert_eq!(dht.bind_addr().unwrap(), endpoint);
     assert!(std::net::UdpSocket::bind(endpoint).is_err());
+    let helpers = ["192.0.2.11".parse().unwrap(), "192.0.2.12".parse().unwrap()];
+    let now = time::OffsetDateTime::now_utc();
+    {
+        let mut proof = firewall.lock().await;
+        let callback = core.ed2k_reachability.callback_endpoint(endpoint.port());
+        assert!(proof.begin_tcp_recheck_for_endpoint(&callback, now));
+        assert!(proof.begin_udp_check_for_binding(
+            helpers,
+            [endpoint.port()],
+            now,
+            dht.udp_probe_binding(),
+            tokio::time::Instant::now() + Duration::from_secs(30),
+        ));
+        for helper in helpers {
+            assert!(proof.try_begin_tcp_firewall_probe(helper, now));
+            assert!(proof.record_tcp_open_ack(helper, tokio::time::Instant::now(), now));
+            proof.record_udp_check_request_sent(helper);
+            proof.record_helper_test_failed(helper, "UDP unreachable");
+        }
+        assert!(proof.finish_udp_check(now).is_some());
+    }
+    let checked = core.network_diagnostics().await;
+    assert_eq!(checked.kad_tcp_verdict, KadFirewallVerdict::Open);
+    assert_eq!(checked.kad_udp_verdict, KadFirewallVerdict::Firewalled);
+    // Do not let a diagnostic parked on Kad report the old TCP assignment
+    // alongside the new advertised port. No actual server traffic is needed.
+    let held = firewall.lock().await;
+    {
+        let mut state = server.write().await;
+        state.client_id = Some(u32::from_le_bytes([192, 0, 2, 1]));
+        state.connected = true;
+        state.login_callback = Some(core.ed2k_reachability.callback_endpoint(endpoint.port()));
+        assert_eq!(state.tcp_firewalled(), Some(false));
+    }
+    control.enable();
+    let mut reading = std::pin::pin!(core.network_diagnostics());
+    assert!(futures_util::poll!(reading.as_mut()).is_pending());
+    writer.set_nat_mapped_ports(
+        emulebb_ed2k::reachability::NatPortGrant::new(52000, None),
+        None,
+    );
+    drop(held);
+    let moved = reading.await;
+    control.disable();
+    assert_eq!(moved.ed2k_server_verdict, Ed2kServerVerdict::HighId);
+    assert_eq!(
+        moved
+            .endpoints
+            .iter()
+            .find(|e| e.role == EndpointRole::Ed2kPeerTcp)
+            .unwrap()
+            .advertised_port,
+        52000
+    );
+    assert!(moved.ed2k_callback_refresh_pending);
+    assert_eq!(moved.kad_tcp_verdict, KadFirewallVerdict::Unknown);
+    assert_eq!(moved.kad_udp_verdict, KadFirewallVerdict::Firewalled);
+
     core.update_vpn_guard_binding(false);
-    assert!(core.network_diagnostics().await.endpoints.is_empty());
+    let revoked = core.network_diagnostics().await;
+    assert!(revoked.endpoints.is_empty());
+    assert!(!revoked.ed2k_callback_refresh_pending);
+    assert_eq!(revoked.kad_tcp_verdict, KadFirewallVerdict::Unknown);
+    assert_eq!(revoked.kad_udp_verdict, KadFirewallVerdict::Unknown);
     assert!(dht.bind_addr().is_err());
     drop(peer);
     core.disconnect_ed2k().await.unwrap();

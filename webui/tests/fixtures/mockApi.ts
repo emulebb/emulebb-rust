@@ -467,6 +467,8 @@ function dataFor(method: string, path: string): unknown {
             stun: null
           },
           ed2kServerVerdict: "high_id",
+          ed2kCallbackRefreshPending: false,
+          kadTcpVerdict: "open", kadUdpVerdict: "open",
           endpoints: [
             { role: "ed2k_peer_tcp", localAddress: "192.0.2.10:20019", advertisedPort: 20019,
               gatewayGrant: null, inbound: { status: "unknown" } },

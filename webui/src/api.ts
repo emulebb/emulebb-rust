@@ -811,12 +811,17 @@ export type BuddyServingStatus = {
   };
 };
 
+export type KadFirewallVerdict = "unknown" | "open" | "firewalled";
+
 export type NetworkDiagnostics = {
   readiness: NetworkReadiness;
   forwardedPort: ForwardedPortDiagnostics;
   buddyServing: BuddyServingStatus;
   egress: { ed2kServer: NetworkEgressObservation | null; stun: NetworkEgressObservation | null };
   ed2kServerVerdict: "unknown" | "high_id" | "low_id";
+  ed2kCallbackRefreshPending: boolean;
+  kadTcpVerdict: KadFirewallVerdict;
+  kadUdpVerdict: KadFirewallVerdict;
   endpoints: NetworkEndpointDiagnostics[];
 };
 
