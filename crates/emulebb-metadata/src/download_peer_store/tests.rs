@@ -64,6 +64,13 @@ fn kad_low_ids_stay_separate_from_direct_and_server_endpoints_after_restart() {
             .candidates
             .is_empty()
     );
+    assert!(
+        !store
+            .download_job_verified_parts(token)
+            .unwrap()
+            .unwrap()
+            .has_direct_hint
+    );
 
     // Even the exact same advertised address can belong to a direct peer.
     let mut direct = source(8, "real endpoint".into());
@@ -87,6 +94,13 @@ fn kad_low_ids_stay_separate_from_direct_and_server_endpoints_after_restart() {
         .unwrap();
     assert_eq!(direct.len(), 1);
     assert_eq!(direct[0].user_hash, Some([4; 16]));
+    assert!(
+        store
+            .download_job_verified_parts(token)
+            .unwrap()
+            .unwrap()
+            .has_direct_hint
+    );
     assert_eq!(
         store
             .remembered_download_candidates(None, 1)

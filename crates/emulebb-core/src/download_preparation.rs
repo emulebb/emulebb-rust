@@ -45,6 +45,11 @@ pub(crate) enum DownloadPreparation {
     Finalization,
 }
 
+enum DirectProbe {
+    FirstHint,
+    All,
+}
+
 /// Pair only the two independent hashed Kad offers. Keep discovery order
 /// between peers so a silent direct endpoint cannot push its Buddy behind
 /// every other peer's callback deadline.
@@ -215,10 +220,20 @@ impl EmulebbCore {
             ))
         };
         let mut after = 0;
-        if prioritise_remembered
+        // A new link can arrive after the remembered page was exhausted.
+        // Give the ordinary lane one hint before network discovery, without
+        // putting that search behind a long series of stale endpoints.
+        let scope = if prioritise_remembered {
+            DirectProbe::All
+        } else {
+            DirectProbe::FirstHint
+        };
+        if parts.has_direct_hint
             && can_prepare()
             && let direct @ DownloadPreparation::Direct(_) = self
-                .probe_remembered_direct_sources(guard, shutdown, network, &parts, &mut after)
+                .probe_remembered_direct_sources(
+                    guard, shutdown, network, &parts, &mut after, scope,
+                )
                 .await?
         {
             return Ok(direct);
@@ -260,7 +275,14 @@ impl EmulebbCore {
             return Ok(DownloadPreparation::Waiting);
         }
         if let direct @ DownloadPreparation::Direct(_) = self
-            .probe_remembered_direct_sources(guard, shutdown, network, &parts, &mut after)
+            .probe_remembered_direct_sources(
+                guard,
+                shutdown,
+                network,
+                &parts,
+                &mut after,
+                DirectProbe::All,
+            )
             .await?
         {
             return Ok(direct);
@@ -333,6 +355,7 @@ impl EmulebbCore {
         network: &crate::Ed2kNetworkConfig,
         parts: &emulebb_metadata::MetadataDownloadVerifiedParts,
         after: &mut i64,
+        scope: DirectProbe,
     ) -> Result<DownloadPreparation> {
         let cancel = guard.cancellation();
         let (server_state, hello_udp_reachability) = {
@@ -351,6 +374,10 @@ impl EmulebbCore {
         let preferences = self
             .ed2k_transfers
             .download_source_preferences(guard.token().job_id);
+        let page_size = match scope {
+            DirectProbe::FirstHint => 1,
+            DirectProbe::All => 256,
+        };
         let mut fallback_start = None;
         let mut fallback_end = None;
         loop {
@@ -366,7 +393,7 @@ impl EmulebbCore {
             let page_start = *after;
             let page = self
                 .ed2k_transfers
-                .download_source_endpoints_after(guard.token(), *after, 256)
+                .download_source_endpoints_after(guard.token(), *after, page_size)
                 .await
                 .context("read remembered direct sources")?;
             if page.is_empty() {
@@ -512,6 +539,14 @@ impl EmulebbCore {
                 if let Err(error) = result {
                     tracing::debug!(job_id = %guard.token().job_id, error = %format_args!("{error:#}"), "direct source preparation deferred");
                 }
+            }
+            if matches!(scope, DirectProbe::FirstHint) {
+                // An empty-slot penalty defers this row until after discovery.
+                // Otherwise continue after it to avoid a second probe.
+                if let Some(start) = fallback_start {
+                    *after = start;
+                }
+                break;
             }
         }
         Ok(DownloadPreparation::Waiting)

@@ -640,6 +640,87 @@ async fn callback_fixture() -> CallbackFixture {
 mod callback_contact;
 
 #[tokio::test]
+async fn ordinary_download_probes_a_known_peer_before_waiting_for_discovery() {
+    for (is_self, prioritise_remembered, first_peer) in [
+        (false, false, Some(1)),
+        (true, false, None),
+        (true, true, Some(2)),
+    ] {
+        let CallbackFixture {
+            core,
+            network,
+            target,
+            ..
+        } = callback_fixture().await;
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let alternate = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        for (peer, own) in [(&listener, is_self), (&alternate, false)] {
+            core.ed2k_transfers
+                .remember_source(
+                    target.token,
+                    Ed2kSourceHint {
+                        ip: Ipv4Addr::LOCALHOST.to_string(),
+                        tcp_port: peer.local_addr().unwrap().port(),
+                        user_hash: own.then(|| hex::encode(network.user_hash)),
+                        connect_options: None,
+                        file_comment: String::new(),
+                        file_rating: 0,
+                    },
+                )
+                .await
+                .unwrap();
+        }
+        // Keep a connected server silent. The ordinary job gets only its
+        // first hint before discovery. The remembered page can still reach
+        // a second eligible endpoint after filtering our own identity.
+        let (handle, _silent_server) = new_ed2k_server_search_channel(1);
+        {
+            let mut runtime = core.ed2k_runtime.lock().await;
+            let runtime = runtime.as_mut().unwrap();
+            runtime.search_handle = handle;
+            runtime.server_state.write().await.connected = true;
+        }
+        let guard = core
+            .download_attempts
+            .try_prepare(target.token, target.hash)
+            .unwrap();
+        let shutdown = CancellationToken::new();
+        let preparation = core.prepare_download_sources(&guard, &shutdown, prioritise_remembered);
+        tokio::pin!(preparation);
+        let search = async {
+            let hash = target.hash.to_string();
+            while !core
+                .state
+                .lock()
+                .await
+                .ed2k_server_source_last_queried
+                .contains_key(&hash)
+            {
+                tokio::task::yield_now().await;
+            }
+        };
+        let accepted = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::select! {
+                result = &mut preparation => panic!("preparation stopped before dial or discovery: {:?}", result.err()),
+                () = search => None,
+                result = listener.accept() => Some((1, result.unwrap().0)),
+                result = alternate.accept() => Some((2, result.unwrap().0)),
+            }
+        }).await.expect("neither peer nor server saw progress");
+        shutdown.cancel();
+        assert!(matches!(
+            preparation.await.unwrap(),
+            crate::download_preparation::DownloadPreparation::Waiting
+        ));
+        assert_eq!(
+            accepted.map(|(peer, _)| peer),
+            first_peer,
+            "wrong first contact for self={is_self}, priority={prioritise_remembered}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn direct_callback_preparation_dispatches_udp_routes_without_hydration_or_udp_reask() {
     let CallbackFixture {
         core,

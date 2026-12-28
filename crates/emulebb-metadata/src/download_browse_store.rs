@@ -44,6 +44,9 @@ pub struct MetadataDownloadPartPage {
 #[derive(Debug)]
 pub struct MetadataDownloadVerifiedParts {
     pub file_size_bytes: u64,
+    /// An indexed direct endpoint exists. Eligibility and availability still
+    /// require the normal peer checks.
+    pub has_direct_hint: bool,
     /// Data parts only; an exact-multiple protocol EOF slice is not included.
     pub verified_parts: Vec<bool>,
 }
@@ -59,7 +62,10 @@ impl MetadataStore {
         let tx = conn.transaction()?;
         let geometry = tx
             .query_row(
-                "SELECT expected_size_bytes,part_size_bytes FROM download_jobs
+                "SELECT expected_size_bytes,part_size_bytes,
+                EXISTS(SELECT 1 FROM download_job_sources INDEXED BY download_job_sources_identity_idx
+                       WHERE job_id=?1 AND low_client_id IS NULL AND kad_low_id=0)
+            FROM download_jobs
             WHERE id=?1 AND execution_generation=?2 AND intent='started'
             AND removed_at_s IS NULL AND finalized_at_s IS NULL
             AND delete_requested_at_s IS NULL AND storage_failure_code IS NULL
@@ -69,11 +75,12 @@ impl MetadataStore {
                     Ok((
                         crate::sql_value::unsigned::<u64>(row, 0)?,
                         crate::sql_value::unsigned::<u64>(row, 1)?,
+                        row.get::<_, bool>(2)?,
                     ))
                 },
             )
             .optional()?;
-        let Some((size, part_size)) = geometry else {
+        let Some((size, part_size, has_direct_hint)) = geometry else {
             return Ok(None);
         };
         ensure!(part_size > 0, "invalid part size");
@@ -103,6 +110,7 @@ impl MetadataStore {
         tx.commit()?;
         Ok(Some(MetadataDownloadVerifiedParts {
             file_size_bytes: size,
+            has_direct_hint,
             verified_parts,
         }))
     }
