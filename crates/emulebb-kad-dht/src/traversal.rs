@@ -1130,7 +1130,7 @@ async fn run_search_phase(rpc: &RpcManager, config: SearchPhaseConfig<'_>) -> Se
         .await;
 
         let now = Instant::now();
-        if now >= response_deadline {
+        if cancel.is_cancelled() || now >= response_deadline {
             break;
         }
         if now >= emit_deadline {
@@ -1150,6 +1150,7 @@ async fn run_search_phase(rpc: &RpcManager, config: SearchPhaseConfig<'_>) -> Se
             &mut pending_contacts,
             &mut queried_addrs,
             &mut search_response_registrations,
+            &|| !lookup_deadline_reached(cancel, emit_deadline),
         )
         .await
         {
@@ -1193,6 +1194,7 @@ async fn emit_next_search_packet(
     pending_contacts: &mut VecDeque<&TraversalContact>,
     queried_addrs: &mut HashMap<SocketAddr, u8>,
     search_response_registrations: &mut Vec<SearchResponseRegistration>,
+    may_dispatch: &(dyn Fn() -> bool + Send + Sync),
 ) -> Option<(Instant, bool)> {
     let contact = pending_contacts.pop_front()?;
     register_traversal_identity(rpc, contact);
@@ -1208,7 +1210,11 @@ async fn emit_next_search_packet(
         contact.addr,
         pending_contacts.len()
     );
-    let sent = match rpc.send_with_class(contact.addr, &packet, work_class).await {
+    // The outbound budget can delay a ready packet past cancellation.
+    let sent = match rpc
+        .send_with_class_when(contact.addr, &packet, work_class, may_dispatch)
+        .await
+    {
         Ok(()) => true,
         Err(error) => {
             trace!("search phase send failed for {}: {}", contact.id, error);

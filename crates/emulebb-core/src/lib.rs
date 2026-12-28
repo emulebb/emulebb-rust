@@ -3294,6 +3294,9 @@ impl EmulebbCore {
         {
             return false;
         }
+        let callback = self
+            .ed2k_reachability
+            .callback_endpoint(network.listen_port);
         if self.ed2k_self_tcp_firewalled().await {
             return false;
         }
@@ -3304,10 +3307,8 @@ impl EmulebbCore {
         else {
             return false;
         };
-        let direct_callback = DirectCallbackSender::new(dht, self.ed2k_reachability.clone());
-        let our_tcp_port = self
-            .ed2k_reachability
-            .advertised_tcp_port(network.listen_port);
+        let our_tcp_port = callback.tcp_port();
+        let direct_callback = DirectCallbackSender::new(dht, callback);
         let our_user_hash = network.user_hash;
         let our_connect_options = emule_connect_options(network.ed2k.obfuscation_enabled);
         let mut pending = false;
@@ -3407,7 +3408,6 @@ impl EmulebbCore {
                 .dispatch(
                     DirectCallbackArgs {
                         dest,
-                        our_tcp_port,
                         our_user_hash,
                         connect_options: our_connect_options,
                         dest_user_hash: Some(source_user_hash),

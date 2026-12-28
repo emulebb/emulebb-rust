@@ -202,6 +202,7 @@ impl KadCallbackSender {
         dht: &DhtNode,
         destination: KadCallbackDestination,
         mut request: CallbackReq,
+        endpoint: &crate::reachability::CallbackEndpoint,
         deadline: Instant,
         cancel: &CancellationToken,
     ) -> KadCallbackDispatch {
@@ -218,7 +219,9 @@ impl KadCallbackSender {
         }
         request.crypt = destination.credentials();
         let now = Instant::now();
-        if cancel.is_cancelled() || now >= deadline {
+        let current =
+            || !cancel.is_cancelled() && Instant::now() < deadline && endpoint.is_current();
+        if request.tcp_port != endpoint.tcp_port() || !current() {
             return KadCallbackDispatch::KnownNotSent(
                 "Kad callback retired before dispatch".into(),
             );
@@ -236,6 +239,7 @@ impl KadCallbackSender {
             let companion = send_callback_companion(dht, buddy_peer, &request, crypt);
             let sent = tokio::select! {
                 biased;
+                () = endpoint.changed() => None,
                 () = cancel.cancelled() => None,
                 () = tokio::time::sleep_until(deadline.into()) => None,
                 result = companion => Some(result),
@@ -246,7 +250,7 @@ impl KadCallbackSender {
                 self.settle(relay, now, &failed, Instant::now());
                 return failed;
             }
-            if sent.is_none() || cancel.is_cancelled() || Instant::now() >= deadline {
+            if sent.is_none() || !current() {
                 return KadCallbackDispatch::KnownNotSent(
                     "Kad callback retired during companion dispatch".into(),
                 );
@@ -257,10 +261,13 @@ impl KadCallbackSender {
         let packet = KadPacket::CallbackReq(request);
         // Published relays have no negotiated UDP transport identity.
         // Stock sends this route clear, independently of cached peer keys.
-        let send = dht.send_reply(KadReplyTarget::plaintext(buddy_peer), &packet);
+        let send = dht.send_reply_when(KadReplyTarget::plaintext(buddy_peer), &packet, &current);
         tokio::pin!(send);
         let outcome = tokio::select! {
             biased;
+            () = endpoint.changed() => KadCallbackDispatch::DeliveryUnknown(
+                "Kad callback endpoint changed during dispatch".into(),
+            ),
             outcome = &mut send => match outcome {
                 Ok(()) => KadCallbackDispatch::Sent { request_count: 1 },
                 Err(error) => KadCallbackDispatch::KnownNotSent(error.to_string()),

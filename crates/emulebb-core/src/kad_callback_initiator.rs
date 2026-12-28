@@ -244,6 +244,9 @@ impl EmulebbCore {
         cancel: &CancellationToken,
         findsource_tasks: &mut JoinSet<()>,
     ) -> bool {
+        let callback = self
+            .ed2k_reachability
+            .callback_endpoint(network.listen_port);
         if !sources.iter().any(is_kad_callback_candidate) || self.ed2k_self_tcp_firewalled().await {
             return false;
         }
@@ -255,12 +258,10 @@ impl EmulebbCore {
             return false;
         };
         let file_hash = target.hash;
-        let our_tcp_port = self
-            .ed2k_reachability
-            .advertised_tcp_port(network.listen_port);
+        let our_tcp_port = callback.tcp_port();
         let mut pending = false;
         for source in sources.iter().filter(|s| is_kad_callback_candidate(s)) {
-            if cancel.is_cancelled() {
+            if cancel.is_cancelled() || !callback.is_current() {
                 break;
             }
             let Some(buddy_id) = source.buddy_id else {
@@ -399,7 +400,8 @@ impl EmulebbCore {
             let Some(destination) = destination else {
                 let core = self.clone();
                 let dht = dht.clone();
-                let cancel = cancel.clone();
+                let cancel = cancel.child_token();
+                let callback = callback.clone();
                 let buddy_id_hex = hex::encode(buddy_id);
                 pending = true;
                 findsource_tasks.spawn(async move {
@@ -407,15 +409,24 @@ impl EmulebbCore {
                         "starting Kad FINDSOURCE callback walk file_hash={} source={source_peer} buddy_id={buddy_id_hex}",
                         context.transfer_hash,
                     );
-                    let dispatch = match dht
-                        .find_source_search_until(
-                            request,
-                            RpcWorkClass::Interactive,
-                            callback_deadline,
-                            &cancel,
-                        )
-                        .await
-                    {
+                    // Withdraw the walk on a remap, but let it report packets
+                    // already sent. Dropping it here would lose that distinction.
+                    let walk = dht.find_source_search_until(
+                        request,
+                        RpcWorkClass::Interactive,
+                        callback_deadline,
+                        &cancel,
+                    );
+                    tokio::pin!(walk);
+                    let outcome = tokio::select! {
+                        biased;
+                        () = callback.changed() => {
+                            cancel.cancel();
+                            walk.await
+                        }
+                        result = &mut walk => result,
+                    };
+                    let dispatch = match outcome {
                         KadCallbackSearchDispatchOutcome::Dispatched { request_count } => {
                             KadCallbackDispatch::Sent { request_count }
                         }
@@ -432,7 +443,14 @@ impl EmulebbCore {
             let dispatch = self
                 .ed2k_transfers
                 .kad_callback_sender()
-                .send(&dht, destination, request, callback_deadline, cancel)
+                .send(
+                    &dht,
+                    destination,
+                    request,
+                    &callback,
+                    callback_deadline,
+                    cancel,
+                )
                 .await;
             pending |= !matches!(&dispatch, KadCallbackDispatch::KnownNotSent(_));
             self.settle_kad_callback_dispatch(context, dispatch).await;
@@ -631,11 +649,15 @@ mod tests {
             requester_options: 0,
             source_options: 0,
         };
+        let endpoint = emulebb_ed2k::reachability::ReachabilityRuntimeAuthority::new()
+            .reader()
+            .callback_endpoint(4662);
         let result = sender
             .send(
                 &dht,
                 route,
                 request,
+                &endpoint,
                 Instant::now() + Duration::from_secs(2),
                 &CancellationToken::new(),
             )
@@ -660,6 +682,7 @@ mod tests {
                     ..route
                 },
                 next,
+                &endpoint,
                 Instant::now() + Duration::from_secs(2),
                 &CancellationToken::new(),
             )

@@ -515,8 +515,15 @@ async fn named_server_callback_refusal_advances_only_the_matching_download() {
     core.disconnect_ed2k().await.unwrap();
 }
 
-#[tokio::test]
-async fn direct_callback_preparation_dispatches_udp_routes_without_hydration_or_udp_reask() {
+struct CallbackFixture {
+    core: EmulebbCore,
+    network: Ed2kNetworkConfig,
+    target: crate::download_callback::CallbackDownloadTarget,
+    source: Ed2kFoundSource,
+    receiver: tokio::net::UdpSocket,
+}
+
+async fn callback_fixture() -> CallbackFixture {
     let transfer_root = unique_runtime_dir("emulebb-core-direct-callback-without-reask");
     let mut network = test_network_config_with_store(
         &transfer_root,
@@ -543,6 +550,7 @@ async fn direct_callback_preparation_dispatches_udp_routes_without_hydration_or_
         bind_addr: Some(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))),
         node_id: NodeId::from_bytes([0x51; 16]),
         udp_key: 0x1122_3344,
+        bootstrap_min_routing_contacts: 1,
         ..DhtConfig::default()
     })
     .await
@@ -598,14 +606,14 @@ async fn direct_callback_preparation_dispatches_udp_routes_without_hydration_or_
     let token = job.token;
     assert!(job.storage.is_none());
     drop(job);
-    let mut target = crate::download_callback::CallbackDownloadTarget {
+    let target = crate::download_callback::CallbackDownloadTarget {
         token,
         hash: file_hash,
         name: "Sample.bin".into(),
         size_bytes: 1024,
         preparation_id: None,
     };
-    let mut source = Ed2kFoundSource {
+    let source = Ed2kFoundSource {
         file_hash,
         ip: Ipv4Addr::LOCALHOST,
         tcp_port: 4662,
@@ -619,6 +627,31 @@ async fn direct_callback_preparation_dispatches_udp_routes_without_hydration_or_
         buddy_endpoint: None,
         source_udp_port: Some(source_udp_port),
     };
+
+    CallbackFixture {
+        core,
+        network,
+        target,
+        source,
+        receiver,
+    }
+}
+
+mod callback_contact;
+
+#[tokio::test]
+async fn direct_callback_preparation_dispatches_udp_routes_without_hydration_or_udp_reask() {
+    let CallbackFixture {
+        core,
+        network,
+        mut target,
+        mut source,
+        receiver,
+    } = callback_fixture().await;
+    let token = target.token;
+    let job_id = token.job_id;
+    let file_hash = target.hash;
+    let source_udp_port = source.source_udp_port.unwrap();
 
     // A firewalled source can be discovered through multiple independent
     // Kad routes. Neither the advertised TCP number nor an accepted socket

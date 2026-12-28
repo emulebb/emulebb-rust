@@ -74,6 +74,52 @@ fn find_source_uses_value_lookup_and_callback_packet() {
     assert_eq!(KadPacket::CallbackReq(sent).encode().unwrap().len(), 36);
 }
 
+#[tokio::test]
+async fn find_source_no_longer_eligible_at_udp_dispatch_has_no_wire_or_registration() {
+    let transport = Arc::new(MockTransport::new("127.0.0.1:0".parse().unwrap()));
+    let rpc = RpcManager::new(
+        Arc::clone(&transport),
+        ObfuscationLayer::new(NodeId::ZERO, 0, false),
+        RpcConfig::default(),
+    );
+    let contact = TraversalContact {
+        id: NodeId::from_bytes([0x21; 16]),
+        addr: "192.0.2.31:4672".parse().unwrap(),
+        tcp_port: 0,
+        version: 9,
+    };
+    let target = NodeId::from_bytes([0x52; 16]);
+    let kind = TraversalKind::FindSource {
+        request: CallbackReq {
+            buddy_id: target,
+            file_hash: Ed2kHash::from_bytes([0xA4; 16]),
+            tcp_port: 4662,
+            crypt: None,
+        },
+    };
+    let mut registered = Vec::new();
+    let mut queried = HashMap::new();
+    for current in [false, true] {
+        let sent = emit_next_search_packet(
+            &rpc,
+            &kind,
+            target,
+            RpcWorkClass::Interactive,
+            Duration::from_secs(1),
+            &mut VecDeque::from([&contact]),
+            &mut queried,
+            &mut registered,
+            &|| current,
+        )
+        .await
+        .unwrap()
+        .1;
+        assert_eq!(sent, current);
+        assert_eq!(transport.drain_outgoing().len(), usize::from(current));
+        assert_eq!(registered.len(), usize::from(current));
+    }
+}
+
 #[test]
 fn search_phase_selects_stock_packet_family_for_versions_two_through_ten() {
     let target = NodeId::from_bytes([0x31; 16]);
@@ -1427,6 +1473,7 @@ async fn test_run_search_phase_emits_even_when_idle_grace_exceeds_remaining_budg
         &mut pending,
         &mut queried,
         &mut registrations,
+        &|| true,
     )
     .await;
     assert!(matches!(emission, Some((_, true))));

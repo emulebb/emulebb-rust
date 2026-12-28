@@ -362,15 +362,16 @@ impl UploadPromoteDriver {
         {
             return;
         }
-        let port = self
+        let callback = self
             .reachability
-            .advertised_tcp_port(self.hello_identity.tcp_port);
-        let request = build_kad_callback_req(source.buddy_id, source.source_file, port);
+            .callback_endpoint(self.hello_identity.tcp_port);
+        let request =
+            build_kad_callback_req(source.buddy_id, source.source_file, callback.tcp_port());
         let dispatch = tokio::select! {
             biased;
             () = self.cancel.cancelled() => return,
             result = self.transfer_runtime.kad_callback_sender().send(
-                &self.dht, self.buddy_destination(source, &permit.peer), request, permit.expires_at, &cancel,
+                &self.dht, self.buddy_destination(source, &permit.peer), request, &callback, permit.expires_at, &cancel,
             ) => result,
         };
         match dispatch {
@@ -425,12 +426,12 @@ impl UploadPromoteDriver {
             }
             return;
         };
-        let our_tcp_port = self
+        let callback = self
             .reachability
-            .advertised_tcp_port(self.hello_identity.tcp_port);
+            .callback_endpoint(self.hello_identity.tcp_port);
         let cancel = permit.cancellation_token();
         let cancel_on_drop = cancel.clone().drop_guard();
-        let sender = DirectCallbackSender::new(self.dht.clone(), self.reachability.clone());
+        let sender = DirectCallbackSender::new(self.dht.clone(), callback);
         let outcome = tokio::select! {
             biased;
             () = self.cancel.cancelled() => {
@@ -440,7 +441,6 @@ impl UploadPromoteDriver {
             result = sender.dispatch(
                 DirectCallbackArgs {
                     dest: endpoint,
-                    our_tcp_port,
                     our_user_hash: self.hello_identity.user_hash,
                     connect_options: self.hello_identity.connect_options,
                     dest_user_hash: permit.peer.user_hash,
