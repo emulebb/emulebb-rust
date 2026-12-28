@@ -67,7 +67,7 @@ impl UploadBuddySource {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct Observation {
     route: UploadBuddySource,
     seen: Instant,
@@ -85,12 +85,39 @@ impl Observation {
 
 #[derive(Debug, Default)]
 pub(super) struct BuddySources {
+    generation: u64,
     peers: HashMap<[u8; 16], Vec<Observation>>,
     next_trim: Option<Instant>,
 }
 
 impl BuddySources {
+    pub(super) fn retire(&mut self) {
+        *self = Self {
+            generation: self.generation.wrapping_add(1),
+            ..Self::default()
+        };
+    }
+
+    #[cfg(test)]
     fn remember(&mut self, route: UploadBuddySource, now: Instant, wall: SystemTime) {
+        self.remember_observation(
+            Observation {
+                route,
+                seen: now,
+                wall,
+            },
+            now,
+            wall,
+        );
+    }
+
+    fn remember_observation(&mut self, item: Observation, now: Instant, wall: SystemTime) {
+        if !item.fresh(now, wall) {
+            return;
+        }
+        // Evaluate unrelated rows at publication time. A delayed discovery
+        // must not make a newer observation look like a clock rollback.
+        let route = item.route;
         if self.next_trim.is_none_or(|at| now >= at) {
             self.peers.retain(|_, entries| {
                 entries.retain(|entry| entry.fresh(now, wall));
@@ -106,7 +133,8 @@ impl BuddySources {
         // its successor. Two independent files remain separate candidates.
         if entries.iter().any(|entry| {
             entry.route.job.job_id == route.job.job_id
-                && entry.route.job.generation > route.job.generation
+                && (entry.route.job.generation > route.job.generation
+                    || entry.route.job == route.job && entry.seen > item.seen)
         }) {
             return;
         }
@@ -115,11 +143,7 @@ impl BuddySources {
         if entries.len() == MAX_FILES_PER_PEER {
             entries.remove(0);
         }
-        entries.push(Observation {
-            route,
-            seen: now,
-            wall,
-        });
+        entries.push(item);
     }
 
     fn select(
@@ -144,17 +168,48 @@ impl BuddySources {
     }
 }
 
+/// A Kad observation is provisional until its existing peer worker has
+/// admitted both the job generation and its content hash. Only the small
+/// identity delta enters SQLite. A Buddy route belongs to this network.
+#[derive(Clone)]
+pub(super) struct KadDiscovery {
+    pub(super) file: Ed2kHash,
+    buddy: Option<PendingBuddy>,
+}
+
+#[derive(Clone)]
+struct PendingBuddy {
+    sources: std::sync::Arc<parking_lot::Mutex<BuddySources>>,
+    generation: u64,
+    observation: Observation,
+}
+
+impl KadDiscovery {
+    pub(super) fn publish(self) {
+        let Some(pending) = self.buddy else { return };
+        let mut sources = pending.sources.lock();
+        let item = pending.observation;
+        if sources.generation == pending.generation {
+            sources.remember_observation(item, Instant::now(), SystemTime::now());
+        }
+    }
+}
+
 impl Ed2kTransferRuntime {
-    pub(super) fn remember_buddy_source(&self, job: JobToken, source: &Ed2kFoundSource) {
-        let Some(route) = UploadBuddySource::from_source(job, source) else {
-            return;
-        };
-        // Discovery precedes storage selection. Retain the observation as
-        // evidence only. The promotion worker checks its exact started job
-        // before it can authorize any callback, including after a stop.
-        self.buddy_sources
-            .lock()
-            .remember(route, Instant::now(), SystemTime::now());
+    pub(super) fn kad_discovery(&self, job: JobToken, source: &Ed2kFoundSource) -> KadDiscovery {
+        let buddy = UploadBuddySource::from_source(job, source).map(|route| PendingBuddy {
+            sources: std::sync::Arc::clone(&self.buddy_sources),
+            generation: self.buddy_sources.lock().generation,
+            observation: Observation {
+                route,
+                seen: Instant::now(),
+                wall: SystemTime::now(),
+            },
+        });
+        KadDiscovery {
+            file: source.file_hash,
+            buddy,
+        }
     }
 
     pub(crate) fn has_upload_buddy_candidate(&self, peer: &Ed2kUploadPeerIdentity) -> bool {
@@ -256,6 +311,41 @@ mod tests {
     }
 
     #[test]
+    fn buddy_source_delayed_admission_never_displaces_newer_evidence() {
+        let mut routes = BuddySources::default();
+        let now = Instant::now();
+        let wall = SystemTime::now();
+        let older = |route| Observation {
+            route,
+            seen: now,
+            wall,
+        };
+        let current = buddy_source(1);
+        let mut stale = current;
+        stale.buddy_id = [0x59; 16];
+        let delta = Duration::from_secs(1);
+        routes.remember(current, now + delta, wall + delta);
+        routes.remember_observation(older(stale), now + delta, wall + delta);
+        routes.remember_observation(older(buddy_source(2)), now + delta, wall + delta);
+        assert_eq!(routes.peers[&current.user_hash].len(), 2);
+        assert_eq!(
+            routes.select(current.user_hash, now + delta, wall + delta, |r| r.job
+                == current.job),
+            Some(current)
+        );
+        routes.remember_observation(
+            older(buddy_source(3)),
+            now + SOURCE_LIFETIME,
+            wall + SOURCE_LIFETIME,
+        );
+        assert!(
+            !routes.peers[&current.user_hash]
+                .iter()
+                .any(|row| row.route.job == buddy_source(3).job)
+        );
+    }
+
+    #[test]
     fn buddy_source_requires_one_live_route_and_expires_across_suspend_or_clock_rollback() {
         let mut routes = BuddySources::default();
         let now = Instant::now();
@@ -334,5 +424,88 @@ mod tests {
         routes.remember(route, now + SOURCE_LIFETIME, wall + SOURCE_LIFETIME);
         assert_eq!(routes.peers.len(), 1);
         assert!(routes.peers.contains_key(&route.user_hash));
+    }
+
+    #[tokio::test]
+    async fn kad_source_admission_checks_file_before_identity_or_route_publication() {
+        use emulebb_metadata::DownloadDiscoverySource::Kad;
+
+        let root = tempfile::tempdir().unwrap();
+        let runtime = Ed2kTransferRuntime::load_or_create(root.path()).unwrap();
+        let file = Ed2kHash([0x54; 16]);
+        let job = crate::ed2k_transfer::test_support::admit_download_job(
+            &runtime,
+            file,
+            "observed.bin".into(),
+            16,
+        );
+        let token = job.token;
+        let user = [0x47; 16];
+        let source = |file_hash, id| Ed2kFoundSource {
+            file_hash,
+            ip: [192, 0, 2, 5].into(),
+            tcp_port: 4662,
+            client_id: 5,
+            low_id: true,
+            obfuscated: false,
+            obfuscation_options: Some(1),
+            user_hash: Some(user),
+            source_server: None,
+            buddy_id: Some([id; 16]),
+            buddy_endpoint: Some(([198, 51, 100, id].into(), 4672)),
+            source_udp_port: Some(4672),
+        };
+        let other = source(Ed2kHash([0x55; 16]), 3);
+        let observe = async |value: &Ed2kFoundSource| {
+            runtime
+                .remember_discovered_source(token, value, Some(Kad))
+                .await
+                .unwrap();
+        };
+        let count = async || {
+            runtime
+                .download_sources_after(token, 0, 2)
+                .await
+                .unwrap()
+                .sources
+                .len()
+        };
+        let relay = || {
+            runtime
+                .buddy_sources
+                .lock()
+                .peers
+                .get(&user)
+                .and_then(|rows| rows.last())
+                .map(|row| row.route.buddy_id)
+        };
+        observe(&other).await;
+        assert_eq!(count().await, 0, "another file acquired a Kad identity");
+        assert_eq!(relay(), None);
+        observe(&source(file, 1)).await;
+        observe(&other).await;
+        assert_eq!(relay(), Some([1; 16]), "wrong file displaced a valid relay");
+        assert_eq!(count().await, 1);
+
+        // Pause after durable identity admission. The old network's relay
+        // cannot be published early or reappear after its runtime retires.
+        let (reached, ready) = tokio::sync::oneshot::channel();
+        let (release, gate) = std::sync::mpsc::channel();
+        runtime
+            .local_mutations
+            .install_publication_gate(reached, gate);
+        let next = source(file, 2);
+        tokio::join!(observe(&next), async {
+            ready.await.unwrap();
+            let before = relay();
+            runtime.retire_callback_tickets();
+            release.send(()).unwrap();
+            assert_eq!(before, Some([1; 16]));
+        });
+        assert_eq!(relay(), None);
+        // A duplicate durable identity can still refresh its live route.
+        observe(&next).await;
+        assert_eq!(relay(), Some([2; 16]));
+        assert_eq!(count().await, 1);
     }
 }

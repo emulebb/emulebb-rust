@@ -413,7 +413,7 @@ pub struct Ed2kTransferRuntime {
     callback_tickets: Arc<StdMutex<callback::CallbackTicketStore>>,
     direct_callbacks: direct_callback::DirectCallbacks,
     kad_callbacks: KadCallbackSender,
-    buddy_sources: parking_lot::Mutex<buddy_source::BuddySources>,
+    buddy_sources: Arc<parking_lot::Mutex<buddy_source::BuddySources>>,
     callback_preparations: Arc<callback_preparation::CallbackPreparations>,
     /// Exact job I/O locks. Generations of one job drain before physical reuse;
     /// a removed job's slow cleanup never locks a newer same-content job.
@@ -1035,7 +1035,7 @@ impl Ed2kTransferRuntime {
             callback_tickets: Arc::new(StdMutex::new(callback::CallbackTicketStore::default())),
             direct_callbacks: direct_callback::DirectCallbacks::default(),
             kad_callbacks: KadCallbackSender::default(),
-            buddy_sources: parking_lot::Mutex::default(),
+            buddy_sources: Arc::default(),
             callback_preparations: Arc::new(callback_preparation::CallbackPreparations::default()),
             manifest_locks: Arc::new(StdMutex::new(HashMap::new())),
             content_locks: Arc::new(StdMutex::new(HashMap::new())),

@@ -1299,7 +1299,7 @@ impl Ed2kTransferRuntime {
     /// Job authority, independently learned routes and peer throttles survive.
     pub fn retire_callback_tickets(&self) {
         self.callback_tickets.lock().unwrap().tickets.clear();
-        *self.buddy_sources.lock() = Default::default();
+        self.buddy_sources.lock().retire();
         self.kad_callback_sender().retire_control_replies();
         self.callback_preparations.defer_pending();
     }

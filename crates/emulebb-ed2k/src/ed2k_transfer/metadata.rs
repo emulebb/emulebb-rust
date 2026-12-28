@@ -516,10 +516,6 @@ impl Ed2kTransferRuntime {
         if source.tcp_port == 0 {
             return Ok(());
         }
-        if discovery_source == Some(DownloadDiscoverySource::Kad) {
-            // Keep Buddy and callback contact details in this generation only.
-            self.remember_buddy_source(token, source);
-        }
         let server = match source.source_server {
             Some(SocketAddr::V4(server)) if server.port() != 0 && !server.ip().is_unspecified() => {
                 Some(server)
@@ -547,7 +543,7 @@ impl Ed2kTransferRuntime {
                         0 => super::download_coordinator::MAX_SOURCES_FILE_SOFT,
                         soft => soft,
                     };
-                    self.apply_peer_delta(
+                    self.apply_peer_delta_checked(
                         token,
                         MetadataDownloadPeerDelta::KadLowId {
                             ip: source.ip,
@@ -555,6 +551,8 @@ impl Ed2kTransferRuntime {
                             user_hash,
                             limit,
                         },
+                        None,
+                        Some(&self.kad_discovery(token, source)),
                     )
                     .await?;
                 }
