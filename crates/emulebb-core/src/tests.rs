@@ -246,7 +246,7 @@ mod transfer_lifecycle;
 mod upload_pages;
 
 /// Answer the real UDP bootstrap request and the following self lookup.
-async fn answer_bootstrap_and_self_lookup(
+pub(super) async fn answer_bootstrap_and_self_lookup(
     socket: &tokio::net::UdpSocket,
     node: &DhtNode,
     peer_id: NodeId,

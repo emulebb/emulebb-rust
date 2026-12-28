@@ -80,6 +80,13 @@ impl FirewallSchedule {
         false
     }
 
+    /// A changed TCP grant needs fresh helpers even on a stable Kad socket.
+    /// Allow a burst of lease changes to settle before spending wire traffic.
+    pub(super) fn tcp_remapped(&mut self) {
+        self.wait = Some(MIN_NETWORK_RETRY);
+        self.retry = INITIAL_RETRY;
+    }
+
     pub(super) fn finish(&mut self, round: Round, current: impl FnOnce() -> bool) {
         // WHY: absorb manual requests covered by this round before reading the
         // binding. A concurrent resume/IP change is then either seen here or

@@ -178,6 +178,8 @@ pub struct KadFirewallState {
     active_round: Option<UdpFirewallCheckRound>,
     udp_check_binding: Option<(Option<Ipv4Addr>, u64)>,
     recent_external_open: Option<RecentExternalOpen>,
+    /// The same public address and TCP assignment own the active and last settled checks.
+    tcp_endpoint: Option<crate::reachability::CallbackEndpoint>,
     active_tcp_round: Option<TcpFirewallCheckRound>,
     active_external_port_discovery: Option<ExternalPortDiscoveryRound>,
     discovered_external_udp_port: Option<u16>,
@@ -336,6 +338,9 @@ impl KadFirewallState {
         helper_ip: IpAddr,
         started_at: OffsetDateTime,
     ) -> bool {
+        if !self.tcp_endpoint_current() {
+            return false;
+        }
         let Some(round) = &mut self.active_tcp_round else {
             return false;
         };
@@ -377,6 +382,9 @@ impl KadFirewallState {
         reported_ip: IpAddr,
         observed_at: OffsetDateTime,
     ) -> FirewalledResponseOutcome {
+        if !self.tcp_endpoint_current() {
+            return FirewalledResponseOutcome::Ignored;
+        }
         let Some(round) = &mut self.active_tcp_round else {
             return FirewalledResponseOutcome::Ignored;
         };
@@ -829,6 +837,7 @@ impl KadFirewallState {
         self.last_udp_check_succeeded_at = Some(prepared_at);
         self.last_udp_check_failed_at = None;
 
+        self.tcp_endpoint = None;
         self.tcp_firewalled_verdict = Some(false);
         self.tcp_recheck_active = false;
         self.active_tcp_round = None;
