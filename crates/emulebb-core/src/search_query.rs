@@ -715,15 +715,32 @@ mod tests {
     }
 
     #[test]
-    fn server_projection_and_final_filter_keep_stock_document_extensions() {
-        for (filename, tag, document, audio) in [
-            ("Sample.xlsx", None, true, false),
-            ("Sample.xlsx", Some("Doc"), true, false),
-            ("Sample.xlsx", Some("Audio"), false, true),
-            ("Sample.odt", None, true, false),
-            ("Sample.pptx", None, true, false),
-            ("Sample.wv", None, false, true),
-            ("Sample.unrecognized", None, false, false),
+    fn server_projection_and_final_filter_keep_stock_families() {
+        for (filename, tag, expected) in [
+            ("Sample.xlsx", None, "Doc"),
+            ("Sample.xlsx", Some("Doc"), "Doc"),
+            ("Sample.xlsx", Some("Audio"), "Audio"),
+            ("Sample.odt", None, "Doc"),
+            ("Sample.pptx", None, "Doc"),
+            ("Sample.wv", None, "Audio"),
+            ("Sample.M4B", None, "Audio"),
+            ("Sample.m4b", Some("Pro"), "Audio"),
+            ("Sample.m4b", Some("Video"), "Video"),
+            ("Sample.msi", None, "Pro"),
+            ("Sample.MSI", Some("Pro"), "Pro"),
+            ("Sample.msi", Some("Arc"), "Arc"),
+            ("Sample.XPI", None, "Pro"),
+            ("Sample.xpi", Some("Pro"), "Pro"),
+            ("Sample.xpi", Some("Doc"), "Doc"),
+            ("Sample.zip", None, "Arc"),
+            ("Sample.iso", None, "Iso"),
+            ("Sample.emulecollection", None, "EmuleCollection"),
+            ("Sample", None, "unknown"),
+            ("Sample.raw", None, "unknown"),
+            ("Sample.raw", Some("Image"), "Image"),
+            ("Sample.run", None, "unknown"),
+            ("Sample.run", Some("Pro"), "Pro"),
+            ("Sample.unrecognized", None, "unknown"),
         ] {
             for origin in ["server", "global"] {
                 let mut file = server_file(Ed2kHash::from_bytes([0x22; 16]));
@@ -731,13 +748,23 @@ mod tests {
                 file.file_type = tag.map(str::to_string);
                 let mut req = request();
                 let projected = search_result_from_ed2k("43", &req, origin, None, file);
-                for (family, keep) in [("document", document), ("audio", audio)] {
+                assert_eq!(projected.file_type, expected, "{filename} {tag:?} {origin}");
+                for (family, internal) in [
+                    ("document", "Doc"),
+                    ("audio", "Audio"),
+                    ("video", "Video"),
+                    ("arc", "Arc"),
+                    ("pro", "Pro"),
+                    ("image", "Image"),
+                    ("iso", "Iso"),
+                    ("emulecollection", "EmuleCollection"),
+                ] {
                     req.r#type = family.to_string();
                     let mut results = vec![projected.clone()];
                     apply_search_filters(&mut results, &req);
                     assert_eq!(
                         !results.is_empty(),
-                        keep,
+                        expected == internal,
                         "{filename} {tag:?} {family} {origin}"
                     );
                 }

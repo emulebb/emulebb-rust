@@ -96,9 +96,12 @@ fn result_type_by_name(name: &str) -> Option<Ed2kFileType> {
     }
 }
 
-/// Return the broad ED2K/Kad file-type tag used for publishing and search
-/// constraints. This deliberately maps Archive/CD-image/Program to `Pro`.
+/// Preserve the existing Kad publication and local index vocabulary.
 pub(crate) fn ed2k_file_type_search_term(name: &str) -> Option<&'static str> {
+    // WHY: correcting the server family must not silently change Kad publications.
+    if ed2k_file_extension(name).is_some_and(|ext| ext.eq_ignore_ascii_case("m4b")) {
+        return Some("Video");
+    }
     ed2k_file_type_by_name(name).map(Ed2kFileType::search_term)
 }
 
@@ -111,24 +114,24 @@ pub(crate) fn ed2k_file_type_by_name(name: &str) -> Option<Ed2kFileType> {
 fn shared_type_by_extension(extension: &str) -> Option<Ed2kFileType> {
     match extension {
         "aac" | "ac3" | "aif" | "aifc" | "aiff" | "amr" | "ape" | "au" | "aud" | "audio"
-        | "cda" | "dmf" | "dsm" | "dts" | "far" | "flac" | "it" | "m1a" | "m2a" | "m4a" | "mdl"
-        | "med" | "mid" | "midi" | "mka" | "mod" | "mp1" | "mp2" | "mp3" | "mpa" | "mpc"
-        | "mtm" | "oga" | "ogg" | "opus" | "psm" | "ptm" | "ra" | "rmi" | "s3m" | "snd" | "stm"
-        | "umx" | "wav" | "weba" | "wma" | "xm" => Some(Ed2kFileType::Audio),
+        | "cda" | "dmf" | "dsm" | "dts" | "far" | "flac" | "it" | "m1a" | "m2a" | "m4a" | "m4b"
+        | "mdl" | "med" | "mid" | "midi" | "mka" | "mod" | "mp1" | "mp2" | "mp3" | "mpa"
+        | "mpc" | "mtm" | "oga" | "ogg" | "opus" | "psm" | "ptm" | "ra" | "rmi" | "s3m" | "snd"
+        | "stm" | "umx" | "wav" | "weba" | "wma" | "xm" => Some(Ed2kFileType::Audio),
         "3g2" | "3gp" | "3gp2" | "3gpp" | "amv" | "asf" | "avi" | "bik" | "divx" | "dvr-ms"
         | "flc" | "fli" | "flic" | "flv" | "hdmov" | "ifo" | "m1v" | "m2t" | "m2ts" | "m2v"
-        | "m4b" | "m4v" | "mkv" | "mov" | "movie" | "mp1v" | "mp2v" | "mp4" | "mpe" | "mpeg"
-        | "mpg" | "mpv" | "mpv1" | "mpv2" | "ogm" | "ogv" | "pva" | "qt" | "ram" | "ratdvd"
-        | "rm" | "rmm" | "rmvb" | "rv" | "smil" | "smk" | "swf" | "tp" | "ts" | "vid" | "video"
+        | "m4v" | "mkv" | "mov" | "movie" | "mp1v" | "mp2v" | "mp4" | "mpe" | "mpeg" | "mpg"
+        | "mpv" | "mpv1" | "mpv2" | "ogm" | "ogv" | "pva" | "qt" | "ram" | "ratdvd" | "rm"
+        | "rmm" | "rmvb" | "rv" | "smil" | "smk" | "swf" | "tp" | "ts" | "vid" | "video"
         | "vob" | "vp6" | "webm" | "wm" | "wmv" | "xvid" => Some(Ed2kFileType::Video),
         "bmp" | "emf" | "gif" | "ico" | "jfif" | "jpe" | "jpeg" | "jpg" | "pct" | "pcx" | "pic"
         | "pict" | "png" | "psd" | "psp" | "svg" | "tga" | "tif" | "tiff" | "webp" | "wmf"
         | "wmp" | "xif" => Some(Ed2kFileType::Image),
         "7z" | "ace" | "alz" | "arc" | "arj" | "bz2" | "cab" | "cbr" | "cbz" | "gz" | "hqx"
-        | "lha" | "lzh" | "msi" | "pak" | "par" | "par2" | "rar" | "sit" | "sitx" | "tar"
-        | "tbz2" | "tgz" | "xpi" | "z" | "zip" => Some(Ed2kFileType::Archive),
+        | "lha" | "lzh" | "pak" | "par" | "par2" | "rar" | "sit" | "sitx" | "tar" | "tbz2"
+        | "tgz" | "z" | "zip" => Some(Ed2kFileType::Archive),
         "apk" | "appx" | "bat" | "cmd" | "com" | "deb" | "exe" | "hta" | "js" | "jse" | "msc"
-        | "rpm" | "vbe" | "vbs" | "wsf" | "wsh" => Some(Ed2kFileType::Program),
+        | "msi" | "rpm" | "vbe" | "vbs" | "wsf" | "wsh" | "xpi" => Some(Ed2kFileType::Program),
         "bin" | "bwa" | "bwi" | "bws" | "bwt" | "ccd" | "cue" | "dmg" | "img" | "iso" | "mdf"
         | "mds" | "nrg" | "sub" | "toast" => Some(Ed2kFileType::CdImage),
         "chm" | "css" | "diz" | "doc" | "docx" | "dot" | "epub" | "hlp" | "htm" | "html"
@@ -165,6 +168,25 @@ mod tests {
             Some(Ed2kFileType::Audio)
         );
         assert_eq!(ed2k_result_file_type("255", "Sample.unrecognized"), None);
+    }
+
+    #[test]
+    fn received_families_keep_kad_publication_independent() {
+        let names = ["book.m4b", "setup.msi", "plugin.xpi"];
+        for tag in ["", "Pro"] {
+            assert_eq!(
+                names.map(|name| ed2k_result_file_type(tag, name)),
+                [
+                    Some(Ed2kFileType::Audio),
+                    Some(Ed2kFileType::Program),
+                    Some(Ed2kFileType::Program),
+                ]
+            );
+        }
+        assert_eq!(
+            names.map(ed2k_file_type_search_term),
+            [Some("Video"), Some("Pro"), Some("Pro")]
+        );
     }
 
     #[test]
