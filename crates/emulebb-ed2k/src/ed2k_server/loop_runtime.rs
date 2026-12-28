@@ -1236,7 +1236,7 @@ mod tests {
         ed2k_server::{
             Ed2kBackgroundSearchInterrupted, Ed2kServerConnectMode, Ed2kServerControlHandle,
             Ed2kServerListEventReceiver, Ed2kServerSearchHandle, OP_IDCHANGE, OP_LOGINREQUEST,
-            OP_SEARCHREQUEST, OP_SERVERIDENT, OP_SERVERLIST, OP_SERVERMESSAGE,
+            OP_SEARCHREQUEST, OP_SERVERIDENT, OP_SERVERLIST, OP_SERVERMESSAGE, OP_SERVERSTATUS,
             ServerUdpPollSchedule, ed2k_server_control_channel, ed2k_server_list_event_channel,
             encode_packet, new_ed2k_server_search_channel, search_keyword_via_background_session,
         },
@@ -1826,6 +1826,7 @@ mod tests {
         // No replies until both servers received a login. A second dial
         // to the winning endpoint cannot satisfy this test.
         let (mut loser, mut winner) = tokio::join!(accept_login(low), accept_login(high));
+        send_server_status(&mut loser, 11, 101).await;
         establish_login_with_id(&mut loser, 0).await;
         establish_login_with_id(&mut loser, 7).await;
         assert_deferred_without_publication(&mut loser).await;
@@ -1834,6 +1835,8 @@ mod tests {
         establish_login_with_id(&mut winner, id).await;
         wait_for_connected_endpoint(&runtime.state, endpoint).await;
         assert_eq!(runtime.state.read().await.client_id, Some(id));
+        assert_eq!(runtime.state.read().await.server_users, None);
+        assert_eq!(runtime.state.read().await.server_files, None);
         assert_eq!(runtime.reachability.octets(), id.to_le_bytes());
         stop_test_server_loop(runtime).await;
     }
@@ -2533,6 +2536,7 @@ mod tests {
                 .await
                 .unwrap();
             send_pre_login_metadata(&mut stream, "Losing server", "0.0", "loser.example").await;
+            send_server_status(&mut stream, 11, 101).await;
             let _ = loser_sent.send(());
             drain_until_closed(stream).await;
         });
@@ -2540,7 +2544,13 @@ mod tests {
         let winning_server = tokio::spawn(async move {
             let mut stream = accept_login(winning_listener).await;
             loser_sent_rx.await.unwrap();
+            send_server_status(&mut stream, 22, 202).await;
             send_pre_login_metadata(&mut stream, "Winning café", "1.0", "winner.example").await;
+            send_server_status(&mut stream, 33, 303).await;
+            stream
+                .write_all(&encode_packet(OP_SERVERSTATUS, &[0; 7], false).unwrap())
+                .await
+                .unwrap();
             establish_login_with_id(&mut stream, winning_id).await;
             drain_until_closed(stream).await;
         });
@@ -2596,9 +2606,13 @@ mod tests {
         timeout(Duration::from_secs(2), async {
             loop {
                 let state = runtime.state.read().await;
-                if state.server_name.as_deref() == Some("Winning café") {
-                    assert_eq!(state.server_version.as_deref(), Some("1.0"));
+                if state.server_version.as_deref() == Some("1.0") {
+                    assert_eq!(state.server_name.as_deref(), Some("Winning café"));
                     assert_eq!(state.server_dynamic_host.as_deref(), Some("winner.example"));
+                    assert_eq!(
+                        (state.server_users, state.server_files),
+                        (Some(33), Some(303))
+                    );
                     break;
                 }
                 drop(state);
@@ -2626,6 +2640,66 @@ mod tests {
                 .await
                 .expect("parallel test server should observe connection closure")
                 .unwrap();
+        }
+    }
+
+    async fn send_server_status(stream: &mut TcpStream, users: u32, files: u32) {
+        let payload = [users.to_le_bytes(), files.to_le_bytes()].concat();
+        stream
+            .write_all(&encode_packet(OP_SERVERSTATUS, &payload, false).unwrap())
+            .await
+            .unwrap();
+    }
+
+    async fn wait_for_server_status(runtime: &TestServerLoop, users: u32, files: u32) {
+        timeout(Duration::from_secs(2), async {
+            loop {
+                let state = runtime.state.read().await;
+                if state.server_users == Some(users) {
+                    assert_eq!(state.server_files, Some(files));
+                    break;
+                }
+                drop(state);
+                tokio::time::sleep(PARALLEL_ATTEMPT_POLL_INTERVAL).await;
+            }
+        })
+        .await
+        .expect("status should reach the selected server");
+    }
+
+    #[tokio::test]
+    async fn single_pending_and_directed_logins_accept_status_in_either_order() {
+        for (directed, status_first) in [(false, true), (false, false), (true, true), (true, false)]
+        {
+            let listener = TcpListener::bind((crate::test_bind_ip(), 0)).await.unwrap();
+            let endpoint = listener.local_addr().unwrap();
+            let mut config = test_config(vec![endpoint.to_string()], true);
+            // Connect options put even a single automatic target behind activation.
+            config.obfuscation_enabled = !directed;
+            let mode = if directed {
+                Ed2kServerConnectMode::Directed(endpoint.to_string())
+            } else {
+                Ed2kServerConnectMode::Automatic
+            };
+            let runtime = spawn_test_server_loop(Ed2kServerConnectPlan::new(config, mode));
+            if !directed {
+                reject_encrypted_probe(&listener).await;
+            }
+            let mut stream = accept_login(listener).await;
+            if status_first {
+                send_server_status(&mut stream, 22, 202).await;
+                if directed {
+                    wait_for_server_status(&runtime, 22, 202).await;
+                }
+            }
+            establish_login(&mut stream).await;
+            wait_for_connected_endpoint(&runtime.state, endpoint).await;
+            if status_first {
+                wait_for_server_status(&runtime, 22, 202).await;
+            }
+            send_server_status(&mut stream, 44, 404).await;
+            wait_for_server_status(&runtime, 44, 404).await;
+            stop_test_server_loop(runtime).await;
         }
     }
 
@@ -2850,6 +2924,7 @@ mod tests {
             let mut release_rx = release_rx.clone();
             stale_servers.push(tokio::spawn(async move {
                 let mut stream = accept_login(listener).await;
+                send_server_status(&mut stream, 11, 101).await;
                 accepted.send(()).await.unwrap();
                 release_rx.wait_for(|released| *released).await.unwrap();
                 let high_id = u32::from_le_bytes([0x10, 0x20, 0x30, 0x40]);
@@ -2886,6 +2961,8 @@ mod tests {
         release.send_replace(true);
 
         wait_for_connected_endpoint(&runtime.state, replacement_endpoint).await;
+        assert_eq!(runtime.state.read().await.server_users, None);
+        assert_eq!(runtime.state.read().await.server_files, None);
         stop_test_server_loop(runtime).await;
         stale_servers.push(replacement_server);
         for server in stale_servers {

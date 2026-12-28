@@ -49,24 +49,72 @@ pub(super) fn decode_callback_refusal(payload: &[u8]) -> Option<CallbackRefusal>
     }
 }
 
+#[derive(Debug)]
+struct TcpServerStatus {
+    users: u32,
+    files: u32,
+}
+
+impl TcpServerStatus {
+    fn decode(payload: &[u8]) -> Option<Self> {
+        let (users, rest) = payload.split_first_chunk::<4>()?;
+        Some(Self {
+            users: u32::from_le_bytes(*users),
+            files: u32::from_le_bytes(*rest.first_chunk()?),
+        })
+    }
+
+    async fn apply(self, session: &ServerSession, context: &ServerSessionContext) -> Result<()> {
+        let Self { users, files } = self;
+        {
+            let mut guard = session.state.write().await;
+            if !context.activation.is_active()
+                || context.session_cancel.is_cancelled()
+                || context.shutdown.load(std::sync::atomic::Ordering::Acquire)
+            {
+                bail!("ED2K server route retired during status update");
+            }
+            guard.server_users = Some(users);
+            guard.server_files = Some(files);
+        }
+        dump_ed2k_server_status_applied(session, users, files);
+        debug!(
+            "ED2K server status from {}: users={} files={}",
+            session.endpoint, users, files
+        );
+        Ok(())
+    }
+}
+
 #[derive(Debug, Default)]
-pub(super) struct PendingServerMetadata(Vec<Ed2kPacket>);
+pub(super) struct PendingServerMetadata {
+    frames: Vec<Ed2kPacket>,
+    status: Option<TcpServerStatus>,
+}
 
 impl PendingServerMetadata {
     fn retain(&mut self, packet: Ed2kPacket) {
         const MAX_FRAMES: usize = 8;
         const MAX_BYTES: usize = 64 * 1024;
+        // WHY: Some servers send status before IDCHANGE. Keep the latest
+        // complete pair private until activation, independent of banner limits.
+        if packet.opcode == OP_SERVERSTATUS {
+            if let Some(status) = TcpServerStatus::decode(&packet.payload) {
+                self.status = Some(status);
+            }
+            return;
+        }
         if matches!(packet.opcode, OP_SERVERIDENT | OP_SERVERMESSAGE)
-            && self.0.len() < MAX_FRAMES
+            && self.frames.len() < MAX_FRAMES
             && self
-                .0
+                .frames
                 .iter()
                 .map(|saved| saved.payload.len())
                 .sum::<usize>()
                 + packet.payload.len()
                 <= MAX_BYTES
         {
-            self.0.push(packet);
+            self.frames.push(packet);
         }
     }
 }
@@ -220,7 +268,11 @@ pub(super) async fn handle_server_packet(
                 });
             }
             if connected_transition {
-                for saved in std::mem::take(&mut session.pending_metadata).0 {
+                let pending = std::mem::take(&mut session.pending_metadata);
+                if let Some(status) = pending.status {
+                    status.apply(session, context).await?;
+                }
+                for saved in pending.frames {
                     if saved.opcode == OP_SERVERIDENT {
                         apply_server_ident(session, &saved.payload, false, context).await;
                     } else if let Err(error) =
@@ -278,19 +330,8 @@ pub(super) async fn handle_server_packet(
             }
         }
         OP_SERVERSTATUS => {
-            if packet.payload.len() >= 8 {
-                let users = u32::from_le_bytes(packet.payload[..4].try_into().unwrap());
-                let files = u32::from_le_bytes(packet.payload[4..8].try_into().unwrap());
-                {
-                    let mut guard = session.state.write().await;
-                    guard.server_users = Some(users);
-                    guard.server_files = Some(files);
-                }
-                dump_ed2k_server_status_applied(session, users, files);
-                debug!(
-                    "ED2K server status from {}: users={} files={}",
-                    session.endpoint, users, files
-                );
+            if let Some(status) = TcpServerStatus::decode(&packet.payload) {
+                status.apply(session, context).await?;
             }
         }
         OP_SERVERIDENT => {
@@ -824,6 +865,30 @@ fn server_string_encoding(server_flags: Option<u32>) -> Ed2kStringEncoding {
 #[cfg(test)]
 mod server_message_tests {
     use super::*;
+
+    #[test]
+    fn pending_status_and_text_have_independent_capacity() {
+        let mut pending = PendingServerMetadata::default();
+        for _ in 0..8 {
+            pending.retain(Ed2kPacket {
+                opcode: OP_SERVERSTATUS,
+                payload: vec![1; 8],
+            });
+            pending.retain(Ed2kPacket {
+                opcode: OP_SERVERMESSAGE,
+                payload: vec![0; 8 * 1024],
+            });
+        }
+        // A full text buffer still admits a complete status, including zero
+        // counts and the same trailing data accepted on an active session.
+        pending.retain(Ed2kPacket {
+            opcode: OP_SERVERSTATUS,
+            payload: vec![0, 0, 0, 0, 0, 0, 0, 0, 1],
+        });
+        assert_eq!(pending.frames.len(), 8);
+        let status = pending.status.unwrap();
+        assert_eq!((status.users, status.files), (0, 0));
+    }
 
     #[test]
     fn decodes_stock_server_message_semantics() {
