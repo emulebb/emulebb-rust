@@ -1530,7 +1530,7 @@ async fn file_source_limit_is_independent_for_two_files_after_a_live_change() {
     let leased = core
         .acquire_direct_download_source_leases(owner_a.token(), a, std::slice::from_ref(&first))
         .await;
-    assert_eq!(leased.0, [first.clone()]);
+    assert_eq!(leased.0, std::slice::from_ref(&first));
     with_file_source_limit(&core, 1);
     let denied = core
         .acquire_direct_download_source_leases(owner_a.token(), a, &[other])
