@@ -9,7 +9,7 @@ use crate::reachability::ServerReachabilityWriter;
 
 use super::offer_policy::{OfferFilesCapabilityAdvertisement, OfferFilesPolicy};
 use super::server_description::valid_dynamic_host;
-use super::server_events::{Ed2kServerListEvent, Ed2kServerListEventSender};
+use super::server_events::Ed2kServerListEvent;
 use super::tag_codec::{DecodedTag, DecodedTagName, DecodedTagValue, decode_tag_details};
 use super::types::{CallbackRequest, ServerSessionContext};
 use super::{
@@ -222,13 +222,7 @@ pub(super) async fn handle_server_packet(
             if connected_transition {
                 for saved in std::mem::take(&mut session.pending_metadata).0 {
                     if saved.opcode == OP_SERVERIDENT {
-                        apply_server_ident(
-                            session,
-                            &saved.payload,
-                            false,
-                            context.server_list_events.as_ref(),
-                        )
-                        .await;
+                        apply_server_ident(session, &saved.payload, false, context).await;
                     } else if let Err(error) =
                         apply_server_message(session, context, &saved.payload).await
                     {
@@ -301,13 +295,7 @@ pub(super) async fn handle_server_packet(
         }
         OP_SERVERIDENT => {
             let post_login = session.login_accepted;
-            apply_server_ident(
-                session,
-                &packet.payload,
-                post_login,
-                context.server_list_events.as_ref(),
-            )
-            .await;
+            apply_server_ident(session, &packet.payload, post_login, context).await;
             if allow_probe_search {
                 maybe_send_probe_search(session, context).await?;
             }
@@ -477,7 +465,7 @@ async fn apply_server_ident(
     session: &mut ServerSession,
     payload: &[u8],
     post_login: bool,
-    events: Option<&Ed2kServerListEventSender>,
+    context: &ServerSessionContext,
 ) {
     if post_login && session.has_server_ident_snapshot() {
         debug!(
@@ -500,9 +488,8 @@ async fn apply_server_ident(
     // Pre-login identity may describe the server. Negotiation still belongs
     // to the first eligible post-login advertisement.
     if post_login {
-        session.apply_legacy_server_offer_limits(ident.soft_files, ident.hard_files);
         session
-            .observe_offer_files_capability(ident.offer_files_capability.clone())
+            .observe_offer_files_ident(&ident, &context.shared_catalog)
             .await;
     }
     debug!(
@@ -513,7 +500,7 @@ async fn apply_server_ident(
         ident.offer_files_capability,
     );
     if (ident.name.is_some() || ident.description.is_some())
-        && let Some(sender) = events
+        && let Some(sender) = context.server_list_events.as_ref()
     {
         let _ = sender.send(Ed2kServerListEvent::MetadataUpdated {
             endpoint: session.directory_key.clone(),

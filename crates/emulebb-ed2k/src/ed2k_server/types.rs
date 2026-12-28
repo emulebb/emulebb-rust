@@ -42,6 +42,10 @@ pub enum Ed2kOfferFilePublishPhase {
 pub struct Ed2kOfferFilePublishStatus {
     pub phase: Ed2kOfferFilePublishPhase,
     pub last_success_at_ms: Option<i64>,
+    // Successful writes before the first IDENT have no server ACK. Keep
+    // two counts per existing hash instead of retaining a packet history.
+    smallest_batch: u16,
+    last_batch: u16,
 }
 
 impl Ed2kOfferFilesPublication {
@@ -62,38 +66,24 @@ impl Ed2kOfferFilesPublication {
     }
 
     pub fn mark_queued(&self, file_hash: Ed2kHash) {
-        let mut entries = self
-            .entries
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let previous_success = entries
-            .get(&file_hash)
-            .and_then(|status| status.last_success_at_ms);
-        entries.insert(
-            file_hash,
-            Ed2kOfferFilePublishStatus {
-                phase: Ed2kOfferFilePublishPhase::Queued,
-                last_success_at_ms: previous_success,
-            },
-        );
+        self.set_phase(&[file_hash], Ed2kOfferFilePublishPhase::Queued);
     }
 
     pub(super) fn mark_publishing(&self, file_hashes: &[Ed2kHash]) {
+        self.set_phase(file_hashes, Ed2kOfferFilePublishPhase::Publishing);
+    }
+
+    pub(super) fn mark_failed(&self, file_hashes: &[Ed2kHash]) {
+        self.set_phase(file_hashes, Ed2kOfferFilePublishPhase::Failed);
+    }
+
+    fn set_phase(&self, hashes: &[Ed2kHash], phase: Ed2kOfferFilePublishPhase) {
         let mut entries = self
             .entries
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        for file_hash in file_hashes {
-            let previous_success = entries
-                .get(file_hash)
-                .and_then(|status| status.last_success_at_ms);
-            entries.insert(
-                *file_hash,
-                Ed2kOfferFilePublishStatus {
-                    phase: Ed2kOfferFilePublishPhase::Publishing,
-                    last_success_at_ms: previous_success,
-                },
-            );
+        for &hash in hashes {
+            entries.entry(hash).or_default().phase = phase;
         }
     }
 
@@ -102,34 +92,38 @@ impl Ed2kOfferFilesPublication {
             .entries
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        for file_hash in file_hashes {
-            entries.insert(
-                *file_hash,
-                Ed2kOfferFilePublishStatus {
-                    phase: Ed2kOfferFilePublishPhase::Published,
-                    last_success_at_ms: Some(published_at_ms),
-                },
-            );
+        let count = u16::try_from(file_hashes.len()).expect("stock offer packet is bounded to 200");
+        for &hash in file_hashes {
+            let entry = entries.entry(hash).or_default();
+            entry.phase = Ed2kOfferFilePublishPhase::Published;
+            entry.last_success_at_ms = Some(published_at_ms);
+            entry.last_batch = count;
+            if entry.smallest_batch == 0 || count < entry.smallest_batch {
+                entry.smallest_batch = count;
+            }
         }
     }
 
-    pub(super) fn mark_failed(&self, file_hashes: &[Ed2kHash]) {
+    /// A first late IDENT can invalidate a successful socket write. A previous
+    /// smaller offer of the same hash may still occupy a distinct-file slot.
+    pub(super) fn requeue_oversized(
+        &self,
+        limit: usize,
+        mut requeue: impl FnMut(Ed2kHash, bool),
+    ) -> usize {
         let mut entries = self
             .entries
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        for file_hash in file_hashes {
-            let previous_success = entries
-                .get(file_hash)
-                .and_then(|status| status.last_success_at_ms);
-            entries.insert(
-                *file_hash,
-                Ed2kOfferFilePublishStatus {
-                    phase: Ed2kOfferFilePublishPhase::Failed,
-                    last_success_at_ms: previous_success,
-                },
-            );
+        let mut rejected = 0;
+        for (&hash, status) in entries.iter_mut() {
+            if usize::from(status.last_batch) > limit {
+                requeue(hash, usize::from(status.smallest_batch) > limit);
+                *status = Ed2kOfferFilePublishStatus::default();
+                rejected += 1;
+            }
         }
+        rejected
     }
 }
 
@@ -820,6 +814,38 @@ mod offer_files_publication_tests {
     use emulebb_kad_proto::Ed2kHash;
 
     use super::{Ed2kOfferFilePublishPhase, Ed2kOfferFilesPublication};
+
+    #[test]
+    fn a_rejected_refresh_keeps_an_earlier_distinct_slot() {
+        let publication = Ed2kOfferFilesPublication::default();
+        let first = Ed2kHash([1; 16]);
+        let second = Ed2kHash([2; 16]);
+        let third = Ed2kHash([3; 16]);
+        publication.mark_published(&[first], 1);
+        publication.mark_published(&[first, second, third], 2);
+        publication.mark_published(&[third], 3);
+        publication.mark_queued(second);
+        let mut retries = Vec::new();
+        assert_eq!(
+            publication.requeue_oversized(1, |hash, release| retries.push((hash, release))),
+            2
+        );
+        assert!(retries.contains(&(first, false)));
+        assert!(retries.contains(&(second, true)));
+        assert_eq!(publication.status(&first).unwrap().last_success_at_ms, None);
+        assert_eq!(
+            publication.status(&second).unwrap().phase,
+            Ed2kOfferFilePublishPhase::Queued
+        );
+        assert_eq!(
+            publication.status(&third).unwrap().last_success_at_ms,
+            Some(3)
+        );
+        assert_eq!(
+            publication.requeue_oversized(1, |_, _| panic!("duplicate")),
+            0
+        );
+    }
 
     #[test]
     fn failed_retry_preserves_last_success_until_session_reset() {

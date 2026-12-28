@@ -23,17 +23,19 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 
 use crate::ed2k_tcp::MAX_ED2K_PACKET_LEN;
+use crate::ed2k_transfer::Ed2kSharedCatalog;
 
 use super::Ed2kServerFailure;
 use super::background::BackgroundCallbackRequests;
 #[cfg(feature = "packet-diagnostics")]
 use super::diagnostics::{Ed2kServerPacketCapture, Ed2kServerSendAttempt};
 use super::offer_policy::{
-    LiveOfferLimits, OFFER_FILES_LEGACY_MIN_INTERVAL, OFFER_FILES_NEGOTIATION_WAIT,
-    OfferFilesCapabilityAdvertisement, OfferFilesPolicy,
+    LiveOfferLimits, OFFER_FILES_LEGACY_MIN_INTERVAL, OFFER_FILES_LOCAL_BATCH_MAX,
+    OFFER_FILES_NEGOTIATION_WAIT, OfferFilesCapabilityAdvertisement, OfferFilesPolicy,
 };
 use super::packet_handler::{
-    PendingServerMetadata, decode_id_change_payload, log_uncorrelated_server_reject,
+    DecodedServerIdent, PendingServerMetadata, decode_id_change_payload,
+    log_uncorrelated_server_reject,
 };
 use super::startup::OfferedFileEntry;
 use super::{
@@ -736,9 +738,10 @@ impl ServerSession {
         self.publish_offer_files_pacing_state().await;
     }
 
-    pub(super) async fn observe_offer_files_capability(
+    pub(super) async fn observe_offer_files_ident(
         &mut self,
-        advertisement: OfferFilesCapabilityAdvertisement,
+        ident: &DecodedServerIdent,
+        catalog: &Ed2kSharedCatalog,
     ) {
         if self.offer_files_capability_snapshot.is_some() {
             debug!(
@@ -751,20 +754,31 @@ impl ServerSession {
         if self.offer_files_negotiation_timeout_due() {
             self.request_offer_files_negotiation_fallback().await;
         }
+        let advertisement = &ident.offer_files_capability;
         self.offer_files_capability_snapshot = Some(advertisement.clone());
+        let late_limit = self.late_offer_packet_limit();
+        if late_limit.is_some() {
+            // A timing fallback is final. A late valid limit cannot enlarge
+            // an already known classic budget.
+            self.live_offer_limits
+                .observe(self.server_soft_files, self.server_hard_files);
+        }
+        self.apply_legacy_server_offer_limits(ident.soft_files, ident.hard_files);
         if self.offer_files_capability_enabled
             && matches!(
                 self.offer_files_pacing,
                 OfferFilesPacingMode::AwaitingCapability
             )
         {
-            self.lock_offer_files_capability(advertisement);
+            self.lock_offer_files_capability(advertisement.clone());
             if self.login_accepted
                 && self.offer_files_publish_requested
                 && self.offer_files_pacing_allows_publication()
             {
                 self.schedule_offer_files_after_pacing_resolution();
             }
+        } else if let Some(limit) = late_limit {
+            self.reconcile_early_offers(catalog, limit).await;
         } else if self.login_accepted {
             debug!(
                 "ignoring late ED2K offer-files capability from {} after pacing mode was locked",
@@ -772,6 +786,62 @@ impl ServerSession {
             );
         }
         self.publish_offer_files_pacing_state().await;
+    }
+
+    /// A late first snapshot may narrow packet size. It can never activate
+    /// v1, reset the wire clock or modify a one-shot session.
+    fn late_offer_packet_limit(&self) -> Option<usize> {
+        if self.trace_role == "background"
+            && self.login_accepted
+            && self.offer_files_capability_enabled
+            && matches!(self.offer_files_pacing, OfferFilesPacingMode::Legacy { .. })
+            && let Some(OfferFilesCapabilityAdvertisement::Supported(policy)) =
+                &self.offer_files_capability_snapshot
+        {
+            return Some(policy.packet_max());
+        }
+        None
+    }
+
+    async fn reconcile_early_offers(&mut self, catalog: &Ed2kSharedCatalog, limit: usize) {
+        if self.offer_files_sent_at.is_none() || limit >= OFFER_FILES_LOCAL_BATCH_MAX as usize {
+            return;
+        }
+
+        // Keep only the original publication ledger. Reconcile it once when
+        // the first complete advert arrives, even if the pump is now idle.
+        let publication = self.state.read().await.offer_files_publication.clone();
+        let rejected = {
+            let mut catalog = catalog.write().await;
+            publication.requeue_oversized(limit, |hash, release_slot| {
+                self.offer_files_published_hashes.remove(&hash.0);
+                if release_slot {
+                    self.offer_files_distinct_published_hashes.remove(&hash.0);
+                }
+                catalog.update_stats_by_hash(&hash, |entry| {
+                    entry.publish.last_ed2k_publish_unix_ms = 0;
+                });
+            })
+        };
+        if rejected == 0 {
+            return;
+        }
+        self.offer_files_catalog_cursor = 0;
+        self.offer_files_suppression_start = None;
+        self.request_offer_files_publish();
+        let mut state = self.state.write().await;
+        let progress = &mut state.offer_files_progress;
+        progress.published_entries = self.offer_files_published_hashes.len();
+        progress.pending_entries = progress
+            .total_entries
+            .saturating_sub(progress.published_entries);
+        progress.next_cursor = 0;
+        progress.wrapped = false;
+        progress.session_pump_active = self.offer_files_publish_requested;
+        debug!(
+            rejected,
+            limit, "requeued oversized classic offers after late ED2K server identification"
+        );
     }
 
     pub(super) fn has_server_ident_snapshot(&self) -> bool {
@@ -967,9 +1037,11 @@ impl ServerSession {
                 // per-packet cap lets the legacy pump exceed the advertised
                 // limit across successive packets. `ST_HARDFILES` is the
                 // independent exclusive boundary for every packet.
-                super::server_entry::server_offer_file_packet_limit(
+                let classic = super::server_entry::server_offer_file_packet_limit(
                     self.live_offer_limits.hard(self.server_hard_files),
-                )
+                );
+                self.late_offer_packet_limit()
+                    .map_or(classic, |limit| classic.min(limit))
             }
             OfferFilesPacingMode::AwaitingCapability => 0,
         }
@@ -2113,6 +2185,23 @@ mod tests {
             !session.has_publishable_offer_files(),
             "a new hash must remain blocked after the soft budget is exhausted"
         );
+    }
+
+    impl ServerSession {
+        async fn observe_offer_files_capability(
+            &mut self,
+            advertisement: OfferFilesCapabilityAdvertisement,
+        ) {
+            let ident = DecodedServerIdent {
+                name: None,
+                description: None,
+                soft_files: None,
+                hard_files: None,
+                offer_files_capability: advertisement,
+            };
+            self.observe_offer_files_ident(&ident, &Ed2kSharedCatalog::default())
+                .await;
+        }
     }
 
     #[tokio::test]
