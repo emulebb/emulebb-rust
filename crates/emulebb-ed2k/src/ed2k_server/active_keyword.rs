@@ -63,11 +63,6 @@ pub struct Ed2kUdpKeywordSearchOptions<'a> {
     pub cancel: &'a CancellationToken,
 }
 
-struct UdpKeywordSearchPayloads {
-    legacy: Vec<u8>,
-    large_file: Vec<u8>,
-}
-
 /// eMule advances the global UDP server walk every 750 ms
 /// (`SearchResultsWnd::TimerGlobalSearch`).
 const UDP_KEYWORD_SERVER_WALK_INTERVAL: Duration = Duration::from_millis(750);
@@ -78,16 +73,6 @@ const UDP_KEYWORD_SERVER_WALK_INTERVAL: Duration = Duration::from_millis(750);
 /// one-shot socket otherwise loses late replies or the tail of a multi-datagram
 /// response.
 const UDP_KEYWORD_RESPONSE_GRACE: Duration = Duration::from_secs(5);
-
-fn encode_udp_keyword_search_payloads(
-    query: &str,
-    criteria: &SearchCriteria,
-) -> Result<UdpKeywordSearchPayloads> {
-    Ok(UdpKeywordSearchPayloads {
-        legacy: encode_search_request_with_criteria(query, criteria, false)?,
-        large_file: encode_search_request_with_criteria(query, criteria, true)?,
-    })
-}
 
 fn eligible_udp_keyword_search_servers(
     config: &Ed2kRuntimeConfig,
@@ -120,6 +105,14 @@ async fn drain_keyword_udp_responses(
     cancel: &CancellationToken,
 ) -> Option<anyhow::Error> {
     if queried_servers.is_empty() {
+        // An incompatible destination still takes one walk tick. No permitted
+        // sender exists yet, so wait without reading or starting a reply grace.
+        if response_quiet_grace.is_none() {
+            tokio::select! {
+                () = cancel.cancelled() => {},
+                () = tokio::time::sleep_until(deadline) => {},
+            }
+        }
         return None;
     }
     loop {
@@ -176,7 +169,7 @@ async fn drain_keyword_udp_responses(
 async fn send_keyword_search_to_server(
     socket: &tokio::net::UdpSocket,
     server: &ResolvedServerEntry,
-    payloads: &UdpKeywordSearchPayloads,
+    search_payload: &[u8],
     attempt: usize,
     server_count: usize,
 ) -> Result<()> {
@@ -187,11 +180,6 @@ async fn send_keyword_search_to_server(
         server.base_endpoint(),
         server.entry.display_name()
     );
-    let search_payload = if server.entry.udp_flags & SERVER_UDP_FLAG_LARGEFILES != 0 {
-        &payloads.large_file
-    } else {
-        &payloads.legacy
-    };
     send_udp_keyword_search(socket, server, search_payload)
         .await
         .inspect_err(|error| {
@@ -227,15 +215,25 @@ pub async fn search_keyword_udp_servers(
     if let Some(progress_sink) = progress_sink {
         progress_sink(0, configured_servers.len());
     }
-    if configured_servers.is_empty() {
+    if configured_servers.is_empty() || cancel.is_cancelled() {
         return Ok(Vec::new());
     }
 
-    // The configured server list can mix legacy and LARGEFILES-capable nodes.
-    // Build both stock wire variants once, then select per destination instead
-    // of either dropping criteria or sending an unsupported uint64 leaf.
-    let search_payloads = encode_udp_keyword_search_payloads(query, criteria)?;
-    if search_payloads.legacy.is_empty() {
+    // The TCP connection's flags do not describe the other UDP servers.
+    // Encode the exact criteria once. A 32-bit substitute changes the query.
+    let search_payload = encode_search_request_with_criteria(query, criteria, true)?;
+    if search_payload.is_empty() {
+        return Ok(Vec::new());
+    }
+    let wide = criteria.requires_64bit_size();
+    let supports_search = |server: &ConfiguredServerEntry| {
+        !wide || server.udp_flags & SERVER_UDP_FLAG_LARGEFILES != 0
+    };
+    let server_count = configured_servers.len();
+    if !configured_servers.iter().any(supports_search) {
+        if let Some(progress_sink) = progress_sink {
+            progress_sink(server_count, server_count);
+        }
         return Ok(Vec::new());
     }
 
@@ -247,7 +245,6 @@ pub async fn search_keyword_udp_servers(
     let mut results = Vec::new();
     let mut last_error = None;
     let mut queried_servers = Vec::new();
-    let server_count = configured_servers.len();
 
     for (attempt_index, configured_server) in configured_servers.into_iter().enumerate() {
         if let Some(progress_sink) = progress_sink {
@@ -256,35 +253,38 @@ pub async fn search_keyword_udp_servers(
         if cancel.is_cancelled() {
             return Ok(Vec::new());
         }
-        let resolved_server = match resolve_server_entry(&configured_server, bind_ip, config).await
-        {
-            Ok(server) => server,
-            Err(error) => {
-                warn!(
-                    "failed to resolve ED2K UDP keyword-search server {} name={}: {error}",
-                    configured_server.base_endpoint_text(),
-                    configured_server.display_name()
-                );
+        // Stock advances progress on skips but accepts replies only after a send.
+        if supports_search(&configured_server) {
+            let resolved_server =
+                match resolve_server_entry(&configured_server, bind_ip, config).await {
+                    Ok(server) => server,
+                    Err(error) => {
+                        warn!(
+                            "failed to resolve ED2K UDP keyword-search server {} name={}: {error}",
+                            configured_server.base_endpoint_text(),
+                            configured_server.display_name()
+                        );
+                        last_error = Some(error);
+                        continue;
+                    }
+                };
+            if excluded_endpoint == Some(resolved_server.base_endpoint()) {
+                continue;
+            }
+            if let Err(error) = send_keyword_search_to_server(
+                &socket,
+                &resolved_server,
+                &search_payload,
+                attempt_index + 1,
+                server_count,
+            )
+            .await
+            {
                 last_error = Some(error);
                 continue;
             }
-        };
-        if excluded_endpoint == Some(resolved_server.base_endpoint()) {
-            continue;
+            queried_servers.push(resolved_server);
         }
-        if let Err(error) = send_keyword_search_to_server(
-            &socket,
-            &resolved_server,
-            &search_payloads,
-            attempt_index + 1,
-            server_count,
-        )
-        .await
-        {
-            last_error = Some(error);
-            continue;
-        }
-        queried_servers.push(resolved_server);
 
         let pacing_deadline = TokioInstant::now() + UDP_KEYWORD_SERVER_WALK_INTERVAL;
         if let Some(error) = drain_keyword_udp_responses(
@@ -584,6 +584,9 @@ async fn search_keyword_on_server(
 }
 
 #[cfg(test)]
+mod udp_tests;
+
+#[cfg(test)]
 mod tests {
     use std::{
         net::{Ipv4Addr, SocketAddr},
@@ -601,7 +604,7 @@ mod tests {
     use super::{
         Ed2kUdpKeywordSearchOptions, SearchCriteria, drain_keyword_udp_responses,
         eligible_udp_keyword_search_servers, encode_search_request_with_criteria,
-        encode_udp_keyword_search_payloads, search_keyword_on_server, search_keyword_udp_servers,
+        search_keyword_on_server, search_keyword_udp_servers,
     };
 
     async fn read_active_keyword_frame(stream: &mut TcpStream) -> (u8, Vec<u8>) {
@@ -792,28 +795,6 @@ mod tests {
 
         assert!(results.is_empty());
         server_task.await.unwrap();
-    }
-
-    #[test]
-    fn udp_keyword_search_builds_capability_specific_criteria_payloads() {
-        let criteria = SearchCriteria {
-            file_type: Some("Video".to_string()),
-            min_size: Some(u64::from(u32::MAX) + 1),
-            min_complete_sources: Some(3),
-            ..SearchCriteria::default()
-        };
-
-        let payloads = encode_udp_keyword_search_payloads("sample", &criteria).unwrap();
-
-        assert_eq!(
-            payloads.legacy,
-            encode_search_request_with_criteria("sample", &criteria, false).unwrap()
-        );
-        assert_eq!(
-            payloads.large_file,
-            encode_search_request_with_criteria("sample", &criteria, true).unwrap()
-        );
-        assert_ne!(payloads.legacy, payloads.large_file);
     }
 
     #[test]
