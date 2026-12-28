@@ -5,14 +5,30 @@ use super::super::download_source_policy::{
 use super::*;
 use emulebb_ed2k::networking::EgressRoute;
 use tokio::{
-    net::TcpStream,
+    net::{TcpStream, UdpSocket},
     time::{sleep, timeout},
 };
 
 const BUDGET: Duration = Duration::from_secs(10);
 const POLL: Duration = Duration::from_millis(10);
+const LOOPBACK: (Ipv4Addr, u16) = (Ipv4Addr::LOCALHOST, 0);
 
 async fn server_pair(label: &str) -> (EmulebbCore, [TcpListener; 2], std::path::PathBuf) {
+    let listeners = [
+        TcpListener::bind(LOOPBACK).await.unwrap(),
+        TcpListener::bind(LOOPBACK).await.unwrap(),
+    ];
+    let endpoints = listeners
+        .each_ref()
+        .map(|listener| listener.local_addr().unwrap());
+    let (core, database) = server_directory(label, endpoints).await;
+    (core, listeners, database)
+}
+
+async fn server_directory(
+    label: &str,
+    endpoints: [SocketAddr; 2],
+) -> (EmulebbCore, std::path::PathBuf) {
     let root = unique_runtime_dir(label);
     let database = root.join("profile.sqlite");
     let mut network = test_network_config_with_store(
@@ -20,28 +36,20 @@ async fn server_pair(label: &str) -> (EmulebbCore, [TcpListener; 2], std::path::
         KadLocalStoreConfig::default(),
         SnoopQueueConfig::default(),
     );
-    let loopback = (Ipv4Addr::LOCALHOST, 0);
-    let listeners = [
-        TcpListener::bind(loopback).await.unwrap(),
-        TcpListener::bind(loopback).await.unwrap(),
-    ];
     // No public bootstrap, gateway probes, STUN, or automatic reconnect.
     network.egress_route = EgressRoute::DirectSystemRoute;
     network.vpn_guard.mode = emulebb_settings::product::VpnMode::Off;
     network.bind_ip = Ipv4Addr::LOCALHOST;
     network.p2p_bind_ip = Some(Ipv4Addr::LOCALHOST);
     network.listen_port = 0;
-    network.kad_bind_addr = SocketAddr::from(loopback);
+    network.kad_bind_addr = SocketAddr::from(LOOPBACK);
     network.nat_config.enabled = false;
     network.ed2k.enable_udp_reask = false;
     network.ed2k.egress_route = EgressRoute::DirectSystemRoute;
     network.ed2k.reconnect_enabled = false;
     network.ed2k.safe_server_connect = false;
     network.ed2k.obfuscation_enabled = false;
-    network.ed2k.server_endpoints = listeners
-        .iter()
-        .map(|listener| listener.local_addr().unwrap().to_string())
-        .collect();
+    network.ed2k.server_endpoints = endpoints.iter().map(ToString::to_string).collect();
     let core = EmulebbCore::new_with_network(
         "test",
         test_index_with_settings(
@@ -51,8 +59,7 @@ async fn server_pair(label: &str) -> (EmulebbCore, [TcpListener; 2], std::path::
         root.join("transfers"),
         Some(network),
     ).unwrap();
-    for (listener, name) in listeners.iter().zip(["Saved A", "Saved B"]) {
-        let endpoint = listener.local_addr().unwrap();
+    for (endpoint, name) in endpoints.into_iter().zip(["Saved A", "Saved B"]) {
         core.import_server_resource(&emulebb_metadata::MetadataServerImport {
             address: endpoint.ip().to_string(),
             port: endpoint.port(),
@@ -61,7 +68,7 @@ async fn server_pair(label: &str) -> (EmulebbCore, [TcpListener; 2], std::path::
         .await
         .unwrap();
     }
-    (core, listeners, database)
+    (core, database)
 }
 
 async fn login(listener: &TcpListener) -> TcpStream {
@@ -124,6 +131,113 @@ fn assert_beta(row: &ServerInfo, name: &str, version: &str) {
     assert!(row.dyn_ip.is_empty());
     assert_eq!((row.users, row.files), (7, 77));
     assert_eq!((row.soft_files, row.hard_files), (400, 600));
+}
+
+fn sample_range(wide: bool) -> Vec<u8> {
+    // AND(sample, AND(size >= 5 GiB, size <= 8 GiB)).
+    let mut packet = b"\x00\x00\x01\x06\x00sample\x00\x00".to_vec();
+    for (gib, op) in [(5u64, 3), (8, 4)] {
+        if wide {
+            packet.push(8);
+            packet.extend_from_slice(&(gib << 30).to_le_bytes());
+        } else {
+            packet.push(3);
+            packet.extend_from_slice(&u32::MAX.to_le_bytes());
+        }
+        packet.extend_from_slice(&[op, 1, 0, 2]);
+    }
+    packet
+}
+
+#[tokio::test]
+async fn global_udp_size_bounds_are_independent_of_the_connected_tcp_server() {
+    const LARGEFILES: u32 = 0x100;
+    for tcp_flags in [0, LARGEFILES] {
+        let listener = TcpListener::bind(LOOPBACK).await.unwrap();
+        let a = listener.local_addr().unwrap();
+        let mut udp = UdpSocket::bind(LOOPBACK).await.unwrap();
+        // A server's UDP search port is its directory port plus four.
+        if udp.local_addr().unwrap().port().checked_sub(4) == Some(a.port()) {
+            udp = UdpSocket::bind(LOOPBACK).await.unwrap();
+        }
+        let b = SocketAddr::from((Ipv4Addr::LOCALHOST, udp.local_addr().unwrap().port() - 4));
+        let (core, _) = server_directory("global-size", [a, b]).await;
+        core.note_ed2k_server_status(
+            &b.to_string(),
+            7,
+            77,
+            80,
+            3,
+            15,
+            400,
+            600,
+            LARGEFILES,
+            0,
+            0,
+            None,
+            0,
+        )
+        .await
+        .unwrap();
+
+        timeout(BUDGET * 2, async {
+            core.connect_ed2k_server(&a.to_string())
+                .await
+                .unwrap()
+                .unwrap();
+            let mut stream = login(&listener).await;
+            let id_change = [Ipv4Addr::LOCALHOST.octets(), tcp_flags.to_le_bytes()].concat();
+            send(&mut stream, 0xe3, 0x40, &id_change).await;
+            while core.connected_ed2k_server_endpoint().await != Some(a) {
+                sleep(POLL).await;
+            }
+
+            let request = SearchCreate {
+                query: "sample".into(),
+                method: "global".into(),
+                min_size_bytes: Some(5 << 30),
+                max_size_bytes: Some(8 << 30),
+                ..Default::default()
+            };
+            let cancel = CancellationToken::new();
+            let search = core.search_ed2k_servers(
+                "1",
+                &request,
+                Some(SearchNetworkMethod::Ed2kGlobal),
+                &cancel,
+                None,
+            );
+            let servers = async {
+                loop {
+                    let (protocol, opcode, body) = read_frame(&mut stream).await;
+                    if opcode == 0x16 {
+                        assert_eq!(protocol, 0xe3);
+                        assert_eq!(body, sample_range(tcp_flags != 0));
+                        break;
+                    }
+                }
+                send(&mut stream, 0xe3, 0x33, &0u32.to_le_bytes()).await;
+                let mut packet = [0; 128];
+                loop {
+                    let n = udp.recv(&mut packet).await.unwrap();
+                    if packet[..n].starts_with(&[0xe3, 0x98]) {
+                        assert_eq!(&packet[2..n], sample_range(true));
+                        break;
+                    }
+                }
+            };
+            let (result, ()) = tokio::join!(search, servers);
+            assert!(matches!(
+                result.unwrap(),
+                Ed2kServerSearchOutcome::Completed {
+                    status_reason: None
+                }
+            ));
+            core.disconnect_ed2k().await.unwrap();
+        })
+        .await
+        .expect("connected search and independent UDP sweep");
+    }
 }
 
 #[tokio::test]
