@@ -39,7 +39,13 @@ async fn send_page(stream: &mut TcpStream, hash: u8, more: bool) {
         .unwrap();
 }
 
-async fn test_late_page(cancel_first: bool, continuation: bool, late_more: Option<bool>) {
+#[derive(Clone, Copy)]
+enum LatePage {
+    Row { more: bool },
+    Empty,
+}
+
+async fn test_late_page(cancel_first: bool, continuation: bool, late: Option<LatePage>) {
     let listener = TcpListener::bind((crate::test_bind_ip(), 0)).await.unwrap();
     let server = background_test_server(listener.local_addr().unwrap());
     let context = background_test_context(Arc::default(), BUDGET);
@@ -101,7 +107,7 @@ async fn test_late_page(cancel_first: bool, continuation: bool, late_more: Optio
             Some(sink),
         );
         let reply = async {
-            if let Some(more) = late_more {
+            if let Some(page) = late {
                 // Neither a status packet nor malformed data consumes A's page.
                 stream
                     .write_all(&encode_packet(OP_SEARCHRESULT, &[1], false).unwrap())
@@ -116,22 +122,43 @@ async fn test_late_page(cancel_first: bool, continuation: bool, late_more: Optio
                         .await
                         .is_err()
                 );
-                send_page(&mut stream, 2, more).await;
+                let paged = matches!(page, LatePage::Empty);
+                match page {
+                    LatePage::Row { more } => send_page(&mut stream, 2, more).await,
+                    LatePage::Empty => {
+                        let empty = empty_search_result_page(false);
+                        stream
+                            .write_all(&encode_packet(OP_SEARCHRESULT, &empty, false).unwrap())
+                            .await
+                            .unwrap();
+                    }
+                }
                 assert_eq!(next_command(&mut stream).await.0, OP_SEARCHREQUEST);
-                send_page(&mut stream, 3, false).await;
+                send_page(&mut stream, 3, paged).await;
+                if paged {
+                    assert_eq!(
+                        next_command(&mut stream).await,
+                        (OP_QUERY_MORE_RESULT, Vec::new())
+                    );
+                    send_page(&mut stream, 4, false).await;
+                }
             }
         };
         let (result, ()) = tokio::join!(second, reply);
-        if late_more.is_some() {
+        if let Some(page) = late {
             let Ed2kBackgroundKeywordSearchOutcome::Replied(files) = result.unwrap() else {
                 panic!("second query did not receive its own reply");
             };
-            assert_eq!(files.len(), 1);
-            assert_eq!(files[0].file_hash, Ed2kHash([3; 16]));
-            assert_eq!(
-                observations.try_recv().unwrap().file.file_hash,
-                Ed2kHash([3; 16])
-            );
+            let expected: &[u8] = match page {
+                LatePage::Row { .. } => &[3],
+                LatePage::Empty => &[3, 4],
+            };
+            assert_eq!(files.len(), expected.len());
+            for (file, &marker) in files.iter().zip(expected) {
+                let hash = Ed2kHash([marker; 16]);
+                assert_eq!(file.file_hash, hash);
+                assert_eq!(observations.try_recv().unwrap().file.file_hash, hash);
+            }
             context.session_cancel.cancel();
         } else {
             assert!(result.unwrap_err().is::<Ed2kBackgroundSearchInterrupted>());
@@ -152,8 +179,15 @@ async fn test_late_page(cancel_first: bool, continuation: bool, late_more: Optio
 #[tokio::test]
 async fn late_page_cannot_complete_or_page_the_next_query() {
     for more in [true, false] {
-        test_late_page(true, false, Some(more)).await;
-        test_late_page(false, true, Some(more)).await;
+        test_late_page(true, false, Some(LatePage::Row { more })).await;
+        test_late_page(false, true, Some(LatePage::Row { more })).await;
+    }
+}
+
+#[tokio::test]
+async fn stale_empty_first_reply_preserves_paging_for_the_next_query() {
+    for cancel_first in [true, false] {
+        test_late_page(cancel_first, false, Some(LatePage::Empty)).await;
     }
 }
 
