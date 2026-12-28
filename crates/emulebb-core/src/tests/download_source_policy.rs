@@ -1397,6 +1397,121 @@ async fn queued_swap_revalidates_ownership_and_keeps_the_original_retry_on_refus
     );
 }
 
+fn with_file_source_limit(core: &EmulebbCore, limit: usize) {
+    core.ed2k_transfers.apply_download_coordinator_config(
+        emulebb_ed2k::ed2k_transfer::Ed2kDownloadCoordinatorConfig {
+            max_sources_per_file: limit,
+            ..Default::default()
+        },
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn file_source_limit_one_allows_the_only_registered_endpoint() {
+    let core = EmulebbCore::new_in_memory("test", FileIndex::in_memory().unwrap()).unwrap();
+    let file = Ed2kHash::from_bytes([0x41; 16]);
+    let owner = a4af_test_owner(&core, file);
+    with_file_source_limit(&core, 1);
+    let source = direct_test_source(file, Ipv4Addr::new(192, 0, 2, 44), 4662);
+    let observed = std::slice::from_ref(&source);
+    assert_eq!(
+        core.register_download_source_candidates(file, observed)
+            .await,
+        (0, 1)
+    );
+    assert_eq!(
+        core.register_download_source_candidates(file, observed)
+            .await,
+        (1, 1)
+    );
+    // No more discovery is needed. The first dial must still be admitted.
+    assert!(!core.ed2k_transfers.can_engage_file_source(1));
+    let (leased, deferred, delay) = core
+        .acquire_direct_download_source_leases(owner.token(), file, observed)
+        .await;
+    assert_eq!(leased, observed);
+    assert_eq!((deferred, delay), (0, None));
+}
+
+#[tokio::test(start_paused = true)]
+async fn file_source_limit_counts_leases_across_rounds_and_preserves_alternates() {
+    let core = EmulebbCore::new_in_memory("test", FileIndex::in_memory().unwrap()).unwrap();
+    let file = Ed2kHash::from_bytes([0x42; 16]);
+    let owner = a4af_test_owner(&core, file);
+    let token = owner.token();
+    with_file_source_limit(&core, 3);
+    let sources = [4662, 4663, 4664, 4665]
+        .map(|port| direct_test_source(file, Ipv4Addr::new(192, 0, 2, 45), port));
+    assert_eq!(
+        core.register_download_source_candidates(file, &sources)
+            .await,
+        (0, 4)
+    );
+    let acquire = |slice| core.acquire_direct_download_source_leases(token, file, slice);
+    let (first, deferred, _) = acquire(&sources[..1]).await;
+    assert_eq!(first, sources[..1]);
+    assert_eq!(deferred, 0);
+    // The soft cap of two includes the existing lease and the next admission.
+    let (next, deferred, _) = acquire(&sources[1..]).await;
+    assert_eq!(next, sources[1..2]);
+    assert_eq!(deferred, 2);
+    core.release_direct_download_source_leases(token, &[source_endpoint_key(&sources[0])])
+        .await;
+
+    // The spent endpoint is cooling down. The occupied and cooling endpoints
+    // use no new slots. A previously deferred endpoint gets its first turn.
+    let (next, deferred, retry) = acquire(&sources).await;
+    assert_eq!(next, sources[2..3]);
+    assert_eq!(deferred, 3);
+    assert!(retry.is_some());
+    let state = core.state.lock().await;
+    let registry = &state.download_source_registry;
+    assert_eq!(registry.leased_peer_count(), 2);
+    assert!(registry.source_lease_id(&sources[1], file).is_some());
+    assert_eq!(
+        registry.candidate_count_for_file(tokio::time::Instant::now().into_std(), file),
+        4
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn file_source_limit_is_independent_for_two_files_after_a_live_change() {
+    let core = EmulebbCore::new_in_memory("test", FileIndex::in_memory().unwrap()).unwrap();
+    let a = Ed2kHash::from_bytes([0x43; 16]);
+    let b = Ed2kHash::from_bytes([0x44; 16]);
+    let owner_a = a4af_test_owner(&core, a);
+    let owner_b = a4af_test_owner(&core, b);
+    let ip = Ipv4Addr::new(192, 0, 2, 46);
+    let first = direct_test_source(a, ip, 4662);
+    let other = direct_test_source(a, ip, 4663);
+    let alternate = direct_test_source(b, ip, 4663);
+    core.register_download_source_candidates(a, &[first.clone(), other.clone()])
+        .await;
+    core.register_download_source_candidates(b, std::slice::from_ref(&alternate))
+        .await;
+    let leased = core
+        .acquire_direct_download_source_leases(owner_a.token(), a, std::slice::from_ref(&first))
+        .await;
+    assert_eq!(leased.0, [first.clone()]);
+    with_file_source_limit(&core, 1);
+    let denied = core
+        .acquire_direct_download_source_leases(owner_a.token(), a, &[other])
+        .await;
+    assert_eq!(denied, (vec![], 1, None));
+    let eligible = core
+        .acquire_direct_download_source_leases(owner_b.token(), b, std::slice::from_ref(&alternate))
+        .await;
+    assert_eq!(eligible.0, [alternate]);
+    let state = core.state.lock().await;
+    assert!(
+        state
+            .download_source_registry
+            .source_lease_id(&first, a)
+            .is_some()
+    );
+    assert_eq!(state.active_download_peer_endpoints.len(), 2);
+}
+
 #[tokio::test(start_paused = true)]
 async fn queued_tcp_refresh_is_one_use_even_when_discovery_is_full() {
     let core = EmulebbCore::new_in_memory("test", FileIndex::in_memory().unwrap()).unwrap();

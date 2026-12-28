@@ -13,11 +13,8 @@ use emulebb_metadata::JobToken;
 /// window; older candidates are stale and excluded from the per-file source
 /// count and pruned opportunistically. Chosen on the order of the source
 /// requery/reask window (eMule re-asks/requeries a source's availability on the
-/// order of tens of minutes) so an actively-tracked live source stays counted
-/// across rounds while a source not seen for an hour ages out. Without this the
-/// per-file count grew monotonically with every distinct peer ever seen, so a
-/// long-lived transfer eventually hit the soft per-file cap on dead candidates
-/// and stopped engaging new live sources (and the `peers` map grew unbounded).
+/// order of tens of minutes) so an actively tracked live source stays counted
+/// across rounds while an old observation ages out of discovery limits.
 const CANDIDATE_LIVENESS_TTL: Duration = Duration::from_secs(60 * 60);
 
 /// No-Needed-Parts reask hold: a source whose file status showed no part we
@@ -171,14 +168,8 @@ impl DownloadSourceRegistry {
         self.peers.values().map(Vec::len).sum()
     }
 
-    /// Number of CURRENTLY-LIVE source candidates registered for `file_hash`
-    /// across all peers, i.e. those refreshed within [`CANDIDATE_LIVENESS_TTL`]
-    /// of `now`. This is the per-file source count the download coordinator checks
-    /// against the soft/UDP per-file caps (eMule `CPartFile::GetSourceCount`):
-    /// counting only live candidates keeps the cap a measure of how many live
-    /// sources we are tracking for this file rather than how many distinct peers
-    /// were ever seen, so a long-lived transfer keeps accepting fresh sources.
-    /// The same per-file source state full A4AF reads to order live file switches.
+    /// Live candidates guide source discovery, supplementation and A4AF.
+    /// An observation alone does not occupy a download lease.
     pub(crate) fn candidate_count_for_file(&self, now: Instant, file_hash: Ed2kHash) -> usize {
         self.peers
             .values()
@@ -214,6 +205,32 @@ impl DownloadSourceRegistry {
 
     pub(crate) fn leased_peer_count(&self) -> usize {
         self.leased_peers.len()
+    }
+
+    pub(crate) fn leased_peer_count_for_file(&self, file: Ed2kHash) -> usize {
+        self.leased_peers
+            .values()
+            .filter(|lease| lease.file_hash == file)
+            .count()
+    }
+
+    /// A queued refresh gets first choice of the available slots. If it
+    /// cannot run, keep trying the other peers in their original order.
+    pub(crate) fn lease_order<'a>(
+        &self,
+        token: JobToken,
+        file: Ed2kHash,
+        sources: &'a [Ed2kFoundSource],
+        now: Instant,
+    ) -> impl Iterator<Item = &'a Ed2kFoundSource> + use<'a> {
+        let mut direct = sources.iter();
+        let mut ordered: Vec<&Ed2kFoundSource> = Vec::new();
+        // Only materialize references for a mixed round with a ready waiter.
+        if sources.len() > 1 && self.has_ready_reask(token, now) {
+            ordered.extend(direct.by_ref());
+            ordered.sort_by_key(|source| !self.reask_ready(token, source, file));
+        }
+        ordered.into_iter().chain(direct)
     }
 
     pub(crate) fn lease_best_for_file(
@@ -622,6 +639,7 @@ impl DownloadSourceRegistry {
         removed
     }
 
+    #[cfg(test)]
     pub(crate) fn release_peer(&mut self, source: &Ed2kFoundSource) {
         self.leased_peers
             .remove(&DownloadPeerKey::from_source(source));

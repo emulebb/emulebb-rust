@@ -2047,16 +2047,14 @@ impl EmulebbCore {
         let mut acquired = Vec::new();
         let mut deferred = 0usize;
         let mut deferred_retry_delay: Option<Duration> = None;
-        // Opportunistic prune so the per-file count (and the candidate map) reflect
-        // only live sources: stale candidates age out of the soft-cap check and the
-        // map stays bounded over many requery rounds.
         let now = tokio::time::Instant::now().into_std();
         state.download_source_registry.prune_stale_candidates(now);
-        // Per-file source cap (eMule GetMaxSourcePerFileSoft > GetSourceCount):
-        // a file stops engaging new sources past its soft cap. The coordinator
-        // (on the transfer runtime) owns the cap; the per-file source count
-        // comes from the registry (live candidates only).
-        for source in sources {
+        // Discovery registered these observations before choosing whom to call.
+        // Only existing leases and this round's grants occupy download slots.
+        let registry = &state.download_source_registry;
+        let held = registry.leased_peer_count_for_file(file_hash);
+        let candidates = registry.lease_order(token, file_hash, sources, now);
+        for source in candidates {
             // Dead-source gate (oracle IsDeadSource admission checks,
             // DownloadQueue.cpp:1420/:1530): an FNF-dead (source, file) pair
             // must not be re-attempted while its 45-minute block runs. Not a
@@ -2080,20 +2078,11 @@ impl EmulebbCore {
                 crate::diag_sched::peer_lease(token, endpoint, "busy");
                 continue;
             }
-            let file_source_count = state
-                .download_source_registry
-                .candidate_count_for_file(now, file_hash);
             if !self
                 .ed2k_transfers
-                .can_engage_file_source(file_source_count)
-                && !state
-                    .download_source_registry
-                    .reask_ready(token, source, file_hash)
+                .can_engage_file_source(held + acquired.len())
             {
-                // Soft cap reached: the file has enough live sources, so this
-                // candidate is left un-engaged (lease released, candidate retained).
-                // Not a drop — no source_dropped (oracle emits it only on removal).
-                state.download_source_registry.release_peer(source);
+                // Keep the candidate and its retry history for a later round.
                 deferred = deferred.saturating_add(1);
                 continue;
             }
@@ -2125,9 +2114,7 @@ impl EmulebbCore {
                     deferred_retry_delay =
                         Some(deferred_retry_delay.map_or(delay, |current| current.min(delay)));
                 }
-                // Lease unavailable (busy/cooldown): candidate stays for a later
-                // retry, so this is a deferral, not a drop — no source_dropped.
-                state.download_source_registry.release_peer(source);
+                // This attempt acquired nothing and cannot release a peer.
                 deferred = deferred.saturating_add(1);
             }
         }
