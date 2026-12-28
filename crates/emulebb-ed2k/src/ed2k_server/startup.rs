@@ -11,6 +11,7 @@ use tracing::debug;
 use emulebb_kad_proto::Ed2kHash;
 
 use crate::{
+    Ed2kFileType,
     ed2k_string::Ed2kStringEncoding,
     ed2k_tcp::Ed2kHelloIdentity,
     ed2k_transfer::{
@@ -28,20 +29,19 @@ use super::tag_codec::{
 };
 use super::{
     CT_EMULE_VERSION, CT_NAME, CT_SERVER_FLAGS, CT_SERVER_UDPSEARCH_FLAGS, CT_VERSION,
-    ED2K_FILETYPE_ANY, ED2K_FILETYPE_AUDIO, ED2K_FILETYPE_DOCUMENT, ED2K_FILETYPE_IMAGE,
-    ED2K_FILETYPE_PROGRAM, ED2K_FILETYPE_VIDEO, EDONKEY_VERSION, EMULE_VERSION_MAJOR,
-    EMULE_VERSION_MINOR, EMULE_VERSION_UPDATE, FT_FILENAME, FT_FILERATING, FT_FILESIZE,
-    FT_FILESIZE_HI, FT_FILETYPE, FT_MEDIA_BITRATE, FT_MEDIA_CODEC, FT_MEDIA_LENGTH,
-    OFFER_FILE_COMPLETE_SENTINEL_CLIENT_ID, OFFER_FILE_COMPLETE_SENTINEL_CLIENT_PORT,
-    OFFER_FILE_INCOMPLETE_SENTINEL_CLIENT_ID, OFFER_FILE_INCOMPLETE_SENTINEL_CLIENT_PORT,
-    OFFER_FILE_SEARCH_SETTLE_DELAY, OP_GETSERVERLIST, OP_GETSOURCES, OP_GETSOURCES_OBFU,
-    OP_GLOBGETSOURCES, OP_GLOBGETSOURCES2, OP_GLOBSEARCHREQ, OP_GLOBSEARCHREQ2, OP_GLOBSEARCHREQ3,
-    OP_OFFERFILES, ResolvedServerEntry, SERVER_TCP_FLAG_COMPRESSION, SERVER_TCP_FLAG_LARGEFILES,
-    SERVER_TCP_FLAG_NEWTAGS, SERVER_TCP_FLAG_TCPOBFUSCATION, SERVER_TCP_FLAG_TYPETAGINTEGER,
-    SERVER_UDP_FLAG_EXT_GETFILES, SERVER_UDP_FLAG_EXT_GETSOURCES, SERVER_UDP_FLAG_EXT_GETSOURCES2,
-    SERVER_UDP_FLAG_LARGEFILES, SRVCAP_LARGEFILES, SRVCAP_NEWTAGS, SRVCAP_REQUESTCRYPT,
-    SRVCAP_REQUIRECRYPT, SRVCAP_SUPPORTCRYPT, SRVCAP_UDP_NEWTAGS_LARGEFILES, SRVCAP_UNICODE,
-    SRVCAP_ZLIB, ServerSession, ServerSessionPhase, dump_ed2k_server_meta, is_low_id,
+    EDONKEY_VERSION, EMULE_VERSION_MAJOR, EMULE_VERSION_MINOR, EMULE_VERSION_UPDATE, FT_FILENAME,
+    FT_FILERATING, FT_FILESIZE, FT_FILESIZE_HI, FT_FILETYPE, FT_MEDIA_BITRATE, FT_MEDIA_CODEC,
+    FT_MEDIA_LENGTH, OFFER_FILE_COMPLETE_SENTINEL_CLIENT_ID,
+    OFFER_FILE_COMPLETE_SENTINEL_CLIENT_PORT, OFFER_FILE_INCOMPLETE_SENTINEL_CLIENT_ID,
+    OFFER_FILE_INCOMPLETE_SENTINEL_CLIENT_PORT, OFFER_FILE_SEARCH_SETTLE_DELAY, OP_GETSERVERLIST,
+    OP_GETSOURCES, OP_GETSOURCES_OBFU, OP_GLOBGETSOURCES, OP_GLOBGETSOURCES2, OP_GLOBSEARCHREQ,
+    OP_GLOBSEARCHREQ2, OP_GLOBSEARCHREQ3, OP_OFFERFILES, ResolvedServerEntry,
+    SERVER_TCP_FLAG_COMPRESSION, SERVER_TCP_FLAG_LARGEFILES, SERVER_TCP_FLAG_NEWTAGS,
+    SERVER_TCP_FLAG_TCPOBFUSCATION, SERVER_TCP_FLAG_TYPETAGINTEGER, SERVER_UDP_FLAG_EXT_GETFILES,
+    SERVER_UDP_FLAG_EXT_GETSOURCES, SERVER_UDP_FLAG_EXT_GETSOURCES2, SERVER_UDP_FLAG_LARGEFILES,
+    SRVCAP_LARGEFILES, SRVCAP_NEWTAGS, SRVCAP_REQUESTCRYPT, SRVCAP_REQUIRECRYPT,
+    SRVCAP_SUPPORTCRYPT, SRVCAP_UDP_NEWTAGS_LARGEFILES, SRVCAP_UNICODE, SRVCAP_ZLIB, ServerSession,
+    ServerSessionPhase, dump_ed2k_server_meta, is_low_id,
 };
 
 const MAX_UDP_SOURCE_REQUEST_PAYLOAD_BYTES: usize = 510;
@@ -51,7 +51,15 @@ const UDP_SOURCE_REQUEST_G1_BYTES_PER_FILE: usize = 16;
 const UDP_SOURCE_REQUEST_G2_BYTES_PER_FILE: usize = 20;
 const UDP_SOURCE_REQUEST_G2_LARGE_FILE_EXTRA_BYTES: usize = 8;
 
-pub(super) type OfferedFileEntry = ([u8; 16], String, u64, u8, bool, u8, Ed2kMediaMetadata);
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub(super) struct OfferedFileEntry {
+    pub(super) file_hash: [u8; 16],
+    pub(super) file_name: String,
+    pub(super) file_size: u64,
+    pub(super) verified_complete: bool,
+    pub(super) rating: u8,
+    pub(super) media: Ed2kMediaMetadata,
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) struct Ed2kUdpSourceRequestTarget {
@@ -178,9 +186,18 @@ fn encode_offered_files_catalog(
             push_u32_tag(payload, name, value);
         }
     };
-    for (file_hash, file_name, file_size, file_type, verified_complete, rating, media) in
-        &offered_files.entries
+    for OfferedFileEntry {
+        file_hash,
+        file_name,
+        file_size,
+        verified_complete,
+        rating,
+        media,
+    } in &offered_files.entries
     {
+        // Eligibility can replace a complete share with a partial of another name.
+        // Classify only the final records selected for this bounded packet.
+        let file_type = Ed2kFileType::from_file_name(file_name);
         let (advertised_client_id, advertised_client_port) =
             advertised_client_endpoint_for_offer_file(
                 client_id,
@@ -191,15 +208,11 @@ fn encode_offered_files_catalog(
         let lower_file_size = *file_size as u32;
         let upper_file_size = u32::try_from(file_size >> 32).unwrap_or(u32::MAX);
         let has_high_size_tag = *file_size > ED2K_LEGACY_FILE_SIZE_MAX;
-        // FT_FILETYPE per stock (SharedFileList::CreateOfferedFilePacket): an
-        // integer search-ID to TYPETAGINTEGER servers, else the string term; an
-        // ANY (unknown) type publishes no FT_FILETYPE tag at all.
-        let has_type_tag = *file_type != ED2K_FILETYPE_ANY;
         let mut tag_count = 2u32; // FT_FILENAME + FT_FILESIZE
         if has_high_size_tag {
             tag_count += 1;
         }
-        if has_type_tag {
+        if file_type.is_some() {
             tag_count += 1;
         }
         if *rating != 0 {
@@ -228,11 +241,16 @@ fn encode_offered_files_catalog(
         if *rating != 0 {
             push_offer_int(&mut payload, FT_FILERATING, u32::from((*rating).min(5)));
         }
-        if has_type_tag {
-            if use_integer_type {
-                push_offer_int(&mut payload, FT_FILETYPE, u32::from(*file_type));
-            } else if let Some(term) = ed2k_file_type_search_term(*file_type) {
-                push_offer_string(&mut payload, FT_FILETYPE, term, string_encoding);
+        if let Some(family) = file_type {
+            if let Some(id) = family.offer_id().filter(|_| use_integer_type) {
+                push_offer_int(&mut payload, FT_FILETYPE, u32::from(id));
+            } else {
+                push_offer_string(
+                    &mut payload,
+                    FT_FILETYPE,
+                    family.search_term(),
+                    string_encoding,
+                );
             }
         }
         // Stock server offers expose only the numeric duration/bitrate and codec
@@ -567,8 +585,8 @@ fn ranked_offer_files_at_cursor_with_budget(
     while scanned < total_entries && entries.len() < max_offer_files {
         let index = (start + scanned) % total_entries;
         let entry = &ranked[index];
-        if !already_published.contains(&entry.0) {
-            let is_new_candidate = !distinct_published.contains(&entry.0);
+        if !already_published.contains(&entry.file_hash) {
+            let is_new_candidate = !distinct_published.contains(&entry.file_hash);
             if !is_new_candidate || new_candidates < max_new_candidates {
                 entries.push(entry.clone());
                 new_candidates += usize::from(is_new_candidate);
@@ -597,11 +615,11 @@ fn reconcile_offer_files_published_hashes(
 ) {
     let previous_by_hash = previous_ranked
         .iter()
-        .map(|entry| (entry.0, entry))
+        .map(|entry| (entry.file_hash, entry))
         .collect::<HashMap<_, _>>();
     let refreshed_by_hash = refreshed_ranked
         .iter()
-        .map(|entry| (entry.0, entry))
+        .map(|entry| (entry.file_hash, entry))
         .collect::<HashMap<_, _>>();
     published_hashes.retain(|file_hash| {
         previous_by_hash
@@ -622,15 +640,14 @@ pub(super) fn offer_files_catalog_fingerprint(shared_catalog: &[Ed2kSharedEntry]
 
 fn popular_hash_offer_file(hash: &Ed2kSharedEntry) -> Option<OfferedFileEntry> {
     let file_hash = hash.parsed_hash().ok()?;
-    Some((
-        file_hash.0,
-        hash.display_name.clone(),
-        hash.file_size,
-        ed2k_offer_file_type(&hash.display_name),
-        hash.verified_complete,
-        hash.rating,
-        hash.media.clone(),
-    ))
+    Some(OfferedFileEntry {
+        file_hash: file_hash.0,
+        file_name: hash.display_name.clone(),
+        file_size: hash.file_size,
+        verified_complete: hash.verified_complete,
+        rating: hash.rating,
+        media: hash.media.clone(),
+    })
 }
 
 pub(super) fn ranked_offer_files(
@@ -657,7 +674,7 @@ pub(super) fn ranked_offer_files(
                 return None;
             }
             let offered = popular_hash_offer_file(entry)?;
-            if entry.compatibility_hint && verified_hashes.contains(&offered.0) {
+            if entry.compatibility_hint && verified_hashes.contains(&offered.file_hash) {
                 return None;
             }
             let rank = shared_publish_rank(SharedPublishRankInput {
@@ -689,7 +706,7 @@ pub(super) fn ranked_offer_files(
     ranked
         .into_iter()
         .map(|(_, offered)| offered)
-        .filter(|offered| seen.insert(offered.0))
+        .filter(|offered| seen.insert(offered.file_hash))
         .collect()
 }
 
@@ -698,52 +715,6 @@ fn unix_time_ms() -> i64 {
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_millis() as i64)
         .unwrap_or_default()
-}
-
-/// Classify a filename to its published ED2K search-ID (`GetED2KFileTypeSearchID`).
-/// Archives and CD/DVD images fold to PROGRAM ("Pro"); an unrecognized extension
-/// is ANY (0), which publishes no FT_FILETYPE tag at all.
-pub(crate) fn ed2k_offer_file_type(file_name: &str) -> u8 {
-    match file_name
-        .rsplit('.')
-        .next()
-        .map(|extension| extension.to_ascii_lowercase())
-        .as_deref()
-    {
-        Some(
-            "avi" | "mp4" | "mkv" | "mov" | "wmv" | "mpeg" | "mpg" | "flv" | "webm" | "m4v" | "ts"
-            | "vob" | "ogm" | "divx" | "asf",
-        ) => ED2K_FILETYPE_VIDEO,
-        Some(
-            "mp3" | "flac" | "ogg" | "wav" | "aac" | "m4a" | "wma" | "opus" | "ac3" | "mpc" | "mid",
-        ) => ED2K_FILETYPE_AUDIO,
-        Some("jpg" | "jpeg" | "png" | "gif" | "bmp" | "tif" | "tiff" | "webp" | "ico") => {
-            ED2K_FILETYPE_IMAGE
-        }
-        // Archives + CD/DVD images publish as PROGRAM ("Pro") per stock's
-        // GetED2KFileTypeSearchID fold, alongside actual programs.
-        Some(
-            "zip" | "rar" | "7z" | "tar" | "gz" | "bz2" | "xz" | "ace" | "iso" | "bin" | "nrg"
-            | "img" | "cue" | "mdf" | "exe" | "msi" | "dll",
-        ) => ED2K_FILETYPE_PROGRAM,
-        Some("pdf" | "doc" | "docx" | "txt" | "rtf" | "epub" | "chm" | "odt") => {
-            ED2K_FILETYPE_DOCUMENT
-        }
-        _ => ED2K_FILETYPE_ANY,
-    }
-}
-
-/// The string FT_FILETYPE term (`GetED2KFileTypeSearchTerm`) for a search-ID, used
-/// for servers without `SRV_TCPFLG_TYPETAGINTEGER`. ANY has no term.
-pub(crate) fn ed2k_file_type_search_term(search_id: u8) -> Option<&'static str> {
-    match search_id {
-        ED2K_FILETYPE_AUDIO => Some("Audio"),
-        ED2K_FILETYPE_VIDEO => Some("Video"),
-        ED2K_FILETYPE_IMAGE => Some("Image"),
-        ED2K_FILETYPE_PROGRAM => Some("Pro"),
-        ED2K_FILETYPE_DOCUMENT => Some("Doc"),
-        _ => None,
-    }
 }
 
 pub(super) fn server_capabilities(connect_options: u8) -> u32 {
@@ -808,7 +779,7 @@ pub(super) async fn send_offer_files_advertisement(
     let hashes = offered_files
         .entries
         .iter()
-        .map(|entry| entry.0)
+        .map(|entry| entry.file_hash)
         .collect::<Vec<_>>();
     let stripes = match provider.as_ref() {
         Some(provider) => match provider.stripe_snapshot(&hashes) {
@@ -831,7 +802,7 @@ pub(super) async fn send_offer_files_advertisement(
                 .complete
                 .len()
                 .checked_sub(1)
-                .map(|index| offered_files.entries[index].0)
+                .map(|index| offered_files.entries[index].file_hash)
             else {
                 return Ok(deferred_offer_files_stats(session, current_cursor));
             };
@@ -839,7 +810,7 @@ pub(super) async fn send_offer_files_advertisement(
             let start = current_cursor % total;
             let offset = (0..total)
                 .find(|offset| {
-                    session.offer_files_ranked_catalog[(start + offset) % total].0 == last
+                    session.offer_files_ranked_catalog[(start + offset) % total].file_hash == last
                 })
                 .expect("selected entry belongs to ranked catalog");
             offered_files.next_cursor = (start + offset + 1) % total;
@@ -852,12 +823,11 @@ pub(super) async fn send_offer_files_advertisement(
                 let Some(partial) = partial.as_ref() else {
                     return false;
                 };
-                entry.1.clone_from(&partial.name);
-                entry.2 = partial.size;
-                entry.3 = ed2k_offer_file_type(&partial.name);
-                entry.4 = false;
-                entry.5 = partial.rating;
-                entry.6 = Ed2kMediaMetadata::default();
+                entry.file_name.clone_from(&partial.name);
+                entry.file_size = partial.size;
+                entry.verified_complete = false;
+                entry.rating = partial.rating;
+                entry.media = Ed2kMediaMetadata::default();
             }
             true
         });
@@ -881,11 +851,11 @@ pub(super) async fn send_offer_files_advertisement(
             || (checked.is_none()
                 && !encoded.entries.iter().all(|entry| {
                     catalog
-                        .entry_by_hash(&emulebb_kad_proto::Ed2kHash::from_bytes(entry.0))
+                        .entry_by_hash(&Ed2kHash(entry.file_hash))
                         .is_some_and(|current| {
                             !current.compatibility_hint
                                 && current.is_servable()
-                                && current.verified_complete == entry.4
+                                && current.verified_complete == entry.verified_complete
                         })
                 }))
         {
@@ -901,7 +871,11 @@ pub(super) async fn send_offer_files_advertisement(
     let sent_new_entries = encoded
         .entries
         .iter()
-        .filter(|entry| !session.offer_files_published_hashes.contains(&entry.0))
+        .filter(|entry| {
+            !session
+                .offer_files_published_hashes
+                .contains(&entry.file_hash)
+        })
         .count();
     let published_after = published_before
         .saturating_add(sent_new_entries)
@@ -937,7 +911,7 @@ pub(super) async fn send_offer_files_advertisement(
     let published_hashes = encoded
         .entries
         .iter()
-        .map(|(file_hash, _, _, _, _, _, _)| Ed2kHash(*file_hash))
+        .map(|entry| Ed2kHash(entry.file_hash))
         .collect::<Vec<_>>();
     let publication = session.state.read().await.offer_files_publication.clone();
     publication.mark_publishing(&published_hashes);
@@ -949,11 +923,11 @@ pub(super) async fn send_offer_files_advertisement(
     session.offer_files_sent = true;
     session.offer_files_sent_at = Some(Instant::now());
     session.offer_files_catalog_cursor = encoded.next_cursor;
-    for (file_hash, _, _, _, _, _, _) in &encoded.entries {
-        session.offer_files_published_hashes.insert(*file_hash);
+    for entry in &encoded.entries {
+        session.offer_files_published_hashes.insert(entry.file_hash);
         session
             .offer_files_distinct_published_hashes
-            .insert(*file_hash);
+            .insert(entry.file_hash);
     }
     mark_offer_files_published(shared_catalog, &encoded.entries, unix_time_ms()).await;
     session.set_phase(
@@ -1030,8 +1004,8 @@ async fn mark_offer_files_published(
     published_at_ms: i64,
 ) {
     let mut catalog = shared_catalog.write().await;
-    for (file_hash, _, _, _, _, _, _) in entries {
-        catalog.update_stats_by_hash(&Ed2kHash(*file_hash), |entry| {
+    for offer in entries {
+        catalog.update_stats_by_hash(&Ed2kHash(offer.file_hash), |entry| {
             entry.publish.last_ed2k_publish_unix_ms = published_at_ms;
         });
     }
@@ -1049,7 +1023,7 @@ fn log_shared_publish_offer_batch(
         .entries
         .iter()
         .take(16)
-        .map(|(file_hash, ..)| hex::encode(file_hash))
+        .map(|entry| hex::encode(entry.file_hash))
         .collect::<Vec<_>>();
     crate::ed2k_transfer::diag_sched::shared_publish_offer_batch(
         &session.endpoint.to_string(),

@@ -1894,7 +1894,7 @@ async fn cached_complete_offer_uses_live_partial_fields_after_withdrawal() {
     let job = crate::ed2k_transfer::test_support::admit_download_job(
         &runtime,
         shared.file_hash.parse().unwrap(),
-        "partial-name.bin".into(),
+        "partial-name.m4b".into(),
         payload.len() as u64,
     );
     runtime.ensure_job(&job).await.unwrap();
@@ -1944,10 +1944,17 @@ async fn cached_complete_offer_uses_live_partial_fields_after_withdrawal() {
         u32::from_le_bytes(body[20..24].try_into().unwrap()),
         super::super::OFFER_FILE_INCOMPLETE_SENTINEL_CLIENT_ID
     );
-    assert!(
-        body.windows(b"partial-name.bin".len())
-            .any(|window| window == b"partial-name.bin")
+    // The cached .bin was Pro. The same hash now advertises the live partial's Audio type.
+    assert_eq!(
+        &body[4..20],
+        &shared.file_hash.parse::<Ed2kHash>().unwrap().0
     );
+    assert_eq!(u32::from_le_bytes(body[26..30].try_into().unwrap()), 3);
+    assert!(
+        body.windows(b"partial-name.m4b".len())
+            .any(|window| window == b"partial-name.m4b")
+    );
+    assert!(body.ends_with(b"\x02\x01\x00\x03\x05\x00Audio"));
     assert!(
         !body
             .windows(b"complete-name.bin".len())

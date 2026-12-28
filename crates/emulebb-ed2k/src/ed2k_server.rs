@@ -186,7 +186,6 @@ use startup::{
     login_identity_for_server_transport, send_connected_server_startup,
     send_due_offer_files_advertisement, source_request_opcode, wait_for_offer_files_settle,
 };
-pub(crate) use startup::{ed2k_file_type_search_term, ed2k_offer_file_type};
 #[cfg(test)]
 use startup::{encode_offer_files_payload, offer_files_catalog_fingerprint, server_capabilities};
 use tag_codec::decode_ed2k_string;
@@ -381,18 +380,6 @@ const FT_MEDIA_LENGTH: u8 = 0xD3;
 const FT_MEDIA_BITRATE: u8 = 0xD4;
 const FT_MEDIA_CODEC: u8 = 0xD5;
 const FT_FILERATING: u8 = 0xF7;
-// ED2K search-ID file types (eserver 17.6+, OtherFunctions.h `ED2KFT_*`): the
-// integer FT_FILETYPE value published in OP_OFFERFILES. `GetED2KFileTypeSearchID`
-// folds Archive/CD-image to PROGRAM ("Pro"); an unknown type (ANY) publishes no
-// FT_FILETYPE tag at all. The earlier rust values (audio=7/video=8/archive=6)
-// were a non-stock enum.
-const ED2K_FILETYPE_ANY: u8 = 0;
-const ED2K_FILETYPE_AUDIO: u8 = 1;
-const ED2K_FILETYPE_VIDEO: u8 = 2;
-const ED2K_FILETYPE_IMAGE: u8 = 3;
-const ED2K_FILETYPE_PROGRAM: u8 = 4;
-const ED2K_FILETYPE_DOCUMENT: u8 = 5;
-
 const OFFER_FILE_COMPLETE_SENTINEL_CLIENT_ID: u32 = 0xFBFB_FBFB;
 const OFFER_FILE_COMPLETE_SENTINEL_CLIENT_PORT: u16 = 0xFBFB;
 const OFFER_FILE_INCOMPLETE_SENTINEL_CLIENT_ID: u32 = 0xFCFC_FCFC;

@@ -1034,7 +1034,7 @@ fn offer_files_payload_uses_integer_file_type_for_typetaginteger_servers() {
                 0x01,
                 0x00,
                 FT_FILETYPE,
-                ED2K_FILETYPE_PROGRAM,
+                4, // Stock integer search ID for Pro.
                 0,
                 0,
                 0

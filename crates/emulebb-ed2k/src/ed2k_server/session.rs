@@ -1078,10 +1078,9 @@ impl ServerSession {
         // can still block exhaustion. Withdrawals do not refund the budget.
         let distinct = &self.offer_files_distinct_published_hashes;
         distinct.len() > published.len()
-            && self
-                .offer_files_ranked_catalog
-                .iter()
-                .any(|entry| distinct.contains(&entry.0) && !published.contains(&entry.0))
+            && self.offer_files_ranked_catalog.iter().any(|entry| {
+                distinct.contains(&entry.file_hash) && !published.contains(&entry.file_hash)
+            })
     }
 
     pub(super) fn finish_offer_files_batch(
@@ -2190,18 +2189,17 @@ mod tests {
         // Catalog reconciliation removes a materially changed hash from the
         // current-epoch published set but retains it in the distinct set. It is
         // therefore a refresh, not another soft-budget candidate.
-        session.offer_files_ranked_catalog = vec![(
-            existing_hash,
-            "changed.bin".to_string(),
-            2,
-            0,
-            true,
-            0,
-            Default::default(),
-        )];
+        session.offer_files_ranked_catalog = vec![OfferedFileEntry {
+            file_hash: existing_hash,
+            file_name: "changed.bin".to_string(),
+            file_size: 2,
+            verified_complete: true,
+            rating: 0,
+            media: Default::default(),
+        }];
         assert!(session.has_publishable_offer_files());
 
-        session.offer_files_ranked_catalog[0].0 = distinct_offer_hash(2);
+        session.offer_files_ranked_catalog[0].file_hash = distinct_offer_hash(2);
         assert!(
             !session.has_publishable_offer_files(),
             "a new hash must remain blocked after the soft budget is exhausted"
@@ -2428,15 +2426,14 @@ mod tests {
             OfferFilesPolicy::validate(1, 200, 500, 1_000, 201).unwrap(),
         );
         session.offer_files_last_batch_entries = 200;
-        session.offer_files_ranked_catalog = vec![(
-            [hash_byte; 16],
-            "sample.bin".to_string(),
-            1,
-            0,
-            true,
-            0,
-            Default::default(),
-        )];
+        session.offer_files_ranked_catalog = vec![OfferedFileEntry {
+            file_hash: [hash_byte; 16],
+            file_name: "sample.bin".to_string(),
+            file_size: 1,
+            verified_complete: true,
+            rating: 0,
+            media: Default::default(),
+        }];
         session
     }
 

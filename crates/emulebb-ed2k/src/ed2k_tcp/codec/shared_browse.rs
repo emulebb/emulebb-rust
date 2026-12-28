@@ -3,9 +3,9 @@ use anyhow::{Context, Result, ensure};
 use emulebb_kad_proto::Ed2kHash;
 
 use crate::{
+    Ed2kFileType,
     ed2k_server::{
-        FT_FILENAME, FT_FILESIZE, FT_FILETYPE, TAGTYPE_UINT64, ed2k_file_type_search_term,
-        ed2k_offer_file_type,
+        FT_FILENAME, FT_FILESIZE, FT_FILETYPE, TAGTYPE_UINT64,
         tag_codec::{
             DecodedTagValue, decode_tag_value, push_short_int_tag, push_short_string_tag,
             push_string_tag, push_u32_tag,
@@ -88,7 +88,7 @@ fn write_file(
         .local_endpoint
         .filter(|(id, port)| *id != 0 && !is_low_id_client_id(*id) && *port != 0)
         .unwrap_or_default();
-    let file_type = ed2k_file_type_search_term(ed2k_offer_file_type(&file.display_name));
+    let file_type = Ed2kFileType::from_file_name(&file.display_name).map(Ed2kFileType::search_term);
     let file_format = (!peer.emule_family)
         .then(|| file.display_name.rsplit_once('.'))
         .flatten()
@@ -420,6 +420,73 @@ mod tests {
         assert_eq!(&frame[name_start..name_start + expected.len()], expected);
         let decoded = decode_browse_files(&frame[6..], wire.strings, 1).unwrap();
         assert_eq!(decoded[0].display_name, wire.strings.decode(&expected));
+    }
+
+    #[test]
+    fn browse_stock_publication_types_are_strings_in_flat_and_directory_replies() {
+        let cases = [
+            ("a.m2ts", Some("Video")),
+            ("a.M4B", Some("Audio")),
+            ("a.xlsx", Some("Doc")),
+            ("a.cbz", Some("Pro")),
+            ("a.iso", Some("Pro")),
+            ("a.emulecollection", Some("EmuleCollection")),
+            ("a.unrecognized", None),
+            ("mp3", None),
+        ];
+        let files = cases.map(|(name, _)| PeerBrowseFile {
+            display_name: name.into(),
+            ..file(1234)
+        });
+        for compact_tags in [false, true] {
+            let wire = PeerBrowseEncoding {
+                compact_tags,
+                ..peer()
+            };
+            for directory in [None, Some(&b"books"[..])] {
+                let frame = encode_browse_files(&files, directory, wire).unwrap();
+                assert_eq!(
+                    u32::from_le_bytes(frame[1..5].try_into().unwrap()) as usize,
+                    frame.len() - 5
+                );
+                let mut payload = &frame[6..];
+                if let Some(label) = directory {
+                    let (echo, rest) = split_browse_directory(payload).unwrap();
+                    assert_eq!(echo, label);
+                    payload = rest;
+                }
+                assert_eq!(
+                    decode_browse_files(payload, wire.strings, files.len()).unwrap(),
+                    files
+                );
+                let mut rest = &payload[4..];
+                for (offered, (name, expected)) in files.iter().zip(cases) {
+                    let count = 2 + u32::from(expected.is_some());
+                    assert_eq!(&rest[22..26], &count.to_le_bytes(), "{name}");
+                    let before = rest.len();
+                    rest = &rest[OFFER_HEADER_SIZE..];
+                    let mut found = None;
+                    for _ in 0..count {
+                        let (key, value, tail) = decode_tag_value(rest, wire.strings).unwrap();
+                        if key == Some(FT_FILETYPE) {
+                            assert!(found.is_none());
+                            found = value;
+                        }
+                        rest = tail;
+                    }
+                    assert_eq!(
+                        found,
+                        expected.map(|s| DecodedTagValue::String(s.into())),
+                        "{name}"
+                    );
+                    assert_eq!(
+                        before - rest.len(),
+                        browse_file_entry_len(offered, wire).unwrap()
+                    );
+                }
+                assert!(rest.is_empty());
+            }
+        }
     }
 
     #[test]
