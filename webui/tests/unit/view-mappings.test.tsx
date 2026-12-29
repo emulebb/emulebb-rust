@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { RestClient, RestError, type Upload } from "../../src/api";
 import { uploadFixture, uploadScore } from "../fixtures/mockApi";
+import { PageVisible } from "../../src/useRefreshRead";
 import { NetworkHealthView, Overview, ServersView, SharingView, UploadsView } from "../../src/views";
 
 afterEach(() => { vi.restoreAllMocks(); });
@@ -10,6 +11,70 @@ afterEach(() => { vi.restoreAllMocks(); });
 const run = async (operation: () => Promise<unknown>) => { await operation(); };
 
 describe("canonical view mappings", () => {
+  it("distinguishes missing readings from zero work and publisher status from connectivity", () => {
+    const rendered = render(<Overview snapshot={null} stats={{}} transfers={null} previewFailed libraryScan={null} kad={{}} />);
+    const status = (label: string) => screen.getByText(label).nextElementSibling;
+    expect(status("Shared scan")).toHaveTextContent("unavailable");
+    expect(status("Hashing")).toHaveTextContent("unavailable");
+    expect(status("Server")).toHaveTextContent("unavailable");
+    expect(status("Kad")).toHaveTextContent("n/a");
+    expect(status("Download")).toHaveTextContent("n/a");
+    expect(screen.queryByText("No downloads.")).not.toBeInTheDocument();
+    expect(screen.queryByText("Hash reads")).not.toBeInTheDocument();
+
+    rendered.rerender(<Overview snapshot={{ status: {
+      servers: { connected: true }, runtimeDiagnostics: { kadPublish: { phase: "failed" } }
+    } }} stats={{ downloadSpeedKiBps: 0 }} transfers={[]} kad={{ connected: true }}
+      libraryScan={{ hashingCount: 0, reloadProgress: { running: false, scannedCount: 0 } }} />);
+    expect(status("Server")).toHaveTextContent("connected");
+    expect(status("Kad")).toHaveTextContent("Connected");
+    expect(status("eD2K publish")).toHaveTextContent("unavailable");
+    expect(status("Kad publish")).toHaveTextContent("failed");
+    expect(status("Shared scan")).toHaveTextContent("idle");
+    expect(status("Hashing")).toHaveTextContent("idle");
+    expect(status("Download")).toHaveTextContent("0 B/s");
+    expect(screen.getByText("No downloads.")).toBeVisible();
+  });
+
+  it("coalesces slow root reads, marks stale rows and pauses while hidden without losing the form", async () => {
+    const client = new RestClient();
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    const result = { data: [{ id: "17", path: "/intake", watchEnabled: false, watchState: "disabled",
+      managed: true, accessible: true, shareable: true, scanRequired: false, lastScannedAt: null }],
+      meta: { apiVersion: "v1", nextCursor: null, hasMore: false } };
+    const signals: Array<AbortSignal | undefined> = [];
+    const pages = vi.spyOn(client, "getPage").mockImplementation(async (path, signal) => {
+      if (path.startsWith("library/tags?")) return { data: [], meta: result.meta };
+      const call = signals.push(signal);
+      if (call === 1) await gate;
+      if (call === 2) throw new Error("Try again later");
+      return result;
+    });
+    const view = (generation: number, visible = true) => <PageVisible.Provider value={visible}>
+      <SharingView refreshGeneration={generation} directories={null} ignores={null} stats={{}} client={client} run={run} />
+    </PageVisible.Provider>;
+    const rendered = render(view(0));
+    expect(screen.queryByText("No shared folders.")).not.toBeInTheDocument();
+    const draft = screen.getByLabelText("Server folder path");
+    fireEvent.input(draft, { target: { value: "/pending" } });
+    rendered.rerender(view(1));
+    rendered.rerender(view(2));
+    expect(signals).toHaveLength(1);
+    expect(pages).toHaveBeenCalledWith("library/roots?limit=100", expect.any(AbortSignal));
+    await act(async () => { release(); });
+    expect(await screen.findByText(/Shared folders are stale/)).toBeVisible();
+    expect(screen.getByText("/intake")).toBeVisible();
+    expect(signals).toHaveLength(2);
+    rendered.rerender(view(3, false));
+    expect(signals[1]?.aborted).toBe(true);
+    expect(signals).toHaveLength(2);
+    rendered.rerender(view(3));
+    await waitFor(() => expect(screen.queryByText(/Shared folders are stale/)).not.toBeInTheDocument());
+    expect(signals).toHaveLength(3);
+    expect(screen.getByLabelText("Server folder path")).toHaveValue("/pending");
+  });
+
   it("pages network server endpoints independently of status counts", async () => {
     const client = new RestClient();
     vi.spyOn(client, "get").mockResolvedValue({ items: [] });

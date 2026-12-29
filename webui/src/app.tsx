@@ -203,7 +203,7 @@ export function App({ appearance }: { appearance: Appearance }) {
   const [storageWarning, setStorageWarning] = useState("");
   const [route, setRoute] = useState<BrowserRoute>(currentRoute);
   const [snapshot, setSnapshot] = useState<Snapshot | null>(null);
-  const [downloadPreview, setDownloadPreview] = useState<DownloadSummary[]>([]);
+  const [downloadPreview, setDownloadPreview] = useState<DownloadSummary[] | null>(null);
   const [appInfo, setAppInfo] = useState<AppInfo | null>(null);
   const [capabilities, setCapabilities] = useState<unknown>(null);
   const [runtimeDiagnostics, setRuntimeDiagnostics] = useState<RuntimeDiagnostics | null>(null);
@@ -256,7 +256,7 @@ export function App({ appearance }: { appearance: Appearance }) {
     setSnapshot(null);
     snapshotUpdatedAt.current = null;
     setLibraryScanError("");
-    setDownloadPreview([]);
+    setDownloadPreview(null);
     setAppInfo(null);
     setCapabilities(null);
     setRuntimeDiagnostics(null);
@@ -445,53 +445,38 @@ export function App({ appearance }: { appearance: Appearance }) {
   const showsCategorySelectors = tab === "downloads" || tab === "search";
   useRefreshRead(reading && showsCategorySelectors ? readCategories : null, refreshGeneration);
 
-  useEffect(() => {
-    if (!reading || tab !== "friends") {
-      return;
-    }
-    let cancelled = false;
-    const loadFriends = async () => {
-      try {
-        const nextFriends = await client.get<Page<Friend>>("friends");
-        if (!cancelled) {
-          setSupportingReadError("");
-          setFriends(nextFriends.items ?? []);
-        }
-      } catch (caught) {
-        if (!cancelled) {
-          setSupportingReadError(errorMessage(caught));
-        }
+  const supportingTab = tab === "friends" || tab === "sharing" || tab === "diagnostics" || tab === "logs" ? tab : null;
+  const readSupporting = useCallback(async (signal: AbortSignal) => {
+    try {
+      if (supportingTab === "friends") {
+        const page = await client.get<Page<Friend>>("friends", signal);
+        if (signal.aborted) return;
+        setFriends(page.items ?? []);
+      } else if (supportingTab === "sharing") {
+        const ignores = await client.get<SharedFileIgnores>("library/ignores", signal);
+        if (signal.aborted) return;
+        setSharedFileIgnores(ignores);
+      } else if (supportingTab === "diagnostics") {
+        // Keep the refresh in flight until both reads settle, even if one fails early.
+        const [runtime, events] = await Promise.allSettled([
+          client.get<RuntimeDiagnostics>("diagnostics", signal),
+          client.get<DownloadEventRuntimeDiagnostics>("events/status", signal)
+        ]);
+        if (signal.aborted) return;
+        if (runtime.status === "rejected") throw runtime.reason;
+        if (events.status === "rejected") throw events.reason;
+        setRuntimeDiagnostics({ ...runtime.value, downloadEvents: events.value });
+      } else if (supportingTab === "logs") {
+        const page = await client.get<Page<LogRecord> | LogRecord[]>(`logs?limit=${LOG_LIMIT}`, signal);
+        if (signal.aborted) return;
+        setLogs(Array.isArray(page) ? page : page.items ?? []);
       }
-    };
-    void loadFriends();
-    return () => {
-      cancelled = true;
-    };
-  }, [tab, refreshGeneration, reading]);
-
-  useEffect(() => {
-    if (!reading || tab !== "sharing") {
-      return;
+      setSupportingReadError("");
+    } catch (caught) {
+      if (!signal.aborted) setSupportingReadError(errorMessage(caught));
     }
-    let cancelled = false;
-    const loadSharing = async () => {
-      try {
-        const nextSharedFileIgnores = await client.get<SharedFileIgnores>("library/ignores");
-        if (!cancelled) {
-          setSupportingReadError("");
-          setSharedFileIgnores(nextSharedFileIgnores);
-        }
-      } catch (caught) {
-        if (!cancelled) {
-          setSupportingReadError(errorMessage(caught));
-        }
-      }
-    };
-    void loadSharing();
-    return () => {
-      cancelled = true;
-    };
-  }, [tab, refreshGeneration, reading]);
+  }, [supportingTab]);
+  useRefreshRead(reading && !route.notFound && supportingTab ? readSupporting : null, refreshGeneration);
 
   const readsSettings = tab === "settings" || tab === "network";
   useEffect(() => {
@@ -543,60 +528,6 @@ export function App({ appearance }: { appearance: Appearance }) {
     void readStatus<IpFilterStatus>("ipFilter", "ip-filter", setIpFilterStatus);
     return () => { cancelled = true; };
   }, [tab, authState, sessionSignal]);
-
-  useEffect(() => {
-    if (!reading || tab !== "diagnostics") {
-      return;
-    }
-    let cancelled = false;
-    const loadDiagnostics = async () => {
-      try {
-        const [nextRuntimeDiagnostics, nextDownloadEventDiagnostics] = await Promise.all([
-          client.get<RuntimeDiagnostics>("diagnostics"),
-          client.get<DownloadEventRuntimeDiagnostics>("events/status")
-        ]);
-        if (!cancelled) {
-          setSupportingReadError("");
-          setRuntimeDiagnostics({
-            ...nextRuntimeDiagnostics,
-            downloadEvents: nextDownloadEventDiagnostics
-          });
-        }
-      } catch (caught) {
-        if (!cancelled) {
-          setSupportingReadError(errorMessage(caught));
-        }
-      }
-    };
-    void loadDiagnostics();
-    return () => {
-      cancelled = true;
-    };
-  }, [tab, refreshGeneration, reading]);
-
-  useEffect(() => {
-    if (!reading || tab !== "logs") {
-      return;
-    }
-    let cancelled = false;
-    const loadLogs = async () => {
-      try {
-        const nextLogs = await client.get<Page<LogRecord> | LogRecord[]>(`logs?limit=${LOG_LIMIT}`);
-        if (!cancelled) {
-          setSupportingReadError("");
-          setLogs(Array.isArray(nextLogs) ? nextLogs : nextLogs.items ?? []);
-        }
-      } catch (caught) {
-        if (!cancelled) {
-          setSupportingReadError(errorMessage(caught));
-        }
-      }
-    };
-    void loadLogs();
-    return () => {
-      cancelled = true;
-    };
-  }, [tab, refreshGeneration, reading]);
 
   const forgetSearch = useCallback((searchId: string) => {
     setSearches((current) => current.filter((search) => search.id !== searchId));
@@ -816,7 +747,12 @@ export function App({ appearance }: { appearance: Appearance }) {
   };
 
   const stats: Partial<Stats> = snapshot?.status?.stats ?? {};
-  const transfers = downloadPreview;
+  const freshnessWarning = [
+    showsLibraryScan && refreshError && (snapshot ? "Dashboard data is stale." : "Dashboard unavailable."),
+    showsLibraryScan && libraryScanError && (libraryScan ? "Library scan data is stale." : "Library scan unavailable."),
+    tab === "sharing" && supportingReadError && (sharedFileIgnores ? "Share ignores are stale." : "Share ignores unavailable."),
+    showsPreview && previewError && (downloadPreview ? "Recent downloads are stale." : "Recent downloads unavailable.")
+  ].filter(Boolean).join(" ");
   const kad: KadStatus = snapshot?.kad ?? {};
   const serverStatus = snapshot?.status?.servers;
   const serverConnected = Boolean(serverStatus?.connected);
@@ -1044,13 +980,15 @@ export function App({ appearance }: { appearance: Appearance }) {
                 <div class="desktop-action-feedback">
                   {message && <div class="notice alert alert-success" role="status">{message}</div>}
                   {error && <div class="notice alert alert-danger">{error}</div>}
+                  {freshnessWarning && <div class="notice alert alert-warning">{freshnessWarning}</div>}
                 </div>
 
                 {tab === "overview" && (
               <Overview
                 snapshot={snapshot}
                 stats={stats}
-                transfers={transfers}
+                transfers={downloadPreview}
+                previewFailed={Boolean(previewError)}
                 libraryScan={libraryScan}
                 kad={kad}
               />
@@ -1081,7 +1019,7 @@ export function App({ appearance }: { appearance: Appearance }) {
               <NetworkHealthView
                 refreshGeneration={refreshGeneration}
                 serverStatus={serverStatus}
-                transfers={transfers}
+                transfers={downloadPreview ?? []}
                 kad={kad}
                 settings={settings}
                 client={client}

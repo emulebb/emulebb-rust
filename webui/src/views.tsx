@@ -186,29 +186,34 @@ async function submitLinks(client: RestClient, links: string[], stopped: boolean
 export function Overview(props: {
   snapshot: Snapshot | null;
   stats: Partial<Stats>;
-  transfers: DownloadSummary[];
+  transfers: DownloadSummary[] | null;
+  previewFailed?: boolean;
   libraryScan: LibraryScan | null;
   kad: KadStatus;
 }) {
-  const connectedServers = props.snapshot?.status?.servers?.connected ? 1 : 0;
+  const server = props.snapshot?.status?.servers;
+  const serverState = server?.connected ? "connected" : server?.connecting ? "connecting"
+    : server?.connected === false ? "disconnected" : "unavailable";
+  const kadState = props.kad.connected ? "Connected" : props.kad.bootstrapping ? "Bootstrapping"
+    : props.kad.enabled === false ? "Disabled" : props.kad.connected === false ? "Idle" : "n/a";
   const resources = props.stats.downloadResources;
   const reload = props.libraryScan?.reloadProgress ?? props.snapshot?.status?.runtimeDiagnostics?.sharedDirectoryReloadProgress ?? {};
-  const startupStages = startupStageRows(props.snapshot, props.libraryScan, props.kad, connectedServers);
+  const startupStages = startupStageRows(props.snapshot, reload, props.libraryScan?.hashingCount);
   return (
     <section class="view-grid">
       <Metric
         label="Download"
-        value={formatKiBRate(props.stats.downloadSpeedKiBps)}
+        value={props.stats.downloadSpeedKiBps == null ? "n/a" : formatKiBRate(props.stats.downloadSpeedKiBps)}
       />
       <Metric
         label="Upload"
-        value={formatKiBRate(props.stats.uploadSpeedKiBps)}
+        value={props.stats.uploadSpeedKiBps == null ? "n/a" : formatKiBRate(props.stats.uploadSpeedKiBps)}
       />
       <Metric label="Downloads" value={props.snapshot?.downloads ? `${props.snapshot.downloads.unfinished} unfinished / ${props.snapshot.downloads.completed} completed` : "n/a"} />
       <Metric label="Download work" value={resources ? `${resources.active} active / ${resources.preparing} preparing / ${resources.waiting} waiting` : "n/a"} />
       <Metric label="Uploads" value={`${props.stats.activeUploads ?? "unknown"}/${props.stats.waitingUploads ?? "unknown"}`} />
       <Metric label="Shared" value={String(props.snapshot?.status?.runtimeDiagnostics?.sharedFileCount ?? "n/a")} />
-      <Metric label="Kad" value={props.kad.connected ? "Connected" : "Idle"} />
+      <Metric label="Kad" value={kadState} />
 
       {resources && <section class="panel card wide">
         <h2>Download resources</h2>
@@ -235,12 +240,14 @@ export function Overview(props: {
             </div>
           ))}
         </div>
-        <ProgressLine
-          label="Hash reads"
-          completed={reload.completedReadBytes}
-          total={reload.plannedReadBytes}
-          rate={reload.readRateBytesPerSec}
-        />
+        {reload.completedReadBytes != null && reload.plannedReadBytes != null && (
+          <ProgressLine
+            label="Hash reads"
+            completed={reload.completedReadBytes}
+            total={reload.plannedReadBytes}
+            rate={reload.readRateBytesPerSec}
+          />
+        )}
       </section>
 
       <section class="panel card wide">
@@ -249,7 +256,7 @@ export function Overview(props: {
           <span>Lifecycle</span>
           <strong>{lifecycleLabel(props.snapshot?.status?.lifecycle)}</strong>
           <span>Server</span>
-          <strong>{connectedServers > 0 ? "connected" : "disconnected"}</strong>
+          <strong>{serverState}</strong>
           <span>Kad UDP firewall</span>
           <strong>{firewallLabel(props.kad.firewalled)}</strong>
           <span>Shared bytes</span>
@@ -259,7 +266,8 @@ export function Overview(props: {
 
       <section class="panel card wide">
         <h2>Recent Downloads</h2>
-        <CompactTransferList transfers={props.transfers.slice(0, 8)} />
+        {props.transfers ? <CompactTransferList transfers={props.transfers.slice(0, 8)} />
+          : <p class="empty">{props.previewFailed ? "Unavailable" : "Loading..."}</p>}
       </section>
     </section>
   );
@@ -267,31 +275,29 @@ export function Overview(props: {
 
 function startupStageRows(
   snapshot: Snapshot | null,
-  directories: LibraryScan | null,
-  kad: KadStatus,
-  connectedServers: number
+  reload: NonNullable<LibraryScan["reloadProgress"]>,
+  hashingCount?: number
 ) {
   const status = snapshot?.status;
   const lifecycle = lifecycleLabel(status?.lifecycle);
-  const reload = directories?.reloadProgress ?? status?.runtimeDiagnostics?.sharedDirectoryReloadProgress ?? {};
-  const ed2kPublish = status?.runtimeDiagnostics?.ed2kPublish;
-  const kadPublish = status?.runtimeDiagnostics?.kadPublish;
-  const ed2kPhase = stringField(ed2kPublish, "phase") || (connectedServers > 0 ? "connected" : "waiting");
-  const kadPhase = stringField(kadPublish, "phase") || (kad.connected ? "connected" : "waiting");
+  const activeHashes = reload.activeHashCount ?? hashingCount;
+  const ed2kPhase = stringField(status?.runtimeDiagnostics?.ed2kPublish, "phase") || "unavailable";
+  const kadPhase = stringField(status?.runtimeDiagnostics?.kadPublish, "phase") || "unavailable";
   return [
     { label: "Core", status: lifecycle === "running" ? "complete" : lifecycle, detail: lifecycle },
     {
       label: "Shared scan",
-      status: scanPhaseLabel(reload) ?? (reload.running ? (reload.phase ?? "active") : "complete"),
-      detail: `${reload.scannedCount ?? 0} scanned`
+      status: scanStateLabel(reload),
+      detail: reload.scannedCount == null ? "n/a" : `${reload.scannedCount} scanned`
     },
     {
       label: "Hashing",
-      status: (reload.activeHashCount ?? directories?.hashingCount ?? 0) > 0 ? "active" : "complete",
-      detail: `${reload.hashedCount ?? 0}/${reload.plannedHashCount ?? 0} files`
+      status: activeHashes == null ? "unavailable" : activeHashes > 0 ? "active" : "idle",
+      detail: reload.hashedCount == null || reload.plannedHashCount == null
+        ? "n/a" : `${reload.hashedCount}/${reload.plannedHashCount} files`
     },
     { label: "eD2K publish", status: ed2kPhase, detail: ed2kPhase },
-    { label: "Kad publish", status: kad.connected ? "connected" : kadPhase, detail: kadPhase }
+    { label: "Kad publish", status: kadPhase, detail: kadPhase }
   ];
 }
 
@@ -1629,18 +1635,22 @@ export function SharingView(props: {
   const [rootPage, setRootPage] = useState<CursorPage<LibraryRoot> | null>(null);
   const [rootsLoading, setRootsLoading] = useState(false);
   const [rootsError, setRootsError] = useState("");
-  useEffect(() => {
-    let cancelled = false;
+  const readRoots = useCallback(async (signal: AbortSignal) => {
     setRootsLoading(true);
-    setRootsError("");
     const query = new URLSearchParams({ limit: "100" });
     if (rootCursor) query.set("cursor", rootCursor);
-    void props.client.getPage<LibraryRoot>(`library/roots?${query}`)
-      .then((value) => { if (!cancelled) setRootPage(value); })
-      .catch((error) => { if (!cancelled) setRootsError(errorMessage(error)); })
-      .finally(() => { if (!cancelled) setRootsLoading(false); });
-    return () => { cancelled = true; };
-  }, [props.client, props.refreshGeneration, rootCursor]);
+    try {
+      const page = await props.client.getPage<LibraryRoot>(`library/roots?${query}`, signal);
+      if (signal.aborted) return;
+      setRootPage(page);
+      setRootsError("");
+    } catch (caught) {
+      if (!signal.aborted) setRootsError(errorMessage(caught));
+    } finally {
+      if (!signal.aborted) setRootsLoading(false);
+    }
+  }, [props.client, rootCursor]);
+  useRefreshRead(readRoots, props.refreshGeneration);
   const roots = rootPage?.data ?? [];
   const customPatterns = props.ignores?.custom ?? [];
   const defaultIgnores = props.ignores?.defaults ?? [];
@@ -1673,21 +1683,22 @@ export function SharingView(props: {
 
   return (
     <section class="view-grid">
-      <Metric label="Roots on page" value={String(roots.length)} />
+      <Metric label="Roots on page" value={rootPage ? String(roots.length) : "n/a"} />
       <Metric label="Shared Files" value={String(sharedFileCount ?? "n/a")} />
       <Metric label="Shared Bytes" value="n/a" />
       <Metric label="Active Uploads" value={String(props.stats.activeUploads ?? "unknown")} />
       <Metric label="Waiting Uploads" value={String(props.stats.waitingUploads ?? "unknown")} />
-      <Metric label="Hashing" value={String(props.directories?.hashingCount ?? 0)} />
-      <Metric label="Reload" value={reload.phase ?? "idle"} />
-      <Metric label="Hashed" value={`${reload.hashedCount ?? 0}/${reload.plannedHashCount ?? 0}`} />
-      <Metric label="Read Rate" value={formatRate(reload.readRateBytesPerSec)} />
+      <Metric label="Hashing" value={String(props.directories?.hashingCount ?? reload.activeHashCount ?? "n/a")} />
+      <Metric label="Reload" value={scanStateLabel(reload)} />
+      <Metric label="Hashed" value={reload.hashedCount == null || reload.plannedHashCount == null
+        ? "n/a" : `${reload.hashedCount}/${reload.plannedHashCount}`} />
+      <Metric label="Read Rate" value={reload.readRateBytesPerSec == null ? "n/a" : formatRate(reload.readRateBytesPerSec)} />
 
       <section class="panel card wide sharing-panel">
         <div class="section-title">
           <h2>Shared Folders</h2>
           <div class="row-actions">
-            <StatusPill value={sharingRunState(reload, props.directories?.hashingCount ?? 0)} />
+            <StatusPill value={props.directories ? sharingRunState(reload, props.directories.hashingCount ?? 0) : "unavailable"} />
             <button class="btn" type="button" onClick={() => void props.run(() => props.client.post("library/scan"), "Reload queued")}>
               <RefreshCw size={15} />
               Reload
@@ -1708,9 +1719,11 @@ export function SharingView(props: {
         {pathError && <p class="field-error">{pathError}</p>}
         <div class="section-title"><h3 class="panel-subhead">Configured Roots</h3>
           <CursorControls cursor={rootCursor} nextCursor={rootPage?.meta.nextCursor ?? null} loading={rootsLoading}
-            change={(cursor) => { setRootPage(null); setRootCursor(cursor); }} />
+            change={(cursor) => { setRootsError(""); setRootPage(null); setRootCursor(cursor); }} />
         </div>
-        {rootsError && <div class="notice alert alert-danger">{rootsError}</div>}
+        {rootsError && <div class="notice alert alert-danger">
+          {rootPage ? "Shared folders are stale." : "Shared folders unavailable."} {rootsError}
+        </div>}
         <TableScroll label="Shared folders">
           <table class="table table-vcenter card-table root-table">
             <thead>
@@ -1745,7 +1758,7 @@ export function SharingView(props: {
                   </td>
                 </tr>
               ))}
-              {roots.length === 0 && <EmptyRow colSpan={5} text="No shared folders." />}
+              {rootPage && roots.length === 0 && <EmptyRow colSpan={5} text="No shared folders." />}
             </tbody>
           </table>
         </TableScroll>
@@ -1754,7 +1767,7 @@ export function SharingView(props: {
       <section class="panel card wide sharing-panel">
         <div class="section-title">
           <h2>Share Ignores</h2>
-          <StatusPill value={`${customPatterns.length} custom`} />
+          <StatusPill value={props.ignores ? `${customPatterns.length} custom` : "unavailable"} />
         </div>
         <p class="hint">File name glob patterns apply across all shared trees. Matching files are removed from scans, live monitoring, and publication.</p>
         <form class="form-row" onSubmit={(event) => {
@@ -1777,7 +1790,7 @@ export function SharingView(props: {
                   <td><Action title="Remove pattern" icon={<Trash2 size={15} />} onClick={() => void props.run(() => removeIgnorePattern(item.pattern), "Ignore pattern removed")} /></td>
                 </tr>
               ))}
-              {customPatterns.length === 0 && <EmptyRow colSpan={2} text="No custom ignore patterns." />}
+              {props.ignores && customPatterns.length === 0 && <EmptyRow colSpan={2} text="No custom ignore patterns." />}
             </tbody>
           </table>
         </TableScroll>
@@ -1801,10 +1814,18 @@ export function SharingView(props: {
 
       <LibraryTags client={props.client} />
 
+      {props.directories?.reloadProgress && <SharingProgress reload={props.directories.reloadProgress} />}
+    </section>
+  );
+}
+
+function SharingProgress({ reload }: { reload: NonNullable<LibraryScan["reloadProgress"]> }) {
+  return (
+    <>
       <section class="panel card wide progress-panel">
         <div class="section-title">
           <h2>Reload Progress</h2>
-          <StatusPill value={reload.running ? (reload.phase ?? "running") : "idle"} />
+          <StatusPill value={scanStateLabel(reload)} />
         </div>
         <ProgressLine
           label="Total hashing reads"
@@ -1859,8 +1880,17 @@ export function SharingView(props: {
         <h2>Up Next</h2>
         <QueuedHashTable files={reload.upcoming ?? []} />
       </section>
-    </section>
+    </>
   );
+}
+
+function scanStateLabel(reload: NonNullable<LibraryScan["reloadProgress"]>): string {
+  const label = scanPhaseLabel(reload);
+  if (label) return label;
+  if (reload.pending && !reload.running) return "queued";
+  if (reload.phase) return reload.phase;
+  if (reload.running == null) return "unavailable";
+  return reload.running ? "active" : "idle";
 }
 
 function scanPhaseLabel(reload: NonNullable<LibraryScan["reloadProgress"]>): string | undefined {
