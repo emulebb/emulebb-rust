@@ -754,7 +754,8 @@ class TestReleaseControlTrust(unittest.TestCase):
         for filename, keyword, jobs in (
             ("release.yml", "workflow_text", ("prepare", "verify-source", "native-package", "musl-package", "android-package",
                                              "image-candidate", "native-package-smoke", "linux-profile-upgrade",
-                                             "image-native-validation", "assemble-candidate", "seal-distributions", "publish-image",
+                                             "image-native-validation", "assemble-candidate", "seal-distributions",
+                                             "hold-stable-candidate", "verify-publication-release", "publish-image",
                                              "publish-native", "publish-nightly-channel", "cleanup-nightlies")),
             ("nightly.yml", "nightly_text", ("prepare", "verify-source")),
         ):
@@ -827,6 +828,41 @@ class TestNightlyCoordination(unittest.TestCase):
 
         self.assertTrue(any("workflow revision selection" in error for error in errors))
         self.assertTrue(any("existing-version publication rejection" in error for error in errors))
+
+
+class TestStableTagGate(unittest.TestCase):
+    def test_current_approval_path(self) -> None:
+        self.assertEqual(CHECKER.check_stable_tag_gate(), [])
+
+    def test_cannot_bypass_approval_or_substitute_other_evidence(self) -> None:
+        text = (CHECKER.ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
+        for section, old, new in (
+            ("await_stable_tag", "default: false", "default: true"),
+            ("prepare", "stable_tag_gate.py absent", "stable_tag_gate.py confirm"),
+            ("prepare", "AWAIT_STABLE_TAG: ${{ inputs.await_stable_tag || false }}", "AWAIT_STABLE_TAG: false"),
+            ("hold-stable-candidate", "contents: read", "contents: write"),
+            ("hold-stable-candidate", "timeout-minutes: 150", "timeout-minutes: 360"),
+            ("hold-stable-candidate", "needs: [prepare, seal-distributions]", "needs: [prepare]"),
+            ("hold-stable-candidate", "needs.seal-distributions.result == 'success'", "always()"),
+            ("hold-stable-candidate", "needs.seal-distributions.outputs", "needs.assemble-candidate.outputs"),
+            ("hold-stable-candidate", "run: python -I", "continue-on-error: true\n        run: python -I"),
+            ("verify-publication-release", "needs.hold-stable-candidate.result == 'success'", "true"),
+            ("verify-publication-release", "!inputs.await_stable_tag && ", ""),
+            ("verify-publication-release", "stable_tag_gate.py confirm", "stable_tag_gate.py absent"),
+            ("publish-image", "needs.verify-publication-release.result == 'success'", "always()"),
+            ("publish-image", "- *confirm-sealed-tag", "- run: echo skipped"),
+            ("publish-native", "needs.publish-image.result == 'success'", "always()"),
+            ("publish-native", "VERIFIED_CANDIDATE_SHA: ${{ needs.publish-image.outputs", "VERIFIED_CANDIDATE_SHA: ${{ inputs"),
+            ("publish-native", " CANDIDATE_SHA: ${{ needs.publish-image.outputs", " CANDIDATE_SHA: ${{ inputs"),
+            ("publish-image", "ASSEMBLED_CANDIDATE_SHA: ${{ (", "ASSEMBLED_CANDIDATE_SHA: ${{ false || ("),
+            ("verify-publication-release", ", hold-stable-candidate]", "]"),
+            ("publish-native", "- *confirm-published-image-tag", "- run: echo skipped"),
+        ):
+            with self.subTest(section=section, old=old):
+                before, after = text.split(section + ":\n", 1)
+                mutated = before + section + ":\n" + after.replace(old, new, 1)
+                self.assertNotEqual(text, mutated)
+                self.assertTrue(CHECKER.check_stable_tag_gate(mutated))
 
 
 class TestReleaseImagePromotion(unittest.TestCase):
@@ -1197,7 +1233,7 @@ validate-emulebb-rust-image-ci
 path: ${{ runner.temp }}/emulebb-rust-out/release/rust-v0.1.0-beta.2
 assemble-emulebb-rust-release-ci
 needs: [prepare, native-package-smoke, musl-package, linux-profile-upgrade, native-nas-package, image-native-validation, android-package, android-apk-package, android-apk-admission, android-apk-qualification, android-apk-profile-upgrade]
-needs: [prepare, assemble-candidate, gluetun-controlled, optional-distributions, optional-fedora, optional-nas, optional-compose, optional-scoop, optional-windows-x86-package, windows-x86-guest, ibm-z-guest, loongarch-guest, bsd-packages]
+needs: [prepare, assemble-candidate, gluetun-controlled, optional-distributions, optional-fedora, optional-nas, optional-compose, optional-scoop, optional-windows-x86-package, windows-x86-guest, ibm-z-guest, loongarch-guest, gnu-armv7-guest, gnu-riscv64-guest, gnu-ppc64le-guest, gnu-i686-guest, bsd-packages]
 needs.bsd-packages.result == 'success' && needs.optional-windows-x86-package.result == 'success'
 needs.prepare.outputs.channel == 'stable' && needs.prepare.outputs.openbsd_arm64 == 'true'
 Unexpected OpenBSD ARM64 artifact or invalid release selection.

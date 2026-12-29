@@ -21,7 +21,7 @@ import tomllib
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Sequence
+from typing import Mapping, Sequence
 from urllib.parse import quote, unquote
 
 
@@ -31,6 +31,13 @@ ROOT = Path(__file__).resolve().parents[1]
 GITHUB_RELEASE_BODY_CHAR_LIMIT = 125_000
 GITHUB_RELEASE_BODY_SOFT_LIMIT = 110_000
 PUBLIC_RELEASE_CHANNELS = frozenset({"beta", "nightly", "stable"})
+# Optional until shipped. A selected CPU needs every same-run proof.
+_STABLE_GNU_ADDITIONS = {
+    "armv7": "ARMv7 hard-float (armhf)",
+    "riscv64": "RISC-V 64-bit (RV64GC)",
+    "ppc64le": "PowerPC64 little-endian (ppc64le)",
+    "i686": "x86 32-bit (i686)",
+}
 OCI_DIGEST_RE = re.compile(r"sha256:[0-9a-f]{64}")
 COMMIT_SHA_RE = re.compile(r"[0-9a-f]{40}")
 SHA256_RE = re.compile(r"[0-9a-f]{64}")
@@ -560,6 +567,9 @@ def release_download_guidance(data: dict, layout: dict, candidate_name: str, *,
         "windows-x86": (("Windows 10 32-bit (x86) · native guest smoke", stem + "windows-x86.zip"),),
         "gnu-s390x": (("IBM Z (s390x) · GNU/Linux portable archive · native guest lifecycle", stem + "linux-s390x-gnu.tar.zst"),),
         "gnu-loong64": (("LoongArch64 · GNU/Linux portable archive · native guest lifecycle", stem + "linux-loong64-gnu.tar.zst"),),
+        **{f"gnu-{cpu}": ((f"{label} · GNU/Linux portable archive · full-system guest lifecycle",
+                           stem + f"linux-{cpu}-gnu.tar.zst"),)
+           for cpu, label in _STABLE_GNU_ADDITIONS.items()},
         "scoop": (("Windows · Scoop · x64 and ARM64 clean install and lifecycle smoke", stem + "scoop.json"),),
     }
     for lane, downloads in optional_downloads.items():
@@ -813,6 +823,24 @@ def require_stable_inventory(owner, context, names: set[str], *, branch_rehearsa
             raise RuntimeError("Stable candidate contains a deferred OpenBSD ARM64 asset")
 
 
+def require_selected_gnu_ports(owner, context, data: dict, selections: Mapping[str, str]) -> None:
+    """Bind Stable opt-ins to verified receipts and their complete public inventories."""
+    # WHY: optional admission can omit a rejected bundle. Requested ports must
+    # fail the seal, and an unrequested bundle must never expand a release.
+    admitted = data.get("optionalDistributions", {})
+    names = {item["name"] for item in data["artifacts"]}
+    for cpu in _STABLE_GNU_ADDITIONS:
+        lane = f"gnu-{cpu}"
+        requested = selections.get(f"EMULEBB_STABLE_GNU_{cpu.upper()}", "false")
+        if requested not in {"true", "false"} or (requested == "true") != (lane in admitted):
+            raise RuntimeError(f"Stable GNU selection and verified distributions differ for {lane}")
+        if requested == "true":
+            receipt, _, files = owner._distribution_files(context, lane)
+            missing = (files | {receipt}) - names
+            if missing:
+                raise RuntimeError(f"Stable {lane} is missing public assets: " + ", ".join(sorted(missing)))
+
+
 def planned_release_guidance(owner, context, *, distributions: bool) -> tuple[str, int]:
     """Project the selected inventory for a size check before any packages exist."""
     candidate = owner.candidate_path(Path("."), context).name
@@ -935,7 +963,7 @@ def extend_release_candidate(owner, *, base_release_dir: Path, base_manifest_sha
 
 def write_distribution_summary(path: Path, results: dict[str, str]) -> None:
     """Report the actual admission outcomes after the candidate has been sealed."""
-    lines = ["## Nightly package qualification", "",
+    lines = ["## Release package qualification", "",
              "| Package lane | Outcome | Evidence |", "| --- | --- | --- |"]
     for lane, result in sorted(results.items()):
         if lane == "fedora" and result == "no qualified artifacts":
@@ -1026,6 +1054,7 @@ def _finalize_release_candidate(owner, *, release_dir: Path, context, archives_d
             raise RuntimeError("Unexpected native BSD release deferral")
         require_stable_inventory(owner, context, {item["name"] for item in data["artifacts"]} | {candidate.name},
                                  branch_rehearsal=branch_rehearsal)
+        require_selected_gnu_ports(owner, context, data, os.environ)
     public_page = data["channel"] in PUBLIC_RELEASE_CHANNELS
     layout = owner.package_layout(context)
     members = {item["name"] for item in data["artifacts"] if item["name"] != "SHA256SUMS"}
@@ -1544,6 +1573,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
         if args.command in {"release-assets", "publish-images"} and data.get("channel") == "stable":
             require_stable_inventory(owner, context, {item["name"] for item in data["artifacts"]} | {path.name})
+            require_selected_gnu_ports(owner, context, data, os.environ)
         if args.command == "release-assets":
             verify_release_assets(args, data, path, layout=owner.package_layout(context))
         else:

@@ -34,6 +34,8 @@ RELEASE_BUILDER_LAUNCHES = {
     "optional-scoop": ("release-scoop.yml", "builder_ref"),
     "ibm-z-guest": ("rust-ibm-z-diagnostic.yml", "builder_sha"),
     "loongarch-guest": ("rust-loongarch-install.yml", "builder_sha"),
+    **{f"gnu-{cpu}-guest": ("rust-gnu-port-guest.yml", "builder_sha")
+       for cpu in ("armv7", "riscv64", "ppc64le", "i686")},
     "bsd-packages": ("rust-bsd-stable-candidates.yml", "builder_sha"),
 }
 OMISSION_DISPOSITIONS = {
@@ -120,6 +122,7 @@ def main() -> int:
     errors.extend(check_release_control_trust())
     errors.extend(check_nightly_coordination())
     errors.extend(check_release_build_identity())
+    errors.extend(check_stable_tag_gate())
     errors.extend(check_release_image_promotion())
     errors.extend(check_release_image_security())
     errors.extend(check_container_health_contract())
@@ -1160,7 +1163,7 @@ def check_default_branch_policy(
 def check_workflow_job_timeouts(
     workflow_texts: dict[str, str] | None = None,
 ) -> list[str]:
-    """Keep required jobs runnable and allow every job its full Actions runner limit."""
+    """Keep jobs runnable for their full runner limit, except the bounded approval wait."""
 
     required = {
         "arm64-package-replay.yml": {"replay"},
@@ -1188,7 +1191,7 @@ def check_workflow_job_timeouts(
             "android-apk-package", "android-apk-admission", "android-apk-qualification",
             "android-apk-profile-upgrade", "image-candidate", "image-native-validation",
             "assemble-candidate", "seal-distributions", "assemble-android-api28-candidate",
-            "verify-publication-release", "publish-image", "publish-native",
+            "hold-stable-candidate", "verify-publication-release", "publish-image", "publish-native",
             "publish-nightly-channel", "cleanup-nightlies",
         },
         "rest-openapi-replay.yml": {"replay"},
@@ -1216,6 +1219,8 @@ def check_workflow_job_timeouts(
             # WHY: Actions defaults to six hours on both runner types, cutting a
             # healthy self-hosted guest short of its five-day execution limit.
             limit = 7200 if self_hosted else 360
+            if (filename, name) == ("release.yml", "hold-stable-candidate"):
+                limit = 150
             if job.get("timeout-minutes", 360) != limit:
                 errors.append(f"{context} must allow the full {limit} minutes")
             for index, step in enumerate(job.get("steps", []), start=1):
@@ -1419,7 +1424,7 @@ def check_release_control_trust(
         ("release.yml", workflow_text, ("prepare", "verify-source", "native-package", "musl-package", "android-package",
                                        "image-candidate", "native-package-smoke", "linux-profile-upgrade",
                                        "image-native-validation", "assemble-candidate", "seal-distributions",
-                                       "verify-publication-release", "publish-image",
+                                       "hold-stable-candidate", "verify-publication-release", "publish-image",
                                        "publish-native", "publish-nightly-channel", "cleanup-nightlies")),
         ("nightly.yml", nightly_text, ("prepare", "verify-source")),
     ):
@@ -1665,6 +1670,119 @@ def check_nightly_coordination(
     return errors
 
 
+def check_stable_tag_gate(workflow_text: str | None = None) -> list[str]:
+    """Require opt-in, same-run approval before publication and every Stable write."""
+    if workflow_text is None:
+        workflow_text = (ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
+    workflow = load_workflow_yaml(workflow_text) or {}
+    events = workflow.get(True, {})
+    option = events.get("workflow_dispatch", {}).get("inputs", {}).get("await_stable_tag", {})
+    jobs = workflow.get("jobs", {})
+    errors = []
+    if (option.get("type") != "boolean" or option.get("default") is not False
+            or "await_stable_tag" in events.get("workflow_call", {}).get("inputs", {})):
+        errors.append("Stable tag wait must be an opt-in dispatch boolean")
+
+    common = {
+        "GH_TOKEN": "${{ secrets.GITHUB_TOKEN }}",
+        "GITHUB_WORKFLOW_SHA": "${{ github.workflow_sha }}",
+        "STABLE_TAG": "${{ inputs.publish_stable }}",
+    }
+    ports = next((step for step in jobs.get("prepare", {}).get("steps", []) if step.get("id") == "ports"), {})
+    required = {
+        **common, "SOURCE_SHA": "${{ steps.source.outputs.sha }}", "APPROVED_SOURCE": "${{ inputs.ref }}",
+        "AWAIT_STABLE_TAG": "${{ inputs.await_stable_tag || false }}",
+    }
+    if (not required.items() <= ports.get("env", {}).items()
+            or 'if [[ "$AWAIT_STABLE_TAG" == true ]]; then\n      python -I -B tools/stable_tag_gate.py absent\n    else'
+            not in ports.get("run", "") or ports.get("continue-on-error", False)):
+        errors.append("Stable preparation must require an absent tag only for the approval wait")
+
+    sealed = {
+        **common, "SOURCE_SHA": "${{ needs.prepare.outputs.source_sha }}",
+        "CANDIDATE_SHA": "${{ needs.seal-distributions.outputs.candidate_sha256 }}",
+    }
+    hold = jobs.get("hold-stable-candidate", {})
+    steps = hold.get("steps", [])
+    if (hold.get("name") != "Hold the sealed Stable candidate for an approved tag"
+            or hold.get("needs") != ["prepare", "seal-distributions"]
+            or hold.get("permissions") != {"contents": "read"} or hold.get("runs-on") != "ubuntu-24.04"
+            or hold.get("timeout-minutes") != 150 or hold.get("continue-on-error", False)
+            or len(steps) != 2 or not steps[0].get("uses", "").startswith("actions/checkout@")
+            or steps[0].get("with") != {"ref": "${{ github.workflow_sha }}", "persist-credentials": False}
+            or steps[1] != {"name": "Wait for the bound Stable tag", "env": sealed,
+                            "run": "python -I -B tools/stable_tag_gate.py await"}):
+        errors.append("Stable hold must wait read-only for approval of the sealed manifest")
+
+    # WHY: skipped dependencies are normal for other channels. A permissive OR
+    # or always() on a publisher could silently admit a failed or skipped hold.
+    publish = "${{ !cancelled() && needs.prepare.outputs.publish == 'true' && "
+    assembled = "needs.prepare.result == 'success' && needs.assemble-candidate.result == 'success' && "
+    distributions = (
+        "((needs.prepare.outputs.distributions == 'true' && needs.seal-distributions.result == 'success') || "
+        "(needs.prepare.outputs.distributions == 'false' && needs.seal-distributions.result == 'skipped')) }}"
+    )
+    conditions = {
+        "hold-stable-candidate": (
+            "${{ !cancelled() && inputs.await_stable_tag && github.event_name == 'workflow_dispatch' && "
+            "github.ref == 'refs/heads/main' && needs.prepare.result == 'success' && "
+            "needs.prepare.outputs.channel == 'stable' && needs.prepare.outputs.publish == 'true' && "
+            "needs.prepare.outputs.platform_profile == 'full' && needs.seal-distributions.result == 'success' }}"
+        ),
+        "verify-publication-release": (
+            publish + "((inputs.await_stable_tag && needs.hold-stable-candidate.result == 'success') || "
+            "(!inputs.await_stable_tag && needs.hold-stable-candidate.result == 'skipped')) && "
+            + assembled + distributions
+        ),
+        "publish-image": (
+            publish + "needs.prepare.result == 'success' && needs.image-candidate.result == 'success' && "
+            "needs.assemble-candidate.result == 'success' && needs.verify-publication-release.result == 'success' && "
+            + distributions
+        ),
+        "publish-native": publish + assembled + "needs.publish-image.result == 'success' }}",
+    }
+    for name, expected in conditions.items():
+        job = jobs.get(name, {})
+        if " ".join(str(job.get("if", "")).split()) != expected or job.get("continue-on-error", False):
+            errors.append(f"{name} must require successful Stable approval dependencies")
+
+    if "hold-stable-candidate" not in jobs.get("verify-publication-release", {}).get("needs", []):
+        errors.append("Publication readback must depend on the Stable hold")
+    assembled_digest = (
+        "${{ (needs.prepare.outputs.distributions == 'false' && needs.assemble-candidate.outputs.candidate_sha256) "
+        "|| needs.seal-distributions.outputs.candidate_sha256 }}"
+    )
+    for name, boundaries in {
+        "verify-publication-release": ("Verify source eligibility and existing release bytes",),
+        "publish-image": ("Verify candidate bytes, preflight immutable tags and publish both variants",
+                          "Attest the published Debian digest", "Attest the published Alpine digest"),
+        "publish-native": ("Attest the exact native release candidate", "Upload immutable assets to a draft release",
+                           "Finalize the verified release"),
+    }.items():
+        env = sealed if name != "publish-native" else {
+            **sealed, "CANDIDATE_SHA": "${{ needs.publish-image.outputs.candidate_sha256 }}",
+        }
+        confirm = {
+            "name": "Confirm the approved Stable candidate", "if": "${{ inputs.await_stable_tag }}",
+            "env": env, "run": "python -I -B emulebb-rust/tools/stable_tag_gate.py confirm",
+        }
+        job = jobs.get(name, {})
+        steps = job.get("steps", [])
+        if name == "publish-native":
+            if job.get("env", {}).get("VERIFIED_CANDIDATE_SHA") != env["CANDIDATE_SHA"]:
+                errors.append("Native publication must use the image publisher's verified digest")
+        else:
+            digests = [step.get("env", {}).get("ASSEMBLED_CANDIDATE_SHA") for step in steps
+                       if step.get("name") == boundaries[0]]
+            if digests != [assembled_digest]:
+                errors.append(f"{name} must use the sealed digest for Stable")
+        for boundary in boundaries:
+            indexes = [i for i, step in enumerate(steps) if step.get("name") == boundary]
+            if len(indexes) != 1 or not indexes[0] or steps[indexes[0] - 1] != confirm:
+                errors.append(f"{name} must confirm the approved candidate immediately before {boundary}")
+    return errors
+
+
 def check_release_image_promotion(workflow_text: str | None = None) -> list[str]:
     """Keep mutation in the tested, workflow-pinned publication helper."""
     text = (ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8") if workflow_text is None else workflow_text
@@ -1684,7 +1802,7 @@ def check_release_image_promotion(workflow_text: str | None = None) -> list[str]
             "name: emulebb-rust-image-archive-": "separate exact OCI archive retention",
         },
         "verify-publication-release": {
-            "needs: [prepare, assemble-candidate, seal-distributions]": "preflight of the complete sealed candidate",
+            "needs: [prepare, assemble-candidate, seal-distributions, hold-stable-candidate]": "preflight of the complete sealed candidate",
             "needs.prepare.outputs.publish == 'true'": "validated publication intent",
             "needs.prepare.outputs.distributions == 'true' && needs.seal-distributions.result == 'success'":
                 "preflight of the required distribution seal",
@@ -2262,7 +2380,7 @@ def check_release_output_paths(workflow_text: str | None = None) -> list[str]:
         "assemble-emulebb-rust-release-ci": "verified release assembly",
         "native-package-smoke:": "isolated package lifecycle job",
         "needs: [prepare, native-package-smoke, musl-package, linux-profile-upgrade, native-nas-package, image-native-validation, android-package, android-apk-package, android-apk-admission, android-apk-qualification, android-apk-profile-upgrade]": "base candidate dependency on native lifecycle, Stable profile upgrades, NAS and Android evidence",
-        "needs: [prepare, assemble-candidate, gluetun-controlled, optional-distributions, optional-fedora, optional-nas, optional-compose, optional-scoop, optional-windows-x86-package, windows-x86-guest, ibm-z-guest, loongarch-guest, bsd-packages]": "sealing waits for Gluetun recovery, distribution qualification and native BSD evidence",
+        "needs: [prepare, assemble-candidate, gluetun-controlled, optional-distributions, optional-fedora, optional-nas, optional-compose, optional-scoop, optional-windows-x86-package, windows-x86-guest, ibm-z-guest, loongarch-guest, gnu-armv7-guest, gnu-riscv64-guest, gnu-ppc64le-guest, gnu-i686-guest, bsd-packages]": "sealing waits for Gluetun recovery, distribution qualification and native BSD evidence",
         "needs.bsd-packages.result == 'success' && needs.optional-windows-x86-package.result == 'success'": "Stable sealing requires native BSD qualification and a Windows x86 build",
         "needs.prepare.outputs.channel == 'stable' && needs.prepare.outputs.openbsd_arm64 == 'true'": "the exact Stable inventory owns OpenBSD ARM64 downloads",
         "Unexpected OpenBSD ARM64 artifact or invalid release selection.": "rejection of unexpected deferred BSD artifacts",

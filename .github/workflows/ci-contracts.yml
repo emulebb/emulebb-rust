@@ -38,7 +38,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: emulebb/emulebb-build-tests
-          ref: b7aeadf9bbb0d5a944ffed511364c4fa007fa841
+          ref: ee6ea66d418c4f4677b87b2f4eaaa0d862d77530
           path: .ci/emulebb-build-tests
           persist-credentials: false
           sparse-checkout-cone-mode: false
@@ -49,7 +49,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: emulebb/emulebb-tooling
-          ref: 36abf1fc0bf6bbed2110ddb8cb5a42880d871cfe
+          ref: 89ad68bb2a638826a4d709b6dfe74aba9178a672
           path: .ci/emulebb-tooling
           persist-credentials: false
           sparse-checkout-cone-mode: false

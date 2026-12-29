@@ -906,6 +906,20 @@ class TestReleaseDownloadGuidance(unittest.TestCase):
             for cpu in ("x86-64", "ARM64"):
                 self.assertIn(f"| {vendor} {cpu} |", rendered)
 
+    def test_stable_lists_only_admitted_optional_gnu_archives(self) -> None:
+        for cpu, label in (("armv7", "ARMv7 hard-float"), ("riscv64", "RISC-V 64-bit"),
+                           ("ppc64le", "PowerPC64 little-endian"), ("i686", "x86 32-bit")):
+            with self.subTest(cpu=cpu):
+                archive = f"linux-{cpu}-gnu.tar.zst"
+                data = self.public_inventory((archive,), "stable")
+                data["optionalDistributions"] = {f"gnu-{cpu}": {}}
+                page = PUBLISH.release_download_guidance(data, {}, "candidate.json")
+                self.assertIn(label, page)
+                self.assertEqual(page.count(f"/emulebb-rust-v{self.version}-{archive})"), 1)
+                data["artifacts"] = data["artifacts"][1:]
+                with self.assertRaisesRegex(RuntimeError, "missing its download"):
+                    PUBLISH.release_download_guidance(data, {}, "candidate.json")
+
     def test_nightly_lists_each_admitted_package_above_supporting_files(self) -> None:
         packages = {
             "alpine-x86_64": ("linux-x86_64-alpine.apk",), "alpine-aarch64": ("linux-aarch64-alpine.apk",),
@@ -1249,6 +1263,34 @@ class TestReleaseDownloadGuidance(unittest.TestCase):
                 for name in files | {receipt}:
                     with self.subTest(name=name), self.assertRaisesRegex(RuntimeError, name):
                         PUBLISH.require_stable_inventory(owner, context, names - {name})
+
+    def test_stable_gnu_opt_ins_require_the_exact_receipts_and_all_public_files(self) -> None:
+        def distribution_files(_, lane):
+            return lane + ".json", {}, {lane + suffix for suffix in (".tar.zst", ".manifest", ".sbom", ".guest")}
+
+        owner = SimpleNamespace(_distribution_files=distribution_files)
+        context = SimpleNamespace(version="0.1.2")
+        data = {"artifacts": [], "optionalDistributions": {}}
+        selections = {}
+        PUBLISH.require_selected_gnu_ports(owner, context, data, selections)
+        for cpu in ("armv7", "riscv64", "ppc64le", "i686"):
+            lane = f"gnu-{cpu}"
+            self.assertNotIn(lane, PUBLISH.stable_distributions(context.version))
+            key = f"EMULEBB_STABLE_GNU_{cpu.upper()}"
+            selections[key] = "true"
+            with self.assertRaisesRegex(RuntimeError, lane):
+                PUBLISH.require_selected_gnu_ports(owner, context, data, selections)
+            data["optionalDistributions"][lane] = {}
+            receipt, _, names = distribution_files(context, lane)
+            data["artifacts"].extend({"name": name} for name in names | {receipt})
+            PUBLISH.require_selected_gnu_ports(owner, context, data, selections)
+            for value in ("false", "", "yes"):
+                with self.subTest(value=value), self.assertRaisesRegex(RuntimeError, lane):
+                    PUBLISH.require_selected_gnu_ports(owner, context, data, selections | {key: value})
+            for missing in names | {receipt}:
+                incomplete = [item for item in data["artifacts"] if item["name"] != missing]
+                with self.subTest(missing=missing), self.assertRaisesRegex(RuntimeError, missing):
+                    PUBLISH.require_selected_gnu_ports(owner, context, data | {"artifacts": incomplete}, selections)
 
     def test_branch_stable_inventory_defers_only_the_restricted_guest_and_unrequested_loongarch(self) -> None:
         owner = mock.Mock()
