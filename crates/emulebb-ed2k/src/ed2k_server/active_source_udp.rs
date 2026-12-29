@@ -307,7 +307,7 @@ const UDP_SOURCE_SERVER_WALK_INTERVAL: Duration = Duration::from_secs(1);
 /// collection (the OS keeps buffering replies for servers already queried while the walk
 /// waits out the per-server interval). Returns a fatal socket-read error if one occurs.
 async fn drain_source_udp_responses(
-    socket: &tokio::net::UdpSocket,
+    socket: &impl super::udp_runtime::SearchDatagrams,
     queried_servers: &[super::ResolvedServerEntry],
     sent_requests: &HashMap<(SocketAddr, Ed2kHash), u8>,
     deadline: TokioInstant,
@@ -599,6 +599,74 @@ mod tests {
     use std::net::{Ipv4Addr, SocketAddr};
 
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn source_walk_keeps_its_tick_and_final_window_through_a_reset() {
+        use super::super::udp_runtime::search_tests::{Notifications, servers};
+        let queried = servers();
+        let hash = Ed2kHash([0x44; 16]);
+        let sent = HashMap::from([(
+            (queried[1].base_endpoint(), hash),
+            super::super::OP_GLOBGETSOURCES,
+        )]);
+        for interval in [UDP_SOURCE_SERVER_WALK_INTERVAL, Duration::from_secs(5)] {
+            let mut reply = vec![super::super::OP_EDONKEYPROT, OP_GLOBFOUNDSOURCES];
+            reply.extend(hash.0);
+            reply.extend([1, 10, 20, 30, 40]);
+            reply.extend(4662_u16.to_le_bytes());
+            let socket = Notifications::then_reply(reply);
+            let mut results = HashMap::new();
+            let deadline = TokioInstant::now() + interval;
+            let error = drain_source_udp_responses(
+                &socket,
+                &queried,
+                &sent,
+                deadline,
+                &mut results,
+                &CancellationToken::new(),
+            )
+            .await;
+            assert!(error.is_none());
+            let extra = TokioInstant::now()
+                .checked_duration_since(deadline)
+                .expect("tick cut short");
+            assert!(
+                extra < Duration::from_millis(5),
+                "source replies cannot extend the window"
+            );
+            assert_eq!(results[&hash].len(), 1);
+            assert_eq!(
+                results[&hash][0].server_endpoint,
+                queried[1].base_endpoint()
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn source_cancel_interrupts_reset_backoff() {
+        use super::super::udp_runtime::search_tests::{Notifications, servers};
+        let socket = Notifications::failing(std::io::ErrorKind::ConnectionReset);
+        let cancel = CancellationToken::new();
+        let queried = servers();
+        let requests = HashMap::new();
+        let mut results = HashMap::new();
+        let start = TokioInstant::now();
+        let drain = drain_source_udp_responses(
+            &socket,
+            &queried,
+            &requests,
+            start + UDP_SOURCE_SERVER_WALK_INTERVAL,
+            &mut results,
+            &cancel,
+        );
+        let (error, ()) = tokio::join!(drain, async {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            cancel.cancel();
+        });
+        assert!(error.is_none());
+        assert!(start.elapsed() < Duration::from_millis(20));
+        assert!(results.is_empty());
+    }
 
     #[tokio::test]
     async fn legacy_server_walk_never_reports_an_ineligible_large_file_as_sent() {

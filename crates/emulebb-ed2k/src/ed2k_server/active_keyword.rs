@@ -96,7 +96,7 @@ fn eligible_udp_keyword_search_servers(
 /// `deadline`. Returns a fatal socket error, if any; malformed or unrelated
 /// public datagrams are discarded without ending the search.
 async fn drain_keyword_udp_responses(
-    socket: &tokio::net::UdpSocket,
+    socket: &impl super::udp_runtime::SearchDatagrams,
     queried_servers: &[ResolvedServerEntry],
     mut deadline: TokioInstant,
     response_quiet_grace: Option<Duration>,
@@ -118,6 +118,7 @@ async fn drain_keyword_udp_responses(
     loop {
         let remaining = deadline.checked_duration_since(TokioInstant::now())?;
         let received = tokio::select! {
+            biased;
             () = cancel.cancelled() => return None,
             received = tokio::time::timeout(
                 remaining,
@@ -150,10 +151,17 @@ async fn drain_keyword_udp_responses(
                             server_endpoint: response_server.base_endpoint(),
                             file,
                         };
-                        if let Some(result_sink) = result_sink
-                            && result_sink.send(observation.clone()).await.is_err()
-                        {
-                            return Some(anyhow::anyhow!("keyword search result consumer closed"));
+                        if let Some(result_sink) = result_sink {
+                            let sent = tokio::select! {
+                                biased;
+                                () = cancel.cancelled() => return None,
+                                sent = result_sink.send(observation.clone()) => sent,
+                            };
+                            if sent.is_err() {
+                                return Some(anyhow::anyhow!(
+                                    "keyword search result consumer closed"
+                                ));
+                            }
                         }
                         results.push(observation);
                     }
@@ -198,6 +206,17 @@ async fn send_keyword_search_to_server(
 /// login sessions.
 pub async fn search_keyword_udp_servers(
     options: Ed2kUdpKeywordSearchOptions<'_>,
+) -> Result<Vec<Ed2kServerSearchObservation>> {
+    search_keyword_udp_servers_with(options, resolve_server_entry).await
+}
+
+async fn search_keyword_udp_servers_with(
+    options: Ed2kUdpKeywordSearchOptions<'_>,
+    resolve: impl AsyncFn(
+        &ConfiguredServerEntry,
+        Ipv4Addr,
+        &Ed2kRuntimeConfig,
+    ) -> Result<ResolvedServerEntry>,
 ) -> Result<Vec<Ed2kServerSearchObservation>> {
     let Ed2kUdpKeywordSearchOptions {
         bind_ip,
@@ -266,19 +285,25 @@ pub async fn search_keyword_udp_servers(
         // Stock advances progress on skips but accepts replies only after a send.
         let supports_large_files = large_files(&configured_server);
         if supports_large_files || include_legacy {
-            let resolved_server =
-                match resolve_server_entry(&configured_server, bind_ip, config).await {
-                    Ok(server) => server,
-                    Err(error) => {
-                        warn!(
-                            "failed to resolve ED2K UDP keyword-search server {} name={}: {error}",
-                            configured_server.base_endpoint_text(),
-                            configured_server.display_name()
-                        );
-                        last_error = Some(error);
-                        continue;
-                    }
-                };
+            // WHY: the search lane belongs to this token, not to a possibly
+            // stalled resolver. Retire the lookup on stop, remove or clear.
+            let resolved = tokio::select! {
+                biased;
+                () = cancel.cancelled() => return Ok(Vec::new()),
+                resolved = resolve(&configured_server, bind_ip, config) => resolved,
+            };
+            let resolved_server = match resolved {
+                Ok(server) => server,
+                Err(error) => {
+                    warn!(
+                        "failed to resolve ED2K UDP keyword-search server {} name={}: {error}",
+                        configured_server.base_endpoint_text(),
+                        configured_server.display_name()
+                    );
+                    last_error = Some(error);
+                    continue;
+                }
+            };
             if excluded_endpoint == Some(resolved_server.base_endpoint()) {
                 continue;
             }
@@ -286,15 +311,18 @@ pub async fn search_keyword_udp_servers(
                 Some(capped) if !supports_large_files => capped,
                 _ => &search_payload,
             };
-            if let Err(error) = send_keyword_search_to_server(
-                &socket,
-                &resolved_server,
-                payload,
-                attempt_index + 1,
-                server_count,
-            )
-            .await
-            {
+            let sent = tokio::select! {
+                biased;
+                () = cancel.cancelled() => return Ok(Vec::new()),
+                sent = send_keyword_search_to_server(
+                    &socket,
+                    &resolved_server,
+                    payload,
+                    attempt_index + 1,
+                    server_count,
+                ) => sent,
+            };
+            if let Err(error) = sent {
                 last_error = Some(error);
                 continue;
             }
@@ -314,6 +342,12 @@ pub async fn search_keyword_udp_servers(
         .await
         {
             last_error = Some(error);
+            // An exhausted or fatal receive error does not refund the send tick.
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => return Ok(Vec::new()),
+                () = tokio::time::sleep_until(pacing_deadline) => {}
+            }
         }
     }
 

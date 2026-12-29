@@ -1,4 +1,5 @@
 use std::{
+    io,
     net::{IpAddr, SocketAddr},
     sync::atomic::{AtomicU64, Ordering},
 };
@@ -447,13 +448,51 @@ pub(super) async fn read_server_udp_packet_with_key(
     }))
 }
 
+/// Read boundary for shared keyword and source walks. A single-server
+/// request still reports an unreachable destination immediately.
+pub(super) trait SearchDatagrams {
+    fn receive(
+        &self,
+        buffer: &mut [u8],
+    ) -> impl Future<Output = io::Result<(usize, SocketAddr)>> + Send;
+}
+
+impl SearchDatagrams for UdpSocket {
+    async fn receive(&self, buffer: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
+        self.recv_from(buffer).await
+    }
+}
+
+/// WHY: a delayed port-unreachable notification (Winsock WSAECONNRESET)
+/// concerns an earlier destination, not every server sharing this socket.
+/// Back off inside the caller's cancellable deadline. Never restart its
+/// timer here or spin on a permanently failing socket.
+async fn receive_search_datagram(
+    socket: &impl SearchDatagrams,
+    buffer: &mut [u8],
+) -> io::Result<(usize, SocketAddr)> {
+    for delay_ms in [1, 2, 4, 8, 16, 32, 64, 128] {
+        match socket.receive(buffer).await {
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::ConnectionReset | io::ErrorKind::ConnectionRefused
+                ) =>
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+            }
+            result => return result,
+        }
+    }
+    socket.receive(buffer).await
+}
+
 pub(super) async fn read_server_udp_packet_from_any(
-    socket: &UdpSocket,
+    socket: &impl SearchDatagrams,
     servers: &[ResolvedServerEntry],
 ) -> Result<Option<(ResolvedServerEntry, ServerUdpPacket)>> {
     let mut buffer = vec![0u8; 65_535];
-    let (len, from) = socket
-        .recv_from(&mut buffer)
+    let (len, from) = receive_search_datagram(socket, &mut buffer)
         .await
         .context("failed to receive ED2K server UDP datagram")?;
     let transport_mode = if buffer[..len].first().copied() == Some(OP_EDONKEYPROT) {
@@ -872,3 +911,6 @@ mod route_intent_tests {
         assert_eq!(from.ip(), IpAddr::V4(Ipv4Addr::LOCALHOST));
     }
 }
+
+#[cfg(test)]
+pub(super) mod search_tests;

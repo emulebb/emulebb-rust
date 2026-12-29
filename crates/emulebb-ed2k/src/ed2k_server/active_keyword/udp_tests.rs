@@ -264,3 +264,199 @@ async fn udp_keyword_search_wide_max_accepts_small_results_from_both_servers() {
 async fn udp_keyword_search_wide_min_ignores_answers_from_a_skipped_port() {
     check_size_replies(1 << 32, false).await;
 }
+
+fn keyword_reply() -> Vec<u8> {
+    let mut packet = vec![0xE3, 0x99];
+    packet.extend([0x44; 16]);
+    packet.extend(0x0102_0304_u32.to_le_bytes());
+    packet.extend(4662_u16.to_le_bytes());
+    packet.extend(0_u32.to_le_bytes());
+    packet
+}
+
+#[tokio::test(start_paused = true)]
+async fn keyword_walk_keeps_its_tick_and_tail_through_a_reset() {
+    use crate::ed2k_server::udp_runtime::search_tests::{Notifications, servers};
+    let queried = servers();
+    for grace in [None, Some(super::UDP_KEYWORD_RESPONSE_GRACE)] {
+        let socket = Notifications::then_reply(keyword_reply());
+        let mut results = Vec::new();
+        let start = TokioInstant::now();
+        let deadline = start + grace.unwrap_or(super::UDP_KEYWORD_SERVER_WALK_INTERVAL);
+        let error = super::drain_keyword_udp_responses(
+            &socket,
+            &queried,
+            deadline,
+            grace,
+            None,
+            &mut results,
+            &CancellationToken::new(),
+        )
+        .await;
+        assert!(error.is_none());
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].server_endpoint, queried[1].base_endpoint());
+        let extra = TokioInstant::now()
+            .checked_duration_since(deadline)
+            .expect("tick cut short");
+        if grace.is_some() {
+            assert!(
+                extra >= Duration::from_millis(25),
+                "valid reply must renew the tail"
+            );
+            assert!(extra < Duration::from_millis(100));
+        } else {
+            assert!(extra < Duration::from_millis(5));
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn keyword_reset_backoff_respects_deadline_and_cancellation() {
+    use crate::ed2k_server::udp_runtime::search_tests::{Notifications, servers};
+    for stop in [false, true] {
+        let cancel = CancellationToken::new();
+        let queried = servers();
+        let socket = Notifications::failing(std::io::ErrorKind::ConnectionReset);
+        let mut results = Vec::new();
+        let start = TokioInstant::now();
+        let window = Duration::from_millis(45);
+        let drain = super::drain_keyword_udp_responses(
+            &socket,
+            &queried,
+            start + window,
+            Some(super::UDP_KEYWORD_RESPONSE_GRACE),
+            None,
+            &mut results,
+            &cancel,
+        );
+        let (error, ()) = tokio::join!(drain, async {
+            if stop {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                cancel.cancel();
+            }
+        });
+        assert!(error.is_none());
+        assert_eq!(start.elapsed() < window, stop);
+        assert!(start.elapsed() < window + Duration::from_millis(5));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn keyword_cancel_releases_a_full_result_sink_without_retracting_the_prefix() {
+    use crate::ed2k_server::udp_runtime::search_tests::{Notifications, servers};
+    let mut packet = keyword_reply();
+    packet.extend(keyword_reply());
+    let socket = Notifications::then_reply(packet);
+    let queried = servers();
+    let cancel = CancellationToken::new();
+    let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+    let mut results = Vec::new();
+    let drain = super::drain_keyword_udp_responses(
+        &socket,
+        &queried,
+        TokioInstant::now() + Duration::from_secs(5),
+        None,
+        Some(&tx),
+        &mut results,
+        &cancel,
+    );
+    let (error, ()) = tokio::time::timeout(Duration::from_secs(1), async {
+        tokio::join!(drain, async {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert_eq!(tx.capacity(), 0);
+            cancel.cancel();
+        })
+    })
+    .await
+    .expect("cancellation must wake a blocked result sender");
+    assert!(error.is_none());
+    assert_eq!(results.len(), 1);
+    assert_eq!(rx.try_recv().unwrap().file.file_hash.0, [0x44; 16]);
+    assert!(rx.try_recv().is_err());
+}
+
+#[tokio::test(start_paused = true)]
+async fn keyword_cancel_releases_dns_before_the_next_search_and_never_sends_late() {
+    let (mut config, servers) = udp_keyword_destinations(&[0]);
+    config.server_entries[0].host = "sample.invalid".into();
+    let criteria = SearchCriteria::default();
+    let cancel = CancellationToken::new();
+    let started = tokio::sync::Notify::new();
+    let release = tokio::sync::Notify::new();
+    let resolve =
+        async |entry: &super::ConfiguredServerEntry, ip: Ipv4Addr, _: &Ed2kRuntimeConfig| {
+            started.notify_one();
+            release.notified().await;
+            Ok(super::ResolvedServerEntry {
+                entry: entry.clone(),
+                ip,
+                udp_obfuscation_enabled: false,
+            })
+        };
+    let search =
+        super::search_keyword_udp_servers_with(options(&config, &criteria, &cancel), &resolve);
+    tokio::pin!(search);
+    tokio::select! {
+        () = started.notified() => {}
+        _ = &mut search => panic!("search must wait for the configured host"),
+        () = tokio::time::sleep(Duration::from_secs(1)) => panic!("resolver was never polled"),
+    }
+    cancel.cancel();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), &mut search)
+            .await
+            .expect("cancel must release a stalled lookup")
+            .unwrap()
+            .is_empty()
+    );
+
+    let (next, destinations) = udp_keyword_destinations(&[0]);
+    let live = CancellationToken::new();
+    search_keyword_udp_servers(options(&next, &criteria, &live))
+        .await
+        .unwrap();
+    assert!(destinations[0].recv(&mut [0; 64]).is_ok());
+    release.notify_one();
+    tokio::task::yield_now().await;
+    assert_eq!(
+        servers[0].recv(&mut [0; 64]).unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+
+    // An uncancelled walk can consume the now-ready answer and reach the same port.
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        super::search_keyword_udp_servers_with(options(&config, &criteria, &live), &resolve),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(servers[0].recv(&mut [0; 64]).is_ok());
+}
+
+#[tokio::test(start_paused = true)]
+async fn keyword_cancel_wins_when_resolution_and_dispatch_are_both_ready() {
+    let (config, servers) = udp_keyword_destinations(&[0]);
+    let criteria = SearchCriteria::default();
+    let cancel = CancellationToken::new();
+    let result = super::search_keyword_udp_servers_with(
+        options(&config, &criteria, &cancel),
+        async |entry: &super::ConfiguredServerEntry, ip: Ipv4Addr, _: &Ed2kRuntimeConfig| {
+            cancel.cancel();
+            Ok(super::ResolvedServerEntry {
+                entry: entry.clone(),
+                ip,
+                udp_obfuscation_enabled: false,
+            })
+        },
+    )
+    .await
+    .unwrap();
+    assert!(result.is_empty());
+    assert!(cancel.is_cancelled());
+    assert_eq!(
+        servers[0].recv(&mut [0; 64]).unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+}
