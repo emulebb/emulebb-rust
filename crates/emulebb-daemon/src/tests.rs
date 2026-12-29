@@ -6,6 +6,7 @@ use std::io::Write;
 
 mod automatic_startup;
 mod forwarded_listener;
+mod kad_finalization;
 
 fn metadata_store(profile: &DaemonProfile) -> MetadataStore {
     MetadataStore::open(profile.metadata_path()).unwrap()
@@ -2224,78 +2225,4 @@ async fn teardown_sequence_finishes_snapshot_before_timeout_and_cleans_up_after_
             .contains("injected snapshot failure")
     );
     assert_eq!(phase.load(Ordering::SeqCst), 3);
-}
-
-#[tokio::test]
-async fn daemon_finalization_drains_owner_and_stops_network_after_snapshot_sql_failure() {
-    let scratch = PathBuf::from(std::env::var_os("CARGO_TARGET_DIR").unwrap())
-        .join("tmp/daemon-kad-finalization");
-    fs::create_dir_all(&scratch).unwrap();
-    let temporary = tempfile::tempdir_in(scratch).unwrap();
-    let root = temporary.path();
-    let profile = profile_with_ed2k_network(root.to_path_buf(), Some(Ipv4Addr::LOCALHOST));
-    let store = MetadataStore::open(profile.metadata_path()).unwrap();
-    let mut network = profile
-        .ed2k_network_config_from_interfaces(&store, &[iface("loopback", "127.0.0.1")])
-        .unwrap()
-        .unwrap();
-    network.egress_route = emulebb_ed2k::networking::EgressRoute::DirectSystemRoute;
-    network.vpn_guard.mode = emulebb_settings::product::VpnMode::Off;
-    network.p2p_bind_ip = None;
-    network.p2p_bind_interface = None;
-    network.kad_bind_addr = "127.0.0.1:0".parse().unwrap();
-    network.listen_port = 0;
-    network.nat_config.enabled = false;
-    network.ed2k.server_endpoints = vec!["127.0.0.1:1".into()];
-    let core = Arc::new(
-        EmulebbCore::new_with_network(
-            "test",
-            FileIndex::from_metadata_store(store.clone()),
-            root,
-            Some(network),
-        )
-        .unwrap(),
-    );
-    core.connect_ed2k().await.unwrap();
-    core.set_kad_running(false).await;
-    let mut source = 0u32.to_le_bytes().to_vec();
-    source.extend_from_slice(&1u32.to_le_bytes());
-    source.extend_from_slice(&1u32.to_le_bytes());
-    source.extend_from_slice(&[45; 16]);
-    source.extend_from_slice(&u32::from_be_bytes([192, 0, 2, 45]).to_le_bytes());
-    source.extend_from_slice(&4672u16.to_le_bytes());
-    source.extend_from_slice(&4662u16.to_le_bytes());
-    source.push(9);
-    assert_eq!(core.import_kad_nodes_bytes(source).await.unwrap(), 1);
-    let saved_revision = store.load_kad_routing_snapshot().unwrap().revision;
-    let fault = rusqlite::Connection::open(profile.metadata_path()).unwrap();
-    fault.execute_batch("CREATE TRIGGER fail_kad_checkpoint BEFORE UPDATE ON kad_routing_revision BEGIN SELECT RAISE(ABORT, 'injected checkpoint failure'); END;").unwrap();
-    let error = finalize_daemon(&core, None).await.unwrap_err();
-    assert!(format!("{error:#}").contains("failed to persist final Kad state"));
-    assert!(matches!(
-        error.downcast_ref::<emulebb_core::PersistenceError>(),
-        Some(emulebb_core::PersistenceError::Storage(_))
-    ));
-    let status = core.status().await.ed2k;
-    assert!(!status.running);
-    assert!(!status.connected);
-    let trigger_count: i64 = fault.query_row("SELECT count(*) FROM sqlite_master WHERE type='trigger' AND name='fail_kad_checkpoint'", [], |row| row.get(0)).unwrap();
-    assert_eq!(trigger_count, 1);
-    assert!(matches!(
-        core.kad_discovery_pending()
-            .await
-            .unwrap_err()
-            .downcast_ref::<emulebb_core::PersistenceError>(),
-        Some(emulebb_core::PersistenceError::Closing)
-    ));
-    drop(core);
-    drop(store);
-    fault
-        .execute_batch("DROP TRIGGER fail_kad_checkpoint;")
-        .unwrap();
-    drop(fault);
-    let reopened = MetadataStore::open(profile.metadata_path()).unwrap();
-    let persisted = reopened.load_kad_routing_snapshot().unwrap();
-    assert_eq!(persisted.contacts.len(), 1);
-    assert_eq!(persisted.revision, saved_revision);
 }
