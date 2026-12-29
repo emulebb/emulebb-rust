@@ -19,6 +19,9 @@ use super::{
     PAYLOAD_FILE_NAME, PieceWriteOutcome, RetainedRead, expected_piece_length,
 };
 
+mod verification;
+pub(super) use verification::VerificationWorkers;
+
 const UPLOAD_READ_AHEAD_BYTES: u64 = ED2K_EMBLOCK_SIZE * 3;
 
 pub(super) fn job_payload_path(mut storage: PathBuf) -> PathBuf {
@@ -554,6 +557,8 @@ impl Ed2kTransferRuntime {
         file.flush().await?;
         self.refresh_payload_verification_identity(&mut manifest)
             .await?;
+        // The borrowed whole-piece API is used only by fixtures in this tree.
+        // Keep it zero-copy. Live downloads move their owned readback below.
         let verification = verify_piece_for_write(&manifest, piece_index, data)?;
         let piece = manifest
             .pieces
@@ -742,13 +747,14 @@ impl Ed2kTransferRuntime {
             // eMule, which fsyncs the .part file on flush). This is the only
             // per-piece fsync; mid-piece blocks stay flush()-only for speed.
             file.sync_all().await?;
+            let worker = self.verification_workers.part().await?;
             let mut piece_bytes = vec![0u8; usize::try_from(expected_piece_len).unwrap_or(0)];
             file.seek(std::io::SeekFrom::Start(piece_start)).await?;
             file.read_exact(&mut piece_bytes).await?;
             self.store_payload_handle(token, file);
-            self.refresh_payload_verification_identity(&mut manifest)
+            let verification = self
+                .verify_received_part(worker, &mut manifest, piece_index, move || Ok(piece_bytes))
                 .await?;
-            let verification = verify_piece_for_write(&manifest, piece_index, &piece_bytes)?;
             let piece = manifest
                 .pieces
                 .iter_mut()

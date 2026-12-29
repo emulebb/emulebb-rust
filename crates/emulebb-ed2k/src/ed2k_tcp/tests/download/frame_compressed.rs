@@ -13,16 +13,23 @@ async fn download_credits_full_accepted_clear_overlap_and_stores_only_the_new_ta
     assert_small_file_download_credit_bytes(CreditTransfer::ClearOverlap).await;
 }
 
+#[tokio::test]
+async fn download_throttle_charges_only_the_saved_prefix_on_disconnect() {
+    assert_small_file_download_credit_bytes(CreditTransfer::ClearPrefix).await;
+}
+
 enum CreditTransfer {
     Clear,
+    ClearPrefix,
     ClearOverlap,
     SplitCompressed,
 }
 
 async fn assert_small_file_download_credit_bytes(transfer: CreditTransfer) {
     let use_compression = matches!(transfer, CreditTransfer::SplitCompressed);
+    let partial = matches!(transfer, CreditTransfer::ClearPrefix);
     let root = unique_test_dir("ed2k-small-file-split-compressedpart");
-    let transfer_runtime = Ed2kTransferRuntime::load_or_create(&root).unwrap();
+    let transfer_runtime = Arc::new(Ed2kTransferRuntime::load_or_create(&root).unwrap());
     let payload = vec![0x5A; 8 * 1024];
     let file_hash = emulebb_kad_proto::Ed2kHash::from_bytes(Md4::digest(&payload).into());
     let file_hash_job = crate::ed2k_transfer::test_support::admit_download_job(
@@ -48,6 +55,11 @@ async fn assert_small_file_download_credit_bytes(transfer: CreditTransfer) {
     let local_ident = test_peer_secure_ident();
     let local_public_key = local_ident.public_key_der().to_vec();
     let payload_for_server = payload.clone();
+    // One byte occupies one second of the shared cursor. The first actual
+    // payload is admitted immediately, even for a highly compressed block.
+    transfer_runtime.apply_download_limit(1).await;
+    let budget = Arc::clone(&transfer_runtime);
+    let before = std::time::Instant::now();
     let server = tokio::spawn(async move {
         let (mut stream, _) = listener.accept().await.unwrap();
 
@@ -89,7 +101,14 @@ async fn assert_small_file_download_credit_bytes(transfer: CreditTransfer) {
         assert_eq!(requested_hash, file_hash);
         assert_eq!(ranges, vec![(0, payload_for_server.len() as u64)]);
 
-        if matches!(transfer, CreditTransfer::ClearOverlap) {
+        // The request proves HELLO, SecureIdent, metadata and the grant have
+        // all been processed. Probe from before the exchange so time spent
+        // in the handshake cannot conceal even an expired reservation.
+        let startup = budget.reserve_download_payload_budget_at(1, before).await;
+        assert_eq!(startup.delay, Duration::ZERO);
+        budget.apply_download_limit(1).await; // Discard just the probe.
+
+        if partial || matches!(transfer, CreditTransfer::ClearOverlap) {
             let first_end = payload_for_server.len() / 2;
             let overlap_start = first_end / 2;
             let first = encode_sending_part(
@@ -101,6 +120,9 @@ async fn assert_small_file_download_credit_bytes(transfer: CreditTransfer) {
             )
             .unwrap();
             stream.write_all(&first).await.unwrap();
+            if partial {
+                return first_end as u64;
+            }
             // A fully duplicate fragment remains ineligible for credit.
             stream.write_all(&first).await.unwrap();
             let overlap = encode_sending_part(
@@ -153,7 +175,7 @@ async fn assert_small_file_download_credit_bytes(transfer: CreditTransfer) {
         compressed.len() as u64
     });
 
-    let result = download_file_from_peer_test!(
+    let download = download_file_from_peer_test!(
         test_bind_ip(),
         &Ed2kFoundSource {
             file_hash,
@@ -185,24 +207,50 @@ async fn assert_small_file_download_credit_bytes(transfer: CreditTransfer) {
         "captured.epub".to_string(),
         payload.len() as u64,
         Duration::from_secs(3),
-    )
-    .await
-    .unwrap();
-    assert_eq!(result, Ed2kPeerDownloadOutcome::Completed);
+    );
+    let result = tokio::time::timeout(Duration::from_secs(5), download)
+        .await
+        .expect("an earlier frame consumed the download budget")
+        .unwrap();
+    let after = std::time::Instant::now();
+    let expected_credit = server.await.unwrap();
+    let saved = if partial {
+        payload.len() / 2
+    } else {
+        payload.len()
+    } as u64;
+    // The first debit occurred somewhere between these two real instants.
+    // Probe at the original instant so the result includes the full debit.
+    // Even a six-byte frame header costs more than the entire test window.
+    let debit = transfer_runtime
+        .reserve_download_payload_budget_at(1, before)
+        .await
+        .delay;
+    let expected = Duration::from_secs(saved);
+    assert!(
+        (expected..=expected + after.duration_since(before)).contains(&debit),
+        "expected {saved} payload bytes, observed {debit:?} of cursor debt"
+    );
 
     let manifest = transfer_runtime
         .manifest(file_hash_job.token)
         .await
         .unwrap();
-    assert!(manifest.completed);
-    assert_eq!(
-        manifest.verified_ranges,
-        [crate::ed2k_transfer::Ed2kSharedRange {
-            start: 0,
-            end: payload.len() as u64,
-        }]
-    );
-    let expected_credit = server.await.unwrap();
+    if partial {
+        assert_eq!(result, Ed2kPeerDownloadOutcome::AcceptedButIncomplete);
+        assert!(!manifest.completed);
+        assert_eq!(manifest.pieces[0].bytes_written, saved);
+    } else {
+        assert_eq!(result, Ed2kPeerDownloadOutcome::Completed);
+        assert!(manifest.completed);
+        assert_eq!(
+            manifest.verified_ranges,
+            [crate::ed2k_transfer::Ed2kSharedRange {
+                start: 0,
+                end: saved
+            }]
+        );
+    }
     transfer_runtime.flush_parked_credit().await;
     let database = emulebb_metadata::MetadataStore::open(root.join("metadata.sqlite")).unwrap();
     assert_eq!(

@@ -5,7 +5,7 @@ use std::time::Instant;
 use anyhow::{Context, Result};
 
 use super::ich_salvage::IchRehashResult;
-use super::manifest::{PieceVerification, rebuild_verified_ranges, verify_piece_for_write};
+use super::manifest::{PieceVerification, rebuild_verified_ranges};
 use super::piece_store::{AppendPieceBlockLog, log_append_piece_block};
 use super::{Ed2kResumeManifest, Ed2kTransferRuntime, Ed2kTransferState, PieceWriteOutcome};
 
@@ -92,11 +92,13 @@ impl Ed2kTransferRuntime {
         bitmap.set_present(block_idx);
         let mut verification = PieceVerification::Retry;
         if bitmap.all_present() {
+            let worker = self.verification_workers.part().await?;
             let mut piece_bytes = vec![0u8; usize::try_from(expected_piece_len).unwrap_or(0)];
             file.seek(std::io::SeekFrom::Start(piece_start)).await?;
             file.read_exact(&mut piece_bytes).await?;
-            self.refresh_payload_verification_identity(manifest).await?;
-            verification = verify_piece_for_write(manifest, piece_index, &piece_bytes)?;
+            verification = self
+                .verify_received_part(worker, manifest, piece_index, move || Ok(piece_bytes))
+                .await?;
         }
         self.store_payload_handle(manifest.token, file);
 

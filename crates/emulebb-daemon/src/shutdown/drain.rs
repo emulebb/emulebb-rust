@@ -1,6 +1,6 @@
 //! Stop accepting HTTP work before waiting for the network or storage.
 
-use crate::rest_listener::ControlListener;
+use crate::rest_listener::{ControlConnection, ControlListener, pace_remote_requests};
 use anyhow::{Context, Result};
 use std::future::Future;
 use std::time::Instant;
@@ -48,7 +48,10 @@ pub(crate) async fn serve_and_drain(
     teardown: impl Future<Output = Result<()>>,
 ) -> (Result<()>, Result<()>) {
     let (close, signal) = oneshot::channel();
-    let serving = axum::serve(listener, app)
+    let service = app
+        .layer(axum::middleware::from_fn(pace_remote_requests))
+        .into_make_service_with_connect_info::<ControlConnection>();
+    let serving = axum::serve(listener, service)
         .with_graceful_shutdown(async move {
             let _ = signal.await;
         })
@@ -101,7 +104,7 @@ mod tests {
         let closing = Arc::new(AtomicBool::new(false));
         let observed = Arc::clone(&closing);
         let daemon = tokio::spawn(serve_and_drain(
-            ControlListener(listener, None),
+            ControlListener::new(listener, None),
             app,
             async move {
                 requested.wait_for(|x| *x).await.unwrap();

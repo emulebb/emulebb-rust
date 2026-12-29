@@ -923,7 +923,7 @@ async fn run_inner(
                 .then(rest_listener::ManagementAddresses::default);
             // Only loopback until a current inventory admits the bridge.
             // Profile and catalog initialization can outlive the initial route.
-            let listener = rest_listener::ControlListener(listener,management.clone());
+            let listener = rest_listener::ControlListener::new(listener, management.clone());
             let _listener_receipt = listener_receipt::ListenerReceipt::publish(
                 profile.profile_io_dir(),
                 bound_addr,

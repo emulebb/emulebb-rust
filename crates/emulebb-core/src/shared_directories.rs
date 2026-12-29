@@ -629,6 +629,8 @@ pub(crate) struct SharedFileIgnorePolicy {
     revision: u64,
     custom_patterns: GlobSet,
     disabled_default_rules: HashSet<String>,
+    #[cfg(test)]
+    unreadable: Option<PathBuf>,
 }
 
 impl Default for SharedFileIgnorePolicy {
@@ -652,6 +654,8 @@ impl SharedFileIgnorePolicy {
             revision,
             custom_patterns: builder.build()?,
             disabled_default_rules: disabled_default_rules.into_iter().collect(),
+            #[cfg(test)]
+            unreadable: None,
         })
     }
 
@@ -833,6 +837,21 @@ fn collect_shared_directory_files_with_policy(
     policy: &SharedFileIgnorePolicy,
     strict: bool,
 ) -> Result<usize> {
+    Ok(walk_shared_root(root, output, policy, strict)?.skipped)
+}
+
+struct WalkCoverage {
+    skipped: usize,
+    incomplete: bool,
+}
+
+fn walk_shared_root(
+    root: &Path,
+    output: &mut Vec<ScannedSharedFile>,
+    policy: &SharedFileIgnorePolicy,
+    strict: bool,
+) -> Result<WalkCoverage> {
+    let mut incomplete = false;
     let mut disk_key = scanned_disk_keys(root);
     // Operator-facing shared-directory boundary: walk the root through the
     // long-path helper so a shared tree deeper than the legacy MAX_PATH (260)
@@ -857,10 +876,31 @@ fn collect_shared_directory_files_with_policy(
             true
         })
     {
+        #[cfg(test)]
+        let entry = match entry {
+            Ok(item)
+                if policy
+                    .unreadable
+                    .as_deref()
+                    .is_some_and(|path| item.path() != path && item.path().starts_with(path)) =>
+            {
+                continue;
+            }
+            Ok(item)
+                if item.file_type().is_dir()
+                    && policy.unreadable.as_deref() == Some(item.path()) =>
+            {
+                Err(anyhow::Error::from(std::io::Error::from(
+                    std::io::ErrorKind::PermissionDenied,
+                )))
+            }
+            other => other.map_err(anyhow::Error::from),
+        };
         let entry = match entry {
             Ok(entry) => entry,
             Err(error) if strict => return Err(error).context("incomplete watched-root walk"),
             Err(error) => {
+                incomplete = true;
                 skipped_intake_count.set(skipped_intake_count.get() + 1);
                 tracing::warn!(
                     root = %root.display(),
@@ -871,12 +911,20 @@ fn collect_shared_directory_files_with_policy(
             }
         };
         if entry.file_type().is_file() {
-            let metadata = match entry.metadata() {
+            let metadata = entry.metadata();
+            #[cfg(test)]
+            let metadata = if policy.unreadable.as_deref() == Some(entry.path()) {
+                Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied).into())
+            } else {
+                metadata.map_err(anyhow::Error::from)
+            };
+            let metadata = match metadata {
                 Ok(metadata) => metadata,
                 Err(error) if strict => {
                     return Err(error).context("failed to stat watched-root candidate");
                 }
                 Err(error) => {
+                    incomplete = true;
                     skipped_intake_count.set(skipped_intake_count.get() + 1);
                     tracing::warn!(
                         path = %entry.path().display(),
@@ -899,10 +947,16 @@ fn collect_shared_directory_files_with_policy(
                 !strict || file.source_fingerprint.is_some(),
                 "failed to identify watched-root candidate"
             );
+            if file.source_fingerprint.is_none() {
+                incomplete = true;
+            }
             output.push(file);
         }
     }
-    Ok(skipped_intake_count.get())
+    Ok(WalkCoverage {
+        skipped: skipped_intake_count.get(),
+        incomplete,
+    })
 }
 
 /// Collect a bounded candidate window for a cold profile's first publishable
@@ -1070,14 +1124,9 @@ pub(crate) async fn scan_shared_directory_roots(
                 continue;
             }
             let mut collected = Vec::new();
-            match collect_shared_directory_files_with_policy(
-                &root_path,
-                &mut collected,
-                &policy,
-                false,
-            ) {
-                Ok(skipped) => {
-                    skipped_intake_count += skipped;
+            match walk_shared_root(&root_path, &mut collected, &policy, false) {
+                Ok(coverage) => {
+                    skipped_intake_count += coverage.skipped;
                     let mut members = Vec::with_capacity(collected.len());
                     files.reserve(collected.len());
                     for file in collected {
@@ -1100,6 +1149,7 @@ pub(crate) async fn scan_shared_directory_roots(
                         root: root_path,
                         watermark,
                         files: members,
+                        incomplete: coverage.incomplete,
                     });
                 }
                 Err(error) => {
@@ -1259,10 +1309,22 @@ async fn persist_scanned_roots(
     core: &EmulebbCore,
     root_files: Vec<ScannedRootSnapshot>,
 ) -> Result<()> {
+    // Arm before the first blocking commit. A cancelled waiter or a failure
+    // on another root must not strand a committed partial observation.
+    let missed: HashSet<_> = root_files
+        .iter()
+        .filter(|scan| scan.incomplete)
+        .map(|scan| scan.root.clone())
+        .collect();
+    let complete = missed.is_empty();
+    if !complete {
+        schedule_incomplete_roots(core, missed);
+    }
     for ScannedRootSnapshot {
         root,
         watermark,
         files,
+        incomplete,
     } in root_files
     {
         let normalized_root = long_path(&root);
@@ -1281,7 +1343,11 @@ async fn persist_scanned_roots(
                     members.push((file.path, relative, fingerprint));
                 }
             }
-            metadata.replace_root_memberships(&root, &watermark, members)
+            if incomplete {
+                metadata.apply_incomplete_root_scan(&root, &watermark, members)
+            } else {
+                metadata.replace_root_memberships(&root, &watermark, members)
+            }
         })
         .await?;
         // The loss owner schedules recovery when the root is ready again.
@@ -1290,6 +1356,9 @@ async fn persist_scanned_roots(
             Err(error) if error.is::<RootScanSuperseded>() => continue,
             result => result?,
         }
+    }
+    if complete {
+        schedule_incomplete_roots(core, HashSet::new());
     }
     Ok(())
 }
@@ -1305,6 +1374,7 @@ struct ScannedRootSnapshot {
     root: PathBuf,
     watermark: MetadataRootScanWatermark,
     files: Vec<ScannedRootMember>,
+    incomplete: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -1531,7 +1601,7 @@ pub(crate) fn reload_progress_snapshot(core: &EmulebbCore) -> SharedDirectoryRel
         Ok(guard) => guard.clone(),
         Err(poisoned) => poisoned.into_inner().clone(),
     };
-    snapshot.running = control.running;
+    snapshot.running = control.running && !control.sleeping;
     snapshot.pending = control.pending;
     snapshot
 }
@@ -1605,6 +1675,7 @@ async fn plan_incremental_reload(
 
 enum ReloadScope {
     Full,
+    Partial,
     Bootstrap,
     WatchRecovery,
 }
@@ -2280,6 +2351,8 @@ pub(crate) struct ReloadControl {
 
 #[derive(Default)]
 struct ReloadState {
+    retry: Option<(tokio::time::Instant, Arc<HashSet<PathBuf>>)>,
+    sleeping: bool,
     reservations: usize,
     pending: bool,
     recovery: Option<WatchRecovery>,
@@ -2325,8 +2398,30 @@ impl Drop for ReloadReservation {
     }
 }
 
+const INCOMPLETE_RETRY_DELAY: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// One coalesced deadline per scan owner. A fresh full scan supersedes the
+/// previous retry set, including when a configured root has been retired.
+fn schedule_incomplete_roots(core: &EmulebbCore, missed: HashSet<PathBuf>) {
+    let mut state = core.shared_reload_control.state.lock().unwrap();
+    if state.sealed || (state.retry.is_none() && missed.is_empty()) {
+        return;
+    }
+    state.retry = (!missed.is_empty()).then(|| {
+        (
+            tokio::time::Instant::now() + INCOMPLETE_RETRY_DELAY,
+            Arc::new(missed),
+        )
+    });
+    if state.retry.is_some() {
+        start_reload_worker(core, &mut state);
+    }
+    core.shared_reload_control.wake.notify_one();
+}
+
 enum ReloadWork {
-    Full,
+    Scan(Option<Arc<HashSet<PathBuf>>>),
+    Sleep(tokio::time::Instant),
     Recover(WatchRecovery),
     Idle,
     Wait,
@@ -2341,6 +2436,8 @@ fn start_reload_worker(core: &EmulebbCore, state: &mut ReloadState) {
         state.recovery_running = false;
     }
     if state.running {
+        state.sleeping = false;
+        core.shared_reload_running.store(true, Ordering::Release);
         return;
     }
     let previous = slot.take();
@@ -2362,7 +2459,10 @@ fn start_reload_worker(core: &EmulebbCore, state: &mut ReloadState) {
             notified.as_mut().enable();
             let run = {
                 let mut state = core.shared_reload_control.state.lock().unwrap();
+                state.sleeping = false;
+                core.shared_reload_running.store(true, Ordering::Release);
                 if state.sealed {
+                    state.retry = None;
                     state.pending = false;
                     state.recovery.take();
                     core.shared_reload_pending.store(false, Ordering::Release);
@@ -2370,10 +2470,21 @@ fn start_reload_worker(core: &EmulebbCore, state: &mut ReloadState) {
                 if state.pending {
                     state.pending = false;
                     core.shared_reload_pending.store(false, Ordering::Release);
-                    ReloadWork::Full
+                    ReloadWork::Scan(None)
                 } else if let Some(recovery) = state.recovery.take() {
                     state.recovery_running = true;
                     ReloadWork::Recover(recovery)
+                } else if let Some((deadline, roots)) = state.retry.as_ref() {
+                    let deadline = *deadline;
+                    if deadline <= tokio::time::Instant::now() {
+                        ReloadWork::Scan(Some(Arc::clone(roots)))
+                    } else {
+                        // WHY: a parked timer must not block health recovery,
+                        // report hashing activity or hold the execution gate.
+                        state.sleeping = true;
+                        core.shared_reload_running.store(false, Ordering::Release);
+                        ReloadWork::Sleep(deadline)
+                    }
                 } else if state.reservations == 0 {
                     state.running = false;
                     core.shared_reload_running.store(false, Ordering::Release);
@@ -2383,8 +2494,15 @@ fn start_reload_worker(core: &EmulebbCore, state: &mut ReloadState) {
                 }
             };
             match run {
-                ReloadWork::Full => {
-                    if let Err(error) = run_shared_directories_reload_job(core.clone()).await {
+                ReloadWork::Sleep(deadline) => {
+                    tokio::select! {
+                        _ = notified => {},
+                        _ = tokio::time::sleep_until(deadline) => {},
+                    }
+                }
+                ReloadWork::Scan(retry) => {
+                    if let Err(error) = run_shared_directories_reload_job(core.clone(), retry).await
+                    {
                         tracing::warn!(%error, "background shared-directory reload failed");
                     }
                 }
@@ -2671,8 +2789,22 @@ async fn hash_reload_targets(
     Ok(complete)
 }
 
-async fn run_shared_directories_reload_job(core: EmulebbCore) -> Result<()> {
+async fn run_shared_directories_reload_job(
+    core: EmulebbCore,
+    retry: Option<Arc<HashSet<PathBuf>>>,
+) -> Result<()> {
     let _reload_guard = core.shared_reload_gate.lock().await;
+    if let Some(roots) = &retry {
+        let mut state = core.shared_reload_control.state.lock().unwrap();
+        let Some((deadline, current)) = state.retry.as_mut() else {
+            return Ok(());
+        };
+        if !Arc::ptr_eq(current, roots) {
+            return Ok(());
+        }
+        // Keep a bounded retry even if planning or persistence fails.
+        *deadline = tokio::time::Instant::now() + INCOMPLETE_RETRY_DELAY;
+    }
     if core.lifecycle_state_name() != "running" {
         return Ok(());
     }
@@ -2683,7 +2815,7 @@ async fn run_shared_directories_reload_job(core: EmulebbCore) -> Result<()> {
             ..SharedDirectoryReloadProgress::default()
         };
     });
-    let result = run_shared_directories_reload_pass(&core).await;
+    let result = run_shared_directories_reload_pass(&core, retry.as_deref()).await;
     if let Err(error) = &result {
         let superseded = error.is::<SharedIgnorePolicyChanged>();
         // WHY: keep the terminal result under the execution gate so a newer
@@ -2716,15 +2848,29 @@ fn finish_reload_progress(progress: &mut SharedDirectoryReloadProgress) {
     progress.updated_at = Some(current_time_s());
 }
 
-async fn run_shared_directories_reload_pass(core: &EmulebbCore) -> Result<()> {
-    let bootstrap = bootstrap_initial_publish_catalog(core).await?;
+async fn run_shared_directories_reload_pass(
+    core: &EmulebbCore,
+    retry: Option<&HashSet<PathBuf>>,
+) -> Result<()> {
+    let bootstrap = if retry.is_some() {
+        None
+    } else {
+        bootstrap_initial_publish_catalog(core).await?
+    };
     if core.lifecycle_state_name() != "running" {
         return Ok(());
     }
     record_reload_progress(core, |diagnostics| {
         diagnostics.phase = "scanning".to_string();
     });
-    let scan = scan_shared_files(core).await?;
+    let scan = if let Some(missed) = retry {
+        let mut roots = effective_shared_directory_roots(core).await?;
+        roots.retain(|root| missed.contains(&root.path));
+        let policy = load_shared_file_ignore_policy(core)?;
+        scan_shared_directory_roots(roots, policy, core.metadata_store.clone()).await?
+    } else {
+        scan_shared_files(core).await?
+    };
     if core.lifecycle_state_name() != "running" {
         return Ok(());
     }
@@ -2743,7 +2889,11 @@ async fn run_shared_directories_reload_pass(core: &EmulebbCore) -> Result<()> {
     // Incremental skip: a file with a safely matching native fingerprint is NOT
     // re-hashed, so a restart over an unchanged
     // library finishes near-instantly and `hashingCount` stays ~0.
-    let mut plan = plan_incremental_reload(core, scan.files).await?;
+    let mut plan = if retry.is_some() {
+        plan_incremental_reload_for(core, scan.files, ReloadScope::Partial).await?
+    } else {
+        plan_incremental_reload(core, scan.files).await?
+    };
     if core.lifecycle_state_name() != "running" {
         return Ok(());
     }

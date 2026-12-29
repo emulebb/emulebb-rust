@@ -23,7 +23,7 @@ use anyhow::{Context, Result};
 use super::aich_recovery::{compute_part_recovery, trusted_part_block_hashes_from_recovery};
 use super::block_bitmap::PartBlockBitmap;
 use super::hashset::decode_aich_hash_hex;
-use super::manifest::{rebuild_verified_ranges, verify_piece_against_manifest};
+use super::manifest::{PieceVerification, rebuild_verified_ranges};
 use super::{
     Ed2kTransferRuntime, Ed2kTransferState, PAYLOAD_FILE_NAME, PieceWriteOutcome,
     expected_piece_length,
@@ -336,20 +336,19 @@ impl Ed2kTransferRuntime {
         let mut verified = false;
         if bitmap.all_present() {
             // Every block is present, so verify MD4 and available trusted AICH.
+            let worker = self.verification_workers.part().await?;
             let worker_guard = _guard.clone();
             #[cfg(test)]
             let raw_part_read_attempts = Arc::clone(&self.raw_part_read_attempts);
-            let part_bytes = tokio::task::spawn_blocking(move || {
-                let _io = worker_guard;
-                #[cfg(test)]
-                raw_part_read_attempts.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                read_part_raw(&payload_path, part_start, part_len)
-            })
-            .await
-            .context("ED2K salvage verification read task failed")??;
-            self.refresh_payload_verification_identity(&mut manifest)
-                .await?;
-            verified = verify_piece_against_manifest(&manifest, part_index, &part_bytes)?;
+            verified = self
+                .verify_received_part(worker, &mut manifest, part_index, move || {
+                    let _io = worker_guard;
+                    #[cfg(test)]
+                    raw_part_read_attempts.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    read_part_raw(&payload_path, part_start, part_len)
+                })
+                .await?
+                == PieceVerification::Verified;
         }
 
         let piece = manifest

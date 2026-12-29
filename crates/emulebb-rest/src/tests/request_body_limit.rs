@@ -63,6 +63,25 @@ async fn response_error_code(response: axum::response::Response) -> String {
 }
 
 #[tokio::test]
+async fn remote_body_deadline_stops_before_the_handler() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let router = counting_router(calls.clone());
+    let request = Request::post("/api/v1/test")
+        .extension(crate::RemoteBodyDeadline(tokio::time::Instant::now()))
+        .body(Body::from_stream(stream::pending::<
+            Result<Bytes, Infallible>,
+        >()))
+        .unwrap();
+    let response = tokio::time::timeout(std::time::Duration::from_secs(2), router.oneshot(request))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(response_error_code(response).await, "INVALID_ARGUMENT");
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
 async fn fixed_length_bodies_stop_at_the_single_api_limit() {
     let handler_calls = Arc::new(AtomicUsize::new(0));
     let app = counting_router(handler_calls.clone());

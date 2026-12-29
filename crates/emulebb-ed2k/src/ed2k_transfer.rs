@@ -453,6 +453,7 @@ pub struct Ed2kTransferRuntime {
     /// synchronously on cancellation or task drop.
     download_block_leases: block_lease::DownloadBlockLeaseRegistry,
     aich_requests: aich_request::AichRequestRegistry,
+    verification_workers: piece_store::VerificationWorkers,
     /// Each salvage worker owns up to one full eD2K part of retained bytes.
     aich_salvage_workers: Arc<tokio::sync::Semaphore>,
     #[cfg(test)]
@@ -1058,6 +1059,7 @@ impl Ed2kTransferRuntime {
             download_progress_observer: None,
             download_block_leases: block_lease::DownloadBlockLeaseRegistry::default(),
             aich_requests: aich_request::AichRequestRegistry::default(),
+            verification_workers: Default::default(),
             aich_salvage_workers: Arc::new(tokio::sync::Semaphore::new(2)),
             #[cfg(test)]
             aich_salvage_worker_gate: StdMutex::new(None),

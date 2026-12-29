@@ -113,17 +113,23 @@ impl Ed2kTransferRuntime {
         let computation = if payload_missing {
             BTreeMap::new()
         } else {
+            let worker = self.verification_workers.partial().await?;
             let work = snapshot.clone();
-            tokio::task::spawn_blocking(move || {
-                let verified = work
-                    .pieces
-                    .iter()
-                    .filter(|piece| piece.state == Ed2kTransferState::Verified)
-                    .map(|piece| piece.piece_index);
-                compute_partial_rehash(&payload_path, work.file_size, verified, File::read_exact)
-            })
-            .await
-            .context("ED2K partial recheck task failed")??
+            worker
+                .run(move || {
+                    let verified = work
+                        .pieces
+                        .iter()
+                        .filter(|piece| piece.state == Ed2kTransferState::Verified)
+                        .map(|piece| piece.piece_index);
+                    compute_partial_rehash(
+                        &payload_path,
+                        work.file_size,
+                        verified,
+                        File::read_exact,
+                    )
+                })
+                .await?
         };
         let _guard = self.lock_manifest(token).await;
         let mut manifest = self.load_aich_manifest_unlocked(token).await?.edit()?;

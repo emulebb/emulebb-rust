@@ -7,7 +7,10 @@ use std::{
 };
 
 use anyhow::{Context, Result};
-use tokio::net::TcpListener;
+use tokio::{net::TcpListener, sync::Semaphore};
+
+mod admission;
+pub(crate) use admission::{ControlConnection, pace_remote_requests};
 
 pub(crate) async fn bind(address: SocketAddr) -> Result<TcpListener> {
     // WHY: a bare socket error here looks like a P2P/VPN failure during startup;
@@ -78,29 +81,44 @@ impl ManagementAddresses {
     }
 }
 
-pub(crate) struct ControlListener(pub TcpListener, pub Option<ManagementAddresses>);
+pub(crate) struct ControlListener {
+    listener: TcpListener,
+    management: Option<ManagementAddresses>,
+    slots: Arc<Semaphore>,
+}
+
+impl ControlListener {
+    pub(crate) fn new(listener: TcpListener, management: Option<ManagementAddresses>) -> Self {
+        Self {
+            listener,
+            management,
+            slots: Arc::new(Semaphore::new(admission::REMOTE_CONNECTIONS)),
+        }
+    }
+}
 
 impl axum::serve::Listener for ControlListener {
-    type Io = tokio::net::TcpStream;
+    type Io = admission::ControlIo<tokio::net::TcpStream>;
     type Addr = SocketAddr;
 
     async fn accept(&mut self) -> (Self::Io, Self::Addr) {
         loop {
             // Reuse Axum's accept error handling. Reject unwanted connections
             // before HTTP parsing, serving static files or allocating a task.
-            let (stream, peer) = axum::serve::Listener::accept(&mut self.0).await;
-            if self.1.as_ref().is_none_or(|acl| {
+            let (stream, peer) = axum::serve::Listener::accept(&mut self.listener).await;
+            if self.management.as_ref().is_none_or(|acl| {
                 stream
                     .local_addr()
                     .is_ok_and(|local| acl.admits(local, peer))
-            }) {
+            }) && let Some(stream) = admission::ControlIo::admit(stream, peer, &self.slots)
+            {
                 return (stream, peer);
             }
         }
     }
 
     fn local_addr(&self) -> std::io::Result<Self::Addr> {
-        self.0.local_addr()
+        self.listener.local_addr()
     }
 }
 

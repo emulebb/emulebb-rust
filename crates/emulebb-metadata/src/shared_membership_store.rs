@@ -13,6 +13,13 @@ use crate::{
     RootScanSuperseded, store::unix_s,
 };
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RootScan {
+    Complete,
+    Incomplete,
+    WatchRecovery,
+}
+
 const LIBRARY_ROOT_SELECT: &str = "SELECT r.id,p.platform,p.native_path,r.watch_enabled,
     EXISTS(SELECT 1 FROM shared_directory_root_origins o WHERE o.root_id=r.id AND o.origin='implicit'),
     r.accessible,r.shareable,r.last_scanned_at_s,length(p.native_path),r.scan_required
@@ -617,7 +624,22 @@ impl MetadataStore {
     where
         M: Borrow<(PathBuf, PathBuf, NativeFileFingerprint)>,
     {
-        self.commit_root_memberships(root, watermark, paths, false)
+        self.commit_root_memberships(root, watermark, paths, RootScan::Complete)
+            .map(|_| ())
+    }
+
+    /// Withdraw unverifiable paths without acknowledging a complete walk.
+    /// Preserve the cached identities so a later scan can readmit unchanged files.
+    pub fn apply_incomplete_root_scan<M>(
+        &self,
+        root: &Path,
+        watermark: &crate::MetadataRootScanWatermark,
+        paths: impl IntoIterator<Item = M>,
+    ) -> Result<()>
+    where
+        M: Borrow<(PathBuf, PathBuf, NativeFileFingerprint)>,
+    {
+        self.commit_root_memberships(root, watermark, paths, RootScan::Incomplete)
             .map(|_| ())
     }
 
@@ -632,7 +654,7 @@ impl MetadataStore {
     where
         M: Borrow<(PathBuf, PathBuf, NativeFileFingerprint)>,
     {
-        self.commit_root_memberships(root, watermark, paths, true)
+        self.commit_root_memberships(root, watermark, paths, RootScan::WatchRecovery)
     }
 
     fn commit_root_memberships<M>(
@@ -640,7 +662,7 @@ impl MetadataStore {
         root: &Path,
         watermark: &crate::MetadataRootScanWatermark,
         paths: impl IntoIterator<Item = M>,
-        watched_recovery: bool,
+        scan: RootScan,
     ) -> Result<Vec<[u8; 16]>>
     where
         M: Borrow<(PathBuf, PathBuf, NativeFileFingerprint)>,
@@ -682,6 +704,7 @@ impl MetadataStore {
             RootScanSuperseded
         );
         ensure!(loss_revision < i64::MAX, "root loss revision exhausted");
+        let watched_recovery = scan == RootScan::WatchRecovery;
         let catalog_revision = if watched_recovery {
             let current = crate::library_scan_store::watched_root_recovery_watermark_on_connection(
                 &tx,
@@ -815,13 +838,24 @@ impl MetadataStore {
             elapsed_ms = started.elapsed().as_millis(),
             "root admission"
         );
-        // The same transaction checked the loss cut before writing any members.
-        tx.execute(
-            "UPDATE shared_directory_roots SET accessible=1, last_scanned_at_s=?2,
-                scan_revision=scan_revision+1, scan_required=0
-             WHERE id=?1",
-            params![root_id, now],
-        )?;
+        if scan == RootScan::Incomplete {
+            // WHY: absence during an unreadable walk cannot certify coverage.
+            // Fence older scans in the same transaction as the withdrawals and
+            // leave the last successful scan and rejoin completion unchanged.
+            tx.execute(
+                "UPDATE shared_directory_roots SET accessible=1, scan_required=1,
+                    watch_loss_revision=watch_loss_revision+1 WHERE id=?1",
+                [root_id],
+            )?;
+        } else {
+            // The same transaction checked the loss cut before writing any members.
+            tx.execute(
+                "UPDATE shared_directory_roots SET accessible=1, last_scanned_at_s=?2,
+                    scan_revision=scan_revision+1, scan_required=0
+                 WHERE id=?1",
+                params![root_id, now],
+            )?;
+        }
         let changed_hashes = match catalog_revision {
             Some(before) => {
                 let after: i64 = tx.query_row(

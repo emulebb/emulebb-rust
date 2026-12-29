@@ -1765,6 +1765,160 @@ fn unreadable_root_is_skipped_without_aborting() {
     assert!(output.is_empty());
 }
 
+fn fail_walk_at(core: &EmulebbCore, path: Option<&Path>) {
+    let mut policy = (*load_shared_file_ignore_policy(core).unwrap()).clone();
+    policy.unreadable = path.map(long_path);
+    *core.shared_file_ignore_cache.policy.lock().unwrap() = Some(Arc::new(policy));
+}
+
+async fn finish_incomplete_retry(core: &EmulebbCore) {
+    fail_walk_at(core, None);
+    tokio::time::pause();
+    tokio::time::advance(INCOMPLETE_RETRY_DELAY).await;
+    tokio::time::resume();
+    tokio::time::timeout(std::time::Duration::from_secs(10), drain_reload(core))
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn incomplete_walk_retries_unwatched_subtree_without_rehashing_healthy_sibling() {
+    let root = scratch_dir("incomplete-walk");
+    let missed = root.join("missed");
+    let healthy = root.join("healthy");
+    fs::create_dir(&missed).unwrap();
+    fs::create_dir(&healthy).unwrap();
+    let source = missed.join("Retained.bin");
+    let deleted = missed.join("Deleted.bin");
+    let changed = healthy.join("Changed.bin");
+    fs::write(&source, b"retained bytes").unwrap();
+    fs::write(&deleted, b"deleted bytes").unwrap();
+    fs::write(&changed, b"original bytes").unwrap();
+    fs::write(healthy.join("Ignored.part"), b"ignored bytes").unwrap();
+    let core = EmulebbCore::new_in_memory("test", FileIndex::in_memory().unwrap()).unwrap();
+    configure_test_root(&core, &root).await;
+    let initial = core.reload_shared_directories().await.unwrap();
+    assert_eq!(initial.len(), 3);
+    let retained = initial
+        .iter()
+        .find(|share| share.name == "Retained.bin")
+        .unwrap();
+    let store = &core.metadata_store;
+    let completion = store.shared_root_scan_completion(&root).unwrap().unwrap();
+    let status = || store.library_root(completion.0).unwrap().unwrap();
+    assert!(!status().scan_required);
+
+    fail_walk_at(&core, Some(&missed));
+    fs::write(&changed, b"a different and longer payload").unwrap();
+    let visible = core.reload_shared_directories().await.unwrap();
+    assert_eq!(visible.len(), 1);
+    assert_eq!(visible[0].name, "Changed.bin");
+    assert!(initial.iter().all(|item| item.hash != visible[0].hash));
+    assert!(core.share(&retained.hash).await.is_none());
+    assert!(status().accessible && status().scan_required);
+    assert_eq!(
+        store.shared_root_scan_completion(&root).unwrap(),
+        Some(completion)
+    );
+
+    fs::remove_file(&deleted).unwrap();
+    finish_incomplete_retry(&core).await;
+    assert!(!status().scan_required);
+    assert_eq!(core.shares().await.len(), 2);
+    assert!(core.share(&retained.hash).await.is_some());
+    assert!(core.share(&visible[0].hash).await.is_some());
+    assert_eq!(core.shared_directory_reload_progress().hashed_count, 0);
+    core.drain_persistence().await.unwrap();
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn incomplete_stat_preserves_newer_admission_and_rearms_on_startup() {
+    let base = scratch_dir("incomplete-stat");
+    // Drop runtime-owned SQLite handles before removing the Windows profile.
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(exercise_incomplete_stat_restart(&base));
+    fs::remove_dir_all(base).unwrap();
+}
+
+async fn exercise_incomplete_stat_restart(base: &Path) {
+    let root = base.join("shared");
+    fs::create_dir(&root).unwrap();
+    let file = root.join("Sample.bin");
+    fs::write(&file, b"original sample").unwrap();
+    let db = base.join("metadata.sqlite");
+    let transfers = base.join("transfers");
+    let open = || EmulebbCore::new("test", FileIndex::open(&db).unwrap(), &transfers).unwrap();
+    let core = open();
+    configure_test_root(&core, &root).await;
+    let original = core
+        .reload_shared_directories()
+        .await
+        .unwrap()
+        .pop()
+        .unwrap();
+    let (id, _) = core
+        .metadata_store
+        .shared_root_scan_completion(&root)
+        .unwrap()
+        .unwrap();
+    fail_walk_at(&core, Some(&file));
+    let scan = scan_shared_files(&core).await.unwrap();
+    let added = root.join("New.bin");
+    fs::write(&added, b"newer sample").unwrap();
+    // The public entry point assigns membership and a point revision.
+    // The scan worker's hash-only helper has no root intent.
+    let admission = core
+        .share_local_file(LocalShareCreate {
+            path: added.to_str().unwrap().to_owned(),
+            name: None,
+        })
+        .await
+        .unwrap();
+    assert!(core.share(&admission.hash).await.is_some());
+    persist_scanned_roots(&core, scan.root_files).await.unwrap();
+    assert!(publish_reload_catalog(&core, false, || true).await.unwrap());
+    assert!(core.share(&original.hash).await.is_none());
+    assert!(core.share(&admission.hash).await.is_some());
+    core.drain_persistence().await.unwrap();
+    drop(core);
+
+    let restarted = open();
+    let status = || restarted.metadata_store.library_root(id).unwrap().unwrap();
+    assert!(status().scan_required);
+    fail_walk_at(&restarted, Some(&file));
+    // The configured startup pass encounters the same fault. No watcher
+    // event or second manual reload is available after access returns.
+    restarted
+        .reload_shared_directories_detached()
+        .await
+        .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while !restarted
+            .shared_reload_control
+            .state
+            .lock()
+            .unwrap()
+            .sleeping
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(status().scan_required);
+    assert!(restarted.share(&original.hash).await.is_none());
+    finish_incomplete_retry(&restarted).await;
+    assert!(!status().scan_required);
+    assert!(restarted.share(&original.hash).await.is_some());
+    assert!(restarted.share(&admission.hash).await.is_some());
+    restarted.drain_persistence().await.unwrap();
+}
+
 #[tokio::test]
 async fn root_scan_keeps_successful_membership_separate_from_offline_root() {
     let available = scratch_dir("available-root");

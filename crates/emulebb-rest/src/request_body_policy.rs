@@ -21,6 +21,11 @@ use crate::envelope::api_error;
 
 pub(crate) const MAX_API_REQUEST_BODY_BYTES: usize = 1024 * 1024;
 
+/// Absolute deadline supplied by the remote listener after it reads the headers.
+/// Embedded clients and loopback retain their existing local policy.
+#[derive(Clone, Copy, Debug)]
+pub struct RemoteBodyDeadline(pub tokio::time::Instant);
+
 #[derive(Clone, Debug)]
 pub(crate) struct BufferedApiRequestBody(Bytes);
 
@@ -57,17 +62,35 @@ pub(crate) async fn enforce_api_request_body_limit(
     // An authenticated client still sending its body has not entered a
     // handler. Do not hold shutdown open for more bytes. After dispatch,
     // leave the handler (including the shutdown response) alone.
-    let buffered = if let Some(stop) = &stop
-        && !body.is_end_stream()
-    {
-        let mut stopping = stop.subscribe();
+    let buffered = if body.is_end_stream() {
+        to_bytes(body, maximum).await
+    } else {
+        let deadline = parts.extensions.remove::<RemoteBodyDeadline>();
+        let stopping = async {
+            if let Some(stop) = &stop {
+                let mut changes = stop.subscribe();
+                let _ = changes.wait_for(|requested| *requested).await;
+            } else {
+                std::future::pending::<()>().await;
+            }
+        };
+        let expired = async {
+            if let Some(RemoteBodyDeadline(at)) = deadline {
+                tokio::time::sleep_until(at).await;
+            } else {
+                std::future::pending::<()>().await;
+            }
+        };
         tokio::select! {
             biased;
-            _ = stopping.wait_for(|requested| *requested) => return shutdown_response(),
+            () = stopping => return shutdown_response(),
+            () = expired => return api_error(
+                StatusCode::BAD_REQUEST,
+                ErrorCode::InvalidArgument,
+                "request body deadline exceeded",
+            ).into_response(),
             result = to_bytes(body, maximum) => result,
         }
-    } else {
-        to_bytes(body, maximum).await
     };
     let body = match buffered {
         Ok(body) => body,
