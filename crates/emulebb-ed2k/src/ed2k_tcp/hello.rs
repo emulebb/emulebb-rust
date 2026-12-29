@@ -9,19 +9,19 @@ use crate::{client_udp_version::local_client_udp_version, ed2k_string::Ed2kStrin
 use super::client_software::StockUploadSoftware;
 use super::hello_buddy::hello_buddy_snapshot;
 use super::hello_miscoptions::{
-    MiscOptions1, decode_misc_options1, decode_misc_options2_connect_options,
+    MiscOptions1, decode_misc_options1, decode_misc_options2_connect_options, hello_crypt_options,
 };
 use super::{
     CT_EMULE_BUDDYIP, CT_EMULE_BUDDYUDP, CT_EMULE_MISCOPTIONS1, CT_EMULE_MISCOPTIONS2,
     CT_EMULE_UDPPORTS, CT_EMULE_VERSION, CT_MOD_VERSION, CT_NAME, CT_VERSION, EDONKEY_VERSION,
-    EMULE_ADVERTISED_KAD_VERSION, EMULE_CRYPT_REQUESTS, EMULE_CRYPT_SUPPORTS, EMULE_INFO_FEATURES,
-    EMULE_PROTOCOL_VERSION, EMULE_SECURE_IDENT_VERSION, EMULE_VERSION_MAJOR, EMULE_VERSION_MINOR,
-    EMULE_VERSION_SHORT, EMULE_VERSION_UPDATE, ET_COMMENTS, ET_COMPATIBLECLIENT, ET_COMPRESSION,
-    ET_EXTENDEDREQUEST, ET_FEATURES, ET_SOURCEEXCHANGE, ET_UDPPORT, ET_UDPVER, Ed2kHelloIdentity,
-    OP_EDONKEYPROT, OP_EMULEINFO, OP_EMULEINFOANSWER, OP_EMULEPROT, OP_HELLO, OP_HELLOANSWER,
-    TAG_SHORT_NAME_MASK, TAGTYPE_BLOB, TAGTYPE_BOOL, TAGTYPE_BOOLARRAY, TAGTYPE_BSOB,
-    TAGTYPE_FLOAT32, TAGTYPE_STR1, TAGTYPE_STR22, TAGTYPE_STRING, TAGTYPE_UINT8, TAGTYPE_UINT16,
-    TAGTYPE_UINT32, TAGTYPE_UINT64, encode_packet,
+    EMULE_ADVERTISED_KAD_VERSION, EMULE_INFO_FEATURES, EMULE_PROTOCOL_VERSION,
+    EMULE_SECURE_IDENT_VERSION, EMULE_VERSION_MAJOR, EMULE_VERSION_MINOR, EMULE_VERSION_SHORT,
+    EMULE_VERSION_UPDATE, ET_COMMENTS, ET_COMPATIBLECLIENT, ET_COMPRESSION, ET_EXTENDEDREQUEST,
+    ET_FEATURES, ET_SOURCEEXCHANGE, ET_UDPPORT, ET_UDPVER, Ed2kHelloIdentity, OP_EDONKEYPROT,
+    OP_EMULEINFO, OP_EMULEINFOANSWER, OP_EMULEPROT, OP_HELLO, OP_HELLOANSWER, TAG_SHORT_NAME_MASK,
+    TAGTYPE_BLOB, TAGTYPE_BOOL, TAGTYPE_BOOLARRAY, TAGTYPE_BSOB, TAGTYPE_FLOAT32, TAGTYPE_STR1,
+    TAGTYPE_STR22, TAGTYPE_STRING, TAGTYPE_UINT8, TAGTYPE_UINT16, TAGTYPE_UINT32, TAGTYPE_UINT64,
+    encode_packet,
 };
 
 // Shared aMule capability. This separate bitfield has no relationship
@@ -121,9 +121,7 @@ pub(super) fn emule_misc_options2(connect_options: u8, direct_udp_callback: bool
     // safely decoded and ignored for interoperability diagnostics.
     let supports_captcha = 0u32;
     let supports_source_exchange2 = 1u32;
-    let requires_crypt_layer = 0u32;
-    let requests_crypt_layer = u32::from((connect_options & EMULE_CRYPT_REQUESTS) != 0);
-    let supports_crypt_layer = u32::from((connect_options & EMULE_CRYPT_SUPPORTS) != 0);
+    let crypt_layer = u32::from(hello_crypt_options(connect_options));
     let ext_multipacket = 1u32;
     let supports_large_files = 1u32;
     let kad_version = EMULE_ADVERTISED_KAD_VERSION;
@@ -131,9 +129,7 @@ pub(super) fn emule_misc_options2(connect_options: u8, direct_udp_callback: bool
         | (direct_udp_callback << 12)
         | (supports_captcha << 11)
         | (supports_source_exchange2 << 10)
-        | (requires_crypt_layer << 9)
-        | (requests_crypt_layer << 8)
-        | (supports_crypt_layer << 7)
+        | (crypt_layer << 7)
         | (ext_multipacket << 5)
         | (supports_large_files << 4)
         | kad_version

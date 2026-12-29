@@ -356,7 +356,7 @@ fn hello_misc_options2_is_truthful_about_implemented_capabilities() {
     assert_eq!(
         (misc_options2 >> 9) & 1,
         0,
-        "required crypt is not a local policy"
+        "crypt requirement follows the disabled local setting"
     );
     assert_eq!(
         (misc_options2 >> 8) & 1,
@@ -549,6 +549,63 @@ fn hello_answer_payload_with_raw_tags(tag_count: u32, raw_tags: &[u8]) -> Vec<u8
     payload.extend_from_slice(raw_tags);
     payload.extend_from_slice(&[0; 6]);
     payload
+}
+
+fn low_id_hello_answer_with_raw_crypt_flags(raw: u8) -> Vec<u8> {
+    // Build the wire value independently so the encoder cannot repair invalid inputs.
+    let flags = (1 << 12) | (1 << 10) | (u32::from(raw) << 7);
+    let mut tags = vec![TAGTYPE_UINT32, 1, 0, CT_EMULE_MISCOPTIONS2];
+    tags.extend_from_slice(&flags.to_le_bytes());
+    tags.extend_from_slice(&[TAGTYPE_UINT32, 1, 0, CT_EMULE_UDPPORTS]);
+    tags.extend_from_slice(&((4665u32 << 16) | 4665).to_le_bytes());
+    let mut answer = hello_answer_payload_with_raw_tags(2, &tags);
+    answer[16..20].copy_from_slice(&0x1234u32.to_le_bytes());
+    answer
+}
+
+#[test]
+fn hello_crypt_flags_follow_stock_dependencies_in_both_directions() {
+    let other_flags = emule_misc_options2(0, true);
+    for (raw, expected) in (0u8..8).zip([0u8, 1, 0, 3, 0, 1, 0, 7]) {
+        let encoded = emule_misc_options2(raw | 0xf8, true);
+        assert_eq!(
+            encoded,
+            other_flags | (u32::from(expected) << 7),
+            "raw={raw}"
+        );
+
+        let answer = low_id_hello_answer_with_raw_crypt_flags(raw);
+        let mut request = vec![16];
+        request.extend_from_slice(&answer);
+        for profile in [
+            decode_hello_profile(&request).unwrap(),
+            decode_hello_answer_profile(&answer).unwrap(),
+        ] {
+            assert_eq!(profile.connect_options, expected, "raw={raw}");
+            assert!(profile.supports_direct_udp_callback);
+            assert!(profile.supports_source_exchange2);
+        }
+    }
+}
+
+#[test]
+fn hello_only_enforces_a_valid_crypt_requirement_for_direct_callbacks() {
+    use crate::ed2k_client_udp::DirectCallbackSender;
+
+    let callback_mode = |raw, public_ip_known| {
+        let answer = low_id_hello_answer_with_raw_crypt_flags(raw);
+        let peer = decode_hello_answer_profile(&answer).unwrap();
+        DirectCallbackSender::obfuscation_mode(
+            emule_connect_options(true),
+            peer.connect_options,
+            Some(peer.identity.user_hash),
+            public_ip_known,
+        )
+    };
+    assert_eq!(callback_mode(4, true), Some(false));
+    assert_eq!(callback_mode(5, false), Some(false));
+    assert_eq!(callback_mode(7, true), Some(true));
+    assert_eq!(callback_mode(7, false), None);
 }
 
 #[test]
