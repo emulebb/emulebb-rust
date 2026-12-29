@@ -737,6 +737,20 @@ def release_finalization_lock(release_dir: Path):
             release()
 
 
+_BASE_PORTS = {"arch-arm", "gnu-loong64", "gnu-s390x", "windows-x86"}
+
+
+def stable_distributions(version: str) -> set[str]:
+    """Carry forward every distribution shipped in the preceding Stable inventory."""
+    lanes = _BASE_PORTS | {"nas", "compose"}
+    if version not in {"0.1.0", "0.1.1"}:
+        lanes.update({
+            "alpine-aarch64", "alpine-x86_64", "arch", "fedora-aarch64",
+            "fedora-x86_64", "openwrt", "openwrt-arm64", "scoop",
+        })
+    return lanes
+
+
 def stable_inventory(owner, context) -> set[str]:
     """Compute the mandatory inventory from the pinned producer's package layouts."""
     bsd = importlib.import_module("emule_workspace.bsd_candidate")
@@ -744,7 +758,7 @@ def stable_inventory(owner, context) -> set[str]:
     for lane, (_, _, _, suffix) in bsd.native_bsd_release_lanes(context.version).items():
         name = f"{context.stem}-{lane}.{suffix}"
         required.update((name, name + ".manifest.json"))
-    for lane in ("arch-arm", "gnu-loong64", "gnu-s390x", "windows-x86"):
+    for lane in sorted(_BASE_PORTS):
         receipt, _, names = owner._distribution_files(context, lane)
         required.update(names | {receipt})
     deferred = bsd.native_bsd_deferred(context.version)
@@ -757,9 +771,12 @@ def stable_inventory(owner, context) -> set[str]:
         )
     # Controlled Gluetun checks gate the release separately. Public Gluetun
     # bundles require independent real-provider proof.
-    for lane in ("nas", "compose"):
+    for lane in sorted(stable_distributions(context.version) - _BASE_PORTS):
         receipt, inputs, names = owner._distribution_files(context, lane)
-        names.update(owner._distribution_smoke_name(context, lane, cpu) for cpu in inputs)
+        # The producer already supplies architecture-specific smoke reports
+        # for native recipes, including Fedora's distinct naming convention.
+        if lane in {"nas", "compose", "scoop"}:
+            names.update(owner._distribution_smoke_name(context, lane, cpu) for cpu in inputs)
         required.update(names | {receipt})
     if context.version == "0.1.0":
         require_v010_asset_names(
@@ -803,7 +820,7 @@ def planned_release_guidance(owner, context, *, distributions: bool) -> tuple[st
     public_page = context.channel in PUBLIC_RELEASE_CHANNELS
     names = stable_inventory(owner, context) if stable else owner.public_names(context)
     names.discard(candidate)
-    lanes = {"arch-arm", "gnu-loong64", "gnu-s390x", "windows-x86", "nas", "compose"} if stable else set()
+    lanes = stable_distributions(context.version) if stable else set()
     if distributions:
         # The current workflows publish independent Fedora architecture receipts.
         lanes.update(owner.OPTIONAL_DISTRIBUTION_CHECKS.keys() - {"fedora"})

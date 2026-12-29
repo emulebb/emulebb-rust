@@ -1209,6 +1209,47 @@ class TestReleaseDownloadGuidance(unittest.TestCase):
                     )
             owner.write_candidate.assert_not_called()
 
+    def test_stable_requires_previously_shipped_distributions_and_their_evidence(self) -> None:
+        baseline = {"arch-arm", "gnu-loong64", "gnu-s390x", "windows-x86", "nas", "compose"}
+        added = {"alpine-aarch64", "alpine-x86_64", "arch", "fedora-aarch64", "fedora-x86_64",
+                 "openwrt", "openwrt-arm64", "scoop"}
+        for version in ("0.1.0", "0.1.1"):
+            self.assertEqual(PUBLISH.stable_distributions(version), baseline)
+        for version in ("0.1.2", "0.1.3"):
+            self.assertTrue((baseline | added) <= PUBLISH.stable_distributions(version))
+
+        def distribution_files(_, lane):
+            files = {lane + ".package"}
+            if lane.startswith("alpine-"):
+                files.add(lane + ".rsa.pub")
+            if lane.startswith("fedora-"):
+                files.add(lane + "-smoke.json")
+            return lane + ".json", ("x64", "arm64"), files
+
+        owner = SimpleNamespace(
+            public_names=lambda _: {"base.zip"},
+            candidate_path=lambda root, _: root / "candidate.json",
+            _distribution_files=distribution_files,
+            _distribution_smoke_name=lambda _, lane, cpu: f"{lane}-{cpu}-smoke.json",
+        )
+        bsd = SimpleNamespace(
+            _receipt_name=lambda _: "bsd.json", native_bsd_release_lanes=lambda _: {},
+            native_bsd_deferred=lambda _: {},
+        )
+        context = SimpleNamespace(version="0.1.2")
+        with mock.patch.object(PUBLISH.importlib, "import_module", return_value=bsd):
+            names = PUBLISH.stable_inventory(owner, context)
+            self.assertNotIn("macos-universal2.package", names)
+            self.assertNotIn("gluetun.package", names)
+            self.assertNotIn("fedora-x86_64-x64-smoke.json", names)
+            for lane in added:
+                receipt, _, files = distribution_files(context, lane)
+                if lane == "scoop":
+                    files.update({"scoop-x64-smoke.json", "scoop-arm64-smoke.json"})
+                for name in files | {receipt}:
+                    with self.subTest(name=name), self.assertRaisesRegex(RuntimeError, name):
+                        PUBLISH.require_stable_inventory(owner, context, names - {name})
+
     def test_branch_stable_inventory_defers_only_the_restricted_guest_and_unrequested_loongarch(self) -> None:
         owner = mock.Mock()
         context = SimpleNamespace(version="0.1.1")
