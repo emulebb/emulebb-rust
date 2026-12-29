@@ -87,6 +87,48 @@ fn remembered_download_cursor_skips_stopped_jobs_and_source_less_history() {
 }
 
 #[test]
+fn delivery_waiters_never_return_to_peer_selection_but_final_rehash_still_runs() {
+    let store = MetadataStore::in_memory().unwrap();
+    let ready = add(&store, 1, None, 8).token;
+    let rehash = add(&store, 2, None, 8).token;
+    let conn = store.connection().unwrap();
+    for (token, pending) in [(ready, false), (rehash, true)] {
+        conn.execute(
+            "UPDATE download_jobs SET intent='started',payload_complete=1,
+                    final_rehash_pending=?2 WHERE id=?1",
+            params![token.job_id, pending],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO download_job_sources(job_id,ip,tcp_port,first_seen_at_s,last_seen_at_s)
+             VALUES(?1,'127.0.0.1',4662,1,1)",
+            [token.job_id],
+        )
+        .unwrap();
+    }
+    drop(conn);
+
+    let ordinary = store.download_jobs_after(None, 2, true).unwrap();
+    let remembered = store.remembered_download_candidates(None, 2).unwrap();
+    let listed = |token| {
+        (
+            ordinary.iter().any(|job| job.token == token),
+            remembered.candidates.iter().any(|job| job.token == token),
+        )
+    };
+    assert_eq!(listed(rehash), (true, true));
+    assert_eq!(remembered.next_after, Some(rehash.job_id));
+    // A prepared candidate may already be queued when verification commits.
+    let admitted = store.begin_download_job_execution(ready, None).unwrap();
+    assert_eq!((listed(ready), admitted.is_some()), ((false, false), false));
+    assert_eq!(
+        store.download_job(ready.job_id).unwrap().unwrap().token,
+        ready
+    );
+    assert_eq!(store.download_jobs_after(None, 2, false).unwrap().len(), 2);
+}
+
+#[test]
 fn waiting_counter_tracks_lifecycle_and_excludes_only_matching_selected_jobs() {
     let store = MetadataStore::in_memory().unwrap();
     let a = add(&store, 91, None, 8);

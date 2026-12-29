@@ -1,7 +1,58 @@
 use super::*;
+use crate::NetError;
 use emulebb_kad_proto::constants::opcode;
 use emulebb_kad_proto::{KadPacket, NodeId};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+
+#[tokio::test]
+async fn local_udp_endpoint_rejects_kad_requests_and_replies_only_for_that_socket() {
+    let local = SocketAddr::from(([192, 0, 2, 1], 4672));
+    let transport = Arc::new(MockTransport::new(local));
+    let rpc = make_rpc_with_shared_transport(
+        transport.clone(),
+        ObfuscationLayer::new(NodeId::ZERO, 0, false),
+    );
+    assert!(matches!(
+        rpc.send(local, &KadPacket::Ping).await,
+        Err(NetError::LocalEndpoint)
+    ));
+    assert!(matches!(
+        rpc.send_reply(
+            KadReplyTarget::plaintext(local),
+            &KadPacket::Ping,
+            RpcWorkClass::Interactive,
+        )
+        .await,
+        Err(NetError::LocalEndpoint)
+    ));
+    assert!(matches!(
+        rpc.request(
+            local,
+            &KadPacket::Ping,
+            opcode::PONG,
+            Duration::from_secs(1),
+        )
+        .await,
+        Err(NetError::LocalEndpoint)
+    ));
+    assert_eq!(rpc.pending_len(), 0);
+    assert!(transport.drain_outgoing().is_empty());
+
+    for peer in [
+        SocketAddr::from(([192, 0, 2, 1], 4673)),
+        SocketAddr::from(([192, 0, 2, 2], 4672)),
+    ] {
+        rpc.send(peer, &KadPacket::Ping).await.unwrap();
+        let sent = transport.drain_outgoing();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].0, peer);
+    }
+    rpc.set_kad_enabled(false);
+    assert!(matches!(
+        rpc.send(local, &KadPacket::Ping).await,
+        Err(NetError::KadStopped)
+    ));
+}
 
 fn v4(ip: IpAddr) -> Ipv4Addr {
     match ip {

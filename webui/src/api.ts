@@ -14,14 +14,41 @@ export type ApiError = {
   };
 };
 
+type Recovery = "committed" | "uncertain" | "batch" | { retryAfterSeconds: number };
+
+function recoveryFor(method: string, path: string, response: Response, error?: ApiError["error"]): Recovery | undefined {
+  if (response.status !== 503) return;
+  const storageRead = method === "GET" && path === "storage" && error?.code === "PERSISTENCE_BUSY";
+  const captureRefusal = method === "POST" && path === "diagnostics/bundles" && error?.code === "SERVICE_BUSY";
+  if (storageRead || captureRefusal) {
+    const delay = response.headers.get("Retry-After");
+    if (delay && /^[1-9][0-9]?$/.test(delay) && Number(delay) <= 60) return { retryAfterSeconds: Number(delay) };
+    return;
+  }
+  if (method === "GET") return;
+  if (error?.code === "PERSISTENCE_COMMITTED" && isRecord(error.details) && error.details.committed === true) return "committed";
+  if (error?.code === "PERSISTENCE_UNAVAILABLE" || error?.code === "PERSISTENCE_BUSY" || error?.code === "PERSISTENCE_COMMITTED") return "uncertain";
+}
+
+function recoveryMessage(message: string, recovery?: Recovery): string {
+  switch (recovery) {
+    case undefined: return message;
+    case "committed": return `${message} The change was saved. Check its current state before taking further action.`;
+    case "uncertain": return `${message} The change may have been saved. Check its current state before trying again.`;
+    case "batch": return `${message} Check each affected item. Retry only outstanding changes.`;
+    default: return `${message} Try again in ${recovery.retryAfterSeconds} ${recovery.retryAfterSeconds === 1 ? "second" : "seconds"}.`;
+  }
+}
+
 export class RestError extends Error {
   constructor(
     message: string,
     public readonly status: number,
     public readonly code?: string,
-    public readonly details?: unknown
+    public readonly details?: unknown,
+    public readonly recovery?: Recovery
   ) {
-    super(message);
+    super(recoveryMessage(message, recovery));
     this.name = "RestError";
   }
 }
@@ -167,6 +194,11 @@ export type DownloadSummary = {
   | { state: Exclude<DownloadState, "queued">; waitingReason: null });
 
 export type DownloadDetail = DownloadSummary & {
+  waitingDetail: {
+    code: "network-unavailable" | "awaiting-sources" | "storage-unavailable" | "scheduler-capacity";
+    nextEligibleAt: number | null;
+  } | null;
+  deliveryRetry: { mode: "automatic" } | { mode: "manual"; generation: string } | null;
   payloadVerified: boolean;
   delivery: { path: string | null; displayPath: string | null; state: "pending" | "delivered"; ownership: "none" | "owned" | "unowned" };
   failure: { code: string; message: string; failedAt: number } | null;
@@ -336,6 +368,7 @@ export type SearchItem = {
   parentSearchId?: string | null;
   query?: string;
   status?: "queued" | "running" | "completed" | "error" | "stopped";
+  /** A completed session can still have incomplete connected-server coverage. */
   statusReason?: string | null;
   requestedMethod?: string;
   resolvedMethod?: string | null;
@@ -465,6 +498,14 @@ export type UploadScoreBreakdown = {
   lowIdPenaltyApplied: boolean;
   lowIdDivisor: number;
   oldClientPenaltyApplied: boolean;
+};
+
+export type ClientBan = {
+  id: string;
+  scope: "peer" | "ipv4";
+  target: string;
+  origin: "automatic" | "upload" | "uploadQueue" | "downloadSource";
+  expiresInSeconds: number;
 };
 
 export type Upload = {
@@ -729,10 +770,59 @@ type NetworkEgressObservation = {
   observedAtUnixSecs: number | null;
 };
 
+export type ForwardedPortDiagnostics = {
+  source: "configured" | "gluetun" | "leaseFile";
+  status: "configured" | "waiting" | "assigned" | "refresh_delayed" | "missing" | "expired"
+    | "invalid" | "unauthorized" | "management_conflict" | "route_unavailable";
+  port: number | null;
+  lastConfirmedAtUnixSecs: number | null;
+  lastChangedAtUnixSecs: number | null;
+  bindConflict: boolean;
+};
+
+export type BuddyServingStatus = {
+  eligible: boolean;
+  capacity: number;
+  active: number;
+  pending: number;
+  available: number;
+  oldestSecs: number;
+  admitted: number;
+  refused: number;
+  expired: number;
+  callbacks: number;
+  reasks: number;
+  written: number;
+  forwardedBytes: number;
+  dropped: number;
+  limited: number;
+  rendezvous: {
+    received: number;
+    queued: number;
+    written: number;
+    hints: number;
+    punches: number;
+    failures: number;
+    incompatible: number;
+    refused: number;
+    unknown: number;
+    limited: number;
+    malformed: number;
+    expired: number;
+  };
+};
+
+export type KadFirewallVerdict = "unknown" | "open" | "firewalled";
+
 export type NetworkDiagnostics = {
   readiness: NetworkReadiness;
+  forwardedPort: ForwardedPortDiagnostics;
+  buddyServing: BuddyServingStatus;
   egress: { ed2kServer: NetworkEgressObservation | null; stun: NetworkEgressObservation | null };
   ed2kServerVerdict: "unknown" | "high_id" | "low_id";
+  ed2kCallbackRefreshPending: boolean;
+  kadTcpVerdict: KadFirewallVerdict;
+  kadUdpVerdict: KadFirewallVerdict;
   endpoints: NetworkEndpointDiagnostics[];
 };
 
@@ -856,11 +946,21 @@ export class RestClient {
   async controlDownloads(action: "start" | "stop" | "verify" | "remove", ids: string[], deleteData?: boolean): Promise<DownloadBatchItem[]> {
     const items = await this.post<DownloadBatchItem[]>(`downloads/${action}`,
       action === "remove" ? { ids, deleteData } : { ids });
+    return this.checkDownloadResults(items);
+  }
+
+  async retryDelivery(id: string, generation: string): Promise<DownloadBatchItem> {
+    const items = await this.post<DownloadBatchItem[]>("downloads/start", { retryDelivery: { id, generation } });
+    if (items.length !== 1 || items[0].id !== id) throw new Error("Unexpected delivery reply. Check the download status.");
+    return this.checkDownloadResults(items)[0];
+  }
+
+  private checkDownloadResults(items: DownloadBatchItem[]): DownloadBatchItem[] {
     const failed = items.filter((item) => item.status === "failed");
     if (failed.length) {
       const first = failed[0];
       throw new RestError(failed.map((item) => `${item.id}: ${item.error?.message ?? "Operation failed"}`).join("; "),
-        first.httpStatus, first.error?.code, items);
+        first.httpStatus, first.error?.code, items, "batch");
     }
     return items;
   }
@@ -872,7 +972,7 @@ export class RestClient {
     if (failed.length) {
       const first = failed[0];
       throw new RestError(failed.map((item) => `${item.hash}: ${item.error?.message ?? "Operation failed"}`).join("; "),
-        first.httpStatus, first.error?.code, items);
+        first.httpStatus, first.error?.code, items, "batch");
     }
     return items;
   }
@@ -958,7 +1058,8 @@ export class RestClient {
     const value = parseApiEnvelope<T>(method, requestPath, response, text);
     if (!response.ok) {
       const message = value?.error?.message ?? `${method} ${requestPath} failed`;
-      throw new RestError(message, response.status, value?.error?.code, value?.error?.details);
+      throw new RestError(message, response.status, value?.error?.code, value?.error?.details,
+        recoveryFor(method, path, response, value?.error));
     }
     return { data: (responseKind === "json" ? value : value?.data) as T, status: response.status };
   }

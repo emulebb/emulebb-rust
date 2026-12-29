@@ -1,3 +1,5 @@
+mod source_walk;
+
 use std::{
     collections::HashMap,
     net::Ipv4Addr,
@@ -10,14 +12,16 @@ use emulebb_kad_dht::SourceResult;
 use emulebb_kad_proto::Ed2kHash;
 
 use super::{
-    ED2K_DIRECT_CALLBACK_COOLDOWN, ED2K_SERVER_CALLBACK_COOLDOWN, admit_kad_download_source,
-    cancel_ed2k_direct_callback_request, cancel_ed2k_server_callback_request,
-    claim_ed2k_direct_callback_request, claim_ed2k_server_callback_request,
-    commit_ed2k_direct_callback_request, commit_ed2k_server_callback_request,
+    ED2K_SERVER_CALLBACK_COOLDOWN, cancel_ed2k_server_callback_request,
+    claim_ed2k_server_callback_request, commit_ed2k_server_callback_request,
     configured_server_attempts, direct_download_candidate_sources, ed2k_server_callback_permitted,
     global_udp_source_batch_server_attempts, kad_source_result_to_ed2k_found_source,
     merge_download_sources,
 };
+
+async fn admit_kad_download_source(sources: &mut Vec<Ed2kFoundSource>, result: SourceResult) {
+    super::admit_kad_download_source(sources, result, &mut |_| std::future::ready(true)).await;
+}
 
 fn kad_source(udp_port: u16) -> SourceResult {
     SourceResult {
@@ -96,8 +100,8 @@ fn kad_source_route_types_exclude_missing_and_reserved_values() {
     }
 }
 
-#[test]
-fn active_kad_source_selection_admits_usable_same_endpoint_observation_in_both_orders() {
+#[tokio::test]
+async fn active_kad_source_selection_admits_usable_same_endpoint_observation_in_both_orders() {
     let usable = kad_source(4672);
     let mut independent = usable.clone();
     independent.ip = Ipv4Addr::new(198, 51, 100, 45);
@@ -114,7 +118,7 @@ fn active_kad_source_selection_admits_usable_same_endpoint_observation_in_both_o
         ] {
             let mut sources = Vec::new();
             for result in observations {
-                admit_kad_download_source(&mut sources, result.clone());
+                admit_kad_download_source(&mut sources, result.clone()).await;
             }
             let candidates = direct_download_candidate_sources(&sources, &Default::default());
             assert_eq!(candidates, sources);
@@ -130,13 +134,13 @@ fn active_kad_source_selection_admits_usable_same_endpoint_observation_in_both_o
     }
 
     let mut sources = Vec::new();
-    admit_kad_download_source(&mut sources, unsupported);
-    admit_kad_download_source(&mut sources, crypt_required_without_identity);
+    admit_kad_download_source(&mut sources, unsupported).await;
+    admit_kad_download_source(&mut sources, crypt_required_without_identity).await;
     assert!(sources.is_empty());
 }
 
-#[test]
-fn active_kad_source_selection_preserves_buddy_and_direct_udp_callback_routes() {
+#[tokio::test]
+async fn active_kad_source_selection_preserves_buddy_and_direct_udp_callback_routes() {
     let buddy_reask = anonymous_kad_buddy_source(4672);
     let mut findsource = buddy_reask.clone();
     findsource.source_id = Ed2kHash::from_bytes([0x53; 16]);
@@ -150,7 +154,7 @@ fn active_kad_source_selection_preserves_buddy_and_direct_udp_callback_routes() 
 
     let mut sources = Vec::new();
     for source in [anonymous_callback, buddy_reask, findsource, direct_callback] {
-        admit_kad_download_source(&mut sources, source);
+        admit_kad_download_source(&mut sources, source).await;
     }
     assert_eq!(sources.len(), 3);
     assert!(sources[0].has_kad_buddy_reask_target());
@@ -242,6 +246,106 @@ fn anonymous_kad_buddy_source(udp_port: u16) -> SourceResult {
     result
 }
 
+#[tokio::test]
+async fn alternate_kad_routes_keep_both_complete_offers_in_either_order() {
+    let mut direct = kad_source(4672);
+    direct.source_type = 6;
+    direct.obfuscation_options = Some(0x0b);
+    let mut buddy = anonymous_kad_buddy_source(4682);
+    buddy.source_id = direct.source_id;
+    buddy.ip = Ipv4Addr::new(198, 51, 100, 46);
+    buddy.tcp_port = 4663;
+    buddy.obfuscation_options = Some(0x07);
+    let via_udp = kad_source_result_to_ed2k_found_source(direct.clone()).unwrap();
+    for kind in [3, 5] {
+        buddy.source_type = kind;
+        let via_buddy = kad_source_result_to_ed2k_found_source(buddy.clone()).unwrap();
+        assert_eq!(via_udp.identity_key(), via_buddy.identity_key());
+        for (first, second) in [(&direct, &buddy), (&buddy, &direct)] {
+            let mut sources = Vec::new();
+            for report in [first, second, second, first] {
+                admit_kad_download_source(&mut sources, report.clone()).await;
+            }
+            assert_eq!(
+                sources.len(),
+                2,
+                "a peer has two independently learned Kad routes"
+            );
+            assert!(sources.contains(&via_udp));
+            assert!(sources.contains(&via_buddy));
+            assert!(sources.iter().all(|source| !source.is_direct_dialable()));
+
+            // Repeated advertisements must not grow either route or silently
+            // graft the new flags and return port onto a different observation.
+            for port in 5000..5100 {
+                let mut later = second.clone();
+                later.udp_port = port;
+                later.obfuscation_options = Some(0x0f);
+                admit_kad_download_source(&mut sources, later).await;
+            }
+            assert_eq!(sources.len(), 2);
+            assert!(sources.contains(&via_udp));
+            assert!(sources.contains(&via_buddy));
+        }
+    }
+}
+
+#[tokio::test]
+async fn alternate_kad_routes_never_invent_a_buddy_or_downgrade_a_complete_offer() {
+    let mut first = anonymous_kad_buddy_source(0);
+    first.source_id = kad_source(4672).source_id;
+    first.buddy_ip = None;
+    first.buddy_port = 0;
+    let mut other = anonymous_kad_buddy_source(4682);
+    other.source_id = first.source_id;
+    other.buddy_id = Some([0x44; 16]);
+    other.obfuscation_options = Some(0x07);
+    let mut matching = other.clone();
+    matching.buddy_id = first.buddy_id;
+    let mut sources = Vec::new();
+    admit_kad_download_source(&mut sources, first.clone()).await;
+    let look_up = sources[0].clone();
+    assert!(crate::kad_callback_initiator::kad_callback_key(&look_up).is_some());
+    admit_kad_download_source(&mut sources, other.clone()).await;
+    assert_eq!(
+        sources,
+        [look_up],
+        "another Buddy cannot complete the first ID"
+    );
+    admit_kad_download_source(&mut sources, matching.clone()).await;
+    admit_kad_download_source(&mut sources, first).await;
+    admit_kad_download_source(&mut sources, other).await;
+    let complete = kad_source_result_to_ed2k_found_source(matching).unwrap();
+    assert_eq!(sources, [complete]);
+}
+
+#[test]
+fn alternate_kad_routes_try_the_known_peer_before_the_next_deadline() {
+    let mut direct = kad_source(4672);
+    direct.source_type = 6;
+    direct.obfuscation_options = Some(0x0b);
+    let direct = kad_source_result_to_ed2k_found_source(direct).unwrap();
+    let mut buddy =
+        kad_source_result_to_ed2k_found_source(anonymous_kad_buddy_source(4682)).unwrap();
+    let anonymous = buddy.clone();
+    buddy.user_hash = direct.user_hash;
+    let mut independent = buddy.clone();
+    independent.user_hash = Some([0x63; 16]);
+
+    for (first, last) in [(&direct, &buddy), (&buddy, &direct)] {
+        let offers = [
+            first.clone(),
+            independent.clone(),
+            anonymous.clone(),
+            last.clone(),
+        ];
+        assert_eq!(
+            crate::download_preparation::kad_callback_routes(&offers),
+            [(&direct, Some(&buddy)), (&independent, None)]
+        );
+    }
+}
+
 #[test]
 fn anonymous_kad_buddy_and_direct_callback_offers_stay_separate_in_both_orders() {
     let buddy = kad_source_result_to_ed2k_found_source(anonymous_kad_buddy_source(4682)).unwrap();
@@ -323,12 +427,14 @@ fn server_callback_claim_is_peer_scoped_for_a4af_and_uses_twenty_minute_gate() {
     let server_a = "192.0.2.1:4661".parse().unwrap();
     let server_b = "192.0.2.2:4661".parse().unwrap();
 
-    let first = claim_ed2k_server_callback_request(&mut last_sent, server_a, 0x1234, now).unwrap();
+    let first =
+        claim_ed2k_server_callback_request(&mut last_sent, server_a, 0x1234, None, now).unwrap();
     assert!(
         claim_ed2k_server_callback_request(
             &mut last_sent,
             server_a,
             0x1234,
+            None,
             now + Duration::from_secs(30)
         )
         .is_none()
@@ -338,6 +444,7 @@ fn server_callback_claim_is_peer_scoped_for_a4af_and_uses_twenty_minute_gate() {
             &mut last_sent,
             server_b,
             0x1234,
+            None,
             now + Duration::from_secs(30)
         )
         .is_some()
@@ -347,6 +454,7 @@ fn server_callback_claim_is_peer_scoped_for_a4af_and_uses_twenty_minute_gate() {
             &mut last_sent,
             server_a,
             0x5678,
+            None,
             now + Duration::from_secs(30)
         )
         .is_some()
@@ -355,6 +463,7 @@ fn server_callback_claim_is_peer_scoped_for_a4af_and_uses_twenty_minute_gate() {
     assert!(commit_ed2k_server_callback_request(
         &mut last_sent,
         first,
+        None,
         committed_at,
     ));
     assert!(
@@ -362,6 +471,7 @@ fn server_callback_claim_is_peer_scoped_for_a4af_and_uses_twenty_minute_gate() {
             &mut last_sent,
             server_a,
             0x1234,
+            None,
             now + ED2K_SERVER_CALLBACK_COOLDOWN
         )
         .is_none()
@@ -371,6 +481,7 @@ fn server_callback_claim_is_peer_scoped_for_a4af_and_uses_twenty_minute_gate() {
             &mut last_sent,
             server_a,
             0x1234,
+            None,
             committed_at + ED2K_SERVER_CALLBACK_COOLDOWN
         )
         .is_some()
@@ -382,13 +493,15 @@ fn server_callback_cooldown_cancel_releases_exact_linear_claim() {
     let mut last_sent = HashMap::new();
     let now = Instant::now();
     let server = "192.0.2.1:4661".parse().unwrap();
-    let first = claim_ed2k_server_callback_request(&mut last_sent, server, 0x1234, now).unwrap();
+    let first =
+        claim_ed2k_server_callback_request(&mut last_sent, server, 0x1234, None, now).unwrap();
 
     assert!(cancel_ed2k_server_callback_request(&mut last_sent, first));
     let replacement = claim_ed2k_server_callback_request(
         &mut last_sent,
         server,
         0x1234,
+        None,
         now + Duration::from_secs(1),
     )
     .unwrap();
@@ -397,6 +510,7 @@ fn server_callback_cooldown_cancel_releases_exact_linear_claim() {
             &mut last_sent,
             server,
             0x1234,
+            None,
             now + Duration::from_secs(2),
         )
         .is_none()
@@ -410,101 +524,10 @@ fn server_callback_cooldown_cancel_releases_exact_linear_claim() {
             &mut last_sent,
             server,
             0x1234,
+            None,
             now + Duration::from_secs(3),
         )
         .is_some()
-    );
-}
-
-#[test]
-fn direct_callback_claim_is_peer_scoped_and_settles_from_dispatch_time() {
-    let mut last_sent = HashMap::new();
-    let now = Instant::now();
-    let source_a = "198.51.100.40:4672".parse().unwrap();
-    let source_b = "198.51.100.41:4672".parse().unwrap();
-    let hash_a = [0x11; 16];
-    let hash_b = [0x22; 16];
-
-    let first = claim_ed2k_direct_callback_request(&mut last_sent, source_a, hash_a, now).unwrap();
-    assert!(
-        claim_ed2k_direct_callback_request(
-            &mut last_sent,
-            source_a,
-            hash_a,
-            now + Duration::from_secs(5),
-        )
-        .is_none(),
-        "the same callback peer is one A4AF session regardless of file"
-    );
-    assert!(
-        claim_ed2k_direct_callback_request(
-            &mut last_sent,
-            source_b,
-            hash_a,
-            now + Duration::from_secs(5),
-        )
-        .is_some(),
-        "the UDP route is part of direct callback identity"
-    );
-    assert!(
-        claim_ed2k_direct_callback_request(
-            &mut last_sent,
-            source_a,
-            hash_b,
-            now + Duration::from_secs(5),
-        )
-        .is_some(),
-        "a different protocol user hash is a different peer"
-    );
-
-    let settled_at = now + Duration::from_secs(10);
-    assert!(commit_ed2k_direct_callback_request(
-        &mut last_sent,
-        first,
-        settled_at,
-    ));
-    assert!(
-        claim_ed2k_direct_callback_request(
-            &mut last_sent,
-            source_a,
-            hash_a,
-            now + ED2K_DIRECT_CALLBACK_COOLDOWN,
-        )
-        .is_none(),
-        "cooldown starts at dispatch settlement rather than reservation"
-    );
-    assert!(
-        claim_ed2k_direct_callback_request(
-            &mut last_sent,
-            source_a,
-            hash_a,
-            settled_at + ED2K_DIRECT_CALLBACK_COOLDOWN,
-        )
-        .is_some()
-    );
-}
-
-#[test]
-fn direct_callback_cooldown_rollback_is_exact_and_linear() {
-    let mut last_sent = HashMap::new();
-    let now = Instant::now();
-    let source = "198.51.100.40:4672".parse().unwrap();
-    let user_hash = [0x11; 16];
-    let first = claim_ed2k_direct_callback_request(&mut last_sent, source, user_hash, now).unwrap();
-
-    assert!(cancel_ed2k_direct_callback_request(&mut last_sent, first));
-    let stale = claim_ed2k_direct_callback_request(
-        &mut last_sent,
-        source,
-        user_hash,
-        now + Duration::from_secs(1),
-    )
-    .unwrap();
-    let key = stale.key.clone();
-    last_sent.insert(key, now + Duration::from_secs(2));
-    assert!(
-        !cancel_ed2k_direct_callback_request(&mut last_sent, stale),
-        "an old failure must not clear a newer callback claim"
     );
 }
 

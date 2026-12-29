@@ -57,6 +57,46 @@ describe("RestClient", () => {
     expect(fetchMock).toHaveBeenCalledOnce();
   });
 
+  it.each([
+    ["SERVICE_BUSY", "1", "Try again in 1 second."],
+    ["SERVICE_BUSY", "15", "Try again in 15 seconds."],
+    ["SERVICE_BUSY", "86400", ""],
+    ["SERVICE_BUSY", "1, 2", ""],
+    ["PERSISTENCE_CLOSING", "1", ""],
+  ])("uses bounded capture guidance for %s with %s without replay", async (code, delay, guidance) => {
+    const fetchMock = vi.fn(async () => jsonResponse({ error: { code, message: "Capture declined." } },
+      { status: 503, headers: { "Content-Type": "application/json", "Retry-After": delay } }));
+    const client = new RestClient({ fetch: fetchMock });
+    await expect(client.captureDiagnosticBundle(16_777_216)).rejects.toMatchObject({
+      code, status: 503, message: `Capture declined. ${guidance}`.trim(),
+    });
+    expect(fetchMock).toHaveBeenCalledOnce();
+  });
+
+  it.each([
+    ["PERSISTENCE_COMMITTED", { committed: true }, "committed"],
+    ["PERSISTENCE_COMMITTED", {}, "uncertain"],
+    ["PERSISTENCE_UNAVAILABLE", {}, "uncertain"],
+    ["PERSISTENCE_BUSY", {}, "uncertain"],
+  ] as const)("ignores a retry hint on a %s write and prompts read-back", async (code, details, recovery) => {
+    const fetchMock = vi.fn(async () => jsonResponse({ error: { code, message: "Persistence failure.", details } },
+      { status: 503, headers: { "Content-Type": "application/json", "Retry-After": "1" } }));
+    const client = new RestClient({ fetch: fetchMock });
+    await expect(client.patch("downloads/1", { name: "Example.bin" })).rejects.toMatchObject({
+      code, status: 503, details, recovery, message: expect.stringContaining("Check its current state"),
+    });
+    expect(fetchMock).toHaveBeenCalledOnce();
+  });
+
+  it("leaves a busy storage retry to the caller", async () => {
+    const fetchMock = vi.fn(async () => jsonResponse({ error: { code: "PERSISTENCE_BUSY", message: "Storage is busy." } },
+      { status: 503, headers: { "Content-Type": "application/json", "Retry-After": "1" } }));
+    await expect(new RestClient({ fetch: fetchMock }).get("storage")).rejects.toMatchObject({
+      recovery: { retryAfterSeconds: 1 }, message: "Storage is busy. Try again in 1 second.",
+    });
+    expect(fetchMock).toHaveBeenCalledOnce();
+  });
+
   it("captures the exact raw diagnostic bundle with its required bounded request", async () => {
     const bundle = { schema: "emulebb.diagnostic-bundle.v8" as const, capturedAt: 1794657600,
       settingsProvenance: { apiKeyIncluded: true, sensitiveValues: "exact", apiKey: "synthetic-private-key" } };
@@ -119,7 +159,7 @@ describe("RestClient", () => {
     const fetchMock = vi.fn(async () => jsonResponse({ data }, { status: 207 })) as unknown as typeof fetch;
     const client = new RestClient({ fetch: fetchMock });
     await expect(client.controlDownloads("verify", ["1", "2"])).rejects.toMatchObject({
-      status: 409, code: "OUTPUT_MISSING", details: data,
+      status: 409, code: "OUTPUT_MISSING", details: data, recovery: "batch",
     });
     expect(fetchMock).toHaveBeenCalledOnce();
   });

@@ -2,6 +2,7 @@
   "python": "3.15.3",
   "go": "1.27.5",
   "cargo_deny": "0.22.3",
+  "bsd_package_rust": "1.98.1",
   "actionlint": "914e7df21a07ef503a81201c76d2b11c789d3fca",
   "shellcheck": {
     "version": "0.12.0",
@@ -30,11 +31,11 @@
   },
   "inputs": {
     "emulebb-miniupnp": "4e7a10948004ca2085ac8103e14fc77edb898b4c",
-    "emulebb-libpcpnatpmp": "fc441bde5ecb3eb960be93e1cc6a880aff704cfc",
-    "emulebb-build-tests": "a1dac15f2d347b36c486e4a6905d709eb8740fb0",
-    "emulebb-tooling": "61c87f6b3d1e9e1818173a84b5f928e7f92ed467"
+    "emulebb-libpcpnatpmp": "2fdee725946eb4e1fba1ef2a2a13b3f7d811d0e8",
+    "emulebb-build-tests": "ee6ea66d418c4f4677b87b2f4eaaa0d862d77530",
+    "emulebb-tooling": "89ad68bb2a638826a4d709b6dfe74aba9178a672"
   },
   "node": "26.15.0",
   "npm": "12.2.3",
-  "openapi_sha256": "30e5a7df9639d2d9749ff4b9ed67fd47485d873b89ead32cb9d59cd5b1b01d5d"
+  "openapi_sha256": "5517fa8a064b90df5109d17e1d47634dfa3c30721e30e768ab65257e22913f73"
 }

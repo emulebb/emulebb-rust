@@ -19,6 +19,7 @@ pub enum DownloadChange {
 #[derive(Debug, Clone, Copy)]
 pub enum DownloadAction {
     Start,
+    RetryDelivery { generation: u64 },
     Stop,
     Verify,
     Remove { delete_data: bool },
@@ -90,6 +91,7 @@ impl DownloadControlBatch {
 pub(crate) struct DownloadControlContext {
     pub runtime: Arc<Ed2kTransferRuntime>,
     pub attempts: Arc<DownloadAttemptControl>,
+    state: std::sync::Weak<Mutex<crate::CoreState>>,
     pub category_gate: Arc<Mutex<()>>,
     pub transfer_root: PathBuf,
     pub events: Arc<crate::download_events::DownloadEvents>,
@@ -135,6 +137,10 @@ impl EmulebbCore {
             "expected 1 to 100 download IDs"
         );
         ensure!(
+            !matches!(action, DownloadAction::RetryDelivery { .. }) || ids.len() == 1,
+            "delivery retry requires one exact generation"
+        );
+        ensure!(
             ids.iter()
                 .enumerate()
                 .all(|(index, id)| !ids[..index].contains(id)),
@@ -149,6 +155,7 @@ impl EmulebbCore {
                 DownloadControlContext {
                     runtime: Arc::clone(&self.ed2k_transfers),
                     attempts: Arc::clone(&self.download_attempts),
+                    state: Arc::downgrade(&self.state),
                     category_gate: Arc::clone(&self.category_mutation_gate),
                     transfer_root: self.transfer_root.clone(),
                     events: Arc::clone(&self.download_events),
@@ -162,6 +169,9 @@ impl DownloadControlContext {
     pub(crate) async fn apply(&self, action: DownloadAction, id: JobId) -> DownloadControlResult {
         let result = match action {
             DownloadAction::Start => self.start(id).await,
+            DownloadAction::RetryDelivery { generation } => {
+                self.retry_delivery(id, generation).await
+            }
             DownloadAction::Stop => self.stop(id).await,
             DownloadAction::Verify => self.verify(id).await,
             DownloadAction::Remove { delete_data } => self.remove(id, delete_data).await,
@@ -183,6 +193,31 @@ impl DownloadControlContext {
             kind
         });
         DownloadControlResult { id, outcome }
+    }
+
+    async fn retry_delivery(&self, id: JobId, generation: u64) -> Result<DownloadChange> {
+        let _category_guard = self.category_gate.lock().await;
+        let Some(job) = self.runtime.download_job(id).await? else {
+            return Ok(DownloadChange::NotFound);
+        };
+        if job.removed_at_s.is_some() {
+            return Ok(DownloadChange::NotFound);
+        }
+        let token = job.token;
+        drop(job);
+        if token.generation != generation {
+            return Ok(DownloadChange::Unchanged);
+        }
+        let events = Arc::clone(&self.events);
+        let applied = self
+            .runtime
+            .retry_failed_delivery(token, Some(Arc::new(move |id| events.changed(id))))
+            .await?;
+        Ok(if applied {
+            DownloadChange::Changed
+        } else {
+            DownloadChange::Unchanged
+        })
     }
 
     async fn start(&self, id: JobId) -> Result<DownloadChange> {
@@ -388,6 +423,9 @@ impl DownloadControlContext {
                 })),
             )
             .await?;
+        if changed && let Some(state) = self.state.upgrade() {
+            state.lock().await.download_source_registry.forget_job(id);
+        }
         Ok(if changed {
             DownloadChange::Changed
         } else {

@@ -21,14 +21,14 @@ fn complete_defaults_and_metadata_have_exactly_the_same_typed_leaves() {
     let values = saved.values();
     assert!(values.validate().is_empty());
     let specs = setting_specs();
-    assert_eq!(specs.len(), 63);
+    assert_eq!(specs.len(), 64);
     assert_eq!(
         specs
             .iter()
             .map(|spec| spec.key)
             .collect::<HashSet<_>>()
             .len(),
-        63
+        64
     );
     let plain = serde_json::to_value(values).unwrap();
     let document = serde_json::to_value(&saved).unwrap();
@@ -228,6 +228,39 @@ fn dependent_checks_do_not_report_secondary_connection_errors_after_invalid_cap(
     let issues = values.validate();
     assert_eq!(issues.len(), 1);
     assert_eq!(issues[0].key.as_str(), "network.connections.maxConnections");
+}
+
+#[test]
+fn external_listener_assignment_requires_an_exclusive_guarded_interface() {
+    let mut values = SavedSettings::default().values();
+    assert_eq!(
+        values.network.p2p.forwarded_port_source,
+        ForwardedPortSource::Configured
+    );
+    for source in [ForwardedPortSource::Gluetun, ForwardedPortSource::LeaseFile] {
+        values.network.p2p.forwarded_port_source = source;
+        values.security.vpn_guard.mode = VpnMode::Off;
+        values.network.nat.enabled = true;
+        values.network.p2p.bind_interface = None;
+        assert!(!values.validate().is_empty());
+        values.network.p2p.bind_ip = Some(Ipv4Addr::new(10, 8, 0, 2));
+        values.security.vpn_guard.mode = VpnMode::Block;
+        values.network.nat.enabled = false;
+        assert!(!values.validate().is_empty());
+        values.network.p2p.bind_interface = Some("tun0".to_owned());
+        assert!(values.validate().is_empty());
+        values.network.nat.enabled = true;
+        assert!(!values.validate().is_empty());
+        values.network.nat.enabled = false;
+        values.network.nat.require_initial_mapping = true;
+        assert!(!values.validate().is_empty());
+        values.network.nat.require_initial_mapping = false;
+        values.network.nat.external_ip_override = Some(Ipv4Addr::new(8, 8, 4, 4));
+        assert!(!values.validate().is_empty());
+        values.network.nat.external_ip_override = None;
+        values.security.vpn_guard.mode = VpnMode::Off;
+        assert!(!values.validate().is_empty());
+    }
 }
 
 #[test]

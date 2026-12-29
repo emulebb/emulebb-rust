@@ -57,9 +57,13 @@ fn find_source_uses_value_lookup_and_callback_packet() {
         buddy_id: target,
         file_hash: Ed2kHash::from_bytes([0xA4; 16]),
         tcp_port: 4662,
+        crypt: None,
     };
     let kind = TraversalKind::FindSource {
-        request: request.clone(),
+        request: CallbackReq {
+            crypt: Some(emulebb_kad_proto::CallbackCrypt::new(0x07, [0x42; 16])),
+            ..request.clone()
+        },
     };
 
     assert_eq!(req_count_for_kind(&kind), KADEMLIA_FIND_VALUE);
@@ -67,6 +71,53 @@ fn find_source_uses_value_lookup_and_callback_packet() {
         panic!("expected KADEMLIA_CALLBACK_REQ");
     };
     assert_eq!(sent, request);
+    assert_eq!(KadPacket::CallbackReq(sent).encode().unwrap().len(), 36);
+}
+
+#[tokio::test]
+async fn find_source_no_longer_eligible_at_udp_dispatch_has_no_wire_or_registration() {
+    let transport = Arc::new(MockTransport::new("127.0.0.1:0".parse().unwrap()));
+    let rpc = RpcManager::new(
+        Arc::clone(&transport),
+        ObfuscationLayer::new(NodeId::ZERO, 0, false),
+        RpcConfig::default(),
+    );
+    let contact = TraversalContact {
+        id: NodeId::from_bytes([0x21; 16]),
+        addr: "192.0.2.31:4672".parse().unwrap(),
+        tcp_port: 0,
+        version: 9,
+    };
+    let target = NodeId::from_bytes([0x52; 16]);
+    let kind = TraversalKind::FindSource {
+        request: CallbackReq {
+            buddy_id: target,
+            file_hash: Ed2kHash::from_bytes([0xA4; 16]),
+            tcp_port: 4662,
+            crypt: None,
+        },
+    };
+    let mut registered = Vec::new();
+    let mut queried = HashMap::new();
+    for current in [false, true] {
+        let sent = emit_next_search_packet(
+            &rpc,
+            &kind,
+            target,
+            RpcWorkClass::Interactive,
+            Duration::from_secs(1),
+            &mut VecDeque::from([&contact]),
+            &mut queried,
+            &mut registered,
+            &|| current,
+        )
+        .await
+        .unwrap()
+        .1;
+        assert_eq!(sent, current);
+        assert_eq!(transport.drain_outgoing().len(), usize::from(current));
+        assert_eq!(registered.len(), usize::from(current));
+    }
 }
 
 #[test]
@@ -244,7 +295,9 @@ fn test_sanitize_res_contacts_rejects_overlarge_reply() {
         };
         3
     ];
-    assert!(sanitize_res_contacts(&contacts, "2.3.4.5:4672".parse().unwrap(), 2, None).is_none());
+    assert!(
+        sanitize_res_contacts(&contacts, "2.3.4.5:4672".parse().unwrap(), 2, None, None).is_none()
+    );
 }
 
 #[test]
@@ -285,11 +338,52 @@ fn test_sanitize_res_contacts_drops_kad1_and_dns_port_contacts() {
         },
     ];
 
-    let sanitized = sanitize_res_contacts(&contacts, "9.9.9.9:4672".parse().unwrap(), 10, None)
-        .expect("sanitized");
+    let sanitized =
+        sanitize_res_contacts(&contacts, "9.9.9.9:4672".parse().unwrap(), 10, None, None)
+            .expect("sanitized");
     assert_eq!(sanitized.len(), 2);
     assert_eq!(sanitized[0].ip_addr(), Ipv4Addr::new(7, 8, 9, 16));
     assert_eq!(sanitized[1].ip_addr(), Ipv4Addr::new(8, 9, 16, 17));
+}
+
+#[test]
+fn local_udp_endpoint_does_not_displace_a_sibling_from_a_lookup() {
+    let local = SocketAddr::from(([192, 0, 2, 11], 4672));
+    let peer = SocketAddr::from(([192, 0, 2, 11], 4673));
+    let distinct = NodeId::from_bytes([2; 16]);
+    let entries = [4672, 4673].map(|port| ContactEntry {
+        node_id: if port == 4672 {
+            NodeId::from_bytes([1; 16])
+        } else {
+            distinct
+        },
+        ip: u32::from_be_bytes([192, 0, 2, 11]),
+        udp_port: port,
+        tcp_port: 4662,
+        version: 10,
+    });
+    let accepted = sanitize_res_contacts(
+        &entries,
+        SocketAddr::from(([192, 0, 2, 10], 4672)),
+        2,
+        None,
+        Some(local),
+    )
+    .unwrap();
+    assert_eq!(accepted.len(), 1);
+    assert_eq!(accepted[0].node_id, distinct);
+    let seeds = [local, peer]
+        .into_iter()
+        .map(|addr| TraversalContact {
+            id: distinct,
+            addr,
+            tcp_port: 4662,
+            version: 10,
+        })
+        .collect();
+    let frontier = initial_traversal_candidates(seeds, NodeId::ZERO, Some(local));
+    assert_eq!(frontier.len(), 1);
+    assert_eq!(frontier[0].contact.addr, peer);
 }
 
 #[test]
@@ -322,14 +416,16 @@ fn test_sanitize_res_contacts_drops_ip_filtered_contacts() {
         "9.9.9.9:4672".parse().unwrap(),
         10,
         Some(&filter),
+        None,
     )
     .expect("sanitized");
     assert_eq!(sanitized.len(), 1, "the banned contact must be dropped");
     assert_eq!(sanitized[0].ip_addr(), Ipv4Addr::new(20, 21, 22, 23));
 
     // Without the hook, both contacts are kept (filter disabled).
-    let unfiltered = sanitize_res_contacts(&contacts, "9.9.9.9:4672".parse().unwrap(), 10, None)
-        .expect("sanitized");
+    let unfiltered =
+        sanitize_res_contacts(&contacts, "9.9.9.9:4672".parse().unwrap(), 10, None, None)
+            .expect("sanitized");
     assert_eq!(unfiltered.len(), 2);
 }
 
@@ -387,7 +483,7 @@ fn test_res_contacts_feed_the_addunfiltered_sink_as_they_arrive() {
     let config = LookupPhaseConfig {
         target: NodeId::ZERO,
         search_kind: &search_kind,
-        deadline: std::time::Instant::now() + std::time::Duration::from_secs(1),
+        deadline: Instant::now() + std::time::Duration::from_secs(1),
         query_timeout: std::time::Duration::from_secs(1),
         closest_limit: K,
         req_count: 16,
@@ -395,6 +491,7 @@ fn test_res_contacts_feed_the_addunfiltered_sink_as_they_arrive() {
         work_class: RpcWorkClass::Maintenance,
         cancel: &cancel,
         ip_filter: Some(&filter),
+        local_endpoint: None,
         res_contact_sink: Some(&sink),
     };
 
@@ -449,8 +546,9 @@ fn test_sanitize_res_contacts_filters_duplicate_ip_and_overpopulated_prefix() {
         },
     ];
 
-    let sanitized = sanitize_res_contacts(&contacts, "1.2.3.1:4672".parse().unwrap(), 10, None)
-        .expect("sanitized");
+    let sanitized =
+        sanitize_res_contacts(&contacts, "1.2.3.1:4672".parse().unwrap(), 10, None, None)
+            .expect("sanitized");
     assert_eq!(sanitized.len(), 1);
     assert_eq!(sanitized[0].ip_addr(), Ipv4Addr::new(1, 2, 3, 4));
 }
@@ -537,6 +635,32 @@ fn test_find_node_lookup_converged_waits_for_unfinished_closer_candidate() {
     });
 
     assert!(!find_node_lookup_converged(&candidates));
+}
+
+#[test]
+fn lookup_frontier_replaces_failed_slots_without_walks_past_healthy_peers() {
+    let mut candidates = initial_traversal_candidates(
+        (1..=5)
+            .map(|n| TraversalContact {
+                id: NodeId::from_bytes([n; 16]),
+                addr: SocketAddr::from(([192, 168, n, 1], 4672)),
+                tcp_port: 4662,
+                version: 9,
+            })
+            .collect(),
+        NodeId::ZERO,
+        None,
+    );
+    let kind = TraversalKind::Store;
+    assert_eq!(lookup_frontier(&candidates, &kind, 3).len(), 3);
+    candidates[0].state = CandidateState::Failed;
+    candidates[1].state = CandidateState::Inflight;
+    candidates[2].state = CandidateState::Responded;
+    assert_eq!(lookup_frontier(&candidates, &kind, 3).len(), 4);
+    candidates[1].state = CandidateState::Responded;
+    assert!(!lookup_phase_done(&candidates, &kind, 3));
+    candidates[3].state = CandidateState::Responded;
+    assert!(lookup_phase_done(&candidates, &kind, 3));
 }
 
 #[test]
@@ -693,6 +817,7 @@ async fn test_run_search_phase_collects_results_after_query_timeout_until_deadli
     let _ = run_search_phase(
         &rpc,
         SearchPhaseConfig {
+            dispatch_finished: None,
             responded: std::slice::from_ref(&contact),
             kind: TraversalKind::Keyword {
                 request: SearchKeyReq {
@@ -753,6 +878,7 @@ async fn test_run_search_phase_cancellation_unregisters_search_response() {
         run_search_phase(
             &task_rpc,
             SearchPhaseConfig {
+                dispatch_finished: None,
                 responded: std::slice::from_ref(&task_contact),
                 kind: TraversalKind::Keyword {
                     request: SearchKeyReq {
@@ -906,6 +1032,7 @@ async fn test_run_search_phase_collects_multiple_search_res_packets() {
     let search_phase = run_search_phase(
         &rpc,
         SearchPhaseConfig {
+            dispatch_finished: None,
             responded: std::slice::from_ref(&contact),
             kind: TraversalKind::Keyword {
                 request: SearchKeyReq {
@@ -992,6 +1119,7 @@ async fn test_run_search_phase_replays_plain_keyword_request_shape() {
     let _ = run_search_phase(
         &rpc,
         SearchPhaseConfig {
+            dispatch_finished: None,
             responded: std::slice::from_ref(&contact),
             kind: TraversalKind::Keyword {
                 request: SearchKeyReq {
@@ -1053,6 +1181,7 @@ async fn test_run_search_phase_replays_restrictive_keyword_payload() {
     let _ = run_search_phase(
         &rpc,
         SearchPhaseConfig {
+            dispatch_finished: None,
             responded: std::slice::from_ref(&contact),
             kind: TraversalKind::Keyword {
                 request: restrictive_request.clone(),
@@ -1108,6 +1237,7 @@ async fn test_run_search_phase_replays_source_request_wire_shape() {
     let _ = run_search_phase(
         &rpc,
         SearchPhaseConfig {
+            dispatch_finished: None,
             responded: std::slice::from_ref(&contact),
             kind: TraversalKind::Source {
                 request: source_request.clone(),
@@ -1152,6 +1282,190 @@ async fn test_run_search_phase_replays_source_request_wire_shape() {
     assert_eq!(request.size, source_request.size);
 }
 
+#[tokio::test(start_paused = true)]
+async fn source_walk_reports_actual_sends_only_after_the_last_scheduled_contact() {
+    let transport = Arc::new(MockTransport::new("127.0.0.1:0".parse().unwrap()));
+    let rpc = RpcManager::new(
+        Arc::clone(&transport),
+        ObfuscationLayer::new(NodeId::ZERO, 0, false),
+        RpcConfig::default(),
+    );
+    let driver = rpc.start();
+    let target = NodeId::from_bytes([0x33; 16]);
+    let contacts = [31, 32].map(|octet| TraversalContact {
+        id: NodeId::from_bytes([octet; 16]),
+        addr: SocketAddr::from(([192, 168, 1, octet], 4672)),
+        tcp_port: 4662,
+        version: 5,
+    });
+    let cancel = CancellationToken::new();
+    let (finished, mut reported) = oneshot::channel();
+    let phase = run_search_phase(
+        &rpc,
+        SearchPhaseConfig {
+            dispatch_finished: Some(finished),
+            responded: &contacts,
+            kind: TraversalKind::Source {
+                request: SearchSourceReq {
+                    target,
+                    start_position: 0,
+                    size: 2048,
+                },
+            },
+            target,
+            query_timeout: Duration::from_secs(10),
+            emit_deadline: Instant::now() + Duration::from_secs(10),
+            response_deadline: Instant::now() + Duration::from_secs(20),
+            phase2_fanout: 2,
+            last_lookup_response_at: None,
+            jumpstart_idle_grace: Duration::ZERO,
+            jumpstart_tick: SEARCH_JUMPSTART_TICK,
+            work_class: RpcWorkClass::Interactive,
+            cancel: &cancel,
+            result_tx: None,
+        },
+    );
+    tokio::pin!(phase);
+    tokio::select! {
+        _ = &mut phase => panic!("walk stopped after first contact"),
+        _ = tokio::time::sleep(Duration::from_millis(800)) => {}
+    }
+    let first = transport.drain_outgoing();
+    assert_eq!(first.len(), 1);
+    assert_eq!(first[0].0, contacts[0].addr);
+    assert!(matches!(
+        reported.try_recv(),
+        Err(oneshot::error::TryRecvError::Empty)
+    ));
+    let dispatch = tokio::select! {
+        _ = &mut phase => panic!("must keep the reply window open"),
+        counts = &mut reported => counts.unwrap(),
+    };
+    let second = transport.drain_outgoing();
+    assert_eq!(second.len(), 1);
+    assert_eq!(second[0].0, contacts[1].addr);
+    for (_, bytes) in first.iter().chain(&second) {
+        assert!(
+            matches!(KadPacket::decode(bytes).unwrap(), KadPacket::SearchSourceReq(request) if request.target == target)
+        );
+    }
+    assert_eq!(
+        dispatch,
+        Phase2DispatchStats {
+            attempted: 2,
+            sent: 2
+        }
+    );
+    cancel.cancel();
+    assert_eq!(phase.await.dispatch, dispatch);
+    driver.abort();
+}
+
+#[tokio::test]
+async fn source_walk_with_only_an_out_of_range_responder_sends_no_query() {
+    let transport = Arc::new(MockTransport::new("127.0.0.1:0".parse().unwrap()));
+    let rpc = RpcManager::new(
+        Arc::clone(&transport),
+        ObfuscationLayer::new(NodeId::ZERO, 0, false),
+        RpcConfig::default(),
+    );
+    let target = NodeId::ZERO;
+    let distant = TraversalContact {
+        id: NodeId::from_bytes([0xff; 16]),
+        addr: "203.0.113.20:4672".parse().unwrap(),
+        tcp_port: 4662,
+        version: 5,
+    };
+    let phase = run_search_phase(
+        &rpc,
+        SearchPhaseConfig {
+            dispatch_finished: None,
+            responded: &[distant],
+            kind: TraversalKind::Source {
+                request: SearchSourceReq {
+                    target,
+                    start_position: 0,
+                    size: 2048,
+                },
+            },
+            target,
+            query_timeout: Duration::from_secs(10),
+            emit_deadline: Instant::now() + Duration::from_secs(10),
+            response_deadline: Instant::now() + Duration::from_secs(20),
+            phase2_fanout: 2,
+            last_lookup_response_at: None,
+            jumpstart_idle_grace: Duration::ZERO,
+            jumpstart_tick: SEARCH_JUMPSTART_TICK,
+            work_class: RpcWorkClass::Interactive,
+            cancel: &CancellationToken::new(),
+            result_tx: None,
+        },
+    )
+    .await;
+    assert_eq!(
+        phase.terminal_reason,
+        KadSearchTerminalReason::NoEligibleSearchContacts
+    );
+    assert_eq!(phase.dispatch, Phase2DispatchStats::default());
+    assert!(transport.drain_outgoing().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn admitted_source_walk_without_lookup_replies_does_not_dispatch() {
+    let transport = Arc::new(MockTransport::new("127.0.0.1:0".parse().unwrap()));
+    let rpc = RpcManager::new(
+        Arc::clone(&transport),
+        ObfuscationLayer::new(NodeId::ZERO, 0, false),
+        RpcConfig::default(),
+    );
+    let driver = rpc.start();
+    let target = NodeId::ZERO;
+    let seed = TraversalContact {
+        id: NodeId::from_bytes([1; 16]),
+        addr: "192.168.1.1:4672".parse().unwrap(),
+        tcp_port: 4662,
+        version: 5,
+    };
+    let result = run_traversal(
+        &rpc,
+        vec![seed],
+        TraversalConfig {
+            target,
+            search_kind: TraversalKind::Source {
+                request: SearchSourceReq {
+                    target,
+                    start_position: 0,
+                    size: 2048,
+                },
+            },
+            timeout: Duration::from_secs(10),
+            response_grace: Duration::ZERO,
+            query_timeout: Duration::from_secs(1),
+            phase2_fanout: 1,
+            more_results: MoreResultsMode::Maximize,
+            cancel: CancellationToken::new(),
+            result_tx: None,
+            work_class: RpcWorkClass::Interactive,
+            ip_filter: None,
+            res_contact_sink: None,
+        },
+    )
+    .await;
+    assert_eq!(
+        result.terminal_reason,
+        KadSearchTerminalReason::NoRespondingContacts
+    );
+    assert_eq!(result.phase2_dispatch, Phase2DispatchStats::default());
+    let outgoing = transport.drain_outgoing();
+    assert!(!outgoing.is_empty());
+    assert!(
+        outgoing
+            .iter()
+            .all(|(_, bytes)| matches!(KadPacket::decode(bytes), Ok(KadPacket::Req(_))))
+    );
+    driver.abort();
+}
+
 #[tokio::test]
 async fn test_run_search_phase_walks_one_contact_per_jumpstart_tick() {
     let transport = Arc::new(MockTransport::new("127.0.0.1:0".parse().unwrap()));
@@ -1187,6 +1501,7 @@ async fn test_run_search_phase_walks_one_contact_per_jumpstart_tick() {
             run_search_phase(
                 &rpc,
                 SearchPhaseConfig {
+                    dispatch_finished: None,
                     responded: &test_contacts,
                     kind: TraversalKind::Keyword {
                         request: SearchKeyReq {
@@ -1197,7 +1512,7 @@ async fn test_run_search_phase_walks_one_contact_per_jumpstart_tick() {
                     },
                     target,
                     // This is a wall-clock test (the worker schedules on
-                    // std::time::Instant), so the windows are sized generously to
+                    // the runtime clock), so the windows are sized generously to
                     // tolerate scheduler jitter when the suite runs under parallel
                     // load: first emit ~60ms (idle grace), second ~260ms (one
                     // jumpstart tick later). The two drains below sample at 150ms
@@ -1349,6 +1664,7 @@ async fn test_run_search_phase_emits_even_when_idle_grace_exceeds_remaining_budg
         &mut pending,
         &mut queried,
         &mut registrations,
+        &|| true,
     )
     .await;
     assert!(matches!(emission, Some((_, true))));
@@ -1425,7 +1741,7 @@ async fn keyword_traversal_collects_reply_after_active_deadline() {
 
     // The private traversal start is after this lower bound and before its
     // outgoing lookup is observed. Bracket it instead of assuming task-spawn
-    // time equals the traversal's own std::time::Instant.
+    // time equals the traversal's own start.
     let before_run = Instant::now();
     let observer_transport = Arc::clone(&transport);
     let replies = tokio::spawn(async move {
@@ -1562,6 +1878,7 @@ async fn search_phase_reports_no_responding_contacts_without_dispatch() {
     let search_phase = run_search_phase(
         &rpc,
         SearchPhaseConfig {
+            dispatch_finished: None,
             responded: &[],
             kind: TraversalKind::Keyword {
                 request: SearchKeyReq {
@@ -1590,6 +1907,96 @@ async fn search_phase_reports_no_responding_contacts_without_dispatch() {
         search_phase.terminal_reason,
         KadSearchTerminalReason::NoRespondingContacts
     );
+}
+
+/// A mixed table should yield a stock-sized pool while a successful store
+/// walk spends just K requests and has at most ALPHA outstanding.
+#[tokio::test]
+async fn publication_walk_uses_verified_seeds_and_stops_at_healthy_fanout() {
+    use emulebb_kad_routing::{Contact, RoutingTable};
+
+    let target = NodeId::ZERO;
+    let mut table = RoutingTable::new(NodeId::ZERO);
+    for n in 1u8..=80 {
+        let mut c = Contact::new(
+            NodeId::from_bytes([n * 3; 16]),
+            Ipv4Addr::new(192, 168, n, 1),
+            4672,
+            4662,
+            9,
+        );
+        c.verified = n > 10;
+        c.probe_type = 2 + n % 2;
+        if n <= 20 && c.verified {
+            c.expires_at = Some(std::time::SystemTime::UNIX_EPOCH);
+        }
+        table.add_contact(c).unwrap();
+    }
+    let initial = routing_seeds(&table, &target, SEARCH_SEEDS);
+    assert_eq!(initial.len(), 50);
+    let expected = initial
+        .iter()
+        .take(K)
+        .map(|c| c.addr)
+        .collect::<HashSet<_>>();
+    assert_eq!(initial[0].id, NodeId::from_bytes([63; 16]));
+    let transport = Arc::new(MockTransport::new("127.0.0.1:0".parse().unwrap()));
+    let injector = transport.injector();
+    let rpc = RpcManager::new(
+        Arc::clone(&transport),
+        ObfuscationLayer::new(NodeId::ZERO, 0, false),
+        RpcConfig::default(),
+    );
+    let _handle = rpc.start();
+    let run = tokio::spawn(async move {
+        run_traversal(
+            &rpc,
+            initial,
+            TraversalConfig {
+                target,
+                search_kind: TraversalKind::Store,
+                timeout: Duration::from_secs(10),
+                response_grace: Duration::ZERO,
+                query_timeout: Duration::from_secs(2),
+                phase2_fanout: K,
+                more_results: MoreResultsMode::RecoveryOnly,
+                cancel: CancellationToken::new(),
+                result_tx: None,
+                work_class: RpcWorkClass::Interactive,
+                ip_filter: None,
+                res_contact_sink: None,
+            },
+        )
+        .await
+    });
+    let mut queried = HashSet::new();
+    let reply = KadPacket::Res(emulebb_kad_proto::packet::Res {
+        target,
+        contacts: Vec::new(),
+    })
+    .encode()
+    .unwrap();
+    while !run.is_finished() {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        let batch = transport.drain_outgoing();
+        assert!(batch.len() <= ALPHA);
+        for (addr, bytes) in batch {
+            let KadPacket::Req(req) = KadPacket::decode(&bytes).unwrap() else {
+                panic!("expected routing request")
+            };
+            assert_eq!(req.count, KADEMLIA_STORE);
+            assert_eq!(req.target, target);
+            let c = table.get(&req.recipient_id).unwrap();
+            assert_eq!(addr, SocketAddr::from((c.ip, c.udp_port)));
+            assert!(expected.contains(&addr) && queried.insert(addr));
+            injector.send((reply.clone(), addr)).await.unwrap();
+        }
+    }
+    let result = run.await.unwrap();
+    assert_eq!(result.routing_seed_count, SEARCH_SEEDS);
+    assert_eq!(queried, expected);
+    assert_eq!(result.responding_contact_count, K);
+    assert_eq!(result.closest.len(), K);
 }
 
 /// RUST-PAR-017 KAD-G1 guard: the NODE-lite refresh lookup must NOT change the
@@ -1794,6 +2201,7 @@ fn more_results_diagnostics_count_responses_and_unique_contact_yield() {
         work_class: RpcWorkClass::Interactive,
         cancel: &cancel,
         ip_filter: None,
+        local_endpoint: None,
         res_contact_sink: None,
     };
     let more_asked = HashSet::from([responder_id]);
@@ -1992,12 +2400,20 @@ fn reask_more_target_admits_eleven_contacts_only_from_that_contact() {
             responder,
             KADEMLIA_FIND_VALUE_MORE as usize,
             None,
+            None,
         )
         .is_some()
     );
     // From an ordinary value-lookup contact: rejected (11 > KADEMLIA_FIND_VALUE).
     assert!(
-        sanitize_res_contacts(&contacts, responder, KADEMLIA_FIND_VALUE as usize, None).is_none()
+        sanitize_res_contacts(
+            &contacts,
+            responder,
+            KADEMLIA_FIND_VALUE as usize,
+            None,
+            None
+        )
+        .is_none()
     );
     let _ = target;
 }
@@ -2009,6 +2425,8 @@ fn find_buddy_request(target: NodeId) -> FindBuddyReq {
         buddy_id: target,
         client_hash: Ed2kHash::from_bytes([0xC1; 16]),
         tcp_port: 4662,
+        connect_options: None,
+        extensions: Vec::new(),
     }
 }
 
@@ -2128,6 +2546,7 @@ async fn test_find_buddy_action_walk_targets_each_tolerated_responder() {
     let _ = run_search_phase(
         &rpc,
         SearchPhaseConfig {
+            dispatch_finished: None,
             responded: &responded,
             kind: TraversalKind::FindBuddy {
                 request: request.clone(),
@@ -2223,6 +2642,7 @@ async fn test_find_buddy_walk_replaces_refused_ips_within_the_oracle_answer_targ
     let _ = run_search_phase(
         &rpc,
         SearchPhaseConfig {
+            dispatch_finished: None,
             responded: &responded,
             kind,
             target,

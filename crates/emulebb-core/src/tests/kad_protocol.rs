@@ -1,3 +1,5 @@
+mod publish_admission;
+
 use super::*;
 use emulebb_kad_dht::SourceResult;
 use emulebb_kad_proto::{PublishEntry, PublishKeyReq, PublishNotesReq, PublishSourceReq, TagName};
@@ -135,7 +137,7 @@ async fn kad_bootstrap_hello_and_buddy_advertise_reachable_ports() {
     let mut inbound = dht.subscribe_packets();
     let dht_task = dht.start();
     let reachability = core.ed2k_reachability_authority.begin_runtime();
-    let runtime = KadLocalStoreRuntime {
+    let mut runtime = KadLocalStoreRuntime {
         dht,
         local_store: Arc::new(Mutex::new(KadLocalStore::new(config))),
         publish_cache_checkpoint: Arc::default(),
@@ -350,9 +352,77 @@ async fn kad_bootstrap_hello_and_buddy_advertise_reachable_ports() {
         .await
         .unwrap()
         .unwrap();
+    let remote = SocketAddr::new(peer.local_addr().unwrap().ip(), mapped_addr.port());
+    let holder = runtime.transfer_runtime.track_peer_endpoint(remote);
+    handle_kad_local_store_packet(&runtime, received.clone(), &mut JoinSet::new())
+        .await
+        .unwrap();
+    assert_eq!(
+        runtime
+            .buddy_registry
+            .serving_status(&runtime.transfer_runtime, true)
+            .pending,
+        0
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(80), peer.recv_from(&mut [0; 1024]))
+            .await
+            .is_err()
+    );
+    drop(holder);
+    // No affirmative TCP verdict yet. An open listener alone is insufficient.
+    handle_kad_local_store_packet(&runtime, received.clone(), &mut JoinSet::new())
+        .await
+        .unwrap();
+    assert!(
+        runtime
+            .transfer_runtime
+            .try_reserve_kad_tcp_helper(remote)
+            .is_some()
+    );
+    {
+        let mut server = runtime.server_state.write().await;
+        server.connected = true;
+        server.client_id = Some(u32::from_le_bytes(public_ip.octets()));
+    }
+    runtime.network.kad_buddy_enabled = false;
+    handle_kad_local_store_packet(&runtime, received.clone(), &mut JoinSet::new())
+        .await
+        .unwrap();
+    assert!(
+        runtime
+            .transfer_runtime
+            .try_reserve_kad_tcp_helper(remote)
+            .is_some()
+    );
+    assert!(matches!(peer.try_recv_from(&mut [0; 1024]), Err(error)
+        if error.kind() == std::io::ErrorKind::WouldBlock));
+    runtime.network.kad_buddy_enabled = true;
+    runtime
+        .reachability_writer
+        .set_fallback_public_ip(replacement_ip);
+    handle_kad_local_store_packet(&runtime, received.clone(), &mut JoinSet::new())
+        .await
+        .unwrap();
+    assert_eq!(
+        runtime
+            .buddy_registry
+            .serving_status(&runtime.transfer_runtime, true)
+            .pending,
+        0
+    );
+    runtime
+        .reachability_writer
+        .set_fallback_public_ip(public_ip);
     handle_kad_local_store_packet(&runtime, received, &mut JoinSet::new())
         .await
         .unwrap();
+    assert!(
+        runtime
+            .transfer_runtime
+            .try_reserve_kad_tcp_helper(remote)
+            .is_none()
+    );
     let KadPacket::FindBuddyRes(buddy) = receive_kad_response(&peer, dht_addr).await else {
         panic!("expected FINDBUDDY response");
     };
@@ -361,7 +431,91 @@ async fn kad_bootstrap_hello_and_buddy_advertise_reachable_ports() {
     let connection = tokio::net::TcpStream::connect(endpoint).await.unwrap();
     let (_, accepted_from) = mapped_listener.accept().await.unwrap();
     assert_eq!(accepted_from, connection.local_addr().unwrap());
+    let status = runtime
+        .buddy_registry
+        .serving_status(&runtime.transfer_runtime, true);
+    assert_eq!((status.pending, status.active), (1, 0));
+    runtime
+        .reachability_writer
+        .set_fallback_public_ip(replacement_ip);
+    runtime.buddy_registry.reconcile_served();
+    assert_eq!(
+        runtime
+            .buddy_registry
+            .serving_status(&runtime.transfer_runtime, true)
+            .pending,
+        0
+    );
+    assert!(
+        runtime
+            .transfer_runtime
+            .try_reserve_kad_tcp_helper(remote)
+            .is_some()
+    );
     dht_task.abort();
+}
+
+async fn check_firewall_responder_retirement(
+    runtime: &KadLocalStoreRuntime,
+    request: &ReceivedKadPacket,
+) {
+    // Keep both variants at the request gate, before either can send a packet.
+    let _hold = runtime.kad_firewall.lock().await;
+    let owners = Arc::strong_count(&runtime.kad_firewall);
+    let mut links = JoinSet::new();
+    let mut modern = request.clone();
+    modern.receiver_verify_key_valid = true;
+    modern.packet = KadPacket::Firewalled2Req(emulebb_kad_proto::Firewalled2Req {
+        tcp_port: 4662,
+        user_hash: Ed2kHash::from_bytes([0x55; 16]),
+        connect_options: 0,
+    });
+    let owned = SocketAddr::new(request.from.ip(), 4662);
+    let active = runtime.transfer_runtime.track_peer_endpoint(owned);
+    let mut legacy = request.clone();
+    legacy.packet = KadPacket::FirewalledReq(emulebb_kad_proto::FirewalledReq { tcp_port: 4662 });
+    for packet in [&legacy, &modern] {
+        handle_kad_local_store_packet(runtime, packet.clone(), &mut links)
+            .await
+            .unwrap();
+        assert!(
+            links.is_empty(),
+            "an existing socket must suppress both replies and probes"
+        );
+    }
+    drop(active);
+    for index in 0..KAD_FIREWALL_RESPONDER_LIMIT + 2 {
+        let mut packet = if index % 2 == 0 {
+            legacy.clone()
+        } else {
+            modern.clone()
+        };
+        let port = 4662 + u16::try_from(index).unwrap();
+        match &mut packet.packet {
+            KadPacket::FirewalledReq(req) => req.tcp_port = port,
+            KadPacket::Firewalled2Req(req) => req.tcp_port = port,
+            _ => unreachable!(),
+        }
+        handle_kad_local_store_packet(runtime, packet, &mut links)
+            .await
+            .unwrap();
+        assert_eq!(links.len(), (index + 1).min(KAD_FIREWALL_RESPONDER_LIMIT));
+    }
+    assert!(
+        runtime
+            .transfer_runtime
+            .try_reserve_inbound_buddy(owned)
+            .is_none()
+    );
+    tokio::task::yield_now().await;
+    links.shutdown().await;
+    assert_eq!(Arc::strong_count(&runtime.kad_firewall), owners);
+    assert!(
+        runtime
+            .transfer_runtime
+            .try_reserve_inbound_buddy(owned)
+            .is_some()
+    );
 }
 
 #[tokio::test]
@@ -451,7 +605,9 @@ async fn legacy_kad_helper_dials_tcp_but_its_udp_ack_cannot_consume_modern_proof
     let KadPacket::FirewalledReq(probe) = &request.packet else {
         panic!("expected legacy TCP firewall request");
     };
-    spawn_kad_firewalled_response(
+    check_firewall_responder_retirement(&runtime, &request).await;
+    let mut links = JoinSet::new();
+    links.spawn(answer_kad_firewalled_request(
         legacy,
         EgressBinding::new(helper_ip, EgressRoute::DirectSystemRoute),
         runtime.reachability.clone(),
@@ -459,7 +615,7 @@ async fn legacy_kad_helper_dials_tcp_but_its_udp_ack_cannot_consume_modern_proof
         helper_tcp_port,
         request.reply_target(),
         probe.tcp_port,
-    );
+    ));
     let (mut connection, accepted_from) =
         tokio::time::timeout(Duration::from_secs(3), runtime.ed2k_listener.accept())
             .await
@@ -475,7 +631,7 @@ async fn legacy_kad_helper_dials_tcp_but_its_udp_ack_cannot_consume_modern_proof
         0,
         "the legacy connection closes without a TCP acknowledgement"
     );
-    let mut links = JoinSet::new();
+    links.join_next().await.unwrap().unwrap();
     let mut reported_at = None;
     for expect_open_ack in [false, true] {
         let received = tokio::time::timeout(Duration::from_secs(3), inbound.recv())
@@ -503,9 +659,47 @@ async fn legacy_kad_helper_dials_tcp_but_its_udp_ack_cannot_consume_modern_proof
     assert_eq!(firewall.tcp_firewalled(), None);
     assert!(reported_at.is_some());
     assert_eq!(firewall.last_tcp_check_completed_at, reported_at);
-    assert!(firewall.record_tcp_open_ack(helper.ip(), time::OffsetDateTime::now_utc()));
+    assert!(firewall.record_tcp_open_ack(
+        helper.ip(),
+        tokio::time::Instant::now(),
+        time::OffsetDateTime::now_utc()
+    ));
     dht_task.abort();
     legacy_task.abort();
+}
+
+async fn publication_runtime(
+    core: &EmulebbCore,
+    network: Ed2kNetworkConfig,
+    reachability_writer: RuntimeReachabilityWriter,
+) -> KadLocalStoreRuntime {
+    let bind_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
+    let dht = DhtNode::new(DhtConfig {
+        bind_addr: Some(bind_addr),
+        obfuscation_enabled: false,
+        ..DhtConfig::default()
+    })
+    .await
+    .unwrap();
+    KadLocalStoreRuntime {
+        dht,
+        local_store: Arc::new(Mutex::new(KadLocalStore::new(network.kad_local_store))),
+        publish_cache_checkpoint: Arc::default(),
+        snoop_queue: None,
+        ed2k_listener: Arc::new(TcpListener::bind(bind_addr).await.unwrap()),
+        server_state: Arc::new(RwLock::new(Ed2kServerState::default())),
+        kad_firewall: Arc::new(Mutex::new(KadFirewallState::default())),
+        reachability: core.ed2k_reachability.clone(),
+        reachability_writer,
+        kad_buddy: Arc::new(Mutex::new(KadBuddyState::new())),
+        buddy_registry: BuddySocketRegistry::new(),
+        buddy_link_cancel: Arc::new(std::sync::Mutex::new(None)),
+        buddy_manager_wake: Arc::new(tokio::sync::Notify::new()),
+        transfer_runtime: Arc::clone(&core.ed2k_transfers),
+        callback_sessions: ed2k_callback_session_channel().0,
+        reask_handle: Arc::clone(&core.ed2k_reask_handle),
+        network,
+    }
 }
 
 #[tokio::test]
@@ -529,37 +723,12 @@ async fn source_publish_relay_admission_controls_ack_search_and_persistence() {
         .ban_store()
         .ban(Some(banned_relay), None);
     let bind_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
-    let dht = DhtNode::new(DhtConfig {
-        bind_addr: Some(bind_addr),
-        obfuscation_enabled: false,
-        ..DhtConfig::default()
-    })
-    .await
-    .unwrap();
-    let dht_addr = dht.bind_addr().unwrap();
-    let target = dht.own_id();
-    let mut inbound = dht.subscribe_packets();
-    let dht_task = dht.start();
     let reachability = core.ed2k_reachability_authority.begin_runtime();
-    let runtime = KadLocalStoreRuntime {
-        dht,
-        local_store: Arc::new(Mutex::new(KadLocalStore::new(config))),
-        publish_cache_checkpoint: Arc::default(),
-        snoop_queue: None,
-        ed2k_listener: Arc::new(TcpListener::bind(bind_addr).await.unwrap()),
-        server_state: Arc::new(RwLock::new(Ed2kServerState::default())),
-        kad_firewall: Arc::new(Mutex::new(KadFirewallState::default())),
-        reachability: core.ed2k_reachability.clone(),
-        reachability_writer: reachability.writer(),
-        kad_buddy: Arc::new(Mutex::new(KadBuddyState::new())),
-        buddy_registry: BuddySocketRegistry::new(),
-        buddy_link_cancel: Arc::new(std::sync::Mutex::new(None)),
-        buddy_manager_wake: Arc::new(tokio::sync::Notify::new()),
-        transfer_runtime: Arc::clone(&core.ed2k_transfers),
-        callback_sessions: ed2k_callback_session_channel().0,
-        reask_handle: Arc::clone(&core.ed2k_reask_handle),
-        network,
-    };
+    let runtime = publication_runtime(&core, network, reachability.writer()).await;
+    let dht_addr = runtime.dht.bind_addr().unwrap();
+    let target = runtime.dht.own_id();
+    let mut inbound = runtime.dht.subscribe_packets();
+    let dht_task = runtime.dht.start();
     let shutdown = Arc::new(AtomicBool::new(false));
     let peer = UdpSocket::bind(bind_addr).await.unwrap();
     let observed_addr = peer.local_addr().unwrap();

@@ -50,7 +50,9 @@ enum Request {
         shared_dir: PathBuf,
     },
     Stop {},
-    NetworkChanged {},
+    NetworkChanged {
+        replaced: bool,
+    },
     Status {},
 }
 
@@ -243,12 +245,12 @@ fn handle(request: Request) -> Result<Value> {
             }
             Ok(Value::Null)
         }
-        Request::NetworkChanged {} => {
+        Request::NetworkChanged { replaced } => {
             let state = host()
                 .lock()
                 .map_err(|_| anyhow::anyhow!("host state unavailable"))?;
             if let Some(network) = &state.startup_network {
-                network.changed()?;
+                network.changed(replaced)?;
             }
             Ok(Value::Null)
         }
@@ -290,6 +292,7 @@ fn run_worker(
                 &incoming_dir,
                 &shared_dir,
                 &shutdown,
+                network.routes.clone(),
                 ready,
             )
         },
@@ -311,6 +314,7 @@ fn run_attempt(
     incoming_dir: &std::path::Path,
     shared_dir: &std::path::Path,
     shutdown: &ShutdownRequest,
+    routes: emulebb_daemon::HostedRouteChanges,
     readiness_reported: &mut bool,
 ) -> Result<()> {
     let profile = DaemonProfile::load_hosted(
@@ -327,7 +331,7 @@ fn run_attempt(
         .build()?;
     let (ready, readiness) = tokio::sync::oneshot::channel();
     let outcome = runtime.block_on(await_readiness(
-        emulebb_daemon::run_hosted(profile, shutdown.subscribe(), ready),
+        emulebb_daemon::run_hosted_with_routes(profile, shutdown.subscribe(), ready, routes),
         readiness,
         readiness_reported,
         |address| {
@@ -483,6 +487,19 @@ fn request<'local>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_default_route_changes_request_p2p_retirement() {
+        for replaced in [false, true] {
+            let request: Request = serde_json::from_value(json!({
+                "op": "networkChanged", "replaced": replaced
+            }))
+            .unwrap();
+            assert!(
+                matches!(request, Request::NetworkChanged { replaced: actual } if actual == replaced)
+            );
+        }
+    }
 
     #[test]
     fn failure_in_same_poll_as_readiness_is_after_startup() {

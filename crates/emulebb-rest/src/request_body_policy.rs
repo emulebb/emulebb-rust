@@ -9,7 +9,8 @@ use crate::ErrorCode;
 use std::error::Error as _;
 
 use axum::{
-    body::{Body, Bytes, to_bytes},
+    body::{Body, Bytes, HttpBody, to_bytes},
+    extract::State,
     http::{Request, StatusCode, header},
     middleware::Next,
     response::{IntoResponse, Response},
@@ -20,6 +21,11 @@ use crate::envelope::api_error;
 
 pub(crate) const MAX_API_REQUEST_BODY_BYTES: usize = 1024 * 1024;
 
+/// Absolute deadline supplied by the remote listener after it reads the headers.
+/// Embedded clients and loopback retain their existing local policy.
+#[derive(Clone, Copy, Debug)]
+pub struct RemoteBodyDeadline(pub tokio::time::Instant);
+
 #[derive(Clone, Debug)]
 pub(crate) struct BufferedApiRequestBody(Bytes);
 
@@ -29,7 +35,20 @@ impl BufferedApiRequestBody {
     }
 }
 
-pub(crate) async fn enforce_api_request_body_limit(request: Request<Body>, next: Next) -> Response {
+pub(crate) fn shutdown_response() -> Response {
+    api_error(
+        StatusCode::SERVICE_UNAVAILABLE,
+        ErrorCode::ServiceBusy,
+        "daemon shutdown in progress",
+    )
+    .into_response()
+}
+
+pub(crate) async fn enforce_api_request_body_limit(
+    State(stop): State<Option<tokio::sync::watch::Sender<bool>>>,
+    request: Request<Body>,
+    next: Next,
+) -> Response {
     let maximum = if request.uri().path() == "/api/v1/settings" {
         emulebb_settings::product::MAX_PATCH_BYTES
     } else {
@@ -40,7 +59,40 @@ pub(crate) async fn enforce_api_request_body_limit(request: Request<Body>, next:
     }
 
     let (mut parts, body) = request.into_parts();
-    let body = match to_bytes(body, maximum).await {
+    // An authenticated client still sending its body has not entered a
+    // handler. Do not hold shutdown open for more bytes. After dispatch,
+    // leave the handler (including the shutdown response) alone.
+    let buffered = if body.is_end_stream() {
+        to_bytes(body, maximum).await
+    } else {
+        let deadline = parts.extensions.remove::<RemoteBodyDeadline>();
+        let stopping = async {
+            if let Some(stop) = &stop {
+                let mut changes = stop.subscribe();
+                let _ = changes.wait_for(|requested| *requested).await;
+            } else {
+                std::future::pending::<()>().await;
+            }
+        };
+        let expired = async {
+            if let Some(RemoteBodyDeadline(at)) = deadline {
+                tokio::time::sleep_until(at).await;
+            } else {
+                std::future::pending::<()>().await;
+            }
+        };
+        tokio::select! {
+            biased;
+            () = stopping => return shutdown_response(),
+            () = expired => return api_error(
+                StatusCode::BAD_REQUEST,
+                ErrorCode::InvalidArgument,
+                "request body deadline exceeded",
+            ).into_response(),
+            result = to_bytes(body, maximum) => result,
+        }
+    };
+    let body = match buffered {
         Ok(body) => body,
         Err(error)
             if error
@@ -59,6 +111,9 @@ pub(crate) async fn enforce_api_request_body_limit(request: Request<Body>, next:
         }
     };
 
+    if stop.as_ref().is_some_and(|sender| *sender.borrow()) {
+        return shutdown_response();
+    }
     parts
         .extensions
         .insert(BufferedApiRequestBody(body.clone()));

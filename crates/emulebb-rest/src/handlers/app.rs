@@ -180,13 +180,22 @@ pub(crate) async fn capture_diagnostic_bundle(
     }
     // WHY: a caller can retain a completed body indefinitely. Bound aggregate
     // capture work and backing until that body is actually dropped, not queued.
-    let Ok(capture) = state.diagnostic_capture.clone().try_acquire_owned() else {
-        return api_error(
-            StatusCode::SERVICE_UNAVAILABLE,
-            ErrorCode::ServiceBusy,
-            "a diagnostic capture or its response is already active",
-        )
-        .into_response();
+    let capture = match state.diagnostic_capture.clone().try_acquire_owned() {
+        Ok(permit) => permit,
+        Err(reason) => {
+            let response = api_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                ErrorCode::ServiceBusy,
+                "a diagnostic capture or its response is already active",
+            )
+            .into_response();
+            return match reason {
+                tokio::sync::TryAcquireError::NoPermits => {
+                    super::resource::retry_after_capacity(response)
+                }
+                tokio::sync::TryAcquireError::Closed => response,
+            };
+        }
     };
     match capture_bundle(&state, request.max_bytes, capture).await {
         Ok((bundle, capture)) => Response::builder()

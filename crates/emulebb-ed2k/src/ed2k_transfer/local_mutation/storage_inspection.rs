@@ -22,7 +22,8 @@ impl LocalMutationRegistry {
         evaluate: fn(&[StorageSpaceReservation]) -> bool,
     ) -> Result<oneshot::Receiver<Result<bool>>> {
         ensure!(
-            (1..=37).contains(&input.len()),
+            // Profile, up to 18 temp/incoming pairs and four delivery pairs.
+            (1..=45).contains(&input.len()),
             LocalMutationError::TooLarge
         );
         let bytes = input

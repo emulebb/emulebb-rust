@@ -1,5 +1,487 @@
 use super::*;
 
+pub(super) fn ranked_publication_fixture(sequence: usize) -> Ed2kSharedEntry {
+    Ed2kSharedEntry {
+        file_hash: format!("{sequence:032X}"),
+        display_name: format!("Alpha.file.{sequence:06}.iso"),
+        file_size: 4096,
+        verified_complete: true,
+        verified_ranges: Vec::new(),
+        compatibility_hint: false,
+        source_count_hint: None,
+        aich_root: None,
+        upload_priority: String::from("normal"),
+        auto_upload_priority: false,
+        comment: String::new(),
+        rating: 0,
+        media: Default::default(),
+        all_time_uploaded_bytes: 0,
+        complete_parts: Vec::new(),
+        publish: Default::default(),
+    }
+}
+
+#[tokio::test]
+async fn publication_rechecks_wire_metadata_after_selection_and_before_admission() {
+    let root = unique_runtime_dir("kad-selection-admission");
+    let runtime = Ed2kTransferRuntime::load_or_create(&root).unwrap();
+    let shared = runtime.shared_catalog();
+    let first = ranked_publication_fixture(1);
+    let second = ranked_publication_fixture(2);
+    let trigger = first.file_hash.clone();
+    let hash = trigger.parse::<Ed2kHash>().unwrap();
+    let catalog = vec![first.clone(), second.clone()];
+    shared.write().await.replace_with(catalog.clone());
+    let selection = compute_kad_publish_candidates(
+        &catalog,
+        &kad_publish_schedule::KadPublishSchedule::new(),
+        Instant::now(),
+        1,
+        2,
+    );
+    let source = selection
+        .source_scan
+        .iter()
+        .find(|row| row.entry.file_hash == trigger)
+        .unwrap();
+    let selected = select_kad_keyword_files(&catalog, 1, &trigger, "alpha", 2);
+    assert_eq!(selected.len(), 2);
+    assert_eq!(source.admitted_hash(&runtime).await.unwrap(), Some(hash));
+    let packet = || admit_kad_keyword_files(&runtime, selected.clone(), &trigger, "alpha", 2);
+    assert_eq!(packet().await.unwrap().len(), 2);
+
+    let mut other = second.clone();
+    other.media.artist = "new artist".into();
+    shared
+        .write()
+        .await
+        .replace_with(vec![first.clone(), other]);
+    let remaining = packet().await.unwrap();
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].0, trigger);
+
+    let mut changed = first.clone();
+    changed.rating = 2;
+    shared
+        .write()
+        .await
+        .replace_with(vec![changed.clone(), second.clone()]);
+    assert_eq!(source.admitted_hash(&runtime).await.unwrap(), None);
+    assert_eq!(packet().await.unwrap().len(), 2);
+
+    changed.rating = first.rating;
+    changed.file_size += 1;
+    shared
+        .write()
+        .await
+        .replace_with(vec![changed.clone(), second.clone()]);
+    assert_eq!(source.admitted_hash(&runtime).await.unwrap(), None);
+    assert!(packet().await.unwrap().is_empty());
+    changed.file_size = first.file_size;
+    changed.display_name = "alpha replacement.iso".into();
+    shared
+        .write()
+        .await
+        .replace_with(vec![changed, second.clone()]);
+    assert_eq!(source.admitted_hash(&runtime).await.unwrap(), None);
+    assert!(packet().await.unwrap().is_empty());
+
+    shared.write().await.replace_with(vec![second]);
+    assert_eq!(source.admitted_hash(&runtime).await.unwrap(), None);
+    assert!(packet().await.unwrap().is_empty());
+    shared.write().await.replace_with(catalog);
+    assert_eq!(source.admitted_hash(&runtime).await.unwrap(), Some(hash));
+    assert_eq!(packet().await.unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn ranked_window_cannot_erase_a_new_keyword_batch_after_a_rename() {
+    let root = unique_runtime_dir("kad-window-rename");
+    let runtime = Ed2kTransferRuntime::load_or_create(&root).unwrap();
+    let shared = runtime.shared_catalog();
+    let mut first = ranked_publication_fixture(1);
+    first.display_name = "alpha.iso".into();
+    first.upload_priority = "release".into();
+    let mut second = ranked_publication_fixture(2);
+    second.display_name = "bravo.iso".into();
+    let hash = second.file_hash.clone();
+    shared
+        .write()
+        .await
+        .replace_with(vec![first.clone(), second.clone()]);
+
+    let mut schedule = kad_publish_schedule::KadPublishSchedule::new();
+    let publication = shared_file_publication::SharedKadFilePublication::default();
+    let previous = Instant::now();
+    schedule.mark_keyword_published(&hash, "charlie", previous);
+    publication.keyword_started(std::slice::from_ref(&hash), "charlie");
+    let window = kad_publishable_shared_files_at(&runtime, &mut schedule, &publication, None, 1)
+        .await
+        .unwrap();
+    let [trigger, stale] = window.source_scan.as_slice() else {
+        panic!("expected both completed files");
+    };
+    assert_eq!(trigger.entry.file_hash, first.file_hash);
+    // Finish all pruning before the first batch can start, including the
+    // second row, which the scheduler has not reached yet.
+    assert!(!schedule.owns_keyword_attempt(&hash, "charlie", previous));
+    assert!(publication.snapshot(&hash).keywords.is_empty());
+
+    second.display_name = "alpha replacement.iso".into();
+    shared
+        .write()
+        .await
+        .replace_with(vec![first.clone(), second]);
+    let packet = kad_keyword_publish_entries_for_shared_catalog_keyword(
+        &runtime,
+        1,
+        &first.file_hash,
+        "alpha",
+        2,
+    )
+    .await
+    .unwrap();
+    let hashes: Vec<_> = packet.into_iter().map(|(hash, _)| hash).collect();
+    assert_eq!(hashes, [first.file_hash, hash.clone()]);
+    let started = Instant::now();
+    mark_kad_keyword_publish_started(
+        &MetadataStore::in_memory().unwrap(),
+        &mut schedule,
+        &hashes,
+        "alpha",
+        started,
+        1,
+    );
+    publication.keyword_started(&hashes, "alpha");
+
+    assert_eq!(stale.admitted_hash(&runtime).await.unwrap(), None);
+    kad_publishable_shared_files_at(&runtime, &mut schedule, &publication, None, 2)
+        .await
+        .unwrap();
+    assert!(schedule.owns_keyword_attempt(&hash, "alpha", started));
+    assert!(!schedule.keyword_due(&hash, "alpha", Instant::now()));
+    assert!(publication.snapshot(&hash).keywords.contains_key("alpha"));
+}
+
+#[test]
+fn keyword_membership_agrees_with_published_words_including_trailing_extensions() {
+    for name in [
+        "",
+        "a",
+        "a.x",
+        "A__B",
+        "abc.ABC",
+        "xyz.abc.xyz",
+        "abc.xyz.",
+        "ßß.abc",
+        "abc..XYZ",
+        "A/B+3.abC",
+        "alpha beta.mkv",
+        "alpha.mp3.mp3",
+        "文档 alpha.abc",
+        "ABC.abc.1",
+        "one\ttwo.abc",
+        "abc.---",
+        "abc.XYZ.abA.aba",
+    ] {
+        let words = significant_keyword_words_unique(name);
+        for word in words.iter().map(String::as_str).chain([
+            "", "a", "abc", "xyz", "ABC", "alpha", "mp3", "mkv", "aba", "文档",
+        ]) {
+            assert_eq!(
+                ed2k_sources::contains_publish_keyword(name, word),
+                words.iter().any(|actual| actual == word),
+                "{name:?}, {word:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn keyword_window_preserves_exact_rotated_order_at_each_packet_boundary() {
+    let mut catalog: Vec<_> = (1..=801).map(ranked_publication_fixture).collect();
+    for (seq, entry) in catalog.iter_mut().enumerate() {
+        if seq % 5 == 0 {
+            entry.display_name = format!("Beta.{seq}.iso");
+        }
+        if seq % 3 == 1 {
+            entry.all_time_uploaded_bytes = 100;
+        }
+        if seq % 71 == 0 {
+            entry.compatibility_hint = true;
+        }
+    }
+    for now in [1_700_000_000_000i64, 1_700_000_002_000] {
+        let reference = kad_publishable_shared_file_entries(
+            catalog
+                .iter()
+                .filter(|entry| kad_keyword_publish_eligible(entry))
+                .map(kad_publish_entry_from_shared_entry)
+                .collect(),
+            now,
+            |_| 0,
+        );
+        let candidates: Vec<_> = reference
+            .iter()
+            .map(|entry| {
+                KadKeywordPublishCandidate::new(
+                    entry.file_hash.clone(),
+                    entry.display_name.clone(),
+                    entry.file_size,
+                    None,
+                )
+                .unwrap()
+            })
+            .collect();
+        for start in [0, 1, 149, 151, candidates.len() - 3, candidates.len()] {
+            let trigger = candidates
+                .get(start)
+                .map_or("removed", |entry| entry.file_hash.as_str());
+            for limit in [0, 1, 149, 150, 151, 1000] {
+                let selected = kad_keyword_publish_entries_for_catalog_keyword(
+                    &catalog, now, trigger, "alpha", limit,
+                );
+                let expected =
+                    kad_keyword_publish_entries_for_keyword(&candidates, "alpha", limit, start);
+                assert_eq!(
+                    selected.iter().map(|(hash, _)| hash).collect::<Vec<_>>(),
+                    expected.iter().map(|(hash, _)| hash).collect::<Vec<_>>(),
+                    "start {start} limit {limit}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn quiet_publication_wakes_on_expiry_failed_start_route_and_filename_change() {
+    use emulebb_ed2k::ed2k_transfer::IndexedSharedCatalog;
+    let mut row = ranked_publication_fixture(1);
+    row.comment = "Comment".into();
+    let hash = row.file_hash.clone();
+    let key = hash.parse().unwrap();
+    let terms = significant_keyword_words_unique(&row.display_name);
+    let now = Instant::now();
+    let mut schedule = kad_publish_schedule::KadPublishSchedule::new();
+    let first = SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 88), 4672);
+    let next = SocketAddrV4::new(*first.ip(), 4673);
+    schedule.observe_source_ip(Some(Ipv4Addr::new(192, 0, 2, 1)));
+    schedule.sync_keyword_terms(&hash, &terms);
+    schedule.mark_source_published(&hash, now, Some(first));
+    schedule.mark_notes_published(&hash, now);
+    for word in &terms {
+        schedule.mark_keyword_published(&hash, word, now);
+    }
+    let mut catalog = IndexedSharedCatalog::from_entries(vec![row]);
+    let quiet = |s: &mut kad_publish_schedule::KadPublishSchedule, at, route| {
+        s.quiet_population(&catalog, at, Some(route), 1)
+    };
+    let due = now + kad_publish_schedule::KAD_SOURCE_REPUBLISH_INTERVAL;
+    assert_eq!(quiet(&mut schedule, now, first), Some(1));
+    assert_eq!(
+        quiet(&mut schedule, due - Duration::from_nanos(1), first),
+        Some(1)
+    );
+    assert_eq!(quiet(&mut schedule, due, first), None);
+    let now = due;
+    schedule.mark_source_published(&hash, now, Some(first));
+    assert_eq!(quiet(&mut schedule, now, first), Some(1));
+    assert_eq!(quiet(&mut schedule, now, next), None);
+    schedule.mark_source_published(&hash, now, Some(next));
+    assert_eq!(quiet(&mut schedule, now, next), Some(1));
+    schedule.reset_keyword(&hash, &terms[0]);
+    assert_eq!(quiet(&mut schedule, now, next), None);
+    schedule.mark_keyword_published(&hash, &terms[0], now);
+    assert_eq!(quiet(&mut schedule, now, next), Some(1));
+    schedule.reset_notes(&hash);
+    assert_eq!(quiet(&mut schedule, now, next), None);
+    schedule.mark_notes_published(&hash, now);
+    assert_eq!(quiet(&mut schedule, now, next), Some(1));
+    schedule.reset_source(&hash);
+    assert_eq!(quiet(&mut schedule, now, next), None);
+    schedule.mark_source_published(&hash, now, Some(next));
+    assert_eq!(quiet(&mut schedule, now, next), Some(1));
+    schedule.observe_source_ip(Some(Ipv4Addr::new(192, 0, 2, 2)));
+    assert_eq!(quiet(&mut schedule, now, next), None);
+    schedule.mark_source_published(&hash, now, Some(next));
+    assert_eq!(quiet(&mut schedule, now, next), Some(1));
+    assert!(catalog.update_by_hash(&key, |entry| entry.display_name =
+        "brand new name.iso".into()));
+    assert_eq!(
+        schedule.quiet_population(&catalog, now, Some(next), 1),
+        None
+    );
+}
+
+#[test]
+fn a_quiet_catalog_wakes_when_a_verified_direct_callback_replaces_a_relay() {
+    use emulebb_ed2k::ed2k_transfer::IndexedSharedCatalog;
+    let row = ranked_publication_fixture(1);
+    let hash = row.file_hash.clone();
+    let now = Instant::now();
+    let mut schedule = kad_publish_schedule::KadPublishSchedule::new();
+    let endpoint = SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 88), 4672);
+    let route = SourcePublishReachability::BuddyRelay {
+        buddy_ip: *endpoint.ip(),
+        buddy_kad_port: endpoint.port(),
+    };
+    let words = significant_keyword_words_unique(&row.display_name);
+    schedule.sync_keyword_terms(&hash, &words);
+    for word in &words {
+        schedule.mark_keyword_published(&hash, word, now);
+    }
+    let catalog = IndexedSharedCatalog::from_entries(vec![row]);
+    schedule.observe_source_route(route, 4662, 4672);
+    schedule.mark_source_published(&hash, now, Some(endpoint));
+    assert_eq!(
+        schedule.quiet_population(&catalog, now, Some(endpoint), 1),
+        Some(1)
+    );
+    // A provisional result leaves the route and clock alone.
+    schedule.observe_source_route(route, 4662, 4672);
+    assert_eq!(
+        schedule.quiet_population(&catalog, now, Some(endpoint), 1),
+        Some(1)
+    );
+    schedule.observe_source_route(SourcePublishReachability::DirectUdpCallback, 4662, 4672);
+    assert_eq!(schedule.quiet_population(&catalog, now, None, 1), None);
+    assert!(schedule.source_due(&hash, now, None));
+    schedule.mark_source_published(&hash, now, None);
+    assert_eq!(schedule.quiet_population(&catalog, now, None, 1), Some(1));
+    schedule.observe_source_route(SourcePublishReachability::DirectUdpCallback, 4662, 4673);
+    assert_eq!(schedule.quiet_population(&catalog, now, None, 1), None);
+}
+
+#[test]
+fn hundred_thousand_publication_members_prune_one_withdrawal_and_bound_the_packet() {
+    use emulebb_ed2k::ed2k_transfer::IndexedSharedCatalog;
+    let total = 100_000;
+    let mut catalog =
+        IndexedSharedCatalog::from_entries((1..=total).map(ranked_publication_fixture).collect());
+    let mut schedule = kad_publish_schedule::KadPublishSchedule::new();
+    let publication = shared_file_publication::SharedKadFilePublication::default();
+    let now = Instant::now();
+    let wall = 1_700_000_000_000;
+    let removed = catalog[404].file_hash.clone();
+    let kept = catalog[405].file_hash.clone();
+    for file in [&removed, &kept] {
+        schedule.mark_source_published(file, now, None);
+        publication.source_started(file);
+    }
+    let initial = Instant::now();
+    assert_eq!(schedule.reconcile_catalog(&catalog, &publication), total);
+    let cold = initial.elapsed();
+    let revision = catalog.source_membership_revision();
+    let start = Instant::now();
+    for _ in 0..1000 {
+        assert_eq!(schedule.reconcile_catalog(&catalog, &publication), total);
+    }
+    let unchanged = start.elapsed();
+    assert_eq!(
+        catalog
+            .source_membership_changes(&revision)
+            .unwrap()
+            .count(),
+        0
+    );
+
+    catalog.upsert_verified(removed.parse().unwrap(), None);
+    assert_eq!(
+        catalog
+            .source_membership_changes(&revision)
+            .unwrap()
+            .count(),
+        1
+    );
+    let start = Instant::now();
+    assert_eq!(
+        schedule.reconcile_catalog(&catalog, &publication),
+        total - 1
+    );
+    let delta = start.elapsed();
+    assert!(schedule.source_due(&removed, now, None));
+    assert!(!schedule.source_due(&kept, now, None));
+    assert!(publication.snapshot(&removed).source.is_none());
+    assert!(publication.snapshot(&kept).source.is_some());
+    schedule.advance_cursor(0, total - 18, total - 1);
+    let start = Instant::now();
+    let candidates = compute_kad_publish_candidates(
+        &catalog,
+        &schedule,
+        now,
+        wall,
+        KAD_SHARED_FILE_PUBLISH_SCAN_BUDGET,
+    );
+    let rank = start.elapsed();
+    assert_eq!(
+        candidates.source_scan.len(),
+        KAD_SHARED_FILE_PUBLISH_SCAN_BUDGET
+    );
+    let trigger = &candidates.source_scan[0].entry.file_hash;
+    let start = Instant::now();
+    let packet = kad_keyword_publish_entries_for_catalog_keyword(
+        &catalog,
+        wall,
+        trigger,
+        "alpha",
+        KAD_KEYWORD_PUBLISH_FILE_LIMIT,
+    );
+    let keyword = start.elapsed();
+    assert_eq!(packet.len(), KAD_KEYWORD_PUBLISH_FILE_LIMIT);
+    assert_eq!(packet[0].0, *trigger);
+    assert!(packet.iter().all(|(hash, _)| hash != &removed));
+    let row_size = std::mem::size_of::<RankedShare<'_>>();
+    eprintln!(
+        "100k Kad publication: full={cold:?} unchanged_1000={unchanged:?} one_removal={delta:?} rank={rank:?} keyword={keyword:?} rank_row_bytes={row_size}"
+    );
+    for row in catalog.iter() {
+        let terms = significant_keyword_words_unique(&row.display_name);
+        schedule.sync_keyword_terms(&row.file_hash, &terms);
+        for keyword in &terms {
+            schedule.mark_keyword_published(&row.file_hash, keyword, now);
+        }
+        schedule.mark_source_published(&row.file_hash, now, None);
+    }
+    let window = KAD_SHARED_FILE_PUBLISH_SCAN_BUDGET;
+    let rounds = catalog.len().div_ceil(window);
+    let start = Instant::now();
+    for _ in 1..rounds {
+        assert_eq!(schedule.quiet_population(&catalog, now, None, window), None);
+    }
+    assert_eq!(
+        schedule.quiet_population(&catalog, now, None, window),
+        Some(total - 1)
+    );
+    let build = start.elapsed();
+    let start = Instant::now();
+    for _ in 0..1000 {
+        assert_eq!(
+            schedule.quiet_population(&catalog, now, None, window),
+            Some(total - 1)
+        );
+    }
+    let quiet = start.elapsed();
+    eprintln!("100k Kad quiet scan: windows={rounds} total={build:?} quiet_1000={quiet:?}");
+    let key = kept.parse().unwrap();
+    assert!(catalog.update_stats_by_hash(&key, |entry| entry.all_time_uploaded_bytes += 1));
+    assert_eq!(
+        schedule.quiet_population(&catalog, now, None, window),
+        Some(total - 1)
+    );
+    // The changed row is outside the first physical window.
+    assert!(catalog.update_by_hash(&key, |entry| entry.comment = "rate me".into()));
+    assert_eq!(schedule.quiet_population(&catalog, now, None, window), None);
+    assert_eq!(schedule.quiet_population(&catalog, now, None, total), None);
+    schedule.mark_notes_published(&kept, now);
+    assert_eq!(
+        schedule.quiet_population(&catalog, now, None, total),
+        Some(total - 1)
+    );
+    catalog.replace_with(vec![ranked_publication_fixture(2)]);
+    assert_eq!(schedule.reconcile_catalog(&catalog, &publication), 1);
+    assert!(publication.snapshot(&kept).source.is_none());
+}
+
 mod scheduler_experiment;
 
 #[test]

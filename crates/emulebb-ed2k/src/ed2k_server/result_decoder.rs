@@ -625,6 +625,57 @@ mod tests {
     }
 
     #[test]
+    fn tcp_and_udp_file_type_tags_leave_numeric_or_missing_results_to_filename_inference() {
+        use super::super::tag_codec::{push_short_u8_tag, push_string_tag};
+        for (name, id, text) in [
+            ("Sample.xlsx", Some(5), None),
+            ("Sample.xlsx", None, None),
+            ("Sample.xlsx", None, Some("Doc")),
+            ("Sample.xlsx", None, Some("Audio")),
+            ("Sample.m4b", Some(1), None),
+            ("Sample.m4b", None, None),
+            ("Sample.m4b", None, Some("Video")),
+            ("Sample.msi", Some(4), None),
+            ("Sample.msi", None, None),
+            ("Sample.msi", None, Some("Pro")),
+            ("Sample.xpi", Some(4), None),
+            ("Sample.xpi", None, None),
+            ("Sample.xpi", None, Some("Pro")),
+            ("Sample.xpi", None, Some("Doc")),
+            ("Sample.zip", Some(6), None),
+            ("Sample.iso", Some(7), None),
+            ("Sample.emulecollection", Some(8), None),
+            ("Sample", None, None),
+            ("Sample.payload", Some(8), None),
+            ("Sample.raw", Some(3), None),
+            ("Sample.run", Some(4), None),
+            ("Sample.unrecognized", Some(255), None),
+        ] {
+            let mut entry = vec![0x11; 16];
+            entry.extend_from_slice(&[0; 6]);
+            let tags = 2u32 + u32::from(id.is_some() || text.is_some());
+            entry.extend_from_slice(&tags.to_le_bytes());
+            push_short_string_tag(&mut entry, FT_FILENAME, name, Ed2kStringEncoding::Utf8);
+            push_short_int_tag(&mut entry, FT_FILESIZE, 4096);
+            if let Some(value) = id {
+                push_short_u8_tag(&mut entry, FT_FILETYPE, value);
+            }
+            if let Some(value) = text {
+                push_string_tag(&mut entry, FT_FILETYPE, value, Ed2kStringEncoding::Utf8);
+            }
+            let mut tcp = 1u32.to_le_bytes().to_vec();
+            tcp.extend_from_slice(&entry);
+            let page = decode_search_result_page(&tcp).unwrap();
+            let udp = decode_udp_search_result_pages(&entry).unwrap();
+            assert_eq!(udp.len(), 1);
+            assert_eq!(page.files.len(), 1);
+            assert_eq!(page.files, udp[0].files);
+            assert_eq!(page.files[0].file_name.as_deref(), Some(name));
+            assert_eq!(page.files[0].file_type.as_deref(), text);
+        }
+    }
+
+    #[test]
     fn udp_search_result_decodes_single_entry_without_count_prefix() {
         let mut payload = Vec::new();
         payload.extend_from_slice(&[0x11; 16]); // file hash

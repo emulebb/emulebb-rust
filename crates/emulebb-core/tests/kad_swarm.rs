@@ -1,6 +1,6 @@
 mod kad_swarm_support;
 
-use std::{net::SocketAddr, time::Duration};
+use std::time::Duration;
 
 use emulebb_core::{DownloadCreate, DownloadCreateSource, LocalShare};
 use emulebb_kad_proto::{Ed2kHash, PublishEntry, Tag, TagValue, tag_name};
@@ -281,7 +281,7 @@ async fn explicit_bootstrap_contacts_the_requested_endpoint() {
         unavailable,
         0, // Let Core bind an ephemeral port without releasing a probe socket first.
         [0x41; 16],
-        false,
+        None,
     );
     core.connect_ed2k().await.expect("start local network");
     core.bootstrap_kad(&selected.ip().to_string(), selected.port())
@@ -375,14 +375,16 @@ async fn exercise_same_seeder(overlap: bool) {
     std::fs::write(shared_root.join(second_payload_name), &second_payload)
         .expect("write second shared payload");
 
-    let seed_port = free_lan_tcp_port(bind_ip);
+    let seed_hash = [0x31; 16];
+    let witness = tokio::net::TcpListener::bind((bind_ip, 0)).await.unwrap();
+    let witness_addr = witness.local_addr().unwrap();
     let (seed_core, _) = open_network_core(
         &runtime_dir.join("seed"),
         bind_ip,
         bootstrap,
-        seed_port,
-        [0x31; 16],
-        true,
+        0, // Let the listener own its ephemeral port through the TCP verification.
+        seed_hash,
+        Some(witness_addr),
     );
     seed_core
         .create_library_root(&(shared_root.display().to_string()), false)
@@ -395,9 +397,15 @@ async fn exercise_same_seeder(overlap: bool) {
         .expect("reload seed shared tree");
     let share = require_share_by_name(&shares, payload_name);
     let second_share = require_share_by_name(&shares, second_payload_name);
-    seed_core.connect_ed2k().await.expect("start seed network");
+    seed_core
+        .connect_ed2k_server(&witness_addr.to_string())
+        .await
+        .expect("start seed network")
+        .expect("owned server is enabled");
     seed_core.start_kad().await.expect("start seed Kad");
     wait_for_kad_connected(&seed_core).await;
+    let (seed_endpoint, _login) =
+        kad_swarm_support::verify_seed_listener(&seed_core, seed_hash, witness).await;
 
     let (download_core, download_metadata) = open_network_core(
         &runtime_dir.join("download"),
@@ -405,7 +413,7 @@ async fn exercise_same_seeder(overlap: bool) {
         bootstrap,
         free_lan_tcp_port(bind_ip),
         [0x32; 16],
-        false,
+        None,
     );
     download_core
         .connect_ed2k()
@@ -420,7 +428,6 @@ async fn exercise_same_seeder(overlap: bool) {
     // Bootstrap can finish before the background publisher advertises a file.
     // Prove discovery and byte delivery for each file through the same seeder.
     // The scheduler tests exercise contention for one peer separately.
-    let seed_endpoint = SocketAddr::new(bind_ip.into(), seed_port);
     if overlap {
         #[cfg(feature = "packet-diagnostics")]
         {

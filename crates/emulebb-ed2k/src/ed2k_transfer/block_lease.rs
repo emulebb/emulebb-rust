@@ -123,6 +123,23 @@ fn may_steal_lease(
         && last_steal.is_none_or(|last| now.duration_since(last) >= ENDGAME_STEAL_COOLDOWN)
 }
 
+#[derive(Debug)]
+pub(crate) enum DownloadBlockSelection {
+    Leased(Ed2kDownloadBlockLease),
+    /// This peer can fill a missing range currently reserved by another request.
+    Contended,
+    Unavailable,
+}
+
+impl DownloadBlockSelection {
+    pub(crate) fn into_lease(self) -> Option<Ed2kDownloadBlockLease> {
+        match self {
+            Self::Leased(lease) => Some(lease),
+            Self::Contended | Self::Unavailable => None,
+        }
+    }
+}
+
 /// One live reservation for an absolute eMule block range.
 ///
 /// Clones share one token. The reservation is removed when the final clone is
@@ -260,7 +277,7 @@ impl Ed2kTransferRuntime {
     }
 
     /// Reserve the next missing, currently-unleased eMule block for a peer.
-    /// `preferred_piece` keeps productive work together among equally scarce
+    /// An active piece keeps productive work together among equally scarce
     /// parts; it cannot bypass an observed rarer opportunity.
     pub(crate) async fn lease_next_download_block(
         &self,
@@ -270,10 +287,10 @@ impl Ed2kTransferRuntime {
         preference: Option<DownloadPiecePreference>,
         peer_rate_bytes_per_sec: u32,
         completed_elsewhere: &CancellationToken,
-    ) -> Result<Option<Ed2kDownloadBlockLease>> {
+    ) -> Result<DownloadBlockSelection> {
         let _guard = self.lock_manifest(job).await;
         if self.download_yield_requested(job) || completed_elsewhere.is_cancelled() {
-            return Ok(None);
+            return Ok(DownloadBlockSelection::Unavailable);
         }
         let manifest = self.load_manifest_unlocked(job).await?;
         let policy = endgame_policy(
@@ -295,27 +312,29 @@ impl Ed2kTransferRuntime {
                     && opportunity.observed_at.elapsed() <= ED2K_RARE_PART_EVIDENCE_MAX_AGE
                     && peer_bitmap.and_then(|bits| bits.get(index)) == Some(&true)
                     && frequencies.get(index).is_some_and(|count| *count <= 1)
-                    && let Some(lease) = self.try_lease_block_in_piece(
-                        &manifest,
-                        job,
-                        opportunity.part_index,
-                        LeaseRequest {
-                            peer_addr,
-                            peer_rate_bytes_per_sec,
-                            policy,
-                            allow_takeover: false,
-                            completed_elsewhere,
-                        },
-                    )
+                    && let Some(lease) = self
+                        .try_lease_block_in_piece(
+                            &manifest,
+                            job,
+                            opportunity.part_index,
+                            LeaseRequest {
+                                peer_addr,
+                                peer_rate_bytes_per_sec,
+                                policy,
+                                allow_takeover: false,
+                                completed_elsewhere,
+                            },
+                        )
+                        .into_lease()
                 {
-                    return Ok(Some(lease));
+                    return Ok(DownloadBlockSelection::Leased(lease));
                 }
                 None
             }
             Some(DownloadPiecePreference::Active(index)) => Some(index),
             None => None,
         };
-        let mut eligible = peer_bitmap.map_or_else(
+        let eligible = peer_bitmap.map_or_else(
             || vec![true; part_total],
             |bitmap| {
                 (0..part_total)
@@ -323,72 +342,43 @@ impl Ed2kTransferRuntime {
                     .collect()
             },
         );
-        let takeover_eligible = eligible.clone();
-
-        while let Some(piece_index) = super::download_pick::pick_next_missing_part(
-            &manifest.pieces,
-            manifest.file_size,
-            manifest.piece_size,
-            Some(&eligible),
-            &frequencies,
-            preferred_piece,
-        ) {
-            if let Some(lease) = self.try_lease_block_in_piece(
-                &manifest,
-                job,
-                piece_index,
-                LeaseRequest {
-                    peer_addr,
-                    peer_rate_bytes_per_sec,
-                    policy,
-                    allow_takeover: false,
-                    completed_elsewhere,
-                },
+        // Exhaust ordinary gaps before considering a measured takeover. Only
+        // the final pass decides whether a useful gap is still reserved.
+        let mut empty = DownloadBlockSelection::Unavailable;
+        for (allow_takeover, mut eligible) in [(false, eligible.clone()), (true, eligible)] {
+            while let Some(piece_index) = super::download_pick::pick_next_missing_part(
+                &manifest.pieces,
+                manifest.file_size,
+                manifest.piece_size,
+                Some(&eligible),
+                &frequencies,
+                preferred_piece,
             ) {
-                return Ok(Some(lease));
-            }
-            if let Some(slot) = eligible.get_mut(usize::try_from(piece_index).unwrap_or(usize::MAX))
-            {
+                match self.try_lease_block_in_piece(
+                    &manifest,
+                    job,
+                    piece_index,
+                    LeaseRequest {
+                        peer_addr,
+                        peer_rate_bytes_per_sec,
+                        policy,
+                        allow_takeover,
+                        completed_elsewhere,
+                    },
+                ) {
+                    selection @ DownloadBlockSelection::Leased(_) => return Ok(selection),
+                    DownloadBlockSelection::Contended if allow_takeover => {
+                        empty = DownloadBlockSelection::Contended;
+                    }
+                    DownloadBlockSelection::Contended | DownloadBlockSelection::Unavailable => {}
+                }
+                let Some(slot) = eligible.get_mut(piece_index as usize) else {
+                    break;
+                };
                 *slot = false;
-            } else {
-                break;
             }
         }
-
-        // Only duplicate an already-leased range after every ordinary gap the
-        // peer can serve has been considered. This keeps endgame recovery from
-        // wasting bandwidth while any unreserved work remains elsewhere.
-        let mut eligible = takeover_eligible;
-        while let Some(piece_index) = super::download_pick::pick_next_missing_part(
-            &manifest.pieces,
-            manifest.file_size,
-            manifest.piece_size,
-            Some(&eligible),
-            &frequencies,
-            preferred_piece,
-        ) {
-            if let Some(lease) = self.try_lease_block_in_piece(
-                &manifest,
-                job,
-                piece_index,
-                LeaseRequest {
-                    peer_addr,
-                    peer_rate_bytes_per_sec,
-                    policy,
-                    allow_takeover: true,
-                    completed_elsewhere,
-                },
-            ) {
-                return Ok(Some(lease));
-            }
-            if let Some(slot) = eligible.get_mut(usize::try_from(piece_index).unwrap_or(usize::MAX))
-            {
-                *slot = false;
-            } else {
-                return Ok(None);
-            }
-        }
-        Ok(None)
+        Ok(empty)
     }
 
     fn try_lease_block_in_piece(
@@ -397,13 +387,16 @@ impl Ed2kTransferRuntime {
         job: JobToken,
         piece_index: u32,
         request: LeaseRequest<'_>,
-    ) -> Option<Ed2kDownloadBlockLease> {
-        let piece = manifest
+    ) -> DownloadBlockSelection {
+        let Some(piece) = manifest
             .pieces
             .iter()
-            .find(|piece| piece.piece_index == piece_index)?;
+            .find(|piece| piece.piece_index == piece_index)
+        else {
+            return DownloadBlockSelection::Unavailable;
+        };
         if piece.state == Ed2kTransferState::Verified {
-            return None;
+            return DownloadBlockSelection::Unavailable;
         }
         let piece_start = u64::from(piece_index) * manifest.piece_size;
         let piece_end = (piece_start + manifest.piece_size).min(manifest.file_size);
@@ -417,6 +410,7 @@ impl Ed2kTransferRuntime {
         let token = job;
         let last_steal = registry.last_steal.get(&token).copied();
         let file = registry.files.entry(token).or_default();
+        let mut empty = DownloadBlockSelection::Unavailable;
         for block_index in 0..bitmap.block_count() {
             if bitmap.is_present(block_index) {
                 continue;
@@ -434,6 +428,7 @@ impl Ed2kTransferRuntime {
             let end = piece_start + relative_end;
             let key = (piece_index, start, end);
             if file.contains_key(&key) {
+                empty = DownloadBlockSelection::Contended;
                 continue;
             }
             let lease_id = self
@@ -450,7 +445,7 @@ impl Ed2kTransferRuntime {
                     completed_elsewhere: request.completed_elsewhere.clone(),
                 }],
             );
-            return Some(Ed2kDownloadBlockLease {
+            return DownloadBlockSelection::Leased(Ed2kDownloadBlockLease {
                 token: Arc::new(BlockLeaseToken {
                     registry: self.download_block_leases.clone(),
                     job,
@@ -467,7 +462,7 @@ impl Ed2kTransferRuntime {
         // produced no payload for 15 seconds. One takeover per file per minute
         // prevents fast-peer churn; an old token cannot release the new owner.
         if !request.allow_takeover {
-            return None;
+            return empty;
         }
         let candidate = file.iter().find_map(|(&key, owners)| {
             let owner = owners.last()?;
@@ -512,7 +507,7 @@ impl Ed2kTransferRuntime {
                 new_rate = request.peer_rate_bytes_per_sec,
                 "endgame block lease taken over by faster peer"
             );
-            return Some(Ed2kDownloadBlockLease {
+            return DownloadBlockSelection::Leased(Ed2kDownloadBlockLease {
                 token: Arc::new(BlockLeaseToken {
                     registry: self.download_block_leases.clone(),
                     job: token,
@@ -523,7 +518,7 @@ impl Ed2kTransferRuntime {
                 }),
             });
         }
-        None
+        empty
     }
 
     /// Parts with at least one live block reservation, used by transfer details.
@@ -556,6 +551,82 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn final_gap_distinguishes_contention_from_a_useless_bitmap_and_allows_recovery() {
+        use super::super::{ED2K_PART_SIZE, test_support::admit_download_job};
+        use md4::{Digest, Md4};
+
+        let root = crate::paths::unique_test_dir("block-lease-final-gap");
+        let runtime = Ed2kTransferRuntime::load_or_create(&root).unwrap();
+        let prefix = 4 * ED2K_PART_SIZE;
+        let mut hashes = vec![<[u8; 16]>::from(Md4::digest(vec![0; ED2K_PART_SIZE as usize])); 4];
+        hashes.push(Md4::digest([42]).into());
+        let hash =
+            emulebb_kad_proto::Ed2kHash::from_bytes(Md4::digest(hashes.as_flattened()).into());
+        let job = admit_download_job(&runtime, hash, "final.bin".into(), prefix + 1);
+        runtime.ensure_job(&job).await.unwrap();
+        runtime.store_md4_hashset(job.token, hashes).await.unwrap();
+        runtime.seed_sparse_prefix(job.token, prefix).await;
+
+        let owner = "192.0.2.1:4662".parse().unwrap();
+        let other = "192.0.2.2:4662".parse().unwrap();
+        let final_part = [false, false, false, false, true];
+        let request = async |peer, bitmap: [bool; 5], rate| {
+            runtime
+                .lease_next_download_block(
+                    job.token,
+                    peer,
+                    Some(&bitmap),
+                    None,
+                    rate,
+                    &CancellationToken::new(),
+                )
+                .await
+                .unwrap()
+        };
+        let first = request(owner, final_part, 1).await.into_lease().unwrap();
+        assert_eq!((first.start(), first.end()), (prefix, prefix + 1));
+        assert!(matches!(
+            request(other, final_part, 5).await,
+            DownloadBlockSelection::Contended
+        ));
+        assert!(matches!(
+            request(other, [true, true, true, true, false], 5).await,
+            DownloadBlockSelection::Unavailable
+        ));
+        assert_eq!(runtime.active_download_block_lease_count(job.token), 1);
+        assert_eq!(
+            runtime
+                .manifest(job.token)
+                .await
+                .unwrap()
+                .durable_present_bytes(),
+            prefix
+        );
+
+        drop(first);
+        let next = request(other, final_part, 1).await.into_lease().unwrap();
+        assert_eq!((next.start(), next.end()), (prefix, prefix + 1));
+        // An eligible takeover must still win over the contention result.
+        {
+            let mut state = runtime.download_block_leases.0.lock().unwrap();
+            let owners = state
+                .files
+                .get_mut(&job.token)
+                .unwrap()
+                .get_mut(&(4, prefix, prefix + 1))
+                .unwrap();
+            owners[0].leased_at = Instant::now() - ENDGAME_STEAL_WAIT;
+        }
+        let takeover = request(owner, final_part, 5).await.into_lease().unwrap();
+        assert_eq!((takeover.start(), takeover.end()), (prefix, prefix + 1));
+        assert_eq!(runtime.active_download_block_lease_count(job.token), 1);
+        drop(next);
+        assert_eq!(runtime.active_download_block_lease_count(job.token), 1);
+        drop(takeover);
+        assert_eq!(runtime.active_download_block_lease_count(job.token), 0);
+    }
+
+    #[tokio::test]
     async fn verified_part_notifies_both_takeover_roles_and_exact_drops_keep_survivors() {
         for replacement_wins in [false, true] {
             let root = crate::paths::unique_test_dir("block-lease-verified-retirement");
@@ -582,6 +653,7 @@ mod tests {
                 )
                 .await
                 .unwrap()
+                .into_lease()
                 .unwrap();
             {
                 let mut state = runtime.download_block_leases.0.lock().unwrap();
@@ -609,6 +681,7 @@ mod tests {
                         completed_elsewhere: &replacement_signal,
                     },
                 )
+                .into_lease()
                 .unwrap();
             assert_eq!(runtime.active_download_block_lease_count(job.token), 1);
             let winner = if replacement_wins {
@@ -685,6 +758,7 @@ mod tests {
             )
             .await
             .unwrap()
+            .into_lease()
             .unwrap();
         assert_eq!(lease.piece_index(), 1);
     }
@@ -727,6 +801,7 @@ mod tests {
             )
             .await
             .unwrap()
+            .into_lease()
             .unwrap();
         assert_eq!(lease.piece_index(), 1);
         assert_eq!(lease.start(), super::super::ED2K_PART_SIZE);
@@ -749,6 +824,7 @@ mod tests {
             )
             .await
             .unwrap()
+            .into_lease()
             .unwrap();
         assert_eq!(lease.piece_index(), 2);
         drop(lease);
@@ -851,6 +927,7 @@ mod tests {
                 )
                 .await
                 .unwrap()
+                .into_lease()
                 .unwrap();
             assert_eq!(lease.piece_index(), expected);
         }

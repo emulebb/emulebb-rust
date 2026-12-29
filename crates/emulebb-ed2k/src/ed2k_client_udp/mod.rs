@@ -34,6 +34,7 @@ pub(crate) mod dump;
 pub(crate) mod outbound;
 pub(crate) mod reciprocity;
 pub(crate) mod registry;
+pub(crate) mod rendezvous;
 pub(crate) mod runtime;
 #[cfg(feature = "packet-diagnostics")]
 mod sched_diag;

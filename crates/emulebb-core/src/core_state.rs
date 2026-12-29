@@ -222,7 +222,7 @@ pub(crate) struct CoreState {
     pub(crate) ed2k_dead_sources: DeadSourceList,
     pub(crate) ed2k_server_source_last_queried: HashMap<String, Instant>,
     pub(crate) ed2k_server_source_last_frame_at: Option<Instant>,
-    pub(crate) ed2k_kad_source_last_queried: HashMap<String, (Instant, u8)>,
+    pub(crate) kad_source_history: crate::ed2k_source_batch::KadSourceHistory,
     /// Last settled outbound Kad callback per firewalled peer/route. One inbound
     /// callback session can negotiate all A4AF files, while direct-buddy and
     /// FINDSOURCE routes remain distinct. Enforces the oracle
@@ -233,13 +233,7 @@ pub(crate) struct CoreState {
     /// peer, keyed by (server endpoint, client id). The peer-scoped gate covers
     /// every A4AF file joined to that callback session and mirrors eMule's
     /// per-client `MIN2MS(20)` retry gate.
-    pub(crate) ed2k_server_callback_last_sent:
-        HashMap<crate::ed2k_sources::Ed2kServerCallbackKey, Instant>,
-    /// Last settled `OP_DIRECTCALLBACKREQ` dispatch per direct route/peer,
-    /// keyed by (source UDP endpoint, user hash). One connect-back session can
-    /// negotiate every A4AF file, so file identity is deliberately absent.
-    pub(crate) ed2k_direct_callback_last_sent:
-        HashMap<crate::ed2k_sources::Ed2kDirectCallbackKey, Instant>,
+    pub(crate) ed2k_server_callback_last_sent: crate::ed2k_sources::Ed2kServerCallbackCooldowns,
     pub(crate) shared_directories: Vec<emulebb_metadata::MetadataSharedDirectoryRoot>,
     pub(crate) monitor_shared_hashes: HashMap<PathBuf, MonitoredSharedFile>,
     /// Operator or startup intent, retained while the bound peer transport recovers.

@@ -725,7 +725,7 @@ async fn prepared_connection_survives_local_hydration_busy_and_delivers_without_
             .lock()
             .await
             .download_source_registry
-            .endpoint_retry_delay(Instant::now(), cooldown, &source, hash,)
+            .endpoint_retry_delay(Instant::now(), cooldown, &source, hash, id)
             .unwrap()
             > Duration::from_secs(19 * 60)
     );
@@ -777,7 +777,7 @@ async fn prepared_connection_survives_local_hydration_busy_and_delivers_without_
             .lock()
             .await
             .download_source_registry
-            .endpoint_retry_delay(Instant::now(), cooldown, &source, hash,)
+            .endpoint_retry_delay(Instant::now(), cooldown, &source, hash, id)
             .unwrap()
             > Duration::from_secs(19 * 60),
         "recovery must not erase the network cooldown"
@@ -860,7 +860,13 @@ async fn expired_prepared_sources_settle_before_and_after_begin_handoff() {
         assert!(
             state
                 .download_source_registry
-                .endpoint_retry_delay(Instant::now(), Duration::from_secs(20 * 60), &source, hash,)
+                .endpoint_retry_delay(
+                    Instant::now(),
+                    Duration::from_secs(20 * 60),
+                    &source,
+                    hash,
+                    original.job_id
+                )
                 .is_none(),
             "unused connection expiry must not penalize its peer at stage {stage}"
         );

@@ -268,6 +268,15 @@ fn automatic_search_queue_lane(
             crate::kad_public_search::kad_public_search_keyword(&request.query)?;
             Ok(SearchQueueLane::Kad)
         }
+        // The queue only sees compatible lanes, even when the server is busy
+        // or comes online after Kad. Keep the original Automatic specification.
+        Some(SearchQueueLane::Auto) if request.min_complete_sources.is_some_and(|min| min > 0) => {
+            ensure!(
+                ed2k_enabled,
+                "minCompleteSources requires eD2K search to be enabled"
+            );
+            Ok(SearchQueueLane::Server)
+        }
         Some(SearchQueueLane::Auto) => match (ed2k_enabled, kad_enabled) {
             (false, false) => bail!("search networks are disabled in settings.core"),
             (true, false) => Ok(SearchQueueLane::Server),

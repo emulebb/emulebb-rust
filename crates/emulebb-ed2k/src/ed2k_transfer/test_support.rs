@@ -38,6 +38,33 @@ pub(super) fn create_sparse_fixture(path: &Path, size: u64) -> std::fs::File {
 }
 
 impl Ed2kTransferRuntime {
+    /// Stage an already-resumed zero prefix. The test supplies its MD4
+    /// hashset, and the normal completion barrier rereads the entire file.
+    pub(crate) async fn seed_sparse_prefix(&self, token: emulebb_metadata::JobToken, prefix: u64) {
+        let guard = self.lock_manifest(token).await;
+        let mut manifest = self
+            .load_manifest_unlocked(token)
+            .await
+            .unwrap()
+            .edit()
+            .unwrap();
+        assert!(prefix < manifest.file_size);
+        let path = self.payload_path(token.job_id).unwrap();
+        create_sparse_fixture(&path, prefix).sync_all().unwrap();
+        let size = manifest.piece_size;
+        for piece in &mut manifest.pieces {
+            let start = u64::from(piece.piece_index) * size;
+            piece.bytes_written = prefix.saturating_sub(start).min(size);
+            if piece.bytes_written == size {
+                piece.state = super::Ed2kTransferState::Verified;
+            }
+        }
+        super::manifest::rebuild_verified_ranges(&mut manifest);
+        self.store_payload_verified_manifest(&manifest, guard)
+            .await
+            .unwrap();
+    }
+
     pub(crate) fn recovery_payload_reads(&self) -> usize {
         self.raw_part_read_attempts
             .load(std::sync::atomic::Ordering::Relaxed)

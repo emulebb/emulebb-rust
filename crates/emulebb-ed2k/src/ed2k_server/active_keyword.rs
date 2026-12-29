@@ -63,11 +63,6 @@ pub struct Ed2kUdpKeywordSearchOptions<'a> {
     pub cancel: &'a CancellationToken,
 }
 
-struct UdpKeywordSearchPayloads {
-    legacy: Vec<u8>,
-    large_file: Vec<u8>,
-}
-
 /// eMule advances the global UDP server walk every 750 ms
 /// (`SearchResultsWnd::TimerGlobalSearch`).
 const UDP_KEYWORD_SERVER_WALK_INTERVAL: Duration = Duration::from_millis(750);
@@ -78,16 +73,6 @@ const UDP_KEYWORD_SERVER_WALK_INTERVAL: Duration = Duration::from_millis(750);
 /// one-shot socket otherwise loses late replies or the tail of a multi-datagram
 /// response.
 const UDP_KEYWORD_RESPONSE_GRACE: Duration = Duration::from_secs(5);
-
-fn encode_udp_keyword_search_payloads(
-    query: &str,
-    criteria: &SearchCriteria,
-) -> Result<UdpKeywordSearchPayloads> {
-    Ok(UdpKeywordSearchPayloads {
-        legacy: encode_search_request_with_criteria(query, criteria, false)?,
-        large_file: encode_search_request_with_criteria(query, criteria, true)?,
-    })
-}
 
 fn eligible_udp_keyword_search_servers(
     config: &Ed2kRuntimeConfig,
@@ -111,7 +96,7 @@ fn eligible_udp_keyword_search_servers(
 /// `deadline`. Returns a fatal socket error, if any; malformed or unrelated
 /// public datagrams are discarded without ending the search.
 async fn drain_keyword_udp_responses(
-    socket: &tokio::net::UdpSocket,
+    socket: &impl super::udp_runtime::SearchDatagrams,
     queried_servers: &[ResolvedServerEntry],
     mut deadline: TokioInstant,
     response_quiet_grace: Option<Duration>,
@@ -120,11 +105,20 @@ async fn drain_keyword_udp_responses(
     cancel: &CancellationToken,
 ) -> Option<anyhow::Error> {
     if queried_servers.is_empty() {
+        // An incompatible destination still takes one walk tick. No permitted
+        // sender exists yet, so wait without reading or starting a reply grace.
+        if response_quiet_grace.is_none() {
+            tokio::select! {
+                () = cancel.cancelled() => {},
+                () = tokio::time::sleep_until(deadline) => {},
+            }
+        }
         return None;
     }
     loop {
         let remaining = deadline.checked_duration_since(TokioInstant::now())?;
         let received = tokio::select! {
+            biased;
             () = cancel.cancelled() => return None,
             received = tokio::time::timeout(
                 remaining,
@@ -157,10 +151,17 @@ async fn drain_keyword_udp_responses(
                             server_endpoint: response_server.base_endpoint(),
                             file,
                         };
-                        if let Some(result_sink) = result_sink
-                            && result_sink.send(observation.clone()).await.is_err()
-                        {
-                            return Some(anyhow::anyhow!("keyword search result consumer closed"));
+                        if let Some(result_sink) = result_sink {
+                            let sent = tokio::select! {
+                                biased;
+                                () = cancel.cancelled() => return None,
+                                sent = result_sink.send(observation.clone()) => sent,
+                            };
+                            if sent.is_err() {
+                                return Some(anyhow::anyhow!(
+                                    "keyword search result consumer closed"
+                                ));
+                            }
                         }
                         results.push(observation);
                     }
@@ -173,19 +174,63 @@ async fn drain_keyword_udp_responses(
     }
 }
 
+async fn send_keyword_search_to_server(
+    socket: &tokio::net::UdpSocket,
+    server: &ResolvedServerEntry,
+    search_payload: &[u8],
+    attempt: usize,
+    server_count: usize,
+) -> Result<()> {
+    debug!(
+        "ED2K UDP keyword search attempt={}/{} endpoint={} name={}",
+        attempt,
+        server_count,
+        server.base_endpoint(),
+        server.entry.display_name()
+    );
+    send_udp_keyword_search(socket, server, search_payload)
+        .await
+        .inspect_err(|error| {
+            warn!(
+                "failed to send ED2K UDP keyword search endpoint={}: {error}",
+                server.base_endpoint()
+            );
+        })
+}
+
+/// Local evidence about the global phase. Ineligible servers (including
+/// aliases for the TCP server) count as neither successes nor failures.
+/// A successful UDP send says nothing about delivery or the number of replies.
+#[derive(Debug, Default)]
+pub struct Ed2kUdpKeywordSearchReport {
+    pub results: Vec<Ed2kServerSearchObservation>,
+    pub sent: usize,
+    /// Destinations where resolution or dispatch failed.
+    pub failed: usize,
+    /// A response window ended on an unrecoverable local error.
+    pub receive_interrupted: bool,
+}
+
 /// Executes ED2K global UDP keyword searches across configured servers.
 ///
 /// Stock eMule sends the local keyword search through the connected server TCP
 /// session and sends `OP_GLOBSEARCHREQ*` over UDP only to other servers. This
 /// helper implements that global UDP part without opening any extra TCP server
 /// login sessions.
-#[expect(
-    clippy::cognitive_complexity,
-    reason = "linear protocol orchestration flow"
-)]
 pub async fn search_keyword_udp_servers(
     options: Ed2kUdpKeywordSearchOptions<'_>,
-) -> Result<Vec<Ed2kServerSearchObservation>> {
+) -> Result<Ed2kUdpKeywordSearchReport> {
+    search_keyword_udp_servers_with(options, resolve_server_entry).await
+}
+
+async fn search_keyword_udp_servers_with(
+    options: Ed2kUdpKeywordSearchOptions<'_>,
+    resolve: impl AsyncFn(
+        &ConfiguredServerEntry,
+        Ipv4Addr,
+        &Ed2kRuntimeConfig,
+    ) -> Result<ResolvedServerEntry>,
+) -> Result<Ed2kUdpKeywordSearchReport> {
     let Ed2kUdpKeywordSearchOptions {
         bind_ip,
         config,
@@ -202,73 +247,99 @@ pub async fn search_keyword_udp_servers(
     if let Some(progress_sink) = progress_sink {
         progress_sink(0, configured_servers.len());
     }
-    if configured_servers.is_empty() {
-        return Ok(Vec::new());
+    if configured_servers.is_empty() || cancel.is_cancelled() {
+        return Ok(Ed2kUdpKeywordSearchReport::default());
     }
 
-    // The configured server list can mix legacy and LARGEFILES-capable nodes.
-    // Build both stock wire variants once, then select per destination instead
-    // of either dropping criteria or sending an unsupported uint64 leaf.
-    let search_payloads = encode_udp_keyword_search_payloads(query, criteria)?;
-    if search_payloads.legacy.is_empty() {
-        return Ok(Vec::new());
+    // WHY: clipping a minimum admits smaller files, while skipping a wide
+    // maximum loses valid matches. Follow aMule #3130 per UDP destination,
+    // independently of the connected TCP server's flags.
+    let search_payload = encode_search_request_with_criteria(query, criteria, true)?;
+    if search_payload.is_empty() {
+        return Ok(Ed2kUdpKeywordSearchReport::default());
     }
+    let large_files =
+        |server: &ConfiguredServerEntry| server.udp_flags & SERVER_UDP_FLAG_LARGEFILES != 0;
+    let legacy_ceiling = u64::from(u32::MAX);
+    let include_legacy = criteria.min_size.is_none_or(|min| min <= legacy_ceiling);
+    let server_count = configured_servers.len();
+    if !include_legacy && !configured_servers.iter().any(large_files) {
+        if let Some(progress_sink) = progress_sink {
+            progress_sink(server_count, server_count);
+        }
+        return Ok(Ed2kUdpKeywordSearchReport::default());
+    }
+    // Ordinary searches share one encoding even on a mixed server list.
+    let capped_payload = if include_legacy
+        && criteria.max_size.is_some_and(|max| max > legacy_ceiling)
+        && configured_servers.iter().any(|server| !large_files(server))
+    {
+        Some(encode_search_request_with_criteria(query, criteria, false)?)
+    } else {
+        None
+    };
 
     let socket = bind_server_udp_socket(crate::networking::EgressBinding::new(
         bind_ip,
         config.egress_route.clone(),
     ))
     .await?;
-    let mut results = Vec::new();
-    let mut last_error = None;
+    let mut report = Ed2kUdpKeywordSearchReport::default();
     let mut queried_servers = Vec::new();
-    let server_count = configured_servers.len();
 
     for (attempt_index, configured_server) in configured_servers.into_iter().enumerate() {
         if let Some(progress_sink) = progress_sink {
             progress_sink(attempt_index, server_count);
         }
         if cancel.is_cancelled() {
-            return Ok(Vec::new());
+            return Ok(Ed2kUdpKeywordSearchReport::default());
         }
-        let resolved_server = match resolve_server_entry(&configured_server, bind_ip, config).await
-        {
-            Ok(server) => server,
-            Err(error) => {
-                warn!(
-                    "failed to resolve ED2K UDP keyword-search server {} name={}: {error}",
-                    configured_server.base_endpoint_text(),
-                    configured_server.display_name()
-                );
-                last_error = Some(error);
+        // Stock advances progress on skips but accepts replies only after a send.
+        let supports_large_files = large_files(&configured_server);
+        if supports_large_files || include_legacy {
+            // WHY: the search lane belongs to this token, not to a possibly
+            // stalled resolver. Retire the lookup on stop, remove or clear.
+            let resolved = tokio::select! {
+                biased;
+                () = cancel.cancelled() => return Ok(Ed2kUdpKeywordSearchReport::default()),
+                resolved = resolve(&configured_server, bind_ip, config) => resolved,
+            };
+            let resolved_server = match resolved {
+                Ok(server) => server,
+                Err(error) => {
+                    warn!(
+                        "failed to resolve ED2K UDP keyword-search server {} name={}: {error}",
+                        configured_server.base_endpoint_text(),
+                        configured_server.display_name()
+                    );
+                    report.failed += 1;
+                    continue;
+                }
+            };
+            if excluded_endpoint == Some(resolved_server.base_endpoint()) {
                 continue;
             }
-        };
-        if excluded_endpoint == Some(resolved_server.base_endpoint()) {
-            continue;
+            let payload = match &capped_payload {
+                Some(capped) if !supports_large_files => capped,
+                _ => &search_payload,
+            };
+            let sent = tokio::select! {
+                biased;
+                () = cancel.cancelled() => return Ok(Ed2kUdpKeywordSearchReport::default()),
+                sent = send_keyword_search_to_server(
+                    &socket,
+                    &resolved_server,
+                    payload,
+                    attempt_index + 1,
+                    server_count,
+                ) => sent,
+            };
+            if sent.is_err() {
+                report.failed += 1;
+                continue;
+            }
+            queried_servers.push(resolved_server);
         }
-        debug!(
-            "ED2K UDP keyword search attempt={}/{} endpoint={} name={}",
-            attempt_index + 1,
-            server_count,
-            resolved_server.base_endpoint(),
-            resolved_server.entry.display_name()
-        );
-        let search_payload = if resolved_server.entry.udp_flags & SERVER_UDP_FLAG_LARGEFILES != 0 {
-            &search_payloads.large_file
-        } else {
-            &search_payloads.legacy
-        };
-        if let Err(error) = send_udp_keyword_search(&socket, &resolved_server, search_payload).await
-        {
-            warn!(
-                "failed to send ED2K UDP keyword search endpoint={}: {error}",
-                resolved_server.base_endpoint()
-            );
-            last_error = Some(error);
-            continue;
-        }
-        queried_servers.push(resolved_server.clone());
 
         let pacing_deadline = TokioInstant::now() + UDP_KEYWORD_SERVER_WALK_INTERVAL;
         if let Some(error) = drain_keyword_udp_responses(
@@ -277,12 +348,19 @@ pub async fn search_keyword_udp_servers(
             pacing_deadline,
             None,
             result_sink.as_ref(),
-            &mut results,
+            &mut report.results,
             cancel,
         )
         .await
         {
-            last_error = Some(error);
+            report.receive_interrupted = true;
+            warn!("interrupted ED2K global UDP search response window: {error}");
+            // An exhausted or fatal receive error does not refund the send tick.
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => return Ok(Ed2kUdpKeywordSearchReport::default()),
+                () = tokio::time::sleep_until(pacing_deadline) => {}
+            }
         }
     }
 
@@ -301,23 +379,20 @@ pub async fn search_keyword_udp_servers(
         response_deadline,
         Some(UDP_KEYWORD_RESPONSE_GRACE),
         result_sink.as_ref(),
-        &mut results,
+        &mut report.results,
         cancel,
     )
     .await
     {
-        last_error = Some(error);
+        report.receive_interrupted = true;
+        warn!("interrupted ED2K global UDP search response window: {error}");
     }
     if cancel.is_cancelled() {
-        return Ok(Vec::new());
+        return Ok(Ed2kUdpKeywordSearchReport::default());
     }
 
-    if results.is_empty()
-        && let Some(error) = last_error
-    {
-        return Err(error);
-    }
-    Ok(results)
+    report.sent = queried_servers.len();
+    Ok(report)
 }
 
 /// Executes a one-shot ED2K keyword search against the configured servers.
@@ -568,6 +643,9 @@ async fn search_keyword_on_server(
 }
 
 #[cfg(test)]
+mod udp_tests;
+
+#[cfg(test)]
 mod tests {
     use std::{
         net::{Ipv4Addr, SocketAddr},
@@ -585,7 +663,7 @@ mod tests {
     use super::{
         Ed2kUdpKeywordSearchOptions, SearchCriteria, drain_keyword_udp_responses,
         eligible_udp_keyword_search_servers, encode_search_request_with_criteria,
-        encode_udp_keyword_search_payloads, search_keyword_on_server, search_keyword_udp_servers,
+        search_keyword_on_server, search_keyword_udp_servers,
     };
 
     async fn read_active_keyword_frame(stream: &mut TcpStream) -> (u8, Vec<u8>) {
@@ -779,28 +857,6 @@ mod tests {
     }
 
     #[test]
-    fn udp_keyword_search_builds_capability_specific_criteria_payloads() {
-        let criteria = SearchCriteria {
-            file_type: Some("Video".to_string()),
-            min_size: Some(u64::from(u32::MAX) + 1),
-            min_complete_sources: Some(3),
-            ..SearchCriteria::default()
-        };
-
-        let payloads = encode_udp_keyword_search_payloads("sample", &criteria).unwrap();
-
-        assert_eq!(
-            payloads.legacy,
-            encode_search_request_with_criteria("sample", &criteria, false).unwrap()
-        );
-        assert_eq!(
-            payloads.large_file,
-            encode_search_request_with_criteria("sample", &criteria, true).unwrap()
-        );
-        assert_ne!(payloads.legacy, payloads.large_file);
-    }
-
-    #[test]
     fn udp_keyword_search_walk_keeps_every_eligible_server() {
         let config = Ed2kRuntimeConfig {
             server_endpoints: (1_u8..=100)
@@ -876,7 +932,7 @@ mod tests {
                 );
             },
         );
-        assert!(results.unwrap().is_empty());
+        assert!(results.unwrap().results.is_empty());
         let mut data = [0; 64];
         assert_eq!(
             connected.try_recv(&mut data).unwrap_err().kind(),

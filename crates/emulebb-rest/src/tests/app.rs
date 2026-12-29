@@ -238,6 +238,14 @@ async fn settings_surface_describes_settings_fields_and_section_resources() {
                 && field["application"] == "restart"
                 && field["defaultValue"] == "emulebbRust")
     );
+    assert!(
+        fields
+            .iter()
+            .any(|field| field["key"] == "network.p2p.forwardedPortSource"
+                && field["rule"]["kind"] == "forwardedPortSource"
+                && field["application"] == "restart"
+                && field["defaultValue"] == "configured")
+    );
     assert!(fields.iter().any(
         |field| field["key"] == "transfers.uploadLimitBytesPerSecond"
             && field["application"] == "live"
@@ -878,6 +886,53 @@ async fn network_returns_runtime_binding_status_directly() {
     assert!(value["data"]["ports"]["serverUdp"].is_null());
     assert_eq!(value["data"]["binding"]["resolveResult"], "default");
     assert_eq!(value["data"]["vpnGuard"]["enabled"], false);
+    assert_eq!(
+        value["data"]["diagnostics"]["ed2kCallbackRefreshPending"],
+        false
+    );
+    assert_eq!(value["data"]["diagnostics"]["kadTcpVerdict"], "unknown");
+    assert_eq!(value["data"]["diagnostics"]["kadUdpVerdict"], "unknown");
+    let assignment = &value["data"]["diagnostics"]["forwardedPort"];
+    assert_eq!(assignment["source"], "configured");
+    assert_eq!(assignment["status"], "configured");
+    assert_eq!(assignment["bindConflict"], false);
+    assert!(assignment["port"].is_null());
+    let serving = &value["data"]["diagnostics"]["buddyServing"];
+    assert_eq!(serving["eligible"], false);
+    for field in [
+        "capacity",
+        "active",
+        "pending",
+        "available",
+        "oldestSecs",
+        "admitted",
+        "refused",
+        "expired",
+        "callbacks",
+        "reasks",
+        "written",
+        "forwardedBytes",
+        "dropped",
+        "limited",
+    ] {
+        assert_eq!(serving[field], 0, "{field}");
+    }
+    for field in [
+        "received",
+        "queued",
+        "written",
+        "hints",
+        "punches",
+        "failures",
+        "incompatible",
+        "refused",
+        "unknown",
+        "limited",
+        "malformed",
+        "expired",
+    ] {
+        assert_eq!(serving["rendezvous"][field], 0, "rendezvous.{field}");
+    }
 }
 
 #[tokio::test]

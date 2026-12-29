@@ -2,8 +2,10 @@
 import json
 import hashlib
 import io
+import ntpath
 import os
 from pathlib import Path
+import posixpath
 import sys
 import subprocess
 import tempfile
@@ -19,6 +21,68 @@ import yaml
 
 
 class CiEnvironmentTests(unittest.TestCase):
+    def test_macos_binds_every_kad_peer_before_compiling(self):
+        workflow = yaml.safe_load((ROOT / ".github/workflows/optional-platforms.yml").read_bytes())
+        steps = workflow["jobs"]["build-macos"]["steps"]
+        setup = next(i for i, step in enumerate(steps) if "--check-kad-peers" in step.get("run", ""))
+        build = next(i for i, step in enumerate(steps) if "rust_quality_gate.py clippy" in step.get("run", ""))
+        self.assertLess(setup, build)
+        commands = steps[setup]["run"].strip().splitlines()
+        self.assertEqual(commands[-1], "python -B tools/ci_environment.py --check-kad-peers")
+        for peer in ("127.0.0.2", "127.0.0.3"):
+            self.assertIn(f"sudo /sbin/ifconfig lo0 inet {peer} netmask 255.255.255.255 alias", commands[:-1])
+
+    def test_kad_peer_check_cannot_replace_preflight(self):
+        command = [sys.executable, "-B", str(ROOT / "tools/ci_environment.py"),
+                   "--require-native-inputs", "--check-kad-peers"]
+        result = subprocess.run(command, capture_output=True, text=True, timeout=10)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("--check-kad-peers", result.stderr)
+        self.assertIn("--require-native-inputs", result.stderr)
+
+    def test_incomplete_kad_peer_setup_names_the_missing_address(self):
+        with patch.object(ENV.socket, "socket") as socket:
+            bind = socket.return_value.__enter__.return_value.bind
+            bind.side_effect = [None, None, OSError("address unavailable")]
+            with self.assertRaisesRegex(RuntimeError, r"UDP on 127\.0\.0\.3"):
+                ENV.check_kad_peers()
+            self.assertEqual(bind.call_args_list, [call((f"127.0.0.{n}", 0)) for n in (1, 2, 3)])
+            self.assertEqual(socket.return_value.__exit__.call_count, 3)
+
+    def test_rust_cache_resolves_to_the_external_cargo_target(self):
+        for paths, workspace, target in (
+            (ntpath, r"D:\a\emulebb-rust\emulebb-rust", r"d:\a\_temp\out with spaces\target"),
+            (posixpath, "/runner/linux/work/repo/repo", "/runner/linux/work/_temp/out/target"),
+            (posixpath, "/runner/macos/work/repo/repo", "/runner/macos/work/_temp/out/target"),
+        ):
+            with self.subTest(workspace=workspace):
+                root, directory = ENV.rust_cache_workspaces(workspace, target, paths=paths).split(" -> ")
+                self.assertEqual(root, ".")
+                self.assertFalse(paths.isabs(directory))
+                resolved = paths.normcase(paths.normpath(paths.join(workspace, directory)))
+                self.assertEqual(resolved, paths.normcase(paths.normpath(target)))
+
+    def test_rust_cache_cross_volume_disables_only_the_optimization(self):
+        self.assertEqual(ENV.rust_cache_workspaces(r"D:\a\repo\repo", r"C:\temp\target", paths=ntpath), "")
+
+    def test_rust_cache_rejects_ambiguous_mapping(self):
+        for target in ("relative/target", "/runner/out/target\nnew=output", "/runner/out/target->cache"):
+            with self.subTest(target=target), self.assertRaises(ValueError):
+                ENV.rust_cache_workspaces("/runner/work/repo", target, paths=posixpath)
+
+    def test_rust_cache_checks_cargo_before_restore(self):
+        workspace = Path.cwd()
+        target = workspace.parent / "_temp/out/builds/rust/target"
+        env = {"GITHUB_WORKSPACE": str(workspace), "CARGO_TARGET_DIR": str(target)}
+        metadata = {"workspace_root": str(workspace), "target_directory": str(target)}
+        with patch.object(ENV.subprocess, "check_output", return_value=json.dumps(metadata)):
+            self.assertEqual(ENV.checked_cache_mapping(env), ENV.rust_cache_workspaces(str(workspace), str(target)))
+        for key in metadata:
+            wrong = dict(metadata, **{key: str(workspace / "target")})
+            with self.subTest(key=key), patch.object(ENV.subprocess, "check_output", return_value=json.dumps(wrong)), \
+                    self.assertRaises(ValueError):
+                ENV.checked_cache_mapping(env)
+
     def test_branch_rust_setup_installs_every_repository_declared_component(self):
         declared = ENV.tomllib.loads((ROOT / "rust-toolchain.toml").read_text())["toolchain"]["components"]
         workflow = yaml.safe_load((ROOT / ".github/workflows/branch-check.yml").read_text())
@@ -27,6 +91,25 @@ class CiEnvironmentTests(unittest.TestCase):
         self.assertEqual(len(setup), 1)
         installed = {name.strip() for name in setup[0]["with"]["components"].split(",")}
         self.assertEqual(installed, set(declared))
+
+    def test_cargo_commands_reject_mixed_toolchains(self):
+        version = ENV.tomllib.loads((ROOT / "rust-toolchain.toml").read_text())["toolchain"]["channel"]
+        for command in (["cargo", "check"], ["cargo", "deny", "check"]):
+            with self.subTest(command=command), \
+                    patch.object(ENV, "command_version", side_effect=[version, "0.1.0"]), \
+                    self.assertRaisesRegex(RuntimeError, "Cargo version mismatch"):
+                ENV.prepare_command(command, {})
+
+    def test_release_target_and_overrides_use_the_workspace_toolchain(self):
+        channel = ENV.tomllib.loads((ROOT / "rust-toolchain.toml").read_text())["toolchain"]["channel"]
+        workflow = yaml.safe_load((ROOT / ".github/workflows/release.yml").read_text())
+        steps = [step for job in workflow["jobs"].values() for step in job.get("steps", ())]
+        overrides = {step["env"]["RUSTUP_TOOLCHAIN"] for step in steps if "RUSTUP_TOOLCHAIN" in step.get("env", {})}
+        self.assertEqual(overrides, {channel})
+        installs = [line.split() for step in steps for line in step.get("run", "").splitlines()
+                    if "rustup target add --toolchain" in line]
+        self.assertIn(["rustup", "target", "add", "--toolchain", channel, "i686-pc-windows-msvc"], installs)
+
 
     def test_failed_version_child_preserves_exit_code_and_both_output_streams(self):
         command = [sys.executable, "-c",
@@ -169,17 +252,23 @@ class CiEnvironmentTests(unittest.TestCase):
                          "${{ runner.temp }}/emulebb-rust-out")
         self.assertIn("build-android", workflow["jobs"]["optional-platform-ci"]["needs"])
 
-    def test_release_source_gate_installs_policy_dependencies_before_policy_check(self):
-        workflow = yaml.safe_load((ROOT / ".github/workflows/release.yml").read_text())
-        steps = workflow["jobs"]["verify-source"]["steps"]
-        checks = [index for index, step in enumerate(steps)
-                  if "tools/check_rust_client_policy.py" in step.get("run", "")]
-        self.assertEqual(len(checks), 1, "Release preflight must check production feature policy once")
-        for index in checks:
-            self.assertTrue(any("pip install" in step.get("run", "")
-                                and "-r tools/requirements-ci.txt" in step["run"]
-                                for step in steps[:index]),
-                            "Fresh release runners must install the canonical policy dependencies first")
+    def test_source_contracts_and_release_use_the_same_pinned_preflight_environment(self):
+        requirements = "tools/requirements-release-preflight.txt"
+        lines = (ROOT / requirements).read_text(encoding="utf-8").splitlines()
+        self.assertIn("-r requirements-ci.txt", lines)
+        for dependency in ("pydantic", "click", "pytest"):
+            self.assertEqual(sum(line.startswith(dependency + "==") for line in lines), 1)
+        for filename, job in (("release.yml", "verify-source"), ("ci-contracts.yml", "contracts")):
+            with self.subTest(filename=filename):
+                workflow = yaml.safe_load((ROOT / ".github/workflows" / filename).read_bytes())
+                steps = workflow["jobs"][job]["steps"]
+                checks = [index for index, step in enumerate(steps)
+                          if "tools/check_rust_client_policy.py" in step.get("run", "")]
+                self.assertEqual(len(checks), 1, "Preflight must check production feature policy once")
+                self.assertTrue(any(step.get("run") == f"python -m pip install -r {requirements}"
+                                    and "if" not in step and not step.get("continue-on-error")
+                                    for step in steps[:checks[0]]),
+                                "Fresh runners must install the canonical policy and validator dependencies first")
 
     def test_release_packaging_declares_workspace_root_for_webui_builds(self):
         workflow = yaml.safe_load((ROOT / ".github/workflows/release.yml").read_text())
@@ -198,7 +287,9 @@ class CiEnvironmentTests(unittest.TestCase):
         commands = []
         def version(command, pattern):
             commands.append(command)
-            return {"rustc": rust, "go": ENV.TOOLCHAIN["go"], "cargo": ENV.TOOLCHAIN["cargo_deny"]}[command[0]]
+            if command == ["cargo", "deny", "--version"]:
+                return ENV.TOOLCHAIN["cargo_deny"]
+            return {"rustc": rust, "go": ENV.TOOLCHAIN["go"], "cargo": rust}[command[0]]
         with tempfile.TemporaryDirectory() as directory:
             with patch.object(ENV, "command_version", side_effect=version), patch.object(ENV, "ensure_shellcheck", return_value=Path("fixture-shellcheck")) as shellcheck, patch.object(ENV, "node_versions", return_value={"node": ENV.TOOLCHAIN["node"], "npm": ENV.TOOLCHAIN["npm"]}), patch.object(ENV, "report_inputs", return_value={"fixture": {"status": "matching"}}), patch.object(ENV.platform, "python_version", return_value=ENV.TOOLCHAIN["python"]), patch.object(ENV.importlib.metadata, "version", side_effect=packages.__getitem__):
                 report = ENV.environment_report({"EMULEBB_WORKSPACE_OUTPUT_ROOT": directory}, scope=scope)
@@ -208,9 +299,10 @@ class CiEnvironmentTests(unittest.TestCase):
 
     def test_quality_environment_never_downloads_or_executes_unrelated_tools(self):
         report, commands, downloads = self._report_for_scope("quality")
-        self.assertEqual(commands, [["rustc", "--version"]])
+        self.assertEqual(commands, [["rustc", "--version"], ["cargo", "--version"]])
         self.assertEqual(downloads, 0)
-        self.assertEqual(set(report["tools"]), {"python", "rust", "node", "npm", "python_packages"})
+        self.assertEqual(set(report["tools"]), {"python", "rust", "cargo", "node", "npm", "python_packages"})
+        self.assertEqual(report["tools"]["cargo"], report["tools"]["rust"])
         self.assertEqual(report["scope"], "quality")
         self.assertIsNone(report["shellcheck"])
         self.assertEqual(report["inputs"]["fixture"]["status"], "matching")
@@ -261,7 +353,9 @@ class CiEnvironmentTests(unittest.TestCase):
 
     def test_full_local_environment_keeps_all_tool_version_checks(self):
         report, commands, downloads = self._report_for_scope("full")
-        self.assertEqual(commands, [["go", "version"], ["cargo", "deny", "--version"], ["rustc", "--version"]])
+        self.assertEqual(commands, [["go", "version"], ["cargo", "deny", "--version"],
+                                    ["rustc", "--version"], ["cargo", "--version"]])
+        self.assertEqual(report["tools"]["cargo"], report["tools"]["rust"])
         self.assertEqual(downloads, 1)
         self.assertEqual(report["tools"]["go"], ENV.TOOLCHAIN["go"])
         self.assertEqual(report["tools"]["cargo_deny"], ENV.TOOLCHAIN["cargo_deny"])

@@ -203,6 +203,7 @@ pub(in crate::ed2k_tcp) async fn handle_established_kad_callback(
         &context.callback_sessions,
         &callback,
         source,
+        None,
     )
     .await;
     Ok(Some(callback))
@@ -217,12 +218,15 @@ pub(in crate::ed2k_tcp) async fn record_established_kad_firewall_ack(
 ) -> bool {
     // Only the empty stock acknowledgement on an accepted inbound socket
     // can settle a pending Kad round.
-    if !payload.is_empty() || origin != Ed2kPeerConnectionOrigin::InboundAccepted {
+    let Ed2kPeerConnectionOrigin::InboundAccepted(accepted_at) = origin else {
+        return false;
+    };
+    if !payload.is_empty() {
         return false;
     }
     let mut firewall = context.kad_firewall.lock().await;
     context.dht.is_running()
-        && firewall.record_tcp_open_ack(peer_ip, time::OffsetDateTime::now_utc())
+        && firewall.record_tcp_open_ack(peer_ip, accepted_at, time::OffsetDateTime::now_utc())
 }
 
 /// Stock ignores unknown opcodes inside either recognized peer protocol after

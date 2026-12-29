@@ -32,6 +32,21 @@ pub(super) async fn read_until_opcode(stream: &mut TcpStream, protocol: u8, opco
     }
 }
 
+pub(super) fn compression_info_answer(version: u8) -> Vec<u8> {
+    let mut info = vec![0x30, EMULE_PROTOCOL_VERSION, 1, 0, 0, 0];
+    info.extend_from_slice(&[
+        TAGTYPE_UINT32,
+        1,
+        0,
+        crate::ed2k_tcp::ET_COMPRESSION,
+        version,
+        0,
+        0,
+        0,
+    ]);
+    encode_packet(OP_EMULEPROT, OP_EMULEINFOANSWER, &info)
+}
+
 pub(super) fn advertise_secure_ident_v2_only(hello: &mut [u8]) {
     let tag = [TAGTYPE_UINT32, 1, 0, CT_EMULE_MISCOPTIONS1];
     let start = hello

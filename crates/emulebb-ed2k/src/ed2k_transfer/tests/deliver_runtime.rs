@@ -553,6 +553,84 @@ async fn direct_recovery_rejects_replaced_parent_then_resumes_on_restore() {
 }
 
 #[tokio::test]
+async fn delivery_space_wait_retains_verified_stage_and_retries_only_the_extra_copy() {
+    use super::super::{DeliverySpace, DeliverySpacePending};
+    use std::sync::Mutex;
+    struct Space(Mutex<Vec<bool>>);
+    impl DeliverySpace for Space {
+        type Lease = ();
+        async fn reserve_copy(
+            &self,
+            _: emulebb_metadata::JobToken,
+            directory: &Path,
+            bytes: u64,
+        ) -> anyhow::Result<Option<()>> {
+            assert!(directory.ends_with("incoming"));
+            assert!(bytes > 0);
+            Ok(self.0.lock().unwrap().pop().unwrap().then_some(()))
+        }
+    }
+    let root = unique_test_dir("ed2k-delivery-space");
+    let runtime = Ed2kTransferRuntime::load_or_create(&root).unwrap();
+    let job = ingest_completed(&runtime, &root, "Sample.bin").await;
+    let source = runtime.payload_path(job.token.job_id).unwrap();
+    let payload = fs::read(&source).unwrap();
+    let incoming = root.join("incoming");
+    let target = incoming.join("Sample.bin");
+    let space = Space(Mutex::new(vec![true, true, false, false, true]));
+    force_unsupported_move(&target);
+    let error = runtime
+        .materialize_with_space(job.token, &incoming, &space)
+        .await
+        .unwrap_err();
+    assert!(error.is::<DeliverySpacePending>());
+    let journal = runtime
+        .metadata
+        .download_job_delivery_attempt(job.token.job_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(fs::read(&journal.staging_path).unwrap(), payload);
+    assert_eq!(fs::read(&source).unwrap(), payload);
+    assert!(!target.exists());
+    assert!(
+        !runtime
+            .metadata
+            .has_delivery_reservation(job.token.job_id, journal.attempt_id)
+            .unwrap()
+    );
+
+    // The original fallback still lacks space. Do not attempt another rename
+    // or verify and copy the full payload in this maintenance pass.
+    let error = runtime
+        .materialize_with_space(job.token, &incoming, &space)
+        .await
+        .unwrap_err();
+    assert!(error.is::<DeliverySpacePending>());
+    assert!(!target.exists());
+    assert!(journal.staging_path.exists());
+    force_unsupported_move(&target);
+    assert_eq!(
+        runtime
+            .materialize_with_space(job.token, &incoming, &space)
+            .await
+            .unwrap(),
+        Ed2kDeliveryOutcome::AlreadyDelivered(target.clone())
+    );
+    assert!(space.0.lock().unwrap().is_empty());
+    assert!(!journal.staging_path.exists());
+    assert_eq!(fs::read(&target).unwrap(), payload);
+    assert_eq!(fs::read_dir(&incoming).unwrap().count(), 1);
+    // Replaying a committed receipt cannot ask for another allocation.
+    assert_eq!(
+        runtime
+            .materialize_with_space(job.token, &incoming, &space)
+            .await
+            .unwrap(),
+        Ed2kDeliveryOutcome::AlreadyDelivered(target)
+    );
+}
+
+#[tokio::test]
 async fn direct_delivery_retries_after_reclaiming_its_disk_full_partial() {
     let root = unique_test_dir("ed2k-direct-storage-full");
     let runtime = Ed2kTransferRuntime::load_or_create(&root).unwrap();
@@ -707,6 +785,112 @@ async fn interrupted_direct_copy_preserves_and_excludes_partial() {
         !runtime
             .metadata
             .has_delivery_reservation(hash.token.job_id, attempt)
+            .unwrap()
+    );
+}
+
+#[tokio::test]
+async fn cancelled_alias_withdrawal_still_retires_the_old_offer_before_recovery() {
+    let root = unique_test_dir("ed2k-alias-withdrawal-cancel");
+    let runtime = Arc::new(Ed2kTransferRuntime::load_or_create(&root).unwrap());
+    let job = ingest_completed(&runtime, &root, "Sample.bin").await;
+    let token = job.token;
+    let incoming = root.join("incoming");
+    fs::create_dir_all(&incoming).unwrap();
+    let target = incoming.join("Sample.bin");
+    fs::write(&target, b"earlier published content").unwrap();
+    let old = runtime
+        .ingest_local_file(&target, "Sample.bin")
+        .await
+        .unwrap();
+    super::super::test_support::admit_local_share(&runtime, &incoming, &target).await;
+    let old_hash: Ed2kHash = old.file_hash.parse().unwrap();
+    let catalog = runtime.shared_catalog();
+    assert!(catalog.read().await.entry_by_hash(&old_hash).is_some());
+    fs::rename(&target, root.join("prior.bin")).unwrap();
+
+    if !cfg!(target_os = "freebsd") {
+        force_unsupported_move(&target);
+    }
+    // Hold only the old content lock. Earlier preparation belongs to the
+    // incoming hash and must be free to complete before this cancellation.
+    let held = runtime.lock_content(&old.file_hash).await;
+    let caller = {
+        let runtime = Arc::clone(&runtime);
+        let incoming = incoming.clone();
+        tokio::spawn(async move {
+            runtime
+                .materialize_completed_payload(token, &incoming)
+                .await
+        })
+    };
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while runtime
+            .share_eligibility
+            .stripe_snapshot(&[old_hash.0])
+            .is_some()
+        {
+            assert!(
+                !caller.is_finished(),
+                "delivery ended before withdrawing the old offer"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("alias withdrawal did not reach publication");
+    // Acquiring the metadata connection here proves the withdrawal transaction finished.
+    assert!(
+        runtime
+            .metadata
+            .delivery_output_is_excluded(&target)
+            .unwrap()
+    );
+    caller.abort();
+    assert!(caller.await.unwrap_err().is_cancelled());
+    assert!(!target.exists());
+    assert!(
+        runtime
+            .metadata
+            .delivery_output_is_excluded(&target)
+            .unwrap()
+    );
+    assert!(
+        runtime
+            .share_eligibility
+            .stripe_snapshot(&[old_hash.0])
+            .is_none()
+    );
+    let mut owner = std::pin::pin!(runtime.lock_lifecycle(token.job_id));
+    std::future::poll_fn(|cx| {
+        assert!(std::future::Future::poll(owner.as_mut(), cx).is_pending());
+        std::task::Poll::Ready(())
+    })
+    .await;
+
+    drop(held);
+    drop(owner.await);
+    assert!(catalog.read().await.entry_by_hash(&old_hash).is_none());
+    assert!(!runtime.share_eligibility.publication_is_faulted());
+    if !cfg!(target_os = "freebsd") {
+        force_unsupported_move(&target);
+    }
+    runtime
+        .materialize_completed_payload(token, &incoming)
+        .await
+        .unwrap();
+    assert_eq!(
+        fs::read(&target).unwrap(),
+        fs::read(runtime.payload_path(token.job_id).unwrap()).unwrap()
+    );
+    assert_eq!(
+        fs::read(root.join("prior.bin")).unwrap(),
+        b"earlier published content"
+    );
+    assert!(
+        !runtime
+            .metadata
+            .delivery_output_is_excluded(&target)
             .unwrap()
     );
 }

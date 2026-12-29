@@ -1,7 +1,7 @@
 use crate::node::concurrency::SearchPermit;
 use crate::traversal::{
-    KadIpFilter, KadResContactSink, MoreResultsMode, SearchResultObservation, TraversalConfig,
-    TraversalContact, TraversalKind, run_traversal,
+    KadIpFilter, KadResContactSink, MoreResultsMode, Phase2DispatchStats, SearchResultObservation,
+    TraversalConfig, TraversalContact, TraversalKind, run_traversal, run_traversal_with_dispatch,
 };
 use crate::types::{KadSearchTerminalReason, NoteResult, SearchResult, SourceResult};
 use emulebb_kad_net::{RpcManager, RpcWorkClass};
@@ -54,6 +54,7 @@ impl KadSearchCompletion {
 pub struct KadSearchStream<T> {
     results: ReceiverStream<T>,
     completion: oneshot::Receiver<KadSearchCompletion>,
+    source_dispatch: Option<oneshot::Receiver<Phase2DispatchStats>>,
 }
 
 impl<T> KadSearchStream<T> {
@@ -61,11 +62,21 @@ impl<T> KadSearchStream<T> {
         Self {
             results: ReceiverStream::new(results),
             completion,
+            source_dispatch: None,
         }
     }
 
     pub async fn completion(self) -> Option<KadSearchCompletion> {
         self.completion.await.ok()
+    }
+}
+
+impl KadSearchStream<SourceResult> {
+    /// One-shot proof that no more source requests can be sent by this walk.
+    /// A cancelled walk or early terminal path may close the channel without
+    /// a value. In that case use the completion receipt for send accounting.
+    pub fn take_source_dispatch(&mut self) -> Option<oneshot::Receiver<Phase2DispatchStats>> {
+        self.source_dispatch.take()
     }
 }
 
@@ -264,6 +275,7 @@ pub(crate) fn search_sources_by_request(
     permit: SearchPermit,
 ) -> KadSearchStream<SourceResult> {
     let (tx, rx) = mpsc::channel::<SourceResult>(SEARCH_RESULT_STREAM_BUFFER);
+    let (dispatch_tx, dispatch_rx) = oneshot::channel();
     let (completion_tx, completion_rx) = oneshot::channel();
     let target = request.target;
     let requested_file_hash = Ed2kHash::from_bytes(target.to_be_bytes());
@@ -287,7 +299,9 @@ pub(crate) fn search_sources_by_request(
             res_contact_sink,
         };
 
-        let traversal = tokio::spawn(async move { run_traversal(&rpc, initial, config).await });
+        let traversal = tokio::spawn(async move {
+            run_traversal_with_dispatch(&rpc, initial, config, Some(dispatch_tx)).await
+        });
 
         let (raw_result_count, accepted_result_count) =
             forward_source_observations(raw_rx, &tx, requested_file_hash, result_cap, &cancel)
@@ -300,7 +314,10 @@ pub(crate) fn search_sources_by_request(
             ));
         }
     });
-    KadSearchStream::new(rx, completion_rx)
+    KadSearchStream {
+        source_dispatch: Some(dispatch_rx),
+        ..KadSearchStream::new(rx, completion_rx)
+    }
 }
 
 async fn forward_source_observations(

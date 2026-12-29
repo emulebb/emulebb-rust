@@ -50,13 +50,35 @@ fn counting_router(handler_calls: Arc<AtomicUsize>) -> Router {
                 }
             }),
         )
-        .layer(middleware::from_fn(enforce_api_request_body_limit))
+        .layer(middleware::from_fn_with_state(
+            None::<tokio::sync::watch::Sender<bool>>,
+            enforce_api_request_body_limit,
+        ))
 }
 
 async fn response_error_code(response: axum::response::Response) -> String {
     let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
     let value: Value = serde_json::from_slice(&body).unwrap();
     value["error"]["code"].as_str().unwrap().to_owned()
+}
+
+#[tokio::test]
+async fn remote_body_deadline_stops_before_the_handler() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let router = counting_router(calls.clone());
+    let request = Request::post("/api/v1/test")
+        .extension(crate::RemoteBodyDeadline(tokio::time::Instant::now()))
+        .body(Body::from_stream(stream::pending::<
+            Result<Bytes, Infallible>,
+        >()))
+        .unwrap();
+    let response = tokio::time::timeout(std::time::Duration::from_secs(2), router.oneshot(request))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(response_error_code(response).await, "INVALID_ARGUMENT");
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test]

@@ -203,6 +203,70 @@ impl LocalMutationRegistry {
     }
 }
 impl transfer::Ed2kTransferRuntime {
+    /// Only an existing storage wait needs this extra preflight. A first
+    /// allocation still follows normal capacity and exclusive creation.
+    pub async fn download_storage_ready_for_retry(&self, token: JobToken) -> Result<bool> {
+        let Some(job) = self.download_job(token.job_id).await? else {
+            return Ok(false);
+        };
+        if job.token != token || job.intent != emulebb_metadata::DownloadIntent::Started {
+            return Ok(false);
+        }
+        let established = job
+            .storage
+            .as_ref()
+            .is_some_and(|storage| storage.identity.is_some());
+        drop(job);
+        if established {
+            self.partial_allocation_available(token).await
+        } else {
+            Ok(true)
+        }
+    }
+
+    /// A partial catalog row can outlive its mounted storage. Recheck only
+    /// the part file selected for an outbound SOURCE, without hydrating the
+    /// whole manifest or holding the catalog across native I/O.
+    pub async fn partial_source_storage_available(&self, hash: &str) -> Result<bool> {
+        let probe = async {
+            let Some(token) = self.resolve_protocol_job(hash).await? else {
+                return Ok(false);
+            };
+            self.partial_allocation_available(token).await
+        }
+        .await;
+        match probe {
+            Err(error)
+                if matches!(
+                    error.downcast_ref::<LocalMutationError>(),
+                    Some(LocalMutationError::Busy)
+                ) =>
+            {
+                Ok(false)
+            }
+            result => result,
+        }
+    }
+
+    pub(in crate::ed2k_transfer) fn record_unavailable_storage(&self, token: JobToken) {
+        let signal = self.active_job_session(token).and_then(|mut sessions| {
+            let session = sessions.get_mut(&token.job_id)?;
+            session.storage_unavailable = true;
+            Some(session.scheduling_yield.clone())
+        });
+        if let Some(signal) = signal {
+            self.invalidate_payload_handle(token);
+            signal.cancel();
+        }
+    }
+
+    /// All peer tasks share this execution. A local storage failure can
+    /// precede a different peer's normal completion or inconclusive result.
+    pub fn download_storage_unavailable(&self, token: JobToken) -> bool {
+        self.active_job_session(token)
+            .is_some_and(|sessions| sessions[&token.job_id].storage_unavailable)
+    }
+
     /// Probe one persisted allocation without a writer session. The serving
     /// lookup releases its manifest guard before retrying a busy submission.
     pub(in crate::ed2k_transfer) async fn partial_allocation_available(
@@ -217,6 +281,9 @@ impl transfer::Ed2kTransferRuntime {
         else {
             unreachable!()
         };
+        if !available {
+            self.record_unavailable_storage(token);
+        }
         Ok(available)
     }
 

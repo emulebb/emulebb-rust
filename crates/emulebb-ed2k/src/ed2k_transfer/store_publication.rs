@@ -106,7 +106,9 @@ impl Ed2kTransferRuntime {
                 self.store_manifest_with_after_commit(
                     manifest,
                     io,
-                    |_| Ok(()),
+                    // WHY: independent trust updates may commit during verification.
+                    // A stale failure must not invalidate progress or blame a sender.
+                    require_payload_authority(manifest),
                     self.download_progress_observer(),
                     move |current| {
                         if let Some((work, part)) = verdict {

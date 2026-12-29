@@ -1,5 +1,48 @@
 use super::*;
 
+#[test]
+fn source_bans_and_ip_filter_never_treat_a_server_low_id_as_a_peer_address() {
+    use emulebb_ed2k::ban_store::BanStore;
+    let ip = std::net::Ipv4Addr::new(10, 8, 9, 0);
+    let direct = Ed2kFoundSource {
+        file_hash: Ed2kHash::from_bytes([10; 16]),
+        ip,
+        tcp_port: 4662,
+        client_id: u32::from_le_bytes(ip.octets()),
+        low_id: false,
+        obfuscated: true,
+        obfuscation_options: Some(1),
+        user_hash: Some([1; 16]),
+        source_server: Some("192.0.2.1:4661".parse().unwrap()),
+        buddy_id: None,
+        buddy_endpoint: None,
+        source_udp_port: None,
+    };
+    let callback = Ed2kFoundSource {
+        low_id: true,
+        user_hash: Some([2; 16]),
+        ..direct.clone()
+    };
+    let kad = Ed2kFoundSource {
+        source_server: None,
+        source_udp_port: Some(4672),
+        ..callback.clone()
+    };
+    let bans = BanStore::new();
+    let filter = IpFilter::parse("10.8.9.0 - 10.8.9.255", 127);
+    let allowed = |source, filter| crate::source_allowed_by_policy(source, filter, &bans);
+    assert!(!allowed(&direct, &filter));
+    assert!(allowed(&callback, &filter));
+    assert!(!allowed(&kad, &filter));
+    let empty = IpFilter::parse("", 127);
+    bans.ban(Some(ip), None);
+    assert!(!allowed(&direct, &empty));
+    assert!(allowed(&callback, &empty));
+    assert!(!allowed(&kad, &empty));
+    bans.ban(None, callback.user_hash);
+    assert!(!allowed(&callback, &empty));
+}
+
 pub(super) async fn write_sx2_fixture_frame(
     stream: &mut tokio::net::TcpStream,
     protocol: u8,
@@ -234,10 +277,12 @@ async fn solicited_sx2_low_ids_dispatch_to_their_own_servers() {
     ));
 }
 
+mod search_callback;
+mod server_callback;
+
 #[tokio::test]
 async fn named_server_callback_refusal_advances_only_the_matching_download() {
     use crate::download_preparation::DownloadPreparation;
-    use emulebb_ed2k::networking::EgressRoute;
 
     const ORIGINAL: u32 = 0x1234;
     const FALLBACK: u32 = 0x1235;
@@ -253,39 +298,8 @@ async fn named_server_callback_refusal_advances_only_the_matching_download() {
     let any_loopback = (Ipv4Addr::LOCALHOST, 0);
     let server_listener = TcpListener::bind(any_loopback).await.unwrap();
     let server = server_listener.local_addr().unwrap();
-    let peer_probe = TcpListener::bind(any_loopback).await.unwrap();
-    let requester = peer_probe.local_addr().unwrap();
-    drop(peer_probe);
-    let root = unique_runtime_dir("ed2k-named-server-callback-refusal");
-    let mut network = test_network_config_with_store(
-        &root,
-        KadLocalStoreConfig::default(),
-        SnoopQueueConfig::default(),
-    );
-    network.bind_ip = Ipv4Addr::LOCALHOST;
-    network.p2p_bind_ip = Some(Ipv4Addr::LOCALHOST);
-    network.kad_bind_addr = SocketAddr::from(any_loopback);
-    network.listen_port = requester.port();
-    network.egress_route = EgressRoute::DirectSystemRoute;
-    network.nat_config.enabled = false;
-    network.vpn_guard.mode = emulebb_settings::product::VpnMode::Off;
-    network.ed2k.egress_route = EgressRoute::DirectSystemRoute;
-    network.ed2k.listen_port = Some(requester.port());
-    network.ed2k.server_entries.clear();
-    network.ed2k.server_endpoints = vec![server.to_string()];
-    network.ed2k.callback_timeout_secs = 12;
-    network.ed2k.connect_timeout_secs = 12;
-    network.ed2k.obfuscation_enabled = false;
-    let core = EmulebbCore::new_with_network(
-        "test",
-        test_index_with_settings(
-            FileIndex::in_memory().unwrap(),
-            serde_json::json!({"network": {"kadEnabled": false}}),
-        ),
-        &root,
-        Some(network),
-    )
-    .unwrap();
+    let (core, requester) =
+        server_callback::requester_core("ed2k-named-server-callback-refusal", &[server]).await;
 
     let file_a = Ed2kHash::from_bytes([0x51; 16]);
     let file_b = Ed2kHash::from_bytes([0x52; 16]);
@@ -428,28 +442,15 @@ async fn named_server_callback_refusal_advances_only_the_matching_download() {
         )
         .await;
 
-        let mut survivor = tokio::net::TcpStream::connect(requester).await.unwrap();
-        let mut hello = vec![16]; // OP_HELLO hash length
-        hello.extend_from_slice(&SURVIVOR_HASH);
-        hello.extend_from_slice(&SURVIVOR.to_le_bytes());
-        hello.extend_from_slice(&SURVIVOR_PORT.to_le_bytes());
-        hello.extend_from_slice(&0_u32.to_le_bytes()); // legacy peer, no tags
-        hello.extend_from_slice(&Ipv4Addr::LOCALHOST.octets());
-        hello.extend_from_slice(&server.port().to_le_bytes());
-        write_sx2_fixture_frame(&mut survivor, 0xE3, 0x01, &hello).await;
-        loop {
-            let (protocol, opcode, payload) = read_sx2_fixture_frame(&mut survivor).await;
-            if (protocol, opcode) == (0xE3, 0x58) {
-                assert_eq!(&payload[..16], &file_b.0);
-                break;
-            }
-        }
-        let name = b"Sample.bin";
-        let mut filename = file_b.0.to_vec();
-        filename.extend_from_slice(&(name.len() as u16).to_le_bytes());
-        filename.extend_from_slice(name);
-        write_sx2_fixture_frame(&mut survivor, 0xE3, 0x59, &filename).await;
-        survivor
+        server_callback::return_peer(
+            requester,
+            server,
+            SURVIVOR,
+            SURVIVOR_HASH,
+            SURVIVOR_PORT,
+            file_b,
+        )
+        .await
     };
     let shutdown = CancellationToken::new();
     let (first, second, _survivor) = tokio::time::timeout(Duration::from_secs(10), async {
@@ -472,8 +473,15 @@ async fn named_server_callback_refusal_advances_only_the_matching_download() {
     core.disconnect_ed2k().await.unwrap();
 }
 
-#[tokio::test]
-async fn direct_callback_preparation_dispatches_udp_routes_without_hydration_or_udp_reask() {
+struct CallbackFixture {
+    core: EmulebbCore,
+    network: Ed2kNetworkConfig,
+    target: crate::download_callback::CallbackDownloadTarget,
+    source: Ed2kFoundSource,
+    receiver: tokio::net::UdpSocket,
+}
+
+async fn callback_fixture() -> CallbackFixture {
     let transfer_root = unique_runtime_dir("emulebb-core-direct-callback-without-reask");
     let mut network = test_network_config_with_store(
         &transfer_root,
@@ -500,6 +508,7 @@ async fn direct_callback_preparation_dispatches_udp_routes_without_hydration_or_
         bind_addr: Some(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))),
         node_id: NodeId::from_bytes([0x51; 16]),
         udp_key: 0x1122_3344,
+        bootstrap_min_routing_contacts: 1,
         ..DhtConfig::default()
     })
     .await
@@ -507,6 +516,7 @@ async fn direct_callback_preparation_dispatches_udp_routes_without_hydration_or_
     dht.set_running(true);
     let (search_handle, _search_inbox) = new_ed2k_server_search_channel(1);
     *core.ed2k_runtime.lock().await = Some(Ed2kRuntime {
+        buddy_registry: crate::BuddySocketRegistry::new(),
         local_endpoints: None,
         search_handle,
         server_state: Arc::new(RwLock::new(Ed2kServerState::default())),
@@ -554,14 +564,14 @@ async fn direct_callback_preparation_dispatches_udp_routes_without_hydration_or_
     let token = job.token;
     assert!(job.storage.is_none());
     drop(job);
-    let mut target = crate::download_callback::CallbackDownloadTarget {
+    let target = crate::download_callback::CallbackDownloadTarget {
         token,
         hash: file_hash,
         name: "Sample.bin".into(),
         size_bytes: 1024,
         preparation_id: None,
     };
-    let mut source = Ed2kFoundSource {
+    let source = Ed2kFoundSource {
         file_hash,
         ip: Ipv4Addr::LOCALHOST,
         tcp_port: 4662,
@@ -576,6 +586,177 @@ async fn direct_callback_preparation_dispatches_udp_routes_without_hydration_or_
         source_udp_port: Some(source_udp_port),
     };
 
+    CallbackFixture {
+        core,
+        network,
+        target,
+        source,
+        receiver,
+    }
+}
+
+mod callback_contact;
+mod connected_source_batch;
+
+#[tokio::test]
+async fn ordinary_download_probes_a_known_peer_before_waiting_for_discovery() {
+    for (is_self, prioritise_remembered, first_peer) in [
+        (false, false, Some(1)),
+        (true, false, None),
+        (true, true, Some(2)),
+    ] {
+        let CallbackFixture {
+            core,
+            network,
+            target,
+            ..
+        } = callback_fixture().await;
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let alternate = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        for (peer, own) in [(&listener, is_self), (&alternate, false)] {
+            core.ed2k_transfers
+                .remember_source(
+                    target.token,
+                    Ed2kSourceHint {
+                        ip: Ipv4Addr::LOCALHOST.to_string(),
+                        tcp_port: peer.local_addr().unwrap().port(),
+                        user_hash: own.then(|| hex::encode(network.user_hash)),
+                        connect_options: None,
+                        file_comment: String::new(),
+                        file_rating: 0,
+                    },
+                )
+                .await
+                .unwrap();
+        }
+        // Keep a connected server silent. The ordinary job gets only its
+        // first hint before discovery. The remembered page can still reach
+        // a second eligible endpoint after filtering our own identity.
+        let (handle, _silent_server) = new_ed2k_server_search_channel(1);
+        {
+            let mut runtime = core.ed2k_runtime.lock().await;
+            let runtime = runtime.as_mut().unwrap();
+            runtime.search_handle = handle;
+            runtime.server_state.write().await.connected = true;
+        }
+        let guard = core
+            .download_attempts
+            .try_prepare(target.token, target.hash)
+            .unwrap();
+        let shutdown = CancellationToken::new();
+        let preparation = core.prepare_download_sources(&guard, &shutdown, prioritise_remembered);
+        tokio::pin!(preparation);
+        let search = async {
+            let hash = target.hash.to_string();
+            while !core
+                .state
+                .lock()
+                .await
+                .ed2k_server_source_last_queried
+                .contains_key(&hash)
+            {
+                tokio::task::yield_now().await;
+            }
+        };
+        let accepted = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::select! {
+                result = &mut preparation => panic!("preparation stopped before dial or discovery: {:?}", result.err()),
+                () = search => None,
+                result = listener.accept() => Some((1, result.unwrap().0)),
+                result = alternate.accept() => Some((2, result.unwrap().0)),
+            }
+        }).await.expect("neither peer nor server saw progress");
+        shutdown.cancel();
+        assert!(matches!(
+            preparation.await.unwrap(),
+            crate::download_preparation::DownloadPreparation::Waiting
+        ));
+        assert_eq!(
+            accepted.map(|(peer, _)| peer),
+            first_peer,
+            "wrong first contact for self={is_self}, priority={prioritise_remembered}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn direct_callback_preparation_dispatches_udp_routes_without_hydration_or_udp_reask() {
+    let CallbackFixture {
+        core,
+        network,
+        mut target,
+        mut source,
+        receiver,
+    } = callback_fixture().await;
+    let token = target.token;
+    let job_id = token.job_id;
+    let file_hash = target.hash;
+    let source_udp_port = source.source_udp_port.unwrap();
+
+    // A firewalled source can be discovered through multiple independent
+    // Kad routes. Neither the advertised TCP number nor an accepted socket
+    // makes it a direct source.
+    {
+        use emulebb_metadata::DownloadDiscoverySource::Kad;
+        // A zero source setting means unlimited scheduling. It must
+        // still accept a callback and keep a bounded diagnostic row.
+        core.ed2k_transfers.apply_download_coordinator_config(
+            emulebb_ed2k::ed2k_transfer::Ed2kDownloadCoordinatorConfig {
+                max_sources_per_file: 0,
+                ..Default::default()
+            },
+        );
+        let mut relayed = source.clone();
+        relayed.buddy_id = Some([0x34; 16]);
+        relayed.buddy_endpoint = Some((Ipv4Addr::LOCALHOST, 4672));
+        relayed.obfuscation_options = Some(0x03);
+        let mut id = None;
+        for candidate in [&source, &relayed] {
+            core.ed2k_transfers
+                .remember_discovered_source(token, candidate, Some(Kad))
+                .await
+                .unwrap();
+            let page = core
+                .download_sources_page(job_id, 0, 2)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(page.sources.len(), 1, "missing serverless Kad source");
+            let row = &page.sources[0];
+            assert_eq!(row.discovery_source, Some(Kad));
+            assert_eq!(row.user_hash, Some(hex::encode([0x53; 16])));
+            assert!(
+                row.low_id
+                    && !row.view_shared_files
+                    && row.address.is_empty()
+                    && row.server_ip.is_empty()
+            );
+            assert_eq!((row.port, row.server_port), (0, 0));
+            assert_eq!(
+                row.connection_route,
+                emulebb_ed2k::ed2k_transfer::DownloadConnectionRoute::Idle
+            );
+            assert_eq!(*id.get_or_insert(row.id), row.id);
+            drop(page);
+            let detail = core
+                .download_source(job_id, id.unwrap())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(detail.id, id.unwrap());
+            assert!(detail.low_id && !detail.view_shared_files);
+            core.ed2k_transfers
+                .apply_download_coordinator_config(Default::default());
+        }
+        assert!(
+            core.ed2k_transfers
+                .download_source_endpoints_after(token, 0, 1)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+
     let baseline = core
         .ed2k_transfers
         .download_resource_snapshot()
@@ -589,6 +770,7 @@ async fn direct_callback_preparation_dispatches_udp_routes_without_hydration_or_
         &network,
         &target,
         std::slice::from_ref(&source),
+        None,
         Duration::from_secs(5),
         &CancellationToken::new(),
     )
@@ -641,21 +823,73 @@ async fn direct_callback_preparation_dispatches_udp_routes_without_hydration_or_
         server_endpoints: vec![server_endpoint.to_string()],
         ..network.ed2k.clone()
     };
-    core.ed2k_runtime
+    let writer = core
+        .ed2k_runtime
         .lock()
         .await
         .as_ref()
         .unwrap()
         .reachability
         .lock()
-        .writer()
-        .set_fallback_public_ip(Ipv4Addr::LOCALHOST);
+        .writer();
+    writer.set_fallback_public_ip(Ipv4Addr::LOCALHOST);
     target.preparation_id = None;
     let preparation = core
         .ed2k_transfers
         .prepare_callback_download(target.download_for_source(&source), Duration::from_secs(5))
         .unwrap();
     target.preparation_id = preparation.download().preparation_id;
+    // Stop after the first cancellation gate, while the request is
+    // waiting to claim its per-server LowID cooldown. The very next
+    // attempt uses the same peer and job, so consuming a cooldown or
+    // leaving an armed ticket will suppress a valid callback below.
+    #[derive(Clone, Copy, Debug)]
+    enum Change {
+        Cancel,
+        Address,
+        Mapping,
+    }
+    for change in [Change::Cancel, Change::Address, Change::Mapping] {
+        let blocked = core.state.lock().await;
+        let pending_cancel = CancellationToken::new();
+        let dispatch = core.send_ed2k_server_callback(
+            &network,
+            &target,
+            &source,
+            Duration::from_secs(5),
+            &pending_cancel,
+            &config,
+        );
+        tokio::pin!(dispatch);
+        tokio::select! {
+            biased;
+            _ = &mut dispatch => panic!("sent without the callback claim"),
+            () = std::future::ready(()) => {}
+        }
+        match change {
+            Change::Cancel => pending_cancel.cancel(),
+            Change::Address => {
+                writer.set_fallback_public_ip(Ipv4Addr::new(192, 0, 2, 55));
+                writer.set_fallback_public_ip(Ipv4Addr::LOCALHOST);
+            }
+            Change::Mapping => {
+                writer.set_nat_mapped_ports(
+                    emulebb_ed2k::reachability::NatPortGrant::new(45679, None),
+                    None,
+                );
+            }
+        }
+        drop(blocked);
+        let armed = dispatch.await;
+        assert!(
+            tokio::time::timeout(Duration::from_millis(30), receiver.recv_from(&mut datagram))
+                .await
+                .is_err(),
+            "stale global UDP callback after {change:?}"
+        );
+        assert!(!armed, "unsent global callback was armed after {change:?}");
+    }
+
     let cancel = CancellationToken::new();
     core.send_ed2k_server_callback(
         &network,
@@ -671,7 +905,7 @@ async fn direct_callback_preparation_dispatches_udp_routes_without_hydration_or_
         .unwrap()
         .unwrap();
     let mut expected = vec![0xE3, 0x9C, 127, 0, 0, 1];
-    expected.extend_from_slice(&network.listen_port.to_le_bytes());
+    expected.extend_from_slice(&45679_u16.to_le_bytes());
     expected.extend_from_slice(&source.client_id.to_le_bytes());
     assert_eq!(&datagram[..len], expected);
     core.send_ed2k_server_callback(
@@ -706,6 +940,7 @@ async fn direct_callback_preparation_dispatches_udp_routes_without_hydration_or_
             .is_err(),
         "cancelled callback must not dispatch"
     );
+    writer.set_nat_mapped_ports(None, None);
     let job = core
         .ed2k_transfers
         .download_job(job_id)
@@ -723,8 +958,13 @@ async fn direct_callback_preparation_dispatches_udp_routes_without_hydration_or_
     assert!(core.state.lock().await.transfers.is_empty());
     drop(job);
     drop(preparation);
-    for shutdown_requested in [false, true] {
-        source.user_hash = Some([if shutdown_requested { 0x56 } else { 0x55 }; 16]);
+    use crate::download_callback::CallbackPreparation;
+    for (identity, shutdown_requested, retire) in [
+        (0x55, false, false),
+        (0x56, true, false),
+        (0x57, false, true),
+    ] {
+        source.user_hash = Some([identity; 16]);
         source.source_udp_port = Some(source_udp_port);
         source.source_server = None;
         source.obfuscation_options = Some(0x08);
@@ -748,7 +988,9 @@ async fn direct_callback_preparation_dispatches_udp_routes_without_hydration_or_
                 .unwrap();
             assert!(job.storage.is_none());
             assert_eq!(job.token, token);
-            if shutdown_requested {
+            if retire {
+                core.ed2k_transfers.retire_callback_tickets();
+            } else if shutdown_requested {
                 shutdown.cancel();
             } else {
                 cancel.cancel();
@@ -759,7 +1001,13 @@ async fn direct_callback_preparation_dispatches_udp_routes_without_hydration_or_
         })
         .await
         .unwrap();
-        assert!(prepared.unwrap().is_none());
+        let decision = prepared.unwrap();
+        if retire {
+            // No follow-up on the old binding after its owner defers the request.
+            assert!(matches!(decision, CallbackPreparation::SkipAlternate));
+        } else {
+            assert!(matches!(decision, CallbackPreparation::TryNext));
+        }
         assert_eq!(
             core.ed2k_transfers
                 .download_resource_snapshot()
@@ -788,14 +1036,16 @@ async fn direct_callback_preparation_dispatches_udp_routes_without_hydration_or_
         .try_prepare(token, file_hash)
         .unwrap();
     assert!(
-        tokio::time::timeout(
-            Duration::from_secs(1),
-            core.prepare_callback_source(&guard, &source, &[false], &CancellationToken::new(),)
-        )
-        .await
-        .unwrap()
-        .unwrap()
-        .is_none(),
+        matches!(
+            tokio::time::timeout(
+                Duration::from_secs(1),
+                core.prepare_callback_source(&guard, &source, &[false], &CancellationToken::new(),)
+            )
+            .await
+            .unwrap()
+            .unwrap(),
+            crate::download_callback::CallbackPreparation::TryNext
+        ),
         "unavailable routes must not occupy preparation until timeout"
     );
 }
@@ -1100,6 +1350,313 @@ async fn fnf_dead_listed_relation_swaps_peer_to_other_file_and_blocks_readmissio
 }
 
 #[tokio::test]
+async fn queued_swap_revalidates_ownership_and_keeps_the_original_retry_on_refusal() {
+    let core = EmulebbCore::new_in_memory("test", FileIndex::in_memory().unwrap()).unwrap();
+    let file = Ed2kHash([0x8c; 16]);
+    let alternate = Ed2kHash([0x8d; 16]);
+    let current = a4af_test_transfer(&core, file, "downloading");
+    let other = a4af_test_transfer(&core, alternate, "paused");
+    let token = current.job_token();
+    let preferred = (other.job_token(), alternate);
+    let source = direct_test_source(file, Ipv4Addr::new(192, 0, 2, 39), 4662);
+    let tcp = (source.ip, source.tcp_port);
+    let now = Instant::now();
+    {
+        let mut state = core.state.lock().await;
+        state.transfers.insert(file, current);
+        state.transfers.insert(alternate, other);
+        let registry = &mut state.download_source_registry;
+        for hash in [file, alternate] {
+            registry.add_candidate(
+                now,
+                DownloadSourceCandidate {
+                    file_hash: hash,
+                    source: source.clone(),
+                    last_seen: now,
+                },
+            );
+        }
+        registry
+            .lease_best_for_file(now, Duration::ZERO, &source, file, token.job_id)
+            .unwrap();
+        let id = registry.source_lease_id(&source, file).unwrap().0;
+        assert!(registry.finish_reask(token, tcp, id, Some(file), now));
+    }
+    assert!(
+        core.queued_swap_target(token, tcp, file, preferred)
+            .await
+            .is_none()
+    );
+    {
+        let mut state = core.state.lock().await;
+        assert!(
+            state
+                .download_source_registry
+                .reask_ready(token, &source, file)
+        );
+        state.transfers.get_mut(&alternate).unwrap().state = "downloading".into();
+        state.active_download_peer_endpoints.insert(tcp, token);
+    }
+    assert!(
+        core.queued_swap_target(token, tcp, file, preferred)
+            .await
+            .is_none()
+    );
+    core.state
+        .lock()
+        .await
+        .active_download_peer_endpoints
+        .remove(&tcp);
+    assert!(
+        core.queued_swap_target(token, tcp, file, (token, alternate))
+            .await
+            .is_none()
+    );
+    let target = core
+        .queued_swap_target(token, tcp, file, preferred)
+        .await
+        .unwrap();
+    assert_eq!(target.job_token(), preferred.0);
+    assert!(
+        core.queued_swap_target(token, tcp, file, preferred)
+            .await
+            .is_none()
+    );
+    let state = core.state.lock().await;
+    let sources = state
+        .download_source_registry
+        .ready_reask_sources(preferred.0, alternate, now);
+    assert_eq!(sources.len(), 1);
+    assert_eq!(sources[0].file_hash, alternate);
+    assert_eq!(sources[0].tcp_port, tcp.1);
+    assert!(
+        state
+            .download_source_registry
+            .ready_reask_sources(token, file, now)
+            .is_empty()
+    );
+}
+
+fn with_file_source_limit(core: &EmulebbCore, limit: usize) {
+    core.ed2k_transfers.apply_download_coordinator_config(
+        emulebb_ed2k::ed2k_transfer::Ed2kDownloadCoordinatorConfig {
+            max_sources_per_file: limit,
+            ..Default::default()
+        },
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn file_source_limit_one_allows_the_only_registered_endpoint() {
+    let core = EmulebbCore::new_in_memory("test", FileIndex::in_memory().unwrap()).unwrap();
+    let file = Ed2kHash::from_bytes([0x41; 16]);
+    let owner = a4af_test_owner(&core, file);
+    with_file_source_limit(&core, 1);
+    let source = direct_test_source(file, Ipv4Addr::new(192, 0, 2, 44), 4662);
+    let observed = std::slice::from_ref(&source);
+    assert_eq!(
+        core.register_download_source_candidates(file, observed)
+            .await,
+        (0, 1)
+    );
+    assert_eq!(
+        core.register_download_source_candidates(file, observed)
+            .await,
+        (1, 1)
+    );
+    // No more discovery is needed. The first dial must still be admitted.
+    assert!(!core.ed2k_transfers.can_engage_file_source(1));
+    let (leased, deferred, delay) = core
+        .acquire_direct_download_source_leases(owner.token(), file, observed)
+        .await;
+    assert_eq!(leased, observed);
+    assert_eq!((deferred, delay), (0, None));
+}
+
+#[tokio::test(start_paused = true)]
+async fn file_source_limit_counts_leases_across_rounds_and_preserves_alternates() {
+    let core = EmulebbCore::new_in_memory("test", FileIndex::in_memory().unwrap()).unwrap();
+    let file = Ed2kHash::from_bytes([0x42; 16]);
+    let owner = a4af_test_owner(&core, file);
+    let token = owner.token();
+    with_file_source_limit(&core, 3);
+    let sources = [4662, 4663, 4664, 4665]
+        .map(|port| direct_test_source(file, Ipv4Addr::new(192, 0, 2, 45), port));
+    assert_eq!(
+        core.register_download_source_candidates(file, &sources)
+            .await,
+        (0, 4)
+    );
+    let acquire = |slice| core.acquire_direct_download_source_leases(token, file, slice);
+    let (first, deferred, _) = acquire(&sources[..1]).await;
+    assert_eq!(first, sources[..1]);
+    assert_eq!(deferred, 0);
+    // The soft cap of two includes the existing lease and the next admission.
+    let (next, deferred, _) = acquire(&sources[1..]).await;
+    assert_eq!(next, sources[1..2]);
+    assert_eq!(deferred, 2);
+    core.release_direct_download_source_leases(token, &[source_endpoint_key(&sources[0])])
+        .await;
+
+    // The spent endpoint is cooling down. The occupied and cooling endpoints
+    // use no new slots. A previously deferred endpoint gets its first turn.
+    let (next, deferred, retry) = acquire(&sources).await;
+    assert_eq!(next, sources[2..3]);
+    assert_eq!(deferred, 3);
+    assert!(retry.is_some());
+    let state = core.state.lock().await;
+    let registry = &state.download_source_registry;
+    assert_eq!(registry.leased_peer_count(), 2);
+    assert!(registry.source_lease_id(&sources[1], file).is_some());
+    assert_eq!(
+        registry.candidate_count_for_file(tokio::time::Instant::now().into_std(), file),
+        4
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn file_source_limit_is_independent_for_two_files_after_a_live_change() {
+    let core = EmulebbCore::new_in_memory("test", FileIndex::in_memory().unwrap()).unwrap();
+    let a = Ed2kHash::from_bytes([0x43; 16]);
+    let b = Ed2kHash::from_bytes([0x44; 16]);
+    let owner_a = a4af_test_owner(&core, a);
+    let owner_b = a4af_test_owner(&core, b);
+    let ip = Ipv4Addr::new(192, 0, 2, 46);
+    let first = direct_test_source(a, ip, 4662);
+    let other = direct_test_source(a, ip, 4663);
+    let alternate = direct_test_source(b, ip, 4663);
+    core.register_download_source_candidates(a, &[first.clone(), other.clone()])
+        .await;
+    core.register_download_source_candidates(b, std::slice::from_ref(&alternate))
+        .await;
+    let leased = core
+        .acquire_direct_download_source_leases(owner_a.token(), a, std::slice::from_ref(&first))
+        .await;
+    assert_eq!(leased.0, std::slice::from_ref(&first));
+    with_file_source_limit(&core, 1);
+    let denied = core
+        .acquire_direct_download_source_leases(owner_a.token(), a, &[other])
+        .await;
+    assert_eq!(denied, (vec![], 1, None));
+    let eligible = core
+        .acquire_direct_download_source_leases(owner_b.token(), b, std::slice::from_ref(&alternate))
+        .await;
+    assert_eq!(eligible.0, [alternate]);
+    let state = core.state.lock().await;
+    assert!(
+        state
+            .download_source_registry
+            .source_lease_id(&first, a)
+            .is_some()
+    );
+    assert_eq!(state.active_download_peer_endpoints.len(), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn queued_tcp_refresh_is_one_use_even_when_discovery_is_full() {
+    let core = EmulebbCore::new_in_memory("test", FileIndex::in_memory().unwrap()).unwrap();
+    let file = Ed2kHash::from_bytes([0x8b; 16]);
+    let owner = a4af_test_owner(&core, file);
+    let token = owner.token();
+    let source = direct_test_source(file, Ipv4Addr::new(192, 0, 2, 37), 4662);
+    let other = direct_test_source(file, source.ip, 4663);
+    let tcp = (source.ip, source.tcp_port);
+    let start = tokio::time::Instant::now().into_std();
+    let first = {
+        let mut state = core.state.lock().await;
+        let registry = &mut state.download_source_registry;
+        registry.add_candidate(
+            start,
+            DownloadSourceCandidate {
+                file_hash: file,
+                source: source.clone(),
+                last_seen: start,
+            },
+        );
+        registry
+            .lease_best_for_file(start, Duration::ZERO, &source, file, token.job_id)
+            .unwrap();
+        let id = registry.source_lease_id(&source, file).unwrap().0;
+        state.active_download_peer_endpoints.insert(tcp, token);
+        id
+    };
+    // Healthy UDP refreshes may outlive the TCP attempt cooldown and
+    // candidate TTL. Advance the scheduler as well as the pruning clock.
+    tokio::time::advance(Duration::from_secs(2 * 60 * 60)).await;
+    let now = tokio::time::Instant::now().into_std();
+    {
+        let mut state = core.state.lock().await;
+        let registry = &mut state.download_source_registry;
+        registry.prune_stale_candidates(now);
+        registry.add_candidate(
+            now,
+            DownloadSourceCandidate {
+                file_hash: file,
+                source: other.clone(),
+                last_seen: now,
+            },
+        );
+        assert!(registry.owns_reask(tcp, first, file));
+    }
+    core.ed2k_transfers.apply_download_coordinator_config(
+        emulebb_ed2k::ed2k_transfer::Ed2kDownloadCoordinatorConfig {
+            max_sources_per_file: 1,
+            ..Default::default()
+        },
+    );
+    assert!(!core.ed2k_transfers.can_engage_file_source(2));
+    assert!(
+        !core
+            .settle_reask_release(token, (tcp.0, 4672), first, Some(file))
+            .await
+    );
+    assert!(
+        !core
+            .settle_reask_release(token, tcp, first, Some(Ed2kHash([1; 16])))
+            .await
+    );
+    assert!(
+        core.settle_reask_release(token, tcp, first, Some(file))
+            .await
+    );
+    assert!(
+        !core
+            .settle_reask_release(token, tcp, first, Some(file))
+            .await
+    );
+    let ready = core
+        .state
+        .lock()
+        .await
+        .download_source_registry
+        .ready_reask_sources(token, file, now);
+    assert_eq!(ready.len(), 1);
+    assert_eq!(ready[0].tcp_port, tcp.1);
+    let (acquired, deferred, _) = core
+        .acquire_direct_download_source_leases(token, file, &[other, source.clone()])
+        .await;
+    assert_eq!(acquired.len(), 1);
+    assert_eq!(acquired[0].tcp_port, tcp.1);
+    assert_eq!(deferred, 1);
+    assert!(
+        !core
+            .settle_reask_release(token, tcp, first, Some(file))
+            .await
+    );
+    assert!(
+        !core
+            .dead_list_udp_fnf_source(token, file, tcp, None, Some(first))
+            .await
+    );
+    let state = core.state.lock().await;
+    assert_eq!(state.active_download_peer_endpoints.get(&tcp), Some(&token));
+    let registry = &state.download_source_registry;
+    assert_ne!(registry.source_lease_id(&source, file).unwrap().0, first);
+    assert!(!registry.reask_ready(token, &source, file));
+    assert_eq!(registry.candidate_count_for_file(now, file), 2);
+}
+
+#[tokio::test]
 async fn udp_fnf_dead_lists_the_exact_registered_source() {
     // UDP reask FNF (oracle UDPReaskFNF): the loop carries the exact TCP lease
     // endpoint, so core dead-lists and drops that candidate even when another
@@ -1126,8 +1683,13 @@ async fn udp_fnf_dead_lists_the_exact_registered_source() {
         .await
         .active_download_peer_endpoints
         .insert((peer_ip, 41012), file_owner.token());
-    core.dead_list_udp_fnf_source(file_owner.token(), file, (peer_ip, 41012), None)
+    core.dead_list_udp_fnf_source(file_owner.token(), file, (peer_ip, 41012), None, None)
         .await;
+    tokio::select! {
+        biased;
+        () = file_owner.notified() => {},
+        () = std::future::ready(()) => panic!("SourceDead must wake the original selection"),
+    }
     {
         let now = Instant::now();
         let state = core.state.lock().await;
@@ -1182,6 +1744,7 @@ async fn udp_fnf_dead_lists_the_exact_registered_source() {
         shared_ip_file,
         (shared_ip, 41013),
         None,
+        None,
     )
     .await;
     assert_eq!(
@@ -1194,7 +1757,7 @@ async fn udp_fnf_dead_lists_the_exact_registered_source() {
         "only the exact TCP endpoint must be dead-listed"
     );
 
-    // Reused endpoint identities are disambiguated by the hash learned in hello.
+    // A conflicting identity cannot take over an occupied endpoint.
     let reused_file = Ed2kHash::from_bytes([0x78; 16]);
     let reused_file_owner = a4af_test_owner(&core, reused_file);
     let reused_endpoint = (Ipv4Addr::new(192, 0, 2, 35), 41015);
@@ -1223,11 +1786,31 @@ async fn udp_fnf_dead_lists_the_exact_registered_source() {
         .await
         .active_download_peer_endpoints
         .insert(reused_endpoint, reused_file_owner.token());
+    assert!(
+        !core
+            .dead_list_udp_fnf_source(
+                reused_file_owner.token(),
+                reused_file,
+                reused_endpoint,
+                Some([0x82; 16]),
+                None,
+            )
+            .await
+    );
+    assert_eq!(
+        core.state
+            .lock()
+            .await
+            .download_source_registry
+            .candidate_count_for_file(Instant::now(), reused_file),
+        1
+    );
     core.dead_list_udp_fnf_source(
         reused_file_owner.token(),
         reused_file,
         reused_endpoint,
         Some(selected_hash),
+        None,
     )
     .await;
     assert_eq!(
@@ -1236,8 +1819,8 @@ async fn udp_fnf_dead_lists_the_exact_registered_source() {
             .await
             .download_source_registry
             .candidate_count_for_file(Instant::now(), reused_file),
-        1,
-        "the learned user hash must select only its reused-endpoint identity"
+        0,
+        "the matching reply removes the only live candidate"
     );
 }
 
@@ -1311,6 +1894,54 @@ async fn a4af_nnp_source_without_other_wanted_file_is_dropped() {
         swapped, 0,
         "NNP source with no other wanted file must not be swapped"
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a4af_respects_each_target_jobs_nnp_deadline_on_a_shared_socket() {
+    let core = EmulebbCore::new_in_memory("test", FileIndex::in_memory().unwrap()).unwrap();
+    let current = Ed2kHash([0x76; 16]);
+    let held = Ed2kHash([0x77; 16]);
+    let other = Ed2kHash([0x78; 16]);
+    let source = direct_test_source(current, Ipv4Addr::new(192, 0, 2, 34), 41013);
+    let now = tokio::time::Instant::now().into_std();
+    {
+        let mut state = core.state.lock().await;
+        for hash in [held, other] {
+            state
+                .transfers
+                .insert(hash, a4af_test_transfer(&core, hash, "downloading"));
+            state.download_source_registry.add_candidate(
+                now,
+                DownloadSourceCandidate {
+                    file_hash: hash,
+                    source: source.clone(),
+                    last_seen: now,
+                },
+            );
+        }
+        let job = state.transfers[&held].id;
+        assert!(
+            state
+                .download_source_registry
+                .mark_no_needed_parts(now, &source, held, job)
+        );
+        assert_eq!(
+            wanted_a4af_swap_target(&state, &source, current)
+                .unwrap()
+                .id,
+            state.transfers[&other].id
+        );
+    }
+    let plans = async || {
+        core.a4af_alternate_download_files(current, std::slice::from_ref(&source), None)
+            .await
+    };
+    let endpoint = source_endpoint_key(&source);
+    let before = plans().await;
+    assert_eq!(before[&endpoint].len(), 1);
+    assert_eq!(before[&endpoint][0].file_hash, other);
+    tokio::time::advance(crate::download_source_registry::NNP_REASK_HOLD).await;
+    assert_eq!(plans().await[&endpoint].len(), 2);
 }
 
 #[tokio::test]
@@ -1549,7 +2180,8 @@ async fn nnp_source_is_held_for_the_doubled_reask_cycle_not_dropped_or_dead_list
                 now + Duration::from_secs(25 * 60),
                 Duration::ZERO,
                 &source,
-                file
+                file,
+                file_owner.token().job_id
             )
             .is_none(),
         "NNP-held source must not be redialed before the 58-minute hold"
@@ -1561,7 +2193,8 @@ async fn nnp_source_is_held_for_the_doubled_reask_cycle_not_dropped_or_dead_list
                 now + crate::download_source_registry::NNP_REASK_HOLD + Duration::from_secs(1),
                 Duration::ZERO,
                 &source,
-                file
+                file,
+                file_owner.token().job_id
             )
             .is_some(),
         "the held source is re-asked after FILEREASKTIME * 2"
@@ -1633,7 +2266,13 @@ async fn nnp_hold_purges_one_source_per_window_under_source_cap_pressure() {
     assert!(
         state
             .download_source_registry
-            .lease_best_for_file(Instant::now(), Duration::ZERO, &sources[0], file)
+            .lease_best_for_file(
+                Instant::now(),
+                Duration::ZERO,
+                &sources[0],
+                file,
+                file_owner.token().job_id
+            )
             .is_none(),
         "the purged source has no candidate left to lease"
     );
@@ -1726,6 +2365,133 @@ fn manifest_progress_includes_hashset_and_partial_piece_bytes() {
 
     manifest.pieces[0].bytes_written = 512;
     assert!(manifest_has_ed2k_transfer_progress(&manifest));
+}
+
+#[tokio::test]
+async fn kad_routing_alone_is_unsent_and_releases_the_permit_on_stop() {
+    let dht = DhtNode::new(DhtConfig {
+        bind_addr: Some((Ipv4Addr::LOCALHOST, 0).into()),
+        max_concurrent_searches: 1,
+        ..DhtConfig::default()
+    })
+    .await
+    .unwrap();
+    let hash = Ed2kHash::from_bytes([0x45; 16]);
+    let timeout = Duration::from_secs(45);
+    let cancel = CancellationToken::new();
+    let lookup = || {
+        collect_kad_ed2k_sources(&dht, hash, 1024, timeout, &cancel, |_| {
+            std::future::ready(true)
+        })
+    };
+    let no_contacts = tokio::time::timeout(Duration::from_secs(2), lookup())
+        .await
+        .unwrap();
+    assert!(no_contacts.confirmed_unsent());
+
+    let sink = tokio::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    dht.add_contact(emulebb_kad_routing::Contact::new(
+        NodeId::from_bytes([0x32; 16]),
+        Ipv4Addr::LOCALHOST,
+        sink.local_addr().unwrap().port(),
+        4662,
+        9,
+    ))
+    .await
+    .unwrap();
+    dht.set_running(false);
+    assert!(lookup().await.confirmed_unsent());
+    dht.set_running(true);
+    let active = lookup();
+    tokio::pin!(active);
+    let mut packet = [0; 2048];
+    tokio::select! {
+        result = &mut active => panic!("Kad lookup ended before the first packet: {result:?}"),
+        received = tokio::time::timeout(Duration::from_secs(3), sink.recv_from(&mut packet)) => {
+            received.unwrap().unwrap();
+        }
+    }
+    assert_eq!(dht.available_search_permits(), 0);
+    cancel.cancel();
+    assert!(active.await.confirmed_unsent());
+    assert!(lookup().await.confirmed_unsent());
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while dht.available_search_permits() == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn kad_source_cancellation_charges_a_query_even_without_a_result() {
+    use emulebb_kad_proto::Res;
+    let dht = DhtNode::new(DhtConfig {
+        bind_addr: Some((Ipv4Addr::LOCALHOST, 0).into()),
+        search_phase2_fanout: 1,
+        obfuscation_enabled: false,
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let peer = tokio::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let mut contact = emulebb_kad_routing::Contact::new(
+        NodeId::from_bytes([0x32; 16]),
+        Ipv4Addr::LOCALHOST,
+        peer.local_addr().unwrap().port(),
+        4662,
+        5,
+    );
+    contact.verified = true;
+    contact.mark_alive();
+    dht.add_contact(contact).await.unwrap();
+    dht.set_running(true);
+    let driver = dht.start();
+    let cancel = CancellationToken::new();
+    let hash = Ed2kHash([0x45; 16]);
+    let observe = async {
+        let mut buf = [0; 2048];
+        loop {
+            let (len, from) = peer.recv_from(&mut buf).await.unwrap();
+            match KadPacket::decode(&buf[..len]).unwrap() {
+                KadPacket::Req(req) => {
+                    let response = KadPacket::Res(Res {
+                        target: req.target,
+                        contacts: Vec::new(),
+                    });
+                    peer.send_to(&response.encode().unwrap(), from)
+                        .await
+                        .unwrap();
+                }
+                KadPacket::SearchSourceReq(req) => {
+                    assert_eq!(req.target, NodeId::from_be_bytes(hash.0));
+                    cancel.cancel();
+                    break;
+                }
+                packet => panic!("unexpected packet {packet:?}"),
+            }
+        }
+    };
+    let lookup =
+        collect_kad_ed2k_sources(&dht, hash, 1024, Duration::from_secs(45), &cancel, |_| {
+            std::future::ready(true)
+        });
+    let (settled, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(lookup, observe)
+    })
+    .await
+    .unwrap();
+    assert_eq!(settled.sent, 1);
+    assert!(!settled.confirmed_unsent());
+    assert!(settled.sources.is_empty());
+    dht.close_transport();
+    driver.abort();
+    let _ = driver.await;
 }
 
 #[test]
@@ -1881,13 +2647,14 @@ async fn remembered_endpoint_pages_do_not_hydrate_jobs_or_cross_generations() {
     let sources: Vec<_> = (1..=300)
         .map(|port| direct_test_source(hash, Ipv4Addr::new(192, 0, 2, 37), port))
         .collect();
-    core.remember_ed2k_sources(
-        job.token,
-        &sources,
-        Some(emulebb_metadata::DownloadDiscoverySource::ServerTcp),
-    )
-    .await
-    .unwrap();
+    let cancel = CancellationToken::new();
+    let origin = |_: &Ed2kFoundSource| Some(emulebb_metadata::DownloadDiscoverySource::ServerTcp);
+    assert!(
+        core.ed2k_transfers
+            .remember_discovered_sources(job.token, hash, &sources, origin, &cancel,)
+            .await
+            .unwrap()
+    );
     // A large description must not truncate the fixed-size endpoint pages.
     core.ed2k_transfers
         .remember_source_file_description(
@@ -1939,13 +2706,11 @@ async fn remembered_endpoint_pages_do_not_hydrate_jobs_or_cross_generations() {
     assert!(stale.is_empty());
     let late_source = direct_test_source(hash, Ipv4Addr::new(192, 0, 2, 38), 301);
     assert!(
-        core.remember_ed2k_sources(
-            job.token,
-            &[late_source],
-            Some(emulebb_metadata::DownloadDiscoverySource::ServerTcp)
-        )
-        .await
-        .is_err()
+        !core
+            .ed2k_transfers
+            .remember_discovered_sources(job.token, hash, &[late_source], origin, &cancel,)
+            .await
+            .unwrap()
     );
     let current = core
         .ed2k_transfers

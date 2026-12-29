@@ -4,6 +4,107 @@ use crate::ed2k_transfer::Ed2kTransferState;
 const LARGE_BROWSE_FILES: usize = 100_000;
 const BROWSE_FIXTURE_FILE_SIZE: u64 = 32;
 
+// The two fixtures need distinct IPv4 source addresses. Linux and
+// Windows route all of 127/8 over loopback without adding an alias.
+#[cfg(any(target_os = "linux", windows))]
+#[tokio::test]
+async fn two_inbound_buddy_sessions_route_independently_through_one_listener() {
+    use crate::buddy_socket::ExpectedInboundBuddy;
+    use emulebb_kad_proto::CallbackReq;
+
+    let mut runtime = ListenerTestRuntime::new(
+        "two-held-buddies",
+        listener_hello_identity(),
+        [0x3c; 16],
+        0x1122_3344,
+    )
+    .await;
+    let address = runtime.peer_addr;
+    let task = runtime.spawn_listener_connections(3);
+    let registry = &runtime.buddy_registry;
+    let make = |suffix: u8| ExpectedInboundBuddy {
+        ip: Ipv4Addr::new(127, 0, 0, suffix),
+        user_hash: [0x30 + suffix; 16],
+        buddy_id: NodeId::from_bytes([0x50 + suffix; 16]),
+    };
+    let (first, second) = (make(1), make(2));
+    let transfers = &*runtime.transfer_runtime;
+    let status = || registry.serving_status(transfers, true);
+    let connect = |id: ExpectedInboundBuddy| async move {
+        let mut peer = peer_hello_identity();
+        peer.client_id = 7;
+        peer.user_hash = id.user_hash;
+        assert!(
+            registry
+                .reserve_inbound(id, peer.tcp_port, transfers)
+                .unwrap()
+                .commit()
+        );
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.bind(SocketAddr::from((id.ip, 0))).unwrap();
+        let mut stream = socket.connect(address).await.unwrap();
+        stream
+            .write_all(&encode_hello_request(&peer))
+            .await
+            .unwrap();
+        read_until_opcode(&mut stream, OP_EDONKEYPROT, OP_HELLOANSWER).await;
+        stream
+    };
+    let send = |id: ExpectedInboundBuddy, suffix: u8| {
+        registry.relay_callback(
+            &CallbackReq {
+                buddy_id: id.buddy_id,
+                file_hash: Ed2kHash::from_bytes([suffix; 16]),
+                tcp_port: 4662,
+                crypt: (suffix == 10)
+                    .then(|| emulebb_kad_proto::CallbackCrypt::new(0x07, [0x43; 16])),
+            },
+            Ipv4Addr::new(192, 0, 2, suffix),
+        )
+    };
+    async fn received(stream: &mut TcpStream, id: ExpectedInboundBuddy, suffix: u8) {
+        let packet = tokio::time::timeout(
+            Duration::from_secs(5),
+            read_until_opcode(stream, OP_EMULEPROT, OP_CALLBACK),
+        )
+        .await
+        .unwrap();
+        let len = if suffix == 10 { 56 } else { 39 };
+        assert_eq!(&packet[..6], &[0xc5, len, 0, 0, 0, 0x99]);
+        assert_eq!(&packet[6..22], &id.buddy_id.0);
+        assert_eq!(&packet[22..38], &[suffix; 16]);
+        assert_eq!(&packet[38..44], &[suffix, 2, 0, 192, 0x36, 0x12]);
+        if suffix == 10 {
+            assert_eq!(packet[44], 0x07);
+            assert_eq!(&packet[45..], &[0x43; 16]);
+        } else {
+            assert_eq!(packet.len(), 44);
+        }
+    }
+    let (mut a, mut b) = tokio::join!(connect(first), connect(second));
+    assert_eq!(status().active, 2);
+    assert!(send(second, 9).is_some());
+    assert!(send(first, 7).is_some());
+    tokio::join!(received(&mut a, first, 7), received(&mut b, second, 9));
+    a.shutdown().await.unwrap();
+    a.read_to_end(&mut Vec::new()).await.unwrap();
+    assert_eq!(status().active, 1);
+    assert!(send(first, 8).is_none());
+    assert!(send(second, 10).is_some());
+    received(&mut b, second, 10).await;
+    let mut next = connect(first).await;
+    assert!(send(first, 8).is_some());
+    received(&mut next, first, 8).await;
+    assert_eq!(
+        (status().active, status().written, status().forwarded_bytes),
+        (2, 4, 193)
+    );
+    b.shutdown().await.unwrap();
+    next.shutdown().await.unwrap();
+    task.await.unwrap();
+    assert_eq!(status().active, 0);
+}
+
 #[tokio::test]
 async fn held_inbound_buddy_expires_unless_received_activity_is_valid() {
     use crate::buddy_socket::ExpectedInboundBuddy;
@@ -15,15 +116,24 @@ async fn held_inbound_buddy_expires_unless_received_activity_is_valid() {
         0x1122_3344,
     )
     .await;
-    let peer = peer_hello_identity();
+    let mut peer = peer_hello_identity();
+    peer.client_id = 7;
     let ip = test_bind_ip();
-    runtime
-        .buddy_registry
-        .set_expected_inbound(ExpectedInboundBuddy {
-            ip,
-            user_hash: peer.user_hash,
-            buddy_id: NodeId::from_bytes([0x25; 16]),
-        });
+    assert!(
+        runtime
+            .buddy_registry
+            .reserve_inbound(
+                ExpectedInboundBuddy {
+                    ip,
+                    user_hash: peer.user_hash,
+                    buddy_id: NodeId::from_bytes([0x25; 16]),
+                },
+                peer.tcp_port,
+                &runtime.transfer_runtime
+            )
+            .unwrap()
+            .commit()
+    );
     let task = runtime.spawn_listener_connections(2);
     let mut stream = connect_peer_and_exchange_hello(runtime.peer_addr, peer.clone()).await;
     assert!(runtime.buddy_registry.has_inbound());
@@ -74,12 +184,95 @@ async fn held_inbound_buddy_expires_unless_received_activity_is_valid() {
         .unwrap();
     assert!(!runtime.buddy_registry.has_inbound());
 
-    let mut successor = connect_peer_and_exchange_hello(runtime.peer_addr, peer).await;
+    // After a disconnect only a new accepted offer can claim a new socket.
+    assert!(
+        runtime
+            .buddy_registry
+            .reserve_inbound(
+                ExpectedInboundBuddy {
+                    ip,
+                    user_hash: peer.user_hash,
+                    buddy_id: NodeId::from_bytes([0x25; 16])
+                },
+                peer.tcp_port,
+                &runtime.transfer_runtime
+            )
+            .unwrap()
+            .commit()
+    );
+    let mut successor = connect_peer_and_exchange_hello(runtime.peer_addr, peer.clone()).await;
     assert!(runtime.buddy_registry.has_inbound());
+    // A retained upload or browse stream must lose Buddy privileges when
+    // its peer reports HighID. A later HELLO cannot reclaim the role.
+    for id in [0x1020_3040, 7] {
+        peer.client_id = id;
+        successor
+            .write_all(&encode_hello_request(&peer))
+            .await
+            .unwrap();
+        let _ = read_until_opcode(&mut successor, OP_EDONKEYPROT, OP_HELLOANSWER).await;
+        assert!(!runtime.buddy_registry.has_inbound());
+    }
     successor.shutdown().await.unwrap();
     successor.read_to_end(&mut Vec::new()).await.unwrap();
     task.await.unwrap();
     assert!(!runtime.buddy_registry.has_inbound());
+}
+
+#[tokio::test]
+async fn inbound_rehello_moves_the_busy_port_without_promoting_the_socket() {
+    let mut runtime = ListenerTestRuntime::new(
+        "inbound-hello-port-change",
+        listener_hello_identity(),
+        [0x4a; 16],
+        0x1122_3344,
+    )
+    .await;
+    let mut peer = peer_hello_identity();
+    peer.tcp_port = 4662;
+    let old = SocketAddr::from((test_bind_ip(), 4662));
+    let next = SocketAddr::from((test_bind_ip(), 4663));
+    let task = runtime.spawn_listener_connections(1);
+    let mut stream = connect_peer_and_exchange_hello(runtime.peer_addr, peer.clone()).await;
+    assert!(
+        runtime
+            .transfer_runtime
+            .try_reserve_kad_tcp_helper(old)
+            .is_none()
+    );
+    assert!(
+        runtime
+            .transfer_runtime
+            .try_reserve_kad_tcp_helper(next)
+            .is_some()
+    );
+    peer.tcp_port = 4663;
+    stream
+        .write_all(&encode_hello_request(&peer))
+        .await
+        .unwrap();
+    let _ = read_until_opcode(&mut stream, OP_EDONKEYPROT, OP_HELLOANSWER).await;
+    assert!(
+        runtime
+            .transfer_runtime
+            .try_reserve_kad_tcp_helper(old)
+            .is_some()
+    );
+    assert!(
+        runtime
+            .transfer_runtime
+            .try_reserve_kad_tcp_helper(next)
+            .is_none()
+    );
+    stream.shutdown().await.unwrap();
+    stream.read_to_end(&mut Vec::new()).await.unwrap();
+    task.await.unwrap();
+    assert!(
+        runtime
+            .transfer_runtime
+            .try_reserve_kad_tcp_helper(next)
+            .is_some()
+    );
 }
 
 async fn browse_publisher(root: &std::path::Path, file_count: usize) -> Arc<Ed2kTransferRuntime> {
@@ -1145,6 +1338,7 @@ fn upload_part_packets_split_large_uncompressed_ranges() {
         0,
         payload.len() as u64,
         &payload,
+        true,
     )
     .unwrap();
 
@@ -1191,7 +1385,8 @@ fn upload_part_packets_select_sending_opcode_per_fragment() {
     // ".mp4" is in the incompressible exclusion set, so the standard path is used
     // deterministically (no compression attempt).
     let packets =
-        super::build_upload_part_packets(&file_hash, "movie.mp4", start, end, &payload).unwrap();
+        super::build_upload_part_packets(&file_hash, "movie.mp4", start, end, &payload, true)
+            .unwrap();
     assert_eq!(packets.len(), 3, "25000 bytes split into 10240+10240+4520");
 
     let expected_i64 = [false, true, true];
@@ -1242,11 +1437,39 @@ fn upload_part_packets_select_compressed_opcode_per_block() {
         payload.extend_from_slice(b"parity");
     }
 
+    for start in [1_000, BOUNDARY + 1] {
+        let end = start + payload.len() as u64;
+        let packets =
+            super::build_upload_part_packets(&file_hash, "notes.txt", start, end, &payload, false)
+                .unwrap();
+        let i64_offsets = start > BOUNDARY;
+        let mut plain = Vec::new();
+        for reply in packets {
+            let packet = reply.packet;
+            assert_eq!(
+                packet[5],
+                if i64_offsets {
+                    OP_SENDINGPART_I64
+                } else {
+                    OP_SENDINGPART
+                }
+            );
+            let (hash, from, to, bytes) =
+                super::decode_sending_part_payload(&packet[6..], i64_offsets).unwrap();
+            assert_eq!(hash, file_hash);
+            assert_eq!(from, start + plain.len() as u64);
+            plain.extend_from_slice(bytes);
+            assert_eq!(to, start + plain.len() as u64);
+        }
+        assert_eq!(plain, payload);
+    }
+
     // Block ending above 4GiB -> every fragment is OP_COMPRESSEDPART_I64.
     let start_hi = BOUNDARY - 5_000;
     let end_hi = start_hi + payload.len() as u64;
-    let hi = super::build_upload_part_packets(&file_hash, "notes.txt", start_hi, end_hi, &payload)
-        .unwrap();
+    let hi =
+        super::build_upload_part_packets(&file_hash, "notes.txt", start_hi, end_hi, &payload, true)
+            .unwrap();
     assert!(!hi.is_empty());
     for packet in &hi {
         assert_eq!(packet.phase, "compressed_part");
@@ -1261,8 +1484,9 @@ fn upload_part_packets_select_compressed_opcode_per_block() {
     // Block entirely below 4GiB -> every fragment is the 32-bit OP_COMPRESSEDPART.
     let start_lo = 1_000u64;
     let end_lo = start_lo + payload.len() as u64;
-    let lo = super::build_upload_part_packets(&file_hash, "notes.txt", start_lo, end_lo, &payload)
-        .unwrap();
+    let lo =
+        super::build_upload_part_packets(&file_hash, "notes.txt", start_lo, end_lo, &payload, true)
+            .unwrap();
     assert!(!lo.is_empty());
     for packet in &lo {
         assert_eq!(packet.phase, "compressed_part");
@@ -1277,12 +1501,17 @@ fn upload_part_packets_select_compressed_opcode_per_block() {
 
 #[tokio::test]
 async fn listener_credits_clear_and_compressed_uploads_in_wire_units() {
-    for (file_name, compressed) in [("upload.txt", true), ("upload.zip", false)] {
-        assert_upload_credit_bytes(file_name, compressed).await;
+    for (file_name, info, compressed) in [
+        ("upload.txt", None, true),
+        ("upload.zip", None, false),
+        ("upload.txt", Some(0), false),
+        ("upload.txt", Some(2), false),
+    ] {
+        assert_upload_credit_bytes(file_name, info, compressed).await;
     }
 }
 
-async fn assert_upload_credit_bytes(file_name: &str, compressed: bool) {
+async fn assert_upload_credit_bytes(file_name: &str, info: Option<u8>, compressed: bool) {
     let mut payload = Vec::new();
     for index in 0..12_000u32 {
         writeln!(
@@ -1360,6 +1589,12 @@ async fn assert_upload_credit_bytes(file_name: &str, compressed: bool) {
     let accept_upload =
         read_until_opcode(&mut stream, OP_EDONKEYPROT, super::OP_ACCEPTUPLOADREQ).await;
     assert_eq!(accept_upload.len(), 6);
+    if let Some(version) = info {
+        stream
+            .write_all(&compression_info_answer(version))
+            .await
+            .unwrap();
+    }
 
     let mut reconstructed = Vec::new();
     let mut saw_compressed = false;
@@ -1580,6 +1815,16 @@ async fn listener_skips_duplicate_range_within_single_upload_request() {
         connect_peer_and_exchange_hello(runtime.peer_addr, peer_hello_identity()).await;
     request_upload_file(&mut stream, &file.file_hash).await;
     wait_for_upload_accept(&mut stream).await;
+    let advertised = SocketAddr::new(
+        stream.local_addr().unwrap().ip(),
+        peer_hello_identity().tcp_port,
+    );
+    let transfers = &runtime.transfer_runtime;
+    assert!(transfers.try_reserve_kad_tcp_helper(advertised).is_none());
+    assert!(transfers.try_reserve_inbound_buddy(advertised).is_none());
+    let other = SocketAddr::new(advertised.ip(), advertised.port().wrapping_add(1));
+    assert!(transfers.try_reserve_kad_tcp_helper(other).is_some());
+    assert!(transfers.try_reserve_inbound_buddy(other).is_some());
 
     request_upload_parts(
         &mut stream,
@@ -1599,6 +1844,9 @@ async fn listener_skips_duplicate_range_within_single_upload_request() {
 
     drop(stream);
     server.await.unwrap();
+    // The saved credit / upload history does not own a live endpoint.
+    assert!(transfers.try_reserve_kad_tcp_helper(advertised).is_some());
+    assert!(transfers.try_reserve_inbound_buddy(advertised).is_some());
 }
 
 #[tokio::test]

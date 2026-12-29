@@ -18,6 +18,19 @@ impl RpcManager {
         self.inner.transport.local_addr().map_err(NetError::Io)
     }
 
+    /// Concrete endpoint assigned to this transport at bind time. This is
+    /// neither a liveness check nor a guess about external NAT mappings.
+    #[must_use]
+    pub fn bound_endpoint(&self) -> Option<SocketAddr> {
+        self.inner.bound_endpoint
+    }
+
+    /// Count replies matched to live requests without allocating a diagnostics snapshot.
+    #[must_use]
+    pub fn matched_response_count(&self) -> u64 {
+        self.inner.observability.lock().matched_response_count()
+    }
+
     /// Snapshot the current tracker and response-handling counters.
     #[must_use]
     pub fn observability(&self) -> RpcObservabilitySnapshot {

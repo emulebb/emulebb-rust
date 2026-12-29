@@ -184,7 +184,7 @@ fn allocate_test_dir(
 ) -> std::path::PathBuf {
     loop {
         let sequence = next
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
                 value.checked_add(1)
             })
             .expect("test directory counter exhausted");

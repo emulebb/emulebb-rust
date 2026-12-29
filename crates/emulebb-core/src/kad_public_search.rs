@@ -140,6 +140,10 @@ fn retain_matching_keyword_names(
 }
 
 fn kad_public_search_request(request: &SearchCreate) -> Result<(SearchKeyReq, String)> {
+    SearchCreate::validate_min_complete_sources(
+        "kad",
+        request.min_complete_sources.map(u64::from),
+    )?;
     let restrictive_payload =
         encode_kad_search_expression(&request.query, &search_criteria_from_request(request))?;
     let primary_keyword = kad_public_search_keyword(&request.query)?;
@@ -216,6 +220,8 @@ fn keyword_hash_target(first_word: &str) -> NodeId {
 
 #[cfg(test)]
 mod tests {
+    mod keyword_phrases;
+
     use super::*;
     use emulebb_kad_proto::{Ed2kHash, Tag};
 
@@ -237,6 +243,18 @@ mod tests {
             album: String::new(),
             artist: String::new(),
         }
+    }
+
+    #[test]
+    fn kad_public_search_rejects_complete_source_counts_but_keeps_availability() {
+        let mut search = request("sample");
+        search.min_availability = Some(1);
+        let (availability, _) = kad_public_search_request(&search).unwrap();
+        search.min_complete_sources = Some(0);
+        let (zero, _) = kad_public_search_request(&search).unwrap();
+        assert_eq!(zero.restrictive_payload, availability.restrictive_payload);
+        search.min_complete_sources = Some(1);
+        assert!(kad_public_search_request(&search).is_err());
     }
 
     #[test]
@@ -280,6 +298,34 @@ mod tests {
         assert!(kad_public_search_keyword("").is_err());
         assert!(kad_public_search_keyword("Alpha-Beta").is_err());
         assert!(kad_public_search_keyword("\"unterminated").is_err());
+    }
+
+    #[test]
+    fn kad_quoted_phrase_matches_adjacent_words_in_an_alternate_name() {
+        let (wire, key) = kad_public_search_request(&request("\"Red Pine\"")).unwrap();
+        assert_eq!(key, "red");
+        assert_eq!(wire.target, keyword_hash_target(&key));
+        let mut result = KadSearchResult::from_tags(
+            Ed2kHash::from_bytes([1; 16]),
+            vec![
+                // Stock SearchList rechecks the literal phrase on each name.
+                Tag::filename("Red.Pine.mkv"),
+                Tag::filename("Red Other Pine.mkv"),
+                Tag::filename("Red PINE.mkv"),
+                Tag::filename("Pine Red.mkv"),
+                Tag::filename("TooRed Pine.mkv"),
+                Tag::filesize(1_024),
+            ],
+        );
+        retain_matching_keyword_names(&mut result, &key, &wire.restrictive_payload);
+        assert_eq!(result.names, ["Red PINE.mkv"]);
+    }
+
+    #[test]
+    fn kad_quoted_single_word_is_not_a_rearrangement_candidate() {
+        let (wire, key) = kad_public_search_request(&request("the \"exceptionallylong\"")).unwrap();
+        assert_eq!(key, "the");
+        assert_eq!(wire.target, keyword_hash_target("the"));
     }
 
     #[test]

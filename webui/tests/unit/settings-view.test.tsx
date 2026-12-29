@@ -55,14 +55,56 @@ describe("NAT status", () => {
         backend: "upnp", leaseKind: "finite", leaseExpiresInSecs: 60
       }] }, null, { diagnostics: {
         readiness: "ready", egress: { ed2kServer: null, stun: null }, ed2kServerVerdict: "high_id",
+        ed2kCallbackRefreshPending: true, kadTcpVerdict: "firewalled", kadUdpVerdict: "open",
+        buddyServing: { eligible: true, capacity: 8, active: 2, pending: 1, available: 5, oldestSecs: 70,
+          admitted: 3, refused: 1, expired: 0, callbacks: 3, reasks: 1, dropped: 2, limited: 1, written: 3, forwardedBytes: 120,
+          rendezvous: { received: 12, queued: 5, written: 4, hints: 2, punches: 2, failures: 2,
+            incompatible: 2, refused: 1, unknown: 1, limited: 2, malformed: 1, expired: 1 } },
+        forwardedPort: { source: "configured", status: "configured", port: null, bindConflict: false,
+          lastConfirmedAtUnixSecs: null, lastChangedAtUnixSecs: null },
         endpoints: [{ role: "ed2k_peer_tcp", localAddress: "192.168.0.8:4662", advertisedPort: 14662,
           gatewayGrant: { backend: "upnp", externalAddress: "203.0.113.8:14662", leaseKind: "finite", leaseExpiresInSecs: 60 },
           inbound: { status: "unknown" } }],
       } });
     expect(screen.getByText("Granted mappings").parentElement).toHaveTextContent("1");
-    expect(screen.getByText("Inbound reachability").parentElement).toHaveTextContent("Unknown");
+    expect(screen.getByText("Serving Kad Buddies").parentElement).toHaveTextContent("2 / 8");
+    expect(screen.getByText("Available slots").parentElement).toHaveTextContent("5");
+    expect(screen.getByText("Buddy signals written").parentElement).toHaveTextContent("3");
+    expect(screen.getByText("Buddy requests dropped").parentElement).toHaveTextContent("2 (1 rate limited)");
+    expect(screen.getByText("Rendezvous forwarded").parentElement).toHaveTextContent("4 of 12 requests");
+    expect(screen.getByText("Endpoint hints sent").parentElement).toHaveTextContent("2");
+    expect(screen.getByText("Malformed or expired").parentElement).toHaveTextContent("2");
+    expect(screen.getByText("TCP mapping").parentElement).toHaveTextContent("192.168.0.8:4662 → 203.0.113.8:14662");
+    expect(screen.getByText("Lease at last check").parentElement).toHaveTextContent("60 s remaining");
+    expect(screen.getByText("Peer-reported endpoint").parentElement).toHaveTextContent("Unknown");
+    expect(screen.getByText("Kad TCP").parentElement).toHaveTextContent("Firewalled");
+    expect(screen.getByText("Kad UDP").parentElement).toHaveTextContent("Open");
+    expect(screen.getByText(/server ID applies to the previous assignment/)).toBeInTheDocument();
     expect(screen.getByText("eD2K server ID").parentElement).toHaveTextContent("High ID");
     expect(screen.getByText("Upstream NAT").parentElement).toHaveTextContent("Unknown");
+  });
+
+  it("distinguishes a blocked external assignment from a bound or verified endpoint", () => {
+    mount(settingsFixture(), { enabled: false }, null, { diagnostics: {
+      readiness: "starting", egress: { ed2kServer: null, stun: null }, ed2kServerVerdict: "unknown",
+      ed2kCallbackRefreshPending: false, kadTcpVerdict: "unknown", kadUdpVerdict: "unknown",
+      buddyServing: { eligible: false, capacity: 0, active: 0, pending: 0, available: 0, oldestSecs: 0,
+        admitted: 0, refused: 0, expired: 0, callbacks: 0, reasks: 0, dropped: 0, limited: 0, written: 0, forwardedBytes: 0,
+          rendezvous: { received: 0, queued: 0, written: 0, hints: 0, punches: 0, failures: 0,
+            incompatible: 0, refused: 0, unknown: 0, limited: 0, malformed: 0, expired: 0 } },
+      forwardedPort: { source: "gluetun", status: "assigned", port: 45678, bindConflict: true,
+        lastChangedAtUnixSecs: 1_800_000_000, lastConfirmedAtUnixSecs: 1_800_000_001 },
+      endpoints: []
+    } });
+    expect(screen.getByText("Port source").parentElement).toHaveTextContent("Gluetun");
+    expect(screen.getByText("Assigned peer port").parentElement).toHaveTextContent("45678");
+    expect(screen.getByText(/Port in use or restricted/)).toBeInTheDocument();
+    expect(screen.queryByText("Peer-reported endpoint")).toBeNull();
+    expect(screen.getByText("Kad TCP").parentElement).toHaveTextContent("Unknown");
+    expect(screen.getByText("Kad UDP").parentElement).toHaveTextContent("Unknown");
+    expect(screen.queryByText(/server ID applies to the previous assignment/)).toBeNull();
+    expect(screen.queryByText("Rendezvous forwarded")).toBeNull();
+    expect(screen.queryByText("eD2K peer TCP listener")).toBeNull();
   });
 
   it.each<NatStatus>([
@@ -91,6 +133,43 @@ describe("canonical settings", () => {
     expect(parseSetting(field, { ...draft, text })).toBe(text);
     expect(parseSetting(field, { ...draft, text: "\ufeff" })).toBe("\ufeff");
     expect(parseSetting(field, { ...draft, unset: true })).toBeNull();
+  });
+
+  it("copies a validated TCP port once and saves two independent settings in one revision", async () => {
+    const { patch, session } = mount();
+    const copy = screen.getByRole("button", { name: "Copy TCP port to UDP" });
+    useCustom("TCP listening port");
+    fill("TCP listening port", "65536");
+    expect(copy).toBeDisabled();
+    fill("TCP listening port", "45678");
+    fireEvent.click(copy);
+    const udp = screen.getByLabelText("UDP listening port", { exact: true });
+    expect(udp).toBeEnabled();
+    expect(udp).toHaveValue("45678");
+    fill("TCP listening port", "45679");
+    expect(udp).toHaveValue("45678");
+    fill("TCP listening port", "45678");
+    save();
+    await waitFor(() => expect(patch).toHaveBeenCalledWith({
+      expectedRevision: "9007199254740993", set: { network: { p2p: { tcpPort: 45678, udpPort: 45678 } } }
+    }, session.signal));
+    expect(patch).toHaveBeenCalledTimes(1);
+    await waitFor(() => expect(screen.getByText("Saved changes require a daemon restart.")).toBeInTheDocument());
+    expect(screen.getByText("Running: 20019")).toBeInTheDocument();
+    expect(screen.getByText("Running: 20020")).toBeInTheDocument();
+  });
+
+  it("selects a port source without copying temporary grants into saved ports", async () => {
+    const { patch, session } = mount();
+    const source = screen.getByLabelText("Peer port source", { exact: true });
+    expect(source).toHaveDisplayValue("Configured listeners");
+    useCustom("Peer port source");
+    fireEvent.change(source, { target: { value: "leaseFile" } });
+    expect(screen.getByText(/Both listeners will wait/)).toBeInTheDocument();
+    save();
+    await waitFor(() => expect(patch).toHaveBeenCalledWith({
+      expectedRevision: "9007199254740993", set: { network: { p2p: { forwardedPortSource: "leaseFile" } } }
+    }, session.signal));
   });
 
   it("selects the stock client identity and shows it is pending restart", async () => {

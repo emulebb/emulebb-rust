@@ -11,6 +11,7 @@ use tokio::time::{Instant, error::Elapsed, timeout_at};
 
 use crate::{ed2k_string::Ed2kStringEncoding, ed2k_transfer::Ed2kTransferRuntime};
 
+use super::peer_upload::{PeerInput, PeerUploadFacet, wait_for_peer_input};
 use super::{
     Ed2kHelloIdentity, Ed2kPeerDispatcher, EmuleTcpPacket, OP_ASKSHAREDDIRS, OP_ASKSHAREDFILES,
     OP_ASKSHAREDFILESDIR,
@@ -280,6 +281,7 @@ pub(super) enum PeerOrBrowse {
     Packet(std::result::Result<Result<Option<EmuleTcpPacket>>, Elapsed>),
     Browse(Vec<u8>),
     AichWork,
+    Upload,
 }
 
 pub(super) async fn read_peer_or_browse(
@@ -287,17 +289,21 @@ pub(super) async fn read_peer_or_browse(
     read_timeout: Duration,
     flow: &'static str,
     peer_addr: SocketAddr,
+    upload: Option<&mut PeerUploadFacet>,
     aich_work: impl Future<Output = ()>,
 ) -> PeerOrBrowse {
     let deadline = Instant::now() + read_timeout;
     let input = tokio::select! {
         biased;
-        input = timeout_at(deadline, transport.wait_for_input()) => input,
+        input = timeout_at(deadline, wait_for_peer_input(transport, upload)) => input,
         () = aich_work => return PeerOrBrowse::AichWork,
     };
     let read = match input {
-        Ok(Ok(Some(frame))) => return PeerOrBrowse::Browse(frame),
-        Ok(Ok(None)) => Ok(read_ready_packet(transport, deadline, flow, peer_addr).await),
+        Ok(Ok(PeerInput::Upload)) => return PeerOrBrowse::Upload,
+        Ok(Ok(PeerInput::Socket(Some(frame)))) => return PeerOrBrowse::Browse(frame),
+        Ok(Ok(PeerInput::Socket(None))) => {
+            Ok(read_ready_packet(transport, deadline, flow, peer_addr).await)
+        }
         Ok(Err(error)) => Ok(Err(error.into())),
         Err(elapsed) => Err(elapsed),
     };

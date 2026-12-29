@@ -113,6 +113,103 @@ impl BootstrapOnlyNodes {
     }
 }
 
+/// A second outage can checkpoint an empty or partially rebuilt table.
+/// Keep only bounded, process-local response expectations across such flaps.
+/// They never enter the routing snapshot or preload RPC identity or key state.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct RecoverySeeds(Arc<[RecoverySeed]>);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct RecoverySeed {
+    pub endpoint: SocketAddrV4,
+    pub expected_id: NodeId,
+    pub seen: std::time::SystemTime,
+}
+
+const RECOVERY_LIMIT: usize = 10;
+const RECOVERY_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(24 * 3600);
+
+impl RecoverySeeds {
+    /// Only for reattachment to the same running daemon's last checkpoint.
+    /// Normal restore, cold starts and nodes.dat imports retain strict expiry.
+    pub(crate) fn extend_from_expired(
+        &self,
+        records: &[crate::RoutingSnapshotContact],
+        own_id: NodeId,
+        now: std::time::SystemTime,
+    ) -> Self {
+        use emulebb_kad_routing::{Contact, ContactType};
+        let mut seeds = Vec::<RecoverySeed>::with_capacity(RECOVERY_LIMIT);
+        // A newer observation of the endpoint or identity supersedes an old
+        // hint, even when that observation is now unresponsive or rejected.
+        seeds.extend(self.current(now).filter(|seed| {
+            seed.expected_id != own_id
+                && !records
+                    .iter()
+                    .any(|r| r.node_id == seed.expected_id || r.ip == *seed.endpoint.ip())
+        }));
+        for record in records {
+            let Ok(c) = Contact::try_from(record) else {
+                continue;
+            };
+            if !c.verified
+                || c.contact_type != ContactType::Active
+                || c.probe_type > 2
+                || c.id == NodeId::ZERO
+                || c.id == own_id
+                || !c.expires_at.is_some_and(|expiry| {
+                    expiry <= now
+                        && expiry
+                            .duration_since(c.last_seen)
+                            .is_ok_and(|lifetime| lifetime > std::time::Duration::from_secs(120))
+                })
+                || c.last_type_set_at.is_some_and(|probe| probe > c.last_seen)
+                || !now
+                    .duration_since(c.last_seen)
+                    .is_ok_and(|age| age < RECOVERY_MAX_AGE)
+                || !crate::traversal::contact_endpoint_allowed(
+                    c.ip,
+                    c.udp_port,
+                    c.kad_version,
+                    None,
+                )
+            {
+                continue;
+            }
+            let candidate = RecoverySeed {
+                endpoint: SocketAddrV4::new(c.ip, c.udp_port),
+                expected_id: c.id,
+                seen: c.last_seen,
+            };
+            // One hint per address, newest first. Do not sort or clone the table.
+            if let Some(index) = seeds.iter().position(|seed| *seed.endpoint.ip() == c.ip) {
+                if seeds[index].seen >= candidate.seen {
+                    continue;
+                }
+                seeds.remove(index);
+            }
+            let pos = seeds.partition_point(|seed| seed.seen >= candidate.seen);
+            if pos < RECOVERY_LIMIT {
+                if seeds.len() == RECOVERY_LIMIT {
+                    seeds.pop();
+                }
+                seeds.insert(pos, candidate);
+            }
+        }
+        Self(seeds.into())
+    }
+
+    pub(crate) fn current(
+        &self,
+        now: std::time::SystemTime,
+    ) -> impl Iterator<Item = RecoverySeed> + '_ {
+        self.0.iter().copied().filter(move |seed| {
+            now.duration_since(seed.seen)
+                .is_ok_and(|age| age < RECOVERY_MAX_AGE)
+        })
+    }
+}
+
 /// Classify and select an edition-1 source without materializing its records.
 /// Retain the 50 nearest valid endpoints, using the stock XOR distance order.
 pub fn parse_bootstrap_only_nodes_dat(

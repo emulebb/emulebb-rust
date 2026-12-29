@@ -3,7 +3,7 @@ use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
 use super::Ed2kTransferRuntime;
-use emulebb_metadata::JobToken;
+use emulebb_metadata::{DownloadRouteSource, JobToken};
 
 const DOWNLOAD_ACTIVITY_STALE_AFTER: Duration = Duration::from_secs(30);
 
@@ -86,7 +86,6 @@ pub(super) struct Ed2kDownloadActivity {
 /// Live per-source download state for one peer of one file. In-memory only.
 #[derive(Debug, Clone)]
 pub(super) struct Ed2kSourceActivity {
-    endpoint: SocketAddr,
     user_hash: Option<[u8; 16]>,
     connect_options: Option<u8>,
     last_seen_at: Instant,
@@ -104,6 +103,54 @@ pub(super) struct Ed2kSourceActivity {
     client_software: Option<String>,
 }
 
+fn kad_owner_hash(owner: DownloadRouteSource) -> Option<[u8; 16]> {
+    match owner {
+        DownloadRouteSource::KadLowId(hash) => Some(hash),
+        _ => None,
+    }
+}
+
+impl Ed2kSourceActivity {
+    fn new(now: Instant, owner: DownloadRouteSource) -> Self {
+        Self {
+            user_hash: kad_owner_hash(owner),
+            connect_options: None,
+            last_seen_at: now,
+            last_payload_at: None,
+            window: DatarateWindow::default(),
+            part_bitmap: None,
+            part_bitmap_at: None,
+            queue_rank: None,
+            client_software: None,
+        }
+    }
+}
+
+/// The accepted port is available for correlating packet diagnostics only.
+/// Use the admission owner for all protocol state, including prefix flushes.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct DownloadActivityPeer {
+    owner: DownloadRouteSource,
+    #[cfg(feature = "packet-diagnostics")]
+    socket: SocketAddr,
+}
+
+impl DownloadActivityPeer {
+    pub(crate) fn new(owner: DownloadRouteSource, _socket: SocketAddr) -> Self {
+        Self {
+            owner,
+            #[cfg(feature = "packet-diagnostics")]
+            socket: _socket,
+        }
+    }
+}
+
+impl From<SocketAddr> for DownloadActivityPeer {
+    fn from(address: SocketAddr) -> Self {
+        Self::new(address.into(), address)
+    }
+}
+
 /// Distinct complete and partial copies established by protocol status.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -112,15 +159,13 @@ pub struct Ed2kObservedSourceCounts {
     pub partial_sources: u32,
 }
 
-/// Snapshot of one live source for the REST transfer-source/detail views.
+/// Snapshot of one live source, keyed independently of its transport.
 #[derive(Debug, Clone)]
 pub struct Ed2kLiveSource {
-    pub endpoint: SocketAddr,
+    pub owner: DownloadRouteSource,
     pub user_hash: Option<[u8; 16]>,
     pub connect_options: Option<u8>,
-    /// Exact per-part availability advertised by this source. Kept in the
-    /// public snapshot so source exchange can apply the requester's part-needed
-    /// filter instead of reducing the state to a count.
+    /// Exact per-part availability advertised by this source.
     pub part_bitmap: Option<Vec<bool>>,
     pub download_speed_bytes_per_sec: u64,
     pub transferring: bool,
@@ -188,7 +233,7 @@ impl Ed2kTransferRuntime {
     pub(crate) fn note_download_source_bytes(
         &self,
         token: JobToken,
-        peer: SocketAddr,
+        peer: impl Into<DownloadActivityPeer>,
         user_hash: Option<[u8; 16]>,
         connect_options: Option<u8>,
         byte_count: u64,
@@ -206,16 +251,24 @@ impl Ed2kTransferRuntime {
     pub(crate) fn note_download_source_bytes_at(
         &self,
         token: JobToken,
-        peer: SocketAddr,
+        peer: impl Into<DownloadActivityPeer>,
         user_hash: Option<[u8; 16]>,
         connect_options: Option<u8>,
         byte_count: u64,
         now: Instant,
     ) {
+        let peer = peer.into();
         let user_hash = user_hash.filter(|hash| *hash != [0; 16]);
         let Some(_session) = self.active_job_session(token) else {
             return;
         };
+        // Both completed requests and salvaged prefixes have passed payload
+        // admission here. Queue/rank updates have a zero count.
+        if byte_count > 0
+            && let DownloadRouteSource::Endpoint(SocketAddr::V4(endpoint)) = peer.owner
+        {
+            self.empty_grants.lock().productive(token.job_id, endpoint);
+        }
         let Ok(mut sources) = self.download_sources.lock() else {
             return;
         };
@@ -227,20 +280,8 @@ impl Ed2kTransferRuntime {
         // is never a candidate for eviction here.
         evict_stale_sources(peers, now);
         let entry = peers
-            .entry(peer.to_string())
-            .or_insert_with(|| Ed2kSourceActivity {
-                endpoint: peer,
-                user_hash,
-                connect_options,
-                last_seen_at: now,
-                last_payload_at: None,
-                window: DatarateWindow::default(),
-                part_bitmap: None,
-                part_bitmap_at: None,
-                queue_rank: None,
-                client_software: None,
-            });
-        entry.endpoint = peer;
+            .entry(peer.owner)
+            .or_insert_with(|| Ed2kSourceActivity::new(now, peer.owner));
         if let Some(user_hash) = user_hash {
             if entry.user_hash != Some(user_hash) {
                 entry.part_bitmap = None;
@@ -268,7 +309,7 @@ impl Ed2kTransferRuntime {
                 "sched",
                 "download_payload_accepted",
                 "info",
-                serde_json::json!({ "jobId": token.job_id.to_string(), "generation": token.generation, "peer": peer.to_string() }),
+                serde_json::json!({ "jobId": token.job_id.to_string(), "generation": token.generation, "peer": peer.socket.to_string() }),
                 serde_json::json!({ "bytes": byte_count, "clientSoftware": software }),
             );
         }
@@ -298,7 +339,7 @@ impl Ed2kTransferRuntime {
     pub(crate) fn note_download_source_part_bitmap_at(
         &self,
         token: JobToken,
-        peer: SocketAddr,
+        peer: impl Into<DownloadRouteSource>,
         user_hash: Option<[u8; 16]>,
         connect_options: Option<u8>,
         bitmap: Vec<bool>,
@@ -306,7 +347,7 @@ impl Ed2kTransferRuntime {
     ) -> bool {
         self.record_download_source_status(
             token,
-            peer,
+            peer.into(),
             (user_hash, connect_options),
             bitmap,
             now,
@@ -319,7 +360,7 @@ impl Ed2kTransferRuntime {
     pub(crate) fn note_download_source_reask_bitmap(
         &self,
         token: JobToken,
-        peer: SocketAddr,
+        peer: DownloadRouteSource,
         bitmap: Vec<bool>,
         received_at: Instant,
         our_parts: Option<&[bool]>,
@@ -327,7 +368,7 @@ impl Ed2kTransferRuntime {
         self.record_download_source_status(
             token,
             peer,
-            (None, None),
+            (kad_owner_hash(peer), None),
             bitmap,
             received_at,
             our_parts,
@@ -349,7 +390,7 @@ impl Ed2kTransferRuntime {
     fn record_download_source_status(
         &self,
         token: JobToken,
-        peer: SocketAddr,
+        peer: DownloadRouteSource,
         identity: (Option<[u8; 16]>, Option<u8>),
         bitmap: Vec<bool>,
         now: Instant,
@@ -366,23 +407,11 @@ impl Ed2kTransferRuntime {
         let peers = sources.entry(token).or_default();
         evict_stale_sources(peers, now);
         let entry = peers
-            .entry(peer.to_string())
-            .or_insert_with(|| Ed2kSourceActivity {
-                endpoint: peer,
-                user_hash,
-                connect_options,
-                last_seen_at: now,
-                last_payload_at: None,
-                window: DatarateWindow::default(),
-                part_bitmap: None,
-                part_bitmap_at: None,
-                queue_rank: None,
-                client_software: None,
-            });
+            .entry(peer)
+            .or_insert_with(|| Ed2kSourceActivity::new(now, peer));
         if entry.part_bitmap_at.is_some_and(|received| now < received) {
             return false;
         }
-        entry.endpoint = peer;
         // The bitmap belongs to this observation, including when it is anonymous.
         entry.user_hash = user_hash;
         if connect_options.is_some() {
@@ -455,7 +484,7 @@ impl Ed2kTransferRuntime {
     pub(crate) fn note_download_source_queue_rank(
         &self,
         token: JobToken,
-        peer: SocketAddr,
+        peer: impl Into<DownloadRouteSource>,
         rank: u32,
     ) -> bool {
         let Some(_session) = self.active_job_session(token) else {
@@ -467,20 +496,10 @@ impl Ed2kTransferRuntime {
         };
         let peers = sources.entry(token).or_default();
         evict_stale_sources(peers, now);
+        let owner = peer.into();
         let entry = peers
-            .entry(peer.to_string())
-            .or_insert_with(|| Ed2kSourceActivity {
-                endpoint: peer,
-                user_hash: None,
-                connect_options: None,
-                last_seen_at: now,
-                last_payload_at: None,
-                window: DatarateWindow::default(),
-                part_bitmap: None,
-                part_bitmap_at: None,
-                queue_rank: None,
-                client_software: None,
-            });
+            .entry(owner)
+            .or_insert_with(|| Ed2kSourceActivity::new(now, owner));
         entry.last_seen_at = now;
         entry.queue_rank = Some(rank);
         true
@@ -491,9 +510,10 @@ impl Ed2kTransferRuntime {
     pub(crate) fn note_download_source_software(
         &self,
         token: JobToken,
-        peer: SocketAddr,
+        peer: impl Into<DownloadActivityPeer>,
         software: String,
     ) {
+        let peer = peer.into();
         let Some(_session) = self.active_job_session(token) else {
             return;
         };
@@ -504,19 +524,8 @@ impl Ed2kTransferRuntime {
         let peers = sources.entry(token).or_default();
         evict_stale_sources(peers, now);
         let entry = peers
-            .entry(peer.to_string())
-            .or_insert_with(|| Ed2kSourceActivity {
-                endpoint: peer,
-                user_hash: None,
-                connect_options: None,
-                last_seen_at: now,
-                last_payload_at: None,
-                window: DatarateWindow::default(),
-                part_bitmap: None,
-                part_bitmap_at: None,
-                queue_rank: None,
-                client_software: None,
-            });
+            .entry(peer.owner)
+            .or_insert_with(|| Ed2kSourceActivity::new(now, peer.owner));
         entry.last_seen_at = now;
         #[cfg(feature = "packet-diagnostics")]
         let diagnostic_software = software.clone();
@@ -527,7 +536,7 @@ impl Ed2kTransferRuntime {
             "sched",
             "download_source_software",
             "info",
-            serde_json::json!({ "jobId": token.job_id.to_string(), "generation": token.generation, "peer": peer.to_string() }),
+            serde_json::json!({ "jobId": token.job_id.to_string(), "generation": token.generation, "peer": peer.socket.to_string() }),
             serde_json::json!({ "clientSoftware": diagnostic_software }),
         );
     }
@@ -553,12 +562,17 @@ impl Ed2kTransferRuntime {
             return;
         };
         let now = Instant::now();
-        for peer in peers
-            .values()
-            .filter(|peer| !is_activity_stale(peer.last_seen_at, now))
-        {
+        for (&owner, peer) in peers {
+            // Serving SX must never turn a callback's transient socket or
+            // reported TCP number into a direct source for other clients.
+            let DownloadRouteSource::Endpoint(endpoint) = owner else {
+                continue;
+            };
+            if is_activity_stale(peer.last_seen_at, now) {
+                continue;
+            }
             if !visit(
-                peer.endpoint,
+                endpoint,
                 peer.user_hash,
                 peer.connect_options,
                 peer.part_bitmap.as_deref(),
@@ -573,12 +587,26 @@ impl Ed2kTransferRuntime {
         self.live_download_sources_at(token, Instant::now())
     }
 
-    /// Inspect one exact execution/endpoint without allocating a diagnostic
+    /// Count recent owners without copying their software or availability maps.
+    pub fn live_download_source_count(&self, token: JobToken) -> u32 {
+        let Ok(sources) = self.download_sources.lock() else {
+            return 0;
+        };
+        let now = Instant::now();
+        sources.get(&token).map_or(0, |peers| {
+            peers
+                .values()
+                .filter(|peer| !is_activity_stale(peer.last_seen_at, now))
+                .count() as u32
+        })
+    }
+
+    /// Inspect one exact execution and owner without allocating a diagnostic
     /// snapshot. The caller admits any text it copies inside the callback.
     pub fn with_live_download_source_stats<R>(
         &self,
         token: JobToken,
-        endpoint: &str,
+        owner: DownloadRouteSource,
         read: impl FnOnce(Option<Ed2kLiveSourceStats<'_>>) -> R,
     ) -> R {
         let Ok(sources) = self.download_sources.lock() else {
@@ -587,7 +615,7 @@ impl Ed2kTransferRuntime {
         let now = Instant::now();
         let peer = sources
             .get(&token)
-            .and_then(|peers| peers.get(endpoint))
+            .and_then(|peers| peers.get(&owner))
             .filter(|peer| !is_activity_stale(peer.last_seen_at, now));
         read(peer.map(|peer| Ed2kLiveSourceStats {
             download_speed_bytes_per_sec: source_speed_bytes_per_sec(peer, now),
@@ -612,10 +640,10 @@ impl Ed2kTransferRuntime {
             return Vec::new();
         };
         peers
-            .values()
-            .filter(|peer| !is_activity_stale(peer.last_seen_at, now))
-            .map(|peer| Ed2kLiveSource {
-                endpoint: peer.endpoint,
+            .iter()
+            .filter(|(_, peer)| !is_activity_stale(peer.last_seen_at, now))
+            .map(|(&owner, peer)| Ed2kLiveSource {
+                owner,
                 user_hash: peer.user_hash,
                 connect_options: peer.connect_options,
                 part_bitmap: peer.part_bitmap.clone(),
@@ -630,6 +658,81 @@ impl Ed2kTransferRuntime {
                 client_software: peer.client_software.clone(),
             })
             .collect()
+    }
+
+    pub(crate) fn queued_source_bitmap(
+        &self,
+        token: JobToken,
+        address: SocketAddr,
+        hash: [u8; 16],
+    ) -> Option<std::sync::Arc<[bool]>> {
+        let sources = self.download_sources.lock().ok()?;
+        let source = sources.get(&token)?.get(&address.into())?;
+        if source.user_hash != Some(hash)
+            || is_protocol_stale(source.part_bitmap_at?, Instant::now())
+        {
+            return None;
+        }
+        Some(source.part_bitmap.as_deref()?.into())
+    }
+
+    /// Count distinct live reporters rather than treating every discovered
+    /// address as a working source. A queued peer (including a full queue),
+    /// recent payload or an established download route is valid for SX2.
+    pub(super) fn source_exchange_counts(
+        &self,
+        token: JobToken,
+        endpoint: SocketAddr,
+        hash: Option<[u8; 16]>,
+        total_hint: usize,
+        now: Instant,
+    ) -> super::SourceExchangeCounts {
+        use super::{DownloadConnectionRoute, SourceExchangeCounts};
+        let mut counts = SourceExchangeCounts {
+            total: total_hint,
+            ..Default::default()
+        };
+        let Ok(sources) = self.download_sources.lock() else {
+            return counts;
+        };
+        let Some(peers) = sources.get(&token) else {
+            return counts;
+        };
+        let mut valid = std::collections::HashSet::new();
+        let mut latest = None;
+        let hash = hash.filter(|hash| *hash != [0; 16]);
+        let mut seen = 0usize;
+        for (&owner, peer) in peers
+            .iter()
+            .filter(|(_, peer)| !is_protocol_stale(peer.last_seen_at, now))
+        {
+            seen += 1;
+            let known = peer.user_hash.filter(|hash| *hash != [0; 16]);
+            if peer.queue_rank.is_some()
+                || peer
+                    .last_payload_at
+                    .is_some_and(|last| !is_activity_stale(last, now))
+                || self.download_connection_route(token, owner) != DownloadConnectionRoute::Idle
+            {
+                valid.insert((known, known.is_none().then_some(owner)));
+            }
+            let matches = match (hash, known) {
+                (Some(want), Some(observed)) => want == observed,
+                _ => owner == DownloadRouteSource::Endpoint(endpoint),
+            };
+            if matches
+                && let Some(received) = peer.part_bitmap_at
+                && !is_protocol_stale(received, now)
+                && latest.is_none_or(|last| received > last)
+                && let Some(parts) = peer.part_bitmap.as_ref()
+            {
+                latest = Some(received);
+                counts.complete = !parts.is_empty() && parts.iter().all(|part| *part);
+            }
+        }
+        counts.total = counts.total.max(seen);
+        counts.valid = valid.len();
+        counts
     }
 
     pub fn observed_download_source_counts(
@@ -652,22 +755,19 @@ impl Ed2kTransferRuntime {
         let sources = self.download_sources.lock().ok()?;
         let peers = sources.get(&token)?;
         let mut identities = HashMap::new();
-        for peer in peers.values() {
+        for (&owner, peer) in peers {
             let (Some(bitmap), Some(received)) = (&peer.part_bitmap, peer.part_bitmap_at) else {
                 continue;
             };
             if bitmap.len() != total_parts || is_protocol_stale(received, now) {
                 continue;
             }
-            let identity = (
-                peer.user_hash,
-                peer.user_hash.is_none().then_some(peer.endpoint),
-            );
+            let identity = (peer.user_hash, peer.user_hash.is_none().then_some(owner));
             let latest = identities
                 .entry(identity)
-                .or_insert((received, peer.endpoint, bitmap));
-            if (received, peer.endpoint) > (latest.0, latest.1) {
-                *latest = (received, peer.endpoint, bitmap);
+                .or_insert((received, owner, bitmap));
+            if (received, owner) > (latest.0, latest.1) {
+                *latest = (received, owner, bitmap);
             }
         }
         if identities.is_empty() {
@@ -866,7 +966,7 @@ fn is_protocol_stale(last_seen_at: Instant, now: Instant) -> bool {
 /// Drop per-source entries beyond the protocol-knowledge window. Activity views
 /// independently hide entries after 30 seconds, while this longer bound keeps
 /// file status available for the next stock-cadence UDP reask.
-fn evict_stale_sources(peers: &mut HashMap<String, Ed2kSourceActivity>, now: Instant) {
+fn evict_stale_sources(peers: &mut HashMap<DownloadRouteSource, Ed2kSourceActivity>, now: Instant) {
     peers.retain(|_, peer| !is_protocol_stale(peer.last_seen_at, now));
 }
 

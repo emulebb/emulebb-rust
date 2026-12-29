@@ -305,7 +305,11 @@ async fn completed_verification_reports_output_damage_without_reopening_history(
     let payload = b"completed output payload";
     let token = verified_payload(&core, payload).await;
     core.ed2k_transfers
-        .materialize_completed_payload(token, &core.transfer_root.join("incoming"))
+        .materialize_with_space(
+            token,
+            &core.transfer_root.join("incoming"),
+            &crate::disk_guard::DeliveryBudget(&core),
+        )
         .await
         .unwrap();
     let (output, _) = core
@@ -367,7 +371,11 @@ async fn verification_checks_recorded_delivery_before_job_finalization() {
     let token = verified_payload(&core, payload).await;
     let Ed2kDeliveryOutcome::Delivered(output) = core
         .ed2k_transfers
-        .materialize_completed_payload(token, &core.transfer_root.join("incoming"))
+        .materialize_with_space(
+            token,
+            &core.transfer_root.join("incoming"),
+            &crate::disk_guard::DeliveryBudget(&core),
+        )
         .await
         .unwrap()
     else {

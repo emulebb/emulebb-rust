@@ -71,11 +71,12 @@ pub use download_peer_store::hostname::{
     MAX_DOWNLOAD_HOSTNAME_HINTS, MetadataDownloadHostnameHint,
 };
 pub use download_peer_store::{
-    DownloadDiscoverySource, MetadataDownloadAvailabilityQuery, MetadataDownloadCommentEntry,
-    MetadataDownloadCommentPage, MetadataDownloadInitialPeers, MetadataDownloadNameEntry,
-    MetadataDownloadPeerChange, MetadataDownloadPeerDelta, MetadataDownloadScarcityQuery,
-    MetadataDownloadSourceAvailability, MetadataDownloadSourceEndpoint,
-    MetadataDownloadSourceEntry, MetadataDownloadSourcePage, MetadataDownloadSourceRoute,
+    DownloadDiscoverySource, DownloadRouteSource, MetadataDiscoveredSource,
+    MetadataDownloadAvailabilityQuery, MetadataDownloadCommentEntry, MetadataDownloadCommentPage,
+    MetadataDownloadInitialPeers, MetadataDownloadNameEntry, MetadataDownloadPeerChange,
+    MetadataDownloadPeerDelta, MetadataDownloadScarcityQuery, MetadataDownloadSourceAvailability,
+    MetadataDownloadSourceEndpoint, MetadataDownloadSourceEntry, MetadataDownloadSourcePage,
+    MetadataDownloadSourceRoute,
 };
 mod identity_model;
 mod identity_store;
@@ -153,6 +154,7 @@ mod upload_priority;
 mod upload_wait_store;
 
 pub use aich_recovery_store::MetadataAichRecoverySet;
+pub use delivery_exclusion_store::DeliveryReservationScan;
 pub use discovery_store::{DiscoveryDomain, DiscoveryInitializationStatus};
 pub use download_evidence_model::{
     MetadataCurrentSharedFile, MetadataDownloadContentVerification, MetadataSharedCopyCandidate,
@@ -168,15 +170,16 @@ pub use kad_publish_model::{
     MetadataKadNotePublish, MetadataKadOutboundKeyword, MetadataKadOutboundPublish,
     MetadataKadOutboundPublishKey, MetadataKadOutboundPublishSchedule, MetadataKadPublishCache,
     MetadataKadPublishChange, MetadataKadPublishFamily, MetadataKadPublishKey,
-    MetadataKadSourcePublish,
+    MetadataKadSourcePublish, MetadataKadSourceReachability, MetadataKadSourceRoute,
 };
 pub use kad_routing_store::{
     KAD_ROUTING_MAX_CONTACTS, KadRoutingContact, KadRoutingContactType, KadRoutingSnapshot,
 };
 pub use local_file_store::{
-    MetadataContentConflict, MetadataContentEdit, MetadataLocalFileInstance,
-    MetadataLocalReloadEntry, MetadataLocalShareEntry, MetadataSharedFileCursor,
-    MetadataSharedFilePage, MetadataSharedFileQuery, MetadataVerifiedLocalContent,
+    MetadataCatalogRebuildRow, MetadataContentConflict, MetadataContentEdit,
+    MetadataLocalFileInstance, MetadataLocalReloadEntry, MetadataLocalShareEntry,
+    MetadataSharedFileCursor, MetadataSharedFilePage, MetadataSharedFileQuery,
+    MetadataVerifiedLocalContent,
 };
 pub use model::{
     MetadataIndexedFile, MetadataIndexedFileOrigin, MetadataLibraryRoot, MetadataLibraryRootDelete,
@@ -186,7 +189,10 @@ pub use native_file::{
     NativeFileFingerprint, NativeFileIdentity, NativeFileIdentityEvidence, NativeFileTimestamp,
 };
 pub use native_path::NativePath;
-pub use peer_model::{MetadataPeerCredit, MetadataPeerCreditDelta, has_usable_peer_user_hash};
+pub use peer_model::{
+    MetadataPeerCredit, MetadataPeerCreditDelta, has_usable_peer_user_hash,
+    normalize_peer_file_rating,
+};
 pub use peer_store::{
     MetadataFileUploadDelta, MetadataFileUploadSnapshot, MetadataFileUploadTotals,
 };

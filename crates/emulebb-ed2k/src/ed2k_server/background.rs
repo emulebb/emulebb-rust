@@ -1,5 +1,5 @@
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashSet,
     net::{IpAddr, Ipv4Addr, SocketAddr},
     sync::Arc,
     time::{Duration, Instant},
@@ -7,33 +7,32 @@ use std::{
 
 use anyhow::{Context, Result};
 use tokio::{
-    sync::{RwLock, mpsc, oneshot},
+    sync::{mpsc, oneshot},
     time::Instant as TokioInstant,
 };
 use tokio_util::sync::CancellationToken;
-use tracing::{debug, warn};
+use tracing::debug;
 
 use emulebb_kad_proto::Ed2kHash;
 
+pub(super) mod source_batch;
 use super::packet_handler::CallbackRefusal;
 use super::{
     Ed2kFoundSource, Ed2kSearchFile, Ed2kServerSearchObservation, Ed2kServerState,
-    Ed2kServerUdpStatusEvidence, OP_CALLBACKREQUEST, OP_GLOBFOUNDSOURCES, OP_GLOBSEARCHRES,
-    OP_GLOBSERVSTATRES, OP_SEARCHREQUEST, OfferFilesPublishStats, ResolvedServerEntry,
-    SERVER_TCP_FLAG_LARGEFILES, SearchCriteria, ServerSession, ServerSessionPhase, ServerUdpPacket,
-    decode_udp_found_source_sets, decode_udp_search_result_pages,
-    encode_search_request_with_criteria, encode_source_request, is_low_id, merge_found_sources,
-    send_due_offer_files_advertisement, source_request_opcode, supports_tcp_source_size,
-    validate_found_sources, wait_for_offer_files_settle,
+    Ed2kServerUdpStatusEvidence, OP_CALLBACKREQUEST, OP_GLOBSERVSTATRES, OP_SEARCHREQUEST,
+    OfferFilesPublishStats, ResolvedServerEntry, SERVER_TCP_FLAG_LARGEFILES, SearchCriteria,
+    ServerSession, ServerSessionPhase, ServerUdpPacket, encode_search_request_with_criteria,
+    encode_source_request, is_low_id, send_due_offer_files_advertisement, source_request_opcode,
+    supports_tcp_source_size, wait_for_offer_files_settle,
 };
 use crate::ed2k_transfer::Ed2kSharedCatalog;
+use source_batch::SourceBatchAdmission;
 
 type BackgroundKeywordSearchResponse =
     std::result::Result<Ed2kBackgroundKeywordSearchOutcome, BackgroundSearchFailure>;
 type BackgroundSourceSearchResponse =
     std::result::Result<Vec<Ed2kFoundSource>, BackgroundSearchFailure>;
-type BackgroundSourceBatchSearchResponse =
-    std::result::Result<HashMap<Ed2kHash, Ed2kServerSourceSearchResult>, BackgroundSearchFailure>;
+type BackgroundSourceBatchSearchResponse = std::result::Result<(), BackgroundSearchFailure>;
 type BackgroundCallbackRequestResponse =
     std::result::Result<oneshot::Receiver<()>, BackgroundSearchFailure>;
 type BackgroundPublishResponse =
@@ -59,12 +58,17 @@ impl std::fmt::Display for Ed2kBackgroundSearchInterrupted {
 
 impl std::error::Error for Ed2kBackgroundSearchInterrupted {}
 
-/// Terminal outcome of a keyword search that ran on a live background server
-/// session. A timeout is distinct from a valid zero-result reply.
+/// Outcome on the connected server. A valid final page can be empty.
+/// Partial outcomes retain the pages already emitted as observations.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Ed2kBackgroundKeywordSearchOutcome {
     Replied(Vec<Ed2kSearchFile>),
+    /// No valid page arrived before the original query deadline.
     TimedOut,
+    /// At least one page arrived but the next one missed that deadline.
+    ContinuationTimedOut(Vec<Ed2kSearchFile>),
+    /// The server offered more pages after the last permitted follow-up.
+    PageLimitReached(Vec<Ed2kSearchFile>),
 }
 
 /// Failure detail carried on the background response channels. `interrupted`
@@ -105,16 +109,91 @@ fn interrupted_error(message: impl Into<String>) -> anyhow::Error {
     anyhow::Error::new(Ed2kBackgroundSearchInterrupted(message.into()))
 }
 
-/// Handle used by active jobs to execute a keyword search through the
-/// long-lived ED2K background session.
+/// A command submitted to a retired session must never cross a reconnect.
+/// Each call takes one sender snapshot before waiting for channel capacity.
 #[derive(Clone)]
 pub struct Ed2kServerSearchHandle {
-    sender: mpsc::Sender<BackgroundServerSearchRequest>,
+    senders: Arc<parking_lot::Mutex<BackgroundCommandSenders>>,
+    observation_lane: Arc<tokio::sync::Mutex<()>>,
+}
+
+/// The lane follows the handle across reconnects. If a slow page outlives
+/// cancellation or retirement, its remaining observations still have one
+/// owner. No later search can accumulate another backlog behind it.
+#[derive(Debug)]
+pub(super) struct KeywordObservationSink {
+    sender: mpsc::Sender<Ed2kServerSearchObservation>,
+    _lane: tokio::sync::OwnedMutexGuard<()>,
+}
+
+struct BackgroundCommandSenders {
+    searches: mpsc::Sender<BackgroundServerSearchRequest>,
+    callbacks: mpsc::Sender<BackgroundServerSearchRequest>,
+}
+
+impl Ed2kServerSearchHandle {
+    fn searches(&self) -> mpsc::Sender<BackgroundServerSearchRequest> {
+        self.senders.lock().searches.clone()
+    }
+
+    fn callbacks(&self) -> mpsc::Sender<BackgroundServerSearchRequest> {
+        self.senders.lock().callbacks.clone()
+    }
 }
 
 /// Inbox owned by the long-lived ED2K background server task.
 pub struct Ed2kServerSearchInbox {
     pub(super) receiver: mpsc::Receiver<BackgroundServerSearchRequest>,
+    callbacks: mpsc::Receiver<BackgroundServerSearchRequest>,
+    senders: std::sync::Weak<parking_lot::Mutex<BackgroundCommandSenders>>,
+}
+
+impl Ed2kServerSearchInbox {
+    /// WHY: the supervisor outlives every physical login. A search waiting
+    /// behind another command is already in flight in core, outside its
+    /// queue timeout. Close both lanes before waiting for a reconnect so
+    /// blocked senders and queued responders all observe this retirement.
+    pub(super) async fn retire(&mut self) {
+        self.receiver.close();
+        self.callbacks.close();
+        // A reservation taken just before close can finish its send. Drain
+        // through None to include it before acknowledging disconnection.
+        while self.receiver.recv().await.is_some() {}
+        while self.callbacks.recv().await.is_some() {}
+    }
+
+    pub(super) fn reopen(&mut self) {
+        if self.receiver.is_closed()
+            && let Some(senders) = self.senders.upgrade()
+        {
+            let (searches, receiver) = mpsc::channel(self.receiver.max_capacity());
+            let (callbacks, incoming) = mpsc::channel(self.callbacks.max_capacity());
+            self.receiver = receiver;
+            self.callbacks = incoming;
+            *senders.lock() = BackgroundCommandSenders {
+                searches,
+                callbacks,
+            };
+        }
+    }
+
+    /// A callback has no search reply. Keep the same socket writer available
+    /// to it even when an entire queue of searches is waiting for one page.
+    pub(super) async fn recv(
+        &mut self,
+        allow_search: bool,
+    ) -> Option<BackgroundServerSearchRequest> {
+        tokio::select! {
+            Some(request) = self.callbacks.recv() => Some(request),
+            Some(request) = self.receiver.recv(), if allow_search => Some(request),
+            // The owner may drop both senders just before setting shutdown.
+            // Never spin on a closed inbox while awaiting that final signal.
+            else => {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                None
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -125,36 +204,151 @@ impl Ed2kServerSearchInbox {
     /// definitive send acknowledgement.
     pub(crate) async fn confirm_callback_for_test(&mut self) -> (SocketAddr, u64, u32) {
         let request = self
-            .receiver
+            .callbacks
             .recv()
             .await
             .expect("background callback command");
         let BackgroundServerSearchRequest::Callback {
             expected_server_endpoint,
             expected_session_generation,
-            client_id,
+            target,
+            started,
             response,
             ..
         } = request
         else {
             panic!("expected background callback command")
         };
+        started.send(()).expect("callback dispatch");
         response
             .send(Ok(oneshot::channel().1))
             .expect("callback acknowledgement");
         (
             expected_server_endpoint,
             expected_session_generation,
-            client_id,
+            target.client_id,
         )
+    }
+}
+
+/// Provenance for deduplicating opposite transfer directions on one login.
+/// Protocol-only callers without an active owner retain independent sends.
+#[derive(Debug)]
+pub struct Ed2kBackgroundCallbackTarget {
+    pub(super) client_id: u32,
+    owner: Option<CallbackOwner>,
+}
+
+#[derive(Debug)]
+enum CallbackOwner {
+    Upload {
+        hash: [u8; 16],
+        tcp: u16,
+        cancel: CancellationToken,
+    },
+    Download {
+        transfers: std::sync::Weak<crate::ed2k_transfer::Ed2kTransferRuntime>,
+        ticket: crate::ed2k_transfer::Ed2kCallbackTicketId,
+    },
+}
+
+impl From<u32> for Ed2kBackgroundCallbackTarget {
+    fn from(client_id: u32) -> Self {
+        Self {
+            client_id,
+            owner: None,
+        }
+    }
+}
+
+impl Ed2kBackgroundCallbackTarget {
+    pub(crate) fn upload(
+        client_id: u32,
+        hash: Option<[u8; 16]>,
+        tcp: u16,
+        cancel: &CancellationToken,
+    ) -> Self {
+        let owner = hash
+            .filter(emulebb_metadata::has_usable_peer_user_hash)
+            .filter(|_| tcp != 0)
+            .map(|hash| CallbackOwner::Upload {
+                hash,
+                tcp,
+                cancel: cancel.clone(),
+            });
+        Self { client_id, owner }
+    }
+
+    /// Reference the live ticket. A receipt for an earlier HELLO can remain
+    /// in the server's refusal window after the transfer has already begun.
+    pub fn download(
+        client_id: u32,
+        transfers: &Arc<crate::ed2k_transfer::Ed2kTransferRuntime>,
+        ticket: crate::ed2k_transfer::Ed2kCallbackTicketId,
+    ) -> Self {
+        Self {
+            client_id,
+            owner: Some(CallbackOwner::Download {
+                transfers: Arc::downgrade(transfers),
+                ticket,
+            }),
+        }
+    }
+
+    fn needs_dispatch(&self, server: SocketAddr) -> bool {
+        match &self.owner {
+            Some(CallbackOwner::Download { transfers, ticket }) => {
+                transfers.upgrade().is_some_and(|runtime| {
+                    runtime.server_callback_needs_dispatch(
+                        *ticket,
+                        server,
+                        self.client_id,
+                        Instant::now(),
+                    )
+                })
+            }
+            _ => true,
+        }
+    }
+
+    fn shares_live_peer(&self, other: &Self, server: SocketAddr, now: Instant) -> bool {
+        if self.client_id != other.client_id {
+            return false;
+        }
+        let (Some(left), Some(right)) = (&self.owner, &other.owner) else {
+            return false;
+        };
+        match (left, right) {
+            (
+                CallbackOwner::Upload { hash, tcp, cancel },
+                CallbackOwner::Download { transfers, ticket },
+            )
+            | (
+                CallbackOwner::Download { transfers, ticket },
+                CallbackOwner::Upload { hash, tcp, cancel },
+            ) => {
+                !cancel.is_cancelled()
+                    && transfers.upgrade().is_some_and(|runtime| {
+                        runtime.matches_pending_server_callback(
+                            *ticket,
+                            server,
+                            self.client_id,
+                            *tcp,
+                            *hash,
+                            now,
+                        )
+                    })
+            }
+            _ => false,
+        }
     }
 }
 
 /// Whether a background-session callback command reached the server socket.
 #[derive(Debug)]
 pub enum Ed2kBackgroundCallbackDispatchOutcome {
-    /// The complete `OP_CALLBACKREQUEST` frame was written. The receipt
-    /// resolves successfully only for an attributable server refusal.
+    /// The client completed one frame write, possibly shared between a
+    /// download and an upload. Only an attributable refusal resolves the receipt.
     Sent { refusal: oneshot::Receiver<()> },
     /// The command was proven not to have reached a server session.
     NotSent { reason: String },
@@ -174,9 +368,25 @@ pub(super) struct BackgroundCallbackRequests {
 
 #[derive(Debug)]
 struct PendingCallbackRefusal {
-    client_id: u32,
+    target: Ed2kBackgroundCallbackTarget,
+    generation: u64,
     deadline: TokioInstant,
     refusal: Option<oneshot::Sender<()>>,
+    joined: Option<oneshot::Sender<()>>,
+}
+
+impl PendingCallbackRefusal {
+    fn notify(&mut self) -> bool {
+        let first = self
+            .refusal
+            .take()
+            .is_some_and(|sender| sender.send(()).is_ok());
+        let second = self
+            .joined
+            .take()
+            .is_some_and(|sender| sender.send(()).is_ok());
+        first || second
+    }
 }
 
 impl BackgroundCallbackRequests {
@@ -193,9 +403,40 @@ impl BackgroundCallbackRequests {
         }
     }
 
+    /// Join only a confirmed send on this exact login. The two owners
+    /// keep separate deadlines and each gets its own attributable refusal.
+    fn join(
+        &mut self,
+        target: &Ed2kBackgroundCallbackTarget,
+        endpoint: SocketAddr,
+        generation: u64,
+        deadline: TokioInstant,
+        now: TokioInstant,
+    ) -> Option<oneshot::Receiver<()>> {
+        self.expire(now);
+        let sent = self.pending.iter_mut().find(|entry| {
+            entry.generation == generation
+                && entry.joined.is_none()
+                && entry.refusal.as_ref().is_some_and(|tx| !tx.is_closed())
+                && entry
+                    .target
+                    .shares_live_peer(target, endpoint, now.into_std())
+        })?;
+        let (notify, refusal) = oneshot::channel();
+        sent.joined = Some(notify);
+        sent.deadline = sent.deadline.max(deadline);
+        // Extending an existing physical request cannot resolve uncertainty
+        // about another write, even after the first owner stops waiting.
+        if let Some(until) = &mut self.untagged_ambiguous_until {
+            *until = (*until).max(sent.deadline);
+        }
+        Some(refusal)
+    }
+
     fn record(
         &mut self,
-        client_id: u32,
+        target: Ed2kBackgroundCallbackTarget,
+        generation: u64,
         deadline: TokioInstant,
         refusal: oneshot::Sender<()>,
         now: TokioInstant,
@@ -215,11 +456,12 @@ impl BackgroundCallbackRequests {
         if let Some(existing) = self
             .pending
             .iter_mut()
-            .find(|entry| entry.client_id == client_id)
+            .find(|entry| entry.target.client_id == target.client_id)
         {
             // A target ID alone cannot separate two attempts to the same peer.
             existing.deadline = existing.deadline.max(deadline);
             existing.refusal = None;
+            existing.joined = None;
             return;
         }
         if self.pending.len() == MAX_TRACKED_CALLBACKS {
@@ -230,7 +472,9 @@ impl BackgroundCallbackRequests {
             return;
         }
         self.pending.push(PendingCallbackRefusal {
-            client_id,
+            target,
+            generation,
+            joined: None,
             deadline,
             refusal: Some(refusal),
         });
@@ -238,21 +482,20 @@ impl BackgroundCallbackRequests {
 
     pub(super) fn refuse(&mut self, refusal: CallbackRefusal, now: TokioInstant) -> bool {
         self.expire(now);
-        let sender = match refusal {
+        match refusal {
             CallbackRefusal::Untagged
                 if self.untagged_ambiguous_until.is_none() && self.pending.len() == 1 =>
             {
-                self.pending.pop().and_then(|entry| entry.refusal)
+                self.pending.pop().is_some_and(|mut entry| entry.notify())
             }
-            CallbackRefusal::Untagged => None,
+            CallbackRefusal::Untagged => false,
             CallbackRefusal::Target(client_id) => self
                 .pending
                 .iter_mut()
-                .find(|entry| entry.client_id == client_id)
+                .find(|entry| entry.target.client_id == client_id)
                 // Keep the target through its deadline to guard an early retry.
-                .and_then(|entry| entry.refusal.take()),
-        };
-        sender.is_some_and(|sender| sender.send(()).is_ok())
+                .is_some_and(PendingCallbackRefusal::notify),
+        }
     }
 }
 
@@ -275,6 +518,14 @@ pub struct Ed2kServerSourceSearchResult {
     pub sources: Vec<Ed2kFoundSource>,
 }
 
+/// Record each possible write and each validated reply as it happens. The
+/// caller owns this evidence even if a subsequent session read fails.
+#[derive(Debug)]
+pub(super) enum SourceBatchProgress {
+    Writing(Ed2kHash),
+    Replied(Ed2kHash, Ed2kServerSourceSearchResult),
+}
+
 #[derive(Debug)]
 pub(super) enum BackgroundServerSearchRequest {
     Keyword {
@@ -282,7 +533,7 @@ pub(super) enum BackgroundServerSearchRequest {
         criteria: Box<SearchCriteria>,
         timeout: Duration,
         cancel: CancellationToken,
-        result_sink: Option<mpsc::WeakSender<Ed2kServerSearchObservation>>,
+        result_sink: Option<std::sync::Weak<KeywordObservationSink>>,
         response: oneshot::Sender<BackgroundKeywordSearchResponse>,
     },
     Source {
@@ -293,16 +544,19 @@ pub(super) enum BackgroundServerSearchRequest {
     },
     SourceBatch {
         targets: Vec<Ed2kServerSourceBatchTarget>,
+        admission: SourceBatchAdmission,
+        cancel: CancellationToken,
         timeout: Duration,
-        capability_skipped: oneshot::Sender<Vec<Ed2kHash>>,
+        progress: mpsc::Sender<SourceBatchProgress>,
         response: oneshot::Sender<BackgroundSourceBatchSearchResponse>,
     },
     Callback {
         expected_server_endpoint: SocketAddr,
         expected_session_generation: u64,
-        client_id: u32,
+        target: Ed2kBackgroundCallbackTarget,
         deadline: TokioInstant,
         cancel: CancellationToken,
+        started: oneshot::Sender<()>,
         response: oneshot::Sender<BackgroundCallbackRequestResponse>,
     },
     Publish {
@@ -321,6 +575,7 @@ impl BackgroundServerSearchRequest {
 
 pub(super) struct BackgroundServerSearchContext<'a> {
     pub(super) server: &'a ResolvedServerEntry,
+    pub(super) pending_deadline: Option<TokioInstant>,
     pub(super) connect_options: u8,
     pub(super) shared_catalog: &'a Ed2kSharedCatalog,
     pub(super) bind_ip: Ipv4Addr,
@@ -335,7 +590,7 @@ pub(super) enum PendingBackgroundServerSearch {
         results: Vec<Ed2kSearchFile>,
         page_count: u32,
         cancel: CancellationToken,
-        result_sink: Option<mpsc::Sender<Ed2kServerSearchObservation>>,
+        result_sink: Option<Arc<KeywordObservationSink>>,
         response: oneshot::Sender<BackgroundKeywordSearchResponse>,
     },
     Source {
@@ -346,9 +601,19 @@ pub(super) enum PendingBackgroundServerSearch {
     SourceBatch {
         pending_hashes: HashSet<Ed2kHash>,
         deadline: TokioInstant,
-        results_by_hash: HashMap<Ed2kHash, Ed2kServerSourceSearchResult>,
+        progress: mpsc::Sender<SourceBatchProgress>,
         response: oneshot::Sender<BackgroundSourceBatchSearchResponse>,
     },
+}
+
+impl PendingBackgroundServerSearch {
+    pub(super) fn deadline(&self) -> TokioInstant {
+        match self {
+            Self::Keyword { deadline, .. }
+            | Self::Source { deadline, .. }
+            | Self::SourceBatch { deadline, .. } => *deadline,
+        }
+    }
 }
 
 use PendingBackgroundServerSearch::{Keyword, Source};
@@ -358,10 +623,22 @@ use PendingBackgroundServerSearch::{Keyword, Source};
 pub fn new_ed2k_server_search_channel(
     capacity: usize,
 ) -> (Ed2kServerSearchHandle, Ed2kServerSearchInbox) {
-    let (sender, receiver) = mpsc::channel(capacity.max(1));
+    let (searches, receiver) = mpsc::channel(capacity.max(1));
+    let (callbacks, incoming) = mpsc::channel(capacity.max(1));
+    let senders = Arc::new(parking_lot::Mutex::new(BackgroundCommandSenders {
+        searches,
+        callbacks,
+    }));
     (
-        Ed2kServerSearchHandle { sender },
-        Ed2kServerSearchInbox { receiver },
+        Ed2kServerSearchHandle {
+            senders: Arc::clone(&senders),
+            observation_lane: Arc::default(),
+        },
+        Ed2kServerSearchInbox {
+            receiver,
+            callbacks: incoming,
+            senders: Arc::downgrade(&senders),
+        },
     )
 }
 
@@ -380,13 +657,34 @@ pub async fn search_keyword_via_background_session(
     if cancel.is_cancelled() {
         return Ok(Ed2kBackgroundKeywordSearchOutcome::Replied(Vec::new()));
     }
+    // Snapshot the command lane before awaiting local capacity. A queued
+    // request must never cross a session replacement.
+    let sender = handle.searches();
+    let result_sink = if let Some(output) = result_sink {
+        let lane = tokio::select! {
+            biased;
+            () = cancel.cancelled() => {
+                return Ok(Ed2kBackgroundKeywordSearchOutcome::Replied(Vec::new()));
+            }
+            () = sender.closed() => {
+                return Err(interrupted_error("ED2K background search channel is closed"));
+            }
+            lane = Arc::clone(&handle.observation_lane).lock_owned() => lane,
+        };
+        Some(Arc::new(KeywordObservationSink {
+            sender: output,
+            _lane: lane,
+        }))
+    } else {
+        None
+    };
     let (response, receive_response) = oneshot::channel();
     let request = BackgroundServerSearchRequest::Keyword {
         query: query.to_string(),
         criteria: Box::new(criteria),
         timeout,
         cancel: cancel.clone(),
-        result_sink: result_sink.as_ref().map(mpsc::Sender::downgrade),
+        result_sink: result_sink.as_ref().map(Arc::downgrade),
         response,
     };
     // WHY: queued cancelled requests must not keep a result stream open while
@@ -396,7 +694,7 @@ pub async fn search_keyword_via_background_session(
         _ = cancel.cancelled() => {
             return Ok(Ed2kBackgroundKeywordSearchOutcome::Replied(Vec::new()));
         }
-        sent = handle.sender.send(request) => {
+        sent = sender.send(request) => {
             // WHY: a failed send means the background runtime is gone (stale
             // handle) - the search never reached any session, so it must be
             // retryable-interrupted, not a terminal search failure.
@@ -405,6 +703,7 @@ pub async fn search_keyword_via_background_session(
     }
 
     tokio::select! {
+        biased;
         _ = cancel.cancelled() => Ok(Ed2kBackgroundKeywordSearchOutcome::Replied(Vec::new())),
         response = receive_response => {
             // WHY: the connected session owns the on-wire deadline, starting
@@ -430,7 +729,7 @@ pub async fn search_source_via_background_session(
 ) -> Result<Vec<Ed2kFoundSource>> {
     let (response, receive_response) = oneshot::channel();
     handle
-        .sender
+        .searches()
         .send(BackgroundServerSearchRequest::Source {
             file_hash,
             file_size,
@@ -449,56 +748,18 @@ pub async fn search_source_via_background_session(
     }
 }
 
-/// Requests source searches for several files on the already-connected ED2K
-/// background session. Each file is carried in its own oracle-style TCP frame;
-/// TCP may still coalesce those frames on the wire.
-/// Appends the hashes excluded by the dispatching session's size capability,
-/// including when another target in the batch fails.
-pub async fn search_source_batch_via_background_session(
-    handle: &Ed2kServerSearchHandle,
-    targets: &[Ed2kServerSourceBatchTarget],
-    timeout: Duration,
-    cancel: &CancellationToken,
-    capability_skipped: &mut Vec<Ed2kHash>,
-) -> Result<HashMap<Ed2kHash, Ed2kServerSourceSearchResult>> {
-    if targets.is_empty() {
-        return Ok(HashMap::new());
-    }
-    let (response, receive_response) = oneshot::channel();
-    let (report_skips, mut receive_skips) = oneshot::channel();
-    handle
-        .sender
-        .send(BackgroundServerSearchRequest::SourceBatch {
-            targets: targets.to_vec(),
-            timeout,
-            capability_skipped: report_skips,
-            response,
-        })
-        .await
-        .context("ED2K background search channel is closed")?;
-
-    let result = tokio::select! {
-        _ = cancel.cancelled() => Ok(HashMap::new()),
-        response = receive_response => response
-            .context("ED2K background source-batch responder dropped")
-            .and_then(|response| response.map_err(BackgroundSearchFailure::into_anyhow)),
-    };
-    if let Ok(skipped) = receive_skips.try_recv() {
-        capability_skipped.extend(skipped);
-    }
-    result
-}
-
 /// Requests an ED2K server callback for a LowID peer on the current
 /// background server session.
 pub async fn request_callback_via_background_session(
     handle: &Ed2kServerSearchHandle,
     expected_server_endpoint: SocketAddr,
     expected_session_generation: u64,
-    client_id: u32,
+    target: impl Into<Ed2kBackgroundCallbackTarget>,
     deadline: Instant,
     cancel: &CancellationToken,
 ) -> Result<Ed2kBackgroundCallbackDispatchOutcome> {
+    let target = target.into();
+    let client_id = target.client_id;
     if client_id == 0 || !is_low_id(client_id) {
         return Ok(Ed2kBackgroundCallbackDispatchOutcome::NotSent {
             reason: format!(
@@ -520,14 +781,17 @@ pub async fn request_callback_via_background_session(
     let wait_budget = deadline.saturating_duration_since(now);
     let deadline = TokioInstant::from_std(deadline);
     let (response, receive_response) = oneshot::channel();
+    let (started, mut dispatch) = oneshot::channel();
     let request = BackgroundServerSearchRequest::Callback {
+        started,
         expected_server_endpoint,
         expected_session_generation,
-        client_id,
+        target,
         deadline,
         cancel: cancel.clone(),
         response,
     };
+    let callbacks = handle.callbacks();
     let sent = tokio::select! {
         biased;
         _ = cancel.cancelled() => {
@@ -542,7 +806,7 @@ pub async fn request_callback_via_background_session(
                 ),
             });
         }
-        sent = handle.sender.send(request) => sent,
+        sent = callbacks.send(request) => sent,
     };
     if sent.is_err() {
         return Ok(Ed2kBackgroundCallbackDispatchOutcome::NotSent {
@@ -550,33 +814,29 @@ pub async fn request_callback_via_background_session(
         });
     }
 
-    tokio::select! {
+    let reason = tokio::select! {
         biased;
-        response = receive_response => {
-            let response = response.context(
-                "ED2K background callback responder dropped; delivery status is unknown"
-            )?;
-            match response {
-                Ok(refusal) => Ok(Ed2kBackgroundCallbackDispatchOutcome::Sent { refusal }),
-                Err(failure) if failure.interrupted => {
-                    Ok(Ed2kBackgroundCallbackDispatchOutcome::NotSent {
-                        reason: failure.message,
-                    })
-                }
-                Err(failure) => Err(failure.into_anyhow()),
+        response = receive_response => match response {
+            Ok(Ok(refusal)) => return Ok(Ed2kBackgroundCallbackDispatchOutcome::Sent { refusal }),
+            Ok(Err(failure)) if failure.interrupted => {
+                return Ok(Ed2kBackgroundCallbackDispatchOutcome::NotSent { reason: failure.message });
             }
-        }
-        _ = cancel.cancelled() => {
-            anyhow::bail!(
-                "ED2K background callback cancelled after queueing; delivery status is unknown"
-            )
-        }
+            Ok(Err(failure)) => return Err(failure.into_anyhow()),
+            Err(_) => "ED2K background callback responder dropped".to_string(),
+        },
+        _ = cancel.cancelled() => "ED2K background callback cancelled after queueing".to_string(),
         _ = tokio::time::sleep_until(deadline) => {
-            anyhow::bail!(
-                "timed out waiting for ED2K background callback response after {wait_budget:?}; delivery status is unknown"
-            )
+            format!("timed out waiting for ED2K background callback response after {wait_budget:?}")
         }
+    };
+    // WHY: closing the one-shot prevents a later writer from starting. A send
+    // that won the race remains observable, so only a possible write spends
+    // the caller's cooldown when the final acknowledgement is unavailable.
+    dispatch.close();
+    if dispatch.try_recv().is_ok() {
+        anyhow::bail!("{reason}; delivery status is unknown");
     }
+    Ok(Ed2kBackgroundCallbackDispatchOutcome::NotSent { reason })
 }
 
 /// Requests an immediate offer-files refresh on the connected ED2K server session.
@@ -587,7 +847,7 @@ pub async fn publish_shared_catalog_via_background_session(
 ) -> Result<OfferFilesPublishStats> {
     let (response, receive_response) = oneshot::channel();
     handle
-        .sender
+        .searches()
         .send(BackgroundServerSearchRequest::Publish { response })
         .await
         .context("ED2K background publish channel is closed")?;
@@ -607,232 +867,94 @@ pub async fn publish_shared_catalog_via_background_session(
     }
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "packet dispatch keeps mutable protocol state explicit"
-)]
-pub(super) async fn handle_background_udp_packet(
+// Only status probes use this socket. TCP search state belongs to the
+// command stream and global UDP searches have separate sockets.
+pub(super) fn handle_background_udp_packet(
     server: &mut ResolvedServerEntry,
     packet: &ServerUdpPacket,
-    pending_background_search: &mut Option<PendingBackgroundServerSearch>,
-    state: &Arc<RwLock<Ed2kServerState>>,
+    state: &mut Ed2kServerState,
     server_status_challenge: &mut Option<u32>,
     public_client_id: Option<u32>,
     status_ping_ms: u32,
     server_list_events: Option<&super::Ed2kServerListEventSender>,
-) -> Result<()> {
-    if packet.evidence.peer().ip() != IpAddr::V4(server.ip) {
-        return Ok(());
+) {
+    if packet.opcode != OP_GLOBSERVSTATRES || packet.evidence.peer().ip() != IpAddr::V4(server.ip) {
+        return;
     }
-    match packet.opcode {
-        OP_GLOBSEARCHRES => {
-            let Some(Keyword {
-                query,
-                deadline,
-                mut results,
-                page_count,
-                cancel,
-                result_sink,
-                response,
-            }) = pending_background_search.take()
-            else {
-                return Ok(());
-            };
-            let pages = match decode_udp_search_result_pages(&packet.payload) {
-                Ok(pages) => pages,
-                Err(error) => {
-                    // WHY: public ED2K UDP search replies are untrusted. Keep the pending
-                    // search alive so a later valid packet or the normal timeout decides it.
-                    warn!(
-                        endpoint = %server.base_endpoint(),
-                        %error,
-                        "discarding malformed ED2K background UDP keyword-search response"
-                    );
-                    *pending_background_search = Some(Keyword {
-                        query,
-                        deadline,
-                        results,
-                        cancel,
-                        result_sink,
-                        response,
-                        page_count,
-                    });
-                    return Ok(());
-                }
-            };
-            for page in pages {
-                log_search_result_page(server.base_endpoint(), &page.files);
-                emit_keyword_observations(
-                    result_sink.as_ref(),
-                    server.base_endpoint(),
-                    &page.files,
-                )
-                .await;
-                results.extend(page.files);
-            }
-            debug!(
-                endpoint = %server.base_endpoint(),
-                source = "udp",
-                result_count = results.len(),
-                "completed ED2K background UDP keyword search"
-            );
-            let _ = response.send(Ok(Ed2kBackgroundKeywordSearchOutcome::Replied(results)));
-        }
-        OP_GLOBFOUNDSOURCES => {
-            let Some(pending) = pending_background_search.take() else {
-                return Ok(());
-            };
-            let (file_hash, deadline, response) = match pending {
-                Source {
-                    file_hash,
-                    deadline,
-                    response,
-                } => (file_hash, deadline, response),
-                other => {
-                    *pending_background_search = Some(other);
-                    return Ok(());
-                }
-            };
-            let mut aggregated_results = Vec::new();
-            let source_sets = match decode_udp_found_source_sets(&packet.payload) {
-                Ok(source_sets) => source_sets,
-                Err(error) => {
-                    // WHY: public ED2K UDP source replies are untrusted. Keep the pending
-                    // search alive so a later valid packet or the normal timeout decides it.
-                    warn!(
-                        "discarding malformed ED2K background UDP source-search response file_hash={} endpoint={}: {error}",
-                        file_hash,
-                        server.base_endpoint()
-                    );
-                    *pending_background_search = Some(Source {
-                        file_hash,
-                        deadline,
-                        response,
-                    });
-                    return Ok(());
-                }
-            };
-            for result in source_sets {
-                if result.file_hash != file_hash {
-                    warn!(
-                        "discarding mismatched ED2K background UDP source-search response requested_hash={} response_hash={} endpoint={}",
-                        file_hash,
-                        result.file_hash,
-                        server.base_endpoint()
-                    );
-                    *pending_background_search = Some(Source {
-                        file_hash,
-                        deadline,
-                        response,
-                    });
-                    return Ok(());
-                }
-                let results =
-                    super::annotate_found_sources_server(result.sources, server.base_endpoint());
-                if let Err(error) = validate_found_sources(&results, file_hash) {
-                    warn!(
-                        "discarding mismatched ED2K background UDP source-search response file_hash={} endpoint={}: {error}",
-                        file_hash,
-                        server.base_endpoint()
-                    );
-                    *pending_background_search = Some(Source {
-                        file_hash,
-                        deadline,
-                        response,
-                    });
-                    return Ok(());
-                }
-                merge_found_sources(&mut aggregated_results, results);
-            }
-            debug!(
-                "completed ED2K background UDP source search file_hash={} endpoint={} source=udp source_count={}",
-                file_hash,
-                server.base_endpoint(),
-                aggregated_results.len()
-            );
-            let _ = response.send(Ok(aggregated_results));
-        }
-        OP_GLOBSERVSTATRES => {
-            // eMule discards a status reply whose echoed challenge does not match
-            // the one we issued (replay/unsolicited guard, `UDPSocket.cpp`).
-            let Some(expected) = *server_status_challenge else {
-                return Ok(());
-            };
-            let Some(status) = super::server_status::decode_server_status_response(
-                &packet.payload,
-                expected,
-                server.entry.port,
-            ) else {
-                return Ok(());
-            };
-            *server_status_challenge = None;
-            let udp_key_ip = if status.udp_key == 0 {
-                0
-            } else {
-                public_client_id.unwrap_or_default()
-            };
-            server.entry.soft_files = status.soft_files;
-            server.entry.hard_files = status.hard_files;
-            server.entry.udp_flags = status.udp_flags;
-            server.entry.udp_key = status.udp_key;
-            server.entry.udp_key_ip = udp_key_ip;
-            if let Some(port) = status.obfuscation_port_tcp {
-                server.entry.obfuscation_port_tcp = port;
-            }
-            server.entry.obfuscation_port_udp = status.obfuscation_port_udp;
-            if let Ok(mut guard) = state.try_write() {
-                guard.server_users = Some(status.users);
-                guard.server_files = Some(status.files);
-                guard.server_max_users = Some(status.max_users);
-                guard.server_low_id_users = Some(status.low_id_users);
-                guard.server_ping_ms = Some(status_ping_ms);
-                guard.server_soft_files = Some(status.soft_files);
-                guard.server_hard_files = Some(status.hard_files);
-                guard.server_udp_flags = Some(status.udp_flags);
-                if let Some(port) = status.obfuscation_port_tcp {
-                    guard.server_obfuscation_port_tcp = (port != 0).then_some(port);
-                }
-                guard.server_obfuscation_port_udp =
-                    (status.obfuscation_port_udp != 0).then_some(status.obfuscation_port_udp);
-                guard.server_udp_key = (status.udp_key != 0).then_some(status.udp_key);
-                guard.server_udp_key_ip = (udp_key_ip != 0).then_some(udp_key_ip);
-            }
-            if let Some(sender) = server_list_events {
-                let _ = sender.send(super::Ed2kServerListEvent::StatusUpdated {
-                    endpoint: server.base_endpoint().to_string(),
-                    udp_evidence: Some(Ed2kServerUdpStatusEvidence::new(
-                        packet.evidence,
-                        status.challenge,
-                    )),
-                    users: status.users,
-                    files: status.files,
-                    max_users: status.max_users,
-                    low_id_users: status.low_id_users,
-                    ping_ms: status_ping_ms,
-                    soft_files: status.soft_files,
-                    hard_files: status.hard_files,
-                    udp_flags: status.udp_flags,
-                    udp_key: status.udp_key,
-                    udp_key_ip,
-                    obfuscation_port_tcp: status.obfuscation_port_tcp,
-                    obfuscation_port_udp: status.obfuscation_port_udp,
-                });
-            }
-            tracing::debug!(
-                "ED2K server UDP status from {} users={} files={} udp_flags=0x{:08X} udp_key_present={} udp_key_ip=0x{:08X} obf_tcp={} obf_udp={}",
-                packet.evidence.peer(),
-                status.users,
-                status.files,
-                status.udp_flags,
-                status.udp_key != 0,
-                udp_key_ip,
-                status.obfuscation_port_tcp.unwrap_or_default(),
-                status.obfuscation_port_udp,
-            );
-        }
-        _ => {}
+    // eMule discards a status reply whose echoed challenge does not match
+    // the one we issued (replay/unsolicited guard, `UDPSocket.cpp`).
+    let Some(expected) = *server_status_challenge else {
+        return;
+    };
+    let Some(status) = super::server_status::decode_server_status_response(
+        &packet.payload,
+        expected,
+        server.entry.port,
+    ) else {
+        return;
+    };
+    *server_status_challenge = None;
+    let udp_key_ip = if status.udp_key == 0 {
+        0
+    } else {
+        public_client_id.unwrap_or_default()
+    };
+    server.entry.soft_files = status.soft_files;
+    server.entry.hard_files = status.hard_files;
+    server.entry.udp_flags = status.udp_flags;
+    server.entry.udp_key = status.udp_key;
+    server.entry.udp_key_ip = udp_key_ip;
+    if let Some(port) = status.obfuscation_port_tcp {
+        server.entry.obfuscation_port_tcp = port;
     }
-    Ok(())
+    server.entry.obfuscation_port_udp = status.obfuscation_port_udp;
+    state.server_users = Some(status.users);
+    state.server_files = Some(status.files);
+    state.server_max_users = Some(status.max_users);
+    state.server_low_id_users = Some(status.low_id_users);
+    state.server_ping_ms = Some(status_ping_ms);
+    state.server_soft_files = Some(status.soft_files);
+    state.server_hard_files = Some(status.hard_files);
+    state.server_udp_flags = Some(status.udp_flags);
+    if let Some(port) = status.obfuscation_port_tcp {
+        state.server_obfuscation_port_tcp = (port != 0).then_some(port);
+    }
+    state.server_obfuscation_port_udp =
+        (status.obfuscation_port_udp != 0).then_some(status.obfuscation_port_udp);
+    state.server_udp_key = (status.udp_key != 0).then_some(status.udp_key);
+    state.server_udp_key_ip = (udp_key_ip != 0).then_some(udp_key_ip);
+    if let Some(sender) = server_list_events {
+        let _ = sender.send(super::Ed2kServerListEvent::StatusUpdated {
+            endpoint: server.entry.base_endpoint_text(),
+            udp_evidence: Some(Ed2kServerUdpStatusEvidence::new(
+                packet.evidence,
+                status.challenge,
+            )),
+            users: status.users,
+            files: status.files,
+            max_users: status.max_users,
+            low_id_users: status.low_id_users,
+            ping_ms: status_ping_ms,
+            soft_files: status.soft_files,
+            hard_files: status.hard_files,
+            udp_flags: status.udp_flags,
+            udp_key: status.udp_key,
+            udp_key_ip,
+            obfuscation_port_tcp: status.obfuscation_port_tcp,
+            obfuscation_port_udp: status.obfuscation_port_udp,
+        });
+    }
+    tracing::debug!(
+        "ED2K server UDP status from {} users={} files={} udp_flags=0x{:08X} udp_key_present={} udp_key_ip=0x{:08X} obf_tcp={} obf_udp={}",
+        packet.evidence.peer(),
+        status.users,
+        status.files,
+        status.udp_flags,
+        status.udp_key != 0,
+        udp_key_ip,
+        status.obfuscation_port_tcp.unwrap_or_default(),
+        status.obfuscation_port_udp,
+    );
 }
 
 pub(super) fn fail_background_search_request(
@@ -875,7 +997,9 @@ pub(super) fn fail_pending_background_search(
                 if failure.interrupted {
                     let _ = response.send(Err(failure.clone()));
                 } else if page_count > 0 {
-                    let _ = response.send(Ok(Ed2kBackgroundKeywordSearchOutcome::Replied(results)));
+                    let _ = response.send(Ok(
+                        Ed2kBackgroundKeywordSearchOutcome::ContinuationTimedOut(results),
+                    ));
                 } else {
                     let _ = response.send(Ok(Ed2kBackgroundKeywordSearchOutcome::TimedOut));
                 }
@@ -883,16 +1007,12 @@ pub(super) fn fail_pending_background_search(
             Source { response, .. } => {
                 let _ = response.send(Err(failure.clone()));
             }
-            PendingBackgroundServerSearch::SourceBatch {
-                response,
-                results_by_hash,
-                ..
-            } => {
-                if failure.interrupted {
-                    let _ = response.send(Err(failure.clone()));
+            PendingBackgroundServerSearch::SourceBatch { response, .. } => {
+                let _ = response.send(if failure.interrupted {
+                    Err(failure.clone())
                 } else {
-                    let _ = response.send(Ok(results_by_hash));
-                }
+                    Ok(())
+                });
             }
         }
     }
@@ -920,10 +1040,69 @@ fn stop_callback_before_dispatch(
     None
 }
 
-#[expect(
-    clippy::cognitive_complexity,
-    reason = "linear protocol orchestration flow"
-)]
+async fn start_background_keyword_search(
+    session: &mut ServerSession,
+    query: String,
+    criteria: &SearchCriteria,
+    timeout: Duration,
+    cancel: CancellationToken,
+    result_sink: Option<std::sync::Weak<KeywordObservationSink>>,
+    response: oneshot::Sender<BackgroundKeywordSearchResponse>,
+) -> Result<Option<PendingBackgroundServerSearch>> {
+    if cancel.is_cancelled() {
+        let _ = response.send(Ok(Ed2kBackgroundKeywordSearchOutcome::Replied(Vec::new())));
+        return Ok(None);
+    }
+    let result_sink = result_sink.and_then(|sink| sink.upgrade());
+    let supports_64bit = session.server_flags.unwrap_or_default() & SERVER_TCP_FLAG_LARGEFILES != 0;
+    // WHY: legacy servers do not understand the 64-bit numeric search
+    // node. Stock eMule saturates oversized terms to UINT32_MAX for
+    // those peers instead of emitting an unsupported wire type.
+    let search_payload = match encode_search_request_with_criteria(&query, criteria, supports_64bit)
+    {
+        Ok(payload) => payload,
+        Err(error) => {
+            // A malformed query will fail on every server. Return
+            // its actual error and leave the healthy stream alone.
+            let _ = response.send(Err(BackgroundSearchFailure {
+                message: error.to_string(),
+                interrupted: false,
+            }));
+            return Ok(None);
+        }
+    };
+    if search_payload.is_empty() {
+        let _ = response.send(Ok(Ed2kBackgroundKeywordSearchOutcome::Replied(Vec::new())));
+        return Ok(None);
+    }
+    wait_for_offer_files_settle(session).await;
+    if cancel.is_cancelled() || response.is_closed() {
+        return Ok(None);
+    }
+    session.set_phase(
+        ServerSessionPhase::SearchActive,
+        format!("dispatching background keyword search query={query:?}"),
+    );
+    session
+        .send_packet(OP_SEARCHREQUEST, &search_payload)
+        .await?;
+    debug!(
+        endpoint = %session.endpoint,
+        trace_id = %session.trace_id,
+        role = %session.trace_role,
+        "sent ED2K background keyword search"
+    );
+    Ok(Some(Keyword {
+        query,
+        deadline: TokioInstant::now() + timeout,
+        results: Vec::new(),
+        page_count: 0,
+        cancel,
+        result_sink,
+        response,
+    }))
+}
+
 pub(super) async fn start_background_server_search(
     session: &mut ServerSession,
     context: BackgroundServerSearchContext<'_>,
@@ -938,45 +1117,16 @@ pub(super) async fn start_background_server_search(
             result_sink,
             response,
         } => {
-            if cancel.is_cancelled() {
-                let _ = response.send(Ok(Ed2kBackgroundKeywordSearchOutcome::Replied(Vec::new())));
-                return Ok(None);
-            }
-            let result_sink = result_sink.and_then(|sink| sink.upgrade());
-            let supports_64bit =
-                session.server_flags.unwrap_or_default() & SERVER_TCP_FLAG_LARGEFILES != 0;
-            // WHY: legacy servers do not understand the 64-bit numeric search
-            // node. Stock eMule saturates oversized terms to UINT32_MAX for
-            // those peers instead of emitting an unsupported wire type.
-            let search_payload =
-                encode_search_request_with_criteria(&query, criteria.as_ref(), supports_64bit)?;
-            if search_payload.is_empty() {
-                let _ = response.send(Ok(Ed2kBackgroundKeywordSearchOutcome::Replied(Vec::new())));
-                anyhow::bail!("ED2K background keyword search payload was unexpectedly empty");
-            }
-            wait_for_offer_files_settle(session).await;
-            session.set_phase(
-                ServerSessionPhase::SearchActive,
-                format!("dispatching background keyword search query={query:?}"),
-            );
-            session
-                .send_packet(OP_SEARCHREQUEST, &search_payload)
-                .await?;
-            debug!(
-                endpoint = %session.endpoint,
-                trace_id = %session.trace_id,
-                role = %session.trace_role,
-                "sent ED2K background keyword search"
-            );
-            Ok(Some(Keyword {
+            start_background_keyword_search(
+                session,
                 query,
-                deadline: TokioInstant::now() + timeout,
-                results: Vec::new(),
-                page_count: 0,
+                &criteria,
+                timeout,
                 cancel,
                 result_sink,
                 response,
-            }))
+            )
+            .await
         }
         BackgroundServerSearchRequest::Source {
             file_hash,
@@ -1008,19 +1158,20 @@ pub(super) async fn start_background_server_search(
         }
         BackgroundServerSearchRequest::SourceBatch {
             targets,
+            admission,
+            cancel,
             timeout,
-            capability_skipped,
+            progress,
             response,
         } => {
-            let skipped: Vec<_> = targets
-                .iter()
-                .filter(|target| !supports_tcp_source_size(session.server_flags, target.file_size))
-                .map(|target| target.file_hash)
-                .collect();
-            let all_skipped = skipped.len() == targets.len();
-            let _ = capability_skipped.send(skipped);
-            if all_skipped {
-                let _ = response.send(Ok(HashMap::new()));
+            if progress.is_closed()
+                || cancel.is_cancelled()
+                || !targets.iter().any(|target| {
+                    supports_tcp_source_size(session.server_flags, target.file_size)
+                        && admission.permits(session.trace_id, target)
+                })
+            {
+                let _ = response.send(Ok(()));
                 return Ok(None);
             }
             wait_for_offer_files_settle(session).await;
@@ -1031,8 +1182,19 @@ pub(super) async fn start_background_server_search(
                     targets.len()
                 ),
             );
-            let (opcode, pending_hashes) =
-                send_source_request_batch(session, &targets, context.connect_options).await?;
+            let (opcode, pending_hashes) = send_source_request_batch(
+                session,
+                &targets,
+                context.connect_options,
+                &progress,
+                &admission,
+                &cancel,
+            )
+            .await?;
+            if pending_hashes.is_empty() || progress.is_closed() {
+                let _ = response.send(Ok(()));
+                return Ok(None);
+            }
             debug!(
                 "sent ED2K background source batch endpoint={} trace_id={} role={} opcode=0x{:02X} target_count={}",
                 session.endpoint,
@@ -1044,18 +1206,20 @@ pub(super) async fn start_background_server_search(
             Ok(Some(PendingBackgroundServerSearch::SourceBatch {
                 pending_hashes,
                 deadline: TokioInstant::now() + timeout,
-                results_by_hash: HashMap::new(),
+                progress,
                 response,
             }))
         }
         BackgroundServerSearchRequest::Callback {
             expected_server_endpoint,
             expected_session_generation,
-            client_id,
+            target,
             deadline,
             cancel,
+            started,
             response,
         } => {
+            let client_id = target.client_id;
             let Some(response) = stop_callback_before_dispatch(
                 &cancel,
                 deadline,
@@ -1095,21 +1259,64 @@ pub(super) async fn start_background_server_search(
                 ))));
                 return Ok(None);
             }
+            let Some(response) = stop_callback_before_dispatch(
+                &cancel,
+                deadline,
+                response,
+                "during session validation",
+            ) else {
+                return Ok(None);
+            };
+            let write_deadline = context
+                .pending_deadline
+                .map_or(deadline, |pending| pending.min(deadline));
+            if TokioInstant::now() >= write_deadline
+                || session
+                    .write_budget
+                    .as_ref()
+                    .is_some_and(|(retired, _)| retired.is_cancelled())
+                || !target.needs_dispatch(expected_server_endpoint)
+                || started.send(()).is_err()
+            {
+                return Ok(None);
+            }
+            if let Some(refusal) = session.callback_requests.join(
+                &target,
+                expected_server_endpoint,
+                expected_session_generation,
+                deadline,
+                TokioInstant::now(),
+            ) {
+                debug!(
+                    "shared confirmed ED2K callback client_id={client_id} endpoint={} generation={expected_session_generation}",
+                    session.endpoint
+                );
+                let _ = response.send(Ok(refusal));
+                return Ok(None);
+            }
             session.set_phase(
                 ServerSessionPhase::SearchActive,
                 format!("dispatching background callback request client_id={client_id}"),
             );
             session
-                .send_packet(OP_CALLBACKREQUEST, &client_id.to_le_bytes())
+                .send_packet_with_ticket(
+                    OP_CALLBACKREQUEST,
+                    &client_id.to_le_bytes(),
+                    Some((write_deadline, &cancel)),
+                )
                 .await?;
             debug!(
                 "sent ED2K background callback request client_id={} endpoint={} trace_id={} role={}",
                 client_id, session.endpoint, session.trace_id, session.trace_role
             );
             let (refuse, refusal) = oneshot::channel();
-            session
-                .callback_requests
-                .record(client_id, deadline, refuse, TokioInstant::now());
+            session.callback_requests.record(
+                target,
+                expected_session_generation,
+                deadline,
+                refuse,
+                TokioInstant::now(),
+            );
             let _ = response.send(Ok(refusal));
             Ok(None)
         }
@@ -1122,11 +1329,11 @@ pub(super) async fn start_background_server_search(
                 context.tcp_port,
             )
             .await?
-            .unwrap_or_else(|| OfferFilesPublishStats {
-                total_entries: session.offer_files_published_hashes.len(),
-                published_entries: session.offer_files_published_hashes.len(),
-                skipped_duplicate_batch: true,
-                ..OfferFilesPublishStats::default()
+            .unwrap_or_else(|| {
+                super::startup::deferred_offer_files_stats(
+                    session,
+                    session.offer_files_catalog_cursor,
+                )
             });
             let _ = response.send(Ok(stats));
             Ok(None)
@@ -1138,6 +1345,9 @@ pub(super) async fn send_source_request_batch(
     session: &mut ServerSession,
     targets: &[Ed2kServerSourceBatchTarget],
     connect_options: u8,
+    progress: &mpsc::Sender<SourceBatchProgress>,
+    admission: &SourceBatchAdmission,
+    cancel: &CancellationToken,
 ) -> Result<(u8, HashSet<Ed2kHash>)> {
     let opcode = source_request_opcode(connect_options, session.server_flags);
     let server_flags = session.server_flags;
@@ -1150,6 +1360,22 @@ pub(super) async fn send_source_request_batch(
         // record per ED2K frame. Concatenating several records into one payload
         // makes only the first request independently decodable by stock servers.
         let payload = encode_source_request(target.file_hash, target.file_size);
+        // The caller can revoke the unsent suffix by closing this channel.
+        // Once marked, even a partial write retains the target's cooldown.
+        if !admission.permits(session.trace_id, target) {
+            continue;
+        }
+        if cancel.is_cancelled()
+            || session
+                .write_budget
+                .as_ref()
+                .is_some_and(|(retired, _)| retired.is_cancelled())
+            || progress
+                .try_send(SourceBatchProgress::Writing(target.file_hash))
+                .is_err()
+        {
+            break;
+        }
         session.send_packet(opcode, &payload).await?;
         pending_hashes.insert(target.file_hash);
     }
@@ -1164,26 +1390,49 @@ pub(super) fn log_search_result_page(endpoint: SocketAddr, results: &[Ed2kSearch
     );
 }
 
-/// Emit each decoded page before aggregation or a later terminal failure.
-pub(super) async fn emit_keyword_observations(
-    sink: Option<&mpsc::Sender<Ed2kServerSearchObservation>>,
+/// Send ready rows inline. When the bounded consumer fills, only the unsent
+/// suffix moves to a single drain. The sink owns the observation lane until
+/// the last row has been forwarded, including after caller cancellation.
+pub(super) fn emit_keyword_observations(
+    sink: Option<&Arc<KeywordObservationSink>>,
     server_endpoint: SocketAddr,
     files: &[Ed2kSearchFile],
-) {
-    if let Some(sink) = sink {
-        for file in files {
-            if sink
-                .send(Ed2kServerSearchObservation {
-                    server_endpoint,
-                    file: file.clone(),
-                })
-                .await
-                .is_err()
-            {
+) -> Option<tokio::task::JoinHandle<()>> {
+    let sink = sink?;
+    for (index, file) in files.iter().enumerate() {
+        match sink.sender.try_reserve() {
+            Ok(permit) => permit.send(Ed2kServerSearchObservation {
+                server_endpoint,
+                file: file.clone(),
+            }),
+            Err(mpsc::error::TrySendError::Closed(())) => {
+                tracing::warn!(%server_endpoint, remaining = files.len() - index, "ED2K search observation consumer closed");
                 break;
+            }
+            Err(mpsc::error::TrySendError::Full(())) => {
+                let output = Arc::clone(sink);
+                let suffix = files[index..].to_vec();
+                return Some(tokio::spawn(async move {
+                    let mut rows = suffix.into_iter();
+                    while let Some(file) = rows.next() {
+                        if output
+                            .sender
+                            .send(Ed2kServerSearchObservation {
+                                server_endpoint,
+                                file,
+                            })
+                            .await
+                            .is_err()
+                        {
+                            tracing::warn!(%server_endpoint, remaining = rows.len() + 1, "ED2K search observation consumer closed");
+                            break;
+                        }
+                    }
+                }));
             }
         }
     }
+    None
 }
 
 #[cfg(test)]
@@ -1212,7 +1461,7 @@ mod callback_dispatch_tests {
                 outcome,
                 Ed2kBackgroundCallbackDispatchOutcome::NotSent { .. }
             ));
-            assert!(inbox.receiver.try_recv().is_err());
+            assert!(inbox.callbacks.try_recv().is_err());
         }
     }
 
@@ -1266,11 +1515,12 @@ mod callback_dispatch_tests {
         let (handle, _inbox) = new_ed2k_server_search_channel(1);
         let (response, _receive_response) = oneshot::channel();
         handle
-            .sender
+            .callbacks()
             .send(BackgroundServerSearchRequest::Callback {
+                started: oneshot::channel().0,
                 expected_server_endpoint: expected_server_endpoint(),
                 expected_session_generation: 1,
-                client_id: 0x1111,
+                target: 0x1111u32.into(),
                 deadline: TokioInstant::now() + Duration::from_secs(1),
                 cancel: CancellationToken::new(),
                 response,
@@ -1309,10 +1559,14 @@ mod callback_dispatch_tests {
             )
             .await
         });
-        let request = inbox.receiver.recv().await.unwrap();
-        let BackgroundServerSearchRequest::Callback { response, .. } = request else {
+        let request = inbox.callbacks.recv().await.unwrap();
+        let BackgroundServerSearchRequest::Callback {
+            response, started, ..
+        } = request
+        else {
             panic!("expected callback command")
         };
+        started.send(()).unwrap();
         response.send(Ok(oneshot::channel().1)).unwrap();
 
         assert!(matches!(
@@ -1329,8 +1583,8 @@ mod callback_dispatch_tests {
         let mut requests = BackgroundCallbackRequests::default();
         let (refuse_first, mut first) = oneshot::channel();
         let (refuse_second, mut second) = oneshot::channel();
-        requests.record(7, early, refuse_first, now);
-        requests.record(8, late, refuse_second, now);
+        requests.record(7u32.into(), 7, early, refuse_first, now);
+        requests.record(8u32.into(), 7, late, refuse_second, now);
 
         assert!(!requests.refuse(CallbackRefusal::Untagged, now));
         assert!(!requests.refuse(CallbackRefusal::Untagged, early));
@@ -1341,7 +1595,13 @@ mod callback_dispatch_tests {
         assert_eq!(second.try_recv(), Ok(()));
 
         let (refuse_third, mut third) = oneshot::channel();
-        requests.record(9, late + Duration::from_secs(1), refuse_third, late);
+        requests.record(
+            9u32.into(),
+            7,
+            late + Duration::from_secs(1),
+            refuse_third,
+            late,
+        );
         assert!(requests.refuse(CallbackRefusal::Untagged, late));
         assert_eq!(third.try_recv(), Ok(()));
     }
@@ -1353,8 +1613,8 @@ mod callback_dispatch_tests {
         let mut requests = BackgroundCallbackRequests::default();
         let (refuse_first, mut first) = oneshot::channel();
         let (refuse_second, mut second) = oneshot::channel();
-        requests.record(7, deadline, refuse_first, now);
-        requests.record(8, deadline, refuse_second, now);
+        requests.record(7u32.into(), 7, deadline, refuse_first, now);
+        requests.record(8u32.into(), 7, deadline, refuse_second, now);
 
         assert!(requests.refuse(CallbackRefusal::Target(7), now));
         assert_eq!(first.try_recv(), Ok(()));
@@ -1362,7 +1622,7 @@ mod callback_dispatch_tests {
         assert_eq!(second.try_recv(), Err(oneshot::error::TryRecvError::Empty));
 
         let (refuse_retry, mut retry) = oneshot::channel();
-        requests.record(7, deadline, refuse_retry, now);
+        requests.record(7u32.into(), 7, deadline, refuse_retry, now);
         assert!(!requests.refuse(CallbackRefusal::Target(7), now));
         assert_eq!(retry.try_recv(), Err(oneshot::error::TryRecvError::Closed));
         assert!(requests.refuse(CallbackRefusal::Target(8), now));
@@ -1376,14 +1636,20 @@ mod callback_dispatch_tests {
         let later = deadline + Duration::from_secs(1);
         let mut requests = BackgroundCallbackRequests::default();
         for client_id in 1..=MAX_TRACKED_CALLBACKS as u32 + 1 {
-            requests.record(client_id, deadline, oneshot::channel().0, now);
+            requests.record(client_id.into(), 7, deadline, oneshot::channel().0, now);
         }
-        requests.record(1, later, oneshot::channel().0, now);
+        requests.record(1u32.into(), 7, later, oneshot::channel().0, now);
         assert!(!requests.refuse(CallbackRefusal::Target(1), deadline));
         assert!(!requests.refuse(CallbackRefusal::Untagged, deadline));
 
         let (refuse, mut reply) = oneshot::channel();
-        requests.record(1, later + Duration::from_secs(1), refuse, later);
+        requests.record(
+            1u32.into(),
+            7,
+            later + Duration::from_secs(1),
+            refuse,
+            later,
+        );
         assert!(requests.refuse(CallbackRefusal::Target(1), later));
         assert_eq!(reply.try_recv(), Ok(()));
     }
@@ -1402,7 +1668,7 @@ mod callback_dispatch_tests {
             )
             .await
         });
-        let request = inbox.receiver.recv().await.unwrap();
+        let request = inbox.callbacks.recv().await.unwrap();
         let BackgroundServerSearchRequest::Callback { response, .. } = request else {
             panic!("expected callback command")
         };
@@ -1420,7 +1686,7 @@ mod callback_dispatch_tests {
     }
 
     #[tokio::test]
-    async fn cancellation_after_queueing_has_unknown_delivery() {
+    async fn cancellation_after_write_started_preserves_unknown_delivery() {
         let (handle, mut inbox) = new_ed2k_server_search_channel(1);
         let cancel = CancellationToken::new();
         let task_cancel = cancel.clone();
@@ -1435,8 +1701,70 @@ mod callback_dispatch_tests {
             )
             .await
         });
-        let request = inbox.receiver.recv().await.unwrap();
         let BackgroundServerSearchRequest::Callback {
+            started, response, ..
+        } = inbox.callbacks.recv().await.unwrap()
+        else {
+            panic!("expected callback command")
+        };
+        started.send(()).unwrap();
+        cancel.cancel();
+        let error = task.await.unwrap().unwrap_err();
+        assert!(error.to_string().contains("delivery status is unknown"));
+        assert!(response.is_closed());
+    }
+
+    #[tokio::test]
+    async fn cancellation_before_dequeue_revokes_writer_permission() {
+        let (handle, mut inbox) = new_ed2k_server_search_channel(1);
+        let cancel = CancellationToken::new();
+        let operation = request_callback_via_background_session(
+            &handle,
+            expected_server_endpoint(),
+            1,
+            0x1234,
+            Instant::now() + Duration::from_secs(1),
+            &cancel,
+        );
+        tokio::pin!(operation);
+        tokio::select! {
+            biased;
+            _ = &mut operation => panic!("no writer has taken the command"),
+            () = std::future::ready(()) => {}
+        }
+        assert_eq!(inbox.callbacks.len(), 1);
+        cancel.cancel();
+        assert!(matches!(
+            operation.await.unwrap(),
+            Ed2kBackgroundCallbackDispatchOutcome::NotSent { .. }
+        ));
+        let BackgroundServerSearchRequest::Callback { started, .. } =
+            inbox.callbacks.try_recv().unwrap()
+        else {
+            panic!("expected callback command")
+        };
+        assert!(started.send(()).is_err());
+    }
+
+    #[tokio::test]
+    async fn cancellation_before_write_is_known_not_sent() {
+        let (handle, mut inbox) = new_ed2k_server_search_channel(1);
+        let cancel = CancellationToken::new();
+        let task_cancel = cancel.clone();
+        let task = tokio::spawn(async move {
+            request_callback_via_background_session(
+                &handle,
+                expected_server_endpoint(),
+                1,
+                0x1234,
+                Instant::now() + Duration::from_secs(1),
+                &task_cancel,
+            )
+            .await
+        });
+        let request = inbox.callbacks.recv().await.unwrap();
+        let BackgroundServerSearchRequest::Callback {
+            started,
             deadline,
             cancel: queued_cancel,
             response,
@@ -1447,8 +1775,11 @@ mod callback_dispatch_tests {
         };
         cancel.cancel();
 
-        let error = task.await.unwrap().unwrap_err();
-        assert!(error.to_string().contains("delivery status is unknown"));
+        assert!(matches!(
+            task.await.unwrap().unwrap(),
+            Ed2kBackgroundCallbackDispatchOutcome::NotSent { .. }
+        ));
+        assert!(started.send(()).is_err());
         assert!(
             stop_callback_before_dispatch(
                 &queued_cancel,
@@ -1461,7 +1792,7 @@ mod callback_dispatch_tests {
     }
 
     #[tokio::test]
-    async fn timeout_after_queueing_has_unknown_delivery() {
+    async fn timeout_before_write_is_known_not_sent() {
         let (handle, mut inbox) = new_ed2k_server_search_channel(1);
         let task = tokio::spawn(async move {
             request_callback_via_background_session(
@@ -1474,8 +1805,9 @@ mod callback_dispatch_tests {
             )
             .await
         });
-        let request = inbox.receiver.recv().await.unwrap();
+        let request = inbox.callbacks.recv().await.unwrap();
         let BackgroundServerSearchRequest::Callback {
+            started,
             deadline,
             cancel,
             response,
@@ -1485,8 +1817,11 @@ mod callback_dispatch_tests {
             panic!("expected callback command")
         };
 
-        let error = task.await.unwrap().unwrap_err();
-        assert!(error.to_string().contains("delivery status is unknown"));
+        assert!(matches!(
+            task.await.unwrap().unwrap(),
+            Ed2kBackgroundCallbackDispatchOutcome::NotSent { .. }
+        ));
+        assert!(started.send(()).is_err());
         assert!(
             stop_callback_before_dispatch(
                 &cancel,

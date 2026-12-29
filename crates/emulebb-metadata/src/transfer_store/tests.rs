@@ -255,6 +255,7 @@ fn local_note_edit_and_durable_notes_clock_reset_are_atomic() {
         file_hash: job.file_hash.clone(),
         key: crate::MetadataKadOutboundPublishKey::Notes,
         published_at_s: 100,
+        source_route: None,
     };
     let source = crate::MetadataKadOutboundPublish {
         key: crate::MetadataKadOutboundPublishKey::Source,
@@ -2931,6 +2932,17 @@ fn destructive_deletion_intent_is_idempotent_and_required_for_finalization() {
         source_fingerprint: Some(fingerprint(1, 9)),
         payload_fingerprint: Some(fingerprint(1, 10)),
     };
+    // The incomplete job belongs to peer selection until the verified
+    // manifest transfers responsibility to delivery and finalization.
+    let jobs = store.download_jobs_after(None, 256, true).unwrap();
+    assert_eq!(jobs.len(), 1);
+    assert_eq!(jobs[0].token, manifest.token);
+    assert!(
+        store
+            .pending_delivery_jobs_after(None, 256)
+            .unwrap()
+            .is_empty()
+    );
     store.upsert_transfer_manifest(&manifest).unwrap();
     assert_eq!(
         store
@@ -2952,15 +2964,15 @@ fn destructive_deletion_intent_is_idempotent_and_required_for_finalization() {
         store.download_jobs_after(None, 256, false).unwrap(),
         vec![store.download_job(manifest.token.job_id).unwrap().unwrap()]
     );
-    assert_eq!(
-        store.download_jobs_after(None, 256, false).unwrap(),
-        vec![store.download_job(manifest.token.job_id).unwrap().unwrap()]
-    );
     assert!(
-        !store
+        store
             .download_jobs_after(None, 256, true)
             .unwrap()
             .is_empty()
+    );
+    assert_eq!(
+        store.pending_delivery_jobs_after(None, 256).unwrap(),
+        vec![manifest.token.job_id]
     );
     manifest.transfer_row_removed = true;
     let canonical = store

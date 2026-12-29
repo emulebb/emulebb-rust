@@ -129,6 +129,9 @@ mod tests {
         let database_file = profile.join(super::super::PROFILE_METADATA_FILE);
         let database = Connection::open(&database_file).unwrap();
         database
+            .execute_batch(include_str!("../tests/fixtures/pre_153_sources.sql"))
+            .unwrap();
+        database
             .execute_batch(
                 "DROP TABLE profile_compatibility;
                  UPDATE metadata_schema SET schema_version = 149;",

@@ -160,16 +160,27 @@ impl RoutingTable {
 
     /// Get up to `n` contacts closest to `target` by XOR distance.
     pub fn get_closest(&self, target: &NodeId, n: usize) -> Vec<Contact> {
-        let mut result = Vec::new();
-        self.root
-            .get_closest(target, &self.own_id, usize::MAX, &mut result);
-        result.sort_by(|a, b| {
-            let da = a.id.distance(target);
-            let db = b.id.distance(target);
-            da.cmp(&db)
-        });
-        result.truncate(n);
-        result
+        self.closest_where(target, n, |_| true)
+    }
+
+    /// Outbound walks use verified, live grades 0 through 3. Only a cold
+    /// table may supply unverified dial hints, without changing their trust.
+    pub fn lookup_contacts(&self, target: &NodeId, n: usize) -> Vec<Contact> {
+        let now = std::time::SystemTime::now();
+        let current = |c: &Contact| !c.is_dead() && !c.is_expired_at(now);
+        let warm = self.closest_where(target, n, |c| c.verified && current(c));
+        if !warm.is_empty() {
+            return warm;
+        }
+        let cold_limit = n.min(emulebb_kad_proto::K);
+        let hints = self.closest_where(target, cold_limit, current);
+        if !hints.is_empty() {
+            return hints;
+        }
+        // WHY: After suspend or the first maintenance sweep every live
+        // contact may be due for probing. Keep one bucket of dial hints
+        // without altering their expiry, grade or verification.
+        self.closest_where(target, cold_limit, |c| !c.is_dead())
     }
 
     /// Get up to `n` IP-verified contacts closest to `target` by XOR distance
@@ -181,14 +192,19 @@ impl RoutingTable {
     /// out an unverified (potentially source-spoofed) contact. Bootstrap uses
     /// [`bootstrap_contacts`](Self::bootstrap_contacts).
     pub fn get_closest_max_type(&self, target: &NodeId, n: usize, max_type: u8) -> Vec<Contact> {
+        self.closest_where(target, n, |c| c.verified && c.probe_type <= max_type)
+    }
+
+    fn closest_where(
+        &self,
+        target: &NodeId,
+        n: usize,
+        eligible: impl Fn(&Contact) -> bool,
+    ) -> Vec<Contact> {
         let mut result = Vec::new();
         self.root
-            .get_closest_max_type(target, &self.own_id, usize::MAX, max_type, &mut result);
-        result.sort_by(|a, b| {
-            let da = a.id.distance(target);
-            let db = b.id.distance(target);
-            da.cmp(&db)
-        });
+            .get_closest_where(target, &self.own_id, n, &mut result, &eligible);
+        result.sort_unstable_by_key(|c| c.id.distance(target));
         result.truncate(n);
         result
     }

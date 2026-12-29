@@ -46,6 +46,14 @@ mod block_lease;
 pub use block_lease::Ed2kRarePartOpportunity;
 pub(crate) use block_lease::{DownloadPiecePreference, ED2K_RARE_PART_EVIDENCE_MAX_AGE};
 mod callback;
+mod direct_callback;
+pub use direct_callback::Ed2kDirectCallbackPermit;
+mod kad_callback;
+pub use kad_callback::{
+    KadCallbackDestination, KadCallbackDispatch, KadCallbackSender, build_kad_callback_req,
+};
+mod buddy_source;
+pub(crate) use buddy_source::UploadBuddySource;
 mod catalog;
 mod category_cache;
 pub use category_cache::{
@@ -68,6 +76,8 @@ pub(crate) mod diag_bad_peer;
 pub(crate) mod diag_sched;
 pub(crate) mod download_abuse;
 mod download_activity;
+mod empty_grants;
+pub use empty_grants::DownloadSourcePreferences;
 mod download_coordinator;
 mod download_pick;
 mod download_scheduling;
@@ -100,6 +110,23 @@ impl std::fmt::Debug for DownloadProgressObserver {
     }
 }
 
+/// A previously established job allocation is unavailable. Fresh allocation
+/// and checkpoint failures retain their separate durable failure semantics.
+#[derive(Debug)]
+pub struct OwnedStorageUnavailable(anyhow::Error);
+
+impl std::fmt::Display for OwnedStorageUnavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(&self.0, f)
+    }
+}
+
+impl std::error::Error for OwnedStorageUnavailable {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.0.source()
+    }
+}
+
 pub use local_mutation::StorageSpaceReservation;
 pub use local_mutation::capacity::{TransferPersistenceLimits, UploadReadPermit};
 pub use local_mutation::{
@@ -109,12 +136,13 @@ pub use local_mutation::{
 mod manifest;
 mod media_metadata;
 mod metadata;
-pub use metadata::DownloadExecutionProjection;
+pub use metadata::{DownloadExecutionProjection, DownloadSourcePermit};
 mod model;
 mod outbound_admission;
 mod payload_reconcile;
 mod peer_connections;
-pub(crate) use peer_connections::Ed2kPeerConnectionGuard;
+pub use peer_connections::Ed2kPeerEndpointGuard;
+pub(crate) use peer_connections::{Ed2kPeerConnectionGuard, Ed2kPeerConnectionRegistry};
 mod piece_store;
 mod reask_reciprocity;
 mod reload_index;
@@ -129,6 +157,7 @@ pub use shared_catalog::{CategoryCatalogDecision, CategoryRootMutation, category
 mod dirty_pieces;
 mod source_exchange;
 mod store;
+pub use store::DownloadCheckpointFailures;
 mod store_publication;
 
 pub use resident::{ResidentDraft, ResidentManifest};
@@ -137,18 +166,21 @@ mod upload;
 mod upload_cooldown;
 mod upload_queue;
 
-pub(crate) use block_lease::Ed2kDownloadBlockLease;
-pub use callback::Ed2kCallbackDispatchGuard;
+pub(crate) use block_lease::{DownloadBlockSelection, Ed2kDownloadBlockLease};
+pub use callback::{Ed2kCallbackDispatchGuard, Ed2kServerCallbackReceipt};
 mod callback_preparation;
 pub use callback_preparation::{
     Ed2kCallbackPreparation, Ed2kCallbackPreparationId, Ed2kCallbackPreparationOutcome,
 };
 pub use catalog::{
     Ed2kMediaMetadata, Ed2kSharedCatalog, Ed2kSharedEntry, Ed2kSharedRange, IndexedSharedCatalog,
-    SharedFileMutation,
+    ShareMembershipRevision, SharedFileMutation,
 };
 pub(crate) use completion_rehash::mark_final_rehash_pending;
-pub use deliver::{DeliveryPreflightError, Ed2kDeliveryOutcome};
+pub use deliver::{
+    DeliveryPreflightError, DeliverySpace, DeliverySpacePending, Ed2kDeliveryOutcome,
+};
+pub(crate) use download_activity::DownloadActivityPeer;
 use download_activity::{Ed2kDownloadActivity, Ed2kSourceActivity};
 pub use download_activity::{Ed2kLiveSource, Ed2kLiveSourceStats, Ed2kObservedSourceCounts};
 mod download_route;
@@ -195,7 +227,15 @@ pub use reask_reciprocity::{
     DiagnosticClientUdpQueuePressureError, DiagnosticClientUdpQueuePressureErrorKind,
     DiagnosticClientUdpQueuePressureReceipt,
 };
-use source_exchange::SourceExchangeState;
+use source_exchange::{SourceExchangeCounts, SourceExchangeRequest, SourceExchangeState};
+/// Snapshot of the selected file and the next live same-peer A4AF choice.
+/// Checked again at the UDP window and at the actual TCP write.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SourceExchangePlan {
+    pub(crate) total: usize,
+    pub(crate) alternate: Option<(JobToken, emulebb_kad_proto::Ed2kHash, usize)>,
+}
+
 pub(crate) use upload::Ed2kUploadTcpAsk;
 use upload_queue::Ed2kUploadQueueState;
 pub(crate) use upload_queue::is_low_id_client_id;
@@ -373,6 +413,9 @@ pub struct Ed2kTransferRuntime {
     shared_catalog_hydration_pending: AtomicBool,
     servable_shared_hash_cache: Arc<StdMutex<ServableSharedHashCache>>,
     callback_tickets: Arc<StdMutex<callback::CallbackTicketStore>>,
+    direct_callbacks: direct_callback::DirectCallbacks,
+    kad_callbacks: KadCallbackSender,
+    buddy_sources: Arc<parking_lot::Mutex<buddy_source::BuddySources>>,
     callback_preparations: Arc<callback_preparation::CallbackPreparations>,
     /// Exact job I/O locks. Generations of one job drain before physical reuse;
     /// a removed job's slow cleanup never locks a newer same-content job.
@@ -399,6 +442,7 @@ pub struct Ed2kTransferRuntime {
     /// destructive deletion. Unlike the manifest IO lock this may be held
     /// across slow filesystem work without delaying unrelated manifest reads.
     lifecycle_locks: Arc<StdMutex<HashMap<JobId, std::sync::Weak<Mutex<()>>>>>,
+    direct_copy_waits: Arc<StdMutex<deliver::DirectCopyWaits>>,
     manifest_cache: Arc<Mutex<resident_table::ResidentCache>>,
     manifest_checkpoint_state:
         Arc<Mutex<resident_table::ResidentTable<JobToken, Ed2kManifestCheckpointState>>>,
@@ -409,6 +453,7 @@ pub struct Ed2kTransferRuntime {
     /// synchronously on cancellation or task drop.
     download_block_leases: block_lease::DownloadBlockLeaseRegistry,
     aich_requests: aich_request::AichRequestRegistry,
+    verification_workers: piece_store::VerificationWorkers,
     /// Each salvage worker owns up to one full eD2K part of retained bytes.
     aich_salvage_workers: Arc<tokio::sync::Semaphore>,
     #[cfg(test)]
@@ -434,11 +479,13 @@ pub struct Ed2kTransferRuntime {
     #[cfg(test)]
     aich_persist_barrier: Arc<StdMutex<Option<Arc<aich_trust::AichPersistBarrier>>>>,
     download_activity: Arc<StdMutex<HashMap<JobToken, Ed2kDownloadActivity>>>,
-    /// Live per-source download state keyed by file hash -> peer endpoint, used
-    /// to surface sourcesTransferring/partsAvailable and live transfer-source
-    /// detail. In-memory only (live session state, never persisted).
-    download_sources: Arc<StdMutex<HashMap<JobToken, HashMap<String, Ed2kSourceActivity>>>>,
+    empty_grants: Arc<parking_lot::Mutex<empty_grants::EmptyGrants>>,
+    /// One activity entry per execution and admitted owner, including
+    /// firewalled clients that return on temporary TCP ports.
+    download_sources:
+        Arc<StdMutex<HashMap<JobToken, HashMap<DownloadRouteSource, Ed2kSourceActivity>>>>,
     download_routes: download_route::DownloadRoutes,
+    pub(crate) queued_grants: crate::ed2k_client_udp::runtime::grant::GrantInbox,
     /// Cross-connection download-source anti-abuse counters (queue-rank flood
     /// bad requests plus OP_OUTOFPARTREQS cooldown/quarantine state). MFC keeps
     /// these on its long-lived client object; Rust keeps the equivalent bounded
@@ -967,6 +1014,7 @@ impl Ed2kTransferRuntime {
         // (RUST-PAR-020 U-GAP3, mirroring `client->Ban(...)`, UploadQueue.cpp:1640).
         let ban_store = Arc::new(crate::ban_store::BanStore::new());
         let mut upload_queue_state = Ed2kUploadQueueState::new(upload_queue_config);
+        let peer_connections = upload_queue_state.peer_connections.clone();
         upload_queue_state.hydrate_upload_wait_observations(&metadata, upload::unix_time_s())?;
         let peer_browse = crate::ed2k_tcp::PeerBrowseRegistry::with_store(
             metadata.clone(),
@@ -989,6 +1037,9 @@ impl Ed2kTransferRuntime {
             shared_catalog_hydration_pending: AtomicBool::new(hydration_pending),
             servable_shared_hash_cache: Arc::new(StdMutex::new(ServableSharedHashCache::default())),
             callback_tickets: Arc::new(StdMutex::new(callback::CallbackTicketStore::default())),
+            direct_callbacks: direct_callback::DirectCallbacks::default(),
+            kad_callbacks: KadCallbackSender::default(),
+            buddy_sources: Arc::default(),
             callback_preparations: Arc::new(callback_preparation::CallbackPreparations::default()),
             manifest_locks: Arc::new(StdMutex::new(HashMap::new())),
             content_locks: Arc::new(StdMutex::new(HashMap::new())),
@@ -1002,11 +1053,13 @@ impl Ed2kTransferRuntime {
             #[cfg(test)]
             file_request_eligibility_waiting: StdMutex::new(None),
             lifecycle_locks: Arc::new(StdMutex::new(HashMap::new())),
+            direct_copy_waits: Default::default(),
             manifest_cache,
             manifest_checkpoint_state: checkpoint_state,
             download_progress_observer: None,
             download_block_leases: block_lease::DownloadBlockLeaseRegistry::default(),
             aich_requests: aich_request::AichRequestRegistry::default(),
+            verification_workers: Default::default(),
             aich_salvage_workers: Arc::new(tokio::sync::Semaphore::new(2)),
             #[cfg(test)]
             aich_salvage_worker_gate: StdMutex::new(None),
@@ -1017,8 +1070,10 @@ impl Ed2kTransferRuntime {
             #[cfg(test)]
             aich_persist_barrier: Arc::new(StdMutex::new(None)),
             download_activity: Arc::new(StdMutex::new(HashMap::new())),
+            empty_grants: Arc::default(),
             download_sources: Arc::new(StdMutex::new(HashMap::new())),
             download_routes: download_route::DownloadRoutes::default(),
+            queued_grants: Default::default(),
             download_abuse: Arc::new(parking_lot::Mutex::new(
                 download_abuse::DownloadAbuseTracker::default(),
             )),
@@ -1040,7 +1095,7 @@ impl Ed2kTransferRuntime {
                 coordinator_config,
             ))),
             inbound_connections: Arc::new(AtomicUsize::new(0)),
-            peer_connections: peer_connections::Ed2kPeerConnectionRegistry::default(),
+            peer_connections,
             next_upload_connection_id: AtomicU64::new(1),
             session_downloaded_bytes: AtomicU64::new(0),
             session_uploaded_bytes: AtomicU64::new(0),
@@ -1300,22 +1355,77 @@ impl Ed2kTransferRuntime {
         self.download_coordinator.lock().set_config(config);
     }
 
-    pub(crate) async fn should_request_source_exchange(
+    pub(crate) fn reserve_source_exchange(
         &self,
         token: JobToken,
-        peer_addr: SocketAddr,
+        endpoint: SocketAddr,
         user_hash: Option<[u8; 16]>,
-        current_source_count: usize,
+        total: usize,
+        complete: Option<bool>,
         now: Instant,
-    ) -> bool {
-        let Some(_session) = self.active_job_session(token) else {
-            return false;
-        };
-        if !self.can_engage_file_source(current_source_count) {
-            return false;
+    ) -> Option<source_exchange::SourceExchangePermit> {
+        let _session = self.active_job_session(token)?;
+        let mut counts = self.source_exchange_counts(token, endpoint, user_hash, total, now);
+        if !self.can_engage_file_source(counts.total) {
+            return None;
         }
-        self.source_exchange
-            .should_request(token, peer_addr, user_hash, current_source_count, now)
+        if let Some(complete) = complete {
+            counts.complete = complete;
+        }
+        self.source_exchange.reserve(
+            SourceExchangeRequest {
+                token,
+                endpoint,
+                user_hash,
+                counts,
+            },
+            now,
+        )
+    }
+
+    /// Read-only preference in the direct UDP window. Only the eventual TCP
+    /// writer may reserve and charge a request. Buddy routes have no such gate.
+    pub(crate) fn source_exchange_preference(
+        &self,
+        token: JobToken,
+        endpoint: SocketAddr,
+        user_hash: Option<[u8; 16]>,
+        plan: SourceExchangePlan,
+        now: Instant,
+    ) -> Option<JobToken> {
+        let sessions = self.active_job_session(token)?;
+        let counts = self.source_exchange_counts(token, endpoint, user_hash, plan.total, now);
+        let current = SourceExchangeRequest {
+            token,
+            endpoint,
+            user_hash,
+            counts,
+        };
+        if self.can_engage_file_source(counts.total)
+            && self.source_exchange.can_request(current, now, None)
+        {
+            return Some(token);
+        }
+        let (other, _, total) = plan.alternate?;
+        // Both jobs share one storage registry. Check the second generation
+        // under the guard we already hold. Locking it again would deadlock
+        // the single UDP worker precisely when A4AF wins over the current file.
+        if sessions.get(&other.job_id)?.token != other {
+            return None;
+        }
+        let mut alternate = self.source_exchange_counts(other, endpoint, user_hash, total, now);
+        alternate.total = alternate.total.saturating_add(1);
+        alternate.valid = alternate.valid.saturating_add(1);
+        let request = SourceExchangeRequest {
+            token: other,
+            counts: alternate,
+            ..current
+        };
+        (self.can_engage_file_source(alternate.total)
+            && self
+                .source_exchange
+                .can_request(request, now, Some(counts.valid)))
+        .then_some(other)
     }
 
     pub(crate) async fn note_source_exchange_answer(&self, token: JobToken, now: Instant) {

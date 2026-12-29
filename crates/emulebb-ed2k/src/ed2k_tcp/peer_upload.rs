@@ -11,6 +11,7 @@ use crate::{
     kad_firewall::KadFirewallState,
 };
 
+pub(super) use super::listener::session::upload_payload::PeerInput;
 use super::{
     Ed2kPeerDispatcher, EmuleTcpPacket, OP_AICHFILEHASHREQ, OP_CANCELTRANSFER, OP_EDONKEYPROT,
     OP_EMULEPROT, OP_END_OF_DOWNLOAD, OP_HASHSETREQUEST, OP_HASHSETREQUEST2, OP_MULTIPACKET,
@@ -30,11 +31,25 @@ use super::{
             handle_request_filename, handle_set_req_file_id, handle_source_request,
         },
         upload_firewall_context,
-        upload_payload::{UploadPayloadOutcome, UploadPayloadRequest, serve_upload_payload},
+        upload_payload::{
+            UploadPayloadOutcome, UploadPayloadQueue, UploadPayloadRequest, queue_upload_payload,
+        },
         upload_peer_identity_from_socket,
         upload_queue::{ListenerQueuePoll, ListenerUploadQueue},
     },
 };
+
+/// The only interruptible read is the initial buffer fill. The caller
+/// assembles a packet or advances an upload after the select has returned.
+pub(super) async fn wait_for_peer_input(
+    transport: &mut Ed2kPeerDispatcher,
+    upload: Option<&mut PeerUploadFacet>,
+) -> std::io::Result<PeerInput> {
+    match upload {
+        Some(upload) => upload.pending.wait_for_input(transport).await,
+        None => transport.wait_for_input().await.map(PeerInput::Socket),
+    }
+}
 
 /// Live server/Kad posture needed for stock LowID upload admission.
 #[derive(Clone)]
@@ -53,28 +68,66 @@ pub(in crate::ed2k_tcp) enum PeerUploadDispatch {
     ContinueDispatch,
     ClosePeer,
 }
+/// Registration guards move with the physical connection. A prepared source
+/// owns its own admission permit. Ordinary source admission is owned by Core.
+pub(in crate::ed2k_tcp) struct PeerConnectionGuards {
+    pub _peer: crate::ed2k_transfer::Ed2kPeerConnectionGuard,
+    pub endpoint: Option<crate::ed2k_transfer::Ed2kPeerEndpointGuard>,
+    pub _source: Option<crate::ed2k_transfer::Ed2kSourceConnectionPermit>,
+}
+
+/// The only state that survives a clean download handoff. No manifest,
+/// download activity, file lease or pending download request is retained.
+pub(in crate::ed2k_tcp) struct ConnectedPeer {
+    pub dispatcher: Ed2kPeerDispatcher,
+    pub connection: super::download::DownloadConnectionState,
+    pub upload: PeerUploadFacet,
+    pub guards: PeerConnectionGuards,
+}
+
+impl ConnectedPeer {
+    /// WHY: a settled download must not wait for the next upload block.
+    /// Transfer the sole socket owner and its registration guards together.
+    /// If the listener is unavailable, retire locally without blaming the peer.
+    pub(in crate::ed2k_tcp) async fn finish_download(
+        mut self: Box<Self>,
+        runtime: &Ed2kTransferRuntime,
+        sessions: Option<&super::Ed2kCallbackSessionHandle>,
+    ) {
+        if self.upload.upload_queue.has_active_grant()
+            && let Some(sessions) = sessions
+        {
+            self = match sessions.try_continue_upload(self, runtime) {
+                Ok(()) => return,
+                Err(peer) => peer,
+            };
+        }
+        self.upload.retire_locally(runtime).await;
+    }
+}
 
 /// Upload-side state attached to one physical peer connection.
 ///
 /// This state is intentionally independent from connection direction. The
 /// dispatcher remains the sole socket owner, while this facet borrows it to
-/// answer upload requests arriving on an outbound-established download socket.
+/// answer upload requests in the listener, probe and download dispatcher.
 pub(in crate::ed2k_tcp) struct PeerUploadFacet {
-    requested_file_hash: Option<Ed2kHash>,
+    pub(in crate::ed2k_tcp) requested_file_hash: Option<Ed2kHash>,
     file_description: UploadFileDescription,
     source_exchange_throttle: SourceExchangeResponseThrottle,
     peer_supports_aich: bool,
     peer_supports_secure_ident: bool,
     peer_supports_file_identifiers: bool,
     peer_supports_large_files: bool,
-    pub(in crate::ed2k_tcp) extended_requests_version: u8,
-    peer_supports_unicode: bool,
+    pub(in crate::ed2k_tcp) extended_requests: ExtendedRequestNegotiation,
+    pub(in crate::ed2k_tcp) peer_supports_unicode: bool,
     peer_accept_comment_version: u8,
-    peer_upload_identity: Ed2kUploadPeerIdentity,
-    upload_queue: ListenerUploadQueue,
+    pub(in crate::ed2k_tcp) peer_upload_identity: Ed2kUploadPeerIdentity,
+    pub(in crate::ed2k_tcp) upload_queue: ListenerUploadQueue,
+    pending: UploadPayloadQueue,
     failed_file_req_count: u32,
-    bound_user_hash: Option<[u8; 16]>,
-    last_packet_at: tokio::time::Instant,
+    pub(in crate::ed2k_tcp) bound_user_hash: Option<[u8; 16]>,
+    pub(in crate::ed2k_tcp) last_packet_at: tokio::time::Instant,
 }
 
 impl PeerUploadFacet {
@@ -87,11 +140,12 @@ impl PeerUploadFacet {
             peer_supports_secure_ident: false,
             peer_supports_file_identifiers: false,
             peer_supports_large_files: false,
-            extended_requests_version: 0,
+            extended_requests: ExtendedRequestNegotiation::default(),
             peer_supports_unicode: false,
             peer_accept_comment_version: 0,
             peer_upload_identity: upload_peer_identity_from_socket(peer_addr),
             upload_queue: ListenerUploadQueue::new(),
+            pending: UploadPayloadQueue::default(),
             failed_file_req_count: 0,
             bound_user_hash: None,
             last_packet_at: tokio::time::Instant::now(),
@@ -192,15 +246,31 @@ impl PeerUploadFacet {
                 .await?,
             ListenerQueuePoll::Close
         ) {
-            self.upload_queue.release(transfer_runtime).await;
-            self.requested_file_hash = None;
+            self.release(transfer_runtime).await;
         }
         Ok(())
     }
 
     pub(in crate::ed2k_tcp) async fn release(&mut self, transfer_runtime: &Ed2kTransferRuntime) {
+        self.pending.clear();
         self.upload_queue.release(transfer_runtime).await;
         self.requested_file_hash = None;
+    }
+
+    pub(in crate::ed2k_tcp) async fn retire_locally(&mut self, runtime: &Ed2kTransferRuntime) {
+        self.pending.clear();
+        self.upload_queue.retire_locally(runtime).await;
+        self.requested_file_hash = None;
+    }
+
+    pub(in crate::ed2k_tcp) async fn advance_upload(
+        &mut self,
+        runtime: &Ed2kTransferRuntime,
+        transport: &mut Ed2kPeerDispatcher,
+    ) -> Result<bool> {
+        self.pending
+            .advance(runtime, &mut self.upload_queue, transport)
+            .await
     }
 
     pub(in crate::ed2k_tcp) async fn complete_pending_tcp_ask(
@@ -235,14 +305,26 @@ impl PeerUploadFacet {
         upload_context: Option<&Ed2kPeerUploadContext>,
         peer_secure_ident: &Ed2kPeerSecureIdentState,
         transport: &mut Ed2kPeerDispatcher,
-        peer_addr: SocketAddr,
+        flow: &'static str,
         packet: &EmuleTcpPacket,
     ) -> Result<PeerUploadDispatch> {
+        let peer_addr = transport.peer_addr();
+        // Outbound connections also receive requests while waiting for
+        // HELLOANSWER. An unbound upload must never bypass an identity ban.
+        if self.bound_user_hash.is_none()
+            && matches!(
+                (packet.protocol, packet.opcode),
+                (OP_EDONKEYPROT, OP_STARTUPLOADREQ | OP_REQUESTPARTS)
+                    | (OP_EMULEPROT, OP_REQUESTPARTS_I64)
+            )
+        {
+            return Ok(PeerUploadDispatch::ClosePeer);
+        }
         let string_encoding = Ed2kStringEncoding::from_unicode_support(self.peer_supports_unicode);
         let file_request_capabilities = PeerFileRequestCapabilities {
             string_encoding,
             supports_large_files: self.peer_supports_large_files,
-            extended_requests_version: self.extended_requests_version,
+            extended_requests_version: self.extended_requests.version,
             accepts_file_descriptions: self.peer_upload_identity.is_emule_client
                 && self.peer_accept_comment_version != 0,
         };
@@ -347,17 +429,13 @@ impl PeerUploadFacet {
                         .await
                     {
                         transport
-                            .write_all_diagnostic(
-                                "native_download",
-                                peer_addr,
-                                "start_upload",
-                                &reply,
-                            )
+                            .write_all_diagnostic(flow, peer_addr, "start_upload", &reply)
                             .await
                             .with_context(|| {
                                 format!("failed to send OP_STARTUPLOADREQ response to {peer_addr}")
                             })?;
                     }
+                    self.pending.reconcile(&self.upload_queue);
                 } else {
                     self.failed_file_req_count = self.failed_file_req_count.saturating_add(1);
                     dump_ed2k_tcp_listener_meta(
@@ -450,17 +528,21 @@ impl PeerUploadFacet {
             }
             (OP_EDONKEYPROT, OP_REQUESTPARTS) | (OP_EMULEPROT, OP_REQUESTPARTS_I64) => {
                 let peer_identity = self.peer_identity_for_admission(upload_context).await;
-                match serve_upload_payload(UploadPayloadRequest {
-                    transfer_runtime,
-                    upload_queue: &mut self.upload_queue,
-                    peer_upload_identity: peer_identity,
-                    peer_ident_verified: peer_secure_ident.peer_ident_verified,
-                    peer_supports_secure_ident: self.peer_supports_secure_ident,
-                    transport,
-                    peer_addr,
-                    opcode: packet.opcode,
-                    payload: &packet.payload,
-                })
+                match queue_upload_payload(
+                    &mut self.pending,
+                    UploadPayloadRequest {
+                        transfer_runtime,
+                        upload_queue: &mut self.upload_queue,
+                        peer_upload_identity: peer_identity,
+                        peer_ident_verified: peer_secure_ident.peer_ident_verified,
+                        peer_supports_secure_ident: self.peer_supports_secure_ident,
+                        allow_compression: self.extended_requests.supports_upload_compression(),
+                        transport,
+                        peer_addr,
+                        opcode: packet.opcode,
+                        payload: &packet.payload,
+                    },
+                )
                 .await?
                 {
                     UploadPayloadOutcome::Continue { requested } => {
@@ -468,6 +550,7 @@ impl PeerUploadFacet {
                     }
                     UploadPayloadOutcome::Close => {
                         self.release(transfer_runtime).await;
+                        return Ok(PeerUploadDispatch::ClosePeer);
                     }
                 }
             }

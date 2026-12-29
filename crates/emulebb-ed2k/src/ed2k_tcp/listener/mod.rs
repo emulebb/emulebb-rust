@@ -117,6 +117,9 @@ pub async fn run_ed2k_listener(options: Ed2kListenerOptions) {
     // were opened by this listener, including its outbound helpers.
     let cancel = cancel.child_token();
     let _cancel_on_drop = cancel.clone().drop_guard();
+    transfer_runtime
+        .attach_upload_listener(cancel.clone())
+        .await;
     let mut children = JoinSet::new();
     children.spawn(callback::run_callback_session_supervisor(
         callback_session_inbox,
@@ -144,6 +147,7 @@ pub async fn run_ed2k_listener(options: Ed2kListenerOptions) {
     children.spawn(
         super::upload_promote::UploadPromoteDriver {
             dht: dht.clone(),
+            ip_filter: ip_filter.clone(),
             server_state: Arc::clone(&server_state),
             server_search,
             kad_firewall: Arc::clone(&kad_firewall),
@@ -175,6 +179,8 @@ pub async fn run_ed2k_listener(options: Ed2kListenerOptions) {
         };
         match accepted {
             Ok((stream, peer_addr)) => {
+                // Stamp the socket before queuing a handler or awaiting HELLO.
+                let accepted_at = tokio::time::Instant::now();
                 if let std::net::IpAddr::V4(ip) = peer_addr.ip() {
                     if ip_filter.is_filtered(ip) {
                         debug!(
@@ -243,7 +249,7 @@ pub async fn run_ed2k_listener(options: Ed2kListenerOptions) {
                     // inbound slot is released on every exit path (Drop).
                     let _inbound_guard = inbound_guard;
                     if let Err(error) = session::handle_connection(
-                        session::Ed2kSessionSource::Inbound(stream),
+                        session::Ed2kSessionSource::Inbound(stream, accepted_at),
                         peer_addr,
                         session::Ed2kConnectionContext {
                             dht: &dht,
@@ -283,6 +289,7 @@ pub async fn run_ed2k_listener(options: Ed2kListenerOptions) {
     }
     cancel.cancel();
     drop(listener);
+    transfer_runtime.detach_cancelled_upload_listener().await;
     while let Some(result) = children.join_next().await {
         if let Err(error) = result {
             debug!("eD2k listener child failed during retirement: {error}");

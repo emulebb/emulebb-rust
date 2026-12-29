@@ -5,11 +5,28 @@ use std::{
     net::{Ipv4Addr, SocketAddrV4, UdpSocket},
     os::raw::c_void,
     ptr,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::{Context, Result, anyhow, bail};
 use emulebb_pcpnatpmp_sys as sys;
+#[cfg(unix)]
+use std::os::fd::AsFd;
+#[cfg(windows)]
+use std::os::windows::io::AsSocket;
+
+/// Borrowed descriptor for configuring a mapping socket before its first packet.
+#[cfg(unix)]
+pub type ControlSocket<'a> = std::os::fd::BorrowedFd<'a>;
+#[cfg(windows)]
+pub type ControlSocket<'a> = std::os::windows::io::BorrowedSocket<'a>;
+
+/// The admitted route owner applies the same pin as the peer listeners.
+pub type ConfigureSocket = Arc<dyn Fn(ControlSocket<'_>) -> io::Result<()> + Send + Sync>;
 
 const AF_INET: u16 = 2;
 const IPPROTO_TCP: u8 = 6;
@@ -78,16 +95,56 @@ pub struct MappingInfo {
     pub protocol: TransportProtocol,
     /// Local monotonic deadline from this mapping's gateway response.
     pub expires_at: Instant,
+    /// Preserve the wall-clock limits before crossing the native worker
+    /// boundary. Monotonic time can pause during a host suspend.
+    pub observed_wall: SystemTime,
+    pub expires_wall: SystemTime,
     pub protocol_version: ProtocolVersion,
     pub result_code: u8,
+}
+
+/// Explicit gateway denial or unsupported protocol, distinct from transport failures.
+#[derive(Debug)]
+pub struct MappingRefusal(String);
+
+impl std::fmt::Display for MappingRefusal {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(formatter)
+    }
+}
+
+impl std::error::Error for MappingRefusal {}
+
+/// The native flow cannot be renewed again, but the gateway has not
+/// permanently denied future requests. A fresh context can recover it.
+#[derive(Debug)]
+pub struct TerminalMappingFailure(String);
+
+impl std::fmt::Display for TerminalMappingFailure {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(formatter)
+    }
+}
+
+impl std::error::Error for TerminalMappingFailure {}
+
+fn nat_pmp_error(operation: &str, result: u16) -> anyhow::Error {
+    let message = format!("NAT-PMP {operation} failed with result code {result}");
+    // RFC 6886: unsupported version, not authorized, unsupported opcode.
+    match result {
+        1 | 2 | 5 => MappingRefusal(message).into(),
+        _ => anyhow!(message),
+    }
 }
 
 struct ActiveFlow {
     raw: *mut sys::pcp_flow_t,
     request: MappingRequest,
+    nat_pmp_server: Option<SocketAddrV4>,
 }
 
 struct NatPmpFallback {
+    route_lost: Arc<AtomicBool>,
     socket: UdpSocket,
     server: SocketAddrV4,
     public_ip: Ipv4Addr,
@@ -96,16 +153,42 @@ struct NatPmpFallback {
 
 /// Thread-confined libpcpnatpmp client context and its active flows.
 pub struct Client {
+    route_lost: Arc<AtomicBool>,
     raw: *mut sys::pcp_ctx_t,
     flows: Vec<ActiveFlow>,
     source_ip: Ipv4Addr,
     explicit_server: Option<SocketAddrV4>,
     nat_pmp_fallback: Option<NatPmpFallback>,
+    superseded: bool,
+    configure: Option<ConfigureSocket>,
 }
 
 impl Client {
     /// Creates a route-filtered PCP/NAT-PMP client for `source_ip`.
     pub fn new(source_ip: Ipv4Addr, selection: ServerSelection) -> Result<Self> {
+        Self::new_for_route(source_ip, selection, Arc::default())
+    }
+
+    /// The owner raises this flag before retiring a lost route. A replacement
+    /// gateway can have exactly the same private address as its predecessor.
+    pub fn new_for_route(
+        source_ip: Ipv4Addr,
+        selection: ServerSelection,
+        route_lost: Arc<AtomicBool>,
+    ) -> Result<Self> {
+        Self::new_with_socket_config(source_ip, selection, route_lost, None)
+    }
+
+    /// Configure the native socket and any explicit fallback before use.
+    pub fn new_with_socket_config(
+        source_ip: Ipv4Addr,
+        selection: ServerSelection,
+        route_lost: Arc<AtomicBool>,
+        configure: Option<ConfigureSocket>,
+    ) -> Result<Self> {
+        if route_lost.load(Ordering::Acquire) {
+            bail!("PCP route retired");
+        }
         winsock_startup()?;
         let mut source = sockaddr(SocketAddrV4::new(source_ip, 0));
         let autodiscovery = match selection {
@@ -126,7 +209,35 @@ impl Client {
             bail!("libpcpnatpmp failed to initialize a client context");
         }
 
+        if let Some(setup) = &configure {
+            // SAFETY: initialization succeeded with the default socket vtable.
+            // The context owns its socket until termination. Borrow only for setup.
+            let handle = unsafe { sys::pcp_get_socket(raw) };
+            #[cfg(unix)]
+            let invalid = handle < 0;
+            #[cfg(windows)]
+            let invalid = handle == usize::MAX;
+            if invalid {
+                // SAFETY: initialization transferred this context to us.
+                unsafe { sys::pcp_terminate(raw, 0) };
+                bail!("native PCP/NAT-PMP control socket unavailable");
+            }
+            // SAFETY: the validated handle stays live for the setup call.
+            #[cfg(unix)]
+            let socket = unsafe { ControlSocket::borrow_raw(handle) };
+            // SAFETY: same ownership and lifetime as on Unix.
+            #[cfg(windows)]
+            let socket = unsafe { ControlSocket::borrow_raw(handle as _) };
+            if let Err(error) = setup(socket) {
+                // SAFETY: this context is still exclusively owned here. Do not
+                // pulse native timers when the selected pin was rejected.
+                unsafe { sys::pcp_terminate(raw, 0) };
+                return Err(error).context("pin native PCP/NAT-PMP control socket");
+            }
+        }
         let client = Self {
+            configure,
+            route_lost,
             raw,
             flows: Vec::new(),
             source_ip,
@@ -135,6 +246,7 @@ impl Client {
                 ServerSelection::Explicit(endpoint) => Some(endpoint),
             },
             nat_pmp_fallback: None,
+            superseded: false,
         };
         if let ServerSelection::Explicit(endpoint) = selection {
             let mut server = sockaddr(endpoint);
@@ -161,6 +273,9 @@ impl Client {
 
     /// Creates one mapping and retains its flow for renewal and deletion.
     pub fn map(&mut self, request: MappingRequest, timeout: Duration) -> Result<MappingInfo> {
+        if self.route_lost.load(Ordering::Acquire) {
+            bail!("PCP route retired");
+        }
         if let Some(fallback) = self.nat_pmp_fallback.as_mut() {
             return fallback.map_and_retain(request, timeout);
         }
@@ -189,11 +304,23 @@ impl Client {
         let result = wait_for_mapping(flow, request.protocol, timeout);
         match result {
             Ok(info) => {
-                self.flows.push(ActiveFlow { raw: flow, request });
+                let nat_pmp_server =
+                    (info.protocol_version == ProtocolVersion::NatPmpV0).then(|| {
+                        self.explicit_server
+                            .unwrap_or_else(|| SocketAddrV4::new(info.server_ip, 5351))
+                    });
+                self.flows.push(ActiveFlow {
+                    raw: flow,
+                    request,
+                    nat_pmp_server,
+                });
                 Ok(info)
             }
             Err(error) => {
-                cleanup_flow(flow, Duration::from_millis(250));
+                cleanup_flow(flow, Duration::from_millis(250), &self.route_lost);
+                if self.route_lost.load(Ordering::Acquire) || error.is::<MappingRefusal>() {
+                    return Err(error);
+                }
                 let Some(server) = self.explicit_server else {
                     return Err(error);
                 };
@@ -203,7 +330,7 @@ impl Client {
                     );
                 }
                 let native_error = error.to_string();
-                let mut fallback = NatPmpFallback::connect(self.source_ip, server, timeout)
+                let mut fallback = NatPmpFallback::connect(self.source_ip, server, timeout, Arc::clone(&self.route_lost), self.configure.as_ref())
                     .with_context(|| {
                         format!(
                             "native PCP/NAT-PMP failed ({native_error}); direct NAT-PMP fallback could not initialize"
@@ -223,17 +350,83 @@ impl Client {
     /// Attempts every retained renewal and returns one result per mapping,
     /// in the order in which the mappings were retained.
     pub fn renew_all(&mut self, lifetime_secs: u32, timeout: Duration) -> Vec<Result<MappingInfo>> {
+        let count = self
+            .nat_pmp_fallback
+            .as_ref()
+            .map_or(self.flows.len(), |fallback| fallback.flows.len());
+        (0..count)
+            .map(|index| self.renew(index, lifetime_secs, timeout))
+            .collect()
+    }
+
+    /// Renew one retained grant by insertion order, leaving other grants alone.
+    pub fn renew(
+        &mut self,
+        index: usize,
+        lifetime_secs: u32,
+        timeout: Duration,
+    ) -> Result<MappingInfo> {
+        if self.route_lost.load(Ordering::Acquire) {
+            bail!("PCP route retired");
+        }
+        // NAT-PMP mapping replies contain a port but no address. The native
+        // implementation reuses the address from its initial announcement.
+        // Recheck it on the same admitted gateway within the renewal budget.
+        let refresh = |server| -> Result<_> {
+            let deadline = Instant::now() + timeout;
+            let next = NatPmpFallback::connect(
+                self.source_ip,
+                server,
+                timeout,
+                Arc::clone(&self.route_lost),
+                self.configure.as_ref(),
+            )?;
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() || self.route_lost.load(Ordering::Acquire) {
+                bail!("NAT-PMP renewal interrupted during public-address request");
+            }
+            Ok((next, remaining))
+        };
         if let Some(fallback) = self.nat_pmp_fallback.as_mut() {
-            return fallback.renew_all(lifetime_secs, timeout);
+            let mut request = *fallback.flows.get(index).context("unknown NAT-PMP grant")?;
+            request.lifetime_secs = lifetime_secs;
+            // Retain the previous socket until completion. NAT-PMP has no
+            // transaction ID, so late datagrams must go to the old socket.
+            let (next, remaining) = refresh(fallback.server)?;
+            let grant = next.map(request, remaining)?;
+            fallback.socket = next.socket;
+            fallback.public_ip = next.public_ip;
+            request.preferred_external_port = grant.external_addr.port();
+            fallback.flows[index] = request;
+            return Ok(grant);
         }
-        let mut renewed = Vec::with_capacity(self.flows.len());
-        for flow in &mut self.flows {
-            flow.request.lifetime_secs = lifetime_secs;
-            // SAFETY: every flow remains owned by this live context.
-            unsafe { sys::pcp_flow_set_lifetime(flow.raw, lifetime_secs) };
-            renewed.push(wait_for_mapping(flow.raw, flow.request.protocol, timeout));
+        let flow = self.flows.get_mut(index).context("unknown PCP grant")?;
+        let (confirmed, timeout) = match flow.nat_pmp_server {
+            Some(server) => {
+                let (query, remaining) = refresh(server)?;
+                (Some((query.server, query.public_ip)), remaining)
+            }
+            None => (None, timeout),
+        };
+        flow.request.lifetime_secs = lifetime_secs;
+        // SAFETY: this retained flow remains owned by the live context.
+        unsafe { sys::pcp_flow_set_lifetime(flow.raw, lifetime_secs) };
+        let mut grant = wait_for_mapping(flow.raw, flow.request.protocol, timeout)?;
+        if let Some((server, address)) = confirmed {
+            if grant.server_ip != *server.ip()
+                || grant.protocol_version != ProtocolVersion::NatPmpV0
+            {
+                bail!("NAT-PMP renewal changed gateway or protocol");
+            }
+            grant.external_addr.set_ip(address);
         }
-        renewed
+        Ok(grant)
+    }
+
+    /// Transfer ownership to a newly granted replacement. A final native
+    /// delete could remove that replacement on the same NAT-PMP tuple.
+    pub fn retire_replaced(mut self) {
+        self.superseded = true;
     }
 
     /// Deletes every retained mapping and releases its native flow.
@@ -242,34 +435,49 @@ impl Client {
             fallback.release_all(timeout);
         }
         for flow in self.flows.drain(..).rev() {
-            cleanup_flow(flow.raw, timeout);
+            cleanup_flow(flow.raw, timeout, &self.route_lost);
         }
     }
 }
 
 impl NatPmpFallback {
-    fn connect(source_ip: Ipv4Addr, server: SocketAddrV4, timeout: Duration) -> Result<Self> {
+    fn connect(
+        source_ip: Ipv4Addr,
+        server: SocketAddrV4,
+        timeout: Duration,
+        route_lost: Arc<AtomicBool>,
+        configure: Option<&ConfigureSocket>,
+    ) -> Result<Self> {
         let socket = UdpSocket::bind(SocketAddrV4::new(source_ip, 0)).with_context(|| {
             format!("failed to bind direct NAT-PMP socket to source {source_ip}")
         })?;
+        if let Some(setup) = configure {
+            #[cfg(unix)]
+            let control = socket.as_fd();
+            #[cfg(windows)]
+            let control = socket.as_socket();
+            setup(control).context("pin direct NAT-PMP control socket")?;
+        }
         socket
             .connect(server)
             .with_context(|| format!("failed to connect direct NAT-PMP socket to {server}"))?;
-        let response = exchange(&socket, &[0, 0], timeout, |packet| {
+        let response = exchange(&socket, &[0, 0], timeout, &route_lost, |packet| {
             if packet.len() < 12 || packet[0] != 0 || packet[1] != 0x80 {
                 return None;
             }
             let result = u16::from_be_bytes([packet[2], packet[3]]);
             if result != 0 {
-                return Some(Err(anyhow!(
-                    "NAT-PMP public-address request failed with result code {result}"
-                )));
+                return Some(Err(nat_pmp_error("public-address request", result)));
             }
             Some(Ok(Ipv4Addr::new(
                 packet[8], packet[9], packet[10], packet[11],
             )))
         })?;
+        if response.is_unspecified() || response.is_multicast() || response.is_broadcast() {
+            bail!("NAT-PMP public-address response is unusable");
+        }
         Ok(Self {
+            route_lost,
             socket,
             server,
             public_ip: response,
@@ -283,7 +491,11 @@ impl NatPmpFallback {
         timeout: Duration,
     ) -> Result<MappingInfo> {
         let info = self.map(request, timeout)?;
-        self.flows.push(request);
+        // RFC 6886 §3.3: request the last external port when renewing.
+        self.flows.push(MappingRequest {
+            preferred_external_port: info.external_addr.port(),
+            ..request
+        });
         Ok(info)
     }
 
@@ -293,7 +505,11 @@ impl NatPmpFallback {
             TransportProtocol::Tcp => 2,
         };
         let packet = nat_pmp_mapping_packet(request);
-        let response = exchange(&self.socket, &packet, timeout, |packet| {
+        // A response may have waited on the socket across a suspend.
+        // Start the budget with this request, not its eventual receipt.
+        let sent_at = Instant::now();
+        let observed_wall = SystemTime::now();
+        let response = exchange(&self.socket, &packet, timeout, &self.route_lost, |packet| {
             if packet.len() < 16 || packet[0] != 0 || packet[1] != (opcode | 0x80) {
                 return None;
             }
@@ -303,33 +519,28 @@ impl NatPmpFallback {
             }
             let result = u16::from_be_bytes([packet[2], packet[3]]);
             if result != 0 {
-                return Some(Err(anyhow!(
-                    "NAT-PMP mapping failed with result code {result}"
-                )));
+                return Some(Err(nat_pmp_error("mapping", result)));
             }
             Some(Ok((
                 u16::from_be_bytes([packet[10], packet[11]]),
                 u32::from_be_bytes([packet[12], packet[13], packet[14], packet[15]]),
             )))
         })?;
+        if request.lifetime_secs != 0 && (response.0 == 0 || response.1 == 0) {
+            bail!("NAT-PMP gateway returned no usable lease");
+        }
+        let lifetime = Duration::from_secs(response.1.into());
         Ok(MappingInfo {
             server_ip: *self.server.ip(),
             internal_addr: request.internal_addr,
             external_addr: SocketAddrV4::new(self.public_ip, response.0),
             protocol: request.protocol,
-            expires_at: Instant::now() + Duration::from_secs(response.1.into()),
+            expires_at: sent_at + lifetime,
+            observed_wall,
+            expires_wall: observed_wall.checked_add(lifetime).unwrap_or(observed_wall),
             protocol_version: ProtocolVersion::NatPmpV0,
             result_code: 0,
         })
-    }
-
-    fn renew_all(&mut self, lifetime_secs: u32, timeout: Duration) -> Vec<Result<MappingInfo>> {
-        let mut renewed = Vec::with_capacity(self.flows.len());
-        for index in 0..self.flows.len() {
-            self.flows[index].lifetime_secs = lifetime_secs;
-            renewed.push(self.map(self.flows[index], timeout));
-        }
-        renewed
     }
 
     fn release_all(&mut self, timeout: Duration) {
@@ -365,12 +576,16 @@ fn exchange<T>(
     socket: &UdpSocket,
     request: &[u8],
     timeout: Duration,
+    route_lost: &AtomicBool,
     mut parse: impl FnMut(&[u8]) -> Option<Result<T>>,
 ) -> Result<T> {
     let deadline = Instant::now() + timeout;
     let mut retry = Duration::from_millis(250);
     let mut buffer = [0_u8; 64];
     loop {
+        if route_lost.load(Ordering::Acquire) {
+            bail!("NAT-PMP route retired");
+        }
         socket
             .send(request)
             .context("failed to send direct NAT-PMP request")?;
@@ -414,10 +629,10 @@ fn exchange<T>(
 
 impl Drop for Client {
     fn drop(&mut self) {
-        // SAFETY: Client uniquely owns the context. `close_flows=1` makes an
-        // interrupted worker perform one final best-effort delete pulse before
-        // libpcpnatpmp releases all flows, sockets, servers, and the context.
-        unsafe { sys::pcp_terminate(self.raw, 1) };
+        let close_flows = i32::from(!self.superseded && !self.route_lost.load(Ordering::Acquire));
+        // SAFETY: the client uniquely owns this live context. Passing zero
+        // frees the flows and sockets without a last network delete pulse.
+        unsafe { sys::pcp_terminate(self.raw, close_flows) };
         self.raw = ptr::null_mut();
         self.flows.clear();
     }
@@ -451,14 +666,28 @@ fn wait_for_mapping(
         sys::PCP_STATE_FAILED => "failed",
         other => return Err(anyhow!("libpcpnatpmp returned unknown flow state {other}")),
     };
-    bail!(
+    let message = format!(
         "PCP/NAT-PMP mapping {state_name}; gateway result codes: {}",
         if result_codes.is_empty() {
             "none"
         } else {
             &result_codes
         }
-    )
+    );
+    // libpcpnatpmp normalizes NAT-PMP replies into PCP result codes.
+    // Never suspend on a timeout or on ambiguous multi-gateway failures.
+    if state == sys::PCP_STATE_FAILED
+        && !infos.is_empty()
+        && infos
+            .iter()
+            .all(|info| matches!(info.pcp_result_code, 1 | 2 | 4 | 5 | 9))
+    {
+        return Err(MappingRefusal(message).into());
+    }
+    if state == sys::PCP_STATE_FAILED {
+        return Err(TerminalMappingFailure(message).into());
+    }
+    Err(anyhow!(message))
 }
 
 fn flow_info(flow: *mut sys::pcp_flow_t) -> Result<Vec<sys::pcp_flow_info_t>> {
@@ -504,17 +733,21 @@ fn mapping_info(info: &sys::pcp_flow_info_t, protocol: TransportProtocol) -> Res
         external_addr: SocketAddrV4::new(external_ip, u16::from_be(info.ext_port)),
         protocol,
         expires_at,
+        observed_wall: now,
+        expires_wall: now.checked_add(remaining).unwrap_or(now),
         protocol_version,
         result_code: info.pcp_result_code,
     })
 }
 
-fn cleanup_flow(flow: *mut sys::pcp_flow_t, timeout: Duration) {
+fn cleanup_flow(flow: *mut sys::pcp_flow_t, timeout: Duration, route_lost: &AtomicBool) {
     // SAFETY: the flow is live and uniquely owned by the caller.
     unsafe {
-        sys::pcp_close_flow(flow);
-        let timeout_ms = i32::try_from(timeout.as_millis()).unwrap_or(i32::MAX);
-        let _ = sys::pcp_wait(flow, timeout_ms, 1);
+        if !route_lost.load(Ordering::Acquire) {
+            sys::pcp_close_flow(flow);
+            let timeout_ms = i32::try_from(timeout.as_millis()).unwrap_or(i32::MAX);
+            let _ = sys::pcp_wait(flow, timeout_ms, 1);
+        }
         sys::pcp_delete_flow(flow);
     }
 }
@@ -583,6 +816,45 @@ mod tests {
     };
 
     #[test]
+    fn a_rejected_control_socket_pin_permits_neither_native_nor_direct_datagrams() {
+        let witness = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let std::net::SocketAddr::V4(endpoint) = witness.local_addr().unwrap() else {
+            unreachable!()
+        };
+        let reject: super::ConfigureSocket =
+            Arc::new(|_| Err(std::io::ErrorKind::PermissionDenied.into()));
+        for error in [
+            Client::new_with_socket_config(
+                Ipv4Addr::LOCALHOST,
+                ServerSelection::Explicit(endpoint),
+                Arc::default(),
+                Some(Arc::clone(&reject)),
+            )
+            .err()
+            .unwrap(),
+            super::NatPmpFallback::connect(
+                Ipv4Addr::LOCALHOST,
+                endpoint,
+                Duration::from_secs(1),
+                Arc::default(),
+                Some(&reject),
+            )
+            .err()
+            .unwrap(),
+        ] {
+            assert_eq!(
+                error.downcast_ref::<std::io::Error>().unwrap().kind(),
+                std::io::ErrorKind::PermissionDenied
+            );
+        }
+        witness.set_nonblocking(true).unwrap();
+        assert_eq!(
+            witness.recv_from(&mut [0; 96]).unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+    }
+
+    #[test]
     fn sockaddr_preserves_ipv4_network_bytes_and_port() {
         let address = sockaddr(SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 7), 5351));
         #[cfg(target_vendor = "apple")]
@@ -607,6 +879,47 @@ mod tests {
     }
 
     #[test]
+    fn nat_pmp_refusal_distinguishes_policy_from_network_and_resource_errors() {
+        for code in [1, 2, 5] {
+            assert!(super::nat_pmp_error("mapping", code).is::<super::MappingRefusal>());
+        }
+        for code in [3, 4] {
+            assert!(!super::nat_pmp_error("mapping", code).is::<super::MappingRefusal>());
+        }
+    }
+
+    #[test]
+    fn lost_route_suppresses_release_and_native_drop_deletes() {
+        for (protocol, explicit_release) in [
+            (MockProtocol::NatPmpV0, false),
+            (MockProtocol::NatPmpV0, true),
+            (MockProtocol::NatPmpV0DirectOnly, true),
+        ] {
+            let deletes = with_mock_server(protocol, |endpoint, _| {
+                let route_lost = Arc::new(AtomicBool::new(false));
+                let mut client = Client::new_for_route(
+                    Ipv4Addr::LOCALHOST,
+                    ServerSelection::Explicit(endpoint),
+                    Arc::clone(&route_lost),
+                )
+                .unwrap();
+                let timeout = match protocol {
+                    MockProtocol::NatPmpV0DirectOnly => Duration::from_millis(300),
+                    _ => Duration::from_secs(2),
+                };
+                client.map(mapping_request(), timeout).unwrap();
+                route_lost.store(true, Ordering::Release);
+                assert!(client.renew(0, 120, timeout).is_err());
+                if explicit_release {
+                    client.release_all(timeout);
+                }
+                drop(client);
+            });
+            assert!(deletes.is_empty());
+        }
+    }
+
+    #[test]
     fn deterministic_server_proves_pcp_v2_mapping() {
         let _ = with_mock_server(MockProtocol::PcpV2, |endpoint, _| {
             let mut client =
@@ -621,6 +934,50 @@ mod tests {
             assert_eq!(info.external_addr.port(), 41_000);
             client.release_all(Duration::from_millis(250));
         });
+    }
+
+    #[test]
+    fn pcp_shared_peer_port_maps_and_deletes_each_transport_independently() {
+        let observed = observe_mock_server(MockProtocol::PcpV2, |endpoint, _| {
+            let client =
+                || Client::new(Ipv4Addr::LOCALHOST, ServerSelection::Explicit(endpoint)).unwrap();
+            let mut tcp = client();
+            let mut udp = client();
+            for (owner, protocol) in [
+                (&mut tcp, TransportProtocol::Tcp),
+                (&mut udp, TransportProtocol::Udp),
+            ] {
+                let grant = owner
+                    .map(
+                        MappingRequest {
+                            protocol,
+                            ..mapping_request()
+                        },
+                        Duration::from_secs(2),
+                    )
+                    .unwrap();
+                assert_eq!(grant.protocol, protocol);
+                assert_eq!(grant.protocol_version, ProtocolVersion::PcpV2);
+                assert_eq!(grant.external_addr.port(), 41_000);
+            }
+            tcp.release_all(Duration::from_millis(250));
+            let renewed = udp.renew(0, 180, Duration::from_secs(2)).unwrap();
+            assert_eq!(renewed.external_addr.port(), 41_000);
+            udp.release_all(Duration::from_millis(250));
+        });
+        assert!(observed.deletes.is_empty());
+        let mut operations = observed.pcp;
+        operations.dedup();
+        assert_eq!(
+            operations,
+            [
+                (6, 41_000, 120),
+                (17, 41_000, 120),
+                (6, 41_000, 0),
+                (17, 41_000, 180),
+                (17, 41_000, 0),
+            ]
+        );
     }
 
     #[test]
@@ -669,6 +1026,39 @@ mod tests {
     }
 
     #[test]
+    fn native_renewal_refreshes_the_public_address_and_translated_port() {
+        check_nat_pmp_rotation(MockProtocol::RotatingNative);
+    }
+
+    #[test]
+    fn direct_renewal_refreshes_the_public_address_and_translated_port() {
+        check_nat_pmp_rotation(MockProtocol::RotatingDirect);
+    }
+
+    fn check_nat_pmp_rotation(protocol: MockProtocol) {
+        let observed = observe_mock_server(protocol, |endpoint, _| {
+            let mut client =
+                Client::new(Ipv4Addr::LOCALHOST, ServerSelection::Explicit(endpoint)).unwrap();
+            let grant = client
+                .map(mapping_request(), Duration::from_millis(500))
+                .unwrap();
+            assert_eq!(
+                client.nat_pmp_fallback.is_some(),
+                matches!(protocol, MockProtocol::RotatingDirect)
+            );
+            assert_eq!(grant.external_addr.to_string(), "203.0.113.11:45001");
+            let renewed = client.renew(0, 120, Duration::from_secs(1)).unwrap();
+            assert_eq!(renewed.external_addr.to_string(), "203.0.113.12:45002");
+            let again = client.renew(0, 120, Duration::from_secs(1)).unwrap();
+            assert_eq!(again.external_addr.to_string(), "203.0.113.13:45003");
+            client.release_all(Duration::from_millis(250));
+        });
+        assert_eq!(observed.suggested, [41000, 45001, 45002]);
+        assert_eq!(observed.deletes.len(), 1);
+        assert_eq!(&observed.deletes[0][4..8], &[0xa0, 0x28, 0, 0]);
+    }
+
+    #[test]
     fn direct_nat_pmp_fallback_releases_only_its_retained_mapping() {
         let delete_requests = with_mock_server(MockProtocol::NatPmpV0DirectOnly, |endpoint, _| {
             let mut client =
@@ -710,12 +1100,28 @@ mod tests {
         PcpV2,
         NatPmpV0,
         NatPmpV0DirectOnly,
+        RotatingDirect,
+        RotatingNative,
     }
 
     fn with_mock_server(
         test_protocol: MockProtocol,
         test: impl FnOnce(SocketAddrV4, &AtomicBool),
     ) -> Vec<[u8; 12]> {
+        observe_mock_server(test_protocol, test).deletes
+    }
+
+    #[derive(Default)]
+    struct ObservedMappings {
+        deletes: Vec<[u8; 12]>,
+        pcp: Vec<(u8, u16, u32)>,
+        suggested: Vec<u16>,
+    }
+
+    fn observe_mock_server(
+        test_protocol: MockProtocol,
+        test: impl FnOnce(SocketAddrV4, &AtomicBool),
+    ) -> ObservedMappings {
         let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         socket
             .set_read_timeout(Some(Duration::from_millis(100)))
@@ -730,19 +1136,41 @@ mod tests {
         let thread_refuse = Arc::clone(&refuse);
         let worker = thread::spawn(move || {
             let mut buffer = [0_u8; 1100];
-            let mut delete_requests = Vec::new();
+            let mut observed = ObservedMappings::default();
             while !thread_stop.load(Ordering::Relaxed) {
                 match socket.recv_from(&mut buffer) {
                     Ok((size, peer)) => {
                         let request = &buffer[..size];
+                        if request.len() >= 60 && request[..2] == [2, 1] {
+                            observed.pcp.push((
+                                request[36],
+                                u16::from_be_bytes([request[40], request[41]]),
+                                u32::from_be_bytes(request[4..8].try_into().unwrap()),
+                            ));
+                        }
                         if let Ok(packet) = <[u8; 12]>::try_from(request)
                             && packet[0] == 0
                             && matches!(packet[1], 1 | 2)
                             && packet[8..12] == [0; 4]
                         {
-                            delete_requests.push(packet);
+                            observed.deletes.push(packet);
                         }
                         let mut response = mock_response(test_protocol, request);
+                        if matches!(
+                            test_protocol,
+                            MockProtocol::RotatingDirect | MockProtocol::RotatingNative
+                        ) {
+                            if response.len() == 12 {
+                                response[11] = 11 + observed.suggested.len() as u8;
+                            } else if response.len() == 16 && request[8..12] != [0; 4] {
+                                observed
+                                    .suggested
+                                    .push(u16::from_be_bytes([request[6], request[7]]));
+                                response[10..12].copy_from_slice(
+                                    &(45_000 + observed.suggested.len() as u16).to_be_bytes(),
+                                );
+                            }
+                        }
                         if response.len() == 16
                             && response[0] == 0
                             && request[8..12] != [0; 4]
@@ -765,7 +1193,7 @@ mod tests {
                     Err(error) => panic!("mock PCP server receive failed: {error}"),
                 }
             }
-            delete_requests
+            observed
         });
 
         test(endpoint, &refuse);
@@ -780,8 +1208,8 @@ mod tests {
     fn mock_response(test_protocol: MockProtocol, request: &[u8]) -> Vec<u8> {
         match test_protocol {
             MockProtocol::PcpV2 => pcp_v2_response(request),
-            MockProtocol::NatPmpV0 => nat_pmp_response(request),
-            MockProtocol::NatPmpV0DirectOnly => {
+            MockProtocol::NatPmpV0 | MockProtocol::RotatingNative => nat_pmp_response(request),
+            MockProtocol::NatPmpV0DirectOnly | MockProtocol::RotatingDirect => {
                 if request.first() == Some(&0) {
                     nat_pmp_response(request)
                 } else {

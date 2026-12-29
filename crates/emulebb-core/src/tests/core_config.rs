@@ -185,6 +185,43 @@ fn ip_filter_reload_status_reflects_live_reparsed_ranges() {
 }
 
 #[tokio::test]
+async fn network_readiness_uses_the_admitted_enable_flags_until_restart() {
+    use crate::NetworkReadiness::{Disabled, Stopped};
+
+    for (ed2k, kad, expected) in [
+        (false, false, Disabled),
+        (false, true, Stopped),
+        (true, false, Stopped),
+    ] {
+        let root = unique_runtime_dir("network-readiness-enable");
+        let network = test_network_config_with_store(&root, Default::default(), Default::default());
+        let index = test_index_with_settings(
+            FileIndex::in_memory().unwrap(),
+            serde_json::json!({"network":{"ed2kEnabled":ed2k, "kadEnabled":kad}}),
+        );
+        let core = EmulebbCore::new_with_network("test", index, &root, Some(network)).unwrap();
+        assert_eq!(core.network_diagnostics().await.readiness, expected);
+        let enable = !ed2k && !kad;
+        let saved = update_test_settings(
+            &core,
+            serde_json::json!({"network":{"ed2kEnabled":enable, "kadEnabled":enable}}),
+        )
+        .await;
+        assert!(
+            !saved
+                .value()
+                .data()
+                .application()
+                .pending_restart()
+                .is_empty()
+        );
+        drop(saved);
+        assert_eq!(core.network_diagnostics().await.readiness, expected);
+        core.drain_persistence().await.unwrap();
+    }
+}
+
+#[tokio::test]
 async fn network_enable_changes_require_restart_before_runtime_admission() {
     let index = test_index_with_settings(
         FileIndex::in_memory().unwrap(),
@@ -259,6 +296,7 @@ async fn vpn_guard_revokes_standalone_global_search_without_an_installed_runtime
             attempted: true,
             succeeded: true,
             public_ip: Some(ip),
+            observed_at: Some(tokio::time::Instant::now()),
             ..Default::default()
         };
         vpn_guard::EgressProbeReport {
@@ -385,12 +423,14 @@ async fn vpn_guard_waits_for_verified_public_egress_and_rejects_stale_probes() {
             attempted: true,
             succeeded: true,
             public_ip: Some(Ipv4Addr::new(8, 8, 8, 8)),
+            observed_at: Some(tokio::time::Instant::now()),
             ..Default::default()
         },
         http: emulebb_ed2k::public_ip_probe::BoundProbeResult {
             attempted: true,
             succeeded: true,
             public_ip: Some(Ipv4Addr::new(8, 8, 8, 9)),
+            observed_at: Some(tokio::time::Instant::now()),
             ..Default::default()
         },
     };
@@ -714,6 +754,7 @@ async fn status_reports_live_dht_runtime_kad_contacts() {
 
     let kad_firewall = Arc::new(Mutex::new(KadFirewallState::default()));
     *core.ed2k_runtime.lock().await = Some(Ed2kRuntime {
+        buddy_registry: crate::BuddySocketRegistry::new(),
         local_endpoints: None,
         search_handle,
         server_state,
@@ -809,12 +850,15 @@ async fn status_reports_live_dht_runtime_kad_contacts() {
         server.connected = true;
         server.endpoint = Some("127.0.0.1:4661".parse().unwrap());
     }
+    assert_eq!(core.ed2k_reachability.advertised_udp_port(4672), 51000);
+    assert!(core.ed2k_reachability.udp_port_is_peer_confirmed());
     let ed2k = core.disconnect_ed2k_server().await.unwrap();
     assert!(!ed2k.running);
     assert_eq!(core.ed2k_reachability.get(), Some(fallback_ip));
     assert_eq!(core.ed2k_reachability.advertised_tcp_port(4662), 45000);
-    assert_eq!(core.ed2k_reachability.advertised_udp_port(4672), 51000);
-    assert!(core.ed2k_reachability.udp_port_is_peer_confirmed());
+    // Only the gateway grant survives a transition to a different public IP.
+    assert_eq!(core.ed2k_reachability.advertised_udp_port(4672), 46000);
+    assert!(!core.ed2k_reachability.udp_port_is_peer_confirmed());
     let status = core.status().await;
     assert!(status.kad.running);
     assert!(
@@ -878,6 +922,7 @@ async fn server_disconnect_waits_for_supervisor_retirement_ack() {
     });
 
     *core.ed2k_runtime.lock().await = Some(Ed2kRuntime {
+        buddy_registry: crate::BuddySocketRegistry::new(),
         local_endpoints: None,
         search_handle,
         server_state: Arc::clone(&server_state),
@@ -950,6 +995,7 @@ async fn full_disconnect_waits_for_server_supervisor_retirement() {
         allow_exit_rx.await.unwrap();
     });
     *core.ed2k_runtime.lock().await = Some(Ed2kRuntime {
+        buddy_registry: crate::BuddySocketRegistry::new(),
         local_endpoints: None,
         search_handle,
         server_state: Arc::new(RwLock::new(Ed2kServerState::default())),
@@ -1267,7 +1313,173 @@ async fn conflicting_peer_socket_is_detected_before_nat_start() {
             .to_string()
             .contains("failed to bind eD2k TCP listener")
     );
+    let generation = core.initial_p2p_generation();
+    let error = core.auto_connect_ed2k(generation).await.unwrap_err();
+    assert!(!error.is::<crate::AutomaticStartupRouteInterrupted>());
+    assert!(!error.is::<crate::InitialMappingUnavailable>());
+    drop(occupied_listener);
+    let error = core.retry_auto_connect_ed2k(generation).await.unwrap_err();
+    assert!(error.to_string().contains("backendOrder"), "{error:#}");
+    assert!(!error.is::<crate::InitialMappingUnavailable>());
     assert!(core.ed2k_runtime.lock().await.is_none());
+    core.drain_persistence().await.unwrap();
+}
+
+#[tokio::test]
+async fn shared_peer_port_requires_both_sockets_and_loses_proof_when_guard_closes() {
+    use crate::{
+        Ed2kServerVerdict, EndpointRole, InboundDiagnostics, KadFirewallVerdict, NetworkReadiness,
+    };
+    let root = unique_runtime_dir("one-peer-port");
+    // TCP ephemeral allocation may repeatedly choose UDP-excluded port
+    // ranges on Windows. Sample across the range and hold both sockets.
+    let (tcp, udp) = (0..64)
+        .find_map(|slot| {
+            let port = 20_000 + ((std::process::id() % 27_000 + 997 * slot) % 27_000) as u16;
+            let tcp = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, port)).ok()?;
+            let udp = std::net::UdpSocket::bind(tcp.local_addr().ok()?).ok()?;
+            Some((tcp, udp))
+        })
+        .expect("one available TCP and UDP pair");
+    let endpoint = tcp.local_addr().unwrap();
+    let core = guarded_local_p2p_with_settings(&root, false, true, |network| {
+        network.kad_bind_addr = endpoint;
+        network.listen_port = endpoint.port();
+        network.ed2k.listen_port = Some(endpoint.port());
+    });
+    let require_conflict = |error: &anyhow::Error, listener: &str| {
+        let kind = error
+            .chain()
+            .find_map(|cause| cause.downcast_ref::<std::io::Error>())
+            .expect("listener error retains its I/O cause")
+            .kind();
+        assert!(
+            matches!(
+                kind,
+                std::io::ErrorKind::AddrInUse | std::io::ErrorKind::PermissionDenied
+            ),
+            "{error:#}"
+        );
+        // The manual REST operation exposes only the outer context.
+        let message = error.to_string();
+        assert!(
+            message.contains(listener),
+            "missing failed listener in {message}"
+        );
+        assert!(
+            message.contains(&kind.to_string()),
+            "missing bind reason in {message}"
+        );
+    };
+    let error = core.connect_ed2k().await.unwrap_err();
+    assert!(error.to_string().contains("Kad runtime"), "{error:#}");
+    require_conflict(&error, &format!("UDP port {}", endpoint.port()));
+    assert!(core.ed2k_runtime.lock().await.is_none());
+    drop(udp);
+    let error = core.connect_ed2k().await.unwrap_err();
+    require_conflict(&error, &format!("TCP listener on {endpoint}"));
+    assert!(core.network_diagnostics().await.endpoints.is_empty());
+    drop(tcp);
+    core.connect_ed2k().await.unwrap();
+    core.disconnect_ed2k_server().await.unwrap();
+    let state = core.network_diagnostics().await;
+    assert_eq!(state.readiness, NetworkReadiness::Ready);
+    assert_eq!(state.endpoints.len(), 2);
+    assert_eq!(state.kad_tcp_verdict, KadFirewallVerdict::Unknown);
+    assert_eq!(state.kad_udp_verdict, KadFirewallVerdict::Unknown);
+    for role in [EndpointRole::Ed2kPeerTcp, EndpointRole::KadUdp] {
+        let socket = state
+            .endpoints
+            .iter()
+            .find(|info| info.role == role)
+            .unwrap();
+        assert_eq!(socket.local_address, endpoint);
+        assert_eq!(socket.advertised_port, endpoint.port());
+        assert!(socket.gateway_grant.is_none());
+        assert_eq!(socket.inbound, InboundDiagnostics::Unknown);
+    }
+    let peer = tokio::net::TcpStream::connect(endpoint).await.unwrap();
+    core.set_kad_running(true).await;
+    let (dht, firewall, writer, server, control) = {
+        let owner = core.ed2k_runtime.lock().await;
+        let runtime = owner.as_ref().unwrap();
+        (
+            runtime.dht.clone(),
+            Arc::clone(&runtime.kad_firewall),
+            runtime.reachability.lock().writer(),
+            Arc::clone(&runtime.server_state),
+            runtime.server_control.clone(),
+        )
+    };
+    assert_eq!(dht.bind_addr().unwrap(), endpoint);
+    assert!(std::net::UdpSocket::bind(endpoint).is_err());
+    let helpers = ["192.0.2.11".parse().unwrap(), "192.0.2.12".parse().unwrap()];
+    let now = time::OffsetDateTime::now_utc();
+    {
+        let mut proof = firewall.lock().await;
+        let callback = core.ed2k_reachability.callback_endpoint(endpoint.port());
+        assert!(proof.begin_tcp_recheck_for_endpoint(&callback, now));
+        assert!(proof.begin_udp_check_for_binding(
+            helpers,
+            [endpoint.port()],
+            now,
+            dht.udp_probe_binding(),
+            tokio::time::Instant::now() + Duration::from_secs(30),
+        ));
+        for helper in helpers {
+            assert!(proof.try_begin_tcp_firewall_probe(helper, now));
+            assert!(proof.record_tcp_open_ack(helper, tokio::time::Instant::now(), now));
+            proof.record_udp_check_request_sent(helper);
+            proof.record_helper_test_failed(helper, "UDP unreachable");
+        }
+        assert!(proof.finish_udp_check(now).is_some());
+    }
+    let checked = core.network_diagnostics().await;
+    assert_eq!(checked.kad_tcp_verdict, KadFirewallVerdict::Open);
+    assert_eq!(checked.kad_udp_verdict, KadFirewallVerdict::Firewalled);
+    // Do not let a diagnostic parked on Kad report the old TCP assignment
+    // alongside the new advertised port. No actual server traffic is needed.
+    let held = firewall.lock().await;
+    {
+        let mut state = server.write().await;
+        state.client_id = Some(u32::from_le_bytes([192, 0, 2, 1]));
+        state.connected = true;
+        state.login_callback = Some(core.ed2k_reachability.callback_endpoint(endpoint.port()));
+        assert_eq!(state.tcp_firewalled(), Some(false));
+    }
+    control.enable();
+    let mut reading = std::pin::pin!(core.network_diagnostics());
+    assert!(futures_util::poll!(reading.as_mut()).is_pending());
+    writer.set_nat_mapped_ports(
+        emulebb_ed2k::reachability::NatPortGrant::new(52000, None),
+        None,
+    );
+    drop(held);
+    let moved = reading.await;
+    control.disable();
+    assert_eq!(moved.ed2k_server_verdict, Ed2kServerVerdict::HighId);
+    assert_eq!(
+        moved
+            .endpoints
+            .iter()
+            .find(|e| e.role == EndpointRole::Ed2kPeerTcp)
+            .unwrap()
+            .advertised_port,
+        52000
+    );
+    assert!(moved.ed2k_callback_refresh_pending);
+    assert_eq!(moved.kad_tcp_verdict, KadFirewallVerdict::Unknown);
+    assert_eq!(moved.kad_udp_verdict, KadFirewallVerdict::Firewalled);
+
+    core.update_vpn_guard_binding(false);
+    let revoked = core.network_diagnostics().await;
+    assert!(revoked.endpoints.is_empty());
+    assert!(!revoked.ed2k_callback_refresh_pending);
+    assert_eq!(revoked.kad_tcp_verdict, KadFirewallVerdict::Unknown);
+    assert_eq!(revoked.kad_udp_verdict, KadFirewallVerdict::Unknown);
+    assert!(dht.bind_addr().is_err());
+    drop(peer);
+    core.disconnect_ed2k().await.unwrap();
     core.drain_persistence().await.unwrap();
 }
 
@@ -1352,6 +1564,15 @@ fn core_with_guarded_local_p2p(
     mapping_enabled: bool,
     kad_enabled: bool,
 ) -> EmulebbCore {
+    guarded_local_p2p_with_settings(root, mapping_enabled, kad_enabled, |_| {})
+}
+
+fn guarded_local_p2p_with_settings(
+    root: &std::path::Path,
+    mapping_enabled: bool,
+    kad_enabled: bool,
+    configure: impl FnOnce(&mut crate::Ed2kNetworkConfig),
+) -> EmulebbCore {
     let mut network = test_network_config_with_store(
         root,
         KadLocalStoreConfig::default(),
@@ -1366,6 +1587,7 @@ fn core_with_guarded_local_p2p(
     network.nat_config.enabled = mapping_enabled;
     network.ed2k.enable_udp_reask = false;
     network.ed2k.server_endpoints = vec!["127.0.0.1:1".into()];
+    configure(&mut network);
     let index = test_index_with_settings(
         FileIndex::in_memory().unwrap(),
         serde_json::json!({"network": {"kadEnabled": kad_enabled}}),
@@ -1466,6 +1688,51 @@ async fn kad_disconnect_retires_transport_when_publish_cache_flush_fails() {
 }
 
 #[tokio::test]
+async fn shutdown_fences_delayed_manual_and_pending_automatic_starts() {
+    let root = unique_runtime_dir("shutdown-pending-peer-start");
+    let core = Arc::new(core_with_guarded_local_p2p(&root, false, true));
+    let gate = Arc::new(crate::network_api::KadStartupGate {
+        phase: crate::network_api::KadStartupPhase::AfterAttach,
+        ..Default::default()
+    });
+    *core.kad_startup_gate.lock().unwrap() = Some(Arc::clone(&gate));
+    let starting = {
+        let core = Arc::clone(&core);
+        tokio::spawn(async move { core.auto_connect_ed2k(core.initial_p2p_generation()).await })
+    };
+    tokio::time::timeout(Duration::from_secs(5), gate.entered.notified())
+        .await
+        .unwrap();
+    core.begin_shutdown();
+    core.finish_kad_persistence().await.unwrap();
+    gate.release.notify_one();
+    let result = tokio::time::timeout(Duration::from_secs(5), starting)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        result
+            .unwrap_err()
+            .downcast_ref::<crate::PersistenceError>(),
+        Some(crate::PersistenceError::Closing)
+    ));
+    assert!(!core.p2p_start_is_pending());
+    assert!(core.ed2k_runtime.lock().await.is_none());
+    *core.kad_startup_gate.lock().unwrap() = None;
+    core.disconnect_ed2k_after_persistence().await.unwrap();
+    // A delayed REST request now sees the new generation. It is still closed.
+    assert!(matches!(
+        core.connect_ed2k()
+            .await
+            .unwrap_err()
+            .downcast_ref::<crate::PersistenceError>(),
+        Some(crate::PersistenceError::Closing)
+    ));
+    assert!(core.ed2k_runtime.lock().await.is_none());
+    core.drain_persistence().await.unwrap();
+}
+
+#[tokio::test]
 async fn vpn_guard_cancels_startup_during_initial_nat_wait() {
     let root = unique_runtime_dir("vpn-startup-nat-cancellation");
     let core = Arc::new(core_with_guarded_local_p2p(&root, true, false));
@@ -1491,6 +1758,47 @@ async fn vpn_guard_cancels_startup_during_initial_nat_wait() {
     assert!(error.to_string().contains("P2P startup cancelled"));
     assert!(core.ed2k_runtime.lock().await.is_none());
     assert_eq!(core.status().await.lifecycle.state, "running");
+    core.drain_persistence().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn automatic_startup_strict_nat_timeout_retries_even_with_an_eligible_provider() {
+    let root = unique_runtime_dir("strict-automatic-startup-timeout");
+    let core = core_with_guarded_local_p2p(&root, true, true);
+    let gate = Arc::new(crate::network_api::KadStartupGate {
+        phase: crate::network_api::KadStartupPhase::InitialNat,
+        ..Default::default()
+    });
+    *core.kad_startup_gate.lock().unwrap() = Some(Arc::clone(&gate));
+    let generation = core.initial_p2p_generation();
+    let starting = core.auto_connect_ed2k(generation);
+    tokio::pin!(starting);
+    tokio::select! {
+        result = &mut starting => panic!("startup completed before the NAT gate: {result:?}"),
+        () = gate.entered.notified() => {}
+    }
+    let pending = core.ed2k_startup.lock().as_ref().unwrap().nat().unwrap();
+    tokio::time::advance(crate::ED2K_NAT_INITIAL_RECONCILE_TIMEOUT).await;
+    let error = starting.await.unwrap_err();
+    assert!(error.is::<crate::InitialMappingUnavailable>(), "{error:#}");
+    assert!(core.ed2k_runtime.lock().await.is_none());
+    assert!(core.ed2k_startup.lock().is_none());
+    assert!(
+        pending
+            .start()
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("stopped")
+    );
+    // No provider was reached. The fallback is immediately eligible.
+    tokio::time::timeout(Duration::ZERO, core.wait_for_automatic_mapping())
+        .await
+        .unwrap();
+    core.disconnect_ed2k_server().await.unwrap();
+    let cancelled = core.retry_auto_connect_ed2k(generation).await.unwrap_err();
+    assert!(!cancelled.is::<crate::InitialMappingUnavailable>());
+    assert!(cancelled.to_string().contains("cancelled"));
     core.drain_persistence().await.unwrap();
 }
 
@@ -1616,6 +1924,190 @@ async fn automatic_startup_retry_keeps_an_operator_runtime() {
 }
 
 #[tokio::test]
+async fn automatic_route_replacement_retires_io_and_keeps_operator_intent() {
+    use emulebb_ed2k::networking::{EgressBinding, EgressRoute};
+    let root = unique_runtime_dir("direct-route-recovery");
+    let mut network = test_network_config_with_store(
+        &root,
+        KadLocalStoreConfig::default(),
+        SnoopQueueConfig::default(),
+    );
+    network.egress_route = EgressRoute::DirectSystemRoute;
+    network.bind_ip = Ipv4Addr::LOCALHOST;
+    network.p2p_bind_ip = None;
+    network.kad_bind_addr = "127.0.0.1:0".parse().unwrap();
+    network.listen_port = 0;
+    network.nat_config.enabled = false;
+    network.ed2k.enable_udp_reask = false;
+    network.ed2k.server_endpoints = vec!["127.0.0.1:1".into()];
+    let index = test_index_with_settings(
+        FileIndex::in_memory().unwrap(),
+        serde_json::json!({"network": {"kadEnabled": true}}),
+    );
+    let core = EmulebbCore::new_with_network("test", index, &root, Some(network)).unwrap();
+    let instance = Arc::clone(&core.instance_id);
+    let (stop, shutdown) = tokio::sync::watch::channel(false);
+    let monitor = tokio::spawn({
+        let core = core.clone();
+        async move { core.run_p2p_revocations_until_shutdown(shutdown).await }
+    });
+    core.auto_connect_ed2k(core.initial_p2p_generation())
+        .await
+        .unwrap();
+    core.disconnect_ed2k_server().await.unwrap();
+    let route = || {
+        Some(EgressBinding::new(
+            Ipv4Addr::LOCALHOST,
+            EgressRoute::DirectSystemRoute,
+        ))
+    };
+    use emulebb_ed2k::ed2k_transfer::{
+        Ed2kCallbackDispatchOutcome, Ed2kCallbackDownload, Ed2kCallbackReservation,
+        Ed2kCallbackTicketRequest, Ed2kSourceHint,
+    };
+    let hash = emulebb_kad_proto::Ed2kHash::from_bytes([0x7e; 16]);
+    let job = core
+        .metadata_store
+        .admit_download_job(&emulebb_metadata::DownloadJobRequest {
+            file_hash: hash.to_string(),
+            display_name: "retained.bin".into(),
+            expected_size_bytes: Some(1024),
+            category_id: None,
+            intent: emulebb_metadata::DownloadIntent::Stopped,
+            piece_size: 9_728_000,
+        })
+        .unwrap()
+        .job;
+    let endpoint = "192.0.2.1:4662".parse().unwrap();
+    let callback = || {
+        Ed2kCallbackTicketRequest::direct_udp(
+            "192.0.2.1:4672".parse().unwrap(),
+            17,
+            [0x49; 16],
+            4662,
+            Ed2kCallbackDownload {
+                preparation_id: None,
+                job_token: job.token,
+                file_hash: hash,
+                display_name: "retained.bin".into(),
+                file_size: 1024,
+                source: Ed2kSourceHint {
+                    ip: "192.0.2.1".into(),
+                    tcp_port: 4662,
+                    user_hash: None,
+                    connect_options: None,
+                    file_comment: String::new(),
+                    file_rating: 0,
+                },
+            },
+            Duration::from_secs(120),
+        )
+        .unwrap()
+    };
+    for cycle in 0..100 {
+        let (old, permit) = core.standalone_p2p_egress("test").unwrap();
+        let Ed2kCallbackReservation::Dispatch(callback_permit) = core
+            .ed2k_transfers
+            .reserve_callback_ticket(callback())
+            .await
+            .unwrap()
+        else {
+            panic!("old route retained a ticket")
+        };
+        let dispatch = core
+            .ed2k_transfers
+            .begin_callback_ticket_dispatch(callback_permit)
+            .unwrap();
+        assert!(
+            core.ed2k_transfers
+                .try_reserve_inbound_buddy(endpoint)
+                .is_none()
+        );
+        let runtime = core.ed2k_runtime.lock().await;
+        let active = runtime.as_ref().unwrap();
+        let writer = active.reachability.lock().writer();
+        let nat = Arc::clone(&active.nat);
+        let dht = active.dht.clone();
+        if cycle == 0 {
+            // WAN changes behind the same router must not replace the listener.
+            let socket = dht.bind_addr().unwrap();
+            let mut session = writer.begin_server_session().unwrap();
+            session.activate();
+            let server = session.writer();
+            for ip in [Ipv4Addr::new(192, 0, 2, 20), Ipv4Addr::new(192, 0, 2, 21)] {
+                server.set_server_public_ip(ip);
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    while dht.public_ip_for_udp_keys() != Some(ip) {
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .unwrap();
+                let mut firewall = active.kad_firewall.lock().await;
+                assert!(!firewall.udp_verified);
+                assert!(!core.ed2k_reachability.udp_port_is_peer_confirmed());
+                assert_eq!(dht.bind_addr().unwrap(), socket);
+                assert!(!permit.is_cancelled());
+                firewall.udp_verified = true;
+                writer.set_peer_confirmed_udp_port(53000);
+            }
+        }
+        core.publish_p2p_binding(route(), None, false);
+        assert!(!permit.is_cancelled());
+        if cycle % 2 == 0 {
+            core.publish_p2p_binding(None, None, false);
+            assert!(core.admitted_ed2k_network().is_none());
+            core.publish_p2p_binding(route(), None, false);
+        } else {
+            core.publish_observed_p2p_binding(route(), None, false, true);
+        }
+        assert!(permit.is_cancelled());
+        assert!(dht.bind_addr().is_err());
+        assert!(active.listener_task.as_ref().unwrap().0.is_cancelled());
+        drop(runtime);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Some(next) = core.ed2k_runtime.lock().await.as_ref()
+                    && !Arc::ptr_eq(&next.nat, &nat)
+                {
+                    assert!(!next.server_control.is_enabled());
+                    assert!(next.dht.is_running());
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("replacement peer runtime");
+        assert_eq!(
+            dispatch.mark_dispatched(),
+            Ed2kCallbackDispatchOutcome::Settled,
+            "old callback survived route cycle {cycle}"
+        );
+        assert!(
+            core.ed2k_transfers
+                .try_reserve_inbound_buddy(endpoint)
+                .is_some()
+        );
+        assert_eq!(
+            Arc::strong_count(&nat),
+            1,
+            "leaked NAT owner after cycle {cycle}"
+        );
+        assert!(!Arc::ptr_eq(&old, &core.admitted_ed2k_network().unwrap()));
+        assert_eq!(
+            writer.set_fallback_public_ip(Ipv4Addr::new(192, 0, 2, 10)),
+            emulebb_ed2k::reachability::ReachabilityUpdate::RejectedStale
+        );
+        assert!(Arc::ptr_eq(&core.instance_id, &instance));
+    }
+    stop.send_replace(true);
+    monitor.await.unwrap();
+    core.disconnect_ed2k().await.unwrap();
+    core.drain_persistence().await.unwrap();
+}
+
+#[tokio::test]
 async fn vpn_guard_revokes_peer_only_runtime_before_waiting_for_its_lock() {
     let root = unique_runtime_dir("vpn-peer-only-revocation");
     let core = Arc::new(core_with_guarded_local_p2p(&root, false, false));
@@ -1665,6 +2157,122 @@ async fn vpn_guard_revokes_peer_only_runtime_before_waiting_for_its_lock() {
     assert_eq!(core.status().await.lifecycle.state, "running");
     assert!(core.ed2k_runtime.lock().await.is_none());
     watch.abort();
+    core.drain_persistence().await.unwrap();
+}
+
+#[tokio::test]
+async fn vpn_guard_rebootstraps_from_fresh_replies_after_twelve_hours_offline() {
+    use emulebb_kad_routing::Contact;
+    use tokio::net::UdpSocket;
+
+    let root = unique_runtime_dir("vpn-kad-long-outage");
+    // Configure the single fixture peer threshold before constructing the
+    // core so the VPN replacement uses the same immutable startup settings.
+    let core = Arc::new(guarded_local_p2p_with_settings(
+        &root,
+        false,
+        true,
+        |network| {
+            network.kad_bootstrap_min_routing_contacts = 1;
+        },
+    ));
+    // No first-run provider, imported seeds or configured addresses.
+    core.metadata_store
+        .replace_kad_routing_snapshot(0, true, &[])
+        .unwrap();
+    core.auto_connect_ed2k(core.initial_p2p_generation())
+        .await
+        .unwrap();
+    let watch = tokio::spawn({
+        let core = Arc::clone(&core);
+        async move { core.run_vpn_guard_p2p_revocations().await }
+    });
+    let old = core.ed2k_runtime.lock().await.as_ref().unwrap().dht.clone();
+    let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let addr = socket.local_addr().unwrap();
+    let peer_id = NodeId::from_bytes([0x5c; 16]);
+    // Use the clear v5 control to inspect both real requests independently.
+    let mut contact = Contact::new(peer_id, Ipv4Addr::LOCALHOST, addr.port(), 4662, 5);
+    contact.mark_alive();
+    contact.verified = true;
+    contact.created_at = std::time::SystemTime::now() - Duration::from_secs(13 * 3600);
+    contact.last_seen = contact.created_at + Duration::from_secs(3600);
+    contact.expires_at = Some(contact.last_seen + Duration::from_secs(90 * 60));
+    contact.probe_type = 1;
+    old.add_contact(contact).await.unwrap();
+
+    core.update_vpn_guard_binding(false);
+    assert!(old.bind_addr().is_err());
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while core.ed2k_runtime.lock().await.is_some() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        // Retirement clears the installed runtime before its final checkpoint.
+        drop(core.ed2k_startup_serial.lock().await);
+    })
+    .await
+    .expect("VPN loss should retire the original Kad socket");
+    assert_eq!(
+        core.metadata_store
+            .load_kad_routing_snapshot()
+            .unwrap()
+            .contacts
+            .len(),
+        1
+    );
+    let mut buf = [0; 512];
+    assert_eq!(
+        socket.try_recv(&mut buf).unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    let started = std::time::Instant::now();
+    core.update_vpn_guard_binding(true);
+    let replacement = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(runtime) = core.ed2k_runtime.lock().await.as_ref() {
+                break runtime.dht.clone();
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("replace Kad only when the route is admitted");
+    assert!(replacement.is_running());
+    assert_eq!(
+        core.admitted_ed2k_network()
+            .unwrap()
+            .kad_bootstrap_min_routing_contacts,
+        1
+    );
+    assert_eq!(replacement.own_id(), old.own_id());
+    assert!(replacement.routing_contacts().await.is_empty());
+    assert!(replacement.known_peer_key(addr).is_none());
+
+    // Observe the daemon's own two-second bootstrap task. The test never
+    // triggers discovery, resume, import or a manual bootstrap request.
+    tokio::time::timeout(Duration::from_secs(8), async {
+        answer_bootstrap_and_self_lookup(&socket, &replacement, peer_id).await;
+        while !replacement.is_bootstrapped() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("automatic bootstrap and self lookup before the next retry");
+    let fresh = replacement.routing_contacts().await;
+    assert_eq!(fresh.len(), 1);
+    assert_eq!(fresh[0].id, peer_id);
+    assert!(
+        !fresh[0].verified,
+        "clear reply cannot inherit the old verification"
+    );
+    eprintln!(
+        "retained_routes=0 new_routes={} first_lookup_after_admission={:?}",
+        fresh.len(),
+        started.elapsed()
+    );
+    watch.abort();
+    let _ = watch.await;
+    core.disconnect_ed2k().await.unwrap();
     core.drain_persistence().await.unwrap();
 }
 
@@ -1832,6 +2440,7 @@ async fn final_kad_capture_survives_timed_out_network_cleanup() {
     let (server_control, _rx) = ed2k_server_control_channel(true);
     let (search_handle, _search_rx) = new_ed2k_server_search_channel(1);
     *core.ed2k_runtime.lock().await = Some(Ed2kRuntime {
+        buddy_registry: crate::BuddySocketRegistry::new(),
         local_endpoints: None,
         search_handle,
         server_state: Arc::new(RwLock::new(Ed2kServerState::default())),
@@ -1925,6 +2534,7 @@ async fn network_kademlia_disabled_reports_kad_stopped_even_with_ed2k_runtime() 
     let dht_task = dht.start();
 
     *core.ed2k_runtime.lock().await = Some(Ed2kRuntime {
+        buddy_registry: crate::BuddySocketRegistry::new(),
         local_endpoints: None,
         search_handle,
         server_state: Arc::new(RwLock::new(Ed2kServerState::default())),

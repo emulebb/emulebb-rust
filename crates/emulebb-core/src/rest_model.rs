@@ -318,6 +318,20 @@ impl SearchSpec {
         self.artist = self.artist.trim().to_string();
     }
 
+    /// Validate the raw REST count before narrowing and before Core queues work.
+    /// Kad advertises availability, which does not imply a complete copy.
+    pub fn validate_min_complete_sources(method: &str, minimum: Option<u64>) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            minimum.is_none_or(|value| value <= 1_000_000),
+            "minCompleteSources must be an unsigned number in the range 0..1000000"
+        );
+        anyhow::ensure!(
+            method != "kad" || minimum.unwrap_or_default() == 0,
+            "minCompleteSources must be zero or omitted for Kad searches"
+        );
+        Ok(())
+    }
+
     /// Validate transport-independent search invariants at the core boundary.
     pub fn validate(&self) -> anyhow::Result<()> {
         anyhow::ensure!(
@@ -356,11 +370,10 @@ impl SearchSpec {
             self.min_availability.is_none_or(|value| value <= 1_000_000),
             "minAvailability must be an unsigned number in the range 0..1000000"
         );
-        anyhow::ensure!(
-            self.min_complete_sources
-                .is_none_or(|value| value <= 1_000_000),
-            "minCompleteSources must be an unsigned number in the range 0..1000000"
-        );
+        Self::validate_min_complete_sources(
+            &self.method,
+            self.min_complete_sources.map(u64::from),
+        )?;
         for (field, value) in [
             ("extension", self.extension.as_str()),
             ("codec", self.codec.as_str()),
@@ -787,58 +800,6 @@ fn observations_are_equivalent(
         && left.aich_hash == right.aich_hash
         && left.complete == right.complete
         && left.directory == right.directory
-}
-
-#[cfg(test)]
-mod search_result_name_tests {
-    use super::{SearchResult, SearchResultMedia, SearchResultObservation};
-    use time::OffsetDateTime;
-
-    fn observation(name: &str, origin: &str) -> SearchResultObservation {
-        SearchResultObservation {
-            origin: origin.to_string(),
-            reporter_endpoint: None,
-            name: name.to_string(),
-            size_bytes: Some(1024),
-            sources: 1,
-            complete_sources: 0,
-            source_client_id: None,
-            source_client_port: None,
-            file_type: "doc".to_string(),
-            media: SearchResultMedia::default(),
-            rating: None,
-            aich_hash: String::new(),
-            complete: false,
-            directory: String::new(),
-            observed_at: OffsetDateTime::now_utc(),
-        }
-    }
-
-    #[test]
-    fn search_display_name_uses_normalized_majority_and_retains_raw_observations() {
-        let mut alternate = observation("Wrong.bin", "server");
-        alternate.rating = Some(0);
-        let result = SearchResult::from_observations(
-            "search".to_string(),
-            "doc".to_string(),
-            "00112233445566778899aabbccddeeff".to_string(),
-            alternate,
-            [
-                observation("Caf%C3%A9.bin", "global"),
-                observation("Cafe\u{301}.bin", "kad"),
-            ],
-        );
-
-        assert_eq!(result.name, "Café.bin");
-        assert_eq!(result.rating, Some(0));
-        assert_eq!(result.observations.len(), 3);
-        assert!(
-            result
-                .observations
-                .iter()
-                .any(|observation| observation.name == "Caf%C3%A9.bin")
-        );
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1423,5 +1384,57 @@ impl Default for SearchResultDownloadCreate {
             intent: emulebb_metadata::DownloadIntent::Started,
             redownload: false,
         }
+    }
+}
+
+#[cfg(test)]
+mod search_result_name_tests {
+    use super::{SearchResult, SearchResultMedia, SearchResultObservation};
+    use time::OffsetDateTime;
+
+    fn observation(name: &str, origin: &str) -> SearchResultObservation {
+        SearchResultObservation {
+            origin: origin.to_string(),
+            reporter_endpoint: None,
+            name: name.to_string(),
+            size_bytes: Some(1024),
+            sources: 1,
+            complete_sources: 0,
+            source_client_id: None,
+            source_client_port: None,
+            file_type: "doc".to_string(),
+            media: SearchResultMedia::default(),
+            rating: None,
+            aich_hash: String::new(),
+            complete: false,
+            directory: String::new(),
+            observed_at: OffsetDateTime::now_utc(),
+        }
+    }
+
+    #[test]
+    fn search_display_name_uses_normalized_majority_and_retains_raw_observations() {
+        let mut alternate = observation("Wrong.bin", "server");
+        alternate.rating = Some(0);
+        let result = SearchResult::from_observations(
+            "search".to_string(),
+            "doc".to_string(),
+            "00112233445566778899aabbccddeeff".to_string(),
+            alternate,
+            [
+                observation("Caf%C3%A9.bin", "global"),
+                observation("Cafe\u{301}.bin", "kad"),
+            ],
+        );
+
+        assert_eq!(result.name, "Café.bin");
+        assert_eq!(result.rating, Some(0));
+        assert_eq!(result.observations.len(), 3);
+        assert!(
+            result
+                .observations
+                .iter()
+                .any(|observation| observation.name == "Caf%C3%A9.bin")
+        );
     }
 }

@@ -13,6 +13,13 @@ use crate::{
     store::{decode_fixed_hex, unix_s, upsert_local_path},
 };
 
+/// One keyset position. A missing source still advances the cursor and
+/// participates in the caller's concurrent-change checks.
+pub struct MetadataCatalogRebuildRow {
+    pub entry: MetadataTransferCatalogEntry,
+    pub source: Option<crate::MetadataSharedCopyCandidate>,
+}
+
 /// A rejected content merge. Database and I/O errors retain their original types.
 #[derive(Debug)]
 pub struct MetadataContentConflict(pub(crate) &'static str);
@@ -212,14 +219,55 @@ impl MetadataStore {
         }))
     }
 
-    /// Page complete local files eligible for publication independently of
-    /// download rows. The selected path supplies the stable advertised name.
+    /// Read complete local content and its first candidate together. The
+    /// candidate holds the native path and still requires disk verification.
+    /// Resume from the final hash even when the byte cap shortens the page.
     pub fn active_local_catalog_page(
         &self,
         after_hash: Option<&str>,
         limit: usize,
-    ) -> Result<Vec<MetadataTransferCatalogEntry>> {
-        self.active_local_catalog_filtered(after_hash, None, limit, false)
+    ) -> Result<Vec<MetadataCatalogRebuildRow>> {
+        ensure!((1..=256).contains(&limit), "invalid catalog page size");
+        let boundary = after_hash
+            .map(|hash| decode_fixed_hex(hash, 16, "ED2K hash"))
+            .transpose()?
+            .unwrap_or_default();
+        let conn = self.connection()?;
+        let sql = crate::local_catalog::catalog_sql(
+            false,
+            false,
+            crate::local_catalog::CatalogProjection::Rebuild,
+        );
+        let mut statement = conn.prepare_cached(&sql)?;
+        let mut rows = statement.query(params![i64::try_from(limit)?, boundary])?;
+        let mut entries = Vec::with_capacity(limit);
+        let mut bytes = 0;
+        while let Some(row) = rows.next()? {
+            let charge = crate::local_catalog::rebuild_entry_bytes(row)?;
+            if bytes + charge > crate::download_job_store::JOB_PAGE_BYTES {
+                ensure!(!entries.is_empty(), "catalog row exceeds page allowance");
+                break;
+            }
+            bytes += charge;
+            let mut entry = crate::local_catalog::catalog_entry(row)?;
+            let source = if row.get::<_, bool>(24)? {
+                Some(crate::MetadataSharedCopyCandidate {
+                    path_id: row.get(21)?,
+                    file_size: crate::sql_value::unsigned::<u64>(row, 22)?,
+                    source_path: entry
+                        .media_path
+                        .take()
+                        .context("catalog row missing candidate path")?,
+                    source_fingerprint: crate::transfer_store::optional_fingerprint_from_row(
+                        row, 23,
+                    )?,
+                })
+            } else {
+                None
+            };
+            entries.push(MetadataCatalogRebuildRow { entry, source });
+        }
+        Ok(entries)
     }
 
     /// Page local shares whose exact path identity was verified this session.
@@ -295,7 +343,11 @@ impl MetadataStore {
             .map(|hash| decode_fixed_hex(hash, 16, "ED2K hash"))
             .transpose()?;
         let limit = i64::try_from(limit).unwrap_or(i64::MAX);
-        let sql = crate::local_catalog::catalog_sql(exact_hash.is_some(), verified_only, false);
+        let sql = crate::local_catalog::catalog_sql(
+            exact_hash.is_some(),
+            verified_only,
+            crate::local_catalog::CatalogProjection::Entry,
+        );
         let boundary = exact_hash.or(after_hash).unwrap_or_default();
         let mut statement = conn.prepare(&sql)?;
         let rows = statement.query_map(
@@ -611,6 +663,11 @@ impl MetadataStore {
             }
         }
         let path_id = upsert_local_path(tx, &content.path)?;
+        // Clear stale scan failures atomically with verified path admission.
+        tx.execute(
+            "DELETE FROM shared_file_scan_failures WHERE path_id = ?1",
+            params![path_id],
+        )?;
         tx.execute(
             "INSERT INTO local_file_instances(
                 path_id, known_file_id, size_bytes, native_identity,
@@ -666,6 +723,11 @@ impl MetadataStore {
             "verified local file size differs from known content"
         );
         let path_id = upsert_local_path(&tx, path)?;
+        // Clear stale scan failures atomically with verified path admission.
+        tx.execute(
+            "DELETE FROM shared_file_scan_failures WHERE path_id = ?1",
+            params![path_id],
+        )?;
         tx.execute(
             "INSERT INTO local_file_instances(path_id, known_file_id, size_bytes, native_identity, verified_fingerprint, verified_at_s, secondary_identity)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
@@ -835,7 +897,11 @@ impl MetadataStore {
             .transpose()?;
         let limit = i64::try_from(limit).context("local share page limit exceeds SQLite range")?;
         let conn = self.connection()?;
-        let sql = crate::local_catalog::catalog_sql(false, false, true);
+        let sql = crate::local_catalog::catalog_sql(
+            false,
+            false,
+            crate::local_catalog::CatalogProjection::Instance,
+        );
         let mut statement = conn.prepare(&sql)?;
         let rows = statement.query_map(params![limit, after_hash.unwrap_or_default()], |row| {
             let bytes: Vec<u8> = row.get(4)?;

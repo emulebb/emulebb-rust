@@ -22,10 +22,33 @@ use emulebb_kad_proto::{
     packet::{PublishEntry, PublishKeyReq, PublishNotesReq, PublishSourceReq},
     tag_name,
 };
-use std::net::{IpAddr, SocketAddr};
+use std::net::IpAddr;
 use std::time::Duration;
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
+
+/// A source store can lose its callback route while waiting for a lookup or
+/// send budget. Check the live route again at each actual UDP dispatch.
+#[derive(Clone)]
+pub struct SourcePublishGuard(std::sync::Arc<dyn Fn() -> bool + Send + Sync>);
+
+impl SourcePublishGuard {
+    #[must_use]
+    pub fn new(check: impl Fn() -> bool + Send + Sync + 'static) -> Self {
+        Self(std::sync::Arc::new(check))
+    }
+
+    #[must_use]
+    pub fn is_current(&self) -> bool {
+        (self.0)()
+    }
+}
+
+impl std::fmt::Debug for SourcePublishGuard {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SourcePublishGuard")
+    }
+}
 
 const PUBLISH_KEYWORD_LOOKUP_TIMEOUT: Duration =
     Duration::from_secs(STORE_KEYWORD_TIMEOUT_SECS - STORE_STOP_GRACE_SECS);
@@ -110,7 +133,7 @@ async fn execute_publish_fanout_for_contacts(
     rpc: &RpcManager,
     contacts: &[TraversalContact],
     work_class: RpcWorkClass,
-    relay_lease: Option<CancellationToken>,
+    guard: Option<SourcePublishGuard>,
     mut build_packet: impl FnMut(&TraversalContact) -> KadPacket,
 ) -> Vec<(PublishAttempt, Result<KadPacket, emulebb_kad_net::NetError>)> {
     let mut join_set = JoinSet::new();
@@ -118,7 +141,7 @@ async fn execute_publish_fanout_for_contacts(
 
     for (index, contact) in contacts.iter().cloned().enumerate() {
         let rpc = rpc.clone();
-        let lease = relay_lease.clone();
+        let guard = guard.clone();
         let packet = build_packet(&contact);
         let attempt = PublishAttempt {
             rank: index as u32 + 1,
@@ -134,7 +157,7 @@ async fn execute_publish_fanout_for_contacts(
                     expected_opcode,
                     PUBLISH_RESPONSE_TIMEOUT,
                     work_class,
-                    &|| lease.as_ref().is_none_or(|lease| !lease.is_cancelled()),
+                    &|| guard.as_ref().is_none_or(SourcePublishGuard::is_current),
                 )
                 .await;
             (
@@ -283,7 +306,14 @@ async fn resolve_publish_contacts(
     ip_filter: Option<crate::traversal::KadIpFilter>,
     res_contact_sink: Option<crate::traversal::KadResContactSink>,
 ) -> Result<(Vec<TraversalContact>, PublishAttemptStats), DhtError> {
-    let initial = get_initial(routing_table, &target).await;
+    let initial = {
+        let table = routing_table.lock().await;
+        crate::traversal::routing_seeds(
+            &table,
+            &target,
+            publish_contact_fanout.max(crate::traversal::SEARCH_SEEDS),
+        )
+    };
     let traversal = run_traversal(
         rpc,
         initial,
@@ -716,7 +746,7 @@ pub async fn publish_source(
     work_class: RpcWorkClass,
     ip_filter: Option<crate::traversal::KadIpFilter>,
     res_contact_sink: Option<crate::traversal::KadResContactSink>,
-    relay_lease: Option<CancellationToken>,
+    guard: Option<SourcePublishGuard>,
 ) -> Result<PublishAttemptStats, DhtError> {
     let target = NodeId::from_be_bytes(file_hash.0);
     let (publish_contacts, mut stats) = resolve_publish_contacts(
@@ -730,6 +760,9 @@ pub async fn publish_source(
         res_contact_sink,
     )
     .await?;
+    if guard.as_ref().is_some_and(|guard| !guard.is_current()) {
+        return Err(DhtError::SearchBusy);
+    }
 
     for (index, contact) in publish_contacts.iter().enumerate() {
         tracing::debug!(
@@ -744,14 +777,19 @@ pub async fn publish_source(
             publisher_id,
         );
     }
-    let results = execute_publish_fanout_for_contacts(
-        rpc,
-        &publish_contacts,
-        work_class,
-        relay_lease,
-        |contact| build_source_publish_packet(target, publisher_id, &tags, contact.version),
-    )
-    .await;
+    let results =
+        execute_publish_fanout_for_contacts(rpc, &publish_contacts, work_class, guard, |contact| {
+            build_source_publish_packet(target, publisher_id, &tags, contact.version)
+        })
+        .await;
+    if results
+        .iter()
+        .any(|(_, result)| matches!(result, Err(emulebb_kad_net::NetError::RequestCancelled)))
+    {
+        // The budget wait outlived the selected route. Let the caller retry
+        // against a live endpoint instead of recording a failed store.
+        return Err(DhtError::SearchBusy);
+    }
     record_publish_results(&mut stats, "source", "publish_source", true, results);
 
     Ok(stats)
@@ -856,22 +894,6 @@ fn build_notes_publish_packet(
         publisher_id,
         tags,
     })
-}
-
-async fn get_initial(
-    routing_table: &tokio::sync::Mutex<emulebb_kad_routing::RoutingTable>,
-    target: &NodeId,
-) -> Vec<TraversalContact> {
-    let rt = routing_table.lock().await;
-    rt.get_closest(target, K)
-        .into_iter()
-        .map(|c| TraversalContact {
-            id: c.id,
-            addr: SocketAddr::new(IpAddr::V4(c.ip), c.udp_port),
-            tcp_port: c.tcp_port,
-            version: c.kad_version,
-        })
-        .collect()
 }
 
 /// Register publish-target contact identity before sending the publish request.

@@ -574,6 +574,83 @@ impl EmulebbCore {
         Ok(())
     }
 
+    // Reprobe just this job before beginning another execution. A prolonged
+    // outage should not rewrite its generation at every storage retry.
+    async fn finalization_waiting_on_storage(
+        &self,
+        guard: &DownloadAttemptGuard,
+        shutdown: &CancellationToken,
+    ) -> bool {
+        if !guard.was_waiting_for_storage() {
+            return false;
+        }
+        let cancel = guard.cancellation();
+        tokio::select! {
+            biased;
+            () = shutdown.cancelled() => true,
+            () = cancel.cancelled() => true,
+            ready = tokio::time::timeout(crate::disk_guard::STORAGE_ADMISSION_DEADLINE, self.ed2k_transfers.download_storage_ready_for_retry(guard.token())) => match ready {
+                Err(_) => true,
+                Ok(Ok(ready)) => !ready,
+                Ok(Err(error)) => {
+                    tracing::debug!(job_id = %guard.token().job_id, %error, "storage retry preflight deferred");
+                    true
+                }
+            }
+        }
+    }
+
+    /// At the end of a joined network round only transferred endpoint
+    /// leases can remain. Wait on the selected job's existing wake. The
+    /// global scheduler clock checks pressure and bounds rediscovery work.
+    async fn wait_for_queued_download(
+        &self,
+        guard: &DownloadAttemptGuard,
+        clock: &mut watch::Receiver<()>,
+        shutdown: &CancellationToken,
+    ) -> bool {
+        let token = guard.token();
+        let cancel = guard.cancellation();
+        let parked = tokio::time::Instant::now();
+        loop {
+            let (mut waiting, mut incoming) = (false, false);
+            {
+                let state = self.state.lock().await;
+                for (&endpoint, &owner) in &state.active_download_peer_endpoints {
+                    if owner == token {
+                        waiting = true;
+                        incoming |= self.has_download_route(token, endpoint);
+                    }
+                }
+                waiting |= state
+                    .download_source_registry
+                    .has_ready_reask(token, tokio::time::Instant::now().into_std());
+            }
+            if !waiting {
+                // A release could race the preceding round. Consume an
+                // already latched wake before relinquishing this selection.
+                return tokio::select! {
+                    biased;
+                    () = guard.notified() => true,
+                    () = std::future::ready(()) => false,
+                };
+            }
+            if !incoming && !self.download_attempts.can_keep_idle_waiter(token) {
+                return false;
+            }
+            tokio::select! {
+                biased;
+                () = shutdown.cancelled() => return false,
+                () = cancel.cancelled() => return false,
+                () = guard.notified() => return true,
+                tick = clock.changed() => {
+                    if tick.is_err() { return false; }
+                    if parked.elapsed() >= SOURCE_FRESHNESS { return true; }
+                }
+            }
+        }
+    }
+
     pub(crate) async fn run_selected_download(
         &self,
         mut guard: DownloadAttemptGuard,
@@ -581,6 +658,21 @@ impl EmulebbCore {
         mut clock: watch::Receiver<()>,
         shutdown: CancellationToken,
     ) {
+        // Disconnect unpublishes the sender before stopping selected jobs.
+        // An inbound grant can still be flushing this selection's payload.
+        guard.reask = self.ed2k_reask_handle.lock().unwrap().clone();
+        // Finalization skips the capacity probe used by payload admissions.
+        if matches!(&source, DownloadPreparation::Finalization)
+            && self
+                .finalization_waiting_on_storage(&guard, &shutdown)
+                .await
+        {
+            self.discard_download_preparation(&guard, source).await;
+            if !shutdown.is_cancelled() {
+                self.finish_download_for_storage(guard, None).await;
+            }
+            return;
+        }
         let uses_payload = matches!(
             &source,
             DownloadPreparation::Direct(_) | DownloadPreparation::Callback(_)
@@ -632,6 +724,18 @@ impl EmulebbCore {
             if let Some(ready) = callback.take() {
                 ready.cancel_and_settle().await;
             }
+        }
+        if result
+            .as_ref()
+            .is_err_and(|error| error.is::<emulebb_ed2k::ed2k_transfer::OwnedStorageUnavailable>())
+        {
+            if let Some(next) = self
+                .retire_download_selection(&guard, &mut clock, &shutdown)
+                .await
+            {
+                self.finish_download_for_storage(guard, Some(next)).await;
+            }
+            return;
         }
         let Some(transfer) = self
             .finish_download_hydration(&guard, result, &mut clock, &shutdown)
@@ -712,6 +816,7 @@ impl EmulebbCore {
                         guard.token(),
                         &cancel,
                         prepared.take(),
+                        guard.reask.as_ref(),
                     )
                     .await
                 }
@@ -759,16 +864,23 @@ impl EmulebbCore {
                     tracing::warn!(job_id = %guard.token().job_id, %error, "download network attempt deferred")
                 }
             }
-            if self.ed2k_transfers.download_yield_requested(guard.token())
-                || progress.idle(self.ed2k_transfers.downloaded_session_bytes(guard.token()))
-            {
+            if self.ed2k_transfers.download_yield_requested(guard.token()) {
                 break;
             }
-            tokio::select! {
-                () = shutdown.cancelled() => break,
-                () = cancel.cancelled() => break,
-                () = guard.notified() => {},
-                tick = clock.changed() => { if tick.is_err() { break; } },
+            if progress.idle(self.ed2k_transfers.downloaded_session_bytes(guard.token())) {
+                if !self
+                    .wait_for_queued_download(&guard, &mut clock, &shutdown)
+                    .await
+                {
+                    break;
+                }
+            } else {
+                tokio::select! {
+                    () = shutdown.cancelled() => break,
+                    () = cancel.cancelled() => break,
+                    () = guard.notified() => {},
+                    tick = clock.changed() => { if tick.is_err() { break; } },
+                }
             }
             crate::diag_sched::download_retry_outcome(
                 &transfer.hash,
@@ -784,6 +896,9 @@ impl EmulebbCore {
         if let Some(ready) = prepared.take() {
             self.discard_prepared_source(ready).await;
         }
+        storage_deferred |= self
+            .ed2k_transfers
+            .download_storage_unavailable(guard.token());
         let retired_to = self
             .retire_download_selection(&guard, &mut clock, &shutdown)
             .await;
@@ -943,11 +1058,10 @@ impl EmulebbCore {
         shutdown: &CancellationToken,
     ) -> Option<JobToken> {
         guard.cancellation().cancel();
-        // All attempt producers have returned. Retire UDP state before freeing
-        // the slot; already emitted callbacks carry the old token and fail the
-        // canceled ownership check. On disconnect the UDP loop is already gone.
-        let reask = self.ed2k_reask_handle.lock().unwrap().clone();
-        if let Some(reask) = reask
+        // Retire on the same UDP owner used by this selection, including
+        // on disconnect or VPN route loss. A closed UDP channel still has
+        // to drain grants handed to the TCP listener before Native can seal.
+        if let Some(reask) = &guard.reask
             && let Err(error) = reask.retire_execution(guard.token()).await
         {
             tracing::warn!(job_id = %guard.token().job_id, error, "UDP execution retirement ended with its runtime");
@@ -1107,6 +1221,71 @@ mod tests {
         assert!(!progress.idle(8192));
         tokio::time::advance(Duration::from_secs(1)).await;
         assert!(progress.idle(8192));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn queued_waiter_survives_idle_ticks_until_a_wake_or_competing_work() {
+        let core =
+            EmulebbCore::new_in_memory("test", emulebb_index::FileIndex::in_memory().unwrap())
+                .unwrap();
+        let token = JobToken {
+            job_id: JobId::new(1).unwrap(),
+            generation: 7,
+        };
+        let guard = core
+            .download_attempts
+            .try_enter(token, Ed2kHash([1; 16]))
+            .unwrap();
+        let shutdown = CancellationToken::new();
+        let (tick, mut clock) = watch::channel(());
+        assert!(
+            !core
+                .wait_for_queued_download(&guard, &mut clock, &shutdown)
+                .await
+        );
+        let endpoint = (std::net::Ipv4Addr::LOCALHOST, 4662);
+        core.state
+            .lock()
+            .await
+            .active_download_peer_endpoints
+            .insert(endpoint, token);
+        for _ in 0..58 {
+            let (retry, ()) = tokio::join!(biased;
+                core.wait_for_queued_download(&guard, &mut clock, &shutdown),
+                async {
+                    tokio::time::advance(SOURCE_FRESHNESS).await;
+                    tick.send_replace(());
+                }
+            );
+            assert!(retry && core.download_attempts.owns(token));
+        }
+        core.download_attempts.wake(token);
+        assert!(
+            core.wait_for_queued_download(&guard, &mut clock, &shutdown)
+                .await
+        );
+        let other = JobToken {
+            job_id: JobId::new(2).unwrap(),
+            generation: 1,
+        };
+        let next = core
+            .download_attempts
+            .try_prepare(other, Ed2kHash([2; 16]))
+            .unwrap();
+        next.mark_ready(None);
+        assert!(
+            !core
+                .wait_for_queued_download(&guard, &mut clock, &shutdown)
+                .await
+        );
+        drop(next);
+        assert!(core.download_attempts.can_keep_idle_waiter(token));
+        core.download_attempts.mark_yielding(token);
+        assert!(
+            !core
+                .wait_for_queued_download(&guard, &mut clock, &shutdown)
+                .await
+        );
     }
 
     #[tokio::test]

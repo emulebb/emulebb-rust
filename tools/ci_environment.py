@@ -10,6 +10,7 @@ from pathlib import Path, PurePosixPath
 import platform
 import re
 import shutil
+import socket
 import subprocess
 import sys
 import tarfile
@@ -26,6 +27,16 @@ sys.dont_write_bytecode = True
 ROOT = Path(__file__).resolve().parents[1]
 TOOLCHAIN = json.loads((ROOT / "tools/ci-toolchain.json").read_text(encoding="utf-8"))
 VERSION_PROBE_DIAGNOSTIC_BYTES = 4096
+
+
+def check_kad_peers() -> None:
+    """Fail before a native build if the independent Kad UDP peers cannot bind."""
+    for address in ("127.0.0.1", "127.0.0.2", "127.0.0.3"):
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as peer:
+                peer.bind((address, 0))
+        except OSError as error:
+            raise RuntimeError(f"Kad tests need UDP on {address}. Check the loopback aliases.") from error
 
 
 def require_version(name: str, actual: str, expected: str) -> str:
@@ -150,6 +161,15 @@ def ensure_shellcheck(output: Path) -> Path:
     return target
 
 
+def rust_versions() -> dict[str, str]:
+    """Require the compiler and Cargo from the same managed toolchain."""
+    expected = tomllib.loads((ROOT / "rust-toolchain.toml").read_text(encoding="utf-8"))["toolchain"]["channel"]
+    return {
+        "rust": require_version("Rust", command_version(["rustc", "--version"], r"rustc (\S+)"), expected),
+        "cargo": require_version("Cargo", command_version(["cargo", "--version"], r"cargo (\S+)"), expected),
+    }
+
+
 def prepare_command(command: list[str], env: dict[str, str]) -> list[str]:
     """Check relevant tool versions and make ShellCheck coverage mandatory."""
     if command[0] == sys.executable:
@@ -162,11 +182,11 @@ def prepare_command(command: list[str], env: dict[str, str]) -> list[str]:
         require_version("Go", command_version(["go", "version"], r"go version go(\S+)"), TOOLCHAIN["go"])
         shellcheck = ensure_shellcheck(Path(env["EMULEBB_WORKSPACE_OUTPUT_ROOT"]))
         return [*command, f"-shellcheck={shellcheck}"]
-    elif command[:2] == ["cargo", "deny"]:
-        require_version("cargo-deny", command_version(["cargo", "deny", "--version"], r"cargo-deny (\S+)"), TOOLCHAIN["cargo_deny"])
     elif command[0] == "cargo":
-        expected = tomllib.loads((ROOT / "rust-toolchain.toml").read_text(encoding="utf-8"))["toolchain"]["channel"]
-        require_version("Rust", command_version(["rustc", "--version"], r"rustc (\S+)"), expected)
+        rust_versions()
+        if command[:2] == ["cargo", "deny"]:
+            require_version("cargo-deny", command_version(["cargo", "deny", "--version"], r"cargo-deny (\S+)"),
+                            TOOLCHAIN["cargo_deny"])
     return command
 
 
@@ -236,6 +256,35 @@ def report_inputs(env: dict[str, str], names=None) -> dict:
     return inputs
 
 
+def rust_cache_workspaces(workspace: str, cargo_target: str, *, paths=os.path) -> str:
+    """Map the external Cargo target through rust-cache's workspace-relative input."""
+    if not paths.isabs(workspace) or not paths.isabs(cargo_target):
+        raise ValueError("Rust CI cache requires absolute workspace and Cargo target paths")
+    # WHY: rust-cache v2.9.3 joins the target to the workspace for restore
+    # and post-job cleanup. An absolute target would be appended to the checkout.
+    if paths.normcase(paths.splitdrive(workspace)[0]) != paths.normcase(paths.splitdrive(cargo_target)[0]):
+        return ""
+    relative_target = paths.relpath(cargo_target, workspace)
+    if any(delimiter in relative_target for delimiter in ("\r", "\n", "->")):
+        raise ValueError("Rust CI cache target cannot be represented by the pinned action")
+    return f". -> {relative_target}"
+
+
+def checked_cache_mapping(env: dict[str, str]) -> str:
+    """Confirm the action, Cargo and quality gates agree before restoring build files."""
+    workspace = Path(env["GITHUB_WORKSPACE"]).resolve()
+    target = Path(env["CARGO_TARGET_DIR"]).resolve()
+    metadata = json.loads(subprocess.check_output(
+        ["cargo", "metadata", "--format-version", "1", "--locked", "--offline", "--no-deps"], env=env))
+    if workspace != Path.cwd() or Path(metadata["workspace_root"]).resolve() != workspace:
+        raise ValueError("Cargo workspace differs from the GitHub checkout")
+    if Path(metadata["target_directory"]).resolve() != target:
+        raise ValueError("Cargo metadata target differs from CARGO_TARGET_DIR")
+    mapping = rust_cache_workspaces(str(workspace), str(target))
+    print(f"Cargo dependency cache: {workspace} -> {target} ({mapping or 'different volumes, cache disabled'})")
+    return mapping
+
+
 def environment_report(env: dict[str, str], *, scope: str = "full", require_native_inputs: bool = False) -> dict:
     """Capture versions and the exact inputs behind a local or hosted result."""
     if scope not in {"full", "quality"}:
@@ -251,8 +300,7 @@ def environment_report(env: dict[str, str], *, scope: str = "full", require_nati
             versions[key] = require_version(key, command_version(command, pattern), TOOLCHAIN[key])
         versions["shellcheck"] = TOOLCHAIN["shellcheck"]["version"]
         versions["actionlint"] = TOOLCHAIN["actionlint"]
-    expected_rust = tomllib.loads((ROOT / "rust-toolchain.toml").read_text(encoding="utf-8"))["toolchain"]["channel"]
-    versions["rust"] = require_version("Rust", command_version(["rustc", "--version"], r"rustc (\S+)"), expected_rust)
+    versions.update(rust_versions())
     versions.update(node_versions())
     versions["python_packages"] = {line.split("==")[0]: require_version(line.split("==")[0], importlib.metadata.version(line.split("==")[0]), line.split("==")[1]) for line in (ROOT / "tools/requirements-ci.txt").read_text().splitlines() if "==" in line}
     report = {"scope": scope, "tools": versions, "inputs": report_inputs(env), "platform": platform.platform(),
@@ -278,9 +326,22 @@ if __name__ == "__main__":
     from rust_quality_gate import build_env
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--scope", choices=("full", "quality"), default="full")
-    parser.add_argument("--require-native-inputs", action="store_true",
-                        help="Admit CI fanout only for the exact hosted source and clean pinned native inputs.")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--require-native-inputs", action="store_true",
+                      help="Admit CI fanout only for the exact hosted source and clean pinned native inputs.")
+    mode.add_argument("--rust-cache-workspaces", action="store_true",
+                      help="Emit the runner-relative rust-cache workspace mapping for GitHub Actions.")
+    mode.add_argument("--check-kad-peers", action="store_true",
+                      help="Test Kad loopback binds without changing the runner network configuration.")
     args = parser.parse_args()
+    if args.check_kad_peers:
+        check_kad_peers()
+        raise SystemExit(0)
+    if args.rust_cache_workspaces:
+        mapping = checked_cache_mapping(build_env())
+        with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as output:
+            output.write(f"workspaces={mapping}\n")
+        raise SystemExit(0)
     report = environment_report(build_env(), scope=args.scope, require_native_inputs=args.require_native_inputs)
     print(json.dumps(report, indent=2))
     if any(item["status"] != "matching" for item in report["inputs"].values()):

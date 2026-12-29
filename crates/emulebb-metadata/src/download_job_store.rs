@@ -598,6 +598,29 @@ impl MetadataStore {
     ) -> Result<Option<DownloadJobRecord>> {
         self.activate_download_job(token, Some(global_temp), false)
     }
+    /// Re-admit only a failed, verified payload for scheduled delivery. Never
+    /// select transfer storage or change intent, progress, paths or ownership.
+    pub fn retry_failed_delivery(&self, token: JobToken) -> Result<Option<DownloadJobRecord>> {
+        let mut conn = self.connection()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let changed = tx.execute(
+            "UPDATE download_jobs SET execution_generation=execution_generation+1,
+                    storage_failure_code=NULL,storage_failure_message=NULL,storage_failed_at_s=NULL,
+                    updated_at_s=?3
+             WHERE id=?1 AND execution_generation=?2 AND execution_generation<9223372036854775807
+               AND intent='started' AND storage_failure_code='DELIVERY_FAILED'
+               AND payload_complete=1 AND final_rehash_pending=0
+               AND delivery_state='pending' AND delivered_path_id IS NULL
+               AND finalized_at_s IS NULL AND removed_at_s IS NULL AND delete_requested_at_s IS NULL",
+            params![token.job_id,i64::try_from(token.generation)?,unix_s()],
+        )? != 0;
+        if !changed {
+            return Ok(None);
+        }
+        let job = read_job(&tx, token.job_id)?;
+        commit_job_write(tx)?;
+        Ok(job)
+    }
 
     /// Begin a distinct selected execution without retrying a storage fault or
     /// restarting stopped work. Discovery-only selection passes no temp path
@@ -658,7 +681,10 @@ impl MetadataStore {
                 && job.removed_at_s.is_none()
                 && job.finalized_at_s.is_none()
                 && (!selecting
-                    || (job.intent == DownloadIntent::Started && job.storage_failure.is_none()))
+                    // Verification may win between a candidate page and admission.
+                    || (job.intent == DownloadIntent::Started
+                        && job.storage_failure.is_none()
+                        && !job.payload_verified))
         }) else {
             return Ok(None);
         };
@@ -834,7 +860,8 @@ impl MetadataStore {
         ensure!((1..=256).contains(&limit), "invalid download job page size");
         let conn = self.connection()?;
         let predicate = if runnable_only {
-            "AND j.intent='started' AND j.finalized_at_s IS NULL AND j.storage_failure_code IS NULL"
+            "AND j.intent='started' AND j.finalized_at_s IS NULL AND j.storage_failure_code IS NULL
+             AND (j.payload_complete=0 OR j.final_rehash_pending=1)"
         } else {
             ""
         };

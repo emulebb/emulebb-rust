@@ -110,7 +110,7 @@ impl DhtNode {
         work_class: RpcWorkClass,
         publish_contact_fanout: usize,
     ) -> Result<crate::publish::PublishAttemptStats, DhtError> {
-        self.publish_source_while_relay_is_live(
+        self.publish_source_while_route_is_current(
             file_hash,
             publisher_id,
             tags,
@@ -121,15 +121,15 @@ impl DhtNode {
         .await
     }
 
-    /// Publish sources whose relay may be withdrawn while the lookup is running.
-    pub async fn publish_source_while_relay_is_live(
+    /// Publish while the direct callback proof or the relay lease remains current.
+    pub async fn publish_source_while_route_is_current(
         &self,
         file_hash: Ed2kHash,
         publisher_id: NodeId,
         tags: Vec<Tag>,
         work_class: RpcWorkClass,
         publish_contact_fanout: usize,
-        relay_lease: Option<tokio_util::sync::CancellationToken>,
+        guard: Option<crate::publish::SourcePublishGuard>,
     ) -> Result<crate::publish::PublishAttemptStats, DhtError> {
         // Oracle CSearchManager: dedup/cap the source store traversal by target.
         let target = NodeId::from_be_bytes(file_hash.0);
@@ -146,7 +146,7 @@ impl DhtNode {
             work_class,
             self.ip_filter(),
             Some(self.res_contact_sink()),
-            relay_lease,
+            guard,
         );
         match time::timeout(Duration::from_secs(STORE_SOURCE_TIMEOUT_SECS), result).await {
             Ok(result) => result,

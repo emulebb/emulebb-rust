@@ -42,6 +42,7 @@ mod aich_salvage;
 pub(crate) mod browse;
 mod buddy_link;
 mod buddy_liveness;
+mod callback_crypt;
 pub(crate) mod client_software;
 mod codec;
 mod diag_event;
@@ -335,7 +336,7 @@ pub(crate) fn fuzz_binary_parsers(data: &[u8]) {
             let _ = codec::decode_hashset_request2(payload);
         }
         11 => {
-            let _ = codec::decode_hashset_answer2(payload);
+            let _ = codec::decode_hashset_answer2(payload, true);
         }
         12 => {
             let _ = codec::decode_request_sources_payload(OP_REQUESTSOURCES2, payload);
@@ -451,7 +452,7 @@ const ET_EXTENDEDREQUEST: u8 = 0x25;
 const ET_COMPATIBLECLIENT: u8 = 0x26;
 const ET_FEATURES: u8 = 0x27;
 
-const EMULE_CRYPT_SUPPORTS: u8 = 0x01;
+pub(crate) const EMULE_CRYPT_SUPPORTS: u8 = 0x01;
 const EMULE_CRYPT_REQUESTS: u8 = 0x02;
 pub(crate) const EMULE_CRYPT_REQUIRES: u8 = 0x04;
 const EMULE_ENCRYPTION_METHOD_OBFUSCATION: u8 = 0x00;
@@ -871,6 +872,9 @@ struct Ed2kHashsetAnswer2 {
 struct EncodedUploadPartPacket {
     phase: &'static str,
     packet: Vec<u8>,
+    /// Completed application bytes. Packed blocks become useful only
+    /// when the last fragment of their common compression stream arrives.
+    logical_bytes: u64,
 }
 
 /// Result of the Rust client's active eD2k peer connect path.
@@ -894,18 +898,21 @@ impl Ed2kPeerConnectMode {
 /// Encode an `OP_CALLBACK` relay frame for a buddy to push down its held TCP
 /// connection to the firewalled client (oracle `Process_KADEMLIA_CALLBACK_REQ`).
 ///
-/// `check` is the 16-byte check id from the inbound `KADEMLIA_CALLBACK_REQ`
-/// (the firewalled node's `kadID XOR allones`), relayed verbatim; `file_hash`
-/// is the requested file; `requester_ip` / `requester_tcp_port` are the callback
-/// requester's TCP endpoint (its UDP source IP + advertised TCP port).
+/// Use the enrolled Buddy ID and actual requester address. The callback
+/// codec retains only a complete optional crypt extension and bounded tail.
 #[must_use]
 pub fn encode_kad_callback_relay_frame(
     check: [u8; 16],
-    file_hash: &Ed2kHash,
+    request: &emulebb_kad_proto::CallbackReq,
     requester_ip: std::net::Ipv4Addr,
-    requester_tcp_port: u16,
 ) -> Vec<u8> {
-    codec::encode_kad_callback_relay(check, file_hash, requester_ip, requester_tcp_port)
+    codec::encode_kad_callback_relay(
+        check,
+        &request.file_hash,
+        requester_ip,
+        request.tcp_port,
+        request.crypt.as_ref(),
+    )
 }
 
 pub(crate) fn apply_server_state(
@@ -992,5 +999,8 @@ fn peer_hello_udp_port(
         )
 }
 
+#[cfg(test)]
+#[path = "ed2k_tcp/tests/login_preferences.rs"]
+pub(crate) mod login_preferences;
 #[cfg(test)]
 mod tests;

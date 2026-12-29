@@ -15,7 +15,7 @@ on:
         description: Ad-hoc validation lane
         required: true
         type: choice
-        options: [full, preflight, linux-rest, windows, musl, rest-replay, persistence-qualification]
+        options: [full, ci-contracts, preflight, native, linux-rest, windows, musl, rest-replay, persistence-qualification]
         default: full
       source_sha:
         description: REST replay only, producer source SHA
@@ -63,15 +63,22 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
-  EMULEBB_BUILD_REF: 5db8b85a6f397bbb5c0ceeb0eeef5e8fc01972ce
-  EMULEBB_ANDROID_BUILD_REF: 5db8b85a6f397bbb5c0ceeb0eeef5e8fc01972ce
-  EMULEBB_BUILD_TESTS_REF: a1dac15f2d347b36c486e4a6905d709eb8740fb0
-  EMULEBB_TOOLING_REF: 61c87f6b3d1e9e1818173a84b5f928e7f92ed467
+  EMULEBB_BUILD_REF: a124b0e762afaad9827f0b5a2684e2bc1d81de54
+  EMULEBB_ANDROID_BUILD_REF: a124b0e762afaad9827f0b5a2684e2bc1d81de54
+  EMULEBB_BUILD_TESTS_REF: ee6ea66d418c4f4677b87b2f4eaaa0d862d77530
+  EMULEBB_TOOLING_REF: 89ad68bb2a638826a4d709b6dfe74aba9178a672
   # Pin the native NAT sources linked by the sys crates.
   MINIUPNP_REF: 4e7a10948004ca2085ac8103e14fc77edb898b4c
-  PCPNATPMP_REF: fc441bde5ecb3eb960be93e1cc6a880aff704cfc
+  PCPNATPMP_REF: 2fdee725946eb4e1fba1ef2a2a13b3f7d811d0e8
 
 jobs:
+  ci-contracts:
+    name: Source and release contracts
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.lane == 'ci-contracts' }}
+    uses: ./.github/workflows/ci-contracts.yml
+    with:
+      expected_source_sha: ${{ inputs.expected_source_sha }}
+
   rest-replay:
     name: REST OpenAPI replay
     if: ${{ github.event_name == 'workflow_dispatch' && inputs.lane == 'rest-replay' }}
@@ -101,7 +108,7 @@ jobs:
 
   change-scope:
     name: Trusted change scope + documentation validation
-    if: ${{ github.event_name != 'workflow_dispatch' || (inputs.lane != 'rest-replay' && inputs.lane != 'persistence-qualification') }}
+    if: ${{ github.event_name != 'workflow_dispatch' || (inputs.lane != 'ci-contracts' && inputs.lane != 'rest-replay' && inputs.lane != 'persistence-qualification') }}
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -183,7 +190,7 @@ jobs:
 
   single-active-pr:
     name: Single active PR
-    if: ${{ github.event_name != 'workflow_dispatch' || (inputs.lane != 'rest-replay' && inputs.lane != 'persistence-qualification') }}
+    if: ${{ github.event_name != 'workflow_dispatch' || (inputs.lane != 'ci-contracts' && inputs.lane != 'rest-replay' && inputs.lane != 'persistence-qualification') }}
     runs-on: ubuntu-24.04
     permissions:
       pull-requests: read
@@ -304,7 +311,7 @@ jobs:
   build-linux:
     name: build+test (ubuntu-24.04)
     needs: [single-active-pr, workflow-lint, preflight, change-scope]
-    if: ${{ needs.preflight.result == 'success' && needs.change-scope.outputs.scope == 'full' && (github.event_name != 'workflow_dispatch' || inputs.lane == 'full' || inputs.lane == 'linux-rest') }}
+    if: ${{ needs.preflight.result == 'success' && needs.change-scope.outputs.scope == 'full' && (github.event_name != 'workflow_dispatch' || inputs.lane == 'full' || inputs.lane == 'native' || inputs.lane == 'linux-rest') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 360
     outputs:
@@ -334,7 +341,7 @@ jobs:
           path: .ci/emulebb-libpcpnatpmp
 
       - name: Install pinned Rust
-        uses: dtolnay/rust-toolchain@ce678459e9fc7500d337468f904b95f1b5c10b5e # 1.98.1
+        uses: dtolnay/rust-toolchain@4c1076c8ca0c844a9e464ff36e47574445b0b40a # 1.101.0
         with:
           components: rustfmt, clippy
 
@@ -352,10 +359,27 @@ jobs:
       - name: Install pinned npm
         run: npm install --global npm@12.2.3
 
-      - name: Cache cargo build
+      - name: Resolve the CI dependency cache target
+        id: rust-cache-target
+        env:
+          EMULEBB_WORKSPACE_OUTPUT_ROOT: ${{ runner.temp }}/emulebb-rust-out
+          CARGO_TARGET_DIR: ${{ runner.temp }}/emulebb-rust-out/builds/rust/target
+        run: python -B tools/ci_environment.py --rust-cache-workspaces
+
+      - name: Cache cargo dependencies
+        if: steps.rust-cache-target.outputs.workspaces != ''
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
+          workspaces: ${{ steps.rust-cache-target.outputs.workspaces }}
+          prefix-key: native-deps-v2
+          env-vars: MINIUPNP_REF PCPNATPMP_REF
+          cache-bin: false
           cache-workspace-crates: false
+          save-if: >-
+            ${{ github.repository == 'emulebb/emulebb-rust' &&
+              ((github.event_name == 'push' && github.ref == 'refs/heads/main') ||
+               (github.event_name == 'workflow_dispatch' && github.ref_type == 'branch' &&
+                inputs.expected_source_sha == github.sha)) }}
         env:
           CARGO_TARGET_DIR: ${{ runner.temp }}/emulebb-rust-out/builds/rust/target
 
@@ -399,7 +423,7 @@ jobs:
   build-test:
     name: build+test (${{ matrix.runner }})
     needs: [single-active-pr, workflow-lint, preflight, change-scope]
-    if: ${{ !cancelled() && needs.single-active-pr.result == 'success' && needs.workflow-lint.result == 'success' && needs.change-scope.result == 'success' && needs.change-scope.outputs.scope == 'full' && (needs.preflight.result == 'success' || ((github.event_name == 'pull_request' && github.event.pull_request.draft == true) && needs.preflight.result == 'skipped')) && (github.event_name != 'workflow_dispatch' || inputs.lane == 'full' || inputs.lane == 'windows') }}
+    if: ${{ !cancelled() && needs.single-active-pr.result == 'success' && needs.workflow-lint.result == 'success' && needs.change-scope.result == 'success' && needs.change-scope.outputs.scope == 'full' && (needs.preflight.result == 'success' || ((github.event_name == 'pull_request' && github.event.pull_request.draft == true) && needs.preflight.result == 'skipped')) && (github.event_name != 'workflow_dispatch' || inputs.lane == 'full' || inputs.lane == 'native' || inputs.lane == 'windows') }}
     runs-on: ${{ matrix.runner }}
     # Cold x64 Windows can reach 45 minutes before the VPN egress gate and uploads finish.
     timeout-minutes: 360
@@ -432,7 +456,7 @@ jobs:
           path: .ci/emulebb-libpcpnatpmp
 
       - name: Install pinned Rust
-        uses: dtolnay/rust-toolchain@ce678459e9fc7500d337468f904b95f1b5c10b5e # 1.98.1
+        uses: dtolnay/rust-toolchain@4c1076c8ca0c844a9e464ff36e47574445b0b40a # 1.101.0
         with:
           components: rustfmt, clippy
 
@@ -450,10 +474,27 @@ jobs:
       - name: Install pinned npm
         run: npm install --global npm@12.2.3
 
-      - name: Cache cargo build
+      - name: Resolve the CI dependency cache target
+        id: rust-cache-target
+        env:
+          EMULEBB_WORKSPACE_OUTPUT_ROOT: ${{ runner.temp }}/emulebb-rust-out
+          CARGO_TARGET_DIR: ${{ runner.temp }}/emulebb-rust-out/builds/rust/target
+        run: python -B tools/ci_environment.py --rust-cache-workspaces
+
+      - name: Cache cargo dependencies
+        if: steps.rust-cache-target.outputs.workspaces != ''
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
+          workspaces: ${{ steps.rust-cache-target.outputs.workspaces }}
+          prefix-key: native-deps-v2
+          env-vars: MINIUPNP_REF PCPNATPMP_REF
+          cache-bin: false
           cache-workspace-crates: false
+          save-if: >-
+            ${{ github.repository == 'emulebb/emulebb-rust' &&
+              ((github.event_name == 'push' && github.ref == 'refs/heads/main') ||
+               (github.event_name == 'workflow_dispatch' && github.ref_type == 'branch' &&
+                inputs.expected_source_sha == github.sha)) }}
         env:
           CARGO_TARGET_DIR: ${{ runner.temp }}/emulebb-rust-out/builds/rust/target
 
@@ -549,7 +590,7 @@ jobs:
           ref: ${{ env.PCPNATPMP_REF }}
           path: .ci/emulebb-libpcpnatpmp
       - name: Install pinned Rust
-        uses: dtolnay/rust-toolchain@ce678459e9fc7500d337468f904b95f1b5c10b5e # 1.98.1
+        uses: dtolnay/rust-toolchain@4c1076c8ca0c844a9e464ff36e47574445b0b40a # 1.101.0
         with:
           components: rustfmt, clippy
       - name: Set up Python
@@ -715,7 +756,7 @@ jobs:
           path: .ci/emulebb-libpcpnatpmp
 
       - name: Install pinned Rust with rustfmt and Clippy
-        uses: dtolnay/rust-toolchain@ce678459e9fc7500d337468f904b95f1b5c10b5e # 1.98.1
+        uses: dtolnay/rust-toolchain@4c1076c8ca0c844a9e464ff36e47574445b0b40a # 1.101.0
         with:
           components: rustfmt, clippy
 
@@ -797,7 +838,7 @@ jobs:
           persist-credentials: false
 
       - name: Install pinned Rust
-        uses: dtolnay/rust-toolchain@ce678459e9fc7500d337468f904b95f1b5c10b5e # 1.98.1
+        uses: dtolnay/rust-toolchain@4c1076c8ca0c844a9e464ff36e47574445b0b40a # 1.101.0
         with:
           components: rustfmt, clippy
 
@@ -841,7 +882,7 @@ jobs:
   required-ci:
     # Draft evidence has a separate check context so it cannot satisfy branch protection.
     name: ${{ github.event_name == 'workflow_dispatch' && format('Ad-hoc CI ({0})', inputs.lane) || github.event_name == 'pull_request' && github.event.pull_request.draft && 'Draft CI feedback' || 'Required CI' }}
-    if: ${{ always() && (github.event_name != 'workflow_dispatch' || (inputs.lane != 'rest-replay' && inputs.lane != 'persistence-qualification')) }}
+    if: ${{ always() && (github.event_name != 'workflow_dispatch' || (inputs.lane != 'ci-contracts' && inputs.lane != 'rest-replay' && inputs.lane != 'persistence-qualification')) }}
     needs: [change-scope, single-active-pr, workflow-lint, preflight, build-linux, build-test, build-musl, rest-openapi, quality, supply-chain, extra-platforms]
     runs-on: ubuntu-24.04
     steps:
@@ -892,6 +933,7 @@ jobs:
             case "$MANUAL_LANE" in
               full) linux=success windows=success musl=success quality=success ;;
               preflight) ;;
+              native) linux=success windows=success ;;
               linux-rest) linux=success ;;
               windows) windows=success ;;
               musl) musl=success ;;

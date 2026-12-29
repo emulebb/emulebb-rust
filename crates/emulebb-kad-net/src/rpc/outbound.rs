@@ -8,6 +8,7 @@ use tokio::sync::oneshot;
 use tokio::time::timeout;
 use tracing::debug;
 
+use super::destination::{Limit, Permit};
 use super::packet_info::{
     is_publish_opcode, opcode_name, outbound_transport_reason, targeted_request_reply,
 };
@@ -217,7 +218,12 @@ impl RpcManager {
             .await
         {
             if let Some(entry) = guard.take() {
-                emit_rpc_terminal(id, &entry, None, "transport_failed", Some(&e.to_string()));
+                let outcome = if matches!(e, NetError::RateLimited) {
+                    "rate_limited"
+                } else {
+                    "transport_failed"
+                };
+                emit_rpc_terminal(id, &entry, None, outcome, Some(&e.to_string()));
             }
             return Err(e);
         }
@@ -318,13 +324,26 @@ impl RpcManager {
         packet: &KadPacket,
         work_class: RpcWorkClass,
     ) -> Result<(), NetError> {
+        self.send_reply_when(target, packet, work_class, &|| true)
+            .await
+    }
+
+    /// Retain the request's receiver key and recheck the caller's reservation
+    /// after any wait for the outbound work or bandwidth budget.
+    pub async fn send_reply_when(
+        &self,
+        target: KadReplyTarget,
+        packet: &KadPacket,
+        work_class: RpcWorkClass,
+        may_dispatch: &(dyn Fn() -> bool + Send + Sync),
+    ) -> Result<(), NetError> {
         self.send_with_class_for_request(
             target.addr,
             packet,
             work_class,
             None,
             Some(target),
-            &|| true,
+            may_dispatch,
         )
         .await
     }
@@ -338,7 +357,14 @@ impl RpcManager {
         reply: Option<KadReplyTarget>,
         may_dispatch: &(dyn Fn() -> bool + Send + Sync),
     ) -> Result<(), NetError> {
-        if !self.kad_enabled() {
+        let rejection = if !self.kad_enabled() {
+            Some(("kad_stopped", NetError::KadStopped))
+        } else if self.bound_endpoint() == Some(addr) {
+            Some(("local_endpoint", NetError::LocalEndpoint))
+        } else {
+            None
+        };
+        if let Some((reason, error)) = rejection {
             dump_kad_udp_packet(
                 "send",
                 addr,
@@ -348,17 +374,26 @@ impl RpcManager {
                     request_id,
                     opcode: Some(packet.opcode()),
                     opcode_name: Some(opcode_name(packet.opcode())),
-                    drop_reason: Some("kad_stopped"),
-                    detail: Some(NetError::KadStopped.to_string()),
+                    drop_reason: Some(reason),
+                    detail: Some(error.to_string()),
                     outcome: KadUdpOutcome::SendRejected,
                     ..KadUdpDumpSummary::default()
                 },
             );
-            return Err(NetError::KadStopped);
+            return Err(error);
+        }
+        // WHY: a saturated peer must not consume global or work-class slots
+        // while other contacts are ready. Recheck atomically after the wait.
+        let limit = Limit::for_request(addr.ip(), packet.opcode(), work_class);
+        if let Some(limit) = limit {
+            self.inner.destinations.lock().check(limit)?;
         }
         let budget_started = std::time::Instant::now();
         self.rate_limiter_for_class(work_class).acquire().await;
         self.inner.global_rate_limiter.acquire().await;
+        let permit = limit
+            .map(|limit| Permit::reserve(&self.inner.destinations, limit))
+            .transpose()?;
         let wait_millis = budget_started.elapsed().as_millis() as u64;
         self.inner
             .observability
@@ -418,6 +453,15 @@ impl RpcManager {
         } else {
             obfuscation.inspect_outbound(addr, packet.opcode())
         };
+        // WHY: a receiver key can disappear while waiting for send permits.
+        // A modern firewall helper discards a request without proof. Reject
+        // that dispatch before it consumes a probe slot or enters tracking.
+        if matches!(packet, KadPacket::Firewalled2Req(_))
+            && (outbound.mode == OutboundKadEncryptionMode::Plaintext
+                || outbound.receiver_verify_key.is_none_or(|key| key == 0))
+        {
+            return Err(NetError::RequestCancelled);
+        }
         debug!(
             "kad send opcode={} to={} mode={} reason={} peer_version={} receiver_verify_key={} sender_verify_key={} peer_node_id={}",
             opcode_name(packet.opcode()),
@@ -499,6 +543,11 @@ impl RpcManager {
         } else {
             Err(NetError::RequestCancelled)
         };
+        if send_result.is_ok()
+            && let Some(permit) = permit
+        {
+            permit.sent();
+        }
         let (outcome, drop_reason, detail) = match &send_result {
             Ok(()) => (KadUdpOutcome::SendSucceeded, None, None),
             Err(error) => (

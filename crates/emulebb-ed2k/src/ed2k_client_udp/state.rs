@@ -25,6 +25,8 @@ pub(crate) struct ReaskDiagnosticIdentity {
 
 /// Nominal per-source reask interval (`FILEREASKTIME`, eMuleBB opcodes.h).
 pub(crate) const FILE_REASK_TIME: Duration = Duration::from_secs(29 * 60);
+// PartFile::Process opens the direct UDP window strictly inside two minutes.
+const UDP_REASK_LEAD: Duration = Duration::from_secs(119);
 /// Minimum spacing between reasks to one source (`MIN_REQUESTTIME`).
 pub(crate) const MIN_REQUEST_TIME: Duration = Duration::from_secs(10 * 60);
 /// Uploader-side: how long a just-asked slot is held warm (`UDPMAXQUEUETIME`).
@@ -48,6 +50,12 @@ pub(crate) struct ReaskSource {
     /// release is a no-op and the lease leaks (RUST-PAR-017 DL-11). Defaults to
     /// `endpoint` until [`Self::with_lease_endpoint`] sets the real TCP key.
     pub lease_endpoint: (Ipv4Addr, u16),
+    /// Opaque Core reservation. A token and endpoint alone can be reused.
+    pub lease_id: Option<u64>,
+    /// Only TCP-detached waiters have an ordinary TCP fallback. Kad Buddy
+    /// discoveries have no direct dial route and keep their own cadence.
+    pub tcp_eligible_at: Option<Instant>,
+    pub source_exchange: Option<crate::ed2k_transfer::SourceExchangePlan>,
     pub file_hash: Ed2kHash,
     pub udp_version: u8,
     /// Our last known queue rank on this source (0 == queue full / unknown).
@@ -56,6 +64,7 @@ pub(crate) struct ReaskSource {
     pub next_reask: Instant,
     pub udp_total: u32,
     pub udp_failed: u32,
+    pub last_udp_sample: Option<Instant>,
     /// Set once the UDP failure ratio is bad; subsequent reasks use TCP.
     pub fallback_tcp_only: bool,
     /// Whether the source has no parts we currently need (doubles the interval).
@@ -92,6 +101,9 @@ impl ReaskSource {
             job_token,
             endpoint,
             lease_endpoint: endpoint,
+            lease_id: None,
+            tcp_eligible_at: None,
+            source_exchange: None,
             file_hash,
             udp_version,
             last_rank: None,
@@ -99,6 +111,7 @@ impl ReaskSource {
             next_reask: now,
             udp_total: 0,
             udp_failed: 0,
+            last_udp_sample: None,
             fallback_tcp_only: false,
             no_needed_parts: false,
             remote_queue_full: false,
@@ -166,13 +179,31 @@ impl ReaskSource {
         }
     }
 
-    pub(crate) fn is_due(&self, now: Instant) -> bool {
-        now >= self.next_reask
+    pub(crate) fn tcp_due(&self, now: Instant) -> bool {
+        self.tcp_eligible_at.is_some_and(|deadline| now >= deadline)
     }
 
-    /// Schedules the next reask one cadence interval out.
+    pub(crate) fn is_due(&self, now: Instant) -> bool {
+        now >= self.next_reask
+            && self.tcp_eligible_at.is_none_or(|deadline| {
+                deadline.saturating_duration_since(now) > Duration::from_secs(1)
+            })
+    }
+
+    /// Keep the ordinary deadline independent of UDP admission and timeouts.
+    pub(crate) fn start_direct_wait(&mut self, requested_at: Instant) {
+        let deadline = requested_at + reask_interval(self.no_needed_parts);
+        self.tcp_eligible_at = Some(deadline);
+        self.next_reask = deadline - UDP_REASK_LEAD;
+    }
+
+    /// Advance the clock on a correlated ACK, queue-full or NNP verdict.
     pub(crate) fn schedule_next(&mut self, now: Instant) {
-        self.next_reask = now + reask_interval(self.no_needed_parts);
+        if self.tcp_eligible_at.is_some() {
+            self.start_direct_wait(now);
+        } else {
+            self.next_reask = now + reask_interval(self.no_needed_parts);
+        }
     }
 
     /// Records a successful reask reply with our updated queue rank. Re-evaluates
@@ -180,6 +211,7 @@ impl ReaskSource {
     /// under threshold) returns to UDP reask, matching the master's per-cycle
     /// `UDPReaskForDownload` re-check rather than a permanent latch.
     pub(crate) fn record_success(&mut self, rank: u16, now: Instant) {
+        self.last_udp_sample = Some(now);
         self.udp_total = self.udp_total.saturating_add(1);
         self.last_rank = Some(rank);
         self.remote_queue_full = false;
@@ -193,9 +225,14 @@ impl ReaskSource {
     /// `UDPReaskForDownload` re-checks the ratio every cycle). Returns whether UDP
     /// is currently disqualified for this source.
     pub(crate) fn record_failure(&mut self, now: Instant) -> bool {
+        self.last_udp_sample = Some(now);
         self.udp_total = self.udp_total.saturating_add(1);
         self.udp_failed = self.udp_failed.saturating_add(1);
         self.fallback_tcp_only = should_fall_back_to_tcp(self.udp_total, self.udp_failed);
+        if let Some(deadline) = self.tcp_eligible_at {
+            self.next_reask = deadline;
+            return false;
+        }
         self.schedule_next(now);
         self.fallback_tcp_only
     }
@@ -249,10 +286,8 @@ pub(crate) fn apply_reask_reply(
         ReaskReply::QueueFull => {
             // A reply was received (so it counts toward the total, not failures),
             // the slot is kept, and the rank is treated as 0 / queue-full.
-            source.udp_total = source.udp_total.saturating_add(1);
-            source.last_rank = Some(0);
+            source.record_success(0, now);
             source.remote_queue_full = true;
-            source.schedule_next(now);
             ReaskAction::QueueFull
         }
         ReaskReply::FileNotFound => ReaskAction::DropSource,

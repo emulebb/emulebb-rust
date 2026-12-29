@@ -10,5 +10,17 @@ pub(super) const MIN_SUPPORTED_SCHEMA: i64 = 147;
 mod from_147;
 mod from_148;
 mod from_149;
+mod from_150;
+mod from_151;
+mod from_152;
+mod from_153;
 
-pub(super) const STEPS: &[Migration] = &[from_147::STEP, from_148::STEP, from_149::STEP];
+pub(super) const STEPS: &[Migration] = &[
+    from_147::STEP,
+    from_148::STEP,
+    from_149::STEP,
+    from_150::STEP,
+    from_151::STEP,
+    from_152::STEP,
+    from_153::STEP,
+];

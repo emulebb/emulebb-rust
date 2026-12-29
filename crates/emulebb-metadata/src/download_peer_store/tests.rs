@@ -1,6 +1,159 @@
 use super::*;
 
 #[test]
+fn kad_low_ids_stay_separate_from_direct_and_server_endpoints_after_restart() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("metadata.sqlite");
+    let store = MetadataStore::open(&path).unwrap();
+    let token = job(&store).token;
+    let report = |user, last, port| MetadataDownloadPeerDelta::KadLowId {
+        user_hash: [user; 16],
+        ip: Ipv4Addr::new(192, 0, 2, last),
+        tcp_port: port,
+        limit: 2,
+    };
+    let reply = |target, user, text: &str| MetadataDownloadPeerDelta::CallbackReply {
+        owner: DownloadRouteSource::KadLowId([target; 16]),
+        user_hash: [user; 16],
+        connect_options: Some(0x03),
+        description: Some((text.into(), if text.is_empty() { 0 } else { 5 })),
+    };
+    let save = |delta| {
+        store
+            .apply_download_peer_delta(token, &delta)
+            .unwrap()
+            .changed
+    };
+    assert!(
+        store
+            .apply_download_peer_delta(token, &report(0, 8, 4662))
+            .is_err()
+    );
+    assert!(save(report(1, 8, 4662)));
+    assert!(save(report(2, 8, 4662)));
+    assert!(!save(report(3, 8, 4662)), "unbounded diagnostic admissions");
+    assert!(!save(reply(1, 2, "wrong owner")));
+    assert!(save(reply(2, 2, "second peer")));
+    let rows = store
+        .download_job_sources_after(token, 0, 2)
+        .unwrap()
+        .sources;
+    assert_eq!(rows.len(), 2);
+    let first = rows[0].id;
+    let second = rows[1].id;
+    assert_ne!(first, second);
+    assert!(rows[0].source.file_comment.is_empty());
+    assert_eq!(rows[1].source.file_comment, "second peer");
+    assert!(save(report(1, 9, 4672)));
+    assert!(
+        store
+            .download_job_source_endpoints_after(token, 0, 1)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        store
+            .download_job_server_callback_endpoints_after(token, 0, 1)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        store
+            .remembered_download_candidates(None, 1)
+            .unwrap()
+            .candidates
+            .is_empty()
+    );
+    assert!(
+        !store
+            .download_job_verified_parts(token)
+            .unwrap()
+            .unwrap()
+            .has_direct_hint
+    );
+
+    // Even the exact same advertised address can belong to a direct peer.
+    let mut direct = source(8, "real endpoint".into());
+    direct.user_hash = Some(hex::encode([4; 16]));
+    assert!(save(MetadataDownloadPeerDelta::Source {
+        source: direct,
+        description_only: false
+    }));
+    assert!(save(reply(2, 2, "")));
+    assert!(save(reply(2, 2, "restored")));
+    drop(store);
+    let store = MetadataStore::open(&path).unwrap();
+    let first = store.download_job_source(token, first).unwrap().unwrap();
+    assert_eq!(first.identity, Some(DownloadRouteSource::KadLowId([1; 16])));
+    assert_eq!(
+        (first.source.ip.as_str(), first.source.tcp_port),
+        ("192.0.2.9", 4672)
+    );
+    let direct = store
+        .download_job_source_endpoints_after(token, 0, 2)
+        .unwrap();
+    assert_eq!(direct.len(), 1);
+    assert_eq!(direct[0].user_hash, Some([4; 16]));
+    assert!(
+        store
+            .download_job_verified_parts(token)
+            .unwrap()
+            .unwrap()
+            .has_direct_hint
+    );
+    assert_eq!(
+        store
+            .remembered_download_candidates(None, 1)
+            .unwrap()
+            .candidates
+            .len(),
+        1
+    );
+    let page = store
+        .download_job_sources_after(token, first.id.get(), 1)
+        .unwrap();
+    assert!(page.has_more);
+    assert_eq!(page.sources[0].id, second);
+    assert_eq!(page.sources[0].source.file_comment, "restored");
+
+    // A late description cannot recreate the removed source or change
+    // the direct peer. The budget becomes available immediately.
+    store
+        .apply_download_peer_delta(token, &MetadataDownloadPeerDelta::RemoveSourceById(second))
+        .unwrap();
+    assert!(
+        !store
+            .apply_download_peer_delta(token, &reply(2, 2, "late"))
+            .unwrap()
+            .changed
+    );
+    assert!(
+        store
+            .apply_download_peer_delta(token, &report(3, 8, 4662))
+            .unwrap()
+            .changed
+    );
+    let rows = store
+        .download_job_sources_after(token, 0, 4)
+        .unwrap()
+        .sources;
+    assert_eq!(rows.len(), 3);
+    assert_eq!(rows[1].source.file_comment, "real endpoint");
+    assert!(rows[2].id.get() > second.get());
+    assert_eq!(
+        rows[2].identity,
+        Some(DownloadRouteSource::KadLowId([3; 16]))
+    );
+    let mut stale = token;
+    stale.generation += 1;
+    assert!(
+        store
+            .apply_download_peer_delta(stale, &report(3, 9, 4672))
+            .is_err()
+    );
+}
+
+#[test]
 fn discovery_source_is_job_scoped_and_survives_later_route_information() {
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("metadata.sqlite");
@@ -142,6 +295,285 @@ fn server_low_id_rows_are_scoped_by_server_and_keep_the_latest_port() {
     assert!(
         rows.iter()
             .all(|row| row.discovery_source == Some(DownloadDiscoverySource::ServerTcp))
+    );
+}
+
+#[test]
+fn negative_replies_remove_only_the_admitted_route_across_restart() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("metadata.sqlite");
+    let store = MetadataStore::open(&path).unwrap();
+    let token = job(&store).token;
+    let save = |delta| {
+        store
+            .apply_download_peer_delta(token, &delta)
+            .unwrap()
+            .changed
+    };
+    let user = [7; 16];
+    let client_id = 0x0002_00C0;
+    let a: SocketAddrV4 = "203.0.113.8:4242".parse().unwrap();
+    let b: SocketAddrV4 = "203.0.113.8:4243".parse().unwrap();
+    let discover = |server, tcp_port, user_hash| {
+        let mut candidate = source(0, String::new());
+        candidate.tcp_port = tcp_port;
+        candidate.user_hash = user_hash;
+        MetadataDownloadPeerDelta::DiscoveredSource {
+            source: candidate,
+            route: Some(MetadataDownloadSourceRoute::ServerLowId { client_id, server }),
+            discovery_source: Some(DownloadDiscoverySource::ServerTcp),
+        }
+    };
+    let remove = |server: SocketAddrV4, tcp_port, user_hash| {
+        MetadataDownloadPeerDelta::RemoveCallbackSource {
+            owner: DownloadRouteSource::ServerLowId {
+                server: server.into(),
+                client_id,
+            },
+            tcp_port,
+            user_hash,
+        }
+    };
+    assert!(save(discover(a, 4662, None)));
+    assert!(save(discover(b, 4662, Some(hex::encode(user)))));
+    assert!(save(discover(a, 4663, None)));
+    assert!(!save(remove(a, 4662, None)));
+    assert!(save(remove(a, 4663, None)));
+    assert!(!save(remove(a, 4663, None)));
+    assert!(save(discover(a, 4663, Some(hex::encode(user)))));
+    assert!(save(MetadataDownloadPeerDelta::KadLowId {
+        ip: Ipv4Addr::new(192, 0, 2, 8),
+        tcp_port: 4662,
+        user_hash: user,
+        limit: 2
+    }));
+    for last in [8, 9] {
+        let mut peer = source(last, String::new());
+        peer.user_hash = Some(hex::encode(user));
+        assert!(save(MetadataDownloadPeerDelta::Source {
+            source: peer,
+            description_only: false
+        }));
+    }
+    let direct = |hash| MetadataDownloadPeerDelta::RemoveSource {
+        endpoint: Some((Ipv4Addr::new(192, 0, 2, 8), 4662)),
+        user_hash: Some(hash),
+    };
+    assert!(!save(direct([8; 16])));
+    assert!(save(direct(user)));
+    assert!(!save(remove(a, 4663, Some([8; 16]))));
+    assert!(save(remove(a, 4663, Some(user))));
+    drop(store);
+    let store = MetadataStore::open(&path).unwrap();
+    let rows = || {
+        store
+            .download_job_sources_after(token, 0, 10)
+            .unwrap()
+            .sources
+    };
+    assert_eq!(rows().len(), 3);
+    assert!(rows().iter().any(|row| row.identity
+        == Some(DownloadRouteSource::ServerLowId {
+            server: b.into(),
+            client_id
+        })));
+    let kad = MetadataDownloadPeerDelta::RemoveCallbackSource {
+        owner: DownloadRouteSource::KadLowId(user),
+        tcp_port: 4662,
+        user_hash: Some(user),
+    };
+    let stale = JobToken {
+        generation: token.generation + 1,
+        ..token
+    };
+    assert!(store.apply_download_peer_delta(stale, &kad).is_err());
+    assert!(
+        store
+            .apply_download_peer_delta(token, &kad)
+            .unwrap()
+            .changed
+    );
+    assert!(
+        !store
+            .apply_download_peer_delta(token, &kad)
+            .unwrap()
+            .changed
+    );
+    let survivors = rows();
+    assert_eq!(survivors.len(), 2);
+    assert!(survivors.iter().any(|row| row.source.ip == "192.0.2.9"));
+    assert!(survivors.iter().any(|row| row.identity
+        == Some(DownloadRouteSource::ServerLowId {
+            server: b.into(),
+            client_id
+        })));
+}
+
+#[test]
+fn peer_ratings_follow_the_known_peer_when_endpoints_are_reused() {
+    let store = MetadataStore::in_memory().unwrap();
+    let token = job(&store).token;
+    let save = |address, identity: u8, note: &str, rating, description_only| {
+        let mut peer = source(address, note.to_string());
+        peer.user_hash = Some(hex::encode([identity; 16]));
+        peer.file_rating = rating;
+        store
+            .apply_download_peer_delta(
+                token,
+                &MetadataDownloadPeerDelta::Source {
+                    source: peer,
+                    description_only,
+                },
+            )
+            .unwrap()
+            .changed
+    };
+    let comments = || {
+        store
+            .download_job_comments_after(token, 0, 5)
+            .unwrap()
+            .comments
+            .into_iter()
+            .map(|row| (row.comment, row.rating))
+            .collect::<Vec<_>>()
+    };
+    assert!(save(1, 1, "first", 5, false));
+    assert!(save(2, 2, "second", 3, false));
+    // An inbound callback's ephemeral endpoint can coincide with an older
+    // direct source. Its known identity must win for both update and withdrawal.
+    assert!(save(1, 2, "updated", 1, true));
+    assert_eq!(comments(), [("first".into(), 5), ("updated".into(), 1)]);
+    assert!(save(1, 2, "", 0, true));
+    assert_eq!(comments(), [("first".into(), 5)]);
+    assert!(!save(1, 3, "", 0, true));
+    assert_eq!(comments(), [("first".into(), 5)]);
+
+    // A new positive identity on a rediscovered route does not inherit
+    // the previous peer's vote or text.
+    assert!(save(1, 3, "", 0, false));
+    assert!(comments().is_empty());
+    assert!(save(1, 3, "third", 4, true));
+    assert!(save(1, 3, "", 0, false));
+    assert_eq!(comments(), [("third".into(), 4)]);
+}
+
+#[test]
+fn peer_ratings_preserve_comments_and_exclude_invalid_votes_after_reopen() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("metadata.sqlite");
+    let store = MetadataStore::open(&path).unwrap();
+    let token = job(&store).token;
+    for (last, rating) in [(1, 0), (2, 1), (3, 5), (4, 6), (5, 255)] {
+        let mut peer = source(last, format!("note {last}"));
+        peer.file_rating = rating;
+        store
+            .apply_download_peer_delta(
+                token,
+                &MetadataDownloadPeerDelta::Source {
+                    source: peer,
+                    description_only: last != 4,
+                },
+            )
+            .unwrap();
+    }
+    {
+        let conn = store.connection().unwrap();
+        let votes: (i64, i64) = conn
+            .query_row(
+                "SELECT count(*),sum(file_rating) FROM download_job_sources
+             WHERE job_id=?1 AND file_rating>0",
+                [token.job_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(votes, (2, 6));
+
+        // Previous versions stored the raw byte, sometimes without a comment.
+        conn.execute(
+            "UPDATE download_job_sources SET file_rating=255 WHERE job_id=?1 AND ip='192.0.2.5'",
+            [token.job_id],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO download_job_sources(job_id,ip,tcp_port,file_rating,first_seen_at_s,last_seen_at_s)
+             VALUES (?1,'192.0.2.6',4662,6,?2,?2)", params![token.job_id, crate::store::unix_s()],
+        ).unwrap();
+    }
+    drop(store);
+    let store = MetadataStore::open(&path).unwrap();
+    let page = store.download_job_comments_after(token, 0, 5).unwrap();
+    assert!(!page.has_more);
+    assert_eq!(
+        page.comments
+            .iter()
+            .map(|row| (row.comment.as_str(), row.rating))
+            .collect::<Vec<_>>(),
+        [
+            ("note 1", 0),
+            ("note 2", 1),
+            ("note 3", 5),
+            ("note 4", 0),
+            ("note 5", 0)
+        ],
+    );
+    let sources = store.download_job_sources_after(token, 0, 10).unwrap();
+    assert_eq!(sources.sources.len(), 6);
+    assert!(
+        sources
+            .sources
+            .iter()
+            .filter(|entry| matches!(entry.source.ip.as_str(), "192.0.2.5" | "192.0.2.6"))
+            .all(|entry| entry.source.file_rating == 0)
+    );
+}
+
+#[test]
+fn peer_ratings_empty_update_only_withdraws_an_existing_description() {
+    let store = MetadataStore::in_memory().unwrap();
+    let token = job(&store).token;
+    let apply = |rating, description_only| {
+        let mut peer = source(7, String::new());
+        peer.file_rating = rating;
+        store
+            .apply_download_peer_delta(
+                token,
+                &MetadataDownloadPeerDelta::Source {
+                    source: peer,
+                    description_only,
+                },
+            )
+            .unwrap()
+            .changed
+    };
+    assert!(!apply(0, true));
+    assert!(!apply(255, true));
+    assert!(
+        store
+            .download_job_sources_after(token, 0, 1)
+            .unwrap()
+            .sources
+            .is_empty()
+    );
+    assert!(apply(1, true));
+    assert!(apply(0, false));
+    let page = store.download_job_comments_after(token, 0, 1).unwrap();
+    assert_eq!(page.comments[0].rating, 1);
+    assert!(apply(6, true));
+    assert!(!apply(0, true));
+    assert!(
+        store
+            .download_job_comments_after(token, 0, 1)
+            .unwrap()
+            .comments
+            .is_empty()
+    );
+    assert_eq!(
+        store
+            .download_job_sources_after(token, 0, 1)
+            .unwrap()
+            .sources
+            .len(),
+        1
     );
 }
 
@@ -870,3 +1302,5 @@ fn payload_verification_does_not_freeze_name_but_attempt_and_terminal_completion
         "operator-before-attempt.bin"
     );
 }
+
+mod discovery_batch;

@@ -37,7 +37,9 @@ it("reads and filters an offline peer's stored browse before queueing a file", a
   expect(await screen.findByText("Canary.bin")).toBeVisible();
   expect(post).not.toHaveBeenCalled();
   fireEvent.input(screen.getByRole("textbox", { name: "Filter shared files" }), { target: { value: "canary" } });
-  await waitFor(() => expect(get).toHaveBeenCalledWith("peers/3/browse-snapshot?offset=0&limit=100&filter=canary"));
+  await waitFor(() => expect(get).toHaveBeenLastCalledWith("peers/3/browse-snapshot?offset=0&limit=100&filter=canary", expect.any(AbortSignal)));
+  expect(get.mock.calls[0][1]?.aborted).toBe(true);
+  expect(get.mock.calls.at(-1)?.[1]?.aborted).toBe(false);
   fireEvent.click(screen.getByRole("checkbox", { name: "Select Canary.bin" }));
   fireEvent.click(screen.getByRole("button", { name: "Queue selected (1)" }));
   await waitFor(() => expect(post).toHaveBeenCalledWith("downloads", {
@@ -112,7 +114,7 @@ describe("DownloadsView", () => {
     const client = new RestClient();
     const download: DownloadSummary = { ...job("1", "Sample.bin"), state: "stopped", intent: "stopped", waitingReason: null };
     const detail: DownloadDetail = {
-      ...download, payloadVerified: false, failure: null,
+      ...download, waitingDetail: null, deliveryRetry: null, payloadVerified: false, failure: null,
       delivery: { path: null, displayPath: null, state: "pending", ownership: "none" },
     };
     const sources = [
@@ -151,6 +153,51 @@ describe("DownloadsView", () => {
     vi.spyOn(client, "getPage").mockResolvedValue({ data: [{ ...job("1", "Sample.bin"), state: "queued", waitingReason }], meta: { apiVersion: "v1", nextCursor: null, hasMore: false } });
     render(<DownloadsView categories={[]} client={client} run={async (operation) => { await operation(); }} refreshGeneration={0} />);
     expect(await screen.findByText(label)).toBeVisible();
+  });
+
+  it.each(["manual", "automatic"] as const)("offers delivery controls for %s recovery", async (mode) => {
+    const client = new RestClient();
+    const generation = "9007199254740993";
+    const detail: DownloadDetail = {
+      ...job("1", "Sample.bin"), state: mode === "manual" ? "failed" : "delivering", waitingReason: null, waitingDetail: null,
+      payloadVerified: true, delivery: { path: null, displayPath: null, state: "pending", ownership: "none" },
+      deliveryRetry: mode === "manual" ? { mode, generation } : { mode },
+      failure: mode === "manual" ? { code: "DELIVERY_FAILED", message: "Destination unavailable", failedAt: 1 } : null,
+    };
+    vi.spyOn(client, "getPage").mockResolvedValue({ data: [detail], meta: { apiVersion: "v1", nextCursor: null, hasMore: false } });
+    vi.spyOn(client, "get").mockImplementation(async () => detail);
+    const post = vi.spyOn(client, "post").mockResolvedValue([{ id: "1", status: "accepted", httpStatus: 202 }]);
+    render(<DownloadsView categories={[]} client={client} run={async (operation) => { await operation(); }} refreshGeneration={0} />);
+    fireEvent.click(await screen.findByRole("button", { name: "Sample.bin" }));
+    if (mode === "manual") {
+      expect(await screen.findByText("Destination unavailable")).toBeVisible();
+      fireEvent.click(screen.getByRole("button", { name: "Retry delivery" }));
+      await waitFor(() => expect(post).toHaveBeenCalledOnce());
+      expect(post).toHaveBeenCalledWith("downloads/start", { retryDelivery: { id: "1", generation } });
+    } else {
+      expect(await screen.findByText("The daemon will retry automatically.")).toBeVisible();
+      expect(screen.queryByRole("button", { name: "Retry delivery" })).toBeNull();
+      expect(post).not.toHaveBeenCalled();
+    }
+  });
+
+  it.each([
+    ["storage-unavailable", 1800000000, "Download storage or free space is unavailable."],
+    ["scheduler-capacity", null, "Ready to run when a download slot is free."],
+  ] as const)("explains %s only in the selected job detail", async (code, nextEligibleAt, explanation) => {
+    const client = new RestClient();
+    const download: DownloadSummary = { ...job("1", "Sample.bin"), state: "queued", waitingReason: "resources" };
+    const detail: DownloadDetail = {
+      ...download, deliveryRetry: null, waitingDetail: { code, nextEligibleAt }, payloadVerified: false, failure: null,
+      delivery: { path: null, displayPath: null, state: "pending", ownership: "none" },
+    };
+    vi.spyOn(client, "getPage").mockResolvedValue({ data: [download], meta: { apiVersion: "v1", nextCursor: null, hasMore: false } });
+    vi.spyOn(client, "get").mockImplementation(async () => detail);
+    render(<DownloadsView categories={[]} client={client} run={async (operation) => { await operation(); }} refreshGeneration={0} />);
+    fireEvent.click(await screen.findByRole("button", { name: "Sample.bin" }));
+    expect(await screen.findByText(explanation)).toBeVisible();
+    if (nextEligibleAt === null) expect(screen.queryByText("Earliest retry")).toBeNull();
+    else expect(screen.getByText(new Date(nextEligibleAt * 1000).toLocaleString())).toBeVisible();
   });
 
   it("replaces the current page and preserves its cursor on refresh", async () => {
@@ -285,13 +332,13 @@ describe("DownloadsView", () => {
     window.history.replaceState(null, "", `/downloads#ed2k=${encodeURIComponent(link)}`);
     const client = new RestClient();
     vi.spyOn(client, "getPage").mockResolvedValue({ data: [{ id: "1", hash: "00112233445566778899aabbccddeeff", name: "Sample.bin", category: "Sample-Category", progress: 0, state: "stopped", intent: "stopped" }], meta: { apiVersion: "2.0.0", nextCursor: null, hasMore: false } });
-    const post = vi.spyOn(client, "post").mockResolvedValue({});
+    const post = vi.spyOn(client, "postWithStatus").mockResolvedValue({ status: 201, data: {} });
     render(<DownloadsView refreshGeneration={0} categories={[]} client={client} run={async (operation) => { await operation(); }} />);
     expect(screen.getByRole("textbox", { name: "eD2K links" })).toHaveValue(link);
     expect(post).not.toHaveBeenCalled();
     fireEvent.click(screen.getByRole("button", { name: "Add links" }));
     await waitFor(() => expect(post).toHaveBeenCalledOnce());
-    expect(post).toHaveBeenCalledWith("downloads", { source: { type: "ed2k-link", link }, intent: "started", redownload: false });
+    expect(post).toHaveBeenCalledWith("downloads", { source: { type: "ed2k-link", link }, intent: "started", redownload: false }, expect.any(AbortSignal));
     expect(window.location.hash).toBe("");
     await waitFor(() => expect(screen.getByRole("textbox", { name: "eD2K links" })).toHaveValue(""));
   });
@@ -301,7 +348,7 @@ describe("DownloadsView", () => {
     window.history.replaceState(null, "", `/downloads#ed2k=${encodeURIComponent(link)}&ed2k=${encodeURIComponent(link)}`);
     const client = new RestClient();
     vi.spyOn(client, "getPage").mockResolvedValue({ data: [{ id: "1", hash: "00112233445566778899aabbccddeeff", name: "Sample.bin", category: "Sample-Category", progress: 0, state: "stopped", intent: "stopped" }], meta: { apiVersion: "2.0.0", nextCursor: null, hasMore: false } });
-    const post = vi.spyOn(client, "post");
+    const post = vi.spyOn(client, "postWithStatus");
     render(<DownloadsView refreshGeneration={0} categories={[]} client={client} run={async (operation) => { await operation(); }} />);
     expect(screen.getByText("Unsupported or malformed eD2K file link")).toBeVisible();
     expect(screen.getByRole("textbox", { name: "eD2K links" })).toHaveValue("");
@@ -314,19 +361,70 @@ describe("DownloadsView", () => {
     expect(post).not.toHaveBeenCalled();
   });
 
+  it("keeps a bounded link batch ordered, retains correctable inputs and stops at expired authentication", async () => {
+    const client = new RestClient();
+    vi.spyOn(client, "getPage").mockResolvedValue({ data: [], meta: { apiVersion: "v1", nextCursor: null, hasMore: false } });
+    const link = (name: string) => `ed2k://|file|${name}.bin|1|00112233445566778899aabbccddeeff|/`;
+    const links = [link("First"), link("First"), "malformed", link("Declined"), link("Conflict"), link("Last"), link("Denied"), link("Later")];
+    const send = vi.spyOn(client, "postWithStatus")
+      .mockResolvedValueOnce({ status: 201, data: {} })
+      .mockResolvedValueOnce({ status: 200, data: {} })
+      .mockRejectedValueOnce(new RestError("Already recorded", 409, "LOCAL_CONTENT_CHOICE_REQUIRED"))
+      .mockRejectedValueOnce(new RestError("Wrong size", 409, "DOWNLOAD_CONFLICT"))
+      .mockResolvedValueOnce({ status: 201, data: {} })
+      .mockRejectedValueOnce(new RestError("API key expired", 401));
+    const confirm = vi.spyOn(window, "confirm").mockReturnValue(false);
+    render(<DownloadsView refreshGeneration={0} categories={[]} client={client} run={async (operation) => { await operation(); }} />);
+    fireEvent.click(screen.getByRole("button", { name: "Add eD2K links" }));
+    const input = screen.getByRole("textbox", { name: "eD2K links" });
+    fireEvent.input(input, { target: { value: links.join("\n") } });
+    fireEvent.click(screen.getByRole("checkbox", { name: "Stopped" }));
+    fireEvent.click(screen.getByRole("button", { name: "Add links" }));
+    const results = await screen.findByRole("list", { name: "Link results" });
+    expect(Array.from(results.querySelectorAll("strong"), (item) => item.textContent)).toEqual([
+      "Queued", "Already present", "Failed", "Canceled", "Failed", "Queued", "Failed", "Not attempted",
+    ]);
+    expect(send).toHaveBeenCalledTimes(6);
+    [0, 1, 3, 4, 5, 6].forEach((index, i) => expect(send).toHaveBeenNthCalledWith(i + 1, "downloads",
+      { source: { type: "ed2k-link", link: links[index] }, intent: "stopped", redownload: false }, expect.any(AbortSignal)));
+    expect(input).toHaveValue([2, 3, 4, 6, 7].map((i) => links[i]).join("\n"));
+    expect(confirm).toHaveBeenCalledOnce();
+    confirm.mockRestore();
+  });
+
+  it("keeps an uncertain write available for review outside the resubmission list", async () => {
+    const client = new RestClient();
+    vi.spyOn(client, "getPage").mockResolvedValue({ data: [], meta: { apiVersion: "v1", nextCursor: null, hasMore: false } });
+    const first = "ed2k://|file|First.bin|1|00112233445566778899aabbccddeeff|/";
+    const later = first.replace("First", "Later");
+    const send = vi.spyOn(client, "postWithStatus")
+      .mockRejectedValueOnce(new RestError("Lost acknowledgement", 503, "PERSISTENCE_UNAVAILABLE", {}, "uncertain"));
+    render(<DownloadsView refreshGeneration={0} categories={[]} client={client} run={async (operation) => { await operation(); }} />);
+    fireEvent.click(screen.getByRole("button", { name: "Add eD2K links" }));
+    const input = screen.getByRole("textbox", { name: "eD2K links" });
+    fireEvent.input(input, { target: { value: [first, later].join("\n") } });
+    fireEvent.click(screen.getByRole("button", { name: "Add links" }));
+    const results = await screen.findByRole("list", { name: "Link results" });
+    expect(results).toHaveTextContent("Check downloads");
+    expect(results).toHaveTextContent(first);
+    expect(results).toHaveTextContent("Not attempted");
+    expect(input).toHaveValue(later);
+    expect(send).toHaveBeenCalledOnce();
+  });
+
   it("retries a local-content choice only after redownload confirmation", async () => {
     const hash = "00112233445566778899aabbccddeeff";
     const link = `ed2k://|file|Sample.bin|1|${hash}|/`;
     const client = new RestClient();
     vi.spyOn(client, "getPage").mockResolvedValue({ data: [{ id: "1", hash: "00112233445566778899aabbccddeeff", name: "Sample.bin", category: "Sample-Category", progress: 0, state: "stopped", intent: "stopped" }], meta: { apiVersion: "2.0.0", nextCursor: null, hasMore: false } });
-    const post = vi.spyOn(client, "post")
+    const post = vi.spyOn(client, "postWithStatus")
       .mockRejectedValueOnce(new RestError(
         "download conflict",
         409,
         "LOCAL_CONTENT_CHOICE_REQUIRED",
         { availability: "present" }
       ))
-      .mockResolvedValueOnce({});
+      .mockResolvedValueOnce({ status: 201, data: {} });
     const confirm = vi.spyOn(window, "confirm").mockReturnValue(true);
 
     render(
@@ -344,8 +442,8 @@ describe("DownloadsView", () => {
     fireEvent.click(screen.getByRole("button", { name: "Add links" }));
 
     await waitFor(() => expect(post).toHaveBeenCalledTimes(2));
-    expect(post).toHaveBeenNthCalledWith(1, "downloads", { source: { type: "ed2k-link", link }, intent: "started", redownload: false });
-    expect(post).toHaveBeenNthCalledWith(2, "downloads", { source: { type: "ed2k-link", link }, intent: "started", redownload: true });
+    expect(post).toHaveBeenNthCalledWith(1, "downloads", { source: { type: "ed2k-link", link }, intent: "started", redownload: false }, expect.any(AbortSignal));
+    expect(post).toHaveBeenNthCalledWith(2, "downloads", { source: { type: "ed2k-link", link }, intent: "started", redownload: true }, expect.any(AbortSignal));
     expect(confirm).toHaveBeenCalledTimes(1);
     confirm.mockRestore();
   });

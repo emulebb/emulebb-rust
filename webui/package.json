@@ -1,7 +1,7 @@
 {
   "name": "emulebb-rust-webui",
   "private": true,
-  "version": "0.1.1",
+  "version": "0.1.2",
   "type": "module",
   "scripts": {
     "dev": "vite",
@@ -30,8 +30,8 @@
     "vitest": "^5.1.2"
   },
   "overrides": {
-    "css-select@5": {
-      "css-what": "^8.1.0"
+    "vite-prerender-plugin": {
+      "node-html-parser": "9.0.22"
     }
   }
 }

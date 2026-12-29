@@ -239,6 +239,50 @@ test("mobile Safari smoke: menu, forms, table scrolling and both appearances", a
 });
 
 for (const width of [320, 390]) {
+  test(`phone workflow: Overview labels failed reads and preserves common-prefix rows at ${width}px`, async ({ page }) => {
+    await page.setViewportSize({ width, height: 844 });
+    const fallback = installMockApi([]);
+    const [sample] = mockDownloadFixture();
+    const files = ["first", "second"].map((suffix, index) => ({
+      ...sample, id: String(index + 1), hash: String(index + 1).repeat(32),
+      name: "common-prefix-".repeat(18) + suffix + ".bin"
+    }));
+    let unavailable = true;
+    await page.route("**/api/v1/**", (route) => {
+      const path = new URL(route.request().url()).pathname;
+      if (unavailable && ["/api/v1/snapshot", "/api/v1/library/scan", "/api/v1/downloads"].includes(path)) {
+        return route.fulfill({ status: 503, json: { error: { code: "PERSISTENCE_BUSY", message: "Try again later" } } });
+      }
+      if (path === "/api/v1/downloads") {
+        return route.fulfill({ json: { data: files, meta: { apiVersion: "v1", nextCursor: null, hasMore: false } } });
+      }
+      return fallback(route);
+    });
+    await page.clock.install();
+    await page.goto("/");
+    const warning = page.locator(".notice.alert-warning");
+    await expect(warning).toHaveText("Dashboard unavailable. Library scan unavailable. Recent downloads unavailable.");
+    await expect(page.getByText("No downloads.")).toHaveCount(0);
+    await noPageOverflow(page);
+
+    unavailable = false;
+    await page.clock.fastForward(10_000);
+    await expect(warning).toHaveCount(0);
+    await expect(page.getByText("12 scanned", { exact: true })).toBeVisible();
+    unavailable = true;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      await page.clock.fastForward(10_000);
+      await expect(warning).toHaveText("Dashboard data is stale. Library scan data is stale. Recent downloads are stale.");
+      for (const file of files) await expect(page.getByText(file.name, { exact: true })).toBeVisible();
+      await expect(page.getByText("12 scanned", { exact: true })).toBeVisible();
+      await noPageOverflow(page);
+    }
+    unavailable = false;
+    await page.clock.fastForward(10_000);
+    await expect(warning).toHaveCount(0);
+    await noPageOverflow(page);
+  });
+
   test(`mobile Safari smoke: readable sharing paths and reference screenshots at ${width}px`, async ({ page }, testInfo) => {
     await page.setViewportSize({ width, height: 844 });
     await page.route("**/api/v1/**", installMockApi([]));

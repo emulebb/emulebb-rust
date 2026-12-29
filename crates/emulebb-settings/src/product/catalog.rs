@@ -75,6 +75,7 @@ setting_group!(NetworkNatValues,SavedNetworkNat,NetworkNatPartial,"network.nat",
 setting_group!(NetworkP2pValues,SavedNetworkP2p,NetworkP2pPartial,"network.p2p", { leaves {
     bind_ip:Option<Ipv4Addr> = None => ("bindIp",Rule::Ipv4,Restart,"none"),
     bind_interface:Option<String> = None => ("bindInterface",Rule::Text {min_bytes:1,max_bytes:256,forbid_controls:false,require_nonblank:true},Restart,"none"),
+    forwarded_port_source:ForwardedPortSource = ForwardedPortSource::default() => ("forwardedPortSource",Rule::ForwardedPortSource,Restart,"none",FORWARDED_PORT_SOURCE),
     tcp_port:u16 = 20019 => ("tcpPort",Rule::Integer {min:1,max:65535,step:1},Restart,"port"),
     udp_port:u16 = 20020 => ("udpPort",Rule::Integer {min:1,max:65535,step:1},Restart,"port"),
 } branches {

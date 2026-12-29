@@ -13,6 +13,7 @@ pub(crate) struct DownloadCreateCommand {
     pub category: Option<String>,
     pub redownload: bool,
     pub evidence: DownloadAdmissionEvidence,
+    pub search_callback: Option<crate::transfer_create_api::SearchCallback>,
     pub runtime: Arc<Ed2kTransferRuntime>,
     pub attempts: Arc<DownloadAttemptControl>,
     pub on_created: DownloadJobChangeObserver,
@@ -106,6 +107,12 @@ pub(super) async fn process(
     // The native admission owner already notified observers at commit.
     // Wake scheduling after successful catalog publication.
     if admitted.created {
+        if let Some(hint) = command.search_callback {
+            command
+                .attempts
+                .search_callbacks
+                .admit(admitted.job.token, hint);
+        }
         command.attempts.changed.notify_one();
     }
     let _fence = command.runtime.lock_category_publication().await;

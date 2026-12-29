@@ -17,6 +17,7 @@ use crate::{
 use emulebb_kad_proto::Ed2kHash;
 
 use super::packet_handler::log_uncorrelated_server_reject;
+use super::server_entry::ConfiguredServerEntry;
 use super::session::OneShotLoginOutcome;
 use super::{
     Ed2kFoundSource, Ed2kServerState, OP_FOUNDSOURCES, OP_FOUNDSOURCES_OBFU, OP_REJECT,
@@ -42,15 +43,45 @@ pub struct Ed2kSourceSearchOptions<'a> {
     pub cancel: &'a CancellationToken,
 }
 
+fn source_search_servers(
+    config: &Ed2kRuntimeConfig,
+    preferred_endpoint: Option<SocketAddr>,
+    excluded_endpoint: Option<SocketAddr>,
+    file_hash: Ed2kHash,
+) -> Result<Vec<ConfiguredServerEntry>> {
+    let mut configured_servers = configured_server_entries(config)?;
+    if configured_servers.is_empty() {
+        anyhow::bail!("ED2K source search requires at least one configured server");
+    }
+    if let Some(preferred) = preferred_endpoint {
+        let host = preferred.ip().to_string();
+        if let Some(index) = configured_servers
+            .iter()
+            .position(|entry| entry.host == host && entry.port == preferred.port())
+        {
+            configured_servers[..=index].rotate_right(1);
+        }
+    }
+    if let Some(excluded_endpoint) = excluded_endpoint {
+        let host = excluded_endpoint.ip().to_string();
+        let before_len = configured_servers.len();
+        configured_servers
+            .retain(|entry| entry.host != host || entry.port != excluded_endpoint.port());
+        if configured_servers.len() != before_len {
+            debug!(
+                "ED2K source search skipping currently connected background endpoint={} file_hash={}",
+                excluded_endpoint, file_hash
+            );
+        }
+    }
+    Ok(configured_servers)
+}
+
 /// Executes a one-shot ED2K server source search for one file hash and size.
 ///
 /// The ED2K server protocol uses `OP_GETSOURCES`/`OP_FOUNDSOURCES` rather than
 /// the generic search-query tree used for keyword searches, so this path stays
 /// separate from `search_keyword_servers`.
-#[expect(
-    clippy::cognitive_complexity,
-    reason = "linear protocol orchestration flow"
-)]
 pub async fn search_source_servers(
     options: Ed2kSourceSearchOptions<'_>,
 ) -> Result<Vec<Ed2kFoundSource>> {
@@ -66,33 +97,9 @@ pub async fn search_source_servers(
         file_size: _file_size,
         cancel,
     } = options;
-    let mut configured_servers = configured_server_entries(config)?;
+    let configured_servers =
+        source_search_servers(config, preferred_endpoint, excluded_endpoint, file_hash)?;
     let nickname = config.server_nickname();
-    if configured_servers.is_empty() {
-        anyhow::bail!("ED2K source search requires at least one configured server");
-    }
-    if let Some(preferred_endpoint) = preferred_endpoint
-        && let Some(index) = configured_servers.iter().position(|entry| {
-            entry.host == preferred_endpoint.ip().to_string()
-                && entry.port == preferred_endpoint.port()
-        })
-    {
-        let preferred = configured_servers.remove(index);
-        configured_servers.insert(0, preferred);
-    }
-    if let Some(excluded_endpoint) = excluded_endpoint {
-        let before_len = configured_servers.len();
-        configured_servers.retain(|entry| {
-            entry.host != excluded_endpoint.ip().to_string()
-                || entry.port != excluded_endpoint.port()
-        });
-        if configured_servers.len() != before_len {
-            debug!(
-                "ED2K source search skipping currently connected background endpoint={} file_hash={}",
-                excluded_endpoint, file_hash
-            );
-        }
-    }
     if configured_servers.is_empty() {
         return Ok(Vec::new());
     }
@@ -339,6 +346,37 @@ mod tests {
     use tokio_util::sync::CancellationToken;
 
     use super::{SourceSearchServerOptions, search_sources_on_server};
+
+    #[test]
+    fn source_search_orders_the_preferred_server_and_skips_only_the_connected_port() {
+        let mut config = super::Ed2kRuntimeConfig {
+            server_endpoints: vec![
+                "192.0.2.1:4661".into(),
+                "192.0.2.2:4661".into(),
+                "192.0.2.1:4662".into(),
+                "192.0.2.3:4661".into(),
+            ],
+            ..Default::default()
+        };
+        let preferred = Some("192.0.2.3:4661".parse().unwrap());
+        let excluded = Some("192.0.2.1:4661".parse().unwrap());
+        let file = super::Ed2kHash([0x44; 16]);
+        let servers = super::source_search_servers(&config, preferred, excluded, file).unwrap();
+        let endpoints: Vec<_> = servers
+            .iter()
+            .map(super::ConfiguredServerEntry::base_endpoint_text)
+            .collect();
+        assert_eq!(
+            endpoints,
+            ["192.0.2.3:4661", "192.0.2.2:4661", "192.0.2.1:4662"]
+        );
+
+        config.server_endpoints.truncate(1);
+        let skipped = super::source_search_servers(&config, excluded, excluded, file).unwrap();
+        assert!(skipped.is_empty());
+        config.server_endpoints.clear();
+        assert!(super::source_search_servers(&config, None, None, file).is_err());
+    }
 
     async fn read_active_source_frame(stream: &mut TcpStream) -> (u8, Vec<u8>) {
         let mut header = [0u8; 6];

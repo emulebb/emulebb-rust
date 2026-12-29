@@ -421,6 +421,18 @@ fn file_description_decodes_stock_rating_and_long_string() {
     assert_eq!(decoded.comment, "clean");
     assert!(decode_file_description_payload(&payload[..4], Ed2kStringEncoding::Utf8).is_err());
 
+    for (raw, expected) in [(0, 0), (1, 1), (5, 5), (6, 0), (255, 0)] {
+        payload[0] = raw;
+        let decoded = decode_file_description_payload(&payload, Ed2kStringEncoding::Utf8).unwrap();
+        assert_eq!(
+            (decoded.rating, decoded.comment.as_str()),
+            (expected, "clean")
+        );
+    }
+    let mut truncated = payload.clone();
+    truncated[1..5].copy_from_slice(&u32::MAX.to_le_bytes());
+    assert!(decode_file_description_payload(&truncated, Ed2kStringEncoding::Utf8).is_err());
+    payload[0] = 4;
     payload.extend_from_slice(b"ignored");
     let decoded = decode_file_description_payload(&payload, Ed2kStringEncoding::Utf8).unwrap();
     assert_eq!(decoded.rating, 4);
@@ -485,6 +497,38 @@ fn kad_callback_decodes_stock_buddy_forward_shape() {
     assert_eq!(callback.peer_ip, Ipv4Addr::new(203, 0, 113, 77));
     assert_eq!(callback.peer_tcp_port, 4662);
     assert_eq!(callback.trailing_len, 1);
+    assert!(callback.credentials.is_none());
+    payload.truncate(38);
+    payload.push(7);
+    payload.extend_from_slice(b"0123456789ABCDEF");
+    assert!(
+        decode_kad_callback_payload(&payload[..54])
+            .unwrap()
+            .credentials
+            .is_none()
+    );
+    payload.extend_from_slice(&[0xd7, 1, 0x70]);
+    let fields = decode_kad_callback_payload(&payload)
+        .unwrap()
+        .credentials
+        .unwrap();
+    assert_eq!(fields.options, 7);
+    assert_eq!(&fields.hash, b"0123456789ABCDEF");
+    payload[39..55].fill(0);
+    assert!(
+        decode_kad_callback_payload(&payload)
+            .unwrap()
+            .credentials
+            .is_some(),
+        "an unusable mandatory identity cannot authorize plaintext"
+    );
+    payload[38] = 3;
+    assert!(
+        decode_kad_callback_payload(&payload)
+            .unwrap()
+            .credentials
+            .is_none()
+    );
     assert!(decode_kad_callback_payload(&payload[..37]).is_err());
 }
 
@@ -842,14 +886,14 @@ fn hashset_answer2_roundtrip_preserves_modern_md4_and_aich_sections() {
     assert_eq!(packet[0], OP_EMULEPROT);
     assert_eq!(packet[5], super::OP_HASHSETANSWER2);
 
-    let decoded = super::decode_hashset_answer2(&packet[6..]).unwrap();
+    let decoded = super::decode_hashset_answer2(&packet[6..], true).unwrap();
     assert_eq!(decoded.file_identifier, file_identifier);
     assert_eq!(decoded.md4_hashset.unwrap(), md4_hashset);
     assert_eq!(decoded.aich_hashset.unwrap(), aich_hashset);
 
     let mut payload_with_trailing = packet[6..].to_vec();
     payload_with_trailing.extend_from_slice(&[0xAA, 0xBB]);
-    let decoded = super::decode_hashset_answer2(&payload_with_trailing).unwrap();
+    let decoded = super::decode_hashset_answer2(&payload_with_trailing, true).unwrap();
     assert_eq!(decoded.file_identifier, file_identifier);
 }
 
@@ -873,7 +917,7 @@ fn hashset_answer2_omits_unavailable_or_incomplete_md4_sections() {
             aich_root: Some(aich.master_hash),
         };
         let packet = super::encode_hashset_answer2(&identifier, md4, Some(&aich)).unwrap();
-        let answer = super::decode_hashset_answer2(&packet[6..]).unwrap();
+        let answer = super::decode_hashset_answer2(&packet[6..], true).unwrap();
         assert!(answer.md4_hashset.is_none());
         assert_eq!(answer.aich_hashset.as_ref(), Some(&aich));
     }
@@ -896,7 +940,7 @@ fn hashset_answer2_rejects_mismatched_aich_section_root() {
     )
     .unwrap();
 
-    assert!(super::decode_hashset_answer2(&packet[6..]).is_err());
+    assert!(super::decode_hashset_answer2(&packet[6..], true).is_err());
 }
 
 #[test]

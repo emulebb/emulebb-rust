@@ -22,7 +22,8 @@ REPOSITORY = "example/project"
 
 class TestChangeScope(unittest.TestCase):
     def setUp(self):
-        output = Path(os.environ["EMULEBB_WORKSPACE_OUTPUT_ROOT"]) / "cache" / "tmp"
+        output = Path(os.environ.get("EMULEBB_RUST_TEST_SCRATCH") or
+                      Path(os.environ["EMULEBB_WORKSPACE_OUTPUT_ROOT"]) / "tmp")
         output.mkdir(parents=True, exist_ok=True)
         self.temporary = tempfile.TemporaryDirectory(prefix="ci-scope-test-", dir=output)
         self.addCleanup(self.temporary.cleanup)
@@ -264,7 +265,7 @@ class TestChangeScope(unittest.TestCase):
             if name == "ci.yml":
                 self.assertEqual(job["if"], (
                     "${{ github.event_name != 'workflow_dispatch' || "
-                    "(inputs.lane != 'rest-replay' && inputs.lane != 'persistence-qualification') }}"
+                    "(inputs.lane != 'ci-contracts' && inputs.lane != 'rest-replay' && inputs.lane != 'persistence-qualification') }}"
                 ))
             elif name == "optional-platforms.yml":
                 self.assertEqual(job["if"], "${{ !(github.event_name == 'workflow_dispatch' && inputs.lane == 'macos-shutdown') }}")

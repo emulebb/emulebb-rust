@@ -290,6 +290,62 @@ async fn settings_patch_saves_restart_values_and_applies_only_admitted_live_valu
 }
 
 #[tokio::test]
+async fn settings_keep_shared_and_distinct_peer_ports_after_restart() {
+    for udp in [45678, 45679] {
+        let (app, core, database, _) = atomic_settings_router();
+        let (status, updated) = atomic_settings_response(
+            &app,
+            "PATCH",
+            json!({
+                "expectedRevision": "1", "set": {"network": {
+                    "p2p": {"tcpPort": 45678, "udpPort": udp},
+                    "nat": {"enabled": false}
+                }}
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{updated}");
+        assert_eq!(updated["meta"]["settingsRevision"], "2");
+        let network = &updated["data"]["saved"]["network"];
+        assert_eq!(
+            network["p2p"]["tcpPort"],
+            json!({"mode": "custom", "value": 45678})
+        );
+        assert_eq!(
+            network["p2p"]["udpPort"],
+            json!({"mode": "custom", "value": udp})
+        );
+        assert_eq!(network["nat"]["enabled"]["value"], false);
+        let effective = &updated["data"]["effective"]["network"]["p2p"];
+        assert_eq!(effective["tcpPort"], 20019);
+        assert_eq!(effective["udpPort"], 20020);
+        let pending = updated["data"]["application"]["pendingRestart"]
+            .as_array()
+            .unwrap();
+        for key in [
+            "network.p2p.tcpPort",
+            "network.p2p.udpPort",
+            "network.nat.enabled",
+        ] {
+            assert!(pending.contains(&json!(key)));
+        }
+        drop(app);
+        core.drain_persistence().await.unwrap();
+        drop(core);
+        let restored = EmulebbCore::new(
+            "test",
+            FileIndex::open(database).unwrap(),
+            unique_test_dir("ports-restart"),
+        )
+        .unwrap();
+        let values = restored.effective_settings().await.unwrap().network;
+        assert_eq!((values.p2p.tcp_port, values.p2p.udp_port), (45678, udp));
+        assert!(!values.nat.enabled);
+        restored.drain_persistence().await.unwrap();
+    }
+}
+
+#[tokio::test]
 async fn stale_settings_revision_returns_conflict_without_mutation() {
     let (app, core, _, sql) = atomic_settings_router();
     let change = json!({"expectedRevision":"1","set":{"transfers":{"upload":{"baseSlots":4}}}});
@@ -307,6 +363,55 @@ async fn stale_settings_revision_returns_conflict_without_mutation() {
     assert_eq!(error["error"]["details"]["actualRevision"], "2");
     assert_eq!(saved_settings_row(&sql), before);
     assert_eq!(core.effective_settings().await.unwrap(), effective);
+}
+
+#[tokio::test]
+async fn settings_external_port_source_requires_an_atomic_guarded_configuration() {
+    for source in ["gluetun", "leaseFile"] {
+        let (app, core, database, sql) = atomic_settings_router();
+        let before = saved_settings_row(&sql);
+        for invalid in [source, "unknown"] {
+            let (status, _) = atomic_settings_response(
+                &app,
+                "PATCH",
+                json!({"expectedRevision":"1",
+                    "set":{"network":{"p2p":{"forwardedPortSource":invalid}}}
+                }),
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+            assert_eq!(saved_settings_row(&sql), before);
+        }
+        let (status, updated) = atomic_settings_response(&app, "PATCH", json!({"expectedRevision":"1","set":{
+            "network":{"p2p":{"forwardedPortSource":source,"bindInterface":"tun0"},"nat":{"enabled":false}},
+            "security":{"vpnGuard":{"mode":"block"}}
+        }})).await;
+        assert_eq!(status, StatusCode::OK, "{updated}");
+        assert_eq!(
+            updated["data"]["effective"]["network"]["p2p"]["forwardedPortSource"],
+            "configured"
+        );
+        assert_eq!(
+            updated["data"]["saved"]["network"]["p2p"]["forwardedPortSource"],
+            json!({"mode":"custom","value":source})
+        );
+        drop(app);
+        core.drain_persistence().await.unwrap();
+        drop(core);
+        let restored = EmulebbCore::new(
+            "test",
+            FileIndex::open(database).unwrap(),
+            unique_test_dir("external-port-restart"),
+        )
+        .unwrap();
+        let values = restored.effective_settings().await.unwrap();
+        assert_eq!(json!(values.network.p2p.forwarded_port_source), source);
+        assert_eq!(
+            (values.network.p2p.tcp_port, values.network.p2p.udp_port),
+            (20019, 20020)
+        );
+        restored.drain_persistence().await.unwrap();
+    }
 }
 
 #[tokio::test]
@@ -718,18 +823,17 @@ async fn settings_after_persistence_shutdown_return_http_503() {
 }
 
 #[tokio::test]
-async fn event_stream_closes_without_replay_when_shutdown_is_already_requested() {
+async fn admitted_event_stream_closes_without_replay_when_shutdown_precedes_its_first_poll() {
     let core =
         Arc::new(EmulebbCore::new_in_memory("test", FileIndex::in_memory().unwrap()).unwrap());
     let (shutdown, _) = watch::channel(false);
-    shutdown.send_replace(true);
     let app = router_with_shutdown(
         core,
         RestServerSettings {
             api_key: "secret".to_owned(),
             web_root_dir: None,
         },
-        Some(shutdown),
+        Some(shutdown.clone()),
     );
     let response = app
         .oneshot(
@@ -742,6 +846,7 @@ async fn event_stream_closes_without_replay_when_shutdown_is_already_requested()
         )
         .await
         .unwrap();
+    shutdown.send_replace(true);
     assert_eq!(response.status(), StatusCode::OK);
     let body = tokio::time::timeout(
         std::time::Duration::from_secs(1),
@@ -836,6 +941,7 @@ async fn app_shutdown_requires_confirmation_and_signals_daemon() {
     assert!(!*shutdown_rx.borrow());
 
     let accepted = app
+        .clone()
         .oneshot(
             Request::builder()
                 .method("POST")
@@ -853,6 +959,25 @@ async fn app_shutdown_requires_confirmation_and_signals_daemon() {
     assert_eq!(value["data"]["ok"], true);
     assert!(shutdown_rx.changed().await.is_ok());
     assert!(*shutdown_rx.borrow());
+    for (uri, key, expected) in [
+        ("/healthz", "", StatusCode::SERVICE_UNAVAILABLE),
+        ("/api/v1/events", "secret", StatusCode::SERVICE_UNAVAILABLE),
+        ("/api/v1/app", "secret", StatusCode::SERVICE_UNAVAILABLE),
+        ("/api/v1/app", "wrong", StatusCode::UNAUTHORIZED),
+    ] {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(uri)
+                    .header("X-API-Key", key)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), expected, "{uri}");
+    }
 }
 
 #[tokio::test]
@@ -1023,6 +1148,7 @@ async fn diagnostic_capture_slot_follows_response_frames_and_their_clones() {
     };
     let response = app.clone().oneshot(request()).await.unwrap();
     assert_eq!(response.status(), StatusCode::OK);
+    assert!(!response.headers().contains_key("retry-after"));
     let mut body = response.into_body();
     let frame = body.frame().await.unwrap().unwrap().into_data().unwrap();
     assert!(!frame.is_empty());
@@ -1031,6 +1157,10 @@ async fn diagnostic_capture_slot_follows_response_frames_and_their_clones() {
     drop(body);
     let blocked = app.clone().oneshot(request()).await.unwrap();
     assert_eq!(blocked.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(blocked.headers().get_all("retry-after").iter().count(), 1);
+    assert_eq!(blocked.headers()["retry-after"], "1");
+    assert_eq!(blocked.headers()["cache-control"], "no-store");
+    assert_eq!(blocked.headers()["x-contract-version"], "2.0.0");
     let rejected: Value =
         serde_json::from_slice(&to_bytes(blocked.into_body(), usize::MAX).await.unwrap()).unwrap();
     assert_eq!(rejected["error"]["code"], "SERVICE_BUSY");
@@ -1050,6 +1180,7 @@ async fn diagnostic_capture_slot_follows_response_frames_and_their_clones() {
     drop(retained);
     let next = app.oneshot(request()).await.unwrap();
     assert_eq!(next.status(), StatusCode::OK);
+    assert!(!next.headers().contains_key("retry-after"));
 }
 
 #[tokio::test]
@@ -1071,6 +1202,7 @@ async fn failed_diagnostic_capture_releases_its_slot() {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(!response.headers().contains_key("retry-after"));
         let value: Value =
             serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await.unwrap())
                 .unwrap();
@@ -1192,6 +1324,92 @@ async fn snapshot_returns_bounded_emulebb_polling_shape() {
     let recovered = upload_request("/api/v1/uploads").await.unwrap();
     assert_eq!(recovered.status(), StatusCode::OK);
     drop(waiting);
+}
+
+#[tokio::test]
+async fn ban_management_requires_authentication_and_never_widens_malformed_scope() {
+    let app = test_router();
+    let id = "12345678-1234-4234-8234-123456789abc";
+    let revoke = format!("/api/v1/bans/{id}/operations/revoke");
+    for (method, uri) in [("GET", "/api/v1/bans"), ("POST", &revoke)] {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(method)
+                    .uri(uri)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    }
+    for query in [
+        "limit=0",
+        "limit=101",
+        "limit=1&limit=2",
+        "countTotal=true",
+        "cursor=bad",
+        &format!("cursor={}", hex::encode(format!("uploads|{id}"))),
+    ] {
+        let (status, _) = request(&app, "GET", &format!("/api/v1/bans?{query}"), None).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{query}");
+    }
+    for bad in ["not-a-uuid", &id.to_ascii_uppercase(), &id.replace('-', "")] {
+        let path = format!("/api/v1/bans/{bad}/operations/revoke");
+        assert_eq!(
+            request(&app, "POST", &path, None).await.0,
+            StatusCode::BAD_REQUEST
+        );
+    }
+    assert_eq!(
+        request(&app, "POST", &revoke, Some(json!({"scope":"ipv4"})))
+            .await
+            .0,
+        StatusCode::BAD_REQUEST
+    );
+    for collection in ["uploads", "upload-queue"] {
+        for operation in ["ban", "unban"] {
+            let url = format!("/api/v1/{collection}/{id}/operations/{operation}");
+            assert_eq!(
+                request(&app, "POST", &format!("{url}?scope=peer"), None)
+                    .await
+                    .0,
+                StatusCode::BAD_REQUEST
+            );
+            for body in [
+                r#"{"scope":"peer","scope":"ipv4"}"#,
+                r#"{"scope":null}"#,
+                r#"{"scope":"both"}"#,
+                r#"{"scope":"legacy"}"#,
+                r#"{"scope":{"ipv4":null}}"#,
+                r#"{"scope":["peer"]}"#,
+                r#"{"scope":""}"#,
+            ] {
+                let response = app
+                    .clone()
+                    .oneshot(
+                        Request::builder()
+                            .method("POST")
+                            .uri(&url)
+                            .header("X-API-Key", "secret")
+                            .header("Content-Type", "application/json")
+                            .body(Body::from(body))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{body}");
+            }
+            for payload in [json!({}), json!({"scope":"peer"}), json!({"scope":"ipv4"})] {
+                assert_eq!(
+                    request(&app, "POST", &url, Some(payload)).await.0,
+                    StatusCode::NOT_FOUND
+                );
+            }
+        }
+    }
 }
 
 #[tokio::test]

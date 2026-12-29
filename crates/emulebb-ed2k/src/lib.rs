@@ -9,6 +9,7 @@ mod ed2k_client_udp_obfuscation;
 mod ed2k_string;
 mod file_link_source;
 mod file_name;
+mod file_type;
 pub use client_udp_version::{
     CURRENT_CLIENT_UDP_VERSION, configure_local_client_udp_version, local_client_udp_version,
 };
@@ -56,6 +57,7 @@ pub use file_link_source::{
     Ed2kFileLinkSourceHint, Ed2kFileLinkSourceHost, parse_ed2k_file_link_source_hint,
 };
 pub use file_name::{ed2k_file_extension, ed2k_file_matches_extension, normalize_ed2k_file_name};
+pub use file_type::Ed2kFileType;
 pub use nat::{
     MappedEndpoint, MappedEndpointSnapshot, MappingExposure, MappingLease, MappingLeaseKind,
     MappingSpec, MiniupnpcPortMappingProvider, NatBackend, NatCapableAgent, NatConfig, NatManager,

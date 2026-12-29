@@ -17,6 +17,10 @@ pub(crate) mod prelude {
 }
 
 pub(crate) mod app;
+mod bans;
+pub(crate) use bans::{
+    client_bans, revoke_client_ban, upload_ban, upload_queue_ban, upload_queue_unban, upload_unban,
+};
 pub(crate) mod categories;
 pub(crate) mod downloads;
 pub(crate) mod friends;
@@ -86,6 +90,6 @@ pub(crate) use shared_files::{
     update_shared_file_ignore_rule,
 };
 pub(crate) use uploads::{
-    upload, upload_add_friend, upload_ban, upload_queue, upload_queue_client, upload_release_slot,
-    upload_remove, upload_remove_friend, upload_unban, uploads,
+    upload, upload_add_friend, upload_queue, upload_queue_client, upload_release_slot,
+    upload_remove, upload_remove_friend, uploads,
 };

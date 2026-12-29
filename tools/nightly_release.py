@@ -12,6 +12,7 @@ import sys
 import tempfile
 import time
 import tomllib
+import xml.etree.ElementTree as ET
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -486,9 +487,19 @@ def render_notes(
         f"- {baseline_label}: `{previous_ref}`",
         *([f"- Baseline commit: `{previous_sha}`"] if previous_sha is not None else []),
         "",
-        "## Profile compatibility",
-        "",
     ]
+    if channel == "stable" and version == "0.1.2":
+        lines.extend((
+            "## What changed in 0.1.2",
+            "",
+            "- If a verified download cannot reach its destination, fix the folder or free up space, "
+            "then choose **Retry delivery** in the download details. The client reuses the verified data.",
+            "- In **Downloads**, open **Sources** to see how the client found a peer and which connection route it uses.",
+            "- After a public IP change, the daemon checks reachability again and refreshes the contact details it publishes on Kad.",
+            "- When part of a shared folder is unreadable, the daemon retries the scan automatically, even after a restart.",
+            "",
+        ))
+    lines.extend(("## Profile compatibility", ""))
     if minimum_upgrade_schema is not None and not 1 <= minimum_upgrade_schema <= schema_version:
         raise ValueError("invalid profile upgrade schema floor")
     if channel == "stable":
@@ -973,6 +984,31 @@ def download_profile_upgrade_fixture(output: Path, platform: str = "windows-x64"
         download.replace(output)
 
 
+def verify_windows_profile_imports(report: Path, source_root: Path) -> None:
+    """Require a passing stock and MFC import for every supported fixture."""
+    target = metadata_schema_version((source_root / METADATA_SCHEMA_PATH).read_text(encoding="utf-8"))
+    document = ET.parse(report).getroot()
+    suites = document.findall("testsuite")
+    if document.tag != "testsuites" or len(suites) != 1:
+        raise RuntimeError("Expected a single Windows profile import test suite")
+    suite = suites[0]
+    cases = suite.findall("testcase")
+    if (any(suite.get(field) != "0" for field in ("skipped", "errors", "failures"))
+            or suite.get("tests") != str(len(cases))
+            or any(node.tag in {"skipped", "failure", "error"} for case in cases for node in case)):
+        raise RuntimeError("Stable profile import and upgrade tests must pass without skips")
+    # The published Nightly supplies schema 147. Reconstructed profile imports
+    # start at 149. Rust migration tests exercise the intermediate 148 format.
+    if target < 150 or len(cases) != 2 * (target - 149 + 2):
+        raise RuntimeError(f"Incomplete Windows import matrix for schema {target}")
+    profiles = ["current", "published-nightly", *(f"schema-{n}" for n in range(149, target))]
+    test = "test_operator_import_reuses_shareddir_hashes_with_existing_profile"
+    required = {f"{test}[{profile}-{flavor}]" for profile in profiles for flavor in ("stock", "mfc")}
+    missing = required.difference(case.get("name") for case in cases)
+    if missing:
+        raise RuntimeError(f"Missing Windows profile import cases: {sorted(missing)}")
+
+
 def verify_profile_upgrade_fixtures(builder: Path, builder_sha: str, *, desktop_baseline: str = "nightly",
                                     candidate_version: str | None = None) -> dict[str, object]:
     """Check the published upgrade fixture inventory without transferring package bytes."""
@@ -1123,6 +1159,9 @@ def build_parser() -> argparse.ArgumentParser:
     fixture_parser.add_argument("--output", type=Path, required=True)
     fixture_parser.add_argument("--platform", choices=PROFILE_UPGRADE_FIXTURES, default="windows-x64")
     fixture_parser.add_argument("--desktop-baseline", choices=DESKTOP_BASELINES, default="nightly")
+    imports = subparsers.add_parser("verify-windows-profile-imports", help="Verify the Stable Windows import matrix.")
+    imports.add_argument("--report", type=Path, required=True)
+    imports.add_argument("--source-root", type=Path, required=True)
     fixture_check = subparsers.add_parser("verify-profile-upgrade-fixtures",
                                          help="Check the exact published Stable upgrade fixtures without downloading them.")
     fixture_check.add_argument("--builder-repo", type=Path, required=True)
@@ -1191,6 +1230,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0
     if args.command == "verify-pr-nightly-dispatch":
         print(json.dumps(verify_pr_nightly_dispatch(args.pr, args.sha), indent=2))
+        return 0
+    if args.command == "verify-windows-profile-imports":
+        verify_windows_profile_imports(args.report, args.source_root)
         return 0
     if args.command == "profile-upgrade-fixture":
         download_profile_upgrade_fixture(args.output, args.platform, baseline=args.desktop_baseline)

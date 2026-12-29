@@ -95,11 +95,23 @@ async fn unavailable_udp_socket_preserves_the_verified_route_across_sweeps() {
 async fn paused_probe_preserves_the_first_lookup_after_resume() {
     let (dht, socket, peer) = fixture(2).await;
     dht.set_running(false);
+    // A suspended process misses all timers. Waking up past an expiry
+    // must not spend a probe or discard the only working route.
+    let resume = peer.expires_at.unwrap() + Duration::from_secs(12 * 3600);
+    let sweep = dht
+        .inner
+        .routing_table
+        .lock()
+        .await
+        .small_timer_maintenance(resume);
+    assert_eq!(sweep.probes.len(), 1);
+    assert!(sweep.removed.is_empty());
     assert!(matches!(
         dht.send_routing_probe(&peer, hello(&dht)).await,
         Err(DhtError::Net(NetError::KadStopped))
     ));
     assert_eq!(dht.closest_contacts_max_type(&peer.id, 1, 2).await.len(), 1);
+    let start = std::time::Instant::now();
     dht.set_running(true);
     let receiver = dht.start();
     let answer = async {
@@ -122,6 +134,11 @@ async fn paused_probe_preserves_the_first_lookup_after_resume() {
     let outcome = outcome.expect("the first lookup should complete without a retry");
     assert!(outcome.responded);
     assert_eq!(outcome.reqs_sent, 1);
+    eprintln!(
+        "retained_routes=1 lookup_requests={} elapsed={:?}",
+        outcome.reqs_sent,
+        start.elapsed()
+    );
 }
 
 #[tokio::test]

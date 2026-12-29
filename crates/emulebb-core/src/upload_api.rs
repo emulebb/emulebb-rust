@@ -227,37 +227,45 @@ impl EmulebbCore {
         Ok(Some(network.ip_filter.len()))
     }
 
+    pub fn client_bans(&self, after: Option<uuid::Uuid>, limit: usize) -> Result<ClientBanPage> {
+        self.ed2k_transfers.ban_store().page(after, limit)
+    }
+
+    pub async fn revoke_client_ban(&self, id: uuid::Uuid) -> Option<BanKey> {
+        self.ed2k_transfers.revoke_client_ban(id).await
+    }
+
+    pub async fn change_upload_ban(
+        &self,
+        client_id: &str,
+        waiting: bool,
+        scope: BanScope,
+        ban: bool,
+    ) -> Result<Option<BanOutcome>> {
+        self.ed2k_transfers
+            .change_upload_ban(client_id, waiting, scope, ban)
+            .await
+    }
+
+    // The original Core methods accept IDs from either collection.
+    async fn legacy_upload_ban(&self, id: &str, ban: bool) -> Result<Option<bool>> {
+        for waiting in [false, true] {
+            if let Some(applied) = self
+                .change_upload_ban(id, waiting, BanScope::Both, ban)
+                .await?
+            {
+                return Ok(Some(applied.banned));
+            }
+        }
+        Ok(None)
+    }
+
     pub async fn ban_upload_client(&self, client_id: &str) -> Result<Option<bool>> {
-        let Some(upload) = self.upload_client_for_control(client_id).await else {
-            return Ok(None);
-        };
-        // Back the manual ban with the enforced ban store (IP + user hash, 4h
-        // CLIENTBANTIME TTL) so it is actually rejected at accept/connect/source
-        // add, mirroring eMule's `CUpDownClient::Ban` (UploadClient.cpp:1042 ->
-        // CClientList::AddBannedClient).
-        self.ed2k_transfers.ban_client(
-            match upload.ip {
-                std::net::IpAddr::V4(ip) => Some(ip),
-                _ => None,
-            },
-            upload.user_hash,
-        );
-        Ok(Some(true))
+        self.legacy_upload_ban(client_id, true).await
     }
 
     pub async fn unban_upload_client(&self, client_id: &str) -> Result<Option<bool>> {
-        let Some(upload) = self.upload_client_for_control(client_id).await else {
-            return Ok(None);
-        };
-        let hash = upload.user_hash;
-        self.ed2k_transfers.ban_store().unban(
-            match upload.ip {
-                std::net::IpAddr::V4(ip) => Some(ip),
-                _ => None,
-            },
-            hash.as_ref(),
-        );
-        Ok(Some(false))
+        self.legacy_upload_ban(client_id, false).await
     }
 
     pub async fn remove_upload_client(&self, client_id: &str) -> Result<Option<&'static str>> {

@@ -8,6 +8,7 @@ use anyhow::{Context, Result};
 use emulebb_kad_proto::Ed2kHash;
 
 use crate::ed2k_server::Ed2kFoundSource;
+use crate::ed2k_tcp::peer_upload::{ConnectedPeer, PeerConnectionGuards};
 use crate::ed2k_transfer::{Ed2kSourceHint, Ed2kTransferRuntime, new_transfer_job};
 
 use super::super::{
@@ -189,6 +190,7 @@ pub async fn download_files_from_peer(
         )
     });
     async {
+        let endpoint = transfer_runtime.track_peer_endpoint(peer_addr);
         let transport = Ed2kTransport::connect_outgoing(
             "native_download",
             crate::networking::EgressBinding::new(bind_ip, egress_route),
@@ -205,8 +207,8 @@ pub async fn download_files_from_peer(
             Ed2kPeerConnectionOrigin::OutboundEstablished,
         )
         .with_hello_udp_reachability(hello_udp_reachability);
-        let mut upload_facet = PeerUploadFacet::new(peer_addr);
-        let _peer_connection_guard = transfer_runtime.register_peer_connection(peer_addr.ip());
+
+        let peer_connection = transfer_runtime.register_peer_connection(peer_addr.ip());
         dump_ed2k_tcp_download_meta(peer_addr, Some(transport.mode), "connect_ready", || {
             format!("file_hash={first_file_hash_hex}")
         });
@@ -224,28 +226,32 @@ pub async fn download_files_from_peer(
             .write_all_diagnostic("native_download", peer_addr, "hello", &hello)
             .await
             .with_context(|| format!("failed to send OP_HELLO to {peer_addr}"))?;
-        let result = drive_connected_download_files(
+        drive_connected_download_files(
             ConnectedDownloadOptions {
-                dispatcher: &mut transport,
-                peer_addr,
+                peer: Box::new(ConnectedPeer {
+                    dispatcher: transport,
+                    upload: PeerUploadFacet::new(peer_addr),
+                    connection: DownloadConnectionState::default(),
+                    guards: PeerConnectionGuards {
+                        _peer: peer_connection,
+                        endpoint: Some(endpoint),
+                        _source: None,
+                    },
+                }),
                 hello_identity,
                 secure_ident: secure_ident.as_ref(),
                 transfer_runtime,
                 timeout,
                 peer_user_hash: peer.user_hash,
                 peer_connect_options: peer.obfuscation_options,
-                connection_state: DownloadConnectionState::default(),
                 prepared: None,
-                upload_facet: &mut upload_facet,
                 upload_context: upload_context.as_ref(),
                 established_context: established_context.as_ref(),
                 reask_register,
             },
             files,
         )
-        .await;
-        upload_facet.release(transfer_runtime).await;
-        result
+        .await
     }
     .await
 }

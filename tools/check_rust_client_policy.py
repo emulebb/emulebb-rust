@@ -13,6 +13,11 @@ from pathlib import Path, PurePosixPath
 import yaml
 
 
+def load_workflow_yaml(text: str | bytes) -> dict | None:
+    """Use the safe LibYAML parser where available, with the same pure Python fallback."""
+    return yaml.load(text, Loader=getattr(yaml, "CSafeLoader", yaml.SafeLoader))
+
+
 ROOT = Path(__file__).resolve().parents[1]
 POLICY_PATH = ROOT / "policy" / "rust-client.toml"
 OMISSIONS_PATH = ROOT / "policy" / "rust-client-omissions.toml"
@@ -29,6 +34,8 @@ RELEASE_BUILDER_LAUNCHES = {
     "optional-scoop": ("release-scoop.yml", "builder_ref"),
     "ibm-z-guest": ("rust-ibm-z-diagnostic.yml", "builder_sha"),
     "loongarch-guest": ("rust-loongarch-install.yml", "builder_sha"),
+    **{f"gnu-{cpu}-guest": ("rust-gnu-port-guest.yml", "builder_sha")
+       for cpu in ("armv7", "riscv64", "ppc64le", "i686")},
     "bsd-packages": ("rust-bsd-stable-candidates.yml", "builder_sha"),
 }
 OMISSION_DISPOSITIONS = {
@@ -115,6 +122,7 @@ def main() -> int:
     errors.extend(check_release_control_trust())
     errors.extend(check_nightly_coordination())
     errors.extend(check_release_build_identity())
+    errors.extend(check_stable_tag_gate())
     errors.extend(check_release_image_promotion())
     errors.extend(check_release_image_security())
     errors.extend(check_container_health_contract())
@@ -308,25 +316,25 @@ def check_no_legacy_rust_native_surface() -> list[str]:
 METADATA_SCHEMA_FORBIDDEN_PATTERNS = (
     (
         re.compile(r"\bfn\s+reset_schema\b"),
-        "Rust metadata reset helper; stale databases must fail and require a fresh profile",
+        "Rust metadata reset helper outside the daemon upgrade path",
     ),
     (
         re.compile(r"\breset_schema\s*\("),
-        "Rust metadata schema reset call; stale databases must require a fresh profile",
+        "Rust metadata schema reset call that could erase a profile",
     ),
     (
         re.compile(r"\bALTER\s+TABLE\b", re.IGNORECASE),
-        "Rust metadata ALTER TABLE migration; schema changes must be current-only",
+        "Rust metadata ALTER TABLE migration outside the daemon upgrade path",
     ),
     (
         re.compile(r"\bDROP\s+(?:TABLE|VIEW|TRIGGER)\b", re.IGNORECASE),
-        "Rust metadata drop/recreate migration; stale databases must require a fresh profile",
+        "Rust metadata drop/recreate migration outside the daemon upgrade path",
     ),
 )
 
 
 def check_current_only_metadata_schema(file_texts: dict[str, str] | None = None) -> list[str]:
-    """Reject production metadata migrations and retired schema fields."""
+    """The daemon upgrades profiles before the metadata store opens the current schema."""
 
     if file_texts is None:
         files = {
@@ -340,7 +348,7 @@ def check_current_only_metadata_schema(file_texts: dict[str, str] | None = None)
     errors: list[str] = []
     for rel, text in files.items():
         # WHY: corruption fixtures deliberately damage schema objects to prove
-        # that runtime opening rejects them; only production code can migrate.
+        # that the metadata store rejects them after the daemon upgrade stage.
         if is_test_path(rel):
             continue
         if rel.endswith("schema.sql") and re.search(
@@ -366,11 +374,13 @@ def check_toolchain_pin() -> list[str]:
     components = set(toolchain.get("components", []))
     workspace = read_toml(ROOT / "Cargo.toml").get("workspace", {})
     rust_version = str(workspace.get("package", {}).get("rust-version", ""))
+    pins = json.loads((ROOT / "tools/ci-toolchain.json").read_text(encoding="utf-8"))
+    bsd_package = str(pins.get("bsd_package_rust", ""))
     errors = []
-    if not toolchain_versions_match(channel, rust_version):
+    if not toolchain_versions_match(channel, rust_version, bsd_package):
         errors.append(
-            f"rust-toolchain channel {channel!r} does not match workspace rust-version "
-            f"{rust_version!r}"
+            f"Rust toolchain {channel!r} must cover the exact BSD package compiler "
+            f"{bsd_package!r} at the workspace rust-version {rust_version!r}"
         )
     missing_components = sorted({"clippy", "rustfmt"}.difference(components))
     if missing_components:
@@ -397,10 +407,42 @@ def check_toolchain_pin() -> list[str]:
     return errors
 
 
+def check_webui_package_versions(version: str, manifest: dict, lock: dict) -> list[str]:
+    """Match only the WebUI package itself to Cargo, leaving dependencies independent."""
+    packages = lock.get("packages") if isinstance(lock, dict) else None
+    root = packages.get("") if isinstance(packages, dict) else None
+    fields = (
+        ("webui/package.json", manifest),
+        ("webui/package-lock.json", lock),
+        ("webui/package-lock.json packages['']", root),
+    )
+    return [
+        f"{name} must match Cargo workspace version {version}"
+        for name, package in fields
+        if not isinstance(package, dict) or package.get("version") != version
+    ]
+
+
+def check_docker_version(recipe: str, version: str, filename: str) -> list[str]:
+    """Keep manual builds on the same archive as Cargo while permitting CI overrides."""
+    defaults = re.findall(r"(?im)^[ \t]*ARG[ \t]+VERSION=(.*)$", recipe)
+    before_from = re.split(r"(?im)^[ \t]*FROM[ \t]+", recipe, maxsplit=1)[0]
+    if defaults == [version] and f"ARG VERSION={version}" in before_from.splitlines():
+        return []
+    return [f"packaging/docker/{filename} must default VERSION to Cargo workspace version {version} before FROM"]
+
+
 def check_package_metadata() -> list[str]:
     workspace = read_toml(ROOT / "Cargo.toml").get("workspace", {})
     workspace_package = workspace.get("package", {})
-    errors = []
+    errors = check_webui_package_versions(
+        workspace_package["version"],
+        json.loads((ROOT / "webui/package.json").read_text(encoding="utf-8")),
+        json.loads((ROOT / "webui/package-lock.json").read_text(encoding="utf-8")),
+    )
+    for filename in ("Dockerfile", "Dockerfile.alpine"):
+        recipe = (ROOT / "packaging/docker" / filename).read_text(encoding="utf-8")
+        errors.extend(check_docker_version(recipe, workspace_package["version"], filename))
     if workspace_package.get("license") != "GPL-2.0-only":
         errors.append("workspace package license must be GPL-2.0-only")
     if workspace_package.get("publish") is not False:
@@ -416,6 +458,8 @@ def check_package_metadata() -> list[str]:
         manifest = read_toml(manifest_path)
         package = manifest.get("package", {})
         rel = manifest_path.relative_to(ROOT).as_posix()
+        if package.get("version") != {"workspace": True}:
+            errors.append(f"{rel} must inherit package.version from the workspace")
         if package.get("license", {}).get("workspace") is not True:
             errors.append(f"{rel} must inherit package.license from the workspace")
         if package.get("publish", {}).get("workspace") is not True:
@@ -586,13 +630,13 @@ def check_security_policy(policy_text: str | None = None) -> list[str]:
     text = path.read_text(encoding="utf-8") if policy_text is None else policy_text
     version = read_toml(ROOT / "Cargo.toml")["workspace"]["package"]["version"]
     required = {
-        f"| `{version}` | Supported |": "current supported release",
+        f"| `{version}` | Supported from Stable publication |": "current supported release",
         "0.1.0-beta.1` and older": "unsupported older-release boundary",
         "https://github.com/emulebb/emulebb-rust/security/advisories/new":
             "private vulnerability reporting link",
         "Do not open a public issue": "public-disclosure warning",
         "no guaranteed response SLA": "honest response boundary",
-        "fresh profile": "current-only schema security guidance",
+        "forward upgrades": "supported profile upgrade guidance",
     }
     return [
         f"SECURITY.md is missing {description}"
@@ -691,11 +735,63 @@ def check_workflow_lint_ci(workflow_text: str | None = None) -> list[str]:
     return errors
 
 
+def check_source_contracts(preflight_jobs: dict, contracts_text: str | None) -> list[str]:
+    """Keep manual diagnostics and normal CI on the same compile-free checks."""
+    errors = []
+    caller = preflight_jobs.get("contracts", {})
+    compiler = preflight_jobs.get("preflight", {})
+    if (compiler.get("needs") != "contracts" or "if" in compiler or "if" in caller
+            or caller.get("uses") != "./.github/workflows/ci-contracts.yml"
+            or caller.get("with") != {"expected_source_sha": "${{ github.sha }}"}):
+        errors.append("compilation must depend on successful source contracts at the caller SHA")
+
+    if contracts_text is None:
+        contracts_text = (ROOT / ".github/workflows/ci-contracts.yml").read_text(encoding="utf-8")
+    workflow = load_workflow_yaml(contracts_text) or {}
+    job = workflow.get("jobs", {}).get("contracts", {})
+    steps = job.get("steps", [])
+    if job.get("env", {}).get("EMULEBB_WORKSPACE_ROOT") != "${{ github.workspace }}":
+        errors.append("source contracts must retain the hosted Harness workspace")
+    if (workflow.get("permissions") != {"contents": "read"} or "permissions" in job
+            or "if" in job or job.get("continue-on-error")
+            or any("if" in step or step.get("continue-on-error") for step in steps)):
+        errors.append("source contracts must be read-only and unconditional")
+
+    commands = [step.get("run") for step in steps]
+    for command in ("python -m pip install -r tools/requirements-release-preflight.txt",
+                    "python tools/check_rust_client_policy.py",
+                    "python -B tools/check_rest_contract.py check --harness .ci/emulebb-build-tests --tooling .ci/emulebb-tooling"):
+        if commands.count(command) != 1:
+            errors.append(f"source contracts must run {command}")
+
+    select = 'python -B tools/check_release_contract.py --source-sha "$GITHUB_SHA" --print-validator >> "$GITHUB_OUTPUT"'
+    validate = 'python -B tools/check_release_contract.py --source-sha "$GITHUB_SHA" --validator-repo .ci/emulebb-release-validator'
+    checkouts = [step for step in steps if step.get("uses", "").startswith("actions/checkout@")]
+    validator = [step for step in checkouts if step.get("with", {}).get("repository") == "emulebb/emulebb-build"]
+    if (not steps or commands[0] != 'test "$GITHUB_SHA" = "$EXPECTED_SOURCE_SHA"'
+            or steps[0].get("env", {}).get("EXPECTED_SOURCE_SHA") != "${{ inputs.expected_source_sha }}"
+            or commands.count(select) != 1 or commands.count(validate) != 1 or len(validator) != 1
+            or steps[commands.index(select)].get("id") != "release-pins"
+            or not commands.index(select) < steps.index(validator[0]) < commands.index(validate)
+            or validator[0].get("with") != {
+                "repository": "emulebb/emulebb-build", "ref": "${{ steps.release-pins.outputs.validator }}",
+                "fetch-depth": 0, "path": ".ci/emulebb-release-validator", "persist-credentials": False}):
+        errors.append("source contracts must bind the requested SHA and the release.yml validator before compiling")
+
+    pins = json.loads((ROOT / "tools/ci-toolchain.json").read_text(encoding="utf-8"))["inputs"]
+    for repo in ("emulebb-build-tests", "emulebb-tooling"):
+        refs = [step["with"].get("ref") for step in checkouts if step.get("with", {}).get("repository") == f"emulebb/{repo}"]
+        if refs != [pins[repo]] or not isinstance(refs[0], str) or not re.fullmatch(r"[0-9a-f]{40}", refs[0]):
+            errors.append(f"shared preflight must use literal checkout refs matching the Rust REST manifest pins for {repo}")
+    return errors
+
+
 def check_required_ci_gates(
     ci_text: str | None = None,
     codeql_text: str | None = None,
     optional_text: str | None = None,
     preflight_text: str | None = None,
+    contracts_text: str | None = None,
 ) -> list[str]:
     """Require stable aggregate checks for default-branch and release gates."""
 
@@ -744,15 +840,15 @@ def check_required_ci_gates(
         for fragment, (source, description) in required.items()
         if fragment not in source
     ]
-    ci_config = yaml.safe_load(ci) or {}
+    ci_config = load_workflow_yaml(ci) or {}
     jobs = ci_config.get("jobs", {})
-    optional_config = yaml.safe_load(optional) or {}
+    optional_config = load_workflow_yaml(optional) or {}
     optional_jobs = optional_config.get("jobs", {})
     ready = "(github.event_name != 'pull_request' || github.event.pull_request.draft == false)"
     draft = "(github.event_name == 'pull_request' && github.event.pull_request.draft == true)"
     manual_lanes = {
-        "build-linux": " || inputs.lane == 'linux-rest'",
-        "build-test": " || inputs.lane == 'windows'",
+        "build-linux": " || inputs.lane == 'native' || inputs.lane == 'linux-rest'",
+        "build-test": " || inputs.lane == 'native' || inputs.lane == 'windows'",
         "build-musl": " || inputs.lane == 'musl'",
         "quality": "",
     }
@@ -762,11 +858,11 @@ def check_required_ci_gates(
     }
     normal_ci = (
         "github.event_name != 'workflow_dispatch' || "
-        "(inputs.lane != 'rest-replay' && inputs.lane != 'persistence-qualification')"
+        "(inputs.lane != 'ci-contracts' && inputs.lane != 'rest-replay' && inputs.lane != 'persistence-qualification')"
     )
     if jobs.get("single-active-pr", {}).get("if") != f"${{{{ {normal_ci} }}}}":
         errors.append("CI PR coordination may only be skipped for isolated manual diagnostic lanes")
-    for lane in ("rest-replay", "persistence-qualification"):
+    for lane in ("ci-contracts", "rest-replay", "persistence-qualification"):
         diagnostic = jobs.get(lane, {})
         name = "rest-openapi-replay" if lane == "rest-replay" else lane
         if (diagnostic.get("if") != f"${{{{ github.event_name == 'workflow_dispatch' && inputs.lane == '{lane}' }}}}"
@@ -803,18 +899,14 @@ def check_required_ci_gates(
                 or set(caller.get("needs", [])) != {"single-active-pr", "workflow-lint", "change-scope"}
                 or caller.get("with")):
             errors.append("CI must call the shared preflight without passing checkout inputs")
-    preflight = (yaml.safe_load(preflight_source) or {}).get("jobs", {}).get("preflight", {})
+    preflight_jobs = (load_workflow_yaml(preflight_source) or {}).get("jobs", {})
+    preflight = preflight_jobs.get("preflight", {})
+    errors.extend(check_source_contracts(preflight_jobs, contracts_text))
     steps = preflight.get("steps", [])
-    checkout_refs = {
-        step.get("with", {}).get("repository"): step.get("with", {}).get("ref")
+    native_refs = {
+        step["with"]["repository"]: step["with"].get("ref")
         for step in steps if step.get("uses", "").startswith("actions/checkout@") and step.get("with", {}).get("repository")
     }
-    manifest_inputs = json.loads((ROOT / "tools/ci-toolchain.json").read_text(encoding="utf-8"))["inputs"]
-    rest_inputs = {f"emulebb/{repo}": manifest_inputs[repo] for repo in ("emulebb-build-tests", "emulebb-tooling")}
-    if (any(not isinstance(ref, str) or not re.fullmatch(r"[0-9a-f]{40}", ref) for ref in rest_inputs.values())
-            or {repository: checkout_refs.pop(repository, None) for repository in rest_inputs} != rest_inputs):
-        errors.append("shared preflight must use literal checkout refs matching the Rust REST manifest pins")
-    native_refs = checkout_refs
     native_inputs = {"emulebb/emulebb-miniupnp": "MINIUPNP_REF",
                      "emulebb/emulebb-libpcpnatpmp": "PCPNATPMP_REF"}
     if (native_refs.keys() != native_inputs.keys()
@@ -827,14 +919,11 @@ def check_required_ci_gates(
     source_check = "python tools/ci_environment.py --scope quality --require-native-inputs"
     lock_check = "cargo metadata --locked --format-version 1 --filter-platform x86_64-unknown-linux-gnu > /dev/null"
     commands = [step.get("run") for step in steps if step.get("if") is None]
-    checks = ("python tools/check_rust_client_policy.py",
-              "python -B tools/check_rest_contract.py check --harness .ci/emulebb-build-tests --tooling .ci/emulebb-tooling",
-              lock_check,
-              source_check, "python tools/test_webui.py --typecheck-only", "python tools/rust_quality_gate.py clippy",
+    checks = (lock_check, source_check, "python tools/test_webui.py --typecheck-only", "python tools/rust_quality_gate.py clippy",
               source_check)
     selected = [command for command in commands if command in checks]
     if selected != list(checks):
-        errors.append("preflight must retain unconditional source fences, pinned REST validation, locked workspace resolution, "
+        errors.append("preflight must retain unconditional source fences, locked workspace resolution, "
                       "locked WebUI typecheck and workspace Clippy")
     node_setup = next((index for index, step in enumerate(steps)
                        if step.get("uses", "").startswith("actions/setup-node@")), len(steps))
@@ -853,13 +942,18 @@ def check_required_ci_gates(
         " || (github.event_name == 'pull_request' && needs.preflight.result == 'skipped')) }}"
     )
     android_only = "github.event_name == 'workflow_dispatch' && inputs.lane == 'android'"
-    optional_macos_condition = optional_condition.replace("!cancelled() && ", f"!cancelled() && !({android_only}) && ", 1)
-    expected_optional_name = f"${{{{ {android_only} && 'Ad-hoc Android CI' || 'Optional Platform CI' }}}}"
+    macos_only = "github.event_name == 'workflow_dispatch' && inputs.lane == 'macos'"
+    expected_optional_name = (
+        f"${{{{ {android_only} && 'Ad-hoc Android CI' || {macos_only} && 'Ad-hoc macOS CI' || 'Optional Platform CI' }}}}"
+    )
     if optional_jobs.get("optional-platform-ci", {}).get("name") != expected_optional_name:
-        errors.append("optional Android dispatch must keep its result out of the full optional platform aggregate")
-    for name in ("build-macos", "build-android"):
+        errors.append("scoped platform diagnostics must keep distinct results from full optional platform CI")
+    optional_conditions = {
+        name: optional_condition.replace("!cancelled() && ", f"!cancelled() && !({excluded}) && ", 1)
+        for name, excluded in (("build-macos", android_only), ("build-android", macos_only))
+    }
+    for name, condition in optional_conditions.items():
         job = optional_jobs.get(name, {})
-        condition = optional_macos_condition if name == "build-macos" else optional_condition
         if (set(job.get("needs", [])) != {"single-active-pr", "workflow-lint", "change-scope", "preflight"}
                 or job.get("if") != condition):
             errors.append(f"optional {name} must require scope, coordination, lint and successful standalone preflight")
@@ -888,17 +982,17 @@ def check_required_ci_gates(
             )):
         errors.append("CI quality must wait for successful preflight or validated documentation scope")
     optional_native = set(optional_jobs.get("build-macos", {}).get("strategy", {}).get("matrix", {}).get("runner", []))
-    if optional_native != {"macos-15-intel", "macos-15"}:
+    if optional_native != {"macos-15-intel", "macos-26"}:
         errors.append("optional CI must preserve both native macOS targets")
     macos_shutdown_dispatch = "github.event_name == 'workflow_dispatch' && inputs.lane == 'macos-shutdown'"
     normal_optional = f"!({macos_shutdown_dispatch})"
     shutdown = optional_jobs.get("macos-shutdown", {})
-    if (shutdown.get("if") != f"${{{{ {macos_shutdown_dispatch} }}}}" or shutdown.get("runs-on") != "macos-15"
+    if (shutdown.get("if") != f"${{{{ {macos_shutdown_dispatch} }}}}" or shutdown.get("runs-on") != "macos-26"
             or shutdown.get("needs") or shutdown.get("strategy")
             or optional_jobs.get("single-active-pr", {}).get("if") != f"${{{{ {normal_optional} }}}}"):
         errors.append("manual macOS shutdown must use one isolated native ARM64 job and preserve ordinary CI")
     bootstrap_commands = []
-    codeql_jobs = (yaml.safe_load(codeql) or {}).get("jobs", {})
+    codeql_jobs = (load_workflow_yaml(codeql) or {}).get("jobs", {})
     full_condition = "${{ needs.change-scope.outputs.scope == 'full' }}"
     for filename, workflow_jobs, aggregate_name, heavy in (
         ("ci.yml", jobs, "required-ci", ("preflight",)),
@@ -949,8 +1043,9 @@ def check_required_ci_gates(
         result_checks = {
             "ci.yml": ('test "$BUILD_TEST_RESULT" = "$expected"', 'test "$result" = "$main_result"'),
             "codeql.yml": ('test "$ANALYZE_RESULT" = "$expected"',),
-            "optional-platforms.yml": ('test "$ANDROID_RESULT" = "$expected"', 'test "$MACOS_RESULT" = "$expected"',
-                                       'test "$MACOS_RESULT" = skipped'),
+            "optional-platforms.yml": ('macos="$expected" android="$expected"', 'android) macos=skipped',
+                                       'macos) android=skipped', 'test "$ANDROID_RESULT" = "$android"',
+                                       'test "$MACOS_RESULT" = "$macos"'),
         }
         for fragment in ('test "$SCOPE_RESULT" = success', 'test "$CLASSIFIED_TESTED_SHA" = "$EXPECTED_TESTED_SHA"',
                          'full) test "$DOCS_VALIDATED" = false; expected=success',
@@ -964,7 +1059,7 @@ def check_required_ci_gates(
             job_needs = job.get("needs", [])
             job_needs = [job_needs] if isinstance(job_needs, str) else job_needs
             if filename == "optional-platforms.yml":
-                condition = optional_macos_condition if name == "build-macos" else optional_condition
+                condition = optional_conditions[name]
             else:
                 condition = full_condition[:-3] + " && " + ready + " }}"
             if "change-scope" not in job_needs or job.get("if") != condition:
@@ -1068,7 +1163,7 @@ def check_default_branch_policy(
 def check_workflow_job_timeouts(
     workflow_texts: dict[str, str] | None = None,
 ) -> list[str]:
-    """Keep required jobs runnable and allow every job its full Actions runner limit."""
+    """Keep jobs runnable for their full runner limit, except the bounded approval wait."""
 
     required = {
         "arm64-package-replay.yml": {"replay"},
@@ -1077,6 +1172,7 @@ def check_workflow_job_timeouts(
             "single-active-pr", "change-scope", "workflow-lint", "build-linux", "build-test",
             "build-musl", "rest-openapi", "quality", "supply-chain", "required-ci",
         },
+        "ci-contracts.yml": {"contracts"},
         "ci-preflight.yml": {"preflight"},
         "optional-platforms.yml": {
             "single-active-pr", "workflow-lint", "change-scope", "build-macos",
@@ -1095,7 +1191,7 @@ def check_workflow_job_timeouts(
             "android-apk-package", "android-apk-admission", "android-apk-qualification",
             "android-apk-profile-upgrade", "image-candidate", "image-native-validation",
             "assemble-candidate", "seal-distributions", "assemble-android-api28-candidate",
-            "verify-publication-release", "publish-image", "publish-native",
+            "hold-stable-candidate", "verify-publication-release", "publish-image", "publish-native",
             "publish-nightly-channel", "cleanup-nightlies",
         },
         "rest-openapi-replay.yml": {"replay"},
@@ -1110,7 +1206,7 @@ def check_workflow_job_timeouts(
 
     errors = []
     for filename in sorted(required.keys() | texts.keys()):
-        workflow = yaml.safe_load(texts.get(filename, "")) or {}
+        workflow = load_workflow_yaml(texts.get(filename, "")) or {}
         jobs = workflow.get("jobs", {})
         runnable = {name: job for name, job in jobs.items() if job and job.get("runs-on")}
         for name in sorted(required.get(filename, set()) - runnable.keys()):
@@ -1123,6 +1219,8 @@ def check_workflow_job_timeouts(
             # WHY: Actions defaults to six hours on both runner types, cutting a
             # healthy self-hosted guest short of its five-day execution limit.
             limit = 7200 if self_hosted else 360
+            if (filename, name) == ("release.yml", "hold-stable-candidate"):
+                limit = 150
             if job.get("timeout-minutes", 360) != limit:
                 errors.append(f"{context} must allow the full {limit} minutes")
             for index, step in enumerate(job.get("steps", []), start=1):
@@ -1216,7 +1314,7 @@ def check_live_rest_openapi_ci(workflow_text: str | None = None) -> list[str]:
         for fragment, description in required.items()
         if fragment not in text
     ]
-    workflow_config = yaml.safe_load(text) or {}
+    workflow_config = load_workflow_yaml(text) or {}
     live = workflow_config.get("jobs", {}).get("rest-openapi", {})
     env = workflow_config.get("env", {})
     inputs = json.loads((ROOT / "tools/ci-toolchain.json").read_text(encoding="utf-8"))["inputs"]
@@ -1326,7 +1424,7 @@ def check_release_control_trust(
         ("release.yml", workflow_text, ("prepare", "verify-source", "native-package", "musl-package", "android-package",
                                        "image-candidate", "native-package-smoke", "linux-profile-upgrade",
                                        "image-native-validation", "assemble-candidate", "seal-distributions",
-                                       "verify-publication-release", "publish-image",
+                                       "hold-stable-candidate", "verify-publication-release", "publish-image",
                                        "publish-native", "publish-nightly-channel", "cleanup-nightlies")),
         ("nightly.yml", nightly_text, ("prepare", "verify-source")),
     ):
@@ -1365,7 +1463,7 @@ def check_release_input_preflight(workflow_text: str | None = None) -> list[str]
     """Keep deterministic input checks on the common, fail-closed producer edge."""
     workflow = ROOT / ".github/workflows/release.yml"
     text = workflow.read_text(encoding="utf-8") if workflow_text is None else workflow_text
-    release = yaml.safe_load(text) or {}
+    release = load_workflow_yaml(text) or {}
     jobs = release.get("jobs", {})
     gate = jobs.get("verify-source", {})
     errors = []
@@ -1461,7 +1559,7 @@ def check_release_input_preflight(workflow_text: str | None = None) -> list[str]
             '--loongarch-selectors "$ISO_SHA256" "$CHECKSUMS_SHA256"'):
         errors.append("Release media access preflight must use the exact retained artifact and read secret")
     sequence = (
-        "tools/check_release_access.py", "pip install -r tools/requirements-ci.txt", "tools/check_rust_client_policy.py",
+        "tools/check_release_access.py", "pip install -r tools/requirements-release-preflight.txt", "tools/check_rust_client_policy.py",
         "tools/nightly_release.py verify-profile-upgrade-fixtures",
         "tools/check_release_preflight.py", "tools/nightly_release.py verify-source",
     )
@@ -1528,7 +1626,7 @@ def check_nightly_coordination(
         for fragment, (source, description) in required.items()
         if fragment not in source
     ]
-    nightly = yaml.safe_load(workflow)
+    nightly = load_workflow_yaml(workflow)
     triggers = nightly.get(True, nightly.get("on", {}))
     if not isinstance(triggers, dict) or set(triggers) != {"workflow_dispatch"}:
         errors.append("Nightly must run only on manual workflow_dispatch")
@@ -1572,6 +1670,119 @@ def check_nightly_coordination(
     return errors
 
 
+def check_stable_tag_gate(workflow_text: str | None = None) -> list[str]:
+    """Require opt-in, same-run approval before publication and every Stable write."""
+    if workflow_text is None:
+        workflow_text = (ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
+    workflow = load_workflow_yaml(workflow_text) or {}
+    events = workflow.get(True, {})
+    option = events.get("workflow_dispatch", {}).get("inputs", {}).get("await_stable_tag", {})
+    jobs = workflow.get("jobs", {})
+    errors = []
+    if (option.get("type") != "boolean" or option.get("default") is not False
+            or "await_stable_tag" in events.get("workflow_call", {}).get("inputs", {})):
+        errors.append("Stable tag wait must be an opt-in dispatch boolean")
+
+    common = {
+        "GH_TOKEN": "${{ secrets.GITHUB_TOKEN }}",
+        "GITHUB_WORKFLOW_SHA": "${{ github.workflow_sha }}",
+        "STABLE_TAG": "${{ inputs.publish_stable }}",
+    }
+    ports = next((step for step in jobs.get("prepare", {}).get("steps", []) if step.get("id") == "ports"), {})
+    required = {
+        **common, "SOURCE_SHA": "${{ steps.source.outputs.sha }}", "APPROVED_SOURCE": "${{ inputs.ref }}",
+        "AWAIT_STABLE_TAG": "${{ inputs.await_stable_tag || false }}",
+    }
+    if (not required.items() <= ports.get("env", {}).items()
+            or 'if [[ "$AWAIT_STABLE_TAG" == true ]]; then\n      python -I -B tools/stable_tag_gate.py absent\n    else'
+            not in ports.get("run", "") or ports.get("continue-on-error", False)):
+        errors.append("Stable preparation must require an absent tag only for the approval wait")
+
+    sealed = {
+        **common, "SOURCE_SHA": "${{ needs.prepare.outputs.source_sha }}",
+        "CANDIDATE_SHA": "${{ needs.seal-distributions.outputs.candidate_sha256 }}",
+    }
+    hold = jobs.get("hold-stable-candidate", {})
+    steps = hold.get("steps", [])
+    if (hold.get("name") != "Hold the sealed Stable candidate for an approved tag"
+            or hold.get("needs") != ["prepare", "seal-distributions"]
+            or hold.get("permissions") != {"contents": "read"} or hold.get("runs-on") != "ubuntu-24.04"
+            or hold.get("timeout-minutes") != 150 or hold.get("continue-on-error", False)
+            or len(steps) != 2 or not steps[0].get("uses", "").startswith("actions/checkout@")
+            or steps[0].get("with") != {"ref": "${{ github.workflow_sha }}", "persist-credentials": False}
+            or steps[1] != {"name": "Wait for the bound Stable tag", "env": sealed,
+                            "run": "python -I -B tools/stable_tag_gate.py await"}):
+        errors.append("Stable hold must wait read-only for approval of the sealed manifest")
+
+    # WHY: skipped dependencies are normal for other channels. A permissive OR
+    # or always() on a publisher could silently admit a failed or skipped hold.
+    publish = "${{ !cancelled() && needs.prepare.outputs.publish == 'true' && "
+    assembled = "needs.prepare.result == 'success' && needs.assemble-candidate.result == 'success' && "
+    distributions = (
+        "((needs.prepare.outputs.distributions == 'true' && needs.seal-distributions.result == 'success') || "
+        "(needs.prepare.outputs.distributions == 'false' && needs.seal-distributions.result == 'skipped')) }}"
+    )
+    conditions = {
+        "hold-stable-candidate": (
+            "${{ !cancelled() && inputs.await_stable_tag && github.event_name == 'workflow_dispatch' && "
+            "github.ref == 'refs/heads/main' && needs.prepare.result == 'success' && "
+            "needs.prepare.outputs.channel == 'stable' && needs.prepare.outputs.publish == 'true' && "
+            "needs.prepare.outputs.platform_profile == 'full' && needs.seal-distributions.result == 'success' }}"
+        ),
+        "verify-publication-release": (
+            publish + "((inputs.await_stable_tag && needs.hold-stable-candidate.result == 'success') || "
+            "(!inputs.await_stable_tag && needs.hold-stable-candidate.result == 'skipped')) && "
+            + assembled + distributions
+        ),
+        "publish-image": (
+            publish + "needs.prepare.result == 'success' && needs.image-candidate.result == 'success' && "
+            "needs.assemble-candidate.result == 'success' && needs.verify-publication-release.result == 'success' && "
+            + distributions
+        ),
+        "publish-native": publish + assembled + "needs.publish-image.result == 'success' }}",
+    }
+    for name, expected in conditions.items():
+        job = jobs.get(name, {})
+        if " ".join(str(job.get("if", "")).split()) != expected or job.get("continue-on-error", False):
+            errors.append(f"{name} must require successful Stable approval dependencies")
+
+    if "hold-stable-candidate" not in jobs.get("verify-publication-release", {}).get("needs", []):
+        errors.append("Publication readback must depend on the Stable hold")
+    assembled_digest = (
+        "${{ (needs.prepare.outputs.distributions == 'false' && needs.assemble-candidate.outputs.candidate_sha256) "
+        "|| needs.seal-distributions.outputs.candidate_sha256 }}"
+    )
+    for name, boundaries in {
+        "verify-publication-release": ("Verify source eligibility and existing release bytes",),
+        "publish-image": ("Verify candidate bytes, preflight immutable tags and publish both variants",
+                          "Attest the published Debian digest", "Attest the published Alpine digest"),
+        "publish-native": ("Attest the exact native release candidate", "Upload immutable assets to a draft release",
+                           "Finalize the verified release"),
+    }.items():
+        env = sealed if name != "publish-native" else {
+            **sealed, "CANDIDATE_SHA": "${{ needs.publish-image.outputs.candidate_sha256 }}",
+        }
+        confirm = {
+            "name": "Confirm the approved Stable candidate", "if": "${{ inputs.await_stable_tag }}",
+            "env": env, "run": "python -I -B emulebb-rust/tools/stable_tag_gate.py confirm",
+        }
+        job = jobs.get(name, {})
+        steps = job.get("steps", [])
+        if name == "publish-native":
+            if job.get("env", {}).get("VERIFIED_CANDIDATE_SHA") != env["CANDIDATE_SHA"]:
+                errors.append("Native publication must use the image publisher's verified digest")
+        else:
+            digests = [step.get("env", {}).get("ASSEMBLED_CANDIDATE_SHA") for step in steps
+                       if step.get("name") == boundaries[0]]
+            if digests != [assembled_digest]:
+                errors.append(f"{name} must use the sealed digest for Stable")
+        for boundary in boundaries:
+            indexes = [i for i, step in enumerate(steps) if step.get("name") == boundary]
+            if len(indexes) != 1 or not indexes[0] or steps[indexes[0] - 1] != confirm:
+                errors.append(f"{name} must confirm the approved candidate immediately before {boundary}")
+    return errors
+
+
 def check_release_image_promotion(workflow_text: str | None = None) -> list[str]:
     """Keep mutation in the tested, workflow-pinned publication helper."""
     text = (ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8") if workflow_text is None else workflow_text
@@ -1591,7 +1802,7 @@ def check_release_image_promotion(workflow_text: str | None = None) -> list[str]
             "name: emulebb-rust-image-archive-": "separate exact OCI archive retention",
         },
         "verify-publication-release": {
-            "needs: [prepare, assemble-candidate, seal-distributions]": "preflight of the complete sealed candidate",
+            "needs: [prepare, assemble-candidate, seal-distributions, hold-stable-candidate]": "preflight of the complete sealed candidate",
             "needs.prepare.outputs.publish == 'true'": "validated publication intent",
             "needs.prepare.outputs.distributions == 'true' && needs.seal-distributions.result == 'success'":
                 "preflight of the required distribution seal",
@@ -1877,22 +2088,19 @@ def contains_permanent_lint_allow(text: str) -> bool:
     return suppression.search(text) is not None
 
 
-def toolchain_versions_match(channel: str, rust_version: str) -> bool:
-    channel_parts = channel.split(".")
-    version_parts = rust_version.split(".")
-    return (
-        len(channel_parts) == 3
-        and len(version_parts) == 2
-        and channel_parts[:2] == version_parts
-        and all(part.isdigit() for part in channel_parts + version_parts)
-    )
+def toolchain_versions_match(channel: str, rust_version: str, bsd_package: str) -> bool:
+    """Keep Cargo's minimum aligned with the oldest supported native compiler."""
+    if not all(re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", pin) for pin in (channel, bsd_package)):
+        return False
+    return (bsd_package.rsplit(".", 1)[0] == rust_version
+            and tuple(map(int, channel.split("."))) >= tuple(map(int, bsd_package.split("."))))
 
 
 def check_release_android_packages(workflow_text: str | None = None) -> list[str]:
     """Require source-bound Android packages for both full release channels."""
     text = (ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8") \
         if workflow_text is None else workflow_text
-    workflow = yaml.safe_load(text)
+    workflow = load_workflow_yaml(text)
     jobs = workflow.get("jobs", {})
     android = jobs.get("android-package", {})
     assemble = jobs.get("assemble-candidate", {})
@@ -1987,6 +2195,13 @@ def check_release_android_packages(workflow_text: str | None = None) -> list[str
         "producer_attempt": "${{ steps.apk.outputs.producer_attempt }}", "artifact_id": "${{ steps.payload.outputs.artifact-id }}",
     }:
         errors.append("Signed APK producer must expose exact package digests, upload ID and producing attempt")
+    uploads = [step.get("with", {}) for step in package.get("steps", [])
+               if step.get("id") == "payload" and step.get("uses", "").startswith("actions/upload-artifact@")]
+    outputs = ("apk_path", "arm64_v8a_apk_path", "armeabi_v7a_apk_path", "x86_64_apk_path",
+               "manifest_path", "sbom_path")
+    if (len(uploads) != 1 or uploads[0].get("if-no-files-found") != "error"
+            or str(uploads[0].get("path", "")).splitlines() != ["${{ steps.apk.outputs." + key + " }}" for key in outputs]):
+        errors.append("Signed APK upload must contain the universal APK, three standalones, manifest and SBOM")
     api28_assemble = jobs.get("assemble-android-api28-candidate", {})
     for name in ("prepare", "verify-source", "android-package", "android-apk-package", "android-apk-admission",
                  "android-apk-qualification", "assemble-android-api28-candidate"):
@@ -2165,7 +2380,7 @@ def check_release_output_paths(workflow_text: str | None = None) -> list[str]:
         "assemble-emulebb-rust-release-ci": "verified release assembly",
         "native-package-smoke:": "isolated package lifecycle job",
         "needs: [prepare, native-package-smoke, musl-package, linux-profile-upgrade, native-nas-package, image-native-validation, android-package, android-apk-package, android-apk-admission, android-apk-qualification, android-apk-profile-upgrade]": "base candidate dependency on native lifecycle, Stable profile upgrades, NAS and Android evidence",
-        "needs: [prepare, assemble-candidate, gluetun-controlled, optional-distributions, optional-fedora, optional-nas, optional-compose, optional-scoop, optional-windows-x86-package, windows-x86-guest, ibm-z-guest, loongarch-guest, bsd-packages]": "sealing waits for Gluetun recovery, distribution qualification and native BSD evidence",
+        "needs: [prepare, assemble-candidate, gluetun-controlled, optional-distributions, optional-fedora, optional-nas, optional-compose, optional-scoop, optional-windows-x86-package, windows-x86-guest, ibm-z-guest, loongarch-guest, gnu-armv7-guest, gnu-riscv64-guest, gnu-ppc64le-guest, gnu-i686-guest, bsd-packages]": "sealing waits for Gluetun recovery, distribution qualification and native BSD evidence",
         "needs.bsd-packages.result == 'success' && needs.optional-windows-x86-package.result == 'success'": "Stable sealing requires native BSD qualification and a Windows x86 build",
         "needs.prepare.outputs.channel == 'stable' && needs.prepare.outputs.openbsd_arm64 == 'true'": "the exact Stable inventory owns OpenBSD ARM64 downloads",
         "Unexpected OpenBSD ARM64 artifact or invalid release selection.": "rejection of unexpected deferred BSD artifacts",
@@ -2210,7 +2425,7 @@ def check_release_output_paths(workflow_text: str | None = None) -> list[str]:
     else:
         smoke_body = smoke_job.group("body")
         if workflow_text is None:
-            steps = yaml.safe_load(text)["jobs"]["native-package-smoke"]["steps"]
+            steps = load_workflow_yaml(text)["jobs"]["native-package-smoke"]["steps"]
             upgrades = [step for step in steps if script in step.get("run", "")
                         and "--upgrade-from-windows-zip" in step["run"]]
             upgrade_guard = (
@@ -2245,7 +2460,7 @@ def check_hosted_package_smoke_inputs(workflow_text: str | None = None) -> list[
     """Check the actual consumers, after expanding shared release steps."""
     workflow = ROOT / ".github/workflows/release.yml"
     text = workflow.read_text(encoding="utf-8") if workflow_text is None else workflow_text
-    workflow_data = yaml.safe_load(text)
+    workflow_data = load_workflow_yaml(text)
     jobs = workflow_data["jobs"]
     package_smoke = ".ci/emulebb-build-tests/scripts/smoke-rust-release-package.py"
     contract = "${{ github.workspace }}/.ci/emulebb-tooling/docs/products/emulebb-rust/api/REST-API-OPENAPI.yaml"

@@ -113,6 +113,17 @@ class TestDiagnosticsGate(unittest.TestCase):
         self.assertNotIn("egress-audit", command)
         self.assertIn("--locked", command)
 
+    def test_diagnostics_compiles_the_gated_protocol_tests(self) -> None:
+        _, command = QUALITY_GATE.diagnostics_step()
+        self.assertEqual(command[:2], ["cargo", "check"])
+        self.assertIn("--tests", command)
+        self.assertEqual(command[command.index("--bin") + 1], "emulebb-rust-diagnostics")
+        packages = {command[i + 1] for i, argument in enumerate(command) if argument == "-p"}
+        self.assertEqual(packages, {
+            "emulebb-daemon", "emulebb-ed2k", "emulebb-core", "emulebb-rest",
+            "emulebb-kad-net", "emulebb-kad-dht", "emulebb-diagnostics",
+        })
+
     def test_quick_gate_includes_diagnostics(self) -> None:
         labels = [label for label, _ in QUALITY_GATE.commands_for_gate("quick")]
         self.assertIn("packet diagnostics binary", labels)
@@ -198,14 +209,74 @@ class TestDiagnosticsGate(unittest.TestCase):
             output_root / "tools" / "emulebb-rust" / "bin",
         )
 
-    def test_child_process_scratch_uses_output_root(self) -> None:
-        env = self.build_env_fixture()
-        output_root = Path(env["EMULEBB_WORKSPACE_OUTPUT_ROOT"]).resolve()
-        scratch = QUALITY_GATE.configure_output_scratch(env, output_root)
-        self.assertEqual(scratch, output_root / "cache" / "tmp")
-        for variable in ("TEMP", "TMP", "TMPDIR"):
-            self.assertEqual(env[variable], str(scratch))
-        self.assertEqual(env["PYTHONPYCACHEPREFIX"], str(output_root / "cache" / "pycache"))
+    def test_gate_owns_unique_runs_and_cleans_only_successful_scratch(self) -> None:
+        import json
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory).resolve()
+            env = {"EMULEBB_WORKSPACE_OUTPUT_ROOT": str(output)}
+            runs = []
+
+            def check(label, command, child):
+                scratch = Path(child["EMULEBB_RUST_TEST_SCRATCH"])
+                runs.append(scratch)
+                self.assertEqual(scratch.parent, output / "tmp/rust-unit")
+                for variable in ("TEMP", "TMP", "TMPDIR"):
+                    self.assertEqual(child[variable], str(scratch))
+                self.assertEqual(child["PYTHONPYCACHEPREFIX"], str(scratch / "pycache"))
+                self.assertEqual(json.loads((scratch / ".run.json").read_text())["status"], "running")
+                (scratch / "payload").touch()
+                if label == "interrupt":
+                    raise KeyboardInterrupt
+
+            with mock.patch.object(QUALITY_GATE, "run_step", side_effect=check):
+                with self.assertRaises(KeyboardInterrupt):
+                    QUALITY_GATE.execute_gate("gate", [("interrupt", [])], env)
+                report = QUALITY_GATE.execute_gate("gate", [("pass", [])], env)
+            self.assertNotEqual(*runs)
+            self.assertTrue((runs[0] / "payload").exists())
+            self.assertFalse(runs[1].exists())
+            self.assertFalse((output / "cache/tmp").exists())
+            self.assertNotIn("EMULEBB_RUST_TEST_SCRATCH", env)
+            self.assertEqual(json.loads(report.read_text())["scratch"], runs[1].relative_to(output).as_posix())
+
+    def test_gate_honors_nested_retention_and_detects_replacement(self) -> None:
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory).resolve()
+            env = {"EMULEBB_WORKSPACE_OUTPUT_ROOT": str(output)}
+
+            def check(label, command, child):
+                scratch = Path(child["TEMP"])
+                if label == "replace":
+                    scratch.rename(output / "original")
+                    scratch.mkdir()
+                    (scratch / "unowned").touch()
+                else:
+                    (scratch / "nested").mkdir()
+                    (scratch / "nested/.retain").touch()
+
+            with mock.patch.object(QUALITY_GATE, "run_step", side_effect=check):
+                QUALITY_GATE.execute_gate("gate", [("hold", [])], env)
+                self.assertEqual(len(list(output.rglob(".retain"))), 1)
+                with self.assertRaisesRegex(RuntimeError, "Replaced"):
+                    QUALITY_GATE.execute_gate("gate", [("replace", [])], env)
+                self.assertEqual(len(list(output.rglob("unowned"))), 1)
+
+    def test_gate_refuses_redirected_scratch_parent(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory).resolve()
+            other = output / "other"
+            other.mkdir()
+            try:
+                (output / "tmp").symlink_to(other, target_is_directory=True)
+            except OSError:
+                self.skipTest("Directory symlinks unavailable")
+            with self.assertRaisesRegex(RuntimeError, "Redirected"):
+                QUALITY_GATE.execute_gate("gate", [], {"EMULEBB_WORKSPACE_OUTPUT_ROOT": str(output)})
+            self.assertEqual(list(other.iterdir()), [])
 
     def test_missing_path_env_fails_instead_of_deriving(self) -> None:
         with self.assertRaises(SystemExit):

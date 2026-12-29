@@ -59,7 +59,7 @@ impl MetadataStore {
         let mut stmt = conn.prepare_cached(
             "WITH hints AS MATERIALIZED (
                 SELECT s.job_id FROM download_job_sources s INDEXED BY download_job_sources_identity_idx
-                WHERE s.job_id>?1 AND s.low_client_id IS NULL
+                WHERE s.job_id>?1 AND s.low_client_id IS NULL AND s.kad_low_id=0
                 ORDER BY s.job_id LIMIT ?2
              )
              SELECT DISTINCT h.job_id,j.id,j.execution_generation,k.ed2k_hash,
@@ -68,6 +68,7 @@ impl MetadataStore {
                 AND j.intent='started' AND j.removed_at_s IS NULL AND j.finalized_at_s IS NULL
                 AND j.storage_failure_code IS NULL AND j.delete_requested_at_s IS NULL
                 AND j.expected_size_bytes IS NOT NULL
+                AND (j.payload_complete=0 OR j.final_rehash_pending=1)
              LEFT JOIN known_files k ON k.id=j.known_file_id
              ORDER BY h.job_id",
         )?;

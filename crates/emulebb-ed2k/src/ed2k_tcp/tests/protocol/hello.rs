@@ -29,7 +29,7 @@ fn hello_request_encoding_matches_ed2k_framing() {
     assert_eq!(packet[6], 16);
     assert_eq!(&packet[7..23], &[0x11; 16]);
     assert_eq!(u16::from_le_bytes([packet[27], packet[28]]), 41001);
-    assert!(u32::from_le_bytes([packet[29], packet[30], packet[31], packet[32]]) >= 6);
+    assert!(u32::from_le_bytes([packet[29], packet[30], packet[31], packet[32]]) >= 7);
     assert!(
         packet
             .windows(4)
@@ -71,9 +71,19 @@ fn hello_answer_advertises_emule_style_tags() {
     );
     assert_eq!(
         u32::from_le_bytes([packet[28], packet[29], packet[30], packet[31]]),
-        6
+        7
     );
-    // The fixture uses stock mode and omits the mod tag.
+    // Only callback assistance is active. Neither direct UDP callback nor
+    // a local NAT transport follows from this tag.
+    assert!(
+        packet
+            .windows(8)
+            .any(|w| w == [TAGTYPE_UINT32, 1, 0, 0xaa, 0, 0x10, 0, 0])
+    );
+    let profile = decode_hello_answer_profile(&packet[6..]).unwrap();
+    assert!(profile.relays_callback_crypt);
+    assert!(!profile.supports_direct_udp_callback);
+    // The fixture omits the mod-version string.
     let mod_tag_header = [TAGTYPE_STRING, 1, 0, CT_MOD_VERSION];
     assert!(
         !packet
@@ -196,7 +206,7 @@ fn peer_hello_uses_each_profiles_nickname_and_optional_version() {
         ] {
             let type_payload = &packet[payload_start..];
             let count = u32::from_le_bytes(type_payload[22..26].try_into().unwrap());
-            assert_eq!(count, 6 + u32::from(tag.is_some()));
+            assert_eq!(count, 7 + u32::from(tag.is_some()));
             let profile = decode_hello_answer_profile(type_payload).unwrap();
             assert_eq!(profile, stock_profile);
 
@@ -467,7 +477,7 @@ fn hello_answer_matches_truthful_plaintext_profile() {
     });
 
     let expected = decode(
-            "e3620000004c73bec566140e7e6083c450c9af026f8395581b524fb60600000002010001130068747470733a2f2f656d756c6562622e6f7267030100113c000000030100f951b651b6030100fa12021334030100fe3a240000030100fb00200100b07b02ef8810",
+            "e36a0000004c73bec566140e7e6083c450c9af026f8395581b524fb60700000002010001130068747470733a2f2f656d756c6562622e6f7267030100113c000000030100f951b651b6030100fa12021334030100fe3a240000030100aa00100000030100fb00200100b07b02ef8810",
         )
         .unwrap();
 
@@ -609,18 +619,25 @@ fn legacy_info_before_hello_answer_preserves_extended_request_negotiation() {
     info.extend_from_slice(&[TAGTYPE_UINT32, 1, 0, ET_COMPRESSION, 1, 0, 0, 0]);
     info.extend_from_slice(&[TAGTYPE_UINT32, 1, 0, ET_EXTENDEDREQUEST, 2, 0, 0, 0]);
     let mut requests = ExtendedRequestNegotiation::default();
+    assert!(!requests.supports_upload_compression());
     requests.apply_info(&decode_emule_info_profile(&info).unwrap());
     let legacy_answer =
         decode_hello_answer_profile(&hello_answer_payload_with_raw_tags(0, &[])).unwrap();
     requests.apply_hello_answer(&legacy_answer);
+    assert!(requests.supports_upload_compression());
     assert_eq!(requests.version, 2);
 
     let empty_info = [0x30, EMULE_PROTOCOL_VERSION, 0, 0, 0, 0];
     requests.apply_info(&decode_emule_info_profile(&empty_info).unwrap());
     assert_eq!(requests.version, 2);
+    assert!(requests.supports_upload_compression());
     info[10] = 0;
     requests.apply_info(&decode_emule_info_profile(&info).unwrap());
     assert_eq!(requests.version, 0);
+    assert!(!requests.supports_upload_compression());
+    info[10] = 2;
+    requests.apply_info(&decode_emule_info_profile(&info).unwrap());
+    assert!(!requests.supports_upload_compression());
 }
 
 fn push_unknown_short_hello_tag(raw: &mut Vec<u8>, tag_type: u8, encoded_value: &[u8]) {
@@ -1164,10 +1181,10 @@ fn hello_advertises_buddy_tags_when_firewalled_with_buddy() {
         direct_udp_callback: false,
     });
 
-    // The tag count bumps from the stock 6 to 8 (CT_EMULE_BUDDYIP + BUDDYUDP).
+    // Buddy IP and UDP port add two tags to the base HELLO.
     assert_eq!(
         u32::from_le_bytes([packet[28], packet[29], packet[30], packet[31]]),
-        8,
+        9,
         "buddy advertisement must add two hello tags"
     );
 
@@ -1195,7 +1212,7 @@ fn hello_advertises_buddy_tags_when_firewalled_with_buddy() {
         u32::from(buddy_udp_port)
     );
 
-    // When no buddy is held, neither tag is advertised and the count is back to 6.
+    // When no buddy is held, neither endpoint tag is advertised.
     set_hello_buddy_snapshot(None);
     let plain = encode_hello_answer(&Ed2kHelloIdentity {
         advertisement: Default::default(),
@@ -1210,7 +1227,7 @@ fn hello_advertises_buddy_tags_when_firewalled_with_buddy() {
     });
     assert_eq!(
         u32::from_le_bytes([plain[28], plain[29], plain[30], plain[31]]),
-        6
+        7
     );
     assert!(
         !plain

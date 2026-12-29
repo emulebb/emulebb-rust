@@ -38,6 +38,28 @@ use crate::buddy_socket::BuddySocketRegistry;
 use crate::ed2k_transfer::Ed2kTransferRuntime;
 use crate::ed2k_wire::{OP_EMULEPROT, OP_REASKCALLBACKTCP};
 
+/// aMule KadCallbackCrypt: use the ordinary reask Buddy ID order and
+/// *raw* file and user hashes. The target uses the embedded TCP port,
+/// never the requester's UDP source port observed by the relay.
+pub(crate) async fn send_callback_companion(
+    dht: &DhtNode,
+    relay: SocketAddr,
+    request: &emulebb_kad_proto::CallbackReq,
+    crypt: &emulebb_kad_proto::CallbackCrypt,
+) -> Result<(), emulebb_kad_dht::DhtError> {
+    let mut body = Vec::with_capacity(72);
+    body.extend_from_slice(&request.buddy_id.to_be_bytes());
+    body.extend_from_slice(&[0; 16]);
+    body.push(0xad);
+    body.extend_from_slice(&crypt.user_hash);
+    body.push(crypt.connect_options);
+    body.extend_from_slice(&request.file_hash.0);
+    body.extend_from_slice(&[0; 4]);
+    body.extend_from_slice(&request.tcp_port.to_le_bytes());
+    let packet = super::outbound::plaintext_callback(body, request.file_hash);
+    send_client_udp_datagram(dht, relay, ClientUdpSendRole::BuddyRelayRequest, &packet).await
+}
+
 /// Build the `OP_REASKCALLBACKTCP` TCP frame a buddy forwards to the firewalled
 /// client it serves, from the decoded inbound `OP_REASKCALLBACKUDP` and the
 /// requester's UDP source endpoint.
@@ -129,9 +151,8 @@ pub(super) fn build_downloader_callback_origination(
 /// `OP_REASKCALLBACKTCP` frame (requester endpoint + file_hash/tail) down it.
 ///
 /// IPv4-only: a non-V4 requester is dropped (it can never be a client source).
-/// The buddy-id match is performed by [`BuddySocketRegistry::relay_to_inbound`],
-/// which only delivers when the held inbound buddy socket's id matches — exactly
-/// the oracle `md4equ(packet, buddy->GetBuddyID())` guard.
+/// Match the enrolled Buddy ID and check the requester's UDP endpoint
+/// under the same lock as the delivery budget.
 pub(super) fn relay_buddy_reask_callback(
     buddy_registry: &BuddySocketRegistry,
     callback: &super::codec::ReaskCallbackUdp,
@@ -141,11 +162,14 @@ pub(super) fn relay_buddy_reask_callback(
         trace!("ed2k udp reask: dropping OP_REASKCALLBACKUDP from non-IPv4 requester {from}");
         return false;
     };
+    if v4.port() == 0 {
+        return false;
+    }
     let frame = encode_reask_callback_tcp_relay(callback, *v4.ip(), v4.port());
     // WHY: the registry keys the socket by the raw Kad FINDBUDDY_REQ ID.
     // Convert the canonical eD2K prefix back to that layout for lookup.
     let buddy_id = NodeId::from_be_bytes(callback.buddy_id.0);
-    if buddy_registry.relay_to_inbound(buddy_id, frame) {
+    if buddy_registry.relay_reask(buddy_id, v4, frame) {
         trace!(
             "ed2k udp reask: relayed OP_REASKCALLBACKTCP to served buddy for requester {from} \
              (file {})",
@@ -340,7 +364,7 @@ mod tests {
         let KadPacket::FindBuddyReq(registration) = KadPacket::decode(&find_buddy).unwrap() else {
             panic!("stock buddy registration must decode");
         };
-        let (tx, mut relay_rx) = mpsc::unbounded_channel();
+        let (tx, mut relay_rx) = mpsc::channel(2);
         assert!(registry.attach_inbound(registration.buddy_id, tx));
 
         let requester: SocketAddr = "198.51.100.7:4672".parse().unwrap();
@@ -361,17 +385,21 @@ mod tests {
         ));
         let frame = relay_rx
             .try_recv()
-            .expect("a relayed OP_REASKCALLBACKTCP frame");
+            .expect("a relayed OP_REASKCALLBACKTCP frame")
+            .bytes;
         assert_eq!(frame[0], OP_EMULEPROT);
         assert_eq!(frame[5], OP_REASKCALLBACKTCP);
         let body = &frame[6..];
         assert_eq!(u16::from_le_bytes(body[4..6].try_into().unwrap()), 4672);
         assert_eq!(&body[6..22], &file().0);
 
-        // Mismatching buddy-id -> nothing relayed.
+        // The alternate layout must select the same owner. Registration
+        // refuses any other slot colliding through either representation.
         let mut mismatch = callback(&[]);
         mismatch.buddy_id = Ed2kHash::from_bytes(KAD_BUDDY_ID);
-        assert!(!relay_buddy_reask_callback(&registry, &mismatch, requester));
+        assert!(relay_buddy_reask_callback(&registry, &mismatch, requester));
+        let second = relay_rx.try_recv().unwrap().bytes;
+        assert_eq!(&second[6..28], &frame[6..28]);
         mismatch.buddy_id = Ed2kHash::from_bytes([0x99; 16]);
         assert!(!relay_buddy_reask_callback(&registry, &mismatch, requester));
         assert!(
@@ -383,6 +411,7 @@ mod tests {
             buddy_id: registration.buddy_id,
             file_hash: file(),
             tcp_port: 4662,
+            crypt: None,
         })
         .encode()
         .unwrap();
@@ -397,7 +426,7 @@ mod tests {
     fn relay_drops_non_ipv4_requester() {
         use tokio::sync::mpsc;
         let registry = BuddySocketRegistry::new();
-        let (tx, mut relay_rx) = mpsc::unbounded_channel();
+        let (tx, mut relay_rx) = mpsc::channel(2);
         assert!(registry.attach_inbound(NodeId::from_bytes(KAD_BUDDY_ID), tx));
         let v6: SocketAddr = "[2001:db8::1]:4672".parse().unwrap();
         relay_buddy_reask_callback(&registry, &callback(&[]), v6);

@@ -1,3 +1,5 @@
+mod remembered;
+
 use std::net::Ipv4Addr;
 use std::time::{Duration, Instant};
 
@@ -12,6 +14,10 @@ const FILE_A: Ed2kHash = Ed2kHash([0xaa; 16]);
 const FILE_B: Ed2kHash = Ed2kHash([0xbb; 16]);
 const FILE_C: Ed2kHash = Ed2kHash([0xcc; 16]);
 
+fn job(file: Ed2kHash) -> emulebb_metadata::JobId {
+    emulebb_metadata::JobId::new(i64::from(file.0[0])).unwrap()
+}
+
 #[test]
 fn no_socket_probe_settlement_preserves_newer_lease_and_real_attempt_cooldown() {
     let source = source_with_hash([0x24; 16]);
@@ -21,25 +27,25 @@ fn no_socket_probe_settlement_preserves_newer_lease_and_real_attempt_cooldown() 
     let mut registry = DownloadSourceRegistry::default();
     registry.add_candidate(now, candidate(file, source.clone()));
     registry
-        .lease_best_for_file(now, cooldown, &source, file)
+        .lease_best_for_file(now, cooldown, &source, file, job(file))
         .unwrap();
     let first = registry.source_lease_id(&source, file).unwrap();
     assert!(registry.finish_probe_lease(&source, file, first, true));
     assert!(
         registry
-            .endpoint_retry_delay(now, cooldown, &source, file)
+            .endpoint_retry_delay(now, cooldown, &source, file, job(file))
             .is_none()
     );
     // Identical time, endpoint, file and owner still represent a new lease.
     registry
-        .lease_best_for_file(now, cooldown, &source, file)
+        .lease_best_for_file(now, cooldown, &source, file, job(file))
         .unwrap();
     let second = registry.source_lease_id(&source, file).unwrap();
     assert_ne!(first, second);
     assert!(!registry.finish_probe_lease(&source, file, first, true));
     assert_eq!(registry.source_lease_id(&source, file), Some(second));
     assert_eq!(
-        registry.endpoint_retry_delay(now, cooldown, &source, file),
+        registry.endpoint_retry_delay(now, cooldown, &source, file, job(file)),
         Some(cooldown)
     );
     assert!(registry.finish_probe_lease(&source, file, second, false));
@@ -47,7 +53,7 @@ fn no_socket_probe_settlement_preserves_newer_lease_and_real_attempt_cooldown() 
     assert_eq!(registry.candidate_count(), 1);
     assert!(
         registry
-            .lease_best_for_file(now, cooldown, &source, file)
+            .lease_best_for_file(now, cooldown, &source, file, job(file))
             .is_none()
     );
 }
@@ -60,13 +66,13 @@ fn no_socket_probe_settlement_does_not_clear_no_needed_parts_hold() {
     let mut registry = DownloadSourceRegistry::default();
     registry.add_candidate(now, candidate(file, source.clone()));
     registry
-        .lease_best_for_file(now, Duration::ZERO, &source, file)
+        .lease_best_for_file(now, Duration::ZERO, &source, file, job(file))
         .unwrap();
     let id = registry.source_lease_id(&source, file).unwrap();
-    assert!(registry.mark_no_needed_parts(now, &source, file));
+    assert!(registry.mark_no_needed_parts(now, &source, file, job(file)));
     assert!(registry.finish_probe_lease(&source, file, id, true));
     assert_eq!(
-        registry.endpoint_retry_delay(now, Duration::ZERO, &source, file),
+        registry.endpoint_retry_delay(now, Duration::ZERO, &source, file, job(file)),
         Some(NNP_REASK_HOLD)
     );
     assert_eq!(registry.candidate_count(), 1);
@@ -94,19 +100,19 @@ fn registry_leases_requested_registered_file_and_excludes_concurrent_peer_use() 
     registry.add_candidate(now, candidate(FILE_B, source.clone()));
 
     let leased = registry
-        .lease_best_for_file(now, Duration::ZERO, &source, FILE_B)
+        .lease_best_for_file(now, Duration::ZERO, &source, FILE_B, job(FILE_B))
         .unwrap();
 
     assert_eq!(leased.file_hash, FILE_B);
     assert!(
         registry
-            .lease_best_for_file(now, Duration::ZERO, &source, FILE_B)
+            .lease_best_for_file(now, Duration::ZERO, &source, FILE_B, job(FILE_B))
             .is_none()
     );
     registry.release_peer(&source);
     assert!(
         registry
-            .lease_best_for_file(now, Duration::ZERO, &source, FILE_B)
+            .lease_best_for_file(now, Duration::ZERO, &source, FILE_B, job(FILE_B))
             .is_some()
     );
 }
@@ -122,7 +128,7 @@ fn registry_refreshing_same_source_does_not_bypass_retry_cooldown() {
 
     assert!(
         registry
-            .lease_best_for_file(now, retry_cooldown, &source, file)
+            .lease_best_for_file(now, retry_cooldown, &source, file, job(file))
             .is_some()
     );
     registry.release_peer(&source);
@@ -135,11 +141,11 @@ fn registry_refreshing_same_source_does_not_bypass_retry_cooldown() {
 
     assert!(
         registry
-            .lease_best_for_file(refreshed_at, retry_cooldown, &source, file)
+            .lease_best_for_file(refreshed_at, retry_cooldown, &source, file, job(file))
             .is_none()
     );
     assert_eq!(
-        registry.endpoint_retry_delay(refreshed_at, retry_cooldown, &source, file),
+        registry.endpoint_retry_delay(refreshed_at, retry_cooldown, &source, file, job(file)),
         Some(retry_cooldown - Duration::from_secs(30))
     );
 }
@@ -154,13 +160,13 @@ fn registry_can_lease_each_registered_file_after_exclusive_owner_releases() {
 
     assert!(
         registry
-            .lease_best_for_file(now, Duration::ZERO, &source, FILE_A)
+            .lease_best_for_file(now, Duration::ZERO, &source, FILE_A, job(FILE_A))
             .is_some()
     );
     registry.release_peer(&source);
     assert!(
         registry
-            .lease_best_for_file(now, Duration::ZERO, &source, FILE_B)
+            .lease_best_for_file(now, Duration::ZERO, &source, FILE_B, job(FILE_B))
             .is_some()
     );
 }
@@ -240,7 +246,7 @@ fn stale_candidates_age_out_of_the_per_file_count_and_are_pruned() {
 }
 
 #[test]
-fn release_file_clears_candidates_and_only_that_files_leases() {
+fn retire_file_clears_candidates_and_only_that_files_leases() {
     // A peer leased for the file being released loses its lease (returned for
     // the caller to drop the matching active endpoint); the file's candidates
     // are gone. A different peer leased for ANOTHER file keeps its lease and
@@ -255,7 +261,7 @@ fn release_file_clears_candidates_and_only_that_files_leases() {
     registry.add_candidate(now, candidate(target, peer_target.clone()));
     assert!(
         registry
-            .lease_best_for_file(now, Duration::ZERO, &peer_target, target)
+            .lease_best_for_file(now, Duration::ZERO, &peer_target, target, job(target))
             .is_some()
     );
 
@@ -264,7 +270,7 @@ fn release_file_clears_candidates_and_only_that_files_leases() {
     registry.add_candidate(now, candidate(other, peer_other.clone()));
     assert!(
         registry
-            .lease_best_for_file(now, Duration::ZERO, &peer_other, other)
+            .lease_best_for_file(now, Duration::ZERO, &peer_other, other, job(other))
             .is_some()
     );
 
@@ -275,7 +281,7 @@ fn release_file_clears_candidates_and_only_that_files_leases() {
     assert_eq!(registry.candidate_count_for_file(now, target), 2);
     assert_eq!(registry.leased_peer_count(), 2);
 
-    let cleared = registry.release_file(target);
+    let cleared = registry.retire_file(target);
 
     // Only peer 1's endpoint is returned (it was leased for the target file).
     assert_eq!(cleared, vec![(peer_target.ip, peer_target.tcp_port)]);
@@ -286,7 +292,7 @@ fn release_file_clears_candidates_and_only_that_files_leases() {
     assert_eq!(registry.leased_peer_count(), 1);
     assert!(
         registry
-            .lease_best_for_file(now, Duration::ZERO, &peer_other, other)
+            .lease_best_for_file(now, Duration::ZERO, &peer_other, other, job(other))
             .is_none(),
         "the other file's lease must still be held"
     );
@@ -303,13 +309,19 @@ fn released_endpoint_stays_cooldown_deferred_until_retry_window_expires() {
 
     assert!(
         registry
-            .lease_best_for_file(now, cooldown, &source, file)
+            .lease_best_for_file(now, cooldown, &source, file, job(file))
             .is_some()
     );
     registry.release_peer(&source);
     assert!(
         registry
-            .lease_best_for_file(now + Duration::from_secs(60), cooldown, &source, file)
+            .lease_best_for_file(
+                now + Duration::from_secs(60),
+                cooldown,
+                &source,
+                file,
+                job(file)
+            )
             .is_none(),
         "a failed endpoint should not be re-dialed inside the MFC retry window"
     );
@@ -319,7 +331,8 @@ fn released_endpoint_stays_cooldown_deferred_until_retry_window_expires() {
                 now + cooldown + Duration::from_secs(1),
                 cooldown,
                 &source,
-                file
+                file,
+                job(file)
             )
             .is_some()
     );
@@ -342,25 +355,25 @@ fn endpoint_cooldown_is_per_file_so_a_multi_file_peer_serves_files_back_to_back(
 
     assert!(
         registry
-            .lease_best_for_file(now, cooldown, &source, file_a)
+            .lease_best_for_file(now, cooldown, &source, file_a, job(file_a))
             .is_some()
     );
     // File A completes: the peer's lease is released, file A's candidates are
     // gone, and the peer is now registered for file B (the next wanted file).
     registry.release_peer(&source);
-    registry.release_file(file_a);
+    registry.retire_file(file_a);
     let later = now + Duration::from_secs(5);
     registry.add_candidate(later, candidate(file_b, source.clone()));
 
     assert!(
         registry
-            .lease_best_for_file(later, cooldown, &source, file_b)
+            .lease_best_for_file(later, cooldown, &source, file_b, job(file_b))
             .is_some(),
         "a peer that just served file A must be immediately leasable for file B"
     );
     assert!(
         registry
-            .endpoint_retry_delay(later, cooldown, &source, file_a)
+            .endpoint_retry_delay(later, cooldown, &source, file_a, job(file_a))
             .is_some(),
         "file A keeps its own anti-churn window against the same endpoint"
     );
@@ -379,7 +392,7 @@ fn nnp_hold_defers_the_lease_for_the_doubled_reask_interval() {
     let cooldown = Duration::from_secs(20 * 60);
     registry.add_candidate(now, candidate(file, source.clone()));
 
-    assert!(registry.mark_no_needed_parts(now, &source, file));
+    assert!(registry.mark_no_needed_parts(now, &source, file, job(file)));
     assert_eq!(registry.nnp_source_count(now), 1);
     // The candidate is retained (held, not dropped).
     assert_eq!(registry.candidate_count_for_file(now, file), 1);
@@ -389,12 +402,12 @@ fn nnp_hold_defers_the_lease_for_the_doubled_reask_interval() {
     let at_25_min = now + Duration::from_secs(25 * 60);
     assert!(
         registry
-            .lease_best_for_file(at_25_min, cooldown, &source, file)
+            .lease_best_for_file(at_25_min, cooldown, &source, file, job(file))
             .is_none(),
         "an NNP-held source must not be redialed at the 20-minute cooldown"
     );
     assert_eq!(
-        registry.endpoint_retry_delay(at_25_min, cooldown, &source, file),
+        registry.endpoint_retry_delay(at_25_min, cooldown, &source, file, job(file)),
         Some(NNP_REASK_HOLD - Duration::from_secs(25 * 60)),
     );
 
@@ -402,7 +415,7 @@ fn nnp_hold_defers_the_lease_for_the_doubled_reask_interval() {
     let after_hold = now + NNP_REASK_HOLD + Duration::from_secs(1);
     assert!(
         registry
-            .lease_best_for_file(after_hold, cooldown, &source, file)
+            .lease_best_for_file(after_hold, cooldown, &source, file, job(file))
             .is_some(),
         "the NNP source is re-asked once the 58-minute hold elapses"
     );
@@ -422,13 +435,13 @@ fn peer_acquiring_needed_parts_clears_the_nnp_flag_and_resumes_normal_cadence() 
     let file = FILE_A;
     let cooldown = Duration::from_secs(20 * 60);
     registry.add_candidate(now, candidate(file, source.clone()));
-    registry.mark_no_needed_parts(now, &source, file);
+    registry.mark_no_needed_parts(now, &source, file, job(file));
 
     // Hold elapsed -> re-ask leases (this is "the next reask/session").
     let reask_at = now + NNP_REASK_HOLD + Duration::from_secs(1);
     assert!(
         registry
-            .lease_best_for_file(reask_at, cooldown, &source, file)
+            .lease_best_for_file(reask_at, cooldown, &source, file, job(file))
             .is_some()
     );
     registry.release_peer(&source);
@@ -438,7 +451,7 @@ fn peer_acquiring_needed_parts_clears_the_nnp_flag_and_resumes_normal_cadence() 
     let later = reask_at + Duration::from_secs(60);
     assert_eq!(registry.nnp_source_count(later), 0);
     assert_eq!(
-        registry.endpoint_retry_delay(later, cooldown, &source, file),
+        registry.endpoint_retry_delay(later, cooldown, &source, file, job(file)),
         Some(cooldown - Duration::from_secs(60)),
     );
     assert!(
@@ -447,7 +460,8 @@ fn peer_acquiring_needed_parts_clears_the_nnp_flag_and_resumes_normal_cadence() 
                 reask_at + cooldown + Duration::from_secs(1),
                 cooldown,
                 &source,
-                file
+                file,
+                job(file)
             )
             .is_some(),
         "normal 20-minute cadence resumes once the NNP flag is gone"
@@ -466,7 +480,7 @@ fn nnp_hold_refreshes_liveness_and_is_cleaned_up_with_its_candidate() {
     // from t0, inside it from the mark) the held candidate must survive the
     // prune — the oracle keeps NNP sources in the srclist across the hold.
     let marked_at = t0 + Duration::from_secs(50 * 60);
-    registry.mark_no_needed_parts(marked_at, &source, file);
+    registry.mark_no_needed_parts(marked_at, &source, file, job(file));
     let pruned_at = t0 + Duration::from_secs(70 * 60);
     registry.prune_stale_candidates(pruned_at);
     assert_eq!(
@@ -476,7 +490,7 @@ fn nnp_hold_refreshes_liveness_and_is_cleaned_up_with_its_candidate() {
     );
 
     // A genuine removal takes the hold with it.
-    assert!(registry.remove_candidate(&source, file));
+    assert!(registry.remove_candidate(&source, file, job(file)));
     assert_eq!(registry.nnp_source_count(marked_at), 0);
 }
 
@@ -488,11 +502,133 @@ fn nnp_purge_throttle_grants_once_per_40_second_window_per_file() {
     let now = Instant::now();
     let file_a = FILE_A;
     let file_b = FILE_B;
-    assert!(registry.try_nnp_purge(now, file_a));
-    assert!(!registry.try_nnp_purge(now + Duration::from_secs(39), file_a));
+    assert!(registry.try_nnp_purge(now, job(file_a)));
+    assert!(!registry.try_nnp_purge(now + Duration::from_secs(39), job(file_a)));
     // The window is per file: another file purges independently.
-    assert!(registry.try_nnp_purge(now, file_b));
-    assert!(registry.try_nnp_purge(now + Duration::from_secs(40), file_a));
+    assert!(registry.try_nnp_purge(now, job(file_b)));
+    assert!(registry.try_nnp_purge(now + Duration::from_secs(40), job(file_a)));
+}
+
+#[test]
+fn direct_refresh_preserves_peer_ownership_reask_and_file_holds() {
+    let now = Instant::now();
+    let mut server = source_with_endpoint(9, 4662);
+    server.client_id = u32::from_le_bytes(server.ip.octets());
+    server.source_udp_port = Some(4672);
+    let mut remembered = source_with_endpoint(9, 4662);
+    remembered.user_hash = None;
+    let endpoint = (server.ip, server.tcp_port);
+    let token = emulebb_metadata::JobToken {
+        job_id: job(FILE_A),
+        generation: 3,
+    };
+    let cooldown = Duration::from_secs(30);
+    for (first, second) in [(&remembered, &server), (&server, &remembered)] {
+        let mut registry = DownloadSourceRegistry::default();
+        registry.add_candidate(now, candidate(FILE_A, first.clone()));
+        registry
+            .lease_best_for_file(now, cooldown, first, FILE_A, token.job_id)
+            .unwrap();
+        let lease = registry.source_lease_id(first, FILE_A).unwrap();
+        registry.add_candidate(now, candidate(FILE_A, second.clone()));
+        registry.add_candidate(now, candidate(FILE_B, second.clone()));
+        assert_eq!(registry.source_lease_id(second, FILE_A), Some(lease));
+        assert_eq!(registry.candidate_count_for_file(now, FILE_A), 1);
+        assert_eq!(registry.swap_targets_for_peer(first, FILE_A).count(), 1);
+        assert!(
+            registry
+                .lease_best_for_file(now, cooldown, second, FILE_B, job(FILE_B))
+                .is_none()
+        );
+        assert!(registry.finish_reask(token, endpoint, lease.0, Some(FILE_A), now));
+        assert!(registry.mark_no_needed_parts(now, &server, FILE_B, job(FILE_B)));
+        for file in [FILE_A, FILE_B] {
+            registry.add_candidate(now, candidate(file, remembered.clone()));
+        }
+        assert_eq!(
+            registry.endpoint_retry_delay(now, cooldown, second, FILE_A, token.job_id),
+            Some(cooldown)
+        );
+        assert_eq!(
+            registry.nnp_hold_remaining(now, &remembered, job(FILE_B)),
+            Some(NNP_REASK_HOLD)
+        );
+        assert!(registry.reask_ready(token, &server, FILE_A));
+        let ready = registry.ready_reask_sources(token, FILE_A, now);
+        assert_eq!(ready.len(), 1);
+        assert_eq!(ready[0].user_hash, server.user_hash);
+        assert_eq!(ready[0].source_udp_port, server.source_udp_port);
+        assert_eq!(registry.leased_peer_count(), 0);
+    }
+}
+
+#[test]
+fn conflicting_hash_cannot_claim_or_refresh_a_live_endpoint() {
+    let now = Instant::now();
+    let first = source_with_hash([1; 16]);
+    let second = source_with_hash([2; 16]);
+    let mut registry = DownloadSourceRegistry::default();
+    registry.add_candidate(now, candidate(FILE_A, first.clone()));
+    registry.add_candidate(
+        now + Duration::from_secs(10),
+        candidate(FILE_A, second.clone()),
+    );
+    assert_eq!(registry.candidate_count(), 1);
+    assert!(!registry.remove_candidate(&second, FILE_A, job(FILE_A)));
+    assert!(!registry.mark_no_needed_parts(now, &second, FILE_A, job(FILE_A)));
+    assert!(
+        registry
+            .lease_best_for_file(now, Duration::ZERO, &second, FILE_A, job(FILE_A))
+            .is_none()
+    );
+    let later = now + CANDIDATE_LIVENESS_TTL + Duration::from_secs(1);
+    registry.prune_stale_candidates(later);
+    assert_eq!(registry.candidate_count(), 0);
+    registry.add_candidate(later, candidate(FILE_A, second.clone()));
+    assert!(
+        registry
+            .lease_best_for_file(later, Duration::ZERO, &second, FILE_A, job(FILE_A))
+            .is_some()
+    );
+    assert!(registry.source_lease_id(&first, FILE_A).is_none());
+}
+
+#[test]
+fn distinct_ports_server_namespaces_and_kad_are_independent() {
+    let now = Instant::now();
+    let mut registry = DownloadSourceRegistry::default();
+    let first = source_with_endpoint(9, 4662);
+    let mut kad = first.clone();
+    kad.low_id = true;
+    kad.client_id = 17;
+    let mut a = kad.clone();
+    a.source_server = Some("192.0.2.1:4661".parse().unwrap());
+    let mut b = a.clone();
+    b.source_server = Some("192.0.2.2:4661".parse().unwrap());
+    for source in [
+        first.clone(),
+        source_with_endpoint(9, 4663),
+        kad.clone(),
+        a.clone(),
+        b.clone(),
+    ] {
+        registry.add_candidate(now, candidate(FILE_A, source));
+    }
+    assert_eq!(registry.candidate_count_for_file(now, FILE_A), 5);
+    assert!(registry.mark_no_needed_parts(now, &a, FILE_A, job(FILE_A)));
+    for other in [b, kad, first] {
+        assert!(
+            registry
+                .nnp_hold_remaining(now, &other, job(FILE_A))
+                .is_none()
+        );
+    }
+    let mut refreshed = a.clone();
+    refreshed.tcp_port += 1;
+    registry.add_candidate(now, candidate(FILE_A, refreshed.clone()));
+    assert!(!registry.remove_candidate(&a, FILE_A, job(FILE_A)));
+    assert!(registry.remove_candidate(&refreshed, FILE_A, job(FILE_A)));
+    assert_eq!(registry.candidate_count_for_file(now, FILE_A), 4);
 }
 
 fn source_with_endpoint(last_octet: u8, tcp_port: u16) -> Ed2kFoundSource {

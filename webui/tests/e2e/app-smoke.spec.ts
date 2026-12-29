@@ -1,6 +1,6 @@
 import { expect, test } from "@playwright/test";
 
-import { installMockApi, mockDownloadFixture, mockSnapshotFixture, type RecordedApiRequest } from "../fixtures/mockApi";
+import { installMockApi, mockDownloadFixture, mockSnapshotFixture, uploadFixture, type RecordedApiRequest } from "../fixtures/mockApi";
 import { emptySearchLocalEvidence } from "../fixtures/searchLocalEvidence";
 
 const longSharedRoot =
@@ -158,6 +158,92 @@ test("Search refreshes download state on the exact claim and offers it again aft
   await expect(results.getByRole("button", { name: "Download", exact: true })).toHaveCount(2);
 });
 
+test("hidden views stop routine reads and refresh once on return without remounting selections", async ({ page }) => {
+  const requests: RecordedApiRequest[] = [];
+  await page.route("**/api/v1/**", installMockApi(requests));
+  await page.clock.install();
+  await page.goto("/downloads/1");
+  const row = page.locator(".selected-row").filter({ hasText: "Sample Transfer.bin" });
+  await expect(row).toBeVisible();
+  await expect(page.locator(".workflow-facts")).toContainText("25.0%");
+  const reads = (path: string) => requests.filter((r) => r.method === "GET" && r.path === path).length;
+  await expect.poll(() => reads("events")).toBe(1);
+  const visibility = async (hidden: boolean) => page.evaluate((value) => {
+    Object.defineProperty(document, "hidden", { configurable: true, value });
+    document.dispatchEvent(new Event("visibilitychange"));
+    document.dispatchEvent(new Event("visibilitychange"));
+  }, hidden);
+  await row.evaluate((item) => item.setAttribute("data-test-identity", "first"));
+  await visibility(true);
+  const count = requests.length;
+  await page.clock.fastForward(65_000);
+  expect(requests).toHaveLength(count);
+  await visibility(false);
+  await expect.poll(() => reads("downloads/1")).toBe(2);
+  await expect.poll(() => reads("events")).toBe(2);
+  await page.clock.fastForward(2_000);
+  for (const path of ["downloads", "downloads/1", "snapshot", "categories", "events"]) {
+    expect(reads(path), path).toBe(2);
+  }
+  expect(requests.some((r) => r.path === "downloads" && new URLSearchParams(r.query).get("limit") === "12")).toBe(false);
+  await expect(row).toHaveAttribute("data-test-identity", "first");
+  await visibility(true);
+  await page.getByRole("button", { name: "Log out" }).click();
+  await expect(page.getByRole("button", { name: "Connect", exact: true })).toBeVisible();
+  const afterLogout = requests.length;
+  await visibility(false);
+  await page.clock.fastForward(30_000);
+  expect(requests).toHaveLength(afterLogout);
+});
+
+test("download invalidations coalesce and resume from opaque cursors without refreshing unrelated reads", async ({ page }) => {
+  const requests: RecordedApiRequest[] = [];
+  const mock = installMockApi(requests);
+  const cursors: (string | undefined)[] = [];
+  let release: (() => void) | undefined;
+  let downloads = 0;
+  const epoch = "00000000-0000-4000-8000-000000000001";
+  const cursor = epoch + ":9007199254740993";
+  await page.route("**/api/v1/**", async (route) => {
+    const request = route.request();
+    const path = new URL(request.url()).pathname.slice("/api/v1/".length);
+    if (path === "events") {
+      cursors.push(request.headers()["last-event-id"]);
+      if (cursors.length > 2) return route.fulfill({ status: 503 });
+      const events = cursors.length === 1
+        ? Array.from({ length: 40 }, (_, index) => ({
+          id: index + 1, type: index % 2 ? "download.changed" : "download.removed", downloadId: "7", epoch,
+        }))
+        : [{ id: 0, type: "sync.reset", reason: "epoch-changed", epoch: "new-epoch" }];
+      return route.fulfill({ contentType: "text/event-stream", body: events.map((event, index) =>
+        `id: ${index === 39 ? cursor : event.epoch + ":" + event.id}\ndata: ${JSON.stringify(event)}\n\n`).join("") });
+    }
+    if (path === "downloads" && ++downloads === 2) await new Promise<void>((resolve) => { release = resolve; });
+    return mock(route);
+  });
+  await page.clock.install();
+  const waitForEvents = () => page.waitForResponse((response) => new URL(response.url()).pathname === "/api/v1/events");
+  const first = waitForEvents();
+  await page.goto("/downloads");
+  const row = page.getByRole("row").filter({ hasText: "Sample Transfer.bin" });
+  await expect(row).toBeVisible();
+  await (await first).finished();
+  await page.clock.fastForward(2_000);
+  await expect.poll(() => downloads).toBe(2);
+  const second = waitForEvents();
+  await page.clock.fastForward(1_200);
+  await (await second).finished();
+  expect(cursors).toEqual([undefined, cursor]);
+  await page.clock.fastForward(2_000);
+  expect(downloads).toBe(2);
+  release!();
+  await expect.poll(() => downloads).toBe(3);
+  await expect(row).toBeVisible();
+  for (const path of ["snapshot", "categories"]) expect(requests.filter((r) => r.path === path)).toHaveLength(1);
+  await page.clock.fastForward(10_000);
+  await expect.poll(() => downloads).toBe(4);
+});
+
 test("Search refresh keeps results visible and reads once per cadence despite event bursts", async ({ page }) => {
   const search = { id: "1", query: "Sample", status: "running", resultCount: 2 };
   const results = [
@@ -272,6 +358,25 @@ test("a background Downloads read failure preserves the selected details and vie
   await expect(panel.locator("pre").filter({ hasText: "Sample Transfer.bin" })).toBeVisible();
 });
 
+test("peer comments distinguish missing ratings from low votes", async ({ page }) => {
+  const mock = installMockApi([]);
+  await page.route("**/api/v1/**", async (route) => {
+    if (new URL(route.request().url()).pathname !== "/api/v1/downloads/1/comments") return mock(route);
+    const data = [0, 1, 5, 6, 255].map((rating, index) => ({
+      source: `Peer ${index}`, userName: null, fileName: "Sample Transfer.bin", rating, comment: `Reply ${index}`,
+    }));
+    await route.fulfill({ json: { data, meta: { apiVersion: "2.0.0", nextCursor: null, hasMore: false } } });
+  });
+  await page.goto("/downloads");
+  const row = page.getByRole("row").filter({ hasText: "Sample Transfer.bin" });
+  await row.getByRole("cell", { name: "2.0 KiB/s", exact: true }).click();
+  await page.locator("summary").filter({ hasText: /^Comments$/ }).click();
+  for (const [index, label] of ["Unrated", "1/5", "5/5", "Unrated", "Unrated"].entries()) {
+    const reply = page.getByRole("row").filter({ hasText: `Reply ${index}` });
+    await expect(reply.getByRole("cell", { name: label, exact: true })).toBeVisible();
+  }
+});
+
 test("preserves an eD2K handoff through sign-in and requires explicit confirmation", async ({ page }) => {
   const requests: RecordedApiRequest[] = [];
   const link = "ed2k://|file|Sample%20%26%20Guide.bin|42|00112233445566778899aabbccddeeff|/";
@@ -376,6 +481,75 @@ test("loads mocked dashboard data and navigates primary views", async ({ page })
   await expect(uploadQueue.getByRole("cell", { name: "0 B/s", exact: true })).toBeVisible();
 
   expect(requests.some((request) => request.path === "snapshot")).toBe(true);
+});
+
+test("scoped bans keep the other upload reachable and can be revoked after retirement", async ({ page }) => {
+  const fallback = installMockApi([]);
+  const identity = "ab".repeat(16);
+  const active = uploadFixture({ userHash: identity });
+  const placement = "12345678-1234-4234-8234-123456789aff";
+  const posts: Array<[string, unknown]> = [];
+  let retired = false;
+  let revoked = false;
+  let reads = 0;
+  await page.route("**/api/v1/**", async (route) => {
+    const request = route.request();
+    const url = new URL(request.url());
+    const path = url.pathname.slice("/api/v1/".length);
+    const meta = { apiVersion: "v1", nextCursor: null, hasMore: false };
+    if (request.method() === "GET" && path === "uploads") {
+      return route.fulfill({ json: { data: retired ? [] : [active], meta: { ...meta, total: retired ? 0 : 1 } } });
+    }
+    if (request.method() === "GET" && path === "bans") {
+      reads++;
+      expect(url.searchParams.get("limit")).toBe("100");
+      return route.fulfill({ json: { data: retired && !revoked ? [
+        { id: placement, scope: "peer", target: identity, origin: "upload", expiresInSeconds: 3600 }
+      ] : [], meta } });
+    }
+    if (request.method() === "POST" && path.endsWith("/operations/ban")) {
+      posts.push([path, request.postDataJSON()]);
+      retired = true;
+      return route.fulfill({ json: {
+        data: { ok: true, scope: request.postDataJSON().scope, banned: true, changed: true, retiredUploads: 1 }, meta
+      } });
+    }
+    if (request.method() === "POST" && path === `bans/${placement}/operations/revoke`) {
+      posts.push([path, request.postDataJSON()]);
+      revoked = true;
+      return route.fulfill({ json: { data: { ok: true, scope: "peer", revoked: true }, meta } });
+    }
+    return fallback(route);
+  });
+  await page.goto("/uploads");
+  const activeTable = page.getByRole("table", { name: "Active Uploads" });
+  const queue = page.getByRole("table", { name: "Upload Queue" });
+  const dialog = page.getByRole("dialog", { name: "Manage bans" });
+  await activeTable.getByRole("button", { name: "Manage bans" }).click();
+  await expect(dialog.getByText(identity)).toBeVisible();
+  await expect(dialog.getByText("Affects every peer on this address.")).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(dialog).toHaveCount(0);
+  expect(posts).toEqual([]);
+  await activeTable.getByRole("button", { name: "Manage bans" }).click();
+  await dialog.getByRole("button", { name: "Ban peer", exact: true }).click();
+  await expect(activeTable.getByRole("button", { name: "Manage bans" })).toHaveCount(0);
+  expect(posts).toEqual([[`uploads/${active.id}/operations/ban`, { scope: "peer" }]]);
+  expect(reads).toBe(0);
+
+  await page.getByText("Active bans", { exact: true }).click();
+  const bans = page.getByRole("table", { name: "Active bans" });
+  await expect(bans.getByText(identity)).toBeVisible();
+  page.once("dialog", (confirm) => confirm.accept());
+  await bans.getByRole("button", { name: "Revoke" }).click();
+  await expect(bans.getByText("No active bans on this page.")).toBeVisible();
+  expect(posts[1]).toEqual([`bans/${placement}/operations/revoke`, {}]);
+  await page.setViewportSize({ width: 390, height: 844 });
+  await queue.getByRole("button", { name: "Manage bans" }).click();
+  await expect(dialog.getByRole("button", { name: "Ban peer", exact: true })).toBeDisabled();
+  await expect(dialog.getByText("192.0.2.11")).toBeVisible();
+  await dialog.getByRole("button", { name: "Ban IPv4", exact: true }).click();
+  await expect.poll(() => posts[2]).toEqual(["upload-queue/12345678-1234-4234-8234-123456789abd/operations/ban", { scope: "ipv4" }]);
 });
 
 test("keeps catalog progress live while the dashboard snapshot is busy", async ({ page }) => {
@@ -585,7 +759,17 @@ test("search create form uses REST-native type tokens", async ({ page }) => {
   await searchPanel.locator("select").nth(1).selectOption("arc");
   await expect(searchPanel.getByRole("group", { name: "Advanced search filters" })).toBeVisible();
   await searchPanel.getByPlaceholder("Extension").fill(" zip ");
-  await searchPanel.getByPlaceholder("Minimum complete sources").fill("2");
+  const minimumComplete = searchPanel.getByPlaceholder("Minimum complete sources");
+  await expect(minimumComplete).toBeDisabled();
+  const searchMethod = searchPanel.getByRole("combobox", { name: "Search method" });
+  await searchMethod.selectOption("automatic");
+  await minimumComplete.fill("2");
+  await searchMethod.selectOption("kad");
+  await expect(searchPanel.getByText(/Kad does not report complete sources/)).toBeVisible();
+  await expect(startSearch).toBeDisabled();
+  await searchMethod.selectOption("automatic");
+  await expect(minimumComplete).toHaveValue("2");
+  await expect(searchPanel.getByText(/Automatic search will use eD2K servers/)).toBeVisible();
   await searchPanel.getByPlaceholder("Minimum bitrate (kbps)").fill("192");
   await searchPanel.getByPlaceholder("Minimum length (seconds)").fill("180");
   await searchPanel.getByPlaceholder("Codec").fill(" deflate ");
@@ -602,7 +786,7 @@ test("search create form uses REST-native type tokens", async ({ page }) => {
   expect(searchPost).toBeDefined();
   expect(JSON.parse(searchPost?.body ?? "{}")).toEqual({
     query: "alpha beta",
-    method: "kad",
+    method: "automatic",
     type: "arc",
     extension: "zip",
     minCompleteSources: 2,
@@ -896,6 +1080,8 @@ test("runs the complete server, Kad, search, download, and reconnect workflow", 
   await expect(page.getByText("server.met imported; the server list is ready")).toBeVisible();
   await serversPanel.locator("tbody tr", { hasText: "192.0.2.10:4661" }).getByTitle("Connect").click();
   await expect(serversPanel.getByText(/Server network: LowID/)).toBeVisible();
+  await expect(serversPanel.getByText(/advertised TCP port in Settings/)).toBeVisible();
+  await expect(serversPanel.getByText(/Enable UPnP/)).toHaveCount(0);
   await expect(page.getByRole("navigation", { name: "Primary views" }).getByRole("link", { name: "Servers" })).toHaveAccessibleDescription("LowID");
 
   await page.getByRole("link", { name: "Kad", exact: true }).click();
@@ -1128,7 +1314,7 @@ test("transfer add form validates eD2K link batches", async ({ page }) => {
   await expect(transfersPanel.getByText(invalidLinkError)).toHaveCount(0);
   await expect(transfersPanel.getByText("Add links accepts at most 100 eD2K links.")).toHaveCount(0);
   await addLinks.click();
-  await expect(page.getByText("Downloads queued")).toBeVisible();
+  await expect(page.getByRole("list", { name: "Link results" })).toContainText("Sample.bin");
   const transferPost = requests.find((request) => request.method === "POST" && request.path === "downloads");
   expect(transferPost).toBeDefined();
   expect(JSON.parse(transferPost?.body ?? "{}")).toEqual({

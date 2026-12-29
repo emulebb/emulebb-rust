@@ -76,6 +76,7 @@ async fn drive_browse(
 ) -> Result<()> {
     let remote = SocketAddr::V4(options.endpoint);
     let runtime = options.runtime;
+    let _endpoint = runtime.track_peer_endpoint(remote);
     let needs_hello = async {
         let transport = Ed2kTransport::connect_outgoing(
             FLOW,
@@ -127,6 +128,7 @@ async fn drive_browse(
             remaining,
             FLOW,
             remote,
+            None,
             std::future::pending(),
         )
         .await;
@@ -155,6 +157,7 @@ async fn drive_browse(
                     .await?;
                 continue;
             }
+            PeerOrBrowse::Upload => unreachable!("browse-only peers have no upload slot"),
             PeerOrBrowse::AichWork => unreachable!("browse-only peers have no AICH work"),
         };
         match (packet.protocol, packet.opcode) {
@@ -467,8 +470,9 @@ mod tests {
             assert_eq!(dht.udp_probe_binding(), binding);
             assert_eq!(
                 authority.reader().advertised_udp_port(bound_port),
-                translated_port
+                gateway_port
             );
+            assert!(!authority.reader().udp_port_is_peer_confirmed());
             let mut packets = encode_hello_request(&hello(PUBLISHER_HASH));
             packets.extend(encode_packet(
                 OP_EMULEPROT,

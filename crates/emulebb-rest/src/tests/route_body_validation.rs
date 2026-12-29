@@ -197,6 +197,10 @@ async fn search_create_body_uses_canonical_validation() {
             "codec must not contain control characters",
         ),
         (
+            r#"{"query":"sample","method":"kad","minCompleteSources":1}"#.to_string(),
+            "minCompleteSources must be zero or omitted for Kad searches",
+        ),
+        (
             r#"{"query":"sample","minCompleteSources":1000001}"#.to_string(),
             "minCompleteSources must be an unsigned number in the range 0..1000000",
         ),

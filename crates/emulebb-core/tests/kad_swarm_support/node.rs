@@ -277,7 +277,7 @@ async fn handle_packet(
             let IpAddr::V4(source_ip) = from.ip() else {
                 return;
             };
-            let load = store.lock().await.record_source_publish(
+            let outcome = store.lock().await.record_source_publish(
                 req.target,
                 req.publisher_id,
                 source_ip,
@@ -285,7 +285,7 @@ async fn handle_packet(
                 &req.tags,
                 OffsetDateTime::now_utc(),
             );
-            if let Some(load) = load {
+            if let Some(load) = outcome.reply_load() {
                 send_publish_response(dht, from, req.target, load).await;
             }
         }
@@ -293,14 +293,14 @@ async fn handle_packet(
             let IpAddr::V4(publisher_ip) = from.ip() else {
                 return;
             };
-            let load = store.lock().await.record_notes_publish(
+            let outcome = store.lock().await.record_notes_publish(
                 req.target,
                 req.publisher_id,
                 publisher_ip,
                 &req.tags,
                 OffsetDateTime::now_utc(),
             );
-            if let Some(load) = load {
+            if let Some(load) = outcome.reply_load() {
                 send_publish_response(dht, from, req.target, load).await;
             }
         }

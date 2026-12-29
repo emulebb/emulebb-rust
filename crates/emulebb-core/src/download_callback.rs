@@ -49,6 +49,30 @@ use crate::{
 use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 
+/// A LowID learned from search is owned by one TCP login. Discovery may
+/// independently authorize the ordinary connected or global route.
+#[derive(Clone, Copy)]
+pub(crate) struct CallbackCandidate<'a> {
+    pub(crate) source: &'a Ed2kFoundSource,
+    pub(crate) required_login: Option<u64>,
+}
+
+impl<'a> From<&'a Ed2kFoundSource> for CallbackCandidate<'a> {
+    fn from(source: &'a Ed2kFoundSource) -> Self {
+        Self {
+            source,
+            required_login: None,
+        }
+    }
+}
+
+/// Only a route failure can justify contacting the same peer again.
+pub(crate) enum CallbackPreparation {
+    Ready(Box<PreparedCallbackSource>),
+    SkipAlternate,
+    TryNext,
+}
+
 /// Core owns admission; the listener owns the socket until its settlement receipt.
 pub(crate) struct PreparedCallbackSource {
     preparation: Ed2kCallbackPreparation,
@@ -95,33 +119,98 @@ impl PreparedCallbackSource {
 }
 
 impl EmulebbCore {
+    /// All three transports use the same per-file evidence before they can
+    /// reserve a ticket or consume their own route cooldown.
+    pub(super) async fn admit_callback_source(
+        &self,
+        target: &CallbackDownloadTarget,
+        source: &Ed2kFoundSource,
+    ) -> bool {
+        let mut state = self.state.lock().await;
+        let now = tokio::time::Instant::now().into_std();
+        if state
+            .ed2k_dead_sources
+            .is_dead_source(now, target.hash, source)
+            || state
+                .download_source_registry
+                .nnp_hold_remaining(now, source, target.token.job_id)
+                .is_some()
+        {
+            return false;
+        }
+        state.download_source_registry.add_candidate(
+            now,
+            crate::download_source_registry::DownloadSourceCandidate {
+                file_hash: target.hash,
+                source: source.clone(),
+                last_seen: now,
+            },
+        )
+    }
+
+    pub(super) async fn observe_callback_download(
+        &self,
+        download: Ed2kCallbackDownload,
+        route: emulebb_metadata::DownloadRouteSource,
+        outcome: emulebb_ed2k::ed2k_tcp::Ed2kPeerDownloadOutcome,
+    ) {
+        use emulebb_ed2k::ed2k_tcp::Ed2kPeerDownloadOutcome;
+        let Some(source) = self
+            .state
+            .lock()
+            .await
+            .download_source_registry
+            .callback_source(route, &download)
+        else {
+            return;
+        };
+        let sources = std::slice::from_ref(&source);
+        match outcome {
+            Ed2kPeerDownloadOutcome::FileNotFound => {
+                self.dead_list_file_not_found_sources(
+                    download.job_token,
+                    download.file_hash,
+                    sources,
+                )
+                .await;
+            }
+            Ed2kPeerDownloadOutcome::NoNeededParts => {
+                self.hold_no_needed_parts_sources(download.job_token, download.file_hash, sources)
+                    .await;
+            }
+            _ => {}
+        }
+    }
+
     /// Register before dispatch, then retain only metadata until selection admits payload.
-    pub(crate) async fn prepare_callback_source(
+    pub(crate) async fn prepare_callback_source<'a>(
         &self,
         guard: &crate::download_attempts::DownloadAttemptGuard,
-        source: &Ed2kFoundSource,
+        candidate: impl Into<CallbackCandidate<'a>>,
         verified_parts: &[bool],
         shutdown: &CancellationToken,
-    ) -> anyhow::Result<Option<PreparedCallbackSource>> {
+    ) -> anyhow::Result<CallbackPreparation> {
+        let candidate = candidate.into();
+        let source = candidate.source;
         let admitted = self.admitted_ed2k_network();
         let Some(network) = admitted.as_deref() else {
-            return Ok(None);
+            return Ok(CallbackPreparation::TryNext);
         };
         let Some(job) = self
             .ed2k_transfers
             .download_job(guard.token().job_id)
             .await?
         else {
-            return Ok(None);
+            return Ok(CallbackPreparation::TryNext);
         };
         if job.token != guard.token()
             || guard.cancellation().is_cancelled()
             || shutdown.is_cancelled()
         {
-            return Ok(None);
+            return Ok(CallbackPreparation::TryNext);
         }
         let Some(size_bytes) = job.expected_size_bytes else {
-            return Ok(None);
+            return Ok(CallbackPreparation::TryNext);
         };
         let mut target = CallbackDownloadTarget {
             token: guard.token(),
@@ -145,7 +234,7 @@ impl EmulebbCore {
         target.preparation_id = preparation.download().preparation_id;
         let dispatch_cancel = guard.cancellation().child_token();
         let mut findsource_tasks = tokio::task::JoinSet::new();
-        let mut skipped = false;
+        let mut skip_alternate = false;
         let result: anyhow::Result<Option<_>> = async {
             let dispatch = async {
                 let pending = if crate::kad_callback_initiator::is_kad_callback_candidate(source) {
@@ -163,6 +252,7 @@ impl EmulebbCore {
                         network,
                         &target,
                         std::slice::from_ref(source),
+                        None,
                         window,
                         &dispatch_cancel,
                     )
@@ -172,7 +262,7 @@ impl EmulebbCore {
                     self.send_ed2k_server_callback(
                         network,
                         &target,
-                        source,
+                        candidate,
                         window,
                         &dispatch_cancel,
                         &config,
@@ -205,14 +295,20 @@ impl EmulebbCore {
                             availability.observed_at,
                         ));
                         if !useful {
+                            skip_alternate = true;
                             preparation.skip()?;
-                            skipped = true;
                         }
                         Ok(proof)
                     }
                     Ed2kCallbackPreparationOutcome::FileNotFound
                     | Ed2kCallbackPreparationOutcome::Incomplete
-                    | Ed2kCallbackPreparationOutcome::Deferred => Ok(None),
+                    | Ed2kCallbackPreparationOutcome::Deferred => {
+                        // A local deferral (including route retirement) and a
+                        // file probe on the returning TCP session both end this
+                        // pass. Neither indicates an unreachable UDP route.
+                        skip_alternate = true;
+                        Ok(None)
+                    }
                 }
             }
         }
@@ -222,25 +318,31 @@ impl EmulebbCore {
         dispatch_cancel.cancel();
         while findsource_tasks.join_next().await.is_some() {}
         if let Ok(Some((user_hash, peer, available_parts, observed_at))) = result {
-            return Ok(Some(PreparedCallbackSource {
-                preparation,
-                admission_deadline,
-                user_hash,
-                peer,
-                available_parts,
-                observed_at,
-                file_size: size_bytes,
-                rare_opportunity: None,
-            }));
+            return Ok(CallbackPreparation::Ready(Box::new(
+                PreparedCallbackSource {
+                    preparation,
+                    admission_deadline,
+                    user_hash,
+                    peer,
+                    available_parts,
+                    observed_at,
+                    file_size: size_bytes,
+                    rare_opportunity: None,
+                },
+            )));
         }
-        if !skipped {
+        if !skip_alternate {
             preparation.cancel();
         }
         let _ = preparation.completed().await;
         if let Err(error) = result {
             tracing::debug!(job_id = %guard.token().job_id, %error, "callback source preparation deferred");
         }
-        Ok(None)
+        Ok(if skip_alternate {
+            CallbackPreparation::SkipAlternate
+        } else {
+            CallbackPreparation::TryNext
+        })
     }
 }
 
@@ -254,15 +356,17 @@ enum Ed2kServerCallbackDispatch {
 
 impl EmulebbCore {
     /// Share route authority, cooldown and dispatch settlement before or after hydration.
-    pub(crate) async fn send_ed2k_server_callback(
+    pub(crate) async fn send_ed2k_server_callback<'a>(
         &self,
         network: &Ed2kNetworkConfig,
         target: &CallbackDownloadTarget,
-        source: &Ed2kFoundSource,
+        candidate: impl Into<CallbackCandidate<'a>>,
         callback_window: Duration,
         cancel: &CancellationToken,
         config: &Ed2kRuntimeConfig,
     ) -> bool {
+        let candidate = candidate.into();
+        let source = candidate.source;
         if cancel.is_cancelled()
             || !source.low_id
             || source.has_kad_buddy_reask_target()
@@ -270,6 +374,11 @@ impl EmulebbCore {
         {
             return false;
         }
+        // Keep the endpoint that owned the attempt through route and ticket
+        // admission. A global callback must not borrow a replacement route.
+        let callback = self
+            .ed2k_reachability
+            .callback_endpoint(network.listen_port);
         // Oracle CanDoCallback forbids a firewalled requester asking its server
         // to relay to another LowID peer. Apply the same gate to both routes.
         let self_tcp_firewalled = self.ed2k_self_tcp_firewalled().await;
@@ -284,6 +393,17 @@ impl EmulebbCore {
             );
             return false;
         };
+        // WHY: a server can reassign the number even when we reconnect to
+        // the same address. Do not turn a search hint into a global request.
+        // The background writer rechecks this exact login before sending.
+        if let Some(generation) = candidate.required_login
+            && (connected_server_route != Some((source_server, generation))
+                || !self
+                    .search_login_is_current(source_server, generation)
+                    .await)
+        {
+            return false;
+        }
         let callback_route =
             ed2k_server_callback_route(Some(source_server), connected_server_endpoint);
         // Both TCP server callback and cross-server global UDP
@@ -302,6 +422,9 @@ impl EmulebbCore {
                 connected_server_endpoint
                     .map_or_else(|| "-".to_string(), |endpoint| endpoint.to_string())
             );
+            return false;
+        }
+        if !self.admit_callback_source(target, source).await {
             return false;
         }
         let callback_download = target.download_for_source(source);
@@ -349,12 +472,16 @@ impl EmulebbCore {
                 return false;
             }
         };
+        let receipt = callback_dispatch_permit
+            .server_receipt()
+            .expect("a server reservation always carries its own receipt");
         let callback_cooldown_permit = {
             let mut state = self.state.lock().await;
             claim_ed2k_server_callback_request(
                 &mut state.ed2k_server_callback_last_sent,
                 source_server,
                 source.client_id,
+                (callback_route == Ed2kServerCallbackRoute::BackgroundSession).then_some(source),
                 Instant::now(),
             )
         };
@@ -377,10 +504,20 @@ impl EmulebbCore {
         else {
             let cooldown_cancelled = {
                 let mut state = self.state.lock().await;
-                cancel_ed2k_server_callback_request(
-                    &mut state.ed2k_server_callback_last_sent,
-                    callback_cooldown_permit,
-                )
+                if receipt.peer_returned() {
+                    commit_ed2k_server_callback_request(
+                        &mut state.ed2k_server_callback_last_sent,
+                        callback_cooldown_permit,
+                        None,
+                        Instant::now(),
+                    );
+                    false
+                } else {
+                    cancel_ed2k_server_callback_request(
+                        &mut state.ed2k_server_callback_last_sent,
+                        callback_cooldown_permit,
+                    )
+                }
             };
             tracing::debug!(
                 "ED2K server callback settled before dispatch file_hash={} client_id={} source_server={} cooldown_cancelled={}",
@@ -394,7 +531,9 @@ impl EmulebbCore {
             return true;
         };
         let callback_deadline = callback_dispatch_guard.expires_at();
-        let callback_dispatch = if Instant::now() >= callback_deadline {
+        let callback_dispatch = if receipt.peer_returned() {
+            Ed2kServerCallbackDispatch::KnownNotSent("matching peer already returned".to_owned())
+        } else if Instant::now() >= callback_deadline {
             Ed2kServerCallbackDispatch::KnownNotSent(
                 "ED2K callback ticket expired before route dispatch".to_string(),
             )
@@ -410,7 +549,11 @@ impl EmulebbCore {
                             handle,
                             expected_server_endpoint,
                             expected_session_generation,
-                            source.client_id,
+                            emulebb_ed2k::ed2k_server::Ed2kBackgroundCallbackTarget::download(
+                                source.client_id,
+                                &self.ed2k_transfers,
+                                callback_dispatch_guard.ticket_id(),
+                            ),
                             callback_deadline,
                             cancel,
                         )
@@ -433,29 +576,34 @@ impl EmulebbCore {
                     }
                 }
                 Ed2kServerCallbackRoute::GlobalUdp => {
-                    let reachability = self.ed2k_reachability.snapshot();
-                    match reachability.public_ip() {
-                        Some(requester_public_ip) => {
-                            match request_callback_via_udp_server(Ed2kUdpCallbackRequestOptions {
+                    let unsent =
+                        |reason: &str| Ed2kServerCallbackDispatch::KnownNotSent(reason.to_owned());
+                    if let Some(requester_public_ip) = callback.public_ip() {
+                        let request =
+                            request_callback_via_udp_server(Ed2kUdpCallbackRequestOptions {
                                 bind_ip: network.bind_ip,
                                 config,
                                 requester_public_ip,
-                                requester_tcp_port: reachability
-                                    .advertised_tcp_port(network.listen_port),
+                                requester_tcp_port: callback.tcp_port(),
                                 server_endpoint: source_server,
                                 target_client_id: source.client_id,
-                            })
-                            .await
-                            {
-                                Ok(()) => Ed2kServerCallbackDispatch::Sent { refusal: None },
-                                Err(error) => {
-                                    Ed2kServerCallbackDispatch::KnownNotSent(error.to_string())
-                                }
+                            });
+                        // Lookup and binding can wait. The only write is a
+                        // cancel-safe UDP send_to with no await after it.
+                        tokio::select! {
+                            biased;
+                            () = cancel.cancelled() => unsent("ED2K global callback cancelled"),
+                            () = tokio::time::sleep_until(callback_deadline.into()) => {
+                                unsent("ED2K global callback ticket expired")
                             }
+                            () = callback.changed() => unsent("ED2K global callback endpoint changed"),
+                            result = request => match result {
+                                Ok(()) => Ed2kServerCallbackDispatch::Sent { refusal: None },
+                                Err(error) => Ed2kServerCallbackDispatch::KnownNotSent(error.to_string()),
+                            },
                         }
-                        None => Ed2kServerCallbackDispatch::KnownNotSent(
-                            "ED2K global callback requires a known public IPv4".to_string(),
-                        ),
+                    } else {
+                        unsent("ED2K global callback requires a known public IPv4")
                     }
                 }
                 Ed2kServerCallbackRoute::Unavailable => Ed2kServerCallbackDispatch::KnownNotSent(
@@ -472,6 +620,7 @@ impl EmulebbCore {
                     commit_ed2k_server_callback_request(
                         &mut state.ed2k_server_callback_last_sent,
                         callback_cooldown_permit,
+                        (callback_route == Ed2kServerCallbackRoute::GlobalUdp).then_some(receipt),
                         Instant::now(),
                     )
                 };
@@ -499,6 +648,17 @@ impl EmulebbCore {
                 let ticket_cancelled = callback_dispatch_guard.cancel();
                 let cooldown_cancelled = {
                     let mut state = self.state.lock().await;
+                    if receipt.peer_returned() {
+                        // A late global HELLO won the queued TCP dispatch. Keep
+                        // its preparation and spend the opportunity exactly once.
+                        commit_ed2k_server_callback_request(
+                            &mut state.ed2k_server_callback_last_sent,
+                            callback_cooldown_permit,
+                            None,
+                            Instant::now(),
+                        );
+                        return true;
+                    }
                     cancel_ed2k_server_callback_request(
                         &mut state.ed2k_server_callback_last_sent,
                         callback_cooldown_permit,
@@ -524,6 +684,7 @@ impl EmulebbCore {
                     commit_ed2k_server_callback_request(
                         &mut state.ed2k_server_callback_last_sent,
                         callback_cooldown_permit,
+                        None,
                         Instant::now(),
                     )
                 };

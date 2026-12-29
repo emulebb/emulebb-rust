@@ -37,18 +37,18 @@ type RequestedCallbackSources = HashSet<Ed2kFoundSourceKey>;
 /// it shares the `requested_callback_sources` dedup set with the eD2k-server
 /// callback path so a buddy source is never also `OP_CALLBACKREQUEST`'d. Does
 /// nothing when UDP reask is disabled (`reask_handle` is `None`).
-pub(crate) fn detach_kad_buddy_sources_for_reask(
+pub(crate) fn detach_kad_buddy_sources_for_reask<'a>(
     reask_handle: Option<&ReaskSourceHandle>,
     job_token: emulebb_metadata::JobToken,
     file_hash: Ed2kHash,
-    sources: &[Ed2kFoundSource],
+    sources: impl IntoIterator<Item = &'a Ed2kFoundSource>,
     requested_callback_sources: &mut RequestedCallbackSources,
 ) {
     let Some(reask_handle) = reask_handle else {
         return; // UDP reask disabled
     };
     for source in sources
-        .iter()
+        .into_iter()
         .filter(|source| source.has_kad_buddy_reask_target())
     {
         register_kad_buddy_source_for_reask(
@@ -93,6 +93,9 @@ pub(crate) fn register_kad_buddy_source_for_reask(
         udp_version: source_udp_version,
         // Kad buddy sources have no direct TCP file request to timestamp, so the
         // first buddy-relayed UDP reask is due immediately.
+        source_exchange: None,
+        last_tcp_file_request: None,
+        lease_id: None,
         initial_reask_delay: Duration::ZERO,
         user_hash: source.user_hash,
         should_crypt: source.obfuscation_options.is_some(),

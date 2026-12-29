@@ -32,9 +32,10 @@ const FAMILY: &str = "kad_event";
 pub(crate) enum KadBuddyRequestDecision {
     Accepted,
     TcpFirewallCheckCollision,
+    ActivePeer,
     SelfEndpoint,
     SelfFirewalled,
-    AlreadyHaveBuddy,
+    Capacity,
     ResponseSendFailed,
 }
 
@@ -126,6 +127,13 @@ impl KadBuddyRequestDecision {
                 "tcp_firewall_check_collision",
                 "low",
             ),
+            Self::ActivePeer => (
+                "buddy_request_refused",
+                "refuse",
+                "refused",
+                "active_peer",
+                "low",
+            ),
             Self::SelfEndpoint => (
                 "buddy_request_refused",
                 "refuse",
@@ -140,11 +148,11 @@ impl KadBuddyRequestDecision {
                 "self_firewalled",
                 "low",
             ),
-            Self::AlreadyHaveBuddy => (
+            Self::Capacity => (
                 "buddy_request_refused",
                 "refuse",
                 "refused",
-                "already_serving_buddy",
+                "serving_capacity",
                 "low",
             ),
             Self::ResponseSendFailed => (
@@ -946,16 +954,22 @@ mod tests {
                 "tcp_firewall_check_collision",
             ),
             (
+                KadBuddyRequestDecision::ActivePeer,
+                "buddy_request_refused",
+                "refused",
+                "active_peer",
+            ),
+            (
                 KadBuddyRequestDecision::SelfEndpoint,
                 "buddy_request_refused",
                 "refused",
                 "self_endpoint",
             ),
             (
-                KadBuddyRequestDecision::AlreadyHaveBuddy,
+                KadBuddyRequestDecision::Capacity,
                 "buddy_request_refused",
                 "refused",
-                "already_serving_buddy",
+                "serving_capacity",
             ),
             (
                 KadBuddyRequestDecision::ResponseSendFailed,

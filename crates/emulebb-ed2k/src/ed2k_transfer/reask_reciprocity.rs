@@ -26,9 +26,9 @@ use crate::ed2k_client_udp::reciprocity::{
 };
 use crate::ed2k_client_udp::service::TransferReaskInfo;
 
+use super::Ed2kTransferRuntime;
 use super::model::Ed2kTransferState;
 use super::upload_queue::Ed2kWaitingReaskLookup;
-use super::{Ed2kSharedEntry, Ed2kTransferRuntime};
 
 #[cfg(feature = "packet-diagnostics")]
 const DIAGNOSTIC_QUEUE_PRESSURE_TTL: Duration = Duration::from_secs(30);
@@ -234,12 +234,15 @@ impl Ed2kTransferRuntime {
         // The by-hash index resolves the unique non-hint entry in O(1); a bare
         // compatibility hint is never indexed and never servable, so the follow-up
         // `is_servable` filter reproduces the previous `find(servable && hash)` scan.
-        let serving_entry = {
+        let (serving_entry, revision) = {
             let catalog = self.shared_catalog.read().await;
-            catalog
-                .index_by_hash(&file_hash)
-                .map(|idx| catalog[idx].clone())
-                .filter(Ed2kSharedEntry::is_servable)
+            let entry = catalog
+                .entry_by_hash(&file_hash)
+                .filter(|entry| entry.is_servable());
+            let revision = entry
+                .filter(|entry| entry.verified_complete)
+                .map(|_| catalog.source_membership_revision());
+            (entry.cloned(), revision)
         };
         let file_shared = serving_entry.is_some();
         let file_size = serving_entry.as_ref().map(|entry| entry.file_size);
@@ -266,7 +269,13 @@ impl Ed2kTransferRuntime {
                 // waiter and uses that client's version for both wire shapes.
                 let (part_status, complete_source_count) =
                     decode_reask_file_ping_state(tail, client.udp_version, Some(file_size))?;
-                queue.refresh_waiting_reask_state(client, part_status, complete_source_count, now);
+                queue.refresh_waiting_reask_state(
+                    client,
+                    part_status,
+                    complete_source_count,
+                    revision,
+                    now,
+                );
             }
             (lookup, waiting_user_count, queue_size)
         };

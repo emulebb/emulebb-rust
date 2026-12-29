@@ -5,6 +5,7 @@ use std::collections::BTreeSet;
 use std::io::Write;
 
 mod automatic_startup;
+mod forwarded_listener;
 
 fn metadata_store(profile: &DaemonProfile) -> MetadataStore {
     MetadataStore::open(profile.metadata_path()).unwrap()
@@ -1043,7 +1044,7 @@ async fn process_shutdown_during_core_startup_skips_rest_and_releases_profile() 
         profile,
         None,
         async move { received.await.unwrap() },
-        || Ok(Vec::new()),
+        || Ok(RouteInventory::default()),
         Duration::from_millis(10),
         |version, index, transfer_root, network| {
             let core = EmulebbCore::new_with_network_progressive_catalog(
@@ -1079,7 +1080,7 @@ async fn process_signal_registration_failure_leaves_authenticated_rest_and_shutd
             profile,
             None,
             ProcessSignals::unavailable_for_test().wait(),
-            || Ok(Vec::new()),
+            || Ok(RouteInventory::default()),
             Duration::from_millis(10),
             EmulebbCore::new_with_network_progressive_catalog,
         ));
@@ -1128,6 +1129,22 @@ async fn process_signal_registration_failure_leaves_authenticated_rest_and_shutd
             .status(),
         reqwest::StatusCode::OK,
     );
+    // 100 Continue proves that Hyper polled the authenticated body. Leave
+    // that connection open while a second client requests shutdown.
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut partial = tokio::net::TcpStream::connect(&address).await.unwrap();
+    let headers = format!(
+        "POST /api/v1/app/shutdown HTTP/1.1\r\nHost: {address}\r\nX-API-Key: {PROCESS_SHUTDOWN_TEST_KEY}\r\nContent-Type: application/json\r\nExpect: 100-continue\r\nContent-Length: 24\r\n\r\n"
+    );
+    partial.write_all(headers.as_bytes()).await.unwrap();
+    let expected = b"HTTP/1.1 100 Continue\r\n\r\n";
+    let mut handshake = [0u8; 25];
+    tokio::time::timeout(deadline, partial.read_exact(&mut handshake))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&handshake, expected);
+    partial.write_all(b"{").await.unwrap();
     assert!(
         client
             .post(format!("{app}/shutdown"))
@@ -1145,6 +1162,12 @@ async fn process_signal_registration_failure_leaves_authenticated_rest_and_shutd
         .unwrap()
         .unwrap()
         .unwrap();
+    let mut reply = [0; 12];
+    tokio::time::timeout(deadline, partial.read_exact(&mut reply))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&reply, b"HTTP/1.1 503");
     daemon.join().unwrap();
     assert!(!receipt.exists());
     ProfileLease::acquire(root.path(), true).unwrap();
@@ -1165,7 +1188,7 @@ async fn check_hosted_selected_binding_recovery(mode: emulebb_settings::product:
 
     let root = tempfile::tempdir().unwrap();
     let ip = Ipv4Addr::LOCALHOST;
-    let selected = detect_interfaces()
+    let selected = emulebb_ed2k::detect_interfaces()
         .unwrap()
         .into_iter()
         .find(|interface| interface.owns_ipv4(ip) && interface.routing_id.is_some())
@@ -1181,7 +1204,12 @@ async fn check_hosted_selected_binding_recovery(mode: emulebb_settings::product:
     let routes = Arc::new(Mutex::new(vec![iface("other-adapter", "127.0.0.1")]));
     let inventory = {
         let routes = Arc::clone(&routes);
-        move || Ok(routes.lock().unwrap().clone())
+        move || {
+            Ok(RouteInventory {
+                interfaces: routes.lock().unwrap().clone(),
+                ..Default::default()
+            })
+        }
     };
     let stop = ShutdownRequest::default();
     let (ready, received) = oneshot::channel();
@@ -1190,6 +1218,7 @@ async fn check_hosted_selected_binding_recovery(mode: emulebb_settings::product:
         Some(HostedLifecycle {
             shutdown: stop.subscribe(),
             ready,
+            routes: HostedRouteChanges::default(),
         }),
         std::future::pending(),
         inventory,
@@ -1259,6 +1288,179 @@ async fn check_hosted_selected_binding_recovery(mode: emulebb_settings::product:
 
 #[cfg(not(target_os = "android"))]
 #[tokio::test]
+async fn hosted_route_replacement_during_core_startup_cannot_pin_the_old_adapter() {
+    use std::sync::atomic::Ordering;
+    let root = tempfile::tempdir().unwrap();
+    let mut profile =
+        profile_with_ed2k_network(root.path().to_path_buf(), Some(Ipv4Addr::LOCALHOST));
+    profile.nat.enabled = false;
+    profile.rest.bind_addr = Some(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)));
+    profile.rest.api_key = "fixture-hosted-api-key-long-enough".into();
+    let initial = AtomicBool::new(true);
+    let available = Arc::new(AtomicBool::new(false));
+    let inventory = {
+        let available = Arc::clone(&available);
+        move || {
+            let interfaces = if initial.swap(false, Ordering::AcqRel) {
+                vec![iface("obsolete", "127.0.0.1")]
+            } else if available.load(Ordering::Acquire) {
+                vec![iface("current", "127.0.0.1")]
+            } else {
+                vec![]
+            };
+            Ok(RouteInventory {
+                interfaces,
+                ..Default::default()
+            })
+        }
+    };
+    let stop = ShutdownRequest::default();
+    let (ready, received) = oneshot::channel();
+    let routes = HostedRouteChanges::default();
+    let daemon = tokio::spawn(run_inner(
+        profile,
+        Some(HostedLifecycle {
+            shutdown: stop.subscribe(),
+            ready,
+            routes: routes.clone(),
+        }),
+        std::future::pending(),
+        inventory,
+        Duration::from_millis(10),
+        move |version, index, root, network| {
+            let core =
+                EmulebbCore::new_with_network_progressive_catalog(version, index, root, network)?;
+            assert_eq!(
+                core.network_binding_status().unwrap().active_interface_id,
+                "obsolete"
+            );
+            // The application has no HostedReady handle until after this returns.
+            routes.invalidate_p2p_route();
+            routes.invalidate_p2p_route();
+            Ok(core)
+        },
+    ));
+    let ready = tokio::time::timeout(Duration::from_secs(5), received)
+        .await
+        .unwrap()
+        .unwrap();
+    let core = ready.core.upgrade().unwrap();
+    assert_eq!(
+        core.network_binding_status().unwrap().resolve_result,
+        "waiting"
+    );
+    let instance = hosted_health_instance(ready.address).await;
+    core.disconnect_ed2k_server().await.unwrap();
+    available.store(true, Ordering::Release);
+    tokio::time::timeout(Duration::from_secs(5), core.wait_for_vpn_guard_startup())
+        .await
+        .unwrap();
+    assert_eq!(
+        core.network_binding_status().unwrap().active_interface_id,
+        "current"
+    );
+    assert_eq!(hosted_health_instance(ready.address).await, instance);
+    assert!(!core.status().await.ed2k.running);
+    stop.request();
+    tokio::time::timeout(Duration::from_secs(5), daemon)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+}
+
+#[cfg(not(target_os = "android"))]
+#[tokio::test]
+async fn hosted_route_replacement_during_inventory_discards_the_entire_sample() {
+    use std::sync::{OnceLock, atomic::Ordering};
+    use tokio::sync::Notify;
+
+    let root = tempfile::tempdir().unwrap();
+    let mut profile =
+        profile_with_ed2k_network(root.path().to_path_buf(), Some(Ipv4Addr::LOCALHOST));
+    profile.nat.enabled = false;
+    profile.rest.bind_addr = Some(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)));
+    profile.rest.api_key = "fixture-hosted-api-key-long-enough".into();
+    let attached = Arc::new(OnceLock::<HostedReady>::new());
+    let replace = Arc::new(AtomicBool::new(true));
+    let scanned = Arc::new(Notify::new());
+    let inventory = {
+        let attached = Arc::clone(&attached);
+        let replace = Arc::clone(&replace);
+        let scanned = Arc::clone(&scanned);
+        move || {
+            let Some(ready) = attached.get() else {
+                return Ok(RouteInventory::default());
+            };
+            let stale = replace.load(Ordering::Acquire);
+            let name = if stale {
+                "old-adapter"
+            } else {
+                "fresh-adapter"
+            };
+            let row = iface(name, "127.0.0.1");
+            if stale {
+                // The OS has returned the old row while the host reports
+                // replacement, before the monitor can publish its selection.
+                ready.invalidate_p2p_route();
+                scanned.notify_one();
+            }
+            Ok(RouteInventory {
+                interfaces: vec![row],
+                ..Default::default()
+            })
+        }
+    };
+    let stop = ShutdownRequest::default();
+    let (ready, received) = oneshot::channel();
+    let daemon = tokio::spawn(run_inner(
+        profile,
+        Some(HostedLifecycle {
+            shutdown: stop.subscribe(),
+            ready,
+            routes: HostedRouteChanges::default(),
+        }),
+        std::future::pending(),
+        inventory,
+        Duration::from_millis(10),
+        EmulebbCore::new_with_network_progressive_catalog,
+    ));
+    let ready = tokio::time::timeout(Duration::from_secs(5), received)
+        .await
+        .unwrap()
+        .unwrap();
+    let core = ready.core.upgrade().unwrap();
+    let address = ready.address;
+    let before = hosted_health_instance(address).await;
+    core.disconnect_ed2k_server().await.unwrap();
+    assert!(attached.set(ready).is_ok());
+    tokio::time::timeout(Duration::from_secs(5), scanned.notified())
+        .await
+        .unwrap();
+    let stale = core.network_binding_status().unwrap();
+    assert_eq!(stale.resolve_result, "waiting");
+    assert!(stale.active_interface_id.is_empty());
+
+    replace.store(false, Ordering::Release);
+    tokio::time::timeout(Duration::from_secs(5), core.wait_for_vpn_guard_startup())
+        .await
+        .unwrap();
+    assert_eq!(
+        core.network_binding_status().unwrap().active_interface_id,
+        "fresh-adapter"
+    );
+    assert_eq!(hosted_health_instance(address).await, before);
+    assert!(!core.status().await.ed2k.running);
+    stop.request();
+    tokio::time::timeout(Duration::from_secs(5), daemon)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+}
+
+#[cfg(not(target_os = "android"))]
+#[tokio::test]
 async fn hosted_default_route_recovers_without_restarting_rest_or_overriding_disconnect() {
     use std::{sync::Mutex, time::Duration};
 
@@ -1271,7 +1473,12 @@ async fn hosted_default_route_recovers_without_restarting_rest_or_overriding_dis
     let routes = Arc::new(Mutex::new(Vec::new()));
     let inventory = {
         let routes = Arc::clone(&routes);
-        move || Ok(routes.lock().unwrap().clone())
+        move || {
+            Ok(RouteInventory {
+                interfaces: routes.lock().unwrap().clone(),
+                ..Default::default()
+            })
+        }
     };
     let stop = ShutdownRequest::default();
     let (ready, received) = oneshot::channel();
@@ -1280,6 +1487,7 @@ async fn hosted_default_route_recovers_without_restarting_rest_or_overriding_dis
         Some(HostedLifecycle {
             shutdown: stop.subscribe(),
             ready,
+            routes: HostedRouteChanges::default(),
         }),
         std::future::pending(),
         inventory,
@@ -1315,6 +1523,47 @@ async fn hosted_default_route_recovers_without_restarting_rest_or_overriding_dis
     let error = core.auto_connect_ed2k(generation).await.unwrap_err();
     assert!(error.to_string().contains("P2P startup cancelled"));
     assert!(!core.status().await.ed2k.running);
+
+    // A hosted default-network callback can report a new router even when
+    // the kernel inventory still looks identical. Readmit via observation.
+    ready.invalidate_p2p_route();
+    ready.invalidate_p2p_route();
+    assert_eq!(
+        core.network_binding_status().unwrap().resolve_result,
+        "waiting"
+    );
+    tokio::time::timeout(Duration::from_secs(5), core.wait_for_vpn_guard_startup())
+        .await
+        .unwrap();
+    assert_eq!(hosted_health_instance(ready.address).await, instance);
+    assert!(!core.status().await.ed2k.running);
+
+    // Continue observing after first admission. A replacement route must
+    // update the source, while preserving the earlier explicit disconnect.
+    for (next, expected) in [(None, ""), (Some("198.51.100.20"), "198.51.100.20")] {
+        *routes.lock().unwrap() = next
+            .into_iter()
+            .map(|address| {
+                let mut route = iface("second-default", address);
+                route.has_default_route = true;
+                route
+            })
+            .collect();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while core
+                .network_binding_status()
+                .unwrap()
+                .active_configured_address
+                != expected
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(hosted_health_instance(ready.address).await, instance);
+        assert!(!core.status().await.ed2k.running);
+    }
 
     stop.request();
     tokio::time::timeout(Duration::from_secs(5), daemon)
@@ -1562,7 +1811,7 @@ fn explicit_p2p_inventory_keeps_native_addresses_without_route_hints() {
     profile.p2p_bind_ip = Some(Ipv4Addr::LOCALHOST);
 
     let inventory = profile.p2p_interface_inventory();
-    let interfaces = inventory().unwrap();
+    let interfaces = inventory().unwrap().interfaces;
     assert!(
         interfaces
             .iter()
@@ -1866,6 +2115,54 @@ fn ed2k_network_config_passes_configured_kad_bootstrap_endpoints() {
 }
 
 #[tokio::test]
+async fn graceful_teardown_starts_before_reporting_shutdown_phases() {
+    use std::io::{BufRead, BufReader, Seek};
+    use tracing::instrument::WithSubscriber;
+
+    let core =
+        Arc::new(EmulebbCore::new_in_memory("test", FileIndex::in_memory().unwrap()).unwrap());
+    let mut log = tempfile::tempfile().unwrap();
+    let subscriber = tracing_subscriber::fmt()
+        .json()
+        .with_ansi(false)
+        .with_writer(log.try_clone().unwrap())
+        .finish();
+    graceful_teardown(&core)
+        .with_subscriber(subscriber)
+        .await
+        .unwrap();
+    log.rewind().unwrap();
+    let mut events = Vec::new();
+    for line in BufReader::new(log).lines() {
+        let event: serde_json::Value = serde_json::from_str(&line.unwrap()).unwrap();
+        let fields = &event["fields"];
+        match fields["message"].as_str() {
+            Some("running graceful network teardown") => {
+                assert_eq!(event["level"], "INFO");
+                events.push("start".to_owned());
+            }
+            Some("shutdown phase") => {
+                assert_eq!(fields["outcome"], "complete");
+                assert!(fields["elapsed_ms"].is_u64());
+                events.push(fields["phase"].as_str().unwrap().to_owned());
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(
+        events,
+        [
+            "start",
+            "persistence_admission",
+            "shared_monitor",
+            "upload_wait",
+            "kad_snapshot",
+            "network",
+        ]
+    );
+}
+
+#[tokio::test]
 async fn graceful_teardown_disconnects_and_is_idempotent() {
     // Mirrors what `run()` does after the REST server stops on any shutdown
     // trigger (REST shutdown, Ctrl-C, SIGTERM): the ordered network teardown
@@ -1909,7 +2206,7 @@ async fn teardown_sequence_finishes_snapshot_before_timeout_and_cleans_up_after_
         Duration::from_millis(20),
     )
     .await;
-    assert!(result.is_ok());
+    assert!(result.unwrap_err().is::<tokio::time::error::Elapsed>());
     assert_eq!(phase.load(Ordering::SeqCst), 2);
     let result = teardown_sequence(
         async { anyhow::bail!("injected snapshot failure") },
@@ -1973,7 +2270,7 @@ async fn daemon_finalization_drains_owner_and_stops_network_after_snapshot_sql_f
     let saved_revision = store.load_kad_routing_snapshot().unwrap().revision;
     let fault = rusqlite::Connection::open(profile.metadata_path()).unwrap();
     fault.execute_batch("CREATE TRIGGER fail_kad_checkpoint BEFORE UPDATE ON kad_routing_revision BEGIN SELECT RAISE(ABORT, 'injected checkpoint failure'); END;").unwrap();
-    let error = finalize_daemon(&core).await.unwrap_err();
+    let error = finalize_daemon(&core, None).await.unwrap_err();
     assert!(format!("{error:#}").contains("failed to persist final Kad state"));
     assert!(matches!(
         error.downcast_ref::<emulebb_core::PersistenceError>(),

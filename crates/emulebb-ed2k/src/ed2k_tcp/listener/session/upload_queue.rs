@@ -100,6 +100,10 @@ impl ListenerUploadQueue {
         }
     }
 
+    pub(in crate::ed2k_tcp) const fn has_active_grant(&self) -> bool {
+        self.granted_sent && self.session.is_some()
+    }
+
     pub(in crate::ed2k_tcp) const fn is_attached(&self) -> bool {
         self.session.is_some()
     }
@@ -118,6 +122,7 @@ impl ListenerUploadQueue {
                     handle,
                     state.part_status.as_deref(),
                     state.complete_source_count,
+                    state.observation.clone(),
                 )
                 .await;
             state.pending_observation = false;
@@ -403,7 +408,7 @@ impl ListenerUploadQueue {
                 }
                 Ok(ListenerQueuePoll::Continue)
             }
-            Ed2kUploadSessionStatus::Stale | Ed2kUploadSessionStatus::Rejected => {
+            status @ (Ed2kUploadSessionStatus::Stale | Ed2kUploadSessionStatus::Rejected) => {
                 // A genuinely-gone session (a demoted waiter past waiting_timeout, or
                 // a lost connection). `ever_granted` — not `granted_sent`, which is
                 // cleared on demote — is the was-granted vs never-granted distinction.
@@ -421,7 +426,9 @@ impl ListenerUploadQueue {
                 // never-granted (Rejected) peer gets nothing, matching the master --
                 // and so does a BANNED peer, whose recycle is dropped without the
                 // packet (oracle bRequeue=false, UploadQueue.cpp:2320-2321).
-                if self.should_send_out_of_part_reqs() {
+                if matches!(status, Ed2kUploadSessionStatus::Stale)
+                    && self.should_send_out_of_part_reqs()
+                {
                     let packet = encode_out_of_part_reqs();
                     let _ = transport
                         .write_all_diagnostic("listener", peer_addr, "out_of_part_reqs", &packet)
@@ -791,11 +798,29 @@ impl ListenerUploadQueue {
     }
 
     pub(in crate::ed2k_tcp) async fn release(&mut self, transfer_runtime: &Ed2kTransferRuntime) {
+        self.end_session(transfer_runtime, false).await;
+    }
+
+    pub(in crate::ed2k_tcp) async fn retire_locally(
+        &mut self,
+        transfer_runtime: &Ed2kTransferRuntime,
+    ) {
+        self.end_session(transfer_runtime, true).await;
+    }
+
+    async fn end_session(&mut self, transfer_runtime: &Ed2kTransferRuntime, local: bool) {
         if let Some(upload_session_handle) = self.session.as_ref() {
-            transfer_runtime
-                .release_upload_session(upload_session_handle)
-                .await;
-            let reason = self.close_reason.unwrap_or("peer_disconnected");
+            let reason = if local {
+                transfer_runtime
+                    .retire_local_upload_session(upload_session_handle)
+                    .await;
+                "local_retirement"
+            } else {
+                transfer_runtime
+                    .release_upload_session(upload_session_handle)
+                    .await;
+                self.close_reason.unwrap_or("peer_disconnected")
+            };
             self.emit_slot_closed(reason);
         }
         self.session = None;
