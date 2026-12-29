@@ -487,9 +487,19 @@ def render_notes(
         f"- {baseline_label}: `{previous_ref}`",
         *([f"- Baseline commit: `{previous_sha}`"] if previous_sha is not None else []),
         "",
-        "## Profile compatibility",
-        "",
     ]
+    if channel == "stable" and version == "0.1.2":
+        lines.extend((
+            "## What changed in 0.1.2",
+            "",
+            "- If a verified download cannot reach its destination, fix the folder or free up space, "
+            "then choose **Retry delivery** in the download details. The client reuses the verified data.",
+            "- In **Downloads**, open **Sources** to see how the client found a peer and which connection route it uses.",
+            "- After a public IP change, the daemon checks reachability again and refreshes the contact details it publishes on Kad.",
+            "- When part of a shared folder is unreadable, the daemon retries the scan automatically, even after a restart.",
+            "",
+        ))
+    lines.extend(("## Profile compatibility", ""))
     if minimum_upgrade_schema is not None and not 1 <= minimum_upgrade_schema <= schema_version:
         raise ValueError("invalid profile upgrade schema floor")
     if channel == "stable":

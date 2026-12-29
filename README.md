@@ -27,9 +27,17 @@
   <a href="https://github.com/emulebb/emulebb-rust/releases"><img src="https://img.shields.io/github/downloads/emulebb/emulebb-rust/total?label=release%20asset%20downloads" alt="Release asset downloads" /></a>
 </p>
 
-Choose a numbered Stable release when available. Dated Nightly prereleases
+Choose the [latest Stable release](https://github.com/emulebb/emulebb-rust/releases/latest) for everyday use. Dated Nightly prereleases
 are available for public testing. Prebuilt packages need no Rust toolchain.
 [All releases](https://github.com/emulebb/emulebb-rust/releases) · [GPL-2.0-only](LICENSE)
+
+## Client improvements in 0.1.2
+
+- If a verified file fails to reach its destination, fix the folder or free
+  disk space, then choose **Retry delivery** in the download details. You
+  can keep the verified file without downloading it again.
+- When your public IP address changes, the daemon rechecks how peers can
+  reach you and refreshes the contact details it publishes on Kad.
 
 ## WebUI on desktop and phone
 
@@ -47,9 +55,10 @@ for setup and the WebUI walkthrough.
 ## Downloads and platforms
 
 Run the same eD2K/Kad daemon on a desktop, Linux server, Raspberry Pi, NAS,
-Android phone or TV. Release notes list the packages included in each build by
-platform and CPU. Check your download against the release's `SHA256SUMS` before
-installing. [GitHub Releases](https://github.com/emulebb/emulebb-rust/releases)
+Android phone or TV. Open **Complete package index** on the release page for
+all available downloads, file sizes and hashes. Check your download against
+the release's `SHA256SUMS` before installing.
+[GitHub Releases](https://github.com/emulebb/emulebb-rust/releases)
 
 | Where you run it | CPU | What to download |
 | --- | --- | --- |
@@ -61,9 +70,10 @@ installing. [GitHub Releases](https://github.com/emulebb/emulebb-rust/releases)
 | **Arch Linux** | x86_64, ARM64 | Pacman package (`.pkg.tar.zst`), including Arch Linux ARM when listed in the release |
 | **🖥 IBM Z Linux** | s390x | GNU/Linux portable archive (`.tar.zst`) when listed in the release |
 | **LoongArch Linux** | LoongArch64 (`loong64`) | GNU/Linux portable archive (`.tar.zst`) when listed in the release |
+| **Other GNU/Linux ports** | ARMv7 hard-float, i686, RISC-V64, PPC64LE | Use a matching GNU archive only if listed in the selected release |
 | **Alpine Linux** | x86_64, ARM64 | Alpine APK package and matching signing key |
 | **OpenWrt routers** | x86_64, ARM64 | OpenWrt APK for `x86/64` or `armsr/armv8` firmware |
-| **macOS** | Intel, Apple Silicon | Thin DMG for either CPU, or one Universal2 DMG |
+| **macOS** | Intel, Apple Silicon | DMG for your CPU, or a Universal2 DMG for both when listed |
 | **📱 Android phones, Android TV, and compatible Fire TV** | ARMv7, ARM64, x86_64 | Android 9+ APK for your CPU when listed, or the universal APK |
 | **Android command line** | ARM64, x86_64 | Native shell tar/zstd archive |
 | **Chromebook** | x64, ARM64 | Crostini DEB or static musl archive, or the signed APK on eligible ChromeOS devices. Check the setup guide for current testing coverage. |
@@ -82,13 +92,14 @@ covers Crostini and ChromeOS Android, with separate profiles for each runtime.
 **Android APKs.** For 0.1.2, choose the APK that matches your Android system
 (`arm64-v8a`, `armeabi-v7a` or `x86_64`). If you are unsure, choose the universal APK.
 Install a newer GitHub APK over your existing GitHub app to keep the profile.
-The planned ARM64 F-Droid package uses a different key. Switching stores
-requires uninstalling first and deletes app data. Back up your files before
+The planned ARM64 F-Droid package would use a different signing key.
+Switching stores requires uninstalling first and deletes app data. Back up your files before
 switching.
 
 **Choose by evidence.** The Android APK passed on x86_64 emulators across
-API 28–37. The release notes identify qualification for each asset, including
-guest smoke tests and the Android shell archives' compile and ELF checks.
+API 28–37 for [Stable 0.1.1](https://github.com/emulebb/emulebb-rust/releases/tag/rust-v0.1.1).
+Check the selected release's candidate manifest for test coverage. The Android
+shell archives have separate compile and ELF checks.
 [Android, NVIDIA SHIELD and Fire TV device compatibility](https://emulebb.org/emulebb-tooling/products/emulebb-rust/reference/GUIDE-DOWNLOADS-PLATFORMS/#android-9-and-tv)
 
 **Run in a container.** Pull

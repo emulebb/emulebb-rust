@@ -16,9 +16,13 @@ These GitHub Actions checks must pass:
 - `Single active PR`, which enforces the author limit before expensive normal
   CI jobs start.
 
-- `Required CI`, which succeeds only after workflow lint, all three platform
-  build/test jobs, live REST/OpenAPI conformance, policy/format/Clippy,
-  cargo-deny, and the single-active-PR policy succeed.
+- `Required CI` checks the tested revision and trusted change classification,
+  workflow lint, supply chain and the single-active-PR rule. For full changes
+  on a ready PR it also requires release-input preflight, Linux, Windows,
+  musl, macOS and Android validation, live REST/OpenAPI conformance and Rust
+  policy, formatting and Clippy. A verified documentation-only change uses
+  the documented validation path. Draft and manual checks have distinct names
+  and cannot satisfy this requirement.
 - `Required CodeQL`, which succeeds only after every configured CodeQL
   language succeeds.
 

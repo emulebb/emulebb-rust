@@ -8,17 +8,23 @@ checks and subsystem orientation. API users can instead follow the
 
 ## Change Policy
 
-The public beta is compatibility-unstable. Every actionable change needs a stable
-work-item ID and a public issue on the [eMuleBB Roadmap](https://github.com/orgs/emulebb/projects/3)
-before implementation. Keep each commit to one coherent change and include the
-stable ID in its subject.
+Use the [issue forms](https://github.com/emulebb/emulebb-rust/issues/new/choose)
+to describe a reproducible bug, an improvement or a qualification gap. Before
+implementation, link the public issue to the
+[eMuleBB Roadmap](https://github.com/orgs/emulebb/projects/3) and confirm its
+work-item ID. Keep each commit to one coherent change and include the ID in
+its subject. Report suspected security defects privately.
 
-Changes must preserve the stock-compatible wire protocol, the Rust-native async
-runtime model, and the current-only profile policy described in `AGENTS.md` and
-the routed product documentation. Minimal TOML bootstrap stability is separate
-from the explicitly unstable beta API/database. Do not add migration, repair, or reset paths
-for older Rust metadata schemas; an incompatible profile must fail with a clear
-fresh-profile instruction.
+Preserve the stock-compatible wire protocol, asynchronous runtime and stable
+bootstrap TOML. Coordinate changes to the REST contract with the embedded
+WebUI, OpenAPI specification and contract tests.
+
+Stable releases upgrade supported profiles under the exclusive profile lease.
+Keep the schema floor at 147. Each schema revision needs a tested forward
+migration from the preceding revision. Cover fresh creation, backup, upgrade
+and restart with settings, library state and partial downloads intact. See
+the [persistence policy](https://emulebb.org/emulebb-tooling/products/emulebb-rust/reference/PERSISTENCE-POLICY/)
+for channel rules and the response to unsupported profiles.
 
 Large refactors, new integrations, and protocol changes remain separately
 scoped work. Do not fold unrelated cleanup into a bug fix, documentation
@@ -36,22 +42,21 @@ change, test/evidence update, or packaging change.
 
 ## Local Checks
 
-Use `python -m emule_workspace` from the supported Builder checkout with the
+Use `python -B -m emule_workspace` from the supported Builder checkout with the
 assigned `--workstream`. The
 [contributor guide](https://emulebb.org/emulebb-tooling/products/emulebb-rust/reference/GUIDE-CONTRIBUTING/#run-supported-checks)
 shows scoped Rust and WebUI commands. Inherit the operator's valid workspace,
-output and Cargo variables; never create repo-local targets or repair variables
-inline.
+output and Cargo variables. Keep build output outside the repository and report
+invalid inherited paths.
 
 Normal commit/push hooks and hosted checks remain required. The parent assigns
 one worker per checkout, reserves shared files and allocates the single heavy
 local owner. Parallel editing does not authorize a competing native/Docker/live
-run. Resolve a failing check before continuing; a cache hit is not qualification
-for a different source revision.
+run. Resolve failing checks and qualify each proposed source revision.
 
 ## Nightly Release Notes
 
-Automated nightly beta builds use commit subjects as their changelog source.
+Automated Nightly builds use commit subjects as their changelog source.
 Every commit added to `main` since the previous successful nightly can appear
 in the next prerelease notes, with a link to the exact commit and the full
 source comparison.

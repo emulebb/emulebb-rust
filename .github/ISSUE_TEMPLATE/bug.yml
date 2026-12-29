@@ -1,0 +1,43 @@
+name: Bug report
+description: Report a reproducible problem with the daemon, WebUI, API or a package.
+type: Bug
+body:
+  - type: markdown
+    attributes:
+      value: |
+        [Search existing issues](https://github.com/emulebb/emulebb-rust/issues) first. A short title is enough.
+        [Report suspected vulnerabilities privately](https://github.com/emulebb/emulebb-rust/security/advisories/new).
+        Redact API keys, addresses, personal paths and filenames. Never attach a raw diagnostic bundle.
+  - type: textarea
+    id: summary
+    attributes:
+      label: Summary
+      description: What were you trying to do, and what happened instead?
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: Environment
+      description: Include the version or commit, OS, CPU and package. For WebUI issues, include the browser.
+    validations:
+      required: true
+  - type: textarea
+    id: evidence
+    attributes:
+      label: Validation and evidence
+      description: Give the steps, frequency and any redacted error text. For eD2K or Kad, include the other client and version if known.
+    validations:
+      required: true
+  - type: textarea
+    id: acceptance
+    attributes:
+      label: Acceptance
+      description: What result would tell you the problem is fixed?
+    validations:
+      required: true
+  - type: input
+    id: references
+    attributes:
+      label: Related issue or specification
+      description: Link the original report, design or reference implementation and credit its author if applicable.

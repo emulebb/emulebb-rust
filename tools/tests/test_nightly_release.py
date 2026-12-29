@@ -13,6 +13,8 @@ from unittest import mock
 
 
 SCRIPT_PATH = Path(__file__).resolve().parents[1] / "nightly_release.py"
+# Resolve the same sibling modules when this file runs without the rest of the suite.
+sys.path.insert(0, str(SCRIPT_PATH.parent))
 SPEC = importlib.util.spec_from_file_location("nightly_release", SCRIPT_PATH)
 assert SPEC is not None and SPEC.loader is not None
 NIGHTLY = importlib.util.module_from_spec(SPEC)
@@ -308,6 +310,22 @@ class TestNightlyNotes(unittest.TestCase):
         self.assertIn("testing this nightly beta", rendered)
         self.assertNotIn("incompatible with the previous build", rendered)
         self.assertNotIn("experimental profile", rendered)
+
+    def test_numbered_highlights_stay_with_their_stable_release(self) -> None:
+        for channel, version in (("stable", "0.1.2"), ("candidate", "0.1.2"), ("stable", "0.1.3")):
+            with self.subTest(channel=channel, version=version):
+                notes = NIGHTLY.render_notes(
+                    version=version, channel=channel, previous_ref="rust-v0.1.1",
+                    source_sha="9" * 40, schema_version=154, previous_schema_version=152,
+                    minimum_upgrade_schema=147, changes=(),
+                )
+                if (channel, version) == ("stable", "0.1.2"):
+                    self.assertLess(notes.index("Retry delivery"), notes.index("## Profile compatibility"))
+                    self.assertIn("**Sources**", notes)
+                    self.assertIn("public IP change", notes)
+                    self.assertIn("retries the scan", notes)
+                else:
+                    self.assertNotIn("What changed in 0.1.2", notes)
 
     def test_preflight_notes_defer_platform_claims_until_inventory_is_verified(self) -> None:
         for channel in ("nightly", "candidate", "beta"):
