@@ -8,6 +8,7 @@ use tokio::sync::oneshot;
 use tokio::time::timeout;
 use tracing::debug;
 
+use super::destination::{Limit, Permit};
 use super::packet_info::{
     is_publish_opcode, opcode_name, outbound_transport_reason, targeted_request_reply,
 };
@@ -217,7 +218,12 @@ impl RpcManager {
             .await
         {
             if let Some(entry) = guard.take() {
-                emit_rpc_terminal(id, &entry, None, "transport_failed", Some(&e.to_string()));
+                let outcome = if matches!(e, NetError::RateLimited) {
+                    "rate_limited"
+                } else {
+                    "transport_failed"
+                };
+                emit_rpc_terminal(id, &entry, None, outcome, Some(&e.to_string()));
             }
             return Err(e);
         }
@@ -376,9 +382,18 @@ impl RpcManager {
             );
             return Err(error);
         }
+        // WHY: a saturated peer must not consume global or work-class slots
+        // while other contacts are ready. Recheck atomically after the wait.
+        let limit = Limit::for_request(addr.ip(), packet.opcode(), work_class);
+        if let Some(limit) = limit {
+            self.inner.destinations.lock().check(limit)?;
+        }
         let budget_started = std::time::Instant::now();
         self.rate_limiter_for_class(work_class).acquire().await;
         self.inner.global_rate_limiter.acquire().await;
+        let permit = limit
+            .map(|limit| Permit::reserve(&self.inner.destinations, limit))
+            .transpose()?;
         let wait_millis = budget_started.elapsed().as_millis() as u64;
         self.inner
             .observability
@@ -528,6 +543,11 @@ impl RpcManager {
         } else {
             Err(NetError::RequestCancelled)
         };
+        if send_result.is_ok()
+            && let Some(permit) = permit
+        {
+            permit.sent();
+        }
         let (outcome, drop_reason, detail) = match &send_result {
             Ok(()) => (KadUdpOutcome::SendSucceeded, None, None),
             Err(error) => (

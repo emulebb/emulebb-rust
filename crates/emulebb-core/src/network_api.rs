@@ -370,6 +370,14 @@ async fn run_ed2k_ban_prune_loop_with_clock(
     }
 }
 
+/// The immediate Tokio tick is not a checkpoint. Wait a full interval first.
+pub(super) async fn kad_checkpoint_interval() -> tokio::time::Interval {
+    let mut interval = tokio::time::interval(Duration::from_secs(15 * 60));
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    interval.tick().await;
+    interval
+}
+
 impl EmulebbCore {
     pub async fn import_kad_nodes_url(&self, url: &str) -> Result<bool> {
         let url = validate_url_import(url)?;
@@ -1179,9 +1187,7 @@ impl EmulebbCore {
             let checkpoint_dht = dht.clone();
             let checkpoint_shutdown = Arc::clone(&shutdown);
             tasks.push(tokio::spawn(async move {
-                let mut interval = tokio::time::interval(Duration::from_secs(15 * 60));
-                interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-                interval.tick().await;
+                let mut interval = kad_checkpoint_interval().await;
                 loop {
                     interval.tick().await;
                     if checkpoint_shutdown.load(Ordering::Acquire) {

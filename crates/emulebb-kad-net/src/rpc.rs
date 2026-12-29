@@ -6,6 +6,7 @@
 //! accepted or dropped.
 
 mod config;
+mod destination;
 mod fresh_probe;
 mod observability;
 mod outbound;
@@ -172,6 +173,7 @@ struct RpcInner {
     /// enabled. This is the stock `CPrefs::m_tLastContact` connection signal;
     /// it is deliberately independent from routing-table bootstrap state.
     last_contact_at: Mutex<Option<Instant>>,
+    destinations: Mutex<destination::Destinations>,
     global_rate_limiter: RateLimiter,
     interactive_rate_limiter: RateLimiter,
     harvest_rate_limiter: RateLimiter,
@@ -222,6 +224,7 @@ impl RpcManager {
             ip_filter: OnceLock::new(),
             kad_enabled: AtomicBool::new(true),
             last_contact_at: Mutex::new(None),
+            destinations: Mutex::default(),
             global_rate_limiter: RateLimiter::new(config.max_outbound_pps),
             interactive_rate_limiter: RateLimiter::new(
                 config

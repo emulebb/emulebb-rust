@@ -63,6 +63,67 @@ impl KadPublishCacheWork {
     }
 }
 
+async fn load_routing_snapshot(
+    db: &mpsc::SyncSender<DbRequest>,
+) -> Result<KadRoutingSnapshot, PersistenceError> {
+    let (response, receive) = oneshot::channel();
+    db.send(DbRequest {
+        command: DbCommand::KadLoad,
+        response,
+    })
+    .map_err(|_| PersistenceError::Worker)?;
+    let DbResponse::KadLoaded(saved) = receive.await.map_err(|_| PersistenceError::Worker)?? else {
+        return Err(PersistenceError::Worker);
+    };
+    Ok(saved)
+}
+
+async fn checkpoint_bundle(
+    db: &mpsc::SyncSender<DbRequest>,
+    runtime: &KadRuntime,
+    mut records: Vec<RoutingSnapshotContact>,
+) -> Result<i64, PersistenceError> {
+    if runtime.baseline.is_none() {
+        // WHY: A live import commits before publishing its delta. Concurrent changes
+        // can survive publication, so only an exact match can skip the first write.
+        let saved = load_routing_snapshot(db).await?;
+        if saved.revision != runtime.revision {
+            return Err(PersistenceError::Storage("Kad revision conflict".into()));
+        }
+        // SQLite orders raw bytes, whereas Kad compares little-endian words.
+        records.sort_unstable_by_key(|record| record.node_id.0);
+        if records
+            .iter()
+            .map(kad_persistence::to_metadata)
+            .eq(saved.contacts)
+        {
+            return Ok(saved.revision);
+        }
+    }
+    let mut contacts = Vec::with_capacity(records.len());
+    if contacts.capacity() > KAD_RESERVED_CAPACITY {
+        return Err(PersistenceError::TooLarge);
+    }
+    contacts.extend(records.iter().map(kad_persistence::to_metadata));
+    drop(records);
+    let (response, receive) = oneshot::channel();
+    db.send(DbRequest {
+        command: DbCommand::KadReplace {
+            expected_revision: runtime.revision,
+            contacts,
+        },
+        response,
+    })
+    .map_err(|_| PersistenceError::Worker)?;
+    let DbResponse::KadReplaced(revision) = receive
+        .await
+        .map_err(|_| PersistenceError::CommitUnknown)??
+    else {
+        return Err(PersistenceError::Worker);
+    };
+    revision.ok_or_else(|| PersistenceError::Storage("Kad revision conflict".into()))
+}
+
 pub(super) async fn process_runtime(
     db: &mpsc::SyncSender<DbRequest>,
     request: &mut Request,
@@ -86,17 +147,7 @@ pub(super) async fn process_runtime(
                 {
                     return Err(PersistenceError::Busy);
                 }
-                let (response, receive) = oneshot::channel();
-                db.send(DbRequest {
-                    command: DbCommand::KadLoad,
-                    response,
-                })
-                .map_err(|_| PersistenceError::Worker)?;
-                let DbResponse::KadLoaded(saved) =
-                    receive.await.map_err(|_| PersistenceError::Worker)??
-                else {
-                    return Err(PersistenceError::Worker);
-                };
+                let saved = load_routing_snapshot(db).await?;
                 let mut records = Vec::with_capacity(saved.contacts.len());
                 if records.capacity() > KAD_RESERVED_CAPACITY {
                     return Err(PersistenceError::TooLarge);
@@ -181,29 +232,7 @@ pub(super) async fn process_runtime(
                     .capture_routing_bundle()
                     .await
                     .map_err(|_| PersistenceError::Worker)?;
-                let mut contacts = Vec::with_capacity(records.len());
-                if contacts.capacity() > KAD_RESERVED_CAPACITY {
-                    return Err(PersistenceError::TooLarge);
-                }
-                contacts.extend(records.iter().map(kad_persistence::to_metadata));
-                drop(records);
-                let (response, receive) = oneshot::channel();
-                db.send(DbRequest {
-                    command: DbCommand::KadReplace {
-                        expected_revision: runtime.revision,
-                        contacts,
-                    },
-                    response,
-                })
-                .map_err(|_| PersistenceError::Worker)?;
-                let DbResponse::KadReplaced(revision) = receive
-                    .await
-                    .map_err(|_| PersistenceError::CommitUnknown)??
-                else {
-                    return Err(PersistenceError::Worker);
-                };
-                runtime.revision = revision
-                    .ok_or_else(|| PersistenceError::Storage("Kad revision conflict".into()))?;
+                runtime.revision = checkpoint_bundle(db, runtime, records).await?;
                 let bytes = projection
                     .keys
                     .capacity()
@@ -249,17 +278,7 @@ pub(super) async fn process_runtime(
                     };
                     identity
                 };
-                let (response, receive) = oneshot::channel();
-                db.send(DbRequest {
-                    command: DbCommand::KadLoad,
-                    response,
-                })
-                .map_err(|_| PersistenceError::Worker)?;
-                let DbResponse::KadLoaded(saved) =
-                    receive.await.map_err(|_| PersistenceError::Worker)??
-                else {
-                    return Err(PersistenceError::Worker);
-                };
+                let saved = load_routing_snapshot(db).await?;
                 if pending_only
                     && saved.initialization
                         == emulebb_metadata::DiscoveryInitializationStatus::Initialized

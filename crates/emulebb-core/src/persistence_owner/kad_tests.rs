@@ -148,7 +148,7 @@ async fn final_kad_waits_for_cancelled_category_sql_and_reserved_probe_bytes() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn kad_runtime_checkpoints_only_changed_state_and_seals_on_finish() {
     let (store, _, owner) = setup();
     let dht = test_dht(&owner).await;
@@ -168,6 +168,10 @@ async fn kad_runtime_checkpoints_only_changed_state_and_seals_on_finish() {
         9,
     );
     dht.add_contact(peer.clone()).await.unwrap();
+    let start = tokio::time::Instant::now();
+    let mut interval = crate::network_api::kad_checkpoint_interval().await;
+    let period = std::time::Duration::from_secs(15 * 60);
+    assert_eq!(interval.tick().await, start + period);
     owner.checkpoint_kad(&dht, false).await.unwrap();
     wait_for_slots(&owner, 0).await;
     let saved = store.load_kad_routing_snapshot().unwrap();
@@ -177,9 +181,10 @@ async fn kad_runtime_checkpoints_only_changed_state_and_seals_on_finish() {
         saved.initialization,
         emulebb_metadata::DiscoveryInitializationStatus::Pending
     );
+    assert_eq!(interval.tick().await, start + 2 * period);
     owner.checkpoint_kad(&dht, false).await.unwrap();
     wait_for_slots(&owner, 0).await;
-    assert_eq!(store.load_kad_routing_snapshot().unwrap().revision, 1);
+    assert_eq!(store.load_kad_routing_snapshot().unwrap(), saved);
     owner.finish_kad(&dht).await.unwrap();
     assert_eq!(
         store.load_kad_routing_snapshot().unwrap().initialization,
@@ -507,6 +512,128 @@ async fn a_second_loss_before_bootstrap_keeps_ephemeral_hints_until_profile_repl
     ));
     owner.finish_kad(&fourth).await.unwrap();
     owner.close_and_drain().await.unwrap();
+}
+
+#[tokio::test]
+async fn kad_seed_and_url_imports_commit_before_shutdown_and_survive_restart() {
+    use crate::tests::discovery_fixture::{Reply, server};
+    use emulebb_kad_dht::bootstrap::{BootstrapContact, encode_nodes_dat};
+    use emulebb_kad_proto::{KadUdpKey, NodeId};
+    use std::{fs, net::Ipv4Addr};
+
+    let root = crate::rust_test_tmp_root().join(uuid::Uuid::new_v4().to_string());
+    fs::create_dir_all(root.parent().unwrap()).unwrap();
+    fs::create_dir(&root).unwrap();
+    let path = root.join("metadata.sqlite");
+    let nodes = root.join("nodes.dat");
+    let servers = root.join("server.met");
+    let untouched = || {
+        assert!(!nodes.try_exists().unwrap());
+        assert!(!servers.try_exists().unwrap());
+    };
+    let mut network =
+        crate::tests::test_network_config_with_store(&root, Default::default(), Default::default());
+    network.egress_route = emulebb_ed2k::networking::EgressRoute::DirectSystemRoute;
+    network.vpn_guard.mode = emulebb_settings::product::VpnMode::Off;
+    network.bind_ip = Ipv4Addr::LOCALHOST;
+    network.p2p_bind_ip = None;
+    let core = crate::EmulebbCore::new_with_network(
+        "test",
+        crate::FileIndex::open(&path).unwrap(),
+        &root,
+        Some(network),
+    )
+    .unwrap();
+    let owner = core
+        .persistence_owner
+        .owner(&core.metadata_store, &core.state)
+        .unwrap();
+    let identity = owner.load_or_create_kad_node_id().await.unwrap();
+    let binding = Some(Ipv4Addr::new(198, 51, 100, 17));
+    let ips = [
+        Ipv4Addr::new(192, 0, 2, 7),
+        Ipv4Addr::new(198, 51, 100, 7),
+        Ipv4Addr::new(203, 0, 113, 7),
+    ];
+    let document = |n: u8| {
+        let mut id = [n; 16];
+        id[3] = 255 - n;
+        encode_nodes_dat(&[BootstrapContact {
+            node_id: NodeId::from_bytes(id),
+            ip: ips[usize::from(n - 1)],
+            udp_port: 4672,
+            tcp_port: 4662,
+            version: 9,
+            udp_key: KadUdpKey::new(0x1234_0000 + u32::from(n)),
+            udp_key_ip: binding,
+            verified: true,
+        }])
+        .unwrap()
+    };
+    let reader = MetadataStore::open(&path).unwrap();
+    assert_eq!(
+        import_kad(&owner, &document(1), true)
+            .await
+            .unwrap()
+            .unwrap(),
+        1
+    );
+    assert!(!core.kad_discovery_pending().await.unwrap());
+    untouched();
+    let source = server(vec![Reply::body(&document(2)), Reply::body(&document(3))]).await;
+    assert!(core.import_kad_nodes_url(&source.url).await.unwrap());
+    let stopped = reader.load_kad_routing_snapshot().unwrap();
+    assert_eq!(stopped.revision, 2);
+    assert_eq!(stopped.contacts.len(), 2);
+    untouched();
+
+    let dht = test_dht(&owner).await;
+    dht.set_public_ip_for_udp_keys(binding).await;
+    owner.attach_kad(&dht).await.unwrap().commit();
+    wait_for_slots(&owner, 0).await;
+    dht.set_running(true);
+    assert!(dht.is_running());
+    assert!(core.import_kad_nodes_url(&source.url).await.unwrap());
+    let saved = reader.load_kad_routing_snapshot().unwrap();
+    assert_eq!(saved.revision, 3);
+    assert_eq!(saved.contacts.len(), 3);
+    assert_eq!(&saved.contacts[..2], stopped.contacts.as_slice());
+    for (n, row) in (1u8..=3).zip(&saved.contacts) {
+        let mut id = [n; 16];
+        id[3] = 255 - n;
+        assert_eq!(row.node_id, id);
+        assert_eq!(row.ip, u32::from(ips[usize::from(n - 1)]));
+        assert_eq!((row.udp_port, row.tcp_port, row.version), (4672, 4662, 9));
+        assert_eq!(row.udp_key, 0x1234_0000 + u32::from(n));
+        assert_eq!(row.udp_key_ip, binding.map(u32::from));
+        assert!(row.verified);
+    }
+    assert_eq!(dht.routing_contacts().await.len(), 3);
+    untouched();
+    owner.checkpoint_kad(&dht, false).await.unwrap();
+    assert_eq!(reader.load_kad_routing_snapshot().unwrap(), saved);
+    untouched();
+    for file in [&nodes, &servers] {
+        fs::write(file, b"operator input").unwrap();
+    }
+    dht.register_peer_key("203.0.113.7:4672".parse().unwrap(), 42);
+    owner.checkpoint_kad(&dht, false).await.unwrap();
+    let mut expected = saved;
+    expected.revision += 1;
+    expected.contacts[2].udp_key = 42;
+    assert_eq!(reader.load_kad_routing_snapshot().unwrap(), expected);
+    owner.finish_kad(&dht).await.unwrap();
+    core.drain_persistence().await.unwrap();
+    drop((reader, dht, owner, core));
+    for file in [&nodes, &servers] {
+        assert_eq!(fs::read(file).unwrap(), b"operator input");
+    }
+
+    let reopened = MetadataStore::open(&path).unwrap();
+    assert_eq!(reopened.load_or_create_kad_node_id().unwrap(), identity);
+    assert_eq!(reopened.load_kad_routing_snapshot().unwrap(), expected);
+    drop(reopened);
+    fs::remove_dir_all(root).unwrap();
 }
 
 #[tokio::test]

@@ -1,7 +1,9 @@
 use super::*;
 use crate::error::NetError;
 use emulebb_kad_proto::constants::opcode;
-use emulebb_kad_proto::{Req, Res};
+use emulebb_kad_proto::{
+    Ed2kHash, PublishEntry, PublishKeyReq, PublishRes, PublishSourceReq, Req, Res,
+};
 use std::collections::{HashSet, VecDeque};
 use std::net::{IpAddr, Ipv4Addr};
 
@@ -73,7 +75,8 @@ impl RollingLookupWindow {
     }
 }
 
-// Model the frozen eMule 0.72a PacketTracking.cpp mixed-opcode lookup case.
+// Historical mixed-opcode case described by aMule for eMule 0.70b.
+// Stock 0.72a (ac3d52ea) scans for a matching opcode and has separate credit.
 // A preceding HELLO at each peer leaves 40 s of credit. Its lookup charges
 // 6 s against that same bucket, including when a lookup exceeds the credit.
 // The logical workload timestamps drive credit, independently of the RPC timer.
@@ -173,7 +176,7 @@ async fn send_lookup(
     }
 }
 
-async fn measure(cap: Option<usize>, workload: &[Lookup]) -> Measurement {
+fn unthrottled_rpc() -> (RpcManager, Arc<MockTransport>) {
     let transport = Arc::new(MockTransport::new(make_local_addr()));
     let rpc = RpcManager::new(
         Arc::clone(&transport),
@@ -189,13 +192,20 @@ async fn measure(cap: Option<usize>, workload: &[Lookup]) -> Measurement {
             ..Default::default()
         },
     );
-    let receiver = rpc.start();
+    (rpc, transport)
+}
+
+async fn measure(cap: Option<usize>, workload: &[Lookup]) -> Measurement {
     let mut window = RollingLookupWindow::default();
     let mut peers = HashMap::<IpAddr, StockLookupBudget>::new();
     let mut measurement = Measurement::default();
     let mut useful_targets = HashSet::new();
 
+    // Isolate the historical experiment's simulated cap from production
+    // accounting. The production workload below uses a single shared manager.
     for &lookup in workload {
+        let (rpc, transport) = unthrottled_rpc();
+        let receiver = rpc.start();
         let outcome = if window.admit(lookup, cap) {
             let stock = peers.entry(lookup.addr.ip()).or_default();
             measurement.datagrams += 1;
@@ -203,6 +213,7 @@ async fn measure(cap: Option<usize>, workload: &[Lookup]) -> Measurement {
         } else {
             Outcome::LocalDeferral
         };
+        receiver.abort();
         assert_eq!(rpc.pending_len(), 0);
         assert!(transport.drain_outgoing().is_empty());
 
@@ -221,13 +232,12 @@ async fn measure(cap: Option<usize>, workload: &[Lookup]) -> Measurement {
         }
     }
 
-    receiver.abort();
     measurement.useful_targets = useful_targets.len();
     measurement
 }
 
 #[tokio::test(start_paused = true)]
-async fn rolling_lookup_caps_against_stock_shaped_peer() {
+async fn rolling_lookup_caps_against_historical_mixed_opcode_peer() {
     let workload = seeded_workload();
     for (cap, expected) in [
         (
@@ -263,4 +273,138 @@ async fn rolling_lookup_caps_against_stock_shaped_peer() {
     ] {
         assert_eq!(measure(cap, &workload).await, expected, "cap {cap:?}");
     }
+}
+
+fn request_for(id: u8) -> KadPacket {
+    KadPacket::Req(Req {
+        count: 2,
+        target: NodeId::from_bytes([id; 16]),
+        recipient_id: NodeId::from_bytes([id + 32; 16]),
+    })
+}
+
+fn keyword_chunk(first: u8) -> KadPacket {
+    KadPacket::PublishKeyReq(PublishKeyReq {
+        target: NodeId::from_bytes([42; 16]),
+        entries: (first..first + 50)
+            .map(|id| PublishEntry {
+                hash: Ed2kHash::from_bytes([id; 16]),
+                tags: Vec::new(),
+            })
+            .collect(),
+    })
+}
+
+#[tokio::test(start_paused = true)]
+async fn publication_leaves_lookup_capacity_and_charges_each_keyword_datagram() {
+    use RpcWorkClass::{Harvest, Interactive, Publish};
+    let (rpc, transport) = unthrottled_rpc();
+    let receiver = rpc.start();
+    let peer = SocketAddr::from((CROWDED_IP, 4672));
+    let changed = SocketAddr::from((CROWDED_IP, 4673));
+    let alternate = SocketAddr::from((ALTERNATE_IP, 4672));
+    let start = tokio::time::Instant::now();
+    let mut stock = StockLookupBudget {
+        last_ms: 0,
+        credit_ms: 60_000,
+    };
+    for mut lookup in seeded_workload().into_iter().take(5) {
+        lookup.work_class = Publish;
+        assert_eq!(
+            send_lookup(&rpc, &transport, &mut stock, lookup).await,
+            Outcome::Response
+        );
+    }
+    let store = |request| {
+        rpc.request_with_class(
+            peer,
+            request,
+            opcode::PUBLISH_RES,
+            RESPONSE_TIMEOUT,
+            Publish,
+        )
+    };
+    let chunks = [keyword_chunk(0), keyword_chunk(50), keyword_chunk(100)];
+    let search = request_for(6);
+    let harvest = request_for(7);
+    let deferred = request_for(8);
+    let (first, second, third, blocked, interactive, discovery, ()) = tokio::join!(
+        biased;
+        store(&chunks[0]),
+        store(&chunks[1]),
+        store(&chunks[2]),
+        rpc.request_with_class(changed, &deferred, opcode::RES, RESPONSE_TIMEOUT, Publish),
+        rpc.request_with_class(changed, &search, opcode::RES, RESPONSE_TIMEOUT, Interactive),
+        rpc.request_with_class(peer, &harvest, opcode::RES, RESPONSE_TIMEOUT, Harvest),
+        async {
+            let outgoing = transport.drain_outgoing();
+            assert_eq!(outgoing.len(), 5);
+            for (index, (addr, wire)) in outgoing.into_iter().enumerate() {
+                let packet = KadPacket::decode(&wire).unwrap();
+                let reply = match packet {
+                    KadPacket::PublishKeyReq(req) => {
+                        let KadPacket::PublishKeyReq(expected) = &chunks[index] else { unreachable!() };
+                        assert_eq!(&req, expected);
+                        KadPacket::PublishRes(PublishRes { target: req.target, load: 7, options: None })
+                    }
+                    KadPacket::Req(req) => KadPacket::Res(Res { target: req.target, contacts: Vec::new() }),
+                    _ => panic!("unexpected outbound packet"),
+                };
+                transport.inject(reply.encode().unwrap(), addr).await;
+            }
+        }
+    );
+    for ack in [first, second, third] {
+        assert!(matches!(ack, Ok(KadPacket::PublishRes(_))));
+    }
+    assert!(matches!(blocked, Err(NetError::RateLimited)));
+    assert!(matches!(interactive, Ok(KadPacket::Res(_))));
+    assert!(matches!(discovery, Ok(KadPacket::Res(_))));
+    assert_eq!(rpc.pending_len(), 0);
+    assert_eq!(start.elapsed(), Duration::ZERO);
+
+    let source = KadPacket::PublishSourceReq(PublishSourceReq {
+        target: NodeId::from_bytes([91; 16]),
+        publisher_id: NodeId::ZERO,
+        tags: Vec::new(),
+    });
+    for addr in [peer, changed] {
+        rpc.send_with_class(addr, &source, Publish).await.unwrap();
+    }
+    assert_eq!(transport.drain_outgoing().len(), 2);
+    tokio::time::advance(Duration::from_millis(WINDOW_MS - 1)).await;
+    for packet in [&source, &chunks[0], &search] {
+        assert!(matches!(
+            rpc.send(changed, packet).await,
+            Err(NetError::RateLimited)
+        ));
+        rpc.send(alternate, packet).await.unwrap();
+        assert!(matches!(transport.drain_outgoing().as_slice(), [(addr, _)] if *addr == alternate));
+    }
+    tokio::time::advance(Duration::from_millis(1)).await;
+    for packet in [&source, &chunks[0], &search] {
+        rpc.send(peer, packet).await.unwrap();
+    }
+    assert_eq!(transport.drain_outgoing().len(), 3);
+    receiver.abort();
+}
+
+#[tokio::test(start_paused = true)]
+async fn cancelled_dispatch_does_not_spend_destination_credit() {
+    let (rpc, transport) = unthrottled_rpc();
+    let addr = SocketAddr::from((CROWDED_IP, 4672));
+    let packet = keyword_chunk(0);
+    for _ in 0..3 {
+        assert!(matches!(
+            rpc.send_with_class_when(addr, &packet, RpcWorkClass::Publish, &|| false)
+                .await,
+            Err(NetError::RequestCancelled)
+        ));
+    }
+    assert_eq!(rpc.pending_len(), 0);
+    assert!(transport.drain_outgoing().is_empty());
+    for _ in 0..3 {
+        rpc.send(addr, &packet).await.unwrap();
+    }
+    assert_eq!(transport.drain_outgoing().len(), 3);
 }
