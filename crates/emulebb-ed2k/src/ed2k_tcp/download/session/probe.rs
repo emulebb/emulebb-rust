@@ -3,6 +3,7 @@ mod accepted;
 mod exchange;
 use super::*;
 use crate::ed2k_server::Ed2kFoundSource;
+use crate::ed2k_tcp::peer_upload::{ConnectedPeer, PeerConnectionGuards};
 use crate::ed2k_tcp::{
     Ed2kPeerConnectionOrigin, Ed2kTransport, EmuleTcpPacket, PeerHelloUdpReachability,
     PeerSourceExchangeRequest, encode_hello_request_with_share_policy,
@@ -244,31 +245,35 @@ impl Ed2kPreparedPeer {
             "rejected prepared peer identity"
         );
         let connection_state = state.connection_state();
-        let result = drive_connected_download_files(
+        drive_connected_download_files(
             ConnectedDownloadOptions {
-                dispatcher: &mut self.dispatcher,
-                peer_addr,
+                peer: Box::new(ConnectedPeer {
+                    dispatcher: self.dispatcher,
+                    upload: upload_facet,
+                    connection: connection_state,
+                    guards: PeerConnectionGuards {
+                        _peer: self._peer_connection,
+                        endpoint: Some(self._endpoint),
+                        _source: Some(self._connection),
+                    },
+                }),
                 hello_identity: self.hello_identity.clone(),
                 secure_ident: self.secure_ident.as_ref(),
                 transfer_runtime: runtime,
                 timeout: options.timeout,
                 peer_user_hash: Some(self.availability.user_hash),
                 peer_connect_options: Some(self.profile.connect_options),
-                connection_state,
                 prepared: Some(PreparedDownloadSession {
                     state,
                     metadata: std::mem::take(&mut self.metadata),
                 }),
                 established_context: options.established_context.as_ref(),
-                upload_facet: &mut upload_facet,
                 upload_context: options.upload_context.as_ref(),
                 reask_register: options.reask_register,
             },
             files,
         )
-        .await;
-        upload_facet.release(runtime).await;
-        result
+        .await
     }
 }
 
@@ -374,6 +379,7 @@ async fn run_probe(
             secure_ident: options.secure_ident.as_ref(),
             runtime,
             parts,
+            upload: None,
             accepted_callback_dht: None,
         },
         state,

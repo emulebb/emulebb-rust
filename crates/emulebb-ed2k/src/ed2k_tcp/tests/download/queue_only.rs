@@ -389,6 +389,11 @@ async fn clear_tcp_queue_session_negotiates_an_obfuscated_udp_reask() {
 }
 
 #[tokio::test]
+async fn returning_grant_preserves_a_reverse_upload_started_before_accept() {
+    exercise_queued_grant(GrantEnd::ReverseFirst).await;
+}
+
+#[tokio::test]
 async fn queued_grant_listener_shutdown_flushes_the_received_prefix() {
     exercise_queued_grant(GrantEnd::Disconnect).await;
 }
@@ -420,6 +425,7 @@ async fn queued_grant_after_ack_rank_5() {
 
 enum GrantEnd {
     Complete,
+    ReverseFirst,
     AfterAck(u16),
     Disconnect,
     Retire,
@@ -604,6 +610,15 @@ async fn exercise_queued_grant(end: GrantEnd) {
     };
     let mut peer = connect_peer_and_exchange_hello(bound, identity.clone()).await;
     assert_ne!(peer.local_addr().unwrap(), peer_addr);
+    let existing_upload = if matches!(end, GrantEnd::ReverseFirst) {
+        let reverse = seed_verified_upload(&runtime, "reverse.zip", vec![0xC2; 4096]).await;
+        request_upload_file(&mut peer, &reverse.file_hash).await;
+        wait_for_upload_accept_timeout(&mut peer).await;
+        let slot = runtime.upload_queue_snapshot().await[0].id;
+        Some((reverse, slot))
+    } else {
+        None
+    };
     peer.write_all(&encode_accept_upload_req()).await.unwrap();
     let claim = tokio::time::timeout(
         crate::ed2k_tcp::ED2K_CONNECTION_IDLE_TIMEOUT,
@@ -662,11 +677,39 @@ async fn exercise_queued_grant(end: GrantEnd) {
         }
     }
     assert!(rx.try_recv().is_err());
-    if matches!(end, GrantEnd::Complete | GrantEnd::AfterAck(_)) {
+    if matches!(end, GrantEnd::Complete) {
+        let reverse = seed_verified_upload(&runtime, "reverse.zip", vec![0xC2; 4096]).await;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            start_reverse_upload(&mut peer, &runtime, &reverse, PEER_HASH).await;
+            peer.write_all(&encode_packet(OP_EDONKEYPROT, OP_CANCELTRANSFER, &[]))
+                .await
+                .unwrap();
+        })
+        .await
+        .expect("returning grant must service the reverse upload");
+        assert!(
+            rx.try_recv().is_err(),
+            "upload cancellation retired the grant"
+        );
+    }
+    if let Some((reverse, slot)) = existing_upload {
+        assert_eq!(runtime.upload_queue_snapshot().await[0].id, slot);
+        request_upload_parts(&mut peer, &reverse.file_hash, &[(0, 4096)]).await;
+        assert_eq!(
+            read_upload_bytes(&mut peer, &reverse.file_hash, 0, 4096).await,
+            reverse.payload
+        );
+        send_cancel_transfer(&mut peer).await;
+    }
+    if matches!(
+        end,
+        GrantEnd::Complete | GrantEnd::ReverseFirst | GrantEnd::AfterAck(_)
+    ) {
         let part = encode_sending_part(&file_hash, 0, SIZE, &payload, false).unwrap();
         peer.write_all(&part).await.unwrap();
         peer.shutdown().await.unwrap();
         owner.await.unwrap();
+        assert!(runtime.upload_queue_snapshot().await.is_empty());
         assert!(runtime.manifest(job.token).await.unwrap().completed);
         if let GrantEnd::AfterAck(rank) = end {
             println!(

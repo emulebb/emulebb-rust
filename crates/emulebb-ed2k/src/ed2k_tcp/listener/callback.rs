@@ -25,6 +25,7 @@ use crate::{
 };
 
 use super::super::callback_crypt::{Attempt, AuthorizedDial};
+use super::super::peer_upload::ConnectedPeer;
 use super::super::{Ed2kHelloIdentity, Ed2kPeerDownloadOutcome, Ed2kSecureIdent, Ed2kTransport};
 use super::session::{Ed2kConnectionContext, Ed2kSessionSource, handle_connection};
 use crate::ed2k_transfer::{DownloadRouteSource, Ed2kCallbackDownload};
@@ -108,16 +109,55 @@ impl fmt::Debug for DownloadObserver {
         f.write_str("DownloadObserver")
     }
 }
+#[derive(Debug)]
+struct UploadOwner {
+    runtime: std::sync::Weak<Ed2kTransferRuntime>,
+    capacity: Arc<tokio::sync::Semaphore>,
+}
+
+/// A reverse upload already has an admission and a socket. Keep handoffs
+/// independent of callback dial capacity, and bound queued plus active work.
+struct UploadHandoff {
+    peer: Box<ConnectedPeer>,
+    permit: tokio::sync::OwnedSemaphorePermit,
+}
 
 /// Cloneable producer for the listener-owned callback-session supervisor.
 #[derive(Debug, Clone)]
 pub struct Ed2kCallbackSessionHandle {
     sender: mpsc::Sender<PendingCallback>,
+    uploads: mpsc::Sender<UploadHandoff>,
+    upload_owner: Arc<std::sync::OnceLock<UploadOwner>>,
     registry: Ed2kPeerConnectionRegistry,
     observer: Option<DownloadObserver>,
 }
 
 impl Ed2kCallbackSessionHandle {
+    pub(in crate::ed2k_tcp) fn try_continue_upload(
+        &self,
+        peer: Box<ConnectedPeer>,
+        runtime: &Ed2kTransferRuntime,
+    ) -> Result<(), Box<ConnectedPeer>> {
+        // WHY: channels can outlive the listener. A slot belongs only to
+        // the transfer runtime which issued its handle.
+        let Some(owner) = self.upload_owner.get() else {
+            return Err(peer);
+        };
+        if owner
+            .runtime
+            .upgrade()
+            .is_none_or(|active| !std::ptr::eq(active.as_ref(), runtime))
+        {
+            return Err(peer);
+        }
+        let Ok(permit) = Arc::clone(&owner.capacity).try_acquire_owned() else {
+            return Err(peer);
+        };
+        self.uploads
+            .try_send(UploadHandoff { peer, permit })
+            .map_err(|error| error.into_inner().peer)
+    }
+
     /// Settle negative evidence inline on the listener after ticket acknowledgement.
     /// No additional task or unbounded notification queue outlives the session.
     #[must_use]
@@ -202,6 +242,8 @@ impl Ed2kCallbackSessionHandle {
 #[derive(Debug)]
 pub struct Ed2kCallbackSessionInbox {
     receiver: mpsc::Receiver<PendingCallback>,
+    uploads: mpsc::Receiver<UploadHandoff>,
+    upload_owner: Arc<std::sync::OnceLock<UploadOwner>>,
 }
 
 #[cfg(test)]
@@ -223,13 +265,21 @@ fn callback_session_channel_with_capacity(
     capacity: usize,
 ) -> (Ed2kCallbackSessionHandle, Ed2kCallbackSessionInbox) {
     let (sender, receiver) = mpsc::channel(capacity);
+    let (uploads, upload_inbox) = mpsc::channel(capacity);
+    let upload_owner = Arc::new(std::sync::OnceLock::new());
     (
         Ed2kCallbackSessionHandle {
             sender,
+            uploads,
+            upload_owner: Arc::clone(&upload_owner),
             registry: Ed2kPeerConnectionRegistry::default(),
             observer: None,
         },
-        Ed2kCallbackSessionInbox { receiver },
+        Ed2kCallbackSessionInbox {
+            receiver,
+            uploads: upload_inbox,
+            upload_owner,
+        },
     )
 }
 
@@ -259,6 +309,12 @@ pub(in crate::ed2k_tcp) async fn run_callback_session_supervisor(
     runtime: Ed2kCallbackSessionRuntime,
 ) {
     let mut sessions = JoinSet::new();
+    let mut uploads = JoinSet::new();
+    let capacity = inbox.uploads.max_capacity();
+    let owner = inbox.upload_owner.get_or_init(|| UploadOwner {
+        runtime: Arc::downgrade(&runtime.transfer_runtime),
+        capacity: Arc::new(tokio::sync::Semaphore::new(capacity)),
+    });
     let mut inbox_open = true;
 
     loop {
@@ -267,6 +323,17 @@ pub(in crate::ed2k_tcp) async fn run_callback_session_supervisor(
             () = runtime.cancel.cancelled() => break,
             Some(joined) = sessions.join_next(), if !sessions.is_empty() => {
                 record_callback_result(joined);
+            }
+            Some(joined) = uploads.join_next(), if !uploads.is_empty() => {
+                record_callback_result(joined);
+            }
+            Some(handoff) = inbox.uploads.recv() => {
+                let runtime = runtime.clone();
+                uploads.spawn(async move {
+                    let UploadHandoff { peer, permit: _permit } = handoff;
+                    let peer_addr = peer.dispatcher.peer_addr();
+                    serve_peer(runtime, Ed2kSessionSource::ContinuedUpload(peer), peer_addr).await
+                });
             }
             command = inbox.receiver.recv(),
                 if inbox_open && sessions.len() < CALLBACK_SESSION_CAPACITY =>
@@ -280,12 +347,24 @@ pub(in crate::ed2k_tcp) async fn run_callback_session_supervisor(
             }
         }
 
-        if !inbox_open && sessions.is_empty() {
+        if !inbox_open && sessions.is_empty() && uploads.is_empty() {
             return;
         }
     }
 
     inbox.receiver.close();
+    owner.capacity.close();
+    inbox.uploads.close();
+    while let Some(mut handoff) = inbox.uploads.recv().await {
+        handoff
+            .peer
+            .upload
+            .retire_locally(&runtime.transfer_runtime)
+            .await;
+    }
+    while let Some(joined) = uploads.join_next().await {
+        record_callback_result(joined);
+    }
     while let Some(joined) = sessions.join_next().await {
         record_callback_result(joined);
     }
@@ -384,13 +463,26 @@ async fn serve_callback_session(
         transport.mode.as_str()
     );
 
-    handle_connection(
+    serve_peer(
+        runtime,
         Ed2kSessionSource::CallbackUpload {
             transport: Box::new(transport),
             expected_user_hash: request.expected_user_hash,
             attempt,
         },
         request.peer_addr,
+    )
+    .await
+}
+
+async fn serve_peer(
+    runtime: Ed2kCallbackSessionRuntime,
+    source: Ed2kSessionSource,
+    peer_addr: SocketAddr,
+) -> anyhow::Result<()> {
+    handle_connection(
+        source,
+        peer_addr,
         Ed2kConnectionContext {
             dht: &runtime.dht,
             server_state: &runtime.server_state,

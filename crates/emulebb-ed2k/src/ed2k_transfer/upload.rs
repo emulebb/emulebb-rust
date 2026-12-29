@@ -639,6 +639,10 @@ impl Ed2kTransferRuntime {
             .note_uploaded_bytes(handle, byte_count, now)
     }
 
+    pub(crate) async fn next_upload_send_at(&self) -> Option<Instant> {
+        self.upload_queue.lock().await.next_upload_send_at()
+    }
+
     pub(crate) async fn reserve_upload_payload_budget(
         &self,
         byte_count: u64,
@@ -674,6 +678,18 @@ impl Ed2kTransferRuntime {
             .lock()
             .await
             .release_session(handle, Instant::now());
+        self.flush_released_upload(handle).await;
+    }
+
+    pub(crate) async fn retire_local_upload_session(&self, handle: &Ed2kUploadSessionHandle) {
+        self.upload_queue
+            .lock()
+            .await
+            .retire_local_session(handle, Instant::now());
+        self.flush_released_upload(handle).await;
+    }
+
+    async fn flush_released_upload(&self, handle: &Ed2kUploadSessionHandle) {
         // Drain any demand-upload bytes a contended per-fragment `try_write` left
         // parked for this file (RUST-PAR-025 Note-1). Session release is off the
         // hot path, so this final flush may block briefly on the catalog write lock

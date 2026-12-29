@@ -425,6 +425,33 @@ fn short_failed_disconnect_cools_the_peer() {
     );
 }
 
+#[test]
+fn local_retirement_promotes_the_waiter_without_cooling_the_peer() {
+    let mut state = Ed2kUploadQueueState::new(cooldown_config());
+    let t0 = Instant::now();
+    let peer = upload_peer(1, 1, 0x0A00_0001);
+    let (active, status) = begin(&mut state, peer.clone(), 1, t0);
+    assert_eq!(status, Ed2kUploadSessionStatus::Granted);
+    let (waiter, status) = begin(&mut state, upload_peer(2, 2, 0x0A00_0002), 2, t0);
+    assert!(is_waiting(status));
+
+    let end = t0 + Duration::from_secs(2);
+    state.retire_local_session(&active, end);
+    assert_eq!(
+        state.poll_session(&waiter, end, false),
+        Ed2kUploadSessionStatus::Granted
+    );
+    state.release_session(&waiter, end);
+    let (new_session, status) = begin(&mut state, peer, 11, end);
+    assert_eq!(status, Ed2kUploadSessionStatus::Granted);
+    // Late cleanup of the old socket cannot evict a new owner.
+    state.retire_local_session(&active, end);
+    assert_eq!(
+        state.poll_session(&new_session, end, false),
+        Ed2kUploadSessionStatus::Granted
+    );
+}
+
 /// A productive session (> 1 MB served) ending young is NOT churn: no cooldown,
 /// so the same peer is immediately re-grantable.
 #[test]

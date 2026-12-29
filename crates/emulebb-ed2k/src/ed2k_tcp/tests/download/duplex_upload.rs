@@ -427,3 +427,313 @@ async fn run_duplex_upload(case: DuplexCase) {
     );
     server.await.unwrap();
 }
+
+#[tokio::test]
+async fn completed_download_keeps_upload_until_peer_cancels() {
+    run_continuation(false, UploadEnd::Cancel).await;
+}
+
+#[tokio::test]
+async fn completed_download_does_not_handoff_a_cancelled_upload() {
+    run_continuation(false, UploadEnd::CancelledFirst).await;
+}
+
+#[tokio::test]
+async fn completed_download_preserves_real_upload_disconnect_under_pressure() {
+    run_continuation(false, UploadEnd::Disconnect).await;
+}
+
+#[tokio::test]
+async fn prepared_download_hands_off_the_granted_slot_until_end_of_download() {
+    run_continuation(true, UploadEnd::Finish).await;
+}
+
+#[tokio::test]
+async fn prepared_download_handoff_obeys_listener_shutdown() {
+    run_continuation(true, UploadEnd::Shutdown).await;
+}
+
+#[tokio::test]
+async fn unavailable_handoff_releases_locally_without_a_churn_penalty() {
+    run_continuation(false, UploadEnd::Unavailable).await;
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum UploadEnd {
+    Cancel,
+    CancelledFirst,
+    Disconnect,
+    Finish,
+    Shutdown,
+    Unavailable,
+}
+
+async fn run_continuation(prepared: bool, end: UploadEnd) {
+    tokio::time::timeout(
+        Duration::from_secs(15),
+        exercise_continuation(prepared, end),
+    )
+    .await
+    .expect("a download or upload owner failed to settle");
+}
+
+async fn exercise_continuation(prepared: bool, end: UploadEnd) {
+    use crate::ed2k_tcp::{
+        Ed2kPeerProbeOptions, Ed2kPeerProbeOutcome, Ed2kPeerUploadContext,
+        Ed2kPreparedDownloadOptions, listener::session::upload_peer_identity_from_socket,
+        probe_file_from_peer,
+    };
+    use crate::ed2k_transfer::{DownloadConnectionRoute, Ed2kUploadSessionStatus};
+
+    let fixture = ListenerTestRuntime::new(
+        "duplex-continuation",
+        listener_hello_identity(),
+        [0xA7; 16],
+        0x1122_3344,
+    )
+    .await;
+    fixture.use_one_slot_upload_queue().await;
+    let runtime = &fixture.transfer_runtime;
+    let reverse = fixture
+        .seed_verified_upload_file("reverse.zip", vec![0xA1; 4096])
+        .await;
+    let payload = vec![0x5A; 32_768];
+    let size = payload.len() as u64;
+    let hash = Ed2kHash::from_bytes(Md4::digest(&payload).into());
+    let job =
+        crate::ed2k_transfer::test_support::admit_download_job(runtime, hash, "A.bin".into(), size);
+    runtime.ensure_job(&job).await.unwrap();
+
+    let listener = TcpListener::bind(test_bind_addr()).await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let source = test_download_source(hash, addr.port());
+    let (sessions, shutdown, supervisor) = fixture.spawn_callback_session_supervisor();
+    let established_context = Some(Ed2kEstablishedPeerContext {
+        dht: fixture.dht.clone(),
+        kad_firewall: Arc::clone(&fixture.kad_firewall),
+        callback_sessions: if end == UploadEnd::Unavailable {
+            callback_session_handle_for_test()
+        } else {
+            sessions
+        },
+        server_state: Arc::clone(&fixture.server_state),
+    });
+    let upload_context = Some(Ed2kPeerUploadContext {
+        server_state: Arc::clone(&fixture.server_state),
+        kad_firewall: Arc::clone(&fixture.kad_firewall),
+    });
+    let timeout = Duration::from_secs(5);
+    let download = async {
+        if prepared {
+            let probe = probe_file_from_peer(Ed2kPeerProbeOptions {
+                bind_ip: test_bind_ip(),
+                egress_route: crate::networking::EgressRoute::StrictInterface,
+                peer: &source,
+                hello_identity: listener_hello_identity(),
+                hello_udp_reachability: None,
+                server_state: Some(Arc::clone(&fixture.server_state)),
+                secure_ident: Arc::clone(&fixture.secure_ident),
+                transfer_runtime: Arc::clone(runtime),
+                job_token: Some(job.token),
+                file_size: size,
+                verified_parts: &[false],
+                timeout,
+            })
+            .await
+            .unwrap();
+            let Ed2kPeerProbeOutcome::Available(peer) = probe else {
+                panic!("missing prepared peer")
+            };
+            peer.download(Ed2kPreparedDownloadOptions {
+                job_token: job.token,
+                timeout,
+                current_source_count: 0,
+                upload_context,
+                established_context,
+                reask_register: None,
+            })
+            .await
+            .unwrap()
+        } else {
+            download_file_from_peer(Ed2kPeerDownloadOptions {
+                job_token: job.token,
+                bind_ip: test_bind_ip(),
+                egress_route: crate::networking::EgressRoute::StrictInterface,
+                peer: &source,
+                hello_identity: listener_hello_identity(),
+                hello_udp_reachability: None,
+                secure_ident: &fixture.secure_ident,
+                transfer_runtime: runtime,
+                display_name: "A.bin".into(),
+                file_size: size,
+                current_source_count: 0,
+                timeout,
+                upload_context,
+                established_context,
+                reask_register: None,
+            })
+            .await
+            .unwrap()
+        }
+    };
+    let peer = async {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        assert_eq!(read_packet(&mut stream).await[5], OP_HELLO);
+        stream.write_all(&test_peer_hello(addr)).await.unwrap();
+        assert_eq!(read_packet(&mut stream).await[5], OP_SECIDENTSTATE);
+        assert_eq!(read_packet(&mut stream).await[5], OP_MULTIPACKET_EXT2);
+        stream
+            .write_all(&encode_startup_multipacket_ext2_answer(
+                &hash, size, "A.bin", false,
+            ))
+            .await
+            .unwrap();
+        if prepared {
+            assert_eq!(
+                read_packet(&mut stream).await,
+                encode_request_sources2(&hash)
+            );
+        }
+        assert_eq!(
+            read_packet(&mut stream).await,
+            encode_start_upload_req(&hash)
+        );
+        let slot = start_reverse_upload(&mut stream, runtime, &reverse, [0x42; 16]).await;
+        if end == UploadEnd::CancelledFirst {
+            stream
+                .write_all(&encode_packet(OP_EDONKEYPROT, OP_CANCELTRANSFER, &[]))
+                .await
+                .unwrap();
+        }
+        let waiter = if matches!(
+            end,
+            UploadEnd::Disconnect | UploadEnd::Finish | UploadEnd::Unavailable
+        ) {
+            let mut other = upload_peer_identity_from_socket("192.0.2.92:4662".parse().unwrap());
+            other.user_hash = Some([0x92; 16]);
+            other.client_id = Some(0x5912_055A);
+            let (waiter, status) = runtime
+                .begin_upload_session(other, &reverse.file_hash)
+                .await;
+            assert!(matches!(status, Ed2kUploadSessionStatus::Waiting { .. }));
+            Some(waiter)
+        } else {
+            None
+        };
+        stream.write_all(&encode_accept_upload_req()).await.unwrap();
+        let request = read_packet(&mut stream).await;
+        assert_eq!(request[5], OP_REQUESTPARTS);
+        assert_eq!(
+            decode_request_parts_payload(&request[6..], false).unwrap(),
+            (hash, vec![(0, size)])
+        );
+        stream
+            .write_all(&encode_sending_part(&hash, 0, size, &payload, false).unwrap())
+            .await
+            .unwrap();
+        (stream, slot, waiter)
+    };
+    // A must settle before the peer asks for the second half of B.
+    let (outcome, (mut stream, slot, waiter)) = tokio::join!(Box::pin(download), peer);
+    assert_eq!(outcome, Ed2kPeerDownloadOutcome::Completed);
+    assert!(runtime.manifest(job.token).await.unwrap().completed);
+    assert_eq!(
+        runtime.download_connection_route(job.token, addr.into()),
+        DownloadConnectionRoute::Idle
+    );
+    if !matches!(end, UploadEnd::Unavailable | UploadEnd::CancelledFirst) {
+        assert_eq!(runtime.live_peer_connections_from(addr.ip()), 1);
+        let queue = runtime.upload_queue_snapshot().await;
+        let active = queue
+            .iter()
+            .find(|entry| entry.id == slot)
+            .expect("lost the upload slot");
+        assert_eq!(active.uploaded_bytes, 2048);
+        assert_eq!(active.queue_rank, None);
+        assert_eq!(queue.len(), 1 + usize::from(waiter.is_some()));
+        request_upload_parts(&mut stream, &reverse.file_hash, &[(2048, 4096)]).await;
+        assert_eq!(
+            read_packet(&mut stream).await,
+            encode_sending_part(
+                &reverse.file_hash,
+                2048,
+                4096,
+                &reverse.payload[2048..],
+                false,
+            )
+            .unwrap()
+        );
+        // The ordered response also fences accounting after the last write.
+        stream
+            .write_all(&encode_packet(OP_EMULEPROT, OP_PUBLICIP_REQ, &[]))
+            .await
+            .unwrap();
+        let reply = read_packet(&mut stream).await;
+        assert_eq!((reply[0], reply[5]), (OP_EMULEPROT, OP_PUBLICIP_ANSWER));
+        let queue = runtime.upload_queue_snapshot().await;
+        let active = queue
+            .iter()
+            .find(|entry| entry.id == slot)
+            .expect("the slot was replaced");
+        assert_eq!(active.uploaded_bytes, 4096);
+    }
+    match end {
+        UploadEnd::Cancel => stream
+            .write_all(&encode_packet(OP_EDONKEYPROT, OP_CANCELTRANSFER, &[]))
+            .await
+            .unwrap(),
+        UploadEnd::Finish => stream
+            .write_all(&encode_packet(
+                OP_EDONKEYPROT,
+                OP_END_OF_DOWNLOAD,
+                &reverse.file_hash.0,
+            ))
+            .await
+            .unwrap(),
+        UploadEnd::Disconnect => stream.shutdown().await.unwrap(),
+        UploadEnd::Shutdown => shutdown.cancel(),
+        UploadEnd::Unavailable | UploadEnd::CancelledFirst => {}
+    }
+    let mut tail = Vec::new();
+    stream.read_to_end(&mut tail).await.unwrap();
+    assert!(
+        tail.is_empty(),
+        "unexpected response after upload end: {tail:?}"
+    );
+    while runtime.live_peer_connections_from(addr.ip()) != 0 {
+        tokio::task::yield_now().await;
+    }
+    shutdown.cancel();
+    supervisor.await.unwrap();
+    assert_eq!(runtime.download_resource_snapshot().connections, 0);
+    let queue = runtime.upload_queue_snapshot().await;
+    assert_eq!(queue.len(), usize::from(waiter.is_some()));
+    assert!(queue.iter().all(|entry| entry.id != slot));
+    if let Some(waiter) = waiter {
+        assert_eq!(
+            runtime.poll_upload_session(&waiter, false).await,
+            Ed2kUploadSessionStatus::Granted
+        );
+        runtime.release_upload_session(&waiter).await;
+    }
+    assert!(runtime.upload_queue_snapshot().await.is_empty());
+    if matches!(end, UploadEnd::Disconnect | UploadEnd::Unavailable) {
+        let mut returning = upload_peer_identity_from_socket(addr);
+        returning.user_hash = Some([0x42; 16]);
+        returning.client_id = Some(0x5912_0559);
+        let (handle, status) = runtime
+            .begin_upload_session(returning, &reverse.file_hash)
+            .await;
+        if end == UploadEnd::Disconnect {
+            assert!(matches!(status, Ed2kUploadSessionStatus::Waiting { .. }));
+        } else {
+            assert_eq!(status, Ed2kUploadSessionStatus::Granted);
+        }
+        runtime.release_upload_session(&handle).await;
+    }
+    tokio::select! {
+        biased;
+        result = listener.accept() => panic!("unexpected replacement connection: {result:?}"),
+        () = std::future::ready(()) => {},
+    }
+}

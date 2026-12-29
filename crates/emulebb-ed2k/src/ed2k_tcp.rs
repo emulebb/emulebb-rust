@@ -872,6 +872,9 @@ struct Ed2kHashsetAnswer2 {
 struct EncodedUploadPartPacket {
     phase: &'static str,
     packet: Vec<u8>,
+    /// Completed application bytes. Packed blocks become useful only
+    /// when the last fragment of their common compression stream arrives.
+    logical_bytes: u64,
 }
 
 /// Result of the Rust client's active eD2k peer connect path.

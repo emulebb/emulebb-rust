@@ -108,7 +108,7 @@ async fn callback_session_with_completed_hello_starts_upload_flow() {
         connection_state: None,
         prepared_state: None,
         established_context: None,
-        upload_facet: None,
+        upload_facet: &mut crate::ed2k_tcp::PeerUploadFacet::new(remote_addr),
         upload_context: None,
         reask_register: None,
     })

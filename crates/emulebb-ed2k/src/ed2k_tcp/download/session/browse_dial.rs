@@ -128,6 +128,7 @@ async fn drive_browse(
             remaining,
             FLOW,
             remote,
+            None,
             std::future::pending(),
         )
         .await;
@@ -156,6 +157,7 @@ async fn drive_browse(
                     .await?;
                 continue;
             }
+            PeerOrBrowse::Upload => unreachable!("browse-only peers have no upload slot"),
             PeerOrBrowse::AichWork => unreachable!("browse-only peers have no AICH work"),
         };
         match (packet.protocol, packet.opcode) {

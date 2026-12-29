@@ -1586,6 +1586,21 @@ impl Ed2kUploadQueueState {
     /// and ages out via the waiting timeout (MAX_PURGEQUEUETIME,
     /// UploadQueue.cpp:223) unless the peer re-asks first.
     pub(super) fn release_session(&mut self, handle: &Ed2kUploadSessionHandle, now: Instant) {
+        self.end_session(handle, now, false);
+    }
+
+    /// The local connection owner retired. Free the slot and promote a waiter
+    /// as on disconnect, but do not attribute a failed upload to the peer.
+    pub(super) fn retire_local_session(&mut self, handle: &Ed2kUploadSessionHandle, now: Instant) {
+        self.end_session(handle, now, true);
+    }
+
+    fn end_session(
+        &mut self,
+        handle: &Ed2kUploadSessionHandle,
+        now: Instant,
+        local_retirement: bool,
+    ) {
         if self.detach_cancelled_listener() {
             return;
         }
@@ -1614,7 +1629,8 @@ impl Ed2kUploadQueueState {
             // session ending never cools. `queued_at` is
             // the slot-grant time for an active session (reset on promotion), the
             // analog of the oracle's GetUpStartTimeDelay.
-            let short_failed = !handle.key.peer.friend_slot
+            let short_failed = !local_retirement
+                && !handle.key.peer.friend_slot
                 && now.saturating_duration_since(session.queued_at)
                     <= SHORT_FAILED_UPLOAD_COOLDOWN_MAX_AGE
                 && session.uploaded_bytes <= SHORT_FAILED_UPLOAD_COOLDOWN_MAX_PAYLOAD_BYTES;
@@ -2428,6 +2444,16 @@ impl Ed2kUploadQueueState {
             if key.file_hash == file_hash {
                 session.file_priority_score = file_priority_score;
             }
+        }
+    }
+
+    /// Advise the dispatcher when to revisit the next uncommitted frame.
+    /// This does not claim capacity. Actual chunks still reserve globally.
+    pub(super) fn next_upload_send_at(&self) -> Option<Instant> {
+        if self.config.upload_limit_bytes_per_sec == 0 {
+            None
+        } else {
+            self.throttle_next_send_at
         }
     }
 
@@ -3296,48 +3322,44 @@ impl Ed2kUploadQueueState {
         now: Instant,
         allow_detached_low_id: bool,
     ) -> Option<Ed2kUploadSessionKey> {
-        let ranked = self.ranked_waiting_keys(now);
-        for key in &ranked {
-            if !self.waiter_is_selectable(key, allow_detached_low_id, now) {
+        // Counting active sessions scans the session map. Do it at most once,
+        // and only if a cooldown probe could win.
+        let allow_probe = std::cell::LazyCell::new(|| self.open_base_slot_underfill());
+        let mut best = None;
+        for key in &self.waiting_order {
+            let Some(session) = self.sessions.get(key) else {
                 continue;
-            }
-            if !self
-                .cooldown
-                .is_cooled((&key.peer).into(), key.peer.friend_slot, now)
-            {
-                return Some((*key).clone());
-            }
-        }
-        // Everyone eligible is cooled down: probe only while a base slot idles.
-        if !self.open_base_slot_underfill() {
-            return None;
-        }
-        let mut best: Option<(&&Ed2kUploadSessionKey, Duration)> = None;
-        for key in &ranked {
-            if !self.waiter_is_selectable(key, allow_detached_low_id, now) {
+            };
+            if session.phase != Ed2kUploadSessionPhase::Waiting {
                 continue;
             }
             let peer = (&key.peer).into();
-            if !self.cooldown.can_probe(peer, now, true) {
+            let remaining = if key.peer.friend_slot {
+                None
+            } else {
+                self.cooldown.cooldown_remaining(peer, now)
+            };
+            // None (ordinary) precedes every probe. Break equal cooldowns by
+            // queue rank and keep the first exact tie if sequence numbers saturate.
+            let priority = (remaining, self.waiting_sort_key(key, session, now));
+            if best.is_some_and(|(current, _)| priority >= current) {
                 continue;
             }
-            let remaining = self
-                .cooldown
-                .cooldown_remaining(peer, now)
-                .unwrap_or_default();
-            // `ranked` is score-descending, so on an equal remaining cooldown the
-            // earlier (higher-score) waiter is kept -- only a strictly-lower
-            // remaining replaces it (fork PreferHigherUploadQueueScore tie-break).
-            if best.is_none_or(|(_, best_remaining)| remaining < best_remaining) {
-                best = Some((key, remaining));
+            if remaining.is_some() && !self.cooldown.can_probe(peer, now, *allow_probe) {
+                continue;
+            }
+            // Only a potential winner needs the live ban and catalog checks.
+            if self.waiter_is_selectable(key, session, allow_detached_low_id, now) {
+                best = Some((priority, key));
             }
         }
-        best.map(|(key, _)| (**key).clone())
+        best.map(|(_, key)| key.clone())
     }
 
     fn waiter_is_selectable(
         &self,
         key: &Ed2kUploadSessionKey,
+        session: &Ed2kUploadSessionEntry,
         allow_detached_low_id: bool,
         now: Instant,
     ) -> bool {
@@ -3346,9 +3368,6 @@ impl Ed2kUploadQueueState {
         if self.peer_is_banned(&key.peer, now) || !self.catalog_allows_waiting_file(key) {
             return false;
         }
-        let Some(session) = self.sessions.get(key) else {
-            return false;
-        };
         if session.connected {
             return true;
         }
@@ -3833,6 +3852,8 @@ fn upload_payload_send_chunk_len(packet_len: usize, limit_bytes_per_sec: u64) ->
 }
 
 mod admission;
+#[cfg(test)]
+mod grant_tests;
 mod page;
 pub(super) use admission::hard_queue_limit;
 pub use page::{Ed2kUploadQueuePage, Ed2kUploadQueuePageError};

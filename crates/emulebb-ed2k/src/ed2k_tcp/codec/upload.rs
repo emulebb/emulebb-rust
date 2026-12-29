@@ -447,6 +447,11 @@ pub(in crate::ed2k_tcp) fn build_upload_part_packets(
             packets.push(EncodedUploadPartPacket {
                 phase: "compressed_part",
                 packet,
+                logical_bytes: if offset + fragment_len == compressed.len() {
+                    end - start
+                } else {
+                    0
+                },
             });
             offset += fragment_len;
         }
@@ -476,6 +481,7 @@ pub(in crate::ed2k_tcp) fn build_upload_part_packets(
         packets.push(EncodedUploadPartPacket {
             phase: "sending_part",
             packet,
+            logical_bytes: fragment_len as u64,
         });
         offset += fragment_len;
     }

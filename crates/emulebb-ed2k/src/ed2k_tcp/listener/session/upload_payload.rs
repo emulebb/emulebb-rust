@@ -1,4 +1,10 @@
-use std::{net::SocketAddr, time::Instant};
+mod pump;
+mod wire;
+
+pub(in crate::ed2k_tcp) use pump::{PeerInput, UploadPayloadQueue};
+use pump::{UploadBatch, UploadRange};
+use std::collections::VecDeque;
+use std::net::SocketAddr;
 
 use anyhow::{Context, Result};
 use emulebb_kad_proto::Ed2kHash;
@@ -13,9 +19,7 @@ use crate::{
 };
 
 use super::{
-    super::super::codec::{
-        build_upload_part_packets, decode_request_parts_payload, encode_file_req_ans_nofil,
-    },
+    super::super::codec::{decode_request_parts_payload, encode_file_req_ans_nofil},
     upload_queue::{ListenerQueueDecision, ListenerUploadQueue},
 };
 
@@ -95,7 +99,7 @@ impl UploadRequestDiag {
             requested_bytes: ranges
                 .iter()
                 .map(|(start, end)| end.saturating_sub(*start))
-                .sum(),
+                .fold(0_u64, u64::saturating_add),
             ..Self::default()
         }
     }
@@ -167,7 +171,8 @@ fn emit_upload_payload_accounting(
     );
 }
 
-pub(in crate::ed2k_tcp) async fn serve_upload_payload(
+pub(in crate::ed2k_tcp) async fn queue_upload_payload(
+    pending: &mut UploadPayloadQueue,
     request: UploadPayloadRequest<'_>,
 ) -> Result<UploadPayloadOutcome> {
     let UploadPayloadRequest {
@@ -185,6 +190,18 @@ pub(in crate::ed2k_tcp) async fn serve_upload_payload(
     let is_i64 = opcode == OP_REQUESTPARTS_I64;
     let (requested, ranges) = decode_request_parts_payload(payload, is_i64)?;
     let mut request_diag = UploadRequestDiag::from_ranges(&ranges);
+    // Retain decoded ranges only. In particular, never copy unrecognized
+    // trailing bytes from a peer-controlled packet into the upload queue.
+    if pending.full_for(requested) {
+        request_diag.note_skip("requestWindowFull");
+        emit_upload_request_outcome(
+            &peer_upload_identity,
+            &requested,
+            "requestWindowFull",
+            &request_diag,
+        );
+        return Ok(UploadPayloadOutcome::Continue { requested });
+    }
     // MFC repeat_block_request parity: surface a peer re-requesting the exact same
     // block within the observation window. Observe-only -- the ranges are still
     // served below; this only emits the bad_peer diagnostic so rust/MFC bad-peer
@@ -255,6 +272,7 @@ pub(in crate::ed2k_tcp) async fn serve_upload_payload(
             peer_addr,
         )
         .await?;
+    pending.reconcile(upload_queue);
     match queue_decision {
         ListenerQueueDecision::Granted => {}
         ListenerQueueDecision::Waiting => {
@@ -299,40 +317,6 @@ pub(in crate::ed2k_tcp) async fn serve_upload_payload(
             return Ok(close_payload(peer_addr, "queueStaleAfterRequest"));
         }
     }
-    let Some(work_guard) = upload_queue.begin_work(transfer_runtime).await else {
-        request_diag.note_skip("queueLeaseStale");
-        emit_upload_request_outcome(
-            &peer_upload_identity,
-            &requested,
-            "queueLeaseStale",
-            &request_diag,
-        );
-        return Ok(close_payload(peer_addr, "queueLeaseStale"));
-    };
-    if work_guard.is_cancelled() {
-        return Ok(close_payload(peer_addr, "cancelledBeforeReader"));
-    }
-    let verified_reader_open_start = Instant::now();
-    let Some((shared, mut verified_reader)) = upload_queue
-        .take_verified_reader(transfer_runtime, &requested)
-        .await
-        .context("failed to admit upload request reader")?
-    else {
-        request_diag.note_skip("noVerifiedReader");
-        emit_upload_request_outcome(
-            &peer_upload_identity,
-            &requested,
-            "noPayload",
-            &request_diag,
-        );
-        return Ok(UploadPayloadOutcome::Continue { requested });
-    };
-    request_diag.verified_reader_open_ms =
-        u64::try_from(verified_reader_open_start.elapsed().as_millis()).unwrap_or(u64::MAX);
-    let reader_cache_hits_before = verified_reader.cache_hit_count();
-    let reader_cache_misses_before = verified_reader.cache_miss_count();
-    let reader_disk_bytes_before = verified_reader.disk_read_bytes();
-
     let mut range_plan = Vec::with_capacity(ranges.len());
     for &(start, end) in &ranges {
         // FIX (memory-amplification DoS): never read or buffer a whole
@@ -353,6 +337,12 @@ pub(in crate::ed2k_tcp) async fn serve_upload_payload(
         }
         if end.saturating_sub(start) > MAX_UPLOAD_REQUEST_RANGE_BYTES {
             range_plan.push(UploadRangePlan::TooLarge);
+            continue;
+        }
+        // The transfer ledger ages duplicate markers by request generation.
+        // A pipelined request can live across more generations while throttled.
+        if pending.contains(requested, start, end) {
+            range_plan.push(UploadRangePlan::DuplicateQueued);
             continue;
         }
         let plan = match upload_queue
@@ -377,6 +367,7 @@ pub(in crate::ed2k_tcp) async fn serve_upload_payload(
         }
     }
 
+    let mut accepted = VecDeque::with_capacity(ranges.len());
     for (range_index, &(start, end)) in ranges.iter().enumerate() {
         match range_plan
             .get(range_index)
@@ -431,196 +422,21 @@ pub(in crate::ed2k_tcp) async fn serve_upload_payload(
                 continue;
             }
         }
-        let mut fragment_start = start;
-        let mut range_served = false;
-        while fragment_start < end {
-            if work_guard.is_cancelled() {
-                return Ok(close_payload(peer_addr, "cancelledBeforeRead"));
-            }
-            let fragment_end = fragment_start.saturating_add(ED2K_EMBLOCK_SIZE).min(end);
-            let next_range_is_contiguous_accepted = ranges
-                .get(range_index + 1)
-                .zip(range_plan.get(range_index + 1))
-                .is_some_and(|(&(next_start, _), plan)| {
-                    *plan == UploadRangePlan::Accepted && next_start == fragment_end
-                });
-            let more_fragments_in_range = fragment_end < end;
-            let read_ahead_bytes = if more_fragments_in_range || next_range_is_contiguous_accepted {
-                MAX_UPLOAD_REQUEST_RANGE_BYTES
-            } else {
-                fragment_end.saturating_sub(fragment_start)
-            };
-            let payload_read_start = Instant::now();
-            let Some(read) = work_guard
-                .while_active(transfer_runtime.read_verified_range_with_reader(
-                    &mut verified_reader,
-                    fragment_start,
-                    fragment_end,
-                    read_ahead_bytes,
-                ))
-                .await
-            else {
-                return Ok(close_payload(peer_addr, "cancelledDuringRead"));
-            };
-            let read_result = read.context("failed to read verified upload fragment")?;
-            request_diag.payload_read_ms = request_diag.payload_read_ms.saturating_add(
-                u64::try_from(payload_read_start.elapsed().as_millis()).unwrap_or(u64::MAX),
-            );
-            let Some(bytes) = read_result else {
-                // A fragment that is not (fully) verified ends serving of this
-                // range; the master likewise serves only complete parts.
-                request_diag.note_skip("unverifiedRange");
-                break;
-            };
-            if work_guard.is_cancelled() {
-                return Ok(close_payload(peer_addr, "cancelledAfterRead"));
-            }
-            // Count an accepted stint only when verified payload is ready;
-            // empty, rejected and unavailable ranges remain request demand.
-            transfer_runtime
-                .note_file_upload_accept(&requested, &work_guard)
-                .await;
-            let fragment_bytes = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
-            let replies = build_upload_part_packets(
-                &requested,
-                &shared.display_name,
-                fragment_start,
-                fragment_end,
-                &bytes,
-                allow_compression,
-            )?;
-            request_diag.payload_packets += replies.len();
-            let mut wire_bytes_written = 0;
-            let send_result: Result<Option<UploadPayloadOutcome>> = async {
-                for reply in replies {
-                    let packet_len = u64::try_from(reply.packet.len()).unwrap_or(u64::MAX);
-                    request_diag.sent_payload_bytes =
-                        request_diag.sent_payload_bytes.saturating_add(packet_len);
-                    let send_chunk_len = transfer_runtime
-                        .upload_payload_send_chunk_len(reply.packet.len())
-                        .await;
-                    let mut frame_writer = transport.diagnostic_frame_writer(
-                        "listener",
-                        peer_addr,
-                        reply.phase,
-                        &reply.packet,
-                    );
-                    for chunk in reply.packet.chunks(send_chunk_len) {
-                        let Some(reservation) = work_guard
-                            .while_active(transfer_runtime.reserve_upload_payload_budget(
-                                u64::try_from(chunk.len()).unwrap_or(u64::MAX),
-                            ))
-                            .await
-                        else {
-                            return Ok(Some(close_payload(peer_addr, "cancelledBeforeThrottle")));
-                        };
-                        if !reservation.delay.is_zero() {
-                            let delay_ms =
-                                u64::try_from(reservation.delay.as_millis()).unwrap_or(u64::MAX);
-                            request_diag.throttle_delay_ms =
-                                request_diag.throttle_delay_ms.saturating_add(delay_ms);
-                            if work_guard
-                                .while_active(tokio::time::sleep(reservation.delay))
-                                .await
-                                .is_none()
-                            {
-                                return Ok(Some(close_payload(
-                                    peer_addr,
-                                    "cancelledDuringThrottle",
-                                )));
-                            }
-                        }
-                        let before = frame_writer.wire_bytes_written();
-                        let write_result = work_guard
-                            .while_active(frame_writer.write_chunk(chunk))
-                            .await;
-                        let written = (frame_writer.wire_bytes_written() - before) as u64;
-                        wire_bytes_written += written;
-                        work_guard.note_wire_progress(written);
-                        let Some(write_result) = write_result else {
-                            return Ok(Some(close_payload(peer_addr, "cancelledDuringWrite")));
-                        };
-                        write_result.with_context(|| {
-                            format!("failed to send ED2K upload payload to {peer_addr}")
-                        })?;
-                    }
-                    frame_writer.finish().with_context(|| {
-                        format!("failed to finish ED2K upload payload to {peer_addr}")
-                    })?;
-                }
-                Ok(None)
-            }
-            .await;
-            // Stock counts standard data-packet bytes accepted by TCP, including
-            // framing and any bytes written before a cancellation or write failure.
-            if let Some(identity) = credit_identity {
-                transfer_runtime.add_peer_credit_delta(identity, wire_bytes_written, 0)?;
-            }
-            if let Some(outcome) = send_result? {
-                return Ok(outcome);
-            }
-            request_diag.served_bytes = request_diag.served_bytes.saturating_add(fragment_bytes);
-            range_served = true;
-            // Credit the served file's lifetime-uploaded counter so its all-time
-            // upload ratio (eMule CKnownFile::GetAllTimeUploadRatio) reflects
-            // served bytes, feeding the upload-queue low-ratio score bonus.
-            transfer_runtime.add_file_all_time_uploaded(&requested, fragment_bytes)?;
-            // FIX (slot-recycle window): refresh activity per fragment, not only
-            // per completed range. A large range fragmented over a slow link can
-            // otherwise exceed `upload_timeout` between activity touches and let
-            // another task's `reap_expired_sessions` recycle the active slot
-            // mid-serve. `note_payload_sent` refreshes `last_activity` and adds
-            // exactly the bytes just sent, so accounting stays correct (each
-            // fragment is counted once).
-            if upload_queue
-                .note_payload_sent(transfer_runtime, fragment_bytes)
-                .await
-                != ListenerQueueDecision::Granted
-            {
-                return Ok(close_payload(peer_addr, "queueGrantLostAfterPayload"));
-            }
-            fragment_start = fragment_end;
-        }
-        if range_served {
-            request_diag.served_ranges += 1;
-        }
-        if range_served && fragment_start >= end {
-            let _ = upload_queue
-                .note_range_served(transfer_runtime, start, end)
-                .await;
-        }
+        accepted.push_back(UploadRange {
+            start,
+            end,
+            cursor: start,
+        });
     }
-    request_diag.read_cache_hits = verified_reader
-        .cache_hit_count()
-        .saturating_sub(reader_cache_hits_before);
-    request_diag.read_cache_misses = verified_reader
-        .cache_miss_count()
-        .saturating_sub(reader_cache_misses_before);
-    request_diag.read_disk_bytes = verified_reader
-        .disk_read_bytes()
-        .saturating_sub(reader_disk_bytes_before);
 
-    let outcome = if request_diag.served_bytes == 0 {
-        match request_diag.first_skip_reason {
-            Some("duplicateDone") => "duplicateDone",
-            Some("duplicateQueued") => "duplicateQueued",
-            _ => "noPayload",
-        }
-    } else if request_diag.served_bytes >= request_diag.requested_bytes
-        && request_diag.skipped_ranges == 0
-    {
-        "served"
-    } else {
-        "partial"
+    let batch = UploadBatch {
+        requested,
+        peer_upload_identity,
+        credit_identity,
+        allow_compression,
+        ranges: accepted,
+        diag: request_diag,
     };
-    emit_upload_request_outcome(&peer_upload_identity, &requested, outcome, &request_diag);
-    emit_upload_payload_accounting(
-        &peer_upload_identity,
-        &requested,
-        shared.verified_complete,
-        &request_diag,
-    );
-    upload_queue.store_verified_reader(&requested, verified_reader);
-
+    pending.enqueue(batch);
     Ok(UploadPayloadOutcome::Continue { requested })
 }

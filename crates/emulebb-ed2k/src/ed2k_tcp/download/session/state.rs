@@ -39,6 +39,24 @@ pub(in crate::ed2k_tcp) struct DownloadConnectionState {
 }
 
 impl DownloadConnectionState {
+    /// Hand the live identity back to the listener, including secure-ident
+    /// exchanges and legacy capabilities received during the download.
+    pub(in crate::ed2k_tcp) fn into_listener_state(
+        self,
+    ) -> (
+        Ed2kPeerSecureIdentState,
+        Option<BrowsePeer>,
+        EstablishedPeerIdentity,
+        ExtendedRequestNegotiation,
+    ) {
+        (
+            self.peer_secure_ident,
+            self.browse_peer,
+            self.peer_identity,
+            self.extended_requests,
+        )
+    }
+
     /// Expected discovery identity is never evidence of a completed hello.
     pub(in crate::ed2k_tcp) fn observed_peer_hash(&self) -> Option<[u8; 16]> {
         self.hello_complete.then_some(self.peer_user_hash).flatten()

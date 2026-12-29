@@ -154,6 +154,7 @@ async fn accepted_probe_preserves_listener_ownership_without_hydration_or_payloa
             secure_ident: secure.as_ref(),
             runtime: runtime.as_ref(),
             dht: &dht,
+            upload: None,
             job_token: job.token,
             file_hash: if mode == 2 {
                 Ed2kHash([0x62; 16])

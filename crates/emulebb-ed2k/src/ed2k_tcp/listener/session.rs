@@ -29,7 +29,7 @@ use crate::{
 use super::super::browse::{BrowseIdentity, read_ready_packet};
 use super::super::codec::{
     decode_aich_recovery_answer_payload, decode_aich_recovery_request_payload,
-    decode_exact_file_hash_payload, decode_optional_file_hash_payload, encode_aich_recovery_answer,
+    decode_optional_file_hash_payload, encode_aich_recovery_answer,
     encode_aich_recovery_failure_answer, encode_buddy_pong, encode_port_test_answer,
     encode_port_test_result, encode_public_ip_answer,
 };
@@ -49,24 +49,22 @@ use super::super::hello::{
     decode_emule_info_profile, decode_hello_answer_profile, decode_hello_profile,
     encode_emule_info_answer, encode_hello_request_with_share_policy,
 };
-use super::super::identity::{Ed2kPeerSecureIdentState, begin_persisted_secure_ident_probe};
+use super::super::identity::begin_persisted_secure_ident_probe;
 use super::super::obfuscation::should_obfuscate_client_udp;
 use super::super::{
     ED2K_CONNECTION_IDLE_TIMEOUT, EMULE_CRYPT_SUPPORTS, Ed2kHelloIdentity,
-    Ed2kPeerConnectionOrigin, Ed2kPeerDispatcher, Ed2kSecureIdent, Ed2kTransport,
-    FirewallCheckUdpRequest, OP_ACCEPTUPLOADREQ, OP_AICHANSWER, OP_AICHFILEHASHREQ, OP_AICHREQUEST,
+    Ed2kPeerConnectionOrigin, Ed2kPeerDispatcher, Ed2kPeerUploadContext, Ed2kSecureIdent,
+    Ed2kTransport, FirewallCheckUdpRequest, OP_ACCEPTUPLOADREQ, OP_AICHANSWER, OP_AICHREQUEST,
     OP_ASKSHAREDDENIEDANS, OP_ASKSHAREDDIRS, OP_ASKSHAREDDIRSANS, OP_ASKSHAREDFILES,
     OP_ASKSHAREDFILESANSWER, OP_ASKSHAREDFILESDIR, OP_ASKSHAREDFILESDIRANS, OP_BUDDYPING,
     OP_BUDDYPONG, OP_CALLBACK, OP_CANCELTRANSFER, OP_CHANGE_CLIENT_ID, OP_CHANGE_SLOT,
     OP_CHATCAPTCHAREQ, OP_CHATCAPTCHARES, OP_EDONKEYPROT, OP_EMULEINFO, OP_EMULEINFOANSWER,
-    OP_EMULEPROT, OP_END_OF_DOWNLOAD, OP_FILEDESC, OP_FWCHECKUDPREQ, OP_HASHSETREQUEST,
-    OP_HASHSETREQUEST2, OP_HELLO, OP_HELLOANSWER, OP_KAD_FWTCPCHECK_ACK, OP_MESSAGE,
-    OP_MULTIPACKET, OP_MULTIPACKET_EXT, OP_MULTIPACKET_EXT2, OP_OUTOFPARTREQS, OP_PEERCACHE_ACK,
-    OP_PEERCACHE_ANSWER, OP_PEERCACHE_QUERY, OP_PORTTEST, OP_PREVIEWANSWER, OP_PUBLICIP_ANSWER,
-    OP_PUBLICIP_REQ, OP_PUBLICKEY, OP_QUEUERANK, OP_QUEUERANKING, OP_REASKCALLBACKTCP,
-    OP_REQUESTFILENAME, OP_REQUESTPARTS, OP_REQUESTPARTS_I64, OP_REQUESTPREVIEW, OP_REQUESTSOURCES,
-    OP_REQUESTSOURCES2, OP_SECIDENTSTATE, OP_SETREQFILEID, OP_SIGNATURE, OP_STARTUPLOADREQ,
-    PeerHelloReachability, PeerHelloUdpReachability,
+    OP_EMULEPROT, OP_END_OF_DOWNLOAD, OP_FILEDESC, OP_FWCHECKUDPREQ, OP_HELLO, OP_HELLOANSWER,
+    OP_KAD_FWTCPCHECK_ACK, OP_MESSAGE, OP_OUTOFPARTREQS, OP_PEERCACHE_ACK, OP_PEERCACHE_ANSWER,
+    OP_PEERCACHE_QUERY, OP_PORTTEST, OP_PREVIEWANSWER, OP_PUBLICIP_ANSWER, OP_PUBLICIP_REQ,
+    OP_PUBLICKEY, OP_QUEUERANK, OP_QUEUERANKING, OP_REASKCALLBACKTCP, OP_REQUESTPREVIEW,
+    OP_SECIDENTSTATE, OP_SIGNATURE, PeerHelloReachability, PeerHelloUdpReachability,
+    PeerUploadDispatch, PeerUploadFacet,
 };
 
 mod notify;
@@ -75,13 +73,9 @@ pub(in crate::ed2k_tcp) mod shared_file;
 pub(in crate::ed2k_tcp) mod upload_payload;
 pub(in crate::ed2k_tcp) mod upload_queue;
 
-use shared_file::{
-    PeerFileRequestCapabilities, SourceExchangeRequester, SourceExchangeResponseThrottle,
-    UploadFileDescription, handle_aich_file_hash_request, handle_hashset_request,
-    handle_hashset_request2, handle_multipacket_ext2_request, handle_multipacket_request,
-    handle_request_filename, handle_set_req_file_id, handle_source_request,
+use super::super::peer_upload::{
+    ConnectedPeer, PeerConnectionGuards, PeerInput, wait_for_peer_input,
 };
-use upload_payload::{UploadPayloadOutcome, UploadPayloadRequest, serve_upload_payload};
 use upload_queue::{ListenerQueuePoll, ListenerUploadQueue};
 
 /// Transport source for one eD2k peer session: an accepted inbound socket or an
@@ -89,6 +83,9 @@ use upload_queue::{ListenerQueuePoll, ListenerUploadQueue};
 /// ordinary long-lived peer dispatcher.
 pub(in crate::ed2k_tcp) enum Ed2kSessionSource {
     Inbound(TcpStream, tokio::time::Instant),
+    /// Already established in the download dispatcher, including its
+    /// negotiated identity, pending input, live grant and connection guards.
+    ContinuedUpload(Box<ConnectedPeer>),
     /// A callback connect-out requested by an ED2K server, Kad buddy, or direct
     /// UDP callback. The callback only establishes transport direction; after
     /// our outbound HELLO this is an ordinary upload-capable peer session.
@@ -178,10 +175,16 @@ pub(in crate::ed2k_tcp) async fn handle_connection(
         callback_sessions,
         cancel,
     } = context;
-    let kad_udp_port = dht
-        .bind_addr()
-        .context("failed to resolve Kad bind address for eD2k hello response")?
-        .port();
+    let kad_udp_port = match dht.bind_addr() {
+        Ok(addr) => addr.port(),
+        Err(error) => {
+            if let Ed2kSessionSource::ContinuedUpload(mut peer) = source {
+                peer.upload.retire_locally(transfer_runtime).await;
+            }
+            return Err(error)
+                .context("failed to resolve Kad bind address for eD2k hello response");
+        }
+    };
     let hello_reachability = PeerHelloReachability {
         dht,
         reachability,
@@ -204,10 +207,38 @@ pub(in crate::ed2k_tcp) async fn handle_connection(
         callback_sessions: callback_sessions.clone(),
         server_state: Arc::clone(server_state),
     };
+    let upload_context = Ed2kPeerUploadContext {
+        kad_firewall: Arc::clone(kad_firewall),
+        server_state: Arc::clone(server_state),
+    };
+    let mut upload = PeerUploadFacet::new(peer_addr);
+    let mut resumed_connection = None;
+    let mut retained_guards = None;
+    let new_dispatcher = |transport, origin| {
+        Ed2kPeerDispatcher::new(transport, peer_addr, origin).with_hello_udp_reachability(Some(
+            PeerHelloUdpReachability::new(
+                dht.clone(),
+                reachability.clone(),
+                Arc::clone(kad_firewall),
+                kad_udp_port,
+            ),
+        ))
+    };
     let mut outbound_expected_user_hash = None;
     let mut pending_callback = None;
-    let (transport, mut pending_promoted_grant, mut session_phase, connection_origin) = match source
-    {
+    let (mut transport, mut pending_promoted_grant, mut session_phase) = match source {
+        Ed2kSessionSource::ContinuedUpload(peer) => {
+            let ConnectedPeer {
+                dispatcher,
+                upload: live,
+                connection,
+                guards,
+            } = *peer;
+            upload = live;
+            resumed_connection = Some(connection);
+            retained_guards = Some(guards);
+            (dispatcher, None, PeerSessionPhase::Established)
+        }
         Ed2kSessionSource::Inbound(stream, accepted_at) => {
             let local_addr = stream.local_addr().with_context(|| {
                 format!("failed to resolve local eD2k listener address for {peer_addr}")
@@ -247,10 +278,12 @@ pub(in crate::ed2k_tcp) async fn handle_connection(
                 }
             };
             (
-                transport,
+                new_dispatcher(
+                    transport,
+                    Ed2kPeerConnectionOrigin::InboundAccepted(accepted_at),
+                ),
                 None,
                 PeerSessionPhase::AwaitingInboundHello,
-                Ed2kPeerConnectionOrigin::InboundAccepted(accepted_at),
             )
         }
         Ed2kSessionSource::CallbackUpload {
@@ -267,10 +300,9 @@ pub(in crate::ed2k_tcp) async fn handle_connection(
             outbound_expected_user_hash = expected_user_hash;
             pending_callback = attempt;
             (
-                *transport,
+                new_dispatcher(*transport, Ed2kPeerConnectionOrigin::OutboundEstablished),
                 None,
                 PeerSessionPhase::AwaitingOutboundHello,
-                Ed2kPeerConnectionOrigin::OutboundEstablished,
             )
         }
         // A slot grant for a disconnected waiter arrives on a connection WE
@@ -282,25 +314,22 @@ pub(in crate::ed2k_tcp) async fn handle_connection(
             });
             outbound_expected_user_hash = grant.peer.user_hash;
             (
-                *transport,
+                new_dispatcher(*transport, Ed2kPeerConnectionOrigin::OutboundEstablished),
                 Some(*grant),
                 PeerSessionPhase::AwaitingOutboundHello,
-                Ed2kPeerConnectionOrigin::OutboundEstablished,
             )
         }
     };
-    let mut transport = Ed2kPeerDispatcher::new(transport, peer_addr, connection_origin)
-        .with_hello_udp_reachability(Some(PeerHelloUdpReachability::new(
-            dht.clone(),
-            reachability.clone(),
-            Arc::clone(kad_firewall),
-            kad_udp_port,
-        )));
-    let _peer_connection_guard = transfer_runtime.register_peer_connection(peer_addr.ip());
+    let connection_origin = transport.origin();
+    let mut upload_only = resumed_connection.is_some();
+    let mut guards = retained_guards.unwrap_or_else(|| PeerConnectionGuards {
+        _peer: transfer_runtime.register_peer_connection(peer_addr.ip()),
+        endpoint: None,
+        _source: None,
+    });
     // Track a validated advertised port across re-HELLO and role handoffs.
     // Only the initial inbound HELLO can attach an expected Buddy.
-    let mut inbound_endpoint = None;
-    if let Err(error) = transport.stream.set_nodelay(true) {
+    if !upload_only && let Err(error) = transport.stream.set_nodelay(true) {
         if let Some(grant) = pending_promoted_grant.take() {
             transfer_runtime.release_upload_session(&grant.handle).await;
         }
@@ -311,33 +340,16 @@ pub(in crate::ed2k_tcp) async fn handle_connection(
         "eD2k TCP peer session with {peer_addr} transport={}",
         transport.mode.as_str()
     );
-    if pending_promoted_grant.is_none() {
+    if !upload_only && pending_promoted_grant.is_none() {
         dump_ed2k_tcp_listener_meta(peer_addr, Some(transport.mode), "accept", || {
             format!("udp_port={kad_udp_port}")
         });
     }
-    let mut peer_secure_ident = Ed2kPeerSecureIdentState::default();
+    let (mut peer_secure_ident, mut browse_peer, mut peer_identity, extended_requests) =
+        resumed_connection.unwrap_or_default().into_listener_state();
+    upload.extended_requests = extended_requests;
     peer_secure_ident.server_state = Some(Arc::clone(server_state));
     let mut grant_hello = None;
-    let mut browse_peer = None;
-    let mut requested_file_hash: Option<Ed2kHash> = None;
-    let mut file_description = UploadFileDescription::default();
-    let mut source_exchange_throttle = SourceExchangeResponseThrottle::default();
-    let mut peer_supports_aich = false;
-    // Whether the peer advertised secure-ident support in its hello. Gates the
-    // credit-accrual identity check for served upload bytes (eMule
-    // IS_NOTAVAILABLE legacy peers are still credited); see credit_accrual_allowed.
-    let mut peer_supports_secure_ident = false;
-    let mut peer_supports_file_identifiers = false;
-    let mut peer_supports_large_files = false;
-    let mut peer_extended_requests = ExtendedRequestNegotiation::default();
-    let mut peer_supports_unicode = false;
-    // Peer's advertised comment-acceptance version (oracle m_byAcceptCommentVer);
-    // gates whether we propagate our user-set comment/rating via OP_FILEDESC.
-    let mut peer_accept_comment_version: u8 = 0;
-    let mut peer_upload_identity = upload_peer_identity_from_socket(peer_addr);
-    let mut peer_identity = EstablishedPeerIdentity::default();
-    let mut upload_queue = ListenerUploadQueue::new();
     // Inbound Kad buddy hold: set once this connecting peer is recognized as the
     // firewalled client we agreed to serve as a buddy (oracle KS_INCOMING_BUDDY
     // -> KS_CONNECTED_BUDDY). While held, we answer OP_BUDDYPING with OP_BUDDYPONG
@@ -347,20 +359,12 @@ pub(in crate::ed2k_tcp) async fn handle_connection(
     // recognizes the generation broadcast by the subsequent UDP probe.
     let mut port_test_events = port_test_registry.subscribe();
     let mut port_test_registration: Option<PortTestRegistration> = None;
-    // Phase B identity-spoofing guard: the first advertised user hash this
-    // connection binds; a later hello presenting a DIFFERENT hash is credit-farming
-    // impersonation (rust attributes credit by user hash) and is banned + dropped.
-    let mut bound_user_hash: Option<[u8; 16]> = None;
-    // Phase C file-request-flood guard: count requests for files we do not serve;
-    // a flood of these is a share-probe and the peer is banned (MFC file_request_flood).
-    let mut failed_file_req_count: u32 = 0;
-
     // Seed locally-known scheduling facts before HELLO binding. The queued hash
     // is only an expected initial identity, not a bound live identity: a stale
     // endpoint mismatch closes without the impersonation ban reserved for a
     // later changed HELLO on an already-bound session.
     if let Some(grant) = pending_promoted_grant.as_ref() {
-        peer_upload_identity = grant.peer.clone();
+        upload.peer_upload_identity = grant.peer.clone();
     }
 
     // Every outbound peer session announces itself before entering the shared
@@ -402,10 +406,7 @@ pub(in crate::ed2k_tcp) async fn handle_connection(
     // release applies exactly that split. Without this wrapper an in-loop `?`
     // would skip the release and leave the slot pinned until the idle reaper
     // reclaimed it.
-    // Last time the peer actually sent us a packet: feeds the waiting-connection
-    // idle close (oracle socket timeout) inside poll_on_timeout.
-    let mut last_packet_at = tokio::time::Instant::now();
-    let handshake_deadline = last_packet_at + ED2K_CONNECTION_IDLE_TIMEOUT;
+    let handshake_deadline = upload.last_packet_at + ED2K_CONNECTION_IDLE_TIMEOUT;
     let mut pre_establishment_frames = 0_usize;
     let mut pre_establishment_bytes = 0_usize;
     let mut returning = None;
@@ -418,12 +419,16 @@ pub(in crate::ed2k_tcp) async fn handle_connection(
         },
         result = async {
         loop {
+        if upload_only && !upload.upload_queue.has_active_grant() {
+            local_retirement = true;
+            break Ok(());
+        }
         let now = tokio::time::Instant::now();
         if buddy_hold.as_ref().is_some_and(|hold| hold.liveness.receive_deadline() <= now) {
             break Ok(());
         }
         let mut read_timeout = listener_session_read_timeout(
-            upload_queue.read_timeout(),
+            upload.upload_queue.read_timeout(),
             buddy_hold.as_ref(),
             now,
         );
@@ -476,7 +481,7 @@ pub(in crate::ed2k_tcp) async fn handle_connection(
                         }
                     }
                 }
-                event = tokio::time::timeout_at(deadline, transport.wait_for_input()) => event,
+                event = tokio::time::timeout_at(deadline, wait_for_peer_input(&mut transport, Some(&mut upload))) => event,
             }
         } else {
             tokio::select! {
@@ -491,15 +496,21 @@ pub(in crate::ed2k_tcp) async fn handle_connection(
                     .await?;
                     continue;
                 }
-                event = tokio::time::timeout_at(deadline, transport.wait_for_input()) => event,
+                event = tokio::time::timeout_at(deadline, wait_for_peer_input(&mut transport, Some(&mut upload))) => event,
             }
         };
         let packet = match input {
-            Ok(Ok(Some(frame))) => {
+            Ok(Ok(PeerInput::Upload)) => {
+                if !upload.advance_upload(transfer_runtime, &mut transport).await? {
+                    break Ok(());
+                }
+                continue;
+            }
+            Ok(Ok(PeerInput::Socket(Some(frame)))) => {
                 transport.write_all_diagnostic("listener", peer_addr, "peer_browse_request", &frame).await?;
                 continue;
             }
-            Ok(Ok(None)) => match read_ready_packet(&mut transport, deadline, "listener", peer_addr).await {
+            Ok(Ok(PeerInput::Socket(None))) => match read_ready_packet(&mut transport, deadline, "listener", peer_addr).await {
                 Ok(packet) => packet,
                 // A normal buddy expiry must not contribute to TCP error bans.
                 Err(error) if buddy_hold.is_some() && error.is::<tokio::time::error::Elapsed>() => break Ok(()),
@@ -507,7 +518,7 @@ pub(in crate::ed2k_tcp) async fn handle_connection(
             },
             Ok(Err(error)) => return Err(error).with_context(|| format!("failed to read eD2k packet from {peer_addr}")),
             Err(_) if buddy_hold.is_some() => break Ok(()),
-            Err(_) => match upload_queue.poll_on_timeout(transfer_runtime, &mut transport, peer_addr, last_packet_at.elapsed()).await? {
+            Err(_) => match upload.upload_queue.poll_on_timeout(transfer_runtime, &mut transport, peer_addr, upload.last_packet_at.elapsed()).await? {
                 ListenerQueuePoll::Continue => continue,
                 ListenerQueuePoll::Close => {
                     debug!(%peer_addr, "closing eD2k peer after upload queue timeout poll");
@@ -519,7 +530,7 @@ pub(in crate::ed2k_tcp) async fn handle_connection(
             debug!(%peer_addr, "eD2k listener peer reached EOF");
             break Ok(());
         };
-        last_packet_at = tokio::time::Instant::now();
+        upload.note_packet();
         if session_phase != PeerSessionPhase::Established {
             pre_establishment_frames = pre_establishment_frames.saturating_add(1);
             pre_establishment_bytes = pre_establishment_bytes
@@ -544,20 +555,33 @@ pub(in crate::ed2k_tcp) async fn handle_connection(
             break Ok(());
         }
 
-        let file_request_capabilities = PeerFileRequestCapabilities {
-            string_encoding: Ed2kStringEncoding::from_unicode_support(peer_supports_unicode),
-            supports_large_files: peer_supports_large_files,
-            extended_requests_version: peer_extended_requests.version,
-            accepts_file_descriptions: peer_upload_identity.is_emule_client
-                && peer_accept_comment_version != 0,
-        };
+        // WHY: the listener and either download direction share one queue
+        // handle, identity, and abuse counters. CANCEL and END additionally
+        // decide whether a listener without a download should close.
+        if !matches!((packet.protocol, packet.opcode),
+            (OP_EDONKEYPROT, OP_CANCELTRANSFER | OP_END_OF_DOWNLOAD))
+        {
+            match upload.handle_packet(
+                transfer_runtime, Some(&upload_context), &peer_secure_ident,
+                &mut transport, "listener", &packet,
+            ).await? {
+                PeerUploadDispatch::Handled => {
+                    if let Some(hold) = buddy_hold.as_mut() {
+                        hold.liveness.record_received(upload.last_packet_at);
+                    }
+                    continue;
+                }
+                PeerUploadDispatch::ClosePeer => break Ok(()),
+                PeerUploadDispatch::ContinueDispatch | PeerUploadDispatch::Unhandled => {}
+            }
+        }
         // WHY: upload idle time tracks framing, but a buddy lease is renewed
         // only by recognized input that made it through its packet handler.
         let mut valid_buddy_activity = true;
         match (packet.protocol, packet.opcode) {
             (OP_EDONKEYPROT, OP_HELLO) => {
                 let hello_profile = decode_hello_profile(&packet.payload)?;
-                peer_extended_requests = ExtendedRequestNegotiation::from_hello(&hello_profile);
+                upload.extended_requests = ExtendedRequestNegotiation::from_hello(&hello_profile);
                 if !outbound_hello_identity_matches(
                     session_phase,
                     outbound_expected_user_hash,
@@ -569,22 +593,9 @@ pub(in crate::ed2k_tcp) async fn handle_connection(
                 if pending_callback.take().is_some_and(|attempt| !attempt.establish()) {
                     break Ok(());
                 }
-                if !apply_peer_hello_profile(
-                    PeerHelloStateRefs {
-                        bound_user_hash: &mut bound_user_hash,
-                        supports_aich: &mut peer_supports_aich,
-                        supports_secure_ident: &mut peer_supports_secure_ident,
-                        supports_file_identifiers: &mut peer_supports_file_identifiers,
-                        supports_large_files: &mut peer_supports_large_files,
-                        supports_unicode: &mut peer_supports_unicode,
-                        accept_comment_version: &mut peer_accept_comment_version,
-                        upload_identity: &mut peer_upload_identity,
-                    },
-                    transfer_runtime,
-                    peer_addr,
-                    response_identity.connect_options,
-                    &hello_profile,
-                ) {
+                if !upload.bind_hello(
+                    transfer_runtime, peer_addr, response_identity.connect_options, &hello_profile,
+                ).await {
                     break Ok(());
                 }
                 let advertised = SocketAddr::new(peer_addr.ip(), hello_profile.identity.tcp_port);
@@ -595,7 +606,7 @@ pub(in crate::ed2k_tcp) async fn handle_connection(
                 }
                 if matches!(connection_origin, Ed2kPeerConnectionOrigin::InboundAccepted(_)) {
                     rebind_inbound_endpoint(
-                        transfer_runtime, advertised, &mut inbound_endpoint, &mut buddy_hold,
+                        transfer_runtime, advertised, &mut guards.endpoint, &mut buddy_hold,
                     );
                 }
                 peer_identity = EstablishedPeerIdentity::from_hello(&hello_profile);
@@ -619,7 +630,7 @@ pub(in crate::ed2k_tcp) async fn handle_connection(
                 // KS_INCOMING_BUDDY connecting -> KS_CONNECTED_BUDDY).
                 if fresh_hello && peer_identity.is_low_id() && buddy_hold.is_none()
                     && let Ed2kPeerConnectionOrigin::InboundAccepted(accepted_at) = connection_origin
-                    && let Some(peer) = inbound_endpoint.as_ref()
+                    && let Some(peer) = guards.endpoint.as_ref()
                     && let Some(attachment) = buddy_registry.attach_expected(
                         peer, hello_profile.identity.user_hash, accepted_at)
                 {
@@ -658,10 +669,10 @@ pub(in crate::ed2k_tcp) async fn handle_connection(
                 }
                 if !attach_pending_promoted_grant(
                     &mut pending_promoted_grant,
-                    &mut upload_queue,
+                    &mut upload.upload_queue,
                     transfer_runtime,
-                    &peer_upload_identity,
-                    &mut requested_file_hash,
+                    &upload.peer_upload_identity,
+                    &mut upload.requested_file_hash,
                     &mut transport,
                     peer_addr,
                 )
@@ -674,11 +685,9 @@ pub(in crate::ed2k_tcp) async fn handle_connection(
                 // Claim it only after the peer's HELLO has bound its identity,
                 // then immediately push OP_ACCEPTUPLOADREQ like stock
                 // ConnectionEstablished. Upload takes priority over a coincident
-                // download callback ticket because the latter remains queued for
-                // a later callback, while monopolising this socket in the current
-                // download-only driver would strand the upload entitlement.
+                // download callback ticket, which remains queued for a later callback.
                 let upload_callback_claimed = match transfer_runtime
-                    .claim_upload_callback_promotion(peer_upload_identity.clone())
+                    .claim_upload_callback_promotion(upload.peer_upload_identity.clone())
                     .await
                 {
                     Ed2kUploadCallbackClaim::Granted(grant) => {
@@ -688,9 +697,9 @@ pub(in crate::ed2k_tcp) async fn handle_connection(
                                 grant.file_hash
                             )
                         })?;
-                        peer_upload_identity = grant.peer.clone();
-                        requested_file_hash = Some(file_hash);
-                        if !upload_queue
+                        upload.peer_upload_identity = grant.peer.clone();
+                        upload.requested_file_hash = Some(file_hash);
+                        if !upload.upload_queue
                             .attach_granted_session(
                                 transfer_runtime,
                                 &grant.peer,
@@ -716,7 +725,7 @@ pub(in crate::ed2k_tcp) async fn handle_connection(
                 peer_secure_ident.peer_sec_ident = hello_profile.misc_options1.secure_ident;
                 if hello_profile.supports_secure_ident && peer_secure_ident.challenge_for.is_none() {
                     let request = begin_persisted_secure_ident_probe(
-                        &mut peer_secure_ident, transfer_runtime, peer_upload_identity.user_hash,
+                        &mut peer_secure_ident, transfer_runtime, upload.peer_upload_identity.user_hash,
                     );
                     transport
                         .write_all_diagnostic(
@@ -730,7 +739,7 @@ pub(in crate::ed2k_tcp) async fn handle_connection(
                             format!("failed to send OP_SECIDENTSTATE to {peer_addr}")
                         })?;
                 }
-                let callback_session = if upload_callback_claimed {
+                let callback_session = if upload_callback_claimed || upload_only {
                     None
                 } else {
                     match transfer_runtime.claim_callback_session(callback_peer) {
@@ -750,6 +759,7 @@ pub(in crate::ed2k_tcp) async fn handle_connection(
                         peer_secure_ident.challenge_for.is_some(),
                     );
                     let mut file_index = 0_usize;
+                    let mut reusable = true;
                     while let Some((download, callback_source)) = callback_session.current().map_err(|error| {
                         anyhow::anyhow!(
                             "failed to read callback session work for {peer_addr}: {error:?}"
@@ -777,6 +787,7 @@ pub(in crate::ed2k_tcp) async fn handle_connection(
                         let preparation = probe_accepted_file(AcceptedFileProbeOptions {
                             dispatcher: &mut transport, peer_addr, hello_identity: response_identity.clone(),
                             secure_ident: secure_ident.as_ref(), runtime: transfer_runtime, dht,
+                            upload: Some((&mut upload, &upload_context)),
                             job_token: download.job_token, file_hash: download.file_hash,
                             file_size: download.file_size, profile: hello_profile.clone(),
                             connection_state: connection_state.clone(), timeout: probe_timeout,
@@ -839,8 +850,8 @@ pub(in crate::ed2k_tcp) async fn handle_connection(
                             connection_state: Some(&mut connection_state),
                             prepared_state: Some(prepared_state),
                             established_context: Some(&established_context),
-                            upload_facet: None,
-                            upload_context: None,
+                            upload_facet: &mut upload,
+                            upload_context: Some(&upload_context),
                             // Inbound callback downloads stay on TCP; UDP-reask detach
                             // is driven only from the outbound download driver.
                             reask_register: None,
@@ -852,7 +863,10 @@ pub(in crate::ed2k_tcp) async fn handle_connection(
                         };
                         let outcome = tokio::select! {
                             biased;
-                            () = cancellation.cancelled() => anyhow::bail!("callback preparation cancelled"),
+                            () = cancellation.cancelled() => {
+                                local_retirement = true;
+                                anyhow::bail!("callback preparation cancelled")
+                            },
                             result = attempt => result?,
                         };
                         let Some(outcome) = outcome else { break; };
@@ -873,11 +887,8 @@ pub(in crate::ed2k_tcp) async fn handle_connection(
                         }
                         if let Some(owner) = pending.take() { owner.complete(outcome); }
                         file_index += 1;
-                        if matches!(
-                            outcome,
-                            Ed2kPeerDownloadOutcome::AcceptedButIncomplete
-                                | Ed2kPeerDownloadOutcome::QueuedDetachedForUdpReask
-                        ) {
+                        if !outcome.can_reuse_connection() {
+                            reusable = false;
                             break;
                         }
                     }
@@ -886,24 +897,34 @@ pub(in crate::ed2k_tcp) async fn handle_connection(
                             "failed to finish callback session work for {peer_addr}: {error:?}"
                         )
                     })?;
+                    if reusable && upload.upload_queue.has_active_grant() {
+                        (peer_secure_ident, browse_peer, peer_identity, upload.extended_requests) =
+                            connection_state.into_listener_state();
+                        grant_hello = None;
+                        upload_only = true;
+                        continue;
+                    }
+                    local_retirement = reusable;
                     break Ok(());
                 }
                 // Keep only the last successfully negotiated inbound HELLO.
                 // The grant itself carries neither a file nor a user hash.
-                if matches!(transport.origin(), Ed2kPeerConnectionOrigin::InboundAccepted(_)) {
+                if !upload_only && matches!(transport.origin(), Ed2kPeerConnectionOrigin::InboundAccepted(_)) {
                     grant_hello = Some(hello_profile);
                 }
             }
+            // WHY: a returning peer may ask us for a file before granting
+            // ours. Only the validated HELLO and the UDP owner's live waiter
+            // establish the download entitlement. Preserve the reverse slot.
             (OP_EDONKEYPROT, OP_ACCEPTUPLOADREQ) if packet.payload.is_empty()
-                && !upload_queue.is_attached() && buddy_hold.is_none()
-                && requested_file_hash.is_none() =>
+                && buddy_hold.is_none() =>
             {
                 let (Some(hello), SocketAddr::V4(peer)) = (grant_hello.as_ref(), peer_addr) else {
                     continue;
                 };
                 let tcp = (*peer.ip(), hello.identity.tcp_port);
                 let hash = hello.identity.user_hash;
-                if bound_user_hash != Some(hash)
+                if upload.bound_user_hash != Some(hash)
                     || transfer_runtime.is_client_banned(Some(*peer.ip()), Some(&hash))
                 {
                     continue;
@@ -919,7 +940,7 @@ pub(in crate::ed2k_tcp) async fn handle_connection(
             (OP_EDONKEYPROT, OP_HELLOANSWER) => {
                 grant_hello = None;
                 let hello_profile = decode_hello_answer_profile(&packet.payload)?;
-                peer_extended_requests.apply_hello_answer(&hello_profile);
+                upload.extended_requests.apply_hello_answer(&hello_profile);
                 if !outbound_hello_identity_matches(
                     session_phase,
                     outbound_expected_user_hash,
@@ -931,29 +952,16 @@ pub(in crate::ed2k_tcp) async fn handle_connection(
                 if pending_callback.take().is_some_and(|attempt| !attempt.establish()) {
                     break Ok(());
                 }
-                if !apply_peer_hello_profile(
-                    PeerHelloStateRefs {
-                        bound_user_hash: &mut bound_user_hash,
-                        supports_aich: &mut peer_supports_aich,
-                        supports_secure_ident: &mut peer_supports_secure_ident,
-                        supports_file_identifiers: &mut peer_supports_file_identifiers,
-                        supports_large_files: &mut peer_supports_large_files,
-                        supports_unicode: &mut peer_supports_unicode,
-                        accept_comment_version: &mut peer_accept_comment_version,
-                        upload_identity: &mut peer_upload_identity,
-                    },
-                    transfer_runtime,
-                    peer_addr,
-                    response_identity.connect_options,
-                    &hello_profile,
-                ) {
+                if !upload.bind_hello(
+                    transfer_runtime, peer_addr, response_identity.connect_options, &hello_profile,
+                ).await {
                     break Ok(());
                 }
                 if matches!(connection_origin, Ed2kPeerConnectionOrigin::InboundAccepted(_)) {
                     rebind_inbound_endpoint(
                         transfer_runtime,
                         SocketAddr::new(peer_addr.ip(), hello_profile.identity.tcp_port),
-                        &mut inbound_endpoint,
+                        &mut guards.endpoint,
                         &mut buddy_hold,
                     );
                 }
@@ -973,10 +981,10 @@ pub(in crate::ed2k_tcp) async fn handle_connection(
                 );
                 if !attach_pending_promoted_grant(
                     &mut pending_promoted_grant,
-                    &mut upload_queue,
+                    &mut upload.upload_queue,
                     transfer_runtime,
-                    &peer_upload_identity,
-                    &mut requested_file_hash,
+                    &upload.peer_upload_identity,
+                    &mut upload.requested_file_hash,
                     &mut transport,
                     peer_addr,
                 )
@@ -987,7 +995,7 @@ pub(in crate::ed2k_tcp) async fn handle_connection(
                 peer_secure_ident.peer_sec_ident = hello_profile.misc_options1.secure_ident;
                 if hello_profile.supports_secure_ident && peer_secure_ident.challenge_for.is_none() {
                     let request = begin_persisted_secure_ident_probe(
-                        &mut peer_secure_ident, transfer_runtime, peer_upload_identity.user_hash,
+                        &mut peer_secure_ident, transfer_runtime, upload.peer_upload_identity.user_hash,
                     );
                     transport
                         .write_all_diagnostic(
@@ -1002,152 +1010,9 @@ pub(in crate::ed2k_tcp) async fn handle_connection(
                         })?;
                 }
             }
-            (OP_EMULEPROT, OP_MULTIPACKET) | (OP_EMULEPROT, OP_MULTIPACKET_EXT) => {
-                if let Some(requested) = handle_multipacket_request(
-                    transfer_runtime,
-                    &mut transport,
-                    SourceExchangeRequester::new(peer_addr, &peer_upload_identity),
-                    packet.opcode,
-                    &packet.payload,
-                    peer_supports_aich,
-                    peer_supports_file_identifiers,
-                    file_request_capabilities,
-                    &mut upload_queue.requester_file_state,
-                    &mut source_exchange_throttle,
-                )
-                .await?
-                {
-                    requested_file_hash = Some(requested);
-                    file_description.select_file(requested);
-                    upload_queue.sync_requester_file_state(transfer_runtime, false).await;
-                }
-            }
-            (OP_EMULEPROT, OP_MULTIPACKET_EXT2) => {
-                if let Some(requested) = handle_multipacket_ext2_request(
-                    transfer_runtime,
-                    &mut transport,
-                    SourceExchangeRequester::new(peer_addr, &peer_upload_identity),
-                    &packet.payload,
-                    file_request_capabilities,
-                    &mut upload_queue.requester_file_state,
-                    &mut source_exchange_throttle,
-                )
-                .await?
-                {
-                    requested_file_hash = Some(requested);
-                    file_description.select_file(requested);
-                    upload_queue.sync_requester_file_state(transfer_runtime, false).await;
-                }
-            }
-            (OP_EDONKEYPROT, OP_REQUESTFILENAME) => {
-                if let Some(requested) = handle_request_filename(
-                    transfer_runtime,
-                    &mut transport,
-                    peer_addr,
-                    &packet.payload,
-                    file_request_capabilities,
-                    &mut upload_queue.requester_file_state,
-                    &mut file_description,
-                )
-                .await?
-                {
-                    requested_file_hash = Some(requested);
-                    upload_queue.sync_requester_file_state(transfer_runtime, false).await;
-                }
-            }
-            (OP_EDONKEYPROT, OP_SETREQFILEID) => {
-                if let Some(requested) = handle_set_req_file_id(
-                    transfer_runtime,
-                    &mut transport,
-                    peer_addr,
-                    &packet.payload,
-                    file_request_capabilities,
-                )
-                .await?
-                {
-                    requested_file_hash = Some(requested);
-                    file_description.select_file(requested);
-                }
-            }
-            (OP_EDONKEYPROT, OP_STARTUPLOADREQ) => {
-                let requested =
-                    decode_exact_file_hash_payload(&packet.payload, "OP_STARTUPLOADREQ")?;
-                upload_queue.clear_pending_tcp_ask();
-                requested_file_hash = Some(requested);
-                if let Some(shared) = transfer_runtime.local_servable_entry(&requested).await? {
-                    file_description
-                        .send_if_dirty(
-                            &mut transport,
-                            peer_addr,
-                            requested,
-                            &shared,
-                            file_request_capabilities,
-                        )
-                        .await?;
-                    let mut peer_identity = peer_upload_identity.clone();
-                    peer_identity.firewall_context = upload_firewall_context(
-                        server_state,
-                        kad_firewall,
-                        peer_identity.server_endpoint,
-                    )
-                    .await;
-                    // `None` where the oracle is silent (rejected admission /
-                    // waiting rank toward a plain-eDonkey peer).
-                    if let Some(reply) = upload_queue
-                        .start_upload_reply(
-                            transfer_runtime,
-                            peer_identity,
-                            &requested,
-                            peer_secure_ident.verified_browse_key(),
-                        )
-                        .await
-                    {
-                        transport
-                            .write_all_diagnostic(
-                                "listener",
-                                peer_addr,
-                                "start_upload",
-                                &reply,
-                            )
-                            .await
-                            .with_context(|| {
-                                format!("failed to send OP_STARTUPLOADREQ response to {peer_addr}")
-                            })?;
-                    }
-                } else {
-                    // An OP_STARTUPLOADREQ for a file we do not serve gets NO
-                    // reply: the oracle only does CheckFailedFileIdReqs
-                    // bookkeeping (ListenSocket.cpp:706-707). Unlike the
-                    // file-request opcodes, no OP_FILEREQANSNOFIL is sent. The
-                    // failed request still counts toward the share-probe flood
-                    // ban, and the dump keeps the event visible locally.
-                    failed_file_req_count += 1;
-                    dump_ed2k_tcp_listener_meta(
-                        peer_addr,
-                        Some(transport.mode),
-                        "start_upload_unknown_file",
-                        || format!("file_hash={requested} failed_file_req_count={failed_file_req_count}"),
-                    );
-                }
-                if failed_file_req_count >= crate::ed2k_transfer::diag_bad_peer::FAILED_FILE_REQ_FLOOD_THRESHOLD
-                {
-                    let ban_ip = match peer_addr {
-                        SocketAddr::V4(v4) => Some(*v4.ip()),
-                        SocketAddr::V6(_) => None,
-                    };
-                    transfer_runtime.ban_client(ban_ip, peer_upload_identity.user_hash);
-                    crate::ed2k_transfer::diag_bad_peer::file_request_flood(
-                        &peer_addr.to_string(),
-                        peer_upload_identity.user_hash,
-                        failed_file_req_count,
-                    );
-                    debug!("banning {peer_addr}: failed file-id request flood");
-                    break Ok(());
-                }
-            }
             (OP_EDONKEYPROT, OP_CANCELTRANSFER) => {
-                upload_queue.note_close_reason("peer_cancelled");
-                upload_queue.release(transfer_runtime).await;
+                upload.upload_queue.note_close_reason("peer_cancelled");
+                upload.release(transfer_runtime).await;
                 break Ok(());
             }
             (OP_EDONKEYPROT, OP_END_OF_DOWNLOAD) => {
@@ -1167,12 +1032,12 @@ pub(in crate::ed2k_tcp) async fn handle_connection(
                 // held for A (requested_file_hash is mutable and overwritten by
                 // every file-touching handler). Still close the connection when
                 // the peer signals end for the file it is currently working on.
-                let ends_slot = upload_queue.slot_file_hash() == ended_hash;
+                let ends_slot = upload.upload_queue.slot_file_hash() == ended_hash;
                 if ends_slot {
-                    upload_queue.note_close_reason("end_of_download");
-                    upload_queue.release(transfer_runtime).await;
+                    upload.upload_queue.note_close_reason("end_of_download");
+                    upload.release(transfer_runtime).await;
                 }
-                if ends_slot || requested_file_hash == ended_hash {
+                if ends_slot || (!upload_only && upload.requested_file_hash == ended_hash) {
                     break Ok(());
                 }
             }
@@ -1202,10 +1067,7 @@ pub(in crate::ed2k_tcp) async fn handle_connection(
                     if !peer_identity.is_low_id() {
                         buddy_hold = None;
                     }
-                    peer_identity.apply_to_upload_identity(&mut peer_upload_identity);
-                    let _ = upload_queue
-                        .refresh_peer_state(transfer_runtime, &peer_upload_identity)
-                        .await;
+                    upload.apply_established_identity(transfer_runtime, peer_identity).await;
                 }
             }
             (OP_EDONKEYPROT, OP_CHANGE_SLOT) => {
@@ -1218,7 +1080,7 @@ pub(in crate::ed2k_tcp) async fn handle_connection(
                 if let Some(peer) = browse_peer {
                     let frame = transport.browse.serving.reply(
                         transfer_runtime, packet.opcode, &packet.payload, peer, &response_identity,
-                        BrowseIdentity { user_hash: bound_user_hash, secure_ident: &peer_secure_ident },
+                        BrowseIdentity { user_hash: upload.bound_user_hash, secure_ident: &peer_secure_ident },
                     ).await?;
                     transport.write_all_diagnostic("listener", peer_addr, "peer_browse_reply", &frame).await?;
                 }
@@ -1237,95 +1099,17 @@ pub(in crate::ed2k_tcp) async fn handle_connection(
             (OP_EMULEPROT, OP_QUEUERANKING) => {
                 notify::handle_emule_queue_ranking(&transport, peer_addr, &packet.payload)?;
             }
-            (OP_EDONKEYPROT, OP_HASHSETREQUEST) => {
-                requested_file_hash = handle_hashset_request(
-                    transfer_runtime,
-                    &mut transport,
-                    peer_addr,
-                    &packet.payload,
-                )
-                .await?;
-            }
-            (OP_EMULEPROT, OP_HASHSETREQUEST2) => {
-                requested_file_hash = handle_hashset_request2(
-                    transfer_runtime,
-                    &mut transport,
-                    peer_addr,
-                    &packet.payload,
-                )
-                .await?;
-            }
-            (OP_EMULEPROT, OP_REQUESTSOURCES) | (OP_EMULEPROT, OP_REQUESTSOURCES2) => {
-                requested_file_hash = handle_source_request(
-                    transfer_runtime,
-                    &mut transport,
-                    SourceExchangeRequester::new(peer_addr, &peer_upload_identity),
-                    packet.opcode,
-                    &packet.payload,
-                    upload_queue.requester_file_state.as_ref(),
-                    &mut source_exchange_throttle,
-                )
-                .await?;
-            }
-            (OP_EMULEPROT, OP_AICHFILEHASHREQ) => {
-                handle_aich_file_hash_request(
-                    transfer_runtime,
-                    &mut transport,
-                    peer_addr,
-                    &packet.payload,
-                    peer_supports_aich,
-                )
-                .await?;
-            }
-            (OP_EDONKEYPROT, OP_REQUESTPARTS) | (OP_EMULEPROT, OP_REQUESTPARTS_I64) => {
-                let mut peer_identity = peer_upload_identity.clone();
-                peer_identity.firewall_context = upload_firewall_context(
-                    server_state,
-                    kad_firewall,
-                    peer_identity.server_endpoint,
-                )
-                .await;
-                match serve_upload_payload(UploadPayloadRequest {
-                    transfer_runtime,
-                    upload_queue: &mut upload_queue,
-                    peer_upload_identity: peer_identity,
-                    peer_ident_verified: peer_secure_ident.peer_ident_verified,
-                    peer_supports_secure_ident,
-                    allow_compression: peer_extended_requests.supports_upload_compression(),
-                    transport: &mut transport,
-                    peer_addr,
-                    opcode: packet.opcode,
-                    payload: &packet.payload,
-                })
-                .await?
-                {
-                    UploadPayloadOutcome::Continue { requested } => {
-                        requested_file_hash = Some(requested);
-                    }
-                    UploadPayloadOutcome::Close => {
-                        break Ok(());
-                    }
-                }
-            }
             (OP_EMULEPROT, OP_EMULEINFO | OP_EMULEINFOANSWER) => {
                 if let Ok(profile) = decode_emule_info_profile(&packet.payload) {
                     transport.browse.observe_emule_info(&profile, browse_peer.as_mut());
-                    peer_extended_requests.apply_info(&profile);
-                    profile.apply_upload_info(
-                        &mut peer_upload_identity,
-                        peer_extended_requests,
-                        &mut peer_accept_comment_version,
-                    );
+                    upload.extended_requests.apply_info(&profile);
+                    upload.apply_emule_info(transfer_runtime, &profile, upload.extended_requests).await;
                     if let Some(secure_ident) = profile.secure_ident {
                         peer_secure_ident.peer_sec_ident = secure_ident;
-                        peer_supports_secure_ident = secure_ident != 0;
                     }
                 } else {
                     valid_buddy_activity = false;
                 }
-                let _ = upload_queue
-                    .refresh_peer_state(transfer_runtime, &peer_upload_identity)
-                    .await;
                 if packet.opcode == OP_EMULEINFO {
                     let udp_port = transport.current_hello_udp_port(kad_udp_port).await;
                     let reply = encode_emule_info_answer(udp_port);
@@ -1342,7 +1126,7 @@ pub(in crate::ed2k_tcp) async fn handle_connection(
                     secure_ident,
                     &mut peer_secure_ident,
                     transfer_runtime,
-                    peer_upload_identity.user_hash,
+                    upload.peer_upload_identity.user_hash,
                     &packet.payload,
                 )
                 .await?;
@@ -1363,22 +1147,22 @@ pub(in crate::ed2k_tcp) async fn handle_connection(
                     peer_addr,
                     secure_ident,
                     &mut peer_secure_ident,
-                    &mut peer_upload_identity,
+                    &mut upload.peer_upload_identity,
                     transfer_runtime,
                     &packet.payload,
                 ).await;
                 valid_buddy_activity = disposition != secure_ident::SignatureDisposition::Malformed;
                 if disposition == secure_ident::SignatureDisposition::VerdictChanged
-                    && !upload_queue
+                    && !upload.upload_queue
                     .complete_pending_tcp_ask(
                         transfer_runtime,
-                        peer_upload_identity.clone(),
+                        upload.peer_upload_identity.clone(),
                         peer_secure_ident.verified_browse_key(),
                     )
                     .await
                 {
-                    let _ = upload_queue
-                        .refresh_peer_state(transfer_runtime, &peer_upload_identity)
+                    let _ = upload.upload_queue
+                        .refresh_peer_state(transfer_runtime, &upload.peer_upload_identity)
                         .await;
                 }
             }
@@ -1470,7 +1254,7 @@ pub(in crate::ed2k_tcp) async fn handle_connection(
                     ),
                 );
                 super::super::reply_with_firewall_udp(
-                    dht, peer_addr.ip(), request, upload_queue.is_attached(),
+                    dht, peer_addr.ip(), request, upload.upload_queue.is_attached(),
                 ).await;
             }
             (OP_EMULEPROT, OP_KAD_FWTCPCHECK_ACK) => {
@@ -1541,7 +1325,7 @@ pub(in crate::ed2k_tcp) async fn handle_connection(
                     &transport,
                     peer_addr,
                     &packet.payload,
-                    Ed2kStringEncoding::from_unicode_support(peer_supports_unicode),
+                    Ed2kStringEncoding::from_unicode_support(upload.peer_supports_unicode),
                 )?;
             }
             (OP_EMULEPROT, OP_REQUESTPREVIEW) => {
@@ -1640,7 +1424,7 @@ pub(in crate::ed2k_tcp) async fn handle_connection(
                     packet.opcode,
                     packet.payload.len(),
                 );
-                if let Some(requested_file_hash) = requested_file_hash {
+                if let Some(requested_file_hash) = upload.requested_file_hash {
                     debug!(
                         "closing eD2k connection from {peer_addr}: unsupported protocol=0x{:02X} opcode=0x{:02X} requested_file_hash={requested_file_hash}",
                         packet.protocol, packet.opcode
@@ -1655,7 +1439,7 @@ pub(in crate::ed2k_tcp) async fn handle_connection(
             }
         }
         if valid_buddy_activity && let Some(hold) = buddy_hold.as_mut() {
-            hold.liveness.record_received(last_packet_at);
+            hold.liveness.record_received(upload.last_packet_at);
         }
         }
     } => result,
@@ -1681,43 +1465,67 @@ pub(in crate::ed2k_tcp) async fn handle_connection(
             transfer_runtime.queued_source_bitmap(token, route, hash),
         );
         transport.write_stop = Some(stop.clone());
-        let download = drive_download_session(DownloadSessionOptions {
-            dispatcher: &mut transport,
-            peer_addr,
-            connection_route: crate::ed2k_transfer::DownloadConnectionRoute::DirectTcp,
-            route_source: route.into(),
-            hello_identity: response_identity.clone(),
-            secure_ident: secure_ident.as_ref(),
-            transfer_runtime,
-            file_hash: file,
-            job_token: token,
-            file_hash_hex: &file_hex,
-            timeout: ED2K_CONNECTION_IDLE_TIMEOUT,
-            send_initial_requests: true,
-            source_exchange_plan: Default::default(),
-            initial_hello_complete: true,
-            initial_secure_ident_started: peer_secure_ident.challenge_for.is_some(),
-            peer_user_hash: Some(hash),
-            peer_connect_options: Some(hello.connect_options),
-            connection_state: Some(&mut connection),
-            prepared_state: Some(prepared),
-            established_context: Some(&established_context),
-            upload_facet: None,
-            upload_context: None,
-            reask_register: None,
-        });
-        tokio::pin!(download);
-        let outcome = tokio::select! {
-            biased;
-            () = cancel.cancelled() => {
-                stop.cancel();
-                download.await
+        let outcome = {
+            let download = drive_download_session(DownloadSessionOptions {
+                dispatcher: &mut transport,
+                peer_addr,
+                connection_route: crate::ed2k_transfer::DownloadConnectionRoute::DirectTcp,
+                route_source: route.into(),
+                hello_identity: response_identity.clone(),
+                secure_ident: secure_ident.as_ref(),
+                transfer_runtime,
+                file_hash: file,
+                job_token: token,
+                file_hash_hex: &file_hex,
+                timeout: ED2K_CONNECTION_IDLE_TIMEOUT,
+                send_initial_requests: true,
+                source_exchange_plan: Default::default(),
+                initial_hello_complete: true,
+                initial_secure_ident_started: peer_secure_ident.challenge_for.is_some(),
+                peer_user_hash: Some(hash),
+                peer_connect_options: Some(hello.connect_options),
+                connection_state: Some(&mut connection),
+                prepared_state: Some(prepared),
+                established_context: Some(&established_context),
+                upload_facet: &mut upload,
+                upload_context: Some(&upload_context),
+                reask_register: None,
+            });
+            tokio::pin!(download);
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => {
+                    stop.cancel();
+                    download.await
+                }
+                outcome = &mut download => outcome,
             }
-            outcome = &mut download => outcome,
         };
+        // The grant's cancellation token protects only the download. A
+        // retiring ticket must never abort a subsequent upload write.
+        transport.write_stop = None;
         if matches!(outcome, Ok(Ed2kPeerDownloadOutcome::FileNotFound)) {
             grant.file_missing();
         }
+        if !cancel.is_cancelled()
+            && outcome
+                .as_ref()
+                .is_ok_and(|outcome| outcome.can_reuse_connection())
+        {
+            // An accepted grant owns no buddy hold or pending promotion.
+            // Release the ticket before the socket can serve another block.
+            drop(grant);
+            Box::new(ConnectedPeer {
+                dispatcher: transport,
+                upload,
+                connection,
+                guards,
+            })
+            .finish_download(transfer_runtime, Some(&callback_sessions))
+            .await;
+            return Ok(());
+        }
+        local_retirement = stop.is_cancelled() || cancel.is_cancelled();
         outcome.map(|_| ())
     } else {
         result
@@ -1729,9 +1537,10 @@ pub(in crate::ed2k_tcp) async fn handle_connection(
         transfer_runtime.release_upload_session(&grant.handle).await;
     }
     if local_retirement {
-        upload_queue.note_close_reason("local_retirement");
+        upload.retire_locally(transfer_runtime).await;
+    } else {
+        upload.release(transfer_runtime).await;
     }
-    upload_queue.release(transfer_runtime).await;
     // The attachment detaches only its own generation on every exit,
     // including task cancellation.
     drop(buddy_hold);

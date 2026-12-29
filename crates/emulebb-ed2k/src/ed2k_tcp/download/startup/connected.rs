@@ -3,17 +3,14 @@ use super::super::session::PreparedDownloadSession;
 use super::*;
 
 pub(in crate::ed2k_tcp) struct ConnectedDownloadOptions<'a> {
-    pub dispatcher: &'a mut Ed2kPeerDispatcher,
-    pub peer_addr: SocketAddr,
+    pub peer: Box<ConnectedPeer>,
     pub hello_identity: Ed2kHelloIdentity,
     pub secure_ident: &'a Ed2kSecureIdent,
     pub transfer_runtime: &'a Ed2kTransferRuntime,
     pub timeout: Duration,
     pub peer_user_hash: Option<[u8; 16]>,
     pub peer_connect_options: Option<u8>,
-    pub connection_state: DownloadConnectionState,
     pub prepared: Option<PreparedDownloadSession>,
-    pub upload_facet: &'a mut PeerUploadFacet,
     pub upload_context: Option<&'a Ed2kPeerUploadContext>,
     pub established_context: Option<&'a Ed2kEstablishedPeerContext>,
     pub reask_register: Option<crate::ed2k_client_udp::ReaskSourceHandle>,
@@ -44,21 +41,25 @@ pub(in crate::ed2k_tcp) async fn drive_connected_download_files(
     files: Vec<Ed2kPeerDownloadFile>,
 ) -> Result<Ed2kPeerDownloadReport> {
     let ConnectedDownloadOptions {
-        dispatcher: transport,
-        peer_addr,
+        mut peer,
         hello_identity,
         secure_ident,
         transfer_runtime,
         timeout,
         peer_user_hash,
         peer_connect_options,
-        mut connection_state,
         mut prepared,
-        upload_facet,
         upload_context,
         established_context,
         reask_register,
     } = options;
+    let peer_addr = peer.dispatcher.peer_addr();
+    let ConnectedPeer {
+        dispatcher: transport,
+        upload: upload_facet,
+        connection: connection_state,
+        ..
+    } = peer.as_mut();
     let initially_prepared = prepared.is_some();
     let mut report = Ed2kPeerDownloadReport {
         file_outcomes: Vec::with_capacity(files.len()),
@@ -98,10 +99,10 @@ pub(in crate::ed2k_tcp) async fn drive_connected_download_files(
             initial_secure_ident_started: initially_prepared || file_index != 0,
             peer_user_hash,
             peer_connect_options,
-            connection_state: Some(&mut connection_state),
+            connection_state: Some(&mut *connection_state),
             prepared_state: prepared.take(),
             established_context,
-            upload_facet: Some(&mut *upload_facet),
+            upload_facet: &mut *upload_facet,
             upload_context,
             reask_register: reask_register.clone(),
         })
@@ -152,15 +153,12 @@ pub(in crate::ed2k_tcp) async fn drive_connected_download_files(
                     file_hash: file.file_hash,
                     outcome,
                 });
-                if matches!(
-                    outcome,
-                    Ed2kPeerDownloadOutcome::AcceptedButIncomplete
-                        | Ed2kPeerDownloadOutcome::QueuedDetachedForUdpReask
-                ) {
+                if !outcome.can_reuse_connection() {
                     break;
                 }
             }
             Err(error) if report.file_outcomes.is_empty() => {
+                upload_facet.release(transfer_runtime).await;
                 return Err(error);
             }
             Err(error) => {
@@ -168,6 +166,20 @@ pub(in crate::ed2k_tcp) async fn drive_connected_download_files(
                 break;
             }
         }
+    }
+    let reusable = report.terminal_error.is_none()
+        && report
+            .file_outcomes
+            .last()
+            .is_some_and(|file| file.outcome.can_reuse_connection());
+    if reusable {
+        peer.finish_download(
+            transfer_runtime,
+            established_context.map(|context| &context.callback_sessions),
+        )
+        .await;
+    } else {
+        peer.upload.release(transfer_runtime).await;
     }
     Ok(report)
 }

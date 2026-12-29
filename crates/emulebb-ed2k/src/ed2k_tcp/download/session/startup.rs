@@ -13,12 +13,15 @@ use crate::{
         encode_request_filename, encode_request_sources2, encode_set_req_file_id,
         encode_start_upload_req,
     },
-    ed2k_transfer::{ED2K_PART_SIZE, Ed2kTransferRuntime, Ed2kTransferState, ResidentManifest},
+    ed2k_transfer::{
+        ED2K_PART_SIZE, Ed2kResumeManifest, Ed2kTransferRuntime, Ed2kTransferState,
+        ResidentManifest,
+    },
 };
 
 use super::state::DownloadSessionState;
 
-pub(super) const HASHSET_STALL_UPLOAD_FALLBACK: Duration = Duration::from_millis(500);
+const HASHSET_STALL_UPLOAD_FALLBACK: Duration = Duration::from_millis(500);
 
 pub(super) struct DownloadStartupStep<'a> {
     pub(super) transport: &'a mut Ed2kTransport,
@@ -311,15 +314,9 @@ pub(super) async fn advance_download_startup(step: DownloadStartupStep<'_>) -> R
         }
     }
 
-    let hashset_request_stalled = hashset_request_stalled(session_state);
-    if send_initial_requests
-        && session_state.hello_complete
-        && manifest.file_size != 0
-        && (manifest.md4_hashset_acquired || hashset_request_stalled)
-        && !session_state.upload_requested
-        && session_state.startup_file_response_received
+    if upload_request_delay(send_initial_requests, manifest, session_state) == Some(Duration::ZERO)
     {
-        if hashset_request_stalled && !manifest.md4_hashset_acquired {
+        if !manifest.md4_hashset_acquired {
             dump_ed2k_tcp_download_meta(
                 peer_addr,
                 Some(transport.mode),
@@ -339,10 +336,29 @@ pub(super) async fn advance_download_startup(step: DownloadStartupStep<'_>) -> R
     Ok(())
 }
 
-pub(super) fn hashset_request_stalled(session_state: &DownloadSessionState) -> bool {
-    session_state
+/// Time until we can join the peer's queue, or no timer while waiting for metadata.
+pub(super) fn upload_request_delay(
+    send_initial_requests: bool,
+    manifest: &Ed2kResumeManifest,
+    state: &DownloadSessionState,
+) -> Option<Duration> {
+    // WHY: only a single-part filename proves availability. Multipart replies must
+    // pass the needed-part check first. Use this same gate for the fallback timer
+    // so a stalled hashset cannot cause a zero-delay loop while status is missing.
+    if !send_initial_requests
+        || !state.hello_complete
+        || manifest.file_size == 0
+        || state.upload_requested
+        || state.peer_part_bitmap.is_none()
+    {
+        return None;
+    }
+    if manifest.md4_hashset_acquired {
+        return Some(Duration::ZERO);
+    }
+    state
         .hashset_requested_at
-        .is_some_and(|requested_at| requested_at.elapsed() >= HASHSET_STALL_UPLOAD_FALLBACK)
+        .map(|requested_at| HASHSET_STALL_UPLOAD_FALLBACK.saturating_sub(requested_at.elapsed()))
 }
 
 fn source_exchange_request_for_peer(
@@ -367,6 +383,30 @@ mod tests {
         s.remote_supports_source_exchange = sx1;
         s.remote_supports_source_exchange2 = sx2;
         s
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn multipart_startup_does_not_poll_a_stalled_hashset_without_status() {
+        let (_store, job) = crate::ed2k_transfer::test_support::admit_unallocated_job(
+            Ed2kHash::from_bytes([0x41; 16]),
+            "Alpha.bin".into(),
+            ED2K_PART_SIZE + 1,
+        );
+        let manifest = Ed2kResumeManifest::new(&job);
+        let mut peer = state(false, false, false);
+        peer.startup_file_response_received = true;
+        peer.hashset_requested = true;
+        peer.hashset_requested_at = Some(tokio::time::Instant::now());
+        assert_eq!(upload_request_delay(true, &manifest, &peer), None);
+        tokio::time::advance(HASHSET_STALL_UPLOAD_FALLBACK).await;
+        assert_eq!(upload_request_delay(true, &manifest, &peer), None);
+        peer.peer_part_bitmap = Some(vec![false, true].into());
+        assert_eq!(
+            upload_request_delay(true, &manifest, &peer),
+            Some(Duration::ZERO)
+        );
+        peer.upload_requested = true;
+        assert_eq!(upload_request_delay(true, &manifest, &peer), None);
     }
 
     #[test]

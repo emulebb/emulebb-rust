@@ -100,6 +100,10 @@ impl ListenerUploadQueue {
         }
     }
 
+    pub(in crate::ed2k_tcp) const fn has_active_grant(&self) -> bool {
+        self.granted_sent && self.session.is_some()
+    }
+
     pub(in crate::ed2k_tcp) const fn is_attached(&self) -> bool {
         self.session.is_some()
     }
@@ -794,11 +798,29 @@ impl ListenerUploadQueue {
     }
 
     pub(in crate::ed2k_tcp) async fn release(&mut self, transfer_runtime: &Ed2kTransferRuntime) {
+        self.end_session(transfer_runtime, false).await;
+    }
+
+    pub(in crate::ed2k_tcp) async fn retire_locally(
+        &mut self,
+        transfer_runtime: &Ed2kTransferRuntime,
+    ) {
+        self.end_session(transfer_runtime, true).await;
+    }
+
+    async fn end_session(&mut self, transfer_runtime: &Ed2kTransferRuntime, local: bool) {
         if let Some(upload_session_handle) = self.session.as_ref() {
-            transfer_runtime
-                .release_upload_session(upload_session_handle)
-                .await;
-            let reason = self.close_reason.unwrap_or("peer_disconnected");
+            let reason = if local {
+                transfer_runtime
+                    .retire_local_upload_session(upload_session_handle)
+                    .await;
+                "local_retirement"
+            } else {
+                transfer_runtime
+                    .release_upload_session(upload_session_handle)
+                    .await;
+                self.close_reason.unwrap_or("peer_disconnected")
+            };
             self.emit_slot_closed(reason);
         }
         self.session = None;

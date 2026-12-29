@@ -674,20 +674,32 @@ async fn inbound_callback_claim_is_scoped_to_the_server_route() {
 
 #[tokio::test]
 async fn inbound_ticketed_callback_recovers_aich_after_file_switch() {
-    let mut runtime = ListenerTestRuntime::new(
-        "ed2k-inbound-ticketed-callback-a4af",
-        listener_hello_identity(),
-        [0x9C; 16],
-        0x3456_789A,
+    // The short tail still counts as a full corrupt block. One bad block
+    // alongside one good block crosses the stock corruption ban threshold.
+    switched_callback_recovery("ed2k-inbound-ticketed-callback-a4af", 200 * 1024, true).await;
+}
+
+#[tokio::test]
+async fn inbound_ticketed_callback_keeps_reverse_upload_after_recovery() {
+    // With three good blocks and one bad one, the peer is still eligible.
+    switched_callback_recovery(
+        "ed2k-inbound-ticketed-callback-reverse",
+        4 * crate::ed2k_transfer::ED2K_EMBLOCK_SIZE as usize,
+        false,
     )
     .await;
+}
+
+async fn switched_callback_recovery(name: &str, size: usize, expect_ban: bool) {
+    let mut runtime =
+        ListenerTestRuntime::new(name, listener_hello_identity(), [0x9C; 16], 0x3456_789A).await;
     let peer_user_hash = [0x74; 16];
     let peer_client_id = 0x0000_4322;
     let peer_tcp_port = 46673;
     let server_ip = Ipv4Addr::new(203, 0, 113, 19);
     let server_endpoint = SocketAddr::from((server_ip, 4661));
     let first_hash = Ed2kHash::from_bytes([0x51; 16]);
-    let payload = vec![0x52; 200 * 1024];
+    let payload = vec![0x52; size];
     let payload_len = payload.len() as u64;
     let second_hash = Ed2kHash::from_bytes(Md4::digest(&payload).into());
     let (root, proof) = crate::ed2k_transfer::test_support::recovery_answer_for_part(&payload, 0);
@@ -802,6 +814,9 @@ async fn inbound_ticketed_callback_recovers_aich_after_file_switch() {
         Ed2kCallbackReservation::Joined { .. }
     ));
 
+    let reverse = runtime
+        .seed_verified_upload_file("reverse.zip", vec![0x9B; 4096])
+        .await;
     let listener_task = runtime.spawn_listener_connections(1);
     let mut stream = TcpStream::connect(runtime.peer_addr).await.unwrap();
     stream
@@ -819,9 +834,11 @@ async fn inbound_ticketed_callback_recovers_aich_after_file_switch() {
         .await
         .unwrap();
 
+    let mut repair_requests = Vec::new();
     tokio::time::timeout(Duration::from_secs(10), async {
         let first = read_until_opcode(&mut stream, OP_EMULEPROT, OP_MULTIPACKET_EXT2).await;
         assert!(first.windows(16).any(|bytes| bytes == first_hash.0));
+        check_missing_reverse_file(&mut stream).await;
         stream
             .write_all(&encode_file_req_ans_nofil(&first_hash))
             .await
@@ -842,6 +859,13 @@ async fn inbound_ticketed_callback_recovers_aich_after_file_switch() {
             .await
             .unwrap();
         read_until_opcode(&mut stream, OP_EDONKEYPROT, OP_STARTUPLOADREQ).await;
+        let slot = start_reverse_upload(
+            &mut stream,
+            &runtime.transfer_runtime,
+            &reverse,
+            peer_user_hash,
+        )
+        .await;
 
         let source = crate::ed2k_transfer::DownloadRouteSource::ServerLowId {
             server: server_endpoint,
@@ -876,7 +900,14 @@ async fn inbound_ticketed_callback_recovers_aich_after_file_switch() {
                 (OP_EDONKEYPROT, OP_REQUESTPARTS) => {
                     let (hash, ranges) = decode_request_parts_payload(&packet[6..], false).unwrap();
                     assert_eq!(hash, second_hash);
+                    // The request pipeline can already contain work for the
+                    // prefix when the peer receives our recovery answer.
+                    let mut repaired_tail = false;
                     for (start, end) in ranges {
+                        repair_requests.push((start, end, recovery_sent));
+                        if recovery_sent {
+                            repaired_tail |= end == payload_len;
+                        }
                         let mut block = payload[start as usize..end as usize].to_vec();
                         if !recovery_sent && end == payload_len {
                             *block.last_mut().unwrap() ^= 1;
@@ -888,7 +919,7 @@ async fn inbound_ticketed_callback_recovers_aich_after_file_switch() {
                             .await
                             .unwrap();
                     }
-                    if recovery_sent {
+                    if repaired_tail {
                         break;
                     }
                 }
@@ -921,9 +952,55 @@ async fn inbound_ticketed_callback_recovers_aich_after_file_switch() {
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
+        assert_eq!(
+            runtime
+                .transfer_runtime
+                .is_client_banned(Some(test_bind_ip()), Some(&peer_user_hash)),
+            expect_ban,
+        );
+        if expect_ban {
+            // A live grant may never override a corruption ban.
+            request_upload_parts(&mut stream, &reverse.file_hash, &[(2048, 4096)]).await;
+            loop {
+                match try_read_packet(&mut stream).await {
+                    Ok(frame) => assert!(!matches!(
+                        (frame[0], frame[5]),
+                        (OP_EDONKEYPROT, OP_SENDINGPART | OP_ACCEPTUPLOADREQ)
+                            | (OP_EMULEPROT, OP_COMPRESSEDPART)
+                    )),
+                    Err(error) => {
+                        assert!(matches!(
+                            error.kind(),
+                            std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::ConnectionReset
+                        ));
+                        break;
+                    }
+                }
+            }
+            return;
+        }
+        // The callback ticket and file lease settle even if the same peer
+        // continues to consume a previously granted reverse upload.
+        assert_eq!(
+            runtime.transfer_runtime.upload_queue_snapshot().await[0].id,
+            slot
+        );
+        request_upload_parts(&mut stream, &reverse.file_hash, &[(2048, 4096)]).await;
+        assert_eq!(
+            read_upload_bytes(&mut stream, &reverse.file_hash, 2048, 4096).await,
+            reverse.payload[2048..],
+        );
+        stream
+            .write_all(&encode_packet(OP_EDONKEYPROT, OP_CANCELTRANSFER, &[]))
+            .await
+            .unwrap();
     })
     .await
-    .expect("the switched inbound transfer must recover and complete");
+    .unwrap_or_else(|_| {
+        panic!(
+            "switched transfer timed out, requested ranges and recovery state {repair_requests:?}"
+        )
+    });
     assert_eq!(runtime.transfer_runtime.recovery_payload_reads(), 1);
     let path = runtime
         .transfer_runtime
@@ -965,6 +1042,13 @@ async fn inbound_ticketed_callback_recovers_aich_after_file_switch() {
     drop(page);
     drop(stream);
     listener_task.await.unwrap();
+    assert!(
+        runtime
+            .transfer_runtime
+            .upload_queue_snapshot()
+            .await
+            .is_empty()
+    );
 }
 
 #[tokio::test]
