@@ -30,20 +30,26 @@ export function SettingsView(props: {
   onSettingsSaved: (settings: SettingsSnapshot) => void;
   openSection: (name: string) => void;
 }) {
-  const surface = props.surface;
+  // WHY: A late read on tab re-entry must not replace a draft or silently
+  // advance its save revision. Keep the original fields and snapshot together.
+  const [edit, setEdit] = useState<{
+    snapshot: SettingsSnapshot; surface: SettingsSurface; draft: SettingsDraft;
+  } | null>(null);
+  const surface = edit?.surface ?? props.surface;
   const fields = surface?.fields;
-  const snapshot = props.settings;
+  const snapshot = edit?.snapshot ?? props.settings;
   const editorLoaded = Boolean(snapshot && fields);
-  const baseline = useMemo(() => snapshot && fields ? settingsDraft(snapshot, fields) : {}, [snapshot, fields]);
-  const [draft, setDraft] = useState<SettingsDraft>(baseline);
+  const baseline = useMemo<SettingsDraft>(() => snapshot && fields ? settingsDraft(snapshot, fields) : {}, [snapshot, fields]);
+  const draft = edit?.draft ?? baseline;
   const [busy, setBusy] = useState(false);
   const admission = useRef(false);
   const [needsReload, setNeedsReload] = useState(false);
   const [saveError, setSaveError] = useState("");
   const [issues, setIssues] = useState<Record<string, string>>({});
-  // WHY: adopt the response before controls become interactive. A deferred reset
-  // could otherwise overwrite the user's first edit after a completed save.
-  useLayoutEffect(() => { setDraft(baseline); setNeedsReload(false); setSaveError(""); setIssues({}); }, [baseline]);
+  const clearEdit = () => {
+    setEdit(null); setNeedsReload(false); setSaveError(""); setIssues({});
+  };
+  useLayoutEffect(clearEdit, [props.sessionSignal]);
   useEffect(() => {
     if (!props.focusedSection) return;
     const element = Array.from(document.querySelectorAll<HTMLElement>("[data-settings-section]"))
@@ -59,7 +65,10 @@ export function SettingsView(props: {
   const rendezvous = serving?.rendezvous;
   const binding = props.networkStatus?.binding;
   const ready = fields?.every((field) => draft[field.key]);
-  const dirty = ready && JSON.stringify(draft) !== JSON.stringify(baseline);
+  const dirty = ready && edit !== null && JSON.stringify(draft) !== JSON.stringify(baseline);
+  useLayoutEffect(() => {
+    if (edit && !dirty && !needsReload) clearEdit();
+  }, [edit, dirty, needsReload]);
   const errors = new Map<string, string>();
   if (ready && fields) for (const field of fields) {
     try { parseSetting(field, draft[field.key]); }
@@ -67,7 +76,8 @@ export function SettingsView(props: {
   }
   const groups = [...new Set(fields?.map((field) => field.key.split(".")[0]))];
   const update = (key: string, item: SettingDraft) => {
-    setDraft((current) => ({ ...current, [key]: item }));
+    if (!snapshot || !surface) return;
+    setEdit((current) => ({ snapshot, surface, draft: { ...(current?.draft ?? baseline), [key]: item } }));
     setIssues((current) => { const next = { ...current }; delete next[key]; return next; });
   };
   const save = async () => {
@@ -80,7 +90,9 @@ export function SettingsView(props: {
     try {
       const next = await props.client.patchSettings(patch, signal);
       // WHY: A completed server write or response can outlive browser cancellation.
-      if (!signal.aborted) props.onSettingsSaved(next);
+      if (signal.aborted) return;
+      clearEdit();
+      props.onSettingsSaved(next);
     } catch (caught) {
       if (signal.aborted) return;
       const reload = !(caught instanceof RestError) || caught.status === 409 || caught.status >= 500;
@@ -102,7 +114,7 @@ export function SettingsView(props: {
     try {
       const next = await props.client.getSettings(signal);
       if (signal.aborted) return;
-      setDraft(settingsDraft(next, fields)); setNeedsReload(false); setSaveError(""); setIssues({});
+      clearEdit();
       props.onSettingsSaved(next);
     }
     finally { admission.current = false; setBusy(false); }
@@ -111,7 +123,10 @@ export function SettingsView(props: {
   return <section class="panel card">
     <div class="section-title"><h2>Settings</h2>{snapshot && surface && <div class="settings-actions">
       <button class="btn" type="button" disabled={busy} onClick={() => void props.run(reload, "Settings reloaded")}><RefreshCw size={15} />{dirty || needsReload ? "Discard and reload" : "Reload"}</button>
-      <button class="btn" type="button" disabled={busy || !dirty} onClick={() => { setDraft(baseline); setIssues({}); }}>Revert</button>
+      <button class="btn" type="button" disabled={busy || !dirty} onClick={() => {
+        setEdit(needsReload && edit ? { ...edit, draft: baseline } : null);
+        setIssues({});
+      }}>Revert</button>
       <button class="btn" type="button" disabled={busy || !dirty || errors.size > 0 || needsReload}
         onClick={() => void props.run(save, "Settings saved")}><Save size={15} />Save</button>
     </div>}</div>

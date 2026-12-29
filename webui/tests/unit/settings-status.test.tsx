@@ -1,9 +1,9 @@
-import { act, fireEvent, render, screen } from "@testing-library/preact";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/preact";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { App } from "../../src/app";
-import { RestClient, type NatStatus } from "../../src/api";
+import { RestClient, RestError, type NatStatus, type SettingsSnapshot } from "../../src/api";
 import { createAppearance } from "../../src/appearance";
-import { settingsFixture, settingsSurfaceFixture } from "../fixtures/settings";
+import { applySettingsFixture, settingsFixture, settingsSurfaceFixture } from "../fixtures/settings";
 
 afterEach(() => {
   window.history.replaceState(null, "", "/");
@@ -21,6 +21,7 @@ function mount(options: { nat?: Promise<NatStatus>; editorError?: Error; vpnErro
     app: { version: "test" },
     capabilities: {},
     "snapshot?limit=500": {},
+    "logs?limit=300": [],
     "settings/surface": settingsSurfaceFixture,
     network: { binding: { activeInterfaceName: "fixture0" } },
     nat: { enabled: false },
@@ -76,6 +77,52 @@ describe("Settings status ownership", () => {
     expect(screen.queryByLabelText("Nickname", { exact: true })).not.toBeInTheDocument();
     click("Reload IP filter");
     expect(await screen.findByText("42")).toBeInTheDocument();
+  });
+
+  it.each(["clean", "dirty", "conflicted"])("handles a delayed read on re-entry with a %s editor", async (state) => {
+    const { readSettings } = mount();
+    const patch = vi.spyOn(RestClient.prototype, "patchSettings")
+      .mockRejectedValue(new RestError("Settings changed.", 409, "SETTINGS_CONFLICT"));
+    const incoming = applySettingsFixture(settingsFixture(), {
+      expectedRevision: "9007199254740993", set: { network: { nickname: "Remote value" }, storage: { tempDirectory: "remote-temp" } }
+    });
+    await screen.findByLabelText("Nickname", { exact: true });
+    window.history.pushState(null, "", "/logs");
+    fireEvent.popState(window);
+    let release!: (value: SettingsSnapshot) => void;
+    const delayed = new Promise<SettingsSnapshot>((resolve) => { release = resolve; });
+    readSettings.mockReturnValueOnce(delayed);
+    window.history.pushState(null, "", "/settings");
+    fireEvent.popState(window);
+    await waitFor(() => expect(readSettings).toHaveBeenCalledTimes(2));
+    const nickname = screen.getByLabelText("Nickname", { exact: true });
+    if (state !== "clean") {
+      fireEvent.click(screen.getByLabelText("Use default for Nickname"));
+      fireEvent.input(nickname, { target: { value: "Local draft" } });
+    }
+    if (state === "conflicted") {
+      click("Save");
+      await screen.findByText(/Your edits are kept/);
+    }
+    await act(async () => { release(incoming); await delayed; });
+    if (state === "clean") {
+      expect(nickname).toHaveValue("Remote value");
+      expect(patch).not.toHaveBeenCalled();
+      return;
+    }
+    expect(nickname).toHaveValue("Local draft");
+    if (state === "dirty") click("Save");
+    expect(await screen.findByText(/Your edits are kept/)).toBeVisible();
+    expect(screen.getByRole("button", { name: "Save" })).toBeDisabled();
+    expect(patch).toHaveBeenCalledExactlyOnceWith({
+      expectedRevision: "9007199254740993", set: { network: { nickname: "Local draft" } }
+    }, expect.any(AbortSignal));
+    expect(readSettings).toHaveBeenCalledTimes(2);
+    readSettings.mockResolvedValueOnce(incoming);
+    click("Discard and reload");
+    await screen.findByDisplayValue("Remote value");
+    expect(screen.queryByText(/Your edits are kept/)).toBeNull();
+    expect(patch).toHaveBeenCalledTimes(1);
   });
 
   it("applies only the action's card and ignores an older GET without replacing a dirty draft", async () => {
