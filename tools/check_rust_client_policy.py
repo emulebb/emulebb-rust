@@ -979,12 +979,12 @@ def check_required_ci_gates(
             )):
         errors.append("CI quality must wait for successful preflight or validated documentation scope")
     optional_native = set(optional_jobs.get("build-macos", {}).get("strategy", {}).get("matrix", {}).get("runner", []))
-    if optional_native != {"macos-15-intel", "macos-15"}:
+    if optional_native != {"macos-15-intel", "macos-26"}:
         errors.append("optional CI must preserve both native macOS targets")
     macos_shutdown_dispatch = "github.event_name == 'workflow_dispatch' && inputs.lane == 'macos-shutdown'"
     normal_optional = f"!({macos_shutdown_dispatch})"
     shutdown = optional_jobs.get("macos-shutdown", {})
-    if (shutdown.get("if") != f"${{{{ {macos_shutdown_dispatch} }}}}" or shutdown.get("runs-on") != "macos-15"
+    if (shutdown.get("if") != f"${{{{ {macos_shutdown_dispatch} }}}}" or shutdown.get("runs-on") != "macos-26"
             or shutdown.get("needs") or shutdown.get("strategy")
             or optional_jobs.get("single-active-pr", {}).get("if") != f"${{{{ {normal_optional} }}}}"):
         errors.append("manual macOS shutdown must use one isolated native ARM64 job and preserve ordinary CI")

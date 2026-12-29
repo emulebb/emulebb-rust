@@ -248,7 +248,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        runner: [macos-15-intel, macos-15]
+        runner: [macos-15-intel, macos-26]
     steps:
       - name: Checkout emulebb-rust
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -371,7 +371,7 @@ jobs:
   macos-shutdown:
     name: Standalone shutdown (macOS ARM64)
     if: ${{ github.event_name == 'workflow_dispatch' && inputs.lane == 'macos-shutdown' }}
-    runs-on: macos-15
+    runs-on: macos-26
     timeout-minutes: 360
     env:
       EXPECTED_SOURCE_SHA: ${{ inputs.expected_source_sha }}

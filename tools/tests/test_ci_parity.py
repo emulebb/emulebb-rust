@@ -54,7 +54,7 @@ class CiParityTests(unittest.TestCase):
             """&& '["windows-latest","windows-11-arm"]' || '["ubuntu-24.04-arm","windows-latest","windows-11-arm"]'""",
             matrix,
         )
-        self.assertEqual(set(optional["build-macos"]["strategy"]["matrix"]["runner"]), {"macos-15-intel", "macos-15"})
+        self.assertEqual(set(optional["build-macos"]["strategy"]["matrix"]["runner"]), {"macos-15-intel", "macos-26"})
         self.assertEqual(set(optional["build-android"]["strategy"]["matrix"]["abi"]), {"arm64-v8a", "x86_64"})
         self.assertIn("extra-platforms", jobs["required-ci"]["needs"])
         musl = jobs["build-musl"]
@@ -327,7 +327,7 @@ class CiParityTests(unittest.TestCase):
         lane = "github.event_name == 'workflow_dispatch' && inputs.lane == 'macos-shutdown'"
         shutdown = jobs["macos-shutdown"]
         self.assertIn(lane, shutdown["if"])
-        self.assertEqual(shutdown["runs-on"], "macos-15")
+        self.assertEqual(shutdown["runs-on"], "macos-26")
         self.assertNotIn("strategy", shutdown)
         self.assertNotIn("needs", shutdown)
         for name in ("change-scope", "single-active-pr", "optional-platform-ci"):
