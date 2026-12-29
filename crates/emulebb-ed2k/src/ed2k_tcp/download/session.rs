@@ -780,7 +780,7 @@ pub(in crate::ed2k_tcp) async fn drive_download_session(
                 }
             };
             let upload_dispatch = if let Some(upload_facet) = upload_facet.as_deref_mut() {
-                upload_facet.extended_requests_version = session_state.extended_requests.version;
+                upload_facet.extended_requests = session_state.extended_requests;
                 upload_facet.note_packet();
                 upload_facet
                     .handle_packet(

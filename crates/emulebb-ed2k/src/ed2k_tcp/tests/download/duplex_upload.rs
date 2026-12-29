@@ -312,6 +312,32 @@ async fn run_duplex_upload(case: DuplexCase) {
         let reply = read_packet(&mut stream).await;
         assert_eq!((reply[0], reply[5]), (OP_EDONKEYPROT, OP_ACCEPTUPLOADREQ));
 
+        // The same outbound socket serves a compressed block, then honors
+        // the peer's INFO veto before sending the next requested range.
+        stream
+            .write_all(&encode_request_parts_batch(&upload_hash, &[(0, 2048)]).unwrap())
+            .await
+            .unwrap();
+        let packet = read_packet(&mut stream).await;
+        assert_eq!((packet[0], packet[5]), (OP_EMULEPROT, OP_COMPRESSEDPART));
+        let (hash, from, size, bytes) =
+            decode_compressed_part_fragment(&packet[6..], false).unwrap();
+        assert_eq!((hash, from, size), (upload_hash, 0, bytes.len()));
+        let mut plain = Vec::new();
+        std::io::Read::read_to_end(&mut flate2::read::ZlibDecoder::new(bytes), &mut plain).unwrap();
+        assert_eq!(plain, upload_payload[..2048]);
+
+        stream.write_all(&compression_info_answer(0)).await.unwrap();
+        stream
+            .write_all(&encode_request_parts_batch(&upload_hash, &[(2048, 4096)]).unwrap())
+            .await
+            .unwrap();
+        let packet = read_packet(&mut stream).await;
+        assert_eq!((packet[0], packet[5]), (OP_EDONKEYPROT, OP_SENDINGPART));
+        let (hash, from, to, bytes) = decode_sending_part_payload(&packet[6..], false).unwrap();
+        assert_eq!((hash, from, to), (upload_hash, 2048, 4096));
+        assert_eq!(bytes, &upload_payload[2048..]);
+
         stream
             .write_all(&encode_packet(OP_EDONKEYPROT, OP_CANCELTRANSFER, &[]))
             .await

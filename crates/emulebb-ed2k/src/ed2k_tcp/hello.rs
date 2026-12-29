@@ -332,6 +332,11 @@ impl ExtendedRequestNegotiation {
         }
     }
 
+    /// Official aMule sends zlib blocks only for the negotiated v1 format.
+    pub(super) fn supports_upload_compression(self) -> bool {
+        self.compression_version == 1
+    }
+
     pub(super) fn apply_hello_answer(&mut self, profile: &DecodedHelloProfile) {
         // Legacy eMule can send INFO before a HELLOANSWER without this tag.
         if profile.has_misc_options1 {

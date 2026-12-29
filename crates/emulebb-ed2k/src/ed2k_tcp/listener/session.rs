@@ -1272,6 +1272,7 @@ pub(in crate::ed2k_tcp) async fn handle_connection(
                     peer_upload_identity: peer_identity,
                     peer_ident_verified: peer_secure_ident.peer_ident_verified,
                     peer_supports_secure_ident,
+                    allow_compression: peer_extended_requests.supports_upload_compression(),
                     transport: &mut transport,
                     peer_addr,
                     opcode: packet.opcode,

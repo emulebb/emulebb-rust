@@ -414,6 +414,7 @@ pub(in crate::ed2k_tcp) fn build_upload_part_packets(
     start: u64,
     end: u64,
     bytes: &[u8],
+    allow_compression: bool,
 ) -> Result<Vec<EncodedUploadPartPacket>> {
     let range_len = usize::try_from(end.saturating_sub(start)).unwrap_or(usize::MAX);
     if range_len != bytes.len() {
@@ -425,7 +426,7 @@ pub(in crate::ed2k_tcp) fn build_upload_part_packets(
         );
     }
 
-    if let Some(compressed) = compress_upload_payload(display_name, bytes)? {
+    if allow_compression && let Some(compressed) = compress_upload_payload(display_name, bytes)? {
         // Compressed reply opcode is selected PER BLOCK from the block's end
         // offset, matching CUploadDiskIOThread::CreatePackedPackets
         // (UploadDiskIOThread.cpp:770 `if (uEndOffset > UINT32_MAX)`). Every

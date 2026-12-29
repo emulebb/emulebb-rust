@@ -619,18 +619,25 @@ fn legacy_info_before_hello_answer_preserves_extended_request_negotiation() {
     info.extend_from_slice(&[TAGTYPE_UINT32, 1, 0, ET_COMPRESSION, 1, 0, 0, 0]);
     info.extend_from_slice(&[TAGTYPE_UINT32, 1, 0, ET_EXTENDEDREQUEST, 2, 0, 0, 0]);
     let mut requests = ExtendedRequestNegotiation::default();
+    assert!(!requests.supports_upload_compression());
     requests.apply_info(&decode_emule_info_profile(&info).unwrap());
     let legacy_answer =
         decode_hello_answer_profile(&hello_answer_payload_with_raw_tags(0, &[])).unwrap();
     requests.apply_hello_answer(&legacy_answer);
+    assert!(requests.supports_upload_compression());
     assert_eq!(requests.version, 2);
 
     let empty_info = [0x30, EMULE_PROTOCOL_VERSION, 0, 0, 0, 0];
     requests.apply_info(&decode_emule_info_profile(&empty_info).unwrap());
     assert_eq!(requests.version, 2);
+    assert!(requests.supports_upload_compression());
     info[10] = 0;
     requests.apply_info(&decode_emule_info_profile(&info).unwrap());
     assert_eq!(requests.version, 0);
+    assert!(!requests.supports_upload_compression());
+    info[10] = 2;
+    requests.apply_info(&decode_emule_info_profile(&info).unwrap());
+    assert!(!requests.supports_upload_compression());
 }
 
 fn push_unknown_short_hello_tag(raw: &mut Vec<u8>, tag_type: u8, encoded_value: &[u8]) {

@@ -36,6 +36,7 @@ pub(in crate::ed2k_tcp) struct UploadPayloadRequest<'a> {
     /// that DOES support it but has not verified yet is skipped. See
     /// [`credit_accrual_allowed`].
     pub(in crate::ed2k_tcp) peer_supports_secure_ident: bool,
+    pub(in crate::ed2k_tcp) allow_compression: bool,
     pub(in crate::ed2k_tcp) transport: &'a mut Ed2kTransport,
     pub(in crate::ed2k_tcp) peer_addr: SocketAddr,
     pub(in crate::ed2k_tcp) opcode: u8,
@@ -175,6 +176,7 @@ pub(in crate::ed2k_tcp) async fn serve_upload_payload(
         peer_upload_identity,
         peer_ident_verified,
         peer_supports_secure_ident,
+        allow_compression,
         transport,
         peer_addr,
         opcode,
@@ -485,6 +487,7 @@ pub(in crate::ed2k_tcp) async fn serve_upload_payload(
                 fragment_start,
                 fragment_end,
                 &bytes,
+                allow_compression,
             )?;
             request_diag.payload_packets += replies.len();
             let mut wire_bytes_written = 0;

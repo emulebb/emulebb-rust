@@ -1338,6 +1338,7 @@ fn upload_part_packets_split_large_uncompressed_ranges() {
         0,
         payload.len() as u64,
         &payload,
+        true,
     )
     .unwrap();
 
@@ -1384,7 +1385,8 @@ fn upload_part_packets_select_sending_opcode_per_fragment() {
     // ".mp4" is in the incompressible exclusion set, so the standard path is used
     // deterministically (no compression attempt).
     let packets =
-        super::build_upload_part_packets(&file_hash, "movie.mp4", start, end, &payload).unwrap();
+        super::build_upload_part_packets(&file_hash, "movie.mp4", start, end, &payload, true)
+            .unwrap();
     assert_eq!(packets.len(), 3, "25000 bytes split into 10240+10240+4520");
 
     let expected_i64 = [false, true, true];
@@ -1435,11 +1437,39 @@ fn upload_part_packets_select_compressed_opcode_per_block() {
         payload.extend_from_slice(b"parity");
     }
 
+    for start in [1_000, BOUNDARY + 1] {
+        let end = start + payload.len() as u64;
+        let packets =
+            super::build_upload_part_packets(&file_hash, "notes.txt", start, end, &payload, false)
+                .unwrap();
+        let i64_offsets = start > BOUNDARY;
+        let mut plain = Vec::new();
+        for reply in packets {
+            let packet = reply.packet;
+            assert_eq!(
+                packet[5],
+                if i64_offsets {
+                    OP_SENDINGPART_I64
+                } else {
+                    OP_SENDINGPART
+                }
+            );
+            let (hash, from, to, bytes) =
+                super::decode_sending_part_payload(&packet[6..], i64_offsets).unwrap();
+            assert_eq!(hash, file_hash);
+            assert_eq!(from, start + plain.len() as u64);
+            plain.extend_from_slice(bytes);
+            assert_eq!(to, start + plain.len() as u64);
+        }
+        assert_eq!(plain, payload);
+    }
+
     // Block ending above 4GiB -> every fragment is OP_COMPRESSEDPART_I64.
     let start_hi = BOUNDARY - 5_000;
     let end_hi = start_hi + payload.len() as u64;
-    let hi = super::build_upload_part_packets(&file_hash, "notes.txt", start_hi, end_hi, &payload)
-        .unwrap();
+    let hi =
+        super::build_upload_part_packets(&file_hash, "notes.txt", start_hi, end_hi, &payload, true)
+            .unwrap();
     assert!(!hi.is_empty());
     for packet in &hi {
         assert_eq!(packet.phase, "compressed_part");
@@ -1454,8 +1484,9 @@ fn upload_part_packets_select_compressed_opcode_per_block() {
     // Block entirely below 4GiB -> every fragment is the 32-bit OP_COMPRESSEDPART.
     let start_lo = 1_000u64;
     let end_lo = start_lo + payload.len() as u64;
-    let lo = super::build_upload_part_packets(&file_hash, "notes.txt", start_lo, end_lo, &payload)
-        .unwrap();
+    let lo =
+        super::build_upload_part_packets(&file_hash, "notes.txt", start_lo, end_lo, &payload, true)
+            .unwrap();
     assert!(!lo.is_empty());
     for packet in &lo {
         assert_eq!(packet.phase, "compressed_part");
@@ -1470,12 +1501,17 @@ fn upload_part_packets_select_compressed_opcode_per_block() {
 
 #[tokio::test]
 async fn listener_credits_clear_and_compressed_uploads_in_wire_units() {
-    for (file_name, compressed) in [("upload.txt", true), ("upload.zip", false)] {
-        assert_upload_credit_bytes(file_name, compressed).await;
+    for (file_name, info, compressed) in [
+        ("upload.txt", None, true),
+        ("upload.zip", None, false),
+        ("upload.txt", Some(0), false),
+        ("upload.txt", Some(2), false),
+    ] {
+        assert_upload_credit_bytes(file_name, info, compressed).await;
     }
 }
 
-async fn assert_upload_credit_bytes(file_name: &str, compressed: bool) {
+async fn assert_upload_credit_bytes(file_name: &str, info: Option<u8>, compressed: bool) {
     let mut payload = Vec::new();
     for index in 0..12_000u32 {
         writeln!(
@@ -1553,6 +1589,12 @@ async fn assert_upload_credit_bytes(file_name: &str, compressed: bool) {
     let accept_upload =
         read_until_opcode(&mut stream, OP_EDONKEYPROT, super::OP_ACCEPTUPLOADREQ).await;
     assert_eq!(accept_upload.len(), 6);
+    if let Some(version) = info {
+        stream
+            .write_all(&compression_info_answer(version))
+            .await
+            .unwrap();
+    }
 
     let mut reconstructed = Vec::new();
     let mut saw_compressed = false;
