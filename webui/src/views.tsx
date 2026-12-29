@@ -2142,6 +2142,11 @@ function useUploadPage(client: RestClient, refreshGeneration: number, resource: 
   const [page, setPage] = useState<CursorPage<Upload> | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
+  const change = (value: string | null) => {
+    setPage(null);
+    setError("");
+    setCursor(value);
+  };
   const read = useCallback(async (signal: AbortSignal) => {
     setLoading(true);
     const query = new URLSearchParams({ limit: "100" });
@@ -2156,8 +2161,7 @@ function useUploadPage(client: RestClient, refreshGeneration: number, resource: 
     } catch (error) {
       if (signal.aborted) return;
       if (error instanceof RestError && error.code === CURSOR_EXPIRED && cursor) {
-        setPage(null);
-        setCursor(null);
+        change(null);
       } else {
         setError(errorMessage(error));
       }
@@ -2166,7 +2170,7 @@ function useUploadPage(client: RestClient, refreshGeneration: number, resource: 
     }
   }, [client, countTotal, cursor, resource]);
   useRefreshRead(read, refreshGeneration);
-  return { cursor, page, loading, error, change: (value: string | null) => { setPage(null); setCursor(value); } };
+  return { cursor, page, loading, error, change };
 }
 
 export function UploadsView(props: { refreshGeneration: number; client: RestClient; run: RunFunction }) {
@@ -2194,22 +2198,11 @@ export function UploadsView(props: { refreshGeneration: number; client: RestClie
   const activeRows = visibleRows.filter((row) => row.lane === "active");
   const queueRows = visibleRows.filter((row) => row.lane === "queue");
   const selected = rows.find((row) => row.key === selectedKey) ?? visibleRows[0];
-  const [detail, setDetail] = useState<{ key: string; item: Upload } | null>(null);
-  const [detailError, setDetailError] = useState("");
-  useEffect(() => {
-    let current = true;
-    setDetailError("");
-    const clientId = selected?.item.id;
-    if (!selected || !clientId) return;
-    const key = selected.key;
-    const path = selected.lane === "active" ? "uploads" : "upload-queue";
-    void props.client.get<Upload>(`${path}/${encodeSegment(clientId)}`).then((item) => {
-      if (current) setDetail({ key, item });
-    }).catch((error) => {
-      if (current) setDetailError(errorMessage(error));
-    });
-    return () => { current = false; };
-  }, [selected?.key, props.client, props.refreshGeneration]);
+  // WHY: a missing lane makes combined counts incomplete, even if the other page is empty.
+  const complete = active.page !== null && queue.page !== null;
+  const metric = (value: number | string | undefined, error: string) =>
+    value == null ? "unknown" : error ? `${value} (stale)` : String(value);
+  const pageMetric = (value: number | string) => metric(complete ? value : undefined, active.error || queue.error);
   const lowIdCount = rows.filter((row) => row.item.lowId).length;
   const friendSlotCount = rows.filter((row) => row.item.friendSlot).length;
   const topFile = topRequestedFile(rows);
@@ -2217,17 +2210,17 @@ export function UploadsView(props: { refreshGeneration: number; client: RestClie
   return (
     <section class="view-stack">
       <section class="view-grid">
-        <Metric label="Active Slots" value={active.page?.meta.total == null ? "unknown" : String(active.page.meta.total)} />
-        <Metric label="Waiting" value={queue.page?.meta.total == null ? "unknown" : String(queue.page.meta.total)} />
-        <Metric label="Friend Slots (page)" value={String(friendSlotCount)} />
-        <Metric label="LowID Peers (page)" value={String(lowIdCount)} />
-        <Metric label="Top File (page)" value={topFile.name} />
-        <Metric label="Top Requests (page)" value={String(topFile.count)} />
+        <Metric label="Active Slots" value={metric(active.page?.meta.total, active.error)} />
+        <Metric label="Waiting" value={metric(queue.page?.meta.total, queue.error)} />
+        <Metric label="Friend Slots (page)" value={pageMetric(friendSlotCount)} />
+        <Metric label="LowID Peers (page)" value={pageMetric(lowIdCount)} />
+        <Metric label="Top File (page)" value={pageMetric(topFile.name)} />
+        <Metric label="Top Requests (page)" value={pageMetric(topFile.count)} />
       </section>
       <section class="panel card">
         <div class="section-title">
           <h2>Upload Queue Inspector</h2>
-          <span>{visibleRows.length} clients</span>
+          {complete && <span>{pageMetric(`${visibleRows.length} clients`)}</span>}
         </div>
         <div class="form-row">
           <input class="form-control" value={filter} placeholder="Filter visible clients, files, hashes, software or state" onInput={(event) => setFilter(event.currentTarget.value)} />
@@ -2241,44 +2234,41 @@ export function UploadsView(props: { refreshGeneration: number; client: RestClie
         </div>
         <ClientBans {...props} />
       </section>
-      <UploadTable title="Active Uploads" rows={activeRows} basePath="uploads" client={props.client} run={props.run} selectedKey={selected?.key ?? ""} onSelect={setSelectedKey} />
-      {active.error && <p class="notice alert alert-danger">Active uploads: {active.error}</p>}
-      <div aria-label="Active upload pages">
-        <CursorControls cursor={active.cursor} nextCursor={active.page?.meta.nextCursor ?? null}
-          loading={active.loading} change={active.change} />
-      </div>
-      <p class="hint">{active.loading ? "Loading active uploads…" : `${uploads.length} active clients on this page`}</p>
-      <UploadTable title="Upload Queue" rows={queueRows} basePath="upload-queue" client={props.client} run={props.run} selectedKey={selected?.key ?? ""} onSelect={setSelectedKey} />
-      {queue.error && <p class="notice alert alert-danger">Upload queue: {queue.error}</p>}
-      <div aria-label="Waiting upload pages">
-        <CursorControls cursor={queue.cursor} nextCursor={queue.page?.meta.nextCursor ?? null}
-          loading={queue.loading} change={queue.change} />
-      </div>
-      <p class="hint">{queue.loading ? "Loading queue…" : `${uploadQueue.length} waiting clients on this page`}</p>
-      {detailError && <p class="notice alert alert-danger">Upload details: {detailError}</p>}
-      <UploadPeerInspector row={selected && detail?.key === selected.key
-        ? { ...selected, item: { ...selected.item, scoreBreakdown: detail.item.scoreBreakdown } } : selected} />
+      <UploadTable state={active} rows={activeRows} basePath="uploads" client={props.client} run={props.run}
+        selectedKey={selected?.key ?? ""} onSelect={setSelectedKey} />
+      <UploadTable state={queue} rows={queueRows} basePath="upload-queue" client={props.client} run={props.run}
+        selectedKey={selected?.key ?? ""} onSelect={setSelectedKey} />
+      {selected
+        ? <UploadPeerInspector key={selected.key} row={selected} client={props.client} refreshGeneration={props.refreshGeneration} />
+        : <section class="panel card"><p class="empty">No upload peer selected.</p></section>}
     </section>
   );
 }
 
 function UploadTable(props: {
-  title: string;
+  state: ReturnType<typeof useUploadPage>;
   rows: UploadRow[];
-  basePath: string;
+  basePath: "uploads" | "upload-queue";
   client: RestClient;
   run: RunFunction;
   selectedKey: string;
   onSelect: (key: string) => void;
 }) {
-  return (
+  const { page, cursor, loading, error, change } = props.state;
+  const active = props.basePath === "uploads";
+  const title = active ? "Active Uploads" : "Upload Queue";
+  const failure = active
+    ? (page ? "Active uploads are stale." : "Active uploads unavailable.")
+    : (page ? "Upload queue is stale." : "Upload queue unavailable.");
+  return <>
     <section class="panel card">
       <div class="section-title">
-        <h2>{props.title}</h2>
-        <span>{props.rows.length} clients</span>
+        <h2>{title}</h2>
+        {page && <span>{props.rows.length} clients</span>}
       </div>
-      <TableScroll label={props.title} pinFirstColumn>
-        <table class="table table-vcenter card-table" aria-label={props.title}>
+      {error && <p class="notice alert alert-danger" role="status">{failure} {error}</p>}
+      <TableScroll label={title} pinFirstColumn>
+        <table class="table table-vcenter card-table" aria-label={title}>
           <thead>
             <tr>
               <th>Client</th>
@@ -2328,31 +2318,53 @@ function UploadTable(props: {
                 </tr>
               );
             })}
-            {props.rows.length === 0 && <EmptyRow colSpan={11} text="No clients." />}
+            {page && props.rows.length === 0 && <EmptyRow colSpan={11} text="No clients." />}
           </tbody>
         </table>
       </TableScroll>
     </section>
-  );
+    <div aria-label={active ? "Active upload pages" : "Waiting upload pages"}>
+      <CursorControls cursor={cursor} nextCursor={page?.meta.nextCursor ?? null} loading={loading} change={change} />
+    </div>
+    {page
+      ? <p class="hint">{page.data.length} {active ? "active" : "waiting"} clients on this page</p>
+      : !error && <p class="hint">{active ? "Loading active uploads…" : "Loading queue…"}</p>}
+  </>;
 }
 
-function UploadPeerInspector(props: { row?: UploadRow }) {
-  const upload = props.row?.item;
-  if (!props.row || !upload) {
-    return <section class="panel card"><p class="empty">No upload peer selected.</p></section>;
-  }
+function UploadPeerInspector(props: { row: UploadRow; client: RestClient; refreshGeneration: number }) {
+  const upload = props.row.item;
+  const resource = props.row.lane === "active" ? "uploads" : "upload-queue";
+  const [detail, setDetail] = useState<Upload | null>(null);
+  const [error, setError] = useState("");
+  // WHY: page refreshes replace row objects. Keep a slow read alive for the same lane and peer.
+  const read = useCallback(async (signal: AbortSignal) => {
+    try {
+      const result = await props.client.get<Upload>(`${resource}/${encodeSegment(upload.id)}`, signal);
+      if (signal.aborted) return;
+      setDetail(result);
+      setError("");
+    } catch (caught) {
+      if (!signal.aborted) setError(errorMessage(caught));
+    }
+  }, [props.client, resource, upload.id]);
+  useRefreshRead(upload.id ? read : null, props.refreshGeneration);
+  const score = detail ? detail.scoreBreakdown : upload.scoreBreakdown;
   return (
     <section class="panel card">
       <div class="section-title">
         <h2>Peer Slot Inspector</h2>
         <span>{uploadEndpoint(upload)}</span>
       </div>
+      {error && <p class="notice alert alert-danger" role="status">
+        {detail ? "Upload details are stale." : "Upload details unavailable."} {error}
+      </p>}
       <div class="upload-inspector">
         <div class="kv compact">
           <span>Lane</span><strong>{props.row.lane === "active" ? "active upload" : "waiting queue"}</strong>
           <span>State</span><strong>{uploadState(upload)}</strong>
           <span>Queue rank</span><strong>{upload.queueRank ?? ""}</strong>
-          <span>Score</span><strong>{upload.scoreBreakdown?.score ?? ""}</strong>
+          <span>Score</span><strong>{score?.score ?? ""}</strong>
           <span>Wait time</span><strong>{formatDurationMs(upload.waitTimeSeconds * 1000)}</strong>
           <span>Speed</span><strong>{formatRate(upload.uploadRateBytesPerSec)}</strong>
           <span>Uploaded</span><strong>{formatBytes(upload.sessionUploadedBytes)}</strong>
@@ -2371,7 +2383,8 @@ function UploadPeerInspector(props: { row?: UploadRow }) {
           <span>File size</span><strong>{formatBytes(upload.requestedFileSizeBytes)}</strong>
           <span>Requested parts</span><strong>{uploadParts(upload)}</strong>
         </div>
-        <ScoreBreakdown value={upload.scoreBreakdown} />
+        {detail || score ? <ScoreBreakdown value={score} />
+          : !error && upload.id && <p class="hint">Loading upload details…</p>}
       </div>
     </section>
   );

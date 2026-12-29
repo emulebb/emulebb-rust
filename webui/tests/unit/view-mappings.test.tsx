@@ -93,9 +93,101 @@ describe("canonical view mappings", () => {
     expect(screen.getByRole("button", { name: "Next page" })).toBeDisabled();
   });
 
+  it.each([
+    ["uploads", "Active Uploads", "Active uploads unavailable.", "Active uploads are stale.", "active", "Active Slots"],
+    ["upload-queue", "Upload Queue", "Upload queue unavailable.", "Upload queue is stale.", "waiting", "Waiting"]
+  ])("distinguishes a failed %s read from an empty page and marks retained rows stale", async (
+    resource, title, unavailable, stale, lane, total
+  ) => {
+    const client = new RestClient();
+    let attempt = 0;
+    vi.spyOn(client, "get").mockResolvedValue(uploadFixture());
+    vi.spyOn(client, "getPage").mockImplementation(async (path) => {
+      const target = path.startsWith(`${resource}?`);
+      if (target) {
+        attempt++;
+        if (attempt === 1 || attempt === 3) throw new RestError("retry later", 503, "SERVICE_UNAVAILABLE");
+      }
+      const data = target && attempt === 4 ? [] : [uploadFixture({
+        id: target ? "affected" : "healthy", address: target ? "192.0.2.1" : "192.0.2.2"
+      })];
+      return { data, meta: { apiVersion: "v1", nextCursor: null, hasMore: false, total: data.length } };
+    });
+    const view = (generation: number) => <UploadsView refreshGeneration={generation} client={client} run={run} />;
+    const rendered = render(view(0));
+    const table = within(screen.getByRole("table", { name: title }));
+    expect(table.queryByText("No clients.")).not.toBeInTheDocument();
+    expect(await screen.findByText(`${unavailable} retry later`)).toBeVisible();
+    expect(screen.getByRole("button", { name: "192.0.2.2:4662" })).toBeVisible();
+    expect(screen.queryByText("0 clients")).not.toBeInTheDocument();
+    expect(screen.queryByText(`0 ${lane} clients on this page`)).not.toBeInTheDocument();
+    expect(table.queryByText("No clients.")).not.toBeInTheDocument();
+    expect(screen.getByText(total).nextElementSibling).toHaveTextContent("unknown");
+    expect(screen.getByText("Top Requests (page)").nextElementSibling).toHaveTextContent("unknown");
+
+    rendered.rerender(view(1));
+    const peer = await table.findByRole("button", { name: "192.0.2.1:4662" });
+    expect(screen.queryByText(/retry later/)).not.toBeInTheDocument();
+    rendered.rerender(view(2));
+    expect(await screen.findByText(`${stale} retry later`)).toBeVisible();
+    expect(peer).toBeVisible();
+    expect(screen.getByText(total).nextElementSibling).toHaveTextContent("1 (stale)");
+    expect(screen.getByText("Top Requests (page)").nextElementSibling).toHaveTextContent("2 (stale)");
+
+    rendered.rerender(view(3));
+    expect(await table.findByText("No clients.")).toBeVisible();
+    expect(screen.getByText(`0 ${lane} clients on this page`)).toBeVisible();
+    expect(screen.getByText(total).nextElementSibling).toHaveTextContent(/^0$/);
+    expect(screen.queryByText(/retry later/)).not.toBeInTheDocument();
+  });
+
+  it("settles slow peer details before one coalesced refresh and ignores late hidden reads", async () => {
+    const client = new RestClient();
+    vi.spyOn(client, "getPage").mockImplementation(async (path) => ({
+      data: path.startsWith("upload-queue?") ? [uploadFixture({ id: "waiting", uploadState: "queued" })] : [],
+      meta: { apiVersion: "v1", nextCursor: null, hasMore: false }
+    }));
+    let first!: (value: Upload) => void;
+    let fail!: (error: Error) => void;
+    let hidden!: (value: Upload) => void;
+    const details = vi.spyOn(client, "get")
+      .mockReturnValueOnce(new Promise<Upload>((resolve) => { first = resolve; }))
+      .mockReturnValueOnce(new Promise<Upload>((_, reject) => { fail = reject; }))
+      .mockReturnValueOnce(new Promise<Upload>((resolve) => { hidden = resolve; }))
+      .mockResolvedValue(uploadFixture({ scoreBreakdown: uploadScore(202) }));
+    const view = (generation: number, visible = true) => <PageVisible.Provider value={visible}>
+      <UploadsView refreshGeneration={generation} client={client} run={run} />
+    </PageVisible.Provider>;
+    const rendered = render(view(0));
+    await waitFor(() => expect(details).toHaveBeenCalledWith("upload-queue/waiting", expect.any(AbortSignal)));
+    rendered.rerender(view(1));
+    rendered.rerender(view(2));
+    expect(details).toHaveBeenCalledOnce();
+    await act(async () => { first(uploadFixture({ scoreBreakdown: uploadScore(101) })); });
+    expect(details).toHaveBeenCalledTimes(2);
+    const score = screen.getByText("Score").nextElementSibling;
+    expect(score).toHaveTextContent("101");
+    await act(async () => { fail(new Error("retry later")); });
+    expect(screen.getByText("Upload details are stale. retry later")).toBeVisible();
+    expect(score).toHaveTextContent("101");
+
+    rendered.rerender(view(3));
+    expect(details).toHaveBeenCalledTimes(3);
+    rendered.rerender(view(4, false));
+    expect(details.mock.calls[2][1]?.aborted).toBe(true);
+    await act(async () => { hidden(uploadFixture({ scoreBreakdown: uploadScore(999) })); });
+    expect(score).toHaveTextContent("101");
+    expect(details).toHaveBeenCalledTimes(3);
+    rendered.rerender(view(4));
+    await waitFor(() => expect(score).toHaveTextContent("202"));
+    expect(details).toHaveBeenCalledTimes(4);
+    expect(screen.queryByText(/Upload details are stale/)).not.toBeInTheDocument();
+  });
+
   it("coalesces refreshes and retains the last upload page through a 503", async () => {
     const client = new RestClient();
     let release: (() => void) | undefined;
+    vi.spyOn(client, "get").mockResolvedValue(uploadFixture());
     let activeCalls = 0;
     vi.spyOn(client, "getPage").mockImplementation(async (path) => {
       const meta = { apiVersion: "v1", nextCursor: null, hasMore: false };
@@ -243,11 +335,13 @@ describe("canonical view mappings", () => {
     }) as never);
     let first!: (value: Upload) => void;
     let second!: (value: Upload) => void;
-    vi.spyOn(client, "get").mockReturnValueOnce(new Promise<Upload>((done) => { first = done; }))
+    const details = vi.spyOn(client, "get").mockReturnValueOnce(new Promise<Upload>((done) => { first = done; }))
       .mockReturnValueOnce(new Promise<Upload>((done) => { second = done; }));
     render(<UploadsView refreshGeneration={0} client={client} run={run} />);
-    await waitFor(() => expect(first).toBeDefined());
+    await waitFor(() => expect(details).toHaveBeenCalledWith("uploads/first", expect.any(AbortSignal)));
     fireEvent.click(await screen.findByRole("button", { name: "192.0.2.2:4662" }));
+    expect(details.mock.calls[0][1]?.aborted).toBe(true);
+    expect(details).toHaveBeenLastCalledWith("uploads/second", expect.any(AbortSignal));
     second(uploadFixture({ id: "second", scoreBreakdown: uploadScore(200) }));
     first(uploadFixture({ id: "first", scoreBreakdown: uploadScore(999) }));
     await waitFor(() => expect(screen.getByText("score").parentElement).toHaveTextContent("200"));
