@@ -1376,7 +1376,7 @@ async fn queued_swap_revalidates_ownership_and_keeps_the_original_retry_on_refus
             );
         }
         registry
-            .lease_best_for_file(now, Duration::ZERO, &source, file)
+            .lease_best_for_file(now, Duration::ZERO, &source, file, token.job_id)
             .unwrap();
         let id = registry.source_lease_id(&source, file).unwrap().0;
         assert!(registry.finish_reask(token, tcp, id, Some(file), now));
@@ -1573,7 +1573,7 @@ async fn queued_tcp_refresh_is_one_use_even_when_discovery_is_full() {
             },
         );
         registry
-            .lease_best_for_file(start, Duration::ZERO, &source, file)
+            .lease_best_for_file(start, Duration::ZERO, &source, file, token.job_id)
             .unwrap();
         let id = registry.source_lease_id(&source, file).unwrap().0;
         state.active_download_peer_endpoints.insert(tcp, token);
@@ -1876,6 +1876,54 @@ async fn a4af_nnp_source_without_other_wanted_file_is_dropped() {
     );
 }
 
+#[tokio::test(start_paused = true)]
+async fn a4af_respects_each_target_jobs_nnp_deadline_on_a_shared_socket() {
+    let core = EmulebbCore::new_in_memory("test", FileIndex::in_memory().unwrap()).unwrap();
+    let current = Ed2kHash([0x76; 16]);
+    let held = Ed2kHash([0x77; 16]);
+    let other = Ed2kHash([0x78; 16]);
+    let source = direct_test_source(current, Ipv4Addr::new(192, 0, 2, 34), 41013);
+    let now = tokio::time::Instant::now().into_std();
+    {
+        let mut state = core.state.lock().await;
+        for hash in [held, other] {
+            state
+                .transfers
+                .insert(hash, a4af_test_transfer(&core, hash, "downloading"));
+            state.download_source_registry.add_candidate(
+                now,
+                DownloadSourceCandidate {
+                    file_hash: hash,
+                    source: source.clone(),
+                    last_seen: now,
+                },
+            );
+        }
+        let job = state.transfers[&held].id;
+        assert!(
+            state
+                .download_source_registry
+                .mark_no_needed_parts(now, &source, held, job)
+        );
+        assert_eq!(
+            wanted_a4af_swap_target(&state, &source, current)
+                .unwrap()
+                .id,
+            state.transfers[&other].id
+        );
+    }
+    let plans = async || {
+        core.a4af_alternate_download_files(current, std::slice::from_ref(&source), None)
+            .await
+    };
+    let endpoint = source_endpoint_key(&source);
+    let before = plans().await;
+    assert_eq!(before[&endpoint].len(), 1);
+    assert_eq!(before[&endpoint][0].file_hash, other);
+    tokio::time::advance(crate::download_source_registry::NNP_REASK_HOLD).await;
+    assert_eq!(plans().await[&endpoint].len(), 2);
+}
+
 #[tokio::test]
 async fn a4af_nnp_swap_skips_terminal_best_candidate_for_live_fallback() {
     // The swap target walk must skip terminal candidates instead of letting a
@@ -2112,7 +2160,8 @@ async fn nnp_source_is_held_for_the_doubled_reask_cycle_not_dropped_or_dead_list
                 now + Duration::from_secs(25 * 60),
                 Duration::ZERO,
                 &source,
-                file
+                file,
+                file_owner.token().job_id
             )
             .is_none(),
         "NNP-held source must not be redialed before the 58-minute hold"
@@ -2124,7 +2173,8 @@ async fn nnp_source_is_held_for_the_doubled_reask_cycle_not_dropped_or_dead_list
                 now + crate::download_source_registry::NNP_REASK_HOLD + Duration::from_secs(1),
                 Duration::ZERO,
                 &source,
-                file
+                file,
+                file_owner.token().job_id
             )
             .is_some(),
         "the held source is re-asked after FILEREASKTIME * 2"
@@ -2196,7 +2246,13 @@ async fn nnp_hold_purges_one_source_per_window_under_source_cap_pressure() {
     assert!(
         state
             .download_source_registry
-            .lease_best_for_file(Instant::now(), Duration::ZERO, &sources[0], file)
+            .lease_best_for_file(
+                Instant::now(),
+                Duration::ZERO,
+                &sources[0],
+                file,
+                file_owner.token().job_id
+            )
             .is_none(),
         "the purged source has no candidate left to lease"
     );

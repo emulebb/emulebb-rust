@@ -6,7 +6,7 @@ use std::{
 
 use emulebb_ed2k::ed2k_server::Ed2kFoundSource;
 use emulebb_kad_proto::Ed2kHash;
-use emulebb_metadata::JobToken;
+use emulebb_metadata::{JobId, JobToken};
 
 /// Liveness TTL for a per-file source candidate. A candidate is "live" while it
 /// was last refreshed (re-seen on a requery / source-exchange round) within this
@@ -88,17 +88,26 @@ pub(crate) struct DownloadSourceRegistry {
     /// one peer with 20-minute gaps and dead-locking the A4AF NNP swap (the
     /// swapped-to file deferred against the stamp the swapped-from file left).
     last_attempted_endpoints: HashMap<((Ipv4Addr, u16), Ed2kHash), SourceAttempt>,
-    /// Per-(endpoint, file) No-Needed-Parts hold stamps (oracle
-    /// `DS_NONEEDEDPARTS` + `SetLastAskedTime`, DownloadClient.cpp:848-852):
-    /// while a stamp is younger than [`NNP_REASK_HOLD`] the source is not
-    /// leased (re-dialed) for that file. Expired stamps are pruned in
-    /// [`Self::lease_best_for_file`], which mirrors the oracle reset to
-    /// `DS_ONQUEUE` at reask time (PartFile.cpp:3067-3068): the re-ask session
-    /// re-marks the pair only if the peer is still NNP.
-    nnp_holds: HashMap<((Ipv4Addr, u16), Ed2kHash), Instant>,
-    /// Per-file stamp of the last NNP retention purge (oracle per-file
-    /// `m_lastpurgetime`, PartFile.cpp:3056-3057).
-    last_nnp_purge: HashMap<Ed2kHash, Instant>,
+    /// A job can yield and re-enter with a new execution generation. Only
+    /// its retry deadlines survive, never its peer leases or ready grants.
+    nnp: HashMap<JobId, NoNeededParts>,
+}
+
+#[derive(Debug, Default)]
+struct NoNeededParts {
+    held: HashMap<(Ipv4Addr, u16), Instant>,
+    last_purge: Option<Instant>,
+}
+
+impl NoNeededParts {
+    fn prune(&mut self, now: Instant) -> bool {
+        self.held
+            .retain(|_, at| now.saturating_duration_since(*at) < NNP_REASK_HOLD);
+        self.last_purge = self
+            .last_purge
+            .filter(|at| now.saturating_duration_since(*at) < NNP_PURGE_INTERVAL);
+        !self.held.is_empty() || self.last_purge.is_some()
+    }
 }
 
 impl DownloadSourceRegistry {
@@ -124,7 +133,9 @@ impl DownloadSourceRegistry {
     /// seen). Leases are untouched: a leased (engaged/detached) source is being
     /// actively worked and its lease is released through its own lifecycle.
     pub(crate) fn prune_stale_candidates(&mut self, now: Instant) {
-        let mut removed: Vec<((Ipv4Addr, u16), Ed2kHash)> = Vec::new();
+        // Marking NNP refreshes the candidate. Its hold always expires first.
+        const { assert!(CANDIDATE_LIVENESS_TTL.as_secs() >= NNP_REASK_HOLD.as_secs()) };
+        self.nnp.retain(|_, schedule| schedule.prune(now));
         self.peers.retain(|peer, candidates| {
             candidates.retain(|candidate| {
                 if is_stale(candidate, now)
@@ -140,10 +151,6 @@ impl DownloadSourceRegistry {
                     // of the MFC oracle source_dropped (source removed from a part
                     // file's srclist) — the only place it should fire.
                     crate::diag_sched::source_dropped(candidate.file_hash, &candidate.source);
-                    removed.push((
-                        (candidate.source.ip, candidate.source.tcp_port),
-                        candidate.file_hash,
-                    ));
                     false
                 } else {
                     true
@@ -151,10 +158,6 @@ impl DownloadSourceRegistry {
             });
             !candidates.is_empty()
         });
-        // A pruned candidate's NNP hold goes with it (nothing left to hold).
-        for key in removed {
-            self.nnp_holds.remove(&key);
-        }
     }
 
     #[cfg(test)]
@@ -239,6 +242,7 @@ impl DownloadSourceRegistry {
         retry_cooldown: Duration,
         source: &Ed2kFoundSource,
         file_hash: Ed2kHash,
+        job: JobId,
     ) -> Option<&mut DownloadSourceLease> {
         let peer_key = DownloadPeerKey::from_source(source);
         let endpoint = (source.ip, source.tcp_port);
@@ -254,16 +258,7 @@ impl DownloadSourceRegistry {
         {
             return None;
         }
-        // NNP hold gate (oracle DS_NONEEDEDPARTS + doubled GetTimeUntilReask):
-        // a No-Needed-Parts source is not re-dialed for this file until its
-        // 58-minute hold elapses. Expired holds are pruned here — the oracle
-        // analogue of the reset to DS_ONQUEUE at reask time
-        // (PartFile.cpp:3067-3068); the re-ask session re-marks the pair only
-        // when the peer is still NNP, so a peer that acquired needed parts in
-        // the meantime resumes the normal cadence.
-        self.nnp_holds
-            .retain(|_, held_at| now.saturating_duration_since(*held_at) < NNP_REASK_HOLD);
-        if self.nnp_holds.contains_key(&(endpoint, file_hash)) {
+        if self.nnp_hold_remaining(now, source, job).is_some() {
             return None;
         }
         let candidates = self.peers.get(&peer_key)?;
@@ -470,12 +465,14 @@ impl DownloadSourceRegistry {
         retry_cooldown: Duration,
         source: &Ed2kFoundSource,
         file_hash: Ed2kHash,
+        job: JobId,
     ) -> Option<Duration> {
         let cooldown_remaining = self
             .last_attempted_endpoints
             .get(&((source.ip, source.tcp_port), file_hash))
-            .and_then(|last| retry_cooldown.checked_sub(now.saturating_duration_since(last.at)));
-        let nnp_remaining = self.nnp_hold_remaining(now, source, file_hash);
+            .and_then(|last| retry_cooldown.checked_sub(now.saturating_duration_since(last.at)))
+            .filter(|delay| !delay.is_zero());
+        let nnp_remaining = self.nnp_hold_remaining(now, source, job);
         match (cooldown_remaining, nnp_remaining) {
             (Some(cooldown), Some(nnp)) => Some(cooldown.max(nnp)),
             (cooldown, nnp) => cooldown.or(nnp),
@@ -496,6 +493,7 @@ impl DownloadSourceRegistry {
         now: Instant,
         source: &Ed2kFoundSource,
         file_hash: Ed2kHash,
+        job: JobId,
     ) -> bool {
         let peer_key = DownloadPeerKey::from_source(source);
         let Some(candidate) = self.peers.get_mut(&peer_key).and_then(|candidates| {
@@ -506,49 +504,57 @@ impl DownloadSourceRegistry {
             return false;
         };
         candidate.last_seen = now;
-        self.nnp_holds
-            .insert(((source.ip, source.tcp_port), file_hash), now);
+        self.nnp
+            .entry(job)
+            .or_default()
+            .held
+            .insert((source.ip, source.tcp_port), now);
         true
     }
 
-    /// Remaining time of an active No-Needed-Parts hold on `(source, file_hash)`,
-    /// or `None` when the pair is not held (never marked, or the hold elapsed).
     pub(crate) fn nnp_hold_remaining(
         &self,
         now: Instant,
         source: &Ed2kFoundSource,
-        file_hash: Ed2kHash,
+        job: JobId,
     ) -> Option<Duration> {
-        let held_at = *self
-            .nnp_holds
-            .get(&((source.ip, source.tcp_port), file_hash))?;
+        let held_at = self
+            .nnp
+            .get(&job)?
+            .held
+            .get(&(source.ip, source.tcp_port))?;
         NNP_REASK_HOLD
-            .checked_sub(now.saturating_duration_since(held_at))
+            .checked_sub(now.saturating_duration_since(*held_at))
             .filter(|remaining| !remaining.is_zero())
     }
 
-    /// Number of (source, file) pairs currently under an active No-Needed-Parts
-    /// hold — the rust analogue of the MFC `DS_NONEEDEDPARTS` aggregate
-    /// (`GetSrcStatisticsValue(DS_NONEEDEDPARTS)`) reported by `source_count`.
     pub(crate) fn nnp_source_count(&self, now: Instant) -> usize {
-        self.nnp_holds
+        self.nnp
             .values()
+            .flat_map(|schedule| schedule.held.values())
             .filter(|held_at| now.saturating_duration_since(**held_at) < NNP_REASK_HOLD)
             .count()
+    }
+
+    /// Completion and durable removal end the job, even if no execution is active.
+    pub(crate) fn forget_job(&mut self, job: JobId) {
+        self.nnp.remove(&job);
     }
 
     /// Whether an NNP retention purge may run for `file_hash` now (oracle
     /// per-file `m_lastpurgetime + SEC2MS(40)` throttle, PartFile.cpp:3056-3057:
     /// at most one NNP source is purged per 40-second window even under
     /// source-cap pressure). Stamps the window when it grants.
-    pub(crate) fn try_nnp_purge(&mut self, now: Instant, file_hash: Ed2kHash) -> bool {
-        match self.last_nnp_purge.get(&file_hash) {
-            Some(last) if now.saturating_duration_since(*last) < NNP_PURGE_INTERVAL => false,
-            _ => {
-                self.last_nnp_purge.insert(file_hash, now);
-                true
-            }
+    pub(crate) fn try_nnp_purge(&mut self, now: Instant, job: JobId) -> bool {
+        let schedule = self.nnp.entry(job).or_default();
+        if schedule
+            .last_purge
+            .is_some_and(|last| now.saturating_duration_since(last) < NNP_PURGE_INTERVAL)
+        {
+            return false;
         }
+        schedule.last_purge = Some(now);
+        true
     }
 
     /// Borrow this peer's other files without copying its entire source set.
@@ -613,6 +619,7 @@ impl DownloadSourceRegistry {
         &mut self,
         source: &Ed2kFoundSource,
         file_hash: Ed2kHash,
+        job: JobId,
     ) -> bool {
         let peer_key = DownloadPeerKey::from_source(source);
         let Some(candidates) = self.peers.get_mut(&peer_key) else {
@@ -633,8 +640,9 @@ impl DownloadSourceRegistry {
         }
         if removed {
             self.ready_reasks.remove(&(peer_key, file_hash));
-            self.nnp_holds
-                .remove(&((source.ip, source.tcp_port), file_hash));
+            if let Some(schedule) = self.nnp.get_mut(&job) {
+                schedule.held.remove(&(source.ip, source.tcp_port));
+            }
         }
         removed
     }
@@ -650,25 +658,9 @@ impl DownloadSourceRegistry {
             .retain(|peer, _| (peer.ip, peer.tcp_port) != endpoint);
     }
 
-    /// Forget everything the registry holds for `file_hash`: drop every source
-    /// candidate registered for that file (removing peers left with no remaining
-    /// candidate), and release every lease held by a peer whose remaining set no
-    /// longer includes the file. Returns the endpoints whose lease was cleared so
-    /// the caller can drop the matching `active_download_peer_endpoints` entries.
-    ///
-    /// Used when a transfer is deleted (or otherwise cancelled): the running
-    /// attempt's own release path is per-endpoint and idempotent, so this can run
-    /// concurrently with it without double-freeing — clearing a lease that the
-    /// attempt also clears is a no-op, and the candidate map is rebuilt on the next
-    /// requery. A peer that still serves ANOTHER file keeps its lease (its other
-    /// engagement is untouched); only a peer left serving no file is released, so
-    /// an A4AF peer shared with a live transfer is not yanked out from under it.
-    pub(crate) fn release_file(&mut self, file_hash: Ed2kHash) -> Vec<(Ipv4Addr, u16)> {
-        // Drop this file's candidates and forget peers left with nothing. Each
-        // candidate removed here is a genuine source removal (the file was deleted /
-        // cancelled), so emit source_dropped per candidate — mirroring MFC
-        // RemoveSource, which drops every source off a deleted part file's srclist
-        // with a source_dropped event (previously rust cleared them silently).
+    /// Release execution-specific observations. A shared peer serving another
+    /// file keeps its lease. Job-scoped reask deadlines outlive retirement.
+    pub(crate) fn retire_file(&mut self, file_hash: Ed2kHash) -> Vec<(Ipv4Addr, u16)> {
         self.peers.retain(|_, candidates| {
             candidates.retain(|candidate| {
                 if candidate.file_hash == file_hash {
@@ -680,10 +672,7 @@ impl DownloadSourceRegistry {
             });
             !candidates.is_empty()
         });
-        // The cleared file's NNP holds and purge stamp go with its candidates.
         self.ready_reasks.retain(|(_, file), _| *file != file_hash);
-        self.nnp_holds.retain(|(_, file), _| *file != file_hash);
-        self.last_nnp_purge.remove(&file_hash);
         // Release the lease of every peer that no longer has any candidate (it was
         // engaged only for the file just cleared). A peer still present in `peers`
         // serves another file and keeps its lease.

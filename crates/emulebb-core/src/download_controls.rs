@@ -91,6 +91,7 @@ impl DownloadControlBatch {
 pub(crate) struct DownloadControlContext {
     pub runtime: Arc<Ed2kTransferRuntime>,
     pub attempts: Arc<DownloadAttemptControl>,
+    state: std::sync::Weak<Mutex<crate::CoreState>>,
     pub category_gate: Arc<Mutex<()>>,
     pub transfer_root: PathBuf,
     pub events: Arc<crate::download_events::DownloadEvents>,
@@ -154,6 +155,7 @@ impl EmulebbCore {
                 DownloadControlContext {
                     runtime: Arc::clone(&self.ed2k_transfers),
                     attempts: Arc::clone(&self.download_attempts),
+                    state: Arc::downgrade(&self.state),
                     category_gate: Arc::clone(&self.category_mutation_gate),
                     transfer_root: self.transfer_root.clone(),
                     events: Arc::clone(&self.download_events),
@@ -421,6 +423,9 @@ impl DownloadControlContext {
                 })),
             )
             .await?;
+        if changed && let Some(state) = self.state.upgrade() {
+            state.lock().await.download_source_registry.forget_job(id);
+        }
         Ok(if changed {
             DownloadChange::Changed
         } else {

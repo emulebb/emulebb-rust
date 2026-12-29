@@ -162,6 +162,7 @@ impl EmulebbCore {
         // Retire only the selected runtime view. The durable job remains visible
         // in completed history; physical pieces retire through the native journal.
         let mut state = self.state.lock().await;
+        state.download_source_registry.forget_job(token.job_id);
         if state
             .transfers
             .get(&file_hash)

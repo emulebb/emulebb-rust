@@ -48,6 +48,129 @@ async fn prepared() -> (EmulebbCore, DownloadAttemptGuard, JobToken) {
     (core, guard, token)
 }
 
+#[tokio::test]
+async fn idle_retirement_releases_peers_but_preserves_only_the_continuing_jobs_nnp_delay() {
+    let (core, guard, token) = prepared().await;
+    let hash = guard.hash();
+    let held = crate::tests::direct_test_source(hash, Ipv4Addr::LOCALHOST, 41001);
+    let busy = crate::tests::direct_test_source(hash, Ipv4Addr::LOCALHOST, 41002);
+    core.register_download_source_candidates(hash, &[held.clone(), busy.clone()])
+        .await;
+    let (sources, _, _) = core
+        .acquire_direct_download_source_leases(token, hash, std::slice::from_ref(&busy))
+        .await;
+    assert_eq!(sources.len(), 1);
+    let now = std::time::Instant::now();
+    {
+        let mut state = core.state.lock().await;
+        let registry = &mut state.download_source_registry;
+        assert!(registry.mark_no_needed_parts(now, &held, hash, token.job_id));
+        assert!(registry.try_nnp_purge(now, token.job_id));
+    }
+    let (_ticks, mut clock) = watch::channel(());
+    let next = core
+        .retire_download_selection(&guard, &mut clock, &CancellationToken::new())
+        .await
+        .unwrap();
+    drop(guard);
+    assert_eq!(next.job_id, token.job_id);
+    assert_ne!(next.generation, token.generation);
+    core.register_download_source_candidates(hash, std::slice::from_ref(&held))
+        .await;
+    let mut state = core.state.lock().await;
+    assert!(state.active_download_peer_endpoints.is_empty());
+    let registry = &mut state.download_source_registry;
+    assert_eq!(registry.leased_peer_count(), 0);
+    assert!(!registry.try_nnp_purge(now + Duration::from_secs(39), next.job_id));
+    let cooldown = Duration::from_secs(20 * 60);
+    for minutes in [20, 57] {
+        let at = now + Duration::from_secs(minutes * 60);
+        registry.prune_stale_candidates(at);
+        assert_eq!(
+            registry.endpoint_retry_delay(at, cooldown, &held, hash, next.job_id),
+            Some(Duration::from_secs((58 - minutes) * 60))
+        );
+        assert!(
+            registry
+                .lease_best_for_file(at, cooldown, &held, hash, next.job_id)
+                .is_none()
+        );
+    }
+    let deadline = now + Duration::from_secs(58 * 60);
+    registry.prune_stale_candidates(deadline);
+    assert_eq!(registry.nnp_source_count(deadline), 0);
+    assert!(
+        registry
+            .lease_best_for_file(deadline, cooldown, &held, hash, next.job_id)
+            .is_some()
+    );
+}
+
+#[tokio::test]
+async fn removing_an_idle_job_drops_its_nnp_history_before_readding_the_same_hash() {
+    let (core, guard, token) = prepared().await;
+    let hash = guard.hash();
+    let source = crate::tests::direct_test_source(hash, Ipv4Addr::LOCALHOST, 41003);
+    core.register_download_source_candidates(hash, std::slice::from_ref(&source))
+        .await;
+    assert_eq!(
+        core.hold_no_needed_parts_sources(token, hash, std::slice::from_ref(&source))
+            .await,
+        1
+    );
+    let (_ticks, mut clock) = watch::channel(());
+    core.retire_download_selection(&guard, &mut clock, &CancellationToken::new())
+        .await
+        .unwrap();
+    drop(guard);
+    assert_eq!(
+        core.state
+            .lock()
+            .await
+            .download_source_registry
+            .nnp_source_count(std::time::Instant::now()),
+        1
+    );
+    core.remove_download(token.job_id, false).await.unwrap();
+    assert_eq!(
+        core.state
+            .lock()
+            .await
+            .download_source_registry
+            .nnp_source_count(std::time::Instant::now()),
+        0
+    );
+    let (_, created) = core
+        .create_download(DownloadCreate {
+            source: DownloadCreateSource::Content {
+                hash: hash.to_string(),
+                name: "Sample.bin".into(),
+                size_bytes: Some(16),
+            },
+            category: None,
+            intent: DownloadIntent::Started,
+            redownload: true,
+        })
+        .await
+        .unwrap();
+    assert_ne!(created.id, token.job_id);
+    core.register_download_source_candidates(hash, std::slice::from_ref(&source))
+        .await;
+    let mut state = core.state.lock().await;
+    assert!(
+        state
+            .download_source_registry
+            .lease_best_for_file(
+                std::time::Instant::now(),
+                Duration::ZERO,
+                &source,
+                hash,
+                created.id
+            )
+            .is_some()
+    );
+}
+
 #[tokio::test(start_paused = true)]
 async fn missing_allocation_waits_for_original_storage_without_overriding_stop() {
     for stop in [false, true] {
@@ -335,7 +458,7 @@ async fn local_hydration_busy_keeps_one_execution_and_lease_until_retry_or_cance
         assert!(
             state
                 .download_source_registry
-                .lease_best_for_file(now, Duration::from_secs(1200), &source, file)
+                .lease_best_for_file(now, Duration::from_secs(1200), &source, file, id)
                 .is_some()
         );
         let lease = state

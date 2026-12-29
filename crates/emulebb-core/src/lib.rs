@@ -2106,6 +2106,7 @@ impl EmulebbCore {
                 ed2k_download_retry::ED2K_DIRECT_SOURCE_RETRY_COOLDOWN,
                 source,
                 file_hash,
+                token.job_id,
             );
             if let Some(lease) = registry_lease {
                 // Already checked under this state lock. Keep client ownership
@@ -2125,6 +2126,7 @@ impl EmulebbCore {
                     ed2k_download_retry::ED2K_DIRECT_SOURCE_RETRY_COOLDOWN,
                     source,
                     file_hash,
+                    token.job_id,
                 ) {
                     deferred_retry_delay =
                         Some(deferred_retry_delay.map_or(delay, |current| current.min(delay)));
@@ -2267,6 +2269,7 @@ impl EmulebbCore {
                     ed2k_download_retry::ED2K_DIRECT_SOURCE_RETRY_COOLDOWN,
                     &source,
                     hash,
+                    other.job_id,
                 )
                 .is_some()
             || state.ed2k_dead_sources.is_dead_source(now, hash, &source)
@@ -2313,7 +2316,7 @@ impl EmulebbCore {
             #[cfg(feature = "packet-diagnostics")]
             crate::diag_sched::peer_lease(token, endpoint, "released-file");
         }
-        state.download_source_registry.release_file(hash);
+        state.download_source_registry.retire_file(hash);
     }
 
     /// Dead-list every FNF-answering source for `file_hash` for the oracle
@@ -2346,7 +2349,7 @@ impl EmulebbCore {
                 }
                 state
                     .download_source_registry
-                    .remove_candidate(source, file_hash);
+                    .remove_candidate(source, file_hash, token.job_id);
                 if let Some(target) = wanted_a4af_swap_target(&state, source, file_hash)
                     && seen_targets.insert(target.hash.clone())
                 {
@@ -2414,7 +2417,7 @@ impl EmulebbCore {
             }
             state
                 .download_source_registry
-                .remove_candidate(&source, file_hash);
+                .remove_candidate(&source, file_hash, token.job_id);
             // SourceReleased follows SourceDead, but the swap-target task may run
             // first. Release the old lease atomically; the later event is
             // idempotent.
@@ -2510,17 +2513,15 @@ impl EmulebbCore {
     ) -> HashMap<(Ipv4Addr, u16), Vec<Ed2kPeerDownloadFile>> {
         let candidates = {
             let state = self.state.lock().await;
-            let now = Instant::now();
+            let now = tokio::time::Instant::now().into_std();
             let mut by_endpoint = HashMap::new();
             for source in sources {
                 let alternates = state
                     .download_source_registry
                     .swap_targets_for_peer(source, current_file_hash)
                     .filter_map(|candidate| {
-                        let target = state.transfers.get(&candidate.file_hash)?;
-                        if !should_retry_download_attempt_state(&target.state) {
-                            return None;
-                        }
+                        let target =
+                            eligible_a4af_target(&state, source, candidate.file_hash, now)?;
                         Some((
                             true,
                             target.size_bytes.saturating_sub(target.completed_bytes),
@@ -2648,19 +2649,22 @@ impl EmulebbCore {
         file_hash: Ed2kHash,
         sources: &[Ed2kFoundSource],
     ) -> usize {
+        let reask_handle = self.ed2k_reask_handle.lock().unwrap().clone();
+        let mut state = self.state.lock().await;
+        // A removal may have cancelled this observation while we waited for Core.
         if !self.download_attempts.owns_observation(token) {
             return 0;
         }
-        let reask_handle = self.ed2k_reask_handle.lock().unwrap().clone();
-        let mut state = self.state.lock().await;
-        let now = Instant::now();
+        let now = tokio::time::Instant::now().into_std();
         let mut held = 0usize;
         for source in sources {
             let live_count = state
                 .download_source_registry
                 .candidate_count_for_file(now, file_hash);
             if self.ed2k_transfers.should_purge_nnp_source(live_count)
-                && state.download_source_registry.try_nnp_purge(now, file_hash)
+                && state
+                    .download_source_registry
+                    .try_nnp_purge(now, token.job_id)
             {
                 // Oracle NNP retention purge (PartFile.cpp:3056-3062): under
                 // source-cap pressure the NNP source is removed to make room
@@ -2668,13 +2672,15 @@ impl EmulebbCore {
                 // source_dropped like every genuine registry removal).
                 state
                     .download_source_registry
-                    .remove_candidate(source, file_hash);
+                    .remove_candidate(source, file_hash, token.job_id);
                 continue;
             }
-            if state
-                .download_source_registry
-                .mark_no_needed_parts(now, source, file_hash)
-            {
+            if state.download_source_registry.mark_no_needed_parts(
+                now,
+                source,
+                file_hash,
+                token.job_id,
+            ) {
                 held += 1;
                 crate::diag_sched::source_nnp_held(file_hash, source);
                 // Double the UDP reask cadence too when the source has a loop
@@ -7966,6 +7972,22 @@ fn should_retry_download_attempt_state(state: &str) -> bool {
     matches!(state, "downloading" | "queued")
 }
 
+/// Reusing a live TCP connection must respect the target job's NNP hold.
+fn eligible_a4af_target<'a>(
+    state: &'a CoreState,
+    source: &Ed2kFoundSource,
+    hash: Ed2kHash,
+    now: Instant,
+) -> Option<&'a Transfer> {
+    let target = state.transfers.get(&hash)?;
+    (should_retry_download_attempt_state(&target.state)
+        && state
+            .download_source_registry
+            .nnp_hold_remaining(now, source, target.id)
+            .is_none())
+    .then_some(target)
+}
+
 /// Select ordinary wanted work by remaining bytes, then creation order. Borrow
 /// candidates and reject stopped/terminal jobs before choosing or copying one.
 fn wanted_a4af_swap_target(
@@ -7973,15 +7995,11 @@ fn wanted_a4af_swap_target(
     source: &Ed2kFoundSource,
     current_file_hash: Ed2kHash,
 ) -> Option<Transfer> {
+    let now = tokio::time::Instant::now().into_std();
     state
         .download_source_registry
         .swap_targets_for_peer(source, current_file_hash)
-        .filter_map(|candidate| {
-            state
-                .transfers
-                .get(&candidate.file_hash)
-                .filter(|target| should_retry_download_attempt_state(&target.state))
-        })
+        .filter_map(|candidate| eligible_a4af_target(state, source, candidate.file_hash, now))
         .min_by_key(|target| {
             (
                 target.size_bytes.saturating_sub(target.completed_bytes),

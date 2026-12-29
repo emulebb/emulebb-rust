@@ -1149,7 +1149,7 @@ async fn exercise_link_source_selection(case: LinkSourceCase) {
             },
         );
         registry
-            .lease_best_for_file(stamp, Duration::ZERO, &waiting, file)
+            .lease_best_for_file(stamp, Duration::ZERO, &waiting, file, id)
             .unwrap();
         let id = registry.source_lease_id(&waiting, file).unwrap().0;
         assert!(registry.finish_reask(token, endpoint, id, Some(file), stamp));
@@ -1333,7 +1333,7 @@ async fn removal_cancels_but_retains_peer_ownership_until_worker_retirement() {
         assert!(
             state
                 .download_source_registry
-                .lease_best_for_file(Instant::now(), Duration::ZERO, &source, hash)
+                .lease_best_for_file(Instant::now(), Duration::ZERO, &source, hash, id)
                 .is_some()
         );
         state.active_download_peer_endpoints.insert(endpoint, token);
@@ -1436,7 +1436,13 @@ async fn late_peer_release_cannot_release_a_new_execution_lease() {
         assert!(
             state
                 .download_source_registry
-                .lease_best_for_file(Instant::now(), Duration::ZERO, &source, hash)
+                .lease_best_for_file(
+                    Instant::now(),
+                    Duration::ZERO,
+                    &source,
+                    hash,
+                    current.job_id
+                )
                 .is_some()
         );
         state
