@@ -106,17 +106,16 @@ async fn login(
     .await?;
     let mut identity = peer.identity.clone();
     identity.client_id = 0;
-    let current = login_identity_for_server_transport(&identity, obfuscated);
+    let role = ServerSessionRole::Publishing {
+        offer_files_v1_enabled: false,
+    };
+    let production = encode_login_request(&identity, "Sample Login", role);
     if mask {
-        identity.connect_options &= 1;
+        // Historical support-only advertisement, retained for the paired wire comparison.
+        identity.connect_options &= crate::ed2k_tcp::EMULE_CRYPT_SUPPORTS;
     }
-    let payload = encode_login_request(
-        &identity,
-        "Sample Login",
-        ServerSessionRole::Publishing {
-            offer_files_v1_enabled: false,
-        },
-    );
+    let payload = encode_login_request(&identity, "Sample Login", role);
+    let matches_production = payload == production;
     let result = session
         .finish_one_shot_login(&payload, obfuscated, &CancellationToken::new())
         .await?;
@@ -146,7 +145,7 @@ async fn login(
         session,
         json!({
             "login":hex::encode(payload), "assignedId":assigned, "server":endpoint, "transport":mode.label(),
-            "matchesProduction":identity.connect_options == current.connect_options,
+            "matchesProduction":matches_production,
         }),
     ))
 }

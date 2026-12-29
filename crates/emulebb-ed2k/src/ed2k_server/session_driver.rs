@@ -27,9 +27,9 @@ use super::{
     decode_found_sources, decode_search_result_page, dump_ed2k_server_transport_fallback,
     encode_login_request, fail_background_search_request, fail_pending_background_search,
     format_connect_options, handle_background_udp_packet, handle_server_packet,
-    log_search_result_page, login_identity_for_server_transport, run_server_transport_attempts,
-    send_due_offer_files_advertisement, server_transport_attempts, server_udp_endpoint,
-    start_background_server_search, validate_found_sources,
+    log_search_result_page, run_server_transport_attempts, send_due_offer_files_advertisement,
+    server_transport_attempts, server_udp_endpoint, start_background_server_search,
+    validate_found_sources,
 };
 use crate::reachability::CallbackEndpoint;
 
@@ -151,8 +151,7 @@ async fn connect_server_transport_attempt(
     // fallback is a fresh attempt and therefore receives a fresh budget.
     let pending_login_deadline = std::time::Instant::now() + context.connect_timeout;
     let use_server_obfuscation = mode.is_obfuscated();
-    let mut login_identity =
-        login_identity_for_server_transport(&context.hello_identity, use_server_obfuscation);
+    let mut login_identity = context.hello_identity.clone();
     login_identity.client_id = context
         .last_client_id
         .load(std::sync::atomic::Ordering::Relaxed);

@@ -120,20 +120,6 @@ pub(super) fn encode_login_request(
     payload
 }
 
-pub(super) fn login_identity_for_server_transport(
-    identity: &Ed2kHelloIdentity,
-    use_server_obfuscation: bool,
-) -> Ed2kHelloIdentity {
-    let mut identity = identity.clone();
-    if use_server_obfuscation {
-        // WHY: stock eMule/eMuleBB suppresses request/require crypt flags when
-        // the server TCP transport is already obfuscated; some public servers
-        // close plaintext-shaped logins that ask for crypt negotiation twice.
-        identity.connect_options &= 0x01;
-    }
-    identity
-}
-
 pub(super) fn encode_offer_files_payload(
     shared_catalog: &[Ed2kSharedEntry],
     client_id: Option<u32>,
@@ -718,6 +704,8 @@ fn unix_time_ms() -> i64 {
 }
 
 pub(super) fn server_capabilities(connect_options: u8) -> u32 {
+    // Stock eMule and aMule advertise *peer* preferences even on an obfuscated
+    // server connection. The server forwards them in sources and callbacks.
     let mut flags = SRVCAP_ZLIB | SRVCAP_NEWTAGS | SRVCAP_LARGEFILES | SRVCAP_UNICODE;
     if connect_options & 0x01 != 0 {
         flags |= SRVCAP_SUPPORTCRYPT;

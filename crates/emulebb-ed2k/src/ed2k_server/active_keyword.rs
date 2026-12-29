@@ -27,10 +27,9 @@ use super::{
     SERVER_UDP_FLAG_LARGEFILES, SearchCriteria, ServerSession, ServerSessionPhase,
     ServerSessionRole, bind_server_udp_socket, configured_server_entries,
     decode_search_result_page, decode_udp_search_result_pages, encode_login_request,
-    encode_search_request, encode_search_request_with_criteria,
-    login_identity_for_server_transport, read_server_udp_packet_from_any, resolve_server_entry,
-    retain_live_servers, send_connected_server_startup, send_udp_keyword_search,
-    should_use_server_obfuscation, wait_for_offer_files_settle,
+    encode_search_request, encode_search_request_with_criteria, read_server_udp_packet_from_any,
+    resolve_server_entry, retain_live_servers, send_connected_server_startup,
+    send_udp_keyword_search, should_use_server_obfuscation, wait_for_offer_files_settle,
 };
 
 /// Inputs for a one-shot ED2K keyword search across configured servers.
@@ -519,8 +518,6 @@ async fn search_keyword_on_server(
     let bind_ip = binding.address;
     let use_server_obfuscation =
         should_use_server_obfuscation(hello_identity.connect_options, server);
-    let login_identity =
-        login_identity_for_server_transport(&hello_identity, use_server_obfuscation);
     let transport_endpoint = server.transport_endpoint(use_server_obfuscation);
     let mut session = ServerSession::connect(
         binding,
@@ -542,7 +539,7 @@ async fn search_keyword_on_server(
         search_payload.len()
     );
     let login_payload =
-        encode_login_request(&login_identity, nickname, ServerSessionRole::KeywordSearch);
+        encode_login_request(&hello_identity, nickname, ServerSessionRole::KeywordSearch);
     if !matches!(
         session
             .finish_one_shot_login(&login_payload, use_server_obfuscation, cancel)

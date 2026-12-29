@@ -590,48 +590,6 @@ fn udp_metadata_neither_consumes_nor_rearms_a_preferred_tcp_probe() {
 }
 
 #[test]
-fn obfuscated_server_transport_suppresses_request_and_require_flags() {
-    let identity = Ed2kHelloIdentity {
-        advertisement: Default::default(),
-        user_hash: [0x33; 16],
-        client_id: 0,
-        tcp_port: 41001,
-        udp_port: 41000,
-        server_ip: 0,
-        server_port: 0,
-        connect_options: 0x07,
-        direct_udp_callback: false,
-    };
-
-    let login_identity = login_identity_for_server_transport(&identity, true);
-
-    assert_eq!(login_identity.connect_options, 0x01);
-    assert_eq!(
-        server_capabilities(login_identity.connect_options) & 0x0E00,
-        0x0200
-    );
-}
-
-#[test]
-fn plaintext_server_transport_preserves_request_flags() {
-    let identity = Ed2kHelloIdentity {
-        advertisement: Default::default(),
-        user_hash: [0x44; 16],
-        client_id: 0,
-        tcp_port: 41001,
-        udp_port: 41000,
-        server_ip: 0,
-        server_port: 0,
-        connect_options: emule_connect_options(true),
-        direct_udp_callback: false,
-    };
-
-    let login_identity = login_identity_for_server_transport(&identity, false);
-
-    assert_eq!(login_identity.connect_options, emule_connect_options(true));
-}
-
-#[test]
 fn metadata_known_obfuscation_server_uses_obfuscated_transport() {
     assert!(should_use_server_obfuscation(
         emule_connect_options(true),
@@ -938,23 +896,12 @@ fn search_probe_encoding_preserves_boolean_query_tree_shape() {
 }
 
 #[test]
-fn plaintext_server_sessions_preserve_crypt_capability_bits() {
-    let identity = login_identity_for_server_transport(
-        &Ed2kHelloIdentity {
-            advertisement: Default::default(),
-            user_hash: [0x33; 16],
-            client_id: 0,
-            tcp_port: 41001,
-            udp_port: 41000,
-            server_ip: 0,
-            server_port: 0,
-            connect_options: emule_connect_options(true),
-            direct_udp_callback: false,
-        },
-        false,
-    );
-
-    assert_eq!(identity.connect_options, emule_connect_options(true));
+fn login_flags_expose_only_peer_crypt_preferences() {
+    // Unrelated connection options must not change CT_SERVER_FLAGS.
+    for (options, expected) in [(0, 0x0119), (1, 0x0319), (3, 0x0719), (7, 0x0f19)] {
+        assert_eq!(server_capabilities(options), expected);
+        assert_eq!(server_capabilities(options | 0xf8), expected);
+    }
 }
 
 #[test]

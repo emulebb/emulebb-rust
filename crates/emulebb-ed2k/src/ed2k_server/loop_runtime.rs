@@ -2397,6 +2397,52 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn obfuscated_server_login_advertises_peer_preferences() {
+        use crate::ed2k_server::{
+            CT_SERVER_FLAGS,
+            tag_codec::{DecodedTagValue, decode_tag_value},
+        };
+        use crate::ed2k_string::Ed2kStringEncoding;
+
+        let preferred = emule_connect_options(true);
+        for (options, expected) in [
+            (preferred, 0x0719),
+            (preferred | EMULE_CRYPT_REQUIRES, 0x0f19),
+        ] {
+            let listener = TcpListener::bind((crate::test_bind_ip(), 0)).await.unwrap();
+            let mut config = test_config(vec![listener.local_addr().unwrap().to_string()], true);
+            config.obfuscation_enabled = true;
+            let runtime = spawn_test_server_loop_with_connect_options(
+                Ed2kServerConnectPlan::new(config, Ed2kServerConnectMode::Automatic),
+                options,
+            );
+            let (_stream, _, _, login) = timeout(
+                Duration::from_secs(5),
+                crate::ed2k_server::tests::accept_obfuscated_login(listener),
+            )
+            .await
+            .expect("the endpoint-only server should receive the obfuscated login");
+            stop_test_server_loop(runtime).await;
+
+            // The six-byte header precedes the hash, client ID, TCP port and tag count.
+            assert_eq!(login[5], OP_LOGINREQUEST);
+            let count = u32::from_le_bytes(login[28..32].try_into().unwrap());
+            let mut tags = &login[32..];
+            let mut flags = Vec::new();
+            for _ in 0..count {
+                let (name, value, rest) =
+                    decode_tag_value(tags, Ed2kStringEncoding::Legacy).unwrap();
+                if name == Some(CT_SERVER_FLAGS) {
+                    flags.push(value);
+                }
+                tags = rest;
+            }
+            assert!(tags.is_empty());
+            assert_eq!(flags, [Some(DecodedTagValue::Unsigned(expected))]);
+        }
+    }
+
+    #[tokio::test]
     async fn required_encryption_sweep_has_no_plaintext_pass() {
         let first = TcpListener::bind((crate::test_bind_ip(), 0)).await.unwrap();
         let second = TcpListener::bind((crate::test_bind_ip(), 0)).await.unwrap();

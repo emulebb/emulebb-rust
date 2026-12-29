@@ -41,12 +41,12 @@ use super::{
     encode_packet, encode_search_request, encode_server_udp_crypt_ping, encode_server_udp_datagram,
     encode_source_request, encode_udp_search_request, encode_udp_source_request_batch,
     format_server_flags, handle_background_udp_packet, handle_server_packet, ipv4_from_client_id,
-    login_identity_for_server_transport, new_ed2k_server_search_channel,
-    offer_files_catalog_fingerprint, run_one_server_session, run_server_transport_attempts,
-    search_keyword_via_background_session, search_source_batch_via_background_session,
-    search_source_via_background_session, server_capabilities, server_opcode_allows_compression,
-    server_transport_attempts, server_udp_crypt_ping_endpoint, server_udp_endpoint,
-    should_use_server_obfuscation, source_request_opcode, validate_found_sources,
+    new_ed2k_server_search_channel, offer_files_catalog_fingerprint, run_one_server_session,
+    run_server_transport_attempts, search_keyword_via_background_session,
+    search_source_batch_via_background_session, search_source_via_background_session,
+    server_capabilities, server_opcode_allows_compression, server_transport_attempts,
+    server_udp_crypt_ping_endpoint, server_udp_endpoint, should_use_server_obfuscation,
+    source_request_opcode, validate_found_sources,
 };
 use crate::{
     NatManager,
@@ -436,8 +436,7 @@ async fn zero_id_preserves_last_successful_id_for_the_next_login() {
     assert_eq!(state.client_id, None);
     drop(state);
 
-    let mut next_login_identity =
-        login_identity_for_server_transport(&context.hello_identity, false);
+    let mut next_login_identity = context.hello_identity.clone();
     next_login_identity.client_id = context
         .last_client_id
         .load(std::sync::atomic::Ordering::Relaxed);

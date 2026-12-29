@@ -23,10 +23,9 @@ use super::{
     Ed2kFoundSource, Ed2kServerState, OP_FOUNDSOURCES, OP_FOUNDSOURCES_OBFU, OP_REJECT,
     ResolvedServerEntry, ServerSession, ServerSessionPhase, ServerSessionRole,
     annotate_found_sources_server, configured_server_entries, decode_found_sources,
-    encode_login_request, encode_source_request, login_identity_for_server_transport,
-    merge_found_sources, resolve_server_entry, send_connected_server_startup,
-    should_use_server_obfuscation, source_request_opcode, supports_tcp_source_size,
-    validate_found_sources,
+    encode_login_request, encode_source_request, merge_found_sources, resolve_server_entry,
+    send_connected_server_startup, should_use_server_obfuscation, source_request_opcode,
+    supports_tcp_source_size, validate_found_sources,
 };
 
 /// Inputs for a one-shot ED2K source search across configured servers.
@@ -207,8 +206,6 @@ async fn search_sources_on_server(
     let bind_ip = binding.address;
     let use_server_obfuscation =
         should_use_server_obfuscation(hello_identity.connect_options, server);
-    let login_identity =
-        login_identity_for_server_transport(&hello_identity, use_server_obfuscation);
     let transport_endpoint = server.transport_endpoint(use_server_obfuscation);
     let mut session = ServerSession::connect(
         binding,
@@ -219,7 +216,7 @@ async fn search_sources_on_server(
     )
     .await?;
     let login_payload =
-        encode_login_request(&login_identity, nickname, ServerSessionRole::SourceSearch);
+        encode_login_request(&hello_identity, nickname, ServerSessionRole::SourceSearch);
     if !matches!(
         session
             .finish_one_shot_login(&login_payload, use_server_obfuscation, cancel)
@@ -246,7 +243,7 @@ async fn search_sources_on_server(
         format!("dispatching source search file_hash={file_hash}"),
     );
     let source_request = encode_source_request(file_hash, file_size);
-    let opcode = source_request_opcode(login_identity.connect_options, session.server_flags);
+    let opcode = source_request_opcode(hello_identity.connect_options, session.server_flags);
     session.send_packet(opcode, &source_request).await?;
     let response_deadline = TokioInstant::now() + idle_timeout;
 
