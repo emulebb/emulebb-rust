@@ -529,6 +529,71 @@ async fn automatic_search_waits_only_for_compatible_enabled_backends() {
 }
 
 #[tokio::test]
+async fn complete_source_search_only_dispatches_once_to_a_ready_server() {
+    use crate::search_queue::{ConcreteSearchLane, SearchBackendReadiness};
+    let root = unique_runtime_dir("search-complete-source-lane");
+    let network = test_network_config_with_store(
+        &root,
+        KadLocalStoreConfig::default(),
+        SnoopQueueConfig::default(),
+    );
+    let open = |enabled| {
+        EmulebbCore::new_with_network(
+            "test",
+            test_index_with_settings(
+                FileIndex::in_memory().unwrap(),
+                serde_json::json!({"network": {"ed2kEnabled": enabled, "kadEnabled": true}}),
+            ),
+            root.join("transfers"),
+            Some(network.clone()),
+        )
+        .unwrap()
+    };
+    let mut request = SearchCreate {
+        query: "sample".into(),
+        method: "kad".into(),
+        min_complete_sources: Some(1),
+        ..Default::default()
+    };
+    let core = open(true);
+    let error = core.create_search(request.clone()).await.unwrap_err();
+    assert!(error.to_string().contains("minCompleteSources"));
+    assert_eq!(
+        core.metadata_store.table_count("search_sessions").unwrap(),
+        0
+    );
+    assert_eq!(core.search_queue.lock().pending_len(), 0);
+    request.method = "automatic".into();
+    let kad_only = open(false);
+    let error = kad_only.create_search(request.clone()).await.unwrap_err();
+    assert!(error.to_string().contains("requires eD2K"));
+    assert_eq!(
+        kad_only
+            .metadata_store
+            .table_count("search_sessions")
+            .unwrap(),
+        0
+    );
+    let search = core.create_search(request).await.unwrap();
+    assert_eq!(
+        search.status_reason.as_deref(),
+        Some("waiting-for-server-connection")
+    );
+    let mut queue = core.search_queue.lock();
+    let now = std::time::Instant::now();
+    let ready = |server| SearchBackendReadiness { server, kad: true };
+    assert!(queue.tick(now, ready(false)).dispatches.is_empty());
+    let tick = queue.tick(now, ready(true));
+    assert_eq!(tick.dispatches.len(), 1);
+    let dispatch = &tick.dispatches[0];
+    assert_eq!(dispatch.lane, ConcreteSearchLane::Server);
+    assert_eq!(dispatch.entry.search_id, search.id);
+    assert_eq!(dispatch.entry.request.method, "automatic");
+    assert_eq!(dispatch.entry.request.min_complete_sources, Some(1));
+    assert!(queue.tick(now, ready(true)).dispatches.is_empty());
+}
+
+#[tokio::test]
 async fn kad_only_automatic_search_rejects_an_invalid_kad_keyword() {
     let transfer_root = unique_runtime_dir("emulebb-core-search-auto-kad-invalid");
     let network = test_network_config_with_store(

@@ -318,6 +318,20 @@ impl SearchSpec {
         self.artist = self.artist.trim().to_string();
     }
 
+    /// Validate the raw REST count before narrowing and before Core queues work.
+    /// Kad advertises availability, which does not imply a complete copy.
+    pub fn validate_min_complete_sources(method: &str, minimum: Option<u64>) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            minimum.is_none_or(|value| value <= 1_000_000),
+            "minCompleteSources must be an unsigned number in the range 0..1000000"
+        );
+        anyhow::ensure!(
+            method != "kad" || minimum.unwrap_or_default() == 0,
+            "minCompleteSources must be zero or omitted for Kad searches"
+        );
+        Ok(())
+    }
+
     /// Validate transport-independent search invariants at the core boundary.
     pub fn validate(&self) -> anyhow::Result<()> {
         anyhow::ensure!(
@@ -356,11 +370,10 @@ impl SearchSpec {
             self.min_availability.is_none_or(|value| value <= 1_000_000),
             "minAvailability must be an unsigned number in the range 0..1000000"
         );
-        anyhow::ensure!(
-            self.min_complete_sources
-                .is_none_or(|value| value <= 1_000_000),
-            "minCompleteSources must be an unsigned number in the range 0..1000000"
-        );
+        Self::validate_min_complete_sources(
+            &self.method,
+            self.min_complete_sources.map(u64::from),
+        )?;
         for (field, value) in [
             ("extension", self.extension.as_str()),
             ("codec", self.codec.as_str()),

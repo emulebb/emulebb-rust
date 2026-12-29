@@ -1173,6 +1173,11 @@ export function SearchView(props: SearchViewProps) {
   const resultLoading = Boolean(props.selectedSearchId) && !props.resultPage && !props.readError;
   const searchQueryError = searchQueryValidationError(query);
   const searchSizeError = searchSizeValidationError(minSizeBytes, maxSizeBytes);
+  const needsCompleteSources = Number(minCompleteSources) > 0;
+  const completeSourcesError = method === "kad" && needsCompleteSources
+    ? "Kad does not report complete sources. Clear the minimum or choose another search method."
+    : null;
+  const searchError = searchQueryError ?? searchSizeError ?? completeSourcesError;
   const displayedStatus = displayedSearch?.status ?? "unknown";
   const serverCoverage = displayedStatus === "completed"
     ? incompleteServerResults(displayedSearch?.statusReason)
@@ -1207,9 +1212,8 @@ export function SearchView(props: SearchViewProps) {
 
   const startSearch = async () => {
     const normalizedQuery = normalizeSearchQuery(query);
-    const error = searchQueryError ?? searchSizeError;
-    if (error) {
-      throw new Error(error);
+    if (searchError) {
+      throw new Error(searchError);
     }
     const next = await props.client.post<SearchItem>("searches", {
       query: normalizedQuery,
@@ -1275,7 +1279,7 @@ export function SearchView(props: SearchViewProps) {
       </div>
       <form class="workflow-search-form" onSubmit={(event) => {
         event.preventDefault();
-        if (!searchQueryError && !searchSizeError) {
+        if (!searchError) {
           void props.run(startSearch, "Search started", { refresh: false });
         }
       }}>
@@ -1298,11 +1302,17 @@ export function SearchView(props: SearchViewProps) {
             <option value="pro">Program</option>
             <option value="emulecollection">eMule collection</option>
           </select>
-          <button class="btn" type="submit" disabled={!normalizeSearchQuery(query) || Boolean(searchQueryError || searchSizeError)}><Search size={16} />Start</button>
+          <button class="btn" type="submit" disabled={!normalizeSearchQuery(query) || Boolean(searchError)}><Search size={16} />Start</button>
         </div>
         {parentSearchId && <div class="form-row"><span>New search linked to #{parentSearchId}</span>
           <button class="btn" type="button" onClick={() => setParentSearchId(null)}>Clear link</button></div>}
         {searchQueryError && <p class="field-error">{searchQueryError}</p>}
+        {completeSourcesError && <div class="form-row">
+          <span class="field-error" role="alert">{completeSourcesError}</span>
+          <button type="button" class="btn" onClick={() => setMinCompleteSources("")}>Clear minimum</button>
+        </div>}
+        {method === "automatic" && needsCompleteSources &&
+          <p>Automatic search will use eD2K servers for the minimum complete source count.</p>}
         <fieldset class="search-filters">
           <legend>Advanced search filters</legend>
           <div class="form-row">
@@ -1310,7 +1320,7 @@ export function SearchView(props: SearchViewProps) {
             <input class="form-control" type="text" inputMode="numeric" value={minSizeBytes} placeholder="Minimum bytes" onInput={(event) => setMinSizeBytes(event.currentTarget.value)} />
             <input class="form-control" type="text" inputMode="numeric" value={maxSizeBytes} placeholder="Maximum bytes" onInput={(event) => setMaxSizeBytes(event.currentTarget.value)} />
             <input class="form-control" type="number" min="0" max="1000000" step="1" value={minAvailability} placeholder="Minimum sources" onInput={(event) => setMinAvailability(event.currentTarget.value)} />
-            <input class="form-control" type="number" min="0" max="1000000" step="1" value={minCompleteSources} placeholder="Minimum complete sources" onInput={(event) => setMinCompleteSources(event.currentTarget.value)} />
+            <input class="form-control" type="number" min="0" max="1000000" step="1" value={minCompleteSources} disabled={method === "kad"} placeholder="Minimum complete sources" onInput={(event) => setMinCompleteSources(event.currentTarget.value)} />
             <input class="form-control" type="number" min="0" max="4294967295" step="1" value={minBitrateKbps} placeholder="Minimum bitrate (kbps)" onInput={(event) => setMinBitrateKbps(event.currentTarget.value)} />
             <input class="form-control" type="number" min="0" max="4294967295" step="1" value={minLengthSeconds} placeholder="Minimum length (seconds)" onInput={(event) => setMinLengthSeconds(event.currentTarget.value)} />
             <input class="form-control" value={codec} maxlength={256} placeholder="Codec" onInput={(event) => setCodec(event.currentTarget.value)} />

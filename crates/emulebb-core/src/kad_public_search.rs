@@ -140,6 +140,10 @@ fn retain_matching_keyword_names(
 }
 
 fn kad_public_search_request(request: &SearchCreate) -> Result<(SearchKeyReq, String)> {
+    SearchCreate::validate_min_complete_sources(
+        "kad",
+        request.min_complete_sources.map(u64::from),
+    )?;
     let restrictive_payload =
         encode_kad_search_expression(&request.query, &search_criteria_from_request(request))?;
     let primary_keyword = kad_public_search_keyword(&request.query)?;
@@ -237,6 +241,18 @@ mod tests {
             album: String::new(),
             artist: String::new(),
         }
+    }
+
+    #[test]
+    fn kad_public_search_rejects_complete_source_counts_but_keeps_availability() {
+        let mut search = request("sample");
+        search.min_availability = Some(1);
+        let (availability, _) = kad_public_search_request(&search).unwrap();
+        search.min_complete_sources = Some(0);
+        let (zero, _) = kad_public_search_request(&search).unwrap();
+        assert_eq!(zero.restrictive_payload, availability.restrictive_payload);
+        search.min_complete_sources = Some(1);
+        assert!(kad_public_search_request(&search).is_err());
     }
 
     #[test]

@@ -491,6 +491,34 @@ describe("SearchView collection control", () => {
 
 
 describe("SearchView linked creation", () => {
+  it("keeps a complete-source minimum until the user clears it for Kad", async () => {
+    const client = new RestClient();
+    const run = vi.fn();
+    render(<TestSearchView searches={[]} selectedSearch={null}
+      resultPage={null} resultCursor={null} sessionCursor={null} sessionNextCursor={null}
+      selectSearchSessionsPage={vi.fn()} categories={[]} client={client}
+      run={run} selectSearch={vi.fn()} searchSort="sources" searchOrder="desc"
+      selectSearchSort={vi.fn()} selectSearchPage={vi.fn()} onSearchCreated={vi.fn()}
+      onSearchDeleted={vi.fn()} onSearchesCleared={vi.fn()} />);
+    const query = screen.getByPlaceholderText("Search query");
+    const method = screen.getByLabelText("Search method");
+    const minimum = screen.getByPlaceholderText("Minimum complete sources");
+    fireEvent.input(query, { target: { value: "sample" } });
+    fireEvent.input(minimum, { target: { value: "1" } });
+    expect(screen.getByText(/Automatic search will use eD2K servers/)).toBeVisible();
+    fireEvent.input(method, { target: { value: "kad" } });
+    expect(minimum).toBeDisabled();
+    expect(minimum).toHaveValue(1);
+    expect(screen.getByText(/Kad does not report complete sources/)).toBeVisible();
+    fireEvent.submit(query.closest("form")!);
+    expect(run).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "Clear minimum" }));
+    expect(minimum).toHaveValue(null);
+    expect(screen.getByRole("button", { name: "Start" })).toBeEnabled();
+    fireEvent.submit(query.closest("form")!);
+    expect(run).toHaveBeenCalledTimes(1);
+  });
+
   it("prefills editable criteria and posts an exact parent ID through normal creation", async () => {
     const client=new RestClient();
     const search: SearchItem={id:"9007199254740993",query:"Parent query",requestedMethod:"server",type:"audio",status:"stopped",resultCount:12,

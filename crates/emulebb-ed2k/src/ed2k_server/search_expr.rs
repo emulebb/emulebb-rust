@@ -51,6 +51,8 @@ pub struct SearchCriteria {
     /// eD2k file type label (e.g. "Video"/"Audio"/"Pro"); internal "Arc"/"Iso"
     /// are mapped to "Pro" on the wire like the oracle.
     pub file_type: Option<String>,
+    /// Full suffix for local filtering. Only eD2K server packets reduce a
+    /// compound suffix to its final component.
     pub extension: Option<String>,
     pub min_size: Option<u64>,
     pub max_size: Option<u64>,
@@ -108,7 +110,7 @@ pub(super) fn encode_search_request(term: &str) -> Result<Vec<u8>> {
 /// self-contained predicate and lets the receiver and caller verify identical
 /// semantics for quoted and boolean expressions.
 pub fn encode_kad_search_expression(term: &str, criteria: &SearchCriteria) -> Result<Vec<u8>> {
-    encode_search_request_with_criteria(term, criteria, true)
+    encode_request_tree(term, criteria, SearchTarget::Kad)
 }
 
 /// Return filename terms, including phrase delimiters, for a pure AND tree.
@@ -130,6 +132,23 @@ pub(super) fn encode_search_request_with_criteria(
     criteria: &SearchCriteria,
     supports_64bit: bool,
 ) -> Result<Vec<u8>> {
+    encode_request_tree(term, criteria, SearchTarget::Server { supports_64bit })
+}
+
+enum SearchTarget {
+    Server { supports_64bit: bool },
+    Kad,
+}
+
+fn encode_request_tree(
+    term: &str,
+    criteria: &SearchCriteria,
+    target: SearchTarget,
+) -> Result<Vec<u8>> {
+    let supports_64bit = match target {
+        SearchTarget::Server { supports_64bit } => supports_64bit,
+        SearchTarget::Kad => true,
+    };
     let keyword_expression = parse_search_expression(term)?;
     let keyword = encode_keyword_payload(keyword_expression.as_ref())?;
 
@@ -204,9 +223,16 @@ pub(super) fn encode_search_request_with_criteria(
         ));
     }
     if let Some(extension) = criteria.extension.as_deref() {
-        let ext = extension.trim().trim_start_matches('.');
-        if !ext.is_empty() {
-            constraints.push(encode_string_meta_node(FT_FILEFORMAT, ext)?);
+        let suffix = extension.trim().trim_start_matches('.');
+        // eD2K servers compare only the text after the last dot. Keep the
+        // complete suffix (including interior empty components) for the local
+        // filter. A trailing dot leaves no server format to constrain.
+        let format = match target {
+            SearchTarget::Server { .. } => suffix.rsplit_once('.').map_or(suffix, |(_, last)| last),
+            SearchTarget::Kad => suffix,
+        };
+        if !format.is_empty() {
+            constraints.push(encode_string_meta_node(FT_FILEFORMAT, format)?);
         }
     }
 
@@ -542,6 +568,9 @@ enum SearchBinaryOperator {
     Or,
     Not,
 }
+
+#[cfg(test)]
+mod extension_tests;
 
 #[cfg(test)]
 mod criteria_tests {

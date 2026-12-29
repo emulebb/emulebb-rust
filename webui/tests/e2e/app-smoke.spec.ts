@@ -759,7 +759,17 @@ test("search create form uses REST-native type tokens", async ({ page }) => {
   await searchPanel.locator("select").nth(1).selectOption("arc");
   await expect(searchPanel.getByRole("group", { name: "Advanced search filters" })).toBeVisible();
   await searchPanel.getByPlaceholder("Extension").fill(" zip ");
-  await searchPanel.getByPlaceholder("Minimum complete sources").fill("2");
+  const minimumComplete = searchPanel.getByPlaceholder("Minimum complete sources");
+  await expect(minimumComplete).toBeDisabled();
+  const searchMethod = searchPanel.getByRole("combobox", { name: "Search method" });
+  await searchMethod.selectOption("automatic");
+  await minimumComplete.fill("2");
+  await searchMethod.selectOption("kad");
+  await expect(searchPanel.getByText(/Kad does not report complete sources/)).toBeVisible();
+  await expect(startSearch).toBeDisabled();
+  await searchMethod.selectOption("automatic");
+  await expect(minimumComplete).toHaveValue("2");
+  await expect(searchPanel.getByText(/Automatic search will use eD2K servers/)).toBeVisible();
   await searchPanel.getByPlaceholder("Minimum bitrate (kbps)").fill("192");
   await searchPanel.getByPlaceholder("Minimum length (seconds)").fill("180");
   await searchPanel.getByPlaceholder("Codec").fill(" deflate ");
@@ -776,7 +786,7 @@ test("search create form uses REST-native type tokens", async ({ page }) => {
   expect(searchPost).toBeDefined();
   expect(JSON.parse(searchPost?.body ?? "{}")).toEqual({
     query: "alpha beta",
-    method: "kad",
+    method: "automatic",
     type: "arc",
     extension: "zip",
     minCompleteSources: 2,
