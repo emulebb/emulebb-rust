@@ -35,6 +35,14 @@ struct VerifiedStagedPayload {
 static PAYLOAD_QUARANTINE_SEQUENCE: AtomicU64 = AtomicU64::new(1);
 
 impl Ed2kTransferRuntime {
+    #[cfg(test)]
+    pub(super) async fn reconcile_download_storage(
+        &self,
+        token: emulebb_metadata::JobToken,
+    ) -> Result<Ed2kDownloadStorageReconciliation> {
+        self.reconcile_download_storage_with_space(token, &()).await
+    }
+
     /// Reconcile every internally managed download before transfer hydration or
     /// network publication can expose it.
     ///
@@ -43,9 +51,10 @@ impl Ed2kTransferRuntime {
     /// verified delivered output when one exists; otherwise completion and every
     /// piece claim are demoted so the transfer can resume. Invalid regular files
     /// are quarantined, while wrong filesystem types fail startup untouched.
-    pub async fn reconcile_download_storage(
+    pub async fn reconcile_download_storage_with_space(
         &self,
         token: emulebb_metadata::JobToken,
+        space: &impl super::DeliverySpace,
     ) -> Result<Ed2kDownloadStorageReconciliation> {
         let mut reconciliation = Ed2kDownloadStorageReconciliation::default();
         let metadata = self.metadata.clone();
@@ -65,7 +74,7 @@ impl Ed2kTransferRuntime {
         self.prepare_download_job_storage(token).await?;
         let file_hash = job.file_hash;
         let lifecycle_guard = self.lock_lifecycle(token.job_id).await;
-        self.recover_delivery_attempt_unlocked(token, &lifecycle_guard)
+        self.recover_delivery_attempt_unlocked(token, &lifecycle_guard, space)
             .await?;
         let snapshot = {
             let _manifest_guard = self.lock_manifest(token).await;

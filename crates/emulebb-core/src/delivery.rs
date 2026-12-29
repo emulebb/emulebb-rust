@@ -53,7 +53,11 @@ impl EmulebbCore {
         let result: Result<bool> = async {
             match self
                 .ed2k_transfers
-                .materialize_completed_payload(token, &self.incoming_dir)
+                .materialize_with_space(
+                    token,
+                    &self.incoming_dir,
+                    &crate::disk_guard::DeliveryBudget(self),
+                )
                 .await?
             {
                 Ed2kDeliveryOutcome::Delivered(_) | Ed2kDeliveryOutcome::AlreadyDelivered(_) => {}
@@ -64,6 +68,9 @@ impl EmulebbCore {
         }
         .await;
         if let Err(error) = &result {
+            if error.is::<emulebb_ed2k::ed2k_transfer::DeliverySpacePending>() {
+                return Ok(false);
+            }
             // WHY: subsystem admission is a pending retry, not a disk fault.
             // Actual unfinished storage failures require explicit start, with
             // the exact token fencing late delivery against another execution.

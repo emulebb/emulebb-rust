@@ -7,7 +7,12 @@ use anyhow::Result;
 use emulebb_ed2k::{disk_space, ed2k_transfer::StorageSpaceReservation};
 use emulebb_kad_proto::Ed2kHash;
 use emulebb_metadata::{DownloadIntent, DownloadJobRecord, JobToken};
-use std::{collections::HashMap, path::PathBuf, time::Duration};
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 use tokio_util::sync::CancellationToken;
 
 const MIB: u64 = 1024 * 1024;
@@ -79,13 +84,22 @@ fn volume_floor_bytes(total_bytes: u64, fixed_floor: u64, automatic: bool) -> u6
 /// Runs only inside the native filesystem owner. Volume identification may
 /// touch unavailable mounts, so it cannot execute on an async Core worker.
 fn sufficient_storage(input: &[StorageSpaceReservation]) -> bool {
+    sufficient_storage_with(input, |path| {
+        let anchor = disk_space::volume_probe_directory(path)?;
+        Some((volume_key(&anchor), disk_space::volume_space(&anchor)))
+    })
+}
+
+fn sufficient_storage_with(
+    input: &[StorageSpaceReservation],
+    inspect: impl Fn(&Path) -> Option<(String, Option<disk_space::VolumeSpace>)>,
+) -> bool {
     let mut volumes = HashMap::new();
     let mut probes = HashMap::new();
     for item in input {
-        let probe = probes.entry(&item.path).or_insert_with(|| {
-            let anchor = disk_space::volume_probe_directory(&item.path)?;
-            Some((volume_key(&anchor), disk_space::volume_space(&anchor)))
-        });
+        let probe = probes
+            .entry(&item.path)
+            .or_insert_with(|| inspect(&item.path));
         let Some((key, space)) = probe else {
             if item.required {
                 return false;
@@ -250,6 +264,64 @@ impl EmulebbCore {
         }
     }
 
+    /// Snapshot admitted writers while holding storage_admission. Delivery
+    /// probes add their actual journal destination instead of a category guess.
+    async fn storage_cohort(
+        &self,
+        candidate: Option<JobToken>,
+        settings: &emulebb_settings::product::StorageValues,
+    ) -> Result<(Vec<StorageSpaceReservation>, Option<DownloadStoragePaths>)> {
+        let mut tokens = self.download_attempts.storage_reservations();
+        if let Some(token) = candidate
+            && !tokens.contains(&token)
+        {
+            tokens.push(token);
+        }
+        let mut input = Vec::with_capacity(1 + 2 * tokens.len());
+        input.push(StorageSpaceReservation {
+            path: self.profile_dir.clone(),
+            bytes: 0,
+            floor: settings.min_free_profile_bytes,
+            required: true,
+        });
+        let active = self.download_attempts.deliveries.snapshot();
+        input.extend(active.values().cloned());
+        let mut checked_paths = None;
+        for selected in tokens {
+            let Some(job) = self.ed2k_transfers.download_job(selected.job_id).await? else {
+                continue;
+            };
+            if !accepts_storage(&job, selected) {
+                continue;
+            }
+            let required = Some(selected) == candidate;
+            // Verified payloads reserve only the next copy at delivery time.
+            if !required && (job.payload_verified || active.contains_key(&selected)) {
+                continue;
+            }
+            let paths = self.resolve_download_storage_paths(&job).await;
+            if required {
+                checked_paths = Some(paths.clone());
+            }
+            input.push(StorageSpaceReservation {
+                path: paths.temp,
+                bytes: job
+                    .expected_size_bytes
+                    .unwrap_or(0)
+                    .saturating_sub(job.checkpointed_bytes),
+                floor: settings.min_free_temp_bytes,
+                required,
+            });
+            input.push(StorageSpaceReservation {
+                path: paths.incoming,
+                bytes: job.expected_size_bytes.unwrap_or(0),
+                floor: settings.min_free_incoming_bytes,
+                required,
+            });
+        }
+        Ok((input, checked_paths))
+    }
+
     async fn probe_download_storage(
         &self,
         guard: &DownloadAttemptGuard,
@@ -271,46 +343,7 @@ impl EmulebbCore {
         }
         let token = guard.token();
         let settings = self.effective_settings().await?.storage;
-        let mut tokens = self.download_attempts.storage_reservations();
-        if !tokens.contains(&token) {
-            tokens.push(token);
-        }
-        let mut input = Vec::with_capacity(1 + 2 * tokens.len());
-        input.push(StorageSpaceReservation {
-            path: self.profile_dir.clone(),
-            bytes: 0,
-            floor: settings.min_free_profile_bytes,
-            required: true,
-        });
-        let mut checked_paths = None;
-        for selected in tokens {
-            let Some(job) = self.ed2k_transfers.download_job(selected.job_id).await? else {
-                continue;
-            };
-            if !accepts_storage(&job, selected) {
-                continue;
-            }
-            let required = selected == token;
-            let paths = self.resolve_download_storage_paths(&job).await;
-            if required {
-                checked_paths = Some(paths.clone());
-            }
-            input.push(StorageSpaceReservation {
-                path: paths.temp,
-                bytes: job
-                    .expected_size_bytes
-                    .unwrap_or(0)
-                    .saturating_sub(job.checkpointed_bytes),
-                floor: settings.min_free_temp_bytes,
-                required,
-            });
-            input.push(StorageSpaceReservation {
-                path: paths.incoming,
-                bytes: job.expected_size_bytes.unwrap_or(0),
-                floor: settings.min_free_incoming_bytes,
-                required,
-            });
-        }
+        let (input, checked_paths) = self.storage_cohort(Some(token), &settings).await?;
         let Some(checked_paths) = checked_paths else {
             return Ok(DownloadStorageCapacity::Ineligible);
         };
@@ -343,6 +376,107 @@ impl EmulebbCore {
         } else {
             DownloadStorageCapacity::Ineligible
         })
+    }
+}
+
+type Copies = HashMap<JobToken, StorageSpaceReservation>;
+
+#[derive(Default, Clone)]
+pub(crate) struct DeliveryReservations(Arc<Mutex<Copies>>);
+
+impl DeliveryReservations {
+    // Only the admission owner inserts, while native workers can release.
+    pub(crate) fn retain(&self, token: JobToken, mut copy: StorageSpaceReservation) -> CopyLease {
+        copy.required = false;
+        self.0
+            .lock()
+            .expect("delivery reservations")
+            .insert(token, copy);
+        CopyLease {
+            reservations: self.clone(),
+            token,
+        }
+    }
+
+    fn snapshot(&self) -> Copies {
+        self.0.lock().expect("delivery reservations").clone()
+    }
+}
+
+pub(crate) struct CopyLease {
+    reservations: DeliveryReservations,
+    token: JobToken,
+}
+
+impl Drop for CopyLease {
+    fn drop(&mut self) {
+        self.reservations
+            .0
+            .lock()
+            .expect("delivery reservations")
+            .remove(&self.token);
+    }
+}
+
+pub(crate) struct DeliveryBudget<'a>(pub(crate) &'a EmulebbCore);
+
+impl emulebb_ed2k::ed2k_transfer::DeliverySpace for DeliveryBudget<'_> {
+    type Lease = CopyLease;
+
+    async fn reserve_copy(
+        &self,
+        token: JobToken,
+        directory: &Path,
+        bytes: u64,
+    ) -> Result<Option<CopyLease>> {
+        let core = self.0;
+        let reserve = async {
+            let _admission = core.download_attempts.storage_admission.lock().await;
+            let reservations = &core.download_attempts.deliveries;
+            {
+                let copies = reservations.0.lock().expect("delivery reservations");
+                if copies.len() >= 4 || copies.contains_key(&token) {
+                    return Ok(None);
+                }
+            }
+            let settings = core.effective_settings().await?.storage;
+            let (mut input, _) = core.storage_cohort(None, &settings).await?;
+            // A shared temp volume keeps its floor, but the existing payload
+            // needs no additional allocation on a separate temp volume.
+            let Some(job) = core.ed2k_transfers.download_job(token.job_id).await? else {
+                return Ok(None);
+            };
+            if !accepts_storage(&job, token) || !job.payload_verified {
+                return Ok(None);
+            }
+            let paths = core.resolve_download_storage_paths(&job).await;
+            drop(job);
+            input.push(StorageSpaceReservation {
+                path: paths.temp,
+                bytes: 0,
+                floor: settings.min_free_temp_bytes,
+                required: false,
+            });
+            let copy = StorageSpaceReservation {
+                path: directory.to_owned(),
+                bytes,
+                floor: settings.min_free_incoming_bytes,
+                required: true,
+            };
+            input.push(copy.clone());
+            if !core
+                .ed2k_transfers
+                .inspect_storage_space(&input, sufficient_storage)
+                .await?
+            {
+                return Ok(None);
+            }
+            // Other probes count this copy only when they share its volume.
+            Ok(Some(reservations.retain(token, copy)))
+        };
+        tokio::time::timeout(STORAGE_ADMISSION_DEADLINE, reserve)
+            .await
+            .unwrap_or(Ok(None))
     }
 }
 
@@ -696,6 +830,53 @@ mod tests {
         assert_eq!(volumes["incoming"].reserved_bytes, 200);
         assert_eq!(volumes["incoming"].free_floor_bytes, 40);
         assert!(!volumes["incoming"].automatic_floor);
+    }
+
+    #[test]
+    fn delivery_budget_counts_only_incremental_copies_on_the_destination_volume() {
+        const GIB: u64 = 1024 * MIB;
+        let fits = |available: u64, bytes: u64, floor: u64, other: u64| {
+            let input = [
+                StorageSpaceReservation {
+                    path: "incoming".into(),
+                    bytes: bytes * GIB,
+                    floor: floor * GIB,
+                    required: true,
+                },
+                StorageSpaceReservation {
+                    path: "category".into(),
+                    bytes: other * GIB,
+                    floor: GIB,
+                    required: false,
+                },
+                StorageSpaceReservation {
+                    path: "temp".into(),
+                    bytes: 30 * GIB,
+                    floor: GIB,
+                    required: false,
+                },
+            ];
+            sufficient_storage_with(&input, |path| {
+                let key = if path == Path::new("temp") {
+                    "temp"
+                } else {
+                    "destination"
+                };
+                Some((
+                    key.to_owned(),
+                    Some(disk_space::VolumeSpace {
+                        available_bytes: available * GIB,
+                        total_bytes: 100 * GIB,
+                    }),
+                ))
+            })
+        };
+        assert!(!fits(7, 6, 2, 0));
+        assert!(fits(15, 10, 1, 0));
+        assert!(!fits(5, 10, 1, 0));
+        assert!(fits(11, 10, 1, 0));
+        assert!(!fits(11, 10, 1, 1));
+        assert!(fits(12, 10, 1, 1));
     }
 
     #[test]

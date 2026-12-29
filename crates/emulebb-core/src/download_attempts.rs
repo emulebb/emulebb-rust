@@ -27,6 +27,7 @@ pub(crate) enum AdmissionDenied {
 pub(crate) struct DownloadAttemptControl {
     state: Mutex<State>,
     pub(crate) changed: tokio::sync::Notify,
+    pub(crate) deliveries: crate::disk_guard::DeliveryReservations,
     pub(crate) storage_admission: tokio::sync::Mutex<()>,
 }
 #[derive(Default)]

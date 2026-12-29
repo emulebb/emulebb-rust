@@ -67,6 +67,40 @@ pub(super) const DELIVERY_PENDING_FILE_NAME: &str = "delivery.pending";
 #[cfg(test)]
 static DELIVERY_TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(1);
 
+/// Reserve one incremental copy on the actual destination volume. The native
+/// writer owns the lease until it exits, even when its async caller is dropped.
+pub trait DeliverySpace: Sync {
+    type Lease: Send + 'static;
+
+    fn reserve_copy(
+        &self,
+        token: JobToken,
+        directory: &Path,
+        bytes: u64,
+    ) -> impl Future<Output = Result<Option<Self::Lease>>> + Send;
+}
+
+/// No bytes were allocated. Retry the same journal entry after space returns.
+#[derive(Debug)]
+pub struct DeliverySpacePending;
+
+impl std::fmt::Display for DeliverySpacePending {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("waiting for incoming delivery space")
+    }
+}
+
+impl std::error::Error for DeliverySpacePending {}
+
+#[cfg(test)]
+impl DeliverySpace for () {
+    type Lease = ();
+
+    async fn reserve_copy(&self, _: JobToken, _: &Path, _: u64) -> Result<Option<()>> {
+        Ok(Some(()))
+    }
+}
+
 /// Outcome of a delivery attempt for one completed transfer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Ed2kDeliveryOutcome {
@@ -117,6 +151,16 @@ enum AttemptArtifactIdentity {
 }
 
 impl Ed2kTransferRuntime {
+    #[cfg(test)]
+    pub(super) async fn materialize_completed_payload(
+        &self,
+        token: JobToken,
+        incoming_fallback: &Path,
+    ) -> Result<Ed2kDeliveryOutcome> {
+        self.materialize_with_space(token, incoming_fallback, &())
+            .await
+    }
+
     /// Materialize a completed transfer's payload into the current category
     /// destination or `incoming_fallback` under its
     /// canonical name, recording the delivered path on the manifest so the
@@ -128,10 +172,11 @@ impl Ed2kTransferRuntime {
     /// [`Ed2kDeliveryOutcome::Delivered`] when a new file was created. The heavy
     /// link/copy runs WITHOUT the manifest IO lock held so a large cross-volume
     /// copy cannot stall other transfers' manifest checkpoints.
-    pub async fn materialize_completed_payload(
+    pub async fn materialize_with_space(
         &self,
         token: JobToken,
         incoming_fallback: &Path,
+        space: &impl DeliverySpace,
     ) -> Result<Ed2kDeliveryOutcome> {
         let lifecycle_guard = self.lock_lifecycle(token.job_id).await;
         let metadata = self.metadata.clone();
@@ -144,7 +189,7 @@ impl Ed2kTransferRuntime {
         if record.delivery_state == emulebb_metadata::MetadataTransferDeliveryState::Pending
             && record.finalized_at_s.is_none()
         {
-            self.recover_delivery_attempt_unlocked(token, &lifecycle_guard)
+            self.recover_delivery_attempt_unlocked(token, &lifecycle_guard, space)
                 .await?;
         }
         // Phase 1: snapshot what we need under the manifest IO lock, then
@@ -243,7 +288,6 @@ impl Ed2kTransferRuntime {
         // orders journal recovery, recorded-output verification and copying.
         self.prepare_new_delivery_storage(token, &lifecycle_guard)
             .await?;
-        let source = self.payload_path(token.job_id)?;
         let metadata = self.metadata.clone();
         super::local_mutation::withdrawal_path_charge(incoming_fallback)?;
         let incoming_fallback = incoming_fallback.to_owned();
@@ -258,7 +302,7 @@ impl Ed2kTransferRuntime {
         let installed = match self
             .deliver_payload_file(
                 token,
-                &source,
+                space,
                 &destination,
                 &display_name,
                 DeliveryPayloadIdentity {
@@ -448,13 +492,14 @@ impl Ed2kTransferRuntime {
     async fn deliver_payload_file(
         &self,
         token: JobToken,
-        source: &Path,
+        space: &impl DeliverySpace,
         destination: &DownloadDeliveryDestination,
         display_name: &str,
         expected: DeliveryPayloadIdentity,
         guard: &ScopedLockGuard<JobId>,
     ) -> Result<MetadataTransferDeliveryAttempt> {
-        validate_delivery_source(source, expected.size).await?;
+        let source = self.payload_path(token.job_id)?;
+        validate_delivery_source(&source, expected.size).await?;
         let dest_dir = destination.path();
         let preflight_error = |source| DeliveryPreflightError {
             destination: destination.clone(),
@@ -496,6 +541,10 @@ impl Ed2kTransferRuntime {
                 continue;
             }
 
+            let lease = space
+                .reserve_copy(token, dest_dir, expected.size)
+                .await?
+                .ok_or(DeliverySpacePending)?;
             let attempt_id = Uuid::new_v4();
             let staging_path = dest_dir.join(staging_leaf(attempt_id));
             self.begin_delivery_attempt(
@@ -512,6 +561,7 @@ impl Ed2kTransferRuntime {
             let metadata = self.metadata.clone();
             let (verified_staging, attempt) = self
                 .run_delivery_io(guard, move || {
+                    let _lease = lease;
                     stage_delivery_payload_blocking(&source, &staging, expected.size)?;
                     let verified = open_verified_staging_file(&staging, expected)?;
                     // WHY: A cancelled waiter must not leave a complete staging
@@ -533,7 +583,14 @@ impl Ed2kTransferRuntime {
             {
                 InstallOutcome::DirectCopyRequired(verified_staging) => {
                     let direct = self
-                        .publish_direct_copy(token, &attempt, verified_staging, expected, guard)
+                        .publish_direct_copy(
+                            token,
+                            &attempt,
+                            verified_staging,
+                            expected,
+                            guard,
+                            space,
+                        )
                         .await?;
                     if let Some(published) = direct {
                         return Ok(published);
@@ -577,10 +634,21 @@ impl Ed2kTransferRuntime {
         verified: VerifiedStagingFile,
         expected: DeliveryPayloadIdentity,
         guard: &ScopedLockGuard<JobId>,
+        space: &impl DeliverySpace,
     ) -> Result<Option<MetadataTransferDeliveryAttempt>> {
         let attempt_id = attempt.attempt_id;
         let staging_path = &attempt.staging_path;
         let target_path = &attempt.target_path;
+
+        // WHY: The stage already occupies its bytes. Only a failed rename
+        // needs another copy, and a refusal must leave the Staged journal intact.
+        let directory = target_path
+            .parent()
+            .context("delivery target has no parent")?;
+        let lease = space
+            .reserve_copy(token, directory, expected.size)
+            .await?
+            .ok_or(DeliverySpacePending)?;
 
         // The pinned parent backs the durable reservation before any
         // partial final-looking file can exist.
@@ -622,6 +690,7 @@ impl Ed2kTransferRuntime {
         let metadata = self.metadata.clone();
         let staging = long_path(staging_path);
         self.run_delivery_io(guard, move || {
+            let _lease = lease;
             let mut reservation = scan.finish(&metadata)?;
             let target = long_path(&reservation.path);
             parent.validate_binding(&requested_target)?;
@@ -862,6 +931,7 @@ impl Ed2kTransferRuntime {
         &self,
         token: JobToken,
         guard: &ScopedLockGuard<JobId>,
+        space: &impl DeliverySpace,
     ) -> Result<()> {
         let Some(attempt) = self.delivery_attempt(token).await? else {
             return Ok(());
@@ -1002,7 +1072,14 @@ impl Ed2kTransferRuntime {
                 {
                     InstallOutcome::DirectCopyRequired(verified_staging) => {
                         if let Some(published) = self
-                            .publish_direct_copy(token, &attempt, verified_staging, expected, guard)
+                            .publish_direct_copy(
+                                token,
+                                &attempt,
+                                verified_staging,
+                                expected,
+                                guard,
+                                space,
+                            )
                             .await?
                         {
                             return self

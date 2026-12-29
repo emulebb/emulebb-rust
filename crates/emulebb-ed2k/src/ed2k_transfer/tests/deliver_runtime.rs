@@ -553,6 +553,75 @@ async fn direct_recovery_rejects_replaced_parent_then_resumes_on_restore() {
 }
 
 #[tokio::test]
+async fn delivery_space_wait_retains_verified_stage_and_retries_only_the_extra_copy() {
+    use super::super::{DeliverySpace, DeliverySpacePending};
+    use std::sync::Mutex;
+    struct Space(Mutex<Vec<bool>>);
+    impl DeliverySpace for Space {
+        type Lease = ();
+        async fn reserve_copy(
+            &self,
+            _: emulebb_metadata::JobToken,
+            directory: &Path,
+            bytes: u64,
+        ) -> anyhow::Result<Option<()>> {
+            assert!(directory.ends_with("incoming"));
+            assert!(bytes > 0);
+            Ok(self.0.lock().unwrap().pop().unwrap().then_some(()))
+        }
+    }
+    let root = unique_test_dir("ed2k-delivery-space");
+    let runtime = Ed2kTransferRuntime::load_or_create(&root).unwrap();
+    let job = ingest_completed(&runtime, &root, "Sample.bin").await;
+    let source = runtime.payload_path(job.token.job_id).unwrap();
+    let payload = fs::read(&source).unwrap();
+    let incoming = root.join("incoming");
+    let target = incoming.join("Sample.bin");
+    let space = Space(Mutex::new(vec![true, false, true]));
+    force_unsupported_move(&target);
+    let error = runtime
+        .materialize_with_space(job.token, &incoming, &space)
+        .await
+        .unwrap_err();
+    assert!(error.is::<DeliverySpacePending>());
+    let journal = runtime
+        .metadata
+        .download_job_delivery_attempt(job.token.job_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(fs::read(&journal.staging_path).unwrap(), payload);
+    assert_eq!(fs::read(&source).unwrap(), payload);
+    assert!(!target.exists());
+    assert!(
+        !runtime
+            .metadata
+            .has_delivery_reservation(job.token.job_id, journal.attempt_id)
+            .unwrap()
+    );
+
+    force_unsupported_move(&target);
+    assert_eq!(
+        runtime
+            .materialize_with_space(job.token, &incoming, &space)
+            .await
+            .unwrap(),
+        Ed2kDeliveryOutcome::AlreadyDelivered(target.clone())
+    );
+    assert!(space.0.lock().unwrap().is_empty());
+    assert!(!journal.staging_path.exists());
+    assert_eq!(fs::read(&target).unwrap(), payload);
+    assert_eq!(fs::read_dir(&incoming).unwrap().count(), 1);
+    // Replaying a committed receipt cannot ask for another allocation.
+    assert_eq!(
+        runtime
+            .materialize_with_space(job.token, &incoming, &space)
+            .await
+            .unwrap(),
+        Ed2kDeliveryOutcome::AlreadyDelivered(target)
+    );
+}
+
+#[tokio::test]
 async fn direct_delivery_retries_after_reclaiming_its_disk_full_partial() {
     let root = unique_test_dir("ed2k-direct-storage-full");
     let runtime = Ed2kTransferRuntime::load_or_create(&root).unwrap();

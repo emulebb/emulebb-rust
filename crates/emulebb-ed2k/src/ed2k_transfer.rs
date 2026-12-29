@@ -177,7 +177,9 @@ pub use catalog::{
     ShareMembershipRevision, SharedFileMutation,
 };
 pub(crate) use completion_rehash::mark_final_rehash_pending;
-pub use deliver::{DeliveryPreflightError, Ed2kDeliveryOutcome};
+pub use deliver::{
+    DeliveryPreflightError, DeliverySpace, DeliverySpacePending, Ed2kDeliveryOutcome,
+};
 pub(crate) use download_activity::DownloadActivityPeer;
 use download_activity::{Ed2kDownloadActivity, Ed2kSourceActivity};
 pub use download_activity::{Ed2kLiveSource, Ed2kLiveSourceStats, Ed2kObservedSourceCounts};

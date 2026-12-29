@@ -986,6 +986,53 @@ async fn ready_download_for_delivery(
 }
 
 #[tokio::test]
+async fn delivery_waits_for_incoming_space_without_failing_the_verified_job() {
+    let root = unique_runtime_dir("core-delivery-space");
+    let incoming = root.join("incoming");
+    let core = EmulebbCore::new(
+        "test",
+        FileIndex::in_memory().unwrap(),
+        root.join("transfers"),
+    )
+    .unwrap()
+    .with_incoming_dir(incoming.clone());
+    let payload = b"Waiting for incoming capacity";
+    let token = ready_download_for_delivery(&core, &root, "Sample.bin", payload).await;
+    let other = emulebb_metadata::JobToken {
+        job_id: emulebb_metadata::JobId::new(i64::MAX).unwrap(),
+        generation: 1,
+    };
+    let held = core.download_attempts.deliveries.retain(
+        other,
+        emulebb_ed2k::ed2k_transfer::StorageSpaceReservation {
+            path: incoming.clone(),
+            bytes: u64::MAX,
+            floor: 1,
+            required: false,
+        },
+    );
+    assert!(!core.deliver_completed_download(token).await.unwrap());
+    let job = core
+        .metadata_store
+        .download_job(token.job_id)
+        .unwrap()
+        .unwrap();
+    assert!(job.storage_failure.is_none());
+    assert!(job.payload_verified);
+    assert_eq!(job.token, token);
+    assert!(
+        core.metadata_store
+            .download_job_delivery_attempt(token.job_id)
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(std::fs::read_dir(&incoming).unwrap().count(), 0);
+    drop(held);
+    assert_eq!(core.maintain_download_delivery().await.unwrap(), 1);
+    assert_eq!(std::fs::read(incoming.join("Sample.bin")).unwrap(), payload);
+}
+
+#[tokio::test]
 async fn ignored_delivery_completes_without_shared_root_membership() {
     let root = unique_runtime_dir("core-ignored-delivery");
     let incoming = root.join("incoming");
@@ -1066,7 +1113,7 @@ async fn delivered_job_finalizes_once_after_category_destination_changes() {
     drop(job);
     assert!(matches!(
         core.ed2k_transfers
-            .materialize_completed_payload(token, &original)
+            .materialize_with_space(token, &original, &crate::disk_guard::DeliveryBudget(&core))
             .await
             .unwrap(),
         emulebb_ed2k::ed2k_transfer::Ed2kDeliveryOutcome::Delivered(_)
@@ -1237,7 +1284,11 @@ async fn delivery_outside_roots_rechecks_the_verified_output() {
     .with_incoming_dir(root.join("incoming"));
     let token = ready_download_for_delivery(&core, &root, "Sample.bin", b"Verified payload").await;
     core.ed2k_transfers
-        .materialize_completed_payload(token, &destination)
+        .materialize_with_space(
+            token,
+            &destination,
+            &crate::disk_guard::DeliveryBudget(&core),
+        )
         .await
         .unwrap();
     let (path, fingerprint) = core
@@ -1617,7 +1668,7 @@ async fn recorded_delivery_finalizes_after_restart_without_internal_storage() {
         let token = ready_download_for_delivery(&core, &root, "Sample.bin", payload).await;
         let Ed2kDeliveryOutcome::Delivered(output) = core
             .ed2k_transfers
-            .materialize_completed_payload(token, &incoming)
+            .materialize_with_space(token, &incoming, &crate::disk_guard::DeliveryBudget(&core))
             .await
             .unwrap()
         else {
