@@ -577,7 +577,7 @@ async fn delivery_space_wait_retains_verified_stage_and_retries_only_the_extra_c
     let payload = fs::read(&source).unwrap();
     let incoming = root.join("incoming");
     let target = incoming.join("Sample.bin");
-    let space = Space(Mutex::new(vec![true, false, true]));
+    let space = Space(Mutex::new(vec![true, true, false, false, true]));
     force_unsupported_move(&target);
     let error = runtime
         .materialize_with_space(job.token, &incoming, &space)
@@ -599,6 +599,15 @@ async fn delivery_space_wait_retains_verified_stage_and_retries_only_the_extra_c
             .unwrap()
     );
 
+    // The original fallback still lacks space. Do not attempt another rename
+    // or verify and copy the full payload in this maintenance pass.
+    let error = runtime
+        .materialize_with_space(job.token, &incoming, &space)
+        .await
+        .unwrap_err();
+    assert!(error.is::<DeliverySpacePending>());
+    assert!(!target.exists());
+    assert!(journal.staging_path.exists());
     force_unsupported_move(&target);
     assert_eq!(
         runtime

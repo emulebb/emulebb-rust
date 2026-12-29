@@ -1005,6 +1005,12 @@ async fn delivery_waits_for_incoming_space_without_failing_the_verified_job() {
     let held = core.download_attempts.deliveries.retain(
         other,
         emulebb_ed2k::ed2k_transfer::StorageSpaceReservation {
+            path: root.join("transfers"),
+            bytes: 0,
+            floor: 1,
+            required: false,
+        },
+        emulebb_ed2k::ed2k_transfer::StorageSpaceReservation {
             path: incoming.clone(),
             bytes: u64::MAX,
             floor: 1,

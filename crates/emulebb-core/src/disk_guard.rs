@@ -285,7 +285,7 @@ impl EmulebbCore {
             required: true,
         });
         let active = self.download_attempts.deliveries.snapshot();
-        input.extend(active.values().cloned());
+        input.extend(active.values().flatten().cloned());
         let mut checked_paths = None;
         for selected in tokens {
             let Some(job) = self.ed2k_transfers.download_job(selected.job_id).await? else {
@@ -379,19 +379,24 @@ impl EmulebbCore {
     }
 }
 
-type Copies = HashMap<JobToken, StorageSpaceReservation>;
+type Copies = HashMap<JobToken, [StorageSpaceReservation; 2]>;
 
 #[derive(Default, Clone)]
 pub(crate) struct DeliveryReservations(Arc<Mutex<Copies>>);
 
 impl DeliveryReservations {
     // Only the admission owner inserts, while native workers can release.
-    pub(crate) fn retain(&self, token: JobToken, mut copy: StorageSpaceReservation) -> CopyLease {
+    pub(crate) fn retain(
+        &self,
+        token: JobToken,
+        temp: StorageSpaceReservation,
+        mut copy: StorageSpaceReservation,
+    ) -> CopyLease {
         copy.required = false;
         self.0
             .lock()
             .expect("delivery reservations")
-            .insert(token, copy);
+            .insert(token, [temp, copy]);
         CopyLease {
             reservations: self.clone(),
             token,
@@ -451,12 +456,13 @@ impl emulebb_ed2k::ed2k_transfer::DeliverySpace for DeliveryBudget<'_> {
             }
             let paths = core.resolve_download_storage_paths(&job).await;
             drop(job);
-            input.push(StorageSpaceReservation {
+            let temp = StorageSpaceReservation {
                 path: paths.temp,
                 bytes: 0,
                 floor: settings.min_free_temp_bytes,
                 required: false,
-            });
+            };
+            input.push(temp.clone());
             let copy = StorageSpaceReservation {
                 path: directory.to_owned(),
                 bytes,
@@ -472,7 +478,7 @@ impl emulebb_ed2k::ed2k_transfer::DeliverySpace for DeliveryBudget<'_> {
                 return Ok(None);
             }
             // Other probes count this copy only when they share its volume.
-            Ok(Some(reservations.retain(token, copy)))
+            Ok(Some(reservations.retain(token, temp, copy)))
         };
         tokio::time::timeout(STORAGE_ADMISSION_DEADLINE, reserve)
             .await
@@ -877,6 +883,52 @@ mod tests {
         assert!(fits(11, 10, 1, 0));
         assert!(!fits(11, 10, 1, 1));
         assert!(fits(12, 10, 1, 1));
+    }
+
+    #[test]
+    fn delivery_retains_a_shared_temp_floor_until_the_native_writer_exits() {
+        const GIB: u64 = 1024 * MIB;
+        let reservations = DeliveryReservations::default();
+        let token = JobToken {
+            job_id: emulebb_metadata::JobId::new(1).unwrap(),
+            generation: 1,
+        };
+        let path = |name: &str, bytes, floor| StorageSpaceReservation {
+            path: name.into(),
+            bytes,
+            floor,
+            required: false,
+        };
+        let lease = reservations.retain(
+            token,
+            path("temp-a", 0, 20 * GIB),
+            path("incoming-a", 10 * GIB, GIB),
+        );
+        let fits = || {
+            let mut input = vec![
+                path("temp-b", 0, 20 * GIB),
+                path("incoming-b", 10 * GIB, GIB),
+            ];
+            input[1].required = true;
+            input.extend(reservations.snapshot().into_values().flatten());
+            sufficient_storage_with(&input, |p| {
+                let volume = if p == Path::new("temp-b") {
+                    "other"
+                } else {
+                    "shared"
+                };
+                Some((
+                    volume.to_owned(),
+                    Some(disk_space::VolumeSpace {
+                        available_bytes: 31 * GIB,
+                        total_bytes: 100 * GIB,
+                    }),
+                ))
+            })
+        };
+        assert!(!fits());
+        drop(lease);
+        assert!(fits());
     }
 
     #[test]

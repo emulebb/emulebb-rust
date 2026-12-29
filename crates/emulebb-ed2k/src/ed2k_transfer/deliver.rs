@@ -101,6 +101,26 @@ impl DeliverySpace for () {
     }
 }
 
+/// A capacity hint never grants publication authority. Expiry lets a changed
+/// mount retry the rename path even when a second copy still would not fit.
+#[derive(Debug, Default)]
+pub(super) struct DirectCopyWaits(std::collections::VecDeque<(Uuid, Instant)>);
+
+impl DirectCopyWaits {
+    fn remember(&mut self, id: Uuid) {
+        if self.0.len() >= 128 {
+            self.0.pop_front();
+        }
+        self.0.push_back((id, Instant::now()));
+    }
+
+    fn needs_copy(&self, id: Uuid) -> bool {
+        self.0.iter().any(|(attempt, since)| {
+            *attempt == id && since.elapsed() < std::time::Duration::from_secs(300)
+        })
+    }
+}
+
 /// Outcome of a delivery attempt for one completed transfer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Ed2kDeliveryOutcome {
@@ -645,10 +665,13 @@ impl Ed2kTransferRuntime {
         let directory = target_path
             .parent()
             .context("delivery target has no parent")?;
-        let lease = space
-            .reserve_copy(token, directory, expected.size)
-            .await?
-            .ok_or(DeliverySpacePending)?;
+        let Some(lease) = space.reserve_copy(token, directory, expected.size).await? else {
+            self.direct_copy_waits
+                .lock()
+                .expect("direct copy hints")
+                .remember(attempt_id);
+            return Err(DeliverySpacePending.into());
+        };
 
         // The pinned parent backs the durable reservation before any
         // partial final-looking file can exist.
@@ -1055,6 +1078,28 @@ impl Ed2kTransferRuntime {
                     size: manifest.file_size,
                     hash: expected_hash,
                 };
+                // WHY: Rehashing a multi-GiB stage every maintenance pass while
+                // blocked on capacity can saturate a small disk. Probe cheaply
+                // first, then recheck at allocation after full verification.
+                if cfg!(target_os = "freebsd")
+                    || self
+                        .direct_copy_waits
+                        .lock()
+                        .expect("direct copy hints")
+                        .needs_copy(attempt.attempt_id)
+                {
+                    let directory = attempt
+                        .target_path
+                        .parent()
+                        .context("delivery target has no parent")?;
+                    if space
+                        .reserve_copy(token, directory, expected.size)
+                        .await?
+                        .is_none()
+                    {
+                        return Err(DeliverySpacePending.into());
+                    }
+                }
                 let staging = attempt.staging_path.clone();
                 let verified_staging = self
                     .run_delivery_io(guard, move || {

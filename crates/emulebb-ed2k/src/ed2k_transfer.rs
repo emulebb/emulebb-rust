@@ -442,6 +442,7 @@ pub struct Ed2kTransferRuntime {
     /// destructive deletion. Unlike the manifest IO lock this may be held
     /// across slow filesystem work without delaying unrelated manifest reads.
     lifecycle_locks: Arc<StdMutex<HashMap<JobId, std::sync::Weak<Mutex<()>>>>>,
+    direct_copy_waits: Arc<StdMutex<deliver::DirectCopyWaits>>,
     manifest_cache: Arc<Mutex<resident_table::ResidentCache>>,
     manifest_checkpoint_state:
         Arc<Mutex<resident_table::ResidentTable<JobToken, Ed2kManifestCheckpointState>>>,
@@ -1051,6 +1052,7 @@ impl Ed2kTransferRuntime {
             #[cfg(test)]
             file_request_eligibility_waiting: StdMutex::new(None),
             lifecycle_locks: Arc::new(StdMutex::new(HashMap::new())),
+            direct_copy_waits: Default::default(),
             manifest_cache,
             manifest_checkpoint_state: checkpoint_state,
             download_progress_observer: None,
