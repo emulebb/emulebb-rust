@@ -256,7 +256,7 @@ class CiEnvironmentTests(unittest.TestCase):
         requirements = "tools/requirements-release-preflight.txt"
         lines = (ROOT / requirements).read_text(encoding="utf-8").splitlines()
         self.assertIn("-r requirements-ci.txt", lines)
-        for dependency in ("pydantic", "click", "pytest"):
+        for dependency in ("pydantic", "click", "psutil", "pytest"):
             self.assertEqual(sum(line.startswith(dependency + "==") for line in lines), 1)
         for filename, job in (("release.yml", "verify-source"), ("ci-contracts.yml", "contracts")):
             with self.subTest(filename=filename):
@@ -269,6 +269,20 @@ class CiEnvironmentTests(unittest.TestCase):
                                     and "if" not in step and not step.get("continue-on-error")
                                     for step in steps[:checks[0]]),
                                 "Fresh runners must install the canonical policy and validator dependencies first")
+
+    def test_minimal_builder_installs_include_the_preflight_lock_dependencies(self):
+        # The CLI imports psutil lazily when claiming the workspace lock.
+        pins = (ROOT / "tools/requirements-release-preflight.txt").read_text(encoding="utf-8").splitlines()
+        required = {pin for pin in pins if pin.startswith(("click==", "pydantic==", "psutil=="))}
+        self.assertEqual(len(required), 3)
+        checked = set()
+        for path in (ROOT / ".github/workflows").glob("*.yml"):
+            for line in path.read_text(encoding="utf-8").splitlines():
+                if "click==" in line or "pydantic==" in line:
+                    with self.subTest(workflow=path.name, install=line.strip()):
+                        self.assertEqual(required.difference(line.split()), set())
+                    checked.add(path.name)
+        self.assertTrue({"release.yml", "ci.yml", "optional-platforms.yml"}.issubset(checked))
 
     def test_release_packaging_declares_workspace_root_for_webui_builds(self):
         workflow = yaml.safe_load((ROOT / ".github/workflows/release.yml").read_text())

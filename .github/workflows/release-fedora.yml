@@ -83,7 +83,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: emulebb/emulebb-build
-          ref: f3ccaeb03c41820e19d61c9054d84c973033a9e2
+          ref: 6084860311287c091b7939806e2b69dffddfa5d5
           path: builder
           persist-credentials: false
       - &fedora-harness-checkout
@@ -136,7 +136,7 @@ jobs:
               python3 -m venv /tmp/qualifier
               rust=/workspace/repos/emulebb-rust
               harness=/workspace/repos/emulebb-build-tests
-              /tmp/qualifier/bin/python -m pip install -r "$rust/tools/requirements-ci.txt" click==8.4.1 pydantic==2.14.3 psutil==7.2.2
+              /tmp/qualifier/bin/python -m pip install -r "$rust/tools/requirements-ci.txt" click==8.5.1 pydantic==2.14.4 psutil==7.2.2
               git config --global --add safe.directory "$rust"
               git config --global --add safe.directory "$harness"
               /tmp/qualifier/bin/python -B -c "from pathlib import Path; import os; from emule_workspace.rust_distribution import prepare_fedora_candidate; directory = prepare_fedora_candidate(Path(\"/output\"), Path(\"/output/inputs\"), os.environ[\"RELEASE_VERSION\"], os.environ[\"MACHINE\"]); Path(\"/tmp/fedora-candidate-directory\").write_text(str(directory), encoding=\"utf-8\")"
