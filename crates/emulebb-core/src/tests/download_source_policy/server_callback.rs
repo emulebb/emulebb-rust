@@ -59,6 +59,19 @@ pub(super) async fn return_peer(
     peer_port: u16,
     file: Ed2kHash,
 ) -> TcpStream {
+    let mut peer = callback_probe(requester, server, low_id, user_hash, peer_port, file).await;
+    answer_filename(&mut peer, file).await;
+    peer
+}
+
+async fn callback_probe(
+    requester: SocketAddr,
+    server: SocketAddr,
+    low_id: u32,
+    user_hash: [u8; 16],
+    peer_port: u16,
+    file: Ed2kHash,
+) -> TcpStream {
     let mut peer = tokio::net::TcpStream::connect(requester).await.unwrap();
     let mut hello = vec![16]; // OP_HELLO hash length
     hello.extend_from_slice(&user_hash);
@@ -75,12 +88,15 @@ pub(super) async fn return_peer(
             break;
         }
     }
+    peer
+}
+
+async fn answer_filename(peer: &mut TcpStream, file: Ed2kHash) {
     let name = b"Sample.bin";
     let mut filename = file.0.to_vec();
     filename.extend_from_slice(&(name.len() as u16).to_le_bytes());
     filename.extend_from_slice(name);
-    write_sx2_fixture_frame(&mut peer, 0xE3, 0x59, &filename).await;
-    peer
+    write_sx2_fixture_frame(peer, 0xE3, 0x59, &filename).await;
 }
 
 pub(super) async fn connect(core: &EmulebbCore, listener: &TcpListener) -> TcpStream {
@@ -142,6 +158,254 @@ async fn receive_connected(stream: &mut TcpStream) {
             assert_eq!(protocol, 0xE3);
             assert_eq!(payload, LOW_ID.to_le_bytes());
             return;
+        }
+    }
+}
+
+#[tokio::test]
+async fn missing_file_on_returning_server_callback_removes_the_hashless_owner() {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let (listener, _udp) = owner_listeners().await;
+        let server = listener.local_addr().unwrap();
+        let (core, requester) = requester_core("server-callback-fnf", &[server]).await;
+        let hash = Ed2kHash([0x52; 16]);
+        let transfer = a4af_test_transfer_with_size(&core, hash, "downloading", SIZE);
+        let token = transfer.job_token();
+        let guard = core.download_attempts.try_prepare(token, hash).unwrap();
+        let source = Ed2kFoundSource {
+            client_id: LOW_ID,
+            low_id: true,
+            source_server: Some(server),
+            ..direct_test_source(hash, Ipv4Addr::from(LOW_ID.to_le_bytes()), PEER_PORT)
+        };
+        core.ed2k_transfers
+            .remember_discovered_source(
+                token,
+                &source,
+                Some(emulebb_metadata::DownloadDiscoverySource::ServerTcp),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            core.ed2k_transfers
+                .download_server_callback_endpoints_after(token, 0, 2)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        let mut session = connect(&core, &listener).await;
+        let stop = CancellationToken::new();
+        let script = async {
+            receive_connected(&mut session).await;
+            let mut peer = callback_probe(requester, server, LOW_ID, PEER, PEER_PORT, hash).await;
+            write_sx2_fixture_frame(&mut peer, 0xE3, 0x48, &hash.0).await;
+            peer
+        };
+        let (result, _peer) = tokio::join!(
+            core.prepare_callback_source(&guard, &source, &[false], &stop),
+            script
+        );
+        assert!(matches!(
+            result.unwrap(),
+            CallbackPreparation::SkipAlternate
+        ));
+        assert!(
+            core.ed2k_transfers
+                .download_server_callback_endpoints_after(token, 0, 2)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        {
+            let state = core.state.lock().await;
+            assert!(
+                state
+                    .ed2k_dead_sources
+                    .is_dead_source(Instant::now(), hash, &source)
+            );
+            assert_eq!(
+                state
+                    .download_source_registry
+                    .candidate_count_for_file(Instant::now(), hash),
+                0
+            );
+        }
+        core.disconnect_ed2k().await.unwrap();
+    })
+    .await
+    .expect("returning peer did not settle the negative file reply");
+}
+
+#[tokio::test]
+async fn active_direct_udp_callback_holds_the_peer_without_requesting_an_upload_slot() {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let (listener, _udp) = owner_listeners().await;
+        let server = listener.local_addr().unwrap();
+        let (core, requester) = requester_core("active-kad-callback-nnp", &[server]).await;
+        let hash = Ed2kHash([0x53; 16]);
+        let size = emulebb_ed2k::ed2k_transfer::ED2K_PART_SIZE + 1;
+        let transfer = a4af_test_transfer_with_size(&core, hash, "downloading", size);
+        let token = transfer.job_token();
+        let _guard = core.download_attempts.try_enter(token, hash).unwrap();
+        let target = CallbackDownloadTarget {
+            token,
+            hash,
+            name: "Sample.bin".into(),
+            size_bytes: size,
+            preparation_id: None,
+        };
+        let source = Ed2kFoundSource {
+            client_id: LOW_ID,
+            low_id: true,
+            user_hash: Some(PEER),
+            source_udp_port: Some(4672),
+            obfuscation_options: Some(0x08),
+            ..direct_test_source(hash, Ipv4Addr::LOCALHOST, PEER_PORT)
+        };
+        let _session = connect(&core, &listener).await;
+        assert!(core.admit_callback_source(&target, &source).await);
+        let request = Ed2kCallbackTicketRequest::direct_udp(
+            SocketAddr::from((source.ip, 4672)),
+            LOW_ID,
+            PEER,
+            PEER_PORT,
+            target.download_for_source(&source),
+            Duration::from_secs(10),
+        )
+        .unwrap();
+        let Ed2kCallbackReservation::Dispatch(permit) = core
+            .ed2k_transfers
+            .reserve_callback_ticket(request)
+            .await
+            .unwrap()
+        else {
+            panic!("new direct callback must own dispatch");
+        };
+        core.ed2k_transfers
+            .mark_callback_ticket_dispatched(permit)
+            .await;
+        let mut peer = return_peer(requester, server, LOW_ID, PEER, PEER_PORT, hash).await;
+        let mut status = hash.0.to_vec();
+        status.extend_from_slice(&[2, 0, 0]); // two parts, neither offered
+        write_sx2_fixture_frame(&mut peer, 0xE3, 0x50, &status).await;
+        loop {
+            let state = core.state.lock().await;
+            if state
+                .download_source_registry
+                .nnp_hold_remaining(Instant::now(), &source, token.job_id)
+                .is_some()
+            {
+                assert!(
+                    !state
+                        .ed2k_dead_sources
+                        .is_dead_source(Instant::now(), hash, &source)
+                );
+                break;
+            }
+            drop(state);
+            tokio::task::yield_now().await;
+        }
+        assert!(!core.admit_callback_source(&target, &source).await);
+        // The legacy peer may still have a pending OP_SETREQFILEID. Drain
+        // through EOF and check every remaining frame for OP_STARTUPLOADREQ.
+        use tokio::io::AsyncReadExt;
+        let mut tail = Vec::new();
+        peer.take(4096).read_to_end(&mut tail).await.unwrap();
+        let mut frames = tail.as_slice();
+        while !frames.is_empty() {
+            let size = u32::from_le_bytes(frames[1..5].try_into().unwrap()) as usize;
+            assert_ne!((frames[0], frames[5]), (0xE3, 0x54));
+            frames = &frames[5 + size..];
+        }
+        core.disconnect_ed2k().await.unwrap();
+    })
+    .await
+    .expect("active Kad callback did not settle the empty bitmap");
+}
+
+#[tokio::test(start_paused = true)]
+async fn callback_deadlines_are_per_job_and_route_after_the_transport_cooldown() {
+    use emulebb_ed2k::ed2k_tcp::Ed2kPeerDownloadOutcome::{
+        AcceptedButIncomplete, FileNotFound, NoNeededParts,
+    };
+    use emulebb_metadata::DownloadRouteSource;
+    for (index, outcome) in [FileNotFound, NoNeededParts].into_iter().enumerate() {
+        let core = EmulebbCore::new_in_memory("test", FileIndex::in_memory().unwrap()).unwrap();
+        let hash = Ed2kHash([0x61; 16]);
+        let other_hash = Ed2kHash([0x62; 16]);
+        let guard = a4af_test_owner(&core, hash);
+        let other = a4af_test_owner(&core, other_hash);
+        let target = CallbackDownloadTarget {
+            token: guard.token(),
+            hash,
+            name: "Sample.bin".into(),
+            size_bytes: 1,
+            preparation_id: None,
+        };
+        let alternate = CallbackDownloadTarget {
+            token: other.token(),
+            hash: other_hash,
+            name: "other.bin".into(),
+            size_bytes: 1,
+            preparation_id: None,
+        };
+        let server: SocketAddr = "192.0.2.1:4661".parse().unwrap();
+        let source = Ed2kFoundSource {
+            client_id: LOW_ID,
+            low_id: true,
+            source_server: Some(server),
+            user_hash: Some(PEER),
+            ..direct_test_source(hash, Ipv4Addr::LOCALHOST, PEER_PORT)
+        };
+        let kad = Ed2kFoundSource {
+            source_server: None,
+            source_udp_port: Some(4672),
+            ..source.clone()
+        };
+        let other_server = Ed2kFoundSource {
+            source_server: Some("192.0.2.2:4661".parse().unwrap()),
+            ..source.clone()
+        };
+        for (peer, route) in [
+            (
+                &source,
+                DownloadRouteSource::ServerLowId {
+                    server,
+                    client_id: LOW_ID,
+                },
+            ),
+            (&kad, DownloadRouteSource::KadLowId(PEER)),
+        ] {
+            assert!(core.admit_callback_source(&target, peer).await);
+            core.observe_callback_download(
+                target.download_for_source(peer),
+                route,
+                AcceptedButIncomplete,
+            )
+            .await;
+            assert!(core.admit_callback_source(&target, peer).await);
+            let mut stale = target.download_for_source(peer);
+            stale.job_token.generation += 1;
+            core.observe_callback_download(stale, route, outcome).await;
+            assert!(core.admit_callback_source(&target, peer).await);
+            core.observe_callback_download(target.download_for_source(peer), route, outcome)
+                .await;
+            assert!(!core.admit_callback_source(&target, peer).await);
+            assert!(core.admit_callback_source(&alternate, peer).await);
+        }
+        assert!(core.admit_callback_source(&target, &other_server).await);
+        let deadline = [
+            crate::ed2k_dead_source_list::DEAD_SOURCE_BLOCK,
+            crate::download_source_registry::NNP_REASK_HOLD,
+        ][index];
+        tokio::time::advance(deadline - Duration::from_secs(1)).await;
+        for peer in [&source, &kad] {
+            assert!(!core.admit_callback_source(&target, peer).await);
+        }
+        tokio::time::advance(Duration::from_secs(1)).await;
+        for peer in [&source, &kad] {
+            assert!(core.admit_callback_source(&target, peer).await);
         }
     }
 }

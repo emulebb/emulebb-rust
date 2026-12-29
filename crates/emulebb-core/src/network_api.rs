@@ -1362,7 +1362,16 @@ impl EmulebbCore {
             reachability: self.ed2k_reachability.clone(),
             buddy_registry: buddy_registry.clone(),
             port_test_registry: port_test_registry.clone(),
-            callback_sessions: callback_sessions.clone(),
+            callback_sessions: callback_sessions.clone().with_download_observer({
+                let core = self.clone();
+                move |download, route, outcome| {
+                    let core = core.clone();
+                    async move {
+                        core.observe_callback_download(download, route, outcome)
+                            .await
+                    }
+                }
+            }),
             callback_session_inbox,
             callback_timeout: Duration::from_secs(network.ed2k.callback_timeout_secs.max(1)),
             detect_tcp_error_flooder: network.ed2k.detect_tcp_error_flooder,

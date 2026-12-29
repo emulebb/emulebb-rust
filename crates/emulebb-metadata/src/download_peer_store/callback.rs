@@ -67,6 +67,41 @@ pub(super) fn discover(
     Ok(true)
 }
 
+/// Keep server namespaces separate even when HELLO supplied the same hash.
+/// A server may refresh the TCP port while the old ticket is returning.
+pub(super) fn remove(
+    conn: &Connection,
+    token: JobToken,
+    owner: DownloadRouteSource,
+    tcp_port: u16,
+    user_hash: Option<[u8; 16]>,
+) -> Result<bool> {
+    let removed = match owner {
+        DownloadRouteSource::KadLowId(expected) if user_hash == Some(expected) => conn.execute(
+            "DELETE FROM download_job_sources WHERE job_id=?1 AND kad_low_id=1 AND user_hash=?2",
+            params![token.job_id, expected],
+        )?,
+        DownloadRouteSource::ServerLowId {
+            server: SocketAddr::V4(server),
+            client_id,
+        } => conn.execute(
+            "DELETE FROM download_job_sources WHERE job_id=?1 AND server_ip=?2 AND server_port=?3
+             AND low_client_id=?4 AND tcp_port=?5 AND kad_low_id=0
+             AND (?6 IS NULL OR user_hash IS NULL OR user_hash=?6)",
+            params![
+                token.job_id,
+                u32::from(*server.ip()),
+                server.port(),
+                client_id,
+                tcp_port,
+                user_hash
+            ],
+        )?,
+        _ => 0,
+    };
+    Ok(removed != 0)
+}
+
 /// Apply HELLO or OP_FILEDESC to the admitted owner only. A removed source,
 /// stale server identity or conflicting hash cannot create a replacement.
 pub(super) fn reply(

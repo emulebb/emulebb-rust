@@ -62,6 +62,12 @@ pub enum MetadataDownloadPeerDelta {
         endpoint: Option<(std::net::Ipv4Addr, u16)>,
         user_hash: Option<[u8; 16]>,
     },
+    /// A negative response applies only to the original callback route.
+    RemoveCallbackSource {
+        owner: DownloadRouteSource,
+        tcp_port: u16,
+        user_hash: Option<[u8; 16]>,
+    },
     RemoveSourceById(DownloadSourceId),
     Rename(String),
 }
@@ -444,7 +450,9 @@ impl MetadataDownloadPeerDelta {
                 observation_bytes(value)?
                     + source.as_ref().map(source_bytes).transpose()?.unwrap_or(0)
             }
-            Self::RemoveSource { .. } | Self::RemoveSourceById(_) => 128,
+            Self::RemoveSource { .. }
+            | Self::RemoveCallbackSource { .. }
+            | Self::RemoveSourceById(_) => 128,
             Self::Rename(name) => {
                 ensure!(
                     !name.is_empty() && name.len() <= 65_536,
@@ -623,7 +631,9 @@ impl MetadataStore {
                 let endpoint = endpoint.map(|(ip, port)| (ip.to_string(), port));
                 tx.execute(
                     "DELETE FROM download_job_sources WHERE job_id=?1 AND
-                    ((ip=?2 AND tcp_port=?3 AND low_client_id IS NULL AND kad_low_id=0) OR user_hash=?4)",
+                    low_client_id IS NULL AND kad_low_id=0 AND
+                    ((ip=?2 AND tcp_port=?3 AND (?4 IS NULL OR user_hash IS NULL OR user_hash=?4))
+                     OR (?2 IS NULL AND user_hash=?4))",
                     params![
                         token.job_id,
                         endpoint.as_ref().map(|v| &v.0),
@@ -632,6 +642,11 @@ impl MetadataStore {
                     ],
                 )? != 0
             }
+            MetadataDownloadPeerDelta::RemoveCallbackSource {
+                owner,
+                tcp_port,
+                user_hash,
+            } => callback::remove(&tx, token, *owner, *tcp_port, *user_hash)?,
             MetadataDownloadPeerDelta::RemoveSourceById(id) => {
                 tx.execute(
                     "DELETE FROM download_job_sources WHERE job_id=?1 AND id=?2",

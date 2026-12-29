@@ -111,7 +111,11 @@ impl NoNeededParts {
 }
 
 impl DownloadSourceRegistry {
-    pub(crate) fn add_candidate(&mut self, now: Instant, mut candidate: DownloadSourceCandidate) {
+    pub(crate) fn add_candidate(
+        &mut self,
+        now: Instant,
+        mut candidate: DownloadSourceCandidate,
+    ) -> bool {
         candidate.last_seen = now;
         let candidates = self
             .peers
@@ -121,7 +125,7 @@ impl DownloadSourceRegistry {
         // unverified refresh inherit a live peer's leases, files or waiter.
         // Once the old observation expires the new identity can enter normally.
         if !compatible_peer(candidates, candidate.source.user_hash) {
-            return;
+            return false;
         }
         if let Some(existing) = candidates
             .iter_mut()
@@ -139,6 +143,49 @@ impl DownloadSourceRegistry {
         } else {
             candidates.push(candidate);
         }
+        true
+    }
+
+    /// Recover the original callback relationship, never a different server's
+    /// LowID or the remote TCP socket used for the incoming connection.
+    pub(crate) fn callback_source(
+        &self,
+        route: emulebb_metadata::DownloadRouteSource,
+        download: &emulebb_ed2k::ed2k_transfer::Ed2kCallbackDownload,
+    ) -> Option<Ed2kFoundSource> {
+        use emulebb_metadata::DownloadRouteSource;
+        let key = match route {
+            DownloadRouteSource::ServerLowId { server, client_id } => {
+                Ed2kFoundSourceKey::ServerLowId {
+                    server_endpoint: server,
+                    client_id,
+                }
+            }
+            DownloadRouteSource::KadLowId(user_hash) => {
+                Ed2kFoundSourceKey::HashedLowId { user_hash }
+            }
+            DownloadRouteSource::Endpoint(_) => return None,
+        };
+        let rows = self.peers.get(&key)?;
+        let observed_hash = download
+            .source
+            .user_hash
+            .as_ref()
+            .map(|hash| {
+                let mut user = [0; 16];
+                hex::decode_to_slice(hash, &mut user).map(|()| user)
+            })
+            .transpose()
+            .ok()?;
+        if !compatible_peer(rows, observed_hash) {
+            return None;
+        }
+        let candidate = rows.iter().find(|row| {
+            row.file_hash == download.file_hash && row.source.tcp_port == download.source.tcp_port
+        })?;
+        let mut source = candidate.source.clone();
+        source.user_hash = source.user_hash.or(observed_hash);
+        Some(source)
     }
 
     /// Drop every candidate not seen within [`CANDIDATE_LIVENESS_TTL`] of `now`

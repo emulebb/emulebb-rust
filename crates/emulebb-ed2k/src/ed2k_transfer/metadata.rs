@@ -702,6 +702,44 @@ impl Ed2kTransferRuntime {
         .await
     }
 
+    /// Remove only the observation that produced the negative peer response.
+    pub async fn remove_discovered_source(
+        &self,
+        token: JobToken,
+        source: &Ed2kFoundSource,
+    ) -> Result<bool> {
+        use crate::ed2k_server::Ed2kFoundSourceKey;
+        use emulebb_metadata::{DownloadRouteSource, MetadataDownloadPeerDelta};
+        let owner = match source.identity_key() {
+            Ed2kFoundSourceKey::HighIdEndpoint { ip, tcp_port } => {
+                return self
+                    .remove_source_identity(token, ip, tcp_port, source.user_hash)
+                    .await;
+            }
+            Ed2kFoundSourceKey::ServerLowId {
+                server_endpoint,
+                client_id,
+            } => DownloadRouteSource::ServerLowId {
+                server: server_endpoint,
+                client_id,
+            },
+            Ed2kFoundSourceKey::HashedLowId { user_hash } => {
+                DownloadRouteSource::KadLowId(user_hash)
+            }
+            Ed2kFoundSourceKey::AnonymousKadBuddy { .. }
+            | Ed2kFoundSourceKey::UnscopedLowId { .. } => return Ok(false),
+        };
+        self.apply_peer_delta(
+            token,
+            MetadataDownloadPeerDelta::RemoveCallbackSource {
+                owner,
+                tcp_port: source.tcp_port,
+                user_hash: source.user_hash,
+            },
+        )
+        .await
+    }
+
     pub async fn remove_source_identity(
         &self,
         token: JobToken,

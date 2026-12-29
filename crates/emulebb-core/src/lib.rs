@@ -2332,12 +2332,12 @@ impl EmulebbCore {
         file_hash: Ed2kHash,
         sources: &[Ed2kFoundSource],
     ) -> usize {
-        if !self.download_attempts.owns_observation(token) {
-            return 0;
-        }
         let swap_targets = {
             let mut state = self.state.lock().await;
-            let now = Instant::now();
+            if !self.download_attempts.owns_observation(token) {
+                return 0;
+            }
+            let now = tokio::time::Instant::now().into_std();
             let mut seen_targets = HashSet::new();
             let mut swap_targets = Vec::new();
             for source in sources {
@@ -2447,7 +2447,7 @@ impl EmulebbCore {
     ) {
         if let Err(error) = self
             .ed2k_transfers
-            .remove_source_identity(token, source.ip, source.tcp_port, source.user_hash)
+            .remove_discovered_source(token, source)
             .await
         {
             tracing::warn!(
@@ -3291,6 +3291,9 @@ impl EmulebbCore {
                 continue;
             }
             let dest = SocketAddr::new(IpAddr::V4(source.ip), source_udp_port);
+            if !self.admit_callback_source(target, source).await {
+                continue;
+            }
             let callback_download = target.download_for_source(source);
             let callback_ticket = match Ed2kCallbackTicketRequest::direct_udp(
                 dest,

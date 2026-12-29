@@ -102,6 +102,69 @@ impl PreparedCallbackSource {
 }
 
 impl EmulebbCore {
+    /// All three transports use the same per-file evidence before they can
+    /// reserve a ticket or consume their own route cooldown.
+    pub(super) async fn admit_callback_source(
+        &self,
+        target: &CallbackDownloadTarget,
+        source: &Ed2kFoundSource,
+    ) -> bool {
+        let mut state = self.state.lock().await;
+        let now = tokio::time::Instant::now().into_std();
+        if state
+            .ed2k_dead_sources
+            .is_dead_source(now, target.hash, source)
+            || state
+                .download_source_registry
+                .nnp_hold_remaining(now, source, target.token.job_id)
+                .is_some()
+        {
+            return false;
+        }
+        state.download_source_registry.add_candidate(
+            now,
+            crate::download_source_registry::DownloadSourceCandidate {
+                file_hash: target.hash,
+                source: source.clone(),
+                last_seen: now,
+            },
+        )
+    }
+
+    pub(super) async fn observe_callback_download(
+        &self,
+        download: Ed2kCallbackDownload,
+        route: emulebb_metadata::DownloadRouteSource,
+        outcome: emulebb_ed2k::ed2k_tcp::Ed2kPeerDownloadOutcome,
+    ) {
+        use emulebb_ed2k::ed2k_tcp::Ed2kPeerDownloadOutcome;
+        let Some(source) = self
+            .state
+            .lock()
+            .await
+            .download_source_registry
+            .callback_source(route, &download)
+        else {
+            return;
+        };
+        let sources = std::slice::from_ref(&source);
+        match outcome {
+            Ed2kPeerDownloadOutcome::FileNotFound => {
+                self.dead_list_file_not_found_sources(
+                    download.job_token,
+                    download.file_hash,
+                    sources,
+                )
+                .await;
+            }
+            Ed2kPeerDownloadOutcome::NoNeededParts => {
+                self.hold_no_needed_parts_sources(download.job_token, download.file_hash, sources)
+                    .await;
+            }
+            _ => {}
+        }
+    }
+
     /// Register before dispatch, then retain only metadata until selection admits payload.
     pub(crate) async fn prepare_callback_source(
         &self,
@@ -327,6 +390,9 @@ impl EmulebbCore {
                 connected_server_endpoint
                     .map_or_else(|| "-".to_string(), |endpoint| endpoint.to_string())
             );
+            return false;
+        }
+        if !self.admit_callback_source(target, source).await {
             return false;
         }
         let callback_download = target.download_for_source(source);

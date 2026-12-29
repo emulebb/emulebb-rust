@@ -771,6 +771,8 @@ pub(in crate::ed2k_tcp) async fn handle_connection(
                             "claimed ticketed inbound ED2K callback download file_hash={} client_id={} peer={peer_addr} a4af_file_index={file_index}",
                             download.file_hash, hello_profile.identity.client_id
                         );
+                        let mut observation_token = download.job_token;
+                        let mut peer_evidence = true;
                         let attempt = async {
                         let preparation = probe_accepted_file(AcceptedFileProbeOptions {
                             dispatcher: &mut transport, peer_addr, hello_identity: response_identity.clone(),
@@ -799,12 +801,19 @@ pub(in crate::ed2k_tcp) async fn handle_connection(
                                     match owner.admit(transfer_runtime).await? {
                                         Some(admission) => admission,
                                         None => {
+                                            // A local skip alone says nothing about this peer.
+                                            peer_evidence = !prepared.useful;
                                             let (_, connection) = prepared.into_session(false, None);
                                             connection_state = connection;
                                             return Ok(Some(Ed2kPeerDownloadOutcome::NoNeededParts));
                                         }
                                     }
+                                } else if !prepared.useful {
+                                    let (_, connection) = prepared.into_session(false, None);
+                                    connection_state = connection;
+                                    return Ok(Some(Ed2kPeerDownloadOutcome::NoNeededParts));
                                 } else { (download.job_token, None) };
+                                observation_token = execution_token;
                                 debug!(peer = %peer_addr, parts = prepared.availability().available_parts.len(),
                                     "prepared ticketed callback availability");
                                 let (prepared_state, connection) = prepared.into_session(true, opportunity);
@@ -852,6 +861,16 @@ pub(in crate::ed2k_tcp) async fn handle_connection(
                                 "failed to acknowledge callback session work for {peer_addr}: {error:?}"
                             )
                         })?;
+                        if peer_evidence && !cancel.is_cancelled() && !cancellation.is_cancelled() {
+                            // Admission can advance the generation after the probe. The
+                            // acknowledgement above must still use the original ticket.
+                            let mut observed = download;
+                            observed.job_token = observation_token;
+                            if observed.source.user_hash.is_none() && hello_profile.identity.user_hash != [0; 16] {
+                                observed.source.user_hash = Some(hex::encode(hello_profile.identity.user_hash));
+                            }
+                            callback_sessions.observe_download(observed, callback_source, outcome).await;
+                        }
                         if let Some(owner) = pending.take() { owner.complete(outcome); }
                         file_index += 1;
                         if matches!(

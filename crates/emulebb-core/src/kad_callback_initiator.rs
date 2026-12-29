@@ -298,6 +298,9 @@ impl EmulebbCore {
                 continue;
             }
             let source_peer = SocketAddr::new(IpAddr::V4(source.ip), source.tcp_port);
+            if !self.admit_callback_source(target, source).await {
+                continue;
+            }
             let callback_download = target.download_for_source(source);
             let callback_ticket = match Ed2kCallbackTicketRequest::kad_buddy(
                 buddy_id,

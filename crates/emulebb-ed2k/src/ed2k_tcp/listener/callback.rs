@@ -25,8 +25,10 @@ use crate::{
 };
 
 use super::super::callback_crypt::{Attempt, AuthorizedDial};
-use super::super::{Ed2kHelloIdentity, Ed2kSecureIdent, Ed2kTransport};
+use super::super::{Ed2kHelloIdentity, Ed2kPeerDownloadOutcome, Ed2kSecureIdent, Ed2kTransport};
 use super::session::{Ed2kConnectionContext, Ed2kSessionSource, handle_connection};
+use crate::ed2k_transfer::{DownloadRouteSource, Ed2kCallbackDownload};
+use std::pin::Pin;
 
 /// Pending callback requests and active callback sessions are both bounded.
 /// A callback session can live as long as an ordinary peer connection, so an
@@ -90,14 +92,65 @@ struct PendingCallback {
     attempt: Option<Attempt>,
 }
 
+type Observation = dyn Fn(
+        Ed2kCallbackDownload,
+        DownloadRouteSource,
+        Ed2kPeerDownloadOutcome,
+    ) -> Pin<Box<dyn Future<Output = ()> + Send>>
+    + Send
+    + Sync;
+
+#[derive(Clone)]
+struct DownloadObserver(Arc<Observation>);
+
+impl fmt::Debug for DownloadObserver {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("DownloadObserver")
+    }
+}
+
 /// Cloneable producer for the listener-owned callback-session supervisor.
 #[derive(Debug, Clone)]
 pub struct Ed2kCallbackSessionHandle {
     sender: mpsc::Sender<PendingCallback>,
     registry: Ed2kPeerConnectionRegistry,
+    observer: Option<DownloadObserver>,
 }
 
 impl Ed2kCallbackSessionHandle {
+    /// Settle negative evidence inline on the listener after ticket acknowledgement.
+    /// No additional task or unbounded notification queue outlives the session.
+    #[must_use]
+    pub fn with_download_observer<F, Fut>(mut self, observer: F) -> Self
+    where
+        F: Fn(Ed2kCallbackDownload, DownloadRouteSource, Ed2kPeerDownloadOutcome) -> Fut
+            + Send
+            + Sync
+            + 'static,
+        Fut: Future<Output = ()> + Send + 'static,
+    {
+        self.observer = Some(DownloadObserver(Arc::new(
+            move |download, route, outcome| Box::pin(observer(download, route, outcome)),
+        )));
+        self
+    }
+
+    pub(super) async fn observe_download(
+        &self,
+        download: Ed2kCallbackDownload,
+        route: DownloadRouteSource,
+        outcome: Ed2kPeerDownloadOutcome,
+    ) {
+        if let Some(observer) = &self.observer
+            && matches!(
+                outcome,
+                Ed2kPeerDownloadOutcome::FileNotFound | Ed2kPeerDownloadOutcome::NoNeededParts
+            )
+        {
+            (observer.0)(download, route, outcome).await;
+        }
+    }
+
     /// Include callbacks queued on this listener in Kad Buddy admission.
     #[must_use]
     pub fn track_endpoints(mut self, runtime: &Ed2kTransferRuntime) -> Self {
@@ -174,6 +227,7 @@ fn callback_session_channel_with_capacity(
         Ed2kCallbackSessionHandle {
             sender,
             registry: Ed2kPeerConnectionRegistry::default(),
+            observer: None,
         },
         Ed2kCallbackSessionInbox { receiver },
     )

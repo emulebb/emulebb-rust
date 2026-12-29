@@ -57,6 +57,7 @@ impl LocalMutationRegistry {
                     || matches!(
                         &delta,
                         MetadataDownloadPeerDelta::RemoveSourceById(_)
+                            | MetadataDownloadPeerDelta::RemoveCallbackSource { .. }
                             | MetadataDownloadPeerDelta::ConsumeHostnameHint { .. }
                     ))
                     && job.as_ref().is_none_or(|job| job.token != token)

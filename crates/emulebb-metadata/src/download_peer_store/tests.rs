@@ -299,6 +299,117 @@ fn server_low_id_rows_are_scoped_by_server_and_keep_the_latest_port() {
 }
 
 #[test]
+fn negative_replies_remove_only_the_admitted_route_across_restart() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("metadata.sqlite");
+    let store = MetadataStore::open(&path).unwrap();
+    let token = job(&store).token;
+    let save = |delta| {
+        store
+            .apply_download_peer_delta(token, &delta)
+            .unwrap()
+            .changed
+    };
+    let user = [7; 16];
+    let client_id = 0x0002_00C0;
+    let a: SocketAddrV4 = "203.0.113.8:4242".parse().unwrap();
+    let b: SocketAddrV4 = "203.0.113.8:4243".parse().unwrap();
+    let discover = |server, tcp_port, user_hash| {
+        let mut candidate = source(0, String::new());
+        candidate.tcp_port = tcp_port;
+        candidate.user_hash = user_hash;
+        MetadataDownloadPeerDelta::DiscoveredSource {
+            source: candidate,
+            route: Some(MetadataDownloadSourceRoute::ServerLowId { client_id, server }),
+            discovery_source: Some(DownloadDiscoverySource::ServerTcp),
+        }
+    };
+    let remove = |server: SocketAddrV4, tcp_port, user_hash| {
+        MetadataDownloadPeerDelta::RemoveCallbackSource {
+            owner: DownloadRouteSource::ServerLowId {
+                server: server.into(),
+                client_id,
+            },
+            tcp_port,
+            user_hash,
+        }
+    };
+    assert!(save(discover(a, 4662, None)));
+    assert!(save(discover(b, 4662, Some(hex::encode(user)))));
+    assert!(save(discover(a, 4663, None)));
+    assert!(!save(remove(a, 4662, None)));
+    assert!(save(remove(a, 4663, None)));
+    assert!(!save(remove(a, 4663, None)));
+    assert!(save(discover(a, 4663, Some(hex::encode(user)))));
+    assert!(save(MetadataDownloadPeerDelta::KadLowId {
+        ip: Ipv4Addr::new(192, 0, 2, 8),
+        tcp_port: 4662,
+        user_hash: user,
+        limit: 2
+    }));
+    for last in [8, 9] {
+        let mut peer = source(last, String::new());
+        peer.user_hash = Some(hex::encode(user));
+        assert!(save(MetadataDownloadPeerDelta::Source {
+            source: peer,
+            description_only: false
+        }));
+    }
+    let direct = |hash| MetadataDownloadPeerDelta::RemoveSource {
+        endpoint: Some((Ipv4Addr::new(192, 0, 2, 8), 4662)),
+        user_hash: Some(hash),
+    };
+    assert!(!save(direct([8; 16])));
+    assert!(save(direct(user)));
+    assert!(!save(remove(a, 4663, Some([8; 16]))));
+    assert!(save(remove(a, 4663, Some(user))));
+    drop(store);
+    let store = MetadataStore::open(&path).unwrap();
+    let rows = || {
+        store
+            .download_job_sources_after(token, 0, 10)
+            .unwrap()
+            .sources
+    };
+    assert_eq!(rows().len(), 3);
+    assert!(rows().iter().any(|row| row.identity
+        == Some(DownloadRouteSource::ServerLowId {
+            server: b.into(),
+            client_id
+        })));
+    let kad = MetadataDownloadPeerDelta::RemoveCallbackSource {
+        owner: DownloadRouteSource::KadLowId(user),
+        tcp_port: 4662,
+        user_hash: Some(user),
+    };
+    let stale = JobToken {
+        generation: token.generation + 1,
+        ..token
+    };
+    assert!(store.apply_download_peer_delta(stale, &kad).is_err());
+    assert!(
+        store
+            .apply_download_peer_delta(token, &kad)
+            .unwrap()
+            .changed
+    );
+    assert!(
+        !store
+            .apply_download_peer_delta(token, &kad)
+            .unwrap()
+            .changed
+    );
+    let survivors = rows();
+    assert_eq!(survivors.len(), 2);
+    assert!(survivors.iter().any(|row| row.source.ip == "192.0.2.9"));
+    assert!(survivors.iter().any(|row| row.identity
+        == Some(DownloadRouteSource::ServerLowId {
+            server: b.into(),
+            client_id
+        })));
+}
+
+#[test]
 fn peer_ratings_follow_the_known_peer_when_endpoints_are_reused() {
     let store = MetadataStore::in_memory().unwrap();
     let token = job(&store).token;
