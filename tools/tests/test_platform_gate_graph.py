@@ -192,7 +192,9 @@ class TestPlatformGraph(unittest.TestCase):
         self.assertEqual(proof["env"]["PROFILE_UPGRADE_REPORT"], results["with"]["path"])
         self.assertEqual(results["with"]["if-no-files-found"], "error")
         self.assertIn("--junitxml $env:PROFILE_UPGRADE_REPORT", proof["run"])
-        self.assertIn("$report.testsuites.testsuite.skipped -ne 0", proof["run"])
+        self.assertIn('tools/nightly_release.py" verify-windows-profile-imports', proof["run"])
+        self.assertIn('--report "$env:PROFILE_UPGRADE_REPORT" --source-root "$env:GITHUB_WORKSPACE/.ci/candidate"',
+                      proof["run"])
         self.assertNotIn("continue-on-error", fixture)
         self.assertNotIn("continue-on-error", proof)
         self.assertLess(smoke["steps"].index(fixture), smoke["steps"].index(proof))

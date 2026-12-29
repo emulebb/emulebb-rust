@@ -595,6 +595,35 @@ class TestNightlyGatesAndRetention(unittest.TestCase):
                 NIGHTLY.download_profile_upgrade_fixture(output, platform, baseline="stable")
                 self.assertEqual(output.read_bytes(), payload)
 
+    def test_windows_profile_evidence_must_cover_both_flavors_and_every_schema(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            schema = root / NIGHTLY.METADATA_SCHEMA_PATH
+            schema.parent.mkdir(parents=True)
+            schema.write_text("pub const SCHEMA_VERSION: i64 = 151;\n", encoding="utf-8")
+            report = root / "imports.xml"
+            profiles = ("published-nightly", "schema-149", "schema-150", "current")
+            names = [f"test_operator_import_reuses_shareddir_hashes_with_existing_profile[{profile}-{flavor}]"
+                     for profile in profiles for flavor in ("stock", "mfc")]
+            valid = ('<testsuites><testsuite tests="8" skipped="0" failures="0" errors="0">'
+                     + "".join(f'<testcase name="{name}"/>' for name in names)
+                     + '</testsuite></testsuites>')
+            report.write_text(valid, encoding="utf-8")
+            self.assertEqual(NIGHTLY.main(["verify-windows-profile-imports", "--source-root", folder,
+                                           "--report", str(report)]), 0)
+            for fault in (valid.replace('skipped="0"', 'skipped="1"'),
+                          valid.replace('/>', '><skipped/></testcase>', 1),
+                          valid.replace('/>', '><failure/></testcase>', 1),
+                          valid.replace(names[0], names[1]), valid.replace(names[3], names[2]),
+                          valid.replace(f'<testcase name="{names[-1]}"/>', "")):
+                with self.subTest(fault=fault), self.assertRaises(RuntimeError):
+                    report.write_text(fault, encoding="utf-8")
+                    NIGHTLY.verify_windows_profile_imports(report, root)
+            report.write_text(valid, encoding="utf-8")
+            schema.write_text("pub const SCHEMA_VERSION: i64 = 152;\n", encoding="utf-8")
+            with self.assertRaisesRegex(RuntimeError, "Incomplete Windows import matrix"):
+                NIGHTLY.verify_windows_profile_imports(report, root)
+
     def test_profile_upgrade_fixture_rejects_substituted_bytes(self) -> None:
         def download(command, **kwargs):
             self.assertIn(NIGHTLY.PROFILE_UPGRADE_NIGHTLY_TAG, command)

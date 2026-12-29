@@ -133,13 +133,13 @@ env:
   # WHY: the prepared image attestation binds this Builder source to this digest.
   EMULEBB_BUILD_REF: fe6dc597f453831aca351db4475cd49d435d328c
   EMULEBB_LINUX_PREPARED_IMAGE: ghcr.io/emulebb/emulebb-build-ci/ubuntu-rust@sha256:4063d32c106d052a2c88bb587b2451b2c05feae84a89637a5fdbd91057696008
-  EMULEBB_BUILD_TESTS_REF: fdd94d275dcd1c14e6058295abb0422293c25c07
+  EMULEBB_BUILD_TESTS_REF: b7aeadf9bbb0d5a944ffed511364c4fa007fa841
   EMULEBB_TOOLING_REF: 36abf1fc0bf6bbed2110ddb8cb5a42880d871cfe
   # OCI evidence assembly checks that its Builder also produced the native package inputs.
   EMULEBB_OCI_BUILD_REF: fe6dc597f453831aca351db4475cd49d435d328c
   EMULEBB_RELEASE_VALIDATOR_REF: fe6dc597f453831aca351db4475cd49d435d328c
   EMULEBB_APK_BUILD_REF: fe6dc597f453831aca351db4475cd49d435d328c
-  EMULEBB_APK_BUILD_TESTS_REF: fdd94d275dcd1c14e6058295abb0422293c25c07
+  EMULEBB_APK_BUILD_TESTS_REF: b7aeadf9bbb0d5a944ffed511364c4fa007fa841
   EMULEBB_ANDROID_SIGNER_SHA256: 9edc742d7230a714a0149c20eb2afb235b8ad5237166090f10e7ac69e2bb359f
   MINIUPNP_REF: 4e7a10948004ca2085ac8103e14fc77edb898b4c
   PCPNATPMP_REF: fc441bde5ecb3eb960be93e1cc6a880aff704cfc
@@ -797,16 +797,8 @@ jobs:
             --junitxml $env:PROFILE_UPGRADE_REPORT `
             tests/python/test_profile_import_job.py::test_operator_import_reuses_shareddir_hashes_with_existing_profile
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          [xml] $report = Get-Content -Raw -LiteralPath $env:PROFILE_UPGRADE_REPORT
-          if ([int] $report.testsuites.testsuite.tests -lt 1 -or [int] $report.testsuites.testsuite.skipped -ne 0) {
-            throw 'Stable profile import and upgrade tests must run without skips'
-          }
-          $cases = $report.testsuites.testsuite.testcase.name
-          foreach ($flavor in @('stock', 'mfc')) {
-            if ($cases -notcontains "test_operator_import_reuses_shareddir_hashes_with_existing_profile[published-nightly-$flavor]") {
-              throw "Missing published Nightly upgrade test for $flavor"
-            }
-          }
+          python -B "$env:GITHUB_WORKSPACE/tools/nightly_release.py" verify-windows-profile-imports `
+            --report "$env:PROFILE_UPGRADE_REPORT" --source-root "$env:GITHUB_WORKSPACE/.ci/candidate"
       - name: Retain Stable Windows upgrade and import results
         if: *stable-windows-import
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -2337,7 +2329,7 @@ jobs:
       release_channel: ${{ needs.prepare.outputs.channel }}
       exclusive: false
       builder_sha: fe6dc597f453831aca351db4475cd49d435d328c
-      harness_sha: fdd94d275dcd1c14e6058295abb0422293c25c07
+      harness_sha: b7aeadf9bbb0d5a944ffed511364c4fa007fa841
 
   loongarch-guest:
     name: Build and independently qualify the LoongArch64 archive
@@ -2356,7 +2348,7 @@ jobs:
       release_channel: ${{ needs.prepare.outputs.channel }}
       exclusive: false
       builder_sha: fe6dc597f453831aca351db4475cd49d435d328c
-      harness_sha: fdd94d275dcd1c14e6058295abb0422293c25c07
+      harness_sha: b7aeadf9bbb0d5a944ffed511364c4fa007fa841
       iso_sha256: ${{ needs.prepare.outputs.loongarch_iso_sha256 }}
       checksums_sha256: ${{ needs.prepare.outputs.loongarch_checksums_sha256 }}
       media_run_id: ${{ needs.prepare.outputs.loongarch_media_run_id }}
@@ -2377,7 +2369,7 @@ jobs:
       source_sha: ${{ needs.prepare.outputs.source_sha }}
       release_version: ${{ needs.prepare.outputs.release_version }}
       builder_sha: fe6dc597f453831aca351db4475cd49d435d328c
-      harness_sha: fdd94d275dcd1c14e6058295abb0422293c25c07
+      harness_sha: b7aeadf9bbb0d5a944ffed511364c4fa007fa841
 
   seal-distributions:
     name: Seal base candidate and qualified optional packages
