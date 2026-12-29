@@ -66,6 +66,8 @@ mod secure_ident;
 mod startup;
 mod state;
 
+const PART_RESPONSE_GRACE: Duration = Duration::from_secs(75);
+
 pub use browse_dial::{PeerBrowseDialOptions, browse_disconnected_peer};
 use parts::{DownloadPartPacket, handle_download_part_packet};
 pub(in crate::ed2k_tcp) use probe::{
@@ -353,7 +355,6 @@ pub(in crate::ed2k_tcp) async fn drive_download_session(
         upload_context,
     } = options;
     const QUEUE_RANK_GRACE: Duration = Duration::from_secs(75);
-    const PART_RESPONSE_GRACE: Duration = Duration::from_secs(75);
     // eMule keeps a pending block scheduler that is broader than one live wire
     // request. We mirror that with one claimed piece, a queued-vs-unqueued
     // block list, and wire packets that carry up to three queued ranges.
@@ -625,6 +626,9 @@ pub(in crate::ed2k_tcp) async fn drive_download_session(
                 } => event,
             };
             let read_result = match read_result {
+                // WHY: an already readable socket can win timeout_at after expiry.
+                // Control traffic must not keep a silent block request alive.
+                _ if session_state.part_response_timed_out(tokio::time::Instant::now()) => None,
                 PeerOrBrowse::AichWork => {
                     if aich_source.as_ref().is_some_and(|source| {
                         source.needs_manifest_refresh(manifest.aich_trust_generation)
@@ -641,13 +645,13 @@ pub(in crate::ed2k_tcp) async fn drive_download_session(
                 }
                 PeerOrBrowse::Packet(read) => {
                     first_read_poll = None;
-                    read
+                    read.ok()
                 },
             };
             let received_at = prepared_received_at.unwrap_or_else(std::time::Instant::now);
             let packet = match read_result {
-                Ok(Ok(Some(packet))) => packet,
-                Ok(Ok(None)) => {
+                Some(Ok(Some(packet))) => packet,
+                Some(Ok(None)) => {
                     tracing::debug!(%peer_addr, job_id = %job_token.job_id,
                         session_payload_down = session_state.session_payload_down,
                         "download peer reached EOF");
@@ -669,7 +673,7 @@ pub(in crate::ed2k_tcp) async fn drive_download_session(
                     }
                     anyhow::bail!("peer {peer_addr} closed ED2K download session");
                 }
-                Ok(Err(error)) => {
+                Some(Err(error)) => {
                     tracing::debug!(%peer_addr, job_id = %job_token.job_id,
                         session_payload_down = session_state.session_payload_down,
                         error = %format_args!("{error:#}"), "download peer read failed");
@@ -692,7 +696,7 @@ pub(in crate::ed2k_tcp) async fn drive_download_session(
                     return Err(error)
                         .with_context(|| format!("failed to read eD2k packet from {peer_addr}"));
                 }
-                Err(_) => {
+                None => {
                     if let Some(upload_facet) = upload_facet.as_deref_mut() {
                         upload_facet
                             .poll_on_timeout(transfer_runtime, transport, peer_addr)

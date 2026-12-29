@@ -273,6 +273,152 @@ async fn exercise_empty_grants(alternative: bool) {
     runtime.drain_local_mutations().await.unwrap();
 }
 
+async fn advance_peer_clock(seconds: u64) {
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(seconds)).await;
+    tokio::time::resume();
+}
+
+async fn peer_frame_barrier(stream: &mut TcpStream) {
+    // The reply proves all previous fragments on this socket were handled
+    // before the next time jump. Resume time for real loopback I/O.
+    stream
+        .write_all(&encode_packet(OP_EMULEPROT, OP_PUBLICIP_REQ, &[]))
+        .await
+        .unwrap();
+    assert_eq!(read_packet(stream).await[5], OP_PUBLICIP_ANSWER);
+}
+
+#[derive(Clone, Copy)]
+enum PartProgress {
+    Plain,
+    Compressed,
+    Stalled,
+}
+
+#[tokio::test]
+async fn plain_fragments_refresh_block_inactivity_past_the_first_deadline() {
+    check_part_progress(PartProgress::Plain).await;
+}
+
+#[tokio::test]
+async fn compressed_header_and_data_refresh_inactivity_until_the_trailer() {
+    check_part_progress(PartProgress::Compressed).await;
+}
+
+#[tokio::test]
+async fn duplicates_and_control_traffic_do_not_refresh_block_inactivity() {
+    check_part_progress(PartProgress::Stalled).await;
+}
+
+async fn check_part_progress(case: PartProgress) {
+    let root = unique_test_dir("ed2k-block-inactivity");
+    let runtime = Ed2kTransferRuntime::load_or_create(&root).unwrap();
+    const FRAGMENT: usize = 10 * 1024;
+    let data = vec![0x51; 18 * FRAGMENT];
+    let size = data.len() as u64;
+    let hash = Ed2kHash::from_bytes(Md4::digest(&data).into());
+    let job = crate::ed2k_transfer::test_support::admit_download_job(
+        &runtime,
+        hash,
+        "anti-abuse.bin".to_owned(),
+        size,
+    );
+    drop(runtime.ensure_job(&job).await.unwrap());
+    let listener = TcpListener::bind((test_bind_ip(), 0)).await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let remote = source(hash, addr);
+    let key = Arc::new(
+        Ed2kSecureIdent::from_private_key(generate_stock_ed2k_ident_keypair().unwrap()).unwrap(),
+    );
+    let peer = async {
+        let mut stream =
+            serve_download_startup(&listener, addr, hash, size, "anti-abuse.bin", true).await;
+        stream.write_all(&encode_accept_upload_req()).await.unwrap();
+        let request = read_packet(&mut stream).await;
+        assert_eq!(request[5], OP_REQUESTPARTS);
+        assert_eq!(
+            decode_request_parts_payload(&request[6..], false).unwrap(),
+            (hash, vec![(0, size)])
+        );
+        match case {
+            PartProgress::Plain => {
+                for i in 0..18 {
+                    advance_peer_clock(if i == 14 { 6 } else { 5 }).await;
+                    let start = i * FRAGMENT;
+                    let end = start + FRAGMENT;
+                    let packet = encode_sending_part(
+                        &hash,
+                        start as u64,
+                        end as u64,
+                        &data[start..end],
+                        false,
+                    )
+                    .unwrap();
+                    stream.write_all(&packet).await.unwrap();
+                    if end < data.len() {
+                        peer_frame_barrier(&mut stream).await;
+                    }
+                }
+            }
+            PartProgress::Compressed => {
+                let mut encoder =
+                    flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+                std::io::Write::write_all(&mut encoder, &data).unwrap();
+                let compressed = encoder.finish().unwrap();
+                let trailer = compressed.len() - 4;
+                for (start, end) in [(0, 2), (2, trailer), (trailer, compressed.len())] {
+                    advance_peer_clock(45).await;
+                    let packet = super::encode_compressed_part_fragment(
+                        &hash,
+                        0,
+                        compressed.len(),
+                        &compressed[start..end],
+                        false,
+                    )
+                    .unwrap();
+                    stream.write_all(&packet).await.unwrap();
+                    if end < compressed.len() {
+                        peer_frame_barrier(&mut stream).await;
+                    }
+                }
+            }
+            PartProgress::Stalled => {
+                advance_peer_clock(50).await;
+                let prefix =
+                    encode_sending_part(&hash, 0, FRAGMENT as u64, &data[..FRAGMENT], false)
+                        .unwrap();
+                stream.write_all(&prefix).await.unwrap();
+                peer_frame_barrier(&mut stream).await;
+                advance_peer_clock(50).await;
+                stream.write_all(&prefix).await.unwrap();
+                peer_frame_barrier(&mut stream).await;
+                advance_peer_clock(26).await;
+                let mut end = [0; 1];
+                assert_eq!(
+                    tokio::time::timeout(Duration::from_secs(3), stream.read(&mut end))
+                        .await
+                        .unwrap()
+                        .unwrap(),
+                    0
+                );
+            }
+        }
+    };
+    let (result, ()) = tokio::join!(run_download(&runtime, &remote, &key, size), peer);
+    let manifest = runtime.manifest(job.token).await.unwrap();
+    if matches!(case, PartProgress::Stalled) {
+        assert_eq!(
+            result.unwrap(),
+            Ed2kPeerDownloadOutcome::AcceptedButIncomplete
+        );
+        assert_eq!(manifest.pieces[0].bytes_written, FRAGMENT as u64);
+    } else {
+        assert_eq!(result.unwrap(), Ed2kPeerDownloadOutcome::Completed);
+        assert!(manifest.completed);
+    }
+}
+
 #[tokio::test]
 async fn recycled_download_releases_block_and_resumes_on_the_same_socket() {
     let root = unique_test_dir("ed2k-download-slot-recycle");

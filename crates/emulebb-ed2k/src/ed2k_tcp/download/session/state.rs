@@ -242,6 +242,13 @@ impl DownloadSessionState {
         }
     }
 
+    /// Extend an outstanding wire request only for validated progress.
+    pub(super) fn note_part_progress(&mut self) {
+        if let Some(deadline) = &mut self.part_response_deadline {
+            *deadline = Instant::now() + super::PART_RESPONSE_GRACE;
+        }
+    }
+
     pub(super) fn part_response_timed_out(&self, now: Instant) -> bool {
         self.upload_accepted
             && self.queued_until.is_none()

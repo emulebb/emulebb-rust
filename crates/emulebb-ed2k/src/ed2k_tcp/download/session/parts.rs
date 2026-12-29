@@ -190,6 +190,9 @@ pub(super) async fn handle_download_part_packet(
             });
             pending_compressed_parts.len() - 1
         };
+        let input_before = pending_compressed_parts[compressed_index]
+            .inflater
+            .total_in();
         let inflate_result = {
             let pending = &mut pending_compressed_parts[compressed_index];
             inflate_compressed_part_fragment(pending, compressed_fragment)
@@ -268,6 +271,11 @@ pub(super) async fn handle_download_part_packet(
                 },
             );
         } else {
+            // WHY: headers can advance a valid stream without producing bytes.
+            // Count consumed input, never merely the supplied fragment length.
+            if pending.inflater.total_in() > input_before {
+                session_state.note_part_progress();
+            }
             // A final fragment can carry only the zlib trailer. Keep the
             // request live until it arrives and credit actual file-data bytes.
             let request = &mut pending_part_requests[pending_index];
@@ -371,7 +379,10 @@ pub(super) async fn handle_download_part_packet(
             let request = &mut pending_part_requests[pending_index];
             request.buffered_credit_bytes =
                 request.buffered_credit_bytes.saturating_add(payload_len);
-            session_state.stale_block_guard.reset();
+            if end > start {
+                session_state.note_part_progress();
+                session_state.stale_block_guard.reset();
+            }
         } else if let Some(pending_index) = pending_part_requests.iter().position(|request| {
             request.queued
                 && request.start <= start
@@ -396,6 +407,7 @@ pub(super) async fn handle_download_part_packet(
                 // tail contributes to the stored payload and useful progress.
                 request.buffered_credit_bytes =
                     request.buffered_credit_bytes.saturating_add(payload_len);
+                session_state.note_part_progress();
                 session_state.stale_block_guard.reset();
                 dump_ed2k_tcp_download_meta(
                     peer_addr,
