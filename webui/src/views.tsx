@@ -1052,10 +1052,18 @@ function SearchType({ type }: { type?: string }) {
 }
 
 function incompleteServerResults(reason?: string | null) {
+  return reason?.split("+").map(serverResultNotice).filter(Boolean).join(" ") || null;
+}
+
+function serverResultNotice(reason: string) {
   switch (reason) {
     case "server-timeout": return "The connected server did not answer the search.";
     case "server-continuation-timeout": return "Partial server results. The next page timed out.";
     case "server-page-limit": return "Partial server results. The server offered more than six pages.";
+    case "global-udp-no-destinations": return "No other servers were eligible for the global search.";
+    case "global-udp-dispatch-failed": return "The global search could not send any UDP requests.";
+    case "global-udp-partial-dispatch": return "The global search could only send UDP requests to some eligible servers.";
+    case "global-udp-receive-interrupted": return "The global search stopped receiving UDP replies early.";
     default: return null;
   }
 }

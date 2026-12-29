@@ -1213,7 +1213,7 @@ impl EmulebbCore {
                     .then_some(&global_progress_sink),
                 cancel,
             });
-            match search_queue_runtime::until_vpn_guard_revokes(
+            let Some(result) = search_queue_runtime::until_vpn_guard_revokes(
                 &egress,
                 search_observations::forward_ed2k(
                     search_id,
@@ -1225,31 +1225,41 @@ impl EmulebbCore {
                 ),
             )
             .await
-            {
-                None => {
-                    return Ok(Ed2kServerSearchOutcome::GlobalUdpBlocked(
-                        "p2p-egress-interrupted",
-                    ));
-                }
-                Some(Ok(_)) => {}
-                Some(Err(error)) => {
-                    if network
+            else {
+                return Ok(Ed2kServerSearchOutcome::GlobalUdpBlocked(
+                    "p2p-egress-interrupted",
+                ));
+            };
+            if !cancel.is_cancelled() {
+                if !result
+                    .as_ref()
+                    .is_ok_and(|report| report.failed == 0 && !report.receive_interrupted)
+                    && network
                         .egress_route
                         .interface_index(network.bind_ip, GLOBAL_SEARCH_PURPOSE)
                         .is_err()
-                    {
-                        return Ok(Ed2kServerSearchOutcome::GlobalUdpBlocked(
-                            "p2p-route-unavailable",
-                        ));
-                    }
+                {
+                    return Ok(Ed2kServerSearchOutcome::GlobalUdpBlocked(
+                        "p2p-route-unavailable",
+                    ));
+                }
+                if let Err(error) = &result {
                     tracing::warn!(
                         "ED2K global UDP keyword search failed query={:?} error={error}",
                         request.query
                     );
                 }
+                return Ok(Ed2kServerSearchOutcome::Completed {
+                    status_reason: search_queue_runtime::global_status_reason(
+                        status_reason,
+                        &result,
+                    ),
+                });
             }
         }
-        Ok(Ed2kServerSearchOutcome::Completed { status_reason })
+        Ok(Ed2kServerSearchOutcome::Completed {
+            status_reason: status_reason.map(str::to_owned),
+        })
     }
 
     async fn run_ed2k_download_attempt(

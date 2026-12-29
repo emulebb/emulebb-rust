@@ -2721,6 +2721,10 @@ async fn search_state_survives_core_restart_and_downloads_result() {
     assert_eq!(searches.items.len(), 1);
     assert_eq!(searches.items[0].id.to_string(), search_id);
     assert_eq!(searches.items[0].data.spec.method, "automatic");
+    assert_eq!(
+        searches.items[0].data.status_reason.as_deref(),
+        Some("global-udp-no-destinations")
+    );
     assert_eq!(searches.items[0].data.spec.file_type, "arc");
     assert_eq!(searches.items[0].data.spec.extension, "bin");
     assert_eq!(searches.items[0].data.spec.min_size_bytes, Some(1_000));

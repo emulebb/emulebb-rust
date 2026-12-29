@@ -64,8 +64,8 @@ mod udp_callback;
 mod udp_runtime;
 pub use active_callback::{Ed2kCallbackRequestOptions, request_callback_on_server};
 pub use active_keyword::{
-    Ed2kKeywordSearchOptions, Ed2kUdpKeywordSearchOptions, search_keyword_servers,
-    search_keyword_udp_servers,
+    Ed2kKeywordSearchOptions, Ed2kUdpKeywordSearchOptions, Ed2kUdpKeywordSearchReport,
+    search_keyword_servers, search_keyword_udp_servers,
 };
 pub use active_source::{Ed2kSourceSearchOptions, search_source_servers};
 pub use active_source_udp::{

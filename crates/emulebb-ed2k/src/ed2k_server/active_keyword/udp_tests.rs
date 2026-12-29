@@ -75,7 +75,9 @@ async fn udp_keyword_search_preserves_size_leaves_on_the_wire() {
         let mut request = options(&config, &criteria, &cancel);
         request.progress_sink = Some(&record);
         let results = search_keyword_udp_servers(request).await.unwrap();
-        assert!(results.is_empty());
+        assert!(results.results.is_empty());
+        assert_eq!(results.failed, 0);
+        assert!(!results.receive_interrupted);
         for (i, server) in servers.iter().enumerate() {
             let mut buf = [0; 128];
             let received = server.recv(&mut buf);
@@ -138,12 +140,9 @@ async fn udp_keyword_search_incompatible_walk_has_no_tail_or_sends() {
     let mut request = options(&config, &criteria, &cancel);
     request.progress_sink = Some(&record);
     let started = TokioInstant::now();
-    assert!(
-        search_keyword_udp_servers(request)
-            .await
-            .unwrap()
-            .is_empty()
-    );
+    let report = search_keyword_udp_servers(request).await.unwrap();
+    assert!(report.results.is_empty());
+    assert_eq!((report.sent, report.failed), (0, 0));
     assert_eq!(progress.into_inner().unwrap(), [(0, 2), (2, 2)]);
     assert_eq!(started.elapsed(), Duration::ZERO);
     for server in servers {
@@ -170,7 +169,7 @@ async fn udp_keyword_search_cancel_during_skip_stops_before_next_server() {
             cancel.cancel();
         },
     );
-    assert!(result.unwrap().is_empty());
+    assert!(result.unwrap().results.is_empty());
     assert!(started.elapsed() < super::UDP_KEYWORD_SERVER_WALK_INTERVAL);
     for server in servers {
         assert_eq!(
@@ -239,7 +238,7 @@ async fn check_size_replies(min_size: u64, expect_legacy: bool) {
             row.file.file_size,
         ));
     }
-    assert_eq!(result.unwrap().len(), delivered.len());
+    assert_eq!(result.unwrap().results.len(), delivered.len());
     delivered.sort_unstable();
     let large_port = last.local_addr().unwrap().port() - 4;
     if expect_legacy {
@@ -272,6 +271,100 @@ fn keyword_reply() -> Vec<u8> {
     packet.extend(4662_u16.to_le_bytes());
     packet.extend(0_u32.to_le_bytes());
     packet
+}
+
+#[tokio::test(start_paused = true)]
+async fn udp_keyword_search_counts_real_sends_and_resolution_failures() {
+    let cancel = CancellationToken::new();
+    let criteria = SearchCriteria::default();
+    for (destinations, failures) in [(1, 1), (2, 1), (2, 0)] {
+        let (mut config, servers) = udp_keyword_destinations(&vec![0; destinations]);
+        for entry in config.server_entries.iter_mut().take(failures) {
+            entry.host = "unresolvable.invalid".into();
+        }
+        let progress = std::sync::Mutex::new(Vec::new());
+        let record = |done, total| progress.lock().unwrap().push((done, total));
+        let mut request = options(&config, &criteria, &cancel);
+        request.progress_sink = Some(&record);
+        let start = TokioInstant::now();
+        let report = super::search_keyword_udp_servers_with(
+            request,
+            async |entry: &super::ConfiguredServerEntry, ip: Ipv4Addr, _: &Ed2kRuntimeConfig| {
+                anyhow::ensure!(
+                    entry.host != "unresolvable.invalid",
+                    "controlled DNS failure"
+                );
+                Ok(super::ResolvedServerEntry {
+                    entry: entry.clone(),
+                    ip,
+                    udp_obfuscation_enabled: false,
+                })
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            (report.sent, report.failed),
+            (destinations - failures, failures)
+        );
+        assert!(report.results.is_empty());
+        assert!(!report.receive_interrupted);
+        assert_eq!(
+            progress.into_inner().unwrap().last(),
+            Some(&(destinations, destinations))
+        );
+        if report.sent == 0 {
+            assert_eq!(
+                start.elapsed(),
+                Duration::ZERO,
+                "no reply window for unsent queries"
+            );
+        }
+        for (index, socket) in servers.iter().enumerate() {
+            assert_eq!(socket.recv(&mut [0; 64]).is_ok(), index >= failures);
+        }
+    }
+}
+
+#[tokio::test]
+async fn udp_keyword_search_keeps_replies_when_another_dispatch_fails() {
+    let (config, sockets) = udp_keyword_destinations(&[0, 0]);
+    let [first, failed]: [_; 2] = sockets.try_into().unwrap();
+    let first = tokio::net::UdpSocket::from_std(first).unwrap();
+    let failed_port = failed.local_addr().unwrap().port() - 4;
+    let criteria = SearchCriteria::default();
+    let cancel = CancellationToken::new();
+    let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+    let mut request = options(&config, &criteria, &cancel);
+    request.result_sink = Some(tx);
+    let search = super::search_keyword_udp_servers_with(
+        request,
+        async |entry: &super::ConfiguredServerEntry, ip: Ipv4Addr, _: &Ed2kRuntimeConfig| {
+            anyhow::ensure!(entry.port != failed_port, "controlled DNS failure");
+            Ok(super::ResolvedServerEntry {
+                entry: entry.clone(),
+                ip,
+                udp_obfuscation_enabled: false,
+            })
+        },
+    );
+    let (result, ()) = tokio::join!(search, async {
+        let mut buf = [0; 64];
+        let (_, from) = tokio::time::timeout(Duration::from_secs(5), first.recv_from(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        first.send_to(&keyword_reply(), from).await.unwrap();
+    });
+    let report = result.unwrap();
+    assert_eq!((report.sent, report.failed), (1, 1));
+    assert_eq!(report.results.len(), 1);
+    assert_eq!(rx.try_recv().unwrap().file.file_hash.0, [0x44; 16]);
+    assert!(!report.receive_interrupted);
+    assert_eq!(
+        failed.recv(&mut [0; 64]).unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -408,6 +501,7 @@ async fn keyword_cancel_releases_dns_before_the_next_search_and_never_sends_late
             .await
             .expect("cancel must release a stalled lookup")
             .unwrap()
+            .results
             .is_empty()
     );
 
@@ -453,7 +547,7 @@ async fn keyword_cancel_wins_when_resolution_and_dispatch_are_both_ready() {
     )
     .await
     .unwrap();
-    assert!(result.is_empty());
+    assert!(result.results.is_empty());
     assert!(cancel.is_cancelled());
     assert_eq!(
         servers[0].recv(&mut [0; 64]).unwrap_err().kind(),

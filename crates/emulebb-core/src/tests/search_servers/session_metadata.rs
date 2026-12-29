@@ -572,3 +572,107 @@ async fn resolved_socket_cannot_select_a_different_directory_row_or_persist_live
     );
     core.disconnect_ed2k().await.unwrap();
 }
+
+#[test]
+fn global_search_reasons_distinguish_silence_ineligibility_and_local_failure() {
+    use crate::search_queue_runtime::global_status_reason;
+    use emulebb_ed2k::ed2k_server::Ed2kUdpKeywordSearchReport;
+
+    let report = |sent, failed, receive_interrupted| {
+        Ok(Ed2kUdpKeywordSearchReport {
+            sent,
+            failed,
+            receive_interrupted,
+            ..Default::default()
+        })
+    };
+    for (udp, expected) in [
+        (report(0, 0, false), Some("global-udp-no-destinations")),
+        (report(0, 1, false), Some("global-udp-dispatch-failed")),
+        (
+            Err(anyhow::anyhow!("socket setup failed")),
+            Some("global-udp-dispatch-failed"),
+        ),
+        (report(1, 1, false), Some("global-udp-partial-dispatch")),
+        (report(1, 0, false), None),
+        (report(1, 0, true), Some("global-udp-receive-interrupted")),
+        (
+            report(1, 1, true),
+            Some("global-udp-partial-dispatch+global-udp-receive-interrupted"),
+        ),
+    ] {
+        assert_eq!(global_status_reason(None, &udp).as_deref(), expected);
+        let prior = "server-page-limit";
+        let combined =
+            expected.map_or_else(|| prior.to_owned(), |suffix| format!("{prior}+{suffix}"));
+        assert_eq!(global_status_reason(Some(prior), &udp), Some(combined));
+    }
+}
+
+#[tokio::test]
+async fn global_search_retains_tcp_rows_and_both_incomplete_reasons_after_restart() {
+    use crate::search_queue_runtime::global_status_reason;
+    use emulebb_ed2k::ed2k_server::Ed2kUdpKeywordSearchReport;
+    let root = unique_runtime_dir("global-search-partial-coverage");
+    let open = || {
+        EmulebbCore::new_with_network(
+            "test",
+            FileIndex::open(root.join("metadata.sqlite")).unwrap(),
+            root.join("transfers"),
+            Some(test_network_config_with_store(
+                &root,
+                KadLocalStoreConfig::default(),
+                SnoopQueueConfig::default(),
+            )),
+        )
+        .unwrap()
+    };
+    let core = open();
+    let request = SearchCreate {
+        query: "sample query".into(),
+        method: "global".into(),
+        ..Default::default()
+    };
+    let search = core.create_search(request.clone()).await.unwrap();
+    let raw = crate::search_observations::tests::raw_file();
+    let reporter = "192.0.2.4:4661".parse().unwrap();
+    let mapped = crate::search_query::search_result_from_ed2k(
+        &search.id,
+        &request,
+        "server",
+        Some(reporter),
+        raw.clone(),
+    );
+    let update = crate::search_observations::ed2k(
+        mapped,
+        emulebb_metadata::MetadataObservationOrigin::Server,
+        Some(reporter),
+        &raw,
+    );
+    core.apply_search_live_update(&search.id, &request, update)
+        .await
+        .unwrap();
+    let reason = global_status_reason(
+        Some("server-continuation-timeout"),
+        &Ok(Ed2kUdpKeywordSearchReport {
+            failed: 1,
+            ..Default::default()
+        }),
+    );
+    core.complete_search_with_results(&search.id, &request, "global", reason.as_deref(), None)
+        .await;
+    drop(core);
+    let reopened = open();
+    let row = reopened
+        .metadata_store
+        .search_header(search.id.parse().unwrap())
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.data.status, "completed");
+    assert_eq!(row.data.resolved_method.as_deref(), Some("global"));
+    assert_eq!(
+        row.data.status_reason.as_deref(),
+        Some("server-continuation-timeout+global-udp-dispatch-failed")
+    );
+    assert_eq!(row.result_count, 1);
+}

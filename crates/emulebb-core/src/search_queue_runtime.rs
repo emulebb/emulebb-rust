@@ -9,7 +9,7 @@
 
 use std::{future::Future, time::Instant};
 
-use emulebb_ed2k::ed2k_server::Ed2kBackgroundSearchInterrupted;
+use emulebb_ed2k::ed2k_server::{Ed2kBackgroundSearchInterrupted, Ed2kUdpKeywordSearchReport};
 use time::OffsetDateTime;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -53,9 +53,36 @@ pub(crate) enum Ed2kServerSearchOutcome {
     NotConnected,
     /// The global UDP phase lost its guard approval or its bound route.
     GlobalUdpBlocked(&'static str),
-    /// The search finished on a live session. A missing first page or an
-    /// incomplete set of connected-server pages has a specific reason.
-    Completed { status_reason: Option<&'static str> },
+    /// A completed search can have incomplete TCP pages, UDP coverage or both.
+    Completed { status_reason: Option<String> },
+}
+
+/// Preserve the existing TCP reason and append independent UDP evidence in a
+/// stable order. Silence after a successful send is a normal empty result.
+pub(crate) fn global_status_reason(
+    tcp: Option<&str>,
+    udp: &anyhow::Result<Ed2kUdpKeywordSearchReport>,
+) -> Option<String> {
+    let dispatch = match udp {
+        Err(_) => Some("global-udp-dispatch-failed"),
+        Ok(report) => match (report.sent, report.failed) {
+            (0, 0) => Some("global-udp-no-destinations"),
+            (0, _) => Some("global-udp-dispatch-failed"),
+            (_, 0) => None,
+            _ => Some("global-udp-partial-dispatch"),
+        },
+    };
+    let receive = udp
+        .as_ref()
+        .is_ok_and(|report| report.receive_interrupted)
+        .then_some("global-udp-receive-interrupted");
+    let mut parts = [tcp, dispatch, receive].into_iter().flatten();
+    let mut reason = parts.next()?.to_owned();
+    for part in parts {
+        reason.push('+');
+        reason.push_str(part);
+    }
+    Some(reason)
 }
 
 impl EmulebbCore {
@@ -215,7 +242,7 @@ impl EmulebbCore {
                     &entry.search_id,
                     &entry.request,
                     method_token,
-                    status_reason,
+                    status_reason.as_deref(),
                     None,
                 )
                 .await;

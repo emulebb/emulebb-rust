@@ -328,7 +328,15 @@ describe("SearchView", () => {
     expect(screen.getByText("Found.bin")).toBeVisible();
     view.rerender(scenario("server-timeout"));
     expect(screen.getByText(/did not answer the search/)).toBeVisible();
+    view.rerender(scenario("server-continuation-timeout+global-udp-dispatch-failed"));
+    expect(screen.getByText(/The next page timed out.*could not send any UDP requests/)).toBeVisible();
+    expect(screen.getByText("Found.bin")).toBeVisible();
+    view.rerender(scenario("global-udp-partial-dispatch+global-udp-receive-interrupted"));
+    expect(screen.getByText(/some eligible servers.*stopped receiving UDP replies early/)).toBeVisible();
+    view.rerender(scenario("global-udp-no-destinations"));
+    expect(screen.getByText(/No other servers were eligible/)).toBeVisible();
     view.rerender(scenario(null));
+    expect(screen.queryByText(/No other servers were eligible/)).toBeNull();
     expect(screen.queryByText(/Partial server results|did not answer the search/)).toBeNull();
     expect(screen.getByText("Found.bin")).toBeVisible();
   });
