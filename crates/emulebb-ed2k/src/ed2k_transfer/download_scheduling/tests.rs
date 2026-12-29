@@ -47,6 +47,7 @@ async fn yield_request_rechecks_protection_progress_and_current_execution() {
         )
         .await
         .unwrap()
+        .into_lease()
         .unwrap();
     assert!(
         !runtime.request_download_yield(job.token, 0).await.unwrap(),
@@ -78,6 +79,7 @@ async fn yield_request_rechecks_protection_progress_and_current_execution() {
             )
             .await
             .unwrap()
+            .into_lease()
             .is_none()
     );
     assert_eq!(
@@ -209,6 +211,7 @@ async fn scheduling_protection_uses_current_reporters_progress_and_endgame_at_fu
         )
         .await
         .unwrap()
+        .into_lease()
         .unwrap();
     assert!(
         runtime

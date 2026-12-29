@@ -4,8 +4,8 @@ use anyhow::{Context, Result};
 use emulebb_kad_proto::Ed2kHash;
 
 use crate::ed2k_transfer::{
-    DownloadPiecePreference, ED2K_PART_SIZE, Ed2kDownloadBlockLease, Ed2kRarePartOpportunity,
-    Ed2kResumeManifest, Ed2kTransferRuntime, expected_piece_length,
+    DownloadBlockSelection, DownloadPiecePreference, ED2K_PART_SIZE, Ed2kDownloadBlockLease,
+    Ed2kRarePartOpportunity, Ed2kResumeManifest, Ed2kTransferRuntime, expected_piece_length,
 };
 
 use super::super::{
@@ -124,6 +124,7 @@ pub(in crate::ed2k_tcp) struct DownloadRequestWindowState<'a> {
 pub(in crate::ed2k_tcp) enum DownloadRequestWindowOutcome {
     Yielded,
     RequestSent(tokio::time::Instant),
+    Contended,
     NoClaimablePart,
     Idle,
 }
@@ -159,11 +160,12 @@ pub(in crate::ed2k_tcp) async fn pump_download_request_window(
         session_payload_down,
         upload_accepted_at,
     );
+    let mut empty = DownloadRequestWindowOutcome::NoClaimablePart;
     if pending_part_requests.len() < window.min_pending_blocks {
         while pending_part_requests.len() < window.max_pending_blocks {
             let elapsed = upload_accepted_at.elapsed().as_secs_f64().max(0.001);
             let peer_rate = (session_payload_down as f64 / elapsed).min(f64::from(u32::MAX)) as u32;
-            let Some(lease) = transfer_runtime
+            let selection = transfer_runtime
                 .lease_next_download_block(
                     manifest.token,
                     peer_addr,
@@ -180,10 +182,16 @@ pub(in crate::ed2k_tcp) async fn pump_download_request_window(
                     peer_rate,
                     redundant_peer,
                 )
-                .await?
-            else {
-                *active_piece_request = None;
-                break;
+                .await?;
+            let lease = match selection {
+                DownloadBlockSelection::Leased(lease) => lease,
+                DownloadBlockSelection::Contended | DownloadBlockSelection::Unavailable => {
+                    if matches!(selection, DownloadBlockSelection::Contended) {
+                        empty = DownloadRequestWindowOutcome::Contended;
+                    }
+                    *active_piece_request = None;
+                    break;
+                }
             };
             *active_piece_request = Some(ActiveDownloadPiece {
                 piece_index: lease.piece_index(),
@@ -209,7 +217,7 @@ pub(in crate::ed2k_tcp) async fn pump_download_request_window(
     }
     if requested_ranges.is_empty() {
         if pending_part_requests.is_empty() && active_piece_request.is_none() {
-            return Ok(DownloadRequestWindowOutcome::NoClaimablePart);
+            return Ok(empty);
         }
         return Ok(DownloadRequestWindowOutcome::Idle);
     }

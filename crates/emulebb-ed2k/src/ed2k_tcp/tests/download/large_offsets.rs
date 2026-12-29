@@ -40,6 +40,7 @@ async fn download_window_negotiates_mixed_batches_at_the_exclusive_end_boundary(
                     )
                     .await
                     .unwrap()
+                    .into_lease()
                     .unwrap(),
             );
         }

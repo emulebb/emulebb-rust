@@ -2034,6 +2034,7 @@ async fn dropping_block_lease_preserves_partial_piece_progress() {
         )
         .await
         .unwrap()
+        .into_lease()
         .unwrap();
     assert_eq!(lease.piece_index(), 0);
     assert_eq!(lease.start(), 0);
@@ -2063,6 +2064,7 @@ async fn dropping_block_lease_preserves_partial_piece_progress() {
         )
         .await
         .unwrap()
+        .into_lease()
         .unwrap();
     assert_eq!(reclaimed.piece_index(), 0);
     assert_eq!(reclaimed.start(), split as u64);
@@ -2091,6 +2093,7 @@ async fn two_peers_lease_distinct_blocks_from_the_same_part() {
         )
         .await
         .unwrap()
+        .into_lease()
         .unwrap();
     let second = runtime
         .lease_next_download_block(
@@ -2103,6 +2106,7 @@ async fn two_peers_lease_distinct_blocks_from_the_same_part() {
         )
         .await
         .unwrap()
+        .into_lease()
         .unwrap();
 
     assert_eq!(first.piece_index(), 0);

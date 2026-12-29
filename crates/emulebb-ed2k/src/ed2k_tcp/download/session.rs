@@ -536,10 +536,17 @@ pub(in crate::ed2k_tcp) async fn drive_download_session(
                     DownloadRequestWindowOutcome::RequestSent(next_deadline) => {
                         session_state.part_response_deadline = Some(next_deadline);
                     }
-                    DownloadRequestWindowOutcome::NoClaimablePart
+                    DownloadRequestWindowOutcome::Contended | DownloadRequestWindowOutcome::NoClaimablePart
                         if session_state.aich_request.is_some()
                             || aich_source.as_ref().is_some_and(|source| source.has_pending()) => {}
-                    DownloadRequestWindowOutcome::NoClaimablePart => {
+                    empty @ (DownloadRequestWindowOutcome::Contended | DownloadRequestWindowOutcome::NoClaimablePart) => {
+                        // A useful peer blocked by local reservations keeps the
+                        // ordinary reask deadline, as in aMule's endgame requeue.
+                        let (operation, event, outcome) = if empty == DownloadRequestWindowOutcome::Contended {
+                            ("cancel_contended", "contended_request_window", Ed2kPeerDownloadOutcome::AcceptedButIncomplete)
+                        } else {
+                            ("cancel_no_needed_parts", "no_needed_parts_request_window", Ed2kPeerDownloadOutcome::NoNeededParts)
+                        };
                         // WHY: an accepted upload slot with no locally claimable block is
                         // useful to neither peer. Mirror MFC SendBlockRequests by freeing
                         // the remote slot immediately instead of idling until timeout.
@@ -548,7 +555,7 @@ pub(in crate::ed2k_tcp) async fn drive_download_session(
                             .write_all_diagnostic(
                                 "native_download",
                                 peer_addr,
-                                "cancel_no_needed_parts",
+                                operation,
                                 &cancel,
                             )
                             .await
@@ -558,10 +565,10 @@ pub(in crate::ed2k_tcp) async fn drive_download_session(
                         dump_ed2k_tcp_download_meta(
                             peer_addr,
                             Some(transport.mode),
-                            "no_needed_parts_request_window",
+                            event,
                             || format!("file_hash={file_hash_hex}"),
                         );
-                        return Ok(Ed2kPeerDownloadOutcome::NoNeededParts);
+                        return Ok(outcome);
                     }
                     DownloadRequestWindowOutcome::Idle => {}
                 }

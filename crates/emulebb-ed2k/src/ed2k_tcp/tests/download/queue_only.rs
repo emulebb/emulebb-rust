@@ -89,7 +89,7 @@ async fn queue_only_peer_is_accepted_without_counting_as_failure() {
 }
 
 #[tokio::test]
-async fn accepted_peer_without_claimable_blocks_is_cancelled_as_no_needed_parts() {
+async fn accepted_peer_blocked_by_a_live_lease_is_cancelled_without_nnp() {
     let root = unique_test_dir("ed2k-accepted-empty-window-cancel");
     let transfer_runtime = Ed2kTransferRuntime::load_or_create(&root).unwrap();
     let payload = vec![0x5C; 32_768];
@@ -114,6 +114,7 @@ async fn accepted_peer_without_claimable_blocks_is_cancelled_as_no_needed_parts(
         )
         .await
         .unwrap()
+        .into_lease()
         .unwrap();
 
     let listener = TcpListener::bind((test_bind_ip(), 0)).await.unwrap();
@@ -201,7 +202,7 @@ async fn accepted_peer_without_claimable_blocks_is_cancelled_as_no_needed_parts(
     .await
     .unwrap();
 
-    assert_eq!(result, Ed2kPeerDownloadOutcome::NoNeededParts);
+    assert_eq!(result, Ed2kPeerDownloadOutcome::AcceptedButIncomplete);
     let manifest = transfer_runtime
         .manifest(file_hash_job.token)
         .await

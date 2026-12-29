@@ -80,6 +80,7 @@ async fn small_part_requires_agreement_with_the_accepted_aich_master() {
                 )
                 .await
                 .unwrap()
+                .into_lease()
                 .is_none()
         );
         let serving = restarted
