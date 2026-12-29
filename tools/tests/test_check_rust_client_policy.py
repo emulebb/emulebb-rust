@@ -190,6 +190,19 @@ class TestActionPins(unittest.TestCase):
 
 
 class TestPackageVersions(unittest.TestCase):
+    def test_docker_version_must_match_cargo_and_precede_all_stages(self) -> None:
+        version = "0.1.2"
+        global_arg = f"ARG VERSION={version}\n"
+        stages = "FROM example\nARG VERSION\nFROM example\nARG VERSION\n"
+        for filename in ("Dockerfile", "Dockerfile.alpine"):
+            self.assertEqual(CHECKER.check_docker_version(global_arg + stages, version, filename), [])
+            for recipe in (stages, stages + global_arg, global_arg + stages + global_arg,
+                           "ARG VERSION=0.1.0\n" + stages):
+                with self.subTest(filename=filename, recipe=recipe):
+                    error, = CHECKER.check_docker_version(recipe, version, filename)
+                    self.assertIn(filename, error)
+                    self.assertIn(version, error)
+
     def test_webui_version_checks_only_root_package(self) -> None:
         version = "0.1.2"
         manifest = {"version": version}

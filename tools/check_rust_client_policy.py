@@ -415,6 +415,15 @@ def check_webui_package_versions(version: str, manifest: dict, lock: dict) -> li
     ]
 
 
+def check_docker_version(recipe: str, version: str, filename: str) -> list[str]:
+    """Keep manual builds on the same archive as Cargo while permitting CI overrides."""
+    defaults = re.findall(r"(?im)^[ \t]*ARG[ \t]+VERSION=(.*)$", recipe)
+    before_from = re.split(r"(?im)^[ \t]*FROM[ \t]+", recipe, maxsplit=1)[0]
+    if defaults == [version] and f"ARG VERSION={version}" in before_from.splitlines():
+        return []
+    return [f"packaging/docker/{filename} must default VERSION to Cargo workspace version {version} before FROM"]
+
+
 def check_package_metadata() -> list[str]:
     workspace = read_toml(ROOT / "Cargo.toml").get("workspace", {})
     workspace_package = workspace.get("package", {})
@@ -423,6 +432,9 @@ def check_package_metadata() -> list[str]:
         json.loads((ROOT / "webui/package.json").read_text(encoding="utf-8")),
         json.loads((ROOT / "webui/package-lock.json").read_text(encoding="utf-8")),
     )
+    for filename in ("Dockerfile", "Dockerfile.alpine"):
+        recipe = (ROOT / "packaging/docker" / filename).read_text(encoding="utf-8")
+        errors.extend(check_docker_version(recipe, workspace_package["version"], filename))
     if workspace_package.get("license") != "GPL-2.0-only":
         errors.append("workspace package license must be GPL-2.0-only")
     if workspace_package.get("publish") is not False:
