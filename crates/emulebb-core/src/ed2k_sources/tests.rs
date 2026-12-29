@@ -1,3 +1,5 @@
+mod source_walk;
+
 use std::{
     collections::HashMap,
     net::Ipv4Addr,
@@ -10,12 +12,16 @@ use emulebb_kad_dht::SourceResult;
 use emulebb_kad_proto::Ed2kHash;
 
 use super::{
-    ED2K_SERVER_CALLBACK_COOLDOWN, admit_kad_download_source, cancel_ed2k_server_callback_request,
+    ED2K_SERVER_CALLBACK_COOLDOWN, cancel_ed2k_server_callback_request,
     claim_ed2k_server_callback_request, commit_ed2k_server_callback_request,
     configured_server_attempts, direct_download_candidate_sources, ed2k_server_callback_permitted,
     global_udp_source_batch_server_attempts, kad_source_result_to_ed2k_found_source,
     merge_download_sources,
 };
+
+async fn admit_kad_download_source(sources: &mut Vec<Ed2kFoundSource>, result: SourceResult) {
+    super::admit_kad_download_source(sources, result, &mut |_| std::future::ready(true)).await;
+}
 
 fn kad_source(udp_port: u16) -> SourceResult {
     SourceResult {
@@ -94,8 +100,8 @@ fn kad_source_route_types_exclude_missing_and_reserved_values() {
     }
 }
 
-#[test]
-fn active_kad_source_selection_admits_usable_same_endpoint_observation_in_both_orders() {
+#[tokio::test]
+async fn active_kad_source_selection_admits_usable_same_endpoint_observation_in_both_orders() {
     let usable = kad_source(4672);
     let mut independent = usable.clone();
     independent.ip = Ipv4Addr::new(198, 51, 100, 45);
@@ -112,7 +118,7 @@ fn active_kad_source_selection_admits_usable_same_endpoint_observation_in_both_o
         ] {
             let mut sources = Vec::new();
             for result in observations {
-                admit_kad_download_source(&mut sources, result.clone());
+                admit_kad_download_source(&mut sources, result.clone()).await;
             }
             let candidates = direct_download_candidate_sources(&sources, &Default::default());
             assert_eq!(candidates, sources);
@@ -128,13 +134,13 @@ fn active_kad_source_selection_admits_usable_same_endpoint_observation_in_both_o
     }
 
     let mut sources = Vec::new();
-    admit_kad_download_source(&mut sources, unsupported);
-    admit_kad_download_source(&mut sources, crypt_required_without_identity);
+    admit_kad_download_source(&mut sources, unsupported).await;
+    admit_kad_download_source(&mut sources, crypt_required_without_identity).await;
     assert!(sources.is_empty());
 }
 
-#[test]
-fn active_kad_source_selection_preserves_buddy_and_direct_udp_callback_routes() {
+#[tokio::test]
+async fn active_kad_source_selection_preserves_buddy_and_direct_udp_callback_routes() {
     let buddy_reask = anonymous_kad_buddy_source(4672);
     let mut findsource = buddy_reask.clone();
     findsource.source_id = Ed2kHash::from_bytes([0x53; 16]);
@@ -148,7 +154,7 @@ fn active_kad_source_selection_preserves_buddy_and_direct_udp_callback_routes() 
 
     let mut sources = Vec::new();
     for source in [anonymous_callback, buddy_reask, findsource, direct_callback] {
-        admit_kad_download_source(&mut sources, source);
+        admit_kad_download_source(&mut sources, source).await;
     }
     assert_eq!(sources.len(), 3);
     assert!(sources[0].has_kad_buddy_reask_target());
@@ -240,8 +246,8 @@ fn anonymous_kad_buddy_source(udp_port: u16) -> SourceResult {
     result
 }
 
-#[test]
-fn alternate_kad_routes_keep_both_complete_offers_in_either_order() {
+#[tokio::test]
+async fn alternate_kad_routes_keep_both_complete_offers_in_either_order() {
     let mut direct = kad_source(4672);
     direct.source_type = 6;
     direct.obfuscation_options = Some(0x0b);
@@ -258,7 +264,7 @@ fn alternate_kad_routes_keep_both_complete_offers_in_either_order() {
         for (first, second) in [(&direct, &buddy), (&buddy, &direct)] {
             let mut sources = Vec::new();
             for report in [first, second, second, first] {
-                admit_kad_download_source(&mut sources, report.clone());
+                admit_kad_download_source(&mut sources, report.clone()).await;
             }
             assert_eq!(
                 sources.len(),
@@ -275,7 +281,7 @@ fn alternate_kad_routes_keep_both_complete_offers_in_either_order() {
                 let mut later = second.clone();
                 later.udp_port = port;
                 later.obfuscation_options = Some(0x0f);
-                admit_kad_download_source(&mut sources, later);
+                admit_kad_download_source(&mut sources, later).await;
             }
             assert_eq!(sources.len(), 2);
             assert!(sources.contains(&via_udp));
@@ -284,8 +290,8 @@ fn alternate_kad_routes_keep_both_complete_offers_in_either_order() {
     }
 }
 
-#[test]
-fn alternate_kad_routes_never_invent_a_buddy_or_downgrade_a_complete_offer() {
+#[tokio::test]
+async fn alternate_kad_routes_never_invent_a_buddy_or_downgrade_a_complete_offer() {
     let mut first = anonymous_kad_buddy_source(0);
     first.source_id = kad_source(4672).source_id;
     first.buddy_ip = None;
@@ -297,18 +303,18 @@ fn alternate_kad_routes_never_invent_a_buddy_or_downgrade_a_complete_offer() {
     let mut matching = other.clone();
     matching.buddy_id = first.buddy_id;
     let mut sources = Vec::new();
-    admit_kad_download_source(&mut sources, first.clone());
+    admit_kad_download_source(&mut sources, first.clone()).await;
     let look_up = sources[0].clone();
     assert!(crate::kad_callback_initiator::kad_callback_key(&look_up).is_some());
-    admit_kad_download_source(&mut sources, other.clone());
+    admit_kad_download_source(&mut sources, other.clone()).await;
     assert_eq!(
         sources,
         [look_up],
         "another Buddy cannot complete the first ID"
     );
-    admit_kad_download_source(&mut sources, matching.clone());
-    admit_kad_download_source(&mut sources, first);
-    admit_kad_download_source(&mut sources, other);
+    admit_kad_download_source(&mut sources, matching.clone()).await;
+    admit_kad_download_source(&mut sources, first).await;
+    admit_kad_download_source(&mut sources, other).await;
     let complete = kad_source_result_to_ed2k_found_source(matching).unwrap();
     assert_eq!(sources, [complete]);
 }

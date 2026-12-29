@@ -560,10 +560,14 @@ pub(crate) fn kad_source_result_to_ed2k_found_source(
     })
 }
 
-fn admit_kad_download_source(sources: &mut Vec<Ed2kFoundSource>, result: SourceResult) {
+async fn admit_kad_download_source<F: Future<Output = bool>>(
+    sources: &mut Vec<Ed2kFoundSource>,
+    result: SourceResult,
+    admit: &mut impl FnMut(Ed2kFoundSource) -> F,
+) -> bool {
     let source_type = result.source_type;
     let Some(source) = kad_source_result_to_ed2k_found_source(result) else {
-        return;
+        return false;
     };
     let actionable = match source_type {
         1 | 4 => source.is_direct_dialable() && !source.ip.is_unspecified(),
@@ -577,9 +581,12 @@ fn admit_kad_download_source(sources: &mut Vec<Ed2kFoundSource>, result: SourceR
     // WHY: route deduplication and enrichment require a usable observation.
     // Merging partial or anonymous crypt-required reports can hide a later
     // usable report or combine unrelated fields into a route never reported.
-    if actionable {
-        merge_download_sources(sources, vec![source]);
+    if !actionable || !admit(source.clone()).await {
+        return false;
     }
+    let before = sources.len();
+    merge_download_sources(sources, vec![source]);
+    sources.len() > before
 }
 
 pub(crate) async fn collect_kad_download_size(
@@ -646,54 +653,187 @@ pub(crate) async fn collect_kad_download_size(
     learned
 }
 
-/// None means no DHT lookup was admitted and no reask interval is owed.
-pub(crate) async fn collect_kad_ed2k_sources(
+impl crate::EmulebbCore {
+    /// Make a usable source available to the file while the rest of the
+    /// responder walk is still pending. Final merged results are rechecked.
+    pub(crate) async fn register_kad_source_observation(
+        &self,
+        network: &crate::Ed2kNetworkConfig,
+        cancel: &CancellationToken,
+        token: emulebb_metadata::JobToken,
+        file_hash: Ed2kHash,
+        source: Ed2kFoundSource,
+    ) -> bool {
+        if source.file_hash != file_hash
+            || self.own_ed2k_source_identity(network).matches(&source)
+            || !crate::source_allowed_by_policy(
+                &source,
+                &network.ip_filter,
+                &self.ed2k_transfers.ban_store(),
+            )
+        {
+            return false;
+        }
+        let mut state = self.state.lock().await;
+        let now = Instant::now();
+        // A queued observation can outlive the generation that asked for it.
+        if cancel.is_cancelled()
+            || !self.download_attempts.owns_observation(token)
+            || state
+                .ed2k_dead_sources
+                .is_dead_source(now, file_hash, &source)
+        {
+            return false;
+        }
+        state.download_source_registry.add_candidate(
+            now,
+            crate::DownloadSourceCandidate {
+                file_hash,
+                source,
+                last_seen: now,
+            },
+        )
+    }
+}
+
+/// One acquisition can span several traversals. Only confirmed zero writes
+/// across all attempts permit rolling the provisional reask clock back.
+#[derive(Debug, Default)]
+pub(crate) struct KadSourceLookup {
+    pub(crate) sources: Vec<Ed2kFoundSource>,
+    pub(crate) sent: usize,
+    unconfirmed: bool,
+}
+
+impl KadSourceLookup {
+    pub(crate) fn confirmed_unsent(&self) -> bool {
+        self.sent == 0 && !self.unconfirmed
+    }
+
+    fn record_dispatch(&mut self, count: Option<usize>) {
+        match count {
+            Some(count) => self.sent = self.sent.saturating_add(count),
+            None => self.unconfirmed = true,
+        }
+    }
+}
+
+async fn collect_source_walk<F: Future<Output = bool>>(
+    stream: &mut (impl tokio_stream::Stream<Item = SourceResult> + Unpin),
+    mut dispatch: tokio::sync::oneshot::Receiver<emulebb_kad_dht::traversal::Phase2DispatchStats>,
+    sources: &mut Vec<Ed2kFoundSource>,
+    deadline: tokio::time::Instant,
+    cancel: &CancellationToken,
+    admit: &mut impl FnMut(Ed2kFoundSource) -> F,
+) -> Option<usize> {
+    let mut sent = None;
+    let mut until = deadline;
+    let quiet = Duration::from_millis(ED2K_DOWNLOAD_KAD_SOURCE_QUIET_DELAY_MS);
+    loop {
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => break,
+            () = tokio::time::sleep_until(until) => break,
+            finished = &mut dispatch, if sent.is_none() => {
+                let Ok(finished) = finished else { break };
+                sent = Some(finished.sent);
+                if finished.sent == 0 {
+                    break;
+                }
+                // The final scheduled peer gets its own reply window, even
+                // when an earlier peer answered before the next jump-start.
+                if !sources.is_empty() {
+                    until = deadline.min(tokio::time::Instant::now() + quiet);
+                }
+            }
+            result = stream.next() => {
+                let Some(result) = result else {break};
+                let added = tokio::select! {
+                    biased;
+                    () = cancel.cancelled() => break,
+                    () = tokio::time::sleep_until(until) => break,
+                    added = admit_kad_download_source(sources, result, admit) => added,
+                };
+                if !added {continue;}
+                if sources.len() >= ED2K_DOWNLOAD_KAD_SOURCE_CAP {
+                    break;
+                }
+                if sent.is_some() {
+                    until = deadline.min(tokio::time::Instant::now() + quiet);
+                }
+            }
+        }
+    }
+    sent
+}
+
+async fn settle_source_dispatch(
+    walked: Option<usize>,
+    completion: impl Future<Output = Option<emulebb_kad_dht::KadSearchCompletion>>,
+) -> Option<usize> {
+    let completed = tokio::time::timeout(Duration::from_millis(250), completion)
+        .await
+        .ok()
+        .flatten()
+        .map(|receipt| receipt.phase2_sent_count);
+    // Both receipts describe the same attempt. Never count a send twice.
+    completed.max(walked)
+}
+
+pub(crate) async fn collect_kad_ed2k_sources<F: Future<Output = bool>>(
     dht: &DhtNode,
     file_hash: Ed2kHash,
     file_size: u64,
     timeout: Duration,
     cancel: &CancellationToken,
-) -> Option<Vec<Ed2kFoundSource>> {
-    let mut lookup_started = false;
-    let sources = tokio::select! {
-        biased;
-        () = cancel.cancelled() => Vec::new(),
-        sources = run_kad_source_lookups(dht, file_hash, file_size, timeout, &mut lookup_started) => sources,
-    };
-    lookup_started.then_some(sources)
-}
-
-#[expect(
-    clippy::cognitive_complexity,
-    reason = "linear protocol orchestration flow"
-)]
-async fn run_kad_source_lookups(
-    dht: &DhtNode,
-    file_hash: Ed2kHash,
-    file_size: u64,
-    timeout: Duration,
-    lookup_started: &mut bool,
-) -> Vec<Ed2kFoundSource> {
-    let mut sources = Vec::new();
-    let deadline = Instant::now() + timeout;
+    mut admit: impl FnMut(Ed2kFoundSource) -> F,
+) -> KadSourceLookup {
+    let deadline = tokio::time::Instant::now() + timeout;
     let retry_delay = Duration::from_millis(ED2K_DOWNLOAD_KAD_SOURCE_RETRY_DELAY_MS);
-    let mut attempts = 0usize;
-
-    while dht.is_running() {
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
+    let mut lookup = KadSourceLookup::default();
+    let mut admitted = 0usize;
+    while dht.is_running() && !cancel.is_cancelled() && tokio::time::Instant::now() < deadline {
+        let attempt = cancel.child_token();
+        let _cancel_on_drop = attempt.clone().drop_guard();
+        let Ok(start) = tokio::time::timeout_at(
+            deadline,
+            dht.search_sources_with_cancel(file_hash, file_size, attempt.clone()),
+        )
+        .await
+        else {
             break;
-        }
-        attempts += 1;
-        let cancel = CancellationToken::new();
-        // The DHT owns its traversal after returning the stream. Dropping
-        // the receiver alone cannot revoke an already admitted lookup.
-        let _cancel_on_drop = cancel.clone().drop_guard();
-        let mut stream = match dht
-            .search_sources_with_cancel(file_hash, file_size, cancel.clone())
-            .await
-        {
-            Ok(stream) => stream,
+        };
+        match start {
+            Ok(mut stream) => {
+                if admitted == 0 {
+                    crate::diag_kad_event::lookup_started(
+                        None,
+                        crate::diag_kad_event::KAD_SEARCH_KIND_FILE,
+                        None,
+                    );
+                }
+                admitted += 1;
+                let dispatch = stream
+                    .take_source_dispatch()
+                    .expect("new source walk has a dispatch receipt");
+                let walked = collect_source_walk(
+                    &mut stream,
+                    dispatch,
+                    &mut lookup.sources,
+                    deadline,
+                    &attempt,
+                    &mut admit,
+                )
+                .await;
+                attempt.cancel();
+                // The terminal receipt covers cancellation between sends,
+                // no eligible contacts, and phase-one-only work. A lost
+                // receipt must neither block shutdown nor authorize a retry.
+                lookup.record_dispatch(settle_source_dispatch(walked, stream.completion()).await);
+                if lookup.unconfirmed || !lookup.sources.is_empty() {
+                    break;
+                }
+            }
             Err(error) => {
                 crate::diag_kad_event::lookup_not_dispatched(
                     None,
@@ -708,101 +848,26 @@ async fn run_kad_source_lookups(
                 ) {
                     break;
                 }
-                let remaining = deadline.saturating_duration_since(Instant::now());
-                if remaining <= retry_delay {
-                    break;
-                }
-                tokio::time::sleep(retry_delay).await;
-                continue;
-            }
-        };
-        if !*lookup_started {
-            crate::diag_kad_event::lookup_started(
-                None,
-                crate::diag_kad_event::KAD_SEARCH_KIND_FILE,
-                None,
-            );
-            *lookup_started = true;
-        }
-
-        loop {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                cancel.cancel();
-                break;
-            }
-            let wait = if sources.is_empty() {
-                remaining
-            } else {
-                remaining.min(Duration::from_millis(
-                    ED2K_DOWNLOAD_KAD_SOURCE_QUIET_DELAY_MS,
-                ))
-            };
-            match tokio::time::timeout(wait, stream.next()).await {
-                Ok(Some(result)) => {
-                    admit_kad_download_source(&mut sources, result);
-                    if sources.len() >= ED2K_DOWNLOAD_KAD_SOURCE_CAP {
-                        cancel.cancel();
-                        tracing::debug!(
-                            "ED2K Kad source lookup reached cap file_hash={} attempts={} source_count={}",
-                            file_hash,
-                            attempts,
-                            sources.len()
-                        );
-                        // kad_event lookup_complete (uniform-diagnostics-v2 §3.3).
-                        crate::diag_kad_event::lookup_complete(
-                            None,
-                            crate::diag_kad_event::KAD_SEARCH_KIND_FILE,
-                            sources.len() as u32,
-                        );
-                        return sources;
-                    }
-                }
-                Ok(None) => break,
-                Err(_) => {
-                    cancel.cancel();
-                    break;
-                }
             }
         }
-
-        cancel.cancel();
-        if !sources.is_empty() {
-            tracing::debug!(
-                "ED2K Kad source lookup produced file_hash={} attempts={} source_count={}",
-                file_hash,
-                attempts,
-                sources.len()
-            );
-            // kad_event lookup_complete (uniform-diagnostics-v2 §3.3).
-            crate::diag_kad_event::lookup_complete(
-                None,
-                crate::diag_kad_event::KAD_SEARCH_KIND_FILE,
-                sources.len() as u32,
-            );
-            return sources;
-        }
-
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining <= retry_delay {
+        if tokio::time::Instant::now() + retry_delay >= deadline {
             break;
         }
-        tokio::time::sleep(retry_delay).await;
+        tokio::select! {
+            () = cancel.cancelled() => break,
+            () = tokio::time::sleep(retry_delay) => {}
+        }
     }
-
-    tracing::debug!(
-        "ED2K Kad source lookup exhausted file_hash={} attempts={} source_count=0",
-        file_hash,
-        attempts
-    );
-    if *lookup_started {
+    if admitted > 0 {
         crate::diag_kad_event::lookup_complete(
             None,
             crate::diag_kad_event::KAD_SEARCH_KIND_FILE,
-            sources.len() as u32,
+            lookup.sources.len() as u32,
         );
     }
-    sources
+    tracing::debug!(%file_hash, admitted, sent=lookup.sent, unconfirmed=lookup.unconfirmed,
+        source_count=lookup.sources.len(), "ED2K Kad source lookup settled");
+    lookup
 }
 
 /// Identity used to recognize and drop our own client from a learned source set

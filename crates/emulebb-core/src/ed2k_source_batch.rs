@@ -11,7 +11,9 @@ use emulebb_kad_proto::Ed2kHash;
 use crate::{CoreState, Transfer};
 
 mod connected;
+mod kad;
 pub(crate) use connected::ConnectedSourceWalk;
+pub(crate) use kad::{KadSourceHistory, claim_kad_source_refresh};
 
 /// Discovery needs scalar job authority, not a hydrated execution or UI row.
 #[derive(Clone, Debug)]
@@ -240,56 +242,6 @@ fn claim_connected_server_source_batch(
         state.ed2k_server_source_last_frame_at = Some(now);
     }
     batch
-}
-
-pub(crate) struct KadSourceReservation {
-    claimed_at: Instant,
-    previous: Option<(Instant, u8)>,
-}
-
-impl KadSourceReservation {
-    pub(crate) fn release_unsent(self, state: &mut CoreState, file_hash: &str) {
-        let history = &mut state.ed2k_kad_source_last_queried;
-        if history
-            .get(file_hash)
-            .is_some_and(|(at, _)| *at == self.claimed_at)
-        {
-            // Preserve the multiplier for the last real lookup. A busy or
-            // disconnected DHT must not spend the next hour of reask time.
-            if let Some(previous) = self.previous {
-                history.insert(file_hash.to_owned(), previous);
-            } else {
-                history.remove(file_hash);
-            }
-        }
-    }
-}
-
-pub(crate) fn claim_kad_source_refresh(
-    state: &mut CoreState,
-    file_hash: &str,
-    now: Instant,
-) -> Option<KadSourceReservation> {
-    let previous = state.ed2k_kad_source_last_queried.get(file_hash).copied();
-    if let Some((last_queried, searches)) = previous {
-        let multiplier = u32::from(searches.max(1));
-        let cooldown = ED2K_KAD_SOURCE_REASK_BASE_COOLDOWN.saturating_mul(multiplier);
-        if now.saturating_duration_since(last_queried) < cooldown {
-            return None;
-        }
-    }
-    let searches = previous.map_or(1, |(_, searches)| {
-        searches
-            .saturating_add(1)
-            .min(ED2K_KAD_SOURCE_REASK_MAX_MULTIPLIER)
-    });
-    state
-        .ed2k_kad_source_last_queried
-        .insert(file_hash.to_string(), (now, searches));
-    Some(KadSourceReservation {
-        claimed_at: now,
-        previous,
-    })
 }
 
 fn is_server_source_batch_transfer_candidate(transfer: &Transfer) -> bool {
@@ -601,24 +553,6 @@ mod tests {
     }
 
     #[test]
-    fn unadmitted_kad_lookup_restores_cooldown_without_clobbering_a_later_claim() {
-        let mut state = core_state_with_transfers([]);
-        let hash = "file";
-        let now = Instant::now();
-        let hour = ED2K_KAD_SOURCE_REASK_BASE_COOLDOWN;
-        let cold = claim_kad_source_refresh(&mut state, hash, now).unwrap();
-        cold.release_unsent(&mut state, hash);
-        assert!(!state.ed2k_kad_source_last_queried.contains_key(hash));
-        let first = claim_kad_source_refresh(&mut state, hash, now).unwrap();
-        let busy = claim_kad_source_refresh(&mut state, hash, now + hour).unwrap();
-        busy.release_unsent(&mut state, hash);
-        assert_eq!(state.ed2k_kad_source_last_queried[hash], (now, 1));
-        let _new = claim_kad_source_refresh(&mut state, hash, now + hour).unwrap();
-        first.release_unsent(&mut state, hash);
-        assert_eq!(state.ed2k_kad_source_last_queried[hash], (now + hour, 2));
-    }
-
-    #[test]
     fn kad_source_refresh_uses_mfc_backoff_per_file() {
         let now = Instant::now();
         let current_hash = Ed2kHash::from_bytes([0x77; 16]);
@@ -626,27 +560,19 @@ mod tests {
         let current = transfer(current_hash, "downloading", 1024);
         let mut state = core_state_with_transfers([current]);
 
-        assert!(claim_kad_source_refresh(&mut state, &current_hash.to_string(), now).is_some());
+        assert!(claim_kad_source_refresh(&mut state, current_hash, now).is_some());
         assert!(
-            claim_kad_source_refresh(
-                &mut state,
-                &current_hash.to_string(),
-                now + Duration::from_secs(5 * 60)
-            )
-            .is_none()
+            claim_kad_source_refresh(&mut state, current_hash, now + Duration::from_secs(5 * 60))
+                .is_none()
+        );
+        assert!(
+            claim_kad_source_refresh(&mut state, other_hash, now + Duration::from_secs(5 * 60))
+                .is_some()
         );
         assert!(
             claim_kad_source_refresh(
                 &mut state,
-                &other_hash.to_string(),
-                now + Duration::from_secs(5 * 60)
-            )
-            .is_some()
-        );
-        assert!(
-            claim_kad_source_refresh(
-                &mut state,
-                &current_hash.to_string(),
+                current_hash,
                 now + ED2K_KAD_SOURCE_REASK_BASE_COOLDOWN + Duration::from_secs(1)
             )
             .is_some()
@@ -654,7 +580,7 @@ mod tests {
         assert!(
             claim_kad_source_refresh(
                 &mut state,
-                &current_hash.to_string(),
+                current_hash,
                 now + ED2K_KAD_SOURCE_REASK_BASE_COOLDOWN + Duration::from_secs(10 * 60)
             )
             .is_none()
@@ -662,7 +588,7 @@ mod tests {
         assert!(
             claim_kad_source_refresh(
                 &mut state,
-                &current_hash.to_string(),
+                current_hash,
                 now + ED2K_KAD_SOURCE_REASK_BASE_COOLDOWN.saturating_mul(3)
                     + Duration::from_secs(2)
             )
@@ -670,7 +596,9 @@ mod tests {
         );
     }
 
-    fn core_state_with_transfers(transfers: impl IntoIterator<Item = Transfer>) -> CoreState {
+    pub(super) fn core_state_with_transfers(
+        transfers: impl IntoIterator<Item = Transfer>,
+    ) -> CoreState {
         let transfers = transfers
             .into_iter()
             .map(|transfer| (transfer.hash.parse::<Ed2kHash>().unwrap(), transfer))
@@ -698,7 +626,7 @@ mod tests {
             ed2k_dead_sources: crate::ed2k_dead_source_list::DeadSourceList::default(),
             ed2k_server_source_last_queried: HashMap::new(),
             ed2k_server_source_last_frame_at: None,
-            ed2k_kad_source_last_queried: HashMap::new(),
+            kad_source_history: Default::default(),
             ed2k_kad_callback_last_sent: HashMap::new(),
             ed2k_server_callback_last_sent: HashMap::new(),
             shared_directories: Vec::new(),

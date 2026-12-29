@@ -2938,7 +2938,7 @@ impl EmulebbCore {
             && dht.is_running()
             && let Some(reservation) = {
                 let mut state = self.state.lock().await;
-                claim_kad_source_refresh(&mut state, &transfer.hash, Instant::now())
+                claim_kad_source_refresh(&mut state, file_hash, Instant::now())
             }
         {
             let timeout = Duration::from_secs(
@@ -2957,15 +2957,22 @@ impl EmulebbCore {
             );
             #[cfg(feature = "packet-diagnostics")]
             crate::diag_sched::kad_download_lookup(transfer.token, file_hash, None);
-            let kad_sources =
-                match collect_kad_ed2k_sources(&dht, file_hash, file_size, timeout, cancel).await {
-                    Some(results) => results,
-                    None => {
-                        let mut state = self.state.lock().await;
-                        reservation.release_unsent(&mut state, &transfer.hash);
-                        Vec::new()
-                    }
-                };
+            let lookup =
+                collect_kad_ed2k_sources(&dht, file_hash, file_size, timeout, cancel, |source| {
+                    self.register_kad_source_observation(
+                        network,
+                        cancel,
+                        transfer.token,
+                        file_hash,
+                        source,
+                    )
+                })
+                .await;
+            if lookup.confirmed_unsent() {
+                let mut state = self.state.lock().await;
+                reservation.release_unsent(&mut state, Instant::now());
+            }
+            let kad_sources = lookup.sources;
             let kad_source_count = kad_sources.len();
             #[cfg(feature = "packet-diagnostics")]
             crate::diag_sched::kad_download_lookup(

@@ -28,9 +28,10 @@ use emulebb_kad_proto::{
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
-use tokio::sync::mpsc;
+use std::time::Duration;
+use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinSet;
+use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, trace, warn};
 
@@ -289,6 +290,7 @@ struct SearchPhaseConfig<'a> {
     work_class: RpcWorkClass,
     cancel: &'a CancellationToken,
     result_tx: Option<mpsc::Sender<SearchResultObservation>>,
+    dispatch_finished: Option<oneshot::Sender<Phase2DispatchStats>>,
 }
 
 struct LookupPhaseConfig<'a> {
@@ -326,6 +328,17 @@ pub async fn run_traversal(
     rpc: &RpcManager,
     initial_candidates: Vec<TraversalContact>,
     config: TraversalConfig,
+) -> TraversalResult {
+    run_traversal_with_dispatch(rpc, initial_candidates, config, None).await
+}
+
+/// Source collectors can start their final reply window once the last
+/// scheduled send has settled. The ordinary terminal receipt stays intact.
+pub(crate) async fn run_traversal_with_dispatch(
+    rpc: &RpcManager,
+    initial_candidates: Vec<TraversalContact>,
+    config: TraversalConfig,
+    dispatch_finished: Option<oneshot::Sender<Phase2DispatchStats>>,
 ) -> TraversalResult {
     let routing_seed_count = initial_candidates.len();
     let TraversalConfig {
@@ -406,6 +419,7 @@ pub async fn run_traversal(
                     work_class,
                     cancel: &cancel,
                     result_tx,
+                    dispatch_finished,
                 },
             )
             .await
@@ -1036,6 +1050,7 @@ async fn run_search_phase(rpc: &RpcManager, config: SearchPhaseConfig<'_>) -> Se
         work_class,
         cancel,
         result_tx,
+        mut dispatch_finished,
     } = config;
     if cancel.is_cancelled() {
         return SearchPhaseResult {
@@ -1108,6 +1123,13 @@ async fn run_search_phase(rpc: &RpcManager, config: SearchPhaseConfig<'_>) -> Se
         }
         if now >= emit_deadline {
             pending_contacts.clear();
+        }
+        // Never infer dispatch from removal from the queue. emit_next_search_packet
+        // can still be waiting for the outbound budget or fail at the socket.
+        if pending_contacts.is_empty()
+            && let Some(finished) = dispatch_finished.take()
+        {
+            let _ = finished.send(dispatch);
         }
         let receive_until = if pending_contacts.is_empty() {
             // All closest nodes have been walked (or active sending stopped):

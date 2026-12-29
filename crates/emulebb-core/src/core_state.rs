@@ -222,7 +222,7 @@ pub(crate) struct CoreState {
     pub(crate) ed2k_dead_sources: DeadSourceList,
     pub(crate) ed2k_server_source_last_queried: HashMap<String, Instant>,
     pub(crate) ed2k_server_source_last_frame_at: Option<Instant>,
-    pub(crate) ed2k_kad_source_last_queried: HashMap<String, (Instant, u8)>,
+    pub(crate) kad_source_history: crate::ed2k_source_batch::KadSourceHistory,
     /// Last settled outbound Kad callback per firewalled peer/route. One inbound
     /// callback session can negotiate all A4AF files, while direct-buddy and
     /// FINDSOURCE routes remain distinct. Enforces the oracle

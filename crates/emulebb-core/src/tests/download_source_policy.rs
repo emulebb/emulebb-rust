@@ -2367,7 +2367,7 @@ fn manifest_progress_includes_hashset_and_partial_piece_bytes() {
 }
 
 #[tokio::test]
-async fn kad_source_acquisition_only_charges_started_lookups_and_releases_the_permit_on_stop() {
+async fn kad_routing_alone_is_unsent_and_releases_the_permit_on_stop() {
     let dht = DhtNode::new(DhtConfig {
         bind_addr: Some((Ipv4Addr::LOCALHOST, 0).into()),
         max_concurrent_searches: 1,
@@ -2378,11 +2378,15 @@ async fn kad_source_acquisition_only_charges_started_lookups_and_releases_the_pe
     let hash = Ed2kHash::from_bytes([0x45; 16]);
     let timeout = Duration::from_secs(45);
     let cancel = CancellationToken::new();
-    let lookup = || collect_kad_ed2k_sources(&dht, hash, 1024, timeout, &cancel);
+    let lookup = || {
+        collect_kad_ed2k_sources(&dht, hash, 1024, timeout, &cancel, |_| {
+            std::future::ready(true)
+        })
+    };
     let no_contacts = tokio::time::timeout(Duration::from_secs(2), lookup())
         .await
         .unwrap();
-    assert!(no_contacts.is_none());
+    assert!(no_contacts.confirmed_unsent());
 
     let sink = tokio::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
         .await
@@ -2397,7 +2401,7 @@ async fn kad_source_acquisition_only_charges_started_lookups_and_releases_the_pe
     .await
     .unwrap();
     dht.set_running(false);
-    assert!(lookup().await.is_none());
+    assert!(lookup().await.confirmed_unsent());
     dht.set_running(true);
     let active = lookup();
     tokio::pin!(active);
@@ -2410,8 +2414,8 @@ async fn kad_source_acquisition_only_charges_started_lookups_and_releases_the_pe
     }
     assert_eq!(dht.available_search_permits(), 0);
     cancel.cancel();
-    assert!(active.await.is_some());
-    assert!(lookup().await.is_none());
+    assert!(active.await.confirmed_unsent());
+    assert!(lookup().await.confirmed_unsent());
     tokio::time::timeout(Duration::from_secs(2), async {
         while dht.available_search_permits() == 0 {
             tokio::task::yield_now().await;
@@ -2419,6 +2423,74 @@ async fn kad_source_acquisition_only_charges_started_lookups_and_releases_the_pe
     })
     .await
     .unwrap();
+}
+
+#[tokio::test]
+async fn kad_source_cancellation_charges_a_query_even_without_a_result() {
+    use emulebb_kad_proto::Res;
+    let dht = DhtNode::new(DhtConfig {
+        bind_addr: Some((Ipv4Addr::LOCALHOST, 0).into()),
+        search_phase2_fanout: 1,
+        obfuscation_enabled: false,
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let peer = tokio::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let mut contact = emulebb_kad_routing::Contact::new(
+        NodeId::from_bytes([0x32; 16]),
+        Ipv4Addr::LOCALHOST,
+        peer.local_addr().unwrap().port(),
+        4662,
+        5,
+    );
+    contact.verified = true;
+    contact.mark_alive();
+    dht.add_contact(contact).await.unwrap();
+    dht.set_running(true);
+    let driver = dht.start();
+    let cancel = CancellationToken::new();
+    let hash = Ed2kHash([0x45; 16]);
+    let observe = async {
+        let mut buf = [0; 2048];
+        loop {
+            let (len, from) = peer.recv_from(&mut buf).await.unwrap();
+            match KadPacket::decode(&buf[..len]).unwrap() {
+                KadPacket::Req(req) => {
+                    let response = KadPacket::Res(Res {
+                        target: req.target,
+                        contacts: Vec::new(),
+                    });
+                    peer.send_to(&response.encode().unwrap(), from)
+                        .await
+                        .unwrap();
+                }
+                KadPacket::SearchSourceReq(req) => {
+                    assert_eq!(req.target, NodeId::from_be_bytes(hash.0));
+                    cancel.cancel();
+                    break;
+                }
+                packet => panic!("unexpected packet {packet:?}"),
+            }
+        }
+    };
+    let lookup =
+        collect_kad_ed2k_sources(&dht, hash, 1024, Duration::from_secs(45), &cancel, |_| {
+            std::future::ready(true)
+        });
+    let (settled, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(lookup, observe)
+    })
+    .await
+    .unwrap();
+    assert_eq!(settled.sent, 1);
+    assert!(!settled.confirmed_unsent());
+    assert!(settled.sources.is_empty());
+    dht.close_transport();
+    driver.abort();
+    let _ = driver.await;
 }
 
 #[test]

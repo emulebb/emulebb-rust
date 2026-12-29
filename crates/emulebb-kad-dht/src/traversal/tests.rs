@@ -483,7 +483,7 @@ fn test_res_contacts_feed_the_addunfiltered_sink_as_they_arrive() {
     let config = LookupPhaseConfig {
         target: NodeId::ZERO,
         search_kind: &search_kind,
-        deadline: std::time::Instant::now() + std::time::Duration::from_secs(1),
+        deadline: Instant::now() + std::time::Duration::from_secs(1),
         query_timeout: std::time::Duration::from_secs(1),
         closest_limit: K,
         req_count: 16,
@@ -817,6 +817,7 @@ async fn test_run_search_phase_collects_results_after_query_timeout_until_deadli
     let _ = run_search_phase(
         &rpc,
         SearchPhaseConfig {
+            dispatch_finished: None,
             responded: std::slice::from_ref(&contact),
             kind: TraversalKind::Keyword {
                 request: SearchKeyReq {
@@ -877,6 +878,7 @@ async fn test_run_search_phase_cancellation_unregisters_search_response() {
         run_search_phase(
             &task_rpc,
             SearchPhaseConfig {
+                dispatch_finished: None,
                 responded: std::slice::from_ref(&task_contact),
                 kind: TraversalKind::Keyword {
                     request: SearchKeyReq {
@@ -1030,6 +1032,7 @@ async fn test_run_search_phase_collects_multiple_search_res_packets() {
     let search_phase = run_search_phase(
         &rpc,
         SearchPhaseConfig {
+            dispatch_finished: None,
             responded: std::slice::from_ref(&contact),
             kind: TraversalKind::Keyword {
                 request: SearchKeyReq {
@@ -1116,6 +1119,7 @@ async fn test_run_search_phase_replays_plain_keyword_request_shape() {
     let _ = run_search_phase(
         &rpc,
         SearchPhaseConfig {
+            dispatch_finished: None,
             responded: std::slice::from_ref(&contact),
             kind: TraversalKind::Keyword {
                 request: SearchKeyReq {
@@ -1177,6 +1181,7 @@ async fn test_run_search_phase_replays_restrictive_keyword_payload() {
     let _ = run_search_phase(
         &rpc,
         SearchPhaseConfig {
+            dispatch_finished: None,
             responded: std::slice::from_ref(&contact),
             kind: TraversalKind::Keyword {
                 request: restrictive_request.clone(),
@@ -1232,6 +1237,7 @@ async fn test_run_search_phase_replays_source_request_wire_shape() {
     let _ = run_search_phase(
         &rpc,
         SearchPhaseConfig {
+            dispatch_finished: None,
             responded: std::slice::from_ref(&contact),
             kind: TraversalKind::Source {
                 request: source_request.clone(),
@@ -1276,6 +1282,190 @@ async fn test_run_search_phase_replays_source_request_wire_shape() {
     assert_eq!(request.size, source_request.size);
 }
 
+#[tokio::test(start_paused = true)]
+async fn source_walk_reports_actual_sends_only_after_the_last_scheduled_contact() {
+    let transport = Arc::new(MockTransport::new("127.0.0.1:0".parse().unwrap()));
+    let rpc = RpcManager::new(
+        Arc::clone(&transport),
+        ObfuscationLayer::new(NodeId::ZERO, 0, false),
+        RpcConfig::default(),
+    );
+    let driver = rpc.start();
+    let target = NodeId::from_bytes([0x33; 16]);
+    let contacts = [31, 32].map(|octet| TraversalContact {
+        id: NodeId::from_bytes([octet; 16]),
+        addr: SocketAddr::from(([192, 168, 1, octet], 4672)),
+        tcp_port: 4662,
+        version: 5,
+    });
+    let cancel = CancellationToken::new();
+    let (finished, mut reported) = oneshot::channel();
+    let phase = run_search_phase(
+        &rpc,
+        SearchPhaseConfig {
+            dispatch_finished: Some(finished),
+            responded: &contacts,
+            kind: TraversalKind::Source {
+                request: SearchSourceReq {
+                    target,
+                    start_position: 0,
+                    size: 2048,
+                },
+            },
+            target,
+            query_timeout: Duration::from_secs(10),
+            emit_deadline: Instant::now() + Duration::from_secs(10),
+            response_deadline: Instant::now() + Duration::from_secs(20),
+            phase2_fanout: 2,
+            last_lookup_response_at: None,
+            jumpstart_idle_grace: Duration::ZERO,
+            jumpstart_tick: SEARCH_JUMPSTART_TICK,
+            work_class: RpcWorkClass::Interactive,
+            cancel: &cancel,
+            result_tx: None,
+        },
+    );
+    tokio::pin!(phase);
+    tokio::select! {
+        _ = &mut phase => panic!("walk stopped after first contact"),
+        _ = tokio::time::sleep(Duration::from_millis(800)) => {}
+    }
+    let first = transport.drain_outgoing();
+    assert_eq!(first.len(), 1);
+    assert_eq!(first[0].0, contacts[0].addr);
+    assert!(matches!(
+        reported.try_recv(),
+        Err(oneshot::error::TryRecvError::Empty)
+    ));
+    let dispatch = tokio::select! {
+        _ = &mut phase => panic!("must keep the reply window open"),
+        counts = &mut reported => counts.unwrap(),
+    };
+    let second = transport.drain_outgoing();
+    assert_eq!(second.len(), 1);
+    assert_eq!(second[0].0, contacts[1].addr);
+    for (_, bytes) in first.iter().chain(&second) {
+        assert!(
+            matches!(KadPacket::decode(bytes).unwrap(), KadPacket::SearchSourceReq(request) if request.target == target)
+        );
+    }
+    assert_eq!(
+        dispatch,
+        Phase2DispatchStats {
+            attempted: 2,
+            sent: 2
+        }
+    );
+    cancel.cancel();
+    assert_eq!(phase.await.dispatch, dispatch);
+    driver.abort();
+}
+
+#[tokio::test]
+async fn source_walk_with_only_an_out_of_range_responder_sends_no_query() {
+    let transport = Arc::new(MockTransport::new("127.0.0.1:0".parse().unwrap()));
+    let rpc = RpcManager::new(
+        Arc::clone(&transport),
+        ObfuscationLayer::new(NodeId::ZERO, 0, false),
+        RpcConfig::default(),
+    );
+    let target = NodeId::ZERO;
+    let distant = TraversalContact {
+        id: NodeId::from_bytes([0xff; 16]),
+        addr: "203.0.113.20:4672".parse().unwrap(),
+        tcp_port: 4662,
+        version: 5,
+    };
+    let phase = run_search_phase(
+        &rpc,
+        SearchPhaseConfig {
+            dispatch_finished: None,
+            responded: &[distant],
+            kind: TraversalKind::Source {
+                request: SearchSourceReq {
+                    target,
+                    start_position: 0,
+                    size: 2048,
+                },
+            },
+            target,
+            query_timeout: Duration::from_secs(10),
+            emit_deadline: Instant::now() + Duration::from_secs(10),
+            response_deadline: Instant::now() + Duration::from_secs(20),
+            phase2_fanout: 2,
+            last_lookup_response_at: None,
+            jumpstart_idle_grace: Duration::ZERO,
+            jumpstart_tick: SEARCH_JUMPSTART_TICK,
+            work_class: RpcWorkClass::Interactive,
+            cancel: &CancellationToken::new(),
+            result_tx: None,
+        },
+    )
+    .await;
+    assert_eq!(
+        phase.terminal_reason,
+        KadSearchTerminalReason::NoEligibleSearchContacts
+    );
+    assert_eq!(phase.dispatch, Phase2DispatchStats::default());
+    assert!(transport.drain_outgoing().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn admitted_source_walk_without_lookup_replies_does_not_dispatch() {
+    let transport = Arc::new(MockTransport::new("127.0.0.1:0".parse().unwrap()));
+    let rpc = RpcManager::new(
+        Arc::clone(&transport),
+        ObfuscationLayer::new(NodeId::ZERO, 0, false),
+        RpcConfig::default(),
+    );
+    let driver = rpc.start();
+    let target = NodeId::ZERO;
+    let seed = TraversalContact {
+        id: NodeId::from_bytes([1; 16]),
+        addr: "192.168.1.1:4672".parse().unwrap(),
+        tcp_port: 4662,
+        version: 5,
+    };
+    let result = run_traversal(
+        &rpc,
+        vec![seed],
+        TraversalConfig {
+            target,
+            search_kind: TraversalKind::Source {
+                request: SearchSourceReq {
+                    target,
+                    start_position: 0,
+                    size: 2048,
+                },
+            },
+            timeout: Duration::from_secs(10),
+            response_grace: Duration::ZERO,
+            query_timeout: Duration::from_secs(1),
+            phase2_fanout: 1,
+            more_results: MoreResultsMode::Maximize,
+            cancel: CancellationToken::new(),
+            result_tx: None,
+            work_class: RpcWorkClass::Interactive,
+            ip_filter: None,
+            res_contact_sink: None,
+        },
+    )
+    .await;
+    assert_eq!(
+        result.terminal_reason,
+        KadSearchTerminalReason::NoRespondingContacts
+    );
+    assert_eq!(result.phase2_dispatch, Phase2DispatchStats::default());
+    let outgoing = transport.drain_outgoing();
+    assert!(!outgoing.is_empty());
+    assert!(
+        outgoing
+            .iter()
+            .all(|(_, bytes)| matches!(KadPacket::decode(bytes), Ok(KadPacket::Req(_))))
+    );
+    driver.abort();
+}
+
 #[tokio::test]
 async fn test_run_search_phase_walks_one_contact_per_jumpstart_tick() {
     let transport = Arc::new(MockTransport::new("127.0.0.1:0".parse().unwrap()));
@@ -1311,6 +1501,7 @@ async fn test_run_search_phase_walks_one_contact_per_jumpstart_tick() {
             run_search_phase(
                 &rpc,
                 SearchPhaseConfig {
+                    dispatch_finished: None,
                     responded: &test_contacts,
                     kind: TraversalKind::Keyword {
                         request: SearchKeyReq {
@@ -1321,7 +1512,7 @@ async fn test_run_search_phase_walks_one_contact_per_jumpstart_tick() {
                     },
                     target,
                     // This is a wall-clock test (the worker schedules on
-                    // std::time::Instant), so the windows are sized generously to
+                    // the runtime clock), so the windows are sized generously to
                     // tolerate scheduler jitter when the suite runs under parallel
                     // load: first emit ~60ms (idle grace), second ~260ms (one
                     // jumpstart tick later). The two drains below sample at 150ms
@@ -1550,7 +1741,7 @@ async fn keyword_traversal_collects_reply_after_active_deadline() {
 
     // The private traversal start is after this lower bound and before its
     // outgoing lookup is observed. Bracket it instead of assuming task-spawn
-    // time equals the traversal's own std::time::Instant.
+    // time equals the traversal's own start.
     let before_run = Instant::now();
     let observer_transport = Arc::clone(&transport);
     let replies = tokio::spawn(async move {
@@ -1687,6 +1878,7 @@ async fn search_phase_reports_no_responding_contacts_without_dispatch() {
     let search_phase = run_search_phase(
         &rpc,
         SearchPhaseConfig {
+            dispatch_finished: None,
             responded: &[],
             kind: TraversalKind::Keyword {
                 request: SearchKeyReq {
@@ -2354,6 +2546,7 @@ async fn test_find_buddy_action_walk_targets_each_tolerated_responder() {
     let _ = run_search_phase(
         &rpc,
         SearchPhaseConfig {
+            dispatch_finished: None,
             responded: &responded,
             kind: TraversalKind::FindBuddy {
                 request: request.clone(),
@@ -2449,6 +2642,7 @@ async fn test_find_buddy_walk_replaces_refused_ips_within_the_oracle_answer_targ
     let _ = run_search_phase(
         &rpc,
         SearchPhaseConfig {
+            dispatch_finished: None,
             responded: &responded,
             kind,
             target,

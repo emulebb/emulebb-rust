@@ -7,6 +7,12 @@ impl EmulebbCore {
         let Ok(mut cursors) = self.cleanup_cursors.try_lock() else {
             return Ok(());
         };
+        if let Err(error) = self
+            .maintain_kad_source_history(std::time::Instant::now())
+            .await
+        {
+            tracing::warn!(%error, "Kad source history cleanup deferred");
+        }
         let (next, removed) = self
             .ed2k_transfers
             .recover_removed_download_jobs_page(cursors.0, 4)
