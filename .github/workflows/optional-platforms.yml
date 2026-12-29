@@ -27,8 +27,8 @@ env:
   RUST_BACKTRACE: 1
   EMULEBB_BUILD_REF: b7fbc019971122e16c466c96a824a6f5c877b492
   EMULEBB_ANDROID_BUILD_REF: d6b50535f82aaff0e85f868755da8ab603a79a14
-  EMULEBB_BUILD_TESTS_REF: 3eef69958597c9607ebfddf8fc578e4e24d44f20
-  EMULEBB_TOOLING_REF: f38d96f0ed46235cca829f3999864f2dbdfec5e9
+  EMULEBB_BUILD_TESTS_REF: fdd94d275dcd1c14e6058295abb0422293c25c07
+  EMULEBB_TOOLING_REF: 36abf1fc0bf6bbed2110ddb8cb5a42880d871cfe
   # Pin the native NAT sources linked by the sys crates.
   MINIUPNP_REF: 4e7a10948004ca2085ac8103e14fc77edb898b4c
   PCPNATPMP_REF: fc441bde5ecb3eb960be93e1cc6a880aff704cfc
@@ -376,9 +376,9 @@ jobs:
       EMULEBB_SOURCE_REVISION: ${{ github.sha }}
       MINIUPNP_ROOT: ${{ github.workspace }}/.ci/emulebb-miniupnp
       PCPNATPMP_ROOT: ${{ github.workspace }}/.ci/emulebb-libpcpnatpmp
-      SHUTDOWN_HARNESS_REF: 3eef69958597c9607ebfddf8fc578e4e24d44f20
-      SHUTDOWN_TOOLING_REF: f38d96f0ed46235cca829f3999864f2dbdfec5e9
-      SHUTDOWN_CONTRACT_SHA256: 7e64cedd9222becc35ce9e10eaa01bdac3d1e7047638e6762c6597ff94f5e75c
+      SHUTDOWN_HARNESS_REF: fdd94d275dcd1c14e6058295abb0422293c25c07
+      SHUTDOWN_TOOLING_REF: 36abf1fc0bf6bbed2110ddb8cb5a42880d871cfe
+      SHUTDOWN_CONTRACT_SHA256: 5517fa8a064b90df5109d17e1d47634dfa3c30721e30e768ab65257e22913f73
     steps:
       - name: Verify the requested immutable ARM64 candidate
         shell: bash
