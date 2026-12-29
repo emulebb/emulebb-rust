@@ -13,6 +13,11 @@ from pathlib import Path, PurePosixPath
 import yaml
 
 
+def load_workflow_yaml(text: str | bytes) -> dict | None:
+    """Use the safe LibYAML parser where available, with the same pure Python fallback."""
+    return yaml.load(text, Loader=getattr(yaml, "CSafeLoader", yaml.SafeLoader))
+
+
 ROOT = Path(__file__).resolve().parents[1]
 POLICY_PATH = ROOT / "policy" / "rust-client.toml"
 OMISSIONS_PATH = ROOT / "policy" / "rust-client-omissions.toml"
@@ -739,7 +744,7 @@ def check_source_contracts(preflight_jobs: dict, contracts_text: str | None) -> 
 
     if contracts_text is None:
         contracts_text = (ROOT / ".github/workflows/ci-contracts.yml").read_text(encoding="utf-8")
-    workflow = yaml.safe_load(contracts_text) or {}
+    workflow = load_workflow_yaml(contracts_text) or {}
     job = workflow.get("jobs", {}).get("contracts", {})
     steps = job.get("steps", [])
     if job.get("env", {}).get("EMULEBB_WORKSPACE_ROOT") != "${{ github.workspace }}":
@@ -832,9 +837,9 @@ def check_required_ci_gates(
         for fragment, (source, description) in required.items()
         if fragment not in source
     ]
-    ci_config = yaml.safe_load(ci) or {}
+    ci_config = load_workflow_yaml(ci) or {}
     jobs = ci_config.get("jobs", {})
-    optional_config = yaml.safe_load(optional) or {}
+    optional_config = load_workflow_yaml(optional) or {}
     optional_jobs = optional_config.get("jobs", {})
     ready = "(github.event_name != 'pull_request' || github.event.pull_request.draft == false)"
     draft = "(github.event_name == 'pull_request' && github.event.pull_request.draft == true)"
@@ -891,7 +896,7 @@ def check_required_ci_gates(
                 or set(caller.get("needs", [])) != {"single-active-pr", "workflow-lint", "change-scope"}
                 or caller.get("with")):
             errors.append("CI must call the shared preflight without passing checkout inputs")
-    preflight_jobs = (yaml.safe_load(preflight_source) or {}).get("jobs", {})
+    preflight_jobs = (load_workflow_yaml(preflight_source) or {}).get("jobs", {})
     preflight = preflight_jobs.get("preflight", {})
     errors.extend(check_source_contracts(preflight_jobs, contracts_text))
     steps = preflight.get("steps", [])
@@ -984,7 +989,7 @@ def check_required_ci_gates(
             or optional_jobs.get("single-active-pr", {}).get("if") != f"${{{{ {normal_optional} }}}}"):
         errors.append("manual macOS shutdown must use one isolated native ARM64 job and preserve ordinary CI")
     bootstrap_commands = []
-    codeql_jobs = (yaml.safe_load(codeql) or {}).get("jobs", {})
+    codeql_jobs = (load_workflow_yaml(codeql) or {}).get("jobs", {})
     full_condition = "${{ needs.change-scope.outputs.scope == 'full' }}"
     for filename, workflow_jobs, aggregate_name, heavy in (
         ("ci.yml", jobs, "required-ci", ("preflight",)),
@@ -1198,7 +1203,7 @@ def check_workflow_job_timeouts(
 
     errors = []
     for filename in sorted(required.keys() | texts.keys()):
-        workflow = yaml.safe_load(texts.get(filename, "")) or {}
+        workflow = load_workflow_yaml(texts.get(filename, "")) or {}
         jobs = workflow.get("jobs", {})
         runnable = {name: job for name, job in jobs.items() if job and job.get("runs-on")}
         for name in sorted(required.get(filename, set()) - runnable.keys()):
@@ -1304,7 +1309,7 @@ def check_live_rest_openapi_ci(workflow_text: str | None = None) -> list[str]:
         for fragment, description in required.items()
         if fragment not in text
     ]
-    workflow_config = yaml.safe_load(text) or {}
+    workflow_config = load_workflow_yaml(text) or {}
     live = workflow_config.get("jobs", {}).get("rest-openapi", {})
     env = workflow_config.get("env", {})
     inputs = json.loads((ROOT / "tools/ci-toolchain.json").read_text(encoding="utf-8"))["inputs"]
@@ -1453,7 +1458,7 @@ def check_release_input_preflight(workflow_text: str | None = None) -> list[str]
     """Keep deterministic input checks on the common, fail-closed producer edge."""
     workflow = ROOT / ".github/workflows/release.yml"
     text = workflow.read_text(encoding="utf-8") if workflow_text is None else workflow_text
-    release = yaml.safe_load(text) or {}
+    release = load_workflow_yaml(text) or {}
     jobs = release.get("jobs", {})
     gate = jobs.get("verify-source", {})
     errors = []
@@ -1616,7 +1621,7 @@ def check_nightly_coordination(
         for fragment, (source, description) in required.items()
         if fragment not in source
     ]
-    nightly = yaml.safe_load(workflow)
+    nightly = load_workflow_yaml(workflow)
     triggers = nightly.get(True, nightly.get("on", {}))
     if not isinstance(triggers, dict) or set(triggers) != {"workflow_dispatch"}:
         errors.append("Nightly must run only on manual workflow_dispatch")
@@ -1977,7 +1982,7 @@ def check_release_android_packages(workflow_text: str | None = None) -> list[str
     """Require source-bound Android packages for both full release channels."""
     text = (ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8") \
         if workflow_text is None else workflow_text
-    workflow = yaml.safe_load(text)
+    workflow = load_workflow_yaml(text)
     jobs = workflow.get("jobs", {})
     android = jobs.get("android-package", {})
     assemble = jobs.get("assemble-candidate", {})
@@ -2302,7 +2307,7 @@ def check_release_output_paths(workflow_text: str | None = None) -> list[str]:
     else:
         smoke_body = smoke_job.group("body")
         if workflow_text is None:
-            steps = yaml.safe_load(text)["jobs"]["native-package-smoke"]["steps"]
+            steps = load_workflow_yaml(text)["jobs"]["native-package-smoke"]["steps"]
             upgrades = [step for step in steps if script in step.get("run", "")
                         and "--upgrade-from-windows-zip" in step["run"]]
             upgrade_guard = (
@@ -2337,7 +2342,7 @@ def check_hosted_package_smoke_inputs(workflow_text: str | None = None) -> list[
     """Check the actual consumers, after expanding shared release steps."""
     workflow = ROOT / ".github/workflows/release.yml"
     text = workflow.read_text(encoding="utf-8") if workflow_text is None else workflow_text
-    workflow_data = yaml.safe_load(text)
+    workflow_data = load_workflow_yaml(text)
     jobs = workflow_data["jobs"]
     package_smoke = ".ci/emulebb-build-tests/scripts/smoke-rust-release-package.py"
     contract = "${{ github.workspace }}/.ci/emulebb-tooling/docs/products/emulebb-rust/api/REST-API-OPENAPI.yaml"

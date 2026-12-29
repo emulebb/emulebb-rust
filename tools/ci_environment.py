@@ -10,6 +10,7 @@ from pathlib import Path, PurePosixPath
 import platform
 import re
 import shutil
+import socket
 import subprocess
 import sys
 import tarfile
@@ -26,6 +27,16 @@ sys.dont_write_bytecode = True
 ROOT = Path(__file__).resolve().parents[1]
 TOOLCHAIN = json.loads((ROOT / "tools/ci-toolchain.json").read_text(encoding="utf-8"))
 VERSION_PROBE_DIAGNOSTIC_BYTES = 4096
+
+
+def check_kad_peers() -> None:
+    """Fail before a native build if the independent Kad UDP peers cannot bind."""
+    for address in ("127.0.0.1", "127.0.0.2", "127.0.0.3"):
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as peer:
+                peer.bind((address, 0))
+        except OSError as error:
+            raise RuntimeError(f"Kad tests need UDP on {address}. Check the loopback aliases.") from error
 
 
 def require_version(name: str, actual: str, expected: str) -> str:
@@ -315,11 +326,17 @@ if __name__ == "__main__":
     from rust_quality_gate import build_env
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--scope", choices=("full", "quality"), default="full")
-    parser.add_argument("--require-native-inputs", action="store_true",
-                        help="Admit CI fanout only for the exact hosted source and clean pinned native inputs.")
-    parser.add_argument("--rust-cache-workspaces", action="store_true",
-                        help="Emit the runner-relative rust-cache workspace mapping for GitHub Actions.")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--require-native-inputs", action="store_true",
+                      help="Admit CI fanout only for the exact hosted source and clean pinned native inputs.")
+    mode.add_argument("--rust-cache-workspaces", action="store_true",
+                      help="Emit the runner-relative rust-cache workspace mapping for GitHub Actions.")
+    mode.add_argument("--check-kad-peers", action="store_true",
+                      help="Test Kad loopback binds without changing the runner network configuration.")
     args = parser.parse_args()
+    if args.check_kad_peers:
+        check_kad_peers()
+        raise SystemExit(0)
     if args.rust_cache_workspaces:
         mapping = checked_cache_mapping(build_env())
         with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as output:

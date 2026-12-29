@@ -314,9 +314,12 @@ jobs:
         env:
           CARGO_TARGET_DIR: ${{ runner.temp }}/emulebb-rust-out/builds/rust/target
 
-      - name: Configure the second loopback peer for Kad callback tests
-        # macOS requires an assigned address for both peers' real socket binds.
-        run: sudo /sbin/ifconfig lo0 inet 127.0.0.2 netmask 255.255.255.255 alias
+      - name: Prepare and verify distinct Kad peers before compiling
+        # macOS needs each local address assigned for UDP firewall and store tests.
+        run: |
+          sudo /sbin/ifconfig lo0 inet 127.0.0.2 netmask 255.255.255.255 alias
+          sudo /sbin/ifconfig lo0 inet 127.0.0.3 netmask 255.255.255.255 alias
+          python -B tools/ci_environment.py --check-kad-peers
 
       - name: Check Rust with Clippy
         env: &macos-build-environment

@@ -21,6 +21,34 @@ import yaml
 
 
 class CiEnvironmentTests(unittest.TestCase):
+    def test_macos_binds_every_kad_peer_before_compiling(self):
+        workflow = yaml.safe_load((ROOT / ".github/workflows/optional-platforms.yml").read_bytes())
+        steps = workflow["jobs"]["build-macos"]["steps"]
+        setup = next(i for i, step in enumerate(steps) if "--check-kad-peers" in step.get("run", ""))
+        build = next(i for i, step in enumerate(steps) if "rust_quality_gate.py clippy" in step.get("run", ""))
+        self.assertLess(setup, build)
+        commands = steps[setup]["run"].strip().splitlines()
+        self.assertEqual(commands[-1], "python -B tools/ci_environment.py --check-kad-peers")
+        for peer in ("127.0.0.2", "127.0.0.3"):
+            self.assertIn(f"sudo /sbin/ifconfig lo0 inet {peer} netmask 255.255.255.255 alias", commands[:-1])
+
+    def test_kad_peer_check_cannot_replace_preflight(self):
+        command = [sys.executable, "-B", str(ROOT / "tools/ci_environment.py"),
+                   "--require-native-inputs", "--check-kad-peers"]
+        result = subprocess.run(command, capture_output=True, text=True, timeout=10)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("--check-kad-peers", result.stderr)
+        self.assertIn("--require-native-inputs", result.stderr)
+
+    def test_incomplete_kad_peer_setup_names_the_missing_address(self):
+        with patch.object(ENV.socket, "socket") as socket:
+            bind = socket.return_value.__enter__.return_value.bind
+            bind.side_effect = [None, None, OSError("address unavailable")]
+            with self.assertRaisesRegex(RuntimeError, r"UDP on 127\.0\.0\.3"):
+                ENV.check_kad_peers()
+            self.assertEqual(bind.call_args_list, [call((f"127.0.0.{n}", 0)) for n in (1, 2, 3)])
+            self.assertEqual(socket.return_value.__exit__.call_count, 3)
+
     def test_rust_cache_resolves_to_the_external_cargo_target(self):
         for paths, workspace, target in (
             (ntpath, r"D:\a\emulebb-rust\emulebb-rust", r"d:\a\_temp\out with spaces\target"),

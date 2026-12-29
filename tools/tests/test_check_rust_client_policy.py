@@ -1,9 +1,12 @@
 from __future__ import annotations
 
+from functools import partial
 import importlib.util
 import re
 import unittest
 from pathlib import Path
+
+import yaml
 
 
 CHECKER_PATH = Path(__file__).resolve().parents[1] / "check_rust_client_policy.py"
@@ -11,6 +14,23 @@ SPEC = importlib.util.spec_from_file_location("check_rust_client_policy", CHECKE
 assert SPEC is not None and SPEC.loader is not None
 CHECKER = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(CHECKER)
+dump_workflow = partial(yaml.dump, Dumper=getattr(yaml, "CSafeDumper", yaml.SafeDumper))
+
+
+class TestWorkflowParsing(unittest.TestCase):
+    def test_workflow_values_match_portable_safe_yaml(self) -> None:
+        paths = sorted((CHECKER.ROOT / ".github/workflows").glob("*.y*ml"))
+        self.assertTrue(paths)
+        for path in paths:
+            with self.subTest(workflow=path.name):
+                source = path.read_bytes()
+                parsed = CHECKER.load_workflow_yaml(source)
+                self.assertEqual(parsed, yaml.safe_load(source))
+                self.assertEqual(CHECKER.load_workflow_yaml(dump_workflow(parsed)), parsed)
+
+    def test_nonstandard_tags_remain_unsupported(self) -> None:
+        with self.assertRaises(yaml.constructor.ConstructorError):
+            CHECKER.load_workflow_yaml("jobs: !unsupported {}")
 
 
 class TestBehaviorAuthority(unittest.TestCase):
@@ -333,11 +353,10 @@ run: go run github.com/rhysd/actionlint/cmd/actionlint@v1.7.12
 
 class TestRequiredCiGates(unittest.TestCase):
     def test_expensive_jobs_cannot_start_before_workflow_lint(self) -> None:
-        import yaml
         path = CHECKER.ROOT / ".github/workflows/ci.yml"
-        ci = yaml.safe_load(path.read_text(encoding="utf-8"))
+        ci = CHECKER.load_workflow_yaml(path.read_text(encoding="utf-8"))
         ci["jobs"]["quality"]["needs"] = "single-active-pr"
-        errors = CHECKER.check_required_ci_gates(yaml.safe_dump(ci))
+        errors = CHECKER.check_required_ci_gates(dump_workflow(ci))
         self.assertTrue(any("quality must wait for workflow-lint" in error for error in errors))
 
     def test_current_workflows_expose_stable_aggregate_checks(self) -> None:
@@ -358,7 +377,6 @@ class TestRequiredCiGates(unittest.TestCase):
         self.assertTrue(any("Linux build result verification" in error for error in errors))
 
     def test_contract_checks_cannot_be_decoupled_from_the_selected_revisions(self) -> None:
-        import yaml
         workflows = CHECKER.ROOT / ".github/workflows"
         for fault, expected in (
             ("missing-gate", "compilation must depend"), ("other-branch", "source contracts at the caller SHA"),
@@ -369,8 +387,8 @@ class TestRequiredCiGates(unittest.TestCase):
             ("missing-validator-deps", "requirements-release-preflight.txt"),
         ):
             with self.subTest(fault=fault):
-                gates = yaml.safe_load((workflows / "ci-preflight.yml").read_bytes())
-                contracts = yaml.safe_load((workflows / "ci-contracts.yml").read_bytes())
+                gates = CHECKER.load_workflow_yaml((workflows / "ci-preflight.yml").read_bytes())
+                contracts = CHECKER.load_workflow_yaml((workflows / "ci-contracts.yml").read_bytes())
                 steps = contracts["jobs"]["contracts"]["steps"]
                 if fault == "missing-gate":
                     del gates["jobs"]["preflight"]["needs"]
@@ -393,19 +411,18 @@ class TestRequiredCiGates(unittest.TestCase):
                 elif fault == "missing-validator-deps":
                     install = next(step for step in steps if "pip install" in step.get("run", ""))
                     install["run"] = "python -m pip install -r tools/requirements-ci.txt"
-                errors = CHECKER.check_required_ci_gates(preflight_text=yaml.safe_dump(gates),
-                                                         contracts_text=yaml.safe_dump(contracts))
+                errors = CHECKER.check_required_ci_gates(preflight_text=dump_workflow(gates),
+                                                         contracts_text=dump_workflow(contracts))
                 self.assertTrue(any(expected in error for error in errors), errors)
 
     def test_preflight_cannot_be_skipped_waived_or_bypassed_by_fanout(self) -> None:
-        import yaml
         path = CHECKER.ROOT / ".github/workflows/ci.yml"
         preflight_path = CHECKER.ROOT / ".github/workflows/ci-preflight.yml"
         for fault in ("missing-needs", "always-fanout", "waived-check", "conditional-check", "late-lock", "missing-aggregate",
                       "wrong-pin", "dynamic-pin", "caller-input", "missing-optional-edge", "draft-protected-name"):
             with self.subTest(fault=fault):
-                ci = yaml.safe_load(path.read_text(encoding="utf-8"))
-                preflight = yaml.safe_load(preflight_path.read_text(encoding="utf-8"))
+                ci = CHECKER.load_workflow_yaml(path.read_text(encoding="utf-8"))
+                preflight = CHECKER.load_workflow_yaml(preflight_path.read_text(encoding="utf-8"))
                 jobs = ci["jobs"]
                 if fault == "missing-needs":
                     jobs["build-test"]["needs"].remove("preflight")
@@ -442,7 +459,7 @@ class TestRequiredCiGates(unittest.TestCase):
                 else:
                     jobs["required-ci"]["name"] = "Required CI"
                     expected = "keep draft feedback out"
-                errors = CHECKER.check_required_ci_gates(yaml.safe_dump(ci), preflight_text=yaml.safe_dump(preflight))
+                errors = CHECKER.check_required_ci_gates(dump_workflow(ci), preflight_text=dump_workflow(preflight))
                 self.assertTrue(any(expected in error for error in errors), errors)
 
     def test_android_failure_cannot_be_omitted_from_optional_outcomes(self) -> None:
@@ -451,27 +468,25 @@ class TestRequiredCiGates(unittest.TestCase):
         self.assertTrue(any("Android build result verification" in error for error in errors))
 
     def test_manual_macos_shutdown_cannot_replace_ordinary_platform_checks(self) -> None:
-        import yaml
-        optional = yaml.safe_load((CHECKER.ROOT / ".github/workflows/optional-platforms.yml").read_text(encoding="utf-8"))
+        optional = CHECKER.load_workflow_yaml((CHECKER.ROOT / ".github/workflows/optional-platforms.yml").read_text(encoding="utf-8"))
         jobs = optional["jobs"]
         jobs["macos-shutdown"]["if"] = "${{ inputs.lane == 'macos-shutdown' }}"
         jobs["change-scope"]["if"] = "${{ false }}"
         jobs["optional-platform-ci"]["if"] = "${{ false }}"
-        errors = CHECKER.check_required_ci_gates(optional_text=yaml.safe_dump(optional))
+        errors = CHECKER.check_required_ci_gates(optional_text=dump_workflow(optional))
         self.assertTrue(any("one isolated native ARM64 job" in error for error in errors), errors)
         self.assertTrue(any("retain read-only trusted classification" in error for error in errors), errors)
         self.assertTrue(any("aggregate must always evaluate trusted classification" in error for error in errors), errors)
 
     def test_native_arm64_cannot_move_from_mandatory_to_optional_ci(self) -> None:
-        import yaml
-        ci = yaml.safe_load((CHECKER.ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8"))
-        optional = yaml.safe_load(
+        ci = CHECKER.load_workflow_yaml((CHECKER.ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8"))
+        optional = CHECKER.load_workflow_yaml(
             (CHECKER.ROOT / ".github/workflows/optional-platforms.yml").read_text(encoding="utf-8")
         )
         matrix = ci["jobs"]["build-test"]["strategy"]["matrix"]
         matrix["runner"] = matrix["runner"].replace(',"windows-11-arm"', "")
         optional["jobs"]["build-macos"]["strategy"]["matrix"]["runner"].append("windows-11-arm")
-        errors = CHECKER.check_required_ci_gates(yaml.safe_dump(ci), optional_text=yaml.safe_dump(optional))
+        errors = CHECKER.check_required_ci_gates(dump_workflow(ci), optional_text=dump_workflow(optional))
         self.assertTrue(any("mandatory CI must preserve native Windows/Linux" in error for error in errors))
 
 
@@ -586,13 +601,12 @@ ref: main
 
 class TestReleaseCiGate(unittest.TestCase):
     def test_managed_release_workflow_launch_and_checkout_must_match_the_validator(self) -> None:
-        import yaml
         text = (CHECKER.ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
         self.assertEqual(CHECKER.check_release_input_preflight(text), [])
         for name, (filename, argument) in CHECKER.RELEASE_BUILDER_LAUNCHES.items():
             for mutation in ("workflow", "checkout", "both"):
                 with self.subTest(job=name, mutation=mutation):
-                    workflow = yaml.safe_load(text)
+                    workflow = CHECKER.load_workflow_yaml(text)
                     job = workflow["jobs"][name]
                     other = "a" * 40
                     if mutation in {"workflow", "both"}:
@@ -600,10 +614,9 @@ class TestReleaseCiGate(unittest.TestCase):
                     if mutation in {"checkout", "both"}:
                         job["with"][argument] = other
                     self.assertIn(f"{name} must launch and check out the pinned release validator revision",
-                                  CHECKER.check_release_input_preflight(yaml.safe_dump(workflow)))
+                                  CHECKER.check_release_input_preflight(dump_workflow(workflow)))
 
     def test_release_inputs_cannot_use_the_wrong_roles_or_bypass_preflight(self) -> None:
-        import yaml
         text = (CHECKER.ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
         self.assertEqual(CHECKER.check_release_input_preflight(text), [])
         for mutation in ("wrong-checkout", "wrong-image", "missing-edge", "waived-policy", "inputs-after-source",
@@ -612,7 +625,7 @@ class TestReleaseCiGate(unittest.TestCase):
                          "fixtures-wrong-builder", "fixtures-before-checkout", "fixtures-after-checks",
                          "fixtures-missing-version"):
             with self.subTest(mutation=mutation):
-                workflow = yaml.safe_load(text)
+                workflow = CHECKER.load_workflow_yaml(text)
                 steps = workflow["jobs"]["verify-source"]["steps"]
                 gate = next(step for step in steps if "tools/check_release_preflight.py" in step.get("run", ""))
                 media = next(step for step in steps if "tools/check_release_access.py" in step.get("run", ""))
@@ -665,7 +678,7 @@ class TestReleaseCiGate(unittest.TestCase):
                 else:
                     steps.remove(gate)
                     steps.append(gate)
-                self.assertTrue(CHECKER.check_release_input_preflight(yaml.safe_dump(workflow)))
+                self.assertTrue(CHECKER.check_release_input_preflight(dump_workflow(workflow)))
 
     def test_current_workflow_requires_all_green_source_checks(self) -> None:
         self.assertEqual(CHECKER.check_release_ci_gate(), [])
@@ -794,15 +807,14 @@ class TestNightlyCoordination(unittest.TestCase):
                       CHECKER.check_nightly_coordination(workflow_text=implicit))
 
     def test_api28_requires_exact_caller_permission_ceiling(self) -> None:
-        import yaml
 
-        workflow = yaml.safe_load((CHECKER.ROOT / ".github/workflows/nightly.yml").read_text(encoding="utf-8"))
+        workflow = CHECKER.load_workflow_yaml((CHECKER.ROOT / ".github/workflows/nightly.yml").read_text(encoding="utf-8"))
         permissions = workflow["jobs"]["android-api28-candidate"]["permissions"]
         for scope, access in (("packages", "read"), ("actions", "write"), ("issues", "write")):
             with self.subTest(scope=scope):
                 original = permissions.copy()
                 permissions[scope] = access
-                errors = CHECKER.check_nightly_coordination(workflow_text=yaml.safe_dump(workflow))
+                errors = CHECKER.check_nightly_coordination(workflow_text=dump_workflow(workflow))
                 self.assertTrue(any("exact reusable permission ceiling" in error for error in errors))
                 permissions.clear()
                 permissions.update(original)
@@ -1127,10 +1139,10 @@ class TestOmissionRegistry(unittest.TestCase):
 class TestHostedPackageSmokeInputs(unittest.TestCase):
     def setUp(self) -> None:
         path = CHECKER.ROOT / ".github/workflows/release.yml"
-        self.workflow = CHECKER.yaml.safe_load(path.read_text(encoding="utf-8"))
+        self.workflow = CHECKER.load_workflow_yaml(path.read_text(encoding="utf-8"))
 
     def errors(self) -> list[str]:
-        return CHECKER.check_hosted_package_smoke_inputs(CHECKER.yaml.safe_dump(self.workflow))
+        return CHECKER.check_hosted_package_smoke_inputs(dump_workflow(self.workflow))
 
     def test_current_release_binds_the_actual_smoke_inputs(self) -> None:
         self.assertEqual(self.errors(), [])

@@ -1,5 +1,6 @@
 """Android developer artifacts extend nightly without replacing native proofs."""
 from copy import deepcopy
+from functools import partial
 from pathlib import Path
 import sys
 import unittest
@@ -11,11 +12,13 @@ sys.path.insert(0, str(ROOT / "tools"))
 import check_rust_client_policy as POLICY
 import release_publish as PUBLISH
 
+dump_workflow = partial(yaml.dump, Dumper=getattr(yaml, "CSafeDumper", yaml.SafeDumper))
+
 
 class AndroidReleaseWorkflowTests(unittest.TestCase):
     def setUp(self):
         self.text = (ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
-        self.workflow = yaml.safe_load(self.text)
+        self.workflow = POLICY.load_workflow_yaml(self.text)
         self.jobs = self.workflow["jobs"]
 
     def test_current_android_release_graph_passes_policy(self):
@@ -41,11 +44,11 @@ class AndroidReleaseWorkflowTests(unittest.TestCase):
             with self.subTest(job=job):
                 workflow = deepcopy(self.workflow)
                 workflow["jobs"][job]["permissions"] = {"contents": "read", "packages": "write"}
-                errors = POLICY.check_release_android_packages(yaml.safe_dump(workflow))
+                errors = POLICY.check_release_android_packages(dump_workflow(workflow))
                 self.assertTrue(any(f"API 28 release job {job} must have only read-only" in error for error in errors))
         workflow = deepcopy(self.workflow)
         workflow["permissions"]["contents"] = "write"
-        errors = POLICY.check_release_android_packages(yaml.safe_dump(workflow))
+        errors = POLICY.check_release_android_packages(dump_workflow(workflow))
         self.assertTrue(any("API 28 release job android-apk-package" in error for error in errors))
 
     def test_each_failed_prerequisite_remains_blocking_when_android_is_required(self):
@@ -62,7 +65,7 @@ class AndroidReleaseWorkflowTests(unittest.TestCase):
             with self.subTest(condition=mutated):
                 workflow = deepcopy(self.workflow)
                 workflow["jobs"]["assemble-candidate"]["if"] = mutated
-                self.assertTrue(POLICY.check_release_android_packages(yaml.safe_dump(workflow)))
+                self.assertTrue(POLICY.check_release_android_packages(dump_workflow(workflow)))
 
     def test_pre_emulator_admission_cannot_be_bypassed_or_use_unqualified_artifacts(self):
         for fault in ("runtime-edge", "wrong-harness", "wrong-archive", "self-expected-digest", "secrets", "waiver",
@@ -90,7 +93,7 @@ class AndroidReleaseWorkflowTests(unittest.TestCase):
                     admission["steps"][-1]["env"]["TEST_SECRET"] = "${{ secrets.TEST_SECRET }}"
                 else:
                     admission["continue-on-error"] = True
-                self.assertTrue(POLICY.check_release_android_packages(yaml.safe_dump(workflow)))
+                self.assertTrue(POLICY.check_release_android_packages(dump_workflow(workflow)))
 
     def test_apk_api_and_authority_mutations_are_rejected(self):
         for mutation in ("api", "source", "certificate", "version", "reader", "apk-assembler", "apk-pin",
@@ -130,7 +133,7 @@ class AndroidReleaseWorkflowTests(unittest.TestCase):
             else:
                 job["continue-on-error"] = True
             with self.subTest(mutation=mutation):
-                self.assertTrue(POLICY.check_release_android_packages(yaml.safe_dump(workflow)))
+                self.assertTrue(POLICY.check_release_android_packages(dump_workflow(workflow)))
 
     def test_standalone_diagnostic_evidence_cannot_enter_the_ordinary_release_graph(self):
         for mutation in ("assembly-guard", "publication-edge", "write-access", "selector", "older-peer", "universal-flag"):
@@ -155,7 +158,7 @@ class AndroidReleaseWorkflowTests(unittest.TestCase):
                 else:
                     step = next(step for step in candidate["steps"] if "assemble-rust-android-apk-evidence-ci" in step.get("run", ""))
                     step["run"] = step["run"].replace(" --universal-api28", "")
-                self.assertTrue(POLICY.check_release_android_packages(yaml.safe_dump(workflow)))
+                self.assertTrue(POLICY.check_release_android_packages(dump_workflow(workflow)))
 
     def test_source_identity_and_exact_two_abis_cannot_be_removed(self):
         for mutation in ("source", "abi", "gate", "step-waiver", "job-waiver"):
@@ -175,7 +178,7 @@ class AndroidReleaseWorkflowTests(unittest.TestCase):
             else:
                 job["continue-on-error"] = True
             with self.subTest(mutation=mutation):
-                self.assertTrue(POLICY.check_release_android_packages(yaml.safe_dump(workflow)))
+                self.assertTrue(POLICY.check_release_android_packages(dump_workflow(workflow)))
 
     def test_only_four_public_files_per_abi_flow_into_unified_candidate(self):
         job = self.jobs["android-package"]
