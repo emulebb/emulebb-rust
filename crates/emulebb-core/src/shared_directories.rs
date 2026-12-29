@@ -1614,6 +1614,15 @@ async fn plan_incremental_reload_for(
     files: Vec<ScannedSharedFile>,
     scope: ReloadScope,
 ) -> Result<ReloadPlan> {
+    plan_incremental_reload_at(core, files, scope, current_time_s()).await
+}
+
+async fn plan_incremental_reload_at(
+    core: &EmulebbCore,
+    files: Vec<ScannedSharedFile>,
+    scope: ReloadScope,
+    now: i64,
+) -> Result<ReloadPlan> {
     let metadata = core.metadata_store.clone();
     let failure_entries = if matches!(scope, ReloadScope::WatchRecovery) {
         // A recovery attempt can repair transient failures on unchanged
@@ -1672,7 +1681,7 @@ async fn plan_incremental_reload_for(
                 stats.stat_failed_count += 1;
                 continue;
             }
-            if unchanged_failure(&failures, &key, fingerprint.as_ref()) {
+            if unchanged_failure(&failures, &key, fingerprint.as_ref(), now) {
                 stats.skipped_failed_count += 1;
                 continue;
             }
@@ -1775,14 +1784,37 @@ async fn load_shared_source_failures(
         .map_err(anyhow::Error::from)?
 }
 
+// Persistent sharing conflicts should cost at most one attempt per minute
+// across normal reloads, including bootstrap and the following full walk.
+const INGEST_IO_FAILURE: &str = "ingest I/O failed";
+const INGEST_FAILURE: &str = "ingest failed";
+const IO_RETRY_SECONDS: i64 = 60;
+const INGEST_RETRY_SECONDS: i64 = 300;
+
 fn unchanged_failure(
     failures: &HashMap<PathBuf, MetadataSharedSourceFailure>,
     key: &Path,
     source_fingerprint: Option<&NativeFileFingerprint>,
+    now: i64,
 ) -> bool {
-    failures
-        .get(key)
-        .and_then(|failure| failure.source_fingerprint.as_ref())
+    let Some(failure) = failures.get(key) else {
+        return false;
+    };
+    // WHY: a writer can release a sharing lock without changing any file
+    // metadata. Legacy generic failures also include transient read errors.
+    let delay = match failure.reason.as_str() {
+        INGEST_IO_FAILURE => Some(IO_RETRY_SECONDS),
+        INGEST_FAILURE => Some(INGEST_RETRY_SECONDS),
+        _ => None,
+    };
+    if delay
+        .is_some_and(|seconds| !(0..seconds).contains(&now.saturating_sub(failure.updated_at_s)))
+    {
+        return false;
+    }
+    failure
+        .source_fingerprint
+        .as_ref()
         .zip(source_fingerprint)
         .is_some_and(|(stored, current)| stored.safely_matches(current))
 }
@@ -2124,9 +2156,18 @@ pub(crate) async fn reload_shared_directories(core: &EmulebbCore) -> Result<Vec<
     for target in plan.to_hash {
         check_scan_ignore_policy(core, revision)?;
         let source_path = target.path.clone();
-        let share = core
+        let share = match core
             .share_native_local_file_with_progress(&target.path, None, None)
-            .await?;
+            .await
+        {
+            Ok(share) => share,
+            Err(error) => {
+                if check_scan_ignore_policy(core, revision).is_ok() {
+                    record_reload_target_failure(core, &target, &error).await;
+                }
+                return Err(error);
+            }
+        };
         record_reload_progress(core, |progress| {
             progress.hashed_count += 1;
             progress.completed_hash_bytes += share.size_bytes;
@@ -2847,7 +2888,7 @@ async fn hash_one_reload_target(
             let error_message = error.to_string();
             record_hash_target_finished(core, &target, None, Some(&error_message));
             if !error.is::<crate::shared_file_api::SharePathIgnored>() {
-                record_reload_target_failure(core, &target, "ingest failed").await;
+                record_reload_target_failure(core, &target, &error).await;
                 tracing::warn!(
                     path = %target.path.display(),
                     error = %error,
@@ -2861,14 +2902,27 @@ async fn hash_one_reload_target(
     succeeded
 }
 
-async fn record_reload_target_failure(core: &EmulebbCore, target: &ReloadHashTarget, reason: &str) {
+async fn record_reload_target_failure(
+    core: &EmulebbCore,
+    target: &ReloadHashTarget,
+    error: &anyhow::Error,
+) {
+    if error.is::<crate::shared_file_api::SharePathIgnored>()
+        || error.is::<SharedIgnorePolicyChanged>()
+    {
+        return;
+    }
+    let reason = if error.is::<std::io::Error>() {
+        INGEST_IO_FAILURE
+    } else {
+        INGEST_FAILURE
+    };
     let metadata = core.metadata_store.clone();
     let key = target.key.clone();
     let file_size = target.file_size;
     let source_fingerprint = target.source_fingerprint.clone();
-    let reason = reason.to_string();
     match tokio::task::spawn_blocking(move || {
-        metadata.upsert_shared_source_failure(&key, file_size, source_fingerprint.as_ref(), &reason)
+        metadata.upsert_shared_source_failure(&key, file_size, source_fingerprint.as_ref(), reason)
     })
     .await
     {

@@ -663,6 +663,11 @@ impl MetadataStore {
             }
         }
         let path_id = upsert_local_path(tx, &content.path)?;
+        // Clear stale scan failures atomically with verified path admission.
+        tx.execute(
+            "DELETE FROM shared_file_scan_failures WHERE path_id = ?1",
+            params![path_id],
+        )?;
         tx.execute(
             "INSERT INTO local_file_instances(
                 path_id, known_file_id, size_bytes, native_identity,
@@ -718,6 +723,11 @@ impl MetadataStore {
             "verified local file size differs from known content"
         );
         let path_id = upsert_local_path(&tx, path)?;
+        // Clear stale scan failures atomically with verified path admission.
+        tx.execute(
+            "DELETE FROM shared_file_scan_failures WHERE path_id = ?1",
+            params![path_id],
+        )?;
         tx.execute(
             "INSERT INTO local_file_instances(path_id, known_file_id, size_bytes, native_identity, verified_fingerprint, verified_at_s, secondary_identity)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)

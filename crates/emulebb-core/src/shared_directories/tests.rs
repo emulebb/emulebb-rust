@@ -1168,6 +1168,121 @@ async fn incremental_reload_skips_unchanged_failed_source_and_retries_changed_id
 }
 
 #[tokio::test]
+async fn reload_failure_cooldown_expires_only_for_retryable_sources() {
+    let root = scratch_dir("reload-failure-expiry");
+    let source = root.join("Sample.bin");
+    fs::write(&source, b"unchanged file").unwrap();
+    let core = EmulebbCore::new_in_memory("test", FileIndex::in_memory().unwrap()).unwrap();
+    let (key, size, fingerprint) = Ed2kTransferRuntime::scanned_source_identity(&source).unwrap();
+    for (reason, delay) in [
+        (INGEST_FAILURE, INGEST_RETRY_SECONDS),
+        (INGEST_IO_FAILURE, IO_RETRY_SECONDS),
+    ] {
+        core.metadata_store
+            .upsert_shared_source_failure(&key, size, fingerprint.as_ref(), reason)
+            .unwrap();
+        let failures = core.metadata_store.shared_source_failures().unwrap();
+        let retry_at = failures[0].updated_at_s + delay;
+        for (now, expected) in [(retry_at - 1, 0), (retry_at, 1)] {
+            let plan = plan_incremental_reload_at(
+                &core,
+                vec![scanned_file(&source)],
+                ReloadScope::Full,
+                now,
+            )
+            .await
+            .unwrap();
+            assert_eq!(plan.to_hash.len(), expected);
+        }
+    }
+    core.metadata_store
+        .upsert_shared_source_failure(&key, size, fingerprint.as_ref(), "excluded")
+        .unwrap();
+    let plan = plan_incremental_reload_at(
+        &core,
+        vec![scanned_file(&source)],
+        ReloadScope::Full,
+        i64::MAX,
+    )
+    .await
+    .unwrap();
+    assert!(plan.to_hash.is_empty());
+    fs::remove_dir_all(&root).unwrap();
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn reload_retries_unchanged_unwatched_source_after_writer_closes_and_restart() {
+    let dir = scratch_dir("reload-sharing-conflict");
+    let root = dir.join("shared");
+    fs::create_dir(&root).unwrap();
+    let source = root.join("Sample.bin");
+    fs::write(&source, b"stable bytes").unwrap();
+    let db = dir.join("metadata.sqlite");
+    let transfers = dir.join("transfers");
+    let core = EmulebbCore::new("test", FileIndex::open(&db).unwrap(), &transfers).unwrap();
+    configure_test_root(&core, &root).await;
+    let writer = fs::OpenOptions::new().write(true).open(&source).unwrap();
+    let scanned = scanned_file(&source);
+    let fingerprint = scanned.source_fingerprint.clone().unwrap();
+    let plan = plan_incremental_reload(&core, vec![scanned]).await.unwrap();
+    let revision = core.metadata_store.shared_ignore_rules_revision();
+    assert!(
+        !hash_reload_targets(&core, plan.to_hash, revision)
+            .await
+            .unwrap()
+    );
+    assert!(core.shares().await.is_empty());
+    let failures = core.metadata_store.shared_source_failures().unwrap();
+    assert_eq!(failures.len(), 1);
+    assert_eq!(failures[0].reason, INGEST_IO_FAILURE);
+    let retry_at = failures[0].updated_at_s + IO_RETRY_SECONDS;
+    assert!(
+        plan_incremental_reload(&core, vec![scanned_file(&source)])
+            .await
+            .unwrap()
+            .to_hash
+            .is_empty()
+    );
+    drop(writer);
+    core.drain_persistence().await.unwrap();
+    drop(core);
+
+    let restarted = EmulebbCore::new("test", FileIndex::open(&db).unwrap(), &transfers).unwrap();
+    let scanned = scanned_file(&source);
+    assert!(fingerprint.safely_matches(scanned.source_fingerprint.as_ref().unwrap()));
+    let plan = plan_incremental_reload_at(&restarted, vec![scanned], ReloadScope::Full, retry_at)
+        .await
+        .unwrap();
+    assert_eq!(plan.to_hash.len(), 1);
+    let revision = restarted.metadata_store.shared_ignore_rules_revision();
+    assert!(
+        hash_reload_targets(&restarted, plan.to_hash, revision)
+            .await
+            .unwrap()
+    );
+    assert!(
+        restarted
+            .metadata_store
+            .shared_source_failures()
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        restarted.reload_shared_directories().await.unwrap().len(),
+        1
+    );
+    assert!(
+        plan_incremental_reload(&restarted, vec![scanned_file(&source)])
+            .await
+            .unwrap()
+            .to_hash
+            .is_empty()
+    );
+    restarted.drain_persistence().await.unwrap();
+}
+
+#[tokio::test]
 async fn incremental_reload_prunes_persisted_share_absent_from_scan() {
     let root = scratch_dir("pruned-source");
     let source = root.join("Pruned.Source.bin");
