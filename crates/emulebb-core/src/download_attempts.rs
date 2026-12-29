@@ -401,6 +401,28 @@ impl DownloadAttemptControl {
                 entry.kind == Kind::Active && entry.token == token && !entry.cancel.is_cancelled()
             })
     }
+
+    /// A queued job can be discovered before it has an attempt. An old
+    /// execution for the same content must still drain before reuse.
+    pub(crate) fn may_discover(&self, token: JobToken, hash: Ed2kHash) -> bool {
+        let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        !state
+            .verifications
+            .values()
+            .any(|entry| entry.token.job_id == token.job_id || entry.hash == hash)
+            && state
+                .storage_waits
+                .get(&token)
+                .is_none_or(|at| at.elapsed() >= STORAGE_RETRY_DELAY)
+            && state
+                .entries
+                .values()
+                .filter(|entry| entry.token.job_id == token.job_id || entry.hash == hash)
+                .all(|entry| {
+                    entry.token == token && entry.hash == hash && !entry.cancel.is_cancelled()
+                })
+    }
+
     /// Preparation may record peer observations, but never grants payload or
     /// passive-request authority (which continues to require `owns`).
     pub(crate) fn owns_observation(&self, token: JobToken) -> bool {

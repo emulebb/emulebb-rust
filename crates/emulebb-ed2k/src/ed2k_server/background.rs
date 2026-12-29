@@ -1,5 +1,5 @@
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashSet,
     net::{IpAddr, Ipv4Addr, SocketAddr},
     sync::Arc,
     time::{Duration, Instant},
@@ -15,6 +15,7 @@ use tracing::debug;
 
 use emulebb_kad_proto::Ed2kHash;
 
+pub(super) mod source_batch;
 use super::packet_handler::CallbackRefusal;
 use super::{
     Ed2kFoundSource, Ed2kSearchFile, Ed2kServerSearchObservation, Ed2kServerState,
@@ -25,6 +26,7 @@ use super::{
     supports_tcp_source_size, wait_for_offer_files_settle,
 };
 use crate::ed2k_transfer::Ed2kSharedCatalog;
+use source_batch::SourceBatchAdmission;
 
 type BackgroundKeywordSearchResponse =
     std::result::Result<Ed2kBackgroundKeywordSearchOutcome, BackgroundSearchFailure>;
@@ -532,6 +534,8 @@ pub(super) enum BackgroundServerSearchRequest {
     },
     SourceBatch {
         targets: Vec<Ed2kServerSourceBatchTarget>,
+        admission: SourceBatchAdmission,
+        cancel: CancellationToken,
         timeout: Duration,
         progress: mpsc::Sender<SourceBatchProgress>,
         response: oneshot::Sender<BackgroundSourceBatchSearchResponse>,
@@ -711,86 +715,6 @@ pub async fn search_source_via_background_session(
             response.map_err(BackgroundSearchFailure::into_anyhow)
         }
     }
-}
-
-/// Requests source searches for several files on the already-connected ED2K
-/// background session. Each file is carried in its own oracle-style TCP frame;
-/// TCP may still coalesce those frames on the wire.
-/// Appends only hashes for which no write could have started, including
-/// unsupported sizes, retired queues and the unsent suffix of a failed batch.
-/// A validated reply survives interruption while waiting for another hash.
-pub async fn search_source_batch_via_background_session(
-    handle: &Ed2kServerSearchHandle,
-    targets: &[Ed2kServerSourceBatchTarget],
-    timeout: Duration,
-    cancel: &CancellationToken,
-    unsent: &mut Vec<Ed2kHash>,
-) -> Result<HashMap<Ed2kHash, Ed2kServerSourceSearchResult>> {
-    if targets.is_empty() {
-        return Ok(HashMap::new());
-    }
-    let (response, receive_response) = oneshot::channel();
-    // One write marker per target and at most one answer per distinct hash.
-    // The socket owner must never wait for the caller to drain this channel.
-    let (progress, mut received) = mpsc::channel(2 * targets.len());
-    let request = BackgroundServerSearchRequest::SourceBatch {
-        targets: targets.to_vec(),
-        timeout,
-        progress,
-        response,
-    };
-    let sender = handle.searches();
-    let result = async {
-        tokio::select! {
-            biased;
-            () = cancel.cancelled() => return Ok(()),
-            sent = sender.send(request) => {
-                sent.map_err(|_| interrupted_error("ED2K background search channel is closed"))?;
-            }
-        }
-        tokio::select! {
-            () = cancel.cancelled() => Ok(()),
-            response = receive_response => response
-                .map_err(|_| interrupted_error("ED2K background source-batch responder dropped"))?
-                .map_err(BackgroundSearchFailure::into_anyhow),
-        }
-    }
-    .await;
-
-    // WHY: close before classifying unsent hashes so a queued or interrupted
-    // writer cannot start another frame after we release its reservation.
-    // Draining through None includes any send that already won that race.
-    received.close();
-    let mut attempted = HashSet::new();
-    let mut replies = HashMap::new();
-    while let Some(event) = received.recv().await {
-        match event {
-            SourceBatchProgress::Writing(hash) => {
-                attempted.insert(hash);
-            }
-            SourceBatchProgress::Replied(hash, reply) => {
-                replies.insert(hash, reply);
-            }
-        }
-    }
-    unsent.extend(
-        targets
-            .iter()
-            .map(|target| target.file_hash)
-            .filter(|hash| !attempted.contains(hash)),
-    );
-    if let Some(first) = replies.values().next() {
-        debug!(
-            endpoint = %first.server_endpoint,
-            trace_id = first.trace_id,
-            result_sets = replies.len(),
-            interrupted = result.is_err(),
-            "received ED2K background source batch"
-        );
-    } else {
-        result?;
-    }
-    Ok(replies)
 }
 
 /// Requests an ED2K server callback for a LowID peer on the current
@@ -1203,14 +1127,18 @@ pub(super) async fn start_background_server_search(
         }
         BackgroundServerSearchRequest::SourceBatch {
             targets,
+            admission,
+            cancel,
             timeout,
             progress,
             response,
         } => {
             if progress.is_closed()
-                || !targets
-                    .iter()
-                    .any(|target| supports_tcp_source_size(session.server_flags, target.file_size))
+                || cancel.is_cancelled()
+                || !targets.iter().any(|target| {
+                    supports_tcp_source_size(session.server_flags, target.file_size)
+                        && admission.permits(session.trace_id, target)
+                })
             {
                 let _ = response.send(Ok(()));
                 return Ok(None);
@@ -1223,10 +1151,17 @@ pub(super) async fn start_background_server_search(
                     targets.len()
                 ),
             );
-            let (opcode, pending_hashes) =
-                send_source_request_batch(session, &targets, context.connect_options, &progress)
-                    .await?;
+            let (opcode, pending_hashes) = send_source_request_batch(
+                session,
+                &targets,
+                context.connect_options,
+                &progress,
+                &admission,
+                &cancel,
+            )
+            .await?;
             if pending_hashes.is_empty() || progress.is_closed() {
+                let _ = response.send(Ok(()));
                 return Ok(None);
             }
             debug!(
@@ -1380,6 +1315,8 @@ pub(super) async fn send_source_request_batch(
     targets: &[Ed2kServerSourceBatchTarget],
     connect_options: u8,
     progress: &mpsc::Sender<SourceBatchProgress>,
+    admission: &SourceBatchAdmission,
+    cancel: &CancellationToken,
 ) -> Result<(u8, HashSet<Ed2kHash>)> {
     let opcode = source_request_opcode(connect_options, session.server_flags);
     let server_flags = session.server_flags;
@@ -1394,10 +1331,14 @@ pub(super) async fn send_source_request_batch(
         let payload = encode_source_request(target.file_hash, target.file_size);
         // The caller can revoke the unsent suffix by closing this channel.
         // Once marked, even a partial write retains the target's cooldown.
-        if session
-            .write_budget
-            .as_ref()
-            .is_some_and(|(retired, _)| retired.is_cancelled())
+        if !admission.permits(session.trace_id, target) {
+            continue;
+        }
+        if cancel.is_cancelled()
+            || session
+                .write_budget
+                .as_ref()
+                .is_some_and(|(retired, _)| retired.is_cancelled())
             || progress
                 .try_send(SourceBatchProgress::Writing(target.file_hash))
                 .is_err()

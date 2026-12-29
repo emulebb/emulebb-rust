@@ -39,6 +39,25 @@ enum ServingLookup {
     Upload,
 }
 
+/// Packet admission for a single verified download generation. Keep a short
+/// content revision, never a metadata page, content lock or resident transfer,
+/// while the request waits for the connected server.
+#[derive(Debug)]
+pub struct DownloadSourcePermit {
+    hash: Ed2kHash,
+    size: u64,
+    ownership: Arc<super::catalog::SharedEligibility>,
+    revision: Vec<(u8, u64)>,
+}
+
+impl DownloadSourcePermit {
+    pub fn admits(&self, hash: Ed2kHash, size: u64) -> bool {
+        self.hash == hash
+            && self.size == size
+            && self.ownership.stripe_snapshot(&[hash.0]).as_ref() == Some(&self.revision)
+    }
+}
+
 /// Keeps the selected execution current through the caller's cache update and
 /// notification. Stop and Remove serialize on the same content lock.
 pub struct DownloadExecutionProjection {
@@ -1108,6 +1127,37 @@ impl Ed2kTransferRuntime {
             _content: content,
             _io: io,
         }))
+    }
+
+    /// Stop, remove and execution replacement fence the same content stripe
+    /// before committing. A collision can defer an unsent request, never
+    /// authorize a different job. Re-read the job for incoming answers.
+    pub async fn download_source_permit(
+        &self,
+        token: JobToken,
+        hash: Ed2kHash,
+        size: u64,
+    ) -> Result<Option<DownloadSourcePermit>> {
+        let key = hash.to_string();
+        let _content = self.lock_content(&key).await;
+        let Some(job) = self.current_started_download(token, &key).await? else {
+            return Ok(None);
+        };
+        if job.payload_verified
+            || job.expected_size_bytes.unwrap_or_default() != size
+            || (size != 0 && job.checkpointed_bytes >= size)
+        {
+            return Ok(None);
+        }
+        Ok(self
+            .share_eligibility
+            .stripe_snapshot(&[hash.0])
+            .map(|revision| DownloadSourcePermit {
+                hash,
+                size,
+                ownership: Arc::clone(&self.share_eligibility),
+                revision,
+            }))
     }
 
     /// Publish a short runtime-only change while the exact durable generation

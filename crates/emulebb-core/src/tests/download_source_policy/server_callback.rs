@@ -83,7 +83,7 @@ pub(super) async fn return_peer(
     peer
 }
 
-async fn connect(core: &EmulebbCore, listener: &TcpListener) -> TcpStream {
+pub(super) async fn connect(core: &EmulebbCore, listener: &TcpListener) -> TcpStream {
     let server = listener.local_addr().unwrap();
     core.connect_ed2k_server(&server.to_string())
         .await

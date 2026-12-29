@@ -547,10 +547,16 @@ async fn background_source_batch_sends_one_complete_frame_per_target() {
         session.server_flags = server_flags;
 
         let (progress, mut writes) = tokio::sync::mpsc::channel(targets.len());
-        let (opcode, pending_hashes) =
-            send_source_request_batch(&mut session, &targets, connect_options, &progress)
-                .await
-                .unwrap();
+        let (opcode, pending_hashes) = send_source_request_batch(
+            &mut session,
+            &targets,
+            connect_options,
+            &progress,
+            &super::super::background::source_batch::SourceBatchAdmission::WireFixture,
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
 
         assert_eq!(opcode, expected_opcode);
         assert_eq!(pending_hashes.len(), sent_targets.len());

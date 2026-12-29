@@ -595,6 +595,7 @@ async fn callback_fixture() -> CallbackFixture {
 }
 
 mod callback_contact;
+mod connected_source_batch;
 
 #[tokio::test]
 async fn ordinary_download_probes_a_known_peer_before_waiting_for_discovery() {

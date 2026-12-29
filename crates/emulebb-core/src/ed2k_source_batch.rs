@@ -10,6 +10,9 @@ use emulebb_kad_proto::Ed2kHash;
 
 use crate::{CoreState, Transfer};
 
+mod connected;
+pub(crate) use connected::ConnectedSourceWalk;
+
 /// Discovery needs scalar job authority, not a hydrated execution or UI row.
 #[derive(Clone, Debug)]
 pub(crate) struct DownloadSourceTarget {
@@ -162,71 +165,81 @@ pub(crate) fn select_ed2k_udp_source_batch(
     Ed2kUdpSourceBatch { targets, transfers }
 }
 
-pub(crate) fn claim_connected_server_source_batch(
+impl ClaimedConnectedServerSourceBatch {
+    fn empty(claimed_at: Instant) -> Self {
+        Self {
+            targets: Vec::new(),
+            transfers: HashMap::new(),
+            claimed_at,
+        }
+    }
+}
+
+fn frame_due(state: &CoreState, now: Instant) -> bool {
+    state.ed2k_server_source_last_frame_at.is_none_or(|last| {
+        now.saturating_duration_since(last) >= ED2K_CONNECTED_SERVER_SOURCE_FRAME_INTERVAL
+    })
+}
+
+fn claim_connected_server_source_batch(
     state: &mut CoreState,
     current_transfer: &DownloadSourceTarget,
     current_file_hash: Ed2kHash,
     server_flags: Option<u32>,
     now: Instant,
+    pending: &[(Ed2kHash, DownloadSourceTarget)],
 ) -> ClaimedConnectedServerSourceBatch {
-    state
-        .ed2k_server_source_last_queried
-        .retain(|_, last_queried| {
-            now.saturating_duration_since(*last_queried) < ED2K_CONNECTED_SERVER_SOURCE_COOLDOWN
-        });
-    if state
-        .ed2k_server_source_last_frame_at
-        .is_some_and(|last_frame| {
-            now.saturating_duration_since(last_frame) < ED2K_CONNECTED_SERVER_SOURCE_FRAME_INTERVAL
+    let mut batch = ClaimedConnectedServerSourceBatch::empty(now);
+    if !frame_due(state, now) {
+        return batch;
+    }
+    let reserved = &mut state.ed2k_server_source_last_queried;
+    reserved
+        .retain(|_, at| now.saturating_duration_since(*at) < ED2K_CONNECTED_SERVER_SOURCE_COOLDOWN);
+
+    // Prefer the scheduler's current selection, then rotate all runnable jobs
+    // (active or waiting) in keyset order. Use the remaining active transfers
+    // only to fill gaps in the bounded page.
+    let runnable = pending
+        .iter()
+        .filter(|(hash, target)| {
+            *hash != current_file_hash
+                && state.transfers.get(hash).is_none_or(|active| {
+                    active.job_token() == target.token
+                        && is_server_source_batch_transfer_candidate(active)
+                })
         })
-    {
-        return ClaimedConnectedServerSourceBatch {
-            targets: Vec::new(),
-            transfers: HashMap::new(),
-            claimed_at: now,
-        };
-    }
-
-    let mut candidates = Vec::new();
-    candidates.push((current_file_hash, current_transfer.clone()));
-    for (&file_hash, transfer) in &state.transfers {
-        if file_hash == current_file_hash
-            || !is_server_source_batch_transfer_candidate(transfer)
-            || transfer.size_bytes == 0
-        {
-            continue;
-        }
-        candidates.push((file_hash, DownloadSourceTarget::from(transfer)));
-    }
-
-    let mut targets = Vec::new();
-    let mut transfers = HashMap::new();
-    for (file_hash, transfer) in candidates {
+        .cloned();
+    let active = state
+        .transfers
+        .iter()
+        .filter(|(hash, transfer)| {
+            **hash != current_file_hash
+                && transfer.size_bytes != 0
+                && is_server_source_batch_transfer_candidate(transfer)
+        })
+        .map(|(&hash, transfer)| (hash, DownloadSourceTarget::from(transfer)));
+    let selected = std::iter::once((current_file_hash, current_transfer.clone()));
+    for (file_hash, transfer) in selected.chain(runnable).chain(active) {
         if !supports_tcp_source_size(server_flags, transfer.size_bytes)
-            || was_recently_queried_on_connected_server(state, &transfer.hash, now)
+            || reserved.contains_key(&transfer.hash)
         {
             continue;
         }
-        state
-            .ed2k_server_source_last_queried
-            .insert(transfer.hash.clone(), now);
-        targets.push(Ed2kServerSourceBatchTarget {
+        reserved.insert(transfer.hash.clone(), now);
+        batch.targets.push(Ed2kServerSourceBatchTarget {
             file_hash,
             file_size: transfer.size_bytes,
         });
-        transfers.insert(file_hash, transfer);
-        if targets.len() >= ED2K_CONNECTED_SERVER_SOURCE_FRAME_MAX_FILES {
+        batch.transfers.insert(file_hash, transfer);
+        if batch.targets.len() == ED2K_CONNECTED_SERVER_SOURCE_FRAME_MAX_FILES {
             break;
         }
     }
-    if !targets.is_empty() {
+    if !batch.targets.is_empty() {
         state.ed2k_server_source_last_frame_at = Some(now);
     }
-    ClaimedConnectedServerSourceBatch {
-        targets,
-        transfers,
-        claimed_at: now,
-    }
+    batch
 }
 
 pub(crate) struct KadSourceReservation {
@@ -279,19 +292,6 @@ pub(crate) fn claim_kad_source_refresh(
     })
 }
 
-fn was_recently_queried_on_connected_server(
-    state: &CoreState,
-    file_hash: &str,
-    now: Instant,
-) -> bool {
-    state
-        .ed2k_server_source_last_queried
-        .get(file_hash)
-        .is_some_and(|last_queried| {
-            now.saturating_duration_since(*last_queried) < ED2K_CONNECTED_SERVER_SOURCE_COOLDOWN
-        })
-}
-
 fn is_server_source_batch_transfer_candidate(transfer: &Transfer) -> bool {
     !matches!(
         transfer.state.as_str(),
@@ -325,8 +325,14 @@ mod tests {
             hash: hash.to_string(),
             size_bytes: 4096,
         };
-        let batch =
-            claim_connected_server_source_batch(&mut state, &target, hash, None, Instant::now());
+        let batch = claim_connected_server_source_batch(
+            &mut state,
+            &target,
+            hash,
+            None,
+            Instant::now(),
+            &[],
+        );
         assert_eq!(batch.targets.len(), 1);
         assert_eq!(batch.transfers[&hash].token, target.token);
         assert!(state.transfers.is_empty());
@@ -428,6 +434,7 @@ mod tests {
             current_hash,
             None,
             now,
+            &[],
         );
         assert_eq!(first.targets.len(), 2);
         assert!(first.transfers.contains_key(&current_hash));
@@ -439,6 +446,7 @@ mod tests {
             current_hash,
             None,
             now + Duration::from_secs(5),
+            &[],
         );
         assert!(frame_blocked.targets.is_empty());
 
@@ -448,6 +456,7 @@ mod tests {
             current_hash,
             None,
             now + ED2K_CONNECTED_SERVER_SOURCE_FRAME_INTERVAL + Duration::from_secs(1),
+            &[],
         );
         assert!(per_file_blocked.targets.is_empty());
 
@@ -457,6 +466,7 @@ mod tests {
             current_hash,
             None,
             now + ED2K_CONNECTED_SERVER_SOURCE_COOLDOWN + Duration::from_secs(1),
+            &[],
         );
         assert!(
             refreshed
@@ -474,13 +484,14 @@ mod tests {
         let mut state = core_state_with_transfers([transfer.clone()]);
         let target = DownloadSourceTarget::from(&transfer);
         let now = Instant::now();
-        let legacy = claim_connected_server_source_batch(&mut state, &target, hash, Some(0), now);
+        let legacy =
+            claim_connected_server_source_batch(&mut state, &target, hash, Some(0), now, &[]);
         assert!(legacy.targets.is_empty());
         assert!(state.ed2k_server_source_last_queried.is_empty());
         assert!(state.ed2k_server_source_last_frame_at.is_none());
 
         let capable =
-            claim_connected_server_source_batch(&mut state, &target, hash, Some(0x100), now);
+            claim_connected_server_source_batch(&mut state, &target, hash, Some(0x100), now, &[]);
         assert_eq!(capable.targets.len(), 1);
         assert_eq!(capable.targets[0].file_size, file_size);
     }
@@ -495,7 +506,8 @@ mod tests {
         let target = DownloadSourceTarget::from(&current);
         let mut state = core_state_with_transfers([current, other]);
         let now = Instant::now();
-        let tcp = claim_connected_server_source_batch(&mut state, &target, hash, Some(0x100), now);
+        let tcp =
+            claim_connected_server_source_batch(&mut state, &target, hash, Some(0x100), now, &[]);
         tcp.release_unsent(&mut state, &[hash]);
         assert!(
             !state
@@ -510,7 +522,7 @@ mod tests {
 
         let later = now + ED2K_SERVER_UDP_SOURCE_BATCH_COOLDOWN;
         let tcp_later =
-            claim_connected_server_source_batch(&mut state, &target, hash, Some(0x100), later);
+            claim_connected_server_source_batch(&mut state, &target, hash, Some(0x100), later, &[]);
         tcp.release_unsent(&mut state, &[hash, other_hash]);
         assert_eq!(state.ed2k_server_source_last_frame_at, Some(later));
         assert_eq!(state.ed2k_server_source_last_queried[&target.hash], later);
@@ -519,7 +531,7 @@ mod tests {
         assert_eq!(state.ed2k_server_source_last_frame_at, None);
         assert!(state.ed2k_server_source_last_queried.is_empty());
         let retry =
-            claim_connected_server_source_batch(&mut state, &target, hash, Some(0x100), later);
+            claim_connected_server_source_batch(&mut state, &target, hash, Some(0x100), later, &[]);
         assert_eq!(retry.targets.len(), 2);
     }
 
@@ -540,6 +552,7 @@ mod tests {
             current_hash,
             None,
             now,
+            &[],
         );
 
         assert_eq!(

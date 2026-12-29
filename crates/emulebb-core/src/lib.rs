@@ -40,11 +40,10 @@ use emulebb_ed2k::{
         Ed2kServerSearchHandle, Ed2kServerState, Ed2kUdpCallbackRequestOptions,
         Ed2kUdpKeywordSearchOptions, Ed2kUdpSourceBatchSearchOptions, OfferFilesPublishStats,
         SearchCriteria, ServerUdpPollSchedule, ed2k_server_control_channel,
-        ed2k_server_list_event_channel, emit_server_source_result_applied,
-        emit_server_udp_source_result_applied, new_ed2k_server_search_channel,
-        publish_shared_catalog_via_background_session, request_callback_via_background_session,
-        request_callback_via_udp_server, run_ed2k_server_loop, search_keyword_udp_servers,
-        search_keyword_via_background_session, search_source_batch_via_background_session,
+        ed2k_server_list_event_channel, emit_server_udp_source_result_applied,
+        new_ed2k_server_search_channel, publish_shared_catalog_via_background_session,
+        request_callback_via_background_session, request_callback_via_udp_server,
+        run_ed2k_server_loop, search_keyword_udp_servers, search_keyword_via_background_session,
         search_source_udp_server_batches,
     },
     ed2k_tcp::{
@@ -286,8 +285,7 @@ use ed2k_net_drivers::{
 };
 pub use ed2k_publish_diagnostics::Ed2kPublishDiagnostics;
 use ed2k_source_batch::{
-    Ed2kUdpSourceWalk, claim_connected_server_source_batch, claim_kad_source_refresh,
-    select_ed2k_udp_source_batch,
+    ConnectedSourceWalk, Ed2kUdpSourceWalk, claim_kad_source_refresh, select_ed2k_udp_source_batch,
 };
 use ed2k_sources::{
     Ed2kServerCallbackRoute, OwnSourceIdentity, cancel_ed2k_server_callback_request,
@@ -520,6 +518,7 @@ pub struct EmulebbCore {
     ed2k_runtime: Arc<Mutex<Option<Ed2kRuntime>>>,
     ed2k_server_udp_poll_schedule: Arc<ServerUdpPollSchedule>,
     ed2k_startup_serial: Arc<Mutex<()>>,
+    ed2k_connected_source_walk: Arc<Mutex<ConnectedSourceWalk>>,
     // One walk owns the pacing and charges its successful sends before it can be cancelled.
     ed2k_udp_source_walk: Arc<Mutex<Ed2kUdpSourceWalk>>,
     ed2k_stop_generation: Arc<std::sync::atomic::AtomicU64>,
@@ -891,6 +890,7 @@ impl EmulebbCore {
             ed2k_runtime: Arc::new(Mutex::new(None)),
             ed2k_server_udp_poll_schedule: Arc::default(),
             ed2k_startup_serial: Arc::new(Mutex::new(())),
+            ed2k_connected_source_walk: Arc::default(),
             ed2k_udp_source_walk: Arc::new(Mutex::new(Ed2kUdpSourceWalk::default())),
             ed2k_stop_generation: Arc::default(),
             ed2k_startup: Arc::new(parking_lot::Mutex::new(None)),
@@ -2462,6 +2462,14 @@ impl EmulebbCore {
         sources: &[Ed2kFoundSource],
     ) -> (usize, usize) {
         let mut state = self.state.lock().await;
+        Self::register_source_candidates_locked(&mut state, file_hash, sources)
+    }
+
+    fn register_source_candidates_locked(
+        state: &mut CoreState,
+        file_hash: Ed2kHash,
+        sources: &[Ed2kFoundSource],
+    ) -> (usize, usize) {
         let now = Instant::now();
         let source_count_before = state
             .download_source_registry
@@ -2752,10 +2760,6 @@ impl EmulebbCore {
         Ok(learned)
     }
 
-    #[expect(
-        clippy::cognitive_complexity,
-        reason = "linear protocol orchestration flow"
-    )]
     async fn acquire_ed2k_sources(
         &self,
         network: &Ed2kNetworkConfig,
@@ -2782,89 +2786,26 @@ impl EmulebbCore {
         let background_search = self.connected_ed2k_search_session().await;
         let preferred_endpoint = background_search
             .as_ref()
-            .and_then(|(_, endpoint, _)| *endpoint);
+            .and_then(|(_, endpoint, ..)| *endpoint);
         let has_background_search = background_search.is_some();
         if allow_server_source_refresh
-            && let Some((handle, _, server_flags)) = background_search.as_ref()
+            && let Some((handle, _, server_flags, generation)) = background_search
         {
-            let claimed_batch = {
-                let mut state = self.state.lock().await;
-                claim_connected_server_source_batch(
-                    &mut state,
+            let found = self
+                .connected_source_results(
+                    handle.source_batch(generation),
+                    server_flags,
                     transfer,
                     file_hash,
-                    *server_flags,
-                    Instant::now(),
-                )
-            };
-            if !claimed_batch.targets.is_empty() {
-                let timeout = Duration::from_secs(config.connect_timeout_secs.max(15));
-                let mut unsent = Vec::new();
-                let result = search_source_batch_via_background_session(
-                    handle,
-                    &claimed_batch.targets,
-                    timeout,
+                    Duration::from_secs(config.connect_timeout_secs.max(15)),
                     cancel,
-                    &mut unsent,
                 )
                 .await;
-                if !unsent.is_empty() {
-                    let mut state = self.state.lock().await;
-                    claimed_batch.release_unsent(&mut state, &unsent);
-                }
-                if cancel.is_cancelled() {
-                    return Ok(Vec::new());
-                }
-                match result {
-                    Ok(results_by_hash) => {
-                        for (result_hash, mut result) in results_by_hash {
-                            let wire_source_count = result.sources.len();
-                            let mut results = std::mem::take(&mut result.sources);
-                            let ban_store = self.ed2k_transfers.ban_store();
-                            results.retain(|source| {
-                                source_allowed_by_policy(source, &network.ip_filter, &ban_store)
-                            });
-                            if let Some(batch_transfer) = claimed_batch.transfers.get(&result_hash)
-                            {
-                                // WHY: apply the decoded TCP result at its causal
-                                // boundary so the diagnostic counts cannot absorb
-                                // later UDP/Kad supplements. The caller's aggregate
-                                // registration remains an idempotent refresh.
-                                let (source_count_before, source_count_after) = self
-                                    .register_download_source_candidates(result_hash, &results)
-                                    .await;
-                                emit_server_source_result_applied(
-                                    &result,
-                                    result_hash,
-                                    wire_source_count,
-                                    source_count_before,
-                                    source_count_after,
-                                );
-                                if result_hash != file_hash {
-                                    self.remember_ed2k_sources(
-                                        batch_transfer.token,
-                                        &results,
-                                        Some(emulebb_metadata::DownloadDiscoverySource::ServerTcp),
-                                    )
-                                    .await?;
-                                }
-                            }
-                            if result_hash == file_hash {
-                                remember_discovery(
-                                    &results,
-                                    emulebb_metadata::DownloadDiscoverySource::ServerTcp,
-                                );
-                                merge_download_sources(&mut sources, results);
-                            }
-                        }
-                    }
-                    Err(error) => tracing::warn!(
-                        "ED2K background source batch search failed file_hash={} target_count={} error={error}",
-                        file_hash,
-                        claimed_batch.targets.len()
-                    ),
-                }
+            if cancel.is_cancelled() {
+                return Ok(Vec::new());
             }
+            remember_discovery(&found, emulebb_metadata::DownloadDiscoverySource::ServerTcp);
+            merge_download_sources(&mut sources, found);
         }
         // Stock eMule obtains server sources through the connected server TCP
         // session and global UDP walks. Do not open fresh TCP server login
@@ -3164,12 +3105,12 @@ impl EmulebbCore {
     async fn connected_ed2k_search_handle(&self) -> Option<Ed2kServerSearchHandle> {
         self.connected_ed2k_search_session()
             .await
-            .map(|(handle, _, _)| handle)
+            .map(|(handle, ..)| handle)
     }
 
     async fn connected_ed2k_search_session(
         &self,
-    ) -> Option<(Ed2kServerSearchHandle, Option<SocketAddr>, Option<u32>)> {
+    ) -> Option<(Ed2kServerSearchHandle, Option<SocketAddr>, Option<u32>, u64)> {
         let (handle, server_state) = {
             let runtime_guard = self.ed2k_runtime.lock().await;
             let runtime = runtime_guard.as_ref()?;
@@ -3182,9 +3123,12 @@ impl EmulebbCore {
             )
         };
         let state = server_state.read().await;
-        state
-            .connected
-            .then_some((handle, state.endpoint, state.server_flags))
+        state.connected.then_some((
+            handle,
+            state.endpoint,
+            state.server_flags,
+            state.session_generation,
+        ))
     }
 
     async fn ed2k_dht_node(&self) -> Option<DhtNode> {

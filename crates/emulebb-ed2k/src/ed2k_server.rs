@@ -72,6 +72,9 @@ pub use active_source_udp::{
     Ed2kUdpSourceBatchSearchOptions, Ed2kUdpSourceBatchTarget, Ed2kUdpSourceSearchOptions,
     Ed2kUdpSourceSearchResult, search_source_udp_server_batches, search_source_udp_servers,
 };
+pub use background::source_batch::Ed2kServerSourceBatch;
+#[cfg(test)]
+use background::source_batch::search_source_batch_via_background_session;
 use background::{
     BackgroundSearchFailure, BackgroundServerSearchContext, BackgroundServerSearchRequest,
     PendingBackgroundServerSearch, fail_background_search_request, fail_pending_background_search,
@@ -83,7 +86,7 @@ pub use background::{
     Ed2kServerSearchInbox, Ed2kServerSourceBatchTarget, Ed2kServerSourceSearchResult,
     new_ed2k_server_search_channel, publish_shared_catalog_via_background_session,
     request_callback_via_background_session, search_keyword_via_background_session,
-    search_source_batch_via_background_session, search_source_via_background_session,
+    search_source_via_background_session,
 };
 use diagnostics::{
     dump_ed2k_server_callback_applied, dump_ed2k_server_ident_applied, dump_ed2k_server_loop_meta,
