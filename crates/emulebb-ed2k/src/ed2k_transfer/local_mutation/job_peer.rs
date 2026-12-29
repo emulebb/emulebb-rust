@@ -56,7 +56,8 @@ impl LocalMutationRegistry {
                 if (kad.is_some()
                     || matches!(
                         &delta,
-                        MetadataDownloadPeerDelta::RemoveSourceById(_)
+                        MetadataDownloadPeerDelta::DiscoveryBatch { .. }
+                            | MetadataDownloadPeerDelta::RemoveSourceById(_)
                             | MetadataDownloadPeerDelta::RemoveCallbackSource { .. }
                             | MetadataDownloadPeerDelta::ConsumeHostnameHint { .. }
                     ))
@@ -174,24 +175,34 @@ impl transfer::Ed2kTransferRuntime {
         p2p_cancel: Option<&CancellationToken>,
         kad: Option<&transfer::buddy_source::KadDiscovery>,
     ) -> Result<bool> {
+        #[cfg(test)]
+        let admission_start = std::time::Instant::now();
         let mut priority = None;
         loop {
             if p2p_cancel.is_some_and(CancellationToken::is_cancelled) {
                 return Ok(false);
             }
             let capacity_revision = self.local_mutations.capacity_revision();
-            let submitted = self.local_mutations.submit_peer_delta(
-                self,
-                token,
-                &delta,
-                self.lock_manifest(token).await,
-                p2p_cancel,
-                kad,
-            );
+            let Some(guard) = wait_for_admission(p2p_cancel, self.lock_manifest(token)).await
+            else {
+                return Ok(false);
+            };
+            let submitted = self
+                .local_mutations
+                .submit_peer_delta(self, token, &delta, guard, p2p_cancel, kad);
             match submitted {
                 Ok(receipt) => {
                     drop(priority.take());
-                    return receipt.await.map_err(|_| LocalMutationError::Unknown)?;
+                    // Once admitted, observe the real commit even if the
+                    // request is cancelled while its worker is running.
+                    #[cfg(test)]
+                    let admission_wait = admission_start.elapsed();
+                    let changed = receipt.await.map_err(|_| LocalMutationError::Unknown)??;
+                    #[cfg(test)]
+                    discovery_tests::record_receipt(&delta, changed, admission_wait);
+                    #[cfg(feature = "packet-diagnostics")]
+                    emit_discovery_writes(token, &delta, changed);
+                    return Ok(changed);
                 }
                 Err(error)
                     if matches!(
@@ -199,9 +210,13 @@ impl transfer::Ed2kTransferRuntime {
                         Some(LocalMutationError::Busy)
                     ) =>
                 {
-                    self.local_mutations
-                        .wait_for_durable_capacity(capacity_revision, &mut priority)
-                        .await?;
+                    let wait = self
+                        .local_mutations
+                        .wait_for_durable_capacity(capacity_revision, &mut priority);
+                    let Some(result) = wait_for_admission(p2p_cancel, wait).await else {
+                        return Ok(false);
+                    };
+                    result?;
                 }
                 Err(error) => return Err(error),
             }
@@ -209,5 +224,52 @@ impl transfer::Ed2kTransferRuntime {
     }
 }
 
+async fn wait_for_admission<T>(
+    cancel: Option<&CancellationToken>,
+    work: impl std::future::Future<Output = T>,
+) -> Option<T> {
+    let Some(cancel) = cancel else {
+        return Some(work.await);
+    };
+    tokio::select! {
+        biased;
+        () = cancel.cancelled() => None,
+        result = work => Some(result),
+    }
+}
+
+#[cfg(feature = "packet-diagnostics")]
+fn emit_discovery_writes(token: JobToken, delta: &MetadataDownloadPeerDelta, changed: bool) {
+    let emit =
+        |source: &emulebb_metadata::MetadataTransferSource,
+         discovery_source: Option<emulebb_metadata::DownloadDiscoverySource>| {
+            emulebb_diagnostics::emit_kad_overlap_fixture(
+                "sched",
+                "discovered_source_write",
+                || {
+                    (
+                        serde_json::json!({"downloadId": token.job_id.to_string(), "peer": format!("{}:{}", source.ip, source.tcp_port)}),
+                        serde_json::json!({"generation": token.generation, "changed": changed, "discoverySource": discovery_source.map(|value| value as u8)}),
+                    )
+                },
+            );
+        };
+    match delta {
+        MetadataDownloadPeerDelta::DiscoveredSource {
+            source,
+            discovery_source,
+            ..
+        } => emit(source, *discovery_source),
+        MetadataDownloadPeerDelta::DiscoveryBatch { sources, .. } if changed => {
+            for row in sources {
+                emit(&row.source, row.discovery_source);
+            }
+        }
+        _ => {}
+    }
+}
+
+#[cfg(test)]
+mod discovery_tests;
 #[cfg(test)]
 mod tests;

@@ -4,9 +4,8 @@
 use super::{
     ClaimedConnectedServerSourceBatch, DownloadSourceTarget,
     ED2K_CONNECTED_SERVER_SOURCE_FRAME_MAX_FILES, claim_connected_server_source_batch, frame_due,
-    is_server_source_batch_transfer_candidate,
 };
-use crate::{EmulebbCore, drop_self_sources, source_allowed_by_policy};
+use crate::EmulebbCore;
 use anyhow::Result;
 use emulebb_ed2k::ed2k_server::{
     Ed2kFoundSource, Ed2kServerSourceBatch, Ed2kServerSourceSearchResult,
@@ -123,12 +122,12 @@ impl EmulebbCore {
         hash: Ed2kHash,
         timeout: Duration,
         cancel: &CancellationToken,
-    ) -> Vec<Ed2kFoundSource> {
+    ) -> Result<Vec<Ed2kFoundSource>> {
         let Ok(mut walk) = Arc::clone(&self.ed2k_connected_source_walk).try_lock_owned() else {
-            return Vec::new();
+            return Ok(Vec::new());
         };
         if cancel.is_cancelled() || !frame_due(&*self.state.lock().await, Instant::now()) {
-            return Vec::new();
+            return Ok(Vec::new());
         }
         let core = self.clone();
         let current = current.clone();
@@ -166,7 +165,7 @@ impl EmulebbCore {
                 () = &mut work => {}
             }
         });
-        receive.await.unwrap_or_default()
+        receive.await.unwrap_or_else(|_| Ok(Vec::new()))
     }
 
     pub(crate) async fn run_connected_source_batch(
@@ -174,7 +173,7 @@ impl EmulebbCore {
         mut session: Ed2kServerSourceBatch,
         batch: &ClaimedConnectedServerSourceBatch,
         current: Ed2kHash,
-        mut reply: Option<oneshot::Sender<Vec<Ed2kFoundSource>>>,
+        mut reply: Option<oneshot::Sender<Result<Vec<Ed2kFoundSource>>>>,
         timeout: Duration,
         cancel: &CancellationToken,
     ) {
@@ -214,13 +213,14 @@ impl EmulebbCore {
                         let Some(job) = batch.transfers.get(&hash) else {
                             return;
                         };
-                        match self.apply_connected_source_reply(job, hash, result, hash != current, cancel).await {
-                            Ok(sources) => {
-                                if let Some(sender) = sender {
-                                    let _ = sender.send(sources);
-                                }
-                            }
-                            Err(error) => tracing::warn!(%hash, %error, "could not apply connected source reply"),
+                        let server = result.server_endpoint;
+                        let applied = self.apply_connected_source_reply(job, hash, result, hash != current, cancel).await;
+                        if let Err(error) = &applied {
+                            tracing::warn!(%hash, job_id = job.token.job_id.get(), generation = job.token.generation,
+                                %server, %error, "could not apply connected source reply");
+                        }
+                        if let Some(sender) = sender {
+                            let _ = sender.send(applied);
                         }
                     }
                 },
@@ -247,51 +247,20 @@ impl EmulebbCore {
             return Ok(Vec::new());
         };
         let count = result.sources.len();
-        let mut sources = std::mem::take(&mut result.sources);
-        let bans = self.ed2k_transfers.ban_store();
-        sources.retain(|source| source_allowed_by_policy(source, &network.ip_filter, &bans));
-        drop_self_sources(&mut sources, &self.own_ed2k_source_identity(&network));
-        let Some(permit) = self
-            .ed2k_transfers
-            .download_source_permit(job.token, hash, job.size_bytes)
+        let Some((before, after)) = self
+            .settle_server_source_reply(
+                &network,
+                job,
+                hash,
+                &mut result.sources,
+                secondary.then_some(DownloadDiscoverySource::ServerTcp),
+                cancel,
+            )
             .await?
         else {
             return Ok(Vec::new());
         };
-        let registered = {
-            let mut state = self.state.lock().await;
-            if cancel.is_cancelled()
-                || !permit.admits(hash, job.size_bytes)
-                || !self.download_attempts.may_discover(job.token, hash)
-                || state.transfers.get(&hash).is_some_and(|active| {
-                    active.job_token() != job.token
-                        || !is_server_source_batch_transfer_candidate(active)
-                })
-            {
-                return Ok(Vec::new());
-            }
-            // A cold job has no execution to retire in-memory peer state.
-            // Keep its source on the job until normal preparation probes it.
-            (!secondary || self.download_attempts.owns_observation(job.token))
-                .then(|| Self::register_source_candidates_locked(&mut state, hash, &sources))
-        };
-        if let Some((before, after)) = registered {
-            emit_server_source_result_applied(&result, hash, count, before, after);
-        }
-        if secondary && !sources.is_empty() {
-            self.remember_ed2k_sources(
-                job.token,
-                &sources,
-                Some(DownloadDiscoverySource::ServerTcp),
-            )
-            .await?;
-            if self.download_attempts.owns_observation(job.token) {
-                self.download_attempts.wake(job.token);
-            } else {
-                // Coalesced wake for an idle scheduler. No per-job waiter.
-                self.download_attempts.changed.notify_one();
-            }
-        }
-        Ok(sources)
+        emit_server_source_result_applied(&result, hash, count, before, after);
+        Ok(result.sources)
     }
 }

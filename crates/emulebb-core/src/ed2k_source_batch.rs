@@ -12,6 +12,7 @@ use crate::{CoreState, Transfer};
 
 mod connected;
 mod kad;
+mod settlement;
 pub(crate) use connected::ConnectedSourceWalk;
 pub(crate) use kad::{KadSourceHistory, claim_kad_source_refresh};
 

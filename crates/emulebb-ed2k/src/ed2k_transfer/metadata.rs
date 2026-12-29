@@ -1,18 +1,13 @@
 //! Manifest metadata reconciliation and read views for ED2K transfers.
 
-use std::{
-    net::{Ipv4Addr, SocketAddr},
-    path::PathBuf,
-    sync::Arc,
-    time::Duration,
-};
+use std::{net::Ipv4Addr, path::PathBuf, sync::Arc, time::Duration};
 
 use anyhow::{Context, Result, ensure};
 use emulebb_kad_proto::Ed2kHash;
 use emulebb_metadata::{
-    DownloadDiscoverySource, DownloadRouteSource, JobToken, MetadataDownloadPeerDelta,
-    MetadataDownloadSourceRoute, MetadataLocalShareEntry, MetadataSharedFilePage,
-    MetadataSharedFileQuery, MetadataVerifiedLocalContent, NativeFileFingerprint,
+    DownloadRouteSource, JobToken, MetadataDownloadPeerDelta, MetadataLocalShareEntry,
+    MetadataSharedFilePage, MetadataSharedFileQuery, MetadataVerifiedLocalContent,
+    NativeFileFingerprint,
 };
 use time::OffsetDateTime;
 use uuid::Uuid;
@@ -26,6 +21,8 @@ use super::{
     Ed2kAichHashset, Ed2kAichRootOrigin, Ed2kSharedEntry, Ed2kSourceHint, Ed2kTransferJob,
     Ed2kTransferRuntime, ResidentManifest, RetainedRead,
 };
+
+mod discovery;
 
 pub(super) const SHARE_ELIGIBILITY_BACKOFF: [Duration; 3] = [
     Duration::from_millis(10),
@@ -522,101 +519,6 @@ impl Ed2kTransferRuntime {
             },
         )
         .await?;
-        Ok(())
-    }
-
-    /// Retain discovery separately from permission to dial or retry.
-    pub async fn remember_discovered_source(
-        &self,
-        token: JobToken,
-        source: &Ed2kFoundSource,
-        discovery_source: Option<DownloadDiscoverySource>,
-    ) -> Result<()> {
-        if source.tcp_port == 0 {
-            return Ok(());
-        }
-        let server = match source.source_server {
-            Some(SocketAddr::V4(server)) if server.port() != 0 && !server.ip().is_unspecified() => {
-                Some(server)
-            }
-            _ => None,
-        };
-        let route = if source.low_id {
-            let Some(server) = server else {
-                if discovery_source == Some(DownloadDiscoverySource::Kad)
-                    && source.source_server.is_none()
-                    && !source.ip.is_unspecified()
-                    && (source.has_kad_buddy_reask_target() || source.is_direct_callback_source())
-                    && let Some(user_hash) = source
-                        .user_hash
-                        .filter(emulebb_metadata::has_usable_peer_user_hash)
-                {
-                    let limit = self
-                        .download_coordinator
-                        .lock()
-                        .config()
-                        .max_source_per_file_soft();
-                    // Zero disables scheduling limits, not the bound on
-                    // remembered callback identities.
-                    let limit = match limit {
-                        0 => super::download_coordinator::MAX_SOURCES_FILE_SOFT,
-                        soft => soft,
-                    };
-                    self.apply_peer_delta_checked(
-                        token,
-                        MetadataDownloadPeerDelta::KadLowId {
-                            ip: source.ip,
-                            tcp_port: source.tcp_port,
-                            user_hash,
-                            limit,
-                        },
-                        None,
-                        Some(&self.kad_discovery(token, source)),
-                    )
-                    .await?;
-                }
-                return Ok(());
-            };
-            if source.client_id == 0 || source.client_id >= 0x0100_0000 {
-                return Ok(());
-            }
-            Some(MetadataDownloadSourceRoute::ServerLowId {
-                client_id: source.client_id,
-                server,
-            })
-        } else {
-            if !source.is_direct_dialable() || source.ip.is_unspecified() {
-                return Ok(());
-            }
-            server.map(MetadataDownloadSourceRoute::DirectWithServer)
-        };
-        #[cfg(feature = "packet-diagnostics")]
-        let endpoint = std::net::SocketAddr::from((source.ip, source.tcp_port));
-        let source = Ed2kSourceHint {
-            ip: source.ip.to_string(),
-            tcp_port: source.tcp_port,
-            user_hash: source.user_hash.map(hex::encode),
-            connect_options: source.obfuscation_options,
-            file_comment: String::new(),
-            file_rating: 0,
-        };
-        let _changed = self
-            .apply_peer_delta(
-                token,
-                MetadataDownloadPeerDelta::DiscoveredSource {
-                    source: source_to_metadata(source),
-                    route,
-                    discovery_source,
-                },
-            )
-            .await?;
-        #[cfg(feature = "packet-diagnostics")]
-        emulebb_diagnostics::emit_kad_overlap_fixture("sched", "discovered_source_write", || {
-            (
-                serde_json::json!({"downloadId": token.job_id.to_string(), "peer": endpoint}),
-                serde_json::json!({"generation": token.generation, "changed": _changed, "discoverySource": discovery_source.map(|value| value as u8)}),
-            )
-        });
         Ok(())
     }
 

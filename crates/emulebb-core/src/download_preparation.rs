@@ -348,6 +348,71 @@ impl EmulebbCore {
         Ok(DownloadPreparation::Waiting)
     }
 
+    /// Keep the page's position across probes. One lock covers exactly one
+    /// visited row and is always released before socket or persistence work.
+    pub(crate) async fn reserve_next_remembered_direct(
+        &self,
+        token: emulebb_metadata::JobToken,
+        hash: emulebb_kad_proto::Ed2kHash,
+        pending: &mut std::iter::Enumerate<std::slice::Iter<'_, Ed2kFoundSource>>,
+        cancel: &CancellationToken,
+        shutdown: &CancellationToken,
+    ) -> Option<PreparedSourceReservation> {
+        for (index, source) in pending {
+            let mut state = tokio::select! {
+                biased;
+                () = shutdown.cancelled() => return None,
+                () = cancel.cancelled() => return None,
+                state = self.state.lock() => state,
+            };
+            if let Some(reservation) =
+                self.reserve_remembered_direct_locked(&mut state, token, hash, source, index == 0)
+            {
+                return Some(reservation);
+            }
+        }
+        None
+    }
+
+    pub(crate) fn reserve_remembered_direct_locked(
+        &self,
+        state: &mut crate::CoreState,
+        token: emulebb_metadata::JobToken,
+        hash: emulebb_kad_proto::Ed2kHash,
+        source: &Ed2kFoundSource,
+        first_in_page: bool,
+    ) -> Option<PreparedSourceReservation> {
+        use crate::download_source_registry::DirectSourceAdmission;
+        let now = tokio::time::Instant::now().into_std();
+        // WHY: revisiting 256 cooling peers must not count every file twice
+        // and prune the whole registry for each peer. Only the server feedback
+        // path consumes before/after counts. Lease gates stay live per row.
+        Self::observe_source_locked(state, now, hash, source);
+        if first_in_page {
+            state.download_source_registry.begin_lease_pass(
+                now,
+                crate::ed2k_download_retry::ED2K_DIRECT_SOURCE_RETRY_COOLDOWN,
+            );
+        }
+        let admission = self.try_direct_source_locked(state, token, hash, source, now);
+        if first_in_page {
+            Self::emit_source_count_if_due(state, now);
+        }
+        match admission {
+            DirectSourceAdmission::Granted(lease) => Some(PreparedSourceReservation {
+                source: source.clone(),
+                token,
+                hash,
+                lease,
+            }),
+            DirectSourceAdmission::Deferred(retry_delay) => {
+                tracing::trace!(job_id = %token.job_id, ?retry_delay, "remembered direct source lease unavailable");
+                None
+            }
+            DirectSourceAdmission::Dead => None,
+        }
+    }
+
     async fn probe_remembered_direct_sources(
         &self,
         guard: &DownloadAttemptGuard,
@@ -431,36 +496,19 @@ impl EmulebbCore {
                     Ok(sources)
                 })
                 .context("select eligible remembered direct sources")?;
-            for source in sources.iter() {
-                if shutdown.is_cancelled() || cancel.is_cancelled() {
-                    return Ok(DownloadPreparation::Waiting);
-                }
-                self.register_download_source_candidates(hash, std::slice::from_ref(source))
-                    .await;
-                let (leased, _, retry_delay) = self
-                    .acquire_direct_download_source_leases(
-                        guard.token(),
-                        hash,
-                        std::slice::from_ref(source),
-                    )
-                    .await;
-                if leased.is_empty() {
-                    tracing::trace!(job_id = %guard.token().job_id, ?retry_delay, "remembered direct source lease unavailable");
-                    continue;
-                }
-                let Some(lease_id) = self
-                    .capture_download_probe_lease(guard.token(), source, hash)
-                    .await
-                else {
-                    continue;
-                };
-                let reservation = PreparedSourceReservation {
-                    source: source.clone(),
-                    token: guard.token(),
+            let mut pending = sources.iter().enumerate();
+            while let Some(reservation) = self
+                .reserve_next_remembered_direct(
+                    guard.token(),
                     hash,
-                    lease: lease_id,
-                };
-                let mut not_started = false;
+                    &mut pending,
+                    &cancel,
+                    shutdown,
+                )
+                .await
+            {
+                let source = &reservation.source;
+                let mut not_started = true;
                 let result: Result<DownloadPreparation> = async {
                     tracing::debug!(
                         target: "emulebb_core::download_source_preparation",
@@ -468,11 +516,9 @@ impl EmulebbCore {
                         generation = guard.token().generation,
                         "remembered direct source probe started"
                     );
-                    let outcome = tokio::select! {
-                        biased;
-                        () = shutdown.cancelled() => return Ok(DownloadPreparation::Waiting),
-                        () = cancel.cancelled() => return Ok(DownloadPreparation::Waiting),
-                        result = probe_file_from_peer(Ed2kPeerProbeOptions {
+                    let probe = async {
+                        not_started = false;
+                        probe_file_from_peer(Ed2kPeerProbeOptions {
                             bind_ip: network.bind_ip, egress_route: network.egress_route.clone(),
                             peer: source, hello_identity: self.ed2k_hello_identity(network),
                             hello_udp_reachability: hello_udp_reachability.clone(),
@@ -482,7 +528,13 @@ impl EmulebbCore {
                             job_token: Some(guard.token()),
                             file_size: parts.file_size_bytes, verified_parts: &parts.verified_parts,
                             timeout: Duration::from_secs(network.ed2k.connect_timeout_secs.max(10)),
-                        }) => result.context("probe direct source availability")?,
+                        }).await
+                    };
+                    let outcome = tokio::select! {
+                        biased;
+                        () = shutdown.cancelled() => return Ok(DownloadPreparation::Waiting),
+                        () = cancel.cancelled() => return Ok(DownloadPreparation::Waiting),
+                        result = probe => result.context("probe direct source availability")?,
                     };
                     match outcome {
                         Ed2kPeerProbeOutcome::Available(peer) => {

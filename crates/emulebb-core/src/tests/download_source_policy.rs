@@ -2646,13 +2646,14 @@ async fn remembered_endpoint_pages_do_not_hydrate_jobs_or_cross_generations() {
     let sources: Vec<_> = (1..=300)
         .map(|port| direct_test_source(hash, Ipv4Addr::new(192, 0, 2, 37), port))
         .collect();
-    core.remember_ed2k_sources(
-        job.token,
-        &sources,
-        Some(emulebb_metadata::DownloadDiscoverySource::ServerTcp),
-    )
-    .await
-    .unwrap();
+    let cancel = CancellationToken::new();
+    let origin = |_: &Ed2kFoundSource| Some(emulebb_metadata::DownloadDiscoverySource::ServerTcp);
+    assert!(
+        core.ed2k_transfers
+            .remember_discovered_sources(job.token, hash, &sources, origin, &cancel,)
+            .await
+            .unwrap()
+    );
     // A large description must not truncate the fixed-size endpoint pages.
     core.ed2k_transfers
         .remember_source_file_description(
@@ -2704,13 +2705,11 @@ async fn remembered_endpoint_pages_do_not_hydrate_jobs_or_cross_generations() {
     assert!(stale.is_empty());
     let late_source = direct_test_source(hash, Ipv4Addr::new(192, 0, 2, 38), 301);
     assert!(
-        core.remember_ed2k_sources(
-            job.token,
-            &[late_source],
-            Some(emulebb_metadata::DownloadDiscoverySource::ServerTcp)
-        )
-        .await
-        .is_err()
+        !core
+            .ed2k_transfers
+            .remember_discovered_sources(job.token, hash, &[late_source], origin, &cancel,)
+            .await
+            .unwrap()
     );
     let current = core
         .ed2k_transfers

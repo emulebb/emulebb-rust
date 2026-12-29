@@ -1302,3 +1302,5 @@ fn payload_verification_does_not_freeze_name_but_attempt_and_terminal_completion
         "operator-before-attempt.bin"
     );
 }
+
+mod discovery_batch;

@@ -19,6 +19,20 @@ pub use availability::{
     MetadataDownloadSourceAvailability,
 };
 
+/// An endpoint observation. Availability, peer descriptions and Kad callback
+/// publication have separate ownership and must never be folded into a batch.
+#[derive(Debug, Clone)]
+pub struct MetadataDiscoveredSource {
+    pub source: MetadataTransferSource,
+    pub route: Option<MetadataDownloadSourceRoute>,
+    pub discovery_source: Option<DownloadDiscoverySource>,
+}
+
+impl MetadataDiscoveredSource {
+    pub const MAX_ROWS: usize = 32;
+    pub const MAX_BYTES: usize = 8 * 1024;
+}
+
 #[derive(Debug, Clone)]
 pub enum MetadataDownloadPeerDelta {
     Availability {
@@ -36,6 +50,12 @@ pub enum MetadataDownloadPeerDelta {
         source: MetadataTransferSource,
         route: Option<MetadataDownloadSourceRoute>,
         discovery_source: Option<DownloadDiscoverySource>,
+    },
+    /// Ordered upserts for exactly one live job. A false receipt denotes
+    /// retirement, never an ignored write or a storage failure.
+    DiscoveryBatch {
+        file_hash: [u8; 16],
+        sources: Vec<MetadataDiscoveredSource>,
     },
     /// Display identity only. No stored endpoint can reconstruct a Kad callback.
     KadLowId {
@@ -442,6 +462,32 @@ impl MetadataDownloadPeerDelta {
             Self::Source { source, .. } | Self::DiscoveredSource { source, .. } => {
                 source_bytes(source)?
             }
+            Self::DiscoveryBatch { sources, .. } => {
+                ensure!(
+                    (1..=MetadataDiscoveredSource::MAX_ROWS).contains(&sources.len()),
+                    "invalid discovery batch row count"
+                );
+                // Charge unused slots too, before the owner clones the command.
+                let mut bytes = std::mem::size_of::<Self>().saturating_add(
+                    sources
+                        .capacity()
+                        .saturating_mul(std::mem::size_of::<MetadataDiscoveredSource>()),
+                );
+                for row in sources {
+                    ensure!(
+                        row.source.file_comment.is_empty() && row.source.file_rating == 0,
+                        "description in discovery batch"
+                    );
+                    bytes = bytes.saturating_add(
+                        source_bytes(&row.source)? - std::mem::size_of::<MetadataTransferSource>(),
+                    );
+                }
+                ensure!(
+                    bytes <= MetadataDiscoveredSource::MAX_BYTES,
+                    "discovery batch exceeds byte allowance"
+                );
+                bytes
+            }
             Self::ConsumeHostnameHint { hint, .. } => hint.payload_bytes()?,
             Self::ObserveName {
                 observation: value,
@@ -503,7 +549,7 @@ fn upsert_source(
         }
         None => (None, None),
     };
-    Ok(conn.execute("INSERT INTO download_job_sources(job_id,ip,tcp_port,user_hash,connect_options,file_comment,file_rating,first_seen_at_s,last_seen_at_s,
+    Ok(conn.prepare_cached("INSERT INTO download_job_sources(job_id,ip,tcp_port,user_hash,connect_options,file_comment,file_rating,first_seen_at_s,last_seen_at_s,
             low_client_id,server_ip,server_port,discovery_source)
         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?8,?9,?10,?11,?12)
         ON CONFLICT DO UPDATE SET
@@ -519,7 +565,7 @@ fn upsert_source(
             file_rating=CASE WHEN excluded.file_comment<>'' OR excluded.file_rating<>0
                 OR excluded.user_hash<>download_job_sources.user_hash
                 THEN excluded.file_rating ELSE download_job_sources.file_rating END,
-            last_seen_at_s=excluded.last_seen_at_s",
+            last_seen_at_s=excluded.last_seen_at_s")?.execute(
         params![token.job_id, source.ip, source.tcp_port, hash, source.connect_options, source.file_comment,
             rating, now, low_client_id, server.map(|addr| u32::from(*addr.ip())),
             server.map(|addr| addr.port()), discovery_source.map(|source| source as u8)])? != 0)
@@ -556,14 +602,29 @@ impl MetadataStore {
         let mut connection = self.connection()?;
         let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let rename = matches!(delta, MetadataDownloadPeerDelta::Rename(_));
+        let discovery_hash = match delta {
+            MetadataDownloadPeerDelta::DiscoveryBatch { file_hash, .. } => {
+                Some(file_hash.as_slice())
+            }
+            _ => None,
+        };
         let current: bool = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM download_jobs
             WHERE id=?1 AND execution_generation=?2 AND removed_at_s IS NULL
               AND finalized_at_s IS NULL AND delete_requested_at_s IS NULL
-              AND (?3 OR intent='started'))",
-            params![token.job_id, i64::try_from(token.generation)?, rename],
+              AND (?3 OR intent='started')
+              AND (?4 IS NULL OR (storage_failure_code IS NULL AND (payload_complete=0 OR final_rehash_pending=1)
+                  AND (expected_size_bytes IS NULL OR checkpointed_bytes<expected_size_bytes)
+                  AND known_file_id=(SELECT id FROM known_files WHERE ed2k_hash=?4))))",
+            params![token.job_id, i64::try_from(token.generation)?, rename, discovery_hash],
             |row| row.get(0),
         )?;
+        if !current && discovery_hash.is_some() {
+            return Ok(MetadataDownloadPeerChange {
+                changed: false,
+                display_name: None,
+            });
+        }
         ensure!(current, "stale download peer callback");
         let mut name = None;
         let changed = match delta {
@@ -610,6 +671,24 @@ impl MetadataStore {
                 route,
                 discovery_source,
             } => upsert_source(&tx, token, source, false, *route, *discovery_source)?,
+            MetadataDownloadPeerDelta::DiscoveryBatch { sources, .. } => {
+                // Keep wire order. Later reports can enrich an endpoint while
+                // the first known discovery mechanism stays authoritative.
+                for row in sources {
+                    ensure!(
+                        upsert_source(
+                            &tx,
+                            token,
+                            &row.source,
+                            false,
+                            row.route,
+                            row.discovery_source
+                        )?,
+                        "discovered source upsert was ignored"
+                    );
+                }
+                true
+            }
             MetadataDownloadPeerDelta::ConsumeHostnameHint {
                 hint,
                 accepted_ipv4,

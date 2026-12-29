@@ -46,6 +46,20 @@ pub(crate) struct DownloadSourceCandidate {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct DownloadSourceLeaseId(pub(crate) u64);
 
+#[cfg(test)]
+#[derive(Debug, Default)]
+struct ScanCounts {
+    candidates: usize,
+    attempts: usize,
+    file_counts: std::sync::atomic::AtomicUsize,
+}
+
+pub(super) enum DirectSourceAdmission {
+    Dead,
+    Deferred(Option<Duration>),
+    Granted(DownloadSourceLeaseId),
+}
+
 #[derive(Debug)]
 struct SourceAttempt {
     at: Instant,
@@ -65,8 +79,9 @@ impl DownloadSourceLease {
     pub(crate) fn track_client(
         &mut self,
         client: emulebb_ed2k::ed2k_transfer::Ed2kPeerEndpointGuard,
-    ) {
+    ) -> DownloadSourceLeaseId {
         self.client = Some(client);
+        self.id
     }
 }
 
@@ -75,6 +90,10 @@ impl DownloadSourceLease {
 pub(crate) struct DownloadSourceRegistry {
     peers: HashMap<Ed2kFoundSourceKey, Vec<DownloadSourceCandidate>>,
     leased_peers: HashMap<Ed2kFoundSourceKey, DownloadSourceLease>,
+    /// Occupied slots only. Observations and unleased waiters never consume a slot.
+    leased_per_file: HashMap<Ed2kHash, usize>,
+    #[cfg(test)]
+    scans: ScanCounts,
     /// One ordinary refresh for a known waiter can pass the discovery cap.
     /// The connection budget, cooldown, dead list and NNP hold still apply.
     ready_reasks: HashMap<(Ed2kFoundSourceKey, Ed2kHash), JobToken>,
@@ -194,6 +213,10 @@ impl DownloadSourceRegistry {
     /// seen). Leases are untouched: a leased (engaged/detached) source is being
     /// actively worked and its lease is released through its own lifecycle.
     pub(crate) fn prune_stale_candidates(&mut self, now: Instant) {
+        #[cfg(test)]
+        {
+            self.scans.candidates += 1;
+        }
         // Marking NNP refreshes the candidate. Its hold always expires first.
         const { assert!(CANDIDATE_LIVENESS_TTL.as_secs() >= NNP_REASK_HOLD.as_secs()) };
         self.nnp.retain(|_, schedule| schedule.prune(now));
@@ -232,6 +255,10 @@ impl DownloadSourceRegistry {
     /// Live candidates guide source discovery, supplementation and A4AF.
     /// An observation alone does not occupy a download lease.
     pub(crate) fn candidate_count_for_file(&self, now: Instant, file_hash: Ed2kHash) -> usize {
+        #[cfg(test)]
+        self.scans
+            .file_counts
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.peers
             .values()
             .flat_map(|candidates| candidates.iter())
@@ -269,10 +296,7 @@ impl DownloadSourceRegistry {
     }
 
     pub(crate) fn leased_peer_count_for_file(&self, file: Ed2kHash) -> usize {
-        self.leased_peers
-            .values()
-            .filter(|lease| lease.file_hash == file)
-            .count()
+        self.leased_per_file.get(&file).copied().unwrap_or_default()
     }
 
     /// A queued refresh gets first choice of the available slots. If it
@@ -294,6 +318,19 @@ impl DownloadSourceRegistry {
         ordered.into_iter().chain(direct)
     }
 
+    /// Reclaim unrelated history once per direct round or remembered page.
+    /// Individual attempts and holds still use the current instant on every row.
+    pub(crate) fn begin_lease_pass(&mut self, now: Instant, retry_cooldown: Duration) {
+        self.prune_stale_candidates(now);
+        #[cfg(test)]
+        {
+            self.scans.attempts += 1;
+        }
+        self.last_attempted_endpoints.retain(|_, last_attempted| {
+            now.saturating_duration_since(last_attempted.at) < retry_cooldown
+        });
+    }
+
     pub(crate) fn lease_best_for_file(
         &mut self,
         now: Instant,
@@ -304,9 +341,6 @@ impl DownloadSourceRegistry {
     ) -> Option<&mut DownloadSourceLease> {
         let peer_key = source.identity_key();
         let endpoint = direct_endpoint(&peer_key)?;
-        self.last_attempted_endpoints.retain(|_, last_attempted| {
-            now.saturating_duration_since(last_attempted.at) < retry_cooldown
-        });
         if self
             .last_attempted_endpoints
             .get(&(endpoint, file_hash))
@@ -324,21 +358,22 @@ impl DownloadSourceRegistry {
             || !candidates
                 .iter()
                 .any(|candidate| candidate.file_hash == file_hash)
-            || self.leased_peers.contains_key(&peer_key)
         {
             return None;
         }
+        let std::collections::hash_map::Entry::Vacant(slot) = self.leased_peers.entry(peer_key)
+        else {
+            return None;
+        };
         self.next_lease = self.next_lease.checked_add(1)?;
         let lease_id = DownloadSourceLeaseId(self.next_lease);
         self.ready_reasks.remove(&(peer_key, file_hash));
-        let lease = self
-            .leased_peers
-            .entry(peer_key)
-            .or_insert(DownloadSourceLease {
-                id: lease_id,
-                file_hash,
-                client: None,
-            });
+        *self.leased_per_file.entry(file_hash).or_default() += 1;
+        let lease = slot.insert(DownloadSourceLease {
+            id: lease_id,
+            file_hash,
+            client: None,
+        });
         self.last_attempted_endpoints
             .insert((endpoint, file_hash), SourceAttempt { at: now, lease_id });
         Some(lease)
@@ -390,7 +425,7 @@ impl DownloadSourceRegistry {
         if retry.is_some_and(|hash| hash != file) {
             return false;
         }
-        self.leased_peers.remove(&peer);
+        self.release_lease(peer);
         if retry.is_some()
             && let Some(candidate) = self.peers.get_mut(&peer).and_then(|candidates| {
                 candidates
@@ -500,7 +535,7 @@ impl DownloadSourceRegistry {
         {
             return false;
         }
-        self.leased_peers.remove(&peer);
+        self.release_lease(peer);
         let key = ((source.ip, source.tcp_port), file_hash);
         // WHY: the same job can reacquire the same peer, even within one clock
         // tick; token/time checks alone could erase that newer attempt's stamp.
@@ -693,13 +728,27 @@ impl DownloadSourceRegistry {
         removed
     }
 
+    fn release_lease(&mut self, peer: Ed2kFoundSourceKey) {
+        let Some(lease) = self.leased_peers.remove(&peer) else {
+            return;
+        };
+        let count = self
+            .leased_per_file
+            .get_mut(&lease.file_hash)
+            .expect("each leased peer occupies one slot for its file");
+        *count -= 1;
+        if *count == 0 {
+            self.leased_per_file.remove(&lease.file_hash);
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn release_peer(&mut self, source: &Ed2kFoundSource) {
-        self.leased_peers.remove(&source.identity_key());
+        self.release_lease(source.identity_key());
     }
 
     pub(crate) fn release_endpoint(&mut self, endpoint: (Ipv4Addr, u16)) {
-        self.leased_peers.remove(&direct_peer(endpoint));
+        self.release_lease(direct_peer(endpoint));
     }
 
     /// Release execution-specific observations. A shared peer serving another
@@ -720,15 +769,15 @@ impl DownloadSourceRegistry {
         // Release the lease of every peer that no longer has any candidate (it was
         // engaged only for the file just cleared). A peer still present in `peers`
         // serves another file and keeps its lease.
-        let mut cleared = Vec::new();
-        self.leased_peers.retain(|peer, _| {
-            if self.peers.contains_key(peer) {
-                true
-            } else {
-                cleared.extend(direct_endpoint(peer));
-                false
-            }
-        });
+        let cleared: Vec<_> = self
+            .leased_peers
+            .keys()
+            .filter(|peer| !self.peers.contains_key(*peer))
+            .filter_map(direct_endpoint)
+            .collect();
+        for &endpoint in &cleared {
+            self.release_endpoint(endpoint);
+        }
         cleared
     }
 
@@ -749,6 +798,7 @@ impl DownloadSourceRegistry {
             .filter_map(direct_endpoint)
             .collect();
         self.leased_peers.clear();
+        self.leased_per_file.clear();
         self.ready_reasks.clear();
         cleared
     }

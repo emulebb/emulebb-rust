@@ -71,10 +71,10 @@ pub use download_peer_store::hostname::{
     MAX_DOWNLOAD_HOSTNAME_HINTS, MetadataDownloadHostnameHint,
 };
 pub use download_peer_store::{
-    DownloadDiscoverySource, DownloadRouteSource, MetadataDownloadAvailabilityQuery,
-    MetadataDownloadCommentEntry, MetadataDownloadCommentPage, MetadataDownloadInitialPeers,
-    MetadataDownloadNameEntry, MetadataDownloadPeerChange, MetadataDownloadPeerDelta,
-    MetadataDownloadScarcityQuery, MetadataDownloadSourceAvailability,
+    DownloadDiscoverySource, DownloadRouteSource, MetadataDiscoveredSource,
+    MetadataDownloadAvailabilityQuery, MetadataDownloadCommentEntry, MetadataDownloadCommentPage,
+    MetadataDownloadInitialPeers, MetadataDownloadNameEntry, MetadataDownloadPeerChange,
+    MetadataDownloadPeerDelta, MetadataDownloadScarcityQuery, MetadataDownloadSourceAvailability,
     MetadataDownloadSourceEndpoint, MetadataDownloadSourceEntry, MetadataDownloadSourcePage,
     MetadataDownloadSourceRoute,
 };

@@ -424,7 +424,7 @@ async fn delayed_answers_cannot_attach_to_stopped_or_replaced_downloads() {
     tokio::time::timeout(Duration::from_secs(10), async { tokio::join!(run, serve) })
         .await
         .expect("settle outstanding replies");
-    let found = rx.await.unwrap();
+    let found = rx.await.unwrap().unwrap();
     assert_eq!(found.len(), 1);
     assert_eq!(found[0].tcp_port, 4663);
     {
@@ -611,3 +611,5 @@ async fn reconnect_discards_the_old_inbox_and_refunds_the_whole_unsent_frame() {
     );
     core.disconnect_ed2k().await.unwrap();
 }
+
+mod settlement;

@@ -40,11 +40,10 @@ use emulebb_ed2k::{
         Ed2kServerSearchHandle, Ed2kServerState, Ed2kUdpCallbackRequestOptions,
         Ed2kUdpKeywordSearchOptions, Ed2kUdpSourceBatchSearchOptions, OfferFilesPublishStats,
         SearchCriteria, ServerUdpPollSchedule, ed2k_server_control_channel,
-        ed2k_server_list_event_channel, emit_server_udp_source_result_applied,
-        new_ed2k_server_search_channel, publish_shared_catalog_via_background_session,
-        request_callback_via_background_session, request_callback_via_udp_server,
-        run_ed2k_server_loop, search_keyword_udp_servers, search_keyword_via_background_session,
-        search_source_udp_server_batches,
+        ed2k_server_list_event_channel, new_ed2k_server_search_channel,
+        publish_shared_catalog_via_background_session, request_callback_via_background_session,
+        request_callback_via_udp_server, run_ed2k_server_loop, search_keyword_udp_servers,
+        search_keyword_via_background_session, search_source_udp_server_batches,
     },
     ed2k_tcp::{
         BuddyLinkEnd, Ed2kCallbackSessionHandle, Ed2kEstablishedPeerContext, Ed2kHelloIdentity,
@@ -2073,78 +2072,96 @@ impl EmulebbCore {
         let mut deferred = 0usize;
         let mut deferred_retry_delay: Option<Duration> = None;
         let now = tokio::time::Instant::now().into_std();
-        state.download_source_registry.prune_stale_candidates(now);
-        // Discovery registered these observations before choosing whom to call.
-        // Only existing leases and this round's grants occupy download slots.
-        let registry = &state.download_source_registry;
-        let held = registry.leased_peer_count_for_file(file_hash);
-        let candidates = registry.lease_order(token, file_hash, sources, now);
+        use download_source_registry::DirectSourceAdmission;
+        state
+            .download_source_registry
+            .begin_lease_pass(now, ed2k_download_retry::ED2K_DIRECT_SOURCE_RETRY_COOLDOWN);
+        let candidates = state
+            .download_source_registry
+            .lease_order(token, file_hash, sources, now);
         for source in candidates {
-            // Dead-source gate (oracle IsDeadSource admission checks,
-            // DownloadQueue.cpp:1420/:1530): an FNF-dead (source, file) pair
-            // must not be re-attempted while its 45-minute block runs. Not a
-            // deferral — the transfer must not wait on a dead source — and not
-            // a drop event (its removal was already surfaced when dead-listed).
-            if state
-                .ed2k_dead_sources
-                .is_dead_source(now, file_hash, source)
-            {
-                continue;
+            match self.try_direct_source_locked(&mut state, token, file_hash, source, now) {
+                DirectSourceAdmission::Granted(_) => acquired.push(source.clone()),
+                DirectSourceAdmission::Dead => {}
+                DirectSourceAdmission::Deferred(delay) => {
+                    deferred = deferred.saturating_add(1);
+                    if let Some(delay) = delay {
+                        deferred_retry_delay =
+                            Some(deferred_retry_delay.map_or(delay, |current| current.min(delay)));
+                    }
+                }
             }
-            let endpoint = source_endpoint_key(source);
-            if state.active_download_peer_endpoints.contains_key(&endpoint)
-                || self.has_download_route(token, endpoint)
-            {
-                // Candidate already engaged this round: a dedup skip, NOT a source
-                // drop. The MFC oracle emits source_dropped only on genuine srclist
-                // removal, so these skips are not surfaced (they inflated the count).
-                deferred = deferred.saturating_add(1);
-                #[cfg(feature = "packet-diagnostics")]
-                crate::diag_sched::peer_lease(token, endpoint, "busy");
-                continue;
-            }
-            if !self
-                .ed2k_transfers
-                .can_engage_file_source(held + acquired.len())
-            {
-                // Keep the candidate and its retry history for a later round.
-                deferred = deferred.saturating_add(1);
-                continue;
-            }
-            let registry_lease = state.download_source_registry.lease_best_for_file(
+        }
+        Self::emit_source_count_if_due(&mut state, now);
+        (acquired, deferred, deferred_retry_delay)
+    }
+
+    /// Apply the same admission gates to a single remembered probe and a full
+    /// discovery round. Capture the exact grant while the endpoint is locked.
+    fn try_direct_source_locked(
+        &self,
+        state: &mut CoreState,
+        token: emulebb_metadata::JobToken,
+        file_hash: Ed2kHash,
+        source: &Ed2kFoundSource,
+        now: Instant,
+    ) -> download_source_registry::DirectSourceAdmission {
+        use download_source_registry::DirectSourceAdmission;
+        // Dead-source gate (oracle IsDeadSource admission checks,
+        // DownloadQueue.cpp:1420/:1530): an FNF-dead (source, file) pair
+        // must not be re-attempted while its 45-minute block runs. Not a
+        // deferral — the transfer must not wait on a dead source — and not
+        // a drop event (its removal was already surfaced when dead-listed).
+        if state
+            .ed2k_dead_sources
+            .is_dead_source(now, file_hash, source)
+        {
+            return DirectSourceAdmission::Dead;
+        }
+        let endpoint = source_endpoint_key(source);
+        if state.active_download_peer_endpoints.contains_key(&endpoint)
+            || self.has_download_route(token, endpoint)
+        {
+            // Candidate already engaged this round: a dedup skip, NOT a source
+            // drop. The MFC oracle emits source_dropped only on genuine srclist
+            // removal, so these skips are not surfaced (they inflated the count).
+            #[cfg(feature = "packet-diagnostics")]
+            crate::diag_sched::peer_lease(token, endpoint, "busy");
+            return DirectSourceAdmission::Deferred(None);
+        }
+        let registry = &mut state.download_source_registry;
+        // Only existing grants occupy slots, including earlier grants in this round.
+        if !self
+            .ed2k_transfers
+            .can_engage_file_source(registry.leased_peer_count_for_file(file_hash))
+        {
+            return DirectSourceAdmission::Deferred(None);
+        }
+        let cooldown = ed2k_download_retry::ED2K_DIRECT_SOURCE_RETRY_COOLDOWN;
+        let Some(lease) =
+            registry.lease_best_for_file(now, cooldown, source, file_hash, token.job_id)
+        else {
+            return DirectSourceAdmission::Deferred(registry.endpoint_retry_delay(
                 now,
-                ed2k_download_retry::ED2K_DIRECT_SOURCE_RETRY_COOLDOWN,
+                cooldown,
                 source,
                 file_hash,
                 token.job_id,
-            );
-            if let Some(lease) = registry_lease {
-                // Already checked under this state lock. Keep client ownership
-                // through the transfer to UDP without extending socket lifetime.
-                lease.track_client(
-                    self.ed2k_transfers
-                        .track_download_client(SocketAddr::from(endpoint)),
-                );
-                state.active_download_peer_endpoints.insert(endpoint, token);
-                acquired.push(source.clone());
-                crate::diag_sched::source_engaged(file_hash, source);
-                #[cfg(feature = "packet-diagnostics")]
-                crate::diag_sched::peer_lease(token, endpoint, "acquired");
-            } else {
-                if let Some(delay) = state.download_source_registry.endpoint_retry_delay(
-                    now,
-                    ed2k_download_retry::ED2K_DIRECT_SOURCE_RETRY_COOLDOWN,
-                    source,
-                    file_hash,
-                    token.job_id,
-                ) {
-                    deferred_retry_delay =
-                        Some(deferred_retry_delay.map_or(delay, |current| current.min(delay)));
-                }
-                // This attempt acquired nothing and cannot release a peer.
-                deferred = deferred.saturating_add(1);
-            }
-        }
+            ));
+        };
+        // Keep client ownership through the transfer to UDP without extending socket lifetime.
+        let id = lease.track_client(
+            self.ed2k_transfers
+                .track_download_client(SocketAddr::from(endpoint)),
+        );
+        state.active_download_peer_endpoints.insert(endpoint, token);
+        crate::diag_sched::source_engaged(file_hash, source);
+        #[cfg(feature = "packet-diagnostics")]
+        crate::diag_sched::peer_lease(token, endpoint, "acquired");
+        DirectSourceAdmission::Granted(id)
+    }
+
+    fn emit_source_count_if_due(state: &mut CoreState, now: Instant) {
         // Periodic download-source snapshot (MFC sched:source_count parity),
         // throttled to roughly the master snapshot cadence rather than firing on
         // every acquisition round. Field mapping is documented on the emitter.
@@ -2167,9 +2184,9 @@ impl EmulebbCore {
             );
             state.last_source_count_emit_at = Some(now);
         }
-        (acquired, deferred, deferred_retry_delay)
     }
 
+    #[cfg(test)]
     async fn capture_download_probe_lease(
         &self,
         token: emulebb_metadata::JobToken,
@@ -2488,28 +2505,37 @@ impl EmulebbCore {
             .download_source_registry
             .candidate_count_for_file(now, file_hash);
         for source in sources {
-            // Admission gate (oracle DownloadQueue.cpp:1420/:1530 CheckAndAdd*
-            // paths): a dead-listed (source, file) pair is not re-admitted to
-            // the source registry while its 45-minute block runs.
-            if state
-                .ed2k_dead_sources
-                .is_dead_source(now, file_hash, source)
-            {
-                continue;
-            }
-            state.download_source_registry.add_candidate(
-                now,
-                DownloadSourceCandidate {
-                    file_hash,
-                    source: source.clone(),
-                    last_seen: now,
-                },
-            );
+            Self::observe_source_locked(state, now, file_hash, source);
         }
         let source_count_after = state
             .download_source_registry
             .candidate_count_for_file(now, file_hash);
         (source_count_before, source_count_after)
+    }
+
+    fn observe_source_locked(
+        state: &mut CoreState,
+        now: Instant,
+        file_hash: Ed2kHash,
+        source: &Ed2kFoundSource,
+    ) {
+        // Admission gate (oracle DownloadQueue.cpp:1420/:1530 CheckAndAdd*
+        // paths): a dead-listed (source, file) pair is not re-admitted to
+        // the source registry while its 45-minute block runs.
+        if state
+            .ed2k_dead_sources
+            .is_dead_source(now, file_hash, source)
+        {
+            return;
+        }
+        state.download_source_registry.add_candidate(
+            now,
+            DownloadSourceCandidate {
+                file_hash,
+                source: source.clone(),
+                last_seen: now,
+            },
+        );
     }
 
     /// Build the ordered other-file plans a leased peer may visit on the same
@@ -2816,7 +2842,7 @@ impl EmulebbCore {
                     Duration::from_secs(config.connect_timeout_secs.max(15)),
                     cancel,
                 )
-                .await;
+                .await?;
             if cancel.is_cancelled() {
                 return Ok(Vec::new());
             }
@@ -2873,50 +2899,21 @@ impl EmulebbCore {
                 drop(walk);
                 match result {
                     Ok(results_by_hash) => {
-                        for (result_hash, results) in results_by_hash {
-                            for mut result in results {
-                                let wire_source_count = result.sources.len();
-                                let ban_store = self.ed2k_transfers.ban_store();
-                                result.sources.retain(|source| {
-                                    source_allowed_by_policy(source, &network.ip_filter, &ban_store)
-                                });
-                                if let Some(batch_transfer) = batch.transfers.get(&result_hash) {
-                                    // WHY: retain the accepted UDP packet's receive
-                                    // trace through the exact registry mutation. A
-                                    // later aggregate count could include TCP/Kad
-                                    // supplements and would not prove this reply was
-                                    // causally applied.
-                                    let (source_count_before, source_count_after) = self
-                                        .register_download_source_candidates(
-                                            result_hash,
-                                            &result.sources,
-                                        )
-                                        .await;
-                                    emit_server_udp_source_result_applied(
-                                        &result,
-                                        result_hash,
-                                        wire_source_count,
-                                        source_count_before,
-                                        source_count_after,
-                                    );
-                                    if result_hash != file_hash {
-                                        self.remember_ed2k_sources(
-                                            batch_transfer.token,
-                                            &result.sources,
-                                            Some(emulebb_metadata::DownloadDiscoverySource::ServerUdp),
-                                        )
-                                        .await?;
-                                    }
-                                }
-                                if result_hash == file_hash {
-                                    remember_discovery(
-                                        &result.sources,
-                                        emulebb_metadata::DownloadDiscoverySource::ServerUdp,
-                                    );
-                                    merge_download_sources(&mut sources, result.sources);
-                                }
-                            }
-                        }
+                        self.apply_udp_source_results(
+                            network,
+                            &batch,
+                            file_hash,
+                            results_by_hash,
+                            cancel,
+                            |reported| {
+                                remember_discovery(
+                                    &reported,
+                                    emulebb_metadata::DownloadDiscoverySource::ServerUdp,
+                                );
+                                merge_download_sources(&mut sources, reported);
+                            },
+                        )
+                        .await?;
                     }
                     Err(error) => tracing::warn!(
                         "ED2K UDP source batch search failed file_hash={} target_count={} error={error}",
@@ -3019,40 +3016,24 @@ impl EmulebbCore {
                 "ED2K dropped {dropped} self-source(s) for file_hash={file_hash} (own user-hash or endpoint)"
             );
         }
-        // WHY: ban + IP-filter at the acquisition chokepoint. eMule
-        // `CDownloadQueue::CheckAndAddSource` gates EVERY added source, but the
-        // connected-server, Kad, and remembered merge legs above add sources
-        // without filtering (only the UDP-batch leg pre-filters). Apply it once
-        // over the fully-merged set before any source is remembered, returned, or
-        // dialed, so a banned / ip-filtered peer reflected back by a server or Kad
-        // on an initial OR requery lookup can never be leased. Invariant: no
-        // banned/filtered endpoint leaves acquire_ed2k_sources.
+        // Check the merged set again. Remembered peers and Kad hints may
+        // have joined after the server packet's own ban and IP filtering.
         let bans = self.ed2k_transfers.ban_store();
         sources.retain(|source| source_allowed_by_policy(source, &network.ip_filter, &bans));
-        for source in &sources {
-            self.ed2k_transfers
-                .remember_discovered_source(
-                    transfer.token,
-                    source,
-                    discovery.get(&source.identity_key()).copied(),
-                )
-                .await?;
+        if !self
+            .ed2k_transfers
+            .remember_discovered_sources(
+                transfer.token,
+                file_hash,
+                &sources,
+                |source| discovery.get(&source.identity_key()).copied(),
+                cancel,
+            )
+            .await?
+        {
+            return Ok(Vec::new());
         }
         Ok(sources)
-    }
-
-    async fn remember_ed2k_sources(
-        &self,
-        token: emulebb_metadata::JobToken,
-        sources: &[Ed2kFoundSource],
-        discovery_source: Option<emulebb_metadata::DownloadDiscoverySource>,
-    ) -> Result<()> {
-        for source in sources {
-            self.ed2k_transfers
-                .remember_discovered_source(token, source, discovery_source)
-                .await?;
-        }
-        Ok(())
     }
 
     async fn merge_remembered_ed2k_sources(
