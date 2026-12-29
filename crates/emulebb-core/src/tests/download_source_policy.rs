@@ -1756,7 +1756,7 @@ async fn udp_fnf_dead_lists_the_exact_registered_source() {
         "only the exact TCP endpoint must be dead-listed"
     );
 
-    // Reused endpoint identities are disambiguated by the hash learned in hello.
+    // A conflicting identity cannot take over an occupied endpoint.
     let reused_file = Ed2kHash::from_bytes([0x78; 16]);
     let reused_file_owner = a4af_test_owner(&core, reused_file);
     let reused_endpoint = (Ipv4Addr::new(192, 0, 2, 35), 41015);
@@ -1785,6 +1785,25 @@ async fn udp_fnf_dead_lists_the_exact_registered_source() {
         .await
         .active_download_peer_endpoints
         .insert(reused_endpoint, reused_file_owner.token());
+    assert!(
+        !core
+            .dead_list_udp_fnf_source(
+                reused_file_owner.token(),
+                reused_file,
+                reused_endpoint,
+                Some([0x82; 16]),
+                None,
+            )
+            .await
+    );
+    assert_eq!(
+        core.state
+            .lock()
+            .await
+            .download_source_registry
+            .candidate_count_for_file(Instant::now(), reused_file),
+        1
+    );
     core.dead_list_udp_fnf_source(
         reused_file_owner.token(),
         reused_file,
@@ -1799,8 +1818,8 @@ async fn udp_fnf_dead_lists_the_exact_registered_source() {
             .await
             .download_source_registry
             .candidate_count_for_file(Instant::now(), reused_file),
-        1,
-        "the learned user hash must select only its reused-endpoint identity"
+        0,
+        "the matching reply removes the only live candidate"
     );
 }
 

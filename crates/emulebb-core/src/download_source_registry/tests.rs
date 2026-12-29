@@ -507,6 +507,128 @@ fn nnp_purge_throttle_grants_once_per_40_second_window_per_file() {
     assert!(registry.try_nnp_purge(now + Duration::from_secs(40), job(file_a)));
 }
 
+#[test]
+fn direct_refresh_preserves_peer_ownership_reask_and_file_holds() {
+    let now = Instant::now();
+    let mut server = source_with_endpoint(9, 4662);
+    server.client_id = u32::from_le_bytes(server.ip.octets());
+    server.source_udp_port = Some(4672);
+    let mut remembered = source_with_endpoint(9, 4662);
+    remembered.user_hash = None;
+    let endpoint = (server.ip, server.tcp_port);
+    let token = emulebb_metadata::JobToken {
+        job_id: job(FILE_A),
+        generation: 3,
+    };
+    let cooldown = Duration::from_secs(30);
+    for (first, second) in [(&remembered, &server), (&server, &remembered)] {
+        let mut registry = DownloadSourceRegistry::default();
+        registry.add_candidate(now, candidate(FILE_A, first.clone()));
+        registry
+            .lease_best_for_file(now, cooldown, first, FILE_A, token.job_id)
+            .unwrap();
+        let lease = registry.source_lease_id(first, FILE_A).unwrap();
+        registry.add_candidate(now, candidate(FILE_A, second.clone()));
+        registry.add_candidate(now, candidate(FILE_B, second.clone()));
+        assert_eq!(registry.source_lease_id(second, FILE_A), Some(lease));
+        assert_eq!(registry.candidate_count_for_file(now, FILE_A), 1);
+        assert_eq!(registry.swap_targets_for_peer(first, FILE_A).count(), 1);
+        assert!(
+            registry
+                .lease_best_for_file(now, cooldown, second, FILE_B, job(FILE_B))
+                .is_none()
+        );
+        assert!(registry.finish_reask(token, endpoint, lease.0, Some(FILE_A), now));
+        assert!(registry.mark_no_needed_parts(now, &server, FILE_B, job(FILE_B)));
+        for file in [FILE_A, FILE_B] {
+            registry.add_candidate(now, candidate(file, remembered.clone()));
+        }
+        assert_eq!(
+            registry.endpoint_retry_delay(now, cooldown, second, FILE_A, token.job_id),
+            Some(cooldown)
+        );
+        assert_eq!(
+            registry.nnp_hold_remaining(now, &remembered, job(FILE_B)),
+            Some(NNP_REASK_HOLD)
+        );
+        assert!(registry.reask_ready(token, &server, FILE_A));
+        let ready = registry.ready_reask_sources(token, FILE_A, now);
+        assert_eq!(ready.len(), 1);
+        assert_eq!(ready[0].user_hash, server.user_hash);
+        assert_eq!(ready[0].source_udp_port, server.source_udp_port);
+        assert_eq!(registry.leased_peer_count(), 0);
+    }
+}
+
+#[test]
+fn conflicting_hash_cannot_claim_or_refresh_a_live_endpoint() {
+    let now = Instant::now();
+    let first = source_with_hash([1; 16]);
+    let second = source_with_hash([2; 16]);
+    let mut registry = DownloadSourceRegistry::default();
+    registry.add_candidate(now, candidate(FILE_A, first.clone()));
+    registry.add_candidate(
+        now + Duration::from_secs(10),
+        candidate(FILE_A, second.clone()),
+    );
+    assert_eq!(registry.candidate_count(), 1);
+    assert!(!registry.remove_candidate(&second, FILE_A, job(FILE_A)));
+    assert!(!registry.mark_no_needed_parts(now, &second, FILE_A, job(FILE_A)));
+    assert!(
+        registry
+            .lease_best_for_file(now, Duration::ZERO, &second, FILE_A, job(FILE_A))
+            .is_none()
+    );
+    let later = now + CANDIDATE_LIVENESS_TTL + Duration::from_secs(1);
+    registry.prune_stale_candidates(later);
+    assert_eq!(registry.candidate_count(), 0);
+    registry.add_candidate(later, candidate(FILE_A, second.clone()));
+    assert!(
+        registry
+            .lease_best_for_file(later, Duration::ZERO, &second, FILE_A, job(FILE_A))
+            .is_some()
+    );
+    assert!(registry.source_lease_id(&first, FILE_A).is_none());
+}
+
+#[test]
+fn distinct_ports_server_namespaces_and_kad_are_independent() {
+    let now = Instant::now();
+    let mut registry = DownloadSourceRegistry::default();
+    let first = source_with_endpoint(9, 4662);
+    let mut kad = first.clone();
+    kad.low_id = true;
+    kad.client_id = 17;
+    let mut a = kad.clone();
+    a.source_server = Some("192.0.2.1:4661".parse().unwrap());
+    let mut b = a.clone();
+    b.source_server = Some("192.0.2.2:4661".parse().unwrap());
+    for source in [
+        first.clone(),
+        source_with_endpoint(9, 4663),
+        kad.clone(),
+        a.clone(),
+        b.clone(),
+    ] {
+        registry.add_candidate(now, candidate(FILE_A, source));
+    }
+    assert_eq!(registry.candidate_count_for_file(now, FILE_A), 5);
+    assert!(registry.mark_no_needed_parts(now, &a, FILE_A, job(FILE_A)));
+    for other in [b, kad, first] {
+        assert!(
+            registry
+                .nnp_hold_remaining(now, &other, job(FILE_A))
+                .is_none()
+        );
+    }
+    let mut refreshed = a.clone();
+    refreshed.tcp_port += 1;
+    registry.add_candidate(now, candidate(FILE_A, refreshed.clone()));
+    assert!(!registry.remove_candidate(&a, FILE_A, job(FILE_A)));
+    assert!(registry.remove_candidate(&refreshed, FILE_A, job(FILE_A)));
+    assert_eq!(registry.candidate_count_for_file(now, FILE_A), 4);
+}
+
 fn source_with_endpoint(last_octet: u8, tcp_port: u16) -> Ed2kFoundSource {
     let mut source = source_with_hash([last_octet; 16]);
     source.ip = Ipv4Addr::new(198, 51, 100, last_octet);

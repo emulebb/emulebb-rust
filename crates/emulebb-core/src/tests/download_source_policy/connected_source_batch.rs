@@ -142,6 +142,11 @@ async fn exercise_waiting_download(delay_first: bool) {
         }
         assert_eq!(remembered.len(), 1);
         assert_eq!(remembered[0].tcp_port, port);
+        assert_eq!(
+            core.register_download_source_candidates(second, &remembered)
+                .await,
+            (1, 1)
+        );
         let stop = CancellationToken::new();
         let probe = core.prepare_download_sources(&second_guard, &stop, true);
         tokio::pin!(probe);

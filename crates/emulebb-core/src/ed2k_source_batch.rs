@@ -395,6 +395,45 @@ mod tests {
     }
 
     #[test]
+    fn direct_source_reload_keeps_sibling_under_udp_cap() {
+        let now = Instant::now();
+        let current_hash = Ed2kHash([0x33; 16]);
+        let sibling = Ed2kHash([0x34; 16]);
+        let current = transfer(current_hash, "downloading", 1024);
+        let mut state =
+            core_state_with_transfers([current.clone(), transfer(sibling, "queued", 2048)]);
+        let remembered = crate::tests::direct_test_source(
+            sibling,
+            std::net::Ipv4Addr::new(203, 0, 113, 9),
+            4662,
+        );
+        let mut server = remembered.clone();
+        server.client_id = u32::from_le_bytes(server.ip.octets());
+        server.user_hash = Some([0x81; 16]);
+        for source in [server, remembered] {
+            state.download_source_registry.add_candidate(
+                now,
+                crate::download_source_registry::DownloadSourceCandidate {
+                    file_hash: sibling,
+                    source,
+                    last_seen: now,
+                },
+            );
+        }
+        let batch = select_ed2k_udp_source_batch(
+            &mut Ed2kUdpSourceWalk::default(),
+            &state,
+            &DownloadSourceTarget::from(&current),
+            current_hash,
+            2,
+            2,
+            now,
+        );
+        assert_eq!(batch.targets.len(), 1);
+        assert_eq!(batch.targets[0].file_hash, sibling);
+    }
+
+    #[test]
     fn claim_skips_terminal_or_rich_transfers() {
         let now = Instant::now();
         let current_hash = Ed2kHash::from_bytes([0x33; 16]);
