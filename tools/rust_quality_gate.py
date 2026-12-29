@@ -11,6 +11,8 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import shutil
+import stat
 import subprocess
 import sys
 from pathlib import Path
@@ -92,11 +94,73 @@ def main(argv: list[str] | None = None) -> int:
 def execute_gate(gate: str, commands: list[tuple[str, list[str]]], env: dict[str, str]) -> Path:
     """Retain per-check timings and failures without reusing prior pass results."""
     output = require_path_env(env, "EMULEBB_WORKSPACE_OUTPUT_ROOT")
+    # Match Builder's Rust unit run layout. Tests may create sibling locks and
+    # keep SQLite handles open until Cargo exits, so cleanup belongs here.
+    output.mkdir(parents=True, exist_ok=True)
+    parent = output
+    for part in ("tmp", "rust-unit"):
+        parent = parent / part
+        parent.mkdir(exist_ok=True)
+        _direct_directory(parent)
+    scratch = parent / uuid4().hex
+    scratch.mkdir()
+    identity = _direct_directory(scratch)
+    marker = scratch / ".run.json"
+    receipt = {"producer": "rust-quality-gate", "pid": os.getpid(), "status": "running"}
+    with marker.open("x", encoding="utf-8") as stream:
+        json.dump(receipt, stream)
+    child = env.copy()
+    for key in ("EMULEBB_RUST_TEST_SCRATCH", "TEMP", "TMP", "TMPDIR"):
+        child[key] = str(scratch)
+    child["PYTHONDONTWRITEBYTECODE"] = "1"
+    child["PYTHONPYCACHEPREFIX"] = str(scratch / "pycache")
+    try:
+        report = _run_checks(gate, commands, child, output, scratch)
+    except BaseException:
+        print(f"Retained failed Rust gate scratch: {scratch}", flush=True)
+        raise
+    if not os.path.samestat(identity, _direct_directory(scratch)):
+        raise RuntimeError(f"Replaced Rust gate scratch: {scratch}")
+    if _held(scratch) or any(os.path.lexists(path / ".retain") for path in (parent, parent.parent, output)):
+        print(f"Retained held Rust gate scratch: {scratch}", flush=True)
+        return report
+    if (marker.is_symlink() or marker.stat().st_nlink != 1
+            or json.loads(marker.read_text(encoding="utf-8")) != receipt):
+        raise RuntimeError(f"Changed Rust gate receipt: {marker}")
+    if not os.path.samestat(identity, _direct_directory(scratch)):
+        raise RuntimeError(f"Replaced Rust gate scratch: {scratch}")
+    shutil.rmtree(scratch)
+    return report
+
+
+def _held(scratch: Path) -> bool:
+    pending = [scratch]
+    while pending:
+        with os.scandir(pending.pop()) as children:
+            for child in children:
+                if child.name.lower() == ".retain":
+                    return True
+                info = child.stat(follow_symlinks=False)
+                if stat.S_ISDIR(info.st_mode) and not getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+                    pending.append(child.path)
+    return False
+
+
+def _direct_directory(path: Path) -> os.stat_result:
+    info = path.lstat()
+    if (not stat.S_ISDIR(info.st_mode) or path.resolve(strict=True) != path
+            or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+        raise RuntimeError(f"Redirected Rust gate directory: {path}")
+    return info
+
+
+def _run_checks(gate, commands, env, output, scratch):
     run_id = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ") + "-" + uuid4().hex[:8]
     directory = output / "reports" / "rust-quality-gate" / run_id
     directory.mkdir(parents=True)
     path = directory / "results.json"
-    report = {"gate": gate, "started_at": datetime.now(timezone.utc).isoformat(), "status": "running", "checks": []}
+    report = {"gate": gate, "started_at": datetime.now(timezone.utc).isoformat(), "status": "running",
+              "scratch": scratch.relative_to(output).as_posix(), "checks": []}
     for label, command in commands:
         started = perf_counter()
         check = {"label": label, "command": command, "status": "failed"}
@@ -129,21 +193,7 @@ def build_env() -> dict[str, str]:
             "CARGO_TARGET_DIR must be "
             f"{expected_target}, got {target}"
         )
-    configure_output_scratch(env, output_root)
     return env
-
-
-def configure_output_scratch(env: dict[str, str], output_root: Path) -> Path:
-    """Route child-process temporary files into the canonical output root."""
-
-    scratch = output_root / "cache" / "tmp"
-    pycache = output_root / "cache" / "pycache"
-    scratch.mkdir(parents=True, exist_ok=True)
-    pycache.mkdir(parents=True, exist_ok=True)
-    for name in ("TEMP", "TMP", "TMPDIR"):
-        env[name] = str(scratch)
-    env["PYTHONPYCACHEPREFIX"] = str(pycache)
-    return scratch
 
 
 def require_path_env(env: dict[str, str], name: str) -> Path:

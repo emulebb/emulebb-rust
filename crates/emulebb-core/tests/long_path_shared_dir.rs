@@ -12,11 +12,14 @@
 //! On non-Windows `long_path` is the identity function and a >260 path is
 //! created/used directly; the same assertions hold.
 
+#[path = "support/test_dir.rs"]
+mod test_dir;
+
 use std::{
     fs,
     path::{Path, PathBuf},
-    time::{SystemTime, UNIX_EPOCH},
 };
+use test_dir::unique_test_dir;
 
 use emulebb_core::{EmulebbCore, LocalShare};
 use emulebb_ed2k::long_path::{long_path, normal_path_display};
@@ -168,11 +171,6 @@ async fn long_path_shared_directory_files_are_scanned_ingested_and_shared() {
             "recent hash progress path must not expose the verbatim prefix"
         );
     }
-
-    // Clean up the deep tree through the verbatim form (a plain remove_dir_all
-    // would fail past MAX_PATH on a machine without LongPathsEnabled).
-    let _ = fs::remove_dir_all(long_path(&shared_root));
-    let _ = fs::remove_dir_all(long_path(&runtime_dir));
 }
 
 fn share_names(shares: &[LocalShare]) -> Vec<String> {
@@ -201,26 +199,4 @@ fn assert_valid_hash(share: &LocalShare) {
         share.hash,
         share.name,
     );
-}
-
-fn unique_test_dir(name: &str) -> PathBuf {
-    let stamp = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .expect("system clock before unix epoch")
-        .as_nanos();
-    let root = std::env::var_os("EMULEBB_RUST_TEST_SCRATCH")
-        .map(PathBuf::from)
-        .or_else(|| {
-            std::env::var_os("EMULEBB_WORKSPACE_OUTPUT_ROOT")
-                .map(PathBuf::from)
-                .map(|path| path.join("tmp"))
-        })
-        .unwrap_or_else(std::env::temp_dir);
-    let path = root.join(format!(
-        "emulebb-core-{name}-{}-{stamp}",
-        std::process::id()
-    ));
-    let _ = fs::remove_dir_all(&path);
-    fs::create_dir_all(&path).expect("create test dir");
-    path
 }
