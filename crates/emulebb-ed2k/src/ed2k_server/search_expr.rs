@@ -65,14 +65,6 @@ pub struct SearchCriteria {
 }
 
 impl SearchCriteria {
-    /// Only the file-size bounds can emit a 64-bit numeric leaf.
-    pub(super) fn requires_64bit_size(&self) -> bool {
-        [self.min_size, self.max_size]
-            .into_iter()
-            .flatten()
-            .any(|size| size > u64::from(u32::MAX))
-    }
-
     fn is_empty(&self) -> bool {
         self.file_type.is_none()
             && self.extension.is_none()
@@ -315,7 +307,8 @@ fn encode_string_meta_node(meta_tag_id: u8, value: &str) -> Result<Vec<u8>> {
 /// `03 <u32>|08 <u64> <op> <u16 1><tagid>` — numeric parameter with comparison
 /// operator and a 1-byte metatag id (oracle `WriteMetaDataSearchParam(id, op,
 /// value)`). Emit a 64-bit leaf only when needed and supported. Legacy TCP keeps
-/// its saturated encoding. Global UDP skips incompatible destinations.
+/// its saturated encoding. Global UDP uses it only for a wide maximum after
+/// checking that the minimum fits the destination's numeric width.
 fn encode_numeric_meta_node(
     meta_tag_id: u8,
     operator: u8,

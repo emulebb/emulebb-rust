@@ -219,23 +219,33 @@ pub async fn search_keyword_udp_servers(
         return Ok(Vec::new());
     }
 
-    // The TCP connection's flags do not describe the other UDP servers.
-    // Encode the exact criteria once. A 32-bit substitute changes the query.
+    // WHY: clipping a minimum admits smaller files, while skipping a wide
+    // maximum loses valid matches. Follow aMule #3130 per UDP destination,
+    // independently of the connected TCP server's flags.
     let search_payload = encode_search_request_with_criteria(query, criteria, true)?;
     if search_payload.is_empty() {
         return Ok(Vec::new());
     }
-    let wide = criteria.requires_64bit_size();
-    let supports_search = |server: &ConfiguredServerEntry| {
-        !wide || server.udp_flags & SERVER_UDP_FLAG_LARGEFILES != 0
-    };
+    let large_files =
+        |server: &ConfiguredServerEntry| server.udp_flags & SERVER_UDP_FLAG_LARGEFILES != 0;
+    let legacy_ceiling = u64::from(u32::MAX);
+    let include_legacy = criteria.min_size.is_none_or(|min| min <= legacy_ceiling);
     let server_count = configured_servers.len();
-    if !configured_servers.iter().any(supports_search) {
+    if !include_legacy && !configured_servers.iter().any(large_files) {
         if let Some(progress_sink) = progress_sink {
             progress_sink(server_count, server_count);
         }
         return Ok(Vec::new());
     }
+    // Ordinary searches share one encoding even on a mixed server list.
+    let capped_payload = if include_legacy
+        && criteria.max_size.is_some_and(|max| max > legacy_ceiling)
+        && configured_servers.iter().any(|server| !large_files(server))
+    {
+        Some(encode_search_request_with_criteria(query, criteria, false)?)
+    } else {
+        None
+    };
 
     let socket = bind_server_udp_socket(crate::networking::EgressBinding::new(
         bind_ip,
@@ -254,7 +264,8 @@ pub async fn search_keyword_udp_servers(
             return Ok(Vec::new());
         }
         // Stock advances progress on skips but accepts replies only after a send.
-        if supports_search(&configured_server) {
+        let supports_large_files = large_files(&configured_server);
+        if supports_large_files || include_legacy {
             let resolved_server =
                 match resolve_server_entry(&configured_server, bind_ip, config).await {
                     Ok(server) => server,
@@ -271,10 +282,14 @@ pub async fn search_keyword_udp_servers(
             if excluded_endpoint == Some(resolved_server.base_endpoint()) {
                 continue;
             }
+            let payload = match &capped_payload {
+                Some(capped) if !supports_large_files => capped,
+                _ => &search_payload,
+            };
             if let Err(error) = send_keyword_search_to_server(
                 &socket,
                 &resolved_server,
-                &search_payload,
+                payload,
                 attempt_index + 1,
                 server_count,
             )

@@ -133,16 +133,16 @@ fn assert_beta(row: &ServerInfo, name: &str, version: &str) {
     assert_eq!((row.soft_files, row.hard_files), (400, 600));
 }
 
-fn sample_range(wide: bool) -> Vec<u8> {
-    // AND(sample, AND(size >= 5 GiB, size <= 8 GiB)).
+fn sample_range(minimum: u64, large_files: bool) -> Vec<u8> {
+    // AND(sample, AND(size >= minimum, size <= 8 GiB)).
     let mut packet = b"\x00\x00\x01\x06\x00sample\x00\x00".to_vec();
-    for (gib, op) in [(5u64, 3), (8, 4)] {
-        if wide {
+    for (size, op) in [(minimum, 3), (8 << 30, 4)] {
+        if large_files && size > u64::from(u32::MAX) {
             packet.push(8);
-            packet.extend_from_slice(&(gib << 30).to_le_bytes());
+            packet.extend_from_slice(&size.to_le_bytes());
         } else {
             packet.push(3);
-            packet.extend_from_slice(&u32::MAX.to_le_bytes());
+            packet.extend_from_slice(&u32::try_from(size).unwrap_or(u32::MAX).to_le_bytes());
         }
         packet.extend_from_slice(&[op, 1, 0, 2]);
     }
@@ -152,7 +152,12 @@ fn sample_range(wide: bool) -> Vec<u8> {
 #[tokio::test]
 async fn global_udp_size_bounds_are_independent_of_the_connected_tcp_server() {
     const LARGEFILES: u32 = 0x100;
-    for tcp_flags in [0, LARGEFILES] {
+    for (tcp_flags, udp_flags, minimum) in [
+        (0, LARGEFILES, 5 << 30),
+        (LARGEFILES, LARGEFILES, 5 << 30),
+        (0, 0, 1),
+        (LARGEFILES, 0, 1),
+    ] {
         let listener = TcpListener::bind(LOOPBACK).await.unwrap();
         let a = listener.local_addr().unwrap();
         let mut udp = UdpSocket::bind(LOOPBACK).await.unwrap();
@@ -171,7 +176,7 @@ async fn global_udp_size_bounds_are_independent_of_the_connected_tcp_server() {
             15,
             400,
             600,
-            LARGEFILES,
+            udp_flags,
             0,
             0,
             None,
@@ -195,7 +200,7 @@ async fn global_udp_size_bounds_are_independent_of_the_connected_tcp_server() {
             let request = SearchCreate {
                 query: "sample".into(),
                 method: "global".into(),
-                min_size_bytes: Some(5 << 30),
+                min_size_bytes: Some(minimum),
                 max_size_bytes: Some(8 << 30),
                 ..Default::default()
             };
@@ -212,7 +217,7 @@ async fn global_udp_size_bounds_are_independent_of_the_connected_tcp_server() {
                     let (protocol, opcode, body) = read_frame(&mut stream).await;
                     if opcode == 0x16 {
                         assert_eq!(protocol, 0xe3);
-                        assert_eq!(body, sample_range(tcp_flags != 0));
+                        assert_eq!(body, sample_range(minimum, tcp_flags != 0));
                         break;
                     }
                 }
@@ -221,7 +226,7 @@ async fn global_udp_size_bounds_are_independent_of_the_connected_tcp_server() {
                 loop {
                     let n = udp.recv(&mut packet).await.unwrap();
                     if packet[..n].starts_with(&[0xe3, 0x98]) {
-                        assert_eq!(&packet[2..n], sample_range(true));
+                        assert_eq!(&packet[2..n], sample_range(minimum, udp_flags != 0));
                         break;
                     }
                 }
