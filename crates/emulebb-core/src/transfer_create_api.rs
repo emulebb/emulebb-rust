@@ -6,6 +6,9 @@ use emulebb_metadata::{
     MetadataTransferFileNameObservation, MetadataTransferSource,
 };
 
+mod search_callbacks;
+pub(crate) use search_callbacks::{SearchCallback, SearchCallbacks};
+
 // A name byte can take six JSON bytes. The remaining fields, including the
 // 64-byte ASCII category, decimal identities and success envelope, fit in 4 KiB.
 pub(crate) const DOWNLOAD_CREATE_WIRE_BYTES: usize = 6 * MAX_DOWNLOAD_NAME_BYTES + 4096;
@@ -111,8 +114,14 @@ impl EmulebbCore {
                 evidence: DownloadAdmissionEvidence::default(),
             },
         };
-        self.admit_download(input, request.category, request.intent, request.redownload)
-            .await
+        self.admit_download(
+            input,
+            request.category,
+            request.intent,
+            request.redownload,
+            None,
+        )
+        .await
     }
 
     pub async fn download_search_result(
@@ -141,6 +150,11 @@ impl EmulebbCore {
             lease: _seed_lease,
         } = owner.search_download_seed(session_id, claim_id).await?;
         let Some(seed) = value else { return Ok(None) };
+        let search_callback = if request.intent == emulebb_metadata::DownloadIntent::Started {
+            self.search_callback_hint(session_id, &seed).await
+        } else {
+            None
+        };
         let sources = search_source_hints(
             seed.source_client_id.zip(seed.source_client_port),
             seed.observations.iter().filter_map(|member| {
@@ -199,6 +213,7 @@ impl EmulebbCore {
             request.category,
             request.intent,
             request.redownload,
+            search_callback,
         )
         .await
         .map(Some)
@@ -210,6 +225,7 @@ impl EmulebbCore {
         category: Option<String>,
         intent: emulebb_metadata::DownloadIntent,
         redownload: bool,
+        search_callback: Option<SearchCallback>,
     ) -> Result<(bool, DownloadCreateReply)> {
         let DownloadAdmissionInput {
             hash,
@@ -236,6 +252,7 @@ impl EmulebbCore {
                 category,
                 redownload,
                 evidence,
+                search_callback,
                 runtime: Arc::clone(&self.ed2k_transfers),
                 attempts: Arc::clone(&self.download_attempts),
                 on_created: self.download_change_observer(),

@@ -28,6 +28,7 @@ pub(crate) struct DownloadAttemptControl {
     state: Mutex<State>,
     pub(crate) changed: tokio::sync::Notify,
     pub(crate) deliveries: crate::disk_guard::DeliveryReservations,
+    pub(crate) search_callbacks: crate::transfer_create_api::SearchCallbacks,
     pub(crate) storage_admission: tokio::sync::Mutex<()>,
 }
 #[derive(Default)]
@@ -535,6 +536,7 @@ impl DownloadAttemptControl {
         }
     }
     pub(crate) fn cancel_all(&self) {
+        self.search_callbacks.retire();
         let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
         for entry in state.entries.values() {
             entry.cancel.cancel();

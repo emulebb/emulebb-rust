@@ -49,6 +49,23 @@ use crate::{
 use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 
+/// A LowID learned from search is owned by one TCP login. Discovery may
+/// independently authorize the ordinary connected or global route.
+#[derive(Clone, Copy)]
+pub(crate) struct CallbackCandidate<'a> {
+    pub(crate) source: &'a Ed2kFoundSource,
+    pub(crate) required_login: Option<u64>,
+}
+
+impl<'a> From<&'a Ed2kFoundSource> for CallbackCandidate<'a> {
+    fn from(source: &'a Ed2kFoundSource) -> Self {
+        Self {
+            source,
+            required_login: None,
+        }
+    }
+}
+
 /// Only a route failure can justify contacting the same peer again.
 pub(crate) enum CallbackPreparation {
     Ready(Box<PreparedCallbackSource>),
@@ -166,13 +183,15 @@ impl EmulebbCore {
     }
 
     /// Register before dispatch, then retain only metadata until selection admits payload.
-    pub(crate) async fn prepare_callback_source(
+    pub(crate) async fn prepare_callback_source<'a>(
         &self,
         guard: &crate::download_attempts::DownloadAttemptGuard,
-        source: &Ed2kFoundSource,
+        candidate: impl Into<CallbackCandidate<'a>>,
         verified_parts: &[bool],
         shutdown: &CancellationToken,
     ) -> anyhow::Result<CallbackPreparation> {
+        let candidate = candidate.into();
+        let source = candidate.source;
         let admitted = self.admitted_ed2k_network();
         let Some(network) = admitted.as_deref() else {
             return Ok(CallbackPreparation::TryNext);
@@ -243,7 +262,7 @@ impl EmulebbCore {
                     self.send_ed2k_server_callback(
                         network,
                         &target,
-                        source,
+                        candidate,
                         window,
                         &dispatch_cancel,
                         &config,
@@ -337,15 +356,17 @@ enum Ed2kServerCallbackDispatch {
 
 impl EmulebbCore {
     /// Share route authority, cooldown and dispatch settlement before or after hydration.
-    pub(crate) async fn send_ed2k_server_callback(
+    pub(crate) async fn send_ed2k_server_callback<'a>(
         &self,
         network: &Ed2kNetworkConfig,
         target: &CallbackDownloadTarget,
-        source: &Ed2kFoundSource,
+        candidate: impl Into<CallbackCandidate<'a>>,
         callback_window: Duration,
         cancel: &CancellationToken,
         config: &Ed2kRuntimeConfig,
     ) -> bool {
+        let candidate = candidate.into();
+        let source = candidate.source;
         if cancel.is_cancelled()
             || !source.low_id
             || source.has_kad_buddy_reask_target()
@@ -372,6 +393,17 @@ impl EmulebbCore {
             );
             return false;
         };
+        // WHY: a server can reassign the number even when we reconnect to
+        // the same address. Do not turn a search hint into a global request.
+        // The background writer rechecks this exact login before sending.
+        if let Some(generation) = candidate.required_login
+            && (connected_server_route != Some((source_server, generation))
+                || !self
+                    .search_login_is_current(source_server, generation)
+                    .await)
+        {
+            return false;
+        }
         let callback_route =
             ed2k_server_callback_route(Some(source_server), connected_server_endpoint);
         // Both TCP server callback and cross-server global UDP

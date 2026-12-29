@@ -238,6 +238,35 @@ impl EmulebbCore {
         {
             return Ok(direct);
         }
+        // A fresh search publisher can be the only source. Give it one
+        // ordinary, bounded callback opportunity before waiting for GETSOURCES.
+        if can_prepare()
+            && !cancel.is_cancelled()
+            && !shutdown.is_cancelled()
+            && let Some(hint) = self.download_attempts.search_callbacks.take(guard.token())
+        {
+            let (source, generation) = hint.source(guard.hash());
+            if !self.own_ed2k_source_identity(network).matches(&source)
+                && crate::source_allowed_by_policy(
+                    &source,
+                    &network.ip_filter,
+                    &self.ed2k_transfers.ban_store(),
+                )
+                && let CallbackPreparation::Ready(prepared) = self
+                    .prepare_callback_source(
+                        guard,
+                        crate::download_callback::CallbackCandidate {
+                            source: &source,
+                            required_login: Some(generation),
+                        },
+                        &parts.verified_parts,
+                        shutdown,
+                    )
+                    .await?
+            {
+                return Ok(DownloadPreparation::Callback(prepared));
+            }
+        }
         let target = DownloadSourceTarget {
             token: guard.token(),
             hash: guard.hash().to_string(),

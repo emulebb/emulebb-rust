@@ -220,6 +220,7 @@ impl EmulebbCore {
             SearchProgress::new("connected-server", 0, Some(1), "servers"),
         )
         .await;
+        self.bind_search_callback_login(&entry.search_id).await;
         let (incremental_tx, incremental_rx) = mpsc::channel(16);
         let outcome = self
             .await_with_incremental_results(

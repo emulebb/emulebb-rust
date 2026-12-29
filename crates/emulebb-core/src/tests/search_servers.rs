@@ -2,6 +2,7 @@ use super::*;
 use emulebb_metadata::MetadataServerUpdate;
 
 mod session_metadata;
+mod udp_restart;
 
 async fn saved_server_id(core: &EmulebbCore, endpoint: &str) -> i64 {
     core.server_page(Default::default())

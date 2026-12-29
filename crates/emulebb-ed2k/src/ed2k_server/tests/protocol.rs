@@ -1,5 +1,7 @@
 use super::*;
 
+mod login_preferences;
+
 #[test]
 fn server_udp_endpoint_uses_obfuscation_port_when_keyed() {
     let server = test_udp_obfuscated_server();

@@ -277,6 +277,7 @@ async fn solicited_sx2_low_ids_dispatch_to_their_own_servers() {
     ));
 }
 
+mod search_callback;
 mod server_callback;
 
 #[tokio::test]

@@ -220,6 +220,8 @@ fn keyword_hash_target(first_word: &str) -> NodeId {
 
 #[cfg(test)]
 mod tests {
+    mod keyword_phrases;
+
     use super::*;
     use emulebb_kad_proto::{Ed2kHash, Tag};
 

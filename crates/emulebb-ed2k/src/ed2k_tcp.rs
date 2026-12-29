@@ -997,4 +997,7 @@ fn peer_hello_udp_port(
 }
 
 #[cfg(test)]
+#[path = "ed2k_tcp/tests/login_preferences.rs"]
+pub(crate) mod login_preferences;
+#[cfg(test)]
 mod tests;
