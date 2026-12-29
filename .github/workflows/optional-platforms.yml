@@ -31,7 +31,7 @@ env:
   EMULEBB_TOOLING_REF: 36abf1fc0bf6bbed2110ddb8cb5a42880d871cfe
   # Pin the native NAT sources linked by the sys crates.
   MINIUPNP_REF: 4e7a10948004ca2085ac8103e14fc77edb898b4c
-  PCPNATPMP_REF: fc441bde5ecb3eb960be93e1cc6a880aff704cfc
+  PCPNATPMP_REF: 2fdee725946eb4e1fba1ef2a2a13b3f7d811d0e8
 
 jobs:
   change-scope:
