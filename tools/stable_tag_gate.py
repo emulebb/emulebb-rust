@@ -39,11 +39,23 @@ def read(endpoint: str, deadline: float, *, pages: bool = False):
     if pages:
         command.extend(["--paginate", "--slurp"])
     command.append(f"repos/{REPOSITORY}/git/{endpoint}")
-    try:
-        result = subprocess.run(command, check=True, capture_output=True, timeout=min(30, remaining(deadline)))
-        return json.loads(result.stdout.decode("utf-8"), object_pairs_hook=unique_fields)
-    except (OSError, subprocess.SubprocessError, ValueError, RecursionError):
-        raise GateError("Cannot read Stable GitHub evidence") from None
+    # Only retry the interrupted GET. Discard any partial pages and keep the
+    # original approval deadline even during a prolonged gateway outage.
+    for pause in (2, 5, None):
+        try:
+            result = subprocess.run(command, check=True, capture_output=True, timeout=min(30, remaining(deadline)))
+            return json.loads(result.stdout.decode("utf-8"), object_pairs_hook=unique_fields)
+        except subprocess.TimeoutExpired:
+            pass
+        except subprocess.CalledProcessError as error:
+            statuses = re.findall(rb"\bHTTP ([0-9]{3})\b", error.stderr or b"")
+            if len(statuses) != 1 or statuses[0] not in (b"502", b"503", b"504"):
+                break
+        except (OSError, subprocess.SubprocessError, ValueError, RecursionError):
+            break
+        if pause is not None:
+            time.sleep(min(pause, remaining(deadline)))
+    raise GateError("Cannot read Stable GitHub evidence")
 
 
 def target(record: dict, kind: str) -> str:

@@ -281,6 +281,26 @@ def check_stable_job_gate(release: dict) -> None:
         raise RuntimeError("Stable sealing must check runner interruptions before downloading artifacts")
 
 
+def check_previous_stable_assets(source: Path, version: str, names: set[str]) -> None:
+    """Keep a previous Stable asset floor independent of the proposed Builder."""
+    if version in {"0.1.0", "0.1.1"}:
+        return
+    baseline = json.loads((source / "tools/stable-asset-baseline.json").read_bytes())
+    previous = json.loads((source / "tools/stable-profile-baseline.json").read_bytes())["version"]
+    assets = baseline["assets"]
+    if (baseline["version"] != previous or not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", previous)
+            or not isinstance(assets, list) or not assets
+            or any(not isinstance(name, str) or not name or Path(name).name != name for name in assets)
+            or sorted(set(assets)) != assets):
+        raise RuntimeError("Stable inventory baseline is invalid or differs from the upgrade baseline")
+    # WHY: producers and validators can change together. Check the previous public
+    # names independently, allowing additions and preserving unversioned files.
+    required = {name.replace(previous, version) for name in assets}
+    missing = required - names
+    if missing:
+        raise RuntimeError(f"Missing assets from Stable {previous}: " + ", ".join(sorted(missing)))
+
+
 def check_stable_inventory(source: Path, validator: Path, version: str, apk_builder: str, apk_harness: str) -> list[str]:
     """Read the pinned validator layout in isolation from the prepared-image Builder."""
     script = """
@@ -293,6 +313,7 @@ from release_publish import stable_inventory
 apk = owner.ApkSourceContext(*sys.argv[4:6])
 context = owner.CandidateContext(sys.argv[3], "stable", {}, {}, apk_sources=apk, apk_universal_api28=True)
 print(json.dumps({"assets": sorted(stable_inventory(owner, context)),
+                  "packageIndex": owner.package_index_name(context.version),
                   "lanes": sorted(bsd_candidate.native_bsd_release_lanes(context.version))}))
 """
     result = subprocess.run(
@@ -309,6 +330,7 @@ print(json.dumps({"assets": sorted(stable_inventory(owner, context)),
     release = yaml.safe_load((source / ".github/workflows/release.yml").read_bytes())
     check_stable_job_gate(release)
     check_bsd_artifact_bindings(producer, release, version, set(inventory["lanes"]))
+    check_previous_stable_assets(source, version, set(inventory["assets"]) | {inventory["packageIndex"]})
     return inventory["assets"]
 
 

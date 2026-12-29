@@ -192,6 +192,9 @@ class TestWebUiWorkspace(unittest.TestCase):
                 WEBUI_WORKSPACE.ROOT = original_root
                 WEBUI_WORKSPACE.WEBUI_ROOT = original_webui_root
 
+            # Staging resolves the output root, including drive-letter case on
+            # Windows and symlinked temporary roots on macOS.
+            output_root = output_root.resolve(strict=True)
             self.assertEqual(staged.source, output_root / "builds" / "rust" / "webui-test-source" / "webui")
             self.assertNotIn("npm_config_call", staged.env)
             self.assertEqual(staged.dist, output_root / "builds" / "rust" / "webui-test-dist")
@@ -203,6 +206,7 @@ class TestWebUiWorkspace(unittest.TestCase):
             for name in WEBUI_WORKSPACE.GENERATED_DIRECTORY_NAMES:
                 self.assertFalse((staged.source / name).exists())
             self.assertEqual(staged.env["NPM_CONFIG_CACHE"], str(output_root / "cache" / "npm"))
+            self.assertEqual(staged.env["PYTHONPYCACHEPREFIX"], str(output_root / "cache" / "pycache"))
             self.assertEqual(
                 staged.env["PLAYWRIGHT_BROWSERS_PATH"],
                 str(output_root / "cache" / "ms-playwright"),

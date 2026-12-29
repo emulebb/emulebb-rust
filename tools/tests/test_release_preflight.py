@@ -19,6 +19,37 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import check_release_preflight as PREFLIGHT
 
 
+class StableAssetContinuityTests(unittest.TestCase):
+    def test_floor_matches_the_immutable_011_release_and_accepts_additions(self) -> None:
+        # https://github.com/emulebb/emulebb-rust/releases/tag/rust-v0.1.1
+        baseline = json.loads((PREFLIGHT.ROOT / "tools/stable-asset-baseline.json").read_bytes())
+        self.assertEqual((baseline["version"], baseline["releaseId"]), ("0.1.1", 494123785))
+        names = baseline["assets"]
+        self.assertEqual(len(names), 175)
+        digest = hashlib.sha256(("\n".join(names) + "\n").encode("utf-8")).hexdigest()
+        self.assertEqual(digest, "c702ce925beaf13d3c2487a588b7331430a4571be46515434c90837049a023a6")
+        proposed = {name.replace("0.1.1", "0.1.2") for name in names}
+        PREFLIGHT.check_previous_stable_assets(PREFLIGHT.ROOT, "0.1.2", proposed | {"new-platform.pkg"})
+        for missing in ("emulebb-rust-v0.1.2-openbsd-arm64.tgz", "emulebb-rust-v0.1.2-android-universal.apk",
+                        "RELEASE-0.1.2-PACKAGE-INDEX.md", "SHA256SUMS", "emulebb-rust-alpine-x86_64.rsa.pub"):
+            with self.subTest(missing=missing), self.assertRaises(RuntimeError) as caught:
+                PREFLIGHT.check_previous_stable_assets(PREFLIGHT.ROOT, "0.1.2", proposed - {missing})
+            self.assertIn(missing, str(caught.exception))
+
+    def test_floor_must_track_profile_upgrades_and_reject_duplicates(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            source = Path(temporary)
+            tools = source / "tools"
+            tools.mkdir()
+            (tools / "stable-profile-baseline.json").write_text('{"version":"0.1.1"}', encoding="utf-8")
+            for previous, names in (("0.0.1", ["a"]), ("0.1.1", []), ("0.1.1", ["a", "a"])):
+                with self.subTest(previous=previous, names=names):
+                    (tools / "stable-asset-baseline.json").write_text(
+                        json.dumps({"version": previous, "assets": names}), encoding="utf-8")
+                    with self.assertRaisesRegex(RuntimeError, "baseline"):
+                        PREFLIGHT.check_previous_stable_assets(source, "0.1.2", {"a"})
+
+
 class StableBsdBindingTests(unittest.TestCase):
     def setUp(self) -> None:
         self.release = yaml.safe_load((PREFLIGHT.ROOT / ".github/workflows/release.yml").read_bytes())

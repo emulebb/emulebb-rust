@@ -85,6 +85,51 @@ class StableTagTests(unittest.TestCase):
             with self.assertRaisesRegex(gate.GateError, "^Cannot read Stable GitHub evidence$"):
                 gate.check("absent")
 
+    def test_transient_failures_retry_only_the_interrupted_read(self):
+        for status in (502, 503, 504):
+            with self.subTest(status=status):
+                self.run.reset_mock()
+                self.clock.sleep.reset_mock()
+                transient = subprocess.CalledProcessError(1, [], output=b"[[]]", stderr=f"gh: Gateway (HTTP {status})".encode())
+                self.run.side_effect = [
+                    transient, response([[REF]]), subprocess.TimeoutExpired([], 30),
+                    transient, response(ANNOTATION), response(MAIN),
+                ]
+                gate.check("confirm")
+                endpoints = [call.args[0][-1] for call in self.run.call_args_list]
+                self.assertEqual(endpoints[0], endpoints[1])
+                self.assertEqual(endpoints[2:5], [endpoints[2]] * 3)
+                self.assertTrue(endpoints[-1].endswith("/ref/heads/main"))
+                self.assertEqual([call.args[0] for call in self.clock.sleep.call_args_list], [2, 2, 5])
+
+    def test_failed_reads_never_establish_absence(self):
+        for error, attempts in (
+            (subprocess.CalledProcessError(1, [], stderr=b"HTTP 502"), 3),
+            (subprocess.TimeoutExpired([], 30), 3),
+            (subprocess.CalledProcessError(1, [], stderr=b"HTTP 403"), 1),
+            (subprocess.CalledProcessError(1, [], stderr=b"HTTP 404"), 1),
+            (subprocess.CalledProcessError(1, [], stderr=b"HTTP 5020"), 1),
+            (subprocess.CalledProcessError(1, [], stderr=b"HTTP 403\ngh: HTTP 502"), 1),
+            (subprocess.CalledProcessError(1, []), 1),
+        ):
+            with self.subTest(error=error):
+                self.run.reset_mock()
+                self.clock.sleep.reset_mock()
+                self.run.side_effect = error
+                with self.assertRaisesRegex(gate.GateError, "^Cannot read Stable GitHub evidence$"):
+                    gate.check("absent")
+                self.assertEqual(self.run.call_count, attempts)
+                self.assertEqual(self.clock.sleep.call_count, attempts - 1)
+
+    def test_transient_retries_share_the_original_deadline(self):
+        self.clock.monotonic.side_effect = [0, 7198, 7199, 7200]
+        self.run.side_effect = subprocess.TimeoutExpired([], 2)
+        with self.assertRaisesRegex(gate.GateError, "deadline"):
+            gate.check("await")
+        self.run.assert_called_once()
+        self.assertEqual(self.run.call_args.kwargs["timeout"], 2)
+        self.clock.sleep.assert_called_once_with(1)
+
     def test_wait_then_read_exact_annotation_and_recheck_main(self):
         self.replies([[]], MAIN, [[PREFIX], [REF]], ANNOTATION, MAIN)
         gate.check("await")
