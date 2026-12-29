@@ -114,6 +114,16 @@ fn interrupted_error(message: impl Into<String>) -> anyhow::Error {
 #[derive(Clone)]
 pub struct Ed2kServerSearchHandle {
     senders: Arc<parking_lot::Mutex<BackgroundCommandSenders>>,
+    observation_lane: Arc<tokio::sync::Mutex<()>>,
+}
+
+/// The lane follows the handle across reconnects. If a slow page outlives
+/// cancellation or retirement, its remaining observations still have one
+/// owner. No later search can accumulate another backlog behind it.
+#[derive(Debug)]
+pub(super) struct KeywordObservationSink {
+    sender: mpsc::Sender<Ed2kServerSearchObservation>,
+    _lane: tokio::sync::OwnedMutexGuard<()>,
 }
 
 struct BackgroundCommandSenders {
@@ -523,7 +533,7 @@ pub(super) enum BackgroundServerSearchRequest {
         criteria: Box<SearchCriteria>,
         timeout: Duration,
         cancel: CancellationToken,
-        result_sink: Option<mpsc::WeakSender<Ed2kServerSearchObservation>>,
+        result_sink: Option<std::sync::Weak<KeywordObservationSink>>,
         response: oneshot::Sender<BackgroundKeywordSearchResponse>,
     },
     Source {
@@ -580,7 +590,7 @@ pub(super) enum PendingBackgroundServerSearch {
         results: Vec<Ed2kSearchFile>,
         page_count: u32,
         cancel: CancellationToken,
-        result_sink: Option<mpsc::Sender<Ed2kServerSearchObservation>>,
+        result_sink: Option<Arc<KeywordObservationSink>>,
         response: oneshot::Sender<BackgroundKeywordSearchResponse>,
     },
     Source {
@@ -622,6 +632,7 @@ pub fn new_ed2k_server_search_channel(
     (
         Ed2kServerSearchHandle {
             senders: Arc::clone(&senders),
+            observation_lane: Arc::default(),
         },
         Ed2kServerSearchInbox {
             receiver,
@@ -646,19 +657,39 @@ pub async fn search_keyword_via_background_session(
     if cancel.is_cancelled() {
         return Ok(Ed2kBackgroundKeywordSearchOutcome::Replied(Vec::new()));
     }
+    // Snapshot the command lane before awaiting local capacity. A queued
+    // request must never cross a session replacement.
+    let sender = handle.searches();
+    let result_sink = if let Some(output) = result_sink {
+        let lane = tokio::select! {
+            biased;
+            () = cancel.cancelled() => {
+                return Ok(Ed2kBackgroundKeywordSearchOutcome::Replied(Vec::new()));
+            }
+            () = sender.closed() => {
+                return Err(interrupted_error("ED2K background search channel is closed"));
+            }
+            lane = Arc::clone(&handle.observation_lane).lock_owned() => lane,
+        };
+        Some(Arc::new(KeywordObservationSink {
+            sender: output,
+            _lane: lane,
+        }))
+    } else {
+        None
+    };
     let (response, receive_response) = oneshot::channel();
     let request = BackgroundServerSearchRequest::Keyword {
         query: query.to_string(),
         criteria: Box::new(criteria),
         timeout,
         cancel: cancel.clone(),
-        result_sink: result_sink.as_ref().map(mpsc::Sender::downgrade),
+        result_sink: result_sink.as_ref().map(Arc::downgrade),
         response,
     };
     // WHY: queued cancelled requests must not keep a result stream open while
     // disconnected. Only an executing decoder upgrades the weak channel handle.
     let _result_sink = result_sink;
-    let sender = handle.searches();
     tokio::select! {
         _ = cancel.cancelled() => {
             return Ok(Ed2kBackgroundKeywordSearchOutcome::Replied(Vec::new()));
@@ -1015,7 +1046,7 @@ async fn start_background_keyword_search(
     criteria: &SearchCriteria,
     timeout: Duration,
     cancel: CancellationToken,
-    result_sink: Option<mpsc::WeakSender<Ed2kServerSearchObservation>>,
+    result_sink: Option<std::sync::Weak<KeywordObservationSink>>,
     response: oneshot::Sender<BackgroundKeywordSearchResponse>,
 ) -> Result<Option<PendingBackgroundServerSearch>> {
     if cancel.is_cancelled() {
@@ -1359,26 +1390,49 @@ pub(super) fn log_search_result_page(endpoint: SocketAddr, results: &[Ed2kSearch
     );
 }
 
-/// Emit each decoded page before aggregation or a later terminal failure.
-pub(super) async fn emit_keyword_observations(
-    sink: Option<&mpsc::Sender<Ed2kServerSearchObservation>>,
+/// Send ready rows inline. When the bounded consumer fills, only the unsent
+/// suffix moves to a single drain. The sink owns the observation lane until
+/// the last row has been forwarded, including after caller cancellation.
+pub(super) fn emit_keyword_observations(
+    sink: Option<&Arc<KeywordObservationSink>>,
     server_endpoint: SocketAddr,
     files: &[Ed2kSearchFile],
-) {
-    if let Some(sink) = sink {
-        for file in files {
-            if sink
-                .send(Ed2kServerSearchObservation {
-                    server_endpoint,
-                    file: file.clone(),
-                })
-                .await
-                .is_err()
-            {
+) -> Option<tokio::task::JoinHandle<()>> {
+    let sink = sink?;
+    for (index, file) in files.iter().enumerate() {
+        match sink.sender.try_reserve() {
+            Ok(permit) => permit.send(Ed2kServerSearchObservation {
+                server_endpoint,
+                file: file.clone(),
+            }),
+            Err(mpsc::error::TrySendError::Closed(())) => {
+                tracing::warn!(%server_endpoint, remaining = files.len() - index, "ED2K search observation consumer closed");
                 break;
+            }
+            Err(mpsc::error::TrySendError::Full(())) => {
+                let output = Arc::clone(sink);
+                let suffix = files[index..].to_vec();
+                return Some(tokio::spawn(async move {
+                    let mut rows = suffix.into_iter();
+                    while let Some(file) = rows.next() {
+                        if output
+                            .sender
+                            .send(Ed2kServerSearchObservation {
+                                server_endpoint,
+                                file,
+                            })
+                            .await
+                            .is_err()
+                        {
+                            tracing::warn!(%server_endpoint, remaining = rows.len() + 1, "ED2K search observation consumer closed");
+                            break;
+                        }
+                    }
+                }));
             }
         }
     }
+    None
 }
 
 #[cfg(test)]

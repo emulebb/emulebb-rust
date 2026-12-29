@@ -1,3 +1,5 @@
+mod delivery;
+
 use super::*;
 use crate::ed2k_server::{
     Ed2kBackgroundCallbackDispatchOutcome, Ed2kBackgroundSearchInterrupted, Ed2kServerSearchHandle,

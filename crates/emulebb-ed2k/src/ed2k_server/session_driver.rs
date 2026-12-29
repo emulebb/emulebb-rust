@@ -375,6 +375,10 @@ pub(super) async fn run_one_server_session(
         let mut guard = context.state.write().await;
         guard.endpoint = Some(server.base_endpoint());
         guard.login_callback = Some(login_endpoint.clone());
+        // A plaintext fallback must not replace an existing listener with
+        // weaker IDCHANGE evidence. The live socket keeps its own endpoint.
+        guard.server_obfuscation_port_tcp =
+            (server.entry.obfuscation_port_tcp != 0).then_some(server.entry.obfuscation_port_tcp);
         guard.connected = false;
         guard.client_id = None;
         guard.server_flags = None;
@@ -385,6 +389,9 @@ pub(super) async fn run_one_server_session(
         .map(|interval| TokioInstant::now() + interval);
     let mut queued_background_search = None;
     let mut pending_background_search = None;
+    // While this drain is pending the current reply has been consumed and
+    // no More request is on the wire. A cancellation owes no stale page.
+    let mut pending_more: Option<tokio::task::JoinHandle<()>> = None;
     // WHY: OP_SEARCHRESULT carries no search ID, including after a More request.
     // Relinquishing the local caller does not relinquish the outstanding page.
     let mut abandoned_page = false;
@@ -725,7 +732,7 @@ pub(super) async fn run_one_server_session(
                     "cancelled pending ED2K background keyword search"
                 );
                 pending_background_search.take();
-                abandoned_page = true;
+                abandoned_page = pending_more.take().is_none();
                 session.set_phase(
                     ServerSessionPhase::Completed,
                     "cancelled background keyword search",
@@ -740,8 +747,12 @@ pub(super) async fn run_one_server_session(
             }, if pending_background_search.is_some() => {
                 let timeout_error = match pending_background_search.as_ref() {
                     Some(PendingBackgroundServerSearch::Keyword { .. }) => {
-                        abandoned_page = true;
-                        "ED2K background session search timed out waiting for OP_SEARCHRESULT"
+                        abandoned_page = pending_more.take().is_none();
+                        if abandoned_page {
+                            "ED2K background session search timed out waiting for OP_SEARCHRESULT"
+                        } else {
+                            "ED2K background session search timed out before requesting more results"
+                        }
                     }
                     Some(
                         PendingBackgroundServerSearch::Source { .. }
@@ -759,6 +770,19 @@ pub(super) async fn run_one_server_session(
                     &mut pending_background_search,
                     &BackgroundSearchFailure::timed_out(timeout_error),
                 );
+            }
+            result = async {
+                pending_more.as_mut().expect("guarded by pending_more").await
+            }, if pending_more.is_some() => {
+                pending_more = None;
+                if let Err(error) = result {
+                    fail_pending_background_search(
+                        &mut pending_background_search,
+                        &BackgroundSearchFailure::interrupted(format!("ED2K observation delivery failed: {error}")),
+                    );
+                    continue;
+                }
+                request_next_keyword_page(&mut session, &mut pending_background_search).await?;
             }
             packet = session.read_packet() => {
                 // WHY: a ready IDCHANGE can win the fair select alongside resolver
@@ -788,6 +812,10 @@ pub(super) async fn run_one_server_session(
                         "{closed_error}"
                     );
                 };
+                if pending_more.is_some() && packet.opcode == OP_SEARCHRESULT {
+                    debug!(endpoint = %session.endpoint, "ignoring unsolicited search page before More");
+                    continue;
+                }
                 if abandoned_page && packet.opcode == OP_SEARCHRESULT {
                     if decode_search_result_page(&packet.payload).is_err() {
                         continue;
@@ -832,9 +860,9 @@ pub(super) async fn run_one_server_session(
                                 continue;
                             }
                             log_search_result_page(session.endpoint, &page.files);
-                            super::background::emit_keyword_observations(
+                            let delivery = super::background::emit_keyword_observations(
                                 result_sink.as_ref(), server.base_endpoint(), &page.files,
-                            ).await;
+                            );
                             page_count += 1;
                             if cancel.is_cancelled() || response.is_closed() {
                                 continue;
@@ -842,14 +870,6 @@ pub(super) async fn run_one_server_session(
                             let request_more = page.should_request_more(page_count);
                             results.extend(page.files);
                             if request_more {
-                                session.set_phase(
-                                    ServerSessionPhase::AwaitingMore,
-                                    format!(
-                                        "received background search page {} query={query:?}; requesting more",
-                                        page_count
-                                    ),
-                                );
-                                session.send_packet(OP_QUERY_MORE_RESULT, &[]).await?;
                                 pending_background_search = Some(PendingBackgroundServerSearch::Keyword {
                                     query,
                                     deadline,
@@ -859,8 +879,15 @@ pub(super) async fn run_one_server_session(
                                     result_sink,
                                     response,
                                 });
+                                pending_more = delivery;
+                                if pending_more.is_none() {
+                                    request_next_keyword_page(&mut session, &mut pending_background_search).await?;
+                                }
                                 continue;
                             }
+                            // Core drains the sink after the terminal response.
+                            // The worker keeps the lane until every row is sent.
+                            drop(delivery);
                             session.set_phase(
                                 ServerSessionPhase::Completed,
                                 format!(
@@ -1302,6 +1329,47 @@ pub(super) async fn run_one_server_session(
             }
         }
     }
+}
+
+/// A completed delivery can win the same select as cancellation or expiry.
+/// The previous reply is consumed. Only a successful write creates a new
+/// outstanding page on this stream.
+async fn request_next_keyword_page(
+    session: &mut ServerSession,
+    pending: &mut Option<PendingBackgroundServerSearch>,
+) -> Result<()> {
+    let Some(PendingBackgroundServerSearch::Keyword {
+        query,
+        page_count,
+        deadline,
+        cancel,
+        response,
+        ..
+    }) = pending.as_ref()
+    else {
+        unreachable!("only a pending keyword search can request another page");
+    };
+    if cancel.is_cancelled() || response.is_closed() {
+        pending.take();
+        session.set_phase(
+            ServerSessionPhase::Completed,
+            "cancelled before requesting more results",
+        );
+        return Ok(());
+    }
+    if TokioInstant::now() >= *deadline {
+        let reason = "ED2K background session search timed out before requesting more results";
+        session.set_phase(ServerSessionPhase::TimedOut, reason);
+        fail_pending_background_search(pending, &BackgroundSearchFailure::timed_out(reason));
+        return Ok(());
+    }
+    session.set_phase(
+        ServerSessionPhase::AwaitingMore,
+        format!("received background search page {page_count} query={query:?}; requesting more"),
+    );
+    session
+        .send_packet_with_ticket(OP_QUERY_MORE_RESULT, &[], Some((*deadline, cancel)))
+        .await
 }
 
 pub(super) async fn clear_server_connection_state(state: &Arc<RwLock<Ed2kServerState>>) {

@@ -772,14 +772,33 @@ impl Ed2kServerConnectMode {
 /// Safe Server Connect, reconnect policy, static-only policy, and selection mode.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Ed2kServerConnectPlan {
-    config: Ed2kRuntimeConfig,
-    mode: Ed2kServerConnectMode,
+    config: Arc<Ed2kRuntimeConfig>,
+    request: Arc<Ed2kServerConnectMode>,
 }
 
 impl Ed2kServerConnectPlan {
+    /// Starts a new selection request, even when the mode is unchanged.
     #[must_use]
     pub fn new(config: Ed2kRuntimeConfig, mode: Ed2kServerConnectMode) -> Self {
-        Self { config, mode }
+        Self {
+            config: Arc::new(config),
+            request: Arc::new(mode),
+        }
+    }
+
+    /// Refreshes directory and policy data without asking for a new session.
+    #[must_use]
+    pub fn with_updated_config(&self, config: Ed2kRuntimeConfig) -> Self {
+        Self {
+            config: Arc::new(config),
+            request: Arc::clone(&self.request),
+        }
+    }
+
+    // Watch can coalesce a retry and a later directory refresh. Retain the
+    // request identity through refreshes while keeping plan equality by value.
+    pub(super) fn same_request(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.request, &other.request)
     }
 
     #[must_use]
@@ -789,7 +808,7 @@ impl Ed2kServerConnectPlan {
 
     #[must_use]
     pub fn mode(&self) -> &Ed2kServerConnectMode {
-        &self.mode
+        &self.request
     }
 }
 

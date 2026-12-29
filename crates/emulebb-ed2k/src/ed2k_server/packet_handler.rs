@@ -221,6 +221,14 @@ pub(super) async fn handle_server_packet(
             if !context.activation.wait_until_active().await {
                 bail!("ED2K server attempt retired before session activation");
             }
+            // Take the state lock before checking route ownership. The
+            // selected session must not yield between that check and publishing
+            // a newly advertised listener. A proven transport always wins.
+            let advertised =
+                match id_change.advertised_tcp_listener(context.hello_identity.connect_options) {
+                    Some(port) if crypt_port.is_none() => Some((port, session.state.write().await)),
+                    _ => None,
+                };
             // Learn our public IP exactly as eMule does (theApp.SetPublicIP).
             // HighID: the OP_IDCHANGE client_id IS our public IPv4. LowID: we are
             // firewalled, but the server may still report our real external IP
@@ -241,11 +249,23 @@ pub(super) async fn handle_server_packet(
             // Task abort takes effect only after yielding, so stop this poll
             // before login side effects, server-list requests or queued work.
             if update == crate::reachability::ReachabilityUpdate::RejectedStale
+                || !context.activation.is_active()
                 || context.shutdown.load(std::sync::atomic::Ordering::Acquire)
                 || context.session_cancel.is_cancelled()
             {
                 bail!("ED2K server route retired during login");
             }
+            let learned_port = advertised.and_then(|(port, mut state)| {
+                if state.server_obfuscation_port_tcp.is_some()
+                    || !context
+                        .tcp_history
+                        .record_advertised(&session.directory_key, port)
+                {
+                    return None;
+                }
+                state.server_obfuscation_port_tcp = Some(port);
+                Some(port)
+            });
             if first_login {
                 session.enable_dead_peer_detection();
             }
@@ -261,11 +281,19 @@ pub(super) async fn handle_server_packet(
             }
             // eMule `CServerList::ServerStats`: a successful connect resets the
             // server's fail-count. Report the login so the core clears it.
-            if connected_transition && let Some(sender) = context.server_list_events.as_ref() {
-                let _ = sender.send(Ed2kServerListEvent::ConnectSucceeded {
-                    endpoint: session.directory_key.clone(),
-                    obfuscation_tcp_port: crypt_port,
-                });
+            if let Some(sender) = context.server_list_events.as_ref() {
+                if connected_transition {
+                    let _ = sender.send(Ed2kServerListEvent::ConnectSucceeded {
+                        endpoint: session.directory_key.clone(),
+                        obfuscation_tcp_port: crypt_port,
+                    });
+                }
+                if let Some(port) = learned_port {
+                    let _ = sender.send(Ed2kServerListEvent::TcpListenerAdvertised {
+                        endpoint: session.directory_key.clone(),
+                        port,
+                    });
+                }
             }
             if connected_transition {
                 let pending = std::mem::take(&mut session.pending_metadata);
@@ -626,6 +654,17 @@ pub(super) struct IdChangePayload {
     pub(super) client_id: u32,
     pub(super) server_flags: Option<u32>,
     pub(super) reported_client_ip: Option<Ipv4Addr>,
+    pub(super) obfuscation_tcp_port: Option<u16>,
+}
+
+impl IdChangePayload {
+    fn advertised_tcp_listener(self, connect_options: u8) -> Option<u16> {
+        self.obfuscation_tcp_port.filter(|_| {
+            connect_options & crate::ed2k_tcp::EMULE_CRYPT_SUPPORTS != 0
+                && self.server_flags.unwrap_or_default() & super::SERVER_TCP_FLAG_TCPOBFUSCATION
+                    != 0
+        })
+    }
 }
 
 pub(super) fn decode_id_change_payload(payload: &[u8]) -> Result<IdChangePayload> {
@@ -640,10 +679,20 @@ pub(super) fn decode_id_change_payload(payload: &[u8]) -> Result<IdChangePayload
         .filter(|client_id| !is_low_id(*client_id))
         .map(ipv4_from_client_id);
 
+    // The fifth word is the server's TCP listener. The sixth, when
+    // present, describes the client and must never become a dial target.
+    let obfuscation_tcp_port = payload
+        .get(16..20)
+        .and_then(|bytes| bytes.try_into().ok())
+        .map(u32::from_le_bytes)
+        .and_then(|port| u16::try_from(port).ok())
+        .filter(|port| *port != 0);
+
     Ok(IdChangePayload {
         client_id,
         server_flags,
         reported_client_ip,
+        obfuscation_tcp_port,
     })
 }
 

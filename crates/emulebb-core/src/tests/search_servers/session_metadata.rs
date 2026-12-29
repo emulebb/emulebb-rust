@@ -485,6 +485,45 @@ async fn only_the_selected_login_supplies_initial_and_later_counts() {
 }
 
 #[tokio::test]
+async fn advertised_listener_is_saved_on_the_base_row_and_never_displaces_a_verified_port() {
+    let core = EmulebbCore::new_in_memory("test", FileIndex::in_memory().unwrap()).unwrap();
+    let endpoint = "server.example:4661";
+    core.create_server_resource(&emulebb_metadata::MetadataServerCreate {
+        address: "server.example".into(),
+        port: 4661,
+        priority: "normal".into(),
+        static_server: false,
+        enabled: true,
+    })
+    .await
+    .unwrap();
+    core.note_ed2k_server_connect_succeeded(endpoint, None)
+        .await;
+    core.note_ed2k_server_tcp_listener(endpoint, 4777).await;
+    core.note_ed2k_server_status(endpoint, 1, 2, 0, 0, 1, 0, 0, 0, 0, 0, None, 0)
+        .await
+        .unwrap();
+    let rows = core.metadata_store.load_servers().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].endpoint(), endpoint);
+    assert_eq!(rows[0].obfuscation_tcp_port, Some(4777));
+
+    core.note_ed2k_server_connect_succeeded(endpoint, Some(4999))
+        .await;
+    core.note_ed2k_server_tcp_listener(endpoint, 4777).await;
+    let rows = core.metadata_store.load_servers().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].endpoint(), endpoint);
+    assert_eq!(rows[0].obfuscation_tcp_port, Some(4999));
+    let config = core
+        .effective_ed2k_config(&Ed2kRuntimeConfig::default())
+        .await;
+    assert_eq!(config.server_entries.len(), 1);
+    assert_eq!(config.server_entries[0].port, 4661);
+    assert_eq!(config.server_entries[0].obfuscation_port_tcp, 4999);
+}
+
+#[tokio::test]
 async fn resolved_socket_cannot_select_a_different_directory_row_or_persist_live_details() {
     let root = unique_runtime_dir("server-alias-feedback");
     let mut network = test_network_config_with_store(

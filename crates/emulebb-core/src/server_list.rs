@@ -2,7 +2,6 @@ use std::collections::{BTreeMap, HashMap};
 use std::net::{Ipv4Addr, SocketAddrV4};
 
 use emulebb_ed2k::config::{Ed2kRuntimeConfig, Ed2kServerEntry};
-use emulebb_ed2k::ed2k_server::Ed2kServerConnectPlan;
 use emulebb_ed2k::ed2k_transfer::Ed2kTransferRuntime;
 
 use super::{
@@ -124,7 +123,7 @@ impl ServerPlanPublisher {
         let Some(runtime) = runtime_guard.as_ref() else {
             return;
         };
-        let mode = {
+        let next = {
             let active = runtime.server_connect_plan.borrow();
             config.egress_route = active.config().egress_route.clone();
             // The runtime may have adopted a VPN-assigned listener. Server
@@ -138,9 +137,8 @@ impl ServerPlanPublisher {
                 }
                 _ => active.config().dns.clone(),
             };
-            active.mode().clone()
+            active.with_updated_config(config)
         };
-        let next = Ed2kServerConnectPlan::new(config, mode);
         let unchanged = *runtime.server_connect_plan.borrow() == next;
         if !unchanged {
             runtime.server_connect_plan.send_replace(next);

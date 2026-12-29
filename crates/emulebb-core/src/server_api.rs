@@ -242,6 +242,24 @@ impl EmulebbCore {
             return;
         };
         server.failed_count = 0;
+        self.persist_server_tcp_listener(server, port).await;
+    }
+
+    /// An IDCHANGE hint fills a missing listener only. Recheck the directory
+    /// under the mutation gate because a verified login may have updated it
+    /// since the plaintext session was started.
+    pub(crate) async fn note_ed2k_server_tcp_listener(&self, endpoint: &str, port: u16) {
+        let _server_mutation = self.server_mutation_gate.lock().await;
+        let Some(server) = self.server_for_feedback(endpoint).await else {
+            return;
+        };
+        if port != 0 && server.obfuscation_tcp_port.unwrap_or_default() == 0 {
+            self.persist_server_tcp_listener(server, port).await;
+        }
+    }
+
+    async fn persist_server_tcp_listener(&self, mut server: ServerInfo, port: u16) {
+        let stored_endpoint = server.endpoint.clone();
         server.obfuscation_tcp_port = Some(port);
         if let Err(error) =
             profile_state::persist_server(&self.metadata_store, &server, server.enabled)

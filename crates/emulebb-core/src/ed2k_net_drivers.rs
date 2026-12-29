@@ -399,6 +399,12 @@ pub(crate) async fn run_ed2k_server_list_events(
                 core.note_ed2k_server_connect_succeeded(&endpoint, obfuscation_tcp_port)
                     .await;
             }
+            Ed2kServerListEvent::TcpListenerAdvertised { endpoint, port } => {
+                if shutdown.load(Ordering::Acquire) {
+                    break;
+                }
+                core.note_ed2k_server_tcp_listener(&endpoint, port).await;
+            }
             Ed2kServerListEvent::MetadataUpdated {
                 endpoint,
                 udp_evidence,

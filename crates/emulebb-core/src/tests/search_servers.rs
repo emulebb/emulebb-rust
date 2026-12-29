@@ -2577,8 +2577,8 @@ async fn late_mapping_does_not_retry_a_disconnected_server_when_auto_reconnect_i
     };
     let budget = Duration::from_secs(5);
     core.connect_ed2k().await.unwrap();
-    let (stream, initial) = tokio::time::timeout(budget, login()).await.unwrap();
-    let writer = {
+    let (mut stream, initial) = tokio::time::timeout(budget, login()).await.unwrap();
+    let (writer, mut plans) = {
         let runtime = core.ed2k_runtime.lock().await;
         let runtime = runtime.as_ref().unwrap();
         assert!(
@@ -2588,8 +2588,31 @@ async fn late_mapping_does_not_retry_a_disconnected_server_when_auto_reconnect_i
                 .config()
                 .reconnect_enabled
         );
-        runtime.reachability.lock().writer()
+        (
+            runtime.reachability.lock().writer(),
+            runtime.server_connect_plan.subscribe(),
+        )
     };
+    // OP_SERVERIDENT with one ST_DESCRIPTION string exercises the real
+    // feedback, persistence and live-plan publication path before EOF.
+    let mut ident = vec![0_u8; 22];
+    ident.extend_from_slice(&1_u32.to_le_bytes());
+    ident.extend_from_slice(&[0x02, 1, 0, 0x0b, 4, 0]);
+    ident.extend_from_slice(b"Live");
+    write_sx2_fixture_frame(&mut stream, 0xE3, 0x41, &ident).await;
+    let live_plan = tokio::time::timeout(
+        budget,
+        plans.wait_for(|plan| {
+            plan.config().server_entries.iter().any(|entry| {
+                entry.port == endpoint.port() && entry.description.as_deref() == Some("Live")
+            })
+        }),
+    )
+    .await
+    .expect("the server description must reach the live plan")
+    .unwrap();
+    assert!(!live_plan.config().reconnect_enabled);
+    drop(live_plan);
     drop(stream);
     tokio::time::timeout(budget, async {
         while core.connected_ed2k_server_endpoint().await.is_some() {
@@ -2609,7 +2632,21 @@ async fn late_mapping_does_not_retry_a_disconnected_server_when_auto_reconnect_i
         tokio::time::timeout(Duration::from_millis(300), listener.accept())
             .await
             .is_err(),
-        "a late mapping alone started a new server login"
+        "a late mapping or login metadata started a new server login"
+    );
+
+    let key = endpoint.to_string();
+    assert_eq!(
+        core.note_ed2k_server_metadata(&key, None, Some("Idle".into()), None, None, vec![])
+            .await
+            .as_deref(),
+        Some(key.as_str())
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(300), listener.accept())
+            .await
+            .is_err(),
+        "a passive metadata update woke a disconnected server"
     );
 
     core.connect_ed2k().await.unwrap();

@@ -1,5 +1,9 @@
 //! One-shot, paced UDP metadata refresh for non-connected servers.
 
+mod discovery;
+
+use discovery::{PendingLists, PollCompletion};
+
 use std::{
     net::Ipv4Addr,
     sync::{
@@ -132,7 +136,9 @@ pub(super) async fn poll_server_descriptions(
         return;
     };
     let route = server_connect_plan.borrow().config().egress_route.clone();
-    let mut transport = StatusSocket::new(crate::networking::EgressBinding::new(bind_ip, route));
+    let binding = crate::networking::EgressBinding::new(bind_ip, route);
+    let mut transport = StatusSocket::new(binding.clone());
+    let mut lists = PendingLists::default();
     let mut last_polled = None;
     let mut resume_at = 0;
     let mut next_poll_at = Instant::now();
@@ -148,6 +154,7 @@ pub(super) async fn poll_server_descriptions(
         let selected = sessions.borrow_and_update().clone();
         let Some(session) = selected.filter(|_| server_enabled.load(Ordering::SeqCst)) else {
             transport.disconnect();
+            lists.clear();
             tokio::select! {
                 _ = sessions.changed() => continue,
                 _ = server_connect_plan.changed() => continue,
@@ -180,6 +187,7 @@ pub(super) async fn poll_server_descriptions(
         let configured_servers = match configured_server_entries(plan.config()) {
             Ok(servers) => servers,
             Err(error) => {
+                lists.clear();
                 warn!("server description poll skipped invalid live plan: {error}");
                 changed.await;
                 continue;
@@ -187,12 +195,15 @@ pub(super) async fn poll_server_descriptions(
         };
         // The new server can become visible before the old login retires.
         // Never spend its first status interval under the previous selection.
-        if !super::loop_runtime::plan_allows_endpoint(
-            &plan,
-            &configured_servers,
-            &session.configured,
-        ) {
+        if binding.route != plan.config().egress_route
+            || !super::loop_runtime::plan_allows_endpoint(
+                &plan,
+                &configured_servers,
+                &session.configured,
+            )
+        {
             transport.disconnect();
+            lists.clear();
             changed.await;
             continue;
         }
@@ -201,6 +212,7 @@ pub(super) async fn poll_server_descriptions(
         if last_polled.as_ref() != Some(&key) || Instant::now() >= next_poll_at {
             // Retire the old source port with its session or public address.
             transport.disconnect();
+            lists.clear();
             last_polled = Some(key);
             resume_at = 0;
             next_poll_at = Instant::now() + UDP_SERV_STAT_REASK_TIME;
@@ -215,10 +227,15 @@ pub(super) async fn poll_server_descriptions(
                 resume_at = index + 1;
                 continue;
             }
-            if Instant::now() < next_request_at {
+            if Instant::now() < next_request_at || !lists.is_empty() {
                 tokio::select! {
+                    biased;
                     () = &mut changed => continue 'runtime,
-                    () = tokio::time::sleep_until(next_request_at) => {}
+                    open = lists.wait_until(next_request_at, &current, &events) => {
+                        if !open {
+                            return;
+                        }
+                    }
                 }
             }
             let resolution = tokio::select! {
@@ -268,17 +285,20 @@ pub(super) async fn poll_server_descriptions(
             let result = tokio::select! {
                 biased;
                 () = &mut changed => {
-                    // The cancelled transaction might already be on the wire.
+                    // List replies have no challenge. Retire this source port
+                    // even if the next plan happens to select the same server.
+                    transport.disconnect();
                     next_request_at = started + SERVER_METADATA_PACING;
                     continue 'runtime;
                 },
                 result = poll_one_server(
                     socket, &mut server, || public_ip.get(),
-                    plan.config().add_servers_from_server, &transaction_events,
+                    plan.config().add_servers_from_server && lists.has_capacity(), &transaction_events,
                 ) => result,
             };
             next_request_at = Instant::now() + SERVER_METADATA_PACING;
             if !current() {
+                transport.disconnect();
                 continue 'runtime;
             }
             drop(transaction_events);
@@ -287,17 +307,32 @@ pub(super) async fn poll_server_descriptions(
                     return;
                 }
             }
-            if let Err(error) = result {
-                transport.disconnect();
-                debug!(
-                    "server description poll failed for {}: {error}",
-                    server.base_endpoint()
-                );
+            match result {
+                Ok(PollCompletion::Complete) => {}
+                Ok(PollCompletion::AwaitingList(deadline)) => {
+                    // Only the unanswered list owns this port now. A later server
+                    // must not consume its reply or inherit its decryption key.
+                    let previous =
+                        std::mem::replace(&mut transport, StatusSocket::new(binding.clone()));
+                    lists.defer(previous, server, deadline);
+                }
+                Err(error) => {
+                    transport.disconnect();
+                    debug!(
+                        "server description poll failed for {}: {error}",
+                        server.base_endpoint()
+                    );
+                }
             }
         }
         tokio::select! {
+            biased;
             () = &mut changed => {}
-            () = tokio::time::sleep_until(next_poll_at) => {}
+            open = lists.wait_until(next_poll_at, &current, &events) => {
+                if !open {
+                    return;
+                }
+            }
         }
     }
 }
@@ -308,7 +343,7 @@ async fn poll_one_server(
     current_public_ip: impl Fn() -> Option<Ipv4Addr>,
     add_servers_from_server: bool,
     events: &Ed2kServerListEventSender,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<PollCompletion> {
     poll_one_server_with_timeouts(
         socket,
         server,
@@ -329,7 +364,7 @@ async fn poll_one_server_with_timeouts(
     events: &Ed2kServerListEventSender,
     crypt_timeout: Duration,
     response_timeout: Duration,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<PollCompletion> {
     let public_ip = current_public_ip();
     if !server.entry.udp_key_is_valid_for(public_ip) {
         server.entry.udp_key = 0;
@@ -410,45 +445,33 @@ async fn poll_one_server_with_timeouts(
         obfuscation_port_udp: status.obfuscation_port_udp,
     });
 
-    if add_servers_from_server {
-        let list_result = async {
-            send_server_udp_list_request(socket, server).await?;
-            receive_response(
-                socket,
-                server,
-                OP_SERVER_LIST_RES,
-                None,
-                response_timeout,
-                |payload| Ok(Some(decode_server_list(payload))),
-            )
-            .await
-        }
-        .await;
-        match list_result {
-            Ok((discovered, _)) => {
-                if !discovered.is_empty() {
-                    let _ = events.send(Ed2kServerListEvent::DiscoveredServers(discovered));
-                }
+    let list_deadline = if add_servers_from_server {
+        match send_server_udp_list_request(socket, server).await {
+            Ok(()) => Some(Instant::now() + response_timeout),
+            Err(error) => {
+                debug!(
+                    "UDP server-list request failed for {}: {error}",
+                    server.base_endpoint()
+                );
+                None
             }
-            Err(error) => debug!(
-                "UDP server-list request failed for {}: {error}",
-                server.base_endpoint()
-            ),
         }
-    }
+    } else {
+        None
+    };
 
     anyhow::ensure!(
         current_public_ip() == public_ip,
         "server description address changed"
     );
     let description_challenge = send_server_udp_description_request(socket, server).await?;
-    let (metadata, description_evidence) = receive_response(
+    let (metadata, description_evidence, completion) = discovery::receive_description(
         socket,
         server,
-        OP_SERVER_DESC_RES,
-        None,
+        description_challenge,
         response_timeout,
-        |payload| decode_server_description_response(payload, description_challenge),
+        list_deadline,
+        events,
     )
     .await?;
     let _ = events.send(Ed2kServerListEvent::MetadataUpdated {
@@ -464,7 +487,7 @@ async fn poll_one_server_with_timeouts(
         version: metadata.version,
         auxiliary_ports: metadata.auxiliary_ports,
     });
-    Ok(())
+    Ok(completion)
 }
 
 async fn poll_ordinary_status(
@@ -501,15 +524,39 @@ async fn receive_response<T>(
     timeout: Duration,
     decode: impl Fn(&[u8]) -> anyhow::Result<Option<T>>,
 ) -> anyhow::Result<(T, Ed2kServerUdpEvidence)> {
-    // WHY: a late reply can have the right opcode and server address. Keep
-    // waiting for the current challenge within the original response window.
-    tokio::time::timeout(timeout, async {
+    receive_until(
+        socket,
+        server,
+        decryption_key,
+        Instant::now() + timeout,
+        |opcode, payload| {
+            if opcode == expected_opcode {
+                decode(payload)
+            } else {
+                Ok(None)
+            }
+        },
+    )
+    .await
+}
+
+async fn receive_until<T>(
+    socket: &UdpSocket,
+    server: &ResolvedServerEntry,
+    decryption_key: Option<u32>,
+    deadline: Instant,
+    mut decode: impl FnMut(u8, &[u8]) -> anyhow::Result<Option<T>>,
+) -> anyhow::Result<(T, Ed2kServerUdpEvidence)> {
+    // A stale challenge or unrelated reply must not restart the window.
+    // Check the deadline even when datagrams are continuously ready.
+    tokio::time::timeout_at(deadline, async {
         loop {
+            anyhow::ensure!(Instant::now() < deadline, "response timed out");
             if let Some(packet) =
                 read_server_udp_packet_with_key(socket, server, decryption_key).await?
-                && packet.opcode == expected_opcode
+                && Instant::now() < deadline
                 && matches_detached_server_udp_peer(server, packet.evidence.peer())
-                && let Some(response) = decode(&packet.payload)?
+                && let Some(response) = decode(packet.opcode, &packet.payload)?
             {
                 return Ok((response, packet.evidence));
             }
@@ -521,6 +568,8 @@ async fn receive_response<T>(
 
 #[cfg(test)]
 mod tests {
+    mod discovery;
+
     use std::{
         net::{Ipv4Addr, SocketAddr},
         sync::{Arc, atomic::AtomicBool},

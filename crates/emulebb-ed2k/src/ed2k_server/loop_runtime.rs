@@ -85,7 +85,7 @@ async fn run_server_loop(options: Ed2kServerLoopOptions, udp_status_interval: Du
     let Ed2kServerLoopOptions {
         bind_ip,
         nat,
-        mut server_connect_plan,
+        server_connect_plan,
         hello_identity,
         shared_catalog,
         state,
@@ -103,8 +103,8 @@ async fn run_server_loop(options: Ed2kServerLoopOptions, udp_status_interval: Du
     let reconnect_signal = server_control.wake_signal();
     search_inbox.retire().await;
     let search_inbox = Arc::new(Mutex::new(search_inbox));
-    let initial_plan = server_connect_plan.borrow().clone();
-    let initial_config = initial_plan.config();
+    let mut server_connect_plan = ServerPlanCursor::new(server_connect_plan);
+    let initial_config = server_connect_plan.current.config();
     let (poll_sessions, selected_session) = watch::channel(None);
     let mut session_context_base = ServerSessionContext {
         bind_ip,
@@ -143,7 +143,7 @@ async fn run_server_loop(options: Ed2kServerLoopOptions, udp_status_interval: Du
     let description_cancel = CancellationToken::new();
     let mut description_task = AbortOnDropTask::new(tokio::spawn(poll_server_descriptions(
         bind_ip,
-        server_connect_plan.clone(),
+        server_connect_plan.changes.clone(),
         selected_session,
         session_context_base.public_ip.clone(),
         Arc::clone(&session_context_base.udp_poll_schedule),
@@ -159,7 +159,7 @@ async fn run_server_loop(options: Ed2kServerLoopOptions, udp_status_interval: Du
             server_control.acknowledge_disabled();
             tokio::select! {
                 () = reconnect_signal.notified() => {},
-                changed = server_connect_plan.changed() => {
+                changed = server_connect_plan.changes.changed() => {
                     if changed.is_err() {
                         break;
                     }
@@ -169,11 +169,10 @@ async fn run_server_loop(options: Ed2kServerLoopOptions, udp_status_interval: Du
             continue;
         }
 
-        let plan = server_connect_plan.borrow_and_update().clone();
+        let plan = server_connect_plan.accept().clone();
         let session_context = session_context_for_config(&session_context_base, plan.config());
         let failed_attempt_reconnect_delay =
             Duration::from_secs(plan.config().reconnect_interval_secs.max(1));
-        let reconnect_enabled = plan.config().reconnect_enabled;
         let mut configured_servers = match configured_server_entries(plan.config()) {
             Ok(entries) => entries,
             Err(error) => {
@@ -238,39 +237,32 @@ async fn run_server_loop(options: Ed2kServerLoopOptions, udp_status_interval: Du
                     true
                 }
             };
-            if reconnect && !server_enabled.load(Ordering::SeqCst) {
-                continue;
-            }
-            if !reconnect_enabled {
-                if reconnect {
+            let reconnect_enabled = server_connect_plan.current.config().reconnect_enabled;
+            let control = if reconnect {
+                if !server_enabled.load(Ordering::SeqCst) || !reconnect_enabled {
                     continue;
                 }
-                info!(
-                    "ED2K automatic server reconnect disabled by settings; waiting for an explicit retry request"
-                );
-                if wait_for_explicit_retry(&mut server_connect_plan, &reconnect_signal, &shutdown)
-                    .await
-                {
-                    continue;
-                }
-                break;
-            }
-            let delay = if reconnect || matches!(outcome, ParallelServerCycleOutcome::SessionEnded)
-            {
-                ESTABLISHED_SESSION_RECONNECT_DELAY
-            } else {
-                failed_attempt_reconnect_delay
-            };
-            if matches!(
                 wait_for_loop_control(
-                    delay,
+                    ESTABLISHED_SESSION_RECONNECT_DELAY,
                     &mut server_connect_plan,
                     &reconnect_signal,
                     &shutdown,
                 )
-                .await,
-                ServerLoopControl::Shutdown
-            ) {
+                .await
+            } else if !reconnect_enabled
+                || matches!(outcome, ParallelServerCycleOutcome::SessionEnded)
+            {
+                wait_for_reconnect(&mut server_connect_plan, &reconnect_signal, &shutdown).await
+            } else {
+                wait_for_loop_control(
+                    failed_attempt_reconnect_delay,
+                    &mut server_connect_plan,
+                    &reconnect_signal,
+                    &shutdown,
+                )
+                .await
+            };
+            if control == ServerLoopControl::Shutdown {
                 break;
             }
             continue;
@@ -281,11 +273,9 @@ async fn run_server_loop(options: Ed2kServerLoopOptions, udp_status_interval: Du
                 break 'server_loop;
             }
             attempted_any = true;
-            let mut retry_delay = failed_attempt_reconnect_delay;
-            let mut retry_reason = "connect_or_session_end";
             let resolve_result = tokio::select! {
                 result = resolve_tcp_server_candidates(&configured_server, bind_ip, plan.config()) => Some(result),
-                changed = server_connect_plan.changed() => {
+                changed = server_connect_plan.changes.changed() => {
                     if changed.is_err() {
                         break 'server_loop;
                     }
@@ -298,7 +288,7 @@ async fn run_server_loop(options: Ed2kServerLoopOptions, udp_status_interval: Du
                 clear_server_connection_state(&state).await;
                 continue 'server_loop;
             };
-            match resolve_result {
+            let was_connected = match resolve_result {
                 Ok(candidates) => {
                     let server = &candidates.primary;
                     search_inbox.lock().await.reopen();
@@ -316,14 +306,8 @@ async fn run_server_loop(options: Ed2kServerLoopOptions, udp_status_interval: Du
                     match outcome {
                         ControlledServerSessionOutcome::Finished {
                             result: Ok(ServerSessionExit::ContinueOrder),
-                            plan_changed,
-                        } => {
-                            (retry_delay, retry_reason) =
-                                session_end_retry_delay(true, failed_attempt_reconnect_delay);
-                            if plan_changed {
-                                continue 'server_loop;
-                            }
-                        }
+                            was_connected,
+                        } => was_connected,
                         ControlledServerSessionOutcome::ReconnectRequested
                         | ControlledServerSessionOutcome::Finished {
                             result: Ok(ServerSessionExit::CallbackPortChanged),
@@ -336,7 +320,9 @@ async fn run_server_loop(options: Ed2kServerLoopOptions, udp_status_interval: Du
                             if !server_enabled.load(Ordering::SeqCst) {
                                 continue 'server_loop;
                             }
-                            if reconnect_enabled && !shutdown.load(Ordering::Relaxed) {
+                            if server_connect_plan.current.config().reconnect_enabled
+                                && !shutdown.load(Ordering::Relaxed)
+                            {
                                 let endpoint = server.base_endpoint().to_string();
                                 dump_ed2k_server_loop_meta(
                                     &endpoint,
@@ -388,16 +374,11 @@ async fn run_server_loop(options: Ed2kServerLoopOptions, udp_status_interval: Du
                         }
                         ControlledServerSessionOutcome::Finished {
                             result: Err(error),
-                            plan_changed,
+                            was_connected,
                         } => {
-                            let was_connected = state.read().await.connected;
                             let failure =
                                 Ed2kServerFailure::from_session_error(&error, was_connected);
                             clear_server_connection_state(&state).await;
-                            (retry_delay, retry_reason) = session_end_retry_delay(
-                                was_connected,
-                                failed_attempt_reconnect_delay,
-                            );
                             let endpoint = server.base_endpoint().to_string();
                             dump_ed2k_server_loop_meta(
                                 &endpoint,
@@ -414,9 +395,7 @@ async fn run_server_loop(options: Ed2kServerLoopOptions, udp_status_interval: Du
                                 server.base_endpoint(),
                                 server.entry.display_name()
                             );
-                            if plan_changed {
-                                continue 'server_loop;
-                            }
+                            was_connected
                         }
                     }
                 }
@@ -434,14 +413,23 @@ async fn run_server_loop(options: Ed2kServerLoopOptions, udp_status_interval: Du
                         configured_server.base_endpoint_text(),
                         configured_server.display_name()
                     );
+                    false
                 }
-            }
+            };
 
-            if reconnect_enabled
-                && !shutdown.load(Ordering::Relaxed)
-                && (server_index + 1 == selected_server_count
-                    || retry_reason == "established_session_drop")
+            // A failed login may try the next candidate. Once login succeeded,
+            // moving to any other candidate would itself be a reconnect.
+            if !server_connect_plan.current.config().reconnect_enabled {
+                if was_connected {
+                    break;
+                }
+                continue;
+            }
+            if !shutdown.load(Ordering::Relaxed)
+                && (server_index + 1 == selected_server_count || was_connected)
             {
+                let (retry_delay, retry_reason) =
+                    session_end_retry_delay(was_connected, failed_attempt_reconnect_delay);
                 let endpoint = configured_server.base_endpoint_text();
                 dump_ed2k_server_loop_meta(
                     &endpoint,
@@ -452,20 +440,27 @@ async fn run_server_loop(options: Ed2kServerLoopOptions, udp_status_interval: Du
                         retry_delay.as_millis()
                     ),
                 );
-                match wait_for_loop_control(
-                    retry_delay,
-                    &mut server_connect_plan,
-                    &reconnect_signal,
-                    &shutdown,
-                )
-                .await
-                {
+                let control = if was_connected {
+                    wait_for_reconnect(&mut server_connect_plan, &reconnect_signal, &shutdown).await
+                } else {
+                    wait_for_loop_control(
+                        retry_delay,
+                        &mut server_connect_plan,
+                        &reconnect_signal,
+                        &shutdown,
+                    )
+                    .await
+                };
+                match control {
                     ServerLoopControl::DelayElapsed => {
                         dump_ed2k_server_loop_meta(
                             &endpoint,
                             "retry_delay_complete",
                             format!("server loop retry delay completed reason={retry_reason}"),
                         );
+                        if was_connected && server_connect_plan.current != plan {
+                            continue 'server_loop;
+                        }
                     }
                     ServerLoopControl::PlanChanged | ServerLoopControl::ReconnectRequested => {
                         dump_ed2k_server_loop_meta(
@@ -482,15 +477,13 @@ async fn run_server_loop(options: Ed2kServerLoopOptions, udp_status_interval: Du
                 }
             }
         }
-        if !reconnect_enabled {
-            info!(
-                "ED2K automatic server reconnect disabled by settings; waiting for an explicit retry request"
-            );
-            if wait_for_explicit_retry(&mut server_connect_plan, &reconnect_signal, &shutdown).await
+        if !server_connect_plan.current.config().reconnect_enabled {
+            if wait_for_reconnect(&mut server_connect_plan, &reconnect_signal, &shutdown).await
+                == ServerLoopControl::Shutdown
             {
-                continue;
+                break;
             }
-            break;
+            continue;
         }
 
         if !attempted_any && !shutdown.load(Ordering::Relaxed) {
@@ -559,13 +552,13 @@ async fn wait_for_shutdown(shutdown: &Arc<std::sync::atomic::AtomicBool>) {
 
 async fn wait_for_loop_control(
     delay: Duration,
-    server_connect_plan: &mut watch::Receiver<Ed2kServerConnectPlan>,
+    server_connect_plan: &mut ServerPlanCursor,
     reconnect_signal: &Notify,
     shutdown: &Arc<std::sync::atomic::AtomicBool>,
 ) -> ServerLoopControl {
     tokio::select! {
         () = tokio::time::sleep(delay) => ServerLoopControl::DelayElapsed,
-        changed = server_connect_plan.changed() => {
+        changed = server_connect_plan.changes.changed() => {
             if changed.is_ok() {
                 ServerLoopControl::PlanChanged
             } else {
@@ -577,22 +570,68 @@ async fn wait_for_loop_control(
     }
 }
 
-async fn wait_for_explicit_retry(
-    server_connect_plan: &mut watch::Receiver<Ed2kServerConnectPlan>,
+// The TCP supervisor must remember which request it has acted on. Reading
+// the newest watch value only after a disconnect could swallow a racing retry.
+struct ServerPlanCursor {
+    changes: watch::Receiver<Ed2kServerConnectPlan>,
+    current: Ed2kServerConnectPlan,
+}
+
+impl ServerPlanCursor {
+    fn new(mut changes: watch::Receiver<Ed2kServerConnectPlan>) -> Self {
+        let current = changes.borrow_and_update().clone();
+        Self { changes, current }
+    }
+
+    fn accept(&mut self) -> &Ed2kServerConnectPlan {
+        self.current = self.changes.borrow_and_update().clone();
+        &self.current
+    }
+}
+
+// Only an operator request can bypass the established-session backoff. A
+// directory refresh can change eligibility or policy without requesting a dial.
+async fn wait_for_reconnect(
+    plans: &mut ServerPlanCursor,
     reconnect_signal: &Notify,
     shutdown: &Arc<std::sync::atomic::AtomicBool>,
-) -> bool {
-    tokio::select! {
-        changed = server_connect_plan.changed() => changed.is_ok(),
-        () = reconnect_signal.notified() => true,
-        () = wait_for_shutdown(shutdown) => false,
+) -> ServerLoopControl {
+    let delay = if plans.current.config().reconnect_enabled {
+        ESTABLISHED_SESSION_RECONNECT_DELAY
+    } else {
+        info!(
+            "ED2K automatic server reconnect disabled by settings; waiting for an explicit retry request"
+        );
+        Duration::ZERO
+    };
+    let cooldown = tokio::time::sleep(delay);
+    tokio::pin!(cooldown);
+    loop {
+        let next = plans.changes.borrow_and_update().clone();
+        if !next.same_request(&plans.current) {
+            return ServerLoopControl::PlanChanged;
+        }
+        tokio::select! {
+            biased;
+            () = wait_for_shutdown(shutdown) => return ServerLoopControl::Shutdown,
+            () = reconnect_signal.notified() => return ServerLoopControl::ReconnectRequested,
+            changed = plans.changes.changed() => {
+                if changed.is_err() {
+                    return ServerLoopControl::Shutdown;
+                }
+            }
+            () = &mut cooldown, if next.config().reconnect_enabled => {
+                plans.current = next;
+                return ServerLoopControl::DelayElapsed;
+            }
+        }
     }
 }
 
 enum ControlledServerSessionOutcome {
     Finished {
         result: Result<ServerSessionExit, Error>,
-        plan_changed: bool,
+        was_connected: bool,
     },
     PlanChanged,
     ReconnectRequested,
@@ -604,7 +643,7 @@ async fn run_controlled_server_session(
     configured_server: &ConfiguredServerEntry,
     context: &ServerSessionContext,
     search_inbox: &Arc<Mutex<Ed2kServerSearchInbox>>,
-    server_connect_plan: &mut watch::Receiver<Ed2kServerConnectPlan>,
+    server_connect_plan: &mut ServerPlanCursor,
     reconnect_signal: &Notify,
     runtime_reachability: &RuntimeReachabilityWriter,
 ) -> ControlledServerSessionOutcome {
@@ -626,29 +665,31 @@ async fn run_controlled_server_session(
         None,
     );
     tokio::pin!(session);
-    let mut plan_changed = false;
+    // Accepted IDCHANGE assigns a new generation. Unlike the connected flag,
+    // it survives a session retiring its state before the driver returns.
+    let initial_generation = context.state.read().await.session_generation;
     loop {
         tokio::select! {
             result = &mut session => {
                 reachability.retire();
-                return ControlledServerSessionOutcome::Finished { result, plan_changed };
+                let was_connected = context.state.read().await.session_generation != initial_generation;
+                return ControlledServerSessionOutcome::Finished { result, was_connected };
             }
-            changed = server_connect_plan.changed() => {
+            changed = server_connect_plan.changes.changed() => {
                 if changed.is_err() {
                     reachability.retire();
                     session_cancel.cancel();
                     let _ = (&mut session).await;
                     return ControlledServerSessionOutcome::Shutdown;
                 }
-                let next_plan = server_connect_plan.borrow_and_update().clone();
-                let connected = context.state.read().await.connected;
-                if !connected || !plan_allows_configured_server(&next_plan, configured_server) {
+                let next_plan = server_connect_plan.accept();
+                let connected = context.state.read().await.session_generation != initial_generation;
+                if !connected || !plan_allows_configured_server(next_plan, configured_server) {
                     reachability.retire();
                     session_cancel.cancel();
                     let _ = (&mut session).await;
                     return ControlledServerSessionOutcome::PlanChanged;
                 }
-                plan_changed = true;
             }
             () = reconnect_signal.notified() => {
                 reachability.retire();
@@ -709,7 +750,7 @@ async fn run_parallel_server_cycle<Fut>(
     configured_servers: Vec<ConfiguredServerEntry>,
     context: &ServerSessionContext,
     search_inbox: &Arc<Mutex<Ed2kServerSearchInbox>>,
-    server_connect_plan: &mut watch::Receiver<Ed2kServerConnectPlan>,
+    server_connect_plan: &mut ServerPlanCursor,
     reconnect_signal: &Notify,
     runtime_reachability: &RuntimeReachabilityWriter,
     resolve: impl Fn(ConfiguredServerEntry) -> Fut,
@@ -724,7 +765,7 @@ where
         state.connecting = true;
     }
     let max_attempts = max_simultaneous_server_attempts(
-        server_connect_plan.borrow().config().safe_server_connect,
+        server_connect_plan.current.config().safe_server_connect,
         None,
     );
     let connect_options = context.hello_identity.connect_options;
@@ -757,7 +798,7 @@ where
             .await;
         }
 
-        match server_connect_plan.has_changed() {
+        match server_connect_plan.changes.has_changed() {
             Ok(true) => {
                 resolving.set(None);
                 return retire_parallel_cycle(
@@ -903,7 +944,7 @@ where
         }
         let (configured, result) = tokio::select! {
             biased;
-            changed = server_connect_plan.changed() => {
+            changed = server_connect_plan.changes.changed() => {
                 resolving.set(None);
                 let outcome = if changed.is_ok() {
                     ParallelServerCycleOutcome::PlanChanged
@@ -1022,10 +1063,9 @@ async fn mirror_winning_server_session(
     mut winner: ParallelServerAttempt,
     public_state: &Arc<RwLock<Ed2kServerState>>,
     context: &ServerSessionContext,
-    server_connect_plan: &mut watch::Receiver<Ed2kServerConnectPlan>,
+    server_connect_plan: &mut ServerPlanCursor,
     reconnect_signal: &Notify,
 ) -> ParallelServerCycleOutcome {
-    let mut plan_changed = false;
     *public_state.write().await = winner.state.read().await.clone();
     if winner.reachability.activate() == ReachabilityUpdate::RejectedStale {
         winner.activation.retire();
@@ -1038,7 +1078,7 @@ async fn mirror_winning_server_session(
     loop {
         *public_state.write().await = winner.state.read().await.clone();
         if winner.task.is_finished() {
-            let mut outcome = match winner.task.join().await {
+            let outcome = match winner.task.join().await {
                 Ok(Ok(ServerSessionExit::IntentionalShutdown)) => {
                     ParallelServerCycleOutcome::Shutdown
                 }
@@ -1062,16 +1102,13 @@ async fn mirror_winning_server_session(
                     ParallelServerCycleOutcome::SessionEnded
                 }
             };
-            if plan_changed && matches!(outcome, ParallelServerCycleOutcome::SessionEnded) {
-                outcome = ParallelServerCycleOutcome::PlanChanged;
-            }
             winner.reachability.retire();
             clear_server_connection_state(public_state).await;
             return outcome;
         }
         tokio::select! {
             () = tokio::time::sleep(PARALLEL_ATTEMPT_POLL_INTERVAL) => {}
-            changed = server_connect_plan.changed() => {
+            changed = server_connect_plan.changes.changed() => {
                 if changed.is_err() {
                     winner.reachability.retire();
                     winner.activation.retire();
@@ -1080,9 +1117,8 @@ async fn mirror_winning_server_session(
                     clear_server_connection_state(public_state).await;
                     return ParallelServerCycleOutcome::Shutdown;
                 }
-                let next_plan = server_connect_plan.borrow_and_update().clone();
-                let connected = winner.state.read().await.connected;
-                if !connected || !plan_allows_configured_server(&next_plan, &winner.configured) {
+                let next_plan = server_connect_plan.accept();
+                if !plan_allows_configured_server(next_plan, &winner.configured) {
                     winner.reachability.retire();
                     winner.activation.retire();
                     winner.cancel.cancel();
@@ -1090,7 +1126,6 @@ async fn mirror_winning_server_session(
                     clear_server_connection_state(public_state).await;
                     return ParallelServerCycleOutcome::PlanChanged;
                 }
-                plan_changed = true;
             }
             () = reconnect_signal.notified() => {
                 winner.reachability.retire();
@@ -1216,6 +1251,7 @@ fn session_end_retry_delay(
 
 #[cfg(test)]
 mod tests {
+    mod reconnect;
     mod retirement;
 
     use std::sync::atomic::AtomicBool;
@@ -2178,6 +2214,84 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn selected_plaintext_id_change_supplies_the_next_encrypted_listener() {
+        let base = TcpListener::bind((crate::test_bind_ip(), 0)).await.unwrap();
+        let alternate = TcpListener::bind((crate::test_bind_ip(), 0)).await.unwrap();
+        let endpoint = base.local_addr().unwrap();
+        let port = alternate.local_addr().unwrap().port();
+        let mut config = test_config(vec![endpoint.to_string()], true);
+        config.obfuscation_enabled = true;
+        config.reconnect_enabled = false;
+        let mut runtime = spawn_test_server_loop(Ed2kServerConnectPlan::new(
+            config,
+            Ed2kServerConnectMode::Directed(endpoint.to_string()),
+        ));
+        let assignment = |advertised: u16| {
+            let words = [
+                0x4030_2010_u32,
+                super::super::SERVER_TCP_FLAG_TCPOBFUSCATION,
+                u32::from(endpoint.port()),
+                0,
+                u32::from(advertised),
+                5555,
+            ];
+            let payload = words.map(u32::to_le_bytes).concat();
+            encode_packet(OP_IDCHANGE, &payload, false).unwrap()
+        };
+
+        reject_encrypted_probe(&base).await;
+        let mut plain = accept_login_on(&base).await;
+        plain.write_all(&assignment(port)).await.unwrap();
+        for event in [
+            Ed2kServerListEvent::ConnectSucceeded {
+                endpoint: endpoint.to_string(),
+                obfuscation_tcp_port: None,
+            },
+            Ed2kServerListEvent::TcpListenerAdvertised {
+                endpoint: endpoint.to_string(),
+                port,
+            },
+        ] {
+            assert_eq!(
+                timeout(Duration::from_secs(2), runtime.events.recv())
+                    .await
+                    .unwrap(),
+                Some(event)
+            );
+        }
+        assert_eq!(runtime.state.read().await.endpoint, Some(endpoint));
+
+        // No UDP feedback or plan refresh. History alone must select the
+        // advertised port despite the failed probe on the ordinary port.
+        runtime.server_control.request_reconnect();
+        let (mut crypt, mut send_cipher, _, _) = timeout(
+            Duration::from_secs(5),
+            crate::ed2k_server::tests::accept_obfuscated_login(alternate),
+        )
+        .await
+        .unwrap();
+        let mut conflicting = assignment(endpoint.port());
+        send_cipher.apply(&mut conflicting);
+        crypt.write_all(&conflicting).await.unwrap();
+        assert_eq!(
+            timeout(Duration::from_secs(2), runtime.events.recv())
+                .await
+                .unwrap(),
+            Some(Ed2kServerListEvent::ConnectSucceeded {
+                endpoint: endpoint.to_string(),
+                obfuscation_tcp_port: Some(port),
+            })
+        );
+        {
+            let state = runtime.state.read().await;
+            assert_eq!(state.endpoint, Some(endpoint));
+            assert_eq!(state.server_obfuscation_port_tcp, Some(port));
+        }
+        assert!(runtime.events.try_recv().is_err());
+        stop_test_server_loop(runtime).await;
+    }
+
+    #[tokio::test]
     async fn speculative_ordinary_port_is_dialled_once_across_automatic_and_directed_sweeps() {
         for (safe, directed, udp_metadata) in [
             (true, false, true),
@@ -2431,7 +2545,7 @@ mod tests {
             false,
         );
         let candidates = configured_server_entries(&config).unwrap();
-        let (_plan, mut plan_rx) = watch::channel(Ed2kServerConnectPlan::new(
+        let (_plan, plan_rx) = watch::channel(Ed2kServerConnectPlan::new(
             config.clone(),
             Ed2kServerConnectMode::Automatic,
         ));
@@ -2482,6 +2596,7 @@ mod tests {
         };
         let reconnect = Notify::new();
         let writer = reachability.writer();
+        let mut plan_rx = ServerPlanCursor::new(plan_rx);
         let cycle = run_parallel_server_cycle(
             candidates,
             &context,

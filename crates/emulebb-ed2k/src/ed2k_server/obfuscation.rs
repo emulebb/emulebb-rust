@@ -84,6 +84,7 @@ pub(super) struct ServerTcpHistory {
 #[derive(Clone, Copy, Debug)]
 enum TcpObservation {
     Tried,
+    Advertised(u16),
     Accepted(u16),
 }
 
@@ -109,7 +110,9 @@ impl ServerTcpHistory {
             }
             match observation {
                 TcpObservation::Tried => server.tried_tcp_obfuscation = true,
-                TcpObservation::Accepted(port) => server.obfuscation_port_tcp = port,
+                TcpObservation::Advertised(port) | TcpObservation::Accepted(port) => {
+                    server.obfuscation_port_tcp = port;
+                }
             }
             retained.insert(key, observation);
         }
@@ -121,6 +124,20 @@ impl ServerTcpHistory {
             .lock()
             .entry(key.to_ascii_lowercase())
             .or_insert(TcpObservation::Tried);
+    }
+
+    /// A selected plaintext login can restore eligibility after a failed
+    /// probe, but it cannot displace a positive observation for this row.
+    pub(super) fn record_advertised(&self, key: &str, port: u16) -> bool {
+        let mut entries = self.entries.lock();
+        let observation = entries
+            .entry(key.to_ascii_lowercase())
+            .or_insert(TcpObservation::Tried);
+        if !matches!(observation, TcpObservation::Tried) {
+            return false;
+        }
+        *observation = TcpObservation::Advertised(port);
+        true
     }
 
     pub(super) fn record_accepted(&self, key: &str, port: u16) {

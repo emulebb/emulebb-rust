@@ -40,6 +40,9 @@ pub enum Ed2kServerListEvent {
         /// The port that accepted the obfuscated login, when encrypted.
         obfuscation_tcp_port: Option<u16>,
     },
+    /// The selected plaintext server advertised a TCP obfuscation listener
+    /// in OP_IDCHANGE. This does not prove a successful dial to that port.
+    TcpListenerAdvertised { endpoint: String, port: u16 },
     /// Metadata refreshed through UDP `OP_SERVER_DESC_RES` or a connected
     /// server's identity or metadata lines.
     MetadataUpdated {
