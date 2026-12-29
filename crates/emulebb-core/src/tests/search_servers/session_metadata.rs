@@ -21,13 +21,14 @@ async fn server_pair(label: &str) -> (EmulebbCore, [TcpListener; 2], std::path::
     let endpoints = listeners
         .each_ref()
         .map(|listener| listener.local_addr().unwrap());
-    let (core, database) = server_directory(label, endpoints).await;
+    let (core, database) = server_directory(label, endpoints, false).await;
     (core, listeners, database)
 }
 
 async fn server_directory(
     label: &str,
     endpoints: [SocketAddr; 2],
+    auto_connect_static_only: bool,
 ) -> (EmulebbCore, std::path::PathBuf) {
     let root = unique_runtime_dir(label);
     let database = root.join("profile.sqlite");
@@ -47,6 +48,7 @@ async fn server_directory(
     network.ed2k.enable_udp_reask = false;
     network.ed2k.egress_route = EgressRoute::DirectSystemRoute;
     network.ed2k.reconnect_enabled = false;
+    network.ed2k.auto_connect_static_only = auto_connect_static_only;
     network.ed2k.safe_server_connect = false;
     network.ed2k.obfuscation_enabled = false;
     network.ed2k.server_endpoints = endpoints.iter().map(ToString::to_string).collect();
@@ -54,11 +56,21 @@ async fn server_directory(
         "test",
         test_index_with_settings(
             FileIndex::open(&database).unwrap(),
-            serde_json::json!({"network": {"kadEnabled": false, "servers": {"autoReconnect": false, "safeConnect": false}}}),
+            serde_json::json!({
+                "network": {
+                    "kadEnabled": false,
+                    "servers": {
+                        "autoReconnect": false,
+                        "safeConnect": false,
+                        "staticOnly": auto_connect_static_only,
+                    },
+                }
+            }),
         ),
         root.join("transfers"),
         Some(network),
-    ).unwrap();
+    )
+    .unwrap();
     for (endpoint, name) in endpoints.into_iter().zip(["Saved A", "Saved B"]) {
         core.import_server_resource(&emulebb_metadata::MetadataServerImport {
             address: endpoint.ip().to_string(),
@@ -166,7 +178,7 @@ async fn global_udp_size_bounds_are_independent_of_the_connected_tcp_server() {
             udp = UdpSocket::bind(LOOPBACK).await.unwrap();
         }
         let b = SocketAddr::from((Ipv4Addr::LOCALHOST, udp.local_addr().unwrap().port() - 4));
-        let (core, _) = server_directory("global-size", [a, b]).await;
+        let (core, _) = server_directory("global-size", [a, b], false).await;
         core.note_ed2k_server_status(
             &b.to_string(),
             7,
@@ -243,6 +255,64 @@ async fn global_udp_size_bounds_are_independent_of_the_connected_tcp_server() {
         .await
         .expect("connected search and independent UDP sweep");
     }
+}
+
+#[tokio::test]
+async fn delayed_automatic_startup_preserves_a_directed_high_id() {
+    let selected = TcpListener::bind(LOOPBACK).await.unwrap();
+    let other = TcpListener::bind(LOOPBACK).await.unwrap();
+    let a = selected.local_addr().unwrap();
+    let b = other.local_addr().unwrap();
+    let (core, _) = server_directory("delayed-start", [a, b], true).await;
+    let endpoint = a.to_string();
+    assert!(!core.server(&endpoint).await.unwrap().static_server);
+    core.update_server_resource(
+        saved_server_id(&core, &b.to_string()).await,
+        &MetadataServerUpdate {
+            static_server: Some(true),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+
+    // The daemon captures this generation before serving the control API.
+    // A manual login can win the startup lock before the first automatic task.
+    let generation = core.initial_p2p_generation();
+    timeout(BUDGET, async {
+        core.connect_ed2k_server(&endpoint).await.unwrap().unwrap();
+        let mut stream = login(&selected).await;
+        accept_login(&core, &mut stream, &selected).await;
+        let (plan, state) = {
+            let slot = core.ed2k_runtime.lock().await;
+            let runtime = slot.as_ref().unwrap();
+            (
+                runtime.server_connect_plan.subscribe(),
+                runtime.server_state.clone(),
+            )
+        };
+        assert!(plan.borrow().config().auto_connect_static_only);
+        assert_eq!(state.read().await.assigned_low_id(), Some(false));
+
+        core.auto_connect_ed2k(generation).await.unwrap();
+        status(&mut stream, 9, 909).await;
+        tokio::select! {
+            _ = login(&other) => panic!("automatic startup replaced the directed HighID"),
+            () = async {
+                while core.server(&endpoint).await.unwrap().files != 909 {
+                    sleep(POLL).await;
+                }
+            } => {}
+        }
+        assert_eq!(
+            plan.borrow().mode().directed_endpoint(),
+            Some(endpoint.as_str())
+        );
+        assert_eq!(core.connected_ed2k_server_endpoint().await, Some(a));
+        core.disconnect_ed2k().await.unwrap();
+    })
+    .await
+    .expect("directed server ownership during automatic startup");
 }
 
 #[tokio::test]

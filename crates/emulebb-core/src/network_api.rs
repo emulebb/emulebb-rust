@@ -676,14 +676,14 @@ impl EmulebbCore {
         let _start_serial = self.ed2k_startup_serial.lock().await;
         let runtime_guard = self.ed2k_runtime.lock().await;
         intent.check_start(self, stop_generation)?;
-        if retrying && runtime_guard.is_some() {
+        // WHY: the control API can win this lock before even the first startup
+        // task. Replacing its directed plan with a static-only automatic plan
+        // can drop a healthy HighID. The installed session owns port changes.
+        if automatic_generation.is_some() && runtime_guard.is_some() {
             drop(runtime_guard);
             return Ok(self.ed2k_status().await);
         }
-        if runtime_guard.is_none()
-            && matches!(intent, ConnectIntent::AutomaticInitial(_))
-            && kad_network_enabled
-        {
+        if matches!(intent, ConnectIntent::AutomaticInitial(_)) && kad_network_enabled {
             // Arm Kad once, even if the route closed or the first server list
             // is still pending. Discovery retries respect a later Kad-only stop.
             self.state.lock().await.kad_requested = true;
