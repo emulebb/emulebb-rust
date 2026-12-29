@@ -142,37 +142,41 @@ impl MetadataStore {
         mut overlaps: impl FnMut(&Path, &Path) -> bool,
     ) -> Result<Option<crate::MetadataLibraryRoot>> {
         ensure!(path.is_absolute(), "root path must be absolute");
-        let mut conn = self.connection()?;
-        let tx = loop {
-            let observed = active_library_root_paths(&conn)?;
+        let mut observed = {
+            let conn = self.connection()?;
+            active_library_root_paths(&conn)?
+        };
+        loop {
+            // WHY: an offline volume can stall native alias checks. Keep both
+            // the shared connection and the writer transaction free meanwhile.
             let conflict = observed.iter().any(|existing| overlaps(path, existing));
-            // WHY: native observation can block on an offline volume. Keep it
-            // outside the writer lock while fencing concurrent root changes.
+            let mut conn = self.connection()?;
             let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-            if active_library_root_paths(&tx)? != observed {
+            let current = active_library_root_paths(&tx)?;
+            if current != observed {
+                observed = current;
                 continue;
             }
             if conflict {
                 return Ok(None);
             }
-            break tx;
-        };
-        let path_id = crate::store::upsert_local_path(&tx, path)?;
-        let inserted = tx.execute(
-            "INSERT INTO shared_directory_roots(path_id,watch_enabled,accessible,created_at_s)
-             VALUES(?1,?2,?3,?4)
-             ON CONFLICT(path_id) WHERE deleted_at_s IS NULL DO NOTHING",
-            params![path_id, watch_enabled, accessible, unix_s()],
-        )?;
-        if inserted == 0 {
-            return Ok(None);
+            let path_id = crate::store::upsert_local_path(&tx, path)?;
+            let inserted = tx.execute(
+                "INSERT INTO shared_directory_roots(path_id,watch_enabled,accessible,created_at_s)
+                 VALUES(?1,?2,?3,?4)
+                 ON CONFLICT(path_id) WHERE deleted_at_s IS NULL DO NOTHING",
+                params![path_id, watch_enabled, accessible, unix_s()],
+            )?;
+            if inserted == 0 {
+                return Ok(None);
+            }
+            let id = tx.last_insert_rowid();
+            tx.execute("INSERT INTO shared_directory_root_origins(root_id,origin,monitor_owned,shareable,accessible) VALUES(?1,'explicit',0,1,?2)", params![id, accessible])?;
+            let root = library_root_on_connection(&tx, id)?;
+            ensure!(root.is_some(), "created root is not active");
+            tx.commit()?;
+            return Ok(root);
         }
-        let id = tx.last_insert_rowid();
-        tx.execute("INSERT INTO shared_directory_root_origins(root_id,origin,monitor_owned,shareable,accessible) VALUES(?1,'explicit',0,1,?2)", params![id, accessible])?;
-        let root = library_root_on_connection(&tx, id)?;
-        ensure!(root.is_some(), "created root is not active");
-        tx.commit()?;
-        Ok(root)
     }
 
     /// Page one exact root's content for bounded internal reconciliation.

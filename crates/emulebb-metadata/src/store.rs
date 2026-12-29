@@ -1547,6 +1547,38 @@ mod tests {
     }
 
     #[test]
+    fn root_overlap_probe_releases_connection_and_rechecks_concurrent_roots() {
+        let store = MetadataStore::in_memory().unwrap();
+        let base = std::env::temp_dir().join("emulebb-root-probe");
+        let sibling = base.join("sibling");
+        let parent = base.join("shared");
+        let child = parent.join("nested");
+        store
+            .create_library_root(&sibling, true, true)
+            .unwrap()
+            .unwrap();
+        let mut inserted = false;
+        let result = store
+            .create_library_root_with_overlap(&child, true, true, |path, existing| {
+                assert!(
+                    store.conn.try_lock().is_ok(),
+                    "native filesystem probe holds the metadata connection"
+                );
+                if !inserted {
+                    store
+                        .create_library_root(&parent, true, true)
+                        .unwrap()
+                        .unwrap();
+                    inserted = true;
+                }
+                path.starts_with(existing) || existing.starts_with(path)
+            })
+            .unwrap();
+        assert!(inserted);
+        assert!(result.is_none(), "a new overlapping root must win the race");
+    }
+
+    #[test]
     fn root_creation_rejects_overlaps_but_allows_siblings_and_retired_paths() {
         let store = MetadataStore::in_memory().unwrap();
         let parent = std::env::temp_dir().join("emulebb-root-overlap");

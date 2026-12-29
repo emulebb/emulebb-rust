@@ -945,6 +945,7 @@ pub(crate) enum RootIoRequest {
         metadata: MetadataStore,
         epoch: u64,
         pending: HashSet<PathBuf>,
+        new_or_returning: HashSet<PathBuf>,
     },
     InspectDelivery(
         Vec<MetadataSharedDirectoryRoot>,
@@ -1042,30 +1043,40 @@ pub(crate) async fn run_root_io(
                 metadata,
                 epoch,
                 pending,
+                new_or_returning,
             } => {
                 let mut observation = RootAvailabilityObservation {
                     epoch,
                     roots: HashMap::new(),
+                    completions: HashMap::new(),
                     watched_rejoins: HashMap::new(),
                 };
                 for root in crate::shared_directories::consolidate_shared_directory_roots(roots) {
                     let native = long_path(&root.path);
                     let observed = native.is_dir();
+                    let pending = pending.contains(&root.path);
+                    let rejoin = root.watch_enabled && (!root.accessible || pending);
+                    // WHY: completion queries can wait for the metadata writer.
+                    // Capture each relevant revision once on this retained worker,
+                    // under the same observation epoch as the native probe.
                     if observed
-                        && root.watch_enabled
-                        && (!root.accessible || pending.contains(&root.path))
+                        && (rejoin || pending || new_or_returning.contains(&root.path))
                         && let Some(completion) =
                             metadata.shared_root_scan_completion(&root.path)?
-                        && let Some(directory) = native_directory_scan_identity(&native)
                     {
-                        observation.watched_rejoins.insert(
-                            root.path.clone(),
-                            WatchRejoin {
-                                completion,
-                                directory,
-                                health_epoch: epoch,
-                            },
-                        );
+                        observation
+                            .completions
+                            .insert(root.path.clone(), completion);
+                        if rejoin && let Some(directory) = native_directory_scan_identity(&native) {
+                            observation.watched_rejoins.insert(
+                                root.path.clone(),
+                                WatchRejoin {
+                                    completion,
+                                    directory,
+                                    health_epoch: epoch,
+                                },
+                            );
+                        }
                     }
                     observation.roots.insert(root.path, observed);
                 }
@@ -1109,6 +1120,7 @@ async fn monitored_file_fingerprint(
 pub(crate) struct RootAvailabilityObservation {
     epoch: u64,
     roots: HashMap<PathBuf, bool>,
+    completions: HashMap<PathBuf, (i64, i64)>,
     watched_rejoins: HashMap<PathBuf, WatchRejoin>,
 }
 
@@ -1116,15 +1128,21 @@ pub(crate) struct RootAvailabilityObservation {
 async fn root_availability_snapshot(
     core: &EmulebbCore,
 ) -> anyhow::Result<RootAvailabilityObservation> {
-    root_availability_snapshot_for(core, HashSet::new()).await
+    root_availability_snapshot_for(core, &HashMap::new(), HashSet::new()).await
 }
 
 async fn root_availability_snapshot_for(
     core: &EmulebbCore,
+    previous: &HashMap<PathBuf, bool>,
     pending: HashSet<PathBuf>,
 ) -> anyhow::Result<RootAvailabilityObservation> {
     let epoch = core.ed2k_transfers.root_observation_epoch().await;
     let roots = crate::shared_directories::root_descriptors(core).await?;
+    let new_or_returning = roots
+        .iter()
+        .filter(|root| previous.get(&root.path) != Some(&true))
+        .map(|root| root.path.clone())
+        .collect();
     let RootIoResult::Availability(observation) = run_root_io(
         core,
         RootIoRequest::Availability {
@@ -1132,6 +1150,7 @@ async fn root_availability_snapshot_for(
             metadata: core.metadata_store.clone(),
             epoch,
             pending,
+            new_or_returning,
         },
     )
     .await?
@@ -1184,7 +1203,8 @@ async fn reconcile_root_availability(
     allow_recovery_scan: bool,
 ) -> anyhow::Result<()> {
     let observation =
-        root_availability_snapshot_for(core, pending_rejoin.keys().cloned().collect()).await?;
+        root_availability_snapshot_for(core, previous, pending_rejoin.keys().cloned().collect())
+            .await?;
     apply_root_availability(
         core,
         observation,
@@ -1205,6 +1225,7 @@ async fn apply_root_availability(
     let RootAvailabilityObservation {
         epoch,
         roots: current,
+        completions,
         watched_rejoins,
     } = observation;
     let changed = current
@@ -1268,10 +1289,7 @@ async fn apply_root_availability(
     let mut next_pending = pending_rejoin.clone();
     for (path, accessible) in &changed {
         if *accessible {
-            next_pending.insert(
-                path.clone(),
-                core.metadata_store.shared_root_scan_completion(path)?,
-            );
+            next_pending.insert(path.clone(), completions.get(path).copied());
         } else {
             next_pending.remove(path);
         }
@@ -1280,7 +1298,7 @@ async fn apply_root_availability(
     if !core.shared_reload_running.load(Ordering::Acquire) {
         let mut scanned = Vec::new();
         for (path, baseline) in &next_pending {
-            let completion = core.metadata_store.shared_root_scan_completion(path)?;
+            let completion = completions.get(path).copied();
             if matches!(completion, Some((_, revision)) if revision > 0) && completion != *baseline
             {
                 scanned.push(path.clone());
@@ -2972,6 +2990,15 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
+        let cached = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::task::yield_now().await;
+            core.status().await;
+            core.shared_directories().await
+        })
+        .await
+        .unwrap();
+        assert_eq!(cached.roots.len(), 1);
+        assert!(cached.roots[0].accessible);
         first.abort();
         let _ = first.await;
         assert!(core.shared_root_snapshot.lock().await.is_some());
@@ -2987,6 +3014,55 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(observed.roots.values().any(|accessible| *accessible));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn availability_publication_uses_cached_completion_while_sql_is_busy() {
+        let core =
+            EmulebbCore::new_in_memory("test", emulebb_index::FileIndex::in_memory().unwrap())
+                .unwrap();
+        let scratch = crate::rust_test_tmp_root();
+        std::fs::create_dir_all(&scratch).unwrap();
+        let root = scratch.join(format!("root-completion-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&root).unwrap();
+        configure_test_shared_root(&core, &root).await;
+        let completion = core
+            .metadata_store
+            .shared_root_scan_completion(&root)
+            .unwrap()
+            .unwrap();
+        let observed = root_availability_snapshot(&core).await.unwrap();
+        let store = core.metadata_store.clone();
+        let (entered, locked) = tokio::sync::oneshot::channel();
+        let (release, wait) = std::sync::mpsc::channel();
+        let holder = tokio::task::spawn_blocking(move || {
+            store.with_library_sharing_policy(&"ff".repeat(16), |_| {
+                entered.send(()).unwrap();
+                wait.recv_timeout(Duration::from_secs(5)).unwrap();
+                Ok(())
+            })
+        });
+        locked.await.unwrap();
+        let mut previous = HashMap::new();
+        let mut pending = HashMap::new();
+        apply_root_availability(&core, observed, &mut previous, &mut pending, false)
+            .await
+            .unwrap();
+        release.send(()).unwrap();
+        holder.await.unwrap().unwrap();
+        assert_eq!(previous.get(&root), Some(&true));
+        assert_eq!(pending.get(&root), Some(&Some(completion)));
+        let unchanged = root_availability_snapshot_for(&core, &previous, HashSet::new())
+            .await
+            .unwrap();
+        assert!(!unchanged.completions.contains_key(&root));
+        let tracked =
+            root_availability_snapshot_for(&core, &previous, HashSet::from([root.clone()]))
+                .await
+                .unwrap();
+        assert_eq!(tracked.completions.get(&root), Some(&completion));
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[tokio::test]
