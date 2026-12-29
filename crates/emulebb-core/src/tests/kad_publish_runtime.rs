@@ -1,3 +1,5 @@
+mod file_types;
+mod restart;
 mod rotation;
 
 use super::*;
@@ -1099,6 +1101,7 @@ fn busy_rollback_makes_publish_due_again_while_timeout_keeps_it_advanced() {
         started_at,
         published_at_ms,
     );
+    schedule.observe_source_route(SourcePublishReachability::Open, 4662, 4672);
     for hash in [&busy_source_hash, &timeout_source_hash] {
         mark_kad_source_publish_started(
             &store,
@@ -1361,6 +1364,7 @@ fn persisted_kad_calendar_seconds_restore_monotonic_elapsed_time() {
                 file_hash: file_hash.clone(),
                 key,
                 published_at_s,
+                source_route: None,
             },
             wall_now_s,
             now,

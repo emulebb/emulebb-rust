@@ -170,7 +170,7 @@ pub use kad_publish_model::{
     MetadataKadNotePublish, MetadataKadOutboundKeyword, MetadataKadOutboundPublish,
     MetadataKadOutboundPublishKey, MetadataKadOutboundPublishSchedule, MetadataKadPublishCache,
     MetadataKadPublishChange, MetadataKadPublishFamily, MetadataKadPublishKey,
-    MetadataKadSourcePublish,
+    MetadataKadSourcePublish, MetadataKadSourceReachability, MetadataKadSourceRoute,
 };
 pub use kad_routing_store::{
     KAD_ROUTING_MAX_CONTACTS, KadRoutingContact, KadRoutingContactType, KadRoutingSnapshot,

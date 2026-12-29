@@ -255,6 +255,7 @@ fn local_note_edit_and_durable_notes_clock_reset_are_atomic() {
         file_hash: job.file_hash.clone(),
         key: crate::MetadataKadOutboundPublishKey::Notes,
         published_at_s: 100,
+        source_route: None,
     };
     let source = crate::MetadataKadOutboundPublish {
         key: crate::MetadataKadOutboundPublishKey::Source,

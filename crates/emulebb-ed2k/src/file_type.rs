@@ -1,4 +1,4 @@
-//! Stock eMule 0.72a file families and their eD2K wire representations.
+//! Stock eMule 0.72a file families and their eD2K and Kad wire representations.
 
 use crate::ed2k_file_extension;
 
@@ -69,72 +69,56 @@ impl Ed2kFileType {
         }
     }
 
-    /// Classify the final extension of a result or the actual name being offered.
+    /// Classify the final extension of a received or shared filename.
     pub fn from_file_name(name: &str) -> Option<Self> {
         let extension = ed2k_file_extension(name)?.to_ascii_lowercase();
         match extension.as_str() {
-            "669" | "aa" | "aax" | "amf" | "ams" | "caf" | "dbm" | "dff" | "dsf" | "kar"
-            | "m3u" | "mol" | "mpp" | "nst" | "okt" | "ult" | "wow" | "wv" => Some(Self::Audio),
-            "f4v" | "h264" | "h265" | "hevc" | "mps" | "mts" | "mxf" | "rv9" | "vivo" => {
-                Some(Self::Video)
-            }
-            "apng" | "arw" | "avif" | "cr2" | "cr3" | "dcx" | "dng" | "heic" | "heif" | "j2k"
-            | "jp2" | "jxl" | "nef" | "orf" | "pbk" | "raf" | "rw2" | "wbmp" | "xcf" | "xpm" => {
-                Some(Self::Image)
-            }
-            "cb7" | "cba" | "cbt" | "lz" | "lz4" | "lzma" | "sea" | "tlz" | "txz" | "uc2"
-            | "xz" | "zoo" | "zst" => Some(Self::Archive),
-            "app" | "appimage" | "cpl" | "dll" | "flatpak" | "jar" | "msix" | "ps1" | "psd1"
-            | "psm1" | "scr" | "sh" | "snap" | "sys" => Some(Self::Program),
-            "b5t" | "b6t" | "cdi" | "daa" | "dmz" | "isz" | "mdx" | "nra" | "qcow2" | "uif"
-            | "vcd" | "vdi" | "vhd" | "vhdx" | "vmdk" | "wim" => Some(Self::CdImage),
-            "azw" | "azw3" | "csv" | "djvu" | "docm" | "dotx" | "fb2" | "ini" | "json" | "key"
-            | "kfx" | "markdown" | "md" | "numbers" | "odp" | "ods" | "odt" | "otp" | "ots"
-            | "ott" | "oxps" | "pages" | "potx" | "ppsx" | "pptm" | "pptx" | "srt" | "stc"
-            | "sti" | "stw" | "sxc" | "sxi" | "sxw" | "tex" | "xlsm" | "xlsx" | "xlt" | "xltx"
-            | "xps" | "yaml" | "yml" => Some(Self::Document),
-            _ => shared_type_by_extension(&extension),
+            "669" | "aa" | "aac" | "aax" | "ac3" | "aif" | "aifc" | "aiff" | "amf" | "amr"
+            | "ams" | "ape" | "au" | "aud" | "audio" | "caf" | "cda" | "dbm" | "dff" | "dmf"
+            | "dsf" | "dsm" | "dts" | "far" | "flac" | "it" | "kar" | "m1a" | "m2a" | "m3u"
+            | "m4a" | "m4b" | "mdl" | "med" | "mid" | "midi" | "mka" | "mod" | "mol" | "mp1"
+            | "mp2" | "mp3" | "mpa" | "mpc" | "mpp" | "mtm" | "nst" | "oga" | "ogg" | "okt"
+            | "opus" | "psm" | "ptm" | "ra" | "rmi" | "s3m" | "snd" | "stm" | "ult" | "umx"
+            | "wav" | "weba" | "wma" | "wow" | "wv" | "xm" => Some(Self::Audio),
+            "3g2" | "3gp" | "3gp2" | "3gpp" | "amv" | "asf" | "avi" | "bik" | "divx" | "dvr-ms"
+            | "f4v" | "flc" | "fli" | "flic" | "flv" | "h264" | "h265" | "hdmov" | "hevc"
+            | "ifo" | "m1v" | "m2t" | "m2ts" | "m2v" | "m4v" | "mkv" | "mov" | "movie" | "mp1v"
+            | "mp2v" | "mp4" | "mpe" | "mpeg" | "mpg" | "mps" | "mpv" | "mpv1" | "mpv2" | "mts"
+            | "mxf" | "ogm" | "ogv" | "pva" | "qt" | "ram" | "ratdvd" | "rm" | "rmm" | "rmvb"
+            | "rv" | "rv9" | "smil" | "smk" | "swf" | "tp" | "ts" | "vid" | "video" | "vivo"
+            | "vob" | "vp6" | "webm" | "wm" | "wmv" | "xvid" => Some(Self::Video),
+            "apng" | "arw" | "avif" | "bmp" | "cr2" | "cr3" | "dcx" | "dng" | "emf" | "gif"
+            | "heic" | "heif" | "ico" | "j2k" | "jfif" | "jp2" | "jpe" | "jpeg" | "jpg" | "jxl"
+            | "nef" | "orf" | "pbk" | "pct" | "pcx" | "pic" | "pict" | "png" | "psd" | "psp"
+            | "raf" | "rw2" | "svg" | "tga" | "tif" | "tiff" | "wbmp" | "webp" | "wmf" | "wmp"
+            | "xcf" | "xif" | "xpm" => Some(Self::Image),
+            "7z" | "ace" | "alz" | "arc" | "arj" | "bz2" | "cab" | "cb7" | "cba" | "cbr"
+            | "cbt" | "cbz" | "gz" | "hqx" | "lha" | "lz" | "lz4" | "lzh" | "lzma" | "pak"
+            | "par" | "par2" | "rar" | "sea" | "sit" | "sitx" | "tar" | "tbz2" | "tgz" | "tlz"
+            | "txz" | "uc2" | "xz" | "z" | "zip" | "zoo" | "zst" => Some(Self::Archive),
+            "apk" | "app" | "appimage" | "appx" | "bat" | "cmd" | "com" | "cpl" | "deb" | "dll"
+            | "exe" | "flatpak" | "hta" | "jar" | "js" | "jse" | "msc" | "msi" | "msix" | "ps1"
+            | "psd1" | "psm1" | "rpm" | "scr" | "sh" | "snap" | "sys" | "vbe" | "vbs" | "wsf"
+            | "wsh" | "xpi" => Some(Self::Program),
+            "b5t" | "b6t" | "bin" | "bwa" | "bwi" | "bws" | "bwt" | "ccd" | "cdi" | "cue"
+            | "daa" | "dmg" | "dmz" | "img" | "iso" | "isz" | "mdf" | "mds" | "mdx" | "nra"
+            | "nrg" | "qcow2" | "sub" | "toast" | "uif" | "vcd" | "vdi" | "vhd" | "vhdx"
+            | "vmdk" | "wim" => Some(Self::CdImage),
+            "azw" | "azw3" | "chm" | "css" | "csv" | "diz" | "djvu" | "doc" | "docm" | "docx"
+            | "dot" | "dotx" | "epub" | "fb2" | "hlp" | "htm" | "html" | "ini" | "json" | "key"
+            | "kfx" | "markdown" | "md" | "mobi" | "nfo" | "numbers" | "odp" | "ods" | "odt"
+            | "otp" | "ots" | "ott" | "oxps" | "pages" | "pdf" | "potx" | "pps" | "ppsx"
+            | "ppt" | "pptm" | "pptx" | "ps" | "rtf" | "srt" | "stc" | "sti" | "stw" | "sxc"
+            | "sxi" | "sxw" | "tex" | "text" | "txt" | "wri" | "xls" | "xlsm" | "xlsx" | "xlt"
+            | "xltx" | "xml" | "xps" | "yaml" | "yml" => Some(Self::Document),
+            "emulecollection" => Some(Self::EmuleCollection),
+            _ => None,
         }
     }
 
-    /// Retain the narrower existing Kad publication and local keyword index.
+    /// Stock eMule and aMule publish the search term as a Kad string tag.
+    /// Unknown extensions omit TAG_FILETYPE.
     pub fn kad_publish_term(name: &str) -> Option<&'static str> {
-        let extension = ed2k_file_extension(name)?.to_ascii_lowercase();
-        if extension == "m4b" {
-            return Some("Video");
-        }
-        shared_type_by_extension(&extension).map(Self::search_term)
-    }
-}
-
-// Entries common to eD2K and the original Kad publication set.
-fn shared_type_by_extension(extension: &str) -> Option<Ed2kFileType> {
-    match extension {
-        "aac" | "ac3" | "aif" | "aifc" | "aiff" | "amr" | "ape" | "au" | "aud" | "audio"
-        | "cda" | "dmf" | "dsm" | "dts" | "far" | "flac" | "it" | "m1a" | "m2a" | "m4a" | "m4b"
-        | "mdl" | "med" | "mid" | "midi" | "mka" | "mod" | "mp1" | "mp2" | "mp3" | "mpa"
-        | "mpc" | "mtm" | "oga" | "ogg" | "opus" | "psm" | "ptm" | "ra" | "rmi" | "s3m" | "snd"
-        | "stm" | "umx" | "wav" | "weba" | "wma" | "xm" => Some(Ed2kFileType::Audio),
-        "3g2" | "3gp" | "3gp2" | "3gpp" | "amv" | "asf" | "avi" | "bik" | "divx" | "dvr-ms"
-        | "flc" | "fli" | "flic" | "flv" | "hdmov" | "ifo" | "m1v" | "m2t" | "m2ts" | "m2v"
-        | "m4v" | "mkv" | "mov" | "movie" | "mp1v" | "mp2v" | "mp4" | "mpe" | "mpeg" | "mpg"
-        | "mpv" | "mpv1" | "mpv2" | "ogm" | "ogv" | "pva" | "qt" | "ram" | "ratdvd" | "rm"
-        | "rmm" | "rmvb" | "rv" | "smil" | "smk" | "swf" | "tp" | "ts" | "vid" | "video"
-        | "vob" | "vp6" | "webm" | "wm" | "wmv" | "xvid" => Some(Ed2kFileType::Video),
-        "bmp" | "emf" | "gif" | "ico" | "jfif" | "jpe" | "jpeg" | "jpg" | "pct" | "pcx" | "pic"
-        | "pict" | "png" | "psd" | "psp" | "svg" | "tga" | "tif" | "tiff" | "webp" | "wmf"
-        | "wmp" | "xif" => Some(Ed2kFileType::Image),
-        "7z" | "ace" | "alz" | "arc" | "arj" | "bz2" | "cab" | "cbr" | "cbz" | "gz" | "hqx"
-        | "lha" | "lzh" | "pak" | "par" | "par2" | "rar" | "sit" | "sitx" | "tar" | "tbz2"
-        | "tgz" | "z" | "zip" => Some(Ed2kFileType::Archive),
-        "apk" | "appx" | "bat" | "cmd" | "com" | "deb" | "exe" | "hta" | "js" | "jse" | "msc"
-        | "msi" | "rpm" | "vbe" | "vbs" | "wsf" | "wsh" | "xpi" => Some(Ed2kFileType::Program),
-        "bin" | "bwa" | "bwi" | "bws" | "bwt" | "ccd" | "cue" | "dmg" | "img" | "iso" | "mdf"
-        | "mds" | "nrg" | "sub" | "toast" => Some(Ed2kFileType::CdImage),
-        "chm" | "css" | "diz" | "doc" | "docx" | "dot" | "epub" | "hlp" | "htm" | "html"
-        | "mobi" | "nfo" | "pdf" | "pps" | "ppt" | "ps" | "rtf" | "text" | "txt" | "wri"
-        | "xls" | "xml" => Some(Ed2kFileType::Document),
-        "emulecollection" => Some(Ed2kFileType::EmuleCollection),
-        _ => None,
+        Self::from_file_name(name).map(Self::search_term)
     }
 }

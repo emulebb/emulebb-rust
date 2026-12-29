@@ -22,7 +22,7 @@ use crate::source_publish::SourcePublishReachability;
 use emulebb_kad_proto::NodeId;
 use emulebb_metadata::{
     KAD_KEYWORD_LOAD_DEFERRAL_LIMIT, MetadataKadKeywordLoadDeferral, MetadataKadOutboundPublish,
-    MetadataKadOutboundPublishKey,
+    MetadataKadOutboundPublishKey, MetadataKadSourceRoute,
 };
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::time::{Duration, Instant};
@@ -103,18 +103,28 @@ struct FilePublishState {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct SourcePublishAttempt(NonZeroU64);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct AdvertisedSourceRoute {
-    reachability: SourcePublishReachability,
-    tcp_port: u16,
-    udp_port: u16,
-}
-
 #[derive(Debug, Clone, Copy)]
 struct SourcePublication {
     at_nanos: i64,
-    buddy_endpoint: Option<SocketAddrV4>,
-    attempt: Option<SourcePublishAttempt>,
+    origin: SourceOrigin,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum SourceOrigin {
+    Restored(Option<MetadataKadSourceRoute>),
+    Live {
+        buddy_endpoint: Option<SocketAddrV4>,
+        attempt: SourcePublishAttempt,
+    },
+}
+
+impl SourcePublication {
+    fn attempt(self) -> Option<SourcePublishAttempt> {
+        match self.origin {
+            SourceOrigin::Live { attempt, .. } => Some(attempt),
+            SourceOrigin::Restored(_) => None,
+        }
+    }
 }
 
 /// Node-load average above which a completed keyword store defers that
@@ -190,7 +200,8 @@ pub(crate) struct KadPublishSchedule {
     next_cursor: usize,
     last_source_attempt: u64,
     last_source_ip: Option<std::net::Ipv4Addr>,
-    last_source_route: Option<AdvertisedSourceRoute>,
+    last_source_route: Option<MetadataKadSourceRoute>,
+    source_udp_verified: bool,
     retired_source_attempt: Option<u64>,
     // At most one failed physical check per 2 s tick. Preserve a short
     // cooldown for missing partials, with no per-catalog-entry allocation.
@@ -209,6 +220,7 @@ impl KadPublishSchedule {
             last_source_attempt: 0,
             last_source_ip: None,
             last_source_route: None,
+            source_udp_verified: false,
             retired_source_attempt: None,
             unavailable_partials: std::collections::VecDeque::new(),
         }
@@ -323,34 +335,66 @@ impl KadPublishSchedule {
     /// A changed public address invalidates old source attempts in constant
     /// time. Retain the normal scan cursor, send budgets and other clocks.
     pub(crate) fn observe_source_ip(&mut self, ip: Option<std::net::Ipv4Addr>) {
-        if let Some(ip) = ip
-            && self.last_source_ip.replace(ip).is_some_and(|old| old != ip)
-        {
-            self.retire_source_attempts();
+        if let Some(ip) = ip {
+            match self.last_source_ip.replace(ip) {
+                // The first address may differ from a restored advertisement.
+                None => self.quiet = None,
+                Some(old) if old != ip => self.retire_source_attempts(),
+                Some(_) => {}
+            }
         }
     }
 
-    /// WHY: A completed Buddy publication otherwise survives UDP recovery
-    /// for five hours. Retire the old generation at the shared schedule,
-    /// preserving the bounded cursor and all non-source clocks.
+    #[cfg(test)]
     pub(crate) fn observe_source_route(
         &mut self,
         reachability: SourcePublishReachability,
         tcp_port: u16,
         udp_port: u16,
     ) {
-        let route = AdvertisedSourceRoute {
+        self.observe_source_advertisement(
             reachability,
+            self.last_source_ip,
             tcp_port,
             udp_port,
+            Some(udp_port),
+        );
+    }
+
+    /// Keep the actual advertised port for a new admission. A bound socket
+    /// alone cannot disprove a restored external mapping during startup.
+    pub(crate) fn observe_source_advertisement(
+        &mut self,
+        reachability: SourcePublishReachability,
+        public_ip: Option<std::net::Ipv4Addr>,
+        tcp_port: u16,
+        internal_udp_port: u16,
+        verified_udp_port: Option<u16>,
+    ) {
+        self.observe_source_ip(public_ip);
+        let route = MetadataKadSourceRoute {
+            reachability,
+            public_ip,
+            tcp_port,
+            udp_port: verified_udp_port.unwrap_or(internal_udp_port),
         };
-        if self
-            .last_source_route
-            .replace(route)
-            .is_some_and(|old| old != route)
-        {
+        let verified = verified_udp_port.is_some();
+        let previous = self.last_source_route.replace(route);
+        if previous.is_none() || verified != self.source_udp_verified {
+            self.quiet = None;
+        }
+        self.source_udp_verified = verified;
+        if previous.is_some_and(|old| {
+            old.reachability != route.reachability
+                || old.tcp_port != tcp_port
+                || old.udp_port != route.udp_port
+        }) {
             self.retire_source_attempts();
         }
+    }
+
+    pub(crate) fn source_snapshot(&self) -> Option<MetadataKadSourceRoute> {
+        self.last_source_route
     }
 
     fn retire_source_attempts(&mut self) {
@@ -358,9 +402,33 @@ impl KadPublishSchedule {
         self.retired_source_attempt = Some(self.last_source_attempt);
     }
 
-    fn current_source(&self, source: &SourcePublication) -> bool {
-        self.retired_source_attempt
-            .is_none_or(|last| source.attempt.is_some_and(|attempt| attempt.0.get() > last))
+    fn current_source(&self, source: &SourcePublication, buddy: Option<SocketAddrV4>) -> bool {
+        match source.origin {
+            SourceOrigin::Live {
+                attempt,
+                buddy_endpoint,
+            } => {
+                self.retired_source_attempt
+                    .is_none_or(|last| attempt.0.get() > last)
+                    && (buddy.is_none() || buddy == buddy_endpoint)
+            }
+            // Pre-154 clocks expire normally within five hours. There is no
+            // evidence for invalidating the entire library on upgrade.
+            SourceOrigin::Restored(None) => true,
+            // Restart can interrupt a bounded refresh. Compare each file at
+            // selection time, without treating its history as a live attempt.
+            SourceOrigin::Restored(Some(saved)) => {
+                saved
+                    .public_ip
+                    .zip(self.last_source_ip)
+                    .is_none_or(|(old, now)| old == now)
+                    && self.last_source_route.is_none_or(|live| {
+                        saved.reachability == live.reachability
+                            && saved.tcp_port == live.tcp_port
+                            && (!self.source_udp_verified || saved.udp_port == live.udp_port)
+                    })
+            }
+        }
     }
 
     /// A verified Buddy endpoint change makes the source due before its usual interval.
@@ -377,8 +445,7 @@ impl KadPublishSchedule {
         else {
             return true;
         };
-        !self.current_source(&source)
-            || (current_buddy_endpoint.is_some() && current_buddy_endpoint != source.buddy_endpoint)
+        !self.current_source(&source, current_buddy_endpoint)
             || elapsed_since_publish(self.monotonic_nanos(now), source.at_nanos)
                 >= KAD_SOURCE_REPUBLISH_INTERVAL
     }
@@ -433,8 +500,10 @@ impl KadPublishSchedule {
             .or_default()
             .last_source = Some(SourcePublication {
             at_nanos,
-            buddy_endpoint,
-            attempt: Some(attempt),
+            origin: SourceOrigin::Live {
+                buddy_endpoint,
+                attempt,
+            },
         });
         attempt
     }
@@ -447,8 +516,8 @@ impl KadPublishSchedule {
         self.files
             .get(file_hash)
             .and_then(|state| state.last_source)
-            .filter(|source| self.current_source(source))
-            .and_then(|source| source.attempt)
+            .filter(|source| self.current_source(source, None))
+            .and_then(SourcePublication::attempt)
             == Some(attempt)
     }
 
@@ -461,7 +530,7 @@ impl KadPublishSchedule {
         self.files
             .get(file_hash)
             .and_then(|state| state.last_source)
-            .and_then(|source| source.attempt)
+            .and_then(SourcePublication::attempt)
             == Some(attempt)
     }
 
@@ -543,7 +612,7 @@ impl KadPublishSchedule {
         self.files
             .get(file_hash)
             .and_then(|state| state.last_source)
-            .filter(|source| self.current_source(source))
+            .filter(|source| self.current_source(source, None))
             .map(|source| self.publish_wall_ms(source.at_nanos, now_instant, now_unix_ms))
             .unwrap_or(0)
     }
@@ -587,8 +656,7 @@ impl KadPublishSchedule {
             MetadataKadOutboundPublishKey::Source => {
                 state.last_source = Some(SourcePublication {
                     at_nanos: published_at,
-                    buddy_endpoint: None,
-                    attempt: None,
+                    origin: SourceOrigin::Restored(publish.source_route),
                 });
             }
             MetadataKadOutboundPublishKey::Notes => state.last_notes = Some(published_at),
@@ -656,7 +724,7 @@ impl KadPublishSchedule {
     ) -> Option<i64> {
         let state = self.files.get(&entry.file_hash)?;
         let source = state.last_source?;
-        if !self.current_source(&source) || (buddy.is_some() && buddy != source.buddy_endpoint) {
+        if !self.current_source(&source, buddy) {
             return None;
         }
         let mut deadline = source

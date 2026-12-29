@@ -96,7 +96,7 @@ use emulebb_kad_proto::{
 pub use emulebb_metadata::DownloadSourceId;
 use emulebb_metadata::{
     MetadataKadOutboundKeyword, MetadataKadOutboundPublish, MetadataKadOutboundPublishKey,
-    MetadataLocalShareEntry, MetadataStore, MetadataTransferPublishEntry,
+    MetadataKadSourceRoute, MetadataLocalShareEntry, MetadataStore, MetadataTransferPublishEntry,
 };
 pub use http_client::http_client_builder;
 pub use persistence_owner::PersistenceError;
@@ -4080,12 +4080,14 @@ fn persist_kad_outbound_publish(
     file_hash: &str,
     key: &MetadataKadOutboundPublishKey,
     published_at_ms: i64,
+    source_route: Option<MetadataKadSourceRoute>,
 ) {
     if let Err(error) = metadata_store.upsert_kad_outbound_publish(
         &MetadataKadOutboundPublish {
             file_hash: file_hash.to_string(),
             key: key.clone(),
             published_at_s: published_at_ms / 1000,
+            source_route,
         },
         OffsetDateTime::now_utc().unix_timestamp(),
     ) {
@@ -4110,7 +4112,7 @@ fn mark_kad_keyword_publish_started(
     );
     for file_hash in file_hashes {
         schedule.mark_keyword_published(file_hash, keyword, started_at);
-        persist_kad_outbound_publish(metadata_store, file_hash, &key, published_at_ms);
+        persist_kad_outbound_publish(metadata_store, file_hash, &key, published_at_ms, None);
     }
 }
 
@@ -4131,6 +4133,7 @@ fn mark_kad_source_publish_started(
         file_hash,
         &MetadataKadOutboundPublishKey::Source,
         published_at_ms,
+        schedule.source_snapshot(),
     );
     attempt
 }
@@ -4148,6 +4151,7 @@ fn mark_kad_notes_publish_started(
         file_hash,
         &MetadataKadOutboundPublishKey::Notes,
         published_at_ms,
+        None,
     );
 }
 
@@ -4432,13 +4436,16 @@ async fn publish_kad_due_shared_files(
             })
     };
     let source_publish_reachability = source_route.as_ref().map(|(route, _)| *route);
-    schedule.observe_source_ip(source_endpoint.public_ip());
     if let Some(route) = source_publish_reachability {
-        // Never use an unverified port observation to wake the source queue.
-        let port = verified_open
-            .and_then(|verdict| verdict.verified_port)
-            .unwrap_or(internal_udp_port);
-        schedule.observe_source_route(route, source_publish_settings.tcp_port, port);
+        schedule.observe_source_advertisement(
+            route,
+            source_endpoint.public_ip(),
+            source_publish_settings.tcp_port,
+            internal_udp_port,
+            verified_open.and_then(|verdict| verdict.verified_port),
+        );
+    } else {
+        schedule.observe_source_ip(source_endpoint.public_ip());
     }
     let source_publish_buddy_endpoint = match source_publish_reachability {
         Some(SourcePublishReachability::BuddyRelay {
@@ -6191,7 +6198,7 @@ const KAD_BUDDY_LINK_TIMEOUT: Duration = Duration::from_secs(10);
 /// (`KADEMLIA_FINDBUDDY_REQ`). The `FINDBUDDY_RES` reply is recorded by the
 /// inbound dispatch. Re-search resumes automatically after a buddy is lost.
 async fn run_kad_buddy_loop(runtime: KadBuddyRuntime, shutdown: Arc<AtomicBool>) {
-    let mut searches = tokio::task::JoinSet::new();
+    let mut searches = tokio::task::JoinSet::<()>::new();
     let mut periodic_tick = tokio::time::interval_at(
         tokio::time::Instant::now() + Duration::from_secs(KAD_BUDDY_TICK_SECS),
         Duration::from_secs(KAD_BUDDY_TICK_SECS),
@@ -6202,8 +6209,10 @@ async fn run_kad_buddy_loop(runtime: KadBuddyRuntime, shutdown: Arc<AtomicBool>)
             _ = periodic_tick.tick() => {}
             () = runtime.buddy_manager_wake.notified() => {}
             result = searches.join_next(), if !searches.is_empty() => {
-                if let Some(Ok(Err(error))) = result {
-                    tracing::debug!("Kad buddy search failed: {error:#}");
+                if let Some(Err(error)) = result
+                    && !error.is_cancelled()
+                {
+                    tracing::warn!("Kad buddy search task failed: {error}");
                 }
             }
         }
@@ -6232,7 +6241,7 @@ async fn run_kad_buddy_loop(runtime: KadBuddyRuntime, shutdown: Arc<AtomicBool>)
 
         let now = OffsetDateTime::now_utc();
         runtime.buddy_registry.reconcile_served();
-        let search_binding = {
+        let walk = {
             let mut state = runtime.kad_buddy.lock().await;
             if state.release_buddies_if_unneeded(need) {
                 tracing::debug!("released a Kad buddy relationship (conditions changed)");
@@ -6252,17 +6261,19 @@ async fn run_kad_buddy_loop(runtime: KadBuddyRuntime, shutdown: Arc<AtomicBool>)
             let Some(binding) = binding else {
                 continue;
             };
-            if outgoing_buddy_binding(&runtime.dht, &runtime.reachability) != Some(binding)
-                || !searches.is_empty()
-                || !state.should_search(need, now)
-            {
+            if !searches.is_empty() {
                 continue;
             }
-            state.mark_search_started(now, binding);
-            binding
+            match try_start_kad_buddy_search(&runtime, &mut state, need, binding, now) {
+                Ok(Some(walk)) => walk,
+                Ok(None) => continue,
+                Err(error) => {
+                    tracing::debug!("Kad buddy search deferred: {error:#}");
+                    continue;
+                }
+            }
         };
-        let search_runtime = runtime.clone();
-        searches.spawn(async move { run_kad_buddy_search(&search_runtime, search_binding).await });
+        searches.spawn(walk);
     }
     let mut state = runtime.kad_buddy.lock().await;
     runtime.buddy_registry.clear_inbound();
@@ -6327,19 +6338,24 @@ async fn read_buddy_need(
     (need, binding)
 }
 
-/// Run one buddy search (oracle `CSearchManager::FindBuddy` -> `CSearch` type
+/// Admit one buddy search (oracle `CSearchManager::FindBuddy` -> `CSearch` type
 /// FINDBUDDY): a full Kad walk near our derived buddy target whose routing
 /// `KADEMLIA2_REQ`s carry the STORE contact count, sending
 /// `KADEMLIA_FINDBUDDY_REQ` to each tolerance-passing responded contact up to
 /// the oracle answer target within the FINDBUDDY search lifetime
 /// (Search.cpp:864-896,1653-1657). Each `FINDBUDDY_RES` reply is recorded by
 /// the unsolicited inbound dispatch into [`KadBuddyState`].
-async fn run_kad_buddy_search(
+fn try_start_kad_buddy_search(
     runtime: &KadBuddyRuntime,
+    state: &mut KadBuddyState,
+    need: BuddyNeedInput,
     binding: OutgoingBuddyBinding,
-) -> Result<()> {
-    if outgoing_buddy_binding(&runtime.dht, &runtime.reachability) != Some(binding) {
-        return Ok(());
+    now: OffsetDateTime,
+) -> Result<Option<impl Future<Output = ()> + Send + use<>>> {
+    if !state.should_search(need, now)
+        || outgoing_buddy_binding(&runtime.dht, &runtime.reachability) != Some(binding)
+    {
+        return Ok(None);
     }
     let request = build_kad_find_buddy_request(
         runtime.dht.own_id(),
@@ -6347,23 +6363,26 @@ async fn run_kad_buddy_search(
         &runtime.ed2k_listener,
         &runtime.reachability,
     )?;
-    tracing::debug!(
-        "starting Kad FINDBUDDY walk near {} (we are firewalled, seeking a buddy)",
-        request.buddy_id
-    );
-    let refused_ips = runtime
-        .kad_buddy
-        .lock()
-        .await
-        .refused_outgoing_buddy_ips(binding, Instant::now());
-    if outgoing_buddy_binding(&runtime.dht, &runtime.reachability) != Some(binding) {
-        return Ok(());
-    }
-    runtime
-        .dht
-        .find_buddy_search(request, RpcWorkClass::Interactive, refused_ips)
-        .await;
-    Ok(())
+    let target = request.buddy_id;
+    // WHY: admission is synchronous under the Buddy lock. Refused starts
+    // cannot authorize replies, spend the retry interval or create a task
+    // whose completion would immediately wake the manager for another try.
+    let walk = runtime.dht.try_find_buddy_search(
+        request,
+        RpcWorkClass::Interactive,
+        state.refused_outgoing_buddy_ips(binding, Instant::now()),
+    )?;
+    state.mark_search_started(now, binding);
+    let dht = runtime.dht.clone();
+    let reachability = runtime.reachability.clone();
+    Ok(Some(async move {
+        if outgoing_buddy_binding(&dht, &reachability) == Some(binding) {
+            tracing::debug!(
+                "starting Kad FINDBUDDY walk near {target} (we are firewalled, seeking a buddy)"
+            );
+            walk.await;
+        }
+    }))
 }
 
 fn build_kad_find_buddy_request(

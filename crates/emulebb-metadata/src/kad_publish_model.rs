@@ -1,3 +1,5 @@
+use std::net::Ipv4Addr;
+
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct MetadataKadPublishCache {
     pub keyword_publishes: Vec<MetadataKadKeywordPublish>,
@@ -26,6 +28,36 @@ pub struct MetadataKadOutboundPublish {
     pub file_hash: String,
     pub key: MetadataKadOutboundPublishKey,
     pub published_at_s: i64,
+    /// Only for source clocks written since schema 154.
+    pub source_route: Option<MetadataKadSourceRoute>,
+}
+
+/// Per-file advertisement history. Never a proof of current reachability.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MetadataKadSourceRoute {
+    pub public_ip: Option<Ipv4Addr>,
+    pub tcp_port: u16,
+    pub udp_port: u16,
+    pub reachability: MetadataKadSourceReachability,
+}
+
+/// STOREFILE route selected from the live firewall and Buddy state at admission.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MetadataKadSourceReachability {
+    /// Not TCP-firewalled: direct-connect source (`SOURCETYPE` 1, or 4 for
+    /// large files).
+    Open,
+    /// TCP-firewalled but Kad UDP verified-open: direct-UDP-callback source
+    /// (`SOURCETYPE` 6, connect options carry the direct-callback bit).
+    DirectUdpCallback,
+    /// TCP-firewalled with an outgoing buddy: buddy-relayed source
+    /// (`SOURCETYPE` 3, or 5 for large files). The relay endpoint is the
+    /// buddy's Kad UDP address (`FINDBUDDY_RES` source), published as
+    /// `SERVERIP`/`SERVERPORT`.
+    BuddyRelay {
+        buddy_ip: Ipv4Addr,
+        buddy_kad_port: u16,
+    },
 }
 
 /// Nonempty keyword text within an outbound publication key.

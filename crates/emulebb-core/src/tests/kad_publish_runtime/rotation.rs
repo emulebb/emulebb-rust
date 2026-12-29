@@ -6,7 +6,7 @@ use tokio::net::UdpSocket;
 
 const TOTAL: usize = 100_000;
 
-async fn join_private_index(dht: &DhtNode, peer: &UdpSocket) {
+pub(super) async fn join_private_index(dht: &DhtNode, peer: &UdpSocket) {
     let SocketAddr::V4(address) = peer.local_addr().unwrap() else {
         unreachable!()
     };

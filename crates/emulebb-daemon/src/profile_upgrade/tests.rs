@@ -320,6 +320,62 @@ fn prior_source_profile(profile: &Path, revision: i64) -> Connection {
 }
 
 #[test]
+fn schema_153_keeps_kad_clocks_without_inventing_a_source_route() {
+    let temp = tempfile::tempdir().unwrap();
+    let profile = temp.path();
+    let db = old_profile(profile, 153);
+    db.execute_batch(ENSURE_COMPATIBILITY_TABLE).unwrap();
+    db.execute_batch(
+        "ALTER TABLE kad_outbound_publish_schedule DROP COLUMN source_route;
+         ALTER TABLE kad_outbound_publish_schedule DROP COLUMN buddy_kad_port;
+         ALTER TABLE kad_outbound_publish_schedule DROP COLUMN buddy_ip;
+         ALTER TABLE kad_outbound_publish_schedule DROP COLUMN source_udp_port;
+         ALTER TABLE kad_outbound_publish_schedule DROP COLUMN source_tcp_port;
+         ALTER TABLE kad_outbound_publish_schedule DROP COLUMN source_ip;
+         INSERT INTO profile_compatibility(id, stable_schema) VALUES (1,153);
+         UPDATE app_settings SET overrides_json='{}' WHERE id=1;
+         INSERT INTO kad_outbound_publish_schedule VALUES
+            (zeroblob(16),'source','',100,101),
+            (zeroblob(16),'keyword','archive',200,201),
+            (zeroblob(16),'notes','',300,301);",
+    )
+    .unwrap();
+    drop(db);
+    let prepared = prepare_owned(
+        profile,
+        "stable",
+        migrations::MIN_SUPPORTED_SCHEMA,
+        migrations::STEPS,
+    )
+    .unwrap();
+    let backup = backup_directory(profile, prepared.pending.as_ref().unwrap().id);
+    prepared.finish(profile).unwrap();
+    let prior = existing_database(&backup).unwrap().unwrap();
+    assert_eq!(schema_version(&prior).unwrap(), 153);
+    assert!(
+        prior
+            .prepare("SELECT source_route FROM kad_outbound_publish_schedule")
+            .is_err()
+    );
+    let store = emulebb_metadata::MetadataStore::open(profile.join(PROFILE_METADATA_FILE)).unwrap();
+    let clocks = store
+        .load_kad_outbound_publish_schedule()
+        .unwrap()
+        .publishes;
+    assert_eq!(
+        clocks
+            .iter()
+            .map(|row| (row.key.kind(), row.published_at_s, row.source_route))
+            .collect::<Vec<_>>(),
+        [
+            ("keyword", 200, None),
+            ("notes", 300, None),
+            ("source", 100, None)
+        ]
+    );
+}
+
+#[test]
 fn schema_152_keeps_direct_server_and_availability_identities_in_the_backup_and_live_profile() {
     let temp = tempfile::tempdir().unwrap();
     let profile = temp.path();

@@ -7,6 +7,7 @@ use crate::{
         MetadataKadNotePublish, MetadataKadOutboundPublish, MetadataKadOutboundPublishKey,
         MetadataKadOutboundPublishSchedule, MetadataKadPublishCache, MetadataKadPublishChange,
         MetadataKadPublishFamily, MetadataKadPublishKey, MetadataKadSourcePublish,
+        MetadataKadSourceReachability, MetadataKadSourceRoute,
     },
     store::decode_fixed_hex,
 };
@@ -21,6 +22,25 @@ impl MetadataKadPublishFamily {
             Self::Note => ("kad_note_publishes", 2),
         }
     }
+}
+
+fn read_source_route(row: &rusqlite::Row<'_>) -> Result<Option<MetadataKadSourceRoute>> {
+    let reachability = match row.get_ref(4)?.as_str_or_null()? {
+        None => return Ok(None),
+        Some("open") => MetadataKadSourceReachability::Open,
+        Some("direct_udp") => MetadataKadSourceReachability::DirectUdpCallback,
+        Some("buddy") => MetadataKadSourceReachability::BuddyRelay {
+            buddy_ip: row.get::<_, u32>(8)?.into(),
+            buddy_kad_port: row.get(9)?,
+        },
+        Some(_) => anyhow::bail!("invalid Kad source route"),
+    };
+    Ok(Some(MetadataKadSourceRoute {
+        public_ip: row.get::<_, Option<u32>>(5)?.map(Into::into),
+        tcp_port: row.get(6)?,
+        udp_port: row.get(7)?,
+        reachability,
+    }))
 }
 
 impl super::MetadataStore {
@@ -305,15 +325,38 @@ impl super::MetadataStore {
     ) -> Result<()> {
         let file_hash = decode_fixed_hex(&publish.file_hash, 16, "Kad outbound file hash")?;
         let (kind, keyword) = publish.key.storage_parts();
+        let route = publish.source_route;
+        let (mode, buddy_ip, buddy_port) = match route.map(|r| r.reachability) {
+            None => (None, None, None),
+            Some(MetadataKadSourceReachability::Open) => (Some("open"), None, None),
+            Some(MetadataKadSourceReachability::DirectUdpCallback) => {
+                (Some("direct_udp"), None, None)
+            }
+            Some(MetadataKadSourceReachability::BuddyRelay {
+                buddy_ip,
+                buddy_kad_port,
+            }) => (
+                Some("buddy"),
+                Some(u32::from(buddy_ip)),
+                Some(buddy_kad_port),
+            ),
+        };
         self.connection()?.execute(
             r#"
             INSERT INTO kad_outbound_publish_schedule(
-                ed2k_hash, publish_kind, keyword, published_at_s, updated_at_s
+                ed2k_hash, publish_kind, keyword, published_at_s, updated_at_s,
+                source_route, source_ip, source_tcp_port, source_udp_port, buddy_ip, buddy_kad_port
             )
-            VALUES (?1, ?2, ?3, ?4, ?5)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
             ON CONFLICT(ed2k_hash, publish_kind, keyword) DO UPDATE SET
                 published_at_s = excluded.published_at_s,
-                updated_at_s = excluded.updated_at_s
+                updated_at_s = excluded.updated_at_s,
+                source_route = excluded.source_route,
+                source_ip = excluded.source_ip,
+                source_tcp_port = excluded.source_tcp_port,
+                source_udp_port = excluded.source_udp_port,
+                buddy_ip = excluded.buddy_ip,
+                buddy_kad_port = excluded.buddy_kad_port
             "#,
             params![
                 file_hash,
@@ -321,6 +364,12 @@ impl super::MetadataStore {
                 keyword,
                 publish.published_at_s,
                 updated_at_s,
+                mode,
+                route.and_then(|r| r.public_ip).map(u32::from),
+                route.map(|r| r.tcp_port),
+                route.map(|r| r.udp_port),
+                buddy_ip,
+                buddy_port,
             ],
         )?;
         Ok(())
@@ -341,7 +390,8 @@ impl super::MetadataStore {
         let conn = self.connection()?;
         let mut stmt = conn.prepare(
             r#"
-            SELECT lower(hex(ed2k_hash)), publish_kind, keyword, published_at_s
+            SELECT lower(hex(ed2k_hash)), publish_kind, keyword, published_at_s,
+                   source_route, source_ip, source_tcp_port, source_udp_port, buddy_ip, buddy_kad_port
             FROM kad_outbound_publish_schedule
             ORDER BY ed2k_hash, publish_kind, keyword
             "#,
@@ -358,6 +408,7 @@ impl super::MetadataStore {
                 file_hash: row.get(0)?,
                 key,
                 published_at_s: row.get(3)?,
+                source_route: read_source_route(row)?,
             });
         }
         Ok(MetadataKadOutboundPublishSchedule { publishes })
@@ -922,6 +973,7 @@ mod tests {
                     file_hash: "11112222333344445555666677778888".to_string(),
                     key: keyword.clone(),
                     published_at_s: 10,
+                    source_route: None,
                 },
                 11,
             )
@@ -932,6 +984,7 @@ mod tests {
                     file_hash: "11112222333344445555666677778888".to_string(),
                     key: keyword.clone(),
                     published_at_s: 20,
+                    source_route: None,
                 },
                 21,
             )
@@ -942,6 +995,7 @@ mod tests {
                     file_hash: "99992222333344445555666677778888".to_string(),
                     key: MetadataKadOutboundPublishKey::Source,
                     published_at_s: 30,
+                    source_route: None,
                 },
                 31,
             )
@@ -955,15 +1009,63 @@ mod tests {
                         file_hash: "11112222333344445555666677778888".to_string(),
                         key: keyword,
                         published_at_s: 20,
+                        source_route: None,
                     },
                     MetadataKadOutboundPublish {
                         file_hash: "99992222333344445555666677778888".to_string(),
                         key: MetadataKadOutboundPublishKey::Source,
                         published_at_s: 30,
+                        source_route: None,
                     },
                 ],
             }
         );
+    }
+
+    #[test]
+    fn source_snapshot_is_replaced_with_its_clock_and_rejected_for_other_kinds() {
+        use MetadataKadSourceReachability::{BuddyRelay, DirectUdpCallback, Open};
+        let store = MetadataStore::in_memory().unwrap();
+        let mut clock = MetadataKadOutboundPublish {
+            file_hash: "99992222333344445555666677778888".to_string(),
+            key: MetadataKadOutboundPublishKey::Source,
+            published_at_s: 10,
+            source_route: None,
+        };
+        let buddy = BuddyRelay {
+            buddy_ip: "203.0.113.7".parse().unwrap(),
+            buddy_kad_port: 4680,
+        };
+        for reachability in [buddy, DirectUdpCallback, Open] {
+            clock.source_route = Some(MetadataKadSourceRoute {
+                public_ip: (reachability != Open).then_some("192.0.2.50".parse().unwrap()),
+                tcp_port: 4662,
+                udp_port: 53001,
+                reachability,
+            });
+            clock.published_at_s += 1;
+            store.upsert_kad_outbound_publish(&clock, 20).unwrap();
+            let loaded = store.load_kad_outbound_publish_schedule().unwrap();
+            assert_eq!(loaded.publishes.as_slice(), std::slice::from_ref(&clock));
+        }
+        clock.key = MetadataKadOutboundPublishKey::Notes;
+        assert!(store.upsert_kad_outbound_publish(&clock, 21).is_err());
+        let db = store.connection().unwrap();
+        for invalid in [
+            "source_tcp_port = 0",
+            "source_udp_port = 65536",
+            "source_route = 'buddy'",
+            "buddy_ip = 1",
+            "source_route = NULL",
+        ] {
+            assert!(
+                db.execute(
+                    &format!("UPDATE kad_outbound_publish_schedule SET {invalid}"),
+                    []
+                )
+                .is_err()
+            );
+        }
     }
 
     #[test]

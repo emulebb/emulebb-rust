@@ -231,41 +231,50 @@ impl DhtNode {
     /// up to `SEARCHFINDBUDDY_TOTAL` answers, all inside the oracle search
     /// lifetime minus its stop grace. `FINDBUDDY_RES` replies are consumed by
     /// the caller's unsolicited-packet dispatch, not collected here.
-    pub async fn find_buddy_search(
+    ///
+    /// Reserve the target before the caller starts the Buddy retry clock. The
+    /// returned walk owns the slot, even if cancelled before its first poll.
+    pub fn try_find_buddy_search(
         &self,
         request: FindBuddyReq,
         work_class: RpcWorkClass,
         refused_buddy_ips: HashSet<Ipv4Addr>,
-    ) {
+    ) -> Result<impl Future<Output = ()> + Send + use<>, KadSearchStartError> {
         let target = request.buddy_id;
-        // Oracle CSearchManager::StartSearch drops a duplicate same-target
-        // search (AlreadySearchingFor); the permit also caps concurrency.
-        let Ok(_permit) = self.try_acquire_search_permit(target) else {
-            return;
-        };
-        // A cooled IP can still answer routing queries. Include enough seed
-        // contacts to leave room for replacement buddies beyond the closest K.
-        let initial = self
-            .closest_search_contacts(target, K.saturating_add(refused_buddy_ips.len()))
-            .await;
-        let config = TraversalConfig {
-            target,
-            search_kind: TraversalKind::FindBuddy {
-                request,
-                refused_buddy_ips,
-            },
-            timeout: FIND_BUDDY_LOOKUP_TIMEOUT,
-            response_grace: Duration::ZERO,
-            query_timeout: Duration::from_secs(10),
-            phase2_fanout: SEARCHFINDBUDDY_TOTAL,
-            more_results: MoreResultsMode::RecoveryOnly,
-            cancel: CancellationToken::new(),
-            result_tx: None,
-            work_class,
-            ip_filter: self.ip_filter(),
-            res_contact_sink: Some(self.res_contact_sink()),
-        };
-        let _ = run_traversal(&self.inner.rpc, initial, config).await;
+        let permit = self
+            .try_acquire_search_permit(target)
+            .map_err(|error| match error {
+                SearchAcquireError::Duplicate => KadSearchStartError::DuplicateTarget,
+                SearchAcquireError::Busy => KadSearchStartError::SearchCapacityBusy,
+                SearchAcquireError::Closed => KadSearchStartError::SearchSemaphoreClosed,
+            })?;
+        let node = self.clone();
+        Ok(async move {
+            let _permit = permit;
+            // A cooled IP can still answer routing queries. Include enough seed
+            // contacts to leave room for replacement buddies beyond the closest K.
+            let initial = node
+                .closest_search_contacts(target, K.saturating_add(refused_buddy_ips.len()))
+                .await;
+            let config = TraversalConfig {
+                target,
+                search_kind: TraversalKind::FindBuddy {
+                    request,
+                    refused_buddy_ips,
+                },
+                timeout: FIND_BUDDY_LOOKUP_TIMEOUT,
+                response_grace: Duration::ZERO,
+                query_timeout: Duration::from_secs(10),
+                phase2_fanout: SEARCHFINDBUDDY_TOTAL,
+                more_results: MoreResultsMode::RecoveryOnly,
+                cancel: CancellationToken::new(),
+                result_tx: None,
+                work_class,
+                ip_filter: node.ip_filter(),
+                res_contact_sink: Some(node.res_contact_sink()),
+            };
+            let _ = run_traversal(&node.inner.rpc, initial, config).await;
+        })
     }
 
     /// Locate an unknown buddy endpoint and send the source callback request to

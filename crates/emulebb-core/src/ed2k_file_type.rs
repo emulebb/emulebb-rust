@@ -20,9 +20,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn received_extensions_preserve_kad_terms_and_specific_tags() {
+    fn publication_uses_the_filename_while_specific_result_tags_take_precedence() {
         for (name, expected) in [
             ("Sample.XLSX", Ed2kFileType::Document),
+            ("Sample.heic", Ed2kFileType::Image),
             ("letter.odt", Ed2kFileType::Document),
             ("slides.pptx", Ed2kFileType::Document),
             ("recording.wv", Ed2kFileType::Audio),
@@ -34,7 +35,11 @@ mod tests {
         ] {
             assert_eq!(ed2k_result_file_type("", name), Some(expected));
             assert_eq!(ed2k_result_file_type("Pro", name), Some(expected));
-            assert_eq!(ed2k_file_type_search_term(name), None);
+            assert_eq!(
+                ed2k_file_type_search_term(name),
+                Some(expected.search_term()),
+                "{name}"
+            );
         }
         assert_eq!(
             ed2k_result_file_type("Audio", "Sample.xlsx"),
@@ -44,7 +49,7 @@ mod tests {
     }
 
     #[test]
-    fn received_families_keep_kad_publication_independent() {
+    fn audiobooks_and_installers_publish_stock_search_terms() {
         let names = ["book.m4b", "setup.msi", "plugin.xpi"];
         for tag in ["", "Pro"] {
             assert_eq!(
@@ -58,7 +63,7 @@ mod tests {
         }
         assert_eq!(
             names.map(ed2k_file_type_search_term),
-            [Some("Video"), Some("Pro"), Some("Pro")]
+            [Some("Audio"), Some("Pro"), Some("Pro")]
         );
     }
 
