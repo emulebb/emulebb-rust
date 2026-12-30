@@ -27,6 +27,47 @@ fn select(
 }
 
 #[test]
+fn keyword_group_includes_lower_slots_without_revisiting_the_trigger() {
+    let count = WIDTH.max(KAD_KEYWORD_PUBLISH_FILE_LIMIT * 2) + 1;
+    let catalog = IndexedSharedCatalog::from_entries(
+        (0..count)
+            .map(|index| {
+                let mut file = entry(index);
+                if (1..=32).contains(&index) {
+                    file.display_name = "collection.iso".into();
+                }
+                file
+            })
+            .collect(),
+    );
+    let now = Instant::now();
+    let publication = SharedKadFilePublication::default();
+    let mut schedule = KadPublishSchedule::new();
+    for _ in 0..count.div_ceil(WIDTH) {
+        select(&mut schedule, &catalog, &publication, now);
+    }
+    schedule.mark_keyword_published(&catalog[1].file_hash, "collection", now);
+    let trigger = &catalog[32].file_hash;
+    let group = schedule.keyword_files(
+        &catalog,
+        1,
+        trigger,
+        "collection",
+        KAD_KEYWORD_PUBLISH_FILE_LIMIT,
+    );
+    assert_eq!(group.len(), 31);
+    for (candidate, index) in group.iter().zip((2..=32).rev()) {
+        assert_eq!(candidate.file_hash, catalog[index].file_hash);
+    }
+    let edge = &catalog[0].file_hash;
+    let wrapped = schedule.keyword_files(&catalog, 1, edge, "archive", count);
+    assert_eq!(wrapped[0].file_hash, *edge);
+    let unique: std::collections::BTreeSet<_> = wrapped.iter().map(|row| &row.file_hash).collect();
+    assert_eq!(unique.len(), count - 32);
+    assert_eq!(wrapped.len(), unique.len());
+}
+
+#[test]
 fn oldest_refresh_first_and_the_tenth_start_is_reserved_per_class() {
     let mut schedule = KadPublishSchedule::new();
     let publication = SharedKadFilePublication::default();
