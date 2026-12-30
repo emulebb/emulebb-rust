@@ -57,6 +57,7 @@ pub(in crate::node) struct ProbeWatch {
     history: VecDeque<(Instant, Stamp)>,
     paused: Option<Instant>,
     pauses: u64,
+    recovered: bool,
     probes_while_paused: u64,
     held: Vec<Held>,
     permits: Vec<Stamp>,
@@ -96,24 +97,36 @@ impl ProbeWatch {
             self.probes_while_paused = self.probes_while_paused.saturating_add(1);
             return;
         }
-        if probe.is_dead() {
-            if let Some(held) = self.held.iter_mut().find(|held| held.peer == stamp) {
-                held.retry = Some(at);
+        let observed = if probe.is_dead() {
+            let Some(held) = self.held.iter_mut().find(|held| held.peer == stamp) else {
+                return;
+            };
+            held.retry = Some(at);
+            // One matched reply may briefly restore service. If these are
+            // the last routes, losing the entire retry batch is fresh outage
+            // evidence. An expired pause alone must never re-arm itself.
+            if !self.recovered || self.held.len() != table.len() {
+                return;
             }
-            return;
-        }
-        if table.checking_type(&probe.id).is_some()
-            && let Some(current) = table.get(&probe.id)
-        {
-            if self.history.len() == HISTORY {
-                self.history.pop_front();
+            stamp
+        } else {
+            if table.checking_type(&probe.id).is_none() {
+                return;
             }
-            self.history.push_back((at, Stamp::from(current)));
+            let Some(current) = table.get(&probe.id) else {
+                return;
+            };
+            Stamp::from(current)
+        };
+        if self.history.len() == HISTORY {
+            self.history.pop_front();
         }
+        self.history.push_back((at, observed));
     }
 
     fn reset_route(&mut self, epoch: u64, now: Instant) {
         self.epoch = epoch;
+        self.recovered = false;
         self.history.clear();
         self.permits.clear();
         for held in &mut self.held {
@@ -166,6 +179,7 @@ impl ProbeWatch {
         });
         if let Some(start) = self.paused {
             if reply.is_some_and(|at| at >= start) {
+                self.recovered = true;
                 self.resume(now, "matched_reply");
             } else if now.saturating_duration_since(start) >= MAX_PAUSE {
                 // No unbounded freeze on a genuinely dead routing table. Any
@@ -174,6 +188,7 @@ impl ProbeWatch {
             }
         } else if self.broad_silence(now) {
             self.paused = Some(now);
+            self.recovered = false;
             self.pauses = self.pauses.saturating_add(1);
             self.cursor = 0;
             for held in &mut self.held {

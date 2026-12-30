@@ -242,12 +242,12 @@ pub(in crate::ed2k_tcp) async fn drive_connected_download_files(
                         choice.cancel,
                         tokio::time::Instant::now() + timeout.min(Duration::from_secs(30)),
                     ));
+                    if owner.requested() || choice.loan.send(true).is_err() {
+                        break;
+                    }
                     loan = Some(choice.loan);
                     files.clear();
                     files.push_back(choice.file);
-                    if owner.requested() {
-                        break;
-                    }
                     continue;
                 }
                 if !outcome.can_reuse_connection()
