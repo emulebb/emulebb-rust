@@ -211,9 +211,12 @@ fn database_only_profile_upgrades_with_current_bootstrap_defaults() {
     fs::remove_file(&bootstrap).unwrap();
 
     let prepared = prepare_owned(profile, "stable", source, &migrations()).unwrap();
-    let backup = backup_directory(profile, prepared.pending.as_ref().unwrap().id);
+    let id = prepared.pending.as_ref().unwrap().id;
+    let backup = backup_directory(profile, id);
     prepared.finish(profile).unwrap();
 
+    let report = check_upgrade_backup(profile, id).unwrap();
+    assert!(report.contains("Bootstrap absent"));
     let original = connect_read_only(&backup.join(PROFILE_METADATA_FILE)).unwrap();
     assert_eq!(schema_version(&original).unwrap(), source);
     assert!(!backup.join(PROFILE_SETTINGS_FILE).exists());
@@ -879,8 +882,12 @@ fn retained_schema_147_and_148_profiles_preserve_bootstrap_overrides_and_outcome
             migrations::STEPS,
         )
         .unwrap();
-        let backup = backup_directory(profile, prepared.pending.as_ref().unwrap().id);
+        let id = prepared.pending.as_ref().unwrap().id;
+        let backup = backup_directory(profile, id);
         prepared.finish(profile).unwrap();
+        let report = check_upgrade_backup(profile, id).unwrap();
+        assert!(report.contains(&format!("Backup schema {version}.")));
+        assert!(report.contains("Bootstrap present and valid"));
         let current = existing_database(profile).unwrap().unwrap();
         let original = connect_read_only(&backup.join(PROFILE_METADATA_FILE)).unwrap();
         assert_eq!(schema_version(&original).unwrap(), version);

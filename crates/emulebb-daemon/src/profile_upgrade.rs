@@ -18,7 +18,10 @@ use crate::{
     ProfileLease, host_bootstrap, runtime_settings::load_settings,
 };
 
+mod backup_check;
 mod migrations;
+
+pub use backup_check::check_upgrade_backup;
 
 const PENDING: &str = ".emulebb-profile-upgrade.json";
 const MAX_RECORD_BYTES: u64 = 4096;
