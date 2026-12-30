@@ -256,9 +256,10 @@ fn upnp_process_exit_and_immediate_profile_restart() {
             status.success() && elapsed <= EXIT_BUDGET,
             "{mode} {status} {elapsed:?}: {trace}"
         );
-        let mut http = String::new();
-        response.read_to_string(&mut http).unwrap();
-        assert!(http.starts_with("HTTP/1.1 20"), "{http}");
+        // The status prefix is enough. Never copy a raw HTTP response into test logs.
+        let mut prefix = [0_u8; 13];
+        response.read_exact(&mut prefix).unwrap();
+        assert!(prefix == *b"HTTP/1.1 200 ", "expected HTTP 200 on shutdown");
         let pending = trace
             .lines()
             .find(|line| line.contains("NAT cleanup still pending at disconnect"));
