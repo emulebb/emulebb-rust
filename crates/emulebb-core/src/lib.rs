@@ -2882,7 +2882,6 @@ impl EmulebbCore {
         if allow_server_source_refresh
             && !cancel.is_cancelled()
             && has_background_search
-            && should_query_server_udp_source_supplement(sources.len(), udp_source_cap)
             && let Ok(mut walk) = Arc::clone(&self.ed2k_udp_source_walk).try_lock_owned()
         {
             let batch = {
@@ -2892,7 +2891,6 @@ impl EmulebbCore {
                     &state,
                     transfer,
                     file_hash,
-                    sources.len(),
                     udp_source_cap,
                     Instant::now(),
                 )
@@ -2920,22 +2918,28 @@ impl EmulebbCore {
         if cancel.is_cancelled() {
             return Ok(Vec::new());
         }
-        let existing_source_count = sources.len();
+        let kad_source_cap = self.ed2k_transfers.source_supplement_cap();
         if !include_remembered {
             // The cold job already committed each server reply. Only Kad
             // observations still need the final write and callback handoff.
             sources.clear();
         }
         if file_size != 0
-            && should_query_kad_source_supplement(
-                existing_source_count,
-                self.ed2k_transfers.source_supplement_cap(),
-            )
             && let Some(dht) = self.ed2k_dht_node().await
             && dht.is_running()
-            && let Some(reservation) = {
+            && let Some((reservation, existing_source_count)) = {
                 let mut state = self.state.lock().await;
-                claim_kad_source_refresh(&mut state, file_hash, Instant::now())
+                // The UDP walk can last several seconds. Decide against
+                // the live registry at the instant we claim the Kad clock.
+                let now = Instant::now();
+                let count = state
+                    .download_source_registry
+                    .candidate_count_for_file(now, file_hash);
+                if should_query_kad_source_supplement(count, kad_source_cap) {
+                    claim_kad_source_refresh(&mut state, file_hash, now).map(|claim| (claim, count))
+                } else {
+                    None
+                }
             }
         {
             let timeout = Duration::from_secs(

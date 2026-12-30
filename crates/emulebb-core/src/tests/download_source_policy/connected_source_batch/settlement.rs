@@ -231,6 +231,101 @@ async fn stopping_the_requester_keeps_sent_tcp_siblings_and_their_cooldowns() {
 }
 
 #[tokio::test]
+async fn paced_udp_walk_rechecks_sibling_generation_and_charges_only_sent_hashes() {
+    for change in ["stop", "remove", "replace", "stop-after-send"] {
+        let (core, _stream) = connected_without_scheduler().await;
+        core.ed2k_download_tasks.start();
+        let (server, udp) = server_callback::owner_listeners().await;
+        let mut config = core.admitted_ed2k_network().unwrap().ed2k.clone();
+        config.server_endpoints = vec![server.local_addr().unwrap().to_string()];
+        config.server_entries.clear();
+        let [first, second, third] = [0x51, 0x52, 0x53].map(|byte| Ed2kHash([byte; 16]));
+        let [a, b, c] = [first, second, third].map(|hash| {
+            crate::tests::a4af_test_transfer_with_size(&core, hash, "downloading", 1024)
+        });
+        let owner = core
+            .download_attempts
+            .try_prepare(a.job_token(), first)
+            .unwrap();
+        let current = DownloadSourceTarget::from(&a);
+        let sibling = DownloadSourceTarget::from(&b);
+        let mut walk = Arc::clone(&core.ed2k_udp_source_walk).lock_owned().await;
+        let batch = {
+            let mut state = core.state.lock().await;
+            state
+                .transfers
+                .extend([(first, a), (second, b), (third, c)]);
+            select_ed2k_udp_source_batch(&mut walk, &state, &current, first, 0, Instant::now())
+        };
+        assert_eq!(
+            batch
+                .targets
+                .iter()
+                .map(|t| t.file_hash)
+                .collect::<Vec<_>>(),
+            [first, second, third]
+        );
+        let cancel = owner.cancellation();
+        let lookup = core.udp_source_results(
+            config,
+            None,
+            walk,
+            batch,
+            UdpSourceRequest {
+                hash: first,
+                cancel: cancel.clone(),
+                delivery: SourceDelivery::Merged,
+            },
+        );
+        let sent_b = change == "stop-after-send";
+        let control = async {
+            // A legacy server takes one hash per packet. Leave the captured
+            // transfer projection unchanged to exercise the durable job fence.
+            mixed_timing::source_request(&udp, first).await;
+            if sent_b {
+                mixed_timing::source_request(&udp, second).await;
+            }
+            if change == "remove" {
+                assert!(
+                    core.ed2k_transfers
+                        .remove_download_job(sibling.token.job_id, false, None)
+                        .await
+                        .unwrap()
+                );
+            } else {
+                retire(&core, &sibling, change == "replace").await;
+            }
+            mixed_timing::source_request(&udp, third).await;
+            cancel.cancel();
+        };
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(lookup, control)
+        })
+        .await
+        .expect("valid siblings must progress across the paced gap");
+        assert!(result.unwrap().is_empty());
+        let report = core
+            .ed2k_download_tasks
+            .stop_and_drain(async { Ok(0) })
+            .await;
+        assert_eq!(report.forced_task_count, 0);
+        {
+            let mut walk = core.ed2k_udp_source_walk.try_lock().unwrap();
+            let state = core.state.lock().await;
+            let due =
+                select_ed2k_udp_source_batch(&mut walk, &state, &current, first, 0, Instant::now());
+            let hashes = due.targets.iter().map(|t| t.file_hash).collect::<Vec<_>>();
+            assert_eq!(
+                hashes,
+                if sent_b { vec![] } else { vec![second] },
+                "{change}"
+            );
+        }
+        core.disconnect_ed2k().await.unwrap();
+    }
+}
+
+#[tokio::test]
 async fn stopped_udp_requester_keeps_only_sent_siblings_until_network_shutdown() {
     use crate::ed2k_source_batch::Ed2kUdpSourceBatch;
     use emulebb_ed2k::ed2k_server::Ed2kUdpSourceBatchTarget;
@@ -324,11 +419,11 @@ async fn stopped_udp_requester_keeps_only_sent_siblings_until_network_shutdown()
             let mut walk = core.ed2k_udp_source_walk.try_lock().unwrap();
             let state = core.state.lock().await;
             let still_due =
-                select_ed2k_udp_source_batch(&mut walk, &state, &a, first, 0, 0, Instant::now());
+                select_ed2k_udp_source_batch(&mut walk, &state, &a, first, 0, Instant::now());
             assert_eq!(still_due.targets.len(), 1);
             assert_eq!(still_due.targets[0].file_hash, first);
             assert!(
-                select_ed2k_udp_source_batch(&mut walk, &state, &b, second, 0, 0, Instant::now())
+                select_ed2k_udp_source_batch(&mut walk, &state, &b, second, 0, Instant::now())
                     .targets
                     .is_empty()
             );
@@ -389,7 +484,7 @@ async fn udp_dispatch_skips_retired_and_failed_jobs_without_losing_other_answers
             state
                 .transfers
                 .extend([(first, a), (second, b), (third, c)]);
-            select_ed2k_udp_source_batch(&mut walk, &state, &target, first, 0, 0, sent)
+            select_ed2k_udp_source_batch(&mut walk, &state, &target, first, 0, sent)
         };
         let hashes: Vec<_> = batch.targets.iter().map(|entry| entry.file_hash).collect();
         assert_eq!(hashes, [first, second, third]);
@@ -465,7 +560,7 @@ async fn udp_dispatch_skips_retired_and_failed_jobs_without_losing_other_answers
         .await;
         let state = core.state.lock().await;
         assert!(
-            select_ed2k_udp_source_batch(&mut walk, &state, &target, first, 0, 0, sent,)
+            select_ed2k_udp_source_batch(&mut walk, &state, &target, first, 0, sent,)
                 .targets
                 .is_empty()
         );

@@ -423,7 +423,7 @@ pub async fn search_source_udp_server_batches(
     options: Ed2kUdpSourceBatchSearchOptions<'_>,
     on_sent: impl FnMut(&[Ed2kHash], Instant),
 ) -> Result<HashMap<Ed2kHash, Vec<Ed2kUdpSourceSearchResult>>> {
-    search_source_batches(options, None, on_sent, None).await
+    search_source_batches(options, None, |_, _| true, on_sent, None).await
 }
 
 impl Ed2kUdpSourceBatchSearchOptions<'_> {
@@ -438,23 +438,46 @@ impl Ed2kUdpSourceBatchSearchOptions<'_> {
         tokio::select! {
             biased;
             () = shutdown.cancelled() => Ok(HashMap::new()),
-            result = search_source_batches(self, Some((requester, shutdown)), on_sent, None) => result,
+            result = search_source_batches(self, Some((requester, shutdown)), |_, _| true, on_sent, None) => result,
         }
+    }
+
+    /// Only two capability windows can be selected: all sizes, or legacy
+    /// sizes alone. Bound generation permits to their union even for a
+    /// long queue. No packet will advance beyond its original file budget.
+    pub fn admission_targets(&self) -> impl Iterator<Item = Ed2kUdpSourceBatchTarget> + '_ {
+        let (first, tail) = self
+            .targets
+            .split_at(self.targets.len().min(MAX_UDP_SOURCE_REQUESTS_PER_SERVER));
+        let large = first
+            .iter()
+            .filter(|t| t.file_size > ED2K_LEGACY_FILE_SIZE_MAX)
+            .count();
+        first
+            .iter()
+            .chain(
+                tail.iter()
+                    .filter(|t| t.file_size <= ED2K_LEGACY_FILE_SIZE_MAX)
+                    .take(large),
+            )
+            .copied()
     }
 
     /// Deliver validated replies as they arrive while retaining the original
     /// send pacing and already-sent sibling window on requester cancellation.
+    /// Recheck captured download permits after each wait, before encoding.
     pub async fn stream_with_sibling_drain(
         self,
         requester: Ed2kHash,
         shutdown: &CancellationToken,
+        eligible: impl Fn(Ed2kHash, u64) -> bool,
         on_sent: impl FnMut(&[Ed2kHash], Instant),
         stream: ReplyStream,
     ) -> Result<()> {
         tokio::select! {
             biased;
             () = shutdown.cancelled() => Ok(()),
-            result = search_source_batches(self, Some((requester, shutdown)), on_sent, Some(stream)) => result.map(drop),
+            result = search_source_batches(self, Some((requester, shutdown)), eligible, on_sent, Some(stream)) => result.map(drop),
         }
     }
 }
@@ -466,6 +489,7 @@ impl Ed2kUdpSourceBatchSearchOptions<'_> {
 async fn search_source_batches(
     options: Ed2kUdpSourceBatchSearchOptions<'_>,
     siblings: Option<(Ed2kHash, &CancellationToken)>,
+    eligible: impl Fn(Ed2kHash, u64) -> bool,
     mut on_sent: impl FnMut(&[Ed2kHash], Instant),
     stream: Option<ReplyStream>,
 ) -> Result<SourceBatch> {
@@ -560,8 +584,7 @@ async fn search_source_batches(
         if resolved_server_matches_endpoint(&resolved_server, excluded_endpoint) {
             continue;
         }
-        let request_targets = udp_source_targets_for_server(&resolved_server, targets);
-        let mut remaining = request_targets.as_slice();
+        let mut remaining = udp_source_targets_for_server(&resolved_server, targets);
         let base_endpoint = resolved_server.base_endpoint();
         debug!(
             endpoint = %base_endpoint,
@@ -571,10 +594,16 @@ async fn search_source_batches(
         );
         let mut registered = false;
         while !remaining.is_empty() {
+            // At most one server window. Compact revoked siblings before the
+            // encoder chooses its opcode, byte budget and included hashes.
+            remaining.retain(|target| eligible(target.file_hash, target.file_size));
+            if remaining.is_empty() {
+                break;
+            }
             let send = tokio::select! {
                 biased;
                 _ = cancel.cancelled() => break 'servers,
-                result = send_udp_source_search_batch(&socket, &resolved_server, remaining) => result,
+                result = send_udp_source_search_batch(&socket, &resolved_server, &remaining) => result,
             };
             let sent = match send {
                 Ok(Some(sent)) => sent,
@@ -595,7 +624,7 @@ async fn search_source_batches(
                     shutdown,
                 ));
             }
-            remaining = &remaining[sent.hashes.len()..];
+            remaining.drain(..sent.hashes.len());
             sent_requests.extend(
                 sent.hashes
                     .into_iter()
@@ -751,6 +780,43 @@ mod tests {
         assert!(error.is_none());
         assert!(start.elapsed() < Duration::from_millis(20));
         assert!(results.collected.is_empty());
+    }
+
+    #[test]
+    fn udp_admission_covers_both_server_windows_without_scanning_every_job_for_permits() {
+        let config = Ed2kRuntimeConfig::default();
+        let cancel = CancellationToken::new();
+        let targets: Vec<_> = (0..100_u8)
+            .map(|byte| Ed2kUdpSourceBatchTarget {
+                file_hash: Ed2kHash([byte; 16]),
+                file_size: if byte.is_multiple_of(2) {
+                    ED2K_LEGACY_FILE_SIZE_MAX + 1
+                } else {
+                    1024
+                },
+            })
+            .collect();
+        let options = Ed2kUdpSourceBatchSearchOptions {
+            bind_ip: Ipv4Addr::LOCALHOST,
+            config: &config,
+            preferred_endpoint: None,
+            excluded_endpoint: None,
+            dead_server_endpoints: &[],
+            max_attempts: 1,
+            targets: &targets,
+            last_sent_at: None,
+            timeout: Duration::from_secs(1),
+            cancel: &cancel,
+        };
+        let selected: Vec<_> = options.admission_targets().collect();
+        let limit = MAX_UDP_SOURCE_REQUESTS_PER_SERVER;
+        assert_eq!(&selected[..limit], &targets[..limit]);
+        assert_eq!(
+            selected.iter().filter(|t| t.file_size == 1024).count(),
+            limit
+        );
+        assert_eq!(selected.last(), Some(&targets[2 * limit - 1]));
+        assert!(selected.len() <= 2 * limit);
     }
 
     #[tokio::test]

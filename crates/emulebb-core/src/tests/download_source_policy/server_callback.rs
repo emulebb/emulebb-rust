@@ -143,6 +143,10 @@ async fn receive_global(udp: &UdpSocket, requester: SocketAddr) {
     loop {
         let mut packet = [0u8; 1024];
         let (len, addr) = udp.recv_from(&mut packet).await.unwrap();
+        assert!(
+            !packet[..len].starts_with(&[0xE3, 0xA6]),
+            "unexpected negotiated request"
+        );
         if packet[..len].starts_with(&[0xE3, 0x9C]) {
             assert_eq!(addr.ip(), Ipv4Addr::LOCALHOST);
             assert_eq!(packet[..len], expected);
@@ -410,16 +414,67 @@ async fn callback_deadlines_are_per_job_and_route_after_the_transport_cooldown()
     }
 }
 
-async fn check_server_change(returns_via_udp: bool) {
+// aMule SRV_UDPFLG_FOREIGN_NAT_CALLBACK, also advertised by ed2k-server
+// in the extended status reply. It says nothing about legacy 0x9C delivery.
+const FOREIGN_CALLBACK: u32 = 0x0010_0000;
+const OWNER_UDP_FLAGS: u32 = FOREIGN_CALLBACK | 0x073B;
+
+async fn advertise_foreign_callback(
+    core: &EmulebbCore,
+    owner: SocketAddr,
+    udp: &UdpSocket,
+    alternate_port: u16,
+) {
+    let mut packet = [0; 64];
+    let (len, client) = udp.recv_from(&mut packet).await.unwrap();
+    assert_eq!(len, 6);
+    assert_eq!(&packet[..2], &[0xE3, 0x96]);
+    assert_eq!(&packet[4..6], &[0xAA, 0x55]);
+    let mut status = vec![0xE3, 0x97];
+    status.extend_from_slice(&packet[2..len]);
+    // Users, files, maximum users, soft/hard limits, UDP flags and LowIDs.
+    for value in [7, 77, 80, 400, 600, OWNER_UDP_FLAGS, 3] {
+        status.extend_from_slice(&value.to_le_bytes());
+    }
+    status.extend_from_slice(&alternate_port.to_le_bytes());
+    status.extend_from_slice(&owner.port().to_le_bytes());
+    status.extend_from_slice(&0x1234_5678_u32.to_le_bytes());
+    status.extend_from_slice(&Ipv4Addr::LOCALHOST.octets());
+    udp.send_to(&status, client).await.unwrap();
+
+    // The detached poll publishes status after the description transaction.
+    // Echo its challenge with zero tags, leaving the server unnamed.
+    loop {
+        let (len, from) = udp.recv_from(&mut packet).await.unwrap();
+        assert_eq!(from, client);
+        if packet[..len] == [0xE3, 0xA4] {
+            continue; // optional server-list request
+        }
+        assert_eq!(len, 6);
+        assert_eq!(&packet[..2], &[0xE3, 0xA2]);
+        let mut description = vec![0xE3, 0xA3];
+        description.extend_from_slice(&packet[2..len]);
+        description.extend_from_slice(&0_u32.to_le_bytes());
+        udp.send_to(&description, client).await.unwrap();
+        break;
+    }
+    let endpoint = owner.to_string();
+    while core.server(&endpoint).await.unwrap().udp_flags.is_none() {
+        tokio::task::yield_now().await;
+    }
+}
+
+async fn check_server_change(returns_via_udp: bool, alternate_port: Option<u16>) {
     let (a, a_udp) = owner_listeners().await;
     let (b, b_udp) = owner_listeners().await;
     let server_a = a.local_addr().unwrap();
     let server_b = b.local_addr().unwrap();
     let (core, requester) = requester_core(
-        if returns_via_udp {
-            "legacy-global-return"
-        } else {
-            "silent-global-expiry"
+        match (returns_via_udp, alternate_port.is_some()) {
+            (true, false) => "legacy-global-return",
+            (false, false) => "silent-global-expiry",
+            (true, true) => "advertised-global-return",
+            (false, true) => "advertised-global-expiry",
         },
         &[server_a, server_b],
     )
@@ -478,8 +533,20 @@ async fn check_server_change(returns_via_udp: bool) {
     };
     let shutdown = CancellationToken::new();
     let _session_a = connect(&core, &a).await;
+    if let Some(port) = alternate_port {
+        advertise_foreign_callback(&core, server_b, &b_udp, port).await;
+    }
     let network = core.admitted_ed2k_network().unwrap();
     let config = core.effective_ed2k_config(&network.ed2k).await;
+    if let Some(port) = alternate_port {
+        let owner = config
+            .server_entries
+            .iter()
+            .find(|row| row.port == server_b.port())
+            .unwrap();
+        assert_eq!(owner.udp_flags, OWNER_UDP_FLAGS);
+        assert_eq!(owner.obfuscation_port_udp, port);
+    }
     let send = async |peer: &Ed2kFoundSource| {
         core.send_ed2k_server_callback(
             &network,
@@ -510,6 +577,7 @@ async fn check_server_change(returns_via_udp: bool) {
             !send(&source).await,
             "another global send must remain throttled"
         );
+        assert_eq!(core.connected_ed2k_server_endpoint().await, Some(server_a));
         session_b = connect(&core, &b).await;
         let other = Ed2kFoundSource {
             user_hash: Some([0x72; 16]),
@@ -580,14 +648,40 @@ async fn check_server_change(returns_via_udp: bool) {
 
 #[tokio::test]
 async fn a_silent_global_request_must_not_suppress_the_newly_connected_owner() {
-    tokio::time::timeout(Duration::from_secs(15), check_server_change(false))
+    tokio::time::timeout(Duration::from_secs(15), check_server_change(false, None))
         .await
         .expect("silent UDP then TCP");
 }
 
 #[tokio::test]
 async fn a_returning_global_peer_keeps_the_cooldown_across_a_server_change() {
-    tokio::time::timeout(Duration::from_secs(15), check_server_change(true))
+    tokio::time::timeout(Duration::from_secs(15), check_server_change(true, None))
         .await
         .expect("legacy UDP return");
+}
+
+async fn check_advertised_owner(returns_via_udp: bool) {
+    // The requester uses plain classic transport. Observe the advertised
+    // endpoint throughout, including the quiet period after peer attachment.
+    let alternate = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let port = alternate.local_addr().unwrap().port();
+    let mut packet = [0; 64];
+    tokio::select! {
+        biased;
+        received = alternate.recv_from(&mut packet) => panic!("unexpected alternate request: {received:?}"),
+        result = tokio::time::timeout(
+            Duration::from_secs(15),
+            check_server_change(returns_via_udp, Some(port)),
+        ) => result.expect("advertised owner callback"),
+    }
+}
+
+#[tokio::test]
+async fn foreign_callback_advertisement_does_not_disable_a_working_legacy_relay() {
+    check_advertised_owner(true).await;
+}
+
+#[tokio::test]
+async fn foreign_callback_advertisement_preserves_tcp_fallback_after_silence() {
+    check_advertised_owner(false).await;
 }

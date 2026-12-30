@@ -2477,20 +2477,10 @@ async fn kad_routing_alone_is_unsent_and_releases_the_permit_on_stop() {
     .unwrap();
 }
 
-#[tokio::test]
-async fn kad_source_cancellation_charges_a_query_even_without_a_result() {
-    use emulebb_kad_proto::Res;
-    let dht = DhtNode::new(DhtConfig {
-        bind_addr: Some((Ipv4Addr::LOCALHOST, 0).into()),
-        search_phase2_fanout: 1,
-        obfuscation_enabled: false,
-        ..Default::default()
-    })
-    .await
-    .unwrap();
-    let peer = tokio::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
-        .await
-        .unwrap();
+async fn start_kad_source_responder(
+    dht: &DhtNode,
+    peer: &tokio::net::UdpSocket,
+) -> tokio::task::JoinHandle<()> {
     let mut contact = emulebb_kad_routing::Contact::new(
         NodeId::from_bytes([0x32; 16]),
         Ipv4Addr::LOCALHOST,
@@ -2502,32 +2492,136 @@ async fn kad_source_cancellation_charges_a_query_even_without_a_result() {
     contact.mark_alive();
     dht.add_contact(contact).await.unwrap();
     dht.set_running(true);
-    let driver = dht.start();
+    dht.start()
+}
+
+async fn cancel_on_kad_source_query(
+    peer: &tokio::net::UdpSocket,
+    hash: Ed2kHash,
+    cancel: &CancellationToken,
+) {
+    use emulebb_kad_proto::Res;
+    let mut buf = [0; 2048];
+    loop {
+        let (len, from) = peer.recv_from(&mut buf).await.unwrap();
+        match KadPacket::decode(&buf[..len]).unwrap() {
+            KadPacket::Req(req) => {
+                let response = KadPacket::Res(Res {
+                    target: req.target,
+                    contacts: Vec::new(),
+                });
+                peer.send_to(&response.encode().unwrap(), from)
+                    .await
+                    .unwrap();
+            }
+            KadPacket::SearchSourceReq(req) => {
+                assert_eq!(req.target, NodeId::from_be_bytes(hash.0));
+                cancel.cancel();
+                break;
+            }
+            packet => panic!("unexpected packet {packet:?}"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn retained_and_fresh_peers_gate_kad_at_dispatch_and_preserve_known_endpoints() {
+    use crate::ed2k_source_batch::{
+        DownloadSourceTarget, SourceDelivery, claim_kad_source_refresh,
+    };
+    use emulebb_metadata::DownloadDiscoverySource;
+    for (limit, fresh_port, expect_query) in [(3, 4663, false), (3, 4662, true), (0, 4663, true)] {
+        let CallbackFixture {
+            core,
+            network,
+            target,
+            receiver,
+            ..
+        } = callback_fixture().await;
+        let hash = target.hash;
+        let job = DownloadSourceTarget {
+            token: target.token,
+            hash: hash.to_string(),
+            size_bytes: target.size_bytes,
+        };
+        let guard = core.download_attempts.try_prepare(job.token, hash).unwrap();
+        let cancel = guard.cancellation();
+        with_file_source_limit(&core, limit);
+        let dht = core.ed2k_dht_node().await.unwrap();
+        let driver = start_kad_source_responder(&dht, &receiver).await;
+
+        let ip = Ipv4Addr::new(192, 0, 2, 17);
+        let retained = [direct_test_source(hash, ip, 4662)];
+        core.register_download_source_candidates(hash, &retained)
+            .await;
+        assert!(
+            core.ed2k_transfers
+                .remember_discovered_sources(
+                    job.token,
+                    hash,
+                    &retained,
+                    |_| Some(DownloadDiscoverySource::ServerTcp),
+                    &cancel,
+                )
+                .await
+                .unwrap()
+        );
+        let fresh = [direct_test_source(hash, ip, fresh_port)];
+        let counts = core.register_download_source_candidates(hash, &fresh).await;
+        assert_eq!(counts, (1, if fresh_port == 4662 { 1 } else { 2 }));
+
+        let lookup =
+            core.acquire_ed2k_sources(&network, &job, hash, &cancel, false, SourceDelivery::Merged);
+        tokio::time::timeout(Duration::from_secs(10), async {
+            if expect_query {
+                let observe = cancel_on_kad_source_query(&receiver, hash, &cancel);
+                let (result, ()) = tokio::join!(lookup, observe);
+                assert!(result.unwrap().is_empty());
+            } else {
+                let known = lookup.await.unwrap();
+                assert!(
+                    known
+                        .iter()
+                        .any(|peer| peer.ip == ip && peer.tcp_port == 4662)
+                );
+                let mut buf = [0; 512];
+                assert_eq!(
+                    receiver.try_recv_from(&mut buf).unwrap_err().kind(),
+                    std::io::ErrorKind::WouldBlock
+                );
+            }
+        })
+        .await
+        .expect("only the due, under-cap file should reach the Kad peer");
+        let mut state = core.state.lock().await;
+        assert_eq!(
+            claim_kad_source_refresh(&mut state, hash, Instant::now()).is_none(),
+            expect_query
+        );
+        drop(state);
+        dht.close_transport();
+        driver.abort();
+        let _ = driver.await;
+    }
+}
+
+#[tokio::test]
+async fn kad_source_cancellation_charges_a_query_even_without_a_result() {
+    let dht = DhtNode::new(DhtConfig {
+        bind_addr: Some((Ipv4Addr::LOCALHOST, 0).into()),
+        search_phase2_fanout: 1,
+        obfuscation_enabled: false,
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let peer = tokio::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let driver = start_kad_source_responder(&dht, &peer).await;
     let cancel = CancellationToken::new();
     let hash = Ed2kHash([0x45; 16]);
-    let observe = async {
-        let mut buf = [0; 2048];
-        loop {
-            let (len, from) = peer.recv_from(&mut buf).await.unwrap();
-            match KadPacket::decode(&buf[..len]).unwrap() {
-                KadPacket::Req(req) => {
-                    let response = KadPacket::Res(Res {
-                        target: req.target,
-                        contacts: Vec::new(),
-                    });
-                    peer.send_to(&response.encode().unwrap(), from)
-                        .await
-                        .unwrap();
-                }
-                KadPacket::SearchSourceReq(req) => {
-                    assert_eq!(req.target, NodeId::from_be_bytes(hash.0));
-                    cancel.cancel();
-                    break;
-                }
-                packet => panic!("unexpected packet {packet:?}"),
-            }
-        }
-    };
+    let observe = cancel_on_kad_source_query(&peer, hash, &cancel);
     let lookup =
         collect_kad_ed2k_sources(&dht, hash, 1024, Duration::from_secs(45), &cancel, |_| {
             std::future::ready(true)

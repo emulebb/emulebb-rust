@@ -112,7 +112,6 @@ pub(crate) fn select_ed2k_udp_source_batch(
     state: &CoreState,
     current_transfer: &DownloadSourceTarget,
     current_file_hash: Ed2kHash,
-    current_source_count: usize,
     udp_source_cap: usize,
     now: Instant,
 ) -> Ed2kUdpSourceBatch {
@@ -120,39 +119,41 @@ pub(crate) fn select_ed2k_udp_source_batch(
         now.saturating_duration_since(*last_queried) < ED2K_SERVER_UDP_SOURCE_BATCH_COOLDOWN
     });
 
-    let mut targets = Vec::new();
-    let mut transfers = HashMap::new();
-    let mut candidates = Vec::new();
-    candidates.push((
-        current_file_hash,
-        current_transfer.clone(),
-        current_source_count,
-    ));
-
-    for (&file_hash, transfer) in &state.transfers {
-        if file_hash == current_file_hash
-            || !is_ed2k_udp_source_batch_transfer_candidate(transfer)
-            || transfer.size_bytes == 0
+    // TCP and UDP settlement register accepted arrivals before returning
+    // them. Count the same live peer identities for the requester and its
+    // siblings in one registry pass, without loading historical endpoints.
+    let mut counts = HashMap::new();
+    if !walk.last_queried.contains_key(&current_file_hash) {
+        counts.insert(current_file_hash, 0usize);
+    }
+    for (&hash, transfer) in &state.transfers {
+        if hash != current_file_hash
+            && !walk.last_queried.contains_key(&hash)
+            && is_server_source_batch_transfer_candidate(transfer)
+            && transfer.size_bytes != 0
         {
-            continue;
+            counts.insert(hash, 0);
         }
-        let source_count = state
-            .download_source_registry
-            .candidate_count_for_file(now, file_hash);
-        candidates.push((
-            file_hash,
-            DownloadSourceTarget::from(transfer),
-            source_count,
-        ));
+    }
+    if udp_source_cap != 0 && !counts.is_empty() {
+        for hash in state.download_source_registry.live_candidate_files(now) {
+            if let Some(count) = counts.get_mut(&hash) {
+                *count += 1;
+            }
+        }
     }
 
-    for (file_hash, transfer, source_count) in candidates {
-        // Oracle GetMaxSourcePerFileUDP gate: only walk files still under
-        // their UDP source cap (0 = uncapped).
-        let under_cap = udp_source_cap == 0 || source_count < udp_source_cap;
-        if !under_cap || walk.last_queried.contains_key(&file_hash) {
+    let mut targets = Vec::new();
+    let mut transfers = HashMap::new();
+    for (file_hash, count) in counts {
+        if !crate::should_query_server_udp_source_supplement(count, udp_source_cap) {
             continue;
         }
+        let transfer = if file_hash == current_file_hash {
+            current_transfer.clone()
+        } else {
+            DownloadSourceTarget::from(&state.transfers[&file_hash])
+        };
         targets.push(Ed2kUdpSourceBatchTarget {
             file_hash,
             file_size: transfer.size_bytes,
@@ -253,13 +254,6 @@ fn is_server_source_batch_transfer_candidate(transfer: &Transfer) -> bool {
     )
 }
 
-fn is_ed2k_udp_source_batch_transfer_candidate(transfer: &Transfer) -> bool {
-    !matches!(
-        transfer.state.as_str(),
-        "completed" | "completing" | "paused" | "stopped" | "hashing" | "insufficient"
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use std::collections::{BTreeMap, HashMap};
@@ -292,6 +286,12 @@ mod tests {
         assert!(state.transfers.is_empty());
     }
 
+    fn observe_peer(state: &mut CoreState, hash: Ed2kHash, port: u16, now: Instant) {
+        let peer =
+            crate::tests::direct_test_source(hash, std::net::Ipv4Addr::new(203, 0, 113, 9), port);
+        crate::EmulebbCore::observe_source_locked(state, now, hash, &peer);
+    }
+
     #[test]
     fn udp_cooldown_starts_only_for_successfully_sent_hashes() {
         let now = Instant::now();
@@ -299,7 +299,8 @@ mod tests {
         let other_hash = Ed2kHash::from_bytes([0x22; 16]);
         let current = transfer(current_hash, "downloading", 1024);
         let other = transfer(other_hash, "queued", 2048);
-        let state = core_state_with_transfers([current.clone(), other.clone()]);
+        let mut state = core_state_with_transfers([current.clone(), other.clone()]);
+        observe_peer(&mut state, current_hash, 4662, now);
 
         let mut walk = Ed2kUdpSourceWalk::default();
         let claimed = select_ed2k_udp_source_batch(
@@ -307,7 +308,6 @@ mod tests {
             &state,
             &DownloadSourceTarget::from(&current),
             current_hash,
-            1,
             2,
             now,
         );
@@ -324,7 +324,6 @@ mod tests {
             &state,
             &DownloadSourceTarget::from(&current),
             current_hash,
-            1,
             2,
             now + ED2K_SERVER_UDP_SOURCE_BATCH_COOLDOWN,
         );
@@ -335,7 +334,6 @@ mod tests {
             &state,
             &DownloadSourceTarget::from(&current),
             current_hash,
-            1,
             2,
             sent_at + ED2K_SERVER_UDP_SOURCE_BATCH_COOLDOWN,
         );
@@ -356,6 +354,8 @@ mod tests {
         let current = transfer(current_hash, "downloading", 1024);
         let mut state =
             core_state_with_transfers([current.clone(), transfer(sibling, "queued", 2048)]);
+        observe_peer(&mut state, current_hash, 4662, now);
+        observe_peer(&mut state, current_hash, 4663, now);
         let remembered = crate::tests::direct_test_source(
             sibling,
             std::net::Ipv4Addr::new(203, 0, 113, 9),
@@ -380,11 +380,42 @@ mod tests {
             &DownloadSourceTarget::from(&current),
             current_hash,
             2,
-            2,
             now,
         );
         assert_eq!(batch.targets.len(), 1);
         assert_eq!(batch.targets[0].file_hash, sibling);
+    }
+
+    #[test]
+    fn expired_peer_no_longer_counts_for_either_file() {
+        let first = Ed2kHash([0x71; 16]);
+        let second = Ed2kHash([0x72; 16]);
+        let a = transfer(first, "downloading", 1024);
+        let b = transfer(second, "downloading", 1024);
+        let mut state = core_state_with_transfers([a.clone(), b.clone()]);
+        let initial = Instant::now();
+        let now = initial + Duration::from_secs(2 * 60 * 60);
+        for hash in [first, second] {
+            observe_peer(&mut state, hash, 4662, initial);
+            observe_peer(&mut state, hash, 4663, now);
+        }
+        for (hash, transfer) in [(first, &a), (second, &b)] {
+            let batch = select_ed2k_udp_source_batch(
+                &mut Ed2kUdpSourceWalk::default(),
+                &state,
+                &DownloadSourceTarget::from(transfer),
+                hash,
+                2,
+                now,
+            );
+            assert_eq!(batch.targets.len(), 2);
+            assert_eq!(
+                state
+                    .download_source_registry
+                    .candidate_count_for_file(now, hash),
+                1
+            );
+        }
     }
 
     #[test]
@@ -396,7 +427,10 @@ mod tests {
         let current = transfer(current_hash, "downloading", 1024);
         let completed = transfer(completed_hash, "completed", 2048);
         let insufficient = transfer(insufficient_hash, "insufficient", 2048);
-        let state = core_state_with_transfers([current.clone(), completed, insufficient]);
+        let mut state = core_state_with_transfers([current.clone(), completed, insufficient]);
+        for port in 4662..=4664 {
+            observe_peer(&mut state, current_hash, port, now);
+        }
 
         let mut walk = Ed2kUdpSourceWalk::default();
         let claimed = select_ed2k_udp_source_batch(
@@ -404,7 +438,6 @@ mod tests {
             &state,
             &DownloadSourceTarget::from(&current),
             current_hash,
-            3,
             2,
             now,
         );

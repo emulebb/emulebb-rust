@@ -29,7 +29,7 @@ pub(crate) struct DownloadAttemptControl {
     pub(crate) changed: tokio::sync::Notify,
     pub(crate) deliveries: crate::disk_guard::DeliveryReservations,
     pub(crate) search_callbacks: crate::transfer_create_api::SearchCallbacks,
-    pub(crate) storage_admission: tokio::sync::Mutex<()>,
+    pub(crate) storage_admission: crate::disk_guard::StorageAdmission,
 }
 #[derive(Default)]
 struct State {
