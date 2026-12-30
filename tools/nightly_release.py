@@ -517,6 +517,9 @@ def render_notes(
             "names are easier to spot. Import a local `server.met` or `nodes.dat` and choose whether to fetch "
             "missing lists at startup. On Android, automatic list downloads are off by default. To opt in, "
             "enable **Fetch initial discovery lists automatically** in Settings and restart.",
+            "- **Public IP checks.** **Use public STUN servers** is a separate setting, off by default on "
+            "Android and on elsewhere. Restart to apply. STUN providers see your IP address and UDP port. "
+            "VPN Guard in Block mode with allowed public IP networks still uses STUN and HTTPS.",
             "- **Transfer progress.** Check **Sources** and the wait reason for a job. The client can try known "
             "peers while discovery continues, negotiate another eligible download on an existing connection and "
             "keep unrelated source replies and uploads active.",

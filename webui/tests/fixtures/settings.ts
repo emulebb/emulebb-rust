@@ -22,6 +22,7 @@ export const settingsSurfaceFixture: SettingsSurface = {
   fields: [
     field("network.autoConnect", { kind: "boolean" }),
     field("network.autoSeedDiscovery", { kind: "boolean" }),
+    field("network.publicStun", { kind: "boolean" }),
     field("network.rememberKadBuddies", { kind: "boolean" }, "live"),
     field("network.nickname", { kind: "text", minBytes: 1, maxBytes: 128, forbidControls: true, requireNonblank: false }),
     field("network.wireIdentity", { kind: "wireIdentity" }),
