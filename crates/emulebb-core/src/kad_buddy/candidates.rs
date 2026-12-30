@@ -295,7 +295,7 @@ impl KadBuddyState {
         binding: OutgoingBuddyBinding,
         sent: &[SocketAddrV4],
     ) {
-        if self.last_search != Some((started, binding)) {
+        if self.active_search() != Some((started, binding)) {
             return;
         }
         for probe in &mut self.hints.pending {
@@ -311,11 +311,11 @@ impl KadBuddyState {
         binding: Option<OutgoingBuddyBinding>,
         now: OffsetDateTime,
     ) {
-        let Some((started, previous)) = self.last_search else {
+        let Some((started, previous)) = self.active_search() else {
             return;
         };
         if !need.needs_buddy() || binding != Some(previous) || now < started {
-            self.hints.clear();
+            self.close_reply_window();
             return;
         }
         if self.outgoing_search_is_current(now, previous) {
@@ -334,7 +334,7 @@ impl KadBuddyState {
         if unanswered > 0 {
             tracing::debug!(unanswered, "expired unanswered Kad Buddy probes");
         }
-        self.hints.clear();
+        self.close_reply_window();
     }
 }
 
@@ -369,7 +369,7 @@ pub(crate) fn allow_hint(
     let Ok(mut state) = runtime.kad_buddy.try_lock() else {
         return false;
     };
-    if state.last_search != Some((started, binding))
+    if state.active_search() != Some((started, binding))
         || !state.outgoing_search_is_current(now, binding)
         || state.outgoing.is_some()
         || state.outgoing_connecting

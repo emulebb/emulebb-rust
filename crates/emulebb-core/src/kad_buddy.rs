@@ -179,6 +179,13 @@ impl OutgoingBuddyRefusals {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+struct OutgoingSearch {
+    started: OffsetDateTime,
+    // Cancellation closes reply admission without restarting the cooldown.
+    reply_binding: Option<OutgoingBuddyBinding>,
+}
+
 /// Process-local state for acquiring our own Buddy.
 #[derive(Debug, Clone, Default)]
 pub struct KadBuddyState {
@@ -189,8 +196,7 @@ pub struct KadBuddyState {
     reserve_buddy_offers: VecDeque<OutgoingBuddy>,
     outgoing_refusals: OutgoingBuddyRefusals,
     publication_cancel: Option<CancellationToken>,
-    /// Timestamp and binding of the last outgoing search.
-    last_search: Option<(OffsetDateTime, OutgoingBuddyBinding)>,
+    last_search: Option<OutgoingSearch>,
     /// Start of continuous missing UDP proof for this binding.
     unverified_since: Option<(OutgoingBuddyBinding, Instant)>,
 }
@@ -321,19 +327,32 @@ impl KadBuddyState {
         true
     }
 
+    fn active_search(&self) -> Option<(OffsetDateTime, OutgoingBuddyBinding)> {
+        let search = self.last_search?;
+        Some((search.started, search.reply_binding?))
+    }
+
+    fn close_reply_window(&mut self) {
+        if let Some(search) = &mut self.last_search {
+            search.reply_binding = None;
+        }
+        self.hints.clear();
+    }
+
     fn outgoing_search_is_current(
         &self,
         now: OffsetDateTime,
         binding: OutgoingBuddyBinding,
     ) -> bool {
-        self.last_search.is_some_and(|(started, search_binding)| {
-            binding == search_binding
-                && now >= started
-                && now - started
-                    < SignedDuration::seconds(
-                        emulebb_kad_proto::constants::SEARCHFINDBUDDY_LIFETIME_SECS as i64,
-                    )
-        })
+        self.active_search()
+            .is_some_and(|(started, search_binding)| {
+                binding == search_binding
+                    && now >= started
+                    && now - started
+                        < SignedDuration::seconds(
+                            emulebb_kad_proto::constants::SEARCHFINDBUDDY_LIFETIME_SECS as i64,
+                        )
+            })
     }
 
     pub(crate) fn can_establish_outgoing_buddy(
@@ -379,7 +398,7 @@ impl KadBuddyState {
         buddy: OutgoingBuddy,
         lease: CancellationToken,
     ) {
-        self.hints.clear();
+        self.close_reply_window();
         self.outgoing_connecting = false;
         self.reserve_buddy_offers.clear();
         if let Some(previous) = self.publication_cancel.replace(lease) {
@@ -424,7 +443,7 @@ impl KadBuddyState {
         }
         match self.last_search {
             None => true,
-            Some((last, _)) => now - last >= SignedDuration::seconds(FIND_BUDDY_RETRY_SECS),
+            Some(last) => now - last.started >= SignedDuration::seconds(FIND_BUDDY_RETRY_SECS),
         }
     }
 
@@ -434,7 +453,10 @@ impl KadBuddyState {
         now: OffsetDateTime,
         binding: OutgoingBuddyBinding,
     ) {
-        self.last_search = Some((now, binding));
+        self.last_search = Some(OutgoingSearch {
+            started: now,
+            reply_binding: Some(binding),
+        });
     }
 }
 

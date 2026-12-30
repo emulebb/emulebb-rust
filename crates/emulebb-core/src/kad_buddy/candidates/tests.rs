@@ -187,6 +187,14 @@ fn only_silent_dispatched_buddy_hints_age_and_new_reachability_cancels_without_p
         now,
     );
     assert!(cancel.is_cancelled());
+    // If the same interface needs a Buddy again, an old reply cannot become
+    // an ordinary offer after its expected identity has been discarded.
+    let late = now + SignedDuration::seconds(1);
+    assert!(!state.offer_outgoing_buddy(&offer(1, late), BINDING, Instant::now()));
+    assert!(!state.outgoing_connecting);
+    assert!(!state.has_outgoing_buddy());
+    assert!(!state.should_search(NEED, late));
+    assert!(state.should_search(NEED, now + SignedDuration::seconds(FIND_BUDDY_RETRY_SECS)));
     assert_eq!(state.hints.cache.lock().entries, [original]);
     let _cancel = begin(&mut state, original, now);
     state.note_hint_dispatch(now, (BINDING.0, 4), &[original.endpoint]);
