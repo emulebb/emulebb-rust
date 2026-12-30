@@ -956,6 +956,131 @@ async fn verification_fixture(
 }
 
 #[tokio::test]
+async fn delivery_retry_survives_restart_and_controller_reconnects_without_events() {
+    use std::fs;
+
+    let root = unique_test_dir("delivery-reconnect");
+    let database = root.join("metadata.sqlite");
+    let probe = root.join("profile-probe");
+    let incoming = root.join("incoming");
+    let payload = b"verified delivery payload";
+    let open = |index| {
+        EmulebbCore::new("test", index, root.join("transfers"))
+            .unwrap()
+            .with_profile_dir(probe.clone())
+            .with_incoming_dir(incoming.clone())
+    };
+
+    // No REST router or event subscriber exists until after the restart.
+    let (id, failed) = {
+        let index = FileIndex::open(&database).unwrap();
+        let metadata = index.metadata_store();
+        let (id, _) = verification_fixture(&root, &index, "Sample.bin", 0, payload).await;
+        let job_id = id.parse().unwrap();
+        let core = open(index);
+
+        // An unavailable profile volume probe defers the copy on every disk size.
+        fs::create_dir_all(&incoming).unwrap();
+        fs::write(&probe, b"unavailable").unwrap();
+        for _ in 0..2 {
+            assert_eq!(core.maintain_download_delivery().await.unwrap(), 1);
+            let pending = core.download_detail(job_id).await.unwrap().unwrap();
+            assert!(pending.payload_verified && pending.failure.is_none());
+            assert_eq!(
+                pending.delivery_retry,
+                Some(emulebb_core::DownloadDeliveryRetry::Automatic)
+            );
+        }
+
+        // The next automatic attempt encounters a real destination failure.
+        fs::remove_file(&probe).unwrap();
+        fs::create_dir(&probe).unwrap();
+        fs::remove_dir(&incoming).unwrap();
+        fs::write(&incoming, b"blocked").unwrap();
+        assert_eq!(core.maintain_download_delivery().await.unwrap(), 1);
+        let failed = metadata.download_job(job_id).unwrap().unwrap();
+        assert_eq!(core.maintain_download_delivery().await.unwrap(), 0);
+        core.drain_persistence().await.unwrap();
+        (id, failed)
+    };
+
+    let core = Arc::new(open(FileIndex::open(&database).unwrap()));
+    let connect = || {
+        router(
+            Arc::clone(&core),
+            RestServerSettings {
+                api_key: "secret".into(),
+                web_root_dir: None,
+            },
+        )
+    };
+    assert_eq!(core.maintain_download_delivery().await.unwrap(), 0);
+    let app = connect();
+    let (status, page) = request(&app, "GET", "/api/v1/downloads", None).await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    let listed_id = page["data"][0]["id"].as_str().unwrap();
+    assert_eq!(listed_id, id);
+    let path = format!("/api/v1/downloads/{listed_id}");
+    let (status, detail) = request(&app, "GET", &path, None).await;
+    assert_eq!(status, StatusCode::OK, "{detail}");
+    let job = &detail["data"];
+    assert_eq!(job["id"], id);
+    assert_eq!(job["intent"], "started");
+    assert_eq!(job["state"], "failed");
+    assert_eq!(job["payloadVerified"], true);
+    assert_eq!(job["delivery"]["state"], "pending");
+    assert_eq!(job.get("completedAt"), Some(&Value::Null));
+    let fault = failed.storage_failure.unwrap();
+    assert!(fault.message().contains("incoming"));
+    assert_eq!(
+        job["failure"],
+        json!({
+            "code": "DELIVERY_FAILED",
+            "message": fault.message(),
+            "failedAt": fault.failed_at_s()
+        })
+    );
+    assert_eq!(
+        job["deliveryRetry"],
+        json!({"mode":"manual","generation":failed.token.generation.to_string()})
+    );
+
+    fs::remove_file(&incoming).unwrap();
+    fs::create_dir(&incoming).unwrap();
+    assert_eq!(core.maintain_download_delivery().await.unwrap(), 0);
+    let retry = json!({
+        "retryDelivery": {"id": job["id"], "generation": job["deliveryRetry"]["generation"]}
+    });
+    let (status, result) = request(&app, "POST", "/api/v1/downloads/start", Some(retry)).await;
+    assert_eq!(status, StatusCode::MULTI_STATUS, "{result}");
+    assert_eq!(
+        result["data"],
+        json!([{"id":id,"status":"accepted","httpStatus":202}])
+    );
+    drop(app);
+
+    assert_eq!(core.maintain_download_delivery().await.unwrap(), 1);
+    assert_eq!(core.maintain_download_delivery().await.unwrap(), 0);
+    let (status, detail) = request(&connect(), "GET", &path, None).await;
+    assert_eq!(status, StatusCode::OK, "{detail}");
+    let done = &detail["data"];
+    assert_eq!(done["id"], id);
+    assert_eq!(done["state"], "completed");
+    assert_eq!(done["delivery"]["state"], "delivered");
+    assert_eq!(done["delivery"]["ownership"], "owned");
+    assert_eq!(done.get("failure"), Some(&Value::Null));
+    assert_eq!(done.get("deliveryRetry"), Some(&Value::Null));
+    assert_eq!(fs::read_dir(&incoming).unwrap().count(), 1);
+    assert_eq!(
+        done["delivery"]["displayPath"],
+        emulebb_ed2k::long_path::normal_path_display(incoming.join("Sample.bin"))
+    );
+    let output = done["delivery"]["path"].as_str().unwrap();
+    assert_eq!(fs::read(output).unwrap(), payload);
+    core.drain_persistence().await.unwrap();
+}
+
+#[tokio::test]
 async fn verify_reports_only_the_bytes_checked_per_item_across_delivery_and_damage() {
     let root = unique_test_dir("verify-coverage");
     let incoming = root.join("incoming");
