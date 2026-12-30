@@ -34,6 +34,88 @@ fn fixture() -> (RpcManager, Arc<MockTransport>) {
 }
 
 #[tokio::test(start_paused = true)]
+async fn keyword_group_skips_a_short_window_without_spending_its_remaining_credit() {
+    let (rpc, transport) = fixture();
+    let busy = close_publish_contact(1, 1);
+    let mut changed = close_publish_contact(2, 1);
+    changed.addr.set_port(4673);
+    let free = close_publish_contact(3, 2);
+    let entries = keyword_entries(150);
+    let target = NodeId::from_bytes([35; 16]);
+    let prior = build_keyword_publish_packet(NodeId::ZERO, &entries[..1], busy.version);
+    rpc.send_with_class(busy.addr, &prior, Publish)
+        .await
+        .unwrap();
+    assert_eq!(transport.drain_outgoing().len(), 1);
+
+    let start = Instant::now();
+    let contacts = [changed, free];
+    let (chunks, replies) =
+        execute_keyword_publish_fanout(&rpc, &contacts, Publish, target, &entries, None)
+            .await
+            .unwrap();
+    assert_eq!(chunks, 3);
+    let sent = transport.drain_outgoing();
+    assert_eq!(sent.len(), 3);
+    assert!(sent.iter().all(|(addr, _)| *addr == contacts[1].addr));
+    let mut stats = PublishAttemptStats {
+        attempted_contacts: 1,
+        ..Default::default()
+    };
+    assert!(matches!(
+        record_keyword_publish_results(&mut stats, chunks, replies.into_iter().take(1).collect()),
+        Err(DhtError::Net(emulebb_kad_net::NetError::RateLimited))
+    ));
+    assert!(start.elapsed() < emulebb_kad_net::DESTINATION_WINDOW);
+    let _ = execute_keyword_publish_fanout(
+        &rpc,
+        &contacts[..1],
+        Publish,
+        NodeId::from_bytes([36; 16]),
+        &entries[..100],
+        None,
+    )
+    .await
+    .unwrap();
+    let sent = transport.drain_outgoing();
+    assert_eq!(sent.len(), 2);
+    assert!(sent.iter().all(|(addr, _)| *addr == contacts[0].addr));
+}
+
+#[tokio::test(start_paused = true)]
+async fn keyword_groups_competing_for_one_ip_cannot_split_destination_credit() {
+    let (rpc, transport) = fixture();
+    let contacts = [close_publish_contact(1, 1)];
+    let entries = keyword_entries(100);
+    let publish = |id| {
+        execute_keyword_publish_fanout(
+            &rpc,
+            &contacts,
+            Publish,
+            NodeId::from_bytes([id; 16]),
+            &entries,
+            None,
+        )
+    };
+    let (first, second) = tokio::join!(publish(1), publish(2));
+    let mut deferred = 0;
+    for result in [first, second] {
+        let (chunks, replies) = result.unwrap();
+        let mut stats = PublishAttemptStats {
+            attempted_contacts: 1,
+            ..Default::default()
+        };
+        match record_keyword_publish_results(&mut stats, chunks, replies) {
+            Err(DhtError::Net(emulebb_kad_net::NetError::RateLimited)) => deferred += 1,
+            Ok(()) => assert_eq!(stats.timed_out_contacts, 1),
+            other => panic!("unexpected keyword outcome: {other:?}"),
+        }
+    }
+    assert_eq!(deferred, 1);
+    assert_eq!(transport.drain_outgoing().len(), 2);
+}
+
+#[tokio::test(start_paused = true)]
 async fn pacing_prunes_individual_keywords_and_skips_newly_empty_chunks() {
     let (rpc, transport) = fixture();
     let receiver = rpc.start();
