@@ -225,6 +225,9 @@ async fn handle_reask_event(
     direct_callback: ReaskReengageContext,
 ) {
     match event {
+        // The token fences cancellation and replacement. A queued row
+        // without an owner has no notifier and keeps its normal UDP clock.
+        ReaskEvent::BuddyRankReady { job_token } => core.download_attempts.wake(job_token),
         ReaskEvent::DirectCallbackReq {
             requester_ip,
             tcp_port,

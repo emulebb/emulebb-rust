@@ -135,6 +135,14 @@ pub enum ReaskCommand {
     /// Detach a source that queued us (eMuleBB §4.1 `QueuedDetached` transition),
     /// carrying its endpoint + buddy knowledge ([`ReaskDetachArgs`]).
     Register(ReaskDetachArgs),
+    /// A preparing download was selected for payload. Only its unleased
+    /// Buddy requests can follow the validated, single-generation handoff.
+    SelectBuddyWaiters {
+        file_hash: Ed2kHash,
+        queued: emulebb_metadata::JobToken,
+        selected: emulebb_metadata::JobToken,
+        completed: oneshot::Sender<usize>,
+    },
     /// A matching TCP peer wants to resume on an inbound socket.
     ClaimGrant(grant::GrantRequest),
     /// Ordered execution retirement after its registration producers have
@@ -344,6 +352,34 @@ impl ReaskSourceHandle {
         false
     }
 
+    /// Serialize selection behind registrations and before the callback
+    /// starts payload. A stopped socket owns no transferable waiters.
+    pub async fn select_buddy_waiters(
+        &self,
+        file_hash: Ed2kHash,
+        queued: emulebb_metadata::JobToken,
+        selected: emulebb_metadata::JobToken,
+    ) -> usize {
+        if self.buddy_reask_admissions().accepted == 0 {
+            return 0;
+        }
+        let (completed, receipt) = oneshot::channel();
+        if self
+            .commands
+            .send(ReaskCommand::SelectBuddyWaiters {
+                file_hash,
+                queued,
+                selected,
+                completed,
+            })
+            .await
+            .is_err()
+        {
+            return 0;
+        }
+        receipt.await.unwrap_or_default()
+    }
+
     /// Copy counters shared by this receiver's ordinary and leased handles.
     #[must_use]
     pub fn buddy_reask_admissions(&self) -> BuddyReaskAdmissions {
@@ -448,6 +484,11 @@ pub fn reask_command_channel() -> (ReaskSourceHandle, ReaskCommandReceiver) {
 /// flow loop -> core; commands flow core -> loop ([`ReaskCommand`]).
 #[derive(Debug, Clone)]
 pub enum ReaskEvent {
+    /// A near-front Buddy rank can wake the existing job. Its UDP waiter
+    /// remains registered regardless of whether that owner is ready.
+    BuddyRankReady {
+        job_token: emulebb_metadata::JobToken,
+    },
     /// Release the exact TCP lease, optionally waking the ordinary scheduler
     /// for the same execution. One event prevents a stale release from issuing
     /// a new dial against a replacement reservation.
@@ -591,7 +632,7 @@ pub async fn run_ed2k_udp_reask_loop(
                             endpoint: (args.endpoint.0, args.tcp_port),
                             lease_id: args.lease_id,
                             retry_tcp: None,
-                    preferred_swap: None,
+                            preferred_swap: None,
                         });
                     }
                     continue;
@@ -713,22 +754,19 @@ async fn process_answer_callback_tcp(
 fn routed_reply_events(
     job_token: emulebb_metadata::JobToken,
     action: ReaskAction,
+    low_id: bool,
     file_hash: Ed2kHash,
     lease_endpoint: (Ipv4Addr, u16),
     lease_id: Option<u64>,
     source_user_hash: Option<[u8; 16]>,
 ) -> Vec<ReaskEvent> {
     match action {
-        // WHY: An ACK renews a direct lease. Removing its waiter here would
-        // discard a grant already queued on a returning TCP connection.
-        ReaskAction::UpdatedRank(rank) if lease_id.is_none() && rank <= UNLEASED_REENGAGE_RANK => {
-            vec![ReaskEvent::SourceReleased {
-                job_token,
-                endpoint: lease_endpoint,
-                lease_id,
-                retry_tcp: Some(file_hash),
-                preferred_swap: None,
-            }]
+        // A hint may arrive while core is still preparing the callback.
+        // Neither that hint nor a direct ACK releases the waiter.
+        ReaskAction::UpdatedRank(rank)
+            if low_id && lease_id.is_none() && rank <= UNLEASED_REENGAGE_RANK =>
+        {
+            vec![ReaskEvent::BuddyRankReady { job_token }]
         }
         // Uploader no longer has the file (OP_FILENOTFOUND): dead-list it first
         // (oracle UDPReaskFNF AddDeadSource, DownloadClient.cpp:1781), then free
@@ -980,23 +1018,12 @@ async fn handle_inbound_datagram(
                 let reply_events = routed_reply_events(
                     job_token,
                     action,
+                    low_id,
                     file_hash,
                     lease_endpoint,
                     lease_id,
                     source_user_hash,
                 );
-                let retry = reply_events.iter().any(|event| {
-                    matches!(
-                        event,
-                        ReaskEvent::SourceReleased {
-                            retry_tcp: Some(_),
-                            ..
-                        }
-                    )
-                });
-                if retry {
-                    service.remove_source(endpoint.0, endpoint.1);
-                }
                 #[cfg(feature = "packet-diagnostics")]
                 {
                     let application = ack_part_status.as_ref().map(|part_status| {
@@ -1016,8 +1043,12 @@ async fn handle_inbound_datagram(
                         remote_queue_full_after,
                         udp_total_after,
                         udp_failed_after,
-                        next_reask_scheduled: next_reask_scheduled && !retry,
-                        source_retained_after: source_retained_after && !retry,
+                        next_reask_scheduled,
+                        source_retained_after,
+                        buddy_rank_after: service
+                            .source(endpoint)
+                            .filter(|source| source.low_id)
+                            .and_then(|source| source.last_rank),
                     };
                     reply_applied_diagnostic =
                         Some((file_hash, diagnostic_identity, action, state, application));
@@ -1334,6 +1365,15 @@ pub(crate) fn apply_reask_command(
 ) {
     match command {
         ReaskCommand::ClaimGrant(request) => request.handle(service, events),
+        ReaskCommand::SelectBuddyWaiters {
+            file_hash,
+            queued,
+            selected,
+            completed,
+        } => {
+            let count = service.select_buddy_waiters(file_hash, queued, selected);
+            let _ = completed.send(count);
+        }
         ReaskCommand::Retire {
             job_token,
             completed,
@@ -1370,6 +1410,17 @@ pub(crate) fn apply_reask_command(
             } else {
                 source.start_direct_wait(last_tcp_file_request.unwrap_or(now));
                 source.next_reask = source.next_reask.min(now + initial_reask_delay);
+            }
+            // A restart can replace a queued discovery before it is next due.
+            // Discard the obsolete owner, preserving the late-reply window.
+            if service.source(endpoint).is_some_and(|owner| {
+                owner.low_id
+                    && owner.lease_id.is_none()
+                    && owner.file_hash == file_hash
+                    && owner.job_token.job_id == job_token.job_id
+                    && owner.job_token.generation < job_token.generation
+            }) {
+                service.remove_source(endpoint.0, endpoint.1);
             }
             // UDP replies have no file hash. Never reassign a pending gate
             // (or reset its deadline) to a second registration.
@@ -1455,7 +1506,20 @@ async fn drive_reask_tick(
     let due = service.due_file_hashes(reask_now());
     let mut admitted = if let Some(slot) = transfer_runtime.next_reask_file_slot(due.len()) {
         let hash = due[slot];
-        Some((hash, transfer_runtime.reask_transfer_info(&hash).await))
+        match transfer_runtime.reask_transfer_info(&hash).await {
+            // Begin may have committed a new generation while we were
+            // reading. Only the explicit post-hydration handoff can move
+            // pending, acknowledged or unsent waiters to that owner.
+            Ok(Some((token, _))) if transfer_runtime.selecting_reasks(token) => None,
+            Ok(owner) => {
+                service.prune_buddy_waiters(hash, owner.as_ref().map(|(token, _)| *token));
+                owner.map(|(_, info)| (hash, info))
+            }
+            Err(error) => {
+                debug!(%error, "deferring UDP reask while job ownership is unavailable");
+                None
+            }
+        }
     } else {
         None
     };

@@ -190,7 +190,9 @@ mod download_route;
 use download_coordinator::{
     DEFAULT_CONNECTION_WINDOW, DEFAULT_REASK_PACING_INTERVAL, Ed2kDownloadCoordinator,
 };
-pub use download_coordinator::{Ed2kDownloadCoordinatorConfig, MAX_SOURCES_FILE_UDP};
+pub use download_coordinator::{
+    Ed2kDownloadCoordinatorConfig, MAX_SOURCES_FILE_UDP, ReaskSelection,
+};
 pub use download_route::{DownloadConnectionRoute, DownloadRouteSource};
 use download_throttle::Ed2kDownloadThrottle;
 pub use download_throttle::Ed2kDownloadThrottleReservation;

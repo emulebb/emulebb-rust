@@ -55,6 +55,8 @@ pub(crate) struct ReaskSource {
     /// Only TCP-detached waiters have an ordinary TCP fallback. Kad Buddy
     /// discoveries have no direct dial route and keep their own cadence.
     pub tcp_eligible_at: Option<Instant>,
+    /// Local evidence at TCP detachment, never an identity or dial target.
+    pub detached_public_ip: Option<Ipv4Addr>,
     pub source_exchange: Option<crate::ed2k_transfer::SourceExchangePlan>,
     pub file_hash: Ed2kHash,
     pub udp_version: u8,
@@ -103,6 +105,7 @@ impl ReaskSource {
             lease_endpoint: endpoint,
             lease_id: None,
             tcp_eligible_at: None,
+            detached_public_ip: None,
             source_exchange: None,
             file_hash,
             udp_version,
