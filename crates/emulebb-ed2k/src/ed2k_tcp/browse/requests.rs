@@ -672,6 +672,25 @@ impl Drop for PeerBrowseSession {
 }
 
 impl PeerBrowseSession {
+    /// Withdraw an idle connection before its owner closes the socket.
+    pub(super) fn detach_if_idle(&self) -> bool {
+        let Ok(mut state) = self.registry.state.lock() else {
+            return false;
+        };
+        // WHY: admission holds this lock too. A separate check and drop could
+        // accept a new browse on a socket already selected for retirement.
+        state.expire(Instant::now());
+        if state
+            .connections
+            .get(&self.id)
+            .is_some_and(|conn| conn.pending.is_some())
+        {
+            return false;
+        }
+        state.connections.remove(&self.id);
+        true
+    }
+
     pub(crate) fn update(
         &self,
         allows_browse: bool,
