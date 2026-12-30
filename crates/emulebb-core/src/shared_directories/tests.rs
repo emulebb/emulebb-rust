@@ -2821,6 +2821,21 @@ fn initial_publish_cohort_is_small_first_and_bounded() {
 
 #[tokio::test]
 async fn empty_catalog_bootstrap_makes_files_publishable_before_full_scan() {
+    assert_initial_publish_cohort(true, true).await;
+}
+
+#[tokio::test]
+async fn cold_start_can_publish_before_the_first_root_health_tick() {
+    // Startup discards cached health even for a persisted, accessible root.
+    assert_initial_publish_cohort(false, true).await;
+}
+
+#[tokio::test]
+async fn cold_start_does_not_restore_a_withdrawn_root_from_a_partial_walk() {
+    assert_initial_publish_cohort(false, false).await;
+}
+
+async fn assert_initial_publish_cohort(cached_accessible: bool, durable_accessible: bool) {
     use std::future::{Future, poll_fn};
 
     let root = scratch_dir("initial-publish");
@@ -2838,7 +2853,7 @@ async fn empty_catalog_bootstrap_makes_files_publishable_before_full_scan() {
         watch_enabled: false,
         monitor_owned: false,
         shareable: true,
-        accessible: true,
+        accessible: cached_accessible,
     }];
     core.metadata_store
         .clone()
@@ -2847,7 +2862,7 @@ async fn empty_catalog_bootstrap_makes_files_publishable_before_full_scan() {
             watch_enabled: false,
             monitor_owned: false,
             shareable: true,
-            accessible: true,
+            accessible: durable_accessible,
         }])
         .unwrap();
 
@@ -2872,7 +2887,17 @@ async fn empty_catalog_bootstrap_makes_files_publishable_before_full_scan() {
     .unwrap();
 
     assert_eq!(bootstrap.progress.hashed_count, 3);
-    assert_eq!(core.ed2k_transfers.shared_catalog_count().await, 3);
+    let expected = if durable_accessible { 3 } else { 0 };
+    assert_eq!(core.ed2k_transfers.shared_catalog_count().await, expected);
+    assert_eq!(
+        core.state.lock().await.shared_directories[0].accessible,
+        cached_accessible,
+        "a partial scan must not replace the root health observation"
+    );
+    assert_eq!(
+        core.metadata_store.shared_directory_roots().unwrap()[0].accessible,
+        durable_accessible
+    );
     let progress = reload_progress_snapshot(&core);
     assert_eq!(progress.phase, "hashing");
     assert_eq!(progress.hashed_count, 3);
