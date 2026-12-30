@@ -93,7 +93,9 @@ pub struct Ed2kPeerFileChoice {
     pub file: Ed2kPeerDownloadFile,
     pub permit: crate::ed2k_transfer::DownloadSourcePermit,
     pub cancel: [tokio_util::sync::CancellationToken; 2],
-    pub loan: tokio::sync::watch::Receiver<()>,
+    /// Signal once when switching to the new file. Dropping before that
+    /// point releases the reservation without using either job's switch.
+    pub loan: tokio::sync::watch::Sender<bool>,
 }
 
 pub trait Ed2kPeerFileSelector: Send + Sync {

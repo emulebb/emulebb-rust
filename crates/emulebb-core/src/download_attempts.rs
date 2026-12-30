@@ -105,9 +105,32 @@ struct Entry {
     ready: Option<ReadyObservation>,
     storage_reserved: bool,
     yielding: bool,
-    // A selected execution can participate in at most one late switch,
-    // in either direction. The receiver lives on the original dispatcher.
-    handoff: Option<(CancellationToken, tokio::sync::watch::Sender<()>)>,
+    // Keep at most one negotiated switch per selection in either direction.
+    // If the dispatcher exits before switching, a later peer can try again.
+    handoff: Option<PeerHandoff>,
+}
+
+#[derive(Clone)]
+pub(crate) struct PeerHandoff {
+    cancel: CancellationToken,
+    switched: tokio::sync::watch::Receiver<bool>,
+}
+
+impl PeerHandoff {
+    fn live(&self) -> bool {
+        // The original socket dispatcher is the only sender.
+        self.switched.has_changed().is_ok()
+    }
+
+    fn blocks_switch(&self) -> bool {
+        self.live() || *self.switched.borrow()
+    }
+
+    pub(crate) async fn released(mut self) {
+        // A committed switch wakes this receiver once. The dispatcher must
+        // also drop its loan before either job can close its storage.
+        while self.switched.changed().await.is_ok() {}
+    }
 }
 
 struct ReadyObservation {
@@ -411,7 +434,7 @@ impl DownloadAttemptControl {
         &self,
         from: JobToken,
         to: JobToken,
-    ) -> Option<([CancellationToken; 2], tokio::sync::watch::Receiver<()>)> {
+    ) -> Option<([CancellationToken; 2], tokio::sync::watch::Sender<bool>)> {
         if from.job_id == to.job_id {
             return None;
         }
@@ -427,16 +450,23 @@ impl DownloadAttemptControl {
                 && entry.storage_reserved
                 && !entry.cancel.is_cancelled()
                 && !entry.yielding
-                && entry.handoff.is_none()
+                && !entry
+                    .handoff
+                    .as_ref()
+                    .is_some_and(PeerHandoff::blocks_switch)
         };
         if !available(primary, from) || !available(target, to) {
             return None;
         }
         let cancel = target.cancel.child_token();
-        let (sender, receiver) = tokio::sync::watch::channel(());
-        primary.handoff = Some((cancel.clone(), sender.clone()));
-        target.handoff = Some((cancel.clone(), sender));
-        Some(([primary.cancel.clone(), cancel], receiver))
+        let (loan, switched) = tokio::sync::watch::channel(false);
+        let handoff = PeerHandoff {
+            cancel: cancel.clone(),
+            switched,
+        };
+        primary.handoff = Some(handoff.clone());
+        target.handoff = Some(handoff);
+        Some(([primary.cancel.clone(), cancel], loan))
     }
 
     pub(crate) fn owns(&self, token: JobToken) -> bool {
@@ -685,9 +715,7 @@ impl Drop for DownloadVerificationGuard {
     }
 }
 impl DownloadAttemptGuard {
-    pub(crate) fn live_peer_handoff(
-        &self,
-    ) -> Option<(CancellationToken, tokio::sync::watch::Sender<()>)> {
+    pub(crate) fn live_peer_handoff(&self) -> Option<PeerHandoff> {
         let state = self.control.state.lock().unwrap_or_else(|p| p.into_inner());
         let entry = state
             .entries
@@ -696,14 +724,14 @@ impl DownloadAttemptGuard {
         entry
             .handoff
             .as_ref()
-            .filter(|(_, sender)| sender.receiver_count() != 0)
+            .filter(|handoff| handoff.live())
             .cloned()
     }
 
     pub(crate) async fn drain_peer_handoff(&self) {
-        if let Some((cancel, sender)) = self.live_peer_handoff() {
-            cancel.cancel();
-            sender.closed().await;
+        if let Some(handoff) = self.live_peer_handoff() {
+            handoff.cancel.cancel();
+            handoff.released().await;
         }
     }
 
