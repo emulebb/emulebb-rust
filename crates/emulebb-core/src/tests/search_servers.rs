@@ -2396,6 +2396,139 @@ fn significant_words_repeated_first_token_shifts_primary_keyword() {
 }
 
 #[tokio::test]
+async fn search_filter_evidence_survives_retry_qualification_and_stop() {
+    use crate::search_queue_runtime::SearchLiveUpdate;
+    let root = unique_runtime_dir("search-filter-evidence");
+    let core = EmulebbCore::new_with_network(
+        "test",
+        FileIndex::open(root.join("metadata.sqlite")).unwrap(),
+        root.join("transfers"),
+        Some(test_network_config_with_store(
+            &root,
+            Default::default(),
+            Default::default(),
+        )),
+    )
+    .unwrap();
+    assert!(core.search_queue.lock().claim_drain_task());
+    let spec = SearchCreate {
+        query: "sample".into(),
+        method: "global".into(),
+        min_complete_sources: Some(1),
+        ..Default::default()
+    };
+    let search = core.create_search(spec.clone()).await.unwrap();
+    let id = &search.id;
+    let update = |complete| {
+        let mut raw = crate::search_observations::tests::raw_file();
+        raw.file_size = Some(4096);
+        raw.complete_source_count = complete;
+        let reporter = Some("192.0.2.4:4661".parse().unwrap());
+        let mapped = crate::search_query::search_result_from_ed2k(
+            id,
+            &spec,
+            "global",
+            reporter,
+            raw.clone(),
+        );
+        crate::search_observations::ed2k(
+            mapped,
+            emulebb_metadata::MetadataObservationOrigin::Global,
+            reporter,
+            &raw,
+        )
+    };
+    assert_eq!(search.progress.observed_candidates, 0);
+    core.update_search_status(id, "running", None, Some("global"))
+        .await;
+    core.apply_search_live_update(id, &spec, update(None))
+        .await
+        .unwrap();
+    let first = core.search_progress(id).await.unwrap();
+    assert_eq!(
+        (first.observed_candidates, first.locally_filtered_candidates),
+        (1, 1)
+    );
+    assert_eq!(
+        core.metadata_store
+            .search_header(id.parse().unwrap())
+            .unwrap()
+            .unwrap()
+            .result_count,
+        0
+    );
+    core.update_search_status(id, "queued", Some("session-interrupted"), None)
+        .await;
+    core.update_search_status(id, "running", None, Some("global"))
+        .await;
+    core.apply_search_live_update(
+        id,
+        &spec,
+        SearchLiveUpdate::Progress(crate::SearchProgress::new(
+            "global-server-sweep",
+            0,
+            Some(2),
+            "servers",
+        )),
+    )
+    .await
+    .unwrap();
+    core.apply_search_live_update(id, &spec, update(Some(1)))
+        .await
+        .unwrap();
+    let running = core.search_progress(id).await.unwrap();
+    assert_eq!(running.phase, "global-server-sweep");
+    assert_eq!(
+        (
+            running.observed_candidates,
+            running.locally_filtered_candidates
+        ),
+        (2, 1)
+    );
+    assert!(core.stop_search(id).await.unwrap());
+    core.apply_search_live_update(id, &spec, update(None))
+        .await
+        .unwrap();
+    let stopped = core.search_progress(id).await.unwrap();
+    assert_eq!(stopped.phase, "stopped");
+    assert_eq!(
+        (
+            stopped.observed_candidates,
+            stopped.locally_filtered_candidates
+        ),
+        (2, 1)
+    );
+    let header = core
+        .metadata_store
+        .search_header(id.parse().unwrap())
+        .unwrap()
+        .unwrap();
+    assert_eq!(header.data.status, "stopped");
+    assert_eq!(header.result_count, 1);
+    let next = core.create_search(spec.clone()).await.unwrap();
+    core.fail_search(&next.id, &spec, "global", "search-send-retries-exhausted")
+        .await;
+    let failed = core.search_progress(&next.id).await.unwrap();
+    assert_eq!(failed.phase, "failed");
+    assert_eq!(failed.observed_candidates, 0);
+    let header = core
+        .metadata_store
+        .search_header(next.id.parse().unwrap())
+        .unwrap()
+        .unwrap();
+    assert_eq!(header.data.status, "error");
+    assert_eq!(
+        header.data.status_reason.as_deref(),
+        Some("search-send-retries-exhausted")
+    );
+    core.clear_searches().await.unwrap();
+    assert!(core.search_progress(id).await.is_none());
+    assert!(core.search_progress(&next.id).await.is_none());
+    assert!(core.search_queue.lock().release_drain_task_if_idle());
+    core.drain_persistence().await.unwrap();
+}
+
+#[tokio::test]
 async fn raw_search_evidence_counts_once_survives_filters_and_freezes_terminal_membership() {
     let root = unique_runtime_dir("search-corpus-ingestion");
     let network = test_network_config_with_store(
@@ -2495,6 +2628,10 @@ async fn raw_search_evidence_counts_once_survives_filters_and_freezes_terminal_m
         .unwrap()
         .unwrap();
     assert_eq!(completed.items[0].summary.name, "Sample.bin");
+    let progress = core.search_progress(&search.id).await.unwrap();
+    assert_eq!(progress.phase, "completed");
+    assert_eq!(progress.observed_candidates, 3);
+    assert_eq!(progress.locally_filtered_candidates, 1);
     assert!(!core.state.lock().await.searches.contains_key(&search.id));
     assert_eq!(
         core.metadata_store
@@ -2505,6 +2642,7 @@ async fn raw_search_evidence_counts_once_survives_filters_and_freezes_terminal_m
         2
     );
     core.delete_search(&search.id).await.unwrap();
+    assert!(core.search_progress(&search.id).await.is_none());
     raw.file_hash.0 = [0x56; 16];
     raw.file_size = None;
     core.apply_search_live_update(&search.id, &request, update(&raw))

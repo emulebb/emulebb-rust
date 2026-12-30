@@ -207,15 +207,16 @@ impl EmulebbCore {
             .owner(&self.metadata_store, &self.state)?;
         Ok(owner.search_results_page(query).await?)
     }
-    /// Ephemeral active-search telemetry; settled/restarted sessions need no cache.
+    /// Current or recently settled progress. Missing evidence is not a zero count.
     pub async fn search_progress(&self, id: &str) -> Option<SearchProgress> {
-        self.state
-            .lock()
-            .await
+        let state = self.state.lock().await;
+        state
             .searches
             .get(id)
             .filter(|search| matches!(search.status.as_str(), "queued" | "running"))
-            .map(|search| search.progress.clone())
+            .map(|search| &search.progress)
+            .or_else(|| state.settled_search_progress.get(id))
+            .cloned()
     }
     /// Stop collection durably before releasing queued or running execution.
     pub async fn stop_search(&self, search_id: &str) -> Result<bool> {

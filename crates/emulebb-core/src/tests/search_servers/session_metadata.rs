@@ -830,8 +830,17 @@ async fn global_search_retains_tcp_rows_and_both_incomplete_reasons_after_restar
     );
     core.complete_search_with_results(&search.id, &request, "global", reason.as_deref(), None)
         .await;
+    let progress = core.search_progress(&search.id).await.unwrap();
+    assert_eq!(
+        (
+            progress.observed_candidates,
+            progress.locally_filtered_candidates
+        ),
+        (1, 0)
+    );
     drop(core);
     let reopened = open();
+    assert!(reopened.search_progress(&search.id).await.is_none());
     let row = reopened
         .metadata_store
         .search_header(search.id.parse().unwrap())

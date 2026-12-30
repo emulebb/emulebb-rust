@@ -287,8 +287,12 @@ pub(super) async fn process(
         current.resolved_method = Some(method);
     }
     match command.phase {
-        Phase::Queued => current.progress = SearchProgress::new("queued", 0, None, ""),
-        Phase::Running => current.progress = SearchProgress::new("starting", 0, None, ""),
+        Phase::Queued => current
+            .progress
+            .change_phase(SearchProgress::new("queued", 0, None, "")),
+        Phase::Running => current
+            .progress
+            .change_phase(SearchProgress::new("starting", 0, None, "")),
         Phase::Completed => {
             current.progress.phase = "completed".into();
             if let Some(total) = current.progress.total_units {
@@ -317,8 +321,12 @@ pub(super) async fn process(
                 }
             }
         }
-        // Settled sessions are browsed from SQLite; keep runtime state active-only.
-        state.searches.remove(&command.id);
+        // Drop the session itself. Keep bounded progress only after commit.
+        if let Some(search) = state.searches.remove(&command.id) {
+            state
+                .settled_search_progress
+                .remember(search.id, search.progress);
+        }
         if let Some(cancel) = state.search_cancels.remove(&command.id)
             && matches!(command.phase, Phase::Error)
         {

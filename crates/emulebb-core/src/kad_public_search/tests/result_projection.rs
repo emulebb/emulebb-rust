@@ -195,6 +195,76 @@ fn aliases(names: &[&str], family: Option<&str>) -> Vec<Tag> {
 }
 
 #[tokio::test]
+async fn kad_filter_evidence_counts_entries_across_coalesced_notifications_and_aliases() {
+    let open = fixture();
+    let core = open();
+    assert!(core.search_queue.lock().claim_drain_task());
+    let spec = request("Sample");
+    let session = core.create_search(spec.clone()).await.unwrap();
+    let id = &session.id;
+    let (tx, rx) = watch::channel(0);
+    let (sink, mut updates) = mpsc::channel(8);
+    let mut filters = KeywordFilters {
+        primary: "sample",
+        restrictive_payload: &[],
+        rejections: Some(rx),
+        reported: 0,
+        sink: Some(&sink),
+    };
+    let candidate = |names: &[&str]| {
+        let mut raw =
+            KadSearchResult::from_tags(Ed2kHash::from_bytes([42; 16]), aliases(names, None));
+        raw.reporter_endpoint = Some("192.0.2.6:4672".parse().unwrap());
+        raw
+    };
+    let mut stream = tokio_stream::iter([
+        candidate(&["Unrelated.7z", "Samples.iso"]),
+        candidate(&["Sample.7z", "Sample.iso"]),
+    ]);
+    tx.send_replace(1);
+    tx.send_replace(3);
+    let raw = filters.next_match(&mut stream).await.unwrap();
+    assert_eq!(raw.names.len(), 2);
+    // A final notification may race the end of the stream. Count every
+    // upstream exclusion once, including those coalesced into a newer total.
+    tx.send_replace(5);
+    drop(tx);
+    assert!(filters.next_match(&mut stream).await.is_none());
+    while let Ok(update) = updates.try_recv() {
+        core.apply_search_live_update(id, &spec, update)
+            .await
+            .unwrap();
+    }
+    let filtered = core.search_progress(id).await.unwrap();
+    assert_eq!(
+        (
+            filtered.observed_candidates,
+            filtered.locally_filtered_candidates
+        ),
+        (6, 6)
+    );
+    assert!(saved_result(&core, id.parse().unwrap()).await.is_none());
+    let result = search_result_from_kad(id, &spec, raw.clone());
+    core.apply_search_live_update(id, &spec, crate::search_observations::kad(result, &raw))
+        .await
+        .unwrap();
+    core.complete_search_with_results(id, &spec, "kad", None, None)
+        .await;
+    let progress = core.search_progress(id).await.unwrap();
+    assert_eq!(
+        (
+            progress.observed_candidates,
+            progress.locally_filtered_candidates
+        ),
+        (7, 6)
+    );
+    assert!(saved_result(&core, id.parse().unwrap()).await.is_some());
+    core.clear_searches().await.unwrap();
+    assert!(core.search_queue.lock().release_drain_task_if_idle());
+    core.drain_persistence().await.unwrap();
+}
+
+#[tokio::test]
 async fn kad_alias_order_preserves_filtered_family_and_unfiltered_raw_evidence() {
     let open = fixture();
     let core = open();
@@ -241,6 +311,14 @@ async fn kad_alias_order_preserves_filtered_family_and_unfiltered_raw_evidence()
     let (id, accepted) = collect(&core, &mut now, spec, [(1, aliases(&pair, Some("Pro")))]).await;
     assert_eq!(accepted, 1);
     assert!(saved_result(&core, id).await.is_none());
+    let progress = core.search_progress(&id.to_string()).await.unwrap();
+    assert_eq!(
+        (
+            progress.observed_candidates,
+            progress.locally_filtered_candidates
+        ),
+        (1, 1)
+    );
     assert!(core.search_queue.lock().release_drain_task_if_idle());
     core.drain_persistence().await.unwrap();
     drop(core);

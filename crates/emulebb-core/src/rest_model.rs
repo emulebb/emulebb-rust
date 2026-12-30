@@ -411,6 +411,13 @@ pub struct SearchProgress {
     pub total_units: Option<u32>,
     /// Human-readable unit label such as `servers`; empty for unbounded phases.
     pub unit: String,
+    /// Observations considered by local filters, including repeated hits.
+    /// A Kad entry with several names counts once.
+    #[serde(default)]
+    pub observed_candidates: u64,
+    /// Subset excluded entirely by local matching, independent of transport status.
+    #[serde(default)]
+    pub locally_filtered_candidates: u64,
 }
 
 impl SearchProgress {
@@ -425,7 +432,24 @@ impl SearchProgress {
             completed_units: u32::try_from(completed_units).unwrap_or(u32::MAX),
             total_units: total_units.map(|value| u32::try_from(value).unwrap_or(u32::MAX)),
             unit: unit.into(),
+            ..Self::default()
         }
+    }
+
+    pub(crate) fn observe(&mut self, count: u64, filtered: bool) {
+        self.observed_candidates = self.observed_candidates.saturating_add(count);
+        if filtered {
+            self.locally_filtered_candidates =
+                self.locally_filtered_candidates.saturating_add(count);
+        }
+    }
+
+    /// A new phase or dispatch attempt resets work units only.
+    pub(crate) fn change_phase(&mut self, next: Self) {
+        self.phase = next.phase;
+        self.completed_units = next.completed_units;
+        self.total_units = next.total_units;
+        self.unit = next.unit;
     }
 }
 
