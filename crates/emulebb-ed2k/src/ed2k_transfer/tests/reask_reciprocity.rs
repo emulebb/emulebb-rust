@@ -426,7 +426,7 @@ async fn startup_reasks_require_proof_of_absence_even_after_a_failed_page() {
     drop(metadata);
     let runtime = Ed2kTransferRuntime::load_or_create_with_metadata_and_config_catalog_mode(
         dir.path(),
-        emulebb_metadata::MetadataStore::open(&dir.path().join("metadata.sqlite")).unwrap(),
+        emulebb_metadata::MetadataStore::open(dir.path().join("metadata.sqlite")).unwrap(),
         &Ed2kRuntimeConfig::default(),
         true,
     )

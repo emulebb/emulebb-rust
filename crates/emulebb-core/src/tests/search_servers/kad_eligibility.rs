@@ -25,7 +25,7 @@ fn fixture(ed2k: bool) -> EmulebbCore {
     core
 }
 
-fn requests() -> [(SearchCreate, &'static str); 3] {
+fn requests() -> [(SearchCreate, &'static str, &'static str); 4] {
     let sample = SearchCreate {
         query: "Sample".into(),
         method: "automatic".into(),
@@ -38,6 +38,15 @@ fn requests() -> [(SearchCreate, &'static str); 3] {
                 ..sample.clone()
             },
             "3 UTF-8 bytes",
+            "ab cd Sample.bin",
+        ),
+        (
+            SearchCreate {
+                query: "HD AND TV".into(),
+                ..sample.clone()
+            },
+            "3 UTF-8 bytes",
+            "HD TV.bin",
         ),
         (
             SearchCreate {
@@ -45,6 +54,7 @@ fn requests() -> [(SearchCreate, &'static str); 3] {
                 ..sample.clone()
             },
             "compound extensions",
+            "Sample.tar.GZ",
         ),
         (
             SearchCreate {
@@ -52,6 +62,7 @@ fn requests() -> [(SearchCreate, &'static str); 3] {
                 ..sample
             },
             "65500",
+            "Sample.bin",
         ),
     ]
 }
@@ -59,7 +70,7 @@ fn requests() -> [(SearchCreate, &'static str); 3] {
 #[tokio::test]
 async fn kad_only_rejects_impossible_searches_before_allocation_but_accepts_the_ceiling() {
     let core = fixture(false);
-    for (mut request, reason) in requests() {
+    for (mut request, reason, _) in requests() {
         for method in ["automatic", "kad"] {
             request.method = method.into();
             let error = core
@@ -150,13 +161,13 @@ async fn deliver(core: &EmulebbCore, session: &Search, name: &str, sources: u32,
 async fn automatic_kad_ineligible_searches_wait_for_one_server_slot_and_keep_matching_results() {
     let core = fixture(true);
     let mut sessions = Vec::new();
-    for (request, _) in requests() {
+    for (request, _, name) in requests() {
         let session = core.create_search(request).await.unwrap();
         assert_eq!(
             session.status_reason.as_deref(),
             Some("waiting-for-server-connection")
         );
-        sessions.push(session);
+        sessions.push((session, name));
     }
     let mut now = std::time::Instant::now();
     let ready = |server| SearchBackendReadiness { server, kad: true };
@@ -167,10 +178,7 @@ async fn automatic_kad_ineligible_searches_wait_for_one_server_slot_and_keep_mat
             .dispatches
             .is_empty()
     );
-    for (session, name) in sessions
-        .iter()
-        .zip(["ab cd Sample.bin", "Sample.tar.GZ", "Sample.bin"])
-    {
+    for (session, name) in sessions {
         {
             let mut queue = core.search_queue.lock();
             let tick = queue.tick(now, ready(true));
@@ -189,12 +197,12 @@ async fn automatic_kad_ineligible_searches_wait_for_one_server_slot_and_keep_mat
         }
         core.update_search_status(&session.id, "running", None, Some("global"))
             .await;
-        deliver(&core, session, name, 65_501, 1).await;
+        deliver(&core, &session, name, 65_501, 1).await;
         if session.spec.extension == "tar.gz" {
-            deliver(&core, session, "Sample.gz", 65_501, 2).await;
+            deliver(&core, &session, "Sample.gz", 65_501, 2).await;
         }
         if session.spec.min_availability.is_some() {
-            deliver(&core, session, name, 65_500, 3).await;
+            deliver(&core, &session, name, 65_500, 3).await;
         }
         core.search_queue.lock().finish(ConcreteSearchLane::Server);
         core.complete_search_with_results(&session.id, &session.spec, "global", None, None)

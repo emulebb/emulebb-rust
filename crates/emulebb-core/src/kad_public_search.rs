@@ -343,6 +343,7 @@ mod tests {
     fn kad_eligibility_checks_only_the_chosen_primary_key() {
         for (query, expected) in [
             ("ab Sample", "sample"),
+            (r#""AND" HD"#, "and"),
             ("Sample OR ab", "sample"),
             ("Sample NOT ab", "sample"),
             (r#""Sample ab""#, "sample"),
@@ -365,6 +366,26 @@ mod tests {
                 kad_public_search_request(&request(query)).is_err(),
                 "{query}"
             );
+        }
+    }
+
+    #[test]
+    fn explicit_and_never_competes_with_a_three_byte_kad_operand() {
+        for query in ["HD MP3", "HD AND MP3"] {
+            let (wire, primary) = kad_public_search_request(&request(query)).unwrap();
+            assert_eq!(primary, "mp3", "{query}");
+            assert_eq!(wire.target, keyword_hash_target("mp3"));
+            assert_eq!(wire.restrictive_payload, b"\x01\x06\x00HD MP3");
+            let mut result = KadSearchResult::from_tags(
+                Ed2kHash::from_bytes([1; 16]),
+                vec![
+                    Tag::filename("TV.MP3"),
+                    Tag::filename("HD.MP3"),
+                    Tag::filesize(4096),
+                ],
+            );
+            retain_matching_keyword_names(&mut result, &primary, &wire.restrictive_payload);
+            assert_eq!(result.names, ["HD.MP3"]);
         }
     }
 
