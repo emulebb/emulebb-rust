@@ -1171,8 +1171,10 @@ async fn cold_scan_hash_queue_replays_all_pages_in_native_path_order() {
     assert_eq!(queue.buffered(), rows);
     for (index, expected) in paths.into_iter().enumerate() {
         let target = queue.next(&core).await.unwrap().unwrap();
+        // Windows enumeration opens the verbatim path even for short names.
+        let expected = long_path(&expected);
         assert_eq!(target.path, expected);
-        assert_eq!(target.key, long_path(&expected));
+        assert_eq!(target.key, expected);
         assert_eq!(target.reason, "new");
         assert_eq!(target.id, format!("hash-{index:06}"));
         assert_eq!(target.order, index);
