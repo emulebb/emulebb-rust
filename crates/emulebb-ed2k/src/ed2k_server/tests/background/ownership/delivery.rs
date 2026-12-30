@@ -1,3 +1,5 @@
+mod measurement;
+
 use super::*;
 use crate::ed2k_server::Ed2kServerSearchObservation;
 use tokio::sync::mpsc;
@@ -15,9 +17,9 @@ enum Delivery {
     Final,
 }
 
-async fn send_full_page(stream: &mut TcpStream, more: bool) {
-    let mut payload = u32::from(ROWS).to_le_bytes().to_vec();
-    for marker in 1..=ROWS {
+async fn send_batch(stream: &mut TcpStream, rows: u8, more: bool) {
+    let mut payload = u32::from(rows).to_le_bytes().to_vec();
+    for marker in 1..=rows {
         let row = search_result_page_fixture(marker, false);
         payload.extend_from_slice(&row[4..row.len() - 1]);
     }
@@ -32,24 +34,32 @@ async fn expect_row(
     observations: &mut mpsc::Receiver<Ed2kServerSearchObservation>,
     endpoint: SocketAddr,
     marker: u8,
-) {
+) -> Ed2kServerSearchObservation {
     let row = observations.recv().await.expect("accepted page lost a row");
     assert_eq!(row.server_endpoint, endpoint);
     assert_eq!(row.file.file_hash, Ed2kHash([marker; 16]));
+    row
 }
 
-async fn exercise_socket_while_full(
+async fn wait_for_full_sink(observations: &mpsc::Receiver<Ed2kServerSearchObservation>) {
+    while observations.is_empty() {
+        assert!(
+            !observations.is_closed(),
+            "page ended before the queue filled"
+        );
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(observations.len(), 1);
+    assert_eq!(observations.capacity(), 0);
+}
+
+async fn expect_callback(
     handle: &Ed2kServerSearchHandle,
-    context: &BackgroundTestContext,
     stream: &mut TcpStream,
-    started: TokioInstant,
+    generation: u64,
+    client_id: u32,
+    deadline: std::time::Instant,
 ) {
-    // This unsolicited page must not stand in for a continuation that
-    // has not yet been requested. The following identity proves it was read.
-    send_page(stream, 240, false).await;
-    let client_id = 0x1234;
-    let deadline = std::time::Instant::now() + Duration::from_secs(1);
-    let generation = context.state.read().await.session_generation;
     let callback = request_callback_via_background_session(
         handle,
         stream.local_addr().unwrap(),
@@ -68,6 +78,21 @@ async fn exercise_socket_while_full(
         next_command(stream).await,
         (OP_CALLBACKREQUEST, client_id.to_le_bytes().to_vec())
     );
+}
+
+async fn exercise_socket_while_full(
+    handle: &Ed2kServerSearchHandle,
+    context: &BackgroundTestContext,
+    stream: &mut TcpStream,
+    started: TokioInstant,
+) {
+    // This unsolicited page must not stand in for a continuation that
+    // has not yet been requested. The following identity proves it was read.
+    send_page(stream, 240, false).await;
+    let client_id = 0x1234;
+    let deadline = std::time::Instant::now() + Duration::from_secs(1);
+    let generation = context.state.read().await.session_generation;
+    expect_callback(handle, stream, generation, client_id, deadline).await;
     assert!(std::time::Instant::now() < deadline);
     let callback_at = started.elapsed();
 
@@ -89,18 +114,31 @@ async fn exercise_socket_while_full(
 }
 
 async fn expect_fresh_query(handle: &Ed2kServerSearchHandle, stream: &mut TcpStream) {
+    expect_query(handle, stream, "fresh result", 250, None).await;
+}
+
+async fn expect_query(
+    handle: &Ed2kServerSearchHandle,
+    stream: &mut TcpStream,
+    query: &str,
+    marker: u8,
+    sink: Option<mpsc::Sender<Ed2kServerSearchObservation>>,
+) {
     let cancel = CancellationToken::new();
     let request = search_keyword_via_background_session(
         handle,
-        "fresh result",
+        query,
         Default::default(),
         BUDGET,
         &cancel,
-        None,
+        sink,
     );
     let reply = async {
-        assert_eq!(next_command(stream).await.0, OP_SEARCHREQUEST);
-        send_page(stream, 250, false).await;
+        assert_eq!(
+            next_command(stream).await,
+            (OP_SEARCHREQUEST, encode_search_request(query).unwrap())
+        );
+        send_page(stream, marker, false).await;
     };
     let (outcome, ()) = tokio::time::timeout(BUDGET, async { tokio::join!(request, reply) })
         .await
@@ -109,7 +147,7 @@ async fn expect_fresh_query(handle: &Ed2kServerSearchHandle, stream: &mut TcpStr
         panic!("expected a fresh query reply");
     };
     assert_eq!(rows.len(), 1);
-    assert_eq!(rows[0].file_hash, Ed2kHash([250; 16]));
+    assert_eq!(rows[0].file_hash, Ed2kHash([marker; 16]));
 }
 
 async fn check_delivery(mode: Delivery) {
@@ -149,14 +187,11 @@ async fn check_delivery(mode: Delivery) {
             result = &mut search => panic!("search ended before dispatch: {result:?}"),
             command = next_command(&mut stream) => assert_eq!(command.0, OP_SEARCHREQUEST),
         }
-        send_full_page(&mut stream, mode != Delivery::Final).await;
+        send_batch(&mut stream, ROWS, mode != Delivery::Final).await;
         expect_row(&mut observations, endpoint, 1).await;
         if mode != Delivery::Fast {
             // Hold the first commit acknowledgement with row two queued.
-            while observations.is_empty() {
-                tokio::task::yield_now().await;
-            }
-            assert_eq!(observations.len(), 1);
+            wait_for_full_sink(&observations).await;
         }
         match mode {
             Delivery::Slow => {
