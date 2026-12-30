@@ -136,8 +136,20 @@ test("documentation shows one example queue on desktop and phone", async ({ page
   await nav.getByRole("link", { name: "Downloads" }).click();
   const actions = downloads.getByRole("button", { name: `Actions for ${jobs[0].name}`, exact: true });
   await expect(actions).toBeVisible();
-  await expect(downloads.getByRole("columnheader", { name: "Progress" })).toBeInViewport({ ratio: 1 });
+  const checkPhoneSummary = async () => {
+    await expect(downloads.getByRole("columnheader", { name: "Progress" })).toBeInViewport({ ratio: 1 });
+    await expect(downloads.getByText("72.4%", { exact: true })).toBeInViewport({ ratio: 1 });
+    await expect(actions).toBeInViewport({ ratio: 1 });
+  };
+  await checkPhoneSummary();
   await capture("phone-downloads.png");
+
+  // Laptop and CI images resolve system-ui to fonts with different glyph widths.
+  const wideLabels = await page.addStyleTag({
+    content: ".transfers-table .status-pill, .transfers-table th { letter-spacing: 0.065em }"
+  });
+  await checkPhoneSummary();
+  await wideLabels.evaluate(style => { style.parentNode?.removeChild(style); });
 
   await actions.click();
   const sheet = page.getByRole("dialog", { name: jobs[0].name, exact: true });
