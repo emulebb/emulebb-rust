@@ -39,7 +39,58 @@ async fn issue_lease(dir: &Path, port: u16, previous: &mut u64, validity_ms: u64
         now + validity_ms
     )
     .unwrap();
-    tmp.persist(dir.join("lease.json")).unwrap();
+    let path = dir.join("lease.json");
+    // WHY: A Windows reader can briefly block the simulated provider's rename
+    // (access denied or sharing violation). Retry the same staged lease so the
+    // old file stays visible and the original expiry still applies.
+    let mut retries = 5;
+    loop {
+        match tmp.persist(&path) {
+            Ok(_) => break,
+            Err(err)
+                if cfg!(windows)
+                    && retries > 0
+                    && matches!(err.error.raw_os_error(), Some(5 | 32)) =>
+            {
+                retries -= 1;
+                tmp = err.file;
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            Err(err) => panic!("failed to publish forwarded port lease: {err}"),
+        }
+    }
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn lease_replacement_waits_for_a_reader_without_delete_sharing() {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("lease.json");
+    std::fs::write(&path, b"previous lease").unwrap();
+    let reader = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ)
+        .open(&path)
+        .unwrap();
+    let mut issued = 0;
+    {
+        // With no previous timestamp the first suspension is the rename retry.
+        let mut publish = std::pin::pin!(issue_lease(dir.path(), 20019, &mut issued, 3_000));
+        assert!(futures_util::poll!(&mut publish).is_pending());
+        assert_eq!(std::fs::read(&path).unwrap(), b"previous lease");
+        drop(reader);
+        publish.await;
+    }
+    assert_eq!(
+        std::fs::read_to_string(path).unwrap(),
+        format!(
+            r#"{{"port":20019,"issuedAtUnixMs":{issued},"expiresAtUnixMs":{}}}"#,
+            issued + 3_000
+        )
+    );
 }
 
 async fn wait_for(
