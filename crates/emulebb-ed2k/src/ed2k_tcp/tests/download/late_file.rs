@@ -148,8 +148,18 @@ async fn exercise(case: Case) -> usize {
         let (mut stream, _) = listener.accept().await.unwrap();
         start_plain_download_session(&mut stream, endpoint, &secure).await;
         let mut greetings = 1;
-        answer_startup_metadata(&mut stream, &first, size, "one.bin", false).await;
-        // No alternate existed at HELLO or the initial metadata request.
+        let first_request = read_packet(&mut stream).await;
+        assert_startup_multipacket_ext2(
+            first_request[0],
+            first_request[5],
+            &first_request[6..],
+            &first,
+            size,
+            false,
+        );
+        // Admit the other execution after the initial request. Keep the
+        // answer gated until it owns storage, so a simultaneous metadata
+        // write cannot turn this wire test into a capacity race.
         let target = admit_download_job(&runtime, second, "two.bin".into(), size);
         runtime.ensure_job(&target).await.unwrap();
         let permit = runtime
@@ -170,6 +180,12 @@ async fn exercise(case: Case) -> usize {
             loan,
             permit,
         });
+        stream
+            .write_all(&encode_startup_multipacket_ext2_answer(
+                &first, size, "one.bin", false,
+            ))
+            .await
+            .unwrap();
         if case.contended() {
             assert_eq!(read_packet(&mut stream).await[5], OP_STARTUPLOADREQ);
             stream.write_all(&encode_accept_upload_req()).await.unwrap();
