@@ -3851,8 +3851,26 @@ struct KadSourcePublishCompletion {
 enum KadSharedPublishError {
     Busy,
     TimedOut,
-    KeywordDeferred,
-    Failed(String),
+    DestinationDeferred,
+    Failed(DhtError),
+}
+
+impl From<DhtError> for KadSharedPublishError {
+    fn from(error: DhtError) -> Self {
+        match error {
+            DhtError::SearchBusy => Self::Busy,
+            DhtError::SearchTimeout => Self::TimedOut,
+            err if err.is_rate_limited() => Self::DestinationDeferred,
+            err => Self::Failed(err),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum KadPublishRollback {
+    Busy { started_at: Instant },
+    Withdrawn,
+    Paced { now: Instant },
 }
 
 #[derive(Debug, Default)]
@@ -4075,7 +4093,7 @@ fn drain_kad_notes_dirty(
         Err(poisoned) => poisoned.into_inner().drain().collect(),
     };
     for file_hash in dirty {
-        schedule.reset_notes(&file_hash);
+        schedule.reset_notes(&file_hash, None);
     }
 }
 
@@ -4229,15 +4247,20 @@ fn rewind_kad_publish_admission(
     kind: KadSharedPublishKind,
     file_hashes: &[String],
     keyword: Option<&str>,
-    unstarted: Option<Instant>,
+    reason: KadPublishRollback,
 ) {
     let key = match kind {
         KadSharedPublishKind::Keyword => {
             let term = keyword
                 .and_then(MetadataKadOutboundKeyword::new)
                 .expect("keyword publication carries its nonempty term");
-            if let Some(at) = unstarted {
-                schedule.cancel_keyword_pacing(keyword_target(term.as_str()), at);
+            let target = keyword_target(term.as_str());
+            match reason {
+                KadPublishRollback::Busy { started_at } => {
+                    schedule.cancel_keyword_pacing(target, started_at);
+                }
+                KadPublishRollback::Paced { now } => schedule.pace_keyword(target, now),
+                KadPublishRollback::Withdrawn => {}
             }
             for hash in file_hashes {
                 schedule.reset_keyword(hash, term.as_str());
@@ -4253,11 +4276,15 @@ fn rewind_kad_publish_admission(
         KadSharedPublishKind::Source => MetadataKadOutboundPublishKey::Source,
         KadSharedPublishKind::Notes => MetadataKadOutboundPublishKey::Notes,
     };
+    let retry_at = match reason {
+        KadPublishRollback::Paced { now } => Some(now + emulebb_kad_dht::DESTINATION_WINDOW),
+        KadPublishRollback::Busy { .. } | KadPublishRollback::Withdrawn => None,
+    };
     for file_hash in file_hashes {
         if kind == KadSharedPublishKind::Source {
-            schedule.reset_source(file_hash);
+            schedule.reset_source(file_hash, retry_at);
         } else {
-            schedule.reset_notes(file_hash);
+            schedule.reset_notes(file_hash, retry_at);
         }
         if let Err(error) = metadata_store.delete_kad_outbound_publish(file_hash, &key) {
             tracing::warn!(
@@ -4837,12 +4864,7 @@ async fn publish_kad_due_shared_files(
                         keyword: None,
                         source: Some(KadSourcePublishCompletion { attempt, guard }),
                         started_at,
-                        result: match result {
-                            Ok(stats) => Ok(stats),
-                            Err(DhtError::SearchBusy) => Err(KadSharedPublishError::Busy),
-                            Err(DhtError::SearchTimeout) => Err(KadSharedPublishError::TimedOut),
-                            Err(error) => Err(KadSharedPublishError::Failed(error.to_string())),
-                        },
+                        result: result.map_err(KadSharedPublishError::from),
                     }
                 });
             }
@@ -4931,17 +4953,7 @@ async fn publish_kad_due_shared_files(
                             keyword: Some((keyword, keyword_hash)),
                             source: None,
                             started_at,
-                            result: match result {
-                                Ok(stats) => Ok(stats),
-                                Err(DhtError::SearchBusy) => Err(KadSharedPublishError::Busy),
-                                Err(DhtError::SearchTimeout) => {
-                                    Err(KadSharedPublishError::TimedOut)
-                                }
-                                Err(error) if error.is_rate_limited() => {
-                                    Err(KadSharedPublishError::KeywordDeferred)
-                                }
-                                Err(error) => Err(KadSharedPublishError::Failed(error.to_string())),
-                            },
+                            result: result.map_err(KadSharedPublishError::from),
                         }
                     });
                 }
@@ -5030,12 +5042,7 @@ async fn publish_kad_due_shared_files(
                         keyword: None,
                         source: None,
                         started_at,
-                        result: match result {
-                            Ok(stats) => Ok(stats),
-                            Err(DhtError::SearchBusy) => Err(KadSharedPublishError::Busy),
-                            Err(DhtError::SearchTimeout) => Err(KadSharedPublishError::TimedOut),
-                            Err(error) => Err(KadSharedPublishError::Failed(error.to_string())),
-                        },
+                        result: result.map_err(KadSharedPublishError::from),
                     }
                 });
             }
@@ -5224,7 +5231,7 @@ async fn drain_completed_kad_publish_tasks(
                     outcome.kind,
                     &withdrawn,
                     keyword,
-                    None,
+                    KadPublishRollback::Withdrawn,
                 );
             }
         }
@@ -5341,12 +5348,10 @@ async fn drain_completed_kad_publish_tasks(
                 }
             },
             Err(
-                failure @ (KadSharedPublishError::Busy | KadSharedPublishError::KeywordDeferred),
+                failure
+                @ (KadSharedPublishError::Busy | KadSharedPublishError::DestinationDeferred),
             ) => {
                 let busy = matches!(failure, KadSharedPublishError::Busy);
-                if !busy && let Some((_, target)) = &outcome.keyword {
-                    schedule.pace_keyword(*target, Instant::now());
-                }
                 match outcome.kind {
                     KadSharedPublishKind::Keyword => {
                         if let Some(keyword) = keyword {
@@ -5372,7 +5377,15 @@ async fn drain_completed_kad_publish_tasks(
                     outcome.kind,
                     &outcome.file_hashes,
                     keyword,
-                    busy.then_some(outcome.started_at),
+                    if busy {
+                        KadPublishRollback::Busy {
+                            started_at: outcome.started_at,
+                        }
+                    } else {
+                        KadPublishRollback::Paced {
+                            now: Instant::now(),
+                        }
+                    },
                 );
                 diag_kad_event::publish_failure(
                     diag_publish_kind(outcome.kind),
@@ -5415,6 +5428,24 @@ async fn drain_completed_kad_publish_tasks(
                 );
             }
             Err(KadSharedPublishError::Failed(error)) => {
+                // A silent contact (such as the retired Buddy) must not cost
+                // five hours when the other indexes were locally unreachable.
+                // Keep the failure visible. No STORE was sent in this case.
+                let retry = outcome.kind == KadSharedPublishKind::Source
+                    && matches!(error, DhtError::PublishLookupPartiallyPaced)
+                    && schedule.take_source_lookup_retry(&primary_file_hash);
+                if retry {
+                    rewind_kad_publish_admission(
+                        &runtime.metadata_store,
+                        schedule,
+                        outcome.kind,
+                        &outcome.file_hashes,
+                        keyword,
+                        KadPublishRollback::Paced {
+                            now: Instant::now(),
+                        },
+                    );
+                }
                 record_kad_file_publication_failure(
                     runtime,
                     outcome.kind,
@@ -5427,14 +5458,15 @@ async fn drain_completed_kad_publish_tasks(
                     diag_publish_kind(outcome.kind),
                     &primary_file_hash,
                     outcome.file_hashes.len(),
-                    "failed",
+                    if retry { "lookupRetry" } else { "failed" },
                     elapsed_ms,
-                    &error,
+                    &error.to_string(),
                 );
                 tracing::debug!(
                     file_hash = %primary_file_hash,
                     kind = outcome.kind.label(),
                     elapsed_ms,
+                    retry_after_pacing = retry,
                     "Kad shared-file publish attempt failed: {error}"
                 );
             }
