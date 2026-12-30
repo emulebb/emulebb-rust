@@ -18,14 +18,38 @@ fn skip_optional_stun(guarded: bool, requested: impl FnOnce() -> bool) -> bool {
     cfg!(feature = "packet-diagnostics") && !guarded && requested()
 }
 
+/// Optional discovery never supplies VPN Guard admission. When a required
+/// guard check already observed the exit, also consume it for UDP reasks.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum StunSource {
+    Off,
+    GuardOnly,
+    Public,
+}
+
+impl StunSource {
+    fn select(public_stun: bool, guard_probes: bool) -> Self {
+        match (public_stun, guard_probes) {
+            (true, _) => Self::Public,
+            (false, true) => Self::GuardOnly,
+            (false, false) => Self::Off,
+        }
+    }
+}
+
 fn start_stun_mapping_sample(
+    source: StunSource,
     enable_udp_reask: bool,
     diagnostics_configured: bool,
     start: impl FnOnce(),
 ) {
     // WHY: Comparing two destinations adds outbound traffic but yields no
     // listener reachability evidence. Gate it before spawning the task.
-    if cfg!(feature = "packet-diagnostics") && enable_udp_reask && diagnostics_configured {
+    if cfg!(feature = "packet-diagnostics")
+        && source == StunSource::Public
+        && enable_udp_reask
+        && diagnostics_configured
+    {
         start();
     }
 }
@@ -170,6 +194,7 @@ struct PeerRuntimeStart {
     mode: Ed2kServerConnectMode,
     kad_enabled: bool,
     server_enabled: bool,
+    public_stun: bool,
 }
 
 pub(super) struct PeerRuntimeRecovery {
@@ -798,6 +823,7 @@ impl EmulebbCore {
                 PeerRuntimeStart {
                     network,
                     mode: connect_mode,
+                    public_stun: settings.network.public_stun,
                     kad_enabled: kad_network_enabled,
                     server_enabled: true,
                 },
@@ -853,6 +879,7 @@ impl EmulebbCore {
             PeerRuntimeStart {
                 network,
                 mode: recovery.mode.clone(),
+                public_stun: settings.public_stun,
                 kad_enabled: settings.kad_enabled,
                 server_enabled,
             },
@@ -920,6 +947,7 @@ impl EmulebbCore {
             mode,
             kad_enabled: kad_network_enabled,
             server_enabled,
+            public_stun,
         } = startup;
         let admitted = network;
         let external = self.forwarded_port_source().is_external();
@@ -1529,17 +1557,21 @@ impl EmulebbCore {
                 },
                 Arc::clone(&shutdown),
             )));
-            // Public-IP fallback (H2): the reask obfuscation key is our public IP
-            // (eMule EncryptSendClient). It is normally learned from the server
-            // (OP_IDCHANGE), but in Kad-only / pre-connect / LowID it is unknown,
-            // which would block obfuscated reasks. Refresh the expiring STUN
-            // observation independently so live server evidence keeps precedence.
-            if skip_optional_stun(network.vpn_guard.mode.is_blocking(), || {
+            // Lookup permission follows the effective restart settings on both
+            // initial connect and route recovery. Server observations still win.
+            let isolated = skip_optional_stun(network.vpn_guard.mode.is_blocking(), || {
                 std::env::var("EMULEBB_RUST_DIAGNOSTIC_DISABLE_PUBLIC_STUN").as_deref() == Ok("1")
-            }) {
+            });
+            let source = StunSource::select(
+                public_stun && !isolated,
+                vpn_guard::requires_probe(&network),
+            );
+            if isolated {
                 tracing::info!("isolated diagnostics disabled optional public STUN probes");
-            } else {
-                if enable_udp_reask || kad_network_enabled {
+            }
+            if enable_udp_reask || kad_network_enabled {
+                tracing::info!(?source, "eD2K public IPv4 fallback selected");
+                if source != StunSource::Off {
                     tasks.push(tokio::spawn(run_ed2k_public_ip_probe(
                         emulebb_ed2k::networking::EgressBinding::new(
                             network.bind_ip,
@@ -1548,10 +1580,13 @@ impl EmulebbCore {
                         self.vpn_guard_egress.subscribe(),
                         ed2k_public_ip.clone(),
                         reachability_writer.clone(),
+                        (source == StunSource::Public)
+                            .then(emulebb_ed2k::stun::StunPublicIpProbe::default),
                         Arc::clone(&shutdown),
                     )));
                 }
                 start_stun_mapping_sample(
+                    source,
                     enable_udp_reask,
                     emulebb_diagnostics::configured_writer_directory().is_some(),
                     || {
@@ -2033,13 +2068,25 @@ mod ed2k_startup_candidate_tests {
     }
 
     #[test]
+    fn disabled_public_stun_can_only_reuse_required_guard_observations() {
+        for (guard_probes, expected) in [(false, StunSource::Off), (true, StunSource::GuardOnly)] {
+            let source = StunSource::select(false, guard_probes);
+            assert_eq!(source, expected);
+            start_stun_mapping_sample(source, true, true, || panic!("unexpected public probe"));
+            assert_eq!(StunSource::select(true, guard_probes), StunSource::Public);
+        }
+    }
+
+    #[test]
     fn startup_stun_mapping_sample_requires_reask_and_active_packet_diagnostics() {
         for (reask, configured) in [(true, false), (false, true), (false, false)] {
-            start_stun_mapping_sample(reask, configured, || panic!("unexpected STUN sample"));
+            start_stun_mapping_sample(StunSource::Public, reask, configured, || {
+                panic!("unexpected STUN sample")
+            });
         }
 
         let mut started = false;
-        start_stun_mapping_sample(true, true, || started = true);
+        start_stun_mapping_sample(StunSource::Public, true, true, || started = true);
         assert_eq!(started, cfg!(feature = "packet-diagnostics"));
     }
 

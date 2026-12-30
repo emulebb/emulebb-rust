@@ -109,8 +109,10 @@ setting_group!(NetworkValues,SavedNetwork,NetworkPartial,"network", { leaves {
     ed2k_enabled:bool = true => ("ed2kEnabled",Rule::Boolean,Restart,"none"),
     kad_enabled:bool = true => ("kadEnabled",Rule::Boolean,Restart,"none"),
     auto_connect:bool = true => ("autoConnect",Rule::Boolean,Restart,"none"),
-    // Android users choose whether to contact community list providers in the WebUI.
+    // Consent to contact a list provider and permission to query a public
+    // STUN server are independent. Neither is implied by importing a file.
     auto_seed_discovery:bool = cfg!(not(target_os = "android")) => ("autoSeedDiscovery",Rule::Boolean,Restart,"none"),
+    public_stun:bool = cfg!(not(target_os = "android")) => ("publicStun",Rule::Boolean,Restart,"none"),
     remember_kad_buddies:bool = true => ("rememberKadBuddies",Rule::Boolean,Live,"none"),
     nickname:String = DEFAULT_NICKNAME.into() => ("nickname",Rule::Text {min_bytes:1,max_bytes:128,forbid_controls:true,require_nonblank:false},Restart,"none"),
     wire_identity:WireIdentity = WireIdentity::default() => ("wireIdentity",Rule::WireIdentity,Restart,"none"),

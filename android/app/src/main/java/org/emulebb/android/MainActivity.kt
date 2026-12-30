@@ -227,7 +227,8 @@ class MainActivity : Activity() {
         regenerate = button("Regenerate API key") { key.setText(ShellFiles.newKey()) }
         save = button("Save settings", R.id.save_settings) { saveSettings(false) }
         label("Starting enables eD2K and Kad. New profiles connect to known peers and share Incoming files automatically.")
-        label("To find peers, import lists in Servers or Kad in the WebUI. Automatic list downloads are off by default. You can enable them in Settings.")
+        label("Import lists in Servers or Kad in the WebUI. Automatic list downloads are off by default. Public STUN address checks are also off by default.")
+        label("Enable either in WebUI Settings and restart. Providers see your IP address and STUN servers see your UDP port. VPN Guard checks are separate.")
         storagePaths = label("", R.id.storage_paths)
         start = button("Start", R.id.start_service) { saveSettings(true) }
         stop = button("Stop daemon", R.id.stop_service) { requestStop(exit = false) }

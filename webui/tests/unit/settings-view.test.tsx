@@ -156,6 +156,26 @@ describe("NAT status", () => {
 });
 
 describe("canonical settings", () => {
+  it("discloses public IP checks and saves STUN separately from discovery lists", async () => {
+    const { patch, session } = mount();
+    const name = "Use public STUN servers";
+    const stun = screen.getByLabelText(name, { exact: true });
+    const lists = screen.getByLabelText("Fetch initial discovery lists automatically", { exact: true });
+    expect(lists).toHaveAccessibleDescription(/Providers see your IP address/);
+    expect(stun).toHaveAccessibleDescription(/Google, Cloudflare, Nextcloud or Twilio.*IP address and UDP port.*VPN Guard/);
+    expect(screen.getByText("security.vpnGuard.allowedPublicIpCidrs").parentElement)
+      .toHaveTextContent(/Block mode.*STUN and HTTPS checks even when Use public STUN servers is off/);
+    expect(stun).toBeChecked();
+    useCustom(name);
+    fireEvent.click(stun);
+    save();
+    await waitFor(() => expect(patch).toHaveBeenCalledWith({
+      expectedRevision: "9007199254740993", set: { network: { publicStun: false } }
+    }, session.signal));
+    expect(await screen.findByText("Saved changes require a daemon restart.")).toBeVisible();
+    expect(lists).toBeChecked();
+  });
+
   it("uses Unicode whitespace for required interface text and preserves its spelling", () => {
     const field = settingsSurfaceFixture.fields.find((item) => item.key === "network.p2p.bindInterface")!;
     const draft = { mode: "custom" as const, text: "\u0085", unset: false };

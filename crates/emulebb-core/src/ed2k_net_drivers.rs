@@ -122,14 +122,23 @@ pub(crate) async fn run_ed2k_public_ip_probe(
     mut bindings: tokio::sync::watch::Receiver<crate::vpn_guard::EgressProbeState>,
     public_ip: ExternalReachability,
     public_ip_writer: RuntimeReachabilityWriter,
+    mut stun: Option<StunPublicIpProbe>,
     shutdown: Arc<AtomicBool>,
 ) {
-    let mut stun = StunPublicIpProbe::default();
     while !shutdown.load(Ordering::Relaxed) {
         // Publishing an exit can synchronously revoke this registration.
         // Never retain the watch read lock across that callback.
         let observation = bindings.borrow_and_update().verified_stun_for(&binding);
-        let refresh_at = if let Some(at) = reuse_guard_stun(observation, &public_ip_writer) {
+        let reused = reuse_guard_stun(observation, &public_ip_writer);
+        // A guard-only subscription has no probe client. Do not resolve public
+        // hosts or schedule retries when a report expires or is revoked.
+        let Some(stun) = stun.as_mut() else {
+            if bindings.changed().await.is_err() {
+                return;
+            }
+            continue;
+        };
+        let refresh_at = if let Some(at) = reused {
             at
         } else {
             let dns = bindings.borrow().binding.dns_for(&binding);

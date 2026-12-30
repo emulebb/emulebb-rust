@@ -181,8 +181,21 @@ settings. Mutable client settings live in the profile database.
 
 Startup may fetch discovery inputs and start configured networking.
 
+**Public IP checks.** After P2P starts, the daemon can ask Google, Cloudflare,
+Nextcloud or Twilio for your public IPv4 address. These STUN servers see your
+IP address and UDP port. **Use public STUN servers** is off by default on
+Android (APK and native archive). Other targets enable it by default. Change it independently
+of list downloads in **Settings** and restart. With it off, peers and servers
+can still report your address. Until it is known, the daemon may delay
+obfuscated UDP requests to check your queue position.
+
+**VPN Guard** in **Block** mode with allowed public IP networks still needs
+STUN and HTTPS checks. The HTTPS services (api.ipify.org, ipv4.icanhazip.com,
+checkip.amazonaws.com, v4.ident.me and ipecho.net) also see your IP address
+and port.
+
 **To upgrade**, stop the old daemon and start the new version with the same
-profile. Schema 159 opens directly. For schemas 147–158, the daemon backs up
+profile. Schema 160 opens directly. For schemas 147–159, the daemon backs up
 the database and any existing bootstrap TOML before upgrading the database
 and saved settings. The TOML stays unchanged. For earlier schemas, keep
 the original profile and start with a fresh one. The
