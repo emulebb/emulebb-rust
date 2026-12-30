@@ -245,14 +245,17 @@ impl MetadataStore {
                    AND t.payload_complete=0 AND t.final_rehash_pending=0
                  ORDER BY r.start_offset,r.end_offset LIMIT 1",
             )?
-            .query_row(params![token.job_id.get(), token.generation], |row| {
-                Ok((
-                    row.get::<_, u64>(0)?,
-                    row.get::<_, u64>(1)?,
-                    row.get::<_, u64>(2)?,
-                    row.get::<_, u64>(3)?,
-                ))
-            })
+            .query_row(
+                params![token.job_id, i64::try_from(token.generation)?],
+                |row| {
+                    Ok((
+                        crate::sql_value::unsigned::<u64>(row, 0)?,
+                        crate::sql_value::unsigned::<u64>(row, 1)?,
+                        crate::sql_value::unsigned::<u64>(row, 2)?,
+                        crate::sql_value::unsigned::<u64>(row, 3)?,
+                    ))
+                },
+            )
             .optional()?
         else {
             return Ok(false);
