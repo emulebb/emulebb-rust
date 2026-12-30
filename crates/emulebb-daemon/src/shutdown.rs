@@ -10,8 +10,17 @@ pub(crate) use drain::{join_workers, phase, serve_and_drain};
 
 #[cfg(unix)]
 use tokio::signal::unix::{Signal as SignalStream, SignalKind, signal};
+#[cfg(unix)]
+type TerminateStream = SignalStream;
 #[cfg(windows)]
-use tokio::signal::windows::{CtrlC as SignalStream, ctrl_c};
+use tokio::signal::windows::{
+    CtrlBreak as TerminateStream, CtrlC as SignalStream, ctrl_break, ctrl_c,
+};
+
+#[cfg(unix)]
+const TERMINATE: &str = "SIGTERM";
+#[cfg(windows)]
+const TERMINATE: &str = "Ctrl-Break";
 
 /// A monotonic shutdown request. Dropping every request handle also stops its observers.
 #[derive(Debug, Clone)]
@@ -52,8 +61,7 @@ impl ShutdownSignal {
 /// Standalone daemon signal registrations, retained across profile startup.
 pub struct ProcessSignals {
     interrupt: io::Result<SignalStream>,
-    #[cfg(unix)]
-    terminate: io::Result<SignalStream>,
+    terminate: io::Result<TerminateStream>,
 }
 
 impl ProcessSignals {
@@ -68,6 +76,8 @@ impl ProcessSignals {
             interrupt,
             #[cfg(unix)]
             terminate: signal(SignalKind::terminate()),
+            #[cfg(windows)]
+            terminate: ctrl_break(),
         }
     }
 
@@ -77,30 +87,40 @@ impl ProcessSignals {
             interrupt: Err(io::Error::other(
                 "injected process signal registration failure",
             )),
-            #[cfg(unix)]
             terminate: Err(io::Error::other(
                 "injected process signal registration failure",
             )),
         }
     }
 
-    pub(crate) async fn wait(self) {
-        let mut interrupt = available_signal("Ctrl-C", self.interrupt);
-        let interrupt = wait_for_signal("Ctrl-C", interrupt.as_mut().map(SignalStream::recv));
-        #[cfg(unix)]
-        {
-            let mut terminate = available_signal("SIGTERM", self.terminate);
-            tokio::select! {
-                () = interrupt => {}
-                () = wait_for_signal("SIGTERM", terminate.as_mut().map(SignalStream::recv)) => {}
-            }
-        }
-        #[cfg(windows)]
-        interrupt.await;
+    // WHY: keep both subscriptions alive when the first request wins.
+    // A repeated console event during drain must not restore the host's
+    // default termination action or start another shutdown owner.
+    pub(crate) async fn wait(&mut self) {
+        let interrupt = available_signal("Ctrl-C", self.interrupt.as_mut());
+        let terminate = available_signal(TERMINATE, self.terminate.as_mut());
+        wait_for_process_signal(
+            interrupt.map(SignalStream::recv),
+            terminate.map(TerminateStream::recv),
+        )
+        .await;
     }
 }
 
-fn available_signal<T>(name: &'static str, registration: io::Result<T>) -> Option<T> {
+async fn wait_for_process_signal(
+    interrupt: Option<impl Future<Output = Option<()>>>,
+    terminate: Option<impl Future<Output = Option<()>>>,
+) {
+    tokio::select! {
+        () = wait_for_signal("Ctrl-C", interrupt) => {}
+        () = wait_for_signal(TERMINATE, terminate) => {}
+    }
+}
+
+fn available_signal<T>(
+    name: &'static str,
+    registration: Result<T, impl std::fmt::Display>,
+) -> Option<T> {
     match registration {
         Ok(stream) => Some(stream),
         Err(error) => {
@@ -229,15 +249,33 @@ mod tests {
             "test signal",
             Err(io::Error::other("registration failed")),
         );
-        let mut stopping = std::pin::pin!(async {
-            tokio::select! {
-                () = wait_for_signal("test signal", unavailable) => {}
-                () = wait_for_signal("other signal", Some(receive.recv())) => {}
-            }
-        });
+        let mut stopping =
+            std::pin::pin!(wait_for_process_signal(unavailable, Some(receive.recv())));
         assert!(stopping.as_mut().now_or_never().is_none());
         send.try_send(()).unwrap();
         assert!(stopping.now_or_never().is_some());
+    }
+
+    #[tokio::test]
+    async fn either_process_event_stops_once_and_leaves_both_subscriptions_alive() {
+        for first_is_interrupt in [false, true] {
+            let (interrupt, mut interrupts) = tokio::sync::mpsc::channel(1);
+            let (terminate, mut terminations) = tokio::sync::mpsc::channel(1);
+            let first = if first_is_interrupt {
+                &interrupt
+            } else {
+                &terminate
+            };
+            first.try_send(()).unwrap();
+            tokio::time::timeout(
+                Duration::from_secs(1),
+                wait_for_process_signal(Some(interrupts.recv()), Some(terminations.recv())),
+            )
+            .await
+            .unwrap();
+            interrupt.try_send(()).unwrap();
+            terminate.try_send(()).unwrap();
+        }
     }
 
     #[tokio::test]

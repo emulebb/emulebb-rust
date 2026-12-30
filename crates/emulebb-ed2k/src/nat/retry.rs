@@ -373,6 +373,23 @@ pub(super) async fn reconcile_once(
             }
             return (Err(anyhow!("NAT manager has stopped")), None);
         }
+        // A previous native owner still draining is not a gateway failure.
+        // Defer this local conflict without an hour of discovery backoff or
+        // an overlapping fallback write to the same port.
+        if result
+            .as_ref()
+            .is_err_and(|error| error.is::<super::miniupnpc::Busy>())
+        {
+            let retry = now + Duration::from_secs(1);
+            if preferred_only {
+                history.partial_at = Some(retry);
+            } else {
+                history.required.wait = Wait::Until(retry);
+            }
+            wakeups.push(retry);
+            errors.push(format!("{backend}: local gateway worker busy"));
+            break;
+        }
         snapshot.mappings.retain(|mapping| {
             if mapping.backend != backend
                 || !requested.iter().any(|spec| matches_spec(mapping, spec))

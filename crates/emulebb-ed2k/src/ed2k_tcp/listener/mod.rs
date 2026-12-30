@@ -20,6 +20,7 @@ use crate::{
 
 use super::{Ed2kHelloIdentity, Ed2kSecureIdent};
 
+mod accept;
 mod callback;
 pub(in crate::ed2k_tcp) mod session;
 
@@ -165,6 +166,8 @@ pub async fn run_ed2k_listener(options: Ed2kListenerOptions) {
         }
         .run(),
     );
+    let mut retry = accept::Retry::default();
+    let mut descriptor_ceiling = accept::inbound_ceiling();
     loop {
         let accepted = tokio::select! {
             biased;
@@ -175,7 +178,7 @@ pub async fn run_ed2k_listener(options: Ed2kListenerOptions) {
                 }
                 continue;
             }
-            accepted = listener.accept() => accepted,
+            accepted = retry.accept(|| listener.accept()) => accepted,
         };
         match accepted {
             Ok((stream, peer_addr)) => {
@@ -204,6 +207,17 @@ pub async fn run_ed2k_listener(options: Ed2kListenerOptions) {
                 // inbound count is at/over the concurrent-connection cap. The
                 // returned guard decrements the counter on every handler exit
                 // path; close (drop) the just-accepted socket when over the cap.
+                if let Some(limit) = descriptor_ceiling
+                    && transfer_runtime.inbound_connection_count() >= limit
+                {
+                    // Recheck at the boundary if an operator changed the soft limit.
+                    descriptor_ceiling = accept::inbound_ceiling();
+                    if descriptor_ceiling
+                        .is_some_and(|limit| transfer_runtime.inbound_connection_count() >= limit)
+                    {
+                        continue;
+                    }
+                }
                 let Some(inbound_guard) = transfer_runtime.try_admit_inbound_connection() else {
                     debug!(
                         "refusing inbound eD2k connection from {peer_addr}: at concurrent-connection cap"

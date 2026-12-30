@@ -1,17 +1,15 @@
 use std::{
     net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4},
     path::PathBuf,
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::{Arc, Mutex},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::{Context, Result, anyhow};
 use async_trait::async_trait;
 use emulebb_miniupnpc::{DiscoveryOptions, Gateway, PortMappingEntry, gateway_from_url};
-use tokio::{sync::RwLock, task, time::Instant};
+use tokio::{sync::RwLock, time::Instant};
+use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
 use super::{
@@ -19,10 +17,14 @@ use super::{
     NatConfig, NatStatus, PortMappingProvider, SelectedGateway, TransportProtocol,
 };
 
+#[path = "miniupnpc/worker.rs"]
+mod worker;
+pub(super) use worker::Busy;
+
 /// Owns the UPnP grants of one NAT runtime.
 pub struct MiniupnpcPortMappingProvider {
     strict_interface: bool,
-    route_lost: Arc<AtomicBool>,
+    route_lost: CancellationToken,
     marker: String,
     owned: Arc<Mutex<Vec<OwnedGateway>>>,
 }
@@ -31,7 +33,7 @@ impl Default for MiniupnpcPortMappingProvider {
     fn default() -> Self {
         Self {
             strict_interface: false,
-            route_lost: Arc::default(),
+            route_lost: CancellationToken::new(),
             marker: format!("emulebb-{:016x}", rand::random::<u64>()),
             owned: Arc::default(),
         }
@@ -120,7 +122,7 @@ impl PortMappingProvider for MiniupnpcPortMappingProvider {
     }
 
     fn request_route_loss(&self) {
-        self.route_lost.store(true, Ordering::Release);
+        self.route_lost.cancel();
     }
 
     async fn reconcile(
@@ -152,8 +154,8 @@ impl PortMappingProvider for MiniupnpcPortMappingProvider {
         let mappings = mappings.to_vec();
         let owned = Arc::clone(&self.owned);
         let marker = self.marker.clone();
-        let route_lost = Arc::clone(&self.route_lost);
-        let outcome = task::spawn_blocking(move || {
+        let route_lost = self.route_lost.clone();
+        let outcome = worker::call(&status_config, &self.route_lost, move || {
             let mut ledger = owned
                 .lock()
                 .map_err(|_| anyhow!("UPnP ownership ledger poisoned"))?;
@@ -185,7 +187,7 @@ impl PortMappingProvider for MiniupnpcPortMappingProvider {
             result
         })
         .await
-        .context("miniupnpc reconcile task failed")??;
+        .context("miniupnpc reconcile task failed")?;
 
         debug!(
             "UPnP backend {} selected gateway {} local_ip={} external_ip={}",
@@ -225,11 +227,14 @@ impl PortMappingProvider for MiniupnpcPortMappingProvider {
         Ok(())
     }
 
-    async fn release(&self, _config: &NatConfig) -> Result<()> {
+    async fn release(&self, config: &NatConfig) -> Result<()> {
+        if self.owned.try_lock().is_ok_and(|ledger| ledger.is_empty()) {
+            return Ok(());
+        }
         let ledger = Arc::clone(&self.owned);
         let marker = self.marker.clone();
-        let route_lost = Arc::clone(&self.route_lost);
-        task::spawn_blocking(move || {
+        let route_lost = self.route_lost.clone();
+        worker::call(config, &self.route_lost, move || {
             let mut ledger = ledger
                 .lock()
                 .map_err(|_| anyhow!("UPnP ownership ledger poisoned"))?;
@@ -243,17 +248,21 @@ impl PortMappingProvider for MiniupnpcPortMappingProvider {
             result
         })
         .await
-        .context("miniupnpc release task failed")?
+        .context("miniupnpc release task failed")
     }
 }
 
-fn route_available(route_lost: &AtomicBool) -> Result<()> {
-    anyhow::ensure!(!route_lost.load(Ordering::Acquire), "UPnP route retired");
+fn route_available(route_lost: &CancellationToken) -> Result<()> {
+    anyhow::ensure!(!route_lost.is_cancelled(), "UPnP route retired");
     Ok(())
 }
 
-fn release_gateway(owner: OwnedGateway, marker: &str, route_lost: &AtomicBool) -> Result<()> {
-    if route_lost.load(Ordering::Acquire) {
+fn release_gateway(
+    owner: OwnedGateway,
+    marker: &str,
+    route_lost: &CancellationToken,
+) -> Result<()> {
+    if route_lost.is_cancelled() {
         return Ok(());
     }
     // WHY: the native gateway handle stays on its blocking thread. Reopen the
@@ -280,7 +289,7 @@ fn reconcile_blocking(
     gateway: &Gateway,
     owned: &mut Vec<MappingReceipt>,
     marker: &str,
-    route_lost: &AtomicBool,
+    route_lost: &CancellationToken,
 ) -> Result<ReconcileOutcome> {
     route_available(route_lost)?;
     let local_ip = gateway_local_ip(config, gateway).with_context(|| {
@@ -407,7 +416,7 @@ fn ensure_mapping(
     marker: &str,
     owned: &mut Vec<MappingReceipt>,
     attempted: &mut Vec<MappingReceipt>,
-    route_lost: &AtomicBool,
+    route_lost: &CancellationToken,
 ) -> Result<MappingLease> {
     route_available(route_lost)?;
     let receipt = check.receipt;
@@ -498,15 +507,15 @@ fn release_receipt(
     gateway: &Gateway,
     receipt: MappingReceipt,
     marker: &str,
-    route_lost: &AtomicBool,
+    route_lost: &CancellationToken,
 ) -> Result<()> {
-    if route_lost.load(Ordering::Acquire) {
+    if route_lost.is_cancelled() {
         return Ok(());
     }
     let protocol = receipt.protocol.as_upnp_token();
     if let Some(entry) = gateway.get_specific_port_mapping(receipt.external_port, protocol)?
         && receipt.matches(&entry, marker)
-        && !route_lost.load(Ordering::Acquire)
+        && !route_lost.is_cancelled()
     {
         gateway.delete_port_mapping(receipt.external_port, protocol)?;
     }
@@ -530,7 +539,7 @@ fn discovery_options(config: &NatConfig) -> DiscoveryOptions {
     }
 }
 
-fn discover_gateway(config: &NatConfig, route_lost: &AtomicBool) -> Result<Gateway> {
+fn discover_gateway(config: &NatConfig, route_lost: &CancellationToken) -> Result<Gateway> {
     route_available(route_lost)?;
     debug!(
         "UPnP backend {} discovery starting: bind_ip={} igd_ip={}",
@@ -539,7 +548,12 @@ fn discover_gateway(config: &NatConfig, route_lost: &AtomicBool) -> Result<Gatew
         option_display(config.igd_ip.as_deref(), "auto")
     );
     if let Some(igd_ip) = config.igd_ip.as_deref() {
-        for root_description_url in candidate_root_description_urls(igd_ip) {
+        let urls = match worker::Gateway::for_config(config)? {
+            worker::Gateway::Direct(ip) => candidate_root_description_urls(&ip.to_string()).into(),
+            worker::Gateway::Endpoint(endpoint) => vec![format!("http://{endpoint}/root.xml")],
+            worker::Gateway::Discovery(_) => unreachable!("direct gateway was configured"),
+        };
+        for root_description_url in urls {
             route_available(route_lost)?;
             if let Some(gateway) = gateway_from_url(&root_description_url)? {
                 debug!(
