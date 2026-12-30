@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use emulebb_kad_proto::{KadPacket, pack_kad_packet};
+use emulebb_kad_proto::{KadPacket, NodeId, opcode, pack_kad_packet};
 use tokio::sync::oneshot;
 use tokio::time::timeout;
 use tracing::debug;
@@ -91,7 +91,95 @@ pub(super) fn emit_rpc_terminal(
     );
 }
 
+type Authorized<'a> = &'a (dyn Fn() -> bool + Send + Sync);
+
+struct Dispatch<'a> {
+    authorized: Authorized<'a>,
+    reserved: Option<&'a mut Option<Permit>>,
+}
+
+impl<'a> Dispatch<'a> {
+    fn single(authorized: Authorized<'a>) -> Self {
+        Self {
+            authorized,
+            reserved: None,
+        }
+    }
+}
+
+/// One keyword datagram's share of an atomic destination reservation.
+/// A cancelled or pruned packet releases its slot. The RPC still owns
+/// global and class pacing, correlation, and final dispatch authorization.
+pub struct KeywordSlot {
+    rpc: RpcManager,
+    addr: SocketAddr,
+    target: NodeId,
+    class: RpcWorkClass,
+    permit: Option<Permit>,
+}
+
+impl KeywordSlot {
+    /// Retry a smaller surviving chunk only while the transport has not accepted it.
+    pub async fn request_when(
+        &mut self,
+        packet: &KadPacket,
+        timeout_duration: Duration,
+        authorized: &(dyn Fn() -> bool + Send + Sync),
+    ) -> Result<ReceivedKadPacket, NetError> {
+        if self.permit.is_none()
+            || !matches!(packet, KadPacket::PublishKeyReq(req) if req.target == self.target)
+        {
+            return Err(NetError::RequestCancelled);
+        }
+        self.rpc
+            .request_when(
+                self.addr,
+                packet,
+                opcode::PUBLISH_RES,
+                timeout_duration,
+                self.class,
+                Dispatch {
+                    authorized,
+                    reserved: Some(&mut self.permit),
+                },
+            )
+            .await
+    }
+}
+
 impl RpcManager {
+    /// Check and claim all packets for a single STOREKEYWORD destination
+    /// before any one of them can consume the remaining rolling allowance.
+    pub fn reserve_keyword_group(
+        &self,
+        addr: SocketAddr,
+        target: NodeId,
+        class: RpcWorkClass,
+        packets: usize,
+    ) -> Result<Vec<KeywordSlot>, NetError> {
+        let limit = Limit::for_request(addr.ip(), opcode::PUBLISH_KEY_REQ, class)
+            .ok_or(NetError::RateLimited)?
+            .with_response(Some((opcode::PUBLISH_RES, target)));
+        let count = u8::try_from(packets).map_err(|_| NetError::RateLimited)?;
+        let permits =
+            Permit::reserve_group(&self.inner.destinations, limit, count).inspect_err(|_| {
+                let mut metrics = self.inner.observability.lock();
+                for _ in 0..count {
+                    metrics.record_destination_deferral(class);
+                }
+            })?;
+        Ok(permits
+            .into_iter()
+            .map(|permit| KeywordSlot {
+                rpc: self.clone(),
+                addr,
+                target,
+                class,
+                permit: Some(permit),
+            })
+            .collect())
+    }
+
     /// Send a packet to addr and wait for a response matching expected_opcode.
     /// Respects the rate limiter.
     pub async fn request(
@@ -163,6 +251,26 @@ impl RpcManager {
         work_class: RpcWorkClass,
         may_dispatch: &(dyn Fn() -> bool + Send + Sync),
     ) -> Result<ReceivedKadPacket, NetError> {
+        self.request_when(
+            addr,
+            packet,
+            expected_opcode,
+            timeout_duration,
+            work_class,
+            Dispatch::single(may_dispatch),
+        )
+        .await
+    }
+
+    async fn request_when(
+        &self,
+        addr: SocketAddr,
+        packet: &KadPacket,
+        expected_opcode: u8,
+        timeout_duration: Duration,
+        work_class: RpcWorkClass,
+        dispatch: Dispatch<'_>,
+    ) -> Result<ReceivedKadPacket, NetError> {
         if !self.kad_enabled() {
             return Err(NetError::KadStopped);
         }
@@ -218,7 +326,7 @@ impl RpcManager {
 
         let epoch = self.udp_probe_epoch();
         if let Err(e) = self
-            .send_with_class_for_request(addr, packet, work_class, Some(id), None, may_dispatch)
+            .send_with_class_for_request(addr, packet, work_class, Some(id), None, dispatch)
             .await
         {
             if let Some(entry) = guard.take() {
@@ -316,8 +424,15 @@ impl RpcManager {
         work_class: RpcWorkClass,
         may_dispatch: &(dyn Fn() -> bool + Send + Sync),
     ) -> Result<(), NetError> {
-        self.send_with_class_for_request(addr, packet, work_class, None, None, may_dispatch)
-            .await
+        self.send_with_class_for_request(
+            addr,
+            packet,
+            work_class,
+            None,
+            None,
+            Dispatch::single(may_dispatch),
+        )
+        .await
     }
 
     /// Acknowledge a keyed publish reply at its observed endpoint, using the
@@ -366,7 +481,7 @@ impl RpcManager {
             work_class,
             None,
             Some(target),
-            may_dispatch,
+            Dispatch::single(may_dispatch),
         )
         .await
     }
@@ -378,7 +493,7 @@ impl RpcManager {
         work_class: RpcWorkClass,
         request_id: Option<u64>,
         reply: Option<KadReplyTarget>,
-        may_dispatch: &(dyn Fn() -> bool + Send + Sync),
+        dispatch: Dispatch<'_>,
     ) -> Result<(), NetError> {
         let rejection = if !self.kad_enabled() {
             Some(("kad_stopped", NetError::KadStopped))
@@ -416,17 +531,37 @@ impl RpcManager {
                 .lock()
                 .record_destination_deferral(work_class)
         };
-        if let Some(limit) = limit {
-            let check = self.inner.destinations.lock().check(limit);
-            check.inspect_err(deferred)?;
-        }
+        let has_reservation = dispatch.reserved.is_some();
+        let check = || {
+            let Some(limit) = limit else {
+                return Ok(());
+            };
+            let mut ledger = self.inner.destinations.lock();
+            if !has_reservation {
+                return ledger.check(limit);
+            }
+            // The slot already owns its destination credit. A previous
+            // generation can still retire this target while we wait.
+            if targeted_reply.is_some_and(|(op, target)| ledger.is_retired(addr.ip(), op, target)) {
+                return Err(NetError::RateLimited);
+            }
+            Ok(())
+        };
+        check().inspect_err(deferred)?;
         let budget_started = tokio::time::Instant::now();
         let class_credit = self.rate_limiter_for_class(work_class).reserve().await;
         let global_credit = self.inner.global_rate_limiter.reserve().await;
-        let permit = limit
-            .map(|limit| Permit::reserve(&self.inner.destinations, limit))
-            .transpose()
-            .inspect_err(deferred)?;
+        let mut single;
+        let permit = if let Some(reserved) = dispatch.reserved {
+            check().inspect_err(deferred)?;
+            reserved
+        } else {
+            single = limit
+                .map(|limit| Permit::reserve(&self.inner.destinations, limit))
+                .transpose()
+                .inspect_err(deferred)?;
+            &mut single
+        };
         let wait_millis = budget_started.elapsed().as_millis() as u64;
         // eMule packs any Kad datagram whose cleartext exceeds 200 bytes
         // (0xE4 -> 0xE5, zlib body); a stock node always does, so pack before
@@ -566,7 +701,7 @@ impl RpcManager {
                 crypt_target,
             );
         }
-        let send_result = if may_dispatch() {
+        let send_result = if (dispatch.authorized)() {
             // After handoff a cancelled future cannot prove the datagram
             // was unsent. Spend both rate tokens at this boundary.
             class_credit.commit();
@@ -576,7 +711,7 @@ impl RpcManager {
             Err(NetError::RequestCancelled)
         };
         if send_result.is_ok() {
-            if let Some(permit) = permit {
+            if let Some(permit) = permit.take() {
                 permit.sent();
             }
             self.inner.observability.lock().record_work_class_send(

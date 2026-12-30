@@ -396,6 +396,77 @@ async fn publication_leaves_lookup_capacity_and_charges_each_keyword_datagram() 
 }
 
 #[tokio::test(start_paused = true)]
+async fn keyword_group_returns_unsent_credit_and_binds_each_slot_to_one_store() {
+    let (rpc, transport) = unthrottled_rpc();
+    let addr = SocketAddr::from((CROWDED_IP, 4672));
+    let changed = SocketAddr::from((CROWDED_IP, 4673));
+    let target = NodeId::from_bytes([42; 16]);
+    let reserve =
+        |addr, count| rpc.reserve_keyword_group(addr, target, RpcWorkClass::Publish, count);
+    for invalid in [0, 4, usize::MAX] {
+        assert!(matches!(reserve(addr, invalid), Err(NetError::RateLimited)));
+    }
+    let mut slots = reserve(addr, 3).unwrap();
+    assert!(matches!(reserve(changed, 1), Err(NetError::RateLimited)));
+    let mut slot = slots.pop().unwrap();
+    drop(slots);
+    let packet = keyword_chunk(0);
+    let mut wrong = packet.clone();
+    if let KadPacket::PublishKeyReq(req) = &mut wrong {
+        req.target = NodeId::ZERO;
+    }
+    for invalid in [KadPacket::Ping, wrong] {
+        assert!(matches!(
+            slot.request_when(&invalid, RESPONSE_TIMEOUT, &|| true)
+                .await,
+            Err(NetError::RequestCancelled)
+        ));
+    }
+    assert!(matches!(
+        slot.request_when(&packet, RESPONSE_TIMEOUT, &|| false)
+            .await,
+        Err(NetError::RequestCancelled)
+    ));
+    assert_eq!(rpc.pending_len(), 0);
+    assert!(transport.drain_outgoing().is_empty());
+    drop(slot);
+    let mut slots = reserve(changed, 3).unwrap();
+    let mut single = slots.pop().unwrap();
+    let receiver = rpc.start();
+    let answer = async {
+        tokio::task::yield_now().await;
+        let sent = transport.drain_outgoing();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].0, changed);
+        let reply = KadPacket::PublishRes(PublishRes {
+            target,
+            load: 1,
+            options: None,
+        });
+        transport.inject(reply.encode().unwrap(), changed).await;
+    };
+    let (result, ()) = tokio::join!(
+        single.request_when(&packet, RESPONSE_TIMEOUT, &|| true),
+        answer
+    );
+    result.unwrap();
+    assert!(matches!(
+        single
+            .request_when(&packet, RESPONSE_TIMEOUT, &|| true)
+            .await,
+        Err(NetError::RequestCancelled)
+    ));
+    drop(slots);
+    assert!(matches!(reserve(addr, 3), Err(NetError::RateLimited)));
+    drop(reserve(addr, 2).unwrap());
+    tokio::time::advance(Duration::from_millis(WINDOW_MS)).await;
+    drop(reserve(addr, 3).unwrap());
+    assert!(transport.drain_outgoing().is_empty());
+    assert_eq!(rpc.pending_len(), 0);
+    receiver.abort();
+}
+
+#[tokio::test(start_paused = true)]
 async fn cancelled_dispatch_does_not_spend_destination_credit() {
     let (rpc, transport) = unthrottled_rpc();
     let addr = SocketAddr::from((CROWDED_IP, 4672));

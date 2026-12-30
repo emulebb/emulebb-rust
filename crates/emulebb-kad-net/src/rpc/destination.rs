@@ -2,6 +2,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, Ipv4Addr};
+use std::sync::Arc;
 use std::time::Duration;
 
 use emulebb_kad_proto::{NodeId, opcode};
@@ -144,6 +145,10 @@ impl Destinations {
     }
 
     pub(super) fn check(&mut self, limit: Limit) -> Result<(), NetError> {
+        self.check_group(limit, 1)
+    }
+
+    fn check_group(&mut self, limit: Limit, count: u8) -> Result<(), NetError> {
         let now = Instant::now();
         while let Some(&(at, key)) = self.sent.front() {
             if now.duration_since(at) < DESTINATION_WINDOW {
@@ -155,8 +160,12 @@ impl Destinations {
         if limit
             .publication
             .is_some_and(|(op, target)| self.is_retired(limit.key.0.into(), op, target))
-            || self.sent.len() + self.in_flight >= limit.window_capacity
-            || self.counts.get(&limit.key).copied().unwrap_or_default() >= limit.cap
+            || count == 0
+            || self.sent.len() + self.in_flight + usize::from(count) > limit.window_capacity
+            || count
+                > limit
+                    .cap
+                    .saturating_sub(self.counts.get(&limit.key).copied().unwrap_or_default())
         {
             return Err(NetError::RateLimited);
         }
@@ -166,23 +175,42 @@ impl Destinations {
 
 /// Reserve one datagram until the transport accepts it. Errors and dropped
 /// send futures release the reservation without consuming a minute of credit.
-pub(super) struct Permit<'a> {
-    ledger: &'a Mutex<Destinations>,
+pub(super) struct Permit {
+    ledger: Arc<Mutex<Destinations>>,
     key: Key,
     sent: bool,
 }
 
-impl<'a> Permit<'a> {
-    pub(super) fn reserve(ledger: &'a Mutex<Destinations>, limit: Limit) -> Result<Self, NetError> {
+impl Permit {
+    pub(super) fn reserve(
+        ledger: &Arc<Mutex<Destinations>>,
+        limit: Limit,
+    ) -> Result<Self, NetError> {
         let mut state = ledger.lock();
         state.check(limit)?;
+        Ok(Self::claim(ledger, &mut state, limit.key))
+    }
+
+    pub(super) fn reserve_group(
+        ledger: &Arc<Mutex<Destinations>>,
+        limit: Limit,
+        count: u8,
+    ) -> Result<Vec<Self>, NetError> {
+        let mut state = ledger.lock();
+        state.check_group(limit, count)?;
+        Ok((0..count)
+            .map(|_| Self::claim(ledger, &mut state, limit.key))
+            .collect())
+    }
+
+    fn claim(ledger: &Arc<Mutex<Destinations>>, state: &mut Destinations, key: Key) -> Self {
         state.in_flight += 1;
-        *state.counts.entry(limit.key).or_default() += 1;
-        Ok(Self {
-            ledger,
-            key: limit.key,
+        *state.counts.entry(key).or_default() += 1;
+        Self {
+            ledger: Arc::clone(ledger),
+            key,
             sent: false,
-        })
+        }
     }
 
     pub(super) fn sent(mut self) {
@@ -190,7 +218,7 @@ impl<'a> Permit<'a> {
     }
 }
 
-impl Drop for Permit<'_> {
+impl Drop for Permit {
     fn drop(&mut self) {
         let mut state = self.ledger.lock();
         state.in_flight -= 1;
@@ -207,8 +235,27 @@ mod tests {
     use super::*;
 
     #[tokio::test(start_paused = true)]
+    async fn keyword_group_respects_the_last_foreground_slots_without_a_partial_charge() {
+        let ledger = Arc::new(Mutex::new(Destinations::default()));
+        let ip = Ipv4Addr::LOCALHOST.into();
+        let mut limit =
+            Limit::for_request(ip, opcode::PUBLISH_KEY_REQ, RpcWorkClass::Publish).unwrap();
+        assert_eq!(limit.window_capacity, MAX_DATAGRAMS - FOREGROUND_RESERVE);
+        limit.window_capacity = 2;
+        assert!(matches!(
+            Permit::reserve_group(&ledger, limit, 3),
+            Err(NetError::RateLimited)
+        ));
+        assert_eq!(ledger.lock().in_flight, 0);
+        let granted = Permit::reserve_group(&ledger, limit, 2).unwrap();
+        assert_eq!(ledger.lock().in_flight, 2);
+        drop(granted);
+        assert!(ledger.lock().counts.is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn churn_cannot_displace_live_credit_or_exceed_the_bound() {
-        let ledger = Mutex::new(Destinations::default());
+        let ledger = Arc::new(Mutex::new(Destinations::default()));
         let limit = |n| Limit {
             key: (Ipv4Addr::from(n), opcode::REQ),
             cap: 1,
