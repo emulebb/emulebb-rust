@@ -63,6 +63,7 @@ pub fn router_with_shutdown(
         .route("/api/v1/events/status", get(event_status))
         .route("/api/v1/app/shutdown", post(shutdown_app))
         .route("/api/v1/diagnostics", get(diagnostics))
+        .route("/api/v1/diagnostics/support-report", get(support_report))
         .route("/api/v1/storage", get(storage))
         .route(
             "/api/v1/diagnostics/bundles",

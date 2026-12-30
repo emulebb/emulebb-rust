@@ -36,6 +36,23 @@ pub(crate) async fn validate_route_metadata(request: Request<Body>, next: Next) 
         .map(MatchedPath::as_str);
     let parameterized = matched.is_none_or(|template| template.contains('{'));
     let route = matched.unwrap_or(&path);
+    // This export takes no inputs. Reject them before query diagnostics
+    // could reflect arbitrary names into the limited report error response.
+    if route == "/api/v1/diagnostics/support-report"
+        && matches!(method.as_str(), "GET" | "HEAD")
+        && (request.uri().query().is_some_and(|q| !q.is_empty())
+            || request
+                .extensions()
+                .get::<BufferedApiRequestBody>()
+                .is_some_and(|b| !b.as_bytes().is_empty()))
+    {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            ErrorCode::InvalidArgument,
+            "support report accepts no query or body",
+        )
+        .into_response();
+    }
     let Some(allowed_query_fields) = route_query_fields(&method, route, parameterized) else {
         return next.run(request).await;
     };
@@ -584,6 +601,7 @@ fn route_query_fields(
         | ("GET", "/api/v1/status")
         | ("GET", "/api/v1/stats")
         | ("GET", "/api/v1/diagnostics")
+        | ("GET", "/api/v1/diagnostics/support-report")
         | ("GET", "/api/v1/storage")
         | ("GET", "/api/v1/network")
         | ("GET", "/api/v1/nat")

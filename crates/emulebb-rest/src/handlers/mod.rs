@@ -58,7 +58,7 @@ pub(crate) mod uploads;
 
 pub(crate) use app::{
     app, capabilities, capture_diagnostic_bundle, diagnostics, event_status, events, nat, network,
-    probe_vpn_guard, refresh_nat, shutdown_app, snapshot, stats, status,
+    probe_vpn_guard, refresh_nat, shutdown_app, snapshot, stats, status, support_report,
     trigger_diagnostic_crash_test, vpn_guard,
 };
 pub(crate) use categories::{
