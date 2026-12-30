@@ -7,6 +7,7 @@ mod frame_sending_part;
 mod hashset_fallback;
 mod hashset_startup;
 mod large_offsets;
+mod late_file;
 mod multipart_startup;
 mod payload_validation;
 mod probe;

@@ -221,6 +221,63 @@ async fn download_connection_route_tracks_exact_job_and_latest_active_socket() {
 }
 
 #[tokio::test]
+async fn late_file_contention_requires_saturation_and_a_live_complete_backup() {
+    let runtime =
+        Ed2kTransferRuntime::load_or_create(&unique_test_dir("late-file-backup")).unwrap();
+    let size = ED2K_PART_SIZE + 1024;
+    let job = admit_download_job(&runtime, Ed2kHash([0x41; 16]), "covered.bin".into(), size);
+    runtime.ensure_job(&job).await.unwrap();
+    let token = job.token;
+    let shared = SocketAddr::from((Ipv4Addr::LOCALHOST, 4662));
+    let backup = SocketAddr::from((Ipv4Addr::LOCALHOST, 4663));
+    let identity = [0x71; 16];
+    let other = [0x72; 16];
+    runtime.apply_download_coordinator_config(super::Ed2kDownloadCoordinatorConfig {
+        max_connections: 2,
+        ..Default::default()
+    });
+    let admit = || {
+        let super::Ed2kSourceConnectionAdmission::Admitted { permit, .. } =
+            runtime.try_admit_source_connection()
+        else {
+            panic!("two connections required")
+        };
+        runtime.mark_connection_established();
+        permit
+    };
+    let _first = admit();
+    let second = admit();
+    let covered = || runtime.has_saturated_download_backup(token, size, shared, identity);
+    assert!(!covered(), "sole useful peer");
+    let route = runtime.register_download_connection_route(
+        token,
+        backup.into(),
+        DownloadConnectionRoute::DirectTcp,
+    );
+    let status = |parts| {
+        runtime.note_download_source_part_bitmap(token, backup, Some(other), None, parts);
+    };
+    status(vec![true, true]);
+    assert!(!covered(), "new peer has not delivered");
+    runtime.note_download_source_bytes(token, backup, Some(other), None, 65_536);
+    assert!(covered());
+    assert!(!runtime.has_saturated_download_backup(token, size, shared, other));
+    status(vec![true, false]);
+    assert!(!covered(), "complementary sources have unique work");
+    status(vec![true, true]);
+    assert!(covered());
+    drop(route);
+    assert!(!covered(), "a disconnected source has no live coverage");
+    let _route = runtime.register_download_connection_route(
+        token,
+        backup.into(),
+        DownloadConnectionRoute::DirectTcp,
+    );
+    drop(second);
+    assert!(!covered(), "normal selection has capacity");
+}
+
+#[tokio::test]
 async fn download_activity_reports_average_speed_until_stale() {
     let root = unique_test_dir("ed2k-transfer-download-activity");
     let runtime = Ed2kTransferRuntime::load_or_create(&root).unwrap();

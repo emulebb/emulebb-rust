@@ -175,9 +175,19 @@ impl Ed2kPreparedPeer {
     /// Continue selected files on this one connection, retaining HELLO/security
     /// across A4AF transitions and reporting earlier outcomes if a later file fails.
     pub async fn download_files(
+        self: Box<Self>,
+        options: Ed2kPreparedDownloadOptions,
+        alternate_files: Vec<super::super::startup::Ed2kPeerDownloadFile>,
+    ) -> Result<super::super::startup::Ed2kPeerDownloadReport> {
+        self.download_files_with_selector(options, alternate_files, None)
+            .await
+    }
+
+    pub async fn download_files_with_selector(
         mut self: Box<Self>,
         options: Ed2kPreparedDownloadOptions,
         alternate_files: Vec<super::super::startup::Ed2kPeerDownloadFile>,
+        selector: Option<&dyn super::super::startup::Ed2kPeerFileSelector>,
     ) -> Result<super::super::startup::Ed2kPeerDownloadReport> {
         use super::super::startup::{
             ConnectedDownloadOptions, Ed2kPeerDownloadFile, drive_connected_download_files,
@@ -267,6 +277,7 @@ impl Ed2kPreparedPeer {
                     state,
                     metadata: std::mem::take(&mut self.metadata),
                 }),
+                selector,
                 established_context: options.established_context.as_ref(),
                 upload_context: options.upload_context.as_ref(),
                 reask_register: options.reask_register,

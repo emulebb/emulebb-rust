@@ -667,6 +667,57 @@ impl Ed2kTransferRuntime {
             .collect()
     }
 
+    /// Only a full, recently delivering direct peer can cover every
+    /// still-needed part. Historical rates or disconnected peers cannot.
+    pub fn has_saturated_download_backup(
+        &self,
+        token: JobToken,
+        size: u64,
+        current: SocketAddr,
+        identity: [u8; 16],
+    ) -> bool {
+        {
+            let coordinator = self.download_coordinator.lock();
+            let limit = coordinator.config().max_connections;
+            if limit == 0 || coordinator.active_connections() < limit {
+                return false;
+            }
+        }
+        let expected = size.div_ceil(super::ED2K_PART_SIZE);
+        let now = Instant::now();
+        let backup = {
+            let Ok(sources) = self.download_sources.try_lock() else {
+                return false;
+            };
+            let Some(peers) = sources.get(&token) else {
+                return false;
+            };
+            peers.iter().take(32).find_map(|(&owner, peer)| {
+                let DownloadRouteSource::Endpoint(endpoint) = owner else {
+                    return None;
+                };
+                (endpoint != current
+                    && peer.user_hash.is_some_and(|hash| {
+                        hash != identity && emulebb_metadata::has_usable_peer_user_hash(&hash)
+                    })
+                    && source_speed_bytes_per_sec(peer, now) > 0
+                    && peer
+                        .part_bitmap_at
+                        .is_some_and(|at| !is_activity_stale(at, now))
+                    && peer.part_bitmap.as_ref().is_some_and(|bits| {
+                        !bits.is_empty()
+                            && bits.len() as u64 == expected
+                            && bits.iter().all(|bit| *bit)
+                    }))
+                .then_some(owner)
+            })
+        };
+        backup.is_some_and(|owner| {
+            self.download_connection_route(token, owner)
+                == super::DownloadConnectionRoute::DirectTcp
+        })
+    }
+
     pub(crate) fn queued_source_bitmap(
         &self,
         token: JobToken,

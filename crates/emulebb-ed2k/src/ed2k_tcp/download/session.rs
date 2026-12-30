@@ -349,25 +349,46 @@ impl PreparedDownloadSession {
 
 /// The primary file can settle on another socket before this peer grants
 /// any blocks. Only a clean packet boundary may transfer the reverse upload.
+#[derive(Clone)]
 pub(super) struct DirectPeerStop {
     pub(super) primary: emulebb_metadata::JobToken,
     pub(super) completed: tokio::sync::watch::Receiver<bool>,
     pub(super) clean: bool,
+    pub(super) boundary: Option<super::startup::Ed2kPeerFileBoundary>,
+    pub(super) alternate: Option<(
+        [tokio_util::sync::CancellationToken; 2],
+        tokio::time::Instant,
+    )>,
 }
 
 impl DirectPeerStop {
     pub(super) fn requested(&self) -> bool {
         *self.completed.borrow()
+            || self.alternate.as_ref().is_some_and(|(cancel, deadline)| {
+                tokio::time::Instant::now() >= *deadline
+                    || cancel.iter().any(|token| token.is_cancelled())
+            })
     }
 
-    pub(super) async fn wait(signal: Option<&mut tokio::sync::watch::Receiver<bool>>) {
-        if let Some(signal) = signal
-            && signal.wait_for(|done| *done).await.is_ok()
-        {
-            return;
+    pub(super) async fn wait(signal: Option<&mut Self>) {
+        let Some(signal) = signal else {
+            return std::future::pending().await;
+        };
+        tokio::select! {
+            // Dropping a storage generation is not a completion notification.
+            Ok(_) = signal.completed.wait_for(|done| *done) => {}
+            () = async {
+                if let Some(([primary,target], deadline)) = &signal.alternate {
+                    tokio::select! {
+                        () = primary.cancelled() => {}
+                        () = target.cancelled() => {}
+                        () = tokio::time::sleep_until(*deadline) => {}
+                    }
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {}
         }
-        // Dropping a storage generation is not a completion notification.
-        std::future::pending::<()>().await;
     }
 }
 
@@ -642,6 +663,19 @@ pub(super) async fn drive_download_session_with_stop(
                             event,
                             || format!("file_hash={file_hash_hex}"),
                         );
+                        // A successfully written cancellation is distinct from
+                        // a timed-out or interrupted frame. Preserve the ordinary
+                        // incomplete outcome and its reask deadline.
+                        if empty == DownloadRequestWindowOutcome::Contended
+                            && pending_compressed_parts.is_empty()
+                            && !session_state.aich_hashset_answer_pending
+                            && session_state.session_payload_down == 0
+                            && let Some(owner) = stop.as_deref_mut()
+                            && owner.primary == job_token
+                        {
+                            owner.clean = true;
+                            owner.boundary = Some(super::startup::Ed2kPeerFileBoundary::Contended);
+                        }
                         return Ok(outcome);
                     }
                     DownloadRequestWindowOutcome::Idle => {}
@@ -689,7 +723,7 @@ pub(super) async fn drive_download_session_with_stop(
                             // Only interrupt the prefetch. Assembly and active writes
                             // advance the stream and must settle before a handoff.
                             tokio::select! {
-                                () = DirectPeerStop::wait(stop.as_deref_mut().map(|owner| &mut owner.completed)) => {},
+                                () = DirectPeerStop::wait(stop.as_deref_mut()) => {},
                                 () = redundant_peer.cancelled(), if protect_upload => {},
                                 () = async {
                                     if let Some(source) = &mut aich_source {
@@ -2087,6 +2121,19 @@ pub(super) async fn drive_download_session_with_stop(
     }
     .await;
 
+    if matches!(&session_result, Ok(Ed2kPeerDownloadOutcome::Completed))
+        && session_state.upload_accepted
+        && session_state.session_payload_down != 0
+        && pending_part_requests.is_empty()
+        && pending_compressed_parts.is_empty()
+        && session_state.aich_request.is_none()
+        && !session_state.aich_hashset_answer_pending
+        && !redundant_peer.is_cancelled()
+        && let Some(owner) = stop.as_deref_mut()
+        && owner.primary == job_token
+    {
+        owner.boundary = Some(super::startup::Ed2kPeerFileBoundary::Completed);
+    }
     session_state.aich_request.take();
     drop(aich_source);
     if let Some(connection_state) = connection_state {
