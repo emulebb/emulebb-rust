@@ -2720,7 +2720,7 @@ async fn bootstrap_initial_publish_catalog(
             let Some(instance) = core.metadata_store.local_file_instance(&file.path)? else {
                 continue;
             };
-            if crate::shared_dir_monitor::admit_monitored_path(
+            if crate::shared_dir_monitor::admit_initial_path(
                 core,
                 &file.path,
                 fingerprint,

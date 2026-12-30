@@ -651,9 +651,10 @@ impl Ed2kTransferRuntime {
             let mut allowed = Vec::with_capacity(hashes.len());
             let mut offset = 0;
             while offset < hashes.len() {
-                let end = (offset + 2).min(hashes.len());
-                let chunk = &hashes[offset..end];
-                let Some(batch) = provider.try_batch(chunk).await? else {
+                // A 150-file keyword packet must not win 75 separate reads
+                // during ingestion. The provider accepts the same 200-hash
+                // bound and returns a shorter prefix if offer text fills it.
+                let Some(batch) = provider.try_batch(&hashes[offset..]).await? else {
                     return Ok(None);
                 };
                 let count = batch.complete.len();

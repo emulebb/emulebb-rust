@@ -75,6 +75,61 @@ pub(super) fn persisted_catalog(root: &std::path::Path, count: u128) -> Metadata
 }
 
 #[tokio::test]
+async fn dirty_catalog_admits_a_dense_keyword_in_one_bounded_snapshot() {
+    let root = unique_test_dir("dirty-keyword-admission");
+    let metadata = persisted_catalog(&root, 150);
+    let runtime = Ed2kTransferRuntime::load_or_create_with_metadata_and_config_catalog_mode(
+        &root,
+        metadata.clone(),
+        &Ed2kRuntimeConfig::default(),
+        true,
+    )
+    .unwrap();
+    assert_eq!(runtime.hydrate_shared_catalog().await.unwrap(), 150);
+    runtime.category_root_dirty.store(true, Ordering::Release);
+    let hashes: Vec<_> = (1u128..=150).map(u128::to_be_bytes).collect();
+    let admit = |count| {
+        runtime.admit_shared_selection(&hashes[..count], true, |i, row| {
+            row.is_some_and(|entry| entry.file_size == i as u64 + 1)
+        })
+    };
+
+    // A busy reader is never a reason to accept the projected catalog.
+    let held = runtime
+        .share_eligibility
+        .try_batch(&hashes[..1])
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(admit(hashes.len()).await.unwrap().is_none());
+    drop(held);
+    runtime.local_mutations.wait_until_idle().await.unwrap();
+
+    // Compare releases of the same registry's work and result leases.
+    // The entire keyword packet must cost one eligibility read, like SOURCE.
+    let before = runtime.local_mutations.capacity_revision();
+    assert_eq!(admit(1).await.unwrap().unwrap(), [true]);
+    runtime.local_mutations.wait_until_idle().await.unwrap();
+    let single = runtime.local_mutations.capacity_revision();
+    assert!(single > before);
+    assert_eq!(admit(hashes.len()).await.unwrap().unwrap(), [true; 150]);
+    runtime.local_mutations.wait_until_idle().await.unwrap();
+    let batch = runtime.local_mutations.capacity_revision();
+    assert_eq!(batch - single, single - before);
+
+    // Revalidate a withdrawn sibling even when the catalog still has it.
+    assert_eq!(
+        metadata
+            .set_library_sharing_enabled(&format!("{:032x}", 149), false)
+            .unwrap(),
+        Some(true)
+    );
+    let mut expected = [true; 150];
+    expected[148] = false;
+    assert_eq!(admit(hashes.len()).await.unwrap().unwrap(), expected);
+}
+
+#[tokio::test]
 async fn progressive_catalog_requires_explicit_initial_hydration() {
     let root = unique_test_dir("progressive-catalog");
     let database_path = root.join("metadata.sqlite");
