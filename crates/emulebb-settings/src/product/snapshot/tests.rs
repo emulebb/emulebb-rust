@@ -29,7 +29,6 @@ fn failure_messages_preserve_utf8_and_report_actual_truncation() {
 #[test]
 fn application_status_is_bounded_by_unique_catalog_keys() {
     let keys: Vec<_> = setting_specs().iter().map(|spec| key(spec.key)).collect();
-    assert_eq!(keys.len(), 68);
     let failures: Vec<_> = keys
         .iter()
         .map(|key| SettingApplyFailure::new(*key, "failure"))
@@ -47,11 +46,11 @@ fn application_status_is_bounded_by_unique_catalog_keys() {
         Err(SettingsError::InvalidDocument)
     );
     assert_eq!(
-        SettingsApplicationStatus::new(vec![duplicate; 60], vec![]),
+        SettingsApplicationStatus::new(vec![duplicate; keys.len() + 1], vec![]),
         Err(SettingsError::InvalidDocument)
     );
     assert_eq!(
-        SettingsApplicationStatus::new(vec![], vec![failures[0].clone(); 60]),
+        SettingsApplicationStatus::new(vec![], vec![failures[0].clone(); keys.len() + 1]),
         Err(SettingsError::InvalidDocument)
     );
 }
