@@ -335,6 +335,10 @@ class CiParityTests(unittest.TestCase):
         for pin in ("SHUTDOWN_HARNESS_REF", "SHUTDOWN_TOOLING_REF"):
             self.assertRegex(shutdown["env"][pin], r"^[a-f0-9]{40}$")
         self.assertRegex(shutdown["env"]["SHUTDOWN_CONTRACT_SHA256"], r"^[a-f0-9]{64}$")
+        manifest = json.loads((ROOT / "tools/ci-toolchain.json").read_bytes())
+        self.assertEqual(shutdown["env"]["SHUTDOWN_HARNESS_REF"], manifest["inputs"]["emulebb-build-tests"])
+        self.assertEqual(shutdown["env"]["SHUTDOWN_TOOLING_REF"], manifest["inputs"]["emulebb-tooling"])
+        self.assertEqual(shutdown["env"]["SHUTDOWN_CONTRACT_SHA256"], manifest["openapi_sha256"])
         script = "\n".join(step.get("run", "") for step in shutdown["steps"])
         self.assertIn('test "$EXPECTED_SOURCE_SHA" = "$GITHUB_SHA"', script)
         self.assertIn("cargo build --locked -p emulebb-daemon --bin emulebb-rust", script)

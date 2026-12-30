@@ -311,6 +311,24 @@ class ReleasePreflightTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "differs from the Rust pin"):
                 PREFLIGHT.check_openapi_digest(source, tooling)
 
+    def test_openapi_routes_require_every_daemon_channel_before_harness_dispatch(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            checker = root / "scripts/check-rust-openapi-routes.py"
+            checker.parent.mkdir()
+            checker.touch()
+            contract = root / "openapi.yaml"
+            valid = ["development", "candidate", "beta", "nightly", "stable"]
+            cases = [valid[:index] + valid[index + 1:] for index in range(len(valid))]
+            for enum in [*cases, [*valid, "unknown"], [*valid, "stable"], "stable", [valid], None]:
+                with self.subTest(enum=enum), patch.object(PREFLIGHT.subprocess, "run") as process:
+                    channel = {"type": "string", "enum": enum}
+                    app = {"properties": {"channel": channel}}
+                    contract.write_text(json.dumps({"components": {"schemas": {"App": app}}}), encoding="utf-8")
+                    with self.assertRaisesRegex(RuntimeError, "App.channel"):
+                        PREFLIGHT.check_openapi_routes(root, root, contract)
+                    process.assert_not_called()
+
     def test_openapi_routes_use_selected_sources_and_exclude_github_credentials(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve()
@@ -319,6 +337,11 @@ class ReleasePreflightTests(unittest.TestCase):
             checker.parent.mkdir(parents=True)
             checker.touch()
             contract = root / "openapi.yaml"
+            contract.write_text(
+                "components:\n  schemas:\n    App:\n      properties:\n        channel:\n"
+                "          type: string\n          enum: [stable, nightly, development, beta, candidate]\n",
+                encoding="utf-8",
+            )
             with patch.dict(os.environ, {"GH_TOKEN": "fixture-token", "GITHUB_TOKEN": "fixture-token"}), \
                     patch.object(PREFLIGHT.subprocess, "run") as process:
                 PREFLIGHT.check_openapi_routes(source, harness, contract)
