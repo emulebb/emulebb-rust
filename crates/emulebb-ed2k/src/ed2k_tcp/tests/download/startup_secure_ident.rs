@@ -1,6 +1,71 @@
 use super::*;
 
 #[tokio::test]
+async fn crossed_hellos_credit_the_known_download_peer() {
+    use crate::ed2k_tcp::ED2K_SECURE_IDENT_SIGNATURE_NEEDED;
+
+    let root = unique_test_dir("ed2k-download-crossed-hellos");
+    let runtime = Ed2kTransferRuntime::load_or_create(&root).unwrap();
+    let payload = b"sample payload";
+    let size = payload.len() as u64;
+    let hash = Ed2kHash::from_bytes(Md4::digest(payload).into());
+    let listener = TcpListener::bind(test_bind_addr()).await.unwrap();
+    let source = test_download_source(hash, listener.local_addr().unwrap().port());
+    let peer = Ed2kHelloIdentity {
+        tcp_port: source.tcp_port,
+        ..peer_hello_identity()
+    };
+    let local_ident = test_peer_secure_ident();
+    let peer_ident = test_peer_secure_ident();
+    runtime
+        .bind_verified_secure_ident(peer.user_hash, peer_ident.public_key_der())
+        .unwrap();
+
+    let serve = async {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        super::super::protocol::answer_crossed_hellos(
+            &mut stream,
+            &peer,
+            &peer_ident,
+            local_ident.public_key_der(),
+            ED2K_SECURE_IDENT_SIGNATURE_NEEDED,
+        )
+        .await;
+        answer_startup_metadata(&mut stream, &hash, size, "sample.bin", false).await;
+        let (requested, ranges) = accept_upload_and_read_parts_request(&mut stream, false).await;
+        assert_eq!(requested, hash);
+        assert_eq!(ranges, [(0, size)]);
+        stream
+            .write_all(&encode_sending_part(&hash, 0, size, payload, false).unwrap())
+            .await
+            .unwrap();
+    };
+    let download = download_file_from_peer_test!(
+        test_bind_ip(),
+        &source,
+        test_download_identity(),
+        &local_ident,
+        &runtime,
+        "sample.bin".to_owned(),
+        size,
+        Duration::from_secs(3),
+    );
+    let ((), outcome) = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(serve, download)
+    })
+    .await
+    .unwrap();
+    assert_eq!(outcome.unwrap(), Ed2kPeerDownloadOutcome::Completed);
+    assert_eq!(
+        runtime
+            .peer_credit_by_hash(peer.user_hash)
+            .unwrap()
+            .map(|credit| credit.downloaded_bytes),
+        Some(size)
+    );
+}
+
+#[tokio::test]
 async fn small_file_download_starts_before_peer_secure_ident_key_arrives() {
     run_download_with_delayed_secure_ident([0x42; 16]).await;
 }
