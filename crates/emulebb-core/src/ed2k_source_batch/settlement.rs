@@ -1,13 +1,22 @@
 //! Apply one captured job at a time. A sent packet keeps its cooldown
 //! independently of the subsequent fate of any download in the frame.
-use super::{DownloadSourceTarget, Ed2kUdpSourceBatch, is_server_source_batch_transfer_candidate};
-use crate::{Ed2kNetworkConfig, EmulebbCore, drop_self_sources, source_allowed_by_policy};
+use super::{
+    DownloadSourceTarget, Ed2kUdpSourceBatch, Ed2kUdpSourceWalk,
+    is_server_source_batch_transfer_candidate,
+};
+use crate::{
+    Ed2kNetworkConfig, Ed2kRuntimeConfig, Ed2kUdpSourceBatchSearchOptions, EmulebbCore,
+    drop_self_sources, global_udp_source_batch_server_attempts,
+    global_udp_source_search_excluded_endpoint, merge_download_sources, source_allowed_by_policy,
+};
 use anyhow::Result;
 use emulebb_ed2k::ed2k_server::{
     Ed2kFoundSource, Ed2kUdpSourceSearchResult, emit_server_udp_source_result_applied,
 };
 use emulebb_kad_proto::Ed2kHash;
 use emulebb_metadata::DownloadDiscoverySource;
+use std::{net::SocketAddr, time::Duration};
+use tokio::sync::{OwnedMutexGuard, oneshot};
 use tokio_util::sync::CancellationToken;
 
 impl EmulebbCore {
@@ -71,6 +80,72 @@ impl EmulebbCore {
             }
         }
         Ok(registered)
+    }
+
+    /// The same supervisor owns the UDP socket and the connected TCP inbox.
+    /// Stopping the job that started a walk must not discard sibling replies.
+    pub(crate) async fn udp_source_results(
+        &self,
+        config: Ed2kRuntimeConfig,
+        preferred_endpoint: Option<SocketAddr>,
+        mut walk: OwnedMutexGuard<Ed2kUdpSourceWalk>,
+        batch: Ed2kUdpSourceBatch,
+        current: Ed2kHash,
+        cancel: &CancellationToken,
+    ) -> Result<Vec<Ed2kFoundSource>> {
+        let Some(network) = self.admitted_ed2k_network() else {
+            return Ok(Vec::new());
+        };
+        let dead = self
+            .ed2k_dead_server_endpoints(config.dead_server_retries)
+            .await;
+        let core = self.clone();
+        let requester = cancel.clone();
+        let (send, receive) = oneshot::channel();
+        self.ed2k_download_tasks.spawn(move |shutdown| async move {
+            let options = Ed2kUdpSourceBatchSearchOptions {
+                bind_ip: network.bind_ip,
+                config: &config,
+                preferred_endpoint,
+                excluded_endpoint: global_udp_source_search_excluded_endpoint(true, preferred_endpoint),
+                dead_server_endpoints: &dead,
+                max_attempts: global_udp_source_batch_server_attempts(&config),
+                targets: &batch.targets,
+                last_sent_at: walk.last_sent_at,
+                timeout: Duration::from_secs(config.connect_timeout_secs.max(15)),
+                cancel: &requester,
+            };
+            let result = options
+                .search_with_sibling_drain(current, &shutdown, |hashes, sent_at| {
+                    walk.record_send(hashes, sent_at);
+                })
+                .await;
+            drop(walk);
+            let replies = match result {
+                Ok(replies) => replies,
+                Err(error) => {
+                    tracing::warn!(%current, target_count = batch.targets.len(), %error, "ED2K UDP source batch search failed");
+                    return;
+                }
+            };
+            let mut primary = Vec::new();
+            let result = core
+                .apply_udp_source_results(
+                    &network,
+                    &batch,
+                    current,
+                    replies.into_iter().filter(|(hash, _)| *hash != current || !requester.is_cancelled()),
+                    &shutdown,
+                    |rows| merge_download_sources(&mut primary, rows),
+                )
+                .await;
+            let _ = send.send(result.map(|()| primary));
+        });
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => Ok(Vec::new()),
+            reply = receive => reply.unwrap_or_else(|_| Ok(Vec::new())),
+        }
     }
 
     pub(crate) async fn apply_udp_source_results(

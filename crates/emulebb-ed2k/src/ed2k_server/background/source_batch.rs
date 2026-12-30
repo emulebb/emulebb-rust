@@ -19,6 +19,7 @@ use tokio_util::sync::CancellationToken;
 pub struct Ed2kServerSourceBatch {
     sender: mpsc::Sender<BackgroundServerSearchRequest>,
     admission: SourceBatchAdmission,
+    requester: Option<(Ed2kHash, CancellationToken)>,
 }
 
 #[derive(Debug)]
@@ -54,6 +55,7 @@ impl Ed2kServerSearchHandle {
     pub fn source_batch(&self, generation: u64) -> Ed2kServerSourceBatch {
         Ed2kServerSourceBatch {
             sender: self.searches(),
+            requester: None,
             admission: SourceBatchAdmission::Downloads {
                 generation,
                 permits: HashMap::new(),
@@ -63,6 +65,14 @@ impl Ed2kServerSearchHandle {
 }
 
 impl Ed2kServerSourceBatch {
+    /// Stop further writes with the requesting job. The network supervisor
+    /// still owns delivery of replies for other hashes already sent.
+    #[must_use]
+    pub fn with_requester(mut self, hash: Ed2kHash, cancel: &CancellationToken) -> Self {
+        self.requester = Some((hash, cancel.clone()));
+        self
+    }
+
     pub fn admit(&mut self, hash: Ed2kHash, permit: DownloadSourcePermit) {
         match &mut self.admission {
             SourceBatchAdmission::Downloads { permits, .. } => {
@@ -88,10 +98,11 @@ impl Ed2kServerSourceBatch {
         }
         let (response, mut receive_response) = oneshot::channel();
         let (progress, mut received) = mpsc::channel(2 * targets.len());
+        let dispatch = self.requester.as_ref().map_or(cancel, |(_, signal)| signal);
         let request = BackgroundServerSearchRequest::SourceBatch {
             targets: targets.to_vec(),
             admission: self.admission,
-            cancel: cancel.clone(),
+            cancel: dispatch.clone(),
             timeout,
             progress,
             response,
@@ -104,6 +115,13 @@ impl Ed2kServerSourceBatch {
                 None
             }
             SourceBatchProgress::Replied(hash, reply) => {
+                if self
+                    .requester
+                    .as_ref()
+                    .is_some_and(|(owner, signal)| *owner == hash && signal.is_cancelled())
+                {
+                    return None;
+                }
                 delivered += 1;
                 Some(apply(hash, reply))
             }
@@ -112,6 +130,7 @@ impl Ed2kServerSourceBatch {
             tokio::select! {
                 biased;
                 () = cancel.cancelled() => return Ok(()),
+                () = dispatch.cancelled() => return Ok(()),
                 sent = self.sender.send(request) => {
                     sent.map_err(|_| interrupted_error("ED2K background search channel is closed"))?;
                 }
@@ -166,6 +185,7 @@ pub(in crate::ed2k_server) async fn search_source_batch_via_background_session(
     let mut replies = HashMap::new();
     let batch = Ed2kServerSourceBatch {
         sender: handle.searches(),
+        requester: None,
         admission: SourceBatchAdmission::WireFixture,
     };
     batch

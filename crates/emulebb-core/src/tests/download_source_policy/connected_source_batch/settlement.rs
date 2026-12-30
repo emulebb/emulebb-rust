@@ -155,6 +155,177 @@ async fn tcp_dispatch_settles_valid_siblings_around_a_retired_target() {
     }
 }
 
+#[tokio::test]
+async fn stopping_the_requester_keeps_sent_tcp_siblings_and_their_cooldowns() {
+    let (core, mut stream) = connected_without_scheduler().await;
+    core.ed2k_download_tasks.start();
+    let (first, a) = admit(&core, 0x81, 1024);
+    let (second, b) = admit(&core, 0x82, 1024);
+    let (third, c) = admit(&core, 0x83, 1024);
+    let owner = core.download_attempts.try_prepare(a.token, first).unwrap();
+    let _b = core.download_attempts.try_prepare(b.token, second).unwrap();
+    // C remains cold and should receive only the durable update.
+    let (handle, _, flags, generation) = core.connected_ed2k_search_session().await.unwrap();
+    let cancel = owner.cancellation();
+    let lookup = core.connected_source_results(
+        handle.source_batch(generation),
+        flags,
+        &a,
+        first,
+        Duration::from_secs(15),
+        &cancel,
+    );
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let stop = async {
+            for hash in [first, second, third] {
+                assert_eq!(request(&mut stream, 1024).await, hash);
+            }
+            core.stop_download(a.token.job_id).await.unwrap();
+        };
+        let (found, ()) = tokio::join!(lookup, stop);
+        assert!(cancel.is_cancelled());
+        assert!(found.unwrap().is_empty());
+        // No one has replied yet. The requester must be free to retire.
+        for (hash, port) in [(third, 4665), (first, 4663), (second, 4664)] {
+            answer(&mut stream, hash, Some(port)).await;
+        }
+        drop(core.ed2k_connected_source_walk.lock().await);
+    })
+    .await
+    .expect("stopped requester must not wait for or consume siblings' replies");
+    for (job, port) in [(&b, 4664), (&c, 4665)] {
+        let page = core
+            .metadata_store
+            .download_job_sources_after(job.token, 0, 4)
+            .unwrap();
+        assert_eq!(page.sources.len(), 1);
+        assert_eq!(page.sources[0].source.tcp_port, port);
+        assert_eq!(page.sources[0].discovery_source, Some(Origin::ServerTcp));
+    }
+    let stopped = core
+        .metadata_store
+        .download_job(a.token.job_id)
+        .unwrap()
+        .unwrap();
+    assert!(
+        core.metadata_store
+            .download_job_sources_after(stopped.token, 0, 4)
+            .unwrap()
+            .sources
+            .is_empty()
+    );
+    {
+        let state = core.state.lock().await;
+        assert_eq!(state.ed2k_server_source_last_queried.len(), 3);
+        for (hash, expected) in [(first, 0), (second, 1), (third, 0)] {
+            assert_eq!(
+                state
+                    .download_source_registry
+                    .candidate_count_for_file(Instant::now(), hash),
+                expected
+            );
+        }
+    }
+    core.disconnect_ed2k().await.unwrap();
+}
+
+#[tokio::test]
+async fn stopped_udp_requester_keeps_only_sent_siblings_until_network_shutdown() {
+    use crate::ed2k_source_batch::Ed2kUdpSourceBatch;
+    use emulebb_ed2k::ed2k_server::Ed2kUdpSourceBatchTarget;
+    for shutdown in [true, false] {
+        let (core, _stream) = connected_without_scheduler().await;
+        core.ed2k_download_tasks.start();
+        let (server, udp) = server_callback::owner_listeners().await;
+        let mut config = core.admitted_ed2k_network().unwrap().ed2k.clone();
+        config.server_endpoints = vec![server.local_addr().unwrap().to_string()];
+        config.server_entries.clear();
+        let (first, a) = admit(&core, 0x91, 1024);
+        let (second, b) = admit(&core, 0x92, 1024);
+        let owner = core.download_attempts.try_prepare(a.token, first).unwrap();
+        let _b = core.download_attempts.try_prepare(b.token, second).unwrap();
+        // Legacy UDP sends one hash per datagram. Stop between B and A.
+        let batch = Ed2kUdpSourceBatch {
+            targets: [second, first]
+                .map(|file_hash| Ed2kUdpSourceBatchTarget {
+                    file_hash,
+                    file_size: 1024,
+                })
+                .to_vec(),
+            transfers: [(first, a.clone()), (second, b.clone())].into(),
+        };
+        let cancel = owner.cancellation();
+        let walk = std::sync::Arc::clone(&core.ed2k_udp_source_walk)
+            .lock_owned()
+            .await;
+        let lookup = core.udp_source_results(config, None, walk, batch, first, &cancel);
+        let mut packet = [0; 128];
+        let from = tokio::time::timeout(Duration::from_secs(5), async {
+            let stop = async {
+                let (n, from) = udp.recv_from(&mut packet).await.unwrap();
+                assert_eq!(&packet[..2], &[0xe3, 0x9a]);
+                assert_eq!(&packet[2..n], &second.0);
+                cancel.cancel();
+                from
+            };
+            let (result, from) = tokio::join!(lookup, stop);
+            assert!(result.unwrap().is_empty());
+            from
+        })
+        .await
+        .expect("initiator must retire before the UDP reply deadline");
+        if shutdown {
+            let report = core
+                .ed2k_download_tasks
+                .stop_and_drain(async { Ok(0) })
+                .await;
+            assert_eq!(report.forced_task_count, 0);
+            assert!(core.ed2k_download_tasks.is_empty());
+        } else {
+            let mut reply = vec![0xe3, 0x9b];
+            reply.extend(second.0);
+            reply.extend([1, 127, 0, 0, 1]);
+            reply.extend(4664_u16.to_le_bytes());
+            udp.send_to(&reply, from).await.unwrap();
+            tokio::time::timeout(Duration::from_secs(25), async {
+                tokio::select! {
+                    res = udp.recv_from(&mut packet) => panic!("write after stop: {res:?}"),
+                    walk = core.ed2k_udp_source_walk.lock() => drop(walk),
+                }
+                loop {
+                    let page = core
+                        .metadata_store
+                        .download_job_sources_after(b.token, 0, 4)
+                        .unwrap();
+                    if !page.sources.is_empty() {
+                        assert_eq!(page.sources.len(), 1);
+                        assert_eq!(page.sources[0].source.tcp_port, 4664);
+                        assert_eq!(page.sources[0].discovery_source, Some(Origin::ServerUdp));
+                        break;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("sent UDP sibling must retain its reply window");
+        }
+        {
+            let mut walk = core.ed2k_udp_source_walk.try_lock().unwrap();
+            let state = core.state.lock().await;
+            let still_due =
+                select_ed2k_udp_source_batch(&mut walk, &state, &a, first, 0, 0, Instant::now());
+            assert_eq!(still_due.targets.len(), 1);
+            assert_eq!(still_due.targets[0].file_hash, first);
+            assert!(
+                select_ed2k_udp_source_batch(&mut walk, &state, &b, second, 0, 0, Instant::now())
+                    .targets
+                    .is_empty()
+            );
+        }
+        core.disconnect_ed2k().await.unwrap();
+    }
+}
+
 fn udp_result(hash: Ed2kHash, port: u16) -> (Ed2kHash, Vec<Ed2kUdpSourceSearchResult>) {
     let server = "198.51.100.1:4661".parse().unwrap();
     let mut source = direct_test_source(hash, Ipv4Addr::new(192, 0, 2, 7), port);

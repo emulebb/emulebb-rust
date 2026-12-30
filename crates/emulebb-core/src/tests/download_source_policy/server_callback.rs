@@ -116,7 +116,7 @@ pub(super) async fn connect(core: &EmulebbCore, listener: &TcpListener) -> TcpSt
     stream
 }
 
-async fn owner_listeners() -> (TcpListener, UdpSocket) {
+pub(super) async fn owner_listeners() -> (TcpListener, UdpSocket) {
     // Reserve both sides of the protocol's remote TCP / UDP+4 convention.
     // Windows can reserve a whole range for one transport. Spread
     // retries across the high ports instead of probing adjacent pairs.
