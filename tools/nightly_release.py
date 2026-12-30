@@ -495,6 +495,9 @@ def render_notes(
             "- If a verified download cannot reach its destination, fix the folder or free up space, "
             "then choose **Retry delivery** in the download details. The client reuses the verified data.",
             "- In **Downloads**, open **Sources** to see how the client found a peer and which connection route it uses.",
+            "- In **Search**, set **Minimum complete sources** with **Automatic** to use eD2K servers for that filter. "
+            "If a server search ends early, you can still use the results and see why the list may be incomplete.",
+            "- Stopping a download keeps source replies that are still on their way for other files.",
             "- After a public IP change, the daemon checks reachability again and refreshes the contact details it publishes on Kad.",
             "- When part of a shared folder is unreadable, the daemon retries the scan automatically, even after a restart.",
             "",

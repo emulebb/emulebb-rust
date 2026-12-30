@@ -322,6 +322,8 @@ class TestNightlyNotes(unittest.TestCase):
                 if (channel, version) == ("stable", "0.1.2"):
                     self.assertLess(notes.index("Retry delivery"), notes.index("## Profile compatibility"))
                     self.assertIn("**Sources**", notes)
+                    self.assertIn("**Minimum complete sources**", notes)
+                    self.assertIn("source replies", notes)
                     self.assertIn("public IP change", notes)
                     self.assertIn("retries the scan", notes)
                 else:
