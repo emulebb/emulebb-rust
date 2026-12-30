@@ -1124,6 +1124,114 @@ fn reopened_publication_clocks_reject_invalid_siblings_without_aliasing() {
     assert!(restored.keyword_due(&other, "sample", restart));
 }
 
+#[tokio::test]
+async fn refused_keyword_stores_clear_only_owned_clocks_and_retry_after_one_window() {
+    let runtime = publish_loop_fixture("kad-local-keyword-refusal").await;
+    let files = [[0x21; 16], [0x42; 16]].map(|hash| Ed2kHash::from_bytes(hash).to_string());
+    let term = "sample";
+    let mut schedule = kad_publish_schedule::KadPublishSchedule::new();
+    let now = Instant::now();
+    let start = now - Duration::from_secs(2);
+    mark_kad_keyword_publish_started(
+        &runtime.metadata_store,
+        &mut schedule,
+        &files,
+        term,
+        start,
+        unix_time_millis(),
+    );
+    runtime.file_publication.keyword_started(&files, term);
+    // A newer admission owns the second file by the time the first one completes.
+    mark_kad_keyword_publish_started(
+        &runtime.metadata_store,
+        &mut schedule,
+        &files[1..],
+        term,
+        now,
+        unix_time_millis(),
+    );
+    let mut tasks = JoinSet::new();
+    let mut active = KadSharedPublishActiveCounts::default();
+    active.started(KadSharedPublishKind::Keyword);
+    let hashes = files.to_vec();
+    tasks.spawn(async move {
+        KadSharedPublishOutcome {
+            advertisements: Default::default(),
+            kind: KadSharedPublishKind::Keyword,
+            file_hashes: hashes,
+            keyword: Some((term.to_owned(), keyword_target(term))),
+            source: None,
+            started_at: start,
+            result: Err(KadSharedPublishError::KeywordDeferred),
+        }
+    });
+    let mut published = 0usize;
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !tasks.is_empty() {
+            drain_completed_kad_publish_tasks(
+                &runtime,
+                &mut schedule,
+                &mut tasks,
+                &mut PublishAttemptStats::default(),
+                &mut PublishAttemptStats::default(),
+                &mut PublishAttemptStats::default(),
+                &mut published,
+                &mut 0,
+                &mut 0,
+                &mut active,
+            )
+            .await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(published, 0);
+    let window = emulebb_kad_dht::DESTINATION_WINDOW;
+    let due = Instant::now() + window;
+    assert!(!schedule.keyword_due(&files[0], term, now + window - Duration::from_nanos(1)));
+    assert!(schedule.keyword_due(&files[0], term, due));
+    assert!(!schedule.keyword_due(&files[1], term, due));
+    let rows = runtime
+        .metadata_store
+        .load_kad_outbound_publish_schedule()
+        .unwrap()
+        .publishes;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].file_hash, files[1]);
+}
+
+#[test]
+fn keyword_batch_waits_for_the_destination_window_before_selecting_the_same_contacts() {
+    let store = MetadataStore::in_memory().unwrap();
+    let mut schedule = kad_publish_schedule::KadPublishSchedule::new();
+    let at = Instant::now();
+    let term = "ubuntu";
+    let files: Vec<_> = (1..=300u16).map(|n| format!("{n:032x}")).collect();
+    let (first, rest) = files.split_at(KAD_KEYWORD_PUBLISH_FILE_LIMIT);
+    assert_eq!(first.len(), 150);
+    mark_kad_keyword_publish_started(&store, &mut schedule, first, term, at, unix_time_millis());
+    // All three KEY datagrams per contact are needed by the first batch.
+    // A second lookup must not spend the other files' 24-hour clocks.
+    let next = at + Duration::from_secs(60);
+    for hash in rest {
+        assert!(!schedule.keyword_due(hash, term, at + Duration::from_secs(2)));
+        assert!(!schedule.keyword_due(hash, term, next - Duration::from_nanos(1)));
+        assert!(schedule.keyword_due(hash, term, next));
+        assert!(schedule.keyword_due(hash, "linux", at));
+    }
+    for hash in first {
+        assert!(!schedule.keyword_due(hash, term, next));
+    }
+    assert_eq!(
+        store
+            .load_kad_outbound_publish_schedule()
+            .unwrap()
+            .publishes
+            .len(),
+        first.len()
+    );
+}
+
 #[test]
 fn kad_outbound_publish_schedule_advances_when_store_search_starts() {
     let store = MetadataStore::in_memory().unwrap();
@@ -1248,26 +1356,29 @@ fn busy_rollback_makes_publish_due_again_while_timeout_keeps_it_advanced() {
     assert!(!schedule.notes_due(&busy_notes_hash, started_at));
 
     // Busy rollback on the keyword/source/notes stores that never sent a packet.
-    rollback_kad_publish_admission_on_busy(
+    rewind_kad_publish_admission(
         &store,
         &mut schedule,
         KadSharedPublishKind::Keyword,
         std::slice::from_ref(&busy_keyword_hash),
         Some(keyword),
+        Some(started_at),
     );
-    rollback_kad_publish_admission_on_busy(
+    rewind_kad_publish_admission(
         &store,
         &mut schedule,
         KadSharedPublishKind::Source,
         std::slice::from_ref(&busy_source_hash),
         None,
+        Some(started_at),
     );
-    rollback_kad_publish_admission_on_busy(
+    rewind_kad_publish_admission(
         &store,
         &mut schedule,
         KadSharedPublishKind::Notes,
         std::slice::from_ref(&busy_notes_hash),
         None,
+        Some(started_at),
     );
 
     // Busy targets are due again immediately (re-selectable next tick).

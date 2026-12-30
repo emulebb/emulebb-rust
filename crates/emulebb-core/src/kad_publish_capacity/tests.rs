@@ -194,6 +194,84 @@ fn sustained_rate_respects_the_minute_window_and_fractional_starts() {
 }
 
 #[test]
+fn overlapping_six_second_searches_keep_fractional_turns_available() {
+    use crate::KadSharedPublishActiveCounts;
+
+    // Keep demand saturated and model three ticks of successful service.
+    // At fanout ten, two 12-start turns can still occupy 24 slots when
+    // the next turn gets 11 starts. Shrinking to 33 slots loses two.
+    for mixed in [false, true] {
+        let mut active = KadSharedPublishActiveCounts::default();
+        let start = active.capacity.window.start;
+        let mut link = network();
+        let mut demand = lot(100_000);
+        if mixed {
+            link.fanout = 8;
+        } else {
+            demand.keyword_eligible = 0;
+            demand.keyword_first = 0;
+        }
+        let mut pending = [[0usize; 2]; 3];
+        let mut admitted = [0usize; 2];
+        for tick in 0..SOURCE_SECONDS / TICK as usize {
+            let batch = &mut pending[tick % 3];
+            for (lane, kind) in [Kind::Source, Kind::Keyword].into_iter().enumerate() {
+                for _ in 0..std::mem::take(&mut batch[lane]) {
+                    active.finished(kind);
+                    let service = if kind == Kind::Source {
+                        &mut active.capacity.source
+                    } else {
+                        &mut active.capacity.keyword
+                    };
+                    service.observe(Duration::from_secs(3 * TICK), true);
+                }
+            }
+            let now = start + Duration::from_secs(tick as u64 * TICK);
+            let rate = active.capacity.adjust(now, demand, link, true);
+            assert!(rate <= MAX_PPS);
+            assert!(active.capacity.budget() + reserved(link.pool) <= link.pool);
+            let turns = [
+                active.capacity.source_starts,
+                active.capacity.keyword_starts.min(demand.keyword_first),
+            ];
+            for (lane, kind) in [Kind::Source, Kind::Keyword].into_iter().enumerate() {
+                for _ in 0..turns[lane] {
+                    if !active.can_start(kind) {
+                        break;
+                    }
+                    active.started(kind);
+                    batch[lane] += 1;
+                    admitted[lane] += 1;
+                }
+            }
+        }
+        assert!(admitted[0] >= demand.eligible, "{admitted:?}");
+        assert!(admitted[1] * KEYWORD_SECONDS / SOURCE_SECONDS >= demand.keyword_eligible);
+    }
+}
+
+#[test]
+fn slow_mixed_searches_stay_inside_each_host_pool() {
+    for cpus in 1..=4 {
+        let limits = Limits::for_host(Some((cpus, 4096 * MIB)));
+        let link = Network {
+            pool: limits.searches(),
+            ..network()
+        };
+        let mut capacity = Capacity::default();
+        capacity.source.elapsed_ms = 140_000;
+        capacity.keyword.elapsed_ms = 140_000;
+        for tick in 0..80 {
+            let now = capacity.window.start + Duration::from_secs(tick * TICK);
+            assert!(capacity.adjust(now, lot(100_000), link, true) <= limits.pps);
+            assert!(capacity.slots(Kind::Source) <= limits.source);
+            assert!(capacity.slots(Kind::Keyword) <= limits.keyword);
+            assert!(capacity.budget() + reserved(link.pool) <= link.pool);
+        }
+    }
+}
+
+#[test]
 fn latency_drives_slots_but_failures_destination_pressure_and_transfers_cut_the_rate() {
     let mut link = network();
     let demand = lot(100_000);
