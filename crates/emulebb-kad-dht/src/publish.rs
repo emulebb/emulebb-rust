@@ -203,28 +203,35 @@ async fn execute_keyword_publish_fanout(
     guard: Option<KeywordPublishGuard>,
 ) -> Result<(u32, KeywordReplies), DhtError> {
     let mut join_set = JoinSet::new();
-    let mut chunk_counts = Vec::with_capacity(contacts.len());
-
+    let mut per_contact = Vec::with_capacity(contacts.len());
+    let count = keyword_publish_chunk_count(entries.len()) as usize;
     for (contact_index, contact) in contacts.iter().enumerate() {
+        // A partial local refusal would leave part of the group unpublished
+        // while charging every file its full refresh interval.
+        let slots = match rpc.reserve_keyword_group(contact.addr, target, work_class, count) {
+            Ok(slots) => slots,
+            Err(NetError::RateLimited) => {
+                per_contact.push(
+                    std::iter::repeat_with(|| Some(Err(NetError::RateLimited)))
+                        .take(count)
+                        .collect::<Vec<_>>(),
+                );
+                continue;
+            }
+            Err(error) => return Err(error.into()),
+        };
+        per_contact.push(std::iter::repeat_with(|| None).take(count).collect());
         let packets = build_keyword_publish_packets(target, entries, contact.version);
-        chunk_counts.push(packets.len());
-        for (chunk_index, packet) in packets.into_iter().enumerate() {
+        for (chunk_index, (packet, slot)) in packets.into_iter().zip(slots).enumerate() {
             let rpc = rpc.clone();
-            let addr = contact.addr;
             let guard = guard.clone();
             join_set.spawn(async move {
                 let result =
-                    guard::keyword_chunk(&rpc, addr, packet, work_class, guard.as_ref()).await;
+                    guard::keyword_chunk(&rpc, slot, packet, work_class, guard.as_ref()).await;
                 (contact_index, chunk_index, result)
             });
         }
     }
-
-    let mut per_contact: Vec<Vec<Option<Result<KadPacket, emulebb_kad_net::NetError>>>> =
-        chunk_counts
-            .iter()
-            .map(|count| std::iter::repeat_with(|| None).take(*count).collect())
-            .collect();
     while let Some(joined) = join_set.join_next().await {
         match joined {
             Ok((contact_index, chunk_index, result)) => {

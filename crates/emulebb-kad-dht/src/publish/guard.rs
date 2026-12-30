@@ -1,12 +1,8 @@
 //! Publication guards refer to the generation admitted by the scheduler.
-use super::{
-    PUBLISH_RESPONSE_TIMEOUT, SourcePublishGuard, acknowledge_publish_response,
-    publish_response_opcode,
-};
+use super::{PUBLISH_RESPONSE_TIMEOUT, SourcePublishGuard, acknowledge_publish_response};
 use crate::DhtError;
-use emulebb_kad_net::{NetError, RpcManager, RpcWorkClass};
+use emulebb_kad_net::{NetError, RpcManager, RpcWorkClass, rpc::KeywordSlot};
 use emulebb_kad_proto::{Ed2kHash, KadPacket};
-use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -60,7 +56,7 @@ pub(crate) async fn while_current<T>(
 
 pub(super) async fn keyword_chunk(
     rpc: &RpcManager,
-    addr: SocketAddr,
+    mut slot: KeywordSlot,
     mut packet: KadPacket,
     work_class: RpcWorkClass,
     guard: Option<&KeywordPublishGuard>,
@@ -87,15 +83,8 @@ pub(super) async fn keyword_chunk(
                 .all(|entry| guard.is_current(entry.hash)),
             _ => true,
         };
-        let response = rpc
-            .request_with_class_and_metadata_when(
-                addr,
-                &packet,
-                publish_response_opcode(&packet),
-                PUBLISH_RESPONSE_TIMEOUT,
-                work_class,
-                &current,
-            )
+        let response = slot
+            .request_when(&packet, PUBLISH_RESPONSE_TIMEOUT, &current)
             .await;
         // Only retry a locally cancelled packet that lost an entry while
         // pacing. The next iteration strictly shrinks this <=50-file chunk.

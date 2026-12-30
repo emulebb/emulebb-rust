@@ -24,6 +24,7 @@ pub use observability::{
     RpcObservabilitySnapshot, RpcResponseOpcodeSnapshot, RpcTrackerBucketSnapshot,
     RpcWorkClassSnapshot,
 };
+pub use outbound::KeywordSlot;
 pub use search_response_registry::SearchResponseRegistration;
 
 use crate::obfuscation::ObfuscationLayer;
@@ -176,7 +177,7 @@ struct RpcInner {
     /// it is deliberately independent from routing-table bootstrap state.
     last_contact_at: Mutex<Option<Instant>>,
     progress: Mutex<progress::Progress>,
-    destinations: Mutex<destination::Destinations>,
+    destinations: Arc<Mutex<destination::Destinations>>,
     global_rate_limiter: RateLimiter,
     interactive_rate_limiter: RateLimiter,
     harvest_rate_limiter: RateLimiter,
@@ -228,7 +229,7 @@ impl RpcManager {
             kad_enabled: AtomicBool::new(true),
             last_contact_at: Mutex::new(None),
             progress: Mutex::default(),
-            destinations: Mutex::default(),
+            destinations: Arc::default(),
             global_rate_limiter: RateLimiter::new(config.max_outbound_pps),
             interactive_rate_limiter: RateLimiter::new(
                 config
