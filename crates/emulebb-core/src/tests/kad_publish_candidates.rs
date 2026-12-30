@@ -44,7 +44,7 @@ async fn publication_rechecks_wire_metadata_after_selection_and_before_admission
         .iter()
         .find(|row| row.entry.file_hash == trigger)
         .unwrap();
-    let selected = select_kad_keyword_files(&catalog, 1, &trigger, "alpha", 2);
+    let selected = select_kad_keyword_files(&catalog, 1, &trigger, "alpha", 2, |_| true);
     assert_eq!(selected.len(), 2);
     assert_eq!(source.admitted_hash(&runtime).await.unwrap(), Some(hash));
     let packet = || admit_kad_keyword_files(&runtime, selected.clone(), &trigger, "alpha", 2);
