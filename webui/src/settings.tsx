@@ -352,7 +352,7 @@ function settingHint(field: SettingField): string | undefined {
     return "Save up to 16 recently verified candidates for 14 days. Turning this off clears saved candidates immediately and keeps current connections. Kad checks each candidate again before use.";
   }
   if (field.key === "network.autoSeedDiscovery") {
-    return "On startup, download initial lists for enabled networks that still need them. Turn this off to supply server.met or nodes.dat yourself. Changes take effect after restart.";
+    return "On restart, fetch missing lists for enabled networks from upd.emule-security.org. Server list fallbacks are emuling.gitlab.io and www.gruk.org. Providers see your IP address. Leave off to import server.met or nodes.dat yourself.";
   }
   if (field.rule.kind !== "integer") return undefined;
   if (field.key === "sharing.kadBuddyMaxSlots") {
