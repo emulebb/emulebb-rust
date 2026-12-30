@@ -8,6 +8,14 @@ use emulebb_metadata::{
 };
 
 fn seed_aliases(store: &MetadataStore, filter: &str, names: [(&str, &'static str); 2]) -> i64 {
+    seed_reports(store, filter, names.map(|(name, family)| (name, family, 2)))
+}
+
+fn seed_reports<const N: usize>(
+    store: &MetadataStore,
+    filter: &str,
+    names: [(&str, &'static str, u8); N],
+) -> i64 {
     let session_id = store
         .create_search(&MetadataSearchData {
             parent_search_id: None,
@@ -37,14 +45,14 @@ fn seed_aliases(store: &MetadataStore, filter: &str, names: [(&str, &'static str
         })
         .unwrap();
     let origin = MetadataObservationOrigin::Kad;
-    let reporter_endpoint = Some("192.0.2.1:4672".parse().unwrap());
-    let events = names.map(|(name, _)| MetadataContentObservationEvent {
+    let endpoint = |network| Some(format!("192.0.{network}.1:4672").parse().unwrap());
+    let events = names.map(|(name, _, network)| MetadataContentObservationEvent {
         claim: MetadataContentClaim {
             hash: [42; 16],
             size_bytes: Some(4096),
         },
         origin,
-        reporter_endpoint,
+        reporter_endpoint: endpoint(network),
         metadata: MetadataContentMetadata {
             name: Some(name.into()),
             file_type: Some("Pro".into()),
@@ -54,12 +62,12 @@ fn seed_aliases(store: &MetadataStore, filter: &str, names: [(&str, &'static str
     });
     let name_votes = names
         .into_iter()
-        .filter(|(_, family)| filter.is_empty() || family.eq_ignore_ascii_case(filter))
-        .map(|(name, family)| MetadataSearchNameVote {
+        .filter(|(_, family, _)| filter.is_empty() || family.eq_ignore_ascii_case(filter))
+        .map(|(name, family, network)| MetadataSearchNameVote {
             normalized_name: name.into(),
             inferred_file_type: Some(family),
             origin,
-            reporter_endpoint,
+            reporter_endpoint: endpoint(network),
             quality: Default::default(),
         })
         .collect();
@@ -133,5 +141,49 @@ async fn kad_alias_order_keeps_rest_filename_and_type_together() {
         };
         assert_eq!(row["displayName"], name);
         assert_eq!(row["fileType"], family);
+        assert_eq!(row.get("nameWarning"), Some(&serde_json::Value::Null));
     }
+}
+
+#[tokio::test]
+async fn conflicting_titles_report_counts_consistently_without_blocking_the_result() {
+    let mut id = 0;
+    let core = test_search_core_with_seed(&[], |store| {
+        id = seed_reports(
+            store,
+            "",
+            [
+                ("Sample Mountain Observatory.zip", "Arc", 1),
+                ("Sample Mountain Observatory.zip", "Arc", 2),
+                ("Sample Coastal Wildlife.zip", "Arc", 3),
+                ("Sample Coastal Wildlife.zip", "Arc", 4),
+                ("Sample Orchard Handbook.zip", "Arc", 5),
+                ("Sample Orchard Handbook.zip", "Arc", 6),
+            ],
+        );
+    });
+    let app = router(
+        core,
+        RestServerSettings {
+            api_key: "secret".into(),
+            web_root_dir: None,
+        },
+    );
+    let uri = format!("/api/v1/searches/{id}/results");
+    let (status, response) = request(&app, "GET", &uri, None).await;
+    assert_eq!(status, StatusCode::OK);
+    let [row] = response["data"].as_array().unwrap().as_slice() else {
+        panic!("expected one result")
+    };
+    assert_eq!(
+        row["nameWarning"],
+        serde_json::json!({
+            "reason":"conflicting-titles", "distinctTitles":3, "reportingNetworks":6,
+            "observationsReviewed":6, "truncated":false
+        })
+    );
+    let item = format!("{uri}/{}", row["id"].as_str().unwrap());
+    let (status, detail) = request(&app, "GET", &item, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(detail["data"], *row);
 }
