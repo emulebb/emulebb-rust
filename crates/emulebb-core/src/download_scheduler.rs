@@ -146,6 +146,7 @@ impl ReadyDownload {
         match &self.source {
             DownloadPreparation::Direct(source) => Some(source.admission_deadline),
             DownloadPreparation::Callback(source) => Some(source.admission_deadline),
+            DownloadPreparation::Handoff(request) => Some(request.deadline),
             DownloadPreparation::Finalization | DownloadPreparation::Waiting => None,
         }
     }
@@ -210,6 +211,9 @@ impl EmulebbCore {
             tokio::select! {
                 biased;
                 () = shutdown.cancelled() => break,
+                () = self.download_attempts.handoff_requested.notified() => {
+                    self.collect_handoff_requests(&mut ready);
+                }
                 result = workers.join_next(), if !workers.is_empty() => {
                     if let Some(Err(error)) = result {
                         tracing::error!(%error, "selected download worker failed");
@@ -245,6 +249,33 @@ impl EmulebbCore {
             if let Err(error) = result {
                 tracing::warn!(%error, "selected download worker failed during shutdown");
             }
+        }
+    }
+
+    fn collect_handoff_requests(&self, ready: &mut Vec<ReadyDownload>) {
+        for request in self.download_attempts.take_handoff_requests() {
+            if request.admitted.is_closed()
+                || tokio::time::Instant::now() >= request.deadline
+                || self.download_attempts.available().0 == 0
+            {
+                continue;
+            }
+            let Ok(guard) = self
+                .download_attempts
+                .try_prepare(request.token, request.hash)
+            else {
+                continue;
+            };
+            // Ordinary ready ranking, storage checks and hydration still
+            // apply. The first file's availability proves nothing about B.
+            guard.mark_ready(Some(request.deadline));
+            ready.push(ReadyDownload {
+                guard,
+                remaining_bytes: request.remaining,
+                source: DownloadPreparation::Handoff(Box::new(request)),
+                rare: false,
+                useful_sources: 0,
+            });
         }
     }
 
@@ -685,7 +716,9 @@ impl EmulebbCore {
         }
         let uses_payload = matches!(
             &source,
-            DownloadPreparation::Direct(_) | DownloadPreparation::Callback(_)
+            DownloadPreparation::Direct(_)
+                | DownloadPreparation::Callback(_)
+                | DownloadPreparation::Handoff(_)
         );
         let mut first_storage = if uses_payload {
             match self
@@ -705,10 +738,15 @@ impl EmulebbCore {
             None
         };
         let mut callback = None;
+        let mut handoff = None;
         let mut prepared = match source {
             DownloadPreparation::Direct(source) => Some(source),
             DownloadPreparation::Callback(source) => {
                 callback = Some(source);
+                None
+            }
+            DownloadPreparation::Handoff(request) => {
+                handoff = Some(request);
                 None
             }
             DownloadPreparation::Finalization => None,
@@ -717,7 +755,8 @@ impl EmulebbCore {
         let deadline = prepared
             .as_ref()
             .map(|ready| ready.admission_deadline)
-            .or_else(|| callback.as_ref().map(|ready| ready.admission_deadline));
+            .or_else(|| callback.as_ref().map(|ready| ready.admission_deadline))
+            .or_else(|| handoff.as_ref().map(|request| request.deadline));
         let result = self
             .wait_for_download_hydration(
                 &mut guard,
@@ -796,6 +835,9 @@ impl EmulebbCore {
                     } else {
                         "downloading"
                     }))
+                } else if let Some(request) = handoff.take() {
+                    self.wait_for_file_handoff(&guard, *request, &shutdown)
+                        .await
                 } else if let Some(ready) = callback.take() {
                     use emulebb_ed2k::ed2k_tcp::Ed2kPeerDownloadOutcome;
                     match ready.execute(guard.token(), &cancel, &shutdown).await? {
@@ -916,6 +958,48 @@ impl EmulebbCore {
         if storage_deferred && let Some(token) = retired_to {
             self.finish_download_for_storage(guard, Some(token)).await;
         }
+    }
+
+    async fn wait_for_file_handoff(
+        &self,
+        guard: &DownloadAttemptGuard,
+        request: crate::download_attempts::HandoffRequest,
+        shutdown: &CancellationToken,
+    ) -> Result<Option<&'static str>> {
+        let cancel = guard.cancellation();
+        if request.admitted.send(guard.token()).is_err() {
+            return Ok(None);
+        }
+        tokio::select! {
+            biased;
+            () = shutdown.cancelled() => return Ok(None),
+            () = cancel.cancelled() => return Ok(None),
+            claim = tokio::time::timeout_at(request.deadline, request.claimed) =>
+                if !matches!(claim, Ok(Ok(()))) { return Ok(None); },
+        }
+        // Only the first job drives the TCP stream. Keep this storage
+        // owner alive until the dispatcher has released its loan.
+        if let Some(loan) = guard.live_peer_handoff() {
+            tokio::select! {
+                biased;
+                () = shutdown.cancelled() => return Ok(None),
+                () = cancel.cancelled() => return Ok(None),
+                () = loan.released() => {}
+            }
+        }
+        let manifest = self.ed2k_transfers.manifest(guard.token()).await?;
+        if manifest.completed {
+            return Ok(Some("completed"));
+        }
+        if manifest.final_rehash_pending
+            && self
+                .ed2k_transfers
+                .finalize_pending_transfer(guard.token())
+                .await?
+        {
+            return Ok(Some("completed"));
+        }
+        Ok(Some("downloading"))
     }
 
     async fn selected_download_storage(
