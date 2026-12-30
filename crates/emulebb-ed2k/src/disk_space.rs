@@ -1,7 +1,11 @@
 //! Disk free-space query for the core aggregate protected-volume policy.
 //!
 //! Core owns the free-space policy and aggregate reservations. This module
-//! resolves volume capacity and caller-available bytes together.
+//! queries volume capacity and allocation evidence for existing payloads.
+
+mod allocated;
+
+pub use allocated::fully_allocated_payload;
 
 use std::{
     fs,
