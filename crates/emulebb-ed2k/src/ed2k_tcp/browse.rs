@@ -138,6 +138,18 @@ pub(super) struct BrowseConnection {
 }
 
 impl BrowseConnection {
+    /// Preserve both a remote peer's directory listing and our own pending request.
+    pub(super) fn detach_if_idle(&self) -> bool {
+        self.serving
+            .directories
+            .as_ref()
+            .is_none_or(|dirs| dirs.labels().is_empty())
+            && self
+                .session
+                .as_ref()
+                .is_none_or(PeerBrowseSession::detach_if_idle)
+    }
+
     pub(super) fn negotiate_hello(&mut self, hello: &DecodedHelloProfile) -> BrowsePeer {
         self.apply_legacy_info(BrowsePeer::from_hello(hello))
     }
