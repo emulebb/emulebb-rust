@@ -354,6 +354,12 @@ function settingHint(field: SettingField): string | undefined {
   if (field.key === "network.autoSeedDiscovery") {
     return "On restart, fetch missing lists for enabled networks from upd.emule-security.org. Server list fallbacks are emuling.gitlab.io and www.gruk.org. Providers see your IP address. Leave off to import server.met or nodes.dat yourself.";
   }
+  if (field.key === "network.publicStun") {
+    return "After P2P starts, ask Google, Cloudflare, Nextcloud or Twilio for your public IPv4 address. These servers see your IP address and UDP port. With this off, obfuscated UDP requests may wait until a peer or server reports your address. VPN Guard can still use STUN and HTTPS.";
+  }
+  if (field.key === "security.vpnGuard.allowedPublicIpCidrs") {
+    return "In Block mode, setting allowed public IP networks requires independent STUN and HTTPS checks even when Use public STUN servers is off. These services see your IP address and port.";
+  }
   if (field.rule.kind !== "integer") return undefined;
   if (field.key === "sharing.kadBuddyMaxSlots") {
     return `Set 0 to stop serving other peers immediately. This daemon can still use its own Buddy. Upload and connection limits may reduce the maximum of ${field.rule.max} slots.`;
@@ -435,7 +441,7 @@ function SettingEditor(props: { field: SettingField; draft: SettingDraft; busy: 
       aria-label={`Not set for ${label}`} onInput={(event) => props.onChange({ ...draft, unset: event.currentTarget.checked })} />{field.rule.kind === "integer" ? "Automatic" : "Not set"}</label>}
     {field.rule.kind === "boolean" ? <label class="check"><input class="form-check-input" type="checkbox" aria-label={label} aria-describedby={hintId}
       disabled={disabled} checked={draft.text === "true"} onInput={(event) => change(String(event.currentTarget.checked))} />Enabled</label>
-      : list ? <label><span>{label}</span><textarea class="form-control" aria-label={label} disabled={disabled} value={draft.text}
+      : list ? <label><span>{label}</span><textarea class="form-control" aria-label={label} aria-describedby={hintId} disabled={disabled} value={draft.text}
         onInput={(event) => change(event.currentTarget.value)} /><small>One value per line, in order.</small></label>
       : values.length ? <label><span>{label}</span><select class="form-select" aria-label={label} disabled={disabled} value={draft.text}
         onChange={(event) => change(event.currentTarget.value)}>{values.map((value) => <option value={value} key={value}>{valueLabel(value)}</option>)}</select></label>

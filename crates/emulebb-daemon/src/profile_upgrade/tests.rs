@@ -334,6 +334,13 @@ fn schema_158_preserves_explicit_seed_discovery_and_defaults_to_remembering_hint
     }
 }
 
+#[test]
+fn schema_159_uses_the_platform_stun_default_for_either_seed_choice() {
+    for enabled in [false, true] {
+        check_discovery_upgrade(159, Some(enabled));
+    }
+}
+
 fn check_discovery_upgrade(version: i64, auto_seed_discovery: Option<bool>) {
     let temp = tempfile::tempdir().unwrap();
     let profile = temp.path();
@@ -392,6 +399,7 @@ fn check_discovery_upgrade(version: i64, auto_seed_discovery: Option<bool>) {
         values.network.auto_seed_discovery,
         auto_seed_discovery.unwrap_or(cfg!(not(target_os = "android")))
     );
+    assert_eq!(values.network.public_stun, cfg!(not(target_os = "android")));
     assert!(values.network.remember_kad_buddies);
     assert!(!values.network.auto_connect);
     assert!(!values.network.ed2k_enabled);

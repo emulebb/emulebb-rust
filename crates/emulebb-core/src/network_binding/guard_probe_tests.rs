@@ -366,6 +366,15 @@ async fn disallowed_live_exit_revokes_both_transports_before_the_next_inventory_
 
 #[tokio::test(start_paused = true)]
 async fn allowed_guard_exit_refresh_reaches_kad_without_waiting_for_the_stun_timer() {
+    check_guard_exit_refresh(Some(emulebb_ed2k::stun::StunPublicIpProbe::default())).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn guard_refresh_reaches_kad_with_public_stun_disabled() {
+    check_guard_exit_refresh(None).await;
+}
+
+async fn check_guard_exit_refresh(stun: Option<emulebb_ed2k::stun::StunPublicIpProbe>) {
     use emulebb_ed2k::networking::EgressBinding;
     use tokio::time::{Duration, advance};
 
@@ -383,6 +392,7 @@ async fn allowed_guard_exit_refresh_reaches_kad_without_waiting_for_the_stun_tim
         core.vpn_guard_egress.subscribe(),
         core.ed2k_reachability.clone(),
         lease.writer(),
+        stun,
         Arc::new(AtomicBool::new(false)),
     );
     tokio::pin!(probe);
