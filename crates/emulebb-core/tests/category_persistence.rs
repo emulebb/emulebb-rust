@@ -1,8 +1,11 @@
+#[path = "support/test_dir.rs"]
+mod test_dir;
+
 use emulebb_core::{
     CategoryCreate, CategoryUpdate, DownloadCreate, DownloadCreateSource, EmulebbCore,
 };
 use emulebb_index::FileIndex;
-use std::time::{SystemTime, UNIX_EPOCH};
+use test_dir::unique_test_dir;
 
 #[test]
 fn category_dtos_preserve_field_presence() {
@@ -54,7 +57,7 @@ async fn queue_download(core: &EmulebbCore, hash: &str, category: &str) -> emule
 }
 #[tokio::test]
 async fn download_category_and_public_identity_survive_restart() {
-    let root = unique_runtime_dir("category-restart");
+    let root = unique_test_dir("category-restart");
     let db = root.join("metadata.sqlite");
     let core = EmulebbCore::new(
         "test",
@@ -106,7 +109,7 @@ async fn download_category_and_public_identity_survive_restart() {
 }
 #[tokio::test]
 async fn deleting_a_category_preserves_other_download_categories_and_names() {
-    let root = unique_runtime_dir("category-delete");
+    let root = unique_test_dir("category-delete");
     let db = root.join("metadata.sqlite");
     let core = EmulebbCore::new(
         "test",
@@ -184,28 +187,4 @@ async fn deleting_a_category_preserves_other_download_categories_and_names() {
             .as_deref(),
         Some(surviving.name.as_str())
     );
-}
-
-fn unique_runtime_dir(name: &str) -> std::path::PathBuf {
-    let stamp = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .expect("system clock before unix epoch")
-        .as_nanos();
-    let path = rust_test_tmp_root().join(format!(
-        "emulebb-rust-{name}-{}-{stamp}",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(&path);
-    std::fs::create_dir_all(&path).expect("create runtime dir");
-    path
-}
-
-fn rust_test_tmp_root() -> std::path::PathBuf {
-    if let Some(root) = std::env::var_os("EMULEBB_RUST_TEST_SCRATCH") {
-        return std::path::PathBuf::from(root);
-    }
-    std::env::var_os("EMULEBB_WORKSPACE_OUTPUT_ROOT")
-        .map(std::path::PathBuf::from)
-        .map(|root| root.join("tmp").join("emulebb-rust-tests"))
-        .unwrap_or_else(|| std::env::temp_dir().join("emulebb-rust-tests"))
 }

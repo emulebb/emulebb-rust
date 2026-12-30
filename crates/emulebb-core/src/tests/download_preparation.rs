@@ -49,7 +49,7 @@ pub(crate) fn local_preparation_core_with_port(
             FileIndex::in_memory().unwrap(),
             serde_json::json!({"network":{"kadEnabled":false}, "transfers":{"maxConcurrentDownloads":max_concurrent}}),
         ),
-        root,
+        root.join("transfers"),
         Some(network.clone()),
     )
     .unwrap();

@@ -82,6 +82,7 @@ async fn scheduler_reuses_one_greeting_for_a_late_explicit_link() {
     let root = unique_runtime_dir("late-link");
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     let (core, _) = local_preparation_core(&root, REQUESTER, Some(2));
+    assert_eq!(core.incoming_dir(), root.join("incoming"));
     let result = tokio::time::timeout(Duration::from_secs(45), exercise(&core, &listener)).await;
     core.disconnect_ed2k().await.unwrap();
     core.drain_persistence().await.unwrap();

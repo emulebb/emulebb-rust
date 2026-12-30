@@ -16,6 +16,21 @@ use emulebb_core::LocalShareCreate;
 use emulebb_ed2k::ed2k_transfer::Ed2kTransferRuntime;
 use emulebb_index::FileIndex;
 
+#[tokio::test]
+async fn in_memory_clients_share_only_their_own_incoming_files() {
+    let client = || EmulebbCore::new_in_memory("test", FileIndex::in_memory().unwrap()).unwrap();
+    let publisher = client();
+    let other = client();
+    assert_ne!(publisher.incoming_dir(), other.incoming_dir());
+
+    fs::create_dir_all(publisher.incoming_dir()).unwrap();
+    fs::write(publisher.incoming_dir().join("private.bin"), b"completed").unwrap();
+    let published = publisher.reload_shared_directories().await.unwrap();
+    assert_eq!(published.len(), 1);
+    assert_eq!(published[0].name, "private.bin");
+    assert!(other.reload_shared_directories().await.unwrap().is_empty());
+}
+
 #[cfg(any(windows, target_os = "linux"))]
 #[tokio::test]
 async fn case_distinct_library_roots_keep_independent_memberships() {
