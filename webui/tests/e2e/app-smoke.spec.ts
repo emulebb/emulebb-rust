@@ -158,6 +158,68 @@ test("Search refreshes download state on the exact claim and offers it again aft
   await expect(results.getByRole("button", { name: "Download", exact: true })).toHaveCount(2);
 });
 
+for (const [layout, width] of [["desktop", 1280], ["phone workflow", 390]] as const) {
+  test(`${layout} queues only selected search claims across a sort and a stale result`, async ({ page }) => {
+    await page.setViewportSize({ width, height: 800 });
+    const mock = installMockApi([]);
+    const meta = { apiVersion: "v1", nextCursor: null, hasMore: false };
+    const search = { id: "7", query: "Sample", status: "completed", resultCount: 4 };
+    const job = { ...mockDownloadFixture()[0], id: "31", name: "Sample 13", hash: "a".repeat(32),
+      state: "stopped", intent: "stopped", progress: 0, downloadRateBytesPerSecond: 0 };
+    const results = ["11", "12", "13", "14"].map((id) => ({
+      id, displayName: `Sample ${id}`, hash: id === "13" ? job.hash : id.repeat(16),
+      sizeBytes: "4096", rating: null, reportedSourceCounts: null, local: emptySearchLocalEvidence
+    }));
+    const posts: { path: string; body: unknown }[] = [];
+    let releaseFirst!: () => void;
+    const pending = new Promise<void>((resolve) => { releaseFirst = resolve; });
+    await page.route("**/api/v1/**", async (route) => {
+      const request = route.request();
+      const url = new URL(request.url());
+      const path = url.pathname.slice("/api/v1/".length);
+      if (path === "searches") return route.fulfill({ json: { data: [search], meta } });
+      if (path === "searches/7") return route.fulfill({ json: { data: search } });
+      if (path === "searches/7/results") {
+        const data = url.searchParams.get("sort") === "displayName" ? [...results].reverse() : results;
+        return route.fulfill({ json: { data, meta } });
+      }
+      if (request.method() === "POST" && path.startsWith("searches/")) {
+        posts.push({ path, body: request.postDataJSON() });
+        if (path === "searches/7/results/11/download") await pending;
+        if (path === "searches/7/results/13/download") {
+          results[2].local = { ...emptySearchLocalEvidence, downloadId: job.id };
+          return route.fulfill({ status: 201, json: { data: job } });
+        }
+        return route.fulfill({ status: 404, json: { error: { code: "NOT_FOUND", message: "Missing result" } } });
+      }
+      return mock(route);
+    });
+    await page.goto("/searches/7");
+    const table = page.getByRole("table", { name: "Search results", exact: true });
+    await table.getByRole("checkbox", { name: "Select Sample 11" }).check();
+    await table.getByRole("checkbox", { name: "Select Sample 13" }).check();
+    await page.getByRole("combobox", { name: "Download destination" }).selectOption("Sample-Category");
+    await page.getByRole("checkbox", { name: "Queue paused" }).check();
+    try {
+      await page.getByRole("button", { name: "Download selected (2)" }).click();
+      await expect.poll(() => posts.length).toBe(1);
+      await page.getByRole("combobox", { name: "Sort search results" }).selectOption("displayName:desc");
+      await expect(table.getByRole("checkbox").first()).toHaveAccessibleName("Select Sample 14");
+    } finally {
+      releaseFirst();
+    }
+    await page.getByText("1 of 2 queued", { exact: true }).click();
+    const body = { category: "Sample-Category", intent: "stopped", redownload: false };
+    expect(posts).toEqual([
+      { path: "searches/7/results/11/download", body },
+      { path: "searches/7/results/13/download", body }
+    ]);
+    await expect(page.getByText("Sample 11 · Result no longer available", { exact: true })).toBeVisible();
+    await expect(page.getByText("Sample 13 · Queued", { exact: true })).toBeVisible();
+    await expect(table.getByRole("row").filter({ hasText: "Sample 13" })).toContainText("In downloads");
+  });
+}
+
 test("hidden views stop routine reads and refresh once on return without remounting selections", async ({ page }) => {
   const requests: RecordedApiRequest[] = [];
   await page.route("**/api/v1/**", installMockApi(requests));
