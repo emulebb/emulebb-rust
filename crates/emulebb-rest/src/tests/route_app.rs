@@ -1379,6 +1379,12 @@ async fn ban_management_requires_authentication_and_never_widens_malformed_scope
                 StatusCode::BAD_REQUEST
             );
             for body in [
+                " \r\n\t",
+                "\x0c",
+                "[]",
+                r#"["peer"]"#,
+                "{}{}",
+                r#"{"unknown":"peer"}"#,
                 r#"{"scope":"peer","scope":"ipv4"}"#,
                 r#"{"scope":null}"#,
                 r#"{"scope":"both"}"#,
