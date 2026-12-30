@@ -1187,15 +1187,18 @@ async fn queued_grant_ranks_renew_the_direct_deadline_then_retry_once_without_a_
         let udp = waiter.endpoint;
         apply_reask_command(&mut svc, &events, ReaskCommand::Register(waiter));
         let mut deadline = start + FILE_REASK_TIME;
-        // Two healthy reasks renew the lease even at the front of the queue.
-        for _ in 0..2 {
-            tokio::time::advance(deadline - Duration::from_secs(90) - reask_now()).await;
+        // Deliver the second rank one second before TCP eligibility. It
+        // must retire the old deadline even at the front of the queue.
+        for lead_seconds in [90, 3] {
+            let sent = deadline - Duration::from_secs(lead_seconds);
+            tokio::time::advance(sent - reask_now()).await;
             let out = svc.tick(reask_now(), REASK_REPLY_TIMEOUT, reask_info);
             assert_eq!(out.send.len(), 1);
             assert!(out.retry_tcp.is_empty());
             assert!(svc.mark_reask_sent(udp, None, reask_now()));
             tokio::time::advance(Duration::from_secs(2)).await;
             let received = reask_now();
+            assert_eq!(deadline - received, Duration::from_secs(lead_seconds - 2));
             deliver_rank_ack(&mut svc, &dht, &runtime, &events, [0x10; 16], udp, rank).await;
             assert!(rx.try_recv().is_err(), "early TCP retry for rank {rank}");
             let source = svc.source(udp).unwrap();
@@ -1211,7 +1214,11 @@ async fn queued_grant_ranks_renew_the_direct_deadline_then_retry_once_without_a_
         tokio::time::advance(deadline - Duration::from_secs(90) - reask_now()).await;
         let suppressed = svc.tick_paced(reask_now(), REASK_REPLY_TIMEOUT, |_| None);
         assert!(suppressed.send.is_empty() && suppressed.retry_tcp.is_empty());
-        tokio::time::advance(deadline - reask_now()).await;
+        tokio::time::advance(deadline - Duration::from_secs(1) - reask_now()).await;
+        drive_reask_tick(&mut svc, &dht, &runtime, &events, firewall).await;
+        assert!(rx.try_recv().is_err(), "premature fallback for rank {rank}");
+        assert_eq!(svc.source(udp).unwrap().tcp_eligible_at, Some(deadline));
+        tokio::time::advance(Duration::from_secs(1)).await;
         drive_reask_tick(&mut svc, &dht, &runtime, &events, firewall).await;
         assert!(matches!(rx.try_recv(), Ok(ReaskEvent::SourceReleased {
             job_token: token, endpoint, lease_id: Some(73), retry_tcp: Some(file), preferred_swap: None,
