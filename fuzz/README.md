@@ -19,6 +19,17 @@ the checkout, and retains logs and crashing inputs for 30 days. The isolated
 fuzz application has a committed `Cargo.lock`; update it through review rather
 than deleting it or allowing scheduled runs to select an unrelated graph.
 
+The same campaign runs a separate Kad routing model on the workspace
+toolchain. Ordinary workspace tests use one fixed seed. The campaign also
+runs twelve seeds starting at the workflow run ID. The existing artifact
+includes `routing-model.log` with the source revision, generator version,
+ordered synthetic operations, transition counts, elapsed time and JSON byte
+counts for each budget. On a mismatch, find the last `routing-trace` line
+before the first discrepancy. To replay it independently of the generator,
+set `EMULEBB_ROUTING_REPLAY` to the JSON after that prefix and run
+`cargo test --locked -p emulebb-kad-routing --test routing_model -- --nocapture`.
+Clear the variable afterwards.
+
 Run the same toolchain locally from the repository root with `cargo-fuzz`:
 
 ```text

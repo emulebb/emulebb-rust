@@ -11,6 +11,8 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import platform
+import re
 import shutil
 import stat
 import subprocess
@@ -25,6 +27,13 @@ sys.dont_write_bytecode = True
 
 ROOT = Path(__file__).resolve().parents[1]
 TOOLCHAIN = json.loads((ROOT / "tools/ci-toolchain.json").read_text(encoding="utf-8"))
+
+EGRESS_LABEL = "vpn leak-test (observed egress)"
+EGRESS_SCENARIOS = (
+    "tunnel_up_every_p2p_socket_is_bound_and_pinned_to_the_tunnel",
+    "tunnel_down_opens_zero_p2p_sockets_but_control_plane_answers",
+    "tunnel_pulled_mid_run_opens_no_new_p2p_socket",
+)
 
 STATIC_CHECKS = ("policy", "policy-tests", "fmt")
 COMPILE_CHECKS = ("clippy", "diagnostics", "webui-test")
@@ -165,7 +174,9 @@ def _run_checks(gate, commands, env, output, scratch):
         started = perf_counter()
         check = {"label": label, "command": command, "status": "failed"}
         try:
-            run_step(label, command, env)
+            result = run_step(label, command, env)
+            if label == EGRESS_LABEL:
+                verify_egress(result, check, env)
             check["status"] = "passed"
         except BaseException as exc:
             check["error"] = str(exc)
@@ -446,7 +457,7 @@ def test_vpn_leak_step() -> tuple[str, list[str]]:
     # egress recorder. The feature is test-only and must never reach a release
     # build (enforced by check_rust_client_policy.py).
     return (
-        "vpn leak-test (observed egress)",
+        EGRESS_LABEL,
         [
             "cargo",
             "test",
@@ -459,16 +470,55 @@ def test_vpn_leak_step() -> tuple[str, list[str]]:
             "--locked",
             "--",
             "--test-threads=1",
+            "--format=pretty",
+            "--color=never",
         ],
     )
 
 
-def run_step(label: str, command: list[str], env: dict[str, str]) -> None:
+def verify_egress(result: subprocess.CompletedProcess, check: dict, env: dict[str, str]) -> None:
+    """Require one successful libtest execution per mandatory observed-egress scenario."""
+    from ci_environment import input_state
+
+    source = input_state(ROOT, env.get("GITHUB_SHA", ""))
+    outcomes = {name: [] for name in EGRESS_SCENARIOS}
+    summaries = []
+    for line in result.stdout.splitlines():
+        if line.startswith("test result:"):
+            summaries.append(line)
+        case = re.fullmatch(r"test (\w+) \.\.\. (.*)", line)
+        if case and case[1] in outcomes:
+            outcomes[case[1]].append(case[2] if case[2] in {"ok", "FAILED"} else
+                                     "ignored" if case[2].partition(",")[0] == "ignored" else "unknown")
+
+    # WHY: libtest exits successfully with zero or ignored tests. Accept only
+    # complete, serial output from this suite, without counting workspace tests.
+    summary = re.match(r"test result: ok\. (\d+) passed; 0 failed;", summaries[0]) if len(summaries) == 1 else None
+    complete = summary is not None and int(summary[1]) >= len(outcomes)
+    check["egress"] = {
+        "revision": source["observed"], "dirty": source["dirty"],
+        "platform": sys.platform, "architecture": platform.machine(),
+        "returncode": result.returncode, "complete": complete, "scenarios": outcomes,
+    }
+    invalid = {name: values or ["missing"] for name, values in outcomes.items() if values != ["ok"]}
+    if result.returncode or not complete or invalid:
+        raise RuntimeError(
+            f"vpn_leak_egress failed (exit {result.returncode}, complete={complete}), "
+            f"expected exactly one ok per required scenario, discrepancies={invalid}"
+        )
+
+
+def run_step(label: str, command: list[str], env: dict[str, str]) -> subprocess.CompletedProcess:
     from ci_environment import prepare_command
     print(f"==> {label}", flush=True)
     command = prepare_command(command, env)
     print("+ " + " ".join(command), flush=True)
-    subprocess.run(command, cwd=ROOT, env=env, check=True)
+    if label == EGRESS_LABEL:
+        result = subprocess.run(command, cwd=ROOT, env=env, stdout=subprocess.PIPE,
+                                encoding="utf-8", errors="replace", check=False)
+        print(result.stdout, end="", flush=True)
+        return result
+    return subprocess.run(command, cwd=ROOT, env=env, check=True)
 
 
 if __name__ == "__main__":

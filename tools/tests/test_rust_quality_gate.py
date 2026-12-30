@@ -187,6 +187,58 @@ class TestDiagnosticsGate(unittest.TestCase):
         labels = [label for label, _ in QUALITY_GATE.commands_for_gate("test-vpn-leak")]
         self.assertEqual(labels, ["vpn leak-test (observed egress)"])
 
+    def test_observed_egress_requires_three_actual_named_successes(self) -> None:
+        import json
+        import subprocess
+        from unittest import mock
+
+        commands = QUALITY_GATE.commands_for_gate("test-vpn-leak")
+        _, command = commands[0]
+        self.assertEqual(command[command.index("--") + 1:], ["--test-threads=1", "--format=pretty", "--color=never"])
+        up, down, pulled = QUALITY_GATE.EGRESS_SCENARIOS
+        passed = [(up, "ok"), (down, "ok"), (pulled, "ok")]
+        for case, rows, code in (
+            ("pass", passed, 0),
+            ("duplicate", [*passed[:2], (down, "ok")], 0),
+            ("ignored", [(name, "ignored, fixture") for name, _ in passed], 0),
+            ("empty", [], 0),
+            ("failure", [*passed[:2], (pulled, "FAILED")], 101),
+            ("bad outcome", [*passed[:2], (pulled, "FAILED")], 0),
+            ("cargo failure", passed, 101),
+            ("truncated", passed, 0),
+        ):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as directory:
+                env = {"EMULEBB_WORKSPACE_OUTPUT_ROOT": directory, "GITHUB_SHA": "a" * 40}
+                output = [f"running {len(rows)} tests", *(f"test {name} ... {state}" for name, state in rows)]
+                if case != "truncated":
+                    count = sum(state == "ok" for _, state in rows)
+                    failed = int(case == "failure")
+                    outcome = "FAILED" if failed else "ok"
+                    output.append(f"test result: {outcome}. {count} passed; {failed} failed; "
+                                  f"{len(rows) - count - failed} ignored; 0 measured; 0 filtered out; finished in 0.01s")
+                process = subprocess.CompletedProcess(command, code, "\r\n".join(output))
+                with (mock.patch("ci_environment.prepare_command", return_value=command),
+                      mock.patch("ci_environment.input_state", return_value={"observed": "a" * 40, "dirty": False}),
+                      mock.patch.object(QUALITY_GATE.subprocess, "run", return_value=process) as run,
+                      mock.patch("builtins.print")):
+                    if case == "pass":
+                        QUALITY_GATE.execute_gate("test-vpn-leak", commands, env)
+                    else:
+                        with self.assertRaisesRegex(RuntimeError, "vpn_leak_egress failed"):
+                            QUALITY_GATE.execute_gate("test-vpn-leak", commands, env)
+                    self.assertIs(run.call_args.kwargs["stdout"], subprocess.PIPE)
+                report = json.loads(next(Path(directory).rglob("results.json")).read_text(encoding="utf-8"))
+                self.assertEqual(report["status"], "passed" if case == "pass" else "failed")
+                self.assertEqual(report["checks"][0]["status"], report["status"])
+                proof = report["checks"][0]["egress"]
+                self.assertEqual(proof["revision"], "a" * 40)
+                self.assertEqual(proof["platform"], sys.platform)
+                self.assertEqual(proof["returncode"], code)
+                self.assertEqual(proof["scenarios"], {
+                    name: [state.split(",")[0] for test, state in rows if test == name]
+                    for name in (up, down, pulled)
+                })
+
     def test_build_gate_uses_fresh_build_helper(self) -> None:
         env = self.build_env_fixture()
         label, command = QUALITY_GATE.build_step(env)

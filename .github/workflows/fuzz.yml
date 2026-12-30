@@ -176,6 +176,20 @@ jobs:
               2>&1 | tee "$reports/$target.log"
           done
 
+      - name: Exercise seeded Kad routing sequences
+        if: ${{ !inputs.compile_only }}
+        shell: bash
+        env:
+          CARGO_TARGET_DIR: ${{ runner.temp }}/emulebb-rust-out/builds/rust/target
+          FUZZ_OUTPUT: ${{ runner.temp }}/emulebb-rust-out/fuzz
+          EMULEBB_ROUTING_SEED: ${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          log="$FUZZ_OUTPUT/reports/routing-model.log"
+          cargo test --locked -p emulebb-kad-routing --test routing_model -- \
+            --nocapture --test-threads=1 2>&1 | tee "$log"
+          grep -q "^routing-budget seed=$EMULEBB_ROUTING_SEED cases=12 " "$log"
+
       - name: Retain fuzz logs and crashing inputs
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

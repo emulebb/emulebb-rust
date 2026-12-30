@@ -810,6 +810,9 @@ name = "emulebb-kad-routing"
 version = "0.1.2"
 dependencies = [
  "emulebb-kad-proto",
+ "rand",
+ "serde",
+ "serde_json",
  "thiserror",
  "tracing",
 ]
