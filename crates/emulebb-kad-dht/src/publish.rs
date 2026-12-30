@@ -356,6 +356,9 @@ async fn resolve_publish_contacts(
     )
     .await;
 
+    if traversal.lookup_rate_limited {
+        return Err(NetError::RateLimited.into());
+    }
     if traversal.closest.is_empty() {
         return Err(DhtError::PublishNoClosestContacts);
     }

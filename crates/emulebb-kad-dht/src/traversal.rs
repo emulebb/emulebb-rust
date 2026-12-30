@@ -219,6 +219,8 @@ pub struct TraversalResult {
     pub routing_seed_count: usize,
     /// Contacts that answered at least one phase-1 lookup request.
     pub responding_contact_count: usize,
+    /// Every spawned phase-1 query completed with a local pacing refusal.
+    pub lookup_rate_limited: bool,
     /// Cost and unique-contact yield of stock-shaped FIND_VALUE_MORE reasks.
     pub more_results: MoreResultsStats,
     /// K closest nodes that responded.
@@ -309,6 +311,7 @@ struct LookupPhaseConfig<'a> {
 }
 
 struct LookupPhaseResult {
+    lookup_rate_limited: bool,
     responded: Vec<TraversalContact>,
     closest: Vec<TraversalContact>,
     last_lookup_response_at: Option<Instant>,
@@ -370,6 +373,7 @@ pub(crate) async fn run_traversal_with_dispatch(
     // ── Phase 1: Req/Res traversal to find K closest nodes ──────────────────
 
     let LookupPhaseResult {
+        lookup_rate_limited,
         responded,
         closest,
         last_lookup_response_at,
@@ -429,6 +433,7 @@ pub(crate) async fn run_traversal_with_dispatch(
     TraversalResult {
         routing_seed_count,
         responding_contact_count: responded.len(),
+        lookup_rate_limited,
         more_results,
         closest,
         search_entries: search_phase.search_entries,
@@ -495,12 +500,15 @@ async fn run_lookup_phase(
     let mut more_asked = HashSet::<NodeId>::new();
     let mut more_results = MoreResultsStats::default();
     let more_reask_limit = config.more_results.reask_limit();
+    let mut launched = 0;
+    let mut rate_limited = 0usize;
 
     loop {
         if lookup_deadline_reached(config.cancel, config.deadline) {
             break;
         }
         let remaining = config.deadline - Instant::now();
+        let in_flight = join_set.len();
         // Stalled value lookup with its two closest tried contacts dead: re-ask
         // the closest responded contact for MORE close nodes (count 11 instead of
         // the value-lookup 2), so a duplicate-of-dead closest set does not hide
@@ -552,6 +560,9 @@ async fn run_lookup_phase(
                 }
             }
         }
+        // WHY: Count every launch before joining. A panic, deadline or aborted
+        // query must never let a partially completed walk look locally deferred.
+        launched += join_set.len() - in_flight;
         if join_set.is_empty() {
             break;
         }
@@ -561,6 +572,9 @@ async fn run_lookup_phase(
         else {
             break;
         };
+        if matches!(query_result, Err(emulebb_kad_net::NetError::RateLimited)) {
+            rate_limited += 1;
+        }
         if handle_lookup_response(
             &mut candidates,
             &mut seen,
@@ -588,6 +602,7 @@ async fn run_lookup_phase(
         config.closest_limit,
         last_lookup_response_at,
         more_results,
+        launched > 0 && launched == rate_limited,
     )
 }
 
@@ -993,6 +1008,7 @@ fn build_lookup_phase_result(
     closest_limit: usize,
     last_lookup_response_at: Option<Instant>,
     more_results: MoreResultsStats,
+    lookup_rate_limited: bool,
 ) -> LookupPhaseResult {
     let responded = candidates
         .iter()
@@ -1002,6 +1018,7 @@ fn build_lookup_phase_result(
     let closest: Vec<TraversalContact> = responded.iter().take(closest_limit).cloned().collect();
     log_lookup_phase_summary(&candidates, closest.len(), more_results);
     LookupPhaseResult {
+        lookup_rate_limited,
         responded,
         closest,
         last_lookup_response_at,

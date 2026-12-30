@@ -294,11 +294,11 @@ fn quiet_publication_wakes_on_expiry_failed_start_route_and_filename_change() {
     assert_eq!(quiet(&mut schedule, now, next), None);
     schedule.mark_keyword_published(&hash, &terms[0], now);
     assert_eq!(quiet(&mut schedule, now, next), Some(1));
-    schedule.reset_notes(&hash);
+    schedule.reset_notes(&hash, None);
     assert_eq!(quiet(&mut schedule, now, next), None);
     schedule.mark_notes_published(&hash, now);
     assert_eq!(quiet(&mut schedule, now, next), Some(1));
-    schedule.reset_source(&hash);
+    schedule.reset_source(&hash, None);
     assert_eq!(quiet(&mut schedule, now, next), None);
     schedule.mark_source_published(&hash, now, Some(next));
     assert_eq!(quiet(&mut schedule, now, next), Some(1));
