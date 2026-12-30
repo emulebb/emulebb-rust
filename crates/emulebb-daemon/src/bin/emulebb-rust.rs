@@ -134,17 +134,20 @@ async fn main() -> Result<()> {
     }
     #[cfg(feature = "persistence-qualification")]
     let persistence_qualification = persistence_qualification_from_environment()?;
-    let signals = ProcessSignals::register();
+    let mut signals = ProcessSignals::register();
     let profile = DaemonProfile::load(cli.profile)?;
     // Keep profile ownership until the final diagnostic writer has drained too.
     let profile_lease = profile.profile_lease.clone();
     let logging_guard = logging::init(profile.profile_io_dir())?;
     #[cfg(not(feature = "persistence-qualification"))]
-    let result = run_with_process_signals(profile, signals).await;
+    let result = run_with_process_signals(profile, &mut signals).await;
     #[cfg(feature = "persistence-qualification")]
-    let result =
-        run_with_persistence_qualification_and_signals(profile, persistence_qualification, signals)
-            .await;
+    let result = run_with_persistence_qualification_and_signals(
+        profile,
+        persistence_qualification,
+        &mut signals,
+    )
+    .await;
     if let Err(error) = result.as_ref() {
         tracing::error!(error = ?error, "daemon terminated with an error");
     } else {
@@ -154,6 +157,8 @@ async fn main() -> Result<()> {
     let diagnostics = tokio::task::spawn_blocking(emulebb_diagnostics::shutdown_writer).await;
     logging_guard.shutdown().await;
     drop(profile_lease);
+    // Keep console subscriptions through the final log and ownership drains.
+    drop(signals);
     #[cfg(feature = "packet-diagnostics")]
     diagnostics.context("packet diagnostic writer shutdown task failed")??;
     result

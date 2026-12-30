@@ -37,7 +37,9 @@ fn lost_route_does_not_reopen_a_reused_gateway_address() {
         }],
     };
     // No server runs here. A lookup of the old gateway would fail.
-    release_gateway(owner, MARKER, &true.into()).unwrap();
+    let lost = super::CancellationToken::new();
+    lost.cancel();
+    release_gateway(owner, MARKER, &lost).unwrap();
 }
 
 fn with_gateway<T>(operation: impl FnOnce(&str) -> T) -> (T, Vec<SoapRequest>) {
@@ -93,7 +95,7 @@ fn native_upnp_release_deletes_only_a_current_owned_grant() {
                     .collect(),
             },
             MARKER,
-            &false.into(),
+            &super::CancellationToken::new(),
         )
     });
     result.unwrap();
@@ -143,7 +145,7 @@ fn upnp_cleanup_checks_each_protocol_even_when_the_ports_match() {
                 receipts,
             },
             MARKER,
-            &false.into(),
+            &super::CancellationToken::new(),
         )
     });
     released.unwrap();
@@ -182,7 +184,7 @@ fn upnp_replaced_required_entry_carries_revocation_on_error() {
             &gateway,
             &mut Vec::new(),
             MARKER,
-            &false.into(),
+            &super::CancellationToken::new(),
         )
         .expect_err("a foreign endpoint cannot be overwritten")
     });
@@ -224,7 +226,7 @@ fn denied_upnp_renewal_with_readable_owned_entry_stays_denied() {
             MARKER,
             &mut vec![receipt],
             &mut Vec::new(),
-            &false.into(),
+            &super::CancellationToken::new(),
         )
         .unwrap_err();
         assert!(!check.invalidated);
@@ -514,7 +516,7 @@ fn smart_id_existing_gateway_check_is_useful_only_after_proven_tcp_grant_loss() 
                     &gateway,
                     &mut owned,
                     MARKER,
-                    &false.into(),
+                    &super::CancellationToken::new(),
                 )
                 .unwrap();
                 assert_eq!(outcome.mappings.len(), 1);
@@ -547,4 +549,67 @@ fn smart_id_existing_gateway_check_is_useful_only_after_proven_tcp_grant_loss() 
         );
         assert_eq!(requests.len(), usize::from(early) + 3 * adds);
     }
+}
+
+#[tokio::test]
+async fn revoked_native_worker_releases_waiters_but_keeps_exclusive_ownership_until_return() {
+    use super::{CancellationToken, worker};
+    use std::sync::Arc;
+    let endpoint = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let config = NatConfig {
+        igd_ip: Some(endpoint.local_addr().unwrap().to_string()),
+        ..Default::default()
+    };
+    let lost = CancellationToken::new();
+    let (entered, observed) = tokio::sync::oneshot::channel();
+    let (release, held) = mpsc::channel();
+    let (returned, retired) = tokio::sync::oneshot::channel();
+    let stale_action = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let operation = {
+        let stale = stale_action.clone();
+        let revoked = lost.clone();
+        move || {
+            entered.send(()).unwrap();
+            held.recv_timeout(Duration::from_secs(5)).unwrap();
+            if super::route_available(&revoked).is_ok() {
+                stale.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+            returned.send(()).unwrap();
+            Ok(())
+        }
+    };
+    let first = worker::call(&config, &lost, operation);
+    tokio::pin!(first);
+    tokio::select! {
+        result = observed => result.unwrap(),
+        result = &mut first => panic!("early return {result:?}"),
+    }
+    lost.cancel();
+    assert!(
+        tokio::time::timeout(Duration::from_secs(1), first)
+            .await
+            .unwrap()
+            .is_err()
+    );
+    let replacement = CancellationToken::new();
+    let error = worker::call::<()>(&config, &replacement, || {
+        panic!("same gateway still in use")
+    })
+    .await
+    .unwrap_err();
+    assert!(error.is::<worker::Busy>());
+    release.send(()).unwrap();
+    retired.await.unwrap();
+    assert!(!stale_action.load(std::sync::atomic::Ordering::SeqCst));
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            match worker::call(&config, &replacement, || Ok(())).await {
+                Ok(()) => break,
+                Err(error) if error.is::<worker::Busy>() => tokio::task::yield_now().await,
+                Err(error) => panic!("{error:#}"),
+            }
+        }
+    })
+    .await
+    .unwrap();
 }

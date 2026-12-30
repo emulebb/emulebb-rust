@@ -695,15 +695,17 @@ pub async fn run(profile: DaemonProfile) -> Result<()> {
 }
 
 /// Run a standalone daemon with process signals already registered by the caller.
+/// Pass a mutable reference to retain console subscriptions through any
+/// final caller-owned log and profile cleanup.
 pub async fn run_with_process_signals(
     profile: DaemonProfile,
-    signals: ProcessSignals,
+    mut signals: impl std::borrow::BorrowMut<ProcessSignals>,
 ) -> Result<()> {
     let inventory = profile.p2p_interface_inventory();
     run_inner(
         profile,
         None,
-        signals.wait(),
+        signals.borrow_mut().wait(),
         inventory,
         vpn_guard_monitor::BINDING_INTERVAL,
         EmulebbCore::new_with_network_progressive_catalog,
@@ -726,13 +728,13 @@ pub async fn run_with_persistence_qualification(
 pub async fn run_with_persistence_qualification_and_signals(
     profile: DaemonProfile,
     policy: PersistenceQualification,
-    signals: ProcessSignals,
+    mut signals: impl std::borrow::BorrowMut<ProcessSignals>,
 ) -> Result<()> {
     let inventory = profile.p2p_interface_inventory();
     run_inner(
         profile,
         None,
-        signals.wait(),
+        signals.borrow_mut().wait(),
         inventory,
         vpn_guard_monitor::BINDING_INTERVAL,
         |version, index, transfer_root, network| {
@@ -814,7 +816,7 @@ struct HostedLifecycle {
 async fn run_inner(
     mut profile: DaemonProfile,
     host: Option<HostedLifecycle>,
-    process_shutdown: impl Future<Output = ()> + Send + 'static,
+    process_shutdown: impl Future<Output = ()> + Send,
     inventory: impl Fn() -> Result<RouteInventory> + Send + Sync + 'static,
     binding_interval: std::time::Duration,
     start_core: impl FnOnce(
