@@ -323,16 +323,18 @@ fn prior_source_profile(profile: &Path, revision: i64) -> Connection {
 }
 
 #[test]
-fn schema_157_preserves_discovery_preferences_and_uses_the_original_seed_default() {
-    check_discovery_upgrade(157, true);
+fn schema_157_preserves_discovery_preferences_and_uses_the_platform_seed_default() {
+    check_discovery_upgrade(157, None);
 }
 
 #[test]
-fn schema_158_preserves_disabled_seed_discovery_and_defaults_to_remembering_hints() {
-    check_discovery_upgrade(158, false);
+fn schema_158_preserves_explicit_seed_discovery_and_defaults_to_remembering_hints() {
+    for enabled in [false, true] {
+        check_discovery_upgrade(158, Some(enabled));
+    }
 }
 
-fn check_discovery_upgrade(version: i64, auto_seed_discovery: bool) {
+fn check_discovery_upgrade(version: i64, auto_seed_discovery: Option<bool>) {
     let temp = tempfile::tempdir().unwrap();
     let profile = temp.path();
     let db = old_profile(profile, version);
@@ -342,10 +344,16 @@ fn check_discovery_upgrade(version: i64, auto_seed_discovery: bool) {
         [version],
     )
     .unwrap();
-    let overrides = if auto_seed_discovery {
-        r#"{"network":{"autoConnect":false,"ed2kEnabled":false},"sharing":{"kadBuddyMaxSlots":0}}"#
-    } else {
-        r#"{"network":{"autoConnect":false,"ed2kEnabled":false,"autoSeedDiscovery":false},"sharing":{"kadBuddyMaxSlots":0}}"#
+    let overrides = match auto_seed_discovery {
+        None => {
+            r#"{"network":{"autoConnect":false,"ed2kEnabled":false},"sharing":{"kadBuddyMaxSlots":0}}"#
+        }
+        Some(false) => {
+            r#"{"network":{"autoConnect":false,"ed2kEnabled":false,"autoSeedDiscovery":false},"sharing":{"kadBuddyMaxSlots":0}}"#
+        }
+        Some(true) => {
+            r#"{"network":{"autoConnect":false,"ed2kEnabled":false,"autoSeedDiscovery":true},"sharing":{"kadBuddyMaxSlots":0}}"#
+        }
     };
     db.execute(
         "UPDATE app_settings SET overrides_json=?,revision=18 WHERE id=1",
@@ -380,7 +388,10 @@ fn check_discovery_upgrade(version: i64, auto_seed_discovery: bool) {
     let metadata = reopened.open_metadata_store().unwrap();
     let settings = metadata.load_app_settings().unwrap();
     let values = settings.saved.values();
-    assert_eq!(values.network.auto_seed_discovery, auto_seed_discovery);
+    assert_eq!(
+        values.network.auto_seed_discovery,
+        auto_seed_discovery.unwrap_or(cfg!(not(target_os = "android")))
+    );
     assert!(values.network.remember_kad_buddies);
     assert!(!values.network.auto_connect);
     assert!(!values.network.ed2k_enabled);

@@ -89,7 +89,7 @@ depend on file sizes, peers and storage. [Workloads, versions and limits](https:
 ## Client improvements in 0.1.2
 
 - **Downloads** distinguishes automatic delivery retries from a manual **Retry delivery** action. Fix the folder or free space first. If a peer offers a second eligible file, the client can negotiate it on the same connection.
-- **Servers** and **Kad** accept local `server.met` and `nodes.dat` files up to 8 KiB. To disable automatic downloads of missing lists, turn off **Fetch initial discovery lists automatically** and restart.
+- **Servers** and **Kad** accept local `server.met` and `nodes.dat` files up to 8 KiB. **Android** starts without automatic list downloads. Other builds fetch missing lists by default. Change **Fetch initial discovery lists automatically** in **Settings** and restart. List providers see your IP address.
 - **Settings** lets you adjust **Kad publishing packets per second** (2–128) and **Maximum Kad Buddy slots** (0–8) live. Zero slots stops hosting other peers. You can still use a Buddy yourself. Turn off **Remember Kad Buddies across restarts** to clear saved candidates.
 - **Diagnostics** shows overdue Kad work, connection limits and storage waits. An acknowledgement means a peer accepted a publication. Check discovery independently.
 
