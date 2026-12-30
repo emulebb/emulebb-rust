@@ -640,6 +640,7 @@ mod tests {
             .collect();
         CoreState {
             searches: HashMap::new(),
+            settled_search_progress: Default::default(),
             search_cancels: HashMap::new(),
             kad_aich_search_votes: Default::default(),
             transfers,

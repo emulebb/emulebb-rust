@@ -9,13 +9,15 @@ use emulebb_kad_dht::{
 };
 use emulebb_kad_proto::{NodeId, SearchKeyReq, matches_restrictive_keyword_payload};
 use md4::{Digest, Md4};
-use tokio_stream::StreamExt;
+use tokio::sync::{mpsc, watch};
+use tokio_stream::{Stream, StreamExt};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
     KadAichSearchVotes, SearchCreate,
     ed2k_sources::{INV_KAD_KEYWORD_CHARS, kad_keyword_lowercase, kad_keyword_words},
     search_query::{search_criteria_from_request, search_result_from_kad},
+    search_queue_runtime::SearchLiveUpdate,
 };
 
 pub(crate) struct KadKeywordSearchOutcome {
@@ -35,9 +37,7 @@ pub(crate) async fn search_kad_keywords(
     search_id: &str,
     request: &SearchCreate,
     cancel: &CancellationToken,
-    incremental_results: Option<
-        &tokio::sync::mpsc::Sender<crate::search_queue_runtime::SearchLiveUpdate>,
-    >,
+    incremental_results: Option<&mpsc::Sender<SearchLiveUpdate>>,
 ) -> Result<KadKeywordSearchDispatchOutcome> {
     if !dht.is_bootstrapped() {
         let reason = "kad-not-ready";
@@ -82,12 +82,14 @@ pub(crate) async fn search_kad_keywords(
     );
     let mut aich_votes = HashMap::<String, KadAichSearchVotes>::new();
 
-    while let Some(result) = stream.next().await {
-        let mut result = result;
-        retain_matching_keyword_names(&mut result, &primary_keyword, &restrictive_payload);
-        if result.names.is_empty() {
-            continue;
-        }
+    let mut filters = KeywordFilters {
+        primary: &primary_keyword,
+        restrictive_payload: &restrictive_payload,
+        rejections: stream.take_keyword_rejections(),
+        reported: 0,
+        sink: incremental_results,
+    };
+    while let Some(result) = filters.next_match(&mut stream).await {
         let hash = result.hash.to_string();
         if let Some(candidate) = result.aich_candidate {
             aich_votes
@@ -123,6 +125,58 @@ pub(crate) async fn search_kad_keywords(
     Ok(KadKeywordSearchDispatchOutcome::Completed(
         KadKeywordSearchOutcome { aich_votes },
     ))
+}
+
+struct KeywordFilters<'a> {
+    primary: &'a str,
+    restrictive_payload: &'a [u8],
+    rejections: Option<watch::Receiver<u64>>,
+    reported: u64,
+    sink: Option<&'a mpsc::Sender<SearchLiveUpdate>>,
+}
+
+impl KeywordFilters<'_> {
+    async fn next_match(
+        &mut self,
+        stream: &mut (impl Stream<Item = KadSearchResult> + Unpin),
+    ) -> Option<KadSearchResult> {
+        loop {
+            let result = tokio::select! {
+                result = stream.next() => result,
+                Some(()) = async { self.rejections.as_mut()?.changed().await.ok() } => {
+                    self.report_rejections(0).await;
+                    continue;
+                }
+            };
+            let Some(mut result) = result else {
+                // The result stream can close before we poll the last notification.
+                self.report_rejections(0).await;
+                return None;
+            };
+            retain_matching_keyword_names(&mut result, self.primary, self.restrictive_payload);
+            if result.names.is_empty() {
+                self.report_rejections(1).await;
+            } else {
+                return Some(result);
+            }
+        }
+    }
+
+    async fn report_rejections(&mut self, additional: u64) {
+        let total = self
+            .rejections
+            .as_mut()
+            .map_or(0, |rx| *rx.borrow_and_update());
+        let count = total
+            .saturating_sub(self.reported)
+            .saturating_add(additional);
+        self.reported = total;
+        if count != 0
+            && let Some(sink) = self.sink
+        {
+            let _ = sink.send(SearchLiveUpdate::LocallyFiltered(count)).await;
+        }
+    }
 }
 
 fn retain_matching_keyword_names(

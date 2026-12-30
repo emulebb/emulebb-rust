@@ -14,7 +14,7 @@ use std::net::SocketAddr;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 use std::time::Duration;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio_stream::Stream;
 use tokio_stream::wrappers::ReceiverStream;
 use tokio_util::sync::CancellationToken;
@@ -55,6 +55,7 @@ pub struct KadSearchStream<T> {
     results: ReceiverStream<T>,
     completion: oneshot::Receiver<KadSearchCompletion>,
     source_dispatch: Option<oneshot::Receiver<Phase2DispatchStats>>,
+    keyword_rejections: Option<watch::Receiver<u64>>,
 }
 
 impl<T> KadSearchStream<T> {
@@ -63,11 +64,20 @@ impl<T> KadSearchStream<T> {
             results: ReceiverStream::new(results),
             completion,
             source_dispatch: None,
+            keyword_rejections: None,
         }
     }
 
     pub async fn completion(self) -> Option<KadSearchCompletion> {
         self.completion.await.ok()
+    }
+}
+
+impl KadSearchStream<SearchResult> {
+    /// Cumulative usable entries excluded by local restrictive matching.
+    /// Malformed entries, aliases and result limits are not rejections here.
+    pub fn take_keyword_rejections(&mut self) -> Option<watch::Receiver<u64>> {
+        self.keyword_rejections.take()
     }
 }
 
@@ -148,6 +158,9 @@ pub(crate) fn search_keywords_by_request(
     permit: SearchPermit,
 ) -> KadSearchStream<SearchResult> {
     let (tx, rx) = mpsc::channel::<SearchResult>(SEARCH_RESULT_STREAM_BUFFER);
+    // A single scalar coalesces bursts without queueing rejected records
+    // or blocking traversal behind a slow progress consumer.
+    let (filtered_tx, filtered_rx) = watch::channel(0_u64);
     let (completion_tx, completion_rx) = oneshot::channel();
     let request_target = request.target;
     let restrictive_payload =
@@ -179,9 +192,11 @@ pub(crate) fn search_keywords_by_request(
         let mut raw_entry_count = 0usize;
         let mut accepted_count = 0usize;
         let mut duplicate_count = 0usize;
-        let mut missing_name_count = 0usize;
-        let mut invalid_size_count = 0usize;
-        let mut restrictive_mismatch_count = 0usize;
+        let mut rejected = KeywordRejections {
+            missing_name: 0,
+            invalid_size: 0,
+            filtered: filtered_tx,
+        };
         let mut sample_rejection = None::<String>;
         loop {
             let next = tokio::select! {
@@ -204,11 +219,7 @@ pub(crate) fn search_keywords_by_request(
             if let Err(rejection) =
                 admit_keyword_result(&mut result, restrictive_payload.as_deref())
             {
-                match rejection {
-                    KeywordResultRejection::MissingName => missing_name_count += 1,
-                    KeywordResultRejection::InvalidSize => invalid_size_count += 1,
-                    KeywordResultRejection::RestrictiveMismatch => restrictive_mismatch_count += 1,
-                }
+                rejected.record(&rejection);
                 if sample_rejection.is_none() {
                     sample_rejection = Some(format!(
                         "{rejection:?} hash={} size={:?} tag_count={}",
@@ -246,14 +257,17 @@ pub(crate) fn search_keywords_by_request(
             raw_entry_count,
             accepted_count,
             duplicate_count,
-            missing_name_count,
-            invalid_size_count,
-            restrictive_mismatch_count,
+            rejected.missing_name,
+            rejected.invalid_size,
+            *rejected.filtered.borrow(),
             result_cap,
             sample_rejection.unwrap_or_else(|| "-".to_string())
         );
     });
-    KadSearchStream::new(rx, completion_rx)
+    KadSearchStream {
+        keyword_rejections: Some(filtered_rx),
+        ..KadSearchStream::new(rx, completion_rx)
+    }
 }
 
 /// Run a source search using a prebuilt Kad source request shape.
@@ -478,6 +492,24 @@ enum KeywordResultRejection {
     RestrictiveMismatch,
 }
 
+struct KeywordRejections {
+    missing_name: usize,
+    invalid_size: usize,
+    filtered: watch::Sender<u64>,
+}
+
+impl KeywordRejections {
+    fn record(&mut self, rejection: &KeywordResultRejection) {
+        match rejection {
+            KeywordResultRejection::MissingName => self.missing_name += 1,
+            KeywordResultRejection::InvalidSize => self.invalid_size += 1,
+            KeywordResultRejection::RestrictiveMismatch => {
+                self.filtered.send_modify(|n| *n = n.saturating_add(1));
+            }
+        }
+    }
+}
+
 fn admit_keyword_result(
     result: &mut SearchResult,
     restrictive_payload: Option<&[u8]>,
@@ -640,6 +672,32 @@ mod tests {
             vec![Tag::filename("Torino Holiday.avi"), Tag::filesize(123)],
         );
         assert_eq!(admit_keyword_result(&mut result, None), Ok(()));
+    }
+
+    #[test]
+    fn keyword_rejection_progress_excludes_malformed_entries_and_counts_aliases_once() {
+        let (filtered, counts) = watch::channel(0);
+        let mut rejected = KeywordRejections {
+            missing_name: 0,
+            invalid_size: 0,
+            filtered,
+        };
+        let payload = restrictive_string_payload("torino train");
+        for tags in [
+            vec![Tag::filesize(42)],
+            vec![Tag::filename("Sample.bin")],
+            vec![
+                Tag::filename("A.bin"),
+                Tag::filename("B.bin"),
+                Tag::filesize(42),
+            ],
+        ] {
+            let mut result = SearchResult::from_tags(Ed2kHash::from_bytes([7; 16]), tags);
+            let reason = admit_keyword_result(&mut result, Some(&payload)).unwrap_err();
+            rejected.record(&reason);
+        }
+        assert_eq!((rejected.missing_name, rejected.invalid_size), (1, 1));
+        assert_eq!(*counts.borrow(), 1);
     }
 
     #[test]

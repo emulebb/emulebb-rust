@@ -101,11 +101,18 @@ pub(super) async fn process(
                 cancel.cancel();
                 true
             });
-            let cached = state.searches.remove(&id).is_some();
+            let cached = state.searches.remove(&id);
+            let changed = persisted || queued || cancelled || cached.is_some();
             if matches!(command.mutation, Mutation::Remove(_)) {
                 state.kad_aich_search_votes.remove_session(&id);
+                state.settled_search_progress.remove(&id);
+            } else if persisted && let Some(mut search) = cached {
+                search.progress.phase = "stopped".into();
+                state
+                    .settled_search_progress
+                    .remember(search.id, search.progress);
             }
-            persisted || queued || cancelled || cached
+            changed
         }
         None => {
             command.queue.lock().clear_pending();
@@ -113,6 +120,7 @@ pub(super) async fn process(
                 cancel.cancel();
             }
             state.searches.clear();
+            state.settled_search_progress.clear();
             state.kad_aich_search_votes.clear();
             persisted
         }

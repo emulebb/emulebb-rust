@@ -39,6 +39,7 @@ pub(crate) fn load_core_state(
 
     Ok(CoreState {
         searches: HashMap::new(),
+        settled_search_progress: Default::default(),
         // Startup durably ends interrupted collection; no cancellation handles survive.
         search_cancels: HashMap::new(),
         // Network trust votes apply only to evidence received in this process.

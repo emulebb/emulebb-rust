@@ -38,6 +38,8 @@ pub(crate) enum SearchLiveUpdate {
         result: Box<SearchResult>,
         observations: Vec<emulebb_metadata::MetadataContentObservationEvent>,
     },
+    /// Kad entries excluded before any result reaches the publication filter.
+    LocallyFiltered(u64),
     Progress(SearchProgress),
 }
 
@@ -431,6 +433,14 @@ impl EmulebbCore {
                     .observe_content(&observations, Some(&publication))
                     .await?;
             }
+            SearchLiveUpdate::LocallyFiltered(count) => {
+                let mut state = self.state.lock().await;
+                if let Some(search) = state.searches.get_mut(search_id)
+                    && matches!(search.status.as_str(), "queued" | "running")
+                {
+                    search.progress.observe(count, true);
+                }
+            }
             SearchLiveUpdate::Progress(progress) => {
                 self.update_search_progress(search_id, progress).await;
             }
@@ -446,7 +456,7 @@ impl EmulebbCore {
         if !matches!(search.status.as_str(), "queued" | "running") {
             return;
         }
-        search.progress = progress;
+        search.progress.change_phase(progress);
         search.updated_at = OffsetDateTime::now_utc();
     }
 

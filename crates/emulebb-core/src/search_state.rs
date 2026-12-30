@@ -1,4 +1,4 @@
-use crate::{Search, SearchResult};
+use crate::{Search, SearchProgress, SearchResult};
 #[cfg(test)]
 use anyhow::Context;
 use anyhow::Result;
@@ -7,7 +7,41 @@ use emulebb_metadata::MetadataStore;
 use emulebb_metadata::{
     MetadataSearchData, MetadataSearchResultFields, MetadataSearchSpec, normalized_search_query,
 };
+use std::collections::VecDeque;
 use time::OffsetDateTime;
+
+/// Only recent progress survives settlement. The durable header remains
+/// authoritative. Older or reopened searches have unknown filter evidence.
+#[derive(Debug, Default)]
+pub(crate) struct SettledProgress(VecDeque<(String, SearchProgress)>);
+
+impl SettledProgress {
+    const CAPACITY: usize = 64;
+
+    pub(crate) fn remember(&mut self, id: String, progress: SearchProgress) {
+        // Only removal of an active search can publish this receipt.
+        if self.0.len() == Self::CAPACITY {
+            self.0.pop_front();
+        }
+        self.0.push_back((id, progress));
+    }
+
+    pub(crate) fn get(&self, id: &str) -> Option<&SearchProgress> {
+        self.0
+            .iter()
+            .rev()
+            .find(|(key, _)| key == id)
+            .map(|(_, progress)| progress)
+    }
+
+    pub(crate) fn remove(&mut self, id: &str) {
+        self.0.retain(|(key, _)| key != id);
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.0.clear();
+    }
+}
 
 #[cfg(test)]
 pub(crate) fn persist_search(metadata: &MetadataStore, search: &Search) -> Result<()> {
@@ -187,7 +221,22 @@ pub(crate) async fn publish_search_activity(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{SearchProgress, SearchResultMedia, SearchResultObservation, SearchSpec};
+    use crate::{SearchResultMedia, SearchResultObservation, SearchSpec};
+
+    #[test]
+    fn settled_progress_expires_and_observation_counts_saturate() {
+        let mut receipts = SettledProgress::default();
+        let mut progress = SearchProgress::new("completed", 0, None, "");
+        progress.observe(u64::MAX, true);
+        progress.observe(1, true);
+        for id in 1..=SettledProgress::CAPACITY + 1 {
+            receipts.remember(id.to_string(), progress.clone());
+        }
+        assert!(receipts.get("1").is_none());
+        let retained = receipts.get("2").unwrap();
+        assert_eq!(retained.observed_candidates, u64::MAX);
+        assert_eq!(retained.locally_filtered_candidates, u64::MAX);
+    }
 
     #[test]
     fn complete_spec_and_terminal_reason_survive_persistence() {

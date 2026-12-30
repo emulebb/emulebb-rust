@@ -201,6 +201,7 @@ pub(crate) struct MonitoredSharedFile {
 pub(crate) struct CoreState {
     /// Execution metadata only. Retained sessions and results live in SQLite.
     pub(crate) searches: HashMap<String, Search>,
+    pub(crate) settled_search_progress: crate::search_state::SettledProgress,
     /// Cancellation handles for queued or running network searches, keyed by
     /// public search id. Terminal settlement and deletion remove the handle.
     pub(crate) search_cancels: HashMap<String, CancellationToken>,
