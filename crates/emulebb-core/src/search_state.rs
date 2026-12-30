@@ -73,6 +73,16 @@ pub(crate) fn search_to_metadata(search: &Search) -> MetadataSearchData {
     }
 }
 
+fn kad_type_uses_filename(observation: &crate::SearchResultObservation) -> bool {
+    use crate::ed2k_file_type::Ed2kFileType;
+
+    observation.origin == "kad"
+        && matches!(
+            Ed2kFileType::from_public_token(&observation.file_type),
+            Some(Ed2kFileType::Program) | None
+        )
+}
+
 pub(crate) fn result_fields(result: &SearchResult) -> Vec<MetadataSearchResultFields> {
     result
         .observations
@@ -92,7 +102,13 @@ pub(crate) fn result_fields(result: &SearchResult) -> Vec<MetadataSearchResultFi
                 },
                 source_client_id: source.map(|v| v.0),
                 source_client_port: source.map(|v| v.1),
-                file_type: observation.file_type.clone(),
+                // A filename-derived family follows the winning name vote.
+                // Only a specific Kad tag can win the independent field.
+                file_type: if kad_type_uses_filename(observation) {
+                    String::new()
+                } else {
+                    observation.file_type.clone()
+                },
                 media_artist: observation.media.artist.clone(),
                 media_album: observation.media.album.clone(),
                 media_title: observation.media.title.clone(),
@@ -126,8 +142,20 @@ pub(crate) fn projection_name_votes(
             };
             let (useful, sources, complete_sources, _, rating) =
                 crate::rest_model::observation_quality(observation, &result.hash);
+            let normalized_name = emulebb_ed2k::normalize_ed2k_file_name(&observation.name);
+            let inferred_file_type = kad_type_uses_filename(observation).then(|| {
+                crate::ed2k_file_type::ed2k_result_file_type(
+                    &observation.file_type,
+                    &normalized_name,
+                )
+                .map_or(
+                    "Unknown",
+                    crate::ed2k_file_type::Ed2kFileType::internal_name,
+                )
+            });
             Ok(MetadataSearchNameVote {
-                normalized_name: emulebb_ed2k::normalize_ed2k_file_name(&observation.name),
+                normalized_name,
+                inferred_file_type,
                 reporter_endpoint: observation
                     .reporter_endpoint
                     .as_ref()

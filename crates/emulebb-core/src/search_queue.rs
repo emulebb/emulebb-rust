@@ -148,8 +148,10 @@ impl SearchQueueFingerprint {
             method: normalized_token(&request.method),
             file_type: normalized_token(&request.r#type),
             extension: normalized_extension(&request.extension),
-            min_size_bytes: nonzero(request.min_size_bytes),
-            max_size_bytes: nonzero(request.max_size_bytes),
+            // Zero is an inclusive bound. Even a zero minimum requires a
+            // reported size, whereas an omitted bound permits unknown sizes.
+            min_size_bytes: request.min_size_bytes,
+            max_size_bytes: request.max_size_bytes,
             min_availability: nonzero(request.min_availability),
             min_complete_sources: nonzero(request.min_complete_sources),
             min_bitrate_kbps: nonzero(request.min_bitrate_kbps),

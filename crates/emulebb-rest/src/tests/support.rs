@@ -358,6 +358,7 @@ pub(crate) fn seed_recorded_search(
                     session_id,
                     name_votes: vec![emulebb_metadata::MetadataSearchNameVote {
                         normalized_name: emulebb_ed2k::normalize_ed2k_file_name(&file.name),
+                        inferred_file_type: None,
                         origin: MetadataObservationOrigin::Server,
                         reporter_endpoint: Some("192.0.2.4:4661".parse().unwrap()),
                         quality: emulebb_metadata::MetadataSearchNameQuality {

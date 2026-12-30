@@ -58,10 +58,6 @@ pub(crate) enum SearchNetworkMethod {
 pub(crate) fn apply_search_filters(results: &mut Vec<SearchResult>, request: &SearchCreate) {
     let file_type = Ed2kFileType::from_public_token(&request.r#type);
     let extension = request.extension.trim().trim_start_matches('.');
-    let codec = normalized_media_filter(&request.codec);
-    let title = normalized_media_filter(&request.title);
-    let album = normalized_media_filter(&request.album);
-    let artist = normalized_media_filter(&request.artist);
     results.retain(|result| {
         if let Some(file_type) = file_type
             && result_file_type(result) != Some(file_type)
@@ -101,19 +97,26 @@ pub(crate) fn apply_search_filters(results: &mut Vec<SearchResult>, request: &Se
         {
             return false;
         }
-        media_text_matches(&result.media.codec, &codec)
-            && media_text_matches(&result.media.title, &title)
-            && media_text_matches(&result.media.album, &album)
-            && media_text_matches(&result.media.artist, &artist)
+        // Each publication contains one reply and its aliases. Automatic
+        // preserves the requested method, so use the actual reply origin.
+        let lowercase: fn(&str) -> String = if result
+            .observations
+            .first()
+            .is_some_and(|reply| reply.origin == "kad")
+        {
+            emulebb_kad_proto::kad_lowercase
+        } else {
+            str::to_lowercase
+        };
+        let matches = |actual: &str, requested: &str| {
+            let requested = requested.trim();
+            requested.is_empty() || lowercase(actual.trim()) == lowercase(requested)
+        };
+        matches(&result.media.codec, &request.codec)
+            && matches(&result.media.title, &request.title)
+            && matches(&result.media.album, &request.album)
+            && matches(&result.media.artist, &request.artist)
     });
-}
-
-fn media_text_matches(actual: &str, requested: &str) -> bool {
-    requested.is_empty() || actual.trim().to_lowercase() == requested
-}
-
-fn normalized_media_filter(value: &str) -> String {
-    value.trim().to_lowercase()
 }
 
 fn result_file_type(result: &SearchResult) -> Option<Ed2kFileType> {
@@ -185,11 +188,31 @@ pub(crate) fn search_result_from_kad(
     result: KadSearchResult,
 ) -> SearchResult {
     let hash = result.hash.to_string();
+    let file_type = refined_result_file_type(result.file_type.as_deref().unwrap_or_default(), "");
+    let mut names = result.names;
+    // Pick a stable spelling for case-equivalent aliases. Raw evidence is
+    // captured separately from the original, unmodified packet.
+    names.sort_unstable_by(|left, right| left.trim().cmp(right.trim()));
     let mut seen_names = std::collections::HashSet::new();
-    let mut names = result.names.into_iter().filter(|name| {
+    names.retain(|name| {
         let normalized = name.trim().to_lowercase();
         !normalized.is_empty() && seen_names.insert(normalized)
     });
+    if names.len() > 1
+        && let Some(wanted) = Ed2kFileType::from_public_token(&request.r#type)
+    {
+        // Archive and CD image searches both request Pro on the wire.
+        // Only matching names may vote. Keep a nonmatching reply intact
+        // for the defensive filter so it cannot become a hash-only hit.
+        let matches = |name: &String| {
+            ed2k_result_file_type(&file_type, &emulebb_ed2k::normalize_ed2k_file_name(name))
+                == Some(wanted)
+        };
+        if names.iter().any(matches) {
+            names.retain(matches);
+        }
+    }
+    let mut names = names.into_iter();
     let first_name = names.next().unwrap_or_else(|| hash.clone());
     let aich_hash = result
         .aich_candidate
@@ -197,8 +220,6 @@ pub(crate) fn search_result_from_kad(
         .unwrap_or_default();
     let size_bytes = result.size;
     let sources = result.source_count.unwrap_or_default();
-    let file_type =
-        refined_result_file_type(result.file_type.as_deref().unwrap_or_default(), &first_name);
     let media = SearchResultMedia {
         artist: result.media_artist.unwrap_or_default(),
         album: result.media_album.unwrap_or_default(),
@@ -232,13 +253,15 @@ pub(crate) fn search_result_from_kad(
         observed_at,
     };
     let first = observation(first_name);
-    SearchResult::from_observations(
+    let mut projected = SearchResult::from_observations(
         search_id.to_string(),
         request.r#type.clone(),
         hash,
         first,
         names.map(observation),
-    )
+    );
+    projected.file_type = refined_result_file_type(&file_type, &projected.name);
+    projected
 }
 
 #[cfg(test)]

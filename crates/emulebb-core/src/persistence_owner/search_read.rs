@@ -265,6 +265,7 @@ pub(super) fn load(store: &MetadataStore, query: &Query) -> anyhow::Result<Value
     })
 }
 pub(super) async fn process(
+    state: &Arc<Mutex<CoreState>>,
     db: &mpsc::SyncSender<DbRequest>,
     request: &mut Request,
 ) -> Result<Response, PersistenceError> {
@@ -279,10 +280,33 @@ pub(super) async fn process(
         response,
     })
     .map_err(|_| PersistenceError::Worker)?;
-    let DbResponse::SearchRead(value) = receive.await.map_err(|_| PersistenceError::Worker)??
+    let DbResponse::SearchRead(mut value) =
+        receive.await.map_err(|_| PersistenceError::Worker)??
     else {
         return Err(PersistenceError::Worker);
     };
+    // Startup interrupts all collecting rows, and this owner serializes
+    // creation, finalization and removal. A collecting header without a
+    // live session therefore lost its final write. Preserve the stored
+    // observation counts and report the failure even on a read-only DB.
+    let headers = match &mut value {
+        Value::Header(header) => header.as_mut_slice(),
+        Value::Headers(page) => page.items.as_mut_slice(),
+        _ => &mut [],
+    };
+    let mut collecting = headers
+        .iter_mut()
+        .filter(|h| matches!(h.data.status.as_str(), "queued" | "running"))
+        .peekable();
+    if collecting.peek().is_some() {
+        let state = state.lock().await;
+        for header in collecting {
+            if !state.searches.contains_key(&header.id.to_string()) {
+                header.data.status = "error".into();
+                header.data.status_reason = Some(search_transition::STORAGE_FAILURE.into());
+            }
+        }
+    }
     Ok(Response::SearchRead(crate::LibraryReply { value, lease }))
 }
 #[cfg(test)]

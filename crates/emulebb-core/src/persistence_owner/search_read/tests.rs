@@ -19,6 +19,7 @@ async fn selected_download_seed_is_byte_bounded_and_keeps_its_reply_charge() {
                     fields: fields.clone(),
                     name_votes: vec![emulebb_metadata::MetadataSearchNameVote {
                         normalized_name: observations[0].metadata.name.clone().unwrap(),
+                        inferred_file_type: None,
                         reporter_endpoint: observations[0].reporter_endpoint,
                         origin: observations[0].origin,
                         quality: emulebb_metadata::MetadataSearchNameQuality {

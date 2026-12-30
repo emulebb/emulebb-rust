@@ -4,7 +4,9 @@ use std::collections::HashMap;
 
 use anyhow::{Context, Result, ensure};
 use emulebb_ed2k::ed2k_server::{encode_kad_search_expression, flat_and_search_terms};
-use emulebb_kad_dht::{DhtNode, RpcWorkClass, SearchResult as KadSearchResult};
+use emulebb_kad_dht::{
+    DhtNode, RpcWorkClass, SearchResult as KadSearchResult, types::MAX_KAD_KEYWORD_AVAILABILITY,
+};
 use emulebb_kad_proto::{NodeId, SearchKeyReq, matches_restrictive_keyword_payload};
 use md4::{Digest, Md4};
 use tokio_stream::StreamExt;
@@ -139,14 +141,32 @@ fn retain_matching_keyword_names(
     });
 }
 
-fn kad_public_search_request(request: &SearchCreate) -> Result<(SearchKeyReq, String)> {
+/// Validate against the same constraints that a Kad reply must pass. Automatic
+/// routing checks this before enqueue so a busy server cannot leak work to Kad.
+pub(crate) fn eligible_keyword(request: &SearchCreate) -> Result<String> {
     SearchCreate::validate_min_complete_sources(
         "kad",
         request.min_complete_sources.map(u64::from),
     )?;
+    ensure!(
+        !request
+            .extension
+            .trim()
+            .trim_start_matches('.')
+            .contains('.'),
+        "Kad matches only the final extension. Use an eD2K server for compound extensions"
+    );
+    ensure!(
+        request.min_availability.unwrap_or_default() <= MAX_KAD_KEYWORD_AVAILABILITY,
+        "Kad minAvailability cannot exceed {MAX_KAD_KEYWORD_AVAILABILITY}. Use an eD2K server for higher counts"
+    );
+    kad_public_search_keyword(&request.query)
+}
+
+fn kad_public_search_request(request: &SearchCreate) -> Result<(SearchKeyReq, String)> {
+    let primary_keyword = eligible_keyword(request)?;
     let restrictive_payload =
         encode_kad_search_expression(&request.query, &search_criteria_from_request(request))?;
-    let primary_keyword = kad_public_search_keyword(&request.query)?;
     let request = SearchKeyReq {
         target: keyword_hash_target(&primary_keyword),
         start_position: if restrictive_payload.is_empty() {
@@ -159,7 +179,7 @@ fn kad_public_search_request(request: &SearchCreate) -> Result<(SearchKeyReq, St
     Ok((request, primary_keyword))
 }
 
-pub(crate) fn kad_public_search_keyword(query: &str) -> Result<String> {
+fn kad_public_search_keyword(query: &str) -> Result<String> {
     let expression = query.trim();
     let mut keyword = expression
         .split(' ')
@@ -196,11 +216,18 @@ pub(crate) fn kad_public_search_keyword(query: &str) -> Result<String> {
             }
         }
     }
+    // Match kad_keyword_words: measure UTF-8 bytes before the frozen table
+    // folds the chosen key, after any stock-compatible AND rearrangement.
+    let keyword = keyword.trim();
+    ensure!(
+        keyword.len() >= 3,
+        "Kad needs a primary keyword of at least 3 UTF-8 bytes. Use a longer keyword or an eD2K server"
+    );
     // Lower-case with the oracle's frozen keyword table (`KadTagStrMakeLower`),
     // not Rust's `str::to_lowercase()`, so the interactive search hashes the
     // primary keyword to the same md4 target eMule publishes it under — see
     // `ed2k_sources::kad_keyword_lowercase`.
-    let keyword = kad_keyword_lowercase(keyword.trim());
+    let keyword = kad_keyword_lowercase(keyword);
     ensure!(
         !keyword.is_empty()
             && !keyword
@@ -221,6 +248,7 @@ fn keyword_hash_target(first_word: &str) -> NodeId {
 #[cfg(test)]
 mod tests {
     mod keyword_phrases;
+    mod result_projection;
 
     use super::*;
     use emulebb_kad_proto::{Ed2kHash, Tag};
@@ -255,6 +283,35 @@ mod tests {
         assert_eq!(zero.restrictive_payload, availability.restrictive_payload);
         search.min_complete_sources = Some(1);
         assert!(kad_public_search_request(&search).is_err());
+    }
+
+    #[test]
+    fn kad_eligibility_checks_only_the_chosen_primary_key() {
+        for (query, expected) in [
+            ("ab Sample", "sample"),
+            ("Sample OR ab", "sample"),
+            ("Sample NOT ab", "sample"),
+            (r#""Sample ab""#, "sample"),
+            ("\u{5c71}", "\u{5c71}"),
+            ("\u{e9}x", "\u{e9}x"),
+        ] {
+            assert_eq!(
+                kad_public_search_request(&request(query)).unwrap().1,
+                expected
+            );
+        }
+        for query in [
+            "ab cd",
+            "ab OR Sample",
+            "ab NOT Sample",
+            r#""ab Sample""#,
+            "\u{e9}",
+        ] {
+            assert!(
+                kad_public_search_request(&request(query)).is_err(),
+                "{query}"
+            );
+        }
     }
 
     #[test]

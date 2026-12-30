@@ -131,7 +131,7 @@ enum Command {
     ContentObservations(Box<content_observations::ObservationCommand>),
     SearchSessions(search_sessions::SearchCommand),
     SearchCreate(search_create::CreateCommand),
-    SearchTransition(search_transition::Transition),
+    SearchTransition(search_transition::Attempt),
     SearchRead(search_read::Query),
     LibraryTags(crate::LibraryTagRequest),
     IgnoreRules(ignore_rules::IgnoreRuleCommand),
@@ -162,6 +162,7 @@ enum Response {
     SearchMutated(bool),
     SearchCreated(anyhow::Result<crate::Search>),
     SearchTransitioned,
+    RetrySearchTransition,
     SearchRead(crate::LibraryReply<search_read::Value>),
     Friend(Option<Friend>),
     Category(Result<Option<crate::Category>, CategoryNameConflict>),
@@ -700,15 +701,15 @@ impl PersistenceOwner {
                         continue;
                     }
                     if let DbCommand::SearchUpdate(id, header, hashes) = &request.command {
-                        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| store.transition_search(*id, header, hashes)));
-                        let result = match outcome {
-                            Ok(Ok(receipt)) => Ok(DbResponse::SearchUpdated(receipt)),
-                            Ok(Err(error)) => {
-                                tracing::warn!(%error, "search status SQL failed");
-                                Err(PersistenceError::Storage("database operation failed".into()))
-                            }
-                            Err(_) => Err(PersistenceError::CommitUnknown),
-                        };
+                        let result = search_transition::execute(
+                            &store,
+                            *id,
+                            header,
+                            hashes,
+                            #[cfg(test)]
+                            worker_fault.swap(0, std::sync::atomic::Ordering::SeqCst),
+                        );
+                        drop(request.command);
                         let _ = request.response.send(result);
                         continue;
                     }
@@ -1084,6 +1085,7 @@ impl PersistenceOwner {
             let mut kad_runtime = KadRuntimeSlot::default();
             let mut active_category: Option<ActiveCategory> = None;
             let mut parked_categories = VecDeque::new();
+            let mut search_retries = search_transition::Retries::default();
             let mut receiver_closed = false;
             let mut download_work = tokio::task::JoinSet::new();
             loop {
@@ -1115,7 +1117,7 @@ impl PersistenceOwner {
                             let _ = released.send(());
                             continue;
                         }
-                        next = receiver.recv(), if !receiver_closed => {
+                        next = search_retries.receive(&mut receiver), if !receiver_closed => {
                             match next {
                                 Some(request) if matches!(&request.command, Command::Category(_)) => {
                                     parked_categories.push_back(request);
@@ -1136,7 +1138,7 @@ impl PersistenceOwner {
                             ).await?;
                             continue;
                         }
-                        next = receiver.recv(), if !receiver_closed => {
+                        next = search_retries.receive(&mut receiver), if !receiver_closed => {
                             match next {
                                 Some(request) => request,
                                 None => { receiver_closed = true; continue; }
@@ -1181,6 +1183,10 @@ impl PersistenceOwner {
                     )
                     .await
                 };
+                if matches!(&result, Ok(Response::RetrySearchTransition)) {
+                    search_retries.defer(request);
+                    continue;
+                }
                 let uncertain_commit = match &result {
                     Err(PersistenceError::CommitUnknown) => true,
                     Ok(response) => response.has_uncertain_commit(),
@@ -1499,7 +1505,7 @@ async fn process(
         return library_roots::process(db, request).await;
     }
     if matches!(&request.command, Command::SearchRead(_)) {
-        return search_read::process(db, request).await;
+        return search_read::process(state, db, request).await;
     }
     if matches!(&request.command, Command::SearchTransition(_)) {
         return search_transition::process(

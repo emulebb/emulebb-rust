@@ -212,7 +212,7 @@ pub use search_model::{
     MetadataSearchSpec, MetadataSearchStatus, MetadataSearchTransition,
     MetadataSearchTransitionReceipt, MetadataSortedSearchResults, MissingSearchParent,
 };
-pub use search_store::normalized_search_query;
+pub use search_store::{MetadataSearchCommitUncertain, normalized_search_query};
 pub use shared_membership_store::ObservedRootChanged;
 pub use store::{
     InitialProfileStorage, MetadataStore, SharedIgnoreCommitUncertain, SharedIgnoreEdit,
