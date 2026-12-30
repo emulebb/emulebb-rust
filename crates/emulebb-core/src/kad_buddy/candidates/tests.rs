@@ -1,6 +1,8 @@
 use super::*;
 use crate::{EmulebbCore, FileIndex, tests::test_network_config_with_store, unique_runtime_dir};
 
+mod recovery;
+
 const BINDING: OutgoingBuddyBinding = (Some(Ipv4Addr::new(12, 4, 5, 6)), 3);
 const NEED: BuddyNeedInput = BuddyNeedInput {
     tcp_firewalled: true,

@@ -265,6 +265,16 @@ async fn buddy_search_rechecks_need_and_binding_and_cannot_undo_a_replacement() 
         .await
         .expect("discard stale walk");
     assert_eq!(dht.available_search_permits(), 2);
-    assert_eq!(state.active_search(), Some((tick(3), replacement)));
+    // The fresh TCP lease retires its reply window. Completing a stale
+    // walk must neither reopen it nor erase the new cooldown and lease.
+    assert_eq!(
+        state.last_search.map(|search| search.started),
+        Some(tick(3))
+    );
+    assert!(state.active_search().is_none());
     assert!(state.has_outgoing_buddy());
+    assert_eq!(
+        state.outgoing_buddy_udp_endpoint(),
+        Some((Ipv4Addr::LOCALHOST, 4672))
+    );
 }

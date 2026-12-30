@@ -159,8 +159,90 @@ async fn assert_first_lookup(
 }
 
 #[tokio::test]
+async fn paced_probe_rechecks_current_route_and_filter_before_dispatch() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    enum Change {
+        PublicAddress,
+        Restart,
+        Filter,
+    }
+
+    for change in [Change::PublicAddress, Change::Restart, Change::Filter] {
+        let (dht, socket, peer) = fixture(3).await;
+        let blocked = Arc::new(AtomicBool::new(false));
+        let current = Arc::clone(&blocked);
+        assert!(dht.set_ip_filter(Arc::new(move |_| current.load(Ordering::Acquire))));
+
+        // Spend the default one-packet maintenance credit. The HELLO must
+        // capture its route before permission changes during the pacing wait.
+        tokio::time::pause();
+        dht.send_packet_with_class(
+            addr_from_contact(&peer),
+            &KadPacket::Ping,
+            RpcWorkClass::Maintenance,
+        )
+        .await
+        .unwrap();
+        let probe = dht.send_routing_probe(&peer, hello(&dht));
+        tokio::pin!(probe);
+        tokio::select! {
+            biased;
+            outcome = &mut probe => panic!("probe unexpectedly completed before pacing: {outcome:?}"),
+            () = std::future::ready(()) => {}
+        }
+        match change {
+            Change::PublicAddress => {
+                dht.set_public_ip_for_udp_keys(Some(std::net::Ipv4Addr::new(192, 0, 2, 1)))
+                    .await
+            }
+            Change::Restart => {
+                dht.set_running(false);
+                dht.set_running(true);
+            }
+            Change::Filter => blocked.store(true, Ordering::Release),
+        }
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(2), probe)
+                .await
+                .unwrap(),
+            Err(DhtError::Net(NetError::RequestCancelled))
+        ));
+        tokio::time::resume();
+        let maintenance = dht
+            .rpc_observability()
+            .work_classes
+            .into_iter()
+            .find(|class| class.class == RpcWorkClass::Maintenance)
+            .unwrap();
+        assert_eq!(maintenance.sent_packets, 1);
+        assert!(matches!(receive(&socket).await.0, KadPacket::Ping));
+        assert_eq!(
+            socket.try_recv_from(&mut [0; 512]).unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        let retained = dht.routing_contacts().await.pop().unwrap();
+        assert_eq!(retained.probe_type, peer.probe_type);
+        assert_eq!(retained.expires_at, peer.expires_at);
+        assert_eq!(retained.last_type_set_at, None);
+    }
+}
+
+#[tokio::test]
 async fn broad_silence_loopback_hello_reconfirms_before_first_lookup() {
-    let (dht, socket, peer) = fixture(2).await;
+    // Compare an ordinary ungraded recovery target with one that a stock
+    // expiry sweep would already have removed from the routing table.
+    for held in [false, true] {
+        reconfirm_loopback_after_silence(held).await;
+    }
+}
+
+async fn reconfirm_loopback_after_silence(held: bool) {
+    let (dht, socket, peer) = fixture(if held { 3 } else { 2 }).await;
     let epoch = dht.inner.rpc.udp_probe_epoch();
     // Model dispatch receipts, never send to the synthetic /24s. Only the
     // fifth contact (loopback) participates in real HELLO and lookup I/O.
@@ -175,11 +257,28 @@ async fn broad_silence_loopback_hello_reconfirms_before_first_lookup() {
             table.add_contact(other.clone()).unwrap();
             dht.probe_watch().sent(&mut table, &other, epoch, sent);
         }
+        if held {
+            dht.probe_watch()
+                .seed_expired_target(&mut table, &peer, sent);
+        }
     }
     let probes = dht.routing_small_timer_maintenance().await;
     assert_eq!(probes.len(), 1);
     assert_eq!(probes[0].id, peer.id);
     let probe = dht.routing_probe_contact(&peer.id).await.unwrap();
+    assert_eq!(probe.is_dead(), held);
+    let health = dht.routing_probe_health();
+    assert!(health.paused);
+    assert_eq!(health.pauses, 1);
+    assert_eq!(health.held_contacts, 4 + usize::from(held));
+    assert_eq!(health.probes_while_paused, 0);
+    if held {
+        assert!(
+            dht.closest_contacts_max_type(&peer.id, 1, 3)
+                .await
+                .is_empty()
+        );
+    }
     let receiver = dht.start();
     let mut packets = dht.subscribe_packets();
     dht.send_routing_probe(&probe, hello(&dht)).await.unwrap();
@@ -205,7 +304,7 @@ async fn broad_silence_loopback_hello_reconfirms_before_first_lookup() {
             .get(&peer.id)
             .unwrap()
             .probe_type,
-        2
+        probe.probe_type
     );
     let start = std::time::Instant::now();
     let reply = KadPacket::HelloRes(emulebb_kad_proto::HelloRes {
@@ -237,7 +336,12 @@ async fn broad_silence_loopback_hello_reconfirms_before_first_lookup() {
         .await;
     assert!(matches!(result.mutation, HelloRoutingMutation::Updated));
     assert!(dht.inner.rpc.last_matched_reply().is_some());
+    assert_eq!(dht.routing_probe_health().probes_while_paused, 1);
     assert!(dht.routing_small_timer_maintenance().await.is_empty());
+    let health = dht.routing_probe_health();
+    assert!(!health.paused);
+    assert_eq!(health.held_contacts, 4);
+    assert_eq!(health.pauses, 1);
     {
         let mut table = dht.inner.routing_table.lock().await;
         for i in 1..=4 {
@@ -247,7 +351,7 @@ async fn broad_silence_loopback_hello_reconfirms_before_first_lookup() {
         assert_eq!(fresh.probe_type, 0);
         assert_ne!(fresh.expires_at, peer.expires_at);
     }
-    eprintln!("modeled_silent_sites=4 loopback_probes=1 reconfirmed=1");
+    eprintln!("modeled_silent_sites=4 loopback_held={held} loopback_probes=1 reconfirmed=1");
     assert_first_lookup(dht, socket, peer, start, receiver).await;
 }
 

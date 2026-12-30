@@ -35,6 +35,28 @@ fn wall() -> SystemTime {
     SystemTime::now() + SILENCE + Duration::from_secs(1)
 }
 
+impl ProbeWatch {
+    /// Replay one old maintenance receipt using the same wall time for the
+    /// contact and its stamp. Tokio's clock cannot advance SystemTime.
+    pub(in crate::node::routing) fn seed_expired_target(
+        &mut self,
+        table: &mut RoutingTable,
+        peer: &Contact,
+        sent: Instant,
+    ) {
+        let mut expired = peer.clone();
+        let wall = SystemTime::now();
+        expired.checking_type_at(wall - SILENCE - Duration::from_secs(1));
+        assert!(expired.is_dead());
+        let mut control = RoutingTable::new(id(0));
+        control.add_contact(expired.clone()).unwrap();
+        assert_eq!(control.small_timer_maintenance(wall).removed, [peer.id]);
+        assert!(table.remove(&peer.id));
+        table.add_contact(expired.clone()).unwrap();
+        self.history.push_back((sent, Stamp::from(&expired)));
+    }
+}
+
 #[test]
 fn idle_isolated_late_and_replaced_observations_do_not_pause() {
     let start = Instant::now();

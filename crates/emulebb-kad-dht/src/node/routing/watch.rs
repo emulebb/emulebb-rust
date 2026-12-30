@@ -56,12 +56,23 @@ pub(in crate::node) struct ProbeWatch {
     epoch: u64,
     history: VecDeque<(Instant, Stamp)>,
     paused: Option<Instant>,
+    pauses: u64,
+    probes_while_paused: u64,
     held: Vec<Held>,
     permits: Vec<Stamp>,
     cursor: usize,
 }
 
 impl ProbeWatch {
+    pub(super) fn health(&self) -> super::RoutingProbeHealth {
+        super::RoutingProbeHealth {
+            paused: self.paused.is_some(),
+            held_contacts: self.held.len(),
+            pauses: self.pauses,
+            probes_while_paused: self.probes_while_paused,
+        }
+    }
+
     pub(super) fn eligible(&self, peer: &Contact, epoch: u64) -> bool {
         if !peer.is_dead() && self.paused.is_none() {
             return true;
@@ -82,6 +93,7 @@ impl ProbeWatch {
         let stamp = Stamp::from(probe);
         self.permits.retain(|permit| *permit != stamp);
         if self.paused.is_some() {
+            self.probes_while_paused = self.probes_while_paused.saturating_add(1);
             return;
         }
         if probe.is_dead() {
@@ -162,6 +174,7 @@ impl ProbeWatch {
             }
         } else if self.broad_silence(now) {
             self.paused = Some(now);
+            self.pauses = self.pauses.saturating_add(1);
             self.cursor = 0;
             for held in &mut self.held {
                 held.retry = None;

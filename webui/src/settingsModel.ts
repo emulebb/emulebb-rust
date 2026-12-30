@@ -117,6 +117,7 @@ export function settingsPatch(snapshot: SettingsSnapshot, fields: SettingField[]
 }
 
 export function settingLabel(key: string): string {
+  if (key === "network.rememberKadBuddies") return "Remember Kad Buddies across restarts";
   if (key === "network.autoSeedDiscovery") return "Fetch initial discovery lists automatically";
   if (key === "sharing.kadBuddyMaxSlots") return "Maximum Kad Buddy slots";
   if (key === "sharing.kadPublishMaxPacketsPerSecond") return "Kad publishing packets per second";
