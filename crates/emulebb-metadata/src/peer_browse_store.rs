@@ -19,6 +19,30 @@ mod page_cost;
 
 const KNOWN_PEER_LIMIT: i64 = 10_000;
 const KNOWN_PEER_AGE_S: i64 = 30 * 86_400;
+
+const EXPIRE_PEERS: &str = "DELETE FROM known_peers WHERE id IN (
+                 SELECT p.id FROM known_peers p WHERE p.last_seen_at_s < ?1
+                 AND NOT EXISTS (SELECT 1 FROM friends f WHERE f.user_hash=p.user_hash AND f.deleted_at_s IS NULL))";
+
+const TRIM_PEERS: &str = "DELETE FROM known_peers WHERE id IN (
+    SELECT p.id FROM known_peers p
+    WHERE NOT EXISTS (SELECT 1 FROM friends f WHERE f.user_hash=p.user_hash AND f.deleted_at_s IS NULL)
+    ORDER BY p.last_seen_at_s, p.id
+    LIMIT (SELECT CASE WHEN n <= ?1 THEN 0 ELSE max(0, n - ?1 - (
+        SELECT count(*) FROM friends f CROSS JOIN known_peers p
+        WHERE f.deleted_at_s IS NULL AND p.user_hash=f.user_hash
+    )) END FROM (SELECT count(*) AS n FROM known_peers)))";
+
+/// Apply both limits in the transaction that changed the eligible population.
+/// Count physical rows first, without a full offset walk. Only an overfull
+/// table needs the count of exempt endpoints, including multiple per friend.
+pub(crate) fn prune_known_peers(tx: &rusqlite::Transaction<'_>, now: i64) -> Result<()> {
+    tx.prepare_cached(EXPIRE_PEERS)?
+        .execute([now.saturating_sub(KNOWN_PEER_AGE_S)])?;
+    tx.prepare_cached(TRIM_PEERS)?.execute([KNOWN_PEER_LIMIT])?;
+    Ok(())
+}
+
 const SNAPSHOT_BYTES: i64 = 256 * 1024 * 1024;
 const SNAPSHOT_MAX_FILES: usize = 100_000;
 
@@ -218,19 +242,7 @@ impl MetadataStore {
             params![hash, endpoint.to_string(), direct_route, now],
             |row| row.get(0),
         )?;
-        tx.execute(
-            "DELETE FROM known_peers WHERE id IN (
-                 SELECT p.id FROM known_peers p WHERE p.last_seen_at_s < ?1
-                 AND NOT EXISTS (SELECT 1 FROM friends f WHERE f.user_hash=p.user_hash AND f.deleted_at_s IS NULL))",
-            [now.saturating_sub(KNOWN_PEER_AGE_S)],
-        )?;
-        tx.execute(
-            "DELETE FROM known_peers WHERE id IN (
-                 SELECT p.id FROM known_peers p
-                 WHERE NOT EXISTS (SELECT 1 FROM friends f WHERE f.user_hash=p.user_hash AND f.deleted_at_s IS NULL)
-                 ORDER BY p.last_seen_at_s DESC, p.id DESC LIMIT -1 OFFSET ?1)",
-            [KNOWN_PEER_LIMIT],
-        )?;
+        prune_known_peers(&tx, now)?;
         tx.commit()?;
         Ok(id)
     }
@@ -485,6 +497,74 @@ mod metadata_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn removing_a_friend_enforces_age_and_endpoint_caps_atomically() {
+        let store = MetadataStore::in_memory().unwrap();
+        let now = crate::store::unix_s();
+        let friend = [2_u8; 16];
+        let name = hex::encode(friend);
+        let count = || {
+            store
+                .connection()
+                .unwrap()
+                .query_row("SELECT count(*) FROM known_peers", [], |row| {
+                    row.get::<_, i64>(0)
+                })
+                .unwrap()
+        };
+        {
+            let conn = store.connection().unwrap();
+            conn.execute(
+                "INSERT INTO friends(user_hash,name,first_seen_at_s) VALUES(?1,'A',?2)",
+                params![friend, now],
+            )
+            .unwrap();
+            conn.execute(
+                "WITH RECURSIVE ports(n) AS (VALUES(1) UNION ALL SELECT n + 1 FROM ports WHERE n < ?1)
+                 INSERT INTO known_peers(user_hash,endpoint,direct_route,last_seen_at_s)
+                 SELECT ?2, '192.0.2.1:' || n, 1, ?3 FROM ports",
+                params![KNOWN_PEER_LIMIT, [1_u8;16], now],
+            ).unwrap();
+        }
+        for (port, at) in [(4662, 1), (4663, now), (4664, now)] {
+            store
+                .observe_browse_peer(
+                    friend,
+                    SocketAddrV4::new("192.0.2.2".parse().unwrap(), port),
+                    true,
+                    at,
+                )
+                .unwrap();
+        }
+        assert_eq!(count(), KNOWN_PEER_LIMIT + 3);
+        store
+            .connection()
+            .unwrap()
+            .execute_batch(
+                "CREATE TEMP TABLE eviction_fault (armed INTEGER);
+             INSERT INTO eviction_fault VALUES(1);
+             CREATE TEMP TRIGGER fail_eviction BEFORE DELETE ON known_peers
+             WHEN EXISTS (SELECT 1 FROM eviction_fault)
+             BEGIN SELECT RAISE(ABORT,'fixture'); END;",
+            )
+            .unwrap();
+        assert!(store.delete_friend(&name).is_err());
+        assert!(store.has_friend(&name).unwrap());
+        assert_eq!(count(), KNOWN_PEER_LIMIT + 3);
+        store
+            .connection()
+            .unwrap()
+            .execute_batch("DELETE FROM eviction_fault")
+            .unwrap();
+        store.delete_friend(&name).unwrap();
+        assert!(!store.has_friend(&name).unwrap());
+        assert_eq!(count(), KNOWN_PEER_LIMIT);
+        for id in [1, 2, KNOWN_PEER_LIMIT + 1] {
+            assert!(store.known_peer(id, now).unwrap().is_none());
+        }
+        assert!(store.known_peer(3, now).unwrap().is_some());
+    }
 
     #[test]
     fn peer_id_boundary_survives_recency_changes_insertions_and_anchor_deletion() {

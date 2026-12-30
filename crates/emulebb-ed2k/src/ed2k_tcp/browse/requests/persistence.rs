@@ -147,9 +147,10 @@ impl PeerBrowseSession {
         let registry = self.registry.clone();
         let id = self.id;
         let days = persistence.automatic_days.load(Ordering::Acquire);
+        // Preserve connection order even when the blocking pool queues this write.
+        let now = unix_seconds();
         runtime.spawn_blocking(move || {
             let _permit = permit;
-            let now = unix_seconds();
             let observed = persistence
                 .store
                 .observe_browse_peer(hash, endpoint, direct_route, now);
