@@ -64,8 +64,24 @@ def check_openapi_digest(source: Path, tooling: Path) -> tuple[Path, str]:
     return contract, observed
 
 
+def check_app_channels(contract: Path) -> None:
+    """Verify every compiled daemon channel, even when host CI uses a development binary."""
+    expected = PUBLIC_RELEASE_CHANNELS | {"development", "candidate"}
+    try:
+        document = yaml.safe_load(contract.read_bytes())
+        channel = document["components"]["schemas"]["App"]["properties"]["channel"]
+        values = channel["enum"]
+        if (channel["type"] == "string" and isinstance(values, list) and len(values) == len(expected)
+                and all(isinstance(value, str) for value in values) and set(values) == expected):
+            return
+    except (KeyError, TypeError, yaml.YAMLError) as exc:
+        raise RuntimeError("Missing or malformed OpenAPI App.channel schema") from exc
+    raise RuntimeError(f"OpenAPI App.channel must list exactly {sorted(expected)}")
+
+
 def check_openapi_routes(source: Path, harness: Path, contract: Path) -> None:
     """Run the exact Harness metadata check without booting the daemon."""
+    check_app_channels(contract)
     checker = harness / "scripts/check-rust-openapi-routes.py"
     if checker.is_symlink() or not checker.is_file() or not checker.resolve().is_relative_to(harness):
         raise RuntimeError("OpenAPI route checker must belong to the exact Harness checkout")
