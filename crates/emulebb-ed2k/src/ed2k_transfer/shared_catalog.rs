@@ -328,6 +328,21 @@ impl Ed2kTransferRuntime {
             .await
     }
 
+    /// Check the published projection only after a reload has committed all
+    /// its observations. Explicit refreshes always retain their force semantics.
+    pub async fn can_reuse_complete_shared_catalog(&self) -> anyhow::Result<bool> {
+        let epoch = self.category_root_epoch.load(Ordering::Acquire);
+        if !epoch.is_multiple_of(2) || self.share_eligibility.requires_revalidation() {
+            return Ok(false);
+        }
+        let metadata = self.metadata.clone();
+        let revision =
+            tokio::task::spawn_blocking(move || metadata.share_catalog_revision()).await??;
+        let catalog = self.shared_catalog.read().await;
+        Ok(self.root_observation_is_current(epoch)
+            && self.share_eligibility.can_reuse_rebuild(&catalog, revision))
+    }
+
     /// Rebuild complete offers after a root scan changes membership. Verified
     /// in-progress download entries and compatibility hints stay in the catalog.
     pub async fn refresh_complete_shared_catalog(&self) -> anyhow::Result<usize> {
@@ -373,12 +388,23 @@ impl Ed2kTransferRuntime {
             let metadata = self.metadata.clone();
             let worker_running = Arc::clone(&keep_running);
             let rebuilt = tokio::task::spawn_blocking(move || {
-                let Some(mut rebuilt) = super::transfer_sql::completed_catalog_from_metadata_store(
+                let Some(super::transfer_sql::CompletedCatalogRead {
+                    catalog: mut rebuilt,
+                    revision,
+                }) = super::transfer_sql::completed_catalog_from_metadata_store(
                     &metadata,
                     &*worker_running,
                 )?
                 else {
                     return Ok(None);
+                };
+                // A root walk cannot detect a missing or restored internal
+                // payload or marker. Do not cache a positive or negative probe.
+                // Later job transitions invalidate the captured revision.
+                let revision = if revision.is_some() && metadata.has_download_share_candidates()? {
+                    None
+                } else {
+                    revision
                 };
                 // The full catalog rebuild remains a separate scale target;
                 // it must never hydrate all historical execution manifests.
@@ -402,10 +428,10 @@ impl Ed2kTransferRuntime {
                     }
                     after = page.last().map(|entry| entry.file_hash.clone());
                 }
-                Ok::<_, anyhow::Error>(Some(rebuilt))
+                Ok::<_, anyhow::Error>(Some((rebuilt, revision)))
             })
             .await??;
-            let Some(mut rebuilt) = rebuilt else {
+            let Some((mut rebuilt, mut revision)) = rebuilt else {
                 return Ok(None);
             };
             let mut after_job = None;
@@ -444,15 +470,21 @@ impl Ed2kTransferRuntime {
                     root_retries += 1;
                     continue 'rebuild;
                 }
-                if self
-                    .share_eligibility
-                    .publish_full_rebuild(&stripes, &mut catalog, &mut rebuilt)
-                {
+                if self.share_eligibility.publish_full_rebuild(
+                    &stripes,
+                    revision,
+                    &mut catalog,
+                    &mut rebuilt,
+                ) {
                     self.category_root_dirty.store(false, Ordering::Release);
+                    // A successful complete rebuild also recovers a failed startup page.
+                    self.shared_catalog_hydration_pending
+                        .store(false, Ordering::Release);
                     break count;
                 }
                 drop(catalog);
                 stripe_retries += 1;
+                revision = None;
                 if repairs_remaining == 0 {
                     continue 'rebuild;
                 }
@@ -671,42 +703,36 @@ impl Ed2kTransferRuntime {
         &self,
         limit: usize,
     ) -> anyhow::Result<usize> {
+        let _owner = self.catalog_hydration_owner.lock().await;
         if !self
             .shared_catalog_hydration_pending
-            .swap(false, Ordering::AcqRel)
+            .load(Ordering::Acquire)
         {
             return Ok(0);
         }
 
-        let result = async {
-            let (mut hydrated, cursor) = self.hydrate_local_catalog_page(None, limit).await?;
-            let mut has_more = cursor.is_some();
-            *self
-                .shared_catalog_hydration_cursor
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner()) = cursor;
-            if !has_more {
-                self.shared_local_hydration_done
-                    .store(true, Ordering::Release);
-                let (count, more) = self.hydrate_payload_catalog_page(limit).await?;
-                hydrated += count;
-                has_more = more;
-            }
-            self.shared_catalog_hydration_pending
-                .store(has_more, Ordering::Release);
-            if hydrated > 0 {
-                self.note_shared_catalog_entries_changed();
-                self.notify_shared_publish_demand_changed();
-            }
-            Ok(hydrated)
-        }
-        .await;
-
-        if result.is_err() {
-            self.shared_catalog_hydration_pending
+        let (mut hydrated, cursor) = self.hydrate_local_catalog_page(None, limit).await?;
+        let mut has_more = cursor.is_some();
+        *self
+            .shared_catalog_hydration_cursor
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = cursor;
+        if !has_more {
+            self.shared_local_hydration_done
                 .store(true, Ordering::Release);
+            let (count, more) = self.hydrate_payload_catalog_page(limit).await?;
+            hydrated += count;
+            has_more = more;
         }
-        result
+        if !has_more {
+            self.shared_catalog_hydration_pending
+                .store(false, Ordering::Release);
+        }
+        if hydrated > 0 {
+            self.note_shared_catalog_entries_changed();
+            self.notify_shared_publish_demand_changed();
+        }
+        Ok(hydrated)
     }
 
     /// Append persisted catalog pages remaining after the explicit initial
@@ -715,63 +741,57 @@ impl Ed2kTransferRuntime {
     pub async fn hydrate_shared_catalog(&self) -> anyhow::Result<usize> {
         const HYDRATION_PAGE_SIZE: usize = super::STARTUP_SHARED_CATALOG_BATCH;
 
+        let _owner = self.catalog_hydration_owner.lock().await;
         if !self
             .shared_catalog_hydration_pending
-            .swap(false, Ordering::AcqRel)
+            .load(Ordering::Acquire)
         {
             return Ok(0);
         }
 
-        let result = async {
-            let mut after_hash = self
-                .shared_catalog_hydration_cursor
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .clone();
-            let mut hydrated = 0usize;
-            if !self.shared_local_hydration_done.load(Ordering::Acquire) {
-                loop {
-                    let (inserted, next_after) = self
-                        .hydrate_local_catalog_page(after_hash.clone(), HYDRATION_PAGE_SIZE)
-                        .await?;
-                    if inserted > 0 {
-                        self.note_shared_catalog_entries_changed();
-                        self.notify_shared_publish_demand_changed();
-                        hydrated = hydrated.saturating_add(inserted);
-                    }
-                    after_hash = next_after;
-                    *self
-                        .shared_catalog_hydration_cursor
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner()) = after_hash.clone();
-
-                    if after_hash.is_none() {
-                        break;
-                    }
-                    tokio::task::yield_now().await;
-                }
-            }
-            self.shared_local_hydration_done
-                .store(true, Ordering::Release);
+        let mut after_hash = self
+            .shared_catalog_hydration_cursor
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        let mut hydrated = 0usize;
+        if !self.shared_local_hydration_done.load(Ordering::Acquire) {
             loop {
-                let (count, more) = self
-                    .hydrate_payload_catalog_page(HYDRATION_PAGE_SIZE)
+                let (inserted, next_after) = self
+                    .hydrate_local_catalog_page(after_hash.clone(), HYDRATION_PAGE_SIZE)
                     .await?;
-                hydrated += count;
-                if !more {
+                if inserted > 0 {
+                    self.note_shared_catalog_entries_changed();
+                    self.notify_shared_publish_demand_changed();
+                    hydrated = hydrated.saturating_add(inserted);
+                }
+                after_hash = next_after;
+                *self
+                    .shared_catalog_hydration_cursor
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = after_hash.clone();
+
+                if after_hash.is_none() {
                     break;
                 }
                 tokio::task::yield_now().await;
             }
-            Ok(hydrated)
         }
-        .await;
-
-        if result.is_err() {
-            self.shared_catalog_hydration_pending
-                .store(true, Ordering::Release);
+        self.shared_local_hydration_done
+            .store(true, Ordering::Release);
+        loop {
+            let (count, more) = self
+                .hydrate_payload_catalog_page(HYDRATION_PAGE_SIZE)
+                .await?;
+            hydrated += count;
+            if !more {
+                break;
+            }
+            tokio::task::yield_now().await;
         }
-        result
+        self.shared_catalog_hydration_pending
+            .store(false, Ordering::Release);
+        Ok(hydrated)
     }
 
     // The worker checks current root membership, policy, physical fingerprints

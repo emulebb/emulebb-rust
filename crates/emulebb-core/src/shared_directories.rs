@@ -16,6 +16,11 @@ use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
 use serde::{Deserialize, Serialize};
 use walkdir::WalkDir;
 
+mod hash_queue;
+mod inventory;
+use hash_queue::HashQueue;
+#[cfg(test)]
+use hash_queue::record_hash_queue;
 mod watch_recovery;
 use watch_recovery::WatchRecovery;
 pub(crate) use watch_recovery::{WatchRejoin, queue_watch_recovery};
@@ -359,6 +364,7 @@ pub(crate) async fn sync_implicit_shared_directory_roots(core: &EmulebbCore) -> 
     }
     let incoming = core.incoming_dir.clone();
     let root_mutation = core.ed2k_transfers.begin_category_root_mutation().await?;
+    let completion_epoch = root_mutation.completion_epoch();
     let mut slot = core.shared_root_sql.lock().await;
     if core.lifecycle_state_name() != "running" {
         return Err(crate::persistence_owner::PersistenceError::Closing.into());
@@ -397,18 +403,24 @@ pub(crate) async fn sync_implicit_shared_directory_roots(core: &EmulebbCore) -> 
             let _ = entered.send(());
             let _ = release.recv();
         }
-        let _root_mutation = root_mutation;
+        let before = metadata.share_catalog_revision()?;
         metadata.sync_profile_category_roots(&incoming)?;
         unpublished.store(true, std::sync::atomic::Ordering::Release);
-        Ok(crate::shared_dir_monitor::RootSqlResult::Mutation(true))
+        let changed = before != metadata.share_catalog_revision()?;
+        // A cancelled waiter leaves the same conservative dirty fence as
+        // a changed commit. Only the matching live waiter may clear it.
+        Ok(crate::shared_dir_monitor::RootSqlResult::Mutation(
+            changed || root_mutation.finish().is_none(),
+        ))
     }));
     let result = slot
         .as_mut()
         .expect("implicit root update is installed")
         .await;
     slot.take();
-    match result {
-        Ok(Ok(_)) => {}
+    let needs_publication = match result {
+        Ok(Ok(crate::shared_dir_monitor::RootSqlResult::Mutation(pending))) => pending,
+        Ok(Ok(crate::shared_dir_monitor::RootSqlResult::Descriptors(_))) => unreachable!(),
         Ok(Err(error)) => return Err(root_sql_failure(error)),
         Err(error) => {
             core.shared_root_fault
@@ -416,10 +428,16 @@ pub(crate) async fn sync_implicit_shared_directory_roots(core: &EmulebbCore) -> 
             tracing::warn!(%error, "shared root database worker failed");
             return Err(crate::persistence_owner::PersistenceError::Worker.into());
         }
-    }
+    };
     if !was_unpublished {
         core.shared_root_unpublished
             .store(false, std::sync::atomic::Ordering::Release);
+    }
+    drop(slot);
+    if !needs_publication {
+        core.ed2k_transfers
+            .finish_scoped_root_publication(completion_epoch)
+            .await;
     }
     Ok(())
 }
@@ -837,7 +855,17 @@ fn collect_shared_directory_files_with_policy(
     policy: &SharedFileIgnorePolicy,
     strict: bool,
 ) -> Result<usize> {
-    Ok(walk_shared_root(root, output, policy, strict)?.skipped)
+    Ok(walk_shared_root(
+        root,
+        policy,
+        strict,
+        || Ok(()),
+        |file| {
+            output.push(file);
+            Ok(())
+        },
+    )?
+    .skipped)
 }
 
 struct WalkCoverage {
@@ -847,9 +875,10 @@ struct WalkCoverage {
 
 fn walk_shared_root(
     root: &Path,
-    output: &mut Vec<ScannedSharedFile>,
     policy: &SharedFileIgnorePolicy,
     strict: bool,
+    check_active: impl Fn() -> Result<()>,
+    mut visit: impl FnMut(ScannedSharedFile) -> Result<()>,
 ) -> Result<WalkCoverage> {
     let mut incomplete = false;
     let mut disk_key = scanned_disk_keys(root);
@@ -860,22 +889,25 @@ fn walk_shared_root(
     // (Operator-rule scope: shared-directory trees -- see long_path.rs.)
     let root = long_path(root);
     let root = root.as_path();
-    let skipped_intake_count = Cell::new(0usize);
-    for entry in WalkDir::new(root)
+    let mut skipped = 0;
+    let mut walker = WalkDir::new(root)
         .max_open(SHARED_SCAN_MAX_OPEN_DIRECTORIES)
         .follow_links(false)
-        .into_iter()
-        .filter_entry(|entry| {
-            if entry.depth() == 0 || !entry.file_type().is_dir() {
-                return true;
-            }
-            if should_ignore_shared_directory_name(&entry.file_name().to_string_lossy()) {
-                skipped_intake_count.set(skipped_intake_count.get() + 1);
-                return false;
-            }
-            true
-        })
-    {
+        .into_iter();
+    loop {
+        // Check even directories and ignored entries. None of these reach
+        // the file visitor, and an ignored tree can still be very wide.
+        check_active()?;
+        let Some(entry) = walker.next() else { break };
+        if let Ok(item) = &entry
+            && item.depth() != 0
+            && item.file_type().is_dir()
+            && should_ignore_shared_directory_name(&item.file_name().to_string_lossy())
+        {
+            walker.skip_current_dir();
+            skipped += 1;
+            continue;
+        }
         #[cfg(test)]
         let entry = match entry {
             Ok(item)
@@ -901,7 +933,7 @@ fn walk_shared_root(
             Err(error) if strict => return Err(error).context("incomplete watched-root walk"),
             Err(error) => {
                 incomplete = true;
-                skipped_intake_count.set(skipped_intake_count.get() + 1);
+                skipped += 1;
                 tracing::warn!(
                     root = %root.display(),
                     error = %error,
@@ -925,7 +957,7 @@ fn walk_shared_root(
                 }
                 Err(error) => {
                     incomplete = true;
-                    skipped_intake_count.set(skipped_intake_count.get() + 1);
+                    skipped += 1;
                     tracing::warn!(
                         path = %entry.path().display(),
                         error = %error,
@@ -935,7 +967,7 @@ fn walk_shared_root(
                 }
             };
             if should_ignore_shared_file_candidate_with_policy(entry.path(), &metadata, policy) {
-                skipped_intake_count.set(skipped_intake_count.get() + 1);
+                skipped += 1;
                 continue;
             }
             let file = ScannedSharedFile::from_scan(
@@ -950,11 +982,11 @@ fn walk_shared_root(
             if file.source_fingerprint.is_none() {
                 incomplete = true;
             }
-            output.push(file);
+            visit(file)?;
         }
     }
     Ok(WalkCoverage {
-        skipped: skipped_intake_count.get(),
+        skipped,
         incomplete,
     })
 }
@@ -1104,15 +1136,29 @@ pub(crate) async fn scan_shared_directory_roots(
     roots: Vec<MetadataSharedDirectoryRoot>,
     policy: Arc<SharedFileIgnorePolicy>,
     metadata: MetadataStore,
+    keep_running: impl Fn() -> bool + Send + 'static,
 ) -> Result<SharedScanResult> {
-    tokio::task::spawn_blocking(move || -> Result<SharedScanResult> {
-        let mut files = Vec::new();
-        let mut root_files = Vec::new();
-        let mut inaccessible_roots = Vec::new();
-        let mut skipped_intake_count = 0;
+    let owner = Arc::new(());
+    let waiter = Arc::downgrade(&owner);
+    let result = tokio::task::spawn_blocking(move || -> Result<SharedScanResult> {
+        let check_active = || ensure_scan_active(waiter.strong_count() != 0 && keep_running());
+        // Claim before the walk even if every file will fit inline. This
+        // reclaims interrupted stages and fences a late predecessor's flush.
+        let stage = metadata.begin_scan_inventory(check_active)?;
+        let mut scan = SharedScanResult {
+            ignore_rules_revision: policy.revision(),
+            stage: None,
+            staged_payload_bytes: 0,
+            files: Vec::new(),
+            root_files: Vec::new(),
+            inaccessible_roots: Vec::new(),
+            skipped_intake_count: 0,
+        };
+        let mut inventory = inventory::Inventory::new(stage);
         let check_exclusions = metadata.delivery_output_exclusions_present()?;
         let mut storage = DownloadStorageExclusions::new(&metadata)?;
         for root in roots {
+            check_active()?;
             let root_path = root.path;
             let watermark = metadata.shared_root_scan_watermark(&root_path)?;
             anyhow::ensure!(
@@ -1120,62 +1166,51 @@ pub(crate) async fn scan_shared_directory_roots(
                 SharedIgnorePolicyChanged
             );
             if !std::fs::metadata(long_path(&root_path)).is_ok_and(|metadata| metadata.is_dir()) {
-                inaccessible_roots.push((root_path, watermark));
+                scan.inaccessible_roots.push((root_path, watermark));
                 continue;
             }
-            let mut collected = Vec::new();
-            match walk_shared_root(&root_path, &mut collected, &policy, false) {
-                Ok(coverage) => {
-                    skipped_intake_count += coverage.skipped;
-                    let mut members = Vec::with_capacity(collected.len());
-                    files.reserve(collected.len());
-                    for file in collected {
-                        // WHY: both outputs derive from the same path decision.
-                        // New reservations after the planning check are fenced
-                        // again by ingestion and the root membership commit.
-                        if storage.contains_file(&file.path)?
-                            || (check_exclusions
-                                && metadata.delivery_output_is_excluded(&file.path)?)
-                        {
-                            continue;
-                        }
-                        members.push(ScannedRootMember {
-                            path: file.path.clone(),
-                            source_fingerprint: file.source_fingerprint.clone(),
-                        });
-                        files.push(file);
-                    }
-                    root_files.push(ScannedRootSnapshot {
-                        root: root_path,
-                        watermark,
-                        files: members,
-                        incomplete: coverage.incomplete,
-                    });
+            let index = scan.root_files.len();
+            let mut observations = 0;
+            // A filesystem miss is represented by WalkCoverage. Errors from
+            // the inventory itself must never masquerade as an offline root.
+            let coverage = walk_shared_root(&root_path, &policy, false, check_active, |file| {
+                check_active()?;
+                if storage.contains_file(&file.path)?
+                    || (check_exclusions && metadata.delivery_output_is_excluded(&file.path)?)
+                {
+                    return Ok(());
                 }
-                Err(error) => {
-                    tracing::warn!(root = %root_path.display(), %error, "shared root scan failed");
-                    inaccessible_roots.push((root_path, watermark));
-                }
-            }
+                inventory.push(&metadata, index, watermark, file)?;
+                observations += 1;
+                Ok(())
+            })?;
+            scan.skipped_intake_count += coverage.skipped;
+            scan.root_files.push(ScannedRootSnapshot {
+                root: root_path,
+                watermark,
+                files: Vec::new(),
+                observations,
+                stage: None,
+                incomplete: coverage.incomplete,
+            });
         }
-        // A watched child can coexist with an unwatched covering root. Keep
-        // both membership snapshots, but plan each normalized path only once.
-        // Keep the final path ordering on this worker as well.
-        files.sort_unstable_by(|left, right| left.key.cmp(&right.key));
-        files.dedup_by(|left, right| left.key == right.key);
-        files.sort_unstable_by(|left, right| left.path.cmp(&right.path));
-        Ok(SharedScanResult {
-            ignore_rules_revision: policy.revision(),
-            files,
-            root_files,
-            inaccessible_roots,
-            skipped_intake_count,
-        })
+        check_active()?;
+        inventory.finish(&metadata, &mut scan)?;
+        Ok(scan)
     })
-    .await?
+    .await?;
+    drop(owner);
+    result
+}
+
+fn ensure_scan_active(active: bool) -> Result<()> {
+    anyhow::ensure!(active, crate::persistence_owner::PersistenceError::Closing);
+    Ok(())
 }
 
 pub(crate) struct SharedScanResult {
+    staged_payload_bytes: usize,
+    stage: Option<(emulebb_metadata::MetadataScanInventory, usize)>,
     ignore_rules_revision: u64,
     files: Vec<ScannedSharedFile>,
     root_files: Vec<ScannedRootSnapshot>,
@@ -1281,19 +1316,39 @@ async fn withdraw_failed_scan_roots(
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReloadPublication {
+    Reused,
+    Rebuilt,
+}
+
 async fn publish_reload_catalog(
     core: &EmulebbCore,
     withdrawn: bool,
     keep_running: impl Fn() -> bool + Send + Sync + 'static,
-) -> Result<bool> {
+) -> Result<Option<ReloadPublication>> {
     if !keep_running() {
-        return Ok(false);
+        return Ok(None);
     }
     let pending_epoch = if withdrawn || core.shared_root_unpublished.load(Ordering::Acquire) {
         Some(core.ed2k_transfers.root_observation_epoch().await)
     } else {
         None
     };
+    if pending_epoch.is_none()
+        && !core.shared_root_fault.load(Ordering::Acquire)
+        && core
+            .ed2k_transfers
+            .can_reuse_complete_shared_catalog()
+            .await?
+    {
+        tracing::info!(
+            catalog_reused = true,
+            "reused current share catalog after reload"
+        );
+        return Ok(keep_running().then_some(ReloadPublication::Reused));
+    }
+    tracing::info!("shared-directory reload rebuilding complete catalog");
     let published = core
         .ed2k_transfers
         .refresh_complete_shared_catalog_while(keep_running)
@@ -1302,7 +1357,7 @@ async fn publish_reload_catalog(
     if published && let Some(epoch) = pending_epoch {
         crate::shared_dir_monitor::clear_published_root_sql(core, epoch).await;
     }
-    Ok(published)
+    Ok(published.then_some(ReloadPublication::Rebuilt))
 }
 
 async fn persist_scanned_roots(
@@ -1320,42 +1375,93 @@ async fn persist_scanned_roots(
     if !complete {
         schedule_incomplete_roots(core, missed);
     }
+    let inventory = root_files.first().and_then(|root| root.stage);
+    let owner = Arc::new(());
     for ScannedRootSnapshot {
         root,
         watermark,
         files,
+        stage,
+        observations: _,
         incomplete,
     } in root_files
     {
+        ensure_scan_active(!core.is_shutting_down())?;
         let normalized_root = long_path(&root);
         let metadata = core.metadata_store.clone();
+        let waiter = Arc::downgrade(&owner);
+        let runtime = core.clone();
         let root_mutation = core.ed2k_transfers.begin_category_root_mutation().await?;
         let result = tokio::task::spawn_blocking(move || {
-            let _root_mutation = root_mutation;
+            let check_active =
+                || ensure_scan_active(waiter.strong_count() != 0 && !runtime.is_shutting_down());
+            check_active()?;
+            let before = metadata.share_catalog_revision()?;
             let mut storage = DownloadStorageExclusions::new(&metadata)?;
-            let mut members = Vec::with_capacity(files.len());
-            for file in files {
-                if let Some(fingerprint) = file.source_fingerprint
-                    && let Ok(relative) = file.path.strip_prefix(&normalized_root)
-                    && storage.verifies_public_file(&file.path, &fingerprint)?
-                {
-                    let relative = relative.to_path_buf();
-                    members.push((file.path, relative, fingerprint));
+            if let Some(stage) = stage {
+                inventory::validate_root(
+                    &metadata,
+                    stage,
+                    watermark,
+                    &normalized_root,
+                    &mut storage,
+                    check_active,
+                )?;
+                metadata.commit_scan_inventory_root(
+                    &root,
+                    &watermark,
+                    stage,
+                    incomplete,
+                    check_active,
+                )?;
+                if incomplete {
+                    return Ok(None);
                 }
-            }
-            if incomplete {
-                metadata.apply_incomplete_root_scan(&root, &watermark, members)
             } else {
-                metadata.replace_root_memberships(&root, &watermark, members)
+                let mut members = Vec::with_capacity(files.len());
+                for file in files {
+                    check_active()?;
+                    if let Some(fingerprint) = file.source_fingerprint
+                        && let Ok(relative) = file.path.strip_prefix(&normalized_root)
+                        && storage.verifies_public_file(&file.path, &fingerprint)?
+                    {
+                        let relative = relative.to_path_buf();
+                        members.push((file.path, relative, fingerprint));
+                    }
+                }
+                check_active()?;
+                if incomplete {
+                    metadata.apply_incomplete_root_scan(&root, &watermark, members)?;
+                    return Ok(None);
+                }
+                metadata.replace_root_memberships(&root, &watermark, members)?;
             }
+            // Compare the committed result, including session verification,
+            // before releasing the root owner. A previous dirty epoch cannot
+            // be cleared by an unchanged sibling.
+            Ok::<_, anyhow::Error>(if before == metadata.share_catalog_revision()? {
+                root_mutation.finish()
+            } else {
+                None
+            })
         })
         .await?;
         // The loss owner schedules recovery when the root is ready again.
         // Finish the other roots and publish their committed catalog normally.
         match result {
             Err(error) if error.is::<RootScanSuperseded>() => continue,
-            result => result?,
+            result => {
+                if let Some(epoch) = result? {
+                    core.ed2k_transfers
+                        .finish_scoped_root_publication(epoch)
+                        .await;
+                }
+            }
         }
+    }
+    if let Some(stage) = inventory {
+        let metadata = core.metadata_store.clone();
+        tokio::task::spawn_blocking(move || metadata.finish_scan_inventory(stage)).await??;
     }
     if complete {
         schedule_incomplete_roots(core, HashSet::new());
@@ -1374,6 +1480,8 @@ struct ScannedRootSnapshot {
     root: PathBuf,
     watermark: MetadataRootScanWatermark,
     files: Vec<ScannedRootMember>,
+    observations: usize,
+    stage: Option<emulebb_metadata::MetadataScanInventory>,
     incomplete: bool,
 }
 
@@ -1444,8 +1552,19 @@ async fn scan_shared_files(core: &EmulebbCore) -> Result<SharedScanResult> {
     #[cfg(target_os = "linux")]
     crate::shared_dir_monitor::refresh_shared_watch_for_scan(core).await?;
     let roots = effective_shared_directory_roots(core).await?;
+    scan_current_roots(core, roots).await
+}
+
+async fn scan_current_roots(
+    core: &EmulebbCore,
+    roots: Vec<MetadataSharedDirectoryRoot>,
+) -> Result<SharedScanResult> {
     let policy = load_shared_file_ignore_policy(core)?;
-    scan_shared_directory_roots(roots, policy, core.metadata_store.clone()).await
+    let runtime = core.clone();
+    scan_shared_directory_roots(roots, policy, core.metadata_store.clone(), move || {
+        !runtime.is_shutting_down()
+    })
+    .await
 }
 
 #[derive(Default)]
@@ -1516,9 +1635,9 @@ struct ReusedReloadShare {
     source_fingerprint: Option<NativeFileFingerprint>,
 }
 
-struct ReloadPlan {
+struct ReloadPlan<T = Vec<ReloadHashTarget>> {
     /// Files that are new, changed, coarse-timestamped, or lack a fingerprint.
-    to_hash: Vec<ReloadHashTarget>,
+    to_hash: T,
     /// Scanned files reused from the persisted index without rehashing. Used to
     /// resolve their `Localshare`s for the reload result so an unchanged file
     /// still appears in the returned set.
@@ -1674,6 +1793,7 @@ async fn plan_incremental_reload(
 }
 
 enum ReloadScope {
+    Inventory(emulebb_metadata::MetadataScanInventory),
     Full,
     Partial,
     Bootstrap,
@@ -1695,7 +1815,10 @@ async fn plan_incremental_reload_at(
     now: i64,
 ) -> Result<ReloadPlan> {
     let metadata = core.metadata_store.clone();
-    let failure_entries = if matches!(scope, ReloadScope::WatchRecovery) {
+    let failure_entries = if matches!(
+        scope,
+        ReloadScope::WatchRecovery | ReloadScope::Inventory(_)
+    ) {
         // A recovery attempt can repair transient failures on unchanged
         // files. Reuse verified fingerprints before taking any payload reads.
         Vec::new()
@@ -1709,6 +1832,11 @@ async fn plan_incremental_reload_at(
             metadata.local_reload_identities()?
         } else {
             Vec::new()
+        };
+        let failure_entries = if let ReloadScope::Inventory(stage) = scope {
+            metadata.scan_inventory_failures(stage, files.iter().map(|file| &file.key))?
+        } else {
+            failure_entries
         };
         let failures = failure_entries
             .into_iter()
@@ -1733,7 +1861,7 @@ async fn plan_incremental_reload_at(
             let native_path = NativePath::from(path);
             if native_path.requires_escaped_display() {
                 stats.escaped_display_path_count += 1;
-                if matches!(scope, ReloadScope::Full) {
+                if matches!(scope, ReloadScope::Full | ReloadScope::Inventory(_)) {
                     tracing::warn!(
                         path = %native_path.display_path(),
                         "shared file path requires escaped Unicode display representation",
@@ -1836,6 +1964,9 @@ async fn plan_incremental_reload_at(
                 !scanned_source_ids.contains(path_id) && !kept_hashes.contains(hash)
             })
             .count();
+        if let ReloadScope::Inventory(stage) = scope {
+            metadata.keep_scan_hashes(stage, kept_hashes)?;
+        }
         stats.planned_hash_bytes = to_hash.iter().map(|target| target.file_size).sum();
         Ok::<_, anyhow::Error>(ReloadPlan {
             to_hash,
@@ -1931,67 +2062,6 @@ fn target_to_queued_file(target: &ReloadHashTarget) -> SharedDirectoryHashQueued
 
 fn display_path(path: &Path) -> String {
     normal_path_display(path)
-}
-
-fn record_hash_queue(core: &EmulebbCore, targets: &[ReloadHashTarget]) {
-    const UPCOMING_HASH_LIMIT: usize = 50;
-    let now = Instant::now();
-    let now_s = current_time_s();
-    let planned_hash_bytes = targets.iter().map(|target| target.file_size).sum::<u64>();
-    let mut disks = targets
-        .iter()
-        .fold(
-            HashMap::<&str, SharedDirectoryHashDiskProgress>::new(),
-            |mut disks, target| {
-                let entry = disks.entry(target.disk_key.as_ref()).or_insert_with(|| {
-                    SharedDirectoryHashDiskProgress {
-                        disk_key: target.disk_key.to_string(),
-                        planned_count: 0,
-                        active_count: 0,
-                        completed_count: 0,
-                        failed_count: 0,
-                        queued_count: 0,
-                        planned_read_bytes: 0,
-                        completed_read_bytes: 0,
-                        read_rate_bytes_per_sec: 0,
-                        current_path: None,
-                        current_name: None,
-                        current_stage: None,
-                    }
-                });
-                entry.planned_count += 1;
-                entry.queued_count += 1;
-                entry.planned_read_bytes = entry
-                    .planned_read_bytes
-                    .saturating_add(target_read_bytes_total(target.file_size));
-                disks
-            },
-        )
-        .into_values()
-        .collect::<Vec<_>>();
-    disks.sort_by(|left, right| left.disk_key.cmp(&right.disk_key));
-    record_reload_progress(core, |diagnostics| {
-        diagnostics.started_at = Some(now_s);
-        diagnostics.started = Some(now);
-        diagnostics.updated_at = Some(now_s);
-        diagnostics.active_hash_count = 0;
-        diagnostics.hashed_count = 0;
-        diagnostics.failed_hash_count = 0;
-        diagnostics.planned_hash_bytes = planned_hash_bytes;
-        diagnostics.completed_hash_bytes = 0;
-        diagnostics.planned_read_bytes = planned_hash_bytes;
-        diagnostics.completed_read_bytes = 0;
-        diagnostics.read_rate_bytes_per_sec = 0;
-        diagnostics.active.clear();
-        diagnostics.recent.clear();
-        diagnostics.upcoming = targets
-            .iter()
-            .take(UPCOMING_HASH_LIMIT)
-            .map(target_to_queued_file)
-            .collect();
-        diagnostics.disk_count = disks.len();
-        diagnostics.disks = disks;
-    });
 }
 
 fn record_hash_target_started(core: &EmulebbCore, target: &ReloadHashTarget) {
@@ -2194,7 +2264,7 @@ pub(crate) async fn reload_shared_directories(core: &EmulebbCore) -> Result<Vec<
     check_scan_ignore_policy(core, revision)?;
     record_reload_progress(core, |diagnostics| {
         diagnostics.phase = "planning".to_string();
-        diagnostics.scanned_count = scan.files.len();
+        diagnostics.scanned_count = scan.stage.map_or(scan.files.len(), |(_, count)| count);
         diagnostics.skipped_intake_count = scan.skipped_intake_count;
     });
     // Incremental skip: only (re)hash files whose native fingerprint is not
@@ -2202,7 +2272,8 @@ pub(crate) async fn reload_shared_directories(core: &EmulebbCore) -> Result<Vec<
     let withdrawn = withdraw_failed_scan_roots(core, scan.inaccessible_roots).await?;
     check_scan_ignore_policy(core, revision)?;
     let root_files = scan.root_files;
-    let mut plan = plan_incremental_reload(core, scan.files).await?;
+    let mut plan =
+        inventory::plan_scan(core, scan.files, scan.stage, ReloadScope::Full, revision).await?;
     plan.stats.skipped_intake_count = scan.skipped_intake_count;
     record_reload_progress(core, |diagnostics| {
         *diagnostics = plan.stats.clone().into_diagnostics("hashing", true, false);
@@ -2224,7 +2295,8 @@ pub(crate) async fn reload_shared_directories(core: &EmulebbCore) -> Result<Vec<
         )
         .await;
     }
-    for target in plan.to_hash {
+    let mut queue = plan.to_hash;
+    while let Some(target) = queue.next(core).await? {
         check_scan_ignore_policy(core, revision)?;
         let source_path = target.path.clone();
         let share = match core
@@ -2254,7 +2326,9 @@ pub(crate) async fn reload_shared_directories(core: &EmulebbCore) -> Result<Vec<
     // A synchronous caller receives the catalog only after its memberships and
     // complete offer projection agree, including removal of vanished copies.
     anyhow::ensure!(
-        publish_reload_catalog(core, withdrawn, || true).await?,
+        publish_reload_catalog(core, withdrawn, || true)
+            .await?
+            .is_some(),
         "foreground catalog rebuild did not complete"
     );
     // WHY: a verified path can be reusable before it has active membership.
@@ -2631,7 +2705,7 @@ async fn bootstrap_initial_publish_catalog(
     // sources until the exhaustive scan has seen the complete configured tree.
     let plan = plan_incremental_reload_for(core, cohort.clone(), ReloadScope::Bootstrap).await?;
     let queued = plan.to_hash.len();
-    let reused = plan.reused_shares.len();
+    let reused = plan.stats.reused_count;
     record_reload_progress(core, |diagnostics| {
         *diagnostics = plan.stats.clone().into_diagnostics("hashing", true, false);
     });
@@ -2758,26 +2832,23 @@ fn merge_initial_publish_progress(
 
 async fn hash_reload_targets(
     core: &EmulebbCore,
-    mut to_hash: Vec<ReloadHashTarget>,
+    to_hash: impl Into<HashQueue>,
     revision: u64,
 ) -> Result<bool> {
     check_scan_ignore_policy(core, revision)?;
+    let mut queue = to_hash.into();
     core.shared_hashing_count
-        .store(to_hash.len() as i64, Ordering::Relaxed);
+        .store(queue.len() as i64, Ordering::Relaxed);
     let _guard = HashingCountGuard(core.shared_hashing_count.clone());
-    for (order, target) in to_hash.iter_mut().enumerate() {
-        target.order = order;
-        target.id = format!("hash-{order:06}");
-    }
-    record_hash_queue(core, &to_hash);
+    queue.publish(core).await?;
     tracing::info!(
-        files = to_hash.len(),
+        files = queue.len(),
         "background shared-directory reload hashing started"
     );
     // The retained ingest owner admits one preparation across all paths.
-    // Keep the rest of this pass queued here until the current target settles.
+    // Keep the remaining cold inventory in the bounded page stream.
     let mut complete = true;
-    for target in to_hash {
+    while let Some(target) = queue.next(core).await? {
         if core.lifecycle_state_name() != "running" {
             return Ok(false);
         }
@@ -2817,7 +2888,12 @@ async fn run_shared_directories_reload_job(
     });
     let result = run_shared_directories_reload_pass(&core, retry.as_deref()).await;
     if let Err(error) = &result {
-        let superseded = error.is::<SharedIgnorePolicyChanged>();
+        let superseded = error.is::<SharedIgnorePolicyChanged>()
+            || (core.is_shutting_down()
+                && matches!(
+                    error.downcast_ref::<crate::persistence_owner::PersistenceError>(),
+                    Some(crate::persistence_owner::PersistenceError::Closing)
+                ));
         // WHY: keep the terminal result under the execution gate so a newer
         // pass cannot start and have its progress overwritten by this failure.
         record_reload_progress(&core, |progress| {
@@ -2826,7 +2902,7 @@ async fn run_shared_directories_reload_job(
             finish_reload_progress(progress);
         });
         if superseded {
-            // The ignore edit owns a retained follow-up reload admission.
+            // An ignore edit schedules another pass. Shutdown needs none.
             return Ok(());
         }
     }
@@ -2866,8 +2942,7 @@ async fn run_shared_directories_reload_pass(
     let scan = if let Some(missed) = retry {
         let mut roots = effective_shared_directory_roots(core).await?;
         roots.retain(|root| missed.contains(&root.path));
-        let policy = load_shared_file_ignore_policy(core)?;
-        scan_shared_directory_roots(roots, policy, core.metadata_store.clone()).await?
+        scan_current_roots(core, roots).await?
     } else {
         scan_shared_files(core).await?
     };
@@ -2876,7 +2951,9 @@ async fn run_shared_directories_reload_pass(
     }
     let revision = scan.ignore_rules_revision;
     check_scan_ignore_policy(core, revision)?;
-    let scanned = scan.files.len();
+    let inventory_staged = scan.stage.is_some();
+    let staged_payload_bytes = scan.staged_payload_bytes;
+    let scanned = scan.stage.map_or(scan.files.len(), |(_, count)| count);
     let skipped_intake_count = scan.skipped_intake_count;
     let withdrawn = withdraw_failed_scan_roots(core, scan.inaccessible_roots).await?;
     check_scan_ignore_policy(core, revision)?;
@@ -2889,11 +2966,12 @@ async fn run_shared_directories_reload_pass(
     // Incremental skip: a file with a safely matching native fingerprint is NOT
     // re-hashed, so a restart over an unchanged
     // library finishes near-instantly and `hashingCount` stays ~0.
-    let mut plan = if retry.is_some() {
-        plan_incremental_reload_for(core, scan.files, ReloadScope::Partial).await?
+    let scope = if retry.is_some() {
+        ReloadScope::Partial
     } else {
-        plan_incremental_reload(core, scan.files).await?
+        ReloadScope::Full
     };
+    let mut plan = inventory::plan_scan(core, scan.files, scan.stage, scope, revision).await?;
     if core.lifecycle_state_name() != "running" {
         return Ok(());
     }
@@ -2906,7 +2984,7 @@ async fn run_shared_directories_reload_pass(
         );
     });
     let queued = plan.to_hash.len();
-    let reused = plan.reused_shares.len();
+    let reused = plan.stats.reused_count;
     tracing::info!(
         scanned,
         to_hash = queued,
@@ -2929,7 +3007,9 @@ async fn run_shared_directories_reload_pass(
         return Ok(());
     }
     tracing::info!("shared-directory reload committing root memberships");
+    let commit_started = Instant::now();
     persist_scanned_roots(core, root_files).await?;
+    let root_commit_ms = u64::try_from(commit_started.elapsed().as_millis()).unwrap_or(u64::MAX);
     tracing::info!("shared-directory reload committed root memberships");
     // WHY: shutdown must join the durable root transaction, but starting a full
     // catalog rebuild afterward delays profile release for an unused cache.
@@ -2942,14 +3022,15 @@ async fn run_shared_directories_reload_pass(
         diagnostics.phase = "rebuilding".to_string();
         diagnostics.updated_at = Some(current_time_s());
     });
-    tracing::info!("shared-directory reload rebuilding complete catalog");
-    if !publish_reload_catalog(core, withdrawn, move || {
+    let publish_started = Instant::now();
+    let Some(publication) = publish_reload_catalog(core, withdrawn, move || {
         background_core.lifecycle_state_name() == "running"
     })
     .await?
-    {
+    else {
         return Ok(());
-    }
+    };
+    let publish_ms = u64::try_from(publish_started.elapsed().as_millis()).unwrap_or(u64::MAX);
     record_reload_progress(core, |diagnostics| {
         diagnostics.phase = "idle".to_string();
         finish_reload_progress(diagnostics);
@@ -2980,6 +3061,13 @@ async fn run_shared_directories_reload_pass(
             completedReadBytes = diagnostics.completed_read_bytes,
             startedAt = diagnostics.started_at.unwrap_or(0),
             updatedAt = diagnostics.updated_at.unwrap_or(0),
+            catalogReused = publication == ReloadPublication::Reused,
+            inventoryStaged = inventory_staged,
+            stagedPayloadBytes = staged_payload_bytes as u64,
+            inventoryPageRows = emulebb_metadata::MetadataScanInventory::PAGE_ROWS,
+            inventoryPageBytes = emulebb_metadata::MetadataScanInventory::PAGE_BYTES,
+            rootCommitMillis = root_commit_ms,
+            catalogPublishMillis = publish_ms,
             "shared-directory reload completed"
         );
     });

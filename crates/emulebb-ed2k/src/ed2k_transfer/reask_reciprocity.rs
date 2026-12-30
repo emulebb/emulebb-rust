@@ -239,6 +239,15 @@ impl Ed2kTransferRuntime {
             let entry = catalog
                 .entry_by_hash(&file_hash)
                 .filter(|entry| entry.is_servable());
+            // Check readiness while the read guard still pins this lookup. A
+            // later page can add the hash. Silence preserves the remote queue.
+            if entry.is_none()
+                && self
+                    .shared_catalog_hydration_pending
+                    .load(std::sync::atomic::Ordering::Acquire)
+            {
+                return Ok(None);
+            }
             let revision = entry
                 .filter(|entry| entry.verified_complete)
                 .map(|_| catalog.source_membership_revision());

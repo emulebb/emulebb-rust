@@ -283,12 +283,20 @@ pub(super) fn stream_execution_from_metadata(
     Ok(result)
 }
 
+pub(super) struct CompletedCatalogRead {
+    pub catalog: super::IndexedSharedCatalog,
+    pub revision: Option<emulebb_metadata::MetadataShareCatalogRevision>,
+}
+
 /// Build directly into the one owned catalog; bounded read pages are dropped
 /// before advancing, rather than collecting a second library-sized entry list.
 pub(super) fn completed_catalog_from_metadata_store(
     metadata: &MetadataStore,
     keep_running: &dyn Fn() -> bool,
-) -> Result<Option<super::IndexedSharedCatalog>> {
+) -> Result<Option<CompletedCatalogRead>> {
+    // Capture before the first page. Any change during the read makes this
+    // proof stale, even if a later page or a stripe repair sees that change.
+    let revision = metadata.share_catalog_revision()?;
     let mut catalog = super::IndexedSharedCatalog::default();
     let mut after = None;
     let started = Instant::now();
@@ -332,7 +340,12 @@ pub(super) fn completed_catalog_from_metadata_store(
         elapsed_ms = started.elapsed().as_millis(),
         "completed share catalog metadata pass"
     );
-    Ok(Some(catalog))
+    // A preferred path that failed its live probe can become eligible on
+    // the next walk without changing the persisted fingerprint.
+    Ok(Some(CompletedCatalogRead {
+        catalog,
+        revision: (stale_copies == 0).then_some(revision),
+    }))
 }
 
 /// A keyset page whose cursor also advances across rejected stale candidates.

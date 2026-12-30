@@ -416,6 +416,121 @@ async fn reciprocity_acks_a_partfile_share_while_downloading() {
 }
 
 #[tokio::test]
+async fn startup_reasks_require_proof_of_absence_even_after_a_failed_page() {
+    use super::progressive_catalog::persisted_catalog;
+    use crate::config::Ed2kRuntimeConfig;
+    use std::sync::atomic::Ordering;
+
+    let dir = tempfile::tempdir().unwrap();
+    let metadata = persisted_catalog(dir.path(), 3);
+    drop(metadata);
+    let runtime = Ed2kTransferRuntime::load_or_create_with_metadata_and_config_catalog_mode(
+        dir.path(),
+        emulebb_metadata::MetadataStore::open(&dir.path().join("metadata.sqlite")).unwrap(),
+        &Ed2kRuntimeConfig::default(),
+        true,
+    )
+    .unwrap();
+    let first = Ed2kHash::from_bytes(1u128.to_be_bytes());
+    let later = Ed2kHash::from_bytes(3u128.to_be_bytes());
+    let missing = Ed2kHash::from_bytes([0xFF; 16]);
+    runtime.configure_upload_queue(one_slot_config()).await;
+    assert_eq!(
+        runtime
+            .hydrate_initial_shared_catalog_page(1)
+            .await
+            .unwrap(),
+        1
+    );
+    let (_active, _) = runtime
+        .begin_upload_session(upload_peer(1, 0x11, 0x0A00_0001), &first)
+        .await;
+    let (_known, _) = runtime
+        .begin_upload_session(reasking_peer(4672), &first)
+        .await;
+    let from = "198.51.100.7:4672".parse().unwrap();
+    let first_ping = encode_reask_file_ping(None, &first, None, 1, PEER_UDP_VERSION);
+    let known = runtime
+        .reask_reciprocity_reply(&first_ping, from, OUR_PUBLIC_IP)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(known.opcode, OP_REASKACK);
+    let other = "198.51.100.88:4668".parse().unwrap();
+    assert!(
+        runtime
+            .reask_reciprocity_reply(&later.0, other, OUR_PUBLIC_IP)
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    // A claim is not a completed page. Poll once and then drop the worker
+    // while catalog publication is blocked. A retry must still be possible.
+    {
+        let _barrier = runtime.shared_catalog.read().await;
+        let pass = runtime.hydrate_shared_catalog();
+        tokio::pin!(pass);
+        tokio::select! {
+            biased;
+            result = &mut pass => panic!("unexpected early completion: {result:?}"),
+            () = tokio::task::yield_now() => {}
+        }
+        assert!(
+            runtime
+                .shared_catalog_hydration_pending
+                .load(Ordering::Acquire)
+        );
+    }
+    // Force the next keyset read to fail before any rows are published.
+    let cursor = runtime
+        .shared_catalog_hydration_cursor
+        .lock()
+        .unwrap()
+        .replace("invalid".to_string());
+    assert!(runtime.hydrate_shared_catalog().await.is_err());
+    assert!(
+        runtime
+            .reask_reciprocity_reply(&later.0, other, OUR_PUBLIC_IP)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        runtime
+            .reask_reciprocity_reply(&missing.0, other, OUR_PUBLIC_IP)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    *runtime.shared_catalog_hydration_cursor.lock().unwrap() = cursor;
+    assert_eq!(runtime.hydrate_shared_catalog().await.unwrap(), 2);
+    let (_queued, _) = runtime
+        .begin_upload_session(
+            reasking_peer_with_identity(4673, 4663, [0x77; 16], 0x0A00_0008),
+            &later,
+        )
+        .await;
+    let ping = encode_reask_file_ping(None, &later, None, 1, PEER_UDP_VERSION);
+    let reply = runtime
+        .reask_reciprocity_reply(&ping, "198.51.100.7:4673".parse().unwrap(), OUR_PUBLIC_IP)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(reply.opcode, OP_REASKACK);
+    assert!(matches!(
+        parse_inbound_reask_datagram(&reply.bytes, OUR_PUBLIC_IP, &[0x77; 16], PEER_UDP_VERSION),
+        Some(InboundReaskMessage::Ack(_))
+    ));
+    let absent = runtime
+        .reask_reciprocity_reply(&missing.0, other, OUR_PUBLIC_IP)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(absent.opcode, OP_FILENOTFOUND);
+}
+
+#[tokio::test]
 async fn reciprocity_replies_file_not_found_for_an_unshared_file() {
     let root = unique_test_dir("ed2k-reask-reciprocity-fnf");
     let runtime = Ed2kTransferRuntime::load_or_create(&root).unwrap();

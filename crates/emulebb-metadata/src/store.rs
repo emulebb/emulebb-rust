@@ -116,8 +116,12 @@ impl MetadataStore {
         lease: Option<Arc<ProfileLeaseGuard>>,
         initialize: Option<StorageInitializer>,
     ) -> Result<Self> {
-        let mut store =
-            Self::from_connection_with_profile_lease(Connection::open(path)?, lease, initialize)?;
+        let conn = Connection::open(path)?;
+        // Let a large inventory spill through the platform VFS. This pragma
+        // drops existing TEMP objects, so only set it on a fresh connection,
+        // before installing any session-local projections or triggers.
+        conn.pragma_update(None, "temp_store", "FILE")?;
+        let mut store = Self::from_connection_with_profile_lease(conn, lease, initialize)?;
         let reader = {
             let conn = store.connection()?;
             if let Some(filename) = conn.path().filter(|filename| !filename.is_empty())

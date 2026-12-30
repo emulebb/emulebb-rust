@@ -18,6 +18,12 @@ use crate::{HashType, PopularHash};
 use emulebb_kad_proto::Ed2kHash;
 
 use super::{ED2K_PART_SIZE, Ed2kResumeManifest, ed2k_part_count};
+#[derive(Debug)]
+struct CatalogRebuildProof {
+    revision: emulebb_metadata::MetadataShareCatalogRevision,
+    stripes: Vec<(u8, u64)>,
+}
+
 /// Shared ED2K advertised file catalog used by the long-lived server session.
 ///
 /// The locked value is an [`IndexedSharedCatalog`]: the ordered `Vec` of entries
@@ -392,9 +398,26 @@ impl SharedEligibility {
         Ok(state.rebuild_changes(previous))
     }
 
+    pub(super) fn can_reuse_rebuild(
+        &self,
+        catalog: &IndexedSharedCatalog,
+        revision: emulebb_metadata::MetadataShareCatalogRevision,
+    ) -> bool {
+        let Some(rebuild) = &catalog.last_rebuild else {
+            return false;
+        };
+        rebuild.revision == revision
+            && !self.requires_revalidation()
+            && self
+                .stripes
+                .lock()
+                .is_ok_and(|state| state.matches(&rebuild.stripes))
+    }
+
     pub(crate) fn publish_full_rebuild(
         &self,
         snapshot: &[(u8, u64)],
+        revision: Option<emulebb_metadata::MetadataShareCatalogRevision>,
         catalog: &mut IndexedSharedCatalog,
         rebuilt: &mut IndexedSharedCatalog,
     ) -> bool {
@@ -405,6 +428,12 @@ impl SharedEligibility {
             return false;
         }
         catalog.replace_rebuilt(rebuilt);
+        catalog.last_rebuild = revision.map(|revision| {
+            Arc::new(CatalogRebuildProof {
+                revision,
+                stripes: snapshot.to_vec(),
+            })
+        });
         self.publication_failed.store(false, Ordering::Release);
         true
     }
@@ -628,6 +657,7 @@ pub struct IndexedSharedCatalog {
     entries: Vec<Ed2kSharedEntry>,
     by_hash: HashMap<[u8; 16], usize>,
     completed_verified_count: usize,
+    last_rebuild: Option<Arc<CatalogRebuildProof>>,
     membership: ShareMembership,
     category_watch: Option<([u8; 16], u64)>,
     category_watch_sequence: Option<u64>,
@@ -642,6 +672,7 @@ impl Default for IndexedSharedCatalog {
             entries: Vec::new(),
             by_hash: HashMap::new(),
             completed_verified_count: 0,
+            last_rebuild: None,
             membership: ShareMembership::default(),
             category_watch: None,
             category_watch_sequence: Some(0),
@@ -846,6 +877,7 @@ impl IndexedSharedCatalog {
     }
 
     fn invalidate_entry_watchers(&mut self, hash: Option<[u8; 16]>) {
+        self.last_rebuild = None;
         if let Some(next) = self.membership.publication_revision.checked_add(1) {
             self.membership.publication_revision = next;
             if Arc::get_mut(&mut self.membership.epoch).is_none() {
@@ -878,6 +910,7 @@ impl IndexedSharedCatalog {
             entries,
             by_hash: HashMap::new(),
             completed_verified_count: 0,
+            last_rebuild: None,
             membership: ShareMembership::default(),
             category_watch: None,
             category_watch_sequence: Some(0),
