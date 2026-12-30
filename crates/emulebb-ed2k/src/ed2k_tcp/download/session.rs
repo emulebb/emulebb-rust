@@ -347,8 +347,39 @@ impl PreparedDownloadSession {
     }
 }
 
+/// The primary file can settle on another socket before this peer grants
+/// any blocks. Only a clean packet boundary may transfer the reverse upload.
+pub(super) struct DirectPeerStop {
+    pub(super) primary: emulebb_metadata::JobToken,
+    pub(super) completed: tokio::sync::watch::Receiver<bool>,
+    pub(super) clean: bool,
+}
+
+impl DirectPeerStop {
+    pub(super) fn requested(&self) -> bool {
+        *self.completed.borrow()
+    }
+
+    pub(super) async fn wait(signal: Option<&mut tokio::sync::watch::Receiver<bool>>) {
+        if let Some(signal) = signal
+            && signal.wait_for(|done| *done).await.is_ok()
+        {
+            return;
+        }
+        // Dropping a storage generation is not a completion notification.
+        std::future::pending::<()>().await;
+    }
+}
+
 pub(in crate::ed2k_tcp) async fn drive_download_session(
     options: DownloadSessionOptions<'_>,
+) -> Result<Ed2kPeerDownloadOutcome> {
+    drive_download_session_with_stop(options, None).await
+}
+
+pub(super) async fn drive_download_session_with_stop(
+    options: DownloadSessionOptions<'_>,
+    mut stop: Option<&mut DirectPeerStop>,
 ) -> Result<Ed2kPeerDownloadOutcome> {
     let DownloadSessionOptions {
         job_token,
@@ -444,6 +475,21 @@ pub(in crate::ed2k_tcp) async fn drive_download_session(
         loop {
             if manifest.completed || manifest.final_rehash_pending {
                 return Ok(Ed2kPeerDownloadOutcome::Completed);
+            }
+            let protect_upload = stop.is_some() && upload_facet.upload_queue.has_active_grant();
+            if let Some(direct) = stop.as_deref_mut()
+                && (direct.requested() || (protect_upload && redundant_peer.is_cancelled()))
+            {
+                // Release only the peer's grant for our download. The independent
+                // reverse slot and the sole dispatcher move to the listener.
+                if protect_upload && session_state.upload_requested {
+                    let cancel = encode_packet(OP_EDONKEYPROT, OP_CANCELTRANSFER, &[]);
+                    transport.write_all_diagnostic(
+                        "native_download", peer_addr, "cancel_completed_elsewhere", &cancel,
+                    ).await?;
+                }
+                direct.clean = true;
+                return Ok(Ed2kPeerDownloadOutcome::AcceptedButIncomplete);
             }
             if scheduling_yield.is_cancelled() || redundant_peer.is_cancelled() {
                 tracing::debug!(%peer_addr, job_id = %job_token.job_id,
@@ -559,6 +605,7 @@ pub(in crate::ed2k_tcp) async fn drive_download_session(
                 )
                 .await?
                 {
+                    DownloadRequestWindowOutcome::Yielded if protect_upload && redundant_peer.is_cancelled() => continue,
                     DownloadRequestWindowOutcome::Yielded => return Ok(Ed2kPeerDownloadOutcome::AcceptedButIncomplete),
                     DownloadRequestWindowOutcome::RequestSent(next_deadline) => {
                         session_state.part_response_deadline = Some(next_deadline);
@@ -628,7 +675,7 @@ pub(in crate::ed2k_tcp) async fn drive_download_session(
                         "closing download peer for scheduling yield");
                     return Ok(Ed2kPeerDownloadOutcome::AcceptedButIncomplete);
                 },
-                () = redundant_peer.cancelled() => {
+                () = redundant_peer.cancelled(), if !protect_upload => {
                     tracing::debug!(%peer_addr, job_id = %job_token.job_id, "closing redundant download peer after part verification");
                     return Ok(Ed2kPeerDownloadOutcome::AcceptedButIncomplete);
                 },
@@ -639,16 +686,25 @@ pub(in crate::ed2k_tcp) async fn drive_download_session(
                         (PeerOrBrowse::Packet(Ok(Ok(Some(packet)))), Some(received_at))
                     } else {
                         (read_peer_or_browse(transport, read_timeout, "native_download", peer_addr, Some(&mut *upload_facet), async {
-                            if let Some(source) = &mut aich_source {
-                                source.wait(session_state.aich_request.as_ref().map(|permit| permit.deadline())).await;
-                            } else {
-                                std::future::pending::<()>().await;
+                            // Only interrupt the prefetch. Assembly and active writes
+                            // advance the stream and must settle before a handoff.
+                            tokio::select! {
+                                () = DirectPeerStop::wait(stop.as_deref_mut().map(|owner| &mut owner.completed)) => {},
+                                () = redundant_peer.cancelled(), if protect_upload => {},
+                                () = async {
+                                    if let Some(source) = &mut aich_source {
+                                        source.wait(session_state.aich_request.as_ref().map(|permit| permit.deadline())).await;
+                                    } else {
+                                        std::future::pending::<()>().await;
+                                    }
+                                } => {},
                             }
                         }).await, None)
                     }
                 } => event,
             };
             let read_result = match read_result {
+                PeerOrBrowse::LocalWork if redundant_peer.is_cancelled() || stop.as_deref().is_some_and(DirectPeerStop::requested) => continue,
                 // WHY: an already readable socket can win timeout_at after expiry.
                 // Control traffic must not keep a silent block request alive.
                 _ if session_state.part_response_timed_out(tokio::time::Instant::now()) => None,
@@ -666,7 +722,7 @@ pub(in crate::ed2k_tcp) async fn drive_download_session(
                     let active = tokio::select! {
                         biased;
                         () = scheduling_yield.cancelled() => false,
-                        () = redundant_peer.cancelled() => false,
+                        () = redundant_peer.cancelled(), if !protect_upload => false,
                         result = upload_facet.advance_upload(transfer_runtime, transport) => result?,
                     };
                     if !active {
@@ -690,7 +746,7 @@ pub(in crate::ed2k_tcp) async fn drive_download_session(
                         () = std::future::ready(()) => None,
                     }
                 }
-                PeerOrBrowse::AichWork => {
+                PeerOrBrowse::LocalWork => {
                     if aich_source.as_ref().is_some_and(|source| {
                         source.needs_manifest_refresh(manifest.aich_trust_generation)
                     }) {
@@ -2037,6 +2093,11 @@ pub(in crate::ed2k_tcp) async fn drive_download_session(
         *connection_state = session_state.connection_state();
     }
 
+    if stop.is_some_and(|owner| owner.clean && owner.primary == job_token && owner.requested()) {
+        // The whole primary has already been verified. A late duplicate prefix
+        // cannot amend it. An alternate file still needs its ordinary flush.
+        return session_result;
+    }
     // A stopped write ends the stream with an error. Drain the accepted
     // prefix as on a stopped read, then propagate the original outcome.
     if matches!(

@@ -158,7 +158,7 @@ async fn drive_browse(
                 continue;
             }
             PeerOrBrowse::Upload => unreachable!("browse-only peers have no upload slot"),
-            PeerOrBrowse::AichWork => unreachable!("browse-only peers have no AICH work"),
+            PeerOrBrowse::LocalWork => unreachable!("browse-only peers have no download work"),
         };
         match (packet.protocol, packet.opcode) {
             (OP_EDONKEYPROT, OP_HELLO | OP_HELLOANSWER) => {

@@ -280,7 +280,7 @@ async fn authorized(runtime: &Ed2kTransferRuntime, identity: BrowseIdentity<'_>)
 pub(super) enum PeerOrBrowse {
     Packet(std::result::Result<Result<Option<EmuleTcpPacket>>, Elapsed>),
     Browse(Vec<u8>),
-    AichWork,
+    LocalWork,
     Upload,
 }
 
@@ -290,13 +290,13 @@ pub(super) async fn read_peer_or_browse(
     flow: &'static str,
     peer_addr: SocketAddr,
     upload: Option<&mut PeerUploadFacet>,
-    aich_work: impl Future<Output = ()>,
+    local_work: impl Future<Output = ()>,
 ) -> PeerOrBrowse {
     let deadline = Instant::now() + read_timeout;
     let input = tokio::select! {
         biased;
         input = timeout_at(deadline, wait_for_peer_input(transport, upload)) => input,
-        () = aich_work => return PeerOrBrowse::AichWork,
+        () = local_work => return PeerOrBrowse::LocalWork,
     };
     let read = match input {
         Ok(Ok(PeerInput::Upload)) => return PeerOrBrowse::Upload,

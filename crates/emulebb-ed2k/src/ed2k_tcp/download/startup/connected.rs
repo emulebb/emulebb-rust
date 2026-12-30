@@ -65,6 +65,18 @@ pub(in crate::ed2k_tcp) async fn drive_connected_download_files(
         file_outcomes: Vec::with_capacity(files.len()),
         terminal_error: None,
     };
+    // The watch subscription lives until the socket has been handed over or
+    // released. A4AF must not detach a connection from its owning round.
+    let mut stop = files.first().and_then(|file| {
+        transfer_runtime
+            .direct_completion(file.job_token)
+            .map(|completed| DirectPeerStop {
+                primary: file.job_token,
+                completed,
+                clean: false,
+            })
+    });
+    let mut stalled = false;
     let alternate = files
         .get(1)
         .map(|file| (file.job_token, file.file_hash, file.current_source_count));
@@ -78,7 +90,7 @@ pub(in crate::ed2k_tcp) async fn drive_connected_download_files(
                 || format!("file_hash={file_hash_hex}"),
             );
         }
-        let session_result = drive_download_session(DownloadSessionOptions {
+        let options = DownloadSessionOptions {
             job_token: file.job_token,
             dispatcher: &mut *transport,
             peer_addr,
@@ -105,8 +117,13 @@ pub(in crate::ed2k_tcp) async fn drive_connected_download_files(
             upload_facet: &mut *upload_facet,
             upload_context,
             reask_register: reask_register.clone(),
-        })
-        .await;
+        };
+        let session_result = drive_until_boundary(options, stop.as_mut())
+            .await
+            .unwrap_or_else(|| {
+                stalled = true;
+                Ok(Ed2kPeerDownloadOutcome::AcceptedButIncomplete)
+            });
         match &session_result {
             Ok(Ed2kPeerDownloadOutcome::Completed) => {
                 dump_ed2k_tcp_download_meta(peer_addr, Some(transport.mode), "complete", || {
@@ -153,7 +170,9 @@ pub(in crate::ed2k_tcp) async fn drive_connected_download_files(
                     file_hash: file.file_hash,
                     outcome,
                 });
-                if !outcome.can_reuse_connection() {
+                if !outcome.can_reuse_connection()
+                    || stop.as_ref().is_some_and(DirectPeerStop::requested)
+                {
                     break;
                 }
             }
@@ -172,7 +191,12 @@ pub(in crate::ed2k_tcp) async fn drive_connected_download_files(
             .file_outcomes
             .last()
             .is_some_and(|file| file.outcome.can_reuse_connection());
-    if reusable {
+    if stalled {
+        // Close a partial stream locally without blaming the peer.
+        peer.upload.retire_locally(transfer_runtime).await;
+    } else if reusable
+        || (report.terminal_error.is_none() && stop.as_ref().is_some_and(|stop| stop.clean))
+    {
         peer.finish_download(
             transfer_runtime,
             established_context.map(|context| &context.callback_sessions),
@@ -181,5 +205,22 @@ pub(in crate::ed2k_tcp) async fn drive_connected_download_files(
     } else {
         peer.upload.release(transfer_runtime).await;
     }
+    drop(stop);
     Ok(report)
+}
+
+async fn drive_until_boundary(
+    options: DownloadSessionOptions<'_>,
+    stop: Option<&mut DirectPeerStop>,
+) -> Option<Result<Ed2kPeerDownloadOutcome>> {
+    let mut signal = stop.as_ref().map(|stop| stop.completed.clone());
+    let session = drive_download_session_with_stop(options, stop);
+    tokio::pin!(session);
+    tokio::select! {
+        biased;
+        result = &mut session => Some(result),
+        () = DirectPeerStop::wait(signal.as_mut()) => {
+            tokio::time::timeout(Duration::from_millis(500), session).await.ok()
+        }
+    }
 }

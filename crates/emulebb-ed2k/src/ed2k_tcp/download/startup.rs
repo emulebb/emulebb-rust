@@ -17,8 +17,8 @@ use super::super::{
     PeerUploadFacet, dump_ed2k_tcp_download_meta, encode_hello_request_with_share_policy,
 };
 use super::session::{
-    DownloadConnectionState, DownloadSessionOptions, Ed2kPeerDownloadOutcome,
-    drive_download_session,
+    DirectPeerStop, DownloadConnectionState, DownloadSessionOptions, Ed2kPeerDownloadOutcome,
+    drive_download_session_with_stop,
 };
 mod connected;
 pub(super) use connected::{

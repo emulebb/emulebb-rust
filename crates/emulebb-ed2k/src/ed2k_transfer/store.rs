@@ -823,6 +823,7 @@ pub(super) struct JobStorageSession {
     pub(super) storage_unavailable: bool,
     pub(super) payload_checked_at: Option<tokio::time::Instant>,
     pub(super) scheduling_yield: tokio_util::sync::CancellationToken,
+    pub(super) direct_completion: tokio::sync::watch::Sender<bool>,
     pub(super) new_useful_parts: Arc<tokio::sync::Notify>,
     pub(super) aich_recovery: Arc<super::aich_demand::AichRecoveryWork>,
 }
