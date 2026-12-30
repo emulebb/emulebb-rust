@@ -11,7 +11,7 @@ use emulebb_metadata::{
 const WORKSPACE: usize = 2 * 1024 * 1024;
 pub(in crate::ed2k_transfer) enum PartialCheck {
     Allocation,
-    Peer,
+    Peer { verified_end: u64 },
     Source,
 }
 
@@ -20,7 +20,7 @@ pub(in crate::ed2k_transfer) enum PartialBacking {
     Offline,
     Owned,
     Unreadable,
-    Missing,
+    LostAfter(u64),
     Readable(u64),
 }
 
@@ -142,15 +142,23 @@ fn probe_partial_allocation(
         }
         match result {
             Ok(stat) if stat.is_file() => PartialBacking::Readable(stat.len()),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => PartialBacking::Missing,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                PartialBacking::LostAfter(0)
+            }
             _ => PartialBacking::Unreadable,
         }
     };
-    if matches!(check, PartialCheck::Source)
-        && let PartialBacking::Readable(len) = backing
-        && !metadata.partial_offer_within_payload(token, len)?
-    {
-        backing = PartialBacking::Owned;
+    if let PartialBacking::Readable(len) = backing {
+        let end = match check {
+            PartialCheck::Peer { verified_end } => Some(verified_end),
+            PartialCheck::Source => metadata.partial_offer_end(token)?,
+            PartialCheck::Allocation => unreachable!(),
+        };
+        backing = match end {
+            None => PartialBacking::Owned,
+            Some(verified) if verified > len => PartialBacking::LostAfter(len),
+            Some(_) => PartialBacking::Readable(len),
+        };
     }
     // Logical removal and generation changes can race the native reads.
     if current_storage()?.as_ref() != Some(&storage) {
@@ -282,10 +290,16 @@ impl transfer::Ed2kTransferRuntime {
             let Some(token) = self.resolve_protocol_job(hash).await? else {
                 return Ok(false);
             };
-            Ok(matches!(
-                self.partial_backing(token, PartialCheck::Source).await?,
-                PartialBacking::Readable(_)
-            ))
+            // Do not stall all other Kad publications behind a busy part writer.
+            let Some(io) =
+                transfer::store::scoped_lock(&self.manifest_locks, token.job_id).try_lock_owned()
+            else {
+                return Ok(false);
+            };
+            Ok(self
+                .partial_offer_bytes(token, PartialCheck::Source, &io)
+                .await?
+                != 0)
         }
         .await;
         match probe {
@@ -336,9 +350,28 @@ impl transfer::Ed2kTransferRuntime {
     pub(in crate::ed2k_transfer) async fn partial_readable_bytes(
         &self,
         token: JobToken,
+        verified_end: u64,
+        io: &transfer::store::ScopedLockGuard<JobId>,
     ) -> Result<u64> {
-        match self.partial_backing(token, PartialCheck::Peer).await? {
+        self.partial_offer_bytes(token, PartialCheck::Peer { verified_end }, io)
+            .await
+    }
+
+    async fn partial_offer_bytes(
+        &self,
+        token: JobToken,
+        check: PartialCheck,
+        io: &transfer::store::ScopedLockGuard<JobId>,
+    ) -> Result<u64> {
+        ensure!(*io.key() == token.job_id, "partial offer changed jobs");
+        match self.partial_backing(token, check).await? {
             PartialBacking::Readable(len) => Ok(len),
+            PartialBacking::LostAfter(len) => {
+                // Never turn newly allocated sparse space into a verified part.
+                // Keep the I/O lock through the existing transaction and cache update.
+                self.invalidate_payload_handle(token);
+                self.retire_lost_partial_ranges(token, len, io).await
+            }
             _ => Ok(0),
         }
     }
@@ -356,13 +389,8 @@ impl transfer::Ed2kTransferRuntime {
         else {
             unreachable!()
         };
-        match backing {
-            PartialBacking::Offline => self.record_unavailable_storage(token),
-            // A cached handle can still point at an unlinked file. Temporary
-            // errors hide availability without changing the writer or the
-            // persisted verification evidence.
-            PartialBacking::Missing => self.invalidate_payload_handle(token),
-            _ => {}
+        if matches!(backing, PartialBacking::Offline) {
+            self.record_unavailable_storage(token);
         }
         Ok(backing)
     }

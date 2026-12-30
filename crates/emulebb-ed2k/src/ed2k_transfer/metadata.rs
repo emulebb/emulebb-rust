@@ -807,7 +807,7 @@ impl Ed2kTransferRuntime {
                     .resolve_protocol_job(&hash_hex)
                     .await
                     .context("failed to resolve job for local serving view")?;
-                let _guard = match token {
+                let job_guard = match token {
                     Some(token) => Some(self.lock_manifest(token).await),
                     None => None,
                 };
@@ -822,17 +822,18 @@ impl Ed2kTransferRuntime {
                     .context("failed to load local serving view")?;
                 if let ServingView::Resolved(Some(partial)) = &mut view
                     && !partial.completed
-                    && !partial.verified_ranges.is_empty()
+                    && let Some(last) = partial.verified_ranges.last()
                 {
                     let token = partial
                         .job_token
                         .context("missing partial download token")?;
                     capacity_revision = self.local_mutations.capacity_revision();
-                    let len = self.partial_readable_bytes(token).await?;
+                    let io = job_guard.as_ref().context("missing partial job guard")?;
+                    let len = self.partial_readable_bytes(token, last.end, io).await?;
                     if len < partial.file_size {
                         // A range can span many verified pieces. Preserve complete
                         // pieces before EOF but never advertise a truncated piece.
-                        // The durable map remains under verification ownership.
+                        // This request still holds the pre-probe snapshot.
                         let through = len - len.checked_rem(partial.piece_size).unwrap_or(len);
                         partial.verified_ranges.retain_mut(|range| {
                             range.end = range.end.min(through);
