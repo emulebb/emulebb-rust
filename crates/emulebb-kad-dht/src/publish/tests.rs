@@ -619,6 +619,67 @@ fn timeout_error(secs: u64) -> emulebb_kad_net::NetError {
     }
 }
 
+#[test]
+fn store_admission_reports_only_entirely_rate_limited_fanout() {
+    use emulebb_kad_net::NetError;
+    for (family, label, accept_other) in [
+        ("source", "publish_source", true),
+        ("notes", "publish_notes", false),
+    ] {
+        let mut stats = PublishAttemptStats {
+            attempted_contacts: 2,
+            ..Default::default()
+        };
+        let replies = |second| {
+            vec![
+                (chunk_attempt(1, 2), Err(NetError::RateLimited)),
+                (chunk_attempt(2, 2), second),
+            ]
+        };
+        assert!(matches!(
+            super::record_publish_results(
+                &mut stats,
+                family,
+                label,
+                accept_other,
+                replies(Err(NetError::RateLimited))
+            ),
+            Err(DhtError::Net(NetError::RateLimited))
+        ));
+        super::record_publish_results(
+            &mut stats,
+            family,
+            label,
+            accept_other,
+            replies(Ok(publish_res(7))),
+        )
+        .unwrap();
+        assert_eq!((stats.acked_contacts, stats.timed_out_contacts), (1, 0));
+    }
+}
+
+#[test]
+fn keyword_store_admission_needs_every_planned_chunk_to_be_deferred() {
+    use emulebb_kad_net::NetError;
+    let mut stats = PublishAttemptStats {
+        attempted_contacts: 1,
+        ..Default::default()
+    };
+    let replies = |tail| vec![(chunk_attempt(1, 1), vec![Err(NetError::RateLimited), tail])];
+    assert!(matches!(
+        record_keyword_publish_results(&mut stats, 2, replies(Err(NetError::RateLimited))),
+        Err(DhtError::Net(NetError::RateLimited))
+    ));
+    // A missing task, an actual timeout or a partial answer cannot be
+    // reclassified as a wholly local outcome.
+    record_keyword_publish_results(&mut stats, 3, replies(Err(NetError::RateLimited))).unwrap();
+    record_keyword_publish_results(&mut stats, 2, replies(Err(timeout_error(5)))).unwrap();
+    record_keyword_publish_results(&mut stats, 2, replies(Ok(publish_res(9)))).unwrap();
+    assert_eq!(stats.fully_acked_keyword_contacts, 0);
+    assert_eq!(stats.timed_out_contacts, 0);
+    assert_eq!(stats.load_responses, 1);
+}
+
 /// SearchManager.cpp:422-445 + Search.cpp:1570-1576: every RES counts one load
 /// sample, but the answer count is normalized by the packets-per-contact chunk
 /// count so a 3-packet train from one contact yields one effective answer.
@@ -647,7 +708,7 @@ fn record_keyword_publish_results_normalizes_acks_by_chunk_count() {
             ],
         ),
     ];
-    record_keyword_publish_results(&mut stats, 3, results);
+    record_keyword_publish_results(&mut stats, 3, results).unwrap();
 
     // 6 raw RES / 3 chunks per contact = 2 effective contact answers.
     assert_eq!(stats.acked_contacts, 2);
@@ -677,7 +738,7 @@ fn record_keyword_publish_results_does_not_combine_partial_contacts_for_completi
             )
         })
         .collect();
-    record_keyword_publish_results(&mut stats, 3, results);
+    record_keyword_publish_results(&mut stats, 3, results).unwrap();
 
     assert_eq!(stats.acked_contacts, 1);
     assert_eq!(stats.fully_acked_keyword_contacts, 0);
@@ -700,7 +761,7 @@ fn record_keyword_publish_results_floors_partial_chunk_answers() {
             Err(timeout_error(5)),
         ],
     )];
-    record_keyword_publish_results(&mut stats, 3, results);
+    record_keyword_publish_results(&mut stats, 3, results).unwrap();
 
     // 1 raw RES / 3 chunks floors to 0 (oracle GetAnswers integer division);
     // the contact answered one chunk, so it is not counted as timed out.
@@ -730,7 +791,7 @@ fn record_keyword_publish_results_counts_contact_timeout_only_when_whole_train_e
             vec![Ok(publish_res(4)), Ok(publish_res(6)), Ok(publish_res(8))],
         ),
     ];
-    record_keyword_publish_results(&mut stats, 3, results);
+    record_keyword_publish_results(&mut stats, 3, results).unwrap();
 
     assert_eq!(stats.timed_out_contacts, 1);
     assert_eq!(stats.acked_contacts, 1);
@@ -748,7 +809,7 @@ fn record_keyword_publish_results_single_packet_matches_unchunked_counting() {
         (chunk_attempt(1, 2), vec![Ok(publish_res(12))]),
         (chunk_attempt(2, 2), vec![Err(timeout_error(5))]),
     ];
-    record_keyword_publish_results(&mut stats, 1, results);
+    record_keyword_publish_results(&mut stats, 1, results).unwrap();
 
     assert_eq!(stats.acked_contacts, 1);
     assert_eq!(stats.load_responses, 1);
@@ -757,3 +818,4 @@ fn record_keyword_publish_results_single_packet_matches_unchunked_counting() {
 }
 
 mod republish_seed_experiment;
+mod withdrawal;

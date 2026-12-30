@@ -3753,8 +3753,15 @@ impl KadSharedPublishKind {
     }
 }
 
+use emulebb_ed2k::ed2k_transfer::{Advertisement, AdvertisementKind};
+
+type KadAdvertisementSet = Arc<HashMap<[u8; 16], Advertisement>>;
+
 #[derive(Debug)]
 struct KadSharedPublishOutcome {
+    // SOURCE keeps its advertisement with the route proof. KEYWORD and
+    // NOTES must check each original row at completion as well as dispatch.
+    advertisements: KadAdvertisementSet,
     kind: KadSharedPublishKind,
     file_hashes: Vec<String>,
     /// Keyword term and the canonical target used by the completed store request.
@@ -4566,7 +4573,8 @@ async fn publish_kad_due_shared_files(
             })
             .cloned();
         let keyword_due = due_keyword.is_some();
-        let source_due = source_publish_reachability.is_some()
+        let source_due = source_candidate.source_selected
+            && source_publish_reachability.is_some()
             && schedule.source_due(&entry.file_hash, now, source_publish_buddy_endpoint);
         let notes_due =
             kad_publish_schedule::file_has_publishable_note(&entry.comment, entry.rating)
@@ -4583,10 +4591,7 @@ async fn publish_kad_due_shared_files(
         if !keyword_due && !source_due && !notes_selected {
             continue;
         }
-        let Some(file_hash) = source_candidate
-            .admitted_hash(&runtime.transfer_runtime)
-            .await?
-        else {
+        let Some(file_hash) = source_candidate.parsed_hash() else {
             continue;
         };
         let mut attempted_this_file = false;
@@ -4616,12 +4621,20 @@ async fn publish_kad_due_shared_files(
                 schedule.defer_unavailable_partial(file_hash.0, now);
                 skipped_partial = Some(inspected);
             } else {
-                // The partial storage check waited for I/O after the initial
-                // snapshot. Drop a selection that changed during the wait.
-                if !source_candidate.completed
-                    && !source_candidate
-                        .admit(&runtime.transfer_runtime, file_hash)
-                        .await?
+                let Some(advertisement) = runtime
+                    .transfer_runtime
+                    .shared_catalog()
+                    .read()
+                    .await
+                    .watch_advertisement(file_hash, AdvertisementKind::Source)
+                else {
+                    continue;
+                };
+                // Validate the exact row after any partial-file I/O. A subsequent
+                // withdrawal invalidates this specific lookup even after re-share.
+                if !source_candidate
+                    .admit(&runtime.transfer_runtime, file_hash)
+                    .await?
                 {
                     continue;
                 }
@@ -4650,7 +4663,10 @@ async fn publish_kad_due_shared_files(
                     SourceRouteProof::Buddy(lease) => Some(lease.clone()),
                     _ => None,
                 };
-                let guard = source_publish_guard(runtime, source_endpoint.clone(), proof);
+                let route = source_publish_guard(runtime, source_endpoint.clone(), proof);
+                let guard = emulebb_kad_dht::publish::SourcePublishGuard::new(move || {
+                    advertisement.is_current() && route.is_current()
+                });
                 let explicit_udp_port =
                     kad_hello::explicit_source_udp_port(verified_open, internal_udp_port);
                 publish_tasks.spawn(async move {
@@ -4682,6 +4698,7 @@ async fn publish_kad_due_shared_files(
                         publish.await
                     };
                     KadSharedPublishOutcome {
+                        advertisements: Default::default(),
                         kind: KadSharedPublishKind::Source,
                         file_hashes: vec![file_hash_text],
                         keyword: None,
@@ -4713,6 +4730,7 @@ async fn publish_kad_due_shared_files(
                 // wrapping (matching the >150-file cap rotation).
                 let keyword_entries = kad_keyword_publish_entries_for_shared_catalog_keyword(
                     &runtime.transfer_runtime,
+                    schedule,
                     now_unix_ms,
                     &entry.file_hash,
                     &keyword,
@@ -4727,12 +4745,22 @@ async fn publish_kad_due_shared_files(
                     attempted_this_file = true;
                     let keyword_file_hashes: Vec<String> = keyword_entries
                         .iter()
-                        .map(|(file_hash, _)| file_hash.clone())
+                        .map(|(file_hash, _, _)| file_hash.clone())
                         .collect();
-                    let keyword_entries = keyword_entries
+                    let (keyword_entries, pending): (Vec<_>, HashMap<_, _>) = keyword_entries
                         .into_iter()
-                        .map(|(_, publish_entry)| publish_entry)
-                        .collect();
+                        .map(|(_, entry, ticket)| {
+                            let hash = entry.file_hash.0;
+                            (entry, (hash, ticket))
+                        })
+                        .unzip();
+                    let advertisements = Arc::new(pending);
+                    let guard = {
+                        let pending = Arc::clone(&advertisements);
+                        emulebb_kad_dht::publish::KeywordPublishGuard::new(move |hash| {
+                            pending.get(&hash.0).is_some_and(Advertisement::is_current)
+                        })
+                    };
                     let dht = runtime.dht.clone();
                     let fanout = network.kad_publish_contact_fanout;
                     let started_at = now;
@@ -4751,14 +4779,16 @@ async fn publish_kad_due_shared_files(
                     active_counts.started(KadSharedPublishKind::Keyword);
                     publish_tasks.spawn(async move {
                         let result = dht
-                            .publish_keyword_entries_with_class_and_fanout(
+                            .publish_keyword_entries_while_current(
                                 keyword_hash,
                                 keyword_entries,
                                 RpcWorkClass::Publish,
                                 fanout,
+                                guard,
                             )
                             .await;
                         KadSharedPublishOutcome {
+                            advertisements,
                             kind: KadSharedPublishKind::Keyword,
                             file_hashes: keyword_file_hashes,
                             keyword: Some((keyword, keyword_hash)),
@@ -4790,10 +4820,27 @@ async fn publish_kad_due_shared_files(
                 || !active_counts.can_start(KadSharedPublishKind::Notes)
             {
                 notes_skipped_by_budget += 1;
-            } else if source_candidate
-                .admit(&runtime.transfer_runtime, file_hash)
-                .await?
-            {
+            } else {
+                let Some(advertisement) = runtime
+                    .transfer_runtime
+                    .shared_catalog()
+                    .read()
+                    .await
+                    .watch_advertisement(file_hash, AdvertisementKind::Notes)
+                else {
+                    continue;
+                };
+                if !source_candidate
+                    .admit(&runtime.transfer_runtime, file_hash)
+                    .await?
+                {
+                    continue;
+                }
+                let advertisements =
+                    Arc::new(HashMap::from([(file_hash.0, advertisement.clone())]));
+                let guard = emulebb_kad_dht::publish::SourcePublishGuard::new(move || {
+                    advertisement.is_current()
+                });
                 notes_attempted += 1;
                 attempted_this_file = true;
                 // Master STORENOTES taglist: FILENAME, FILERATING (>0 only),
@@ -4827,15 +4874,17 @@ async fn publish_kad_due_shared_files(
                 active_counts.started(KadSharedPublishKind::Notes);
                 publish_tasks.spawn(async move {
                     let result = dht
-                        .publish_notes_with_class_and_fanout(
+                        .publish_notes_while_current(
                             file_hash,
                             notes_publisher_id,
                             notes_tags,
                             RpcWorkClass::Publish,
                             fanout,
+                            guard,
                         )
                         .await;
                     KadSharedPublishOutcome {
+                        advertisements,
                         kind: KadSharedPublishKind::Notes,
                         file_hashes: vec![file_hash_text],
                         keyword: None,
@@ -5010,6 +5059,34 @@ async fn drain_completed_kad_publish_tasks(
             KadSharedPublishKind::Notes => schedule.owns_notes_attempt(hash, outcome.started_at),
             KadSharedPublishKind::Source => true,
         });
+        if !outcome.advertisements.is_empty() {
+            // Never apply a late ACK to a replacement row. Only rewind the
+            // clocks this task still owns, preserving siblings in the batch.
+            let mut withdrawn = Vec::new();
+            outcome.file_hashes.retain(|hash| {
+                let valid = hash
+                    .parse::<Ed2kHash>()
+                    .ok()
+                    .and_then(|id| outcome.advertisements.get(&id.0))
+                    .is_some_and(Advertisement::is_current);
+                if !valid {
+                    withdrawn.push(hash.clone());
+                }
+                valid
+            });
+            if !withdrawn.is_empty() {
+                if let Some(term) = keyword {
+                    runtime.file_publication.keyword_busy(&withdrawn, term);
+                }
+                rollback_kad_publish_admission_on_busy(
+                    &runtime.metadata_store,
+                    schedule,
+                    outcome.kind,
+                    &withdrawn,
+                    keyword,
+                );
+            }
+        }
         let Some(primary_file_hash) = outcome.file_hashes.first().cloned() else {
             continue;
         };
@@ -5360,6 +5437,7 @@ struct KadPublishCandidateSets {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct KadSourcePublishCandidate {
+    source_selected: bool,
     completed: bool,
     entry: MetadataTransferPublishEntry,
     keyword_terms: Option<Vec<String>>,
@@ -5368,19 +5446,26 @@ struct KadSourcePublishCandidate {
 impl KadSourcePublishCandidate {
     // A row may change or be unshared after ranking. Only hand the scheduler
     // a hash for a current selection, before it spends a start or sets a deadline.
+    #[cfg(test)]
     async fn admitted_hash(&self, runtime: &Ed2kTransferRuntime) -> Result<Option<Ed2kHash>> {
-        let hash = match self.entry.file_hash.parse() {
-            Ok(hash) => hash,
+        let Some(hash) = self.parsed_hash() else {
+            return Ok(None);
+        };
+        Ok(self.admit(runtime, hash).await?.then_some(hash))
+    }
+
+    fn parsed_hash(&self) -> Option<Ed2kHash> {
+        match self.entry.file_hash.parse() {
+            Ok(hash) => Some(hash),
             Err(error) => {
                 tracing::warn!(
                     file_hash = %self.entry.file_hash,
                     error = %error,
                     "skipping invalid shared-file hash during Kad publish cycle"
                 );
-                return Ok(None);
+                None
             }
-        };
-        Ok(self.admit(runtime, hash).await?.then_some(hash))
+        }
     }
 
     async fn admit(&self, runtime: &Ed2kTransferRuntime, hash: Ed2kHash) -> Result<bool> {
@@ -5479,59 +5564,28 @@ async fn kad_publishable_shared_files_at(
     let now_instant = Instant::now();
     let shared_catalog = runtime.shared_catalog();
     let guard = shared_catalog.read().await;
-    if let Some(source_item_count) = schedule.quiet_population(
+    Ok(schedule.candidates(
         &guard,
-        now_instant,
+        publication,
         buddy,
-        KAD_SHARED_FILE_PUBLISH_SCAN_BUDGET,
-    ) {
-        return Ok(KadPublishCandidateSets {
-            source_scan: Vec::new(),
-            source_item_count,
-            source_cursor_start: schedule.cursor(source_item_count),
-            best_notes_hash: None,
-        });
-    }
-    let candidates = compute_kad_publish_candidates(
-        &guard,
-        schedule,
         now_instant,
         now_unix_ms,
         KAD_SHARED_FILE_PUBLISH_SCAN_BUDGET,
-    );
-    drop(guard);
-
-    // Prune the bounded window before any start. A keyword batch can admit
-    // a renamed file from a newer catalog. A later row from this snapshot
-    // must never erase that batch's clock or its pending acknowledgement.
-    for candidate in &candidates.source_scan {
-        let entry = &candidate.entry;
-        let partial_terms;
-        let terms = match candidate.keyword_terms.as_deref() {
-            Some(terms) => terms,
-            None => {
-                partial_terms = significant_keyword_words_unique(&entry.display_name);
-                &partial_terms
-            }
-        };
-        if schedule.sync_keyword_terms(&entry.file_hash, terms) {
-            publication.retain_keywords(&entry.file_hash, terms);
-        }
-    }
-    Ok(candidates)
+    ))
 }
 
 async fn kad_keyword_publish_entries_for_shared_catalog_keyword(
     runtime: &Ed2kTransferRuntime,
+    schedule: &mut kad_publish_schedule::KadPublishSchedule,
     now_unix_ms: i64,
     triggering_file_hash: &str,
     keyword: &str,
     limit: usize,
-) -> Result<Vec<(String, KeywordPublishEntry)>> {
+) -> Result<Vec<(String, KeywordPublishEntry, Advertisement)>> {
     let shared_catalog = runtime.shared_catalog();
     let guard = shared_catalog.read().await;
     let mut selected =
-        select_kad_keyword_files(&guard, now_unix_ms, triggering_file_hash, keyword, limit);
+        schedule.keyword_files(&guard, now_unix_ms, triggering_file_hash, keyword, limit);
     let files = selected
         .iter()
         .map(|entry| (entry.file_hash.as_str(), entry.file_size))
@@ -5550,7 +5604,7 @@ async fn admit_kad_keyword_files(
     triggering_file_hash: &str,
     keyword: &str,
     limit: usize,
-) -> Result<Vec<(String, KeywordPublishEntry)>> {
+) -> Result<Vec<(String, KeywordPublishEntry, Advertisement)>> {
     if selected
         .first()
         .is_none_or(|entry| entry.file_hash != triggering_file_hash)
@@ -5561,6 +5615,18 @@ async fn admit_kad_keyword_files(
         .iter()
         .map(|entry| entry.file_hash_bytes.0)
         .collect::<Vec<_>>();
+    let mut watches: HashMap<_, _> = {
+        let catalog = runtime.shared_catalog();
+        let guard = catalog.read().await;
+        hashes
+            .iter()
+            .filter_map(|&hash| {
+                guard
+                    .watch_advertisement(Ed2kHash(hash), AdvertisementKind::Keyword)
+                    .map(|watch| (hash, watch))
+            })
+            .collect()
+    };
     let Some(allowed) = runtime
         .admit_shared_selection(&hashes, true, |i, current| {
             current.is_some_and(|row| {
@@ -5578,7 +5644,11 @@ async fn admit_kad_keyword_files(
         return Ok(Vec::new());
     };
     // Without the triggering row the circular order no longer has a start.
-    if !allowed[0] {
+    if !allowed[0]
+        || !watches
+            .get(&hashes[0])
+            .is_some_and(Advertisement::is_current)
+    {
         return Ok(Vec::new());
     }
     let mut allowed = allowed.into_iter();
@@ -5587,9 +5657,17 @@ async fn admit_kad_keyword_files(
             .next()
             .expect("one eligibility result per candidate")
     });
-    Ok(kad_keyword_publish_entries_for_keyword(
-        &selected, keyword, limit, 0,
-    ))
+    Ok(
+        kad_keyword_publish_entries_for_keyword(&selected, keyword, limit, 0)
+            .into_iter()
+            .filter_map(|(hash, entry)| {
+                let ticket = watches
+                    .remove(&entry.file_hash.0)
+                    .filter(Advertisement::is_current)?;
+                Some((hash, entry, ticket))
+            })
+            .collect(),
+    )
 }
 
 #[cfg(test)]
@@ -5789,6 +5867,7 @@ fn compute_kad_publish_candidates(
             let ranked_pos = (source_cursor_start + offset) % source_item_count;
             let entry = ranked[ranked_pos].entry;
             KadSourcePublishCandidate {
+                source_selected: true,
                 completed: entry.verified_complete,
                 entry: kad_publish_entry_from_shared_entry(entry),
                 keyword_terms: kad_keyword_publish_eligible(entry)

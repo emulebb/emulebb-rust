@@ -1,3 +1,5 @@
+mod advertisement;
+pub use advertisement::{Advertisement, AdvertisementKind};
 use std::{
     collections::HashMap,
     ops::Deref,
@@ -97,11 +99,12 @@ impl ShareStripes {
                 .collect(),
         )
     }
+    fn index(hash: &[u8; 16]) -> u8 {
+        hash[0] ^ hash[7] ^ hash[15]
+    }
+
     fn indexes(hashes: &[[u8; 16]]) -> Vec<u8> {
-        let mut indexes = hashes
-            .iter()
-            .map(|hash| hash[0] ^ hash[7] ^ hash[15])
-            .collect::<Vec<_>>();
+        let mut indexes = hashes.iter().map(Self::index).collect::<Vec<_>>();
         indexes.sort_unstable();
         indexes.dedup();
         indexes
@@ -559,6 +562,8 @@ struct ShareMembership {
     ambiguous: bool,
     // None records a change in completion or size without adding or withdrawing a source.
     changes: std::collections::VecDeque<(String, Option<bool>)>,
+    // Physical slots also see renames, note edits and the survivor of a swap removal.
+    publication_slots: std::collections::VecDeque<usize>,
 }
 
 impl Clone for ShareMembership {
@@ -579,6 +584,7 @@ impl ShareMembership {
         self.ambiguous = ambiguous;
         self.sequence = 0;
         self.publication_revision = 0;
+        self.publication_slots.clear();
         self.changes.clear();
     }
 
@@ -625,6 +631,7 @@ pub struct IndexedSharedCatalog {
     membership: ShareMembership,
     category_watch: Option<([u8; 16], u64)>,
     category_watch_sequence: Option<u64>,
+    advertisements: advertisement::Advertisements,
     eligibility: Option<Arc<SharedEligibility>>,
     accounting: Option<super::file_accounting::SharedFileAccounting>,
 }
@@ -638,6 +645,7 @@ impl Default for IndexedSharedCatalog {
             membership: ShareMembership::default(),
             category_watch: None,
             category_watch_sequence: Some(0),
+            advertisements: advertisement::Advertisements::default(),
             eligibility: None,
             accounting: None,
         }
@@ -663,6 +671,25 @@ impl IndexedSharedCatalog {
         Arc::ptr_eq(&self.membership.epoch, &previous.epoch)
             && previous.sequence == self.membership.sequence
             && previous.publication_revision == self.membership.publication_revision
+    }
+
+    /// Borrow changed physical rows under the catalog read lock. Repeated
+    /// updates can yield the same current row. A missing history requires a
+    /// fresh pass. Withdrawals remain owned by the source membership journal.
+    pub fn publication_changes<'a>(
+        &'a self,
+        since: &ShareMembershipRevision,
+    ) -> Option<impl Iterator<Item = &'a Ed2kSharedEntry> + use<'a>> {
+        if !Arc::ptr_eq(&self.membership.epoch, &since.epoch) || self.membership.ambiguous {
+            return None;
+        }
+        let n = self
+            .membership
+            .publication_revision
+            .checked_sub(since.publication_revision)?;
+        let slots = &self.membership.publication_slots;
+        let start = slots.len().checked_sub(usize::try_from(n).ok()?)?;
+        Some(slots.range(start..).filter_map(|&i| self.entries.get(i)))
     }
 
     /// Use the existing hash index on a cold read or bulk replacement.
@@ -821,6 +848,18 @@ impl IndexedSharedCatalog {
     fn invalidate_entry_watchers(&mut self, hash: Option<[u8; 16]>) {
         if let Some(next) = self.membership.publication_revision.checked_add(1) {
             self.membership.publication_revision = next;
+            if Arc::get_mut(&mut self.membership.epoch).is_none() {
+                // Capture the slot before mutation. A new file appends, and
+                // swap_remove moves the last file into the vacated slot.
+                let slot = hash
+                    .and_then(|key| self.by_hash.get(&key).copied())
+                    .unwrap_or(self.entries.len());
+                let slots = &mut self.membership.publication_slots;
+                if slots.len() == MEMBERSHIP_WINDOW {
+                    slots.pop_front();
+                }
+                slots.push_back(slot);
+            }
         } else {
             self.membership.reset(self.membership.ambiguous);
         }
@@ -842,6 +881,7 @@ impl IndexedSharedCatalog {
             membership: ShareMembership::default(),
             category_watch: None,
             category_watch_sequence: Some(0),
+            advertisements: advertisement::Advertisements::default(),
             eligibility: None,
             accounting: None,
         };
@@ -878,6 +918,7 @@ impl IndexedSharedCatalog {
                 self.membership.ambiguous = true;
             }
         }
+        self.revalidate_advertisements(None);
     }
 
     /// Number of catalog entries.
@@ -976,6 +1017,8 @@ impl IndexedSharedCatalog {
         self.completed_verified_count = rebuilt.completed_verified_count;
         rebuilt.completed_verified_count = 0;
         self.project_accounting();
+        self.revalidate_advertisements(None);
+        rebuilt.revalidate_advertisements(None);
     }
 
     /// Upsert a verified entry in place: drop the entries `keep` rejects, append
@@ -1022,7 +1065,11 @@ impl IndexedSharedCatalog {
         update: impl FnOnce(&mut Ed2kSharedEntry),
     ) -> bool {
         self.invalidate_entry_watchers(Some(hash.0));
-        self.update_by_hash_inner(hash, update)
+        let found = self.update_by_hash_inner(hash, update);
+        if found {
+            self.revalidate_advertisements(Some(hash.0));
+        }
+        found
     }
 
     /// Update only publication/upload counters without invalidating eligibility work.
@@ -1080,6 +1127,8 @@ impl IndexedSharedCatalog {
             return false;
         }
         entry.media = media;
+        self.invalidate_entry_watchers(Some(hash.0));
+        self.revalidate_advertisements(Some(hash.0));
         true
     }
 
@@ -1154,6 +1203,7 @@ impl IndexedSharedCatalog {
             }
             (None, None) => {}
         }
+        self.revalidate_advertisements(Some(hash.0));
 
         #[cfg(debug_assertions)]
         self.assert_index_consistent();
@@ -1892,6 +1942,59 @@ mod indexed_catalog_tests {
     }
 
     #[test]
+    fn publication_changes_include_renames_and_moved_tail_without_disturbing_membership() {
+        let mut catalog =
+            IndexedSharedCatalog::from_entries(vec![verified_entry(1), verified_entry(2)]);
+        let first = catalog[0].parsed_hash().unwrap();
+        let second = catalog[1].parsed_hash().unwrap();
+        let previous = catalog.source_membership_revision();
+        catalog.update_stats_by_hash(&first, |file| file.all_time_uploaded_bytes += 1);
+        assert_eq!(catalog.publication_changes(&previous).unwrap().count(), 0);
+        catalog.update_by_hash(&first, |file| file.display_name = "renamed.iso".into());
+        assert_eq!(
+            catalog
+                .publication_changes(&previous)
+                .unwrap()
+                .next()
+                .unwrap()
+                .display_name,
+            "renamed.iso"
+        );
+        assert_eq!(
+            catalog
+                .source_membership_changes(&previous)
+                .unwrap()
+                .count(),
+            0
+        );
+        let renamed = catalog.source_membership_revision();
+        catalog.upsert_verified(first, None);
+        assert_eq!(
+            catalog
+                .publication_changes(&renamed)
+                .unwrap()
+                .next()
+                .unwrap()
+                .parsed_hash()
+                .unwrap(),
+            second
+        );
+        let after_removal = catalog.source_membership_revision();
+        catalog.push(verified_entry(3));
+        assert_eq!(
+            catalog.publication_changes(&after_removal).unwrap().count(),
+            1
+        );
+        for _ in 0..MEMBERSHIP_WINDOW {
+            catalog.update_by_hash(&second, |file| file.rating = 2);
+        }
+        assert!(catalog.publication_changes(&after_removal).is_none());
+        let latest = catalog.source_membership_revision();
+        catalog.replace_with(vec![verified_entry(4)]);
+        assert!(catalog.publication_changes(&latest).is_none());
+    }
+
+    #[test]
     fn membership_snapshot_tracks_only_real_transitions_and_rejects_ambiguous_history() {
         let mut catalog = IndexedSharedCatalog::from_entries(vec![verified_entry(1)]);
         let initial = catalog.source_membership_revision();
@@ -2003,6 +2106,45 @@ mod indexed_catalog_tests {
 
     fn key(nibble: u8) -> Ed2kHash {
         Ed2kHash::from_str(&hex_hash(nibble)).unwrap()
+    }
+
+    #[test]
+    fn pending_advertisements_follow_wire_identity_across_copy_changes_and_rebuilds() {
+        let mut catalog = IndexedSharedCatalog::default();
+        let mut row = verified_entry(1);
+        row.rating = 4;
+        catalog.replace_with(vec![row.clone(), verified_entry(2)]);
+        let source = catalog
+            .watch_advertisement(key(1), AdvertisementKind::Source)
+            .unwrap();
+        let keyword = catalog
+            .watch_advertisement(key(1), AdvertisementKind::Keyword)
+            .unwrap();
+        let note = catalog
+            .watch_advertisement(key(1), AdvertisementKind::Notes)
+            .unwrap();
+        let other = catalog
+            .watch_advertisement(key(2), AdvertisementKind::Keyword)
+            .unwrap();
+        catalog.clone().replace_with(Vec::new());
+        // A surviving copy still offers the same advertised identity.
+        catalog.upsert_verified(key(1), Some(row.clone()));
+        catalog.replace_with(vec![verified_entry(2), row.clone()]);
+        assert!(source.is_current() && keyword.is_current() && note.is_current());
+        catalog.update_by_hash(&key(1), |entry| entry.comment = "updated".into());
+        assert!(source.is_current() && keyword.is_current() && !note.is_current());
+        catalog.update_by_hash(&key(1), |entry| entry.display_name = "renamed".into());
+        assert!(source.is_current() && !keyword.is_current());
+        catalog.upsert_verified(key(1), None);
+        catalog.upsert_verified(key(1), Some(row));
+        assert!(!source.is_current() && !keyword.is_current() && !note.is_current());
+        let fresh = catalog
+            .watch_advertisement(key(1), AdvertisementKind::Source)
+            .unwrap();
+        drop((source, keyword, note));
+        assert!(fresh.is_current() && other.is_current());
+        catalog.replace_with(vec![verified_entry(2)]);
+        assert!(!fresh.is_current() && other.is_current());
     }
 
     #[test]

@@ -134,6 +134,7 @@ async fn ranked_window_cannot_erase_a_new_keyword_batch_after_a_rename() {
         .replace_with(vec![first.clone(), second]);
     let packet = kad_keyword_publish_entries_for_shared_catalog_keyword(
         &runtime,
+        &mut schedule,
         1,
         &first.file_hash,
         "alpha",
@@ -141,7 +142,7 @@ async fn ranked_window_cannot_erase_a_new_keyword_batch_after_a_rename() {
     )
     .await
     .unwrap();
-    let hashes: Vec<_> = packet.into_iter().map(|(hash, _)| hash).collect();
+    let hashes: Vec<_> = packet.into_iter().map(|(hash, _, _)| hash).collect();
     assert_eq!(hashes, [first.file_hash, hash.clone()]);
     let started = Instant::now();
     mark_kad_keyword_publish_started(
@@ -482,6 +483,7 @@ fn hundred_thousand_publication_members_prune_one_withdrawal_and_bound_the_packe
     assert!(publication.snapshot(&kept).source.is_none());
 }
 
+mod incremental;
 mod scheduler_experiment;
 
 #[test]

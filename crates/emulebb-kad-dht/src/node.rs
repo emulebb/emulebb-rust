@@ -439,6 +439,13 @@ impl DhtNode {
         self.inner.rpc.subscribe()
     }
 
+    /// Set the active publication rate and return its applied packets/s.
+    /// Configured finite ceilings remain hard limits. A request of zero
+    /// uses one packet/s. An unlimited configuration is left unchanged.
+    pub fn set_publish_rate(&self, pps: u32) -> u32 {
+        self.inner.rpc.set_publish_rate(pps)
+    }
+
     /// Snapshot Kad RPC tracker behavior for operator-facing observability.
     #[must_use]
     pub fn rpc_observability(&self) -> RpcObservabilitySnapshot {

@@ -579,6 +579,7 @@ async fn keyword_batch_completion_preserves_last_success_until_one_contact_acks_
         let outcome_files = files.to_vec();
         tasks.spawn(async move {
             KadSharedPublishOutcome {
+                advertisements: Default::default(),
                 kind: KadSharedPublishKind::Keyword,
                 file_hashes: outcome_files,
                 keyword: Some((keyword.to_string(), target)),
@@ -656,6 +657,7 @@ async fn stale_keyword_ack_and_busy_outcomes_settle_only_the_original_rows() {
     let replaced = files[0].clone();
     for outcome in [
         KadSharedPublishOutcome {
+            advertisements: Default::default(),
             kind: KadSharedPublishKind::Keyword,
             file_hashes: original,
             keyword: Some((keyword.to_string(), target)),
@@ -669,6 +671,7 @@ async fn stale_keyword_ack_and_busy_outcomes_settle_only_the_original_rows() {
             }),
         },
         KadSharedPublishOutcome {
+            advertisements: Default::default(),
             kind: KadSharedPublishKind::Keyword,
             file_hashes: vec![replaced.clone()],
             keyword: Some((keyword.to_string(), target)),
@@ -677,6 +680,7 @@ async fn stale_keyword_ack_and_busy_outcomes_settle_only_the_original_rows() {
             result: Err(KadSharedPublishError::Busy),
         },
         KadSharedPublishOutcome {
+            advertisements: Default::default(),
             kind: KadSharedPublishKind::Notes,
             file_hashes: vec![replaced],
             keyword: None,
@@ -1252,6 +1256,7 @@ async fn retired_source_results_cannot_settle_replacement_advertisements() {
         active.started(KadSharedPublishKind::Source);
         tasks.spawn(async move {
             KadSharedPublishOutcome {
+                advertisements: Default::default(),
                 kind: KadSharedPublishKind::Source,
                 file_hashes: vec![file],
                 keyword: None,
