@@ -55,15 +55,27 @@ fn remembering_kad_candidates_is_independent_of_live_buddy_service() {
 fn automatic_discovery_has_a_durable_separate_restart_switch() {
     let initial = SavedSettings::default();
     let field = "network.autoSeedDiscovery";
-    assert!(initial.values().network.auto_seed_discovery);
-    let offline = apply_value(&initial, field, &json!(false)).unwrap();
-    let saved =
-        SavedSettings::decode_overrides(&offline.to_overrides_json_bytes().unwrap()).unwrap();
-    assert!(!saved.values().network.auto_seed_discovery);
-    assert!(saved.values().network.auto_connect);
-    let plan = SettingsApplicationPlan::new(&initial.values(), &saved.values()).unwrap();
-    assert_eq!(plan.pending_restart().len(), 1);
-    assert!(plan.candidate().network.auto_seed_discovery);
+    let platform_default = cfg!(not(target_os = "android"));
+    assert_eq!(
+        initial.values().network.auto_seed_discovery,
+        platform_default
+    );
+    for enabled in [false, true] {
+        let edited = apply_value(&initial, field, &json!(enabled)).unwrap();
+        let saved =
+            SavedSettings::decode_overrides(&edited.to_overrides_json_bytes().unwrap()).unwrap();
+        assert_eq!(saved.values().network.auto_seed_discovery, enabled);
+        assert!(saved.values().network.auto_connect);
+        let plan = SettingsApplicationPlan::new(&initial.values(), &saved.values()).unwrap();
+        assert_eq!(
+            plan.pending_restart().len(),
+            usize::from(enabled != platform_default)
+        );
+        assert_eq!(
+            plan.candidate().network.auto_seed_discovery,
+            platform_default
+        );
+    }
     assert!(apply_value(&initial, field, &json!("off")).is_err());
 }
 
@@ -87,8 +99,13 @@ fn complete_defaults_and_metadata_have_exactly_the_same_typed_leaves() {
     let document = serde_json::to_value(&saved).unwrap();
     // The Python fixture initializer consumes this generated snapshot. Product
     // runtime code always uses the typed declaration, never this test fixture.
-    let fixture: Value =
+    let mut fixture: Value =
         serde_json::from_str(include_str!("../../tests/fixtures/default-settings.json")).unwrap();
+    // The shared snapshot is the non-Android target. Check its one platform delta.
+    assert_eq!(fixture["network"]["autoSeedDiscovery"]["value"], true);
+    if cfg!(target_os = "android") {
+        fixture["network"]["autoSeedDiscovery"]["value"] = json!(false);
+    }
     assert_eq!(
         document, fixture,
         "Regenerate the harness fixture from compiled setting metadata after changing defaults."

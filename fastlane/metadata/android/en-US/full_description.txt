@@ -6,6 +6,8 @@ To get started, review the storage folders, tap Start and wait for Running. Copy
 
 You can use app storage or, on supported devices, grant all-files access to use shared folders. The profile and incomplete transfers stay in app storage. Uninstalling deletes this data.
 
-When a fresh profile needs peers, eMuleBB automatically requests community server and Kad node lists. Operators of these services and peers you contact can see your network address.
+On Android, automatic list downloads are off by default. In the WebUI, import a server.met file in Servers or a nodes.dat file in Kad. You can also enter a list URL or add a server. To fetch missing lists, enable “Fetch initial discovery lists automatically” in Settings and restart the service.
+
+Automatic downloads use upd.emule-security.org. The server list can also come from emuling.gitlab.io or www.gruk.org. List providers and peers you contact can see your IP address.
 
 This F-Droid build requires 64-bit ARM Android 9 or later. It uses a different signing key from the GitHub builds. Switching between them requires uninstalling first. Save any files you want to keep outside app storage before switching.
