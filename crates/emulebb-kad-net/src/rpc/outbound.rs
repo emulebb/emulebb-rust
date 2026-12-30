@@ -216,6 +216,7 @@ impl RpcManager {
             );
         }
 
+        let epoch = self.udp_probe_epoch();
         if let Err(e) = self
             .send_with_class_for_request(addr, packet, work_class, Some(id), None, may_dispatch)
             .await
@@ -231,8 +232,27 @@ impl RpcManager {
             return Err(e);
         }
 
+        // The pending map starts correlation before handoff. Measure only a
+        // successful dispatch, excluding permit waits, socket queueing and
+        // requester wake-up time. A response racing the send is not a sample.
+        let dispatched = tokio::time::Instant::now();
         match timeout(timeout_duration, rx).await {
-            Ok(Ok(pkt)) => {
+            Ok(Ok((pkt, received))) => {
+                if matches!(
+                    work_class,
+                    RpcWorkClass::Interactive | RpcWorkClass::Harvest
+                ) && matches!(packet, KadPacket::Req(_))
+                    && matches!(pkt.packet, KadPacket::Res(_))
+                    && addr == pkt.from
+                    && let IpAddr::V4(ip) = addr.ip()
+                    && let Some(elapsed) = received.checked_duration_since(dispatched)
+                    && elapsed <= timeout_duration
+                {
+                    let mut progress = self.inner.progress.lock();
+                    if self.udp_probe_epoch() == epoch && self.kad_enabled() {
+                        progress.observe(epoch, ip, received, elapsed);
+                    }
+                }
                 // The receive loop already removed the entry on match; mark the
                 // guard satisfied so its Drop does not re-lock the map.
                 guard.take();

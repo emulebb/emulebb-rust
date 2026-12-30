@@ -373,10 +373,12 @@ impl RoutingZone {
         &mut self,
         now: std::time::SystemTime,
         outcome: &mut crate::maintenance::SmallTimerOutcome,
+        retain: &impl Fn(&Contact) -> bool,
     ) {
         match &mut self.content {
             ZoneContent::Leaf(bin) => {
-                let (removed, probe, changed) = crate::maintenance::small_timer_for_bin(bin, now);
+                let (removed, probe, changed) =
+                    crate::maintenance::small_timer_for_bin(bin, now, retain);
                 outcome.snapshot_changed |= changed;
                 outcome.removed.extend(removed);
                 if let Some(candidate) = probe {
@@ -384,8 +386,8 @@ impl RoutingZone {
                 }
             }
             ZoneContent::Branch { left, right } => {
-                left.small_timer_sweep(now, outcome);
-                right.small_timer_sweep(now, outcome);
+                left.small_timer_sweep(now, outcome, retain);
+                right.small_timer_sweep(now, outcome, retain);
             }
         }
     }

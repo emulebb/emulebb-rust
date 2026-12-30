@@ -163,6 +163,11 @@ impl RoutingTable {
         self.closest_where(target, n, |_| true)
     }
 
+    /// Nearest potential helpers, excluding dead contacts awaiting retirement.
+    pub fn closest_non_dead(&self, target: &NodeId, n: usize) -> Vec<Contact> {
+        self.closest_where(target, n, |c| !c.is_dead())
+    }
+
     /// Outbound walks use verified, live grades 0 through 3. Only a cold
     /// table may supply unverified dial hints, without changing their trust.
     pub fn lookup_contacts(&self, target: &NodeId, n: usize) -> Vec<Contact> {
@@ -406,6 +411,9 @@ impl RoutingTable {
         let mut contacts = Vec::new();
         self.root
             .top_depth_contacts(LOG_BASE_EXPONENT, rng, &mut contacts);
+        // Held dead entries must never be sent to a bootstrap peer or
+        // promoted to fresh candidates on restart via nodes.dat.
+        contacts.retain(|contact| !contact.is_dead());
         contacts.truncate(max);
         contacts
     }
@@ -420,19 +428,28 @@ impl RoutingTable {
         &mut self,
         now: std::time::SystemTime,
     ) -> crate::maintenance::SmallTimerOutcome {
+        self.small_timer_retaining(now, |_| false)
+    }
+
+    /// Defer removal of individually identified dead records pending local
+    /// route recovery. No grade or expiration is changed by retention.
+    pub fn small_timer_retaining(
+        &mut self,
+        now: std::time::SystemTime,
+        retain: impl Fn(&Contact) -> bool,
+    ) -> crate::maintenance::SmallTimerOutcome {
         if self.sealed {
             return crate::maintenance::SmallTimerOutcome::default();
         }
-        // Snapshot the IP of every dead+expired contact before the sweep deletes
-        // it so bookkeeping can be released by id afterwards.
-        let removed_ips: std::collections::HashMap<NodeId, Ipv4Addr> = self
-            .all_contacts()
-            .into_iter()
-            .filter(|c| c.is_dead() && c.is_expired_at(now))
-            .map(|c| (c.id, c.ip))
-            .collect();
+        // Release bookkeeping only for IDs the sweep actually removes.
+        let mut removed_ips = HashMap::new();
+        self.visit_contacts(|contact| {
+            if contact.is_dead() && contact.is_expired_at(now) {
+                removed_ips.insert(contact.id, contact.ip);
+            }
+        });
         let mut outcome = crate::maintenance::SmallTimerOutcome::default();
-        self.root.small_timer_sweep(now, &mut outcome);
+        self.root.small_timer_sweep(now, &mut outcome, &retain);
         for id in &outcome.removed {
             if let Some(ip) = removed_ips.get(id) {
                 self.release_ip_bookkeeping(*ip);

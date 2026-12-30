@@ -618,6 +618,7 @@ pub struct EmulebbCore {
     /// is only ever held for a brief insert/drain, never across an `.await`.
     kad_notes_dirty: Arc<std::sync::Mutex<HashSet<String>>>,
     kad_publish_schedule: Arc<KadPublishScheduleSlot>,
+    kad_buddy_candidates: kad_buddy::SharedCandidates,
     kad_file_publication: shared_file_publication::SharedKadFilePublication,
     ed2k_publish_diagnostics: ed2k_publish_diagnostics::SharedEd2kPublishDiagnostics,
     kad_publish_diagnostics: kad_publish_diagnostics::SharedKadPublishDiagnostics,
@@ -727,6 +728,15 @@ impl EmulebbCore {
             .collect::<Vec<_>>();
         let core_state = profile_state::load_core_state(&metadata_store, shared_directories)?;
         let network_settings = &core_state.settings.values().network;
+        let kad_buddy_candidates = if network_settings.kad_enabled
+            && ed2k_network
+                .as_ref()
+                .is_some_and(|network| network.kad_buddy_enabled)
+        {
+            kad_buddy::load_candidates(&metadata_store)
+        } else {
+            Default::default()
+        };
         let p2p_enabled_at_startup = network_settings.ed2k_enabled || network_settings.kad_enabled;
         let ordinary_download_limit = core_state
             .settings
@@ -959,6 +969,7 @@ impl EmulebbCore {
             shared_catalog_publish_last: Arc::new(Mutex::new(None)),
             kad_notes_dirty: Arc::new(std::sync::Mutex::new(HashSet::new())),
             kad_publish_schedule: Arc::default(),
+            kad_buddy_candidates,
             kad_file_publication: shared_file_publication::SharedKadFilePublication::default(),
             ed2k_publish_diagnostics: ed2k_publish_diagnostics::new_shared(),
             kad_publish_diagnostics: kad_publish_diagnostics::new_shared(),
@@ -6413,6 +6424,7 @@ async fn run_kad_buddy_loop(
         }
         let walk = {
             let mut state = runtime.kad_buddy.lock().await;
+            state.age_hints(need, binding, now);
             if state.release_buddies_if_unneeded(need) {
                 tracing::debug!("released a Kad buddy relationship (conditions changed)");
                 if !need.needs_buddy() {
@@ -6533,24 +6545,34 @@ fn try_start_kad_buddy_search(
         &runtime.ed2k_listener,
         &runtime.reachability,
     )?;
-    let target = request.buddy_id;
+    let hints = state.eligible_hints(&runtime.network, runtime.dht.own_id(), binding, now);
+    let guarded = runtime.clone();
     // WHY: admission is synchronous under the Buddy lock. Refused starts
     // cannot authorize replies, spend the retry interval or create a task
     // whose completion would immediately wake the manager for another try.
-    let walk = runtime.dht.try_find_buddy_search(
+    let walk = runtime.dht.try_find_buddy_search_with_hints(
         request,
         RpcWorkClass::Interactive,
         state.refused_outgoing_buddy_ips(binding, Instant::now()),
+        hints
+            .iter()
+            .map(|candidate| (candidate.endpoint, candidate.tcp_port))
+            .collect(),
+        move |endpoint| kad_buddy::allow_hint(&guarded, now, binding, endpoint),
     )?;
     state.mark_search_started(now, binding);
+    let cancel = state.begin_hint_round(hints);
+    let state = Arc::clone(&runtime.kad_buddy);
     let dht = runtime.dht.clone();
     let reachability = runtime.reachability.clone();
     Ok(Some(async move {
         if outgoing_buddy_binding(&dht, &reachability) == Some(binding) {
-            tracing::debug!(
-                "starting Kad FINDBUDDY walk near {target} (we are firewalled, seeking a buddy)"
-            );
-            walk.await;
+            tracing::debug!("starting Kad FINDBUDDY walk");
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => {},
+                sent = walk => state.lock().await.note_hint_dispatch(now, binding, &sent),
+            }
         }
     }))
 }
@@ -7621,7 +7643,17 @@ async fn handle_kad_find_buddy_res(
         tracing::debug!("dropping Kad FINDBUDDY_RES from {from}: buddy_id echo mismatch");
         return;
     }
-    if !from.is_ipv4() || res.tcp_port == 0 || !runtime.dht.is_running() {
+    let SocketAddr::V4(endpoint) = from else {
+        return;
+    };
+    if res.tcp_port == 0
+        || !runtime.dht.is_running()
+        || runtime.network.ip_filter.is_filtered(*endpoint.ip())
+        || runtime
+            .transfer_runtime
+            .ban_store()
+            .is_banned(Some(*endpoint.ip()), Some(&res.client_hash.0))
+    {
         return;
     }
     let (need, binding) = read_buddy_need(
@@ -7746,6 +7778,7 @@ async fn run_outgoing_buddy_offers(
             return;
         }
         let now = Instant::now();
+        state.forget_failed_link(&buddy);
         if refused && runtime.dht.is_running() {
             state.record_outgoing_buddy_refusal(buddy.tcp_addr, kad_binding, now);
         }
@@ -7810,6 +7843,11 @@ async fn authorize_outgoing_buddy(
         || current.as_ref() != Some(cancel)
         || !runtime.dht.is_running()
         || outgoing_buddy_binding(&runtime.dht, &runtime.reachability) != Some(binding)
+        || runtime.network.ip_filter.is_filtered(ip)
+        || runtime
+            .transfer_runtime
+            .ban_store()
+            .is_banned(Some(ip), Some(&buddy.client_hash.0))
         || !state.can_establish_outgoing_buddy(OffsetDateTime::now_utc(), binding)
     {
         return None;
@@ -7818,6 +7856,7 @@ async fn authorize_outgoing_buddy(
         .buddy_registry
         .register_outbound(ip, buddy.client_hash.0);
     state.set_outgoing_buddy_with_lease(buddy.clone(), cancel.clone());
+    state.remember_verified_link(&runtime.network, runtime.dht.own_id(), binding, buddy);
     set_live_hello_buddy_snapshot(
         HelloBuddySnapshot {
             ip,

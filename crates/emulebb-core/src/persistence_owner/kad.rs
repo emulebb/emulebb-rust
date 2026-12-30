@@ -637,6 +637,33 @@ impl PersistenceOwner {
         }
     }
 
+    pub(crate) async fn finish_kad_buddy_candidates(
+        &self,
+        candidates: &[emulebb_metadata::KadBuddyCandidate],
+    ) -> Result<(), PersistenceError> {
+        if candidates.len() > emulebb_metadata::KadBuddyCandidate::CAPACITY {
+            return Err(PersistenceError::TooLarge);
+        }
+        let charge = FIXED_CHARGE + std::mem::size_of_val(candidates);
+        let available = self.kad_persistence_available()?;
+        loop {
+            let notified = available.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            match self
+                .submit_reserved_inner(charge, true, || {
+                    Ok(Command::KadBuddyCandidates(candidates.into()))
+                })
+                .await
+            {
+                Ok(Response::KadCheckpointed) => return Ok(()),
+                Ok(_) => return Err(PersistenceError::Worker),
+                Err(PersistenceError::Busy) => notified.await,
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
     pub(crate) async fn persist_kad_publish_cache(
         &self,
         work: &KadPublishCacheWork,

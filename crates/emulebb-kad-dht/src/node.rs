@@ -61,6 +61,7 @@ struct DhtInner {
     search_concurrency: SearchConcurrency,
     bootstrapped: std::sync::atomic::AtomicBool,
     bootstrap_sweep: StdMutex<bootstrap::BootstrapSweep>,
+    probe_watch: StdMutex<routing::watch::ProbeWatch>,
     /// Pending pre-v8 contact-verification challenges (oracle
     /// `CPacketTracking::listChallengeRequests`).
     legacy_challenges: Mutex<LegacyChallengeTracker>,
@@ -219,6 +220,7 @@ impl DhtNode {
                 search_concurrency,
                 bootstrapped: std::sync::atomic::AtomicBool::new(false),
                 bootstrap_sweep: StdMutex::new(bootstrap::BootstrapSweep::default()),
+                probe_watch: StdMutex::default(),
                 legacy_challenges: Mutex::new(LegacyChallengeTracker::default()),
                 res_contact_tx,
                 res_contact_drain,

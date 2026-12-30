@@ -146,6 +146,7 @@ enum Command {
         final_snapshot: bool,
     },
     KadPublishCache(KadPublishCacheWork),
+    KadBuddyCandidates(Box<[emulebb_metadata::KadBuddyCandidate]>),
     KadImport {
         input: KadInput,
         pending_only: bool,
@@ -454,6 +455,7 @@ enum DbCommand {
         contacts: Vec<KadRoutingContact>,
     },
     KadPublishCache(KadPublishCacheWork),
+    KadBuddyCandidates(Box<[emulebb_metadata::KadBuddyCandidate]>),
     KadMerge {
         input: KadInput,
         seed: Vec<RoutingSnapshotContact>,
@@ -492,6 +494,7 @@ enum DbResponse {
     KadLoaded(KadRoutingSnapshot),
     KadIdentity(KadNodeId),
     KadReplaced(Option<i64>),
+    KadBuddyCandidatesSaved,
     KadPublishCacheWritten(Option<i64>),
     KadMerged(KadMergeOutcome),
 }
@@ -879,11 +882,11 @@ impl PersistenceOwner {
                     if matches!(
                         &request.command,
                         DbCommand::KadLoad | DbCommand::KadIdentity | DbCommand::KadReplace { .. }
-                            | DbCommand::KadPublishCache(_)
+                            | DbCommand::KadPublishCache(_) | DbCommand::KadBuddyCandidates(_)
                     ) {
                         let writing = matches!(
                             &request.command,
-                            DbCommand::KadIdentity | DbCommand::KadReplace { .. } | DbCommand::KadPublishCache(_)
+                            DbCommand::KadIdentity | DbCommand::KadReplace { .. } | DbCommand::KadPublishCache(_) | DbCommand::KadBuddyCandidates(_)
                         );
                         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
                             || match &request.command {
@@ -899,6 +902,9 @@ impl PersistenceOwner {
                                 } => store
                                     .checkpoint_kad_routing_snapshot(*expected_revision, contacts)
                                     .map(DbResponse::KadReplaced),
+                                DbCommand::KadBuddyCandidates(candidates) => store
+                                    .replace_kad_buddy_candidates(candidates)
+                                    .map(|()| DbResponse::KadBuddyCandidatesSaved),
                                 DbCommand::KadPublishCache(work) => {
                                     #[cfg(test)]
                                     {
@@ -958,7 +964,7 @@ impl PersistenceOwner {
                             | DbCommand::KadLoad
                             | DbCommand::KadIdentity
                             | DbCommand::KadReplace { .. }
-                            | DbCommand::KadPublishCache(_)
+                            | DbCommand::KadPublishCache(_) | DbCommand::KadBuddyCandidates(_)
                             | DbCommand::KadMerge { .. } => unreachable!(),
                         };
                         #[cfg(test)]
@@ -1017,7 +1023,7 @@ impl PersistenceOwner {
                                 | DbCommand::KadLoad
                                 | DbCommand::KadIdentity
                                 | DbCommand::KadReplace { .. }
-                                | DbCommand::KadPublishCache(_)
+                                | DbCommand::KadPublishCache(_) | DbCommand::KadBuddyCandidates(_)
                                 | DbCommand::KadMerge { .. } => {
                                     unreachable!()
                                 }
@@ -1051,7 +1057,7 @@ impl PersistenceOwner {
                             | DbCommand::KadLoad
                             | DbCommand::KadIdentity
                             | DbCommand::KadReplace { .. }
-                            | DbCommand::KadPublishCache(_)
+                            | DbCommand::KadPublishCache(_) | DbCommand::KadBuddyCandidates(_)
                             | DbCommand::KadMerge { .. } => unreachable!(),
                         };
                         DbResponse::Friend(friend, recovered)
@@ -1343,6 +1349,7 @@ impl PersistenceOwner {
             | Command::KadAttach(_)
             | Command::KadCheckpoint { .. }
             | Command::KadPublishCache(_)
+            | Command::KadBuddyCandidates(_)
             | Command::KadImport { .. } => {
                 unreachable!()
             }
@@ -1606,11 +1613,15 @@ async fn process(
     }
     if matches!(
         &request.command,
-        Command::KadLoad | Command::KadIdentity | Command::KadPublishCache(_)
+        Command::KadLoad
+            | Command::KadIdentity
+            | Command::KadPublishCache(_)
+            | Command::KadBuddyCandidates(_)
     ) {
         let command = match std::mem::replace(&mut request.command, Command::KadLoad) {
             Command::KadLoad => DbCommand::KadLoad,
             Command::KadIdentity => DbCommand::KadIdentity,
+            Command::KadBuddyCandidates(candidates) => DbCommand::KadBuddyCandidates(candidates),
             Command::KadPublishCache(work) => DbCommand::KadPublishCache(work),
             _ => unreachable!(),
         };
@@ -1634,6 +1645,7 @@ async fn process(
                 }))
             }
             DbResponse::KadIdentity(id) => Ok(Response::KadIdentity(id)),
+            DbResponse::KadBuddyCandidatesSaved => Ok(Response::KadCheckpointed),
             DbResponse::KadPublishCacheWritten(cursor) => {
                 Ok(Response::KadPublishCacheWritten(cursor))
             }
@@ -1708,6 +1720,7 @@ async fn process(
             | Command::KadAttach(_)
             | Command::KadCheckpoint { .. }
             | Command::KadPublishCache(_)
+            | Command::KadBuddyCandidates(_)
             | Command::KadImport { .. } => {
                 unreachable!()
             }

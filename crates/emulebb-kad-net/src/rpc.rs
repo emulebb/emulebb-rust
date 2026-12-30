@@ -12,6 +12,7 @@ mod observability;
 mod outbound;
 mod packet_info;
 mod peer_state;
+mod progress;
 mod receive_loop;
 mod search_response_registry;
 
@@ -47,7 +48,7 @@ struct PendingEntry {
     response_target: Option<NodeId>,
     dispatched_at: Option<Instant>,
     /// A detached send such as a legacy challenge uses the unsolicited receiver.
-    tx: Option<oneshot::Sender<ReceivedKadPacket>>,
+    tx: Option<oneshot::Sender<(ReceivedKadPacket, tokio::time::Instant)>>,
     created_at: std::time::Instant,
 }
 
@@ -174,6 +175,7 @@ struct RpcInner {
     /// enabled. This is the stock `CPrefs::m_tLastContact` connection signal;
     /// it is deliberately independent from routing-table bootstrap state.
     last_contact_at: Mutex<Option<Instant>>,
+    progress: Mutex<progress::Progress>,
     destinations: Mutex<destination::Destinations>,
     global_rate_limiter: RateLimiter,
     interactive_rate_limiter: RateLimiter,
@@ -186,6 +188,7 @@ struct RpcInner {
     recent_udp: Mutex<fresh_probe::RecentUdp>,
     pending: Mutex<HashMap<u64, PendingEntry>>,
     udp_probe_epoch: AtomicU64,
+    matched_reply: Mutex<Option<(u64, tokio::time::Instant)>>,
     search_response_registry: search_response_registry::SearchResponseRegistry,
     next_id: AtomicU64,
     unsolicited_tx: broadcast::Sender<ReceivedKadPacket>,
@@ -224,6 +227,7 @@ impl RpcManager {
             ip_filter: OnceLock::new(),
             kad_enabled: AtomicBool::new(true),
             last_contact_at: Mutex::new(None),
+            progress: Mutex::default(),
             destinations: Mutex::default(),
             global_rate_limiter: RateLimiter::new(config.max_outbound_pps),
             interactive_rate_limiter: RateLimiter::new(
@@ -257,6 +261,7 @@ impl RpcManager {
             recent_udp: Mutex::new(fresh_probe::RecentUdp::default()),
             pending: Mutex::new(HashMap::new()),
             udp_probe_epoch: AtomicU64::new(0),
+            matched_reply: Mutex::new(None),
             search_response_registry: search_response_registry::SearchResponseRegistry::default(),
             next_id: AtomicU64::new(0),
             unsolicited_tx,
@@ -309,6 +314,14 @@ impl RpcManager {
     #[must_use]
     pub fn udp_probe_epoch(&self) -> u64 {
         self.inner.udp_probe_epoch.load(Ordering::SeqCst)
+    }
+
+    /// Latest admitted reply to a pending or tracked request on this route.
+    /// Unsolicited traffic cannot establish that outbound UDP works.
+    #[must_use]
+    pub fn last_matched_reply(&self) -> Option<tokio::time::Instant> {
+        let (epoch, at) = (*self.inner.matched_reply.lock())?;
+        (self.kad_enabled() && epoch == self.udp_probe_epoch()).then_some(at)
     }
 
     /// Whether the enabled Kad runtime has observed a decoded packet within the

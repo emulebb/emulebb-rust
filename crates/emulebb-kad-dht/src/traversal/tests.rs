@@ -6,6 +6,8 @@ use emulebb_kad_proto::{CallbackReq, Ed2kHash, packet::SearchRes};
 use emulebb_kad_proto::{KadPacket, NodeId};
 use std::sync::Arc;
 
+mod progress;
+
 #[test]
 fn test_traversal_kind_clone() {
     let k = TraversalKind::FindNode;

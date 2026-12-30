@@ -345,7 +345,7 @@ impl DhtNode {
             .await
             .all_contacts()
             .into_iter()
-            .filter(|c| c.udp_port != 0)
+            .filter(|c| c.udp_port != 0 && !c.is_dead())
             .map(|c| BootstrapContact {
                 node_id: c.id,
                 ip: c.ip,
