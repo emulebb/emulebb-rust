@@ -106,25 +106,50 @@ test("documentation shows one example queue on desktop and phone", async ({ page
   await expect(table.getByText("In downloads", { exact: true })).toBeVisible();
   await expect(table.getByText(results[1].displayName)).toBeVisible();
   await expect(table.getByRole("row").last()).toBeInViewport({ ratio: 1 });
-  const minimum = page.getByPlaceholder("Minimum complete sources");
-  expect(await minimum.evaluate(input => {
-    const style = getComputedStyle(input);
-    const context = document.createElement("canvas").getContext("2d")!;
-    context.font = style.fontSize + " " + style.fontFamily;
-    const available = input.clientWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight);
-    return available - context.measureText(input.getAttribute("placeholder")!).width;
-  })).toBeGreaterThanOrEqual(16);
+  const filters = page.getByRole("group", { name: "Advanced search filters" }).getByRole("spinbutton");
+  const checkFilterWidths = async () => {
+    const clearances = await filters.evaluateAll(inputs => {
+      const context = document.createElement("canvas").getContext("2d")!;
+      return inputs.map(input => {
+        const style = getComputedStyle(input);
+        context.font = style.fontSize + " " + style.fontFamily;
+        const available = input.clientWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight);
+        const hint = input.getAttribute("placeholder")!;
+        return { hint, space: available - context.measureText(hint).width };
+      });
+    });
+    expect(clearances.map(field => field.hint)).toContain("Minimum complete sources");
+    for (const { hint, space } of clearances) expect(space, hint).toBeGreaterThanOrEqual(16);
+  };
+  await checkFilterWidths();
   const paused = page.getByRole("checkbox", { name: "Queue paused" });
   expect(await paused.evaluate(box => box.clientWidth === box.clientHeight)).toBe(true);
   await capture("webui-desktop-search.png");
+
+  // Exercise a wider fallback even on hosts with compact system fonts.
+  const fallback = await page.addStyleTag({ content: '.search-filters input[type="number"] { font-family: monospace; font-size: 1.125rem }' });
+  await checkFilterWidths();
+  await fallback.evaluate(style => { style.parentNode?.removeChild(style); });
 
   await page.setViewportSize({ width: 390, height: 800 });
   const nav = page.getByRole("navigation", { name: "Phone views" });
   await nav.getByRole("link", { name: "Downloads" }).click();
   const actions = downloads.getByRole("button", { name: `Actions for ${jobs[0].name}`, exact: true });
   await expect(actions).toBeVisible();
-  await expect(downloads.getByRole("columnheader", { name: "Progress" })).toBeInViewport({ ratio: 1 });
+  const checkPhoneSummary = async () => {
+    await expect(downloads.getByRole("columnheader", { name: "Progress" })).toBeInViewport({ ratio: 1 });
+    await expect(downloads.getByText("72.4%", { exact: true })).toBeInViewport({ ratio: 1 });
+    await expect(actions).toBeInViewport({ ratio: 1 });
+  };
+  await checkPhoneSummary();
   await capture("phone-downloads.png");
+
+  // Laptop and CI images resolve system-ui to fonts with different glyph widths.
+  const wideLabels = await page.addStyleTag({
+    content: ".transfers-table .status-pill, .transfers-table th { letter-spacing: 0.065em }"
+  });
+  await checkPhoneSummary();
+  await wideLabels.evaluate(style => { style.parentNode?.removeChild(style); });
 
   await actions.click();
   const sheet = page.getByRole("dialog", { name: jobs[0].name, exact: true });
