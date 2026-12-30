@@ -863,7 +863,7 @@ test("runs the complete server, Kad, search, download, and reconnect workflow", 
   const state: any = mockSnapshotFixture();
   state.status.servers = { connected: false, connecting: false, currentServer: null, ed2kIdState: "unknown", serverCount: 0 };
   let serverRows: any[] = [];
-  state.kad = { enabled: true, running: false, connected: false, firewalled: null, contactCount: 0 };
+  state.kad = { ...state.kad, running: false, connected: false, firewallState: "unknown", contactCount: 0, bootstrapProgress: 0 };
   state.searches = [{
     id: "1",
     parentSearchId: null,
@@ -921,14 +921,14 @@ test("runs the complete server, Kad, search, download, and reconnect workflow", 
       record();
       state.status.servers = { connected: true, connecting: false, currentServer: serverRows[0], ed2kIdState: "low", serverCount: 1 };
       serverRows[0].connected = true;
-      await fulfill({ running: true, connected: true, firewalled: true });
+      await fulfill({ ...state.status.servers, operationQueued: true });
       return;
     }
     if (method === "POST" && path === "servers/1/operations/connect") {
       record();
       state.status.servers = { connected: true, connecting: false, currentServer: serverRows[0], ed2kIdState: "low", serverCount: 1 };
       serverRows[0].connected = true;
-      await fulfill({ running: true, connected: true, firewalled: true });
+      await fulfill({ ...state.status.servers, operationQueued: true });
       return;
     }
     if (method === "POST" && path === "servers/operations/disconnect") {
@@ -946,13 +946,13 @@ test("runs the complete server, Kad, search, download, and reconnect workflow", 
     }
     if (method === "POST" && path === "kad/operations/start") {
       record();
-      state.kad = { ...state.kad, running: true, connected: true, firewalled: false };
+      state.kad = { ...state.kad, running: true, connected: true, firewallState: "open", bootstrapProgress: 1 };
       await fulfill(state.kad);
       return;
     }
     if (method === "POST" && path === "kad/operations/stop") {
       record();
-      state.kad = { ...state.kad, running: false, connected: false, firewalled: null };
+      state.kad = { ...state.kad, running: false, connected: false, firewallState: "unknown", bootstrapProgress: 0 };
       await fulfill(state.kad);
       return;
     }
@@ -1088,7 +1088,7 @@ test("runs the complete server, Kad, search, download, and reconnect workflow", 
   const kadPanel = page.locator("section.panel").filter({ has: page.getByRole("heading", { name: "Kad" }) });
   await expect(kadPanel.getByText(/Kad network: Stopped/)).toBeVisible();
   await kadPanel.getByRole("button", { name: "Import", exact: true }).click();
-  await expect(page.getByText("Kad contacts saved in your profile database")).toBeVisible();
+  await expect(page.getByText("Kad list imported. Bootstrap-only hints last until the daemon restarts.")).toBeVisible();
   await kadPanel.getByRole("button", { name: "Start" }).click();
   await expect(kadPanel.getByText(/Kad network: Connected/)).toBeVisible();
 
@@ -1375,6 +1375,24 @@ test("section resource operation forms validate endpoint addresses and ports", a
   expect(JSON.parse(bootstrapPost?.body ?? "{}")).toEqual({ address: "203.0.113.10", port: 4672 });
 });
 
+test("Dashboard and Kad use the daemon UDP verdict and index counts", async ({ page }) => {
+  await page.route("**/api/v1/**", installMockApi([]));
+  await page.goto("/");
+  await expect(page.getByText("Kad UDP firewall", { exact: true }).locator("xpath=following-sibling::strong[1]")).toHaveText("firewalled");
+  await page.getByRole("link", { name: "Kad", exact: true }).click();
+  const panel = page.locator("section.panel").filter({ has: page.getByRole("heading", { name: "Kad" }) });
+  await expect(panel.getByText("UDP firewall", { exact: true }).locator("xpath=following-sibling::strong[1]")).toHaveText("firewalled");
+  await expect(panel.getByText("Keywords", { exact: true }).locator("xpath=following-sibling::strong[1]")).toHaveText("427");
+  await expect(panel.getByText("Sources", { exact: true }).locator("xpath=following-sibling::strong[1]")).toHaveText("189");
+
+  const snapshot = mockSnapshotFixture();
+  snapshot.kad = { ...snapshot.kad, blockedByVpnGuard: true, running: false, connected: false, firewallState: "unknown" };
+  await page.route("**/api/v1/snapshot**", (route) => route.fulfill({ json: { data: snapshot } }));
+  await page.reload();
+  await expect(panel.getByText(/Kad network: Waiting for VPN Guard/)).toBeVisible();
+  await expect(panel.getByText("UDP firewall", { exact: true }).locator("xpath=following-sibling::strong[1]")).toHaveText("unknown");
+});
+
 test("local discovery validates bytes and sends the selected file to its own endpoint", async ({ page }) => {
   await page.route("**/api/v1/**", installMockApi([]));
   for (const [section, name, path] of [
@@ -1382,12 +1400,17 @@ test("local discovery validates bytes and sends the selected file to its own end
     ["Kad", "nodes.dat", "kad/operations/import-nodes-file"]
   ] as const) {
     const received: Buffer[] = [];
+    const outcomes = [
+      { recordsRead: 0, recordsAccepted: 0, bootstrapOnly: false },
+      { recordsRead: 2, recordsAccepted: 0, bootstrapOnly: false },
+      { recordsRead: 3, recordsAccepted: 2, bootstrapOnly: name === "nodes.dat" },
+    ];
     await page.route("**/api/v1/" + path, async (route) => {
       const request = route.request();
       expect(request.method()).toBe("POST");
       expect(request.headers()["content-type"]).toBe("application/octet-stream");
       received.push(request.postDataBuffer()!);
-      await route.fulfill({ json: { data: { ok: true, recordsRead: 0, recordsAccepted: 0, bootstrapOnly: false } } });
+      await route.fulfill({ json: { data: { ok: true, ...outcomes[received.length - 1] } } });
     });
     await page.goto("/");
     await page.getByRole("link", { name: section, exact: true }).click();
@@ -1402,9 +1425,16 @@ test("local discovery validates bytes and sends the selected file to its own end
     await file.setInputFiles({ name, mimeType, buffer });
     await submit.click();
     await expect(page.getByText(/Empty list confirmed/)).toBeVisible();
-    expect(received).toEqual([buffer]);
     await expect(file).toHaveValue("");
     await expect(submit).toBeDisabled();
+    await file.setInputFiles({ name, mimeType, buffer });
+    await submit.click();
+    await expect(page.getByText(/read 2 records and accepted 0\. Choose another list/)).toBeVisible();
+    await file.setInputFiles({ name, mimeType, buffer });
+    await submit.click();
+    await expect(page.getByText(/read 3 records and accepted 2/)).toBeVisible();
+    await expect(page.getByText(/Kad will use these hints until restart/)).toHaveCount(name === "nodes.dat" ? 1 : 0);
+    expect(received).toEqual([buffer, buffer, buffer]);
   }
 });
 
@@ -1453,10 +1483,33 @@ test("section resource import forms validate HTTP URLs", async ({ page }) => {
   await kadPanel.getByPlaceholder("nodes.dat URL").fill("http://example.invalid/nodes.dat");
   await expect(kadPanel.getByText(kadUrlError)).toHaveCount(0);
   await kadImportButton.click();
-  await expect(page.getByText("Kad contacts saved in your profile database")).toBeVisible();
+  await expect(page.getByText("Kad list imported. Bootstrap-only hints last until the daemon restarts.")).toBeVisible();
   const kadImportPost = requests.find((request) => request.method === "POST" && request.path === "kad/operations/import-nodes-url");
   expect(kadImportPost).toBeDefined();
   expect(JSON.parse(kadImportPost?.body ?? "{}")).toEqual({ url: "http://example.invalid/nodes.dat" });
+});
+
+test("Kad reports a queued start and counts nodes beyond the first page", async ({ page }) => {
+  const snapshot = mockSnapshotFixture();
+  snapshot.kad = { ...snapshot.kad, running: false, connected: false, firewallState: "unknown" };
+  await page.route("**/api/v1/**", installMockApi([]));
+  await page.route("**/api/v1/snapshot**", (route) => route.fulfill({ json: { data: snapshot } }));
+  await page.route("**/api/v1/kad/operations/start", (route) =>
+    route.fulfill({ json: { data: { ...snapshot.kad, operationQueued: true } } }));
+  await page.route("**/api/v1/kad/nodes?*", (route) => {
+    const limit = Number(new URL(route.request().url()).searchParams.get("limit"));
+    const items = Array.from({ length: limit }, (_, i) => ({
+      nodeId: (i + 1).toString(16).padStart(32, "0"),
+      ip: "198.18." + Math.floor(i / 250) + "." + (1 + i % 250), udpPort: 4672, tcpPort: 4662,
+    }));
+    return route.fulfill({ json: { data: { items, total: 301, offset: 0, limit } } });
+  });
+  await page.goto("/");
+  await page.getByRole("link", { name: "Kad", exact: true }).click();
+  await page.getByRole("button", { name: "Start", exact: true }).click();
+  await expect(page.getByText("Kad start queued.")).toBeVisible();
+  await page.getByRole("link", { name: "Network", exact: true }).click();
+  await expect(page.locator("section.metric").filter({ hasText: "Kad Nodes" }).locator("strong")).toHaveText("301");
 });
 
 test("Kad node dates display calendar seconds including epoch zero", async ({ page }) => {
@@ -1473,6 +1526,12 @@ test("Kad node dates display calendar seconds including epoch zero", async ({ pa
     const expected = await page.evaluate(time => new Date(time * 1000).toLocaleString(), seconds);
     await expect(page.getByRole("row").filter({ hasText: ip }).getByRole("cell").nth(7)).toHaveText(expected);
   }
+  const filter = page.getByPlaceholder("Filter Kad node, IP, host, state");
+  await filter.fill("192.0.2.11");
+  await expect(page.locator(".detail-split")).toContainText("112233445566778899aabbccddeeff00");
+  await filter.fill("192.0.2.12");
+  await expect(page.getByText("No matching Kad nodes.")).toBeVisible();
+  await expect(page.locator(".detail-split")).toHaveCount(0);
 });
 
 test("friends display nullable calendar seconds including epoch zero", async ({ page }) => {

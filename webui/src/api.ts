@@ -512,20 +512,22 @@ export type KadNode = {
 };
 
 export type KadStatus = {
-  enabled?: boolean;
   running?: boolean;
   connected?: boolean;
-  firewalled?: boolean | null;
+  firewallState?: KadFirewallVerdict;
   bootstrapping?: boolean;
   bootstrapProgress?: number | null;
-  contactCount?: number;
-  users?: number;
-  files?: number;
+  contactCount?: number | null;
+  lanMode?: boolean;
+  users?: number | null;
+  files?: number | null;
   nodes?: number;
-  indexedKeywordCount?: number;
-  indexedSourceCount?: number;
+  indexedKeywords?: number;
+  indexedSources?: number;
   blockedByVpnGuard?: boolean;
-  [key: string]: unknown;
+  operationQueued?: boolean;
+  alreadyRunning?: boolean;
+  network?: NetworkStatus;
 };
 
 export type LogRecord = {
