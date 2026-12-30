@@ -1,4 +1,5 @@
 import type { Category, Upload, LibraryFileDetail, SearchItem } from "../../src/api";
+import kadSnapshot from "./kad.json" with { type: "json" };
 import { settingsFixture, settingsSurfaceFixture, applySettingsFixture } from "./settings";
 import type { Route } from "@playwright/test";
 
@@ -72,7 +73,7 @@ const snapshot = {
   },
   downloads: { unfinished: 1, completed: 0 },
   searches: [],
-  kad: { enabled: true, connected: true, firewalled: false },
+  kad: kadSnapshot,
 };
 
 const uploadPages = {

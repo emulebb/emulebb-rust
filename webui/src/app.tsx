@@ -54,7 +54,7 @@ import {
   DownloadEventRuntimeDiagnostics,
   VpnGuardStatus
 } from "./api";
-import { errorMessage, formatKiBRate } from "./format";
+import { errorMessage, formatKiBRate, kadConnectionLabel } from "./format";
 import {
   type Tab,
   pathForRoute,
@@ -765,11 +765,11 @@ export function App({ appearance }: { appearance: Appearance }) {
     document.title = snapshotStale ? `Stale rates | ${original}` : `↓ ${downloadRate} · ↑ ${uploadRate} (30 s) | ${original}`;
     return () => { document.title = original; };
   }, [authState, Boolean(snapshot), snapshotStale, downloadRate, uploadRate]);
-  const kadStatus = kad.connected ? "Connected" : kad.running ? "Starting" : "Stopped";
+  const kadStatus = kadConnectionLabel(kad);
 
   const tabs: { tab: Tab; label: string; icon: ComponentChildren; value?: string; state?: TabStatus }[] = [
     { tab: "overview", label: "Dashboard", icon: <Activity size={16} /> },
-    { tab: "kad", label: "Kad", icon: <Shield size={16} />, value: snapshot ? kadStatus : undefined, state: snapshot ? kad.connected ? "connected" : kad.running ? "warning" : "disconnected" : undefined },
+    { tab: "kad", label: "Kad", icon: <Shield size={16} />, value: snapshot ? kadStatus : undefined, state: snapshot ? kad.blockedByVpnGuard ? "warning" : kad.connected ? "connected" : kad.running ? "warning" : "disconnected" : undefined },
     { tab: "servers", label: "Servers", icon: <Server size={16} />, value: snapshot ? serverConnectionLabel : undefined, state: snapshot ? serverConnectionStyle : undefined },
     { tab: "search", label: "Search", icon: <Search size={16} />, value: selectedSearch ? `${selectedSearch.resultCount.toLocaleString()} results` : undefined },
     { tab: "downloads", label: "Downloads", icon: <Download size={16} />, value: snapshot?.downloads ? `${unfinishedDownloads.toLocaleString()} unfinished` : undefined },

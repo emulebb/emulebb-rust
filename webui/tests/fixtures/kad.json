@@ -1,0 +1,14 @@
+{
+  "running": true,
+  "connected": true,
+  "firewallState": "firewalled",
+  "bootstrapping": false,
+  "bootstrapProgress": 1,
+  "contactCount": 23,
+  "lanMode": false,
+  "users": 4710,
+  "files": 13004,
+  "indexedSources": 189,
+  "indexedKeywords": 427,
+  "blockedByVpnGuard": false
+}
