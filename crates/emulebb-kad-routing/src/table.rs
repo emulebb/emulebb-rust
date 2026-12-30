@@ -291,6 +291,11 @@ impl RoutingTable {
         &self.own_id
     }
 
+    #[cfg(test)]
+    pub(super) fn nearest_test_root(&self) -> &RoutingZone {
+        &self.root
+    }
+
     /// Find a contact by ID.
     pub fn get(&self, id: &NodeId) -> Option<&Contact> {
         self.root.get(id, &self.own_id)

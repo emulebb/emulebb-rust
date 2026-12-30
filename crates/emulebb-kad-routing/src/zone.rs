@@ -560,6 +560,9 @@ fn child_zone_index(parent_zone_index: usize, right_child: bool) -> usize {
 }
 
 #[cfg(test)]
+mod nearest;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::contact::Contact;
