@@ -656,17 +656,78 @@ mod tests {
         assert_eq!(coverage.state(id), State::Reconciling);
         assert!(pending.as_ref().unwrap().watching);
         assert!(!store.library_root(id).unwrap().unwrap().accessible);
+        // WHY: a delayed FSEvents folder notice can supersede the first walk.
+        // Force that race at the identity probe, after the scan took its watermark.
+        let baseline = store.shared_root_scan_completion(&root).unwrap().unwrap();
+        let (entered, entered_rx) = oneshot::channel();
+        let (release, release_rx) = std::sync::mpsc::channel();
+        *core.shared_root_io_gate.lock().unwrap() = Some((entered, release_rx));
         drop(gate);
-        tokio::time::timeout(
-            Duration::from_secs(15),
-            crate::shared_directories::drain_reload(&core),
-        )
-        .await
-        .unwrap()
-        .unwrap();
-        run_round(&core, &mut pending, Instant::now())
+        tokio::time::timeout(Duration::from_secs(15), async {
+            entered_rx.await.unwrap();
+            super::super::mark_watcher_loss(
+                &core,
+                &[(monitor_shared_key(&root), id)],
+                std::slice::from_ref(&nested),
+            )
             .await
             .unwrap();
+            release.send(()).unwrap();
+
+            // Drive the health worker at its actual retry deadlines. Native
+            // notices can still invalidate a retry, but only a new loss may do so.
+            for attempt in 0..=3 {
+                crate::shared_directories::drain_reload(&core)
+                    .await
+                    .unwrap();
+                // Inspect the exact receipt before passing it on to run_round,
+                // which deliberately collapses all scan errors into Degraded.
+                let recovery = pending.as_mut().unwrap();
+                let result = recovery
+                    .result
+                    .try_recv()
+                    .expect("drained recovery must have a receipt");
+                if let Err(error) = &result {
+                    assert!(
+                        error.is::<emulebb_metadata::RootScanSuperseded>(),
+                        "unexpected watch recovery failure: {error:#}"
+                    );
+                }
+                let settled = result.is_ok();
+                let (sender, receipt) = oneshot::channel();
+                sender.send(result).unwrap();
+                recovery.result = receipt;
+                run_round(&core, &mut pending, Instant::now())
+                    .await
+                    .unwrap();
+                assert!(pending.is_none());
+                if settled {
+                    assert!(attempt > 0, "the first scan must reject the newer loss");
+                    break;
+                }
+                assert_eq!(coverage.state(id), State::Degraded);
+                assert_eq!(
+                    store.shared_root_scan_completion(&root).unwrap(),
+                    Some(baseline)
+                );
+                assert!(store.library_root(id).unwrap().unwrap().scan_required);
+                assert!(attempt < 3, "watch recovery did not converge");
+                reconcile_root_availability(&core, &mut previous, &mut rejoins, true)
+                    .await
+                    .unwrap();
+                let due = coverage.state.lock().unwrap().roots[&id].retry_at;
+                assert!(due > Instant::now(), "the retry must respect the cooldown");
+                run_round(&core, &mut pending, due).await.unwrap();
+                assert_eq!(coverage.state(id), State::Reconciling);
+                assert!(pending.as_ref().unwrap().watching);
+            }
+        })
+        .await
+        .expect("watch recovery must settle after a superseded walk");
+        assert_eq!(
+            store.shared_root_scan_completion(&root).unwrap(),
+            Some((id, baseline.1 + 1))
+        );
         assert_eq!(coverage.state(id), State::Watching);
         assert!(pending.is_none());
         assert!(
@@ -688,7 +749,7 @@ mod tests {
             }
         })
         .await
-        .expect("recursive registration must survive the first targeted scan");
+        .expect("recursive registration must survive targeted recovery");
         stop_monitor_locked(&core).await.unwrap();
         core.drain_persistence().await.unwrap();
         std::fs::remove_dir_all(base).unwrap();
