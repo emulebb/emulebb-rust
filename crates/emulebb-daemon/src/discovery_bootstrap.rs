@@ -22,6 +22,7 @@ const MAX_RETRY: Duration = Duration::from_secs(60 * 60);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Seed {
+    Skipped,
     Ready,
     Imported,
     Pending,
@@ -113,7 +114,7 @@ async fn retry_pending<F, Fut>(
             break;
         };
         if pending.servers == Seed::Pending
-            && next.servers != Seed::Pending
+            && matches!(next.servers, Seed::Ready | Seed::Imported)
             && core
                 .effective_settings()
                 .await
@@ -195,6 +196,10 @@ where
     F: FnOnce() -> Fut,
     Fut: Future<Output = Result<usize>>,
 {
+    let network = core.effective_settings().await?.network;
+    if !network.auto_seed_discovery || !network.kad_enabled {
+        return Ok(Seed::Skipped);
+    }
     if !core.kad_discovery_pending().await? {
         return Ok(Seed::Ready);
     }
@@ -215,10 +220,16 @@ where
     F: Fn(&'static str) -> Fut,
     Fut: Future<Output = Result<Vec<u8>>>,
 {
-    if !core.server_discovery_pending()? {
-        return Ok(Seed::Ready);
-    }
     for url in TRUSTED_SERVER_MET_URLS {
+        // WHY: every provider attempt must respect admitted permissions.
+        // A local import can also initialize the list during a slow fallback.
+        let network = core.effective_settings().await?.network;
+        if !network.auto_seed_discovery || !network.ed2k_enabled {
+            return Ok(Seed::Skipped);
+        }
+        if !core.server_discovery_pending()? {
+            return Ok(Seed::Ready);
+        }
         match core.initialize_server_discovery(fetch(url)).await {
             Ok(count) => {
                 if count > 0 {
@@ -304,6 +315,115 @@ mod tests {
         bytes.extend_from_slice(&4662u16.to_le_bytes());
         bytes.push(0);
         bytes
+    }
+
+    #[tokio::test]
+    async fn discovery_permissions_gate_each_provider_on_initial_and_retry_attempts() {
+        use std::cell::Cell;
+        for (automatic, servers, kad) in [
+            (false, true, true),
+            (true, false, true),
+            (true, true, false),
+            (true, false, false),
+        ] {
+            let metadata = MetadataStore::in_memory().unwrap();
+            metadata.edit_app_settings(&emulebb_settings::product::SettingsEdit {
+                set: serde_json::from_value(serde_json::json!({"network":{
+                    "autoSeedDiscovery": automatic, "ed2kEnabled": servers, "kadEnabled": kad
+                }})).unwrap(), ..Default::default()
+            }, std::path::Path::new(".")).unwrap();
+            let core = core_for_store(&metadata);
+            let server_calls = Cell::new(0);
+            let kad_calls = Cell::new(0);
+            for _ in 0..2 {
+                let server_result = seed_servers_with(&core, |_| async {
+                    server_calls.set(server_calls.get() + 1);
+                    anyhow::bail!("offline")
+                })
+                .await
+                .unwrap();
+                let kad_result = seed_kad_with(&core, || async {
+                    kad_calls.set(kad_calls.get() + 1);
+                    anyhow::bail!("offline")
+                })
+                .await
+                .unwrap();
+                assert_eq!(
+                    server_result,
+                    if automatic && servers {
+                        Seed::Pending
+                    } else {
+                        Seed::Skipped
+                    }
+                );
+                assert_eq!(
+                    kad_result,
+                    if automatic && kad {
+                        Seed::Pending
+                    } else {
+                        Seed::Skipped
+                    }
+                );
+            }
+            assert_eq!(
+                server_calls.get(),
+                usize::from(automatic && servers) * 2 * TRUSTED_SERVER_MET_URLS.len()
+            );
+            assert_eq!(kad_calls.get(), usize::from(automatic && kad) * 2);
+            assert!(core.server_discovery_pending().unwrap());
+            assert!(core.kad_discovery_pending().await.unwrap());
+            core.drain_persistence().await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn local_empty_discovery_survives_restart_without_fetching() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("metadata.db");
+        {
+            let metadata = MetadataStore::open(&path).unwrap();
+            let core = core_for_store(&metadata);
+            let mut servers = one_server_met();
+            servers[9..11].fill(0);
+            let mut nodes = one_nodes_dat();
+            nodes[4..20].fill(0);
+            for report in [
+                core.import_server_met_file(&servers).await.unwrap(),
+                core.import_kad_nodes_file(&nodes).await.unwrap(),
+            ] {
+                assert_eq!((report.records_read, report.records_accepted), (1, 0));
+            }
+            assert!(core.server_discovery_pending().unwrap());
+            assert!(core.kad_discovery_pending().await.unwrap());
+            core.import_server_met_file(&[0x0e, 0, 0, 0, 0])
+                .await
+                .unwrap();
+            core.import_kad_nodes_file(&[0; 4]).await.unwrap();
+            core.drain_persistence().await.unwrap();
+        }
+        let metadata = MetadataStore::open(&path).unwrap();
+        let core = core_for_store(&metadata);
+        assert_eq!(
+            seed_servers_with(&core, |_| async { panic!("unexpected server fetch") })
+                .await
+                .unwrap(),
+            Seed::Ready
+        );
+        assert_eq!(
+            seed_kad_with(&core, || async { panic!("unexpected Kad fetch") })
+                .await
+                .unwrap(),
+            Seed::Ready
+        );
+        assert!(metadata.load_servers().unwrap().is_empty());
+        assert!(
+            metadata
+                .load_kad_routing_snapshot()
+                .unwrap()
+                .contacts
+                .is_empty()
+        );
+        core.drain_persistence().await.unwrap();
     }
 
     #[tokio::test]

@@ -225,3 +225,122 @@ async fn discovery_import_http_waits_for_completion_and_rejects_zero_usable_reco
     assert_eq!(page["data"].as_array().unwrap().len(), 1);
     assert_eq!(page["data"][0]["address"], "192.0.2.9");
 }
+
+#[tokio::test]
+async fn local_discovery_import_is_authenticated_bounded_and_reports_admission() {
+    const SERVERS: &str = "/api/v1/servers/operations/import-met-file";
+    const KAD: &str = "/api/v1/kad/operations/import-nodes-file";
+    const BINARY: &str = "application/octet-stream";
+    let index = FileIndex::in_memory().unwrap();
+    let metadata = index.metadata_store();
+    let core = Arc::new(EmulebbCore::new_in_memory("test", index).unwrap());
+    let app = router(
+        core.clone(),
+        RestServerSettings {
+            api_key: "secret".into(),
+            web_root_dir: None,
+        },
+    );
+    let post = |path: &str, key: &str, mime: &str, bytes: Vec<u8>| {
+        let response = app.clone().oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(path)
+                .header("X-API-Key", key)
+                .header("Content-Type", mime)
+                .body(Body::from(bytes))
+                .unwrap(),
+        );
+        async move {
+            let response = response.await.unwrap();
+            let status = response.status();
+            let body = to_bytes(response.into_body(), 65536).await.unwrap();
+            (status, serde_json::from_slice::<Value>(&body).unwrap())
+        }
+    };
+    for path in [SERVERS, KAD] {
+        assert_eq!(
+            post(path, "wrong", BINARY, vec![0; 8193]).await.0,
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            post(path, "secret", BINARY, vec![0; 8192]).await.0,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            post(path, "secret", BINARY, vec![0; 8193]).await.0,
+            StatusCode::PAYLOAD_TOO_LARGE
+        );
+        assert_eq!(
+            post(path, "secret", "application/json", vec![0; 4]).await.0,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            post(path, "secret", BINARY, vec![]).await.0,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            post(path, "secret", BINARY, vec![1, 0, 0, 0]).await.0,
+            StatusCode::BAD_REQUEST
+        );
+    }
+    assert_eq!(
+        post(SERVERS, "secret", BINARY, vec![0x0e, 1, 0, 0, 0])
+            .await
+            .0,
+        StatusCode::BAD_REQUEST
+    );
+    assert!(core.server_discovery_pending().unwrap());
+    assert!(core.kad_discovery_pending().await.unwrap());
+
+    let mut met = vec![0x0e, 1, 0, 0, 0, 192, 0, 2, 8];
+    met.extend_from_slice(&4661u16.to_le_bytes());
+    met.extend_from_slice(&0u32.to_le_bytes());
+    let mut nodes = 1u32.to_le_bytes().to_vec();
+    nodes.extend_from_slice(&[7; 16]);
+    nodes.extend_from_slice(&u32::from_be_bytes([192, 0, 2, 7]).to_le_bytes());
+    nodes.extend_from_slice(&4672u16.to_le_bytes());
+    nodes.extend_from_slice(&4662u16.to_le_bytes());
+    nodes.push(9);
+    let mut hints = vec![0, 0, 0, 0, 3, 0, 0, 0, 1, 0, 0, 0];
+    hints.extend_from_slice(&nodes);
+    let mut bad_met = met.clone();
+    bad_met[9..11].fill(0);
+    let mut bad_nodes = nodes.clone();
+    bad_nodes[4..20].fill(0);
+    for (path, bytes, read, accepted, bootstrap) in [
+        (SERVERS, vec![0x0e, 0, 0, 0, 0], 0, 0, false),
+        (KAD, vec![0; 4], 0, 0, false),
+        (SERVERS, bad_met, 1, 0, false),
+        (KAD, bad_nodes, 1, 0, false),
+        (KAD, hints, 1, 1, true),
+        (SERVERS, met, 1, 1, false),
+        (KAD, nodes, 1, 1, false),
+        (SERVERS, vec![0xe0, 0, 0, 0, 0], 0, 0, false),
+        (KAD, vec![0; 4], 0, 0, false),
+    ] {
+        let (status, response) = post(path, "secret", BINARY, bytes).await;
+        assert_eq!(status, StatusCode::OK, "{response}");
+        assert_eq!(
+            response["data"],
+            serde_json::json!({
+                "ok":true,"recordsRead":read,"recordsAccepted":accepted,"bootstrapOnly":bootstrap
+            })
+        );
+        if bootstrap {
+            assert!(
+                metadata
+                    .load_kad_routing_snapshot()
+                    .unwrap()
+                    .contacts
+                    .is_empty()
+            );
+        }
+    }
+    assert_eq!(metadata.load_servers().unwrap().len(), 1);
+    assert_eq!(
+        metadata.load_kad_routing_snapshot().unwrap().contacts.len(),
+        1
+    );
+    core.drain_persistence().await.unwrap();
+}

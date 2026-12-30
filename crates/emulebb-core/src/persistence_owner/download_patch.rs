@@ -71,6 +71,7 @@ pub(super) async fn process(
     state: &Arc<Mutex<CoreState>>,
     db: &mpsc::SyncSender<DbRequest>,
     command: DownloadPatchCommand,
+    timing: &mut diagnostics::Timing,
     #[cfg(test)] publication_gate: &StdMutex<Option<Arc<PublicationGate>>>,
 ) -> Result<Response, PersistenceError> {
     let category_id = match command.update.category {
@@ -149,6 +150,7 @@ pub(super) async fn process(
         Ok(None) => return Ok(Response::DownloadPatched(Ok(DownloadChange::NotFound))),
         Ok(Some(value)) => value,
     };
+    timing.publish();
     #[cfg(test)]
     let gate = publication_gate.lock().unwrap().clone();
     #[cfg(test)]

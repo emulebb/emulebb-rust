@@ -248,6 +248,7 @@ pub(super) async fn process(
             .await
             .unwrap_or(Err(PersistenceError::CommitUnknown))
     };
+    request.timing.publish();
     #[cfg(test)]
     let gate = publication_gate.lock().unwrap().clone();
     #[cfg(test)]

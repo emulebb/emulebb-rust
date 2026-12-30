@@ -30,6 +30,12 @@ pub struct ParsedServerMetEntry {
 /// Parses usable server entries, retaining a valid prefix after broken framing.
 /// Records with unusable endpoints are skipped at their decoded boundaries.
 pub fn parse_server_met(data: &[u8]) -> Result<Vec<ParsedServerMetEntry>> {
+    Ok(parse_server_met_with_count(data)?.1)
+}
+
+/// Return the number of completely decoded records before endpoint filtering,
+/// alongside the same valid prefix accepted by the classic parser.
+pub fn parse_server_met_with_count(data: &[u8]) -> Result<(usize, Vec<ParsedServerMetEntry>)> {
     ensure!(data.len() >= 5, "server.met payload too short");
     let version = data[0];
     ensure!(
@@ -43,7 +49,8 @@ pub fn parse_server_met(data: &[u8]) -> Result<Vec<ParsedServerMetEntry>> {
         anyhow::bail!("implausible server.met count {count}");
     }
 
-    let mut servers = Vec::with_capacity(count.min(4096) as usize);
+    let mut read = 0;
+    let mut servers = Vec::with_capacity((count as usize).min(4096).min((data.len() - pos) / 10));
     for _ in 0..count {
         if data.len().saturating_sub(pos) < 10 {
             tracing::warn!(
@@ -68,7 +75,7 @@ pub fn parse_server_met(data: &[u8]) -> Result<Vec<ParsedServerMetEntry>> {
                     // WHY: variable-length tag corruption loses the next record
                     // boundary. Keep the verified prefix without guessing offsets.
                     tracing::warn!(accepted = servers.len(), %error, "server.met record framing is invalid");
-                    return Ok(servers);
+                    return Ok((read, servers));
                 }
             };
             let consumed = (data.len() - pos) - rest.len();
@@ -83,11 +90,12 @@ pub fn parse_server_met(data: &[u8]) -> Result<Vec<ParsedServerMetEntry>> {
             }
         }
 
+        read += 1;
         if !ip.is_unspecified() && port != 0 {
             servers.push(ParsedServerMetEntry { ip, port, name });
         }
     }
-    Ok(servers)
+    Ok((read, servers))
 }
 
 #[cfg(test)]

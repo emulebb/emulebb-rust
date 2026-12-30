@@ -191,6 +191,7 @@ pub(super) async fn process(
             let SqlOutcome::Read(current) = sql(db, SqlCommand::Read).await? else {
                 return Err(PersistenceError::Worker);
             };
+            request.timing.publish();
             let admitted = state.lock().await.settings.clone();
             let lease = request.permit.transfer_bytes(RESULT_BYTES)?;
             let desired = current.saved.values();
@@ -256,6 +257,7 @@ pub(super) async fn process(
                 }
                 _ => return Err(PersistenceError::CommitUnknown),
             }
+            request.timing.publish();
             #[cfg(test)]
             let gate = publication_gate.lock().unwrap().clone();
             #[cfg(test)]

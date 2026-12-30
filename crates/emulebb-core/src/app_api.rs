@@ -7,6 +7,12 @@ impl EmulebbCore {
         &self.instance_id
     }
 
+    /// Recent download storage waits from the bounded scheduler observation
+    /// window. Read the same expiry as the waiting detail, without probing disk.
+    pub fn download_storage_wait_count(&self) -> usize {
+        self.download_attempts.storage_wait_count()
+    }
+
     pub fn diagnostic_writer_health(&self) -> emulebb_diagnostics::DiagWriterHealth {
         emulebb_diagnostics::writer_health()
     }

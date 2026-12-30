@@ -323,6 +323,55 @@ fn prior_source_profile(profile: &Path, revision: i64) -> Connection {
 }
 
 #[test]
+fn schema_157_preserves_discovery_preferences_and_uses_the_original_seed_default() {
+    let temp = tempfile::tempdir().unwrap();
+    let profile = temp.path();
+    let db = old_profile(profile, 157);
+    db.execute_batch(ENSURE_COMPATIBILITY_TABLE).unwrap();
+    db.execute_batch("INSERT INTO profile_compatibility(id,stable_schema) VALUES (1,157);")
+        .unwrap();
+    let overrides =
+        r#"{"network":{"autoConnect":false,"ed2kEnabled":false},"sharing":{"kadBuddyMaxSlots":0}}"#;
+    db.execute(
+        "UPDATE app_settings SET overrides_json=?,revision=18 WHERE id=1",
+        [overrides],
+    )
+    .unwrap();
+    let identity = profile_identity(&db).unwrap();
+    drop(db);
+    let upgrade = prepare_owned(
+        profile,
+        "stable",
+        migrations::MIN_SUPPORTED_SCHEMA,
+        migrations::STEPS,
+    )
+    .unwrap();
+    let backup = backup_directory(profile, upgrade.pending.as_ref().unwrap().id);
+    upgrade.finish(profile).unwrap();
+    for (directory, version) in [(backup.as_path(), 157), (profile, SCHEMA_VERSION)] {
+        let db = existing_database(directory).unwrap().unwrap();
+        assert_eq!(schema_version(&db).unwrap(), version);
+        assert_eq!(profile_identity(&db).unwrap(), identity);
+        let row = db
+            .query_row(
+                "SELECT revision,overrides_json FROM app_settings WHERE id=1",
+                [],
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
+            )
+            .unwrap();
+        assert_eq!(row, (18, overrides.to_owned()));
+    }
+    let reopened = crate::DaemonProfile::load_for_import(profile.to_owned()).unwrap();
+    let metadata = reopened.open_metadata_store().unwrap();
+    let settings = metadata.load_app_settings().unwrap();
+    let values = settings.saved.values();
+    assert!(values.network.auto_seed_discovery);
+    assert!(!values.network.auto_connect);
+    assert!(!values.network.ed2k_enabled);
+    assert_eq!(values.sharing.kad_buddy_max_slots, 0);
+}
+
+#[test]
 fn schema_156_adds_empty_buddy_hints_and_preserves_controls_and_backup() {
     let temp = tempfile::tempdir().unwrap();
     let profile = temp.path();

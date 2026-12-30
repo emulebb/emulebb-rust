@@ -133,6 +133,10 @@ pub fn router_with_shutdown(
         .route("/api/v1/kad", get(kad))
         .route("/api/v1/kad/nodes", get(kad_nodes))
         .route(
+            "/api/v1/kad/operations/import-nodes-file",
+            post(kad_import_nodes_file),
+        )
+        .route(
             "/api/v1/kad/operations/import-nodes-url",
             post(kad_import_nodes_url),
         )
@@ -148,6 +152,10 @@ pub fn router_with_shutdown(
         .route(
             "/api/v1/servers/operations/disconnect",
             post(servers_disconnect),
+        )
+        .route(
+            "/api/v1/servers/operations/import-met-file",
+            post(servers_import_met_file),
         )
         .route(
             "/api/v1/servers/operations/import-met-url",

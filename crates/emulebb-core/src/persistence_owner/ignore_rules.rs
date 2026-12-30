@@ -135,6 +135,7 @@ pub(super) async fn process(
         return Err(PersistenceError::Worker);
     };
     if changed {
+        request.timing.publish();
         #[cfg(test)]
         {
             let gate = publication_gate.lock().unwrap().clone();

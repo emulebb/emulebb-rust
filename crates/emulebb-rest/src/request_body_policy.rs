@@ -44,6 +44,14 @@ pub(crate) fn shutdown_response() -> Response {
     .into_response()
 }
 
+pub(crate) fn discovery_upload_limit(path: &str) -> Option<usize> {
+    match path {
+        "/api/v1/servers/operations/import-met-file" => Some(emulebb_core::SERVER_MET_MAX_BYTES),
+        "/api/v1/kad/operations/import-nodes-file" => Some(emulebb_core::NODES_DAT_MAX_BYTES),
+        _ => None,
+    }
+}
+
 pub(crate) async fn enforce_api_request_body_limit(
     State(stop): State<Option<tokio::sync::watch::Sender<bool>>>,
     request: Request<Body>,
@@ -52,7 +60,7 @@ pub(crate) async fn enforce_api_request_body_limit(
     let maximum = if request.uri().path() == "/api/v1/settings" {
         emulebb_settings::product::MAX_PATCH_BYTES
     } else {
-        MAX_API_REQUEST_BODY_BYTES
+        discovery_upload_limit(request.uri().path()).unwrap_or(MAX_API_REQUEST_BODY_BYTES)
     };
     if declared_body_is_oversized(&request, maximum) {
         return payload_too_large_response(maximum);

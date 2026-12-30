@@ -61,6 +61,7 @@ pub(super) async fn process(
     state: &Arc<Mutex<CoreState>>,
     mut command: DownloadCreateCommand,
     permit: &mut Permit,
+    timing: &mut diagnostics::Timing,
     #[cfg(test)] publication_gate: &StdMutex<Option<Arc<PublicationGate>>>,
 ) -> anyhow::Result<(bool, DownloadCreateReply)> {
     // Category mutations use this same serialized owner. Resolve here so a
@@ -97,6 +98,7 @@ pub(super) async fn process(
             Some(command.on_created),
         )
         .await?;
+    timing.publish();
     #[cfg(test)]
     let gate = publication_gate.lock().unwrap().clone();
     #[cfg(test)]

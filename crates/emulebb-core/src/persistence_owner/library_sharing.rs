@@ -13,6 +13,12 @@ pub(super) struct SharingCommand {
     runtime: Arc<Ed2kTransferRuntime>,
 }
 
+impl SharingCommand {
+    pub(super) fn is_bulk(&self) -> bool {
+        self.request.hashes.len() > 1
+    }
+}
+
 const REPLY_BYTES: usize = RESULT_BYTES + SHARING_WIRE_BYTES;
 
 impl PersistenceOwner {

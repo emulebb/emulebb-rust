@@ -99,7 +99,7 @@ use emulebb_metadata::{
     MetadataKadSourceRoute, MetadataLocalShareEntry, MetadataStore, MetadataTransferPublishEntry,
 };
 pub use http_client::http_client_builder;
-pub use persistence_owner::PersistenceError;
+pub use persistence_owner::{PersistenceDiagnostics, PersistenceError, PersistenceLatency};
 use time::OffsetDateTime;
 use tokio::{
     net::TcpListener,
@@ -223,7 +223,9 @@ mod kad_udp_firewall_check;
 mod lifecycle;
 mod local_search_response;
 mod network_api;
-pub use network_api::{AutomaticStartupRouteInterrupted, InitialMappingUnavailable};
+pub use network_api::{
+    AutomaticStartupRouteInterrupted, DiscoveryImportReport, InitialMappingUnavailable,
+};
 mod network_binding;
 mod network_diagnostics;
 mod persistence_owner;

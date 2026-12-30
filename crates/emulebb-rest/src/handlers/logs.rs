@@ -1,7 +1,4 @@
 //! Log buffer REST handlers (`/logs`, `/logs/operations/clear`).
-//!
-//! Extracted verbatim from `lib.rs` during the maintainability restructuring;
-//! behavior is unchanged.
 
 use axum::{body::Bytes, extract::RawQuery, http::StatusCode, response::IntoResponse};
 use serde_json::{Value, json};
@@ -29,7 +26,14 @@ pub(crate) async fn logs(RawQuery(raw_query): RawQuery) -> impl IntoResponse {
         Err(response) => return *response,
     };
     let limit = query.limit.unwrap_or(200).max(1);
-    api_collection(recent_log_values(limit)).into_response()
+    let page = log_buffer::recent_log_page(limit);
+    let headers = [
+        ("x-log-instance", page.instance.to_string()),
+        ("x-log-clears", page.clears.to_string()),
+        ("x-log-sequence", page.sequence.to_string()),
+        ("x-log-retained", page.retained.to_string()),
+    ];
+    (headers, api_collection(page.items)).into_response()
 }
 
 pub(crate) async fn clear_logs(body: Bytes) -> impl IntoResponse {

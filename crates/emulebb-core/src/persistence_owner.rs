@@ -9,7 +9,7 @@ use std::{
 };
 use tokio::sync::{Mutex, mpsc as async_mpsc, oneshot};
 
-use crate::{Friend, core_state::CoreState, kad_persistence, profile_state};
+use crate::{DiscoveryImportReport, Friend, core_state::CoreState, kad_persistence, profile_state};
 use emulebb_kad_dht::{
     DhtNode, RoutingProjection, RoutingSnapshotContact, bootstrap::BootstrapOnlyNodes,
 };
@@ -19,6 +19,8 @@ use emulebb_metadata::{
 
 pub(crate) mod category;
 pub(crate) mod content_observations;
+mod diagnostics;
+pub use diagnostics::{PersistenceDiagnostics, PersistenceLatency};
 mod download;
 mod download_create;
 pub(crate) use download_create::DownloadCreateCommand;
@@ -182,7 +184,7 @@ enum Response {
     KadAttached(KadAttachGuard),
     KadCheckpointed,
     KadPublishCacheWritten(Option<i64>),
-    KadImported(Result<usize, String>),
+    KadImported(Result<DiscoveryImportReport, String>),
 }
 
 impl Response {
@@ -260,6 +262,7 @@ struct Request {
     permit: Permit,
     response: oneshot::Sender<Result<Response, PersistenceError>>,
     enqueued: Instant,
+    timing: diagnostics::Timing,
     handoff: Option<oneshot::Receiver<()>>,
     released: oneshot::Sender<()>,
 }
@@ -339,7 +342,17 @@ impl ByteLease {
     }
 }
 
+/// Local uploads can acknowledge an empty profile. Fetched sources must
+/// contribute usable seeds, and first-run sources can only claim pending lists.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DiscoverySource {
+    FirstRun,
+    Import,
+    LocalFile,
+}
+
 struct KadInput {
+    local_file: bool,
     bytes: Vec<u8>,
     _ingress: ByteLease,
 }
@@ -466,13 +479,12 @@ enum DbCommand {
 }
 
 enum KadMergeOutcome {
-    BootstrapOnly(BootstrapOnlyNodes),
+    BootstrapOnly(usize, BootstrapOnlyNodes),
     Invalid(String),
-    Conflict,
-    NoAccepted,
+    NotApplied(DiscoveryImportReport),
     Applied {
         revision: i64,
-        accepted: usize,
+        report: DiscoveryImportReport,
         records: Vec<RoutingSnapshotContact>,
     },
 }
@@ -572,6 +584,7 @@ impl PersistenceSlot {
 
 /// One coordinator and one blocking worker. Clones share admission and ordering.
 pub(crate) struct PersistenceOwner {
+    counters: Arc<diagnostics::Counters>,
     admission: Arc<StdMutex<Admission>>,
     join: Mutex<DrainState>,
     #[cfg(test)]
@@ -1108,7 +1121,8 @@ impl PersistenceOwner {
                             continue;
                         }
                         outcome = &mut active.completion => {
-                            let active = active_category.take().expect("active category");
+                            let mut active = active_category.take().expect("active category");
+                            active.request.timing.finish(Instant::now());
                             let result = match outcome {
                                 Ok(()) => active.result,
                                 Err(error) => {
@@ -1152,6 +1166,7 @@ impl PersistenceOwner {
                         }
                     }
                 };
+                request.timing.dispatch(Instant::now());
                 let category_command = matches!(&request.command, Command::Category(_));
                 tracing::debug!(
                     queue_ms = request.enqueued.elapsed().as_millis() as u64,
@@ -1170,6 +1185,7 @@ impl PersistenceOwner {
                             &gate,
                         )
                         .await;
+                        request.timing.finish(Instant::now());
                         (request, result)
                     });
                     continue;
@@ -1190,8 +1206,12 @@ impl PersistenceOwner {
                     .await
                 };
                 if matches!(&result, Ok(Response::RetrySearchTransition)) {
+                    request.timing.pause(Instant::now());
                     search_retries.defer(request);
                     continue;
+                }
+                if category_continuation.is_none() {
+                    request.timing.finish(Instant::now());
                 }
                 let uncertain_commit = match &result {
                     Err(PersistenceError::CommitUnknown) => true,
@@ -1265,6 +1285,7 @@ impl PersistenceOwner {
             }
         });
         Ok(Arc::new(Self {
+            counters: Arc::default(),
             admission,
             join: Mutex::new(DrainState {
                 join: Some(join),
@@ -1391,6 +1412,7 @@ impl PersistenceOwner {
     ) -> Result<CommandReceipt, PersistenceError> {
         let (response, receive) = oneshot::channel();
         let (released, release_complete) = oneshot::channel();
+        let started = Instant::now();
         let is_attach;
         {
             let admission = self
@@ -1420,6 +1442,7 @@ impl PersistenceOwner {
                     .checked_add(charge)
                     .is_none_or(|n| n > MAX_BYTES)
             {
+                self.counters.busy();
                 return Err(PersistenceError::Busy);
             }
             quota.slots += 1;
@@ -1433,21 +1456,28 @@ impl PersistenceOwner {
             is_attach = matches!(&command, Command::KadAttach(_));
             // Sending under the same lock makes close/admission a single boundary.
             let sender = admission.sender.as_ref().expect("checked sender").clone();
+            let class = command.class();
+            let enqueued = Instant::now();
             let sent = sender.try_send(Request {
                 command,
                 permit,
                 response,
-                enqueued: Instant::now(),
+                enqueued,
+                timing: diagnostics::Timing::new(class, Arc::clone(&self.counters), enqueued),
                 handoff: None,
                 released,
             });
             drop(admission);
             if let Err(error) = sent {
                 return Err(match error {
-                    async_mpsc::error::TrySendError::Full(_) => PersistenceError::Busy,
+                    async_mpsc::error::TrySendError::Full(_) => {
+                        self.counters.busy();
+                        PersistenceError::Busy
+                    }
                     async_mpsc::error::TrySendError::Closed(_) => PersistenceError::Worker,
                 });
             }
+            class.admit(&self.counters, enqueued.duration_since(started));
         }
         Ok(CommandReceipt {
             response: receive,
@@ -1739,6 +1769,7 @@ async fn process(
     let DbResponse::Friend(friend, recovered) = outcome else {
         return Err(PersistenceError::Worker);
     };
+    request.timing.publish();
     #[cfg(test)]
     let gate = publication_gate.lock().unwrap().clone();
     #[cfg(test)]
