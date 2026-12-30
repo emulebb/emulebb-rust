@@ -424,6 +424,16 @@ pub(in crate::ed2k_tcp) async fn drive_download_session(
 
 pub(super) async fn drive_download_session_with_stop(
     options: DownloadSessionOptions<'_>,
+    stop: Option<&mut DirectPeerStop>,
+) -> Result<Ed2kPeerDownloadOutcome> {
+    // WHY: joining two peers can overflow the thread stack when each caller
+    // embeds the entire duplex packet loop. Pin it once per file session so
+    // direct and callback owners still poll and cancel it in place.
+    Box::pin(run_download_session(options, stop)).await
+}
+
+async fn run_download_session(
+    options: DownloadSessionOptions<'_>,
     mut stop: Option<&mut DirectPeerStop>,
 ) -> Result<Ed2kPeerDownloadOutcome> {
     let DownloadSessionOptions {
@@ -2396,6 +2406,22 @@ mod tests {
         peer_holds_needed_part,
     };
     use crate::ed2k_transfer::Ed2kPieceState;
+
+    #[test]
+    fn download_session_keeps_the_packet_loop_out_of_caller_futures() {
+        fn future_size<A, B, F: Future>(_: impl FnOnce(A, B) -> F) -> usize {
+            std::mem::size_of::<F>()
+        }
+
+        // Allow the unpolled options and stop handle, including a prepared
+        // grant, without relying on an exact compiler-specific layout.
+        let bytes = future_size(super::drive_download_session_with_stop);
+        eprintln!("inline download session is {bytes} bytes");
+        assert!(
+            bytes <= 4 * 1024,
+            "inline download session is {bytes} bytes"
+        );
+    }
 
     #[tokio::test(start_paused = true)]
     async fn protected_yield_keeps_idle_prefetch_but_retires_partial_packet_assembly() {
