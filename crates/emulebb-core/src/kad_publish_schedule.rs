@@ -286,16 +286,22 @@ impl KadPublishSchedule {
     /// keyword itself is not load-deferred (oracle `CIndexed::SendStoreRequest`
     /// refuses a keyword with a live load entry).
     pub(crate) fn keyword_due(&self, file_hash: &str, keyword: &str, now: Instant) -> bool {
+        self.keyword_file_due(file_hash, keyword, now)
+            && self.keyword_target_available(keyword, now)
+    }
+
+    fn keyword_file_due(&self, file_hash: &str, keyword: &str, now: Instant) -> bool {
         let last_publish = self
             .files
             .get(file_hash)
             .and_then(|state| state.keywords.get(keyword))
             .copied();
-        if last_publish.is_some_and(|last| {
-            elapsed_since_publish(self.monotonic_nanos(now), last) < KAD_KEYWORD_REPUBLISH_INTERVAL
-        }) {
-            return false;
-        }
+        last_publish.is_none_or(|last| {
+            elapsed_since_publish(self.monotonic_nanos(now), last) >= KAD_KEYWORD_REPUBLISH_INTERVAL
+        })
+    }
+
+    fn keyword_target_available(&self, keyword: &str, now: Instant) -> bool {
         if self.keyword_load_deferrals.by_target.is_empty()
             && self.keyword_pacing.by_target.is_empty()
         {

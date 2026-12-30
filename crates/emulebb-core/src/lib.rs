@@ -5744,8 +5744,14 @@ async fn kad_keyword_publish_entries_for_shared_catalog_keyword(
 ) -> Result<Vec<(String, KeywordPublishEntry, Advertisement)>> {
     let shared_catalog = runtime.shared_catalog();
     let guard = shared_catalog.read().await;
-    let mut selected =
-        schedule.keyword_files(&guard, now_unix_ms, triggering_file_hash, keyword, limit);
+    let mut selected = schedule.keyword_files(
+        &guard,
+        Instant::now(),
+        now_unix_ms,
+        triggering_file_hash,
+        keyword,
+        limit,
+    );
     let files = selected
         .iter()
         .map(|entry| (entry.file_hash.as_str(), entry.file_size))
@@ -5838,8 +5844,14 @@ fn kad_keyword_publish_entries_for_catalog_keyword(
     keyword: &str,
     limit: usize,
 ) -> Vec<(String, KeywordPublishEntry)> {
-    let selected =
-        select_kad_keyword_files(entries, now_unix_ms, triggering_file_hash, keyword, limit);
+    let selected = select_kad_keyword_files(
+        entries,
+        now_unix_ms,
+        triggering_file_hash,
+        keyword,
+        limit,
+        |_| true,
+    );
     kad_keyword_publish_entries_for_keyword(&selected, keyword, limit, 0)
 }
 
@@ -5849,6 +5861,7 @@ fn select_kad_keyword_files(
     triggering_file_hash: &str,
     keyword: &str,
     limit: usize,
+    due: impl Fn(&Ed2kSharedEntry) -> bool,
 ) -> Vec<KadKeywordPublishCandidate> {
     if limit == 0 {
         return Vec::new();
@@ -5879,7 +5892,8 @@ fn select_kad_keyword_files(
     // need owned names, metadata and keyword vectors.
     let mut ranked = Vec::with_capacity(limit.saturating_mul(2).min(entries.len()));
     for (sequence, entry) in eligible {
-        if !ed2k_sources::contains_publish_keyword(&entry.display_name, keyword)
+        if !due(entry)
+            || !ed2k_sources::contains_publish_keyword(&entry.display_name, keyword)
             || entry.parsed_hash().is_err()
         {
             continue;

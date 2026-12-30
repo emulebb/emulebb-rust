@@ -245,6 +245,13 @@ fn overlapping_six_second_searches_keep_fractional_turns_available() {
                 }
             }
         }
+        eprintln!(
+            "kad_overlap service_s={} fanout={} mixed={mixed} source_starts={} keyword_starts={}",
+            3 * TICK,
+            link.fanout,
+            admitted[0],
+            admitted[1]
+        );
         assert!(admitted[0] >= demand.eligible, "{admitted:?}");
         assert!(admitted[1] * KEYWORD_SECONDS / SOURCE_SECONDS >= demand.keyword_eligible);
     }
