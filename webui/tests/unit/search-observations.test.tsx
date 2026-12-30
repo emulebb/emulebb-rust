@@ -1,7 +1,7 @@
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/preact";
 import { describe, expect, it, vi } from "vitest";
 import { RestClient, type SearchObservation } from "../../src/api";
-import { SearchObservations } from "../../src/searchObservations";
+import { ReportedNameTooltip, SearchObservations } from "../../src/searchObservations";
 import { corroboratedNameDisagreement } from "../../src/searchNameAdvisory";
 import { emptySearchLocalEvidence } from "../fixtures/searchLocalEvidence";
 
@@ -51,6 +51,81 @@ describe("filename disagreement", () => {
     expect(corroboratedNameDisagreement([...Array(25).fill(firstGroup).flat(), ...secondGroup])).toBeNull();
     expect(corroboratedNameDisagreement([...firstGroup, ...secondGroup].reverse()))
       .toEqual(["Aurora Archive.mkv", "Granite Ledger.mkv"]);
+  });
+});
+
+describe("ReportedNameTooltip", () => {
+  it("reveals a focused name below the viewport before positioning its preview", async () => {
+    const client = new RestClient();
+    const getPage = vi.spyOn(client, "getPage").mockResolvedValue({ data: [row("1", "Manual.pdf")], meta: meta(null) });
+    render(<ReportedNameTooltip client={client} session="7" claim="11" name="Guide.pdf" />);
+    const name = screen.getByText("Guide.pdf");
+    let top = window.innerHeight + 100;
+    vi.spyOn(name, "getBoundingClientRect").mockImplementation(() => new DOMRect(20, top, 90, 20));
+    name.scrollIntoView = (options) => {
+      if (typeof options === "object" && options.behavior === "instant") top = window.innerHeight - 20;
+    };
+    act(() => name.focus());
+    await screen.findByText("Manual.pdf");
+    expect(screen.getByRole("tooltip")).toHaveStyle({ bottom: "20px" });
+    fireEvent.scroll(document);
+    expect(name).toHaveFocus();
+    expect(screen.getByRole("tooltip")).toHaveTextContent("Manual.pdf");
+    expect(getPage).toHaveBeenCalledOnce();
+  });
+
+  it("keeps one pending request as keyboard focus scrolls a result into view", async () => {
+    const client = new RestClient();
+    let resolvePage!: (page: { data: SearchObservation[]; meta: ReturnType<typeof meta> }) => void;
+    const getPage = vi.spyOn(client, "getPage")
+      .mockImplementation(() => new Promise((resolve) => { resolvePage = resolve; }));
+    const view = () => <div class="table-wrap">
+      <ReportedNameTooltip client={client} session="7" claim="11" name="Guide.pdf" />
+    </div>;
+    const { rerender } = render(view());
+    const name = screen.getByText("Guide.pdf");
+    const table = name.parentElement!;
+    vi.spyOn(table, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 0, 400, 200));
+    const bounds = vi.spyOn(name, "getBoundingClientRect").mockReturnValue(new DOMRect(24, 144, 90, 20));
+    act(() => name.focus());
+    expect(await screen.findByRole("tooltip")).toHaveStyle({ left: "24px", top: "164px" });
+    const signal = getPage.mock.calls[0][1];
+    rerender(view());
+    bounds.mockReturnValue(new DOMRect(10, 120, 90, 20));
+    fireEvent.scroll(table, { bubbles: false });
+    expect(name).toHaveFocus();
+    expect(signal?.aborted).toBe(false);
+    expect(screen.getByRole("tooltip")).toHaveStyle({ left: "10px", top: "140px" });
+    await act(async () => {
+      resolvePage({ data: [row("1", "Manual.pdf")], meta: meta(null) });
+    });
+    expect(screen.getByRole("tooltip")).toHaveTextContent("Manual.pdf");
+    expect(getPage).toHaveBeenCalledOnce();
+    fireEvent.keyDown(name, { key: "Escape" });
+    expect(screen.queryByRole("tooltip")).toBeNull();
+    expect(name).toHaveFocus();
+  });
+
+  it("dismisses hover previews and names scrolled outside the table", async () => {
+    const client = new RestClient();
+    const getPage = vi.spyOn(client, "getPage").mockResolvedValue({ data: [], meta: meta(null) });
+    render(<div class="table-wrap">
+      <ReportedNameTooltip client={client} session="7" claim="11" name="Guide.pdf" />
+    </div>);
+    const name = screen.getByText("Guide.pdf");
+    const table = name.parentElement!;
+    vi.spyOn(table, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 0, 300, 150));
+    const bounds = vi.spyOn(name, "getBoundingClientRect").mockReturnValue(new DOMRect(20, 30, 90, 20));
+    fireEvent.mouseEnter(name);
+    await screen.findByRole("tooltip");
+    fireEvent.scroll(table);
+    expect(screen.queryByRole("tooltip")).toBeNull();
+    act(() => name.focus());
+    await screen.findByRole("tooltip");
+    bounds.mockReturnValue(new DOMRect(-110, 30, 90, 20));
+    fireEvent.scroll(table);
+    expect(screen.queryByRole("tooltip")).toBeNull();
+    expect(getPage).toHaveBeenCalledTimes(2);
   });
 });
 

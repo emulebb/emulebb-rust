@@ -1035,8 +1035,9 @@ td {
 }
 
 .search-filters .form-row input[type="number"] {
-  /* WHY: Leave room for the longer hints and the browser's stepper before wrapping the row. */
-  flex-basis: 16rem;
+  /* WHY: Size for the 24-character hints, padding and number stepper even
+     with a wide system font. A lone field can still shrink on a phone. */
+  flex-basis: max(16rem, 32ch);
 }
 
 .search-result-options .check {
@@ -2073,6 +2074,12 @@ td {
     min-inline-size: var(--phone-identity-width);
   }
 
+  /* Give wider system fonts room for the first three columns without clipping the state pill. */
+  .download-list-panel > .table-region > .table-wrap {
+    margin-inline: -0.75rem;
+    max-width: none;
+  }
+
   /* WHY: Keep Progress visible beside the pinned name and state at 390px without shrinking the action target. */
   .table-wrap:has(> .transfers-table) {
     --phone-identity-width: clamp(9rem, 37vw, 14rem);
@@ -2083,7 +2090,11 @@ td {
   }
 
   /* Separate the first three summary columns from rates and sharing controls on a phone. */
-  .table-wrap > :is(.transfers-table, .library-files-table) > :is(thead, tbody) > tr > :nth-child(4) {
+  .table-wrap > .transfers-table > :is(thead, tbody) > tr > :nth-child(4) {
+    padding-inline-start: 2.5rem;
+  }
+
+  .table-wrap > .library-files-table > :is(thead, tbody) > tr > :nth-child(4) {
     padding-inline-start: 1.5rem;
   }
 

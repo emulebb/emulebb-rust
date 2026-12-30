@@ -806,6 +806,19 @@ jobs:
           PCPNATPMP_ROOT: ${{ github.workspace }}/.ci/emulebb-libpcpnatpmp
         run: python tools/rust_quality_gate.py ci-quality
 
+      # Playwright keeps traces only for failed tests. Its staged browser
+      # directory is outside the quality report, so retain these explicitly.
+      - name: Retain failed WebUI browser cases
+        if: ${{ failure() && needs.change-scope.outputs.scope == 'full' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: webui-failure-${{ github.sha }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/emulebb-rust-out/builds/rust/webui-test-source/webui/test-results/*/error-context.md
+            ${{ runner.temp }}/emulebb-rust-out/builds/rust/webui-test-source/webui/test-results/*/trace.zip
+          if-no-files-found: ignore
+          retention-days: 3
+
       - name: Lightweight documentation policy gate
         if: ${{ needs.change-scope.outputs.scope == 'docs' && needs.change-scope.outputs.docs_validated == 'true' }}
         env:
