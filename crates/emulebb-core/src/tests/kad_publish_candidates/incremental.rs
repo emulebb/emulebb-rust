@@ -56,9 +56,21 @@ fn keyword_group_includes_lower_slots_without_revisiting_the_trigger() {
         KAD_KEYWORD_PUBLISH_FILE_LIMIT,
     );
     assert_eq!(group.len(), 31);
-    for (candidate, index) in group.iter().zip((2..=32).rev()) {
-        assert_eq!(candidate.file_hash, catalog[index].file_hash);
-    }
+    // Compare with the whole-catalog ranker, including deterministic jitter.
+    let expected = select_kad_keyword_files(
+        &catalog,
+        1,
+        trigger,
+        "collection",
+        KAD_KEYWORD_PUBLISH_FILE_LIMIT,
+    );
+    assert_eq!(group[0].file_hash, *trigger);
+    assert!(
+        group.iter().map(|row| &row.file_hash).eq(expected
+            .iter()
+            .filter(|row| row.file_hash != catalog[1].file_hash)
+            .map(|row| &row.file_hash))
+    );
     let edge = &catalog[0].file_hash;
     let wrapped = schedule.keyword_files(&catalog, 1, edge, "archive", count);
     assert_eq!(wrapped[0].file_hash, *edge);

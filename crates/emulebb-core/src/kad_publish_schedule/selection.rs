@@ -520,9 +520,9 @@ impl KadPublishSchedule {
             return Vec::new();
         };
         let now = self.index.now.unwrap_or(self.clock_epoch);
-        // Equal-priority shares rank newer catalog slots first. A strictly
-        // forward scan fragments a group when its highest slot triggers
-        // the refresh. Inspect both sides in the same bounded row budget.
+        // Priority and rank jitter can pick any slot in a keyword group.
+        // Forward-only scans fragment a group when a later slot triggers it.
+        // Inspect both sides in the same bounded row budget.
         // Limit the two arcs together so a short catalog cannot repeat a file.
         let len = catalog.len();
         let preceding = (limit - 1).min(len - 1);
