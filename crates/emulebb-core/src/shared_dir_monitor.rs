@@ -1546,7 +1546,15 @@ async fn reconcile_invalidated_shared_source(
     {
         Ok(share) => {
             if let Some(fingerprint) = source_fingerprint.as_ref() {
-                match admit_verified_path(core, &key, fingerprint, &share.hash, false).await {
+                match admit_verified_path(
+                    core,
+                    &key,
+                    fingerprint,
+                    &share.hash,
+                    AdmissionSource::Watch,
+                )
+                .await
+                {
                     Ok(VerifiedPathAdmission::Ignored) => {
                         return finish_unavailable_invalidated_source(core, invalidation, &key)
                             .await;
@@ -1644,14 +1652,28 @@ async fn stale_hash_is_still_present(core: &EmulebbCore, file_hash: &str) -> any
         .is_some())
 }
 
-pub(crate) async fn admit_monitored_path(
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AdmissionSource {
+    Watch,
+    InitialScan,
+    Delivery,
+}
+
+pub(crate) async fn admit_initial_path(
     core: &EmulebbCore,
     path: &Path,
     fingerprint: &NativeFileFingerprint,
     file_hash: &str,
 ) -> anyhow::Result<bool> {
     Ok(matches!(
-        admit_verified_path(core, path, fingerprint, file_hash, false).await?,
+        admit_verified_path(
+            core,
+            path,
+            fingerprint,
+            file_hash,
+            AdmissionSource::InitialScan
+        )
+        .await?,
         VerifiedPathAdmission::Admitted
     ))
 }
@@ -1707,7 +1729,14 @@ pub(crate) async fn admit_delivered_path(
     fingerprint: &NativeFileFingerprint,
     file_hash: &str,
 ) -> anyhow::Result<VerifiedPathAdmission> {
-    admit_verified_path(core, path, fingerprint, file_hash, true).await
+    admit_verified_path(
+        core,
+        path,
+        fingerprint,
+        file_hash,
+        AdmissionSource::Delivery,
+    )
+    .await
 }
 
 async fn admit_verified_path(
@@ -1715,9 +1744,20 @@ async fn admit_verified_path(
     path: &Path,
     fingerprint: &NativeFileFingerprint,
     file_hash: &str,
-    is_delivery: bool,
+    source: AdmissionSource,
 ) -> anyhow::Result<VerifiedPathAdmission> {
-    let metadata = tokio::fs::metadata(long_path(path)).await?;
+    let is_delivery = source == AdmissionSource::Delivery;
+    let metadata = match tokio::fs::metadata(long_path(path)).await {
+        Ok(metadata) => metadata,
+        Err(error)
+            if source == AdmissionSource::InitialScan
+                && error.kind() == std::io::ErrorKind::NotFound =>
+        {
+            // A vanished candidate must not suppress the exhaustive walk.
+            return Ok(VerifiedPathAdmission::Ineligible);
+        }
+        Err(error) => return Err(error.into()),
+    };
     for _ in 0..16 {
         let policy = load_shared_file_ignore_policy(core)?;
         if policy.should_ignore(path, &metadata) {
@@ -1757,10 +1797,23 @@ async fn admit_verified_path(
         let RootIoResult::Inspected(roots) = run_root_io(core, request).await? else {
             unreachable!()
         };
+        if source == AdmissionSource::InitialScan
+            && !monitored_file_fingerprint(core, path)
+                .await
+                .is_some_and(|fresh| fingerprint.safely_matches(&fresh))
+        {
+            return Ok(VerifiedPathAdmission::Ineligible);
+        }
         let mut admitted = false;
         let mut retry = false;
         for (root, observed) in roots {
-            if !root.shareable || !observed || (!root.accessible && !is_delivery) {
+            // Startup clears cached health. The first cohort can finish before
+            // the first health tick. Require a fresh directory and file probe
+            // plus normal SQL accessibility. Only delivery may restore a root.
+            if !root.shareable
+                || !observed
+                || (!root.accessible && source == AdmissionSource::Watch)
+            {
                 continue;
             }
             let root_path = &root.path;
@@ -2226,7 +2279,15 @@ async fn auto_relocate_monitored_path(core: &EmulebbCore, from: &Path, to: &Path
             return false;
         }
     }
-    match admit_verified_path(core, &new_key, fingerprint, &previous.hash, false).await {
+    match admit_verified_path(
+        core,
+        &new_key,
+        fingerprint,
+        &previous.hash,
+        AdmissionSource::Watch,
+    )
+    .await
+    {
         Ok(VerifiedPathAdmission::Admitted) => {
             if let Err(error) = core
                 .ed2k_transfers
@@ -2425,7 +2486,15 @@ async fn auto_share_monitored_path(core: &EmulebbCore, path: &Path) -> bool {
     {
         Ok(share) => {
             let admitted = if let Some(fingerprint) = source_fingerprint.as_ref() {
-                match admit_verified_path(core, &key, fingerprint, &share.hash, false).await {
+                match admit_verified_path(
+                    core,
+                    &key,
+                    fingerprint,
+                    &share.hash,
+                    AdmissionSource::Watch,
+                )
+                .await
+                {
                     Ok(VerifiedPathAdmission::Admitted) => true,
                     Ok(VerifiedPathAdmission::OutsideRoots | VerifiedPathAdmission::Ineligible) => {
                         false
