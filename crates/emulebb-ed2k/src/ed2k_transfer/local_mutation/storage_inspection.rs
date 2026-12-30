@@ -1,7 +1,11 @@
 //! Bounded filesystem execution for Core's aggregate free-space policy.
 use super::*;
 use crate::ed2k_transfer as transfer;
-use std::{collections::HashMap, path::PathBuf};
+use emulebb_metadata::DownloadJobStorage;
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+};
 
 /// One protected path. Core owns reservation/floor policy; the native owner
 /// owns blocking filesystem execution, admission, cancellation and shutdown.
@@ -12,7 +16,35 @@ pub struct StorageSpaceReservation {
     /// A positive fixed reserve in bytes, or zero to resolve it from volume capacity.
     pub floor: u64,
     pub required: bool,
+    /// Established temp storage and expected payload length. Neither implies
+    /// verified bytes or a physical reservation. Delivery copies never set this.
+    pub payload: Option<(DownloadJobStorage, u64)>,
 }
+
+impl StorageSpaceReservation {
+    /// Blocking. Only use on the filesystem owner when the uncredited claim
+    /// would prevent admission. Recheck the directory authority on both sides.
+    pub fn fully_allocated_directory(&self) -> Option<&Path> {
+        let (storage, expected) = self.payload.as_ref()?;
+        if self.bytes == 0
+            || self.bytes > *expected
+            || storage.path.parent() != Some(self.path.as_path())
+        {
+            return None;
+        }
+        job_storage::validate_storage(storage).ok()?;
+        let path = transfer::piece_store::job_payload_path(storage.path.clone());
+        if !crate::disk_space::fully_allocated_payload(
+            &crate::long_path::long_path(&path),
+            *expected,
+        ) {
+            return None;
+        }
+        job_storage::validate_storage(storage).ok()?;
+        Some(&storage.path)
+    }
+}
+
 const INPUT_BYTES: usize = 512 * 1024;
 const WORKSPACE: usize = 2 * 1024 * 1024;
 const SMALL_WORKSPACE: usize = 1024 * 1024;
@@ -37,8 +69,13 @@ impl LocalMutationRegistry {
                     value.path.is_absolute(),
                     "storage probe path must be absolute"
                 );
+                let storage_bytes = value
+                    .payload
+                    .as_ref()
+                    .map_or(0, |(storage, _)| storage.path.capacity());
                 bytes
-                    .checked_add(value.path.capacity())
+                    .checked_add(storage_bytes)
+                    .and_then(|bytes| bytes.checked_add(value.path.capacity()))
                     .ok_or_else(|| anyhow::anyhow!(LocalMutationError::TooLarge))
             })?;
         ensure!(bytes <= INPUT_BYTES, LocalMutationError::TooLarge);
@@ -109,6 +146,7 @@ mod tests {
         let (release, gate) = std::sync::mpsc::channel();
         capacity.install_probe_gate(reached, gate);
         let input = vec![StorageSpaceReservation {
+            payload: None,
             path: root.path().to_owned(),
             bytes: 0,
             floor: 0,
