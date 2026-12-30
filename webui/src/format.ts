@@ -1,3 +1,5 @@
+import type { KadStatus } from "./api";
+
 /** Shared public-name rules for immutable categories and library tags. */
 export function identityNameError(value: string): string | undefined {
   // WHY: JavaScript's $ also matches before a final newline; names must match in full.
@@ -75,14 +77,12 @@ export function formatExactSearchBytes(value: string): string {
   return tenths / 10n + "." + tenths % 10n + " " + units[unit];
 }
 
-export function firewallLabel(value: boolean | null | undefined): string {
-  if (value === true) {
-    return "firewalled";
-  }
-  if (value === false) {
-    return "open";
-  }
-  return "unknown";
+export function kadConnectionLabel(kad: KadStatus): string {
+  if (kad.blockedByVpnGuard) return "Waiting for VPN Guard";
+  if (kad.connected) return "Connected";
+  if (kad.bootstrapping) return "Bootstrapping";
+  if (kad.running) return "Starting";
+  return kad.running === false ? "Stopped" : "n/a";
 }
 
 export function lifecycleLabel(value: { state?: string } | null | undefined): string {
