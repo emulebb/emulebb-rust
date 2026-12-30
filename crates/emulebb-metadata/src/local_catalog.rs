@@ -225,6 +225,44 @@ pub(crate) fn catalog_entry(row: &Row<'_>) -> rusqlite::Result<MetadataTransferC
 }
 
 impl MetadataStore {
+    /// A SOURCE needs one complete verified data part below the physical EOF.
+    /// Persisted ranges coalesce consecutive verified pieces. The first range
+    /// therefore gives the earliest possible part end in one ordered seek.
+    pub fn partial_offer_within_payload(
+        &self,
+        token: crate::JobToken,
+        readable_bytes: u64,
+    ) -> Result<bool> {
+        use rusqlite::OptionalExtension;
+        let conn = self.connection()?;
+        let Some((start, end, part_size, size)) = conn
+            .prepare_cached(
+                "SELECT r.start_offset,r.end_offset,t.part_size_bytes,t.expected_size_bytes
+                 FROM download_jobs t JOIN download_job_verified_ranges r ON r.job_id=t.id
+                 WHERE t.id=?1 AND t.execution_generation=?2 AND t.removed_at_s IS NULL
+                   AND t.finalized_at_s IS NULL AND t.delete_requested_at_s IS NULL
+                   AND t.expected_size_bytes IS NOT NULL AND t.md4_hashset_acquired=1
+                   AND t.payload_complete=0 AND t.final_rehash_pending=0
+                 ORDER BY r.start_offset,r.end_offset LIMIT 1",
+            )?
+            .query_row(params![token.job_id.get(), token.generation], |row| {
+                Ok((
+                    row.get::<_, u64>(0)?,
+                    row.get::<_, u64>(1)?,
+                    row.get::<_, u64>(2)?,
+                    row.get::<_, u64>(3)?,
+                ))
+            })
+            .optional()?
+        else {
+            return Ok(false);
+        };
+        let first_end = start.saturating_add(part_size).min(size);
+        Ok(start < first_end
+            && start.is_multiple_of(part_size)
+            && first_end <= end.min(readable_bytes))
+    }
+
     /// Read one bounded batch from a single connection snapshot without waiting
     /// for a category writer; `None` signals that the connection is busy.
     pub fn try_verified_share_batch(

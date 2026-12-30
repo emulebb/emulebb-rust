@@ -499,7 +499,9 @@ impl Ed2kTransferRuntime {
     /// so the manifest is returned unchanged. Returns the recomputed `completed`
     /// flag (true == still a complete, fully verified file).
     pub async fn recheck_transfer(&self, token: emulebb_metadata::JobToken) -> Result<bool> {
-        self.final_recheck_transfer(token).await
+        self.recheck_transfer_with_evidence(token)
+            .await
+            .map(super::PayloadRecheck::completed)
     }
 
     /// Persist one downloaded piece into the local piece store.

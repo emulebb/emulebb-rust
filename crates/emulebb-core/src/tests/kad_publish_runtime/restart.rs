@@ -44,6 +44,125 @@ async fn read_open_source(peer: &UdpSocket, tcp: u16, udp: u16) -> NodeId {
 }
 
 #[tokio::test]
+async fn partial_payload_loss_skips_due_source_until_verified_sparse_tail_returns() {
+    use emulebb_ed2k::ed2k_transfer::{ED2K_PART_SIZE, new_transfer_job};
+    use emulebb_metadata::{DownloadIntent, DownloadJobRequest};
+    use std::fs;
+
+    let mut runtime = publish_loop_fixture("kad-partial-payload").await;
+    let root = unique_runtime_dir("kad-partial-allocation");
+    let tail = b"tail";
+    let hashes: Vec<[u8; 16]> = vec![Md4::digest(b"missing").into(), Md4::digest(tail).into()];
+    let hash = Ed2kHash::from_bytes(Md4::digest(hashes.concat()).into());
+    let size = ED2K_PART_SIZE + tail.len() as u64;
+    let request = DownloadJobRequest {
+        file_hash: hash.to_string(),
+        display_name: "sparse.bin".into(),
+        expected_size_bytes: Some(size),
+        category_id: None,
+        intent: DownloadIntent::Started,
+        piece_size: ED2K_PART_SIZE,
+    };
+    let admitted = runtime
+        .metadata_store
+        .admit_download_job(&request)
+        .unwrap()
+        .job;
+    let token = runtime
+        .metadata_store
+        .start_download_job(admitted.token, &root)
+        .unwrap()
+        .unwrap()
+        .token;
+    let transfer = &runtime.transfer_runtime;
+    let job = new_transfer_job(token, hash, request.display_name, size);
+    drop(transfer.ensure_job(&job).await.unwrap());
+    drop(transfer.store_md4_hashset(token, hashes).await.unwrap());
+    transfer.store_piece_data(token, 1, tail).await.unwrap();
+    let path = transfer.payload_path(token.job_id).unwrap();
+    let saved = path.with_extension("saved");
+    fs::rename(&path, &saved).unwrap();
+
+    let authority = ReachabilityRuntimeAuthority::new();
+    let lease = authority.begin_runtime();
+    runtime.reachability = authority.reader();
+    lease
+        .writer()
+        .set_fallback_public_ip(Ipv4Addr::new(192, 0, 2, 1));
+    lease
+        .writer()
+        .set_nat_mapped_ports(NatPortGrant::new(4762, None), None);
+    runtime.server_state.write().await.client_id = Some(0x0102_0304);
+    let udp = runtime.dht.bind_addr().unwrap().port();
+    runtime.dht.set_running(true);
+    let driver = runtime.dht.start();
+    let peer = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    super::rotation::join_private_index(&runtime.dht, &peer).await;
+    let mut tasks = JoinSet::new();
+    let mut active = KadSharedPublishActiveCounts::default();
+    // A fresh schedule for each case makes this a due physical check even
+    // inside the short retry delay. No upload or downloader opens the file.
+    for truncated in [false, true] {
+        if truncated {
+            fs::File::create(&path).unwrap().set_len(size - 1).unwrap();
+        }
+        let mut schedule = kad_publish_schedule::KadPublishSchedule::new();
+        let entry = transfer.local_entry(&hash).await.unwrap().unwrap();
+        assert_eq!(entry.encode_part_status_body(), [2, 0, 0]);
+        publish_kad_due_shared_files(&runtime, &mut schedule, &mut tasks, &mut active)
+            .await
+            .unwrap();
+        let snapshot = kad_publish_diagnostics::snapshot(&runtime.diagnostics);
+        assert_eq!(snapshot.source_due_count, 1);
+        assert_eq!(snapshot.source_attempted, 0);
+        assert!(tasks.is_empty());
+        assert!(schedule.source_due(&request.file_hash, Instant::now(), None));
+        assert!(!schedule.partial_probe_due(hash.0, Instant::now()));
+        assert_eq!(
+            peer.try_recv_from(&mut [0; 1024]).unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+    }
+    fs::remove_file(&path).unwrap();
+    fs::rename(saved, path).unwrap();
+    assert_eq!(
+        transfer
+            .local_entry(&hash)
+            .await
+            .unwrap()
+            .unwrap()
+            .encode_part_status_body(),
+        [2, 0, 2]
+    );
+    let mut schedule = kad_publish_schedule::KadPublishSchedule::new();
+    publish_kad_due_shared_files(&runtime, &mut schedule, &mut tasks, &mut active)
+        .await
+        .unwrap();
+    assert_eq!(tasks.len(), 1);
+    assert!(!schedule.source_due(&request.file_hash, Instant::now(), None));
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let target = read_open_source(&peer, 4762, udp).await;
+        assert_eq!(target, NodeId::from_be_bytes(hash.0));
+        assert_eq!(
+            tasks
+                .join_next()
+                .await
+                .unwrap()
+                .unwrap()
+                .result
+                .unwrap()
+                .acked_contacts,
+            1
+        );
+    })
+    .await
+    .unwrap();
+    runtime.dht.close_transport();
+    driver.abort();
+    let _ = driver.await;
+}
+
+#[tokio::test]
 async fn restart_refreshes_only_stale_sources_within_the_normal_budget() {
     use SourcePublishReachability::{BuddyRelay, Open};
     let mut runtime = publish_loop_fixture("kad-restart-reader").await;

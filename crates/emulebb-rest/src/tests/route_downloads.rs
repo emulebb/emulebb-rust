@@ -524,6 +524,45 @@ async fn category_delete_emits_one_bulk_reset_after_affected_downloads_are_visib
 }
 
 #[tokio::test]
+async fn peer_browse_download_cannot_supply_a_peer_or_reuse_an_expired_listing() {
+    let app = test_router();
+    let source = json!({
+        "type":"peer-browse", "browseId":"1", "hash":"42".repeat(16),
+        "name":"Second.bin", "sizeBytes":2048,
+    });
+    let (status, value) = request(
+        &app,
+        "POST",
+        "/api/v1/downloads",
+        Some(json!({"source":source})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{value}");
+    assert_eq!(value["error"]["message"], "peer browse expired");
+    for (key, invalid) in [
+        ("endpoint", json!("127.0.0.1:4662")),
+        ("userHash", json!("37".repeat(16))),
+        ("browseId", json!(1)),
+        ("browseId", json!("01")),
+        ("browseId", json!("0")),
+        ("sizeBytes", Value::Null),
+    ] {
+        let mut changed = source.clone();
+        changed[key] = invalid;
+        let (status, _) = request(
+            &app,
+            "POST",
+            "/api/v1/downloads",
+            Some(json!({"source":changed})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+    // Ordinary content remains independent of browsing.
+    assert_eq!(create(&app, 0x42, Some(2048), "stopped").await["id"], "1");
+}
+
+#[tokio::test]
 async fn creation_uses_durable_ids_and_preserves_active_duplicate_fields() {
     let app = test_router();
     let first = create(&app, 0x31, None, "stopped").await;
@@ -792,6 +831,144 @@ async fn delivery_retry_never_falls_back_to_start_for_malformed_or_stopped_work(
     assert_eq!(detail["data"].get("deliveryRetry"), Some(&Value::Null));
 }
 
+// Use the native importer in an isolated catalog to supply a real two-part
+// hashset without granting the download any pre-existing local file authority.
+async fn verification_fixture(
+    root: &std::path::Path,
+    index: &FileIndex,
+    name: &str,
+    part: u32,
+    bytes: &[u8],
+) -> (String, std::path::PathBuf) {
+    use emulebb_ed2k::ed2k_transfer::{ED2K_PART_SIZE, Ed2kTransferRuntime, new_transfer_job};
+    use emulebb_metadata::{DownloadIntent, DownloadJobRequest};
+    use std::io::{Seek, SeekFrom, Write};
+    let seed = emulebb_ed2k::long_path::long_path(&root.join(format!("seed-{name}")));
+    let offset = u64::from(part) * ED2K_PART_SIZE;
+    let size = offset + bytes.len() as u64;
+    {
+        let mut file = std::fs::File::create(&seed).unwrap();
+        file.seek(SeekFrom::Start(offset)).unwrap();
+        file.write_all(bytes).unwrap();
+    }
+    let source = FileIndex::in_memory().unwrap().metadata_store();
+    let importer = Ed2kTransferRuntime::load_or_create_with_metadata(
+        &root.join(format!("import-{name}")),
+        source.clone(),
+    )
+    .unwrap();
+    let file_hash = importer
+        .ingest_local_file(&seed, name)
+        .await
+        .unwrap()
+        .file_hash;
+    let instance = source.local_file_instance(&seed).unwrap().unwrap();
+    let content = source
+        .verified_local_content_for_instance(instance)
+        .unwrap();
+    let hashset = content
+        .md4_hashset
+        .iter()
+        .map(|hash| hex::decode(hash).unwrap().try_into().unwrap())
+        .collect();
+    let transfers = root.join("transfers");
+    let metadata = index.metadata_store();
+    let runtime =
+        Ed2kTransferRuntime::load_or_create_with_metadata(&transfers, metadata.clone()).unwrap();
+    let admitted = metadata
+        .admit_download_job(&DownloadJobRequest {
+            file_hash: file_hash.clone(),
+            display_name: name.into(),
+            expected_size_bytes: Some(size),
+            category_id: None,
+            intent: DownloadIntent::Started,
+            piece_size: ED2K_PART_SIZE,
+        })
+        .unwrap()
+        .job;
+    let token = metadata
+        .start_download_job(admitted.token, &transfers)
+        .unwrap()
+        .unwrap()
+        .token;
+    let job = new_transfer_job(token, file_hash.parse().unwrap(), name.into(), size);
+    drop(runtime.ensure_job(&job).await.unwrap());
+    drop(runtime.store_md4_hashset(token, hashset).await.unwrap());
+    runtime.store_piece_data(token, part, bytes).await.unwrap();
+    (
+        token.job_id.to_string(),
+        runtime.payload_path(token.job_id).unwrap(),
+    )
+}
+
+#[tokio::test]
+async fn verify_reports_only_the_bytes_checked_per_item_across_delivery_and_damage() {
+    let root = unique_test_dir("verify-coverage");
+    let incoming = root.join("incoming");
+    std::fs::create_dir(&incoming).unwrap();
+    let index = FileIndex::in_memory().unwrap();
+    let (full, _) = verification_fixture(&root, &index, "Full.bin", 0, b"whole").await;
+    let (partial, payload) = verification_fixture(&root, &index, "Partial.bin", 1, b"tail").await;
+    let core = Arc::new(
+        EmulebbCore::new("test", index, root.join("transfers"))
+            .unwrap()
+            .with_incoming_dir(incoming.clone()),
+    );
+    let app = router(
+        Arc::clone(&core),
+        RestServerSettings {
+            api_key: "secret".into(),
+            web_root_dir: None,
+        },
+    );
+    let stopped = create(&app, 0x5c, None, "stopped").await["id"].clone();
+    let path = "/api/v1/downloads/verify";
+    let (status, value) = request(
+        &app,
+        "POST",
+        path,
+        Some(json!({"ids":[full,stopped,partial,"999"]})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::MULTI_STATUS, "{value}");
+    assert_eq!(
+        value["data"][0],
+        json!({"id":full,"status":"accepted","httpStatus":200,"verification":"full"})
+    );
+    assert_eq!(
+        value["data"][1],
+        json!({"id":stopped,"status":"unchanged","httpStatus":200,"verification":"no-storage"})
+    );
+    assert_eq!(
+        value["data"][2],
+        json!({"id":partial,"status":"accepted","httpStatus":200,"verification":"partial"})
+    );
+    assert_eq!(value["data"][3]["error"]["code"], "NOT_FOUND");
+    assert!(value["data"][3].get("verification").is_none());
+
+    assert_eq!(core.maintain_download_delivery().await.unwrap(), 1);
+    let output = incoming.join("Full.bin");
+    assert_eq!(std::fs::read(&output).unwrap(), b"whole");
+    std::fs::write(payload, b"").unwrap();
+    std::fs::remove_file(&output).unwrap();
+    std::fs::write(&output, b"wrong").unwrap();
+    for (code, evidence) in [
+        ("OUTPUT_DAMAGED", "partial-damaged"),
+        ("OUTPUT_MISSING", "no-verified-parts"),
+    ] {
+        let (status, value) =
+            request(&app, "POST", path, Some(json!({"ids":[full,partial]}))).await;
+        assert_eq!(status, StatusCode::MULTI_STATUS, "{value}");
+        assert_eq!(value["data"][0]["error"]["code"], code, "{value}");
+        assert!(value["data"][0].get("verification").is_none());
+        assert_eq!(value["data"][1]["verification"], evidence, "{value}");
+        if code == "OUTPUT_DAMAGED" {
+            std::fs::remove_file(&output).unwrap();
+        }
+    }
+    core.drain_persistence().await.unwrap();
+}
+
 #[tokio::test]
 async fn admitted_actions_return_ordered_multistatus_and_failed_items_have_typed_errors() {
     let app = test_router();
@@ -813,6 +990,13 @@ async fn admitted_actions_return_ordered_multistatus_and_failed_items_have_typed
     assert_eq!(value["data"][1]["error"]["code"], "NOT_FOUND");
     assert!(value["data"][1]["error"]["details"].is_object());
     assert_eq!(value["data"][2]["id"], "2");
+    assert!(
+        value["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|item| item.get("verification").is_none())
+    );
     let (_, value) = request(
         &app,
         "POST",
@@ -825,7 +1009,7 @@ async fn admitted_actions_return_ordered_multistatus_and_failed_items_have_typed
             .as_array()
             .unwrap()
             .iter()
-            .all(|item| item["status"] == "unchanged"),
+            .all(|item| item["status"] == "unchanged" && item["verification"] == "no-storage"),
         "unexpected verification items: {value}"
     );
     let (status, _) = request(

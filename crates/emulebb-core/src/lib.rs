@@ -177,7 +177,7 @@ mod download_scheduler;
 mod download_selection;
 pub use download_controls::{
     DownloadAction, DownloadChange, DownloadControlBatch, DownloadControlError,
-    DownloadControlResult,
+    DownloadControlResult, DownloadVerification,
 };
 mod downloads;
 use download_attempts::DownloadAttemptControl;

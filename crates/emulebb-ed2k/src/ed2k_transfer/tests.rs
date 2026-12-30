@@ -913,7 +913,13 @@ async fn recheck_transfer_detects_corruption_and_marks_part_for_redownload() {
     assert!(complete.completed);
 
     // A recheck of the intact file leaves it complete (both parts re-verify).
-    assert!(runtime.recheck_transfer(job.token).await.unwrap());
+    assert_eq!(
+        runtime
+            .recheck_transfer_with_evidence(job.token)
+            .await
+            .unwrap(),
+        super::PayloadRecheck::Full
+    );
     let after_clean = runtime.manifest(job.token).await.unwrap();
     assert!(after_clean.completed);
 
@@ -931,7 +937,13 @@ async fn recheck_transfer_detects_corruption_and_marks_part_for_redownload() {
 
     // Recheck must now detect the corruption: not complete, part 1 demoted to
     // Missing (re-download), part 0 still Verified.
-    assert!(!runtime.recheck_transfer(job.token).await.unwrap());
+    assert_eq!(
+        runtime
+            .recheck_transfer_with_evidence(job.token)
+            .await
+            .unwrap(),
+        super::PayloadRecheck::Damaged
+    );
     let after = runtime.manifest(job.token).await.unwrap();
     assert!(!after.completed);
     assert_eq!(after.pieces[0].state, Ed2kTransferState::Verified);
@@ -942,15 +954,34 @@ async fn recheck_transfer_detects_corruption_and_marks_part_for_redownload() {
     assert_eq!(after.verified_ranges[0].start, 0);
     assert_eq!(after.verified_ranges[0].end, ED2K_PART_SIZE);
 
-    assert!(!runtime.recheck_transfer(job.token).await.unwrap());
+    assert_eq!(
+        runtime
+            .recheck_transfer_with_evidence(job.token)
+            .await
+            .unwrap(),
+        super::PayloadRecheck::Partial
+    );
     let intact_partial = runtime.manifest(job.token).await.unwrap();
     assert_eq!(intact_partial.pieces[0].state, Ed2kTransferState::Verified);
 
     fs::remove_file(&payload_path).unwrap();
-    assert!(!runtime.recheck_transfer(job.token).await.unwrap());
+    assert_eq!(
+        runtime
+            .recheck_transfer_with_evidence(job.token)
+            .await
+            .unwrap(),
+        super::PayloadRecheck::PartialDamaged
+    );
     let missing_partial = runtime.manifest(job.token).await.unwrap();
     assert_eq!(missing_partial.pieces[0].state, Ed2kTransferState::Missing);
     assert!(!missing_partial.pieces[0].ich_corrupted);
+    assert_eq!(
+        runtime
+            .recheck_transfer_with_evidence(job.token)
+            .await
+            .unwrap(),
+        super::PayloadRecheck::NoVerifiedParts
+    );
 
     runtime
         .store_piece_data(job.token, 0, &first_piece)
@@ -967,7 +998,13 @@ async fn recheck_transfer_detects_corruption_and_marks_part_for_redownload() {
         file.flush().unwrap();
     }
 
-    assert!(!runtime.recheck_transfer(job.token).await.unwrap());
+    assert_eq!(
+        runtime
+            .recheck_transfer_with_evidence(job.token)
+            .await
+            .unwrap(),
+        super::PayloadRecheck::PartialDamaged
+    );
     let fully_damaged = runtime.manifest(job.token).await.unwrap();
     assert!(fully_damaged.verified_ranges.is_empty());
     assert!(
@@ -1211,6 +1248,123 @@ async fn stale_missing_payload_failure_preserves_restored_verified_parts() {
     assert_eq!(manifest.pieces[0].state, Ed2kTransferState::Verified);
     assert_eq!(manifest.verified_ranges.len(), 1);
     assert_eq!(runtime.shared_catalog_count().await, 1);
+}
+
+#[tokio::test]
+async fn partial_payload_loss_clips_status_before_any_read_and_preserves_owned_progress() {
+    let root = unique_test_dir("partial-payload-status");
+    let runtime = Ed2kTransferRuntime::load_or_create(&root).unwrap();
+    let bytes = vec![0x5a; ED2K_PART_SIZE as usize];
+    let part: [u8; 16] = Md4::digest(&bytes).into();
+    let tail: [u8; 16] = Md4::digest(b"tail").into();
+    let hashes = vec![part, part, tail];
+    let hash = Ed2kHash::from_bytes(Md4::digest(hashes.concat()).into());
+    let job = admit_download_job(&runtime, hash, "partial.bin".into(), 2 * ED2K_PART_SIZE + 4);
+    drop(runtime.ensure_job(&job).await.unwrap());
+    drop(runtime.store_md4_hashset(job.token, hashes).await.unwrap());
+    for index in [0, 1] {
+        runtime
+            .store_piece_data(job.token, index, &bytes)
+            .await
+            .unwrap();
+    }
+    runtime.invalidate_payload_handle(job.token);
+    let path = runtime.payload_path(job.token.job_id).unwrap();
+    let saved = path.with_extension("saved");
+    let expected = runtime.metadata.download_job(job.token.job_id).unwrap();
+    let checkpoint = runtime
+        .metadata
+        .download_job_manifest(job.token.job_id)
+        .unwrap();
+    assert_eq!(
+        runtime
+            .local_entry(&hash)
+            .await
+            .unwrap()
+            .unwrap()
+            .encode_part_status_body(),
+        [3, 0, 3]
+    );
+    fs::rename(&path, &saved).unwrap();
+    // The allocation remains owned. Missing, non-regular and truncated
+    // backing are different from an unavailable volume.
+    for scenario in ["missing", "directory", "short", "prefix"] {
+        match scenario {
+            "missing" => {}
+            "directory" => fs::create_dir(&path).unwrap(),
+            "short" => {
+                fs::remove_dir(&path).unwrap();
+                fs::File::create(&path)
+                    .unwrap()
+                    .set_len(ED2K_PART_SIZE - 1)
+                    .unwrap();
+            }
+            "prefix" => {
+                fs::write(&path, &bytes).unwrap();
+                fs::OpenOptions::new()
+                    .write(true)
+                    .open(&path)
+                    .unwrap()
+                    .set_len(2 * ED2K_PART_SIZE - 1)
+                    .unwrap();
+            }
+            _ => unreachable!(),
+        }
+        let prefix = scenario == "prefix";
+        let expected_bits = [3, 0, u8::from(prefix)];
+        let entry = runtime.local_entry(&hash).await.unwrap().unwrap();
+        assert_eq!(entry.encode_part_status_body(), expected_bits, "{scenario}");
+        assert_eq!(entry.verified_ranges.len(), usize::from(prefix));
+        if prefix {
+            assert_eq!(entry.verified_ranges[0].end, ED2K_PART_SIZE);
+        }
+        let request = runtime
+            .local_file_request_entry(&hash)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(request.encode_part_status_body(), expected_bits);
+        assert_eq!(
+            runtime.local_servable_entry(&hash).await.unwrap().is_some(),
+            prefix
+        );
+        assert_eq!(
+            runtime
+                .partial_source_storage_available(&job.file_hash)
+                .await
+                .unwrap(),
+            prefix
+        );
+        assert!(
+            runtime
+                .download_storage_ready_for_retry(job.token)
+                .await
+                .unwrap()
+        );
+        assert!(!runtime.download_storage_unavailable(job.token));
+        assert_eq!(
+            runtime.metadata.download_job(job.token.job_id).unwrap(),
+            expected
+        );
+        assert_eq!(
+            runtime
+                .metadata
+                .download_job_manifest(job.token.job_id)
+                .unwrap(),
+            checkpoint
+        );
+    }
+    fs::remove_file(&path).unwrap();
+    fs::rename(saved, path).unwrap();
+    assert_eq!(
+        runtime
+            .local_entry(&hash)
+            .await
+            .unwrap()
+            .unwrap()
+            .encode_part_status_body(),
+        [3, 0, 3]
+    );
 }
 
 #[tokio::test]

@@ -113,6 +113,52 @@ impl EmulebbCore {
                 size: size_bytes,
                 evidence: DownloadAdmissionEvidence::default(),
             },
+            DownloadCreateSource::PeerBrowse {
+                browse_id,
+                hash,
+                name,
+                size_bytes,
+            } => {
+                let id = browse_id.parse::<u64>().context("invalid peer browse ID")?;
+                ensure!(
+                    id > 0 && id.to_string() == browse_id,
+                    "invalid peer browse ID"
+                );
+                let digest = hash.parse::<Ed2kHash>()?;
+                let registry = self.ed2k_transfers.peer_browse_registry().clone();
+                let (name, peer) = tokio::task::spawn_blocking(move || {
+                    registry
+                        .selected_download_peer(id, digest.0, size_bytes, &name)
+                        .map(|peer| (name, peer))
+                })
+                .await??;
+                let mut evidence = DownloadAdmissionEvidence::default();
+                if let Some((endpoint, user_hash)) = peer
+                    && let Ok((network, revoke)) = self.standalone_p2p_egress("browse download")
+                    && !revoke.is_cancelled()
+                    && self.browse_endpoint_allowed(&network, endpoint, Some(user_hash))
+                    && !self
+                        .ed2k_transfers
+                        .is_client_banned(Some(*endpoint.ip()), Some(&user_hash))
+                {
+                    // This is an ordinary remembered direct hint. Never grant
+                    // availability, reset a cooldown or dial outside scheduling.
+                    evidence.initial_peers.sources.push(MetadataTransferSource {
+                        ip: endpoint.ip().to_string(),
+                        tcp_port: endpoint.port(),
+                        user_hash: Some(hex::encode(user_hash)),
+                        connect_options: None,
+                        file_comment: String::new(),
+                        file_rating: 0,
+                    });
+                }
+                DownloadAdmissionInput {
+                    hash,
+                    name,
+                    size: Some(size_bytes),
+                    evidence,
+                }
+            }
         };
         self.admit_download(
             input,

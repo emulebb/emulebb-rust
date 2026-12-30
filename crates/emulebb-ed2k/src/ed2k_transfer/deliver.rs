@@ -121,13 +121,18 @@ impl DirectCopyWaits {
     }
 }
 
+mod recorded;
+pub use recorded::DisplacedDelivery;
+
 /// Outcome of a delivery attempt for one completed transfer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Ed2kDeliveryOutcome {
     /// The exact execution was not ready to deliver during this pass.
     NotCompleted,
-    /// Delivery was durably recorded. Later external loss never creates a new copy.
+    /// A previously delivered output is still present and verified.
     AlreadyDelivered(PathBuf),
+    /// The recorded output was removed or replaced on its original volume.
+    Displaced(DisplacedDelivery),
     /// The payload was materialized to this path.
     Delivered(PathBuf),
 }
@@ -188,7 +193,8 @@ impl Ed2kTransferRuntime {
     ///
     /// Returns [`Ed2kDeliveryOutcome::NotCompleted`] when a download is not yet fully
     /// verified, [`Ed2kDeliveryOutcome::AlreadyDelivered`] when a previously
-    /// recorded delivered file still exists, or
+    /// recorded delivered file still exists, [`Ed2kDeliveryOutcome::Displaced`]
+    /// when the original name is confirmed missing or replaced, or
     /// [`Ed2kDeliveryOutcome::Delivered`] when a new file was created. The heavy
     /// link/copy runs WITHOUT the manifest IO lock held so a large cross-volume
     /// copy cannot stall other transfers' manifest checkpoints.
@@ -251,16 +257,19 @@ impl Ed2kTransferRuntime {
         };
 
         if let Some(recorded_path) = recorded_path {
+            let path = long_path(&recorded_path);
+            let fingerprint = recorded_fingerprint.clone();
             match self
-                .classify_delivery_output(
-                    &recorded_path,
-                    recorded_fingerprint.as_ref(),
-                    DeliveryPayloadIdentity {
-                        size: expected_size,
-                        hash: expected_hash,
-                    },
-                    &lifecycle_guard,
-                )
+                .run_delivery_io(&lifecycle_guard, move || {
+                    recorded::classify(
+                        &path,
+                        fingerprint.as_ref(),
+                        DeliveryPayloadIdentity {
+                            size: expected_size,
+                            hash: expected_hash,
+                        },
+                    )
+                })
                 .await
             {
                 Ok(DeliveredOutputIdentity::Matching(Some(current))) => {
@@ -292,10 +301,13 @@ impl Ed2kTransferRuntime {
                     );
                 }
                 Ok(DeliveredOutputIdentity::Missing | DeliveredOutputIdentity::Foreign) => {
-                    // Delivered is already a durable fact, even if a crash
-                    // precedes terminal retirement. Later loss/replacement never
-                    // authorizes another materialization for this job.
-                    return Ok(Ed2kDeliveryOutcome::AlreadyDelivered(recorded_path));
+                    // A durable delivery cannot authorize another materialization.
+                    return Ok(Ed2kDeliveryOutcome::Displaced(DisplacedDelivery {
+                        token,
+                        registered_path: long_path(&recorded_path),
+                        recorded: recorded_fingerprint
+                            .context("displaced output lacks recorded evidence")?,
+                    }));
                 }
                 Err(error) => {
                     return Err(error)

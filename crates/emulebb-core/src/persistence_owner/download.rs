@@ -118,6 +118,7 @@ pub(super) async fn process(
         if uncertain {
             results.push(DownloadControlResult {
                 id,
+                verification: None,
                 outcome: Err(DownloadControlError::NotAttempted),
             });
             continue;
