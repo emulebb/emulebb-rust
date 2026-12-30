@@ -32,10 +32,10 @@
   "inputs": {
     "emulebb-miniupnp": "4e7a10948004ca2085ac8103e14fc77edb898b4c",
     "emulebb-libpcpnatpmp": "6dc6ed2b8458015483fcc48b5828752447aa7245",
-    "emulebb-build-tests": "2539891a4c60d6f53d7aa532e52f8601ddb849a4",
-    "emulebb-tooling": "5707c8c7773bc391f1cd9a611f66cff877d874bf"
+    "emulebb-build-tests": "bc69a0d199375a034598dc5bc7375267ef22bc82",
+    "emulebb-tooling": "5dd907df69de46bbdc01e0ba6cb850619b8553cd"
   },
   "node": "26.15.0",
   "npm": "12.2.3",
-  "openapi_sha256": "b027049180e28ad1e4d05d03eaf1742fce4c02bbf10b31af0391a879b1ae2a54"
+  "openapi_sha256": "af7cd528d2467820af35d0700cc061ab7006036ddb2bb92b36bca62f223b27d0"
 }
