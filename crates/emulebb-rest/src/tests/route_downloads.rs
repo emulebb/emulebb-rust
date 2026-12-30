@@ -752,6 +752,60 @@ async fn newest_id_pages_have_scoped_opaque_continuation_and_independent_evidenc
 }
 
 #[tokio::test]
+async fn guarded_rename_preserves_job_and_reloads_the_sanitized_delivery_name() {
+    let app = test_router();
+    let job = create(&app, 0x7a, Some(16), "stopped").await;
+    assert!(job.get("nameEditable").is_none() && job.get("sanitizedName").is_none());
+    let path = format!("/api/v1/downloads/{}", job["id"].as_str().unwrap());
+    let (_, initial) = request(&app, "GET", &path, None).await;
+    assert_eq!(initial["data"]["nameEditable"], true);
+    assert_eq!(initial["data"]["sanitizedName"], "Sample.bin");
+    for invalid in [
+        json!({"expectedName":"Sample.bin"}),
+        json!({"expectedName":null,"name":"Bad.bin"}),
+        json!({"expectedName":123,"name":"Bad.bin"}),
+        json!({"expectedName":"","name":"Bad.bin"}),
+        json!({"expectedName":"x".repeat(65537),"name":"Bad.bin"}),
+        json!({"expectedName":"Sample.bin","name":" "}),
+        json!({"expectedName":"Sample.bin","name":"Bad.bin","category":null}),
+        json!({"expectedName":"Sample.bin","name":"Bad.bin","sizeBytes":16}),
+    ] {
+        assert_eq!(
+            request(&app, "PATCH", &path, Some(invalid)).await.0,
+            StatusCode::BAD_REQUEST
+        );
+    }
+    let rename = json!({"name":"NUL.txt","expectedName":initial["data"]["name"]});
+    assert_eq!(
+        request(&app, "PATCH", &path, Some(rename)).await.0,
+        StatusCode::NO_CONTENT
+    );
+    let (status, conflict) = request(
+        &app,
+        "PATCH",
+        &path,
+        Some(json!({"name":"Later.bin","expectedName":"Sample.bin"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(conflict["error"]["code"], "DOWNLOAD_CONFLICT");
+    let (_, updated) = request(&app, "GET", &path, None).await;
+    assert_eq!(updated["data"]["name"], "NUL.txt");
+    assert_eq!(updated["data"]["sanitizedName"], "NUL_.txt");
+    for field in [
+        "id",
+        "hash",
+        "intent",
+        "category",
+        "sizeBytes",
+        "delivery",
+        "nameEditable",
+    ] {
+        assert_eq!(initial["data"][field], updated["data"][field], "{field}");
+    }
+}
+
+#[tokio::test]
 async fn combined_patch_returns_no_content_and_contradiction_is_atomic() {
     let app = test_router();
     create(&app, 0x34, None, "stopped").await;

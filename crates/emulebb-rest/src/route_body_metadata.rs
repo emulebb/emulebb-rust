@@ -153,7 +153,7 @@ fn route_body_fields(method: &str, path: &str) -> Option<&'static [&'static str]
     const DOWNLOAD_START: &[&str] = &["ids", "retryDelivery"];
     const DOWNLOAD_IDS: &[&str] = &["ids"];
     const DOWNLOAD_REMOVE: &[&str] = &["ids", "deleteData"];
-    const DOWNLOAD_PATCH: &[&str] = &["name", "category", "sizeBytes"];
+    const DOWNLOAD_PATCH: &[&str] = &["name", "expectedName", "category", "sizeBytes"];
     const SEARCH_RESULT_DOWNLOAD: &[&str] = &["category", "intent", "redownload"];
     const LIBRARY_FILE_PATCH: &[&str] = &["uploadPriority", "comment", "rating"];
     const LIBRARY_ROOT_CREATE: &[&str] = &["path", "watchEnabled"];

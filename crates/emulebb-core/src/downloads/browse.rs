@@ -6,6 +6,8 @@ use super::*;
 pub struct DownloadDetail {
     #[serde(flatten)]
     pub summary: DownloadSummary,
+    pub name_editable: bool,
+    pub sanitized_name: String,
     pub waiting_detail: Option<DownloadWaitingDetail>,
     pub delivery_retry: Option<DownloadDeliveryRetry>,
     pub payload_verified: bool,
@@ -159,6 +161,7 @@ impl EmulebbCore {
             .transpose()?;
         let bytes = 4096
             + detail.job.display_name.capacity()
+            + (detail.job.display_name.len() + 1).max("download".len())
             + detail.job.file_hash.capacity()
             + category.map_or(0, |value| value.name.len())
             + detail
@@ -209,6 +212,8 @@ impl EmulebbCore {
                 &waiting,
             );
             Ok(DownloadDetail {
+                name_editable: detail.name_editable,
+                sanitized_name: emulebb_ed2k::ed2k_transfer::sanitized_delivery_name(&summary.name),
                 waiting_detail: summary.waiting_reason.map(|_| waiting.detail(token)),
                 delivery_retry,
                 summary,

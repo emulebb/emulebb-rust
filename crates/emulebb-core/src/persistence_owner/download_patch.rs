@@ -24,6 +24,7 @@ fn update_bytes(update: &DownloadUpdate) -> usize {
         .name
         .as_ref()
         .map_or(0, String::capacity)
+        .saturating_add(update.expected_name.as_ref().map_or(0, String::capacity))
         .saturating_add(
             update
                 .category
@@ -91,6 +92,7 @@ pub(super) async fn process(
     };
     let patch = MetadataDownloadPatch {
         name: command.update.name,
+        expected_name: command.update.expected_name,
         category_id,
         size_bytes: command.update.size_bytes,
     };
