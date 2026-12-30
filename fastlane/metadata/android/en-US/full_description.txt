@@ -10,4 +10,8 @@ On Android, automatic list downloads are off by default. In the WebUI, import a 
 
 Automatic downloads use upd.emule-security.org. The server list can also come from emuling.gitlab.io or www.gruk.org. List providers and peers you contact can see your IP address.
 
+To find your public IPv4 address after P2P starts, enable "Use public STUN servers" in Settings and restart. This is off by default. Google, Cloudflare, Nextcloud or Twilio can see your IP address and UDP port. Peers and servers can still report your address when this is off.
+
+If you set VPN Guard to Block and specify allowed public IP networks, it uses STUN and HTTPS to check your address regardless of this setting. These services see your IP address and port.
+
 This F-Droid build requires 64-bit ARM Android 9 or later. It uses a different signing key from the GitHub builds. Switching between them requires uninstalling first. Save any files you want to keep outside app storage before switching.
