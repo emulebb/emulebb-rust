@@ -193,7 +193,13 @@ pub(crate) fn configured_server_attempts(config: &Ed2kRuntimeConfig) -> usize {
 pub(crate) fn global_udp_source_batch_server_attempts(config: &Ed2kRuntimeConfig) -> usize {
     // WHY: MFC's UDP source walk uses the server list, not the tiny diagnostic
     // budget. Batched Rust sends selected packets before waiting for replies.
-    configured_server_attempts(config)
+    // The wire layer merges raw endpoints with persisted directory entries
+    // and skips duplicates. Neither list individually bounds that union.
+    config
+        .server_entries
+        .len()
+        .saturating_add(config.server_endpoints.len())
+        .max(1)
 }
 
 pub(crate) fn exact_ed2k_hash_query_token(query: &str) -> Option<String> {

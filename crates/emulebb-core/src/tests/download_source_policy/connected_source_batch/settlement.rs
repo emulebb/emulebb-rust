@@ -1,6 +1,7 @@
 use super::*;
 use crate::ed2k_source_batch::{
-    ConnectedSourceWalk, Ed2kUdpSourceWalk, select_ed2k_udp_source_batch,
+    ConnectedSourceWalk, Ed2kUdpSourceWalk, SourceDelivery, UdpSourceRequest,
+    select_ed2k_udp_source_batch,
 };
 use emulebb_ed2k::ed2k_server::{
     Ed2kServerUdpEvidence, Ed2kServerUdpTransport, Ed2kUdpSourceSearchResult,
@@ -258,7 +259,17 @@ async fn stopped_udp_requester_keeps_only_sent_siblings_until_network_shutdown()
         let walk = std::sync::Arc::clone(&core.ed2k_udp_source_walk)
             .lock_owned()
             .await;
-        let lookup = core.udp_source_results(config, None, walk, batch, first, &cancel);
+        let lookup = core.udp_source_results(
+            config,
+            None,
+            walk,
+            batch,
+            UdpSourceRequest {
+                hash: first,
+                cancel: cancel.clone(),
+                delivery: SourceDelivery::Merged,
+            },
+        );
         let mut packet = [0; 128];
         let from = tokio::time::timeout(Duration::from_secs(5), async {
             let stop = async {
@@ -422,17 +433,28 @@ async fn udp_dispatch_skips_retired_and_failed_jobs_without_losing_other_answers
         if scenario == "replace" {
             replies.reverse();
         }
-        let mut primary = Vec::new();
-        core.apply_udp_source_results(
-            &network,
-            &batch,
-            first,
-            replies,
-            &CancellationToken::new(),
-            |rows| merge_download_sources(&mut primary, rows),
-        )
-        .await
-        .unwrap();
+        let (tx, rx) = tokio::sync::mpsc::channel(3);
+        for (hash, rows) in replies {
+            for row in rows {
+                tx.try_send((hash, row)).unwrap();
+            }
+        }
+        drop(tx);
+        let mut request = UdpSourceRequest {
+            hash: first,
+            cancel: CancellationToken::new(),
+            delivery: SourceDelivery::Merged,
+        };
+        let primary = core
+            .apply_udp_source_results(
+                &network,
+                &batch,
+                &mut request,
+                rx,
+                &CancellationToken::new(),
+            )
+            .await
+            .unwrap();
         check_siblings(
             &core,
             [&target, b, &batch.transfers[&third]],

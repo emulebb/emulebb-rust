@@ -301,8 +301,35 @@ pub async fn search_source_udp_servers(
 /// removes that spike while the socket keeps receiving replies in between.
 const UDP_SOURCE_SERVER_WALK_INTERVAL: Duration = Duration::from_secs(1);
 
-/// Drain inbound `OP_GLOBFOUNDSOURCES` datagrams from any already-queried server into
-/// `results_by_hash` until `deadline`, discarding malformed / unrequested / mismatched
+type SourceBatch = HashMap<Ed2kHash, Vec<Ed2kUdpSourceSearchResult>>;
+type ReplyStream = tokio::sync::mpsc::Sender<(Ed2kHash, Ed2kUdpSourceSearchResult)>;
+
+/// Standalone callers collect a finite walk. The daemon consumes replies in
+/// arrival order with backpressure, without retaining a second packet history.
+#[derive(Default)]
+struct SourceReplies {
+    collected: SourceBatch,
+    stream: Option<ReplyStream>,
+    received: bool,
+}
+
+impl SourceReplies {
+    async fn push(&mut self, hash: Ed2kHash, result: Ed2kUdpSourceSearchResult) -> Result<()> {
+        if let Some(stream) = &self.stream {
+            stream
+                .send((hash, result))
+                .await
+                .map_err(|_| anyhow::anyhow!("UDP source consumer closed"))?;
+        } else {
+            self.collected.entry(hash).or_default().push(result);
+        }
+        self.received = true;
+        Ok(())
+    }
+}
+
+/// Drain inbound `OP_GLOBFOUNDSOURCES` datagrams from any already-queried server
+/// until `deadline`, discarding malformed / unrequested / mismatched
 /// responses. Extracted so the server walk can interleave a paced send with response
 /// collection (the OS keeps buffering replies for servers already queried while the walk
 /// waits out the per-server interval). Returns a fatal socket-read error if one occurs.
@@ -311,7 +338,7 @@ async fn drain_source_udp_responses(
     queried_servers: &[super::ResolvedServerEntry],
     sent_requests: &HashMap<(SocketAddr, Ed2kHash), u8>,
     deadline: TokioInstant,
-    results_by_hash: &mut HashMap<Ed2kHash, Vec<Ed2kUdpSourceSearchResult>>,
+    replies: &mut SourceReplies,
     cancel: &CancellationToken,
 ) -> Option<anyhow::Error> {
     if queried_servers.is_empty() {
@@ -369,16 +396,16 @@ async fn drain_source_udp_responses(
                         );
                         continue;
                     }
-                    results_by_hash
-                        .entry(file_hash)
-                        .or_default()
-                        .push(Ed2kUdpSourceSearchResult {
-                            server_endpoint,
-                            evidence: packet.evidence,
-                            request_opcode,
-                            response_opcode: packet.opcode,
-                            sources: results,
-                        });
+                    let reply = Ed2kUdpSourceSearchResult {
+                        server_endpoint,
+                        evidence: packet.evidence,
+                        request_opcode,
+                        response_opcode: packet.opcode,
+                        sources: results,
+                    };
+                    if let Err(error) = replies.push(file_hash, reply).await {
+                        return Some(error);
+                    }
                 }
             }
             Ok(Ok(None)) => continue,
@@ -396,7 +423,7 @@ pub async fn search_source_udp_server_batches(
     options: Ed2kUdpSourceBatchSearchOptions<'_>,
     on_sent: impl FnMut(&[Ed2kHash], Instant),
 ) -> Result<HashMap<Ed2kHash, Vec<Ed2kUdpSourceSearchResult>>> {
-    search_source_batches(options, None, on_sent).await
+    search_source_batches(options, None, on_sent, None).await
 }
 
 impl Ed2kUdpSourceBatchSearchOptions<'_> {
@@ -411,7 +438,23 @@ impl Ed2kUdpSourceBatchSearchOptions<'_> {
         tokio::select! {
             biased;
             () = shutdown.cancelled() => Ok(HashMap::new()),
-            result = search_source_batches(self, Some((requester, shutdown)), on_sent) => result,
+            result = search_source_batches(self, Some((requester, shutdown)), on_sent, None) => result,
+        }
+    }
+
+    /// Deliver validated replies as they arrive while retaining the original
+    /// send pacing and already-sent sibling window on requester cancellation.
+    pub async fn stream_with_sibling_drain(
+        self,
+        requester: Ed2kHash,
+        shutdown: &CancellationToken,
+        on_sent: impl FnMut(&[Ed2kHash], Instant),
+        stream: ReplyStream,
+    ) -> Result<()> {
+        tokio::select! {
+            biased;
+            () = shutdown.cancelled() => Ok(()),
+            result = search_source_batches(self, Some((requester, shutdown)), on_sent, Some(stream)) => result.map(drop),
         }
     }
 }
@@ -424,7 +467,8 @@ async fn search_source_batches(
     options: Ed2kUdpSourceBatchSearchOptions<'_>,
     siblings: Option<(Ed2kHash, &CancellationToken)>,
     mut on_sent: impl FnMut(&[Ed2kHash], Instant),
-) -> Result<HashMap<Ed2kHash, Vec<Ed2kUdpSourceSearchResult>>> {
+    stream: Option<ReplyStream>,
+) -> Result<SourceBatch> {
     let Ed2kUdpSourceBatchSearchOptions {
         bind_ip,
         config,
@@ -473,7 +517,10 @@ async fn search_source_batches(
         config.egress_route.clone(),
     ))
     .await?;
-    let mut results_by_hash = HashMap::new();
+    let mut replies = SourceReplies {
+        stream,
+        ..Default::default()
+    };
     let mut last_error = None;
     let per_server_timeout = timeout.max(Duration::from_secs(5));
     let mut queried_servers = Vec::new();
@@ -482,7 +529,7 @@ async fn search_source_batches(
     if let Some(last_sent_at) = last_sent_at {
         tokio::select! {
             biased;
-            _ = cancel.cancelled() => return Ok(results_by_hash),
+            _ = cancel.cancelled() => return Ok(replies.collected),
             _ = tokio::time::sleep_until(TokioInstant::from_std(last_sent_at) + UDP_SOURCE_SERVER_WALK_INTERVAL) => {}
         }
     }
@@ -564,7 +611,7 @@ async fn search_source_batches(
                 &queried_servers,
                 &sent_requests,
                 deadline,
-                &mut results_by_hash,
+                &mut replies,
                 cancel,
             )
             .await
@@ -591,7 +638,7 @@ async fn search_source_batches(
             &queried_servers,
             &sent_requests,
             deadline,
-            &mut results_by_hash,
+            &mut replies,
             drain_cancel,
         )
         .await
@@ -599,8 +646,8 @@ async fn search_source_batches(
         last_error = Some(error);
     }
 
-    if !results_by_hash.is_empty() {
-        return Ok(results_by_hash);
+    if replies.received {
+        return Ok(replies.collected);
     }
     if let Some(error) = last_error {
         return Err(error);
@@ -652,7 +699,7 @@ mod tests {
             reply.extend([1, 10, 20, 30, 40]);
             reply.extend(4662_u16.to_le_bytes());
             let socket = Notifications::then_reply(reply);
-            let mut results = HashMap::new();
+            let mut results = SourceReplies::default();
             let deadline = TokioInstant::now() + interval;
             let error = drain_source_udp_responses(
                 &socket,
@@ -671,6 +718,7 @@ mod tests {
                 extra < Duration::from_millis(5),
                 "source replies cannot extend the window"
             );
+            let results = results.collected;
             assert_eq!(results[&hash].len(), 1);
             assert_eq!(
                 results[&hash][0].server_endpoint,
@@ -686,7 +734,7 @@ mod tests {
         let cancel = CancellationToken::new();
         let queried = servers();
         let requests = HashMap::new();
-        let mut results = HashMap::new();
+        let mut results = SourceReplies::default();
         let start = TokioInstant::now();
         let drain = drain_source_udp_responses(
             &socket,
@@ -702,7 +750,7 @@ mod tests {
         });
         assert!(error.is_none());
         assert!(start.elapsed() < Duration::from_millis(20));
-        assert!(results.is_empty());
+        assert!(results.collected.is_empty());
     }
 
     #[tokio::test]
@@ -1065,7 +1113,7 @@ mod tests {
             servers.push(server);
         }
 
-        let mut results = HashMap::new();
+        let mut results = SourceReplies::default();
         let deadline = TokioInstant::now() + Duration::from_millis(500);
         assert!(
             drain_source_udp_responses(
@@ -1079,6 +1127,7 @@ mod tests {
             .await
             .is_none()
         );
+        let results = results.collected;
         assert_eq!(results.len(), 3);
         for (hash, server, opcode) in [
             (small, &servers[0], OP_GLOBGETSOURCES),

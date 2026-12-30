@@ -284,7 +284,8 @@ use ed2k_net_drivers::{
 };
 pub use ed2k_publish_diagnostics::Ed2kPublishDiagnostics;
 use ed2k_source_batch::{
-    ConnectedSourceWalk, Ed2kUdpSourceWalk, claim_kad_source_refresh, select_ed2k_udp_source_batch,
+    ConnectedSourceWalk, Ed2kUdpSourceWalk, SourceDelivery, UdpSourceRequest,
+    claim_kad_source_refresh, select_ed2k_udp_source_batch,
 };
 use ed2k_sources::{
     Ed2kServerCallbackRoute, OwnSourceIdentity, cancel_ed2k_server_callback_request,
@@ -1336,7 +1337,7 @@ impl EmulebbCore {
                     file_hash,
                     cancel,
                     should_refresh_ed2k_server_sources(0),
-                    true,
+                    SourceDelivery::Merged,
                 )
                 .await?;
             self.register_download_source_candidates(file_hash, &found)
@@ -1946,7 +1947,7 @@ impl EmulebbCore {
                         file_hash,
                         cancel,
                         should_refresh_ed2k_server_sources(source_requery_round),
-                        true,
+                        SourceDelivery::Merged,
                     )
                     .await
                 {
@@ -2809,10 +2810,11 @@ impl EmulebbCore {
         file_hash: Ed2kHash,
         cancel: &CancellationToken,
         allow_server_source_refresh: bool,
-        include_remembered: bool,
+        mut delivery: SourceDelivery,
     ) -> Result<Vec<Ed2kFoundSource>> {
         let file_size = transfer.size_bytes;
-        let config = self.effective_ed2k_config(&network.ed2k).await;
+        let include_remembered = matches!(delivery, SourceDelivery::Merged);
+        let connect_timeout_secs = network.ed2k.connect_timeout_secs;
         tokio::select! {
             biased;
             () = cancel.cancelled() => return Ok(Vec::new()),
@@ -2839,14 +2841,20 @@ impl EmulebbCore {
                     server_flags,
                     transfer,
                     file_hash,
-                    Duration::from_secs(config.connect_timeout_secs.max(15)),
+                    Duration::from_secs(connect_timeout_secs.max(15)),
                     cancel,
                 )
                 .await?;
             if cancel.is_cancelled() {
                 return Ok(Vec::new());
             }
-            remember_discovery(&found, emulebb_metadata::DownloadDiscoverySource::ServerTcp);
+            let origin = emulebb_metadata::DownloadDiscoverySource::ServerTcp;
+            delivery
+                .retain_for_probe(self, transfer, file_hash, &found, origin, cancel)
+                .await?;
+            if include_remembered {
+                remember_discovery(&found, origin);
+            }
             merge_download_sources(&mut sources, found);
         }
         // Stock eMule obtains server sources through the connected server TCP
@@ -2855,7 +2863,6 @@ impl EmulebbCore {
         // hundreds of OP_LOGINREQUEST attempts and server closes before
         // OP_IDCHANGE, which is both non-stock and hostile to public servers.
         let udp_source_cap = self.ed2k_transfers.source_supplement_cap();
-        let connect_timeout_secs = config.connect_timeout_secs;
         if allow_server_source_refresh
             && !cancel.is_cancelled()
             && has_background_search
@@ -2875,19 +2882,37 @@ impl EmulebbCore {
                 )
             };
             if !batch.targets.is_empty() {
+                // Capability and hostname status can change during TCP discovery.
+                let config = self.effective_ed2k_config(&network.ed2k).await;
+                let request = UdpSourceRequest {
+                    hash: file_hash,
+                    cancel: cancel.clone(),
+                    delivery,
+                };
                 let found = self
-                    .udp_source_results(config, preferred_endpoint, walk, batch, file_hash, cancel)
+                    .udp_source_results(config, preferred_endpoint, walk, batch, request)
                     .await?;
-                remember_discovery(&found, emulebb_metadata::DownloadDiscoverySource::ServerUdp);
+                if include_remembered {
+                    remember_discovery(
+                        &found,
+                        emulebb_metadata::DownloadDiscoverySource::ServerUdp,
+                    );
+                }
                 merge_download_sources(&mut sources, found);
             }
         }
         if cancel.is_cancelled() {
             return Ok(Vec::new());
         }
+        let existing_source_count = sources.len();
+        if !include_remembered {
+            // The cold job already committed each server reply. Only Kad
+            // observations still need the final write and callback handoff.
+            sources.clear();
+        }
         if file_size != 0
             && should_query_kad_source_supplement(
-                sources.len(),
+                existing_source_count,
                 self.ed2k_transfers.source_supplement_cap(),
             )
             && let Some(dht) = self.ed2k_dht_node().await
@@ -2900,7 +2925,6 @@ impl EmulebbCore {
             let timeout = Duration::from_secs(
                 connect_timeout_secs.max(ED2K_DOWNLOAD_KAD_SOURCE_TIMEOUT_FLOOR_SECS),
             );
-            let existing_source_count = sources.len();
             let started = Instant::now();
             tracing::debug!(
                 target: "emulebb_core::download_source_preparation",

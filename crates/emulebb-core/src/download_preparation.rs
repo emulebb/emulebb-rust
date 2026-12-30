@@ -272,31 +272,63 @@ impl EmulebbCore {
             hash: guard.hash().to_string(),
             size_bytes: parts.file_size_bytes,
         };
-        // Fresh direct discoveries are persisted by the common acquisition path.
-        // Read them with old hints in pages, never an all-endpoints accumulator.
+        // A direct probe may start once a server endpoint is durable, even
+        // while the global walk is still listening. Keep just one extra wake
+        // per preparation and use the normal paged cursor for both passes.
         let discovery_cancel = cancel.child_token();
-        let discovery = self.acquire_ed2k_sources(
-            network,
-            &target,
-            guard.hash(),
-            &discovery_cancel,
-            true,
-            false,
-        );
-        tokio::pin!(discovery);
-        let mut discovered = tokio::select! {
-            biased;
-            () = shutdown.cancelled() => {
-                // WHY: let acquisition settle its unsent reservations before
-                // retiring this worker. Dropping it here loses that evidence.
-                discovery_cancel.cancel();
-                let _ = discovery.await;
-                return Ok(DownloadPreparation::Waiting);
+        let (ready, first) = tokio::sync::oneshot::channel();
+        let acquire = async {
+            let discovery = self.acquire_ed2k_sources(
+                network,
+                &target,
+                guard.hash(),
+                &discovery_cancel,
+                true,
+                crate::ed2k_source_batch::SourceDelivery::Prepare(Some(ready)),
+            );
+            tokio::pin!(discovery);
+            tokio::select! {
+                biased;
+                () = shutdown.cancelled() => {
+                    // Let discovery settle any unsent reservations before returning.
+                    discovery_cancel.cancel();
+                    discovery.await
+                }
+                result = &mut discovery => result,
             }
-            result = &mut discovery => result.context("discover and retain download sources")?,
         };
-        if cancel.is_cancelled() {
+        let probe = async {
+            tokio::select! {
+                biased;
+                () = discovery_cancel.cancelled() => return Ok(DownloadPreparation::Waiting),
+                result = first => if result.is_err() || !can_prepare() {
+                    return Ok(DownloadPreparation::Waiting);
+                },
+            }
+            let result = self
+                .probe_remembered_direct_sources(
+                    guard,
+                    shutdown,
+                    network,
+                    &parts,
+                    &mut after,
+                    DirectProbe::All,
+                )
+                .await;
+            if !matches!(result, Ok(DownloadPreparation::Waiting)) {
+                // A prepared socket has an admission deadline. Stop outstanding
+                // work for this job. The supervisor still drains sent siblings.
+                discovery_cancel.cancel();
+            }
+            result
+        };
+        let (discovered, early) = tokio::join!(acquire, probe);
+        if cancel.is_cancelled() || shutdown.is_cancelled() {
             return Ok(DownloadPreparation::Waiting);
+        }
+        let mut discovered = discovered.context("discover and retain download sources")?;
+        if let direct @ DownloadPreparation::Direct(_) = early? {
+            return Ok(direct);
         }
         discovered.retain(|source| source.low_id && source.source_server.is_none());
         if !can_prepare() {
