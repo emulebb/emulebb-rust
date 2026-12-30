@@ -110,11 +110,38 @@ fn elapsed_since_publish(now_nanos: i64, published_nanos: i64) -> Duration {
     Duration::from_nanos(now_nanos.saturating_sub(published_nanos).max(0) as u64)
 }
 
+/// A local refusal has a short retry deadline but no publication time or
+/// attempt owner. Keep it in the existing per-file slot, out of SQLite.
+#[derive(Debug, Clone, Copy, Default)]
+enum FileClock<T> {
+    #[default]
+    Due,
+    DeferredUntil(i64),
+    Started(T),
+}
+
+impl<T: Copy> FileClock<T> {
+    fn started(self) -> Option<T> {
+        match self {
+            Self::Started(value) => Some(value),
+            Self::Due | Self::DeferredUntil(_) => None,
+        }
+    }
+
+    fn deadline(self, next: impl FnOnce(T) -> i64) -> i64 {
+        match self {
+            Self::Due => order::FIRST,
+            Self::DeferredUntil(at) => at,
+            Self::Started(value) => next(value),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 struct FilePublishState {
     indexed: order::Deadlines,
-    last_source: Option<SourcePublication>,
-    last_notes: Option<i64>,
+    last_source: FileClock<SourcePublication>,
+    last_notes: FileClock<i64>,
     keywords: HashMap<String, i64>,
     keyword_terms: Vec<String>,
 }
@@ -510,16 +537,18 @@ impl KadPublishSchedule {
         now: Instant,
         current_buddy_endpoint: Option<SocketAddrV4>,
     ) -> bool {
-        let Some(source) = self
-            .files
-            .get(file_hash)
-            .and_then(|state| state.last_source)
-        else {
-            return true;
-        };
-        !self.current_source(&source, current_buddy_endpoint)
-            || elapsed_since_publish(self.monotonic_nanos(now), source.at_nanos)
-                >= KAD_SOURCE_REPUBLISH_INTERVAL
+        self.files.get(file_hash).is_none_or(|state| {
+            let at = self.monotonic_nanos(now);
+            state.last_source.deadline(|source| {
+                if self.current_source(&source, current_buddy_endpoint) {
+                    source
+                        .at_nanos
+                        .saturating_add(duration_nanos(KAD_SOURCE_REPUBLISH_INTERVAL))
+                } else {
+                    order::FIRST
+                }
+            }) <= at
+        })
     }
 
     /// Record that the file's keyword was (re)published at `now`.
@@ -551,7 +580,9 @@ impl KadPublishSchedule {
     }
 
     pub(crate) fn owns_notes_attempt(&self, file_hash: &str, started_at: Instant) -> bool {
-        self.files.get(file_hash).and_then(|state| state.last_notes)
+        self.files
+            .get(file_hash)
+            .and_then(|state| state.last_notes.started())
             == Some(self.monotonic_nanos(started_at))
     }
 
@@ -571,8 +602,8 @@ impl KadPublishSchedule {
         let attempt = SourcePublishAttempt(generation);
         let at_nanos = self.monotonic_nanos(now);
         let state = self.files.entry(file_hash.to_string()).or_default();
-        let first = state.last_source.is_none();
-        state.last_source = Some(SourcePublication {
+        let first = state.last_source.started().is_none();
+        state.last_source = FileClock::Started(SourcePublication {
             at_nanos,
             origin: SourceOrigin::Live {
                 buddy_endpoint,
@@ -590,7 +621,7 @@ impl KadPublishSchedule {
     ) -> bool {
         self.files
             .get(file_hash)
-            .and_then(|state| state.last_source)
+            .and_then(|state| state.last_source.started())
             .filter(|source| self.current_source(source, None))
             .and_then(SourcePublication::attempt)
             == Some(attempt)
@@ -604,7 +635,7 @@ impl KadPublishSchedule {
     ) -> bool {
         self.files
             .get(file_hash)
-            .and_then(|state| state.last_source)
+            .and_then(|state| state.last_source.started())
             .and_then(SourcePublication::attempt)
             == Some(attempt)
     }
@@ -614,40 +645,41 @@ impl KadPublishSchedule {
     /// on the file actually having a comment/rating (master
     /// `CKnownFile::PublishNotes`: only when `!comment.IsEmpty() || rating > 0`).
     pub(crate) fn notes_due(&self, file_hash: &str, now: Instant) -> bool {
-        match self.files.get(file_hash).and_then(|s| s.last_notes) {
-            None => true,
-            Some(last) => {
-                elapsed_since_publish(self.monotonic_nanos(now), last)
-                    >= KAD_NOTES_REPUBLISH_INTERVAL
-            }
-        }
+        self.files.get(file_hash).is_none_or(|state| {
+            state
+                .last_notes
+                .deadline(|last| last.saturating_add(duration_nanos(KAD_NOTES_REPUBLISH_INTERVAL)))
+                <= self.monotonic_nanos(now)
+        })
     }
 
-    /// Reset the file's NOTES publish clock so `notes_due` becomes true on the
-    /// next tick. The analog of the oracle `SetLastPublishTimeKadNotes(0)` called
+    /// Reset NOTES for the next tick or the supplied local retry deadline.
+    /// Editing a comment or rating uses the next tick, like the oracle
     /// from `CKnownFile::SetFileComment`/`SetFileRating` (KnownFile.cpp:1340,1360)
     /// when a comment/rating actually changes, so the edited note republishes
     /// promptly instead of waiting up to the 24h interval. Only the notes clock
     /// is touched; source/keyword timers are unaffected.
-    pub(crate) fn reset_notes(&mut self, file_hash: &str) {
+    pub(crate) fn reset_notes(&mut self, file_hash: &str, retry_at: Option<Instant>) {
+        let retry = retry_at.map(|at| self.monotonic_nanos(at));
         self.quiet = None;
         if let Some(state) = self.files.get_mut(file_hash) {
-            state.last_notes = None;
+            state.last_notes = retry.map_or(FileClock::Due, FileClock::DeferredUntil);
             self.notes_clock_changed(file_hash);
         }
     }
 
-    /// Reset the file's SOURCE publish clock so `source_due` becomes true on the
-    /// next tick. The analog of the oracle `SetLastPublishTimeKadSrc(0, 0)` called
+    /// Reset SOURCE for the next tick or the supplied local retry deadline.
+    /// A busy search retries immediately, like the oracle
     /// when the source store search could not be CREATED
     /// (`PrepareLookup(STOREFILE, ...) == NULL`, SharedFileList.cpp:3389-3390) —
     /// nothing was sent, so the advanced-at-admission clock is rolled back for an
     /// immediate retry instead of waiting the 5h interval. Only the source clock
     /// is touched; keyword/notes timers are unaffected.
-    pub(crate) fn reset_source(&mut self, file_hash: &str) {
+    pub(crate) fn reset_source(&mut self, file_hash: &str, retry_at: Option<Instant>) {
+        let retry = retry_at.map(|at| self.monotonic_nanos(at));
         self.quiet = None;
         if let Some(state) = self.files.get_mut(file_hash) {
-            state.last_source = None;
+            state.last_source = retry.map_or(FileClock::Due, FileClock::DeferredUntil);
             self.source_clock_changed(file_hash, None);
         }
     }
@@ -672,7 +704,7 @@ impl KadPublishSchedule {
         self.files
             .entry(file_hash.to_string())
             .or_default()
-            .last_notes = Some(published_at);
+            .last_notes = FileClock::Started(published_at);
         self.notes_clock_changed(file_hash);
     }
 
@@ -690,7 +722,7 @@ impl KadPublishSchedule {
     ) -> i64 {
         self.files
             .get(file_hash)
-            .and_then(|state| state.last_source)
+            .and_then(|state| state.last_source.started())
             .filter(|source| self.current_source(source, None))
             .map(|source| self.publish_wall_ms(source.at_nanos, now_instant, now_unix_ms))
             .unwrap_or(0)
@@ -708,7 +740,7 @@ impl KadPublishSchedule {
     ) -> i64 {
         self.files
             .get(file_hash)
-            .and_then(|state| state.last_notes)
+            .and_then(|state| state.last_notes.started())
             .map(|last| self.publish_wall_ms(last, now_instant, now_unix_ms))
             .unwrap_or(0)
     }
@@ -734,12 +766,14 @@ impl KadPublishSchedule {
                     .insert(keyword.as_str().to_owned(), published_at);
             }
             MetadataKadOutboundPublishKey::Source => {
-                state.last_source = Some(SourcePublication {
+                state.last_source = FileClock::Started(SourcePublication {
                     at_nanos: published_at,
                     origin: SourceOrigin::Restored(publish.source_route),
                 });
             }
-            MetadataKadOutboundPublishKey::Notes => state.last_notes = Some(published_at),
+            MetadataKadOutboundPublishKey::Notes => {
+                state.last_notes = FileClock::Started(published_at)
+            }
         }
     }
 
@@ -803,7 +837,7 @@ impl KadPublishSchedule {
         buddy: Option<SocketAddrV4>,
     ) -> Option<i64> {
         let state = self.files.get(&entry.file_hash)?;
-        let source = state.last_source?;
+        let source = state.last_source.started()?;
         if !self.current_source(&source, buddy) {
             return None;
         }
@@ -813,7 +847,8 @@ impl KadPublishSchedule {
         if file_has_publishable_note(&entry.comment, entry.rating) {
             deadline = deadline.min(
                 state
-                    .last_notes?
+                    .last_notes
+                    .started()?
                     .saturating_add(duration_nanos(KAD_NOTES_REPUBLISH_INTERVAL)),
             );
         }
@@ -1333,13 +1368,13 @@ mod tests {
         sched.mark_source_published(HASH, t0, None);
         assert!(!sched.notes_due(HASH, t0));
 
-        sched.reset_notes(HASH);
+        sched.reset_notes(HASH, None);
         assert!(sched.notes_due(HASH, t0));
         // Source timer untouched by a notes reset.
         assert!(!sched.source_due(HASH, t0, None));
 
         // Resetting an unknown file is a harmless no-op (stays due-by-default).
-        sched.reset_notes("unknownhash");
+        sched.reset_notes("unknownhash", None);
         assert!(sched.notes_due("unknownhash", t0));
     }
 
@@ -1354,13 +1389,13 @@ mod tests {
         sched.mark_notes_published(HASH, t0);
         assert!(!sched.source_due(HASH, t0, None));
 
-        sched.reset_source(HASH);
+        sched.reset_source(HASH, None);
         assert!(sched.source_due(HASH, t0, None));
         // Notes timer untouched by a source reset.
         assert!(!sched.notes_due(HASH, t0));
 
         // Resetting an unknown file is a harmless no-op (stays due-by-default).
-        sched.reset_source("unknownhash");
+        sched.reset_source("unknownhash", None);
         assert!(sched.source_due("unknownhash", t0, None));
     }
 

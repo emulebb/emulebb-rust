@@ -107,7 +107,7 @@ impl KadPublishSchedule {
         }
         let stamp = state
             .last_source
-            .map_or(FIRST, |p| after(p.at_nanos, KAD_SOURCE_REPUBLISH_INTERVAL));
+            .deadline(|p| after(p.at_nanos, KAD_SOURCE_REPUBLISH_INTERVAL));
         if let Ok(id) = hash.parse::<Ed2kHash>() {
             self.index
                 .source
@@ -122,7 +122,7 @@ impl KadPublishSchedule {
         {
             let stamp = state
                 .last_notes
-                .map_or(FIRST, |at| after(at, KAD_NOTES_REPUBLISH_INTERVAL));
+                .deadline(|at| after(at, KAD_NOTES_REPUBLISH_INTERVAL));
             self.index.notes.set(id.0, &mut state.indexed.notes, stamp);
         }
     }
@@ -214,7 +214,7 @@ impl KadPublishSchedule {
         }
         let state = &self.files[hash];
         let mut next = Deadlines {
-            source: state.last_source.map_or(FIRST, |source| {
+            source: state.last_source.deadline(|source| {
                 let due = after(source.at_nanos, KAD_SOURCE_REPUBLISH_INTERVAL);
                 if self.current_source(&source, self.index.buddy) {
                     due
@@ -233,7 +233,7 @@ impl KadPublishSchedule {
         if file_has_publishable_note(&entry.comment, entry.rating) {
             next.notes = state
                 .last_notes
-                .map_or(FIRST, |at| after(at, KAD_NOTES_REPUBLISH_INTERVAL));
+                .deadline(|at| after(at, KAD_NOTES_REPUBLISH_INTERVAL));
         }
         let clocks = &mut self.files.get_mut(hash).expect("observed file").indexed;
         self.index.set(id.0, clocks, next);

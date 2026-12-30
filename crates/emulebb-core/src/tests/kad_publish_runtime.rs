@@ -1156,6 +1156,118 @@ fn reopened_publication_clocks_reject_invalid_siblings_without_aliasing() {
 }
 
 #[tokio::test]
+async fn locally_paced_file_publications_release_only_owned_clocks_for_restart() {
+    use emulebb_kad_dht::publish::SourcePublishGuard;
+
+    let runtime = publish_loop_fixture("kad-paced-file-store").await;
+    let store = &runtime.metadata_store;
+    let mut schedule = kad_publish_schedule::KadPublishSchedule::new();
+    let mut tasks = JoinSet::new();
+    let mut active = KadSharedPublishActiveCounts::default();
+    let [refused, replaced, timeout] =
+        [0x21, 0x42, 0x63].map(|byte| Ed2kHash::from_bytes([byte; 16]).to_string());
+    let start = Instant::now() - Duration::from_secs(3);
+    let endpoint = Some("198.51.100.10:4672".parse().unwrap());
+    for hash in [&refused, &replaced, &timeout] {
+        for kind in [KadSharedPublishKind::Source, KadSharedPublishKind::Notes] {
+            let source = if kind == KadSharedPublishKind::Source {
+                runtime.file_publication.source_started(hash);
+                let attempt = mark_kad_source_publish_started(
+                    store,
+                    &mut schedule,
+                    hash,
+                    start,
+                    unix_time_millis(),
+                    endpoint,
+                );
+                Some(KadSourcePublishCompletion {
+                    attempt,
+                    guard: SourcePublishGuard::new(|| true),
+                })
+            } else {
+                mark_kad_notes_publish_started(
+                    store,
+                    &mut schedule,
+                    hash,
+                    start,
+                    unix_time_millis(),
+                );
+                None
+            };
+            active.started(kind);
+            let error = if hash == &timeout {
+                KadSharedPublishError::from(DhtError::SearchTimeout)
+            } else {
+                KadSharedPublishError::DestinationDeferred
+            };
+            let file_hashes = vec![hash.clone()];
+            tasks.spawn(async move {
+                KadSharedPublishOutcome {
+                    advertisements: Default::default(),
+                    kind,
+                    file_hashes,
+                    keyword: None,
+                    source,
+                    started_at: start,
+                    result: Err(error),
+                }
+            });
+        }
+    }
+    let before = Instant::now();
+    let replacement = mark_kad_source_publish_started(
+        store,
+        &mut schedule,
+        &replaced,
+        before,
+        unix_time_millis(),
+        endpoint,
+    );
+    mark_kad_notes_publish_started(store, &mut schedule, &replaced, before, unix_time_millis());
+    while !tasks.is_empty() {
+        drain_completed_kad_publish_tasks(
+            &runtime,
+            &mut schedule,
+            &mut tasks,
+            &mut PublishAttemptStats::default(),
+            &mut PublishAttemptStats::default(),
+            &mut PublishAttemptStats::default(),
+            &mut 0,
+            &mut 0,
+            &mut 0,
+            &mut active,
+        )
+        .await;
+    }
+    let window = emulebb_kad_dht::DESTINATION_WINDOW;
+    let early = before + window - Duration::from_nanos(1);
+    let due = Instant::now() + window;
+    assert!(!schedule.source_due(&refused, early, endpoint));
+    assert!(!schedule.notes_due(&refused, early));
+    assert!(schedule.source_due(&refused, due, endpoint));
+    assert!(schedule.notes_due(&refused, due));
+    assert!(schedule.owns_source_attempt(&replaced, replacement));
+    assert!(schedule.owns_notes_attempt(&replaced, before));
+    assert_eq!(
+        schedule.source_last_publish_unix_ms(&refused, due, 500_000),
+        0
+    );
+    assert_eq!(
+        schedule.notes_last_publish_unix_ms(&refused, due, 500_000),
+        0
+    );
+
+    let mut restored = kad_publish_schedule::KadPublishSchedule::new();
+    hydrate_kad_outbound_publish_schedule(store, &mut restored);
+    assert!(restored.source_due(&refused, before, endpoint));
+    assert!(restored.notes_due(&refused, before));
+    for hash in [&replaced, &timeout] {
+        assert!(!restored.source_due(hash, due, endpoint));
+        assert!(!restored.notes_due(hash, due));
+    }
+}
+
+#[tokio::test]
 async fn refused_keyword_stores_clear_only_owned_clocks_and_retry_after_one_window() {
     let runtime = publish_loop_fixture("kad-local-keyword-refusal").await;
     let files = [[0x21; 16], [0x42; 16]].map(|hash| Ed2kHash::from_bytes(hash).to_string());
@@ -1193,7 +1305,7 @@ async fn refused_keyword_stores_clear_only_owned_clocks_and_retry_after_one_wind
             keyword: Some((term.to_owned(), keyword_target(term))),
             source: None,
             started_at: start,
-            result: Err(KadSharedPublishError::KeywordDeferred),
+            result: Err(KadSharedPublishError::DestinationDeferred),
         }
     });
     let mut published = 0usize;
@@ -1393,7 +1505,7 @@ fn busy_rollback_makes_publish_due_again_while_timeout_keeps_it_advanced() {
         KadSharedPublishKind::Keyword,
         std::slice::from_ref(&busy_keyword_hash),
         Some(keyword),
-        Some(started_at),
+        KadPublishRollback::Busy { started_at },
     );
     rewind_kad_publish_admission(
         &store,
@@ -1401,7 +1513,7 @@ fn busy_rollback_makes_publish_due_again_while_timeout_keeps_it_advanced() {
         KadSharedPublishKind::Source,
         std::slice::from_ref(&busy_source_hash),
         None,
-        Some(started_at),
+        KadPublishRollback::Busy { started_at },
     );
     rewind_kad_publish_admission(
         &store,
@@ -1409,7 +1521,7 @@ fn busy_rollback_makes_publish_due_again_while_timeout_keeps_it_advanced() {
         KadSharedPublishKind::Notes,
         std::slice::from_ref(&busy_notes_hash),
         None,
-        Some(started_at),
+        KadPublishRollback::Busy { started_at },
     );
 
     // Busy targets are due again immediately (re-selectable next tick).

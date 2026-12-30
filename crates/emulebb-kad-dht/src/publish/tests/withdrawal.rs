@@ -34,6 +34,92 @@ fn fixture() -> (RpcManager, Arc<MockTransport>) {
 }
 
 #[tokio::test(start_paused = true)]
+async fn store_lookup_defers_only_when_every_query_is_locally_paced() {
+    let (rpc, transport) = fixture();
+    let receiver = rpc.start();
+    let publisher = NodeId::from_bytes([7; 16]);
+    let target = NodeId::from_bytes([3; 16]);
+    let table = tokio::sync::Mutex::new(RoutingTable::new(publisher));
+    let resolve = || {
+        super::super::resolve_publish_contacts(
+            &rpc,
+            &table,
+            target,
+            1,
+            PUBLISH_SOURCE_LOOKUP_TIMEOUT,
+            Publish,
+            None,
+            None,
+        )
+    };
+    assert!(matches!(
+        resolve().await,
+        Err(DhtError::PublishNoClosestContacts)
+    ));
+
+    let index = close_publish_contact(1, 1);
+    // Saturate the shared IP budget with other file hashes. A detached
+    // request for this same target would own its reply on the real RPC clock.
+    for other in 10..15 {
+        let request = KadPacket::Req(emulebb_kad_proto::packet::Req {
+            count: 2,
+            target: NodeId::from_bytes([other; 16]),
+            recipient_id: index.id,
+        });
+        rpc.send_with_class(index.addr, &request, Publish)
+            .await
+            .unwrap();
+    }
+    assert_eq!(transport.drain_outgoing().len(), 5);
+
+    let add_peer = |table: &mut RoutingTable, host| {
+        let peer = close_publish_contact(host, host);
+        let mut contact = Contact::new(
+            peer.id,
+            Ipv4Addr::new(127, 0, 0, host),
+            peer.addr.port(),
+            4662,
+            peer.version,
+        );
+        contact.verified = true;
+        contact.mark_alive();
+        table.add_contact(contact).unwrap();
+    };
+    add_peer(&mut *table.lock().await, 1);
+    assert!(matches!(
+        resolve().await,
+        Err(DhtError::Net(emulebb_kad_net::NetError::RateLimited))
+    ));
+    assert!(transport.drain_outgoing().is_empty());
+
+    // One real timeout alongside the refusal remains a failed lookup.
+    add_peer(&mut *table.lock().await, 2);
+    assert!(matches!(
+        resolve().await,
+        Err(DhtError::PublishNoClosestContacts)
+    ));
+    let sent = transport.drain_outgoing();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].0, close_publish_contact(2, 2).addr);
+
+    tokio::time::advance(emulebb_kad_net::DESTINATION_WINDOW).await;
+    let answer = async {
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        let sent = transport.drain_outgoing();
+        assert!(sent.iter().any(|(addr, _)| *addr == index.addr));
+        let reply = KadPacket::Res(Res {
+            target,
+            contacts: Vec::new(),
+        });
+        transport.inject(reply.encode().unwrap(), index.addr).await;
+    };
+    let (result, ()) = tokio::join!(resolve(), answer);
+    let (contacts, _) = result.unwrap();
+    assert_eq!(contacts[0].addr, index.addr);
+    receiver.abort();
+}
+
+#[tokio::test(start_paused = true)]
 async fn keyword_group_skips_a_short_window_without_spending_its_remaining_credit() {
     let (rpc, transport) = fixture();
     let busy = close_publish_contact(1, 1);
