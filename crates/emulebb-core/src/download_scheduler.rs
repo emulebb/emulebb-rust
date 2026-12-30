@@ -628,12 +628,12 @@ impl EmulebbCore {
             }
             // Another selected job owns the physical connection. Keep
             // this execution alive through the bounded file negotiation.
-            if let Some((_, handoff)) = guard.live_peer_handoff() {
+            if let Some(handoff) = guard.live_peer_handoff() {
                 return tokio::select! {
                     biased;
                     () = shutdown.cancelled() => false,
                     () = cancel.cancelled() => false,
-                    () = handoff.closed() => true,
+                    () = handoff.released() => true,
                 };
             }
             if !waiting {

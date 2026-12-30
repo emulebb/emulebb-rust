@@ -191,6 +191,69 @@ fn long_loss_and_route_change_exit_without_reusing_old_permissions() {
 }
 
 #[test]
+fn a_second_outage_preserves_the_last_routes_without_resetting_the_pause_forever() {
+    let start = Instant::now();
+    let (mut table, mut watch) = dispatched(4, 4, start);
+    let wall = wall();
+    let first = start + SILENCE;
+    watch.sweep(&mut table, 0, None, first, wall);
+    assert_eq!(watch.health().pauses, 1);
+
+    // A reply outside the four held contacts proves recovery. All four real
+    // retries then go unanswered on different networks, with no other route.
+    let reply = first + Duration::from_secs(60);
+    let retry = reply + Duration::from_secs(1);
+    let dispatch = |watch: &mut ProbeWatch, table: &mut RoutingTable, at| {
+        let batch = watch.sweep(table, 0, Some(reply), at, wall);
+        assert!(watch.paused.is_none());
+        assert_eq!(batch.len(), BATCH);
+        for probe in batch {
+            let peer = table.get(&probe.id).unwrap().clone();
+            watch.sent(table, &peer, 0, at);
+        }
+    };
+    dispatch(&mut watch, &mut table, retry);
+    let second = retry + SILENCE;
+    let probes = watch.sweep(&mut table, 0, Some(reply), second, wall);
+    assert_eq!(watch.health().pauses, 2);
+    assert_eq!(watch.health().held_contacts, BATCH);
+    assert_eq!(probes.len(), BATCH);
+    assert_eq!(table.len(), BATCH);
+    assert!(table.lookup_contacts(&id(1), BATCH).is_empty());
+
+    // The second pause protects the rows until it expires, without
+    // resetting the original retention deadline on each transition.
+    let expired = second + MAX_PAUSE;
+    watch.sweep(&mut table, 0, Some(reply), expired - MATURITY, wall);
+    assert_eq!(table.len(), BATCH);
+    assert!(watch.paused.is_some());
+    assert!(
+        watch
+            .sweep(&mut table, 0, Some(reply), expired, wall)
+            .is_empty()
+    );
+    assert_eq!(watch.health().pauses, 2);
+    assert!(watch.held.is_empty());
+    assert!(table.is_empty());
+
+    // In contrast, a first pause with no reply permits a final retry. Its
+    // timeout must retire the peers without starting a second pause.
+    let (mut table, mut watch) = dispatched(4, 4, start);
+    watch.sweep(&mut table, 0, None, first, wall);
+    let expired = first + MAX_PAUSE;
+    let last = watch.sweep(&mut table, 0, None, expired, wall);
+    assert_eq!(last.len(), BATCH);
+    for probe in last {
+        let peer = table.get(&probe.id).unwrap().clone();
+        watch.sent(&mut table, &peer, 0, expired);
+    }
+    watch.sweep(&mut table, 0, None, expired + SILENCE, wall);
+    assert_eq!(watch.health().pauses, 1);
+    assert!(watch.held.is_empty());
+    assert!(table.is_empty());
+}
+
+#[test]
 fn repeated_transitions_require_new_dispatch_and_do_not_accumulate() {
     let mut start = Instant::now();
     let mut watch = ProbeWatch::default();
