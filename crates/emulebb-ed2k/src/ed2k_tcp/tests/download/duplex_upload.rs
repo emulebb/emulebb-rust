@@ -15,11 +15,22 @@ async fn outbound_peer_ban_interrupts_a_throttled_frame_before_dispatch_can_resu
     run_duplex_upload(DuplexCase::PartialFrame).await;
 }
 
+#[tokio::test]
+async fn scheduler_yield_retires_a_stalled_partial_upload_without_reusing_the_stream() {
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        run_duplex_upload(DuplexCase::YieldPartialFrame),
+    )
+    .await
+    .expect("a paced upload blocked the download scheduler");
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum DuplexCase {
     Cancel,
     BeforeHello,
     PartialFrame,
+    YieldPartialFrame,
 }
 
 async fn run_duplex_upload(case: DuplexCase) {
@@ -27,9 +38,14 @@ async fn run_duplex_upload(case: DuplexCase) {
         DuplexCase::Cancel => "ed2k-outbound-duplex-upload",
         DuplexCase::BeforeHello => "ed2k-outbound-pre-hello-ban",
         DuplexCase::PartialFrame => "ed2k-outbound-partial-frame-ban",
+        DuplexCase::YieldPartialFrame => "ed2k-outbound-partial-frame-yield",
     });
+    let partial = matches!(
+        case,
+        DuplexCase::PartialFrame | DuplexCase::YieldPartialFrame
+    );
     let transfer_runtime = Arc::new(Ed2kTransferRuntime::load_or_create(&root).unwrap());
-    if case == DuplexCase::PartialFrame {
+    if partial {
         transfer_runtime
             .configure_upload_queue(crate::ed2k_transfer::Ed2kUploadQueueConfig {
                 upload_limit_bytes_per_sec: 1,
@@ -59,12 +75,7 @@ async fn run_duplex_upload(case: DuplexCase) {
     let upload_hash_job = crate::ed2k_transfer::test_support::admit_download_job(
         &transfer_runtime,
         upload_hash,
-        if case == DuplexCase::PartialFrame {
-            "upload.zip"
-        } else {
-            "upload.txt"
-        }
-        .to_string(),
+        if partial { "upload.zip" } else { "upload.txt" }.to_string(),
         upload_payload.len() as u64,
     );
     transfer_runtime.ensure_job(&upload_hash_job).await.unwrap();
@@ -194,7 +205,7 @@ async fn run_duplex_upload(case: DuplexCase) {
                 pair => panic!("unexpected duplex startup packet {pair:?}"),
             }
         }
-        if case == DuplexCase::PartialFrame {
+        if partial {
             use tokio::io::AsyncReadExt;
             // An uncompressed file and a one-byte/s budget make the second
             // chunk wait. The first chunk proves the socket is mid-frame.
@@ -204,23 +215,32 @@ async fn run_duplex_upload(case: DuplexCase) {
             stream.read_exact(&mut header).await.unwrap();
             let size = u32::from_le_bytes(header[1..5].try_into().unwrap()) as usize + 5;
             assert!(size > 536);
-            let rows = runtime_for_server.upload_queue_snapshot().await;
-            let row = rows
-                .iter()
-                .find(|row| row.user_hash == Some([0x42; 16]))
-                .unwrap();
-            let ban = runtime_for_server
-                .change_upload_ban(
-                    &row.id.to_string(),
-                    false,
-                    crate::ban_store::BanScope::Peer,
-                    true,
-                )
-                .await
-                .unwrap()
-                .unwrap();
-            assert!(ban.changed && ban.banned);
-            assert_eq!(ban.retired_uploads, 1);
+            if case == DuplexCase::YieldPartialFrame {
+                assert!(
+                    runtime_for_server
+                        .request_download_yield(download_hash_job.token, 0)
+                        .await
+                        .unwrap()
+                );
+            } else {
+                let rows = runtime_for_server.upload_queue_snapshot().await;
+                let row = rows
+                    .iter()
+                    .find(|row| row.user_hash == Some([0x42; 16]))
+                    .unwrap();
+                let ban = runtime_for_server
+                    .change_upload_ban(
+                        &row.id.to_string(),
+                        false,
+                        crate::ban_store::BanScope::Peer,
+                        true,
+                    )
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert!(ban.changed && ban.banned);
+                assert_eq!(ban.retired_uploads, 1);
+            }
             let mut tail = Vec::new();
             tokio::time::timeout(Duration::from_secs(3), stream.read_to_end(&mut tail))
                 .await
@@ -405,7 +425,7 @@ async fn run_duplex_upload(case: DuplexCase) {
         Duration::from_secs(3),
     )
     .await;
-    if case == DuplexCase::PartialFrame {
+    if partial {
         server.await.unwrap();
         assert!(!matches!(result, Ok(Ed2kPeerDownloadOutcome::Completed)));
         assert!(transfer_runtime.upload_queue_snapshot().await.is_empty());
@@ -469,6 +489,16 @@ async fn redundant_block_owner_preserves_upload_on_a_prepared_connection() {
 }
 
 #[tokio::test]
+async fn scheduler_yield_preserves_a_granted_reverse_upload() {
+    run_continuation(false, UploadEnd::SchedulingYield).await;
+}
+
+#[tokio::test]
+async fn scheduler_yield_without_an_upload_listener_avoids_a_churn_penalty() {
+    run_continuation(false, UploadEnd::SchedulingYieldUnavailable).await;
+}
+
+#[tokio::test]
 async fn sibling_completion_closes_an_idle_source_without_handoff() {
     run_continuation(false, UploadEnd::SiblingIdle).await;
 }
@@ -484,6 +514,8 @@ enum UploadEnd {
     SiblingQueued,
     SiblingLeased,
     SiblingIdle,
+    SchedulingYield,
+    SchedulingYieldUnavailable,
 }
 
 async fn run_continuation(prepared: bool, end: UploadEnd) {
@@ -526,10 +558,18 @@ async fn exercise_continuation(prepared: bool, end: UploadEnd) {
     let addr = listener.local_addr().unwrap();
     let source = test_download_source(hash, addr.port());
     let (sessions, shutdown, supervisor) = fixture.spawn_callback_session_supervisor();
+    let yielding = matches!(
+        end,
+        UploadEnd::SchedulingYield | UploadEnd::SchedulingYieldUnavailable
+    );
+    let continuation_unavailable = matches!(
+        end,
+        UploadEnd::Unavailable | UploadEnd::SchedulingYieldUnavailable
+    );
     let established_context = Some(Ed2kEstablishedPeerContext {
         dht: fixture.dht.clone(),
         kad_firewall: Arc::clone(&fixture.kad_firewall),
-        callback_sessions: if end == UploadEnd::Unavailable {
+        callback_sessions: if continuation_unavailable {
             callback_session_handle_for_test()
         } else {
             sessions
@@ -648,14 +688,15 @@ async fn exercise_continuation(prepared: bool, end: UploadEnd) {
                 .await
                 .unwrap();
         }
-        let waiter = if matches!(
-            end,
-            UploadEnd::Disconnect
-                | UploadEnd::Finish
-                | UploadEnd::Unavailable
-                | UploadEnd::SiblingQueued
-                | UploadEnd::SiblingLeased
-        ) {
+        let waiter = if yielding
+            || matches!(
+                end,
+                UploadEnd::Disconnect
+                    | UploadEnd::Finish
+                    | UploadEnd::Unavailable
+                    | UploadEnd::SiblingQueued
+                    | UploadEnd::SiblingLeased
+            ) {
             let mut other = upload_peer_identity_from_socket("192.0.2.92:4662".parse().unwrap());
             other.user_hash = Some([0x92; 16]);
             other.client_id = Some(0x5912_055A);
@@ -676,7 +717,23 @@ async fn exercise_continuation(prepared: bool, end: UploadEnd) {
                 (hash, vec![(0, size)])
             );
         }
-        if queued || end == UploadEnd::SiblingLeased {
+        if yielding {
+            // Availability from other peers keeps rarity from vetoing the local yield.
+            for last in [2, 3] {
+                assert!(runtime.note_download_source_part_bitmap(
+                    job.token,
+                    format!("192.0.2.{last}:4662").parse().unwrap(),
+                    Some([last; 16]),
+                    None,
+                    vec![true],
+                ));
+            }
+            assert!(runtime.request_download_yield(job.token, 0).await.unwrap());
+            assert_eq!(
+                read_packet(&mut stream).await,
+                encode_packet(OP_EDONKEYPROT, OP_CANCELTRANSFER, &[])
+            );
+        } else if queued || end == UploadEnd::SiblingLeased {
             // A different peer delivered the last piece. A queued peer has no
             // lease to retire; a redundant lease can wake before the Core drain.
             runtime
@@ -709,21 +766,25 @@ async fn exercise_continuation(prepared: bool, end: UploadEnd) {
     // A must settle before the peer asks for the second half of B.
     let (outcome, (mut stream, slot, waiter)) = tokio::join!(Box::pin(download), peer);
     let expected = match end {
-        UploadEnd::SiblingQueued | UploadEnd::SiblingLeased | UploadEnd::SiblingIdle => {
-            Ed2kPeerDownloadOutcome::AcceptedButIncomplete
-        }
+        UploadEnd::SiblingQueued
+        | UploadEnd::SiblingLeased
+        | UploadEnd::SiblingIdle
+        | UploadEnd::SchedulingYield
+        | UploadEnd::SchedulingYieldUnavailable => Ed2kPeerDownloadOutcome::AcceptedButIncomplete,
         _ => Ed2kPeerDownloadOutcome::Completed,
     };
     assert_eq!(outcome, expected);
-    assert!(runtime.manifest(job.token).await.unwrap().completed);
+    assert_eq!(
+        runtime.manifest(job.token).await.unwrap().completed,
+        !yielding
+    );
     assert_eq!(
         runtime.download_connection_route(job.token, addr.into()),
         DownloadConnectionRoute::Idle
     );
-    if !matches!(
-        end,
-        UploadEnd::Unavailable | UploadEnd::CancelledFirst | UploadEnd::SiblingIdle
-    ) {
+    if !continuation_unavailable
+        && !matches!(end, UploadEnd::CancelledFirst | UploadEnd::SiblingIdle)
+    {
         assert_eq!(runtime.live_peer_connections_from(addr.ip()), 1);
         let queue = runtime.upload_queue_snapshot().await;
         let active = queue
@@ -760,7 +821,10 @@ async fn exercise_continuation(prepared: bool, end: UploadEnd) {
         assert_eq!(active.uploaded_bytes, 4096);
     }
     match end {
-        UploadEnd::Cancel | UploadEnd::SiblingQueued | UploadEnd::SiblingLeased => stream
+        UploadEnd::Cancel
+        | UploadEnd::SiblingQueued
+        | UploadEnd::SiblingLeased
+        | UploadEnd::SchedulingYield => stream
             .write_all(&encode_packet(OP_EDONKEYPROT, OP_CANCELTRANSFER, &[]))
             .await
             .unwrap(),
@@ -774,7 +838,10 @@ async fn exercise_continuation(prepared: bool, end: UploadEnd) {
             .unwrap(),
         UploadEnd::Disconnect => stream.shutdown().await.unwrap(),
         UploadEnd::Shutdown => shutdown.cancel(),
-        UploadEnd::Unavailable | UploadEnd::CancelledFirst | UploadEnd::SiblingIdle => {}
+        UploadEnd::Unavailable
+        | UploadEnd::CancelledFirst
+        | UploadEnd::SiblingIdle
+        | UploadEnd::SchedulingYieldUnavailable => {}
     }
     let mut tail = Vec::new();
     stream.read_to_end(&mut tail).await.unwrap();
@@ -799,7 +866,7 @@ async fn exercise_continuation(prepared: bool, end: UploadEnd) {
         runtime.release_upload_session(&waiter).await;
     }
     assert!(runtime.upload_queue_snapshot().await.is_empty());
-    if matches!(end, UploadEnd::Disconnect | UploadEnd::Unavailable) {
+    if continuation_unavailable || end == UploadEnd::Disconnect {
         let mut returning = upload_peer_identity_from_socket(addr);
         returning.user_hash = Some([0x42; 16]);
         returning.client_id = Some(0x5912_0559);
