@@ -9,6 +9,7 @@ impl EmulebbCore {
     ) -> Result<DownloadChange> {
         emulebb_metadata::MetadataDownloadPatch::validate_fields(
             update.name.as_deref(),
+            update.expected_name.as_deref(),
             update.category.is_some(),
             update.size_bytes,
         )?;

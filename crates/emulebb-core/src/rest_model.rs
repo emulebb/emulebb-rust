@@ -855,6 +855,12 @@ pub struct DownloadUpdate {
         deserialize_with = "crate::rest_model_serde::deserialize_present",
         skip_serializing_if = "Option::is_none"
     )]
+    pub expected_name: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "crate::rest_model_serde::deserialize_present",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub category: Option<Option<String>>,
     #[serde(
         default,

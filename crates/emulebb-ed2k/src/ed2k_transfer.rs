@@ -72,6 +72,7 @@ mod file_statistics_publication;
 pub use file_accounting::Ed2kFileUploadStatistics;
 mod deliver;
 mod delivery_leaf;
+pub use delivery_leaf::sanitize_file_name as sanitized_delivery_name;
 mod delivery_tombstone;
 pub(crate) mod diag_bad_peer;
 pub(crate) mod diag_sched;

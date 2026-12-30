@@ -986,6 +986,56 @@ async fn ready_download_for_delivery(
 }
 
 #[tokio::test]
+async fn guarded_rename_keeps_verified_payload_and_delivery_wins_the_next_edit() {
+    let root = unique_runtime_dir("core-download-guarded-rename");
+    let incoming = root.join("incoming");
+    let core = EmulebbCore::new(
+        "test",
+        FileIndex::in_memory().unwrap(),
+        root.join("transfers"),
+    )
+    .unwrap()
+    .with_incoming_dir(incoming.clone());
+    let payload = b"Verified bytes awaiting delivery";
+    let token = ready_download_for_delivery(&core, &root, "Sample.bin", payload).await;
+    let edit = |old: &str, new: &str| crate::DownloadUpdate {
+        name: Some(new.into()),
+        expected_name: Some(old.into()),
+        ..Default::default()
+    };
+    core.patch_download(token.job_id, edit("Sample.bin", "Chosen?.bin"))
+        .await
+        .unwrap();
+    let before = core.download_detail(token.job_id).await.unwrap().unwrap();
+    assert!(before.name_editable && before.payload_verified);
+    assert_eq!(before.sanitized_name, "Chosen_.bin");
+    std::fs::create_dir_all(&incoming).unwrap();
+    let occupied = incoming.join(&before.sanitized_name);
+    std::fs::write(&occupied, b"unrelated").unwrap();
+    let pending = edit(&before.summary.name, "TooLate.bin");
+    drop(before);
+    assert!(core.deliver_completed_download(token).await.unwrap());
+    let error = core
+        .patch_download(token.job_id, pending)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        error.downcast_ref::<emulebb_metadata::DownloadPatchError>(),
+        Some(&emulebb_metadata::DownloadPatchError::NameFixed)
+    );
+    let after = core.download_detail(token.job_id).await.unwrap().unwrap();
+    assert!(!after.name_editable);
+    assert_eq!(after.summary.name, "Chosen?.bin");
+    assert_eq!(std::fs::read(occupied).unwrap(), b"unrelated");
+    assert_eq!(
+        std::fs::read(incoming.join("Chosen__01.bin")).unwrap(),
+        payload
+    );
+    drop(after);
+    core.drain_persistence().await.unwrap();
+}
+
+#[tokio::test]
 async fn delivery_waits_for_incoming_space_without_failing_the_verified_job() {
     let root = unique_runtime_dir("core-delivery-space");
     let incoming = root.join("incoming");

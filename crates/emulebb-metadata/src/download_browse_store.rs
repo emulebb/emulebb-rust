@@ -17,6 +17,7 @@ const PARTS_SQL: &str = "SELECT piece_index,state,present_bytes,ich_corrupted
 #[derive(Debug)]
 pub struct MetadataDownloadDetail {
     pub job: DownloadJobRecord,
+    pub name_editable: bool,
     pub delivered_path: Option<PathBuf>,
     pub ownership: MetadataTransferDeliveryOwnership,
 }
@@ -124,12 +125,13 @@ impl MetadataStore {
         let sql = format!(
             "SELECT {JOB_COLUMNS},d.platform,
             CASE WHEN length(d.native_path)<=65536 THEN d.native_path END,
-            length(d.native_path),j.delivery_ownership
+            length(d.native_path),j.delivery_ownership,{}
             FROM download_jobs j JOIN known_files k ON k.id=j.known_file_id
             LEFT JOIN local_paths p ON p.id=j.selected_temp_path_id
             LEFT JOIN local_paths storage ON storage.id=j.storage_path_id
             LEFT JOIN local_paths d ON d.id=j.delivered_path_id
-            WHERE j.id=?1 AND j.removed_at_s IS NULL"
+            WHERE j.id=?1 AND j.removed_at_s IS NULL",
+            crate::download_patch_store::NAME_EDITABLE_SQL
         );
         let mut stmt = conn.prepare_cached(&sql)?;
         let mut rows = stmt.query([id])?;
@@ -151,6 +153,7 @@ impl MetadataStore {
         };
         let detail = MetadataDownloadDetail {
             job: row_job(row)?,
+            name_editable: row.get(36)?,
             delivered_path: optional_path_from_row(row, 32, 33)?,
             ownership,
         };

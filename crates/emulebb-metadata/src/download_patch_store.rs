@@ -9,9 +9,17 @@ use crate::{
 use anyhow::Result;
 use rusqlite::{OptionalExtension, TransactionBehavior, params};
 
+// The detail preview and the write must agree on when delivery fixes a name.
+// Both queries bind the download_jobs row as j.
+pub(crate) const NAME_EDITABLE_SQL: &str = "j.finalized_at_s IS NULL
+    AND j.delivery_state='pending' AND j.delete_requested_at_s IS NULL
+    AND NOT EXISTS(SELECT 1 FROM download_delivery_attempts a WHERE a.job_id=j.id)";
+
 #[derive(Debug, Clone, Default)]
 pub struct MetadataDownloadPatch {
     pub name: Option<String>,
+    /// Exact prior canonical name for a conditional name-only edit.
+    pub expected_name: Option<String>,
     /// Omission retains assignment; Some(None) clears it.
     pub category_id: Option<Option<i64>>,
     pub size_bytes: Option<u64>,
@@ -21,10 +29,12 @@ pub struct MetadataDownloadPatch {
 pub enum DownloadPatchError {
     Empty,
     InvalidName,
+    InvalidNameGuard,
     InvalidSize,
     InvalidCategory,
     CategoryNotFound,
     NameFixed,
+    NameChanged,
     SizeConflict,
     Stale,
 }
@@ -35,9 +45,13 @@ impl std::fmt::Display for DownloadPatchError {
             Self::InvalidName => {
                 "download name must be nonempty, NUL-free and at most 65536 UTF-8 bytes"
             }
+            Self::InvalidNameGuard => {
+                "expectedName requires a name-only edit and a valid prior name"
+            }
             Self::InvalidSize => "download size must be a positive supported integer",
             Self::InvalidCategory => "invalid download category",
             Self::CategoryNotFound => "category does not exist",
+            Self::NameChanged => "download name changed since it was read",
             Self::NameFixed => {
                 "download name is fixed after completion or delivery-attempt selection"
             }
@@ -62,6 +76,7 @@ impl MetadataDownloadPatch {
     pub fn validate(&self) -> std::result::Result<(), DownloadPatchError> {
         Self::validate_fields(
             self.name.as_deref(),
+            self.expected_name.as_deref(),
             self.category_id.is_some(),
             self.size_bytes,
         )?;
@@ -73,15 +88,22 @@ impl MetadataDownloadPatch {
 
     pub fn validate_fields(
         name: Option<&str>,
+        expected_name: Option<&str>,
         has_category: bool,
         size_bytes: Option<u64>,
     ) -> std::result::Result<(), DownloadPatchError> {
+        let invalid_name = |name: &str| {
+            name.trim().is_empty() || name.len() > MAX_JOB_TEXT_BYTES || name.contains('\0')
+        };
+        if let Some(expected) = expected_name
+            && (name.is_none() || has_category || size_bytes.is_some() || invalid_name(expected))
+        {
+            return Err(DownloadPatchError::InvalidNameGuard);
+        }
         if name.is_none() && !has_category && size_bytes.is_none() {
             return Err(DownloadPatchError::Empty);
         }
-        if name.is_some_and(|name| {
-            name.trim().is_empty() || name.len() > MAX_JOB_TEXT_BYTES || name.contains('\0')
-        }) {
+        if name.is_some_and(invalid_name) {
             return Err(DownloadPatchError::InvalidName);
         }
         if size_bytes.is_some_and(|size| !(1..=crate::ED2K_MAX_FILE_SIZE).contains(&size)) {
@@ -102,42 +124,28 @@ impl MetadataStore {
         patch.validate()?;
         let mut conn = self.connection()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let row = tx
-            .query_row(
-                "SELECT j.execution_generation,lower(hex(k.ed2k_hash)),
+        let sql = format!(
+            "SELECT j.execution_generation,lower(hex(k.ed2k_hash)),
             CASE WHEN length(CAST(j.display_name AS BLOB))<=65536 THEN j.display_name END,
-            j.expected_size_bytes,j.category_id,j.finalized_at_s,j.delivery_state,
-            EXISTS(SELECT 1 FROM download_delivery_attempts d WHERE d.job_id=j.id),
+            j.expected_size_bytes,j.category_id,{NAME_EDITABLE_SQL},
             length(CAST(j.display_name AS BLOB))
             FROM download_jobs j JOIN known_files k ON k.id=j.known_file_id
-            WHERE j.id=?1 AND j.removed_at_s IS NULL AND j.delete_requested_at_s IS NULL",
-                [token.job_id],
-                |row| {
-                    bounded_row_bytes(row, &[(8, MAX_JOB_TEXT_BYTES, 2)])?;
-                    Ok((
-                        crate::sql_value::unsigned::<u64>(row, 0)?,
-                        row.get::<_, String>(1)?,
-                        row.get::<_, String>(2)?,
-                        crate::sql_value::optional_unsigned::<u64>(row, 3)?,
-                        row.get::<_, Option<i64>>(4)?,
-                        row.get::<_, Option<i64>>(5)?,
-                        row.get::<_, String>(6)?,
-                        row.get::<_, bool>(7)?,
-                    ))
-                },
-            )
+            WHERE j.id=?1 AND j.removed_at_s IS NULL AND j.delete_requested_at_s IS NULL"
+        );
+        let row = tx
+            .query_row(&sql, [token.job_id], |row| {
+                bounded_row_bytes(row, &[(6, MAX_JOB_TEXT_BYTES, 2)])?;
+                Ok((
+                    crate::sql_value::unsigned::<u64>(row, 0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    crate::sql_value::optional_unsigned::<u64>(row, 3)?,
+                    row.get::<_, Option<i64>>(4)?,
+                    row.get::<_, bool>(5)?,
+                ))
+            })
             .optional()?;
-        let Some((
-            generation,
-            hash,
-            old_name,
-            old_size,
-            old_category,
-            completed,
-            delivery,
-            attempt,
-        )) = row
-        else {
+        let Some((generation, hash, old_name, old_size, old_category, name_editable)) = row else {
             return Ok(None);
         };
         if generation != token.generation {
@@ -146,7 +154,16 @@ impl MetadataStore {
         let name = patch.name.as_deref().unwrap_or(&old_name);
         let category = patch.category_id.unwrap_or(old_category);
         let size = patch.size_bytes.or(old_size);
-        if name != old_name && (completed.is_some() || delivery != "pending" || attempt) {
+        // Compare under the same immediate transaction as the write. A guarded
+        // no-op must also fail if someone else changed the name or chose a path.
+        if patch
+            .expected_name
+            .as_deref()
+            .is_some_and(|expected| expected != old_name)
+        {
+            return Err(DownloadPatchError::NameChanged.into());
+        }
+        if (name != old_name || patch.expected_name.is_some()) && !name_editable {
             return Err(DownloadPatchError::NameFixed.into());
         }
         if let Some(size) = patch.size_bytes {

@@ -168,7 +168,8 @@ fn component_limit(directory: &Path) -> io::Result<usize> {
 /// Replace filesystem-reserved characters in a canonical name so it is safe to
 /// use as a single path component on Windows and POSIX. Normalize common
 /// filename spacing, trim whitespace around the extension, and protect device names.
-fn sanitize_file_name(name: &str) -> String {
+/// Directory budgets and collisions can further change the final leaf.
+pub fn sanitize_file_name(name: &str) -> String {
     let name = name
         .trim_start()
         .trim_end_matches(|ch: char| ch == '.' || ch.is_whitespace());
@@ -176,7 +177,8 @@ fn sanitize_file_name(name: &str) -> String {
         return "download".to_string();
     }
     let (stem, extension) = split_stem_extension(name);
-    let mut sanitized = String::with_capacity(name.len());
+    // Reserve the possible DOS-device escape so the detail projection stays bounded.
+    let mut sanitized = String::with_capacity(name.len() + 1);
     append_sanitized_name_part(&mut sanitized, stem.trim_end());
     if let Some(extension) = extension {
         sanitized.push('.');
@@ -214,6 +216,10 @@ fn is_reserved_windows_leaf(name: &str) -> bool {
         .next()
         .unwrap_or(candidate)
         .trim_end_matches(' ');
+    // Even the longest device name (CONOUT$) has only seven characters.
+    if stem.chars().nth(7).is_some() {
+        return false;
+    }
     let upper = stem.to_uppercase();
     if matches!(
         upper.as_str(),
