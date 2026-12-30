@@ -1,0 +1,449 @@
+//! Exercise the production deadline index with virtual time and a fixed
+//! service model. All completions below are synthetic. No DHT, transport,
+//! CPU quota, swap, independent discovery or network ACK is simulated here.
+
+use super::*;
+use crate::kad_publish_schedule::SourcePublishAttempt;
+use emulebb_metadata::MetadataKadOutboundKeyword;
+use std::collections::VecDeque;
+
+const STEP_S: usize = 2;
+const PERIOD: usize = KAD_SOURCE_REPUBLISH_INTERVAL.as_secs() as usize / STEP_S;
+const CYCLES: usize = 3;
+const SERVICE_TICKS: usize = 2;
+const RESTART: usize = PERIOD - 900 / STEP_S;
+const EPOCH_S: i64 = 1_700_000_000;
+
+fn elapsed(tick: usize) -> Duration {
+    Duration::from_secs((tick * STEP_S) as u64)
+}
+
+fn wall(tick: usize) -> i64 {
+    EPOCH_S + (tick * STEP_S) as i64
+}
+
+fn source(index: usize) -> Ed2kSharedEntry {
+    entry(index + 1)
+}
+
+#[derive(Clone)]
+struct File {
+    added: usize,
+    withdrawn: bool,
+    started: Option<usize>,
+    completed: Option<usize>,
+}
+
+impl File {
+    fn new(added: usize) -> Self {
+        Self {
+            added,
+            withdrawn: false,
+            started: None,
+            completed: None,
+        }
+    }
+}
+
+struct Pending {
+    index: usize,
+    attempt: SourcePublishAttempt,
+    finish: usize,
+}
+
+#[derive(Default)]
+struct Sample {
+    starts: usize,
+    completions: usize,
+    retired: usize,
+    first_delays: Vec<usize>,
+    max_backlog: usize,
+    max_overdue: Duration,
+    lateness: Vec<usize>,
+    incomplete_ticks: usize,
+    inspected: usize,
+    tokenized: usize,
+    ranked: usize,
+    max_ranked: usize,
+    max_pending: usize,
+}
+
+impl Sample {
+    fn report(&mut self, cycle: usize, run: &Run) {
+        let start = cycle * PERIOD;
+        // The only full fixture walks are at the checkpoint and window
+        // boundaries. Count distinct, still-eligible file IDs in this window.
+        let active = run.files.iter().filter(|file| !file.withdrawn);
+        let eligible = active.clone().count();
+        let started = active
+            .clone()
+            .filter(|file| file.started.is_some_and(|t| t >= start))
+            .count();
+        let completed = active
+            .filter(|file| file.completed.is_some_and(|t| t >= start))
+            .count();
+        assert_eq!(eligible, run.catalog.completed_verified_len());
+        self.first_delays.sort_unstable();
+        self.lateness.sort_unstable();
+        let p95 = self
+            .lateness
+            .get((self.lateness.len() * 95).div_ceil(100).saturating_sub(1))
+            .copied();
+        eprintln!(
+            "kad_deadline_model kind=source eligible={eligible} cycle={} step_s={STEP_S} starts_per_step={} synthetic_latency_s={} starts={} distinct_started={started} completions={} distinct_completed={completed} shortfall={} withdrawn_pending={} peak_pending={} first_completions={} first_latency_min_s={:?} first_latency_max_s={:?} refresh_samples={} refresh_late_p95_s={p95:?} refresh_late_max_s={:?} peak_overdue={} peak_overdue_age_s={} incomplete_ticks={} observed={} retokenized={} ranked={} peak_ranked={}",
+            cycle + 1,
+            run.cap,
+            SERVICE_TICKS * STEP_S,
+            self.starts,
+            self.completions,
+            eligible - completed,
+            self.retired,
+            self.max_pending,
+            self.first_delays.len(),
+            self.first_delays.first(),
+            self.first_delays.last(),
+            self.lateness.len(),
+            self.lateness.last(),
+            self.max_backlog,
+            self.max_overdue.as_secs(),
+            self.incomplete_ticks,
+            self.inspected,
+            self.tokenized,
+            self.ranked,
+            self.max_ranked,
+        );
+        if run.cap == 1 {
+            assert!(completed <= PERIOD && completed < eligible);
+            assert!(run.first > 0);
+            if cycle > 0 {
+                assert!(self.max_backlog > 0);
+                assert!(!self.lateness.is_empty());
+                assert!(
+                    !self.first_delays.is_empty(),
+                    "the reserved turn must serve new work too"
+                );
+            }
+        } else {
+            assert_eq!((started, completed), (eligible, eligible));
+            assert!(run.pending.is_empty());
+            assert_eq!((run.first, run.overdue), (0, 0));
+        }
+    }
+}
+
+struct Run {
+    catalog: IndexedSharedCatalog,
+    schedule: KadPublishSchedule,
+    publication: SharedKadFilePublication,
+    files: Vec<File>,
+    pending: VecDeque<Pending>,
+    // Independent expected counts. Each owned start adds one future expiry.
+    expiries: Vec<usize>,
+    first: usize,
+    overdue: usize,
+    cap: usize,
+    origin: Instant,
+}
+
+impl Run {
+    fn new(count: usize, cap: usize) -> Self {
+        let catalog = IndexedSharedCatalog::from_entries((0..count).map(source).collect());
+        let mut schedule = KadPublishSchedule::new();
+        let origin = Instant::now();
+        // Hold the existing 24h keyword clocks throughout this 15h source
+        // run. A second experiment measures the keyword deadline separately.
+        for row in catalog.iter() {
+            schedule.mark_keyword_published(&row.file_hash, "archive", origin);
+        }
+        Self {
+            catalog,
+            schedule,
+            publication: SharedKadFilePublication::default(),
+            files: vec![File::new(0); count],
+            pending: VecDeque::new(),
+            expiries: vec![0; (CYCLES + 1) * PERIOD],
+            first: count,
+            overdue: 0,
+            cap,
+            origin,
+        }
+    }
+
+    fn restart(&mut self) {
+        assert!(self.pending.is_empty());
+        self.schedule = KadPublishSchedule::new();
+        self.publication = SharedKadFilePublication::default();
+        let mut restored = 0;
+        for (row, file) in self.catalog.iter().zip(&self.files) {
+            self.schedule.hydrate_published(
+                MetadataKadOutboundPublish {
+                    file_hash: row.file_hash.clone(),
+                    key: MetadataKadOutboundPublishKey::Keyword(
+                        MetadataKadOutboundKeyword::new("archive").unwrap(),
+                    ),
+                    published_at_s: wall(0),
+                    source_route: None,
+                },
+                wall(RESTART),
+                self.origin + elapsed(RESTART),
+            );
+            if let Some(tick) = file.started
+                && !file.withdrawn
+            {
+                self.schedule.hydrate_published(
+                    MetadataKadOutboundPublish {
+                        file_hash: row.file_hash.clone(),
+                        key: MetadataKadOutboundPublishKey::Source,
+                        published_at_s: wall(tick),
+                        source_route: None,
+                    },
+                    wall(RESTART),
+                    self.origin + elapsed(RESTART),
+                );
+                restored += 1;
+            }
+        }
+        assert_eq!(restored + self.first, self.files.len());
+        eprintln!(
+            "kad_deadline_model restart_at_s={} restored={restored}",
+            RESTART * STEP_S
+        );
+    }
+
+    fn replace_pending(&mut self, tick: usize) {
+        let index = self.pending.back().expect("active source cohort").index;
+        let old = &mut self.files[index];
+        assert!(!old.withdrawn);
+        old.withdrawn = true;
+        self.expiries[old.started.unwrap() + PERIOD] -= 1;
+        let hash = self.catalog[index].parsed_hash().unwrap();
+        assert!(
+            self.catalog
+                .update_by_hash(&hash, |row| row.verified_complete = false)
+        );
+        let added = source(self.files.len());
+        self.schedule.mark_keyword_published(
+            &added.file_hash,
+            "archive",
+            self.origin + elapsed(tick),
+        );
+        self.catalog.push(added);
+        self.files.push(File::new(tick));
+        self.first += 1;
+        self.schedule
+            .reconcile_catalog(&self.catalog, &self.publication);
+    }
+
+    fn complete(&mut self, tick: usize, sample: &mut Sample) {
+        while self.pending.front().is_some_and(|p| p.finish <= tick) {
+            let pending = self.pending.pop_front().unwrap();
+            let hash = &self.catalog[pending.index].file_hash;
+            let file = &mut self.files[pending.index];
+            let owns = self.schedule.owns_source_attempt(hash, pending.attempt);
+            assert_eq!(owns, !file.withdrawn);
+            if !owns {
+                sample.retired += 1;
+                continue;
+            }
+            self.publication.source_finished(hash, Some(wall(tick)));
+            if file.completed.replace(tick).is_none() {
+                sample.first_delays.push((tick - file.added) * STEP_S);
+            }
+            sample.completions += 1;
+        }
+    }
+
+    fn admit(&mut self, tick: usize, sample: &mut Sample) {
+        let now = self.origin + elapsed(tick);
+        let width = self.cap * 2;
+        let window = self.schedule.candidates(
+            &self.catalog,
+            &self.publication,
+            None,
+            now,
+            wall(tick) * 1000,
+            width,
+        );
+        let demand = self.schedule.demand(now);
+        let (observed, tokenized, ranked) = self.schedule.candidate_work();
+        assert!(observed <= WIDTH + 2 && tokenized <= WIDTH + 2);
+        assert!(ranked <= width * 2 && window.source_scan.len() <= width);
+        sample.inspected += observed;
+        sample.tokenized += tokenized;
+        sample.ranked += ranked;
+        sample.max_ranked = sample.max_ranked.max(ranked);
+        if demand.complete {
+            assert_eq!(demand.source_first, self.first, "tick {tick}");
+            assert_eq!(demand.source_overdue, self.overdue, "tick {tick}");
+            assert_eq!(demand.keyword_eligible, demand.eligible);
+            assert_eq!((demand.keyword_first, demand.keyword_overdue), (0, 0));
+        } else {
+            sample.incomplete_ticks += 1;
+        }
+        sample.max_backlog = sample.max_backlog.max(demand.source_overdue);
+        sample.max_overdue = sample.max_overdue.max(demand.max_source_overdue);
+        // Quiesce before the clock-only restart. No completions can cross owners.
+        if (RESTART - SERVICE_TICKS..RESTART).contains(&tick) {
+            return;
+        }
+        let slots = (self.cap * SERVICE_TICKS).max(4);
+        let starts = self.cap.min(slots - self.pending.len());
+        for row in window.source_scan.iter().take(starts) {
+            let hash = &row.entry.file_hash;
+            let index = usize::from_str_radix(hash, 16).unwrap() - 1;
+            let file = &mut self.files[index];
+            assert!(!file.withdrawn && row.source_selected);
+            assert!(self.schedule.source_due(hash, now, None));
+            if let Some(previous) = file.started.replace(tick) {
+                assert!(tick >= previous + PERIOD, "early replay after restore");
+                sample.lateness.push((tick - previous - PERIOD) * STEP_S);
+                self.overdue -= 1;
+            } else {
+                self.first -= 1;
+            }
+            self.expiries[tick + PERIOD] += 1;
+            let attempt = self.schedule.mark_source_published(hash, now, None);
+            self.publication.source_started(hash);
+            self.pending.push_back(Pending {
+                index,
+                attempt,
+                finish: tick + SERVICE_TICKS,
+            });
+            sample.starts += 1;
+        }
+        sample.max_pending = sample.max_pending.max(self.pending.len());
+    }
+}
+
+fn drive_sources(count: usize, cap: usize) {
+    let started = Instant::now();
+    let mut run = Run::new(count, cap);
+    let churn = (count / (4 * cap)).min(50);
+    for cycle in 0..CYCLES {
+        let mut sample = Sample::default();
+        for tick in cycle * PERIOD..(cycle + 1) * PERIOD {
+            run.overdue += run.expiries[tick];
+            if (PERIOD + 1..=PERIOD + churn).contains(&tick) {
+                run.replace_pending(tick);
+            }
+            run.complete(tick, &mut sample);
+            if tick == RESTART {
+                run.restart();
+            }
+            run.admit(tick, &mut sample);
+        }
+        sample.report(cycle, &run);
+        assert_eq!(sample.retired, if cycle == 1 { churn } else { 0 });
+    }
+    eprintln!(
+        "kad_deadline_model files={count} cap={cap} elapsed={:?}",
+        started.elapsed()
+    );
+}
+
+#[test]
+#[ignore = "controlled 15h source clock and service model, no network"]
+fn cold_restart_and_two_refresh_windows_at_fixed_service_capacity() {
+    for count in [128, 20_000, 50_000, 100_000] {
+        drive_sources(count, 12);
+    }
+}
+
+#[test]
+#[ignore = "negative control with the original fixed start cap, no network"]
+fn fixed_one_start_per_tick_leaves_a_measurable_100k_shortfall() {
+    drive_sources(100_000, 1);
+}
+
+#[test]
+#[ignore = "controlled 24h keyword rollover and bounded packet selection, no network"]
+fn complete_keyword_cohort_at_24h_without_restarting_held_files() {
+    const TOTAL: usize = 100_000;
+    const WORD: &str = "archive";
+    let started = Instant::now();
+    let catalog = IndexedSharedCatalog::from_entries((1..=TOTAL).map(entry).collect());
+    let mut schedule = KadPublishSchedule::new();
+    let publication = SharedKadFilePublication::default();
+    let epoch = Instant::now();
+    let due = epoch + KAD_KEYWORD_REPUBLISH_INTERVAL;
+    let before = due - Duration::from_nanos(1);
+    for row in catalog.iter() {
+        schedule.mark_keyword_published(&row.file_hash, WORD, epoch);
+        schedule.mark_source_published(&row.file_hash, before, None);
+    }
+    for _ in 0..TOTAL.div_ceil(WIDTH) {
+        let quiet = select(&mut schedule, &catalog, &publication, before);
+        assert!(quiet.source_scan.is_empty());
+    }
+    let held = schedule.demand(before);
+    assert!(held.complete);
+    assert_eq!(held.keyword_eligible, TOTAL);
+    assert_eq!((held.keyword_overdue, held.keyword_first), (0, 0));
+
+    let mut seen = vec![false; TOTAL];
+    let mut sent = 0;
+    let mut packets = 0;
+    let mut ranked = 0;
+    let mut peak = 0;
+    let mut max_late = Duration::ZERO;
+    // One same-word packet per step, with synthetic service before the next
+    // admission. This is a dense-word selection case, not an RPC rate claim.
+    while sent < TOTAL {
+        assert!(
+            packets < PERIOD,
+            "source hold expired before the cohort drained"
+        );
+        let at = due + elapsed(packets);
+        let wall_s = wall(packets) + KAD_KEYWORD_REPUBLISH_INTERVAL.as_secs() as i64;
+        let selection = schedule.candidates(&catalog, &publication, None, at, wall_s * 1000, 8);
+        let demand = schedule.demand(at);
+        if demand.complete {
+            assert_eq!(demand.keyword_overdue, TOTAL - sent);
+        }
+        let work = schedule.candidate_work();
+        assert_eq!((work.0, work.1), (0, 0));
+        ranked += work.2;
+        peak = peak.max(work.2);
+        max_late = max_late.max(demand.max_keyword_overdue);
+        let trigger = selection.source_scan.first().expect("due keyword");
+        assert!(!trigger.source_selected);
+        assert_eq!(trigger.keyword_terms.as_ref().unwrap(), &[WORD]);
+        let hash = &trigger.entry.file_hash;
+        let packet = schedule.keyword_files(
+            &catalog,
+            wall_s * 1000,
+            hash,
+            WORD,
+            KAD_KEYWORD_PUBLISH_FILE_LIMIT,
+        );
+        assert_eq!(&packet[0].file_hash, hash);
+        assert!(packet.len() <= KAD_KEYWORD_PUBLISH_FILE_LIMIT);
+        let hashes: Vec<_> = packet.into_iter().map(|row| row.file_hash).collect();
+        for hash in &hashes {
+            let index = usize::from_str_radix(hash, 16).unwrap() - 1;
+            assert!(
+                !std::mem::replace(&mut seen[index], true),
+                "duplicate keyword membership"
+            );
+            assert!(schedule.keyword_due(hash, WORD, at));
+            schedule.mark_keyword_published(hash, WORD, at);
+        }
+        publication.keyword_started(&hashes, WORD);
+        for hash in &hashes {
+            assert!(schedule.owns_keyword_attempt(hash, WORD, at));
+        }
+        publication.keyword_finished(&hashes, WORD, Some(wall_s + STEP_S as i64));
+        sent += hashes.len();
+        packets += 1;
+    }
+    let final_demand = schedule.demand(due + elapsed(packets));
+    assert!(final_demand.complete);
+    assert_eq!(final_demand.keyword_overdue, 0);
+    assert!(seen.into_iter().all(|present| present));
+    eprintln!(
+        "kad_deadline_model kind=keyword eligible={TOTAL} interval_h=24 distinct_completed={sent} packets={packets} synthetic_service_s={} max_late_s={} ranked={ranked} peak_ranked={peak} elapsed={:?}",
+        packets * STEP_S,
+        max_late.as_secs(),
+        started.elapsed()
+    );
+}

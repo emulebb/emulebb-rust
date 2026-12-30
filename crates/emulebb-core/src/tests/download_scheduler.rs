@@ -1085,7 +1085,18 @@ async fn queued_detached_waiter_and_cooling_alternative_return_to_the_scheduler(
     exercise_link_source_selection(LinkSourceCase::Cooling).await;
 }
 
+#[tokio::test]
+async fn queued_rediscovery_dials_only_at_the_original_deadline() {
+    exercise_link_source_selection(LinkSourceCase::Queued { refresh: false }).await;
+}
+
+#[tokio::test]
+async fn queued_rediscovery_dials_only_at_the_renewed_deadline() {
+    exercise_link_source_selection(LinkSourceCase::Queued { refresh: true }).await;
+}
+
 enum LinkSourceCase {
+    Queued { refresh: bool },
     LinkOnly,
     Banned,
     Busy,
@@ -1163,6 +1174,75 @@ async fn exercise_link_source_selection(case: LinkSourceCase) {
             core.ed2k_transfers.ban_store().ban(None, waiting.user_hash);
         }
     }
+    if let LinkSourceCase::Queued { refresh } = case {
+        tokio::time::pause();
+        let link = direct_test_source(file, Ipv4Addr::LOCALHOST, source_port);
+        let tcp = (link.ip, link.tcp_port);
+        let sources = std::slice::from_ref(&link);
+        core.register_download_source_candidates(file, sources)
+            .await;
+        let (acquired, _, _) = core
+            .acquire_direct_download_source_leases(token, file, sources)
+            .await;
+        assert_eq!(acquired.len(), 1);
+        let lease = core
+            .state
+            .lock()
+            .await
+            .download_source_registry
+            .source_lease_id(&link, file)
+            .unwrap()
+            .0;
+        // Model the lease left in Core after the ranked socket closes.
+        // Its UDP owner tests the same boundaries against FILE_REASK_TIME.
+        tokio::time::advance(Duration::from_secs(7)).await;
+        let interval = Duration::from_secs(29 * 60);
+        let requested = tokio::time::Instant::now();
+        let original = requested + interval;
+        let due = if refresh {
+            original - Duration::from_secs(1) + interval
+        } else {
+            original
+        };
+        while tokio::time::Instant::now() < due {
+            // Each real discovery pass rediscovers the same explicit link.
+            let outcome = tokio::select! {
+                biased;
+                dial = listener.accept() => panic!("early reask after {:?}: {dial:?}", requested.elapsed()),
+                result = core.run_ed2k_download_attempt(&transfer, token, &cancel, None, None) => result.unwrap(),
+            };
+            assert_eq!(outcome, Some("downloading"));
+            assert!(
+                core.state
+                    .lock()
+                    .await
+                    .download_source_registry
+                    .owns_reask(tcp, lease, file)
+            );
+            let now = tokio::time::Instant::now();
+            let stop = if now < original { original } else { due };
+            tokio::time::advance((stop - now).min(Duration::from_secs(40))).await;
+        }
+        assert_eq!(tokio::time::Instant::now(), due);
+        assert!(
+            core.settle_reask_release(token, tcp, lease, Some(file))
+                .await
+        );
+        assert!(
+            !core
+                .settle_reask_release(token, tcp, lease, Some(file))
+                .await
+        );
+        assert!(
+            core.state
+                .lock()
+                .await
+                .download_source_registry
+                .reask_ready(token, &link, file)
+        );
+        tokio::time::resume();
+        // The next ordinary attempt below must dial the listener exactly once.
+    }
     if matches!(case, LinkSourceCase::Cooling) {
         let link = direct_test_source(file, Ipv4Addr::LOCALHOST, source_port);
         core.register_download_source_candidates(file, std::slice::from_ref(&link))
@@ -1209,6 +1289,18 @@ async fn exercise_link_source_selection(case: LinkSourceCase) {
         .await
         .expect("explicit source should be dialed")
         .unwrap();
+    if matches!(case, LinkSourceCase::Queued { .. }) {
+        let link = direct_test_source(file, Ipv4Addr::LOCALHOST, source_port);
+        let (repeat, _, _) = core
+            .acquire_direct_download_source_leases(token, file, &[link])
+            .await;
+        assert!(repeat.is_empty());
+        tokio::select! {
+            biased;
+            dial = listener.accept() => panic!("duplicate TCP reask: {dial:?}"),
+            () = std::future::ready(()) => {},
+        }
+    }
     if matches!(case, LinkSourceCase::Busy | LinkSourceCase::Banned) {
         let state = core.state.lock().await;
         let registry = &state.download_source_registry;

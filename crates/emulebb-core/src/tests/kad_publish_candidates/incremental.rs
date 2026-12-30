@@ -7,6 +7,8 @@ use crate::shared_file_publication::SharedKadFilePublication;
 use emulebb_ed2k::ed2k_transfer::IndexedSharedCatalog;
 use emulebb_metadata::{MetadataKadOutboundPublish, MetadataKadOutboundPublishKey};
 
+mod controlled;
+
 const WIDTH: usize = KAD_SHARED_FILE_PUBLISH_SCAN_BUDGET;
 
 fn entry(index: usize) -> Ed2kSharedEntry {

@@ -757,7 +757,11 @@ pub(super) struct Ed2kUploadQueueState {
     pending_promotions: Vec<Ed2kUploadSessionKey>,
     next_waiting_sequence: u64,
     next_promotion_generation: u64,
+    // The spare bandwidth clock also serves cooldown probes, productive
+    // retention and the separate two-second slow-slot recycling rule.
     underfill_since: Option<Instant>,
+    // Only the overlap of spare bandwidth and full base occupancy qualifies.
+    elastic_since: Option<Instant>,
     /// Wall-clock instant of the most recent slot open (grant or promotion): the
     /// analog of the oracle `m_nLastStartUpload` stamped on every AddUpNextClient
     /// (UploadQueue.cpp:370). Drives the 1/sec slot-open pacing gate.
@@ -792,6 +796,7 @@ impl Ed2kUploadQueueState {
             next_waiting_sequence: 1,
             next_promotion_generation: 1,
             underfill_since: None,
+            elastic_since: None,
             last_slot_open: None,
             throttle_next_send_at: None,
             cooldown: UploadCooldownTracker::new(),
@@ -819,6 +824,7 @@ impl Ed2kUploadQueueState {
             return false;
         }
         self.listener = None;
+        self.elastic_since = None;
         self.pending_promotions.clear();
         self.sessions.retain(|_, session| {
             if let Some(promotion) = session.callback_promotion.as_mut() {
@@ -869,6 +875,14 @@ impl Ed2kUploadQueueState {
     }
 
     pub(super) fn configure(&mut self, config: Ed2kUploadQueueConfig) {
+        if self.config.base_slots != config.base_slots
+            || self.config.elastic_percent != config.elastic_percent
+            || self.config.elastic_underfill != config.elastic_underfill
+            || self.config.upload_limit_bytes_per_sec != config.upload_limit_bytes_per_sec
+            || self.config.elastic_underfill_bytes_per_sec != config.elastic_underfill_bytes_per_sec
+        {
+            self.elastic_since = None;
+        }
         self.config = config;
         self.throttle_next_send_at = None;
         let now = Instant::now();
@@ -881,24 +895,65 @@ impl Ed2kUploadQueueState {
         self.config
     }
 
-    pub(super) fn capacity_snapshot(&mut self, now: Instant) -> Ed2kUploadQueueCapacitySnapshot {
-        self.reap_expired_sessions(now);
-        self.refresh_elastic_underfill(now);
+    // Like the management pages, status projects visible sessions without
+    // driving expiry, promotion, ranking or either scheduler clock.
+    pub(super) fn capacity_snapshot(&self, now: Instant) -> Ed2kUploadQueueCapacitySnapshot {
+        let mut waiting = 0;
+        let mut granted = 0;
+        let mut uploading = 0;
+        let mut productive = 0;
+        let listening = self
+            .listener
+            .as_ref()
+            .is_some_and(|token| !token.is_cancelled());
+        for session in self.sessions.values() {
+            if session.phase == Ed2kUploadSessionPhase::Waiting {
+                if now.saturating_duration_since(session.last_activity)
+                    <= self.config.waiting_timeout
+                {
+                    waiting += 1;
+                }
+                continue;
+            }
+            if !listening
+                || session
+                    .promotion_deadline
+                    .is_some_and(|deadline| deadline <= now)
+            {
+                continue;
+            }
+            if session.phase == Ed2kUploadSessionPhase::Granted {
+                granted += 1;
+            } else {
+                uploading += 1;
+            }
+            productive += usize::from(session.uploaded_bytes != 0);
+        }
+        let active = granted + uploading;
+        let rate = self.upload_rate_bytes_per_sec(now);
+        let base = self.base_slot_limit();
+        let eligible = active >= base
+            && self.config.upload_limit_bytes_per_sec != 0
+            && self.has_spare_bandwidth(rate);
         let snapshot = Ed2kUploadQueueCapacitySnapshot {
-            base_slots: self.base_slot_limit(),
+            base_slots: base,
             elastic_slots: self.elastic_slot_allowance(),
-            active_slots: self.effective_active_slot_limit(now),
-            active_sessions: self.active_session_count(),
-            waiting_sessions: self.waiting_session_count(),
-            active_granted_sessions: self.active_granted_session_count(),
-            active_uploading_sessions: self.active_uploading_session_count(),
-            active_never_uploaded_sessions: self.active_never_uploaded_session_count(),
-            active_productive_sessions: self.active_productive_session_count(),
-            upload_rate_bytes_per_sec: self.upload_rate_bytes_per_sec(now),
+            active_slots: if eligible {
+                self.effective_active_slot_limit(now)
+            } else {
+                base
+            },
+            active_sessions: active,
+            waiting_sessions: waiting,
+            active_granted_sessions: granted,
+            active_uploading_sessions: uploading,
+            active_never_uploaded_sessions: active - productive,
+            active_productive_sessions: productive,
+            upload_rate_bytes_per_sec: rate,
             upload_limit_bytes_per_sec: self.config.upload_limit_bytes_per_sec,
             elastic_underfill_bytes_per_sec: self.config.elastic_underfill_bytes_per_sec,
-            elastic_underfill: self.elastic_underfill_ready(now),
-            underfill_since_ms: self.underfill_since.map(|since| {
+            elastic_underfill: eligible && self.elastic_underfill_ready(now),
+            underfill_since_ms: self.elastic_since.filter(|_| eligible).map(|since| {
                 now.saturating_duration_since(since)
                     .as_millis()
                     .try_into()
@@ -1079,7 +1134,6 @@ impl Ed2kUploadQueueState {
                         session.accumulated_slow_upload = Duration::ZERO;
                         session.accumulated_zero_upload = Duration::ZERO;
                         session.last_slow_upload_sample_at = Some(now);
-                        self.last_slot_open = Some(now);
                     } else {
                         promotion.deadline = None;
                         promotion.route = None;
@@ -1096,6 +1150,9 @@ impl Ed2kUploadQueueState {
                 session.file_size = file_size;
                 self.refresh_client_endpoint(&mut session, &key);
                 self.sessions.insert(key.clone(), session);
+                if consume_callback_entitlement {
+                    self.note_slot_open(now);
+                }
                 self.observe_authenticated_tcp_ask(&key, tcp_ask, now);
                 return self.status_for_key(&key, now);
             }
@@ -1201,7 +1258,7 @@ impl Ed2kUploadQueueState {
         // oracle stamping `m_nLastStartUpload` on every slot open
         // (UploadQueue.cpp:370): a fresh grant paces the next slot open.
         if phase == Ed2kUploadSessionPhase::Granted {
-            self.last_slot_open = Some(now);
+            self.note_slot_open(now);
         }
         self.trim_waiting_queue(now);
         // A newcomer admitted to the waiting queue may have left a free slot that
@@ -1746,6 +1803,7 @@ impl Ed2kUploadQueueState {
             self.waiting_order.retain(|key| !matches(key));
             self.pending_promotions.retain(|key| !matches(key));
             outcome.retired_uploads = before - self.sessions.len();
+            self.reset_elastic_if_vacant();
         }
         if outcome.changed {
             self.promote_waiters(now);
@@ -2243,7 +2301,7 @@ impl Ed2kUploadQueueState {
         );
         self.refresh_client_endpoint(&mut session, &new_key);
         self.sessions.insert(new_key, session);
-        self.last_slot_open = Some(now);
+        self.note_slot_open(now);
         Ed2kUploadCallbackClaim::Granted(Box::new(Ed2kUploadGrantedPromotion {
             peer: observed_peer,
             file_hash: old_key.file_hash,
@@ -2579,6 +2637,7 @@ impl Ed2kUploadQueueState {
         }
         self.waiting_order.retain(|queued| queued != key);
         self.pending_promotions.retain(|queued| queued != key);
+        self.reset_elastic_if_vacant();
     }
 
     /// Apply the master `AddClientToQueue` firewalled-LowID callback guard
@@ -3252,7 +3311,7 @@ impl Ed2kUploadQueueState {
             // Stamp the slot-open pacing clock (oracle m_nLastStartUpload,
             // UploadQueue.cpp:370): stamped for the connect-out grant too, so the
             // disconnected-waiter promotions stagger 1/sec just like inline grants.
-            self.last_slot_open = Some(now);
+            self.note_slot_open(now);
         }
     }
 
@@ -3492,44 +3551,6 @@ impl Ed2kUploadQueueState {
             .count() as u64
     }
 
-    fn active_granted_session_count(&self) -> usize {
-        self.sessions
-            .values()
-            .filter(|session| session.phase == Ed2kUploadSessionPhase::Granted)
-            .count()
-    }
-
-    fn active_uploading_session_count(&self) -> usize {
-        self.sessions
-            .values()
-            .filter(|session| session.phase == Ed2kUploadSessionPhase::Uploading)
-            .count()
-    }
-
-    fn active_never_uploaded_session_count(&self) -> usize {
-        self.sessions
-            .values()
-            .filter(|session| {
-                matches!(
-                    session.phase,
-                    Ed2kUploadSessionPhase::Granted | Ed2kUploadSessionPhase::Uploading
-                ) && session.uploaded_bytes == 0
-            })
-            .count()
-    }
-
-    fn active_productive_session_count(&self) -> usize {
-        self.sessions
-            .values()
-            .filter(|session| {
-                matches!(
-                    session.phase,
-                    Ed2kUploadSessionPhase::Granted | Ed2kUploadSessionPhase::Uploading
-                ) && session.uploaded_bytes != 0
-            })
-            .count()
-    }
-
     fn base_slot_limit(&self) -> usize {
         self.config.base_slots.clamp(1, MAX_UP_CLIENTS_ALLOWED)
     }
@@ -3553,21 +3574,14 @@ impl Ed2kUploadQueueState {
     }
 
     fn elastic_underfill_ready(&self, now: Instant) -> bool {
-        self.elastic_slot_allowance() != 0 && self.sustained_upload_underfill_ready(now)
-    }
-
-    fn sustained_upload_underfill_ready(&self, now: Instant) -> bool {
-        self.config.upload_limit_bytes_per_sec != 0
-            && self.underfill_since.is_some_and(|underfill_since| {
-                now.saturating_duration_since(underfill_since) >= self.config.elastic_underfill
+        self.elastic_slot_allowance() != 0
+            && self.elastic_since.is_some_and(|since| {
+                now.saturating_duration_since(since) >= self.config.elastic_underfill
             })
     }
 
-    /// Sustained-underfill readiness for the slow/idle active-slot RECYCLE path
-    /// (oracle `HasSustainedBroadbandUnderfill`, UploadQueue.cpp:1047-1050): the
-    /// same underfill-since clock as the elastic-open window, but at the fork's
-    /// fixed 2 s threshold (`SLOW_RECYCLE_UNDERFILL_WINDOW`) instead of the 10 s
-    /// elastic-open window, so a slow/idle uploader is recycled ~8 s sooner.
+    /// Slow-slot recycling measures only spare bandwidth. Occupancy and
+    /// replacement pressure are checked separately by the recycling path.
     fn sustained_recycle_underfill_ready(&self, now: Instant) -> bool {
         self.config.upload_limit_bytes_per_sec != 0
             && self.underfill_since.is_some_and(|underfill_since| {
@@ -3597,19 +3611,46 @@ impl Ed2kUploadQueueState {
         self.sustained_recycle_underfill_ready(now)
     }
 
-    fn refresh_elastic_underfill(&mut self, now: Instant) {
-        if self.config.upload_limit_bytes_per_sec == 0 {
-            self.underfill_since = None;
-            return;
+    fn has_spare_bandwidth(&self, rate: u64) -> bool {
+        self.config.upload_limit_bytes_per_sec.saturating_sub(rate)
+            >= self.config.elastic_underfill_bytes_per_sec
+    }
+
+    // At these mutation boundaries every waiter has exactly one ordered
+    // key, including detached LowID callback candidates. Avoid another scan
+    // through the whole waiting list on every payload sample.
+    fn base_is_full(&self) -> bool {
+        self.sessions.len().saturating_sub(self.waiting_order.len()) >= self.base_slot_limit()
+    }
+
+    fn reset_elastic_if_vacant(&mut self) {
+        if !self.base_is_full() {
+            self.elastic_since = None;
         }
-        let spare_budget = self
-            .config
-            .upload_limit_bytes_per_sec
-            .saturating_sub(self.upload_rate_bytes_per_sec(now));
-        if spare_budget >= self.config.elastic_underfill_bytes_per_sec {
+    }
+
+    fn note_slot_open(&mut self, now: Instant) {
+        self.last_slot_open = Some(now);
+        if self.underfill_since.is_some() && self.base_is_full() {
+            self.elastic_since.get_or_insert(now);
+        }
+    }
+
+    fn refresh_elastic_underfill(&mut self, now: Instant) {
+        if self.config.upload_limit_bytes_per_sec != 0
+            && self.has_spare_bandwidth(self.upload_rate_bytes_per_sec(now))
+        {
             self.underfill_since.get_or_insert(now);
+            // aMule 64aeed6c: a fresh set of base uploaders needs the
+            // full configured interval to reach speed before adding slots.
+            if self.base_is_full() {
+                self.elastic_since.get_or_insert(now);
+            } else {
+                self.elastic_since = None;
+            }
         } else {
             self.underfill_since = None;
+            self.elastic_since = None;
         }
     }
 
@@ -4152,7 +4193,7 @@ mod tests {
                 ..Ed2kUploadQueueConfig::default()
             });
             let now = Instant::now();
-            queue.underfill_since = Some(now);
+            queue.elastic_since = Some(now);
 
             assert_eq!(queue.base_slot_limit(), expected_base);
             assert_eq!(queue.elastic_slot_allowance(), expected_elastic);

@@ -3,10 +3,41 @@ use std::sync::{Arc, Mutex};
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 
+/// Distinct local admissions and acknowledgements in the current five-hour
+/// window. RPC traffic is cumulative for the active network runtime.
+/// Neither a sent datagram nor a STORE reply proves remote discoverability.
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct KadPublishCoverage {
+    pub eligible_files: usize,
+    pub first_source_due: usize,
+    pub overdue_sources: usize,
+    pub first_keyword_due: usize,
+    pub overdue_keywords: usize,
+    pub attempted_files: usize,
+    pub acknowledged_files: usize,
+    pub attempted_keyword_files: usize,
+    pub acknowledged_keyword_files: usize,
+    pub max_source_overdue_millis: u64,
+    pub max_keyword_overdue_millis: u64,
+    pub source_slots: usize,
+    pub keyword_slots: usize,
+    pub publish_packets_per_second: u32,
+    pub lookup_datagrams: u64,
+    pub store_datagrams: u64,
+    pub destination_deferrals: u64,
+    pub capacity_limited: bool,
+    pub index_complete: bool,
+    pub window_seconds: u64,
+    pub counts_truncated: bool,
+}
+
 /// Path-free snapshot of the latest Kad shared-file publish loop state.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct KadPublishDiagnostics {
+    #[serde(default)]
+    pub coverage: KadPublishCoverage,
     pub phase: String,
     pub running: bool,
     pub bootstrapped: bool,
@@ -70,6 +101,7 @@ pub struct KadPublishDiagnostics {
 impl Default for KadPublishDiagnostics {
     fn default() -> Self {
         Self {
+            coverage: KadPublishCoverage::default(),
             phase: "idle".to_string(),
             running: false,
             bootstrapped: false,

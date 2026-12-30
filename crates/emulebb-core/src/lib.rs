@@ -211,6 +211,7 @@ mod kad_passive_replay;
 mod kad_persistence;
 mod kad_public_search;
 mod kad_publish_cache;
+mod kad_publish_capacity;
 mod kad_publish_diagnostics;
 mod kad_publish_schedule;
 mod kad_routing_maintenance;
@@ -323,7 +324,7 @@ use kad_passive_replay::{
     remember_passive_source_results,
 };
 use kad_passive_replay::{PassiveReplayRuntime, PassiveReplayWorker, run_kad_passive_replay_loop};
-pub use kad_publish_diagnostics::KadPublishDiagnostics;
+pub use kad_publish_diagnostics::{KadPublishCoverage, KadPublishDiagnostics};
 use kad_snoop_entry::{
     build_keyword_snoop_entry, build_notes_snoop_entry, build_source_snoop_entry,
 };
@@ -3702,10 +3703,9 @@ const KAD_KEYWORD_LOAD_DEFERRAL_PRUNE_INTERVAL: Duration = Duration::from_secs(6
 /// need several rounds to drain; this keeps each async loop slice bounded while
 /// the rotating cursor prevents first-file starvation.
 const KAD_SHARED_FILE_PUBLISH_SCAN_BUDGET: usize = 256;
-/// Per-kind new publish starts per 2s round. MFC active store caps are 3/4/1,
-/// but each `CSharedFileList::Publish()` tick starts at most one keyword target,
-/// one source file, and one notes file. Keep Rust's start cadence the same so a
-/// large library does not burst-fill the shared DHT search pool.
+/// Stock one-per-class start cadence and 3/4/1 slots remain the baseline
+/// for small libraries and constrained hosts. Larger lanes still use stock
+/// request shapes, per-destination pacing and the same expiry clocks.
 const KAD_KEYWORD_PUBLISH_BUDGET: usize = 1;
 /// Master caps one STOREKEYWORD request to 150 file IDs for the selected keyword.
 const KAD_KEYWORD_PUBLISH_FILE_LIMIT: usize = 150;
@@ -3717,10 +3717,7 @@ const KAD_NOTES_PUBLISH_IN_FLIGHT_CAP: usize = 1;
 const KAD_SHARED_FILE_PUBLISH_KIND_CAP_TOTAL: usize = KAD_KEYWORD_PUBLISH_IN_FLIGHT_CAP
     + KAD_SOURCE_PUBLISH_IN_FLIGHT_CAP
     + KAD_NOTES_PUBLISH_IN_FLIGHT_CAP;
-/// Keep one DHT traversal permit free for interactive searches, bootstrap
-/// refresh, and firewall/buddy maintenance while large-library publishing runs.
-/// The live DHT cap is raised to this total plus the MFC store caps so shared
-/// publishing can reach `3 keyword + 4 source + 1 notes` concurrently.
+/// Smallest normal pool reserves one search. Larger pools reserve four.
 const KAD_SHARED_FILE_PUBLISH_RESERVED_SEARCH_PERMITS: usize = 1;
 const KAD_SHARED_FILE_PUBLISH_DHT_SEARCH_CAP: usize =
     KAD_SHARED_FILE_PUBLISH_KIND_CAP_TOTAL + KAD_SHARED_FILE_PUBLISH_RESERVED_SEARCH_PERMITS;
@@ -3786,6 +3783,7 @@ enum KadSharedPublishError {
 
 #[derive(Debug, Default)]
 struct KadSharedPublishActiveCounts {
+    capacity: kad_publish_capacity::Capacity,
     keyword: usize,
     source: usize,
     notes: usize,
@@ -3801,7 +3799,7 @@ impl KadSharedPublishActiveCounts {
     }
 
     fn can_start(&self, kind: KadSharedPublishKind) -> bool {
-        self.count(kind) < kad_shared_publish_kind_cap(kind)
+        self.count(kind) < self.capacity.slots(kind)
     }
 
     fn started(&mut self, kind: KadSharedPublishKind) {
@@ -3825,6 +3823,7 @@ impl KadSharedPublishActiveCounts {
         diagnostics: &mut KadPublishDiagnostics,
         available_search_permits: usize,
     ) {
+        diagnostics.coverage = self.capacity.snapshot();
         diagnostics.active_keyword_publishes = self.keyword;
         diagnostics.active_source_publishes = self.source;
         diagnostics.active_notes_publishes = self.notes;
@@ -3837,6 +3836,7 @@ fn unix_time_millis() -> i64 {
     i64::try_from(nanos.div_euclid(1_000_000)).expect("time's date range fits signed milliseconds")
 }
 
+#[cfg(test)]
 fn kad_shared_publish_kind_cap(kind: KadSharedPublishKind) -> usize {
     match kind {
         KadSharedPublishKind::Keyword => KAD_KEYWORD_PUBLISH_IN_FLIGHT_CAP,
@@ -3859,8 +3859,8 @@ fn kad_shared_file_publish_in_flight_budget(runtime: &KadPublishLoopRuntime) -> 
 
 fn kad_shared_file_publish_in_flight_budget_for(max_concurrent_searches: usize) -> usize {
     max_concurrent_searches
-        .saturating_sub(KAD_SHARED_FILE_PUBLISH_RESERVED_SEARCH_PERMITS)
-        .clamp(1, KAD_SHARED_FILE_PUBLISH_KIND_CAP_TOTAL)
+        .saturating_sub(kad_publish_capacity::reserved(max_concurrent_searches))
+        .max(1)
 }
 
 // WHY: the persisted clocks have no WAN address. Keep the last observed IP
@@ -3918,7 +3918,8 @@ async fn run_kad_shared_file_publish_loop(
             }
         }
         if !runtime.dht.is_bootstrapped() {
-            let in_flight_budget = kad_shared_file_publish_in_flight_budget(&runtime);
+            let in_flight_budget = kad_shared_file_publish_in_flight_budget(&runtime)
+                .min(active_counts.capacity.budget());
             let available_search_permits = runtime.dht.available_search_permits();
             kad_publish_diagnostics::record(&runtime.diagnostics, |diagnostics| {
                 diagnostics.phase = "waitingBootstrap".to_string();
@@ -3931,8 +3932,8 @@ async fn run_kad_shared_file_publish_loop(
                 diagnostics.in_flight_count = publish_tasks.len();
                 diagnostics.in_flight_budget = in_flight_budget;
                 active_counts.write_diagnostics(diagnostics, available_search_permits);
-                diagnostics.keyword_budget = KAD_KEYWORD_PUBLISH_BUDGET;
-                diagnostics.source_budget = KAD_SOURCE_PUBLISH_BUDGET;
+                diagnostics.keyword_budget = active_counts.capacity.keyword_starts;
+                diagnostics.source_budget = active_counts.capacity.source_starts;
                 diagnostics.notes_budget = KAD_NOTES_PUBLISH_BUDGET;
             });
             tokio::time::sleep(Duration::from_secs(KAD_SHARED_FILE_PUBLISH_RETRY_SECS)).await;
@@ -4270,7 +4271,8 @@ async fn publish_kad_due_shared_files(
     publish_tasks: &mut JoinSet<KadSharedPublishOutcome>,
     active_counts: &mut KadSharedPublishActiveCounts,
 ) -> Result<usize> {
-    let in_flight_budget = kad_shared_file_publish_in_flight_budget(runtime);
+    let in_flight_budget =
+        kad_shared_file_publish_in_flight_budget(runtime).min(active_counts.capacity.budget());
     let available_search_permits = runtime.dht.available_search_permits();
     // Gated ticks still forget withdrawals. A matching snapshot is O(1).
     let item_count = {
@@ -4287,8 +4289,8 @@ async fn publish_kad_due_shared_files(
         diagnostics.in_flight_count = publish_tasks.len();
         diagnostics.in_flight_budget = in_flight_budget;
         active_counts.write_diagnostics(diagnostics, available_search_permits);
-        diagnostics.keyword_budget = KAD_KEYWORD_PUBLISH_BUDGET;
-        diagnostics.source_budget = KAD_SOURCE_PUBLISH_BUDGET;
+        diagnostics.keyword_budget = active_counts.capacity.keyword_starts;
+        diagnostics.source_budget = active_counts.capacity.source_starts;
         diagnostics.notes_budget = KAD_NOTES_PUBLISH_BUDGET;
         diagnostics.item_count = item_count;
     });
@@ -4306,8 +4308,8 @@ async fn publish_kad_due_shared_files(
             diagnostics.in_flight_count = publish_tasks.len();
             diagnostics.in_flight_budget = in_flight_budget;
             active_counts.write_diagnostics(diagnostics, available_search_permits);
-            diagnostics.keyword_budget = KAD_KEYWORD_PUBLISH_BUDGET;
-            diagnostics.source_budget = KAD_SOURCE_PUBLISH_BUDGET;
+            diagnostics.keyword_budget = active_counts.capacity.keyword_starts;
+            diagnostics.source_budget = active_counts.capacity.source_starts;
             diagnostics.notes_budget = KAD_NOTES_PUBLISH_BUDGET;
             diagnostics.budget_exhausted = false;
             diagnostics.keyword_due_count = 0;
@@ -4353,8 +4355,8 @@ async fn publish_kad_due_shared_files(
             diagnostics.in_flight_count = publish_tasks.len();
             diagnostics.in_flight_budget = in_flight_budget;
             active_counts.write_diagnostics(diagnostics, available_search_permits);
-            diagnostics.keyword_budget = KAD_KEYWORD_PUBLISH_BUDGET;
-            diagnostics.source_budget = KAD_SOURCE_PUBLISH_BUDGET;
+            diagnostics.keyword_budget = active_counts.capacity.keyword_starts;
+            diagnostics.source_budget = active_counts.capacity.source_starts;
             diagnostics.notes_budget = KAD_NOTES_PUBLISH_BUDGET;
             diagnostics.budget_exhausted = false;
             diagnostics.keyword_attempted = 0;
@@ -4450,7 +4452,32 @@ async fn publish_kad_due_shared_files(
         active_counts,
     )
     .await;
-    let mut available_publish_starts = runtime.dht.available_search_permits();
+    let pool = runtime.dht.max_concurrent_searches();
+    let now = Instant::now();
+    let demand = schedule.demand(now);
+    let upload = runtime
+        .transfer_runtime
+        .upload_queue_capacity_snapshot()
+        .await;
+    let pressure = kad_publish_capacity::Network {
+        contacts: runtime.dht.routing_table_size(),
+        pool,
+        fanout: network.kad_publish_contact_fanout,
+        upload_limit: upload.upload_limit_bytes_per_sec,
+        upload_rate: upload.upload_rate_bytes_per_sec,
+        traffic: kad_publish_capacity::Traffic::from(&runtime.dht.rpc_observability()),
+    };
+    let requested = active_counts
+        .capacity
+        .adjust(now, demand, pressure, !publish_tasks.is_empty());
+    active_counts.capacity.coverage.publish_packets_per_second =
+        runtime.dht.set_publish_rate(requested);
+    let in_flight_budget =
+        kad_shared_file_publish_in_flight_budget_for(pool).min(active_counts.capacity.budget());
+    let mut available_publish_starts = runtime
+        .dht
+        .available_search_permits()
+        .saturating_sub(kad_publish_capacity::reserved(pool));
     if available_publish_starts == 0 && publish_tasks.is_empty() {
         kad_publish_diagnostics::record(&runtime.diagnostics, |diagnostics| {
             diagnostics.phase = "dhtSearchBusy".to_string();
@@ -4465,8 +4492,8 @@ async fn publish_kad_due_shared_files(
             diagnostics.in_flight_count = publish_tasks.len();
             diagnostics.in_flight_budget = in_flight_budget;
             active_counts.write_diagnostics(diagnostics, available_publish_starts);
-            diagnostics.keyword_budget = KAD_KEYWORD_PUBLISH_BUDGET;
-            diagnostics.source_budget = KAD_SOURCE_PUBLISH_BUDGET;
+            diagnostics.keyword_budget = active_counts.capacity.keyword_starts;
+            diagnostics.source_budget = active_counts.capacity.source_starts;
             diagnostics.notes_budget = KAD_NOTES_PUBLISH_BUDGET;
             diagnostics.budget_exhausted = true;
             diagnostics.keyword_attempted = 0;
@@ -4493,8 +4520,8 @@ async fn publish_kad_due_shared_files(
             diagnostics.in_flight_count = publish_tasks.len();
             diagnostics.in_flight_budget = in_flight_budget;
             active_counts.write_diagnostics(diagnostics, available_publish_starts);
-            diagnostics.keyword_budget = KAD_KEYWORD_PUBLISH_BUDGET;
-            diagnostics.source_budget = KAD_SOURCE_PUBLISH_BUDGET;
+            diagnostics.keyword_budget = active_counts.capacity.keyword_starts;
+            diagnostics.source_budget = active_counts.capacity.source_starts;
             diagnostics.notes_budget = KAD_NOTES_PUBLISH_BUDGET;
             diagnostics.budget_exhausted = true;
             diagnostics.keyword_published = keyword_published;
@@ -4601,7 +4628,7 @@ async fn publish_kad_due_shared_files(
         // source publish claim the first available start to avoid keyword work
         // starving source visibility after a large-library restart.
         if source_due {
-            if source_attempted >= KAD_SOURCE_PUBLISH_BUDGET
+            if source_attempted >= active_counts.capacity.source_starts
                 || (!source_candidate.completed
                     && (skipped_partial.is_some() || !schedule.partial_probe_due(file_hash.0, now)))
                 || available_publish_starts == 0
@@ -4658,6 +4685,9 @@ async fn publish_kad_due_shared_files(
                 );
                 runtime.file_publication.source_started(&file_hash_text);
                 available_publish_starts = available_publish_starts.saturating_sub(1);
+                active_counts
+                    .capacity
+                    .admitted(KadSharedPublishKind::Source, file_hash);
                 active_counts.started(KadSharedPublishKind::Source);
                 let buddy_lease = match &proof {
                     SourceRouteProof::Buddy(lease) => Some(lease.clone()),
@@ -4716,7 +4746,7 @@ async fn publish_kad_due_shared_files(
         }
 
         if let Some(keyword) = due_keyword.as_deref() {
-            if keyword_attempted >= KAD_KEYWORD_PUBLISH_BUDGET
+            if keyword_attempted >= active_counts.capacity.keyword_starts
                 || available_publish_starts == 0
                 || publish_tasks.len() >= in_flight_budget
                 || !active_counts.can_start(KadSharedPublishKind::Keyword)
@@ -4754,6 +4784,11 @@ async fn publish_kad_due_shared_files(
                             (entry, (hash, ticket))
                         })
                         .unzip();
+                    for hash in pending.keys() {
+                        active_counts
+                            .capacity
+                            .admitted(KadSharedPublishKind::Keyword, Ed2kHash(*hash));
+                    }
                     let advertisements = Arc::new(pending);
                     let guard = {
                         let pending = Arc::clone(&advertisements);
@@ -4934,8 +4969,8 @@ async fn publish_kad_due_shared_files(
             diagnostics.in_flight_count = publish_tasks.len();
             diagnostics.in_flight_budget = in_flight_budget;
             active_counts.write_diagnostics(diagnostics, available_publish_starts);
-            diagnostics.keyword_budget = KAD_KEYWORD_PUBLISH_BUDGET;
-            diagnostics.source_budget = KAD_SOURCE_PUBLISH_BUDGET;
+            diagnostics.keyword_budget = active_counts.capacity.keyword_starts;
+            diagnostics.source_budget = active_counts.capacity.source_starts;
             diagnostics.notes_budget = KAD_NOTES_PUBLISH_BUDGET;
             diagnostics.budget_exhausted = budget_exhausted;
             diagnostics.keyword_due_count = keyword_due_count;
@@ -4968,8 +5003,8 @@ async fn publish_kad_due_shared_files(
         diagnostics.in_flight_count = publish_tasks.len();
         diagnostics.in_flight_budget = in_flight_budget;
         active_counts.write_diagnostics(diagnostics, available_publish_starts);
-        diagnostics.keyword_budget = KAD_KEYWORD_PUBLISH_BUDGET;
-        diagnostics.source_budget = KAD_SOURCE_PUBLISH_BUDGET;
+        diagnostics.keyword_budget = active_counts.capacity.keyword_starts;
+        diagnostics.source_budget = active_counts.capacity.source_starts;
         diagnostics.notes_budget = KAD_NOTES_PUBLISH_BUDGET;
         diagnostics.budget_exhausted = budget_exhausted;
         diagnostics.keyword_due_count = keyword_due_count;
@@ -5109,6 +5144,16 @@ async fn drain_completed_kad_publish_tasks(
         } else {
             outcome.result
         };
+        let acknowledged = result.as_ref().is_ok_and(|stats| match outcome.kind {
+            KadSharedPublishKind::Keyword => stats.fully_acked_keyword_contacts > 0,
+            _ => stats.acked_contacts > 0,
+        });
+        active_counts.capacity.completed(
+            outcome.kind,
+            &outcome.file_hashes,
+            outcome.started_at,
+            acknowledged,
+        );
         match result {
             Ok(stats) => match outcome.kind {
                 KadSharedPublishKind::Keyword => {

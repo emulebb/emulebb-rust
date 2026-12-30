@@ -982,6 +982,11 @@ impl EmulebbCore {
             let configured_bootstrap_endpoints_text =
                 configured_kad_bootstrap_endpoints_text(&network.kad_bootstrap_endpoints);
             let kad_bind_if_index = startup_interface_index("Kad UDP")?;
+            let resources = tokio::task::spawn_blocking(download_admission::publication_resources)
+                .await
+                .ok()
+                .flatten();
+            let publishing = kad_publish_capacity::Limits::for_host(resources);
             let dht = DhtNode::new(DhtConfig {
                 bind_addr: Some(network.kad_bind_addr),
                 node_id: emulebb_kad_proto::NodeId::from_bytes(*kad_node_id.as_bytes()),
@@ -989,9 +994,13 @@ impl EmulebbCore {
                 // the eD2K peer obfuscation preference.
                 obfuscation_enabled: true,
                 bootstrap_min_routing_contacts: network.kad_bootstrap_min_routing_contacts.max(1),
-                max_concurrent_searches: KAD_SHARED_FILE_PUBLISH_DHT_SEARCH_CAP,
+                max_concurrent_searches: publishing.searches(),
+                max_outbound_pps: publishing.pps + kad_publish_capacity::FOREGROUND_PPS,
                 nodes_text: configured_bootstrap_endpoints_text,
-                class_budgets: kad_rpc_class_budgets(),
+                class_budgets: RpcClassBudgetConfig {
+                    publish_max_outbound_pps: publishing.pps,
+                    ..kad_rpc_class_budgets()
+                },
                 // Pin Kad UDP egress to the VPN bind interface (IP_UNICAST_IF).
                 bind_if_index: kad_bind_if_index,
                 ..DhtConfig::default()
@@ -1006,6 +1015,7 @@ impl EmulebbCore {
                     ),
                 )
             })?;
+            dht.set_publish_rate(KAD_PUBLISH_MAX_OUTBOUND_PPS);
             pending_dht.0 = Some(dht.clone());
             // Stock checks the IP policy at UDP ingress and again for referrals
             // carried inside a reply. Both use the live filter and shared bans.

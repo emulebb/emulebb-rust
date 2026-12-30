@@ -723,6 +723,20 @@ async fn diagnostics_returns_runtime_diagnostics_directly() {
     );
     assert_eq!(value["data"]["ed2kPublish"]["phase"], "idle");
     assert_eq!(value["data"]["kadPublish"]["phase"], "idle");
+    let coverage = &value["data"]["kadPublish"]["coverage"];
+    for key in [
+        "eligibleFiles",
+        "acknowledgedFiles",
+        "attemptedFiles",
+        "lookupDatagrams",
+        "storeDatagrams",
+        "destinationDeferrals",
+        "windowSeconds",
+    ] {
+        assert_eq!(coverage[key], 0, "{key}");
+    }
+    assert_eq!(coverage["indexComplete"], false);
+    assert_eq!(coverage["capacityLimited"], false);
     assert_unconfigured_diagnostic_writer(&value["data"]["diagnosticWriter"]);
     assert_eq!(
         value["data"]["diagnosticWriter"]["processId"],
