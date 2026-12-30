@@ -87,6 +87,30 @@ pub enum Ed2kPeerFileBoundary {
     Contended,
 }
 
+/// One decision shared by the physical source lease and the dispatcher.
+/// Revocation before the switch consumes neither the loan nor a reask.
+#[derive(Clone, Debug, Default)]
+pub struct Ed2kPeerFileReservation(Arc<std::sync::OnceLock<bool>>);
+
+impl Ed2kPeerFileReservation {
+    /// Only the dispatcher can commit a switch, after its last route check.
+    #[must_use]
+    pub fn commit(&self, loan: &tokio::sync::watch::Sender<bool>) -> bool {
+        let mut admitted = false;
+        self.0.get_or_init(|| {
+            admitted = loan.send(true).is_ok();
+            admitted
+        });
+        admitted
+    }
+
+    /// Seal an abandoned reservation and report whether the switch took place.
+    #[must_use]
+    pub fn close(&self) -> bool {
+        *self.0.get_or_init(|| false)
+    }
+}
+
 /// The target's scheduler owns cancellation and waits for the loan to drop
 /// before closing its storage. No socket or grant is transferred to the target.
 pub struct Ed2kPeerFileChoice {
@@ -96,6 +120,7 @@ pub struct Ed2kPeerFileChoice {
     /// Signal once when switching to the new file. Dropping before that
     /// point releases the reservation without using either job's switch.
     pub loan: tokio::sync::watch::Sender<bool>,
+    pub reservation: Ed2kPeerFileReservation,
 }
 
 pub trait Ed2kPeerFileSelector: Send + Sync {
