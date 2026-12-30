@@ -80,7 +80,8 @@ pub(crate) fn register_kad_buddy_source_for_reask(
     let Some(endpoint) = source.kad_buddy_reask_reply_endpoint() else {
         return false;
     };
-    if !requested_callback_sources.insert(source_key(source)) {
+    let key = source_key(source);
+    if requested_callback_sources.contains(&key) {
         return false;
     }
     let registered = reask_handle.register_kad_buddy_source(ReaskDetachArgs {
@@ -103,8 +104,13 @@ pub(crate) fn register_kad_buddy_source_for_reask(
         buddy_endpoint: Some(buddy_endpoint),
         buddy_id: Some(buddy_id),
     });
+    // A full or closed inbox owns no work. Retry only on a later source
+    // observation, without displacing a callback already in the set.
+    if registered {
+        requested_callback_sources.insert(key);
+    }
     tracing::debug!(
-        "ED2K Kad buddy source detached onto UDP reask file_hash={} source={}:{} buddy={}:{} registered={registered}",
+        "ED2K Kad buddy source UDP reask registration file_hash={} source={}:{} buddy={}:{} registered={registered}",
         file_hash,
         endpoint.0,
         endpoint.1,
@@ -219,6 +225,80 @@ mod tests {
             &mut requested,
         );
         assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn rejected_buddy_registration_can_be_rediscovered_without_counting_a_retry() {
+        let hash = Ed2kHash::from_bytes([0x4f; 16]);
+        let source = buddy_source(hash);
+        let (handle, mut rx) = reask_command_channel();
+        let mut requested = HashSet::new();
+        let observe = |requested: &mut RequestedCallbackSources| {
+            detach_kad_buddy_sources_for_reask(
+                Some(&handle),
+                job_token(),
+                hash,
+                [&source],
+                requested,
+            );
+        };
+        for _ in 0..rx.max_capacity() {
+            handle.mark_no_needed_parts(job_token(), (source.ip, source.tcp_port));
+        }
+        assert_eq!(rx.capacity(), 0);
+        observe(&mut requested);
+        assert!(requested.is_empty());
+        while let Ok(command) = rx.try_recv() {
+            assert!(matches!(command, ReaskCommand::MarkNoNeededParts { .. }));
+        }
+
+        observe(&mut requested);
+        observe(&mut requested);
+        assert_eq!(requested, HashSet::from([source_key(&source)]));
+        assert!(
+            matches!(rx.try_recv(), Ok(ReaskCommand::Register(args)) if args.job_token == job_token() && args.file_hash == hash)
+        );
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn closed_reask_inbox_neither_claims_a_source_nor_revokes_a_prior_callback() {
+        let hash = Ed2kHash::from_bytes([0x50; 16]);
+        let mut source = buddy_source(hash);
+        source.client_id = 7;
+        source.source_server = Some("192.0.2.1:4661".parse().unwrap());
+        let (handle, rx) = reask_command_channel();
+        drop(rx);
+        let mut requested = HashSet::new();
+        assert!(!register_kad_buddy_source_for_reask(
+            &handle,
+            job_token(),
+            hash,
+            &source,
+            ED2K_DEFAULT_UDP_VERSION,
+            &mut requested,
+        ));
+        assert!(requested.is_empty());
+
+        // The server path already requested this LowID before the Buddy
+        // metadata arrived. Even a fresh receiver must not duplicate it.
+        let mut callback = source.clone();
+        callback.buddy_id = None;
+        callback.buddy_endpoint = None;
+        requested.insert(source_key(&callback));
+        let (available, mut commands) = reask_command_channel();
+        for channel in [&handle, &available] {
+            assert!(!register_kad_buddy_source_for_reask(
+                channel,
+                job_token(),
+                hash,
+                &source,
+                ED2K_DEFAULT_UDP_VERSION,
+                &mut requested,
+            ));
+            assert_eq!(requested, HashSet::from([source_key(&callback)]));
+        }
+        assert!(commands.try_recv().is_err());
     }
 
     #[test]
