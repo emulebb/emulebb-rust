@@ -907,6 +907,17 @@ export type NetworkDiagnostics = {
   readiness: NetworkReadiness;
   forwardedPort: ForwardedPortDiagnostics;
   buddyServing: BuddyServingStatus;
+  kadRecovery?: {
+    probeGradingPaused: boolean;
+    heldContacts: number;
+    agingPauses: number;
+    probesWhilePaused: number;
+    buddyCandidates: number;
+    unansweredBuddyCandidates: number;
+    buddyReasksAccepted: number;
+    buddyReasksFull: number;
+    buddyReasksClosed: number;
+  };
   egress: { ed2kServer: NetworkEgressObservation | null; stun: NetworkEgressObservation | null };
   ed2kServerVerdict: "unknown" | "high_id" | "low_id";
   ed2kCallbackRefreshPending: boolean;

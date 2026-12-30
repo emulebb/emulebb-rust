@@ -109,14 +109,6 @@ pub(crate) fn register_kad_buddy_source_for_reask(
     if registered {
         requested_callback_sources.insert(key);
     }
-    tracing::debug!(
-        "ED2K Kad buddy source UDP reask registration file_hash={} source={}:{} buddy={}:{} registered={registered}",
-        file_hash,
-        endpoint.0,
-        endpoint.1,
-        buddy_endpoint.0,
-        buddy_endpoint.1,
-    );
     registered
 }
 
@@ -247,6 +239,8 @@ mod tests {
         }
         assert_eq!(rx.capacity(), 0);
         observe(&mut requested);
+        assert_eq!(handle.buddy_reask_admissions().full, 1);
+        assert_eq!(handle.buddy_reask_admissions().accepted, 0);
         assert!(requested.is_empty());
         while let Ok(command) = rx.try_recv() {
             assert!(matches!(command, ReaskCommand::MarkNoNeededParts { .. }));
@@ -254,6 +248,8 @@ mod tests {
 
         observe(&mut requested);
         observe(&mut requested);
+        let counts = handle.buddy_reask_admissions();
+        assert_eq!((counts.accepted, counts.full, counts.closed), (1, 1, 0));
         assert_eq!(requested, HashSet::from([source_key(&source)]));
         assert!(
             matches!(rx.try_recv(), Ok(ReaskCommand::Register(args)) if args.job_token == job_token() && args.file_hash == hash)
@@ -279,6 +275,9 @@ mod tests {
             &mut requested,
         ));
         assert!(requested.is_empty());
+
+        assert_eq!(handle.buddy_reask_admissions().closed, 1);
+        assert_eq!(handle.buddy_reask_admissions().accepted, 0);
 
         // The server path already requested this LowID before the Buddy
         // metadata arrived. Even a fresh receiver must not duplicate it.

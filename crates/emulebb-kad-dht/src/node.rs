@@ -25,7 +25,9 @@ pub use persistence::{
     RoutingKeyProjection, RoutingProjection, RoutingProjectionToken, RoutingRestoreOutcome,
     RoutingSnapshotContact,
 };
-pub use routing::{HelloRoutingMutation, HelloRoutingOutcome, HelloRoutingUnchangedReason};
+pub use routing::{
+    HelloRoutingMutation, HelloRoutingOutcome, HelloRoutingUnchangedReason, RoutingProbeHealth,
+};
 
 use crate::error::DhtError;
 use emulebb_kad_net::{

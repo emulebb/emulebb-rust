@@ -231,13 +231,25 @@ struct DirectLease {
     lease_id: u64,
 }
 
+/// Lifetime counts for one UDP reask receiver, independent of peer identity.
+#[derive(Debug, Clone, Copy, Default, Eq, PartialEq)]
+pub struct BuddyReaskAdmissions {
+    /// Enqueued on the receiver, before any subsequent network activity.
+    pub accepted: u64,
+    /// No room in the bounded command queue.
+    pub full: u64,
+    /// The receiver has gone away.
+    pub closed: u64,
+}
+
 /// Cloneable sender handle a download session uses to detach a queued source.
 #[derive(Debug, Clone)]
-pub struct ReaskSourceHandle(
-    mpsc::Sender<ReaskCommand>,
-    Option<DirectLease>,
-    Arc<grant::ActiveGrants>,
-);
+pub struct ReaskSourceHandle {
+    commands: mpsc::Sender<ReaskCommand>,
+    lease: Option<DirectLease>,
+    grants: Arc<grant::ActiveGrants>,
+    buddy_admissions: Arc<parking_lot::Mutex<BuddyReaskAdmissions>>,
+}
 
 impl ReaskSourceHandle {
     /// Drain every registration producer before calling this method. Completion
@@ -249,7 +261,7 @@ impl ReaskSourceHandle {
     ) -> Result<(), &'static str> {
         let result = async {
             let (completed, completion) = oneshot::channel();
-            self.0
+            self.commands
                 .send(ReaskCommand::Retire {
                     job_token,
                     completed,
@@ -261,7 +273,7 @@ impl ReaskSourceHandle {
                 .map_err(|_| "reask loop stopped before execution retirement")
         }
         .await;
-        self.2.retire(job_token).await;
+        self.grants.retire(job_token).await;
         result
     }
 
@@ -274,22 +286,21 @@ impl ReaskSourceHandle {
         endpoint: (Ipv4Addr, u16),
         lease_id: u64,
     ) -> Self {
-        Self(
-            self.0.clone(),
-            Some(DirectLease {
+        Self {
+            lease: Some(DirectLease {
                 job_token,
                 file_hash,
                 endpoint,
                 lease_id,
             }),
-            Arc::clone(&self.2),
-        )
+            ..self.clone()
+        }
     }
 
     /// Only a registered waiter owns the lease. If the command channel cannot
     /// accept it, the TCP attempt settles normally.
     pub(crate) fn detach(&self, mut args: ReaskDetachArgs) -> bool {
-        if let Some(lease) = self.1 {
+        if let Some(lease) = self.lease {
             if (
                 args.job_token,
                 args.file_hash,
@@ -300,7 +311,7 @@ impl ReaskSourceHandle {
             }
             args.lease_id = Some(lease.lease_id);
         }
-        self.0.try_send(ReaskCommand::Register(args)).is_ok()
+        self.commands.try_send(ReaskCommand::Register(args)).is_ok()
     }
 
     /// Register a firewalled LowID Kad source (oracle source types 3/5) directly
@@ -311,7 +322,32 @@ impl ReaskSourceHandle {
     /// LowID branch). Best-effort: a full/closed channel drops the registration
     /// (the source stays a server-callback candidate). Returns whether it was sent.
     pub fn register_kad_buddy_source(&self, args: ReaskDetachArgs) -> bool {
-        self.0.try_send(ReaskCommand::Register(args)).is_ok()
+        use tokio::sync::mpsc::error::TrySendError;
+        let result = self.commands.try_send(ReaskCommand::Register(args));
+        let mut counts = self.buddy_admissions.lock();
+        let (counter, reason) = match result {
+            Ok(()) => {
+                counts.accepted = counts.accepted.saturating_add(1);
+                return true;
+            }
+            Err(TrySendError::Full(_)) => (&mut counts.full, "full"),
+            Err(TrySendError::Closed(_)) => (&mut counts.closed, "closed"),
+        };
+        *counter = counter.saturating_add(1);
+        let rejected = *counter;
+        drop(counts);
+        // Log sustained pressure logarithmically, without individual hashes
+        // or endpoint labels. Rediscovery owns any later registration.
+        if rejected.is_power_of_two() {
+            debug!(reason, rejected, "Kad Buddy reask command was not admitted");
+        }
+        false
+    }
+
+    /// Copy counters shared by this receiver's ordinary and leased handles.
+    #[must_use]
+    pub fn buddy_reask_admissions(&self) -> BuddyReaskAdmissions {
+        *self.buddy_admissions.lock()
     }
 
     /// Run the real production reask tick promptly after an ordered diagnostics
@@ -321,7 +357,7 @@ impl ReaskSourceHandle {
         const CONTROL_TIMEOUT: Duration = Duration::from_secs(5);
         tokio::time::timeout(CONTROL_TIMEOUT, async {
             let (completed, completion) = oneshot::channel();
-            self.0
+            self.commands
                 .send(ReaskCommand::DiagnosticWakeTick { completed })
                 .await
                 .map_err(|_| "reask command channel is closed")?;
@@ -341,7 +377,7 @@ impl ReaskSourceHandle {
         const CONTROL_TIMEOUT: Duration = Duration::from_secs(5);
         tokio::time::timeout(CONTROL_TIMEOUT, async {
             let (completed, completion) = oneshot::channel();
-            self.0
+            self.commands
                 .send(ReaskCommand::DiagnosticWakeDirectSource { source, completed })
                 .await
                 .map_err(|_| "reask command channel is closed")?;
@@ -355,7 +391,7 @@ impl ReaskSourceHandle {
 
     /// Drop a source from reask state by endpoint. Best-effort.
     pub(crate) fn remove(&self, job_token: emulebb_metadata::JobToken, endpoint: (Ipv4Addr, u16)) {
-        let _ = self.0.try_send(ReaskCommand::Remove {
+        let _ = self.commands.try_send(ReaskCommand::Remove {
             job_token,
             endpoint,
         });
@@ -371,7 +407,7 @@ impl ReaskSourceHandle {
         job_token: emulebb_metadata::JobToken,
         endpoint: (Ipv4Addr, u16),
     ) {
-        let _ = self.0.try_send(ReaskCommand::MarkNoNeededParts {
+        let _ = self.commands.try_send(ReaskCommand::MarkNoNeededParts {
             job_token,
             endpoint,
         });
@@ -385,7 +421,7 @@ impl ReaskSourceHandle {
         dest: std::net::SocketAddr,
         forwarded_reask: Vec<u8>,
     ) {
-        let _ = self.0.try_send(ReaskCommand::AnswerCallbackTcp {
+        let _ = self.commands.try_send(ReaskCommand::AnswerCallbackTcp {
             buddy_token,
             dest,
             forwarded_reask,
@@ -397,7 +433,15 @@ impl ReaskSourceHandle {
 /// receiver to [`run_ed2k_udp_reask_loop`].
 pub fn reask_command_channel() -> (ReaskSourceHandle, ReaskCommandReceiver) {
     let (tx, rx) = mpsc::channel(REASK_COMMAND_CHANNEL_BOUND);
-    (ReaskSourceHandle(tx, None, Arc::default()), rx)
+    (
+        ReaskSourceHandle {
+            commands: tx,
+            lease: None,
+            grants: Arc::default(),
+            buddy_admissions: Arc::default(),
+        },
+        rx,
+    )
 }
 
 /// A typed event the reask loop raises for core to act on (alert-style). Events

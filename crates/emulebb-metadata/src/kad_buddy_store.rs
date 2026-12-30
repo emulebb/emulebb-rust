@@ -104,7 +104,9 @@ impl MetadataStore {
         let mut conn = self.connection()?;
         let tx = conn.transaction()?;
         tx.execute("DELETE FROM kad_buddy_candidates", [])?;
-        {
+        // Recheck inside this transaction so a delayed shutdown checkpoint
+        // cannot restore rows after a committed opt-out.
+        if !candidates.is_empty() && crate::app_settings_store::remembers_kad_buddies(&tx)? {
             let mut insert = tx.prepare("INSERT INTO kad_buddy_candidates
                 (slot,route_key,ip,udp_port,tcp_port,client_hash,verified_at_s,retry_at_s,unanswered)
                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)")?;
@@ -132,13 +134,8 @@ impl MetadataStore {
 mod tests {
     use super::*;
 
-    #[test]
-    fn kad_buddy_candidates_are_bounded_atomic_and_reopen_without_a_live_lease() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("profile.db");
-        let store = MetadataStore::open(&path).unwrap();
-        assert!(store.load_kad_buddy_candidates().unwrap().is_empty());
-        let candidate = KadBuddyCandidate {
+    fn fixture() -> KadBuddyCandidate {
+        KadBuddyCandidate {
             route_key: [17; 32],
             endpoint: SocketAddrV4::new(Ipv4Addr::new(11, 2, 3, 4), 4672),
             tcp_port: 4662,
@@ -146,7 +143,69 @@ mod tests {
             verified_at_s: 300,
             retry_at_s: 1500,
             unanswered: 1,
-        };
+        }
+    }
+
+    #[test]
+    fn opting_out_erases_hints_and_rejects_late_checkpoints_across_reopen() {
+        use emulebb_settings::product::{PartialValue, SettingsEdit};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("profile.db");
+        let store = MetadataStore::open(&path).unwrap();
+        store.replace_kad_buddy_candidates(&[fixture()]).unwrap();
+        let original = store.load_app_settings().unwrap();
+        let mut edit = SettingsEdit::default();
+        edit.set.network.remember_kad_buddies = PartialValue::Set(false);
+        let update = store
+            .prepare_app_settings(original.revision, &edit, dir.path())
+            .unwrap();
+
+        // If clearing the rows fails, the preference must roll back with them.
+        store
+            .connection()
+            .unwrap()
+            .execute_batch(
+                "CREATE TEMP TRIGGER deny_clear BEFORE DELETE ON kad_buddy_candidates
+             BEGIN SELECT RAISE(ABORT, 'hold'); END;",
+            )
+            .unwrap();
+        assert!(store.commit_app_settings(&update).is_err());
+        assert_eq!(store.load_app_settings().unwrap(), original);
+        assert_eq!(store.load_kad_buddy_candidates().unwrap(), [fixture()]);
+        // Reopen without the connection-local fault. This also verifies
+        // durable rollback before retrying the same settings revision.
+        drop(update);
+        drop(store);
+        let store = MetadataStore::open(&path).unwrap();
+        assert_eq!(store.load_app_settings().unwrap(), original);
+        assert_eq!(store.load_kad_buddy_candidates().unwrap(), [fixture()]);
+        store
+            .compare_and_set_app_settings(original.revision, &edit, dir.path())
+            .unwrap();
+        assert!(store.load_kad_buddy_candidates().unwrap().is_empty());
+        store.replace_kad_buddy_candidates(&[fixture()]).unwrap();
+        drop(store);
+
+        let store = MetadataStore::open(&path).unwrap();
+        let saved = store.load_app_settings().unwrap();
+        assert!(!saved.saved.network.remember_kad_buddies.value);
+        assert!(store.load_kad_buddy_candidates().unwrap().is_empty());
+        edit.set.network.remember_kad_buddies = PartialValue::Set(true);
+        store
+            .compare_and_set_app_settings(saved.revision, &edit, dir.path())
+            .unwrap();
+        store.replace_kad_buddy_candidates(&[fixture()]).unwrap();
+        assert_eq!(store.load_kad_buddy_candidates().unwrap(), [fixture()]);
+    }
+
+    #[test]
+    fn kad_buddy_candidates_are_bounded_atomic_and_reopen_without_a_live_lease() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("profile.db");
+        let store = MetadataStore::open(&path).unwrap();
+        assert!(store.load_kad_buddy_candidates().unwrap().is_empty());
+        let candidate = fixture();
         store.replace_kad_buddy_candidates(&[candidate]).unwrap();
         drop(store);
         let store = MetadataStore::open(&path).unwrap();

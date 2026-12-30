@@ -31,8 +31,8 @@ struct GrantRoute {
 impl ReaskSourceHandle {
     pub fn bind_incoming_grants(&self, transfers: &Ed2kTransferRuntime) {
         *transfers.queued_grants.0.lock() = Some(GrantRoute {
-            commands: self.0.downgrade(),
-            active: Arc::downgrade(&self.2),
+            commands: self.commands.downgrade(),
+            active: Arc::downgrade(&self.grants),
         });
     }
 }

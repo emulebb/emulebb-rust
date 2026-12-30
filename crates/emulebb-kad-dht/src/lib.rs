@@ -15,8 +15,8 @@ pub use error::DhtError;
 pub use node::{
     DhtConfig, DhtInstance, DhtNode, HelloRoutingMutation, HelloRoutingOutcome,
     HelloRoutingUnchangedReason, KadRoutingContactSnapshot, KadRoutingSummaryCounts,
-    RoutingKeyProjection, RoutingProjection, RoutingProjectionToken, RoutingRestoreOutcome,
-    RoutingSnapshotContact,
+    RoutingKeyProjection, RoutingProbeHealth, RoutingProjection, RoutingProjectionToken,
+    RoutingRestoreOutcome, RoutingSnapshotContact,
 };
 pub use publish::{KeywordPublishEntry, PublishAttemptStats};
 pub use search::{KadSearchCompletion, KadSearchStream};

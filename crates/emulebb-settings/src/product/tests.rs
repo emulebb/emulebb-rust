@@ -36,6 +36,22 @@ fn kad_service_limits_are_independent_validated_live_settings() {
 }
 
 #[test]
+fn remembering_kad_candidates_is_independent_of_live_buddy_service() {
+    let initial = SavedSettings::default();
+    let field = "network.rememberKadBuddies";
+    assert!(initial.values().network.remember_kad_buddies);
+    let disabled = apply_value(&initial, field, &json!(false)).unwrap();
+    let saved =
+        SavedSettings::decode_overrides(&disabled.to_overrides_json_bytes().unwrap()).unwrap();
+    let plan = SettingsApplicationPlan::new(&initial.values(), &saved.values()).unwrap();
+    assert!(plan.pending_restart().is_empty());
+    assert!(!plan.candidate().network.remember_kad_buddies);
+    assert!(plan.candidate().network.kad_enabled);
+    assert_eq!(plan.candidate().sharing, initial.values().sharing);
+    assert!(apply_value(&initial, field, &json!(1)).is_err());
+}
+
+#[test]
 fn automatic_discovery_has_a_durable_separate_restart_switch() {
     let initial = SavedSettings::default();
     let field = "network.autoSeedDiscovery";
