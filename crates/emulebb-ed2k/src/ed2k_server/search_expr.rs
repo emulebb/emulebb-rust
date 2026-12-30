@@ -595,6 +595,15 @@ mod criteria_tests {
     }
 
     #[test]
+    fn server_keeps_short_and_common_words_in_one_string_node() {
+        for query in ["sample 2", "sample AND 2"] {
+            assert_eq!(encode_search_request(query).unwrap(), kw("sample 2"));
+        }
+        let query = "map of the valley";
+        assert_eq!(encode_search_request(query).unwrap(), kw(query));
+    }
+
+    #[test]
     fn server_phrases_survive_flattening_and_mixed_boolean_trees() {
         let criteria = SearchCriteria::default();
         for supports_64bit in [false, true] {
