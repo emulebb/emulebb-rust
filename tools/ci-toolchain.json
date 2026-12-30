@@ -32,7 +32,7 @@
   "inputs": {
     "emulebb-miniupnp": "4e7a10948004ca2085ac8103e14fc77edb898b4c",
     "emulebb-libpcpnatpmp": "6dc6ed2b8458015483fcc48b5828752447aa7245",
-    "emulebb-build-tests": "b43017f2763ff041397b0bd67facad89f2cff715",
+    "emulebb-build-tests": "f0736b91772cf0630e36989d3b51f4da1074af2d",
     "emulebb-tooling": "e6942b54340e4d15324046e2114b3fe61ef36630"
   },
   "node": "26.15.0",
