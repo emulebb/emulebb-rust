@@ -42,6 +42,43 @@ impl ReaskSourceSet {
         });
     }
 
+    /// Selection inherits only this job's queued LowID reasks. Preserve
+    /// the pending nonce-free UDP window, peer identity and next deadline.
+    pub(crate) fn select_buddy_waiters(
+        &mut self,
+        queued: emulebb_metadata::JobToken,
+        selected: emulebb_metadata::JobToken,
+    ) -> usize {
+        if queued.job_id != selected.job_id
+            || queued.generation.checked_add(1) != Some(selected.generation)
+        {
+            return 0;
+        }
+        let mut moved = 0;
+        for source in self.sources.values_mut() {
+            if source.low_id && source.lease_id.is_none() && source.job_token == queued {
+                source.job_token = selected;
+                moved += 1;
+            }
+        }
+        moved
+    }
+
+    pub(crate) fn prune_buddy_waiters(
+        &mut self,
+        current: Option<emulebb_metadata::JobToken>,
+        mut forget: impl FnMut((Ipv4Addr, u16)),
+    ) {
+        self.sources.retain(|&endpoint, source| {
+            if !source.low_id || source.lease_id.is_some() || Some(source.job_token) == current {
+                return true;
+            }
+            self.pending.take_reply(endpoint.0, endpoint.1);
+            forget(endpoint);
+            false
+        });
+    }
+
     pub(crate) fn new() -> Self {
         Self {
             sources: HashMap::new(),
@@ -107,14 +144,27 @@ impl ReaskSourceSet {
         })
     }
 
-    /// One opportunity per direct refresh window, including local skips.
-    /// Only mark_reasked, after a real send, opens the peer's reply gate.
-    pub(crate) fn consume_direct_window(&mut self, endpoint: (Ipv4Addr, u16)) {
-        if let Some(source) = self.sources.get_mut(&endpoint)
-            && let Some(deadline) = source.tcp_eligible_at
-        {
+    /// Spend one direct opportunity even on a local skip. The uploader
+    /// may not recognize our new IPv4 (aMule PlanDirectUdpReask). Leave
+    /// the TCP deadline intact and open no reply gate on a known change.
+    pub(crate) fn admit_refresh(
+        &mut self,
+        endpoint: (Ipv4Addr, u16),
+        address: Option<Ipv4Addr>,
+    ) -> bool {
+        let Some(source) = self.sources.get_mut(&endpoint) else {
+            return false;
+        };
+        if let Some(deadline) = source.tcp_eligible_at {
             source.next_reask = deadline;
+            if let (Some(detached), Some(current)) = (source.detached_public_ip, address)
+                && detached != current
+            {
+                tracing::debug!("deferring direct UDP reask to TCP after public IPv4 change");
+                return false;
+            }
         }
+        true
     }
 
     /// Endpoints whose next reask is due *and* have no reply outstanding — the
