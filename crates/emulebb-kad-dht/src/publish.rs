@@ -474,8 +474,8 @@ fn keyword_publish_chunk_count(entry_count: usize) -> u32 {
 }
 
 // A lookup ran, but if every STORE was refused locally there was no
-// publication. Keep the lookup clock because SearchBusy would requeue
-// immediately. A missing result leaves dispatch uncertain.
+// publication. Preserve RateLimited so the scheduler can wait for the
+// destination window. A missing result leaves dispatch uncertain.
 fn check_store_admission<'a>(
     expected: usize,
     replies: impl Iterator<Item = &'a Result<KadPacket, NetError>>,

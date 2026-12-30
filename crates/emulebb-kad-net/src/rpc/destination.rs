@@ -11,7 +11,8 @@ use tokio::time::Instant;
 use super::RpcWorkClass;
 use crate::error::NetError;
 
-const WINDOW: Duration = Duration::from_secs(60);
+/// Rolling interval for outbound destination and publication admission.
+pub const DESTINATION_WINDOW: Duration = Duration::from_secs(60);
 // More than 16 times the default global 8 pps over one window. Even an
 // unlimited global configuration must not grow the ledger without bound.
 const MAX_DATAGRAMS: usize = 8192;
@@ -23,7 +24,7 @@ const FOREGROUND_RESERVE: usize = 512;
 /// ledger. Interactive work, maintenance and per-IP budgets can reduce it.
 /// This is an upper bound for planning. Every datagram still needs a permit.
 pub const PUBLICATION_WINDOW_PPS: u32 =
-    ((MAX_DATAGRAMS - FOREGROUND_RESERVE) / WINDOW.as_secs() as usize) as u32;
+    ((MAX_DATAGRAMS - FOREGROUND_RESERVE) / DESTINATION_WINDOW.as_secs() as usize) as u32;
 
 type Key = (Ipv4Addr, u8);
 
@@ -104,7 +105,7 @@ impl Destinations {
         }
         let remaining = entry
             .timeout_duration
-            .min(WINDOW)
+            .min(DESTINATION_WINDOW)
             .saturating_sub(sent.elapsed());
         if remaining.is_zero() {
             return;
@@ -145,7 +146,7 @@ impl Destinations {
     pub(super) fn check(&mut self, limit: Limit) -> Result<(), NetError> {
         let now = Instant::now();
         while let Some(&(at, key)) = self.sent.front() {
-            if now.duration_since(at) < WINDOW {
+            if now.duration_since(at) < DESTINATION_WINDOW {
                 break;
             }
             self.sent.pop_front();
@@ -241,7 +242,7 @@ mod tests {
             Permit::reserve(&ledger, extra),
             Err(NetError::RateLimited)
         ));
-        tokio::time::advance(WINDOW).await;
+        tokio::time::advance(DESTINATION_WINDOW).await;
         let pending = Permit::reserve(&ledger, extra).unwrap();
         assert_eq!(ledger.lock().counts.len(), 1);
         assert!(matches!(

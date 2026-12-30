@@ -41,6 +41,8 @@ const SOURCE_SECONDS: usize =
 const KEYWORD_SECONDS: usize =
     super::kad_publish_schedule::KAD_KEYWORD_REPUBLISH_INTERVAL.as_secs() as usize;
 const MAX_PPS: u32 = emulebb_kad_dht::PUBLICATION_WINDOW_PPS;
+const MAX_SOURCE_STARTS: usize = 24;
+const MAX_KEYWORD_STARTS: usize = 10;
 const MAX_SOURCES: usize = 96;
 const MAX_KEYWORDS: usize = 32;
 const MAX_IDENTITIES: usize = 131_072;
@@ -494,7 +496,8 @@ impl Capacity {
         }
         // Truncating 256/22 on every two-second tick would lose 5,727
         // opportunities in a five-hour window. Round across ticks instead.
-        let packets = rate as usize * TICK as usize + self.packet_remainder.min(cost - 1);
+        let per_tick = rate as usize * TICK as usize;
+        let packets = per_tick + self.packet_remainder.min(cost - 1);
         let starts = packets / cost;
         self.packet_remainder = packets % cost;
         let total = sources.saturating_add(keywords).max(1);
@@ -502,17 +505,33 @@ impl Capacity {
             .saturating_mul(sources)
             .saturating_add(self.source_remainder.min(total - 1));
         self.source_remainder = share % total;
-        let assigned = (share / total).max(1).min(sources).min(24);
+        let assigned = (share / total).max(1).min(sources).min(MAX_SOURCE_STARTS);
         self.source_starts = assigned.max(1);
-        self.keyword_starts = starts.saturating_sub(assigned).min(keywords).clamp(1, 10);
+        self.keyword_starts = starts
+            .saturating_sub(assigned)
+            .min(keywords)
+            .clamp(1, MAX_KEYWORD_STARTS);
+
+        // WHY: A smaller rounded turn still overlaps earlier, larger turns.
+        // Size slots for the high side of both packet and lane rounding so
+        // those searches cannot crowd out starts already paid for this tick.
+        // The start budgets above still govern admission.
+        let peak = |due: usize, cap: usize| {
+            per_tick
+                .div_ceil(cost)
+                .saturating_mul(due)
+                .div_ceil(total)
+                .min(due)
+                .clamp(1, cap)
+        };
         self.coverage.source_slots = self
             .source
-            .slots(self.source_starts)
+            .slots(peak(sources, MAX_SOURCE_STARTS))
             .max(self.source_starts)
             .clamp(SOURCE_BASE, limits.source);
         self.coverage.keyword_slots = self
             .keyword
-            .slots(self.keyword_starts)
+            .slots(peak(keywords, MAX_KEYWORD_STARTS))
             .max(self.keyword_starts)
             .clamp(KEYWORD_BASE, limits.keyword);
         self.coverage.publish_packets_per_second = rate;

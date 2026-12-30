@@ -159,7 +159,7 @@ use result_decoder::{
     decode_udp_search_result_pages,
 };
 pub(crate) use result_decoder::{decode_media_length, decode_media_u32};
-pub use search_expr::{SearchCriteria, encode_kad_search_expression, flat_and_search_terms};
+pub use search_expr::{SearchCriteria, encode_kad_search_expression, select_kad_search_keyword};
 use search_expr::{encode_search_request, encode_search_request_with_criteria};
 pub use server_control::{
     Ed2kServerControlHandle, Ed2kServerControlReceiver, ed2k_server_control_channel,

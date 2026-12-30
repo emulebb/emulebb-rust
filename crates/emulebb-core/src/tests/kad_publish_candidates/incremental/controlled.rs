@@ -15,6 +15,24 @@ const RESTART: usize = PERIOD - 900 / STEP_S;
 const EPOCH_S: i64 = 1_700_000_000;
 
 #[test]
+fn sustained_refresh_respects_the_foreground_packet_reserve() {
+    // Compare whole refresh cycles over the common five-day period. Even
+    // with instant completions, both deadlines must fit the same budget.
+    let horizon = 120 * 60 * 60;
+    let sources = horizon / KAD_SOURCE_REPUBLISH_INTERVAL.as_secs();
+    let keywords = horizon / KAD_KEYWORD_REPUBLISH_INTERVAL.as_secs();
+    let available = horizon * u64::from(emulebb_kad_dht::PUBLICATION_WINDOW_PPS);
+    let packets = |fanout, per_term| {
+        let files = 100_000_u64;
+        let starts = sources * files + keywords * files.div_ceil(per_term);
+        starts * crate::kad_publish_capacity::estimated_packets(fanout) as u64
+    };
+    assert!(packets(8, 1) <= available);
+    assert!(packets(10, 32) <= available);
+    assert!(packets(10, 1) > available);
+}
+
+#[test]
 #[ignore = "100k distinct keywords with simultaneous source expiry and a controlled service clock"]
 fn unique_terms_and_source_refresh_share_the_adaptive_capacity() {
     const FILES: usize = 100_000;
@@ -86,6 +104,8 @@ fn mixed_refresh<const FANOUT: usize, const GROUP: usize>() -> MixedRefresh {
     }
     let mut terms = 0;
     let mut sources = 0;
+    let mut source_starts = 0;
+    let mut keyword_starts = 0;
     let mut seen = vec![false; TOTAL];
     let mut source_seen = vec![false; TOTAL];
     let mut last_keyword = Duration::ZERO;
@@ -122,6 +142,7 @@ fn mixed_refresh<const FANOUT: usize, const GROUP: usize>() -> MixedRefresh {
                     }
                 }
                 source_turns -= 1;
+                source_starts += 1;
                 credit -= service_cost;
                 modeled_datagrams += service_cost;
             }
@@ -132,6 +153,7 @@ fn mixed_refresh<const FANOUT: usize, const GROUP: usize>() -> MixedRefresh {
             {
                 let packet = schedule.keyword_files(
                     &catalog,
+                    at,
                     now_ms,
                     hash,
                     word,
@@ -148,7 +170,9 @@ fn mixed_refresh<const FANOUT: usize, const GROUP: usize>() -> MixedRefresh {
                     schedule.mark_keyword_published(sibling, word, at);
                     terms += 1;
                 }
+                schedule.pace_keyword(crate::keyword_target(word), at + elapsed(1));
                 keyword_turns -= 1;
+                keyword_starts += 1;
                 last_keyword = elapsed(tick);
                 credit -= service_cost;
                 modeled_datagrams += service_cost;
@@ -159,12 +183,16 @@ fn mixed_refresh<const FANOUT: usize, const GROUP: usize>() -> MixedRefresh {
         }
     }
     eprintln!(
-        "kad_deadline_model kind=mixed group={GROUP} fanout={FANOUT} cost={service_cost} eligible={TOTAL} keyword_files={terms} distinct_sources={sources} first_window={first_window} max_source_late_s={} max_term_late_s={} modeled_datagrams={modeled_datagrams} elapsed={:?}",
+        "kad_deadline_model kind=mixed group={GROUP} fanout={FANOUT} cost={service_cost} eligible={TOTAL} keyword_files={terms} distinct_sources={sources} source_starts={source_starts} keyword_starts={keyword_starts} first_window={first_window} max_source_late_s={} max_term_late_s={} modeled_datagrams={modeled_datagrams} elapsed={:?}",
         last_source.as_secs(),
         last_keyword.as_secs(),
         timer.elapsed()
     );
     assert_eq!(sources, TOTAL);
+    assert_eq!(
+        modeled_datagrams,
+        (source_starts + keyword_starts) * service_cost
+    );
     assert!(
         modeled_datagrams
             <= emulebb_kad_dht::PUBLICATION_WINDOW_PPS as usize
@@ -550,15 +578,18 @@ fn complete_keyword_cohort_at_24h_without_restarting_held_files() {
     let mut ranked = 0;
     let mut peak = 0;
     let mut max_late = Duration::ZERO;
-    // One same-word packet per step, with synthetic service before the next
-    // admission. This is a dense-word selection case, not an RPC rate claim.
+    // Each synthetic completion is followed by a full target window.
+    // Source work can come due again but doesn't consume this keyword lane.
+    let cadence = elapsed(1) + emulebb_kad_dht::DESTINATION_WINDOW;
+    let target = crate::keyword_target(WORD);
     while sent < TOTAL {
+        let offset = cadence * packets;
         assert!(
-            packets < PERIOD,
-            "source hold expired before the cohort drained"
+            offset + elapsed(1) <= KAD_KEYWORD_REPUBLISH_INTERVAL,
+            "keyword cohort missed its deadline at {sent} files"
         );
-        let at = due + elapsed(packets);
-        let wall_s = wall(packets) + KAD_KEYWORD_REPUBLISH_INTERVAL.as_secs() as i64;
+        let at = due + offset;
+        let wall_s = wall(0) + (KAD_KEYWORD_REPUBLISH_INTERVAL + offset).as_secs() as i64;
         let selection = schedule.candidates(&catalog, &publication, None, at, wall_s * 1000, 8);
         let demand = schedule.demand(at);
         if demand.complete {
@@ -569,12 +600,16 @@ fn complete_keyword_cohort_at_24h_without_restarting_held_files() {
         ranked += work.2;
         peak = peak.max(work.2);
         max_late = max_late.max(demand.max_keyword_overdue);
-        let trigger = selection.source_scan.first().expect("due keyword");
-        assert!(!trigger.source_selected);
+        let trigger = selection
+            .source_scan
+            .iter()
+            .find(|row| row.keyword_terms.is_some())
+            .expect("due keyword");
         assert_eq!(trigger.keyword_terms.as_ref().unwrap(), &[WORD]);
         let hash = &trigger.entry.file_hash;
         let packet = schedule.keyword_files(
             &catalog,
+            at,
             wall_s * 1000,
             hash,
             WORD,
@@ -597,16 +632,20 @@ fn complete_keyword_cohort_at_24h_without_restarting_held_files() {
             assert!(schedule.owns_keyword_attempt(hash, WORD, at));
         }
         publication.keyword_finished(&hashes, WORD, Some(wall_s + STEP_S as i64));
+        schedule.pace_keyword(target, at + elapsed(1));
+        assert!(!schedule.keyword_due("unpublished", WORD, at + cadence - Duration::from_nanos(1)));
+        assert!(schedule.keyword_due("unpublished", WORD, at + cadence));
         sent += hashes.len();
         packets += 1;
     }
-    let final_demand = schedule.demand(due + elapsed(packets));
+    let elapsed_to_completion = cadence * (packets - 1) + elapsed(1);
+    let final_demand = schedule.demand(due + elapsed_to_completion);
     assert!(final_demand.complete);
     assert_eq!(final_demand.keyword_overdue, 0);
     assert!(seen.into_iter().all(|present| present));
     eprintln!(
         "kad_deadline_model kind=keyword eligible={TOTAL} interval_h=24 distinct_completed={sent} packets={packets} synthetic_service_s={} max_late_s={} ranked={ranked} peak_ranked={peak} elapsed={:?}",
-        packets * STEP_S,
+        elapsed_to_completion.as_secs(),
         max_late.as_secs(),
         started.elapsed()
     );

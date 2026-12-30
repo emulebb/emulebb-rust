@@ -237,7 +237,33 @@ async fn cancellation_interrupts_wait_for_discovery_admission() {
     runtime.local_mutations.seal_and_drain().await.unwrap();
 }
 
-async fn measure(files: u8, batched: bool) -> Vec<Vec<Stored>> {
+// The fixture contains distinct direct endpoints without user hashes or
+// descriptions. Each exact-sized batch owns its slots and the IP strings.
+// Count from input, independently of the deltas the writer actually sent.
+fn expected_batches(rows: &[Ed2kFoundSource]) -> usize {
+    let header = size_of::<MetadataDownloadPeerDelta>();
+    let mut bytes = header;
+    let mut count = 0;
+    let mut batches = 0;
+    for source in rows {
+        let cost = size_of::<MetadataDiscoveredSource>() + source.ip.to_string().capacity();
+        assert!(header + cost <= MetadataDiscoveredSource::MAX_BYTES);
+        if count == MetadataDiscoveredSource::MAX_ROWS
+            || bytes + cost > MetadataDiscoveredSource::MAX_BYTES
+        {
+            count = 0;
+            bytes = header;
+        }
+        if count == 0 {
+            batches += 1;
+        }
+        count += 1;
+        bytes += cost;
+    }
+    batches
+}
+
+async fn measure(files: u8, rows_per_file: u8, batched: bool) -> Vec<Vec<Stored>> {
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("metadata.sqlite");
     let conn = rusqlite::Connection::open(&path).unwrap();
@@ -253,8 +279,9 @@ async fn measure(files: u8, batched: bool) -> Vec<Vec<Stored>> {
         .map(|n| {
             let hash = Ed2kHash([n; 16]);
             let job = admit_download_job(&runtime, hash, format!("file{n}.bin"), 1024);
-            let sources: Vec<_> = (1..=30).map(|last| direct(hash, last)).collect();
-            (job.token, hash, sources)
+            let sources: Vec<_> = (1..=rows_per_file).map(|last| direct(hash, last)).collect();
+            let budget = expected_batches(&sources);
+            (job.token, hash, sources, budget)
         })
         .collect();
     let control = admit_download_job(&runtime, Ed2kHash([0x7f; 16]), "control.bin".into(), 1024);
@@ -266,7 +293,8 @@ async fn measure(files: u8, batched: bool) -> Vec<Vec<Stored>> {
     let cancel = CancellationToken::new();
     let discover = RECEIPTS.scope(RefCell::default(), async {
         let start = Instant::now();
-        for (token, hash, rows) in &jobs {
+        let mut previous = 0;
+        for (token, hash, rows, budget) in &jobs {
             if batched {
                 assert!(
                     runtime
@@ -288,6 +316,18 @@ async fn measure(files: u8, batched: bool) -> Vec<Vec<Stored>> {
                         .unwrap();
                 }
             }
+            let total = RECEIPTS.with(|waits| waits.borrow().len());
+            let commits = total - previous;
+            if batched {
+                assert_eq!(commits, *budget, "batch receipts for {token:?}");
+            } else {
+                assert_eq!(commits, rows.len(), "individual receipts for {token:?}");
+                assert!(
+                    commits > *budget,
+                    "per-source writes met the batch budget for {token:?}"
+                );
+            }
+            previous = total;
         }
         (start.elapsed(), RECEIPTS.with(RefCell::take))
     });
@@ -309,10 +349,9 @@ async fn measure(files: u8, batched: bool) -> Vec<Vec<Stored>> {
     let wal_bytes = std::fs::metadata(root.path().join("metadata.sqlite-wal"))
         .unwrap()
         .len();
-    let expected = usize::from(files) * if batched { 1 } else { 30 };
-    assert_eq!(waits.len(), expected);
+    assert_eq!(control_times.len(), 8);
     eprintln!(
-        "files={files} rows=30 batched={batched} discovery_transactions={} discovery={elapsed:?} admission_total={:?} admission_max={:?} controls={} control_total={:?} control_max={:?} wal_bytes_including_controls={wal_bytes}",
+        "files={files} rows={rows_per_file} batched={batched} discovery_transactions={} discovery={elapsed:?} admission_total={:?} admission_max={:?} controls={} control_total={:?} control_max={:?} wal_bytes_including_controls={wal_bytes}",
         waits.len(),
         waits.iter().sum::<Duration>(),
         waits.iter().max().unwrap(),
@@ -322,9 +361,9 @@ async fn measure(files: u8, batched: bool) -> Vec<Vec<Stored>> {
     );
     let records = jobs
         .iter()
-        .map(|(token, _, _)| {
+        .map(|(token, _, sources, _)| {
             let rows = stored(&runtime, *token);
-            assert_eq!(rows.len(), 30);
+            assert_eq!(rows.len(), sources.len());
             rows
         })
         .collect();
@@ -333,10 +372,19 @@ async fn measure(files: u8, batched: bool) -> Vec<Vec<Stored>> {
 }
 
 #[tokio::test]
+async fn discovery_receipts_respect_job_batch_boundaries() {
+    let limit = u8::try_from(MetadataDiscoveredSource::MAX_ROWS).unwrap();
+    for rows in [limit - 1, limit, limit + 1] {
+        let individual = measure(1, rows, false).await;
+        assert_eq!(individual, measure(1, rows, true).await);
+    }
+}
+
+#[tokio::test]
 #[ignore = "opt-in SQLite FULL synchronous source write and control latency comparison"]
 async fn measure_discovery_receipts() {
     for files in [1, 35] {
-        let individual = measure(files, false).await;
-        assert_eq!(individual, measure(files, true).await);
+        let individual = measure(files, 30, false).await;
+        assert_eq!(individual, measure(files, 30, true).await);
     }
 }
