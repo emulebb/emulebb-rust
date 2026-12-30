@@ -850,7 +850,9 @@ impl super::MetadataStore {
 
     pub fn transfer_counts(&self) -> Result<MetadataTransferCounts> {
         let conn = self.connection()?;
-        transfer_counts_from_connection(&conn)
+        Ok(conn
+            .prepare_cached(TRANSFER_COUNTS_SQL)?
+            .query_row([], transfer_counts_from_row)?)
     }
 
     pub fn download_publish_entries_after(
@@ -2585,19 +2587,17 @@ fn manifest_from_row(
 
 pub(crate) const TRANSFER_COUNTS_SQL: &str = "SELECT
     unfinished-delete_requested_unfinished+completed-delete_requested_completed,
-    completed-delete_requested_completed
+    completed-delete_requested_completed,
+    awaiting_execution
     FROM download_job_counts WHERE id=1";
 
-pub(super) fn transfer_counts_from_connection(
-    conn: &rusqlite::Connection,
-) -> Result<MetadataTransferCounts> {
-    conn.query_row(TRANSFER_COUNTS_SQL, [], |row| {
-        Ok(MetadataTransferCounts {
-            total: crate::sql_value::unsigned::<usize>(row, 0)?,
-            completed: crate::sql_value::unsigned::<usize>(row, 1)?,
-        })
+pub(super) fn transfer_counts_from_row(
+    row: &rusqlite::Row<'_>,
+) -> rusqlite::Result<MetadataTransferCounts> {
+    Ok(MetadataTransferCounts {
+        total: crate::sql_value::unsigned(row, 0)?,
+        completed: crate::sql_value::unsigned(row, 1)?,
     })
-    .map_err(Into::into)
 }
 
 fn read_hex_list(conn: &rusqlite::Connection, sql: &str, id: i64) -> Result<Vec<String>> {

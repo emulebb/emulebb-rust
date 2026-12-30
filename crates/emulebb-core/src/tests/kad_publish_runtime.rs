@@ -1039,6 +1039,92 @@ async fn kad_publish_schedule_survives_runtime_replacement_and_only_retires_old_
 }
 
 #[test]
+fn reopened_publication_clocks_reject_invalid_siblings_without_aliasing() {
+    let path = unique_runtime_dir("kad-publication-clock-keys").join("metadata.sqlite");
+    let hash = Ed2kHash::from_bytes([0x11; 16]).to_string();
+    let other = Ed2kHash::from_bytes([0x22; 16]).to_string();
+    let now = Instant::now();
+    let seconds = time::OffsetDateTime::now_utc().unix_timestamp();
+    let store = MetadataStore::open(&path).unwrap();
+    let mut schedule = kad_publish_schedule::KadPublishSchedule::new();
+    mark_kad_source_publish_started(
+        &store,
+        &mut schedule,
+        &hash,
+        now,
+        (seconds - 1) * 1000,
+        None,
+    );
+    mark_kad_notes_publish_started(&store, &mut schedule, &hash, now, (seconds - 2) * 1000);
+    for (term, delta) in [("sample", 3), ("fixture", 4)] {
+        mark_kad_keyword_publish_started(
+            &store,
+            &mut schedule,
+            std::slice::from_ref(&hash),
+            term,
+            now,
+            (seconds - delta) * 1000,
+        );
+    }
+    drop(store);
+
+    // Exercise the actual SQLite constraints. A later malformed sibling must
+    // never supersede a valid hash clock during hydration.
+    let db = rusqlite::Connection::open(&path).unwrap();
+    for (kind, term) in [
+        ("source", "sample"),
+        ("notes", "sample"),
+        ("keyword", ""),
+        ("other", ""),
+    ] {
+        let error = db
+            .execute(
+                "INSERT OR REPLACE INTO kad_outbound_publish_schedule
+                 (ed2k_hash, publish_kind, keyword, published_at_s, updated_at_s)
+                 VALUES (?1, ?2, ?3, ?4, ?4)",
+                rusqlite::params![[0x11_u8; 16].as_slice(), kind, term, seconds],
+            )
+            .unwrap_err();
+        assert_eq!(
+            error.sqlite_error_code(),
+            Some(rusqlite::ErrorCode::ConstraintViolation)
+        );
+    }
+    drop(db);
+
+    let reopened = MetadataStore::open(&path).unwrap();
+    let rows = reopened
+        .load_kad_outbound_publish_schedule()
+        .unwrap()
+        .publishes;
+    assert_eq!(rows.len(), 4);
+    for row in rows {
+        assert_eq!(row.file_hash, hash);
+        let offset = match row.key {
+            MetadataKadOutboundPublishKey::Source => 1,
+            MetadataKadOutboundPublishKey::Notes => 2,
+            MetadataKadOutboundPublishKey::Keyword(term) => match term.as_str() {
+                "sample" => 3,
+                "fixture" => 4,
+                other => panic!("unexpected keyword {other:?}"),
+            },
+        };
+        assert_eq!(row.published_at_s, seconds - offset);
+    }
+    let mut restored = kad_publish_schedule::KadPublishSchedule::new();
+    hydrate_kad_outbound_publish_schedule(&reopened, &mut restored);
+    let restart = Instant::now();
+    assert!(!restored.source_due(&hash, restart, None));
+    assert!(!restored.notes_due(&hash, restart));
+    assert!(!restored.keyword_due(&hash, "sample", restart));
+    assert!(!restored.keyword_due(&hash, "fixture", restart));
+    assert!(restored.keyword_due(&hash, "unseen", restart));
+    assert!(restored.source_due(&other, restart, None));
+    assert!(restored.notes_due(&other, restart));
+    assert!(restored.keyword_due(&other, "sample", restart));
+}
+
+#[test]
 fn kad_outbound_publish_schedule_advances_when_store_search_starts() {
     let store = MetadataStore::in_memory().unwrap();
     let mut schedule = kad_publish_schedule::KadPublishSchedule::new();

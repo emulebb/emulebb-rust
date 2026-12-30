@@ -26,6 +26,8 @@ use std::{
 };
 use tokio::{sync::Mutex, task::JoinSet, time::Instant};
 
+mod catalog;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Family {
     Source,
@@ -76,8 +78,19 @@ impl Prior {
         age: Duration,
         filter: Option<&KadIpFilter>,
     ) -> bool {
+        self.eligible_for(family, TARGET, table, age, filter)
+    }
+
+    fn eligible_for(
+        &self,
+        family: Family,
+        target: NodeId,
+        table: &RoutingTable,
+        age: Duration,
+        filter: Option<&KadIpFilter>,
+    ) -> bool {
         if family != self.family
-            || self.target != TARGET
+            || self.target != target
             || age >= SEED_TTL
             || self.responders.len() != FANOUT
         {
@@ -118,6 +131,20 @@ fn packets(family: Family, version: u8) -> Vec<KadPacket> {
 }
 
 async fn publish_to(rpc: &RpcManager, recipients: &[TraversalContact], accepted: &mut Prior) {
+    let family = accepted.family;
+    publish_packets(rpc, recipients, accepted, |version| {
+        packets(family, version)
+    })
+    .await;
+}
+
+async fn publish_packets(
+    rpc: &RpcManager,
+    recipients: &[TraversalContact],
+    accepted: &mut Prior,
+    packets: impl Fn(u8) -> Vec<KadPacket>,
+) {
+    let target = accepted.target;
     let mut tasks = JoinSet::new();
     let mut counts = vec![0; recipients.len()];
     let mut expected = vec![0; recipients.len()];
@@ -130,7 +157,7 @@ async fn publish_to(rpc: &RpcManager, recipients: &[TraversalContact], accepted:
             continue;
         }
         register_publish_contact(rpc, contact);
-        for packet in packets(accepted.family, contact.version) {
+        for packet in packets(contact.version) {
             expected[index] += 1;
             let rpc = rpc.clone();
             let peer = contact.addr;
@@ -151,10 +178,10 @@ async fn publish_to(rpc: &RpcManager, recipients: &[TraversalContact], accepted:
                 let result = acknowledge_publish_response(&rpc, Publish, reply).await;
                 let valid = match result {
                     Ok(KadPacket::PublishRes(r)) => {
-                        expected_opcode == opcode::PUBLISH_RES && r.target == TARGET
+                        expected_opcode == opcode::PUBLISH_RES && r.target == target
                     }
                     Ok(KadPacket::LegacyPublishRes(r)) => {
-                        expected_opcode == opcode::PUBLISH_RES_LEGACY && r.target == TARGET
+                        expected_opcode == opcode::PUBLISH_RES_LEGACY && r.target == target
                     }
                     _ => false,
                 };
@@ -180,7 +207,7 @@ async fn probe(rpc: &RpcManager, prior: &Prior) -> Vec<TraversalContact> {
         rpc,
         prior.responders.clone(),
         TraversalConfig {
-            target: TARGET,
+            target: prior.target,
             search_kind: TraversalKind::Store,
             timeout: Duration::from_secs(50),
             response_grace: Duration::ZERO,
@@ -195,7 +222,7 @@ async fn probe(rpc: &RpcManager, prior: &Prior) -> Vec<TraversalContact> {
         },
     )
     .await;
-    select_publish_contacts(TARGET, &traversal.closest, FANOUT)
+    select_publish_contacts(prior.target, &traversal.closest, FANOUT)
 }
 
 async fn attempt(rpc: &RpcManager, family: Family, reuse: Reuse<'_>) -> Prior {
