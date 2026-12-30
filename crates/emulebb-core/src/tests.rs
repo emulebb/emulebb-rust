@@ -11,6 +11,54 @@ use crate::download_attempts::DownloadAttemptGuard;
 pub(crate) mod discovery_fixture;
 use crate::source_publish::emule_high_id_source_type;
 
+/// A published result can become visible before its native worker retires.
+/// Only retry a typed refusal before effects. A failed or ambiguous mutation
+/// must reach the assertion unchanged, including in negative tests.
+async fn after_mutation_capacity<T>(
+    mut operation: impl AsyncFnMut() -> anyhow::Result<T>,
+) -> anyhow::Result<T> {
+    use emulebb_ed2k::ed2k_transfer::LocalMutationError;
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match operation().await {
+                Err(error)
+                    if matches!(
+                        error.downcast_ref::<LocalMutationError>(),
+                        Some(LocalMutationError::Busy)
+                    ) =>
+                {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+                result => return result,
+            }
+        }
+    })
+    .await
+    .expect("local mutation capacity did not recover")
+}
+
+#[tokio::test(start_paused = true)]
+async fn mutation_capacity_wait_retries_only_a_refusal_before_effects() {
+    use emulebb_ed2k::ed2k_transfer::LocalMutationError;
+
+    let mut calls = 0;
+    let outcome: anyhow::Result<()> = after_mutation_capacity(async || {
+        calls += 1;
+        match calls {
+            1 => Err(LocalMutationError::Busy.into()),
+            2 => Err(LocalMutationError::Unknown.into()),
+            _ => panic!("replayed a mutation with an unknown outcome"),
+        }
+    })
+    .await;
+    assert!(matches!(
+        outcome.unwrap_err().downcast_ref::<LocalMutationError>(),
+        Some(LocalMutationError::Unknown)
+    ));
+    assert_eq!(calls, 2);
+}
+
 /// Seed current product values before constructing the runtime under test.
 fn test_index_with_settings(index: FileIndex, values: serde_json::Value) -> FileIndex {
     let edit = emulebb_settings::product::SettingsEdit {
