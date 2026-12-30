@@ -69,7 +69,7 @@ impl MetadataStore {
             "SELECT route_key,ip,udp_port,tcp_port,client_hash,
             verified_at_s,retry_at_s,unanswered FROM kad_buddy_candidates ORDER BY slot LIMIT ?1",
         )?;
-        let mut rows = statement.query([KadBuddyCandidate::CAPACITY + 1])?;
+        let mut rows = statement.query([i64::try_from(KadBuddyCandidate::CAPACITY + 1)?])?;
         let mut candidates = Vec::with_capacity(KadBuddyCandidate::CAPACITY);
         while let Some(row) = rows.next()? {
             ensure!(
@@ -111,7 +111,7 @@ impl MetadataStore {
             for (slot, candidate) in candidates.iter().enumerate() {
                 candidate.validate()?;
                 insert.execute(params![
-                    slot,
+                    i64::try_from(slot)?,
                     candidate.route_key.as_slice(),
                     u32::from(*candidate.endpoint.ip()),
                     candidate.endpoint.port(),
