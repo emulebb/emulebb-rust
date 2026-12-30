@@ -174,12 +174,20 @@ async fn empty_grants_do_not_exclude_the_only_source_and_salvage_clears_history(
 }
 
 async fn exercise_empty_grants(alternative: bool) {
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum GrantEnd {
+        FirstTimeout,
+        Redundant,
+        SchedulingYield,
+        SecondTimeout,
+    }
+
     let root = unique_test_dir("ed2k-empty-grants");
-    let runtime = Ed2kTransferRuntime::load_or_create(&root).unwrap();
+    let runtime = Arc::new(Ed2kTransferRuntime::load_or_create(&root).unwrap());
     let data = vec![0x51; 32_768];
     let size = data.len() as u64;
     let hash = Ed2kHash::from_bytes(Md4::digest(&data).into());
-    let job = crate::ed2k_transfer::test_support::admit_download_job(
+    let mut job = crate::ed2k_transfer::test_support::admit_download_job(
         &runtime,
         hash,
         "anti-abuse.bin".to_owned(),
@@ -195,11 +203,22 @@ async fn exercise_empty_grants(alternative: bool) {
     let key = Arc::new(
         Ed2kSecureIdent::from_private_key(generate_stock_ed2k_ident_keypair().unwrap()).unwrap(),
     );
-    for grant in 1..=2 {
+    for grant in [
+        GrantEnd::FirstTimeout,
+        GrantEnd::Redundant,
+        GrantEnd::SchedulingYield,
+        GrantEnd::SecondTimeout,
+    ] {
         let peer = async {
-            let mut stream =
-                serve_download_startup(&silent, addr, hash, size, "anti-abuse.bin", grant == 1)
-                    .await;
+            let mut stream = serve_download_startup(
+                &silent,
+                addr,
+                hash,
+                size,
+                "anti-abuse.bin",
+                grant == GrantEnd::FirstTimeout,
+            )
+            .await;
             stream.write_all(&encode_accept_upload_req()).await.unwrap();
             let request = read_packet(&mut stream).await;
             assert_eq!(request[5], OP_REQUESTPARTS);
@@ -207,13 +226,32 @@ async fn exercise_empty_grants(alternative: bool) {
                 decode_request_parts_payload(&request[6..], false).unwrap(),
                 (hash, vec![(0, size)])
             );
-            // The real socket has an outstanding request. Advance only its
-            // response deadline, keeping the peer connected and silent.
-            tokio::time::pause();
-            tokio::time::advance(Duration::from_secs(76)).await;
-            tokio::time::resume();
+            // Every turn has a live request on the wire. Only a genuine
+            // timeout advances the peer clock past its response deadline.
+            match grant {
+                GrantEnd::FirstTimeout | GrantEnd::SecondTimeout => advance_peer_clock(76).await,
+                GrantEnd::Redundant => {
+                    runtime.retire_redundant_piece_leases(job.token, 0, other);
+                }
+                GrantEnd::SchedulingYield => {
+                    // Keep rare-part protection from vetoing the scheduler.
+                    for last in [2, 3] {
+                        assert!(runtime.note_download_source_part_bitmap(
+                            job.token,
+                            format!("192.0.2.{last}:4662").parse().unwrap(),
+                            Some([last; 16]),
+                            None,
+                            vec![true],
+                        ));
+                    }
+                    assert!(runtime.request_download_yield(job.token, 0).await.unwrap());
+                }
+            }
             let mut end = [0; 1];
-            assert_eq!(stream.read(&mut end).await.unwrap(), 0);
+            let read = tokio::time::timeout(Duration::from_secs(3), stream.read(&mut end))
+                .await
+                .expect("the grant must settle without waiting for another deadline");
+            assert_eq!(read.unwrap(), 0);
         };
         let (result, ()) = tokio::join!(run_download(&runtime, &first, &key, size), peer);
         assert_eq!(
@@ -221,8 +259,25 @@ async fn exercise_empty_grants(alternative: bool) {
             Ed2kPeerDownloadOutcome::AcceptedButIncomplete
         );
         let preference = runtime.download_source_preferences(job.token.job_id);
-        assert_eq!(preference.repeatedly_empty(&first), grant == 2);
+        assert_eq!(
+            preference.repeatedly_empty(&first),
+            grant == GrantEnd::SecondTimeout,
+            "unexpected empty-grant preference after {grant:?}"
+        );
         assert!(!preference.repeatedly_empty(&second));
+        if grant == GrantEnd::SchedulingYield {
+            // A new execution of the same job must retain the first strike.
+            let retired = runtime
+                .release_download_job_execution(job.token)
+                .await
+                .unwrap()
+                .unwrap();
+            let selected = runtime
+                .begin_download_job_execution(retired, None)
+                .await
+                .unwrap();
+            job.token = selected.as_ref().unwrap().token;
+        }
     }
 
     let preference = runtime.download_source_preferences(job.token.job_id);
