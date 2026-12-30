@@ -74,6 +74,9 @@ pub(crate) struct DownloadSourceLease {
     id: DownloadSourceLeaseId,
     file_hash: Ed2kHash,
     alternate: Option<(Ed2kHash, Ed2kPeerFileReservation)>,
+    // A queued job observed this exact occupied endpoint. A hint never
+    // reserves a slot, starts storage or survives release of the lease.
+    waiting: Option<(JobToken, Ed2kHash)>,
     client: Option<emulebb_ed2k::ed2k_transfer::Ed2kPeerEndpointGuard>,
 }
 
@@ -385,11 +388,37 @@ impl DownloadSourceRegistry {
             id: lease_id,
             file_hash,
             alternate: None,
+            waiting: None,
             client: None,
         });
         self.last_attempted_endpoints
             .insert((endpoint, file_hash), SourceAttempt { at: now, lease_id });
         Some(lease)
+    }
+
+    pub(super) fn remember_waiting_job(
+        &mut self,
+        source: &Ed2kFoundSource,
+        token: JobToken,
+        hash: Ed2kHash,
+    ) {
+        if let Some(lease) = self.leased_peers.get_mut(&source.identity_key())
+            && lease.file_hash != hash
+            && lease.alternate.is_none()
+        {
+            lease.waiting = Some((token, hash));
+        }
+    }
+
+    pub(super) fn waiting_job(
+        &self,
+        endpoint: (Ipv4Addr, u16),
+        lease: DownloadSourceLeaseId,
+    ) -> Option<(JobToken, Ed2kHash)> {
+        self.leased_peers
+            .get(&direct_peer(endpoint))
+            .filter(|row| row.id == lease && row.alternate.is_none())?
+            .waiting
     }
 
     /// One physical endpoint and one owner. The borrowed file occupies

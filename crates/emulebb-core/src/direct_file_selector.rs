@@ -14,6 +14,12 @@ pub(super) struct DirectFileSelector {
     pub leases: HashMap<(Ipv4Addr, u16), DownloadSourceLeaseId>,
 }
 
+#[derive(Default)]
+struct Candidates {
+    active: Vec<Candidate>,
+    waiting: Option<(JobToken, Ed2kHash)>,
+}
+
 struct Candidate {
     remaining: u64,
     token: JobToken,
@@ -58,17 +64,18 @@ impl DirectFileSelector {
         identity: [u8; 16],
         boundary: Ed2kPeerFileBoundary,
         now: Instant,
-    ) -> Option<Vec<Candidate>> {
+    ) -> Option<Candidates> {
         let runtime = &self.core.ed2k_transfers;
         let registry = &state.download_source_registry;
         let primary = state.transfers.get(&self.file)?;
+        let lease = *self.leases.get(&endpoint)?;
         let source =
             registry.sole_candidate_source_by_endpoint(endpoint, Some(identity), self.file)?;
         if !self.route_current(endpoint.into(), identity)
             || primary.job_token() != self.primary
             || primary.stopped
             || state.active_download_peer_endpoints.get(&endpoint) != Some(&self.primary)
-            || registry.source_lease_id(&source, self.file)? != *self.leases.get(&endpoint)?
+            || registry.source_lease_id(&source, self.file)? != lease
             || !self.core.download_attempts.owns(self.primary)
             || runtime.download_yield_requested(self.primary)
         {
@@ -84,23 +91,34 @@ impl DirectFileSelector {
         {
             return None;
         }
-        let mut targets = Vec::new();
+        let mut targets = Candidates::default();
+        let waiting = registry.waiting_job(endpoint, lease);
         for candidate in registry.swap_targets_for_peer(&source, self.file).take(8) {
             let hash = candidate.file_hash;
             let peer = &candidate.source;
-            let Some(target) = state.transfers.get(&hash) else {
-                continue;
+            let resident = state.transfers.get(&hash);
+            let token = match resident {
+                Some(target)
+                    if matches!(target.state.as_str(), "queued" | "downloading")
+                        && !target.stopped
+                        && target.completed_bytes < target.size_bytes =>
+                {
+                    target.job_token()
+                }
+                Some(_) => continue,
+                None => match waiting {
+                    Some((token, file))
+                        if file == hash && boundary == Ed2kPeerFileBoundary::Completed =>
+                    {
+                        token
+                    }
+                    _ => continue,
+                },
             };
-            let token = target.job_token();
-            if !matches!(target.state.as_str(), "queued" | "downloading")
-                || target.stopped
-                || target.completed_bytes >= target.size_bytes
-                || peer.low_id
+            if peer.low_id
                 || source_endpoint_key(peer) != endpoint
                 || (boundary == Ed2kPeerFileBoundary::Contended && peer.user_hash != Some(identity))
                 || download_source_registry::is_stale(candidate, now)
-                || !self.core.download_attempts.owns(token)
-                || runtime.download_yield_requested(token)
                 || self.core.has_download_route(token, endpoint)
                 || registry.reask_ready(token, peer, hash)
                 || !runtime.can_engage_file_source(registry.leased_peer_count_for_file(hash))
@@ -117,15 +135,80 @@ impl DirectFileSelector {
             {
                 continue;
             }
-            targets.push(Candidate {
+            let Some(target) = resident else {
+                targets.waiting = Some((token, hash));
+                continue;
+            };
+            if !self.core.download_attempts.owns(token) || runtime.download_yield_requested(token) {
+                continue;
+            }
+            targets.active.push(Candidate {
                 remaining: target.size_bytes - target.completed_bytes,
                 token,
                 hash,
                 size: target.size_bytes,
             });
         }
-        targets.sort_unstable_by_key(|candidate| (candidate.remaining, candidate.token.job_id));
+        targets
+            .active
+            .sort_unstable_by_key(|candidate| (candidate.remaining, candidate.token.job_id));
         Some(targets)
+    }
+
+    /// At a clean completion only, give one queued job a short chance at
+    /// ordinary scheduler admission. Idle sockets never wait for capacity.
+    async fn request_borrower(
+        &self,
+        token: JobToken,
+        hash: Ed2kHash,
+    ) -> Option<(JobToken, tokio::sync::oneshot::Sender<()>)> {
+        use crate::download_attempts::HandoffRequest;
+        use tokio::sync::oneshot;
+        use tokio::time::{Instant, timeout_at};
+
+        let attempts = &self.core.download_attempts;
+        let (active, preparing) = attempts.available();
+        if active == 0 || preparing == 0 {
+            return None;
+        }
+        // Leave room for the final lease checks inside the TCP selector's
+        // existing 250 ms budget. No admission can extend that outer bound.
+        let deadline = Instant::now() + std::time::Duration::from_millis(200);
+        let remaining = {
+            let job = timeout_at(
+                deadline,
+                self.core.ed2k_transfers.download_job(token.job_id),
+            )
+            .await
+            .ok()?
+            .ok()??;
+            if job.token != token
+                || job.file_hash.parse::<Ed2kHash>().ok()? != hash
+                || job.intent != emulebb_metadata::DownloadIntent::Started
+                || job.removed_at_s.is_some()
+                || job.storage_failure.is_some()
+                || job.payload_verified
+            {
+                return None;
+            }
+            job.expected_size_bytes?
+                .saturating_sub(job.checkpointed_bytes)
+        };
+        let (admitted, ready) = oneshot::channel();
+        let (claim, claimed) = oneshot::channel();
+        let request = HandoffRequest {
+            token,
+            hash,
+            remaining,
+            deadline,
+            admitted,
+            claimed,
+        };
+        if !attempts.request_handoff(self.primary, request) {
+            return None;
+        }
+        let borrower = timeout_at(deadline, ready).await.ok()?.ok()?;
+        Some((borrower, claim))
     }
 
     async fn choose(
@@ -139,12 +222,20 @@ impl DirectFileSelector {
         };
         let endpoint = (*addr.ip(), addr.port());
         let lease_id = *self.leases.get(&endpoint)?;
-        let candidates = {
+        let mut candidates = {
             let state = self.core.state.lock().await;
             self.candidates(&state, endpoint, identity, boundary, Instant::now())?
         };
-        if candidates.is_empty() {
-            return None;
+        let mut claim = None;
+        if candidates.active.is_empty() {
+            let (token, hash) = candidates.waiting?;
+            let (borrower, sender) = self.request_borrower(token, hash).await?;
+            let state = self.core.state.lock().await;
+            candidates = self.candidates(&state, endpoint, identity, boundary, Instant::now())?;
+            candidates
+                .active
+                .retain(|c| c.token == borrower && c.hash == hash);
+            claim = Some(sender);
         }
         let runtime = &self.core.ed2k_transfers;
         // Only the primary's first, empty request window may give up a
@@ -160,7 +251,7 @@ impl DirectFileSelector {
         }
         for Candidate {
             token, hash, size, ..
-        } in candidates.into_iter().take(4)
+        } in candidates.active.into_iter().take(4)
         {
             if boundary == Ed2kPeerFileBoundary::Contended
                 && !runtime
@@ -192,6 +283,7 @@ impl DirectFileSelector {
             if !permit.admits(hash, size)
                 || !self
                     .candidates(&state, endpoint, identity, boundary, now)?
+                    .active
                     .iter()
                     .any(|c| (c.token, c.hash, c.size) == (token, hash, size))
             {
@@ -213,6 +305,14 @@ impl DirectFileSelector {
             let reservation = state
                 .download_source_registry
                 .reserve_peer_handoff(endpoint, lease_id, hash, now)?;
+            if let Some(sender) = claim {
+                sender.send(()).ok()?;
+            }
+            tracing::debug!(
+                job_id = %self.primary.job_id,
+                borrower = %token.job_id,
+                "reserved direct peer for a second download"
+            );
             return Some(Ed2kPeerFileChoice {
                 file,
                 permit,
