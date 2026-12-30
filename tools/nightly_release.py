@@ -515,13 +515,15 @@ def render_notes(
             "- **Search and discovery.** Automatic search keeps incompatible filters on the server route. Set "
             "**Minimum complete sources** when you need it. Partial results, local exclusions and conflicting "
             "names are easier to spot. Import a local `server.met` or `nodes.dat` and choose whether to fetch "
-            "missing lists at startup.",
+            "missing lists at startup. On Android, automatic list downloads are off by default. To opt in, "
+            "enable **Fetch initial discovery lists automatically** in Settings and restart.",
             "- **Transfer progress.** Check **Sources** and the wait reason for a job. The client can try known "
             "peers while discovery continues, negotiate another eligible download on an existing connection and "
             "keep unrelated source replies and uploads active.",
             "- **Delivery.** Edit an unfinished name before delivery. After a storage failure, restore space or "
             "access and check whether delivery retries automatically. Use **Retry delivery** when offered to "
-            "reuse the verified file.",
+            "reuse the verified file. When storage returns the daemon checks ownership again "
+            "after measuring space. Lost parts need verification before peers can see them again.",
             "- **Sharing and browsing.** Change sharing for selected files and check individual outcomes. "
             "**Reported by peer** separates remote ratings and media details from your own metadata. The daemon "
             "retries the scan when part of a shared folder becomes unreadable.",

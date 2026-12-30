@@ -348,6 +348,8 @@ class TestNightlyNotes(unittest.TestCase):
                     self.assertIn("source replies", notes)
                     self.assertIn("public IP change", notes)
                     self.assertIn("retries the scan", notes)
+                    self.assertIn("On Android, automatic list downloads are off by default.", notes)
+                    self.assertIn("Fetch initial discovery lists automatically", notes)
                     for marker in ("LowID recovery", "VPN port", "check-backup", "Kad", "support report"):
                         self.assertIn(marker, notes)
                 else:
