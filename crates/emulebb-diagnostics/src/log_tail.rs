@@ -22,7 +22,15 @@ pub fn read_jsonl_tail(
     max_bytes: u64,
     ignore_incomplete_final_line: bool,
 ) -> io::Result<JsonlTail> {
-    let mut file = File::open(path)?;
+    read_jsonl_tail_file(File::open(path)?, max_bytes, ignore_incomplete_final_line)
+}
+
+/// Read from the exact file handle already admitted by the caller.
+pub fn read_jsonl_tail_file(
+    mut file: File,
+    max_bytes: u64,
+    ignore_incomplete_final_line: bool,
+) -> io::Result<JsonlTail> {
     let file_size = file.metadata()?.len();
     let bytes_to_read = file_size.min(max_bytes);
     let tail_start_offset = file_size.saturating_sub(bytes_to_read);

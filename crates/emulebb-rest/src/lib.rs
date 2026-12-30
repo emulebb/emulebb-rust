@@ -15,6 +15,7 @@ mod envelope;
 mod error_code;
 pub use error_code::ErrorCode;
 mod handlers;
+pub use handlers::app::SupportReportCapture;
 mod process_resources;
 mod request_body_policy;
 pub use request_body_policy::RemoteBodyDeadline;
@@ -34,6 +35,9 @@ mod logs_tests;
 #[cfg(test)]
 #[path = "tests/servers.rs"]
 mod server_tests;
+#[cfg(test)]
+#[path = "tests/support_report.rs"]
+mod support_report_tests;
 
 // Re-exported at the crate root so the sibling modules can reach the shared
 // dto types and the upload list helper via `crate::...` paths.

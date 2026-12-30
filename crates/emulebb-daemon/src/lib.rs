@@ -912,6 +912,8 @@ async fn run_inner(
             );
             let (shutdown_tx, shutdown_rx) = watch::channel(false);
             // Keep an owned handle for the post-serve teardown; the router gets a clone.
+            let report_profile = profile.profile_lease.clone()
+                .context("missing profile ownership for support reports")?;
             let app = router_with_shutdown(
                 Arc::clone(&core),
                 RestServerSettings {
@@ -919,7 +921,10 @@ async fn run_inner(
                     web_root_dir: profile.web_root_dir()?,
                 },
                 Some(shutdown_tx.clone()),
-            );
+            )
+            .layer(axum::Extension(emulebb_rest::SupportReportCapture::new(
+                move || support_diagnostics::rest_report(report_profile.directory()),
+            )));
             let listener = rest_listener::bind(rest_bind_addr).await?;
             let bound_addr = listener.local_addr()?;
             let management = core.forwarded_port_source().is_external()
