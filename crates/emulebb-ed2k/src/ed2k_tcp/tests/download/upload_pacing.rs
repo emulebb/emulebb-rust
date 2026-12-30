@@ -406,3 +406,102 @@ fn compressed_payload_is_credited_only_after_the_last_fragment() {
     assert!(prefix.iter().all(|part| part.logical_bytes == 0));
     assert_eq!(last.logical_bytes, ED2K_EMBLOCK_SIZE);
 }
+
+#[tokio::test]
+async fn paced_upload_crossing_the_deadline_keeps_an_already_buffered_part() {
+    cross_part_deadline(BufferedInput::Part).await;
+}
+
+#[tokio::test]
+async fn paced_upload_crossing_the_deadline_does_not_extend_it_for_control_or_partial_input() {
+    cross_part_deadline(BufferedInput::Control).await;
+    cross_part_deadline(BufferedInput::Partial).await;
+}
+
+#[derive(Clone, Copy)]
+enum BufferedInput {
+    Part,
+    Control,
+    Partial,
+}
+
+async fn cross_part_deadline(input: BufferedInput) {
+    let mut fixture = ListenerTestRuntime::new(
+        "upload-across-part-deadline",
+        listener_hello_identity(),
+        [0xA4; 16],
+        0x1234_5678,
+    )
+    .await;
+    let runtime = Arc::clone(&fixture.transfer_runtime);
+    // The second chunk of the upload waits for 536 / 6 seconds, longer
+    // than the 75-second download deadline. Exercise the real reservation.
+    runtime
+        .configure_upload_queue(Ed2kUploadQueueConfig {
+            upload_limit_bytes_per_sec: 6,
+            ..Default::default()
+        })
+        .await;
+    let reverse = fixture
+        .seed_verified_upload_file("paced.zip", vec![0xDA; 1024])
+        .await;
+    let payload = [0x6C; 1024];
+    let size = payload.len() as u64;
+    let hash = Ed2kHash::from_bytes(Md4::digest(payload).into());
+    let job = crate::ed2k_transfer::test_support::admit_download_job(
+        &runtime,
+        hash,
+        "local.bin".into(),
+        size,
+    );
+    runtime.ensure_job(&job).await.unwrap();
+    let direction = match input {
+        BufferedInput::Part => Direction::Outbound,
+        _ => Direction::Accepted,
+    };
+    let (mut stream, owner) = connect(&mut fixture, direction, job.token, hash, size).await;
+    stream.set_nodelay(true).unwrap();
+    request_upload_file(&mut stream, &reverse.file_hash).await;
+    wait_for_upload_accept_timeout(&mut stream).await;
+    stream.write_all(&encode_accept_upload_req()).await.unwrap();
+    let request = read_packet(&mut stream).await;
+    assert_eq!(request[5], OP_REQUESTPARTS);
+    assert_eq!(
+        decode_request_parts_payload(&request[6..], false).unwrap(),
+        (hash, vec![(0, size)])
+    );
+
+    request_upload_parts(&mut stream, &reverse.file_hash, &[(0, size)]).await;
+    let expected =
+        encode_sending_part(&reverse.file_hash, 0, size, &reverse.payload, false).unwrap();
+    let mut frame = vec![0; expected.len()];
+    stream.read_exact(&mut frame[..536]).await.unwrap();
+    // The first chunk fences the active write. Send the reverse response
+    // while that single transport owner is still committed to the frame.
+    let part = encode_sending_part(&hash, 0, size, &payload, false).unwrap();
+    let control = encode_packet(OP_EMULEPROT, OP_PUBLICIP_REQ, &[]);
+    let bytes = match input {
+        BufferedInput::Part => part.as_slice(),
+        BufferedInput::Control => control.as_slice(),
+        BufferedInput::Partial => &part[..7],
+    };
+    stream.write_all(bytes).await.unwrap();
+    tokio::task::yield_now().await;
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(90)).await;
+    tokio::time::resume();
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        stream.read_exact(&mut frame[536..]).await.unwrap();
+        assert_eq!(frame, expected);
+        owner.await.unwrap();
+    })
+    .await
+    .expect("the paced write must settle without granting a new response window");
+    let mut tail = Vec::new();
+    stream.read_to_end(&mut tail).await.unwrap();
+    assert!(tail.is_empty(), "expired control traffic received a reply");
+    let manifest = runtime.manifest(job.token).await.unwrap();
+    assert_eq!(manifest.completed, matches!(input, BufferedInput::Part));
+    assert!(runtime.upload_queue_snapshot().await.is_empty());
+}
