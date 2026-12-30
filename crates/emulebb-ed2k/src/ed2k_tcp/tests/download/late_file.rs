@@ -143,6 +143,7 @@ async fn exercise(case: Case) -> usize {
         choice: std::sync::Mutex::new(None),
     };
     let (loan, owner) = tokio::sync::watch::channel(false);
+    let reservation = crate::ed2k_tcp::Ed2kPeerFileReservation::default();
     let started = std::time::Instant::now();
     let peer = async {
         let (mut stream, _) = listener.accept().await.unwrap();
@@ -178,6 +179,7 @@ async fn exercise(case: Case) -> usize {
             },
             cancel: [CancellationToken::new(), cancel.clone()],
             loan,
+            reservation: reservation.clone(),
             permit,
         });
         stream
@@ -297,6 +299,7 @@ async fn exercise(case: Case) -> usize {
     };
     let ((target, greetings, first_payload), results) = tokio::join!(peer, client);
     assert!(owner.has_changed().is_err());
+    assert_eq!(reservation.close(), *owner.borrow());
     assert_eq!(
         *owner.borrow(),
         !case.reconnect() && case != Case::RouteChanged

@@ -362,6 +362,30 @@ pub(super) struct DirectPeerStop {
 }
 
 impl DirectPeerStop {
+    // Limit how long a local stop may wait to reach a reusable frame boundary.
+    pub(super) const GRACE: Duration = Duration::from_millis(500);
+
+    /// Stop at a frame boundary when another owner can continue the upload.
+    /// None means the stream must be retired. Never time out storage here.
+    async fn finish_frame<T>(
+        protect_upload: bool,
+        stopped: impl Future<Output = ()>,
+        work: impl Future<Output = T>,
+    ) -> Option<T> {
+        tokio::pin!(work);
+        tokio::select! {
+            biased;
+            () = stopped => {
+                if protect_upload {
+                    tokio::time::timeout(Self::GRACE, work).await.ok()
+                } else {
+                    None
+                }
+            }
+            result = &mut work => Some(result),
+        }
+    }
+
     pub(super) fn requested(&self) -> bool {
         *self.completed.borrow()
             || self.alternate.as_ref().is_some_and(|(cancel, deadline)| {
@@ -399,6 +423,16 @@ pub(in crate::ed2k_tcp) async fn drive_download_session(
 }
 
 pub(super) async fn drive_download_session_with_stop(
+    options: DownloadSessionOptions<'_>,
+    stop: Option<&mut DirectPeerStop>,
+) -> Result<Ed2kPeerDownloadOutcome> {
+    // WHY: joining two peers can overflow the thread stack when each caller
+    // embeds the entire duplex packet loop. Pin it once per file session so
+    // direct and callback owners still poll and cancel it in place.
+    Box::pin(run_download_session(options, stop)).await
+}
+
+async fn run_download_session(
     options: DownloadSessionOptions<'_>,
     mut stop: Option<&mut DirectPeerStop>,
 ) -> Result<Ed2kPeerDownloadOutcome> {
@@ -490,6 +524,13 @@ pub(super) async fn drive_download_session_with_stop(
         );
     }
 
+    let local_download_stop = || scheduling_yield.is_cancelled() || redundant_peer.is_cancelled();
+    let wait_for_local_stop = || async {
+        tokio::select! {
+            () = scheduling_yield.cancelled() => {},
+            () = redundant_peer.cancelled() => {},
+        }
+    };
     let session_result = async {
         let mut first_read_poll = None;
         let mut active_route = None;
@@ -499,20 +540,27 @@ pub(super) async fn drive_download_session_with_stop(
             }
             let protect_upload = stop.is_some() && upload_facet.upload_queue.has_active_grant();
             if let Some(direct) = stop.as_deref_mut()
-                && (direct.requested() || (protect_upload && redundant_peer.is_cancelled()))
+                && (direct.requested() || (protect_upload && local_download_stop()))
             {
                 // Release only the peer's grant for our download. The independent
                 // reverse slot and the sole dispatcher move to the listener.
                 if protect_upload && session_state.upload_requested {
                     let cancel = encode_packet(OP_EDONKEYPROT, OP_CANCELTRANSFER, &[]);
-                    transport.write_all_diagnostic(
-                        "native_download", peer_addr, "cancel_completed_elsewhere", &cancel,
-                    ).await?;
+                    let write = transport.write_all_diagnostic(
+                        "native_download", peer_addr, "cancel_local_download", &cancel,
+                    );
+                    match tokio::time::timeout(DirectPeerStop::GRACE, write).await {
+                        Ok(result) => result?,
+                        Err(_) => {
+                            upload_facet.retire_locally(transfer_runtime).await;
+                            return Ok(Ed2kPeerDownloadOutcome::AcceptedButIncomplete);
+                        }
+                    }
                 }
                 direct.clean = true;
                 return Ok(Ed2kPeerDownloadOutcome::AcceptedButIncomplete);
             }
-            if scheduling_yield.is_cancelled() || redundant_peer.is_cancelled() {
+            if !protect_upload && local_download_stop() {
                 tracing::debug!(%peer_addr, job_id = %job_token.job_id,
                     session_payload_down = session_state.session_payload_down,
                     scheduling_yield = scheduling_yield.is_cancelled(),
@@ -626,7 +674,7 @@ pub(super) async fn drive_download_session_with_stop(
                 )
                 .await?
                 {
-                    DownloadRequestWindowOutcome::Yielded if protect_upload && redundant_peer.is_cancelled() => continue,
+                    DownloadRequestWindowOutcome::Yielded if protect_upload && local_download_stop() => continue,
                     DownloadRequestWindowOutcome::Yielded => return Ok(Ed2kPeerDownloadOutcome::AcceptedButIncomplete),
                     DownloadRequestWindowOutcome::RequestSent(next_deadline) => {
                         session_state.part_response_deadline = Some(next_deadline);
@@ -698,22 +746,11 @@ pub(super) async fn drive_download_session_with_stop(
                 .map_or(download_read_timeout, |upload_timeout| {
                     download_read_timeout.min(upload_timeout)
                 });
-            // WHY: packet handlers have settled their accepted storage work.
-            // Interrupting this read closes the connection through the incomplete
-            // outcome; its partially read frame must never be reused for A4AF.
-            let (read_result, prepared_received_at) = tokio::select! {
-                biased;
-                () = scheduling_yield.cancelled() => {
-                    tracing::debug!(%peer_addr, job_id = %job_token.job_id,
-                        session_payload_down = session_state.session_payload_down,
-                        "closing download peer for scheduling yield");
-                    return Ok(Ed2kPeerDownloadOutcome::AcceptedButIncomplete);
-                },
-                () = redundant_peer.cancelled(), if !protect_upload => {
-                    tracing::debug!(%peer_addr, job_id = %job_token.job_id, "closing redundant download peer after part verification");
-                    return Ok(Ed2kPeerDownloadOutcome::AcceptedButIncomplete);
-                },
-                event = async {
+            // WHY: without a reverse grant, a local stop can close a partial
+            // frame. With a grant, stop only at the prefetch boundary so the
+            // listener can continue using this dispatcher.
+            let Some((read_result, prepared_received_at)) = DirectPeerStop::finish_frame(
+                protect_upload, wait_for_local_stop(), async {
                     // WHY: apply already-received metadata through the normal
                     // AICH/name/availability handlers, without another wire ask.
                     if let Some(ReceivedDownloadPacket { packet, received_at }) = prepared_metadata.pop_front() {
@@ -724,7 +761,7 @@ pub(super) async fn drive_download_session_with_stop(
                             // advance the stream and must settle before a handoff.
                             tokio::select! {
                                 () = DirectPeerStop::wait(stop.as_deref_mut()) => {},
-                                () = redundant_peer.cancelled(), if protect_upload => {},
+                                () = wait_for_local_stop(), if protect_upload => {},
                                 () = async {
                                     if let Some(source) = &mut aich_source {
                                         source.wait(session_state.aich_request.as_ref().map(|permit| permit.deadline())).await;
@@ -735,10 +772,21 @@ pub(super) async fn drive_download_session_with_stop(
                             }
                         }).await, None)
                     }
-                } => event,
+                },
+            ).await else {
+                tracing::debug!(%peer_addr, job_id = %job_token.job_id,
+                    session_payload_down = session_state.session_payload_down,
+                    scheduling_yield = scheduling_yield.is_cancelled(),
+                    redundant_peer = redundant_peer.is_cancelled(),
+                    protect_upload, "closing download peer at local stop");
+                if protect_upload {
+                    upload_facet.retire_locally(transfer_runtime).await;
+                }
+                return Ok(Ed2kPeerDownloadOutcome::AcceptedButIncomplete);
             };
             let read_result = match read_result {
-                PeerOrBrowse::LocalWork if redundant_peer.is_cancelled() || stop.as_deref().is_some_and(DirectPeerStop::requested) => continue,
+                PeerOrBrowse::LocalWork if local_download_stop() || stop.as_deref().is_some_and(DirectPeerStop::requested) => continue,
+                PeerOrBrowse::Upload if protect_upload && local_download_stop() => continue,
                 // WHY: an already readable socket can win timeout_at after expiry.
                 // Control traffic must not keep a silent block request alive.
                 _ if session_state.part_response_timed_out(tokio::time::Instant::now()) => None,
@@ -751,18 +799,25 @@ pub(super) async fn drive_download_session_with_stop(
                     None
                 },
                 PeerOrBrowse::Upload => {
-                    // An interrupted frame closes this transport. No cancellation
-                    // path here can hand it off or resume parsing later.
-                    let active = tokio::select! {
-                        biased;
-                        () = scheduling_yield.cancelled() => false,
-                        () = redundant_peer.cancelled(), if !protect_upload => false,
-                        result = upload_facet.advance_upload(transfer_runtime, transport) => result?,
+                    // A paced write may be mid-frame. Allow a short drain on
+                    // local stop, then retire a partial stream without blaming
+                    // the peer. Keep accepted download storage outside the timer.
+                    let Some(active) = DirectPeerStop::finish_frame(
+                        protect_upload,
+                        wait_for_local_stop(),
+                        upload_facet.advance_upload(transfer_runtime, transport),
+                    ).await else {
+                        if protect_upload {
+                            upload_facet.retire_locally(transfer_runtime).await;
+                        }
+                        return Ok(Ed2kPeerDownloadOutcome::AcceptedButIncomplete);
                     };
-                    if !active {
+                    if !active? {
                         return Ok(Ed2kPeerDownloadOutcome::AcceptedButIncomplete);
                     }
-                    if !session_state.part_response_timed_out(tokio::time::Instant::now()) {
+                    if (protect_upload && local_download_stop())
+                        || !session_state.part_response_timed_out(tokio::time::Instant::now())
+                    {
                         continue;
                     }
                     // WHY: while committing one paced upload frame this owner
@@ -2351,6 +2406,84 @@ mod tests {
         peer_holds_needed_part,
     };
     use crate::ed2k_transfer::Ed2kPieceState;
+
+    #[test]
+    fn download_session_keeps_the_packet_loop_out_of_caller_futures() {
+        fn future_size<A, B, F: Future>(_: impl FnOnce(A, B) -> F) -> usize {
+            std::mem::size_of::<F>()
+        }
+
+        // Allow the unpolled options and stop handle, including a prepared
+        // grant, without relying on an exact compiler-specific layout.
+        let bytes = future_size(super::drive_download_session_with_stop);
+        eprintln!("inline download session is {bytes} bytes");
+        assert!(
+            bytes <= 4 * 1024,
+            "inline download session is {bytes} bytes"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn protected_yield_keeps_idle_prefetch_but_retires_partial_packet_assembly() {
+        use super::{DirectPeerStop, PeerOrBrowse, read_peer_or_browse};
+        use crate::ed2k_tcp::{
+            Ed2kPeerConnectionOrigin, Ed2kPeerDispatcher, Ed2kTransport, Ed2kTransportMode,
+            OP_EDONKEYPROT, OP_SENDINGPART, encode_packet,
+        };
+        use std::time::Duration;
+        use tokio::{
+            net::{TcpListener, TcpStream},
+            time::Instant,
+        };
+        use tokio_util::sync::CancellationToken;
+
+        let listener = TcpListener::bind((crate::test_bind_ip(), 0)).await.unwrap();
+        let packet = encode_packet(OP_EDONKEYPROT, OP_SENDINGPART, &[0; 40]);
+        for len in [0, 2, packet.len() - 1] {
+            let _silent = TcpStream::connect(listener.local_addr().unwrap())
+                .await
+                .unwrap();
+            let (stream, addr) = listener.accept().await.unwrap();
+            let mut dispatcher = Ed2kPeerDispatcher::new(
+                Ed2kTransport::from_parts(
+                    stream,
+                    packet[..len].to_vec().into(),
+                    None,
+                    None,
+                    Ed2kTransportMode::Plaintext,
+                ),
+                addr,
+                Ed2kPeerConnectionOrigin::OutboundEstablished,
+            );
+            let stop = CancellationToken::new();
+            let input = read_peer_or_browse(
+                &mut dispatcher,
+                Duration::from_secs(30),
+                "native_download",
+                addr,
+                None,
+                stop.cancelled(),
+            );
+            let read = DirectPeerStop::finish_frame(true, stop.cancelled(), input);
+            tokio::pin!(read);
+            // Consume the supplied prefix. The peer never sends another byte.
+            tokio::select! {
+                biased;
+                _ = &mut read => panic!("incomplete packet settled before local stop"),
+                () = std::future::ready(()) => {}
+            }
+            let start = Instant::now();
+            stop.cancel();
+            let result = read.await;
+            if len == 0 {
+                assert!(matches!(result, Some(PeerOrBrowse::LocalWork)));
+                assert_eq!(start.elapsed(), Duration::ZERO);
+            } else {
+                assert!(result.is_none());
+                assert!((DirectPeerStop::GRACE..Duration::from_secs(1)).contains(&start.elapsed()));
+            }
+        }
+    }
 
     fn manifest_with_states(states: &[Ed2kTransferState]) -> Ed2kResumeManifest {
         let (_profile, job) = crate::ed2k_transfer::test_support::admit_unallocated_job(
