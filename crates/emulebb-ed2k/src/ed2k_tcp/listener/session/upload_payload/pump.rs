@@ -19,9 +19,11 @@ use super::{
     emit_upload_request_outcome, wire::send_frame,
 };
 
-// OP_REQUESTPARTS holds at most three ranges. Keep only their decoded
-// coordinates and admission, never multiple blocks of prepared data.
-const MAX_UPLOAD_BATCHES: usize = 8;
+// Stock 0.72a CreateBlockRequests can refill nine blocks with eighteen
+// still pending. aMule RequestPacing.h allows 24 and refills one at a time.
+// Budget a packet per range: OP_REQUESTPARTS does not have to fill all
+// three slots. Only coordinates queue behind the one active reader.
+const MAX_UPLOAD_BATCHES: usize = 27;
 const INPUT_BURST: u8 = 4;
 
 pub(in crate::ed2k_tcp) enum PeerInput {

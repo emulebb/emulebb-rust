@@ -41,10 +41,39 @@ async fn outbound_paced_upload_delivers_all_three_blocks_during_download() {
     paced_case(Direction::Outbound, false).await;
 }
 
+#[tokio::test]
+async fn stock_deep_request_window_keeps_all_nine_batches() {
+    paced_window(Direction::Accepted, false, RequestWindow::Stock).await;
+}
+
+#[tokio::test]
+async fn amule_deep_request_window_keeps_single_range_refills() {
+    paced_window(Direction::Outbound, false, RequestWindow::Amule).await;
+}
+
+#[tokio::test]
+async fn cancelling_a_deep_request_window_releases_the_slot() {
+    paced_window(Direction::Accepted, true, RequestWindow::Amule).await;
+}
+
+#[derive(Clone, Copy)]
+enum RequestWindow {
+    ThreeBlocks,
+    Stock,
+    Amule,
+}
+
 async fn paced_case(direction: Direction, cancel: bool) {
-    tokio::time::timeout(Duration::from_secs(30), exercise_pacing(direction, cancel))
-        .await
-        .expect("paced upload or reverse download stalled");
+    paced_window(direction, cancel, RequestWindow::ThreeBlocks).await;
+}
+
+async fn paced_window(direction: Direction, cancel: bool, window: RequestWindow) {
+    tokio::time::timeout(
+        Duration::from_secs(30),
+        exercise_pacing(direction, cancel, window),
+    )
+    .await
+    .expect("paced upload or reverse download stalled");
 }
 
 async fn connect(
@@ -190,7 +219,7 @@ fn incompressible_blocks() -> Vec<u8> {
         .collect()
 }
 
-async fn exercise_pacing(direction: Direction, cancel: bool) {
+async fn exercise_pacing(direction: Direction, cancel: bool, window: RequestWindow) {
     let mut fixture = ListenerTestRuntime::new(
         "upload-pacing",
         listener_hello_identity(),
@@ -248,12 +277,20 @@ async fn exercise_pacing(direction: Direction, cancel: bool) {
     let block = ED2K_EMBLOCK_SIZE;
     let mut received = Received::default();
     let began = Instant::now();
-    request_upload_parts(
-        &mut stream,
-        &reverse.file_hash,
-        &[(0, block), (block, 2 * block), (2 * block, 3 * block)],
-    )
-    .await;
+    // Hold the payload and rate fixed. Vary only the number and packing
+    // of outstanding requests, before any completed range can free space.
+    let (count, per_packet) = match window {
+        RequestWindow::ThreeBlocks => (3, 3),
+        RequestWindow::Stock => (27, 3),
+        RequestWindow::Amule => (24, 1),
+    };
+    let width = 3 * block / count;
+    let ranges: Vec<_> = (0..count).map(|i| (i * width, (i + 1) * width)).collect();
+    let mut requests = Vec::new();
+    for batch in ranges.chunks(per_packet) {
+        requests.extend(encode_request_parts_batch(&reverse.file_hash, batch).unwrap());
+    }
+    stream.write_all(&requests).await.unwrap();
     received.record(&read_packet(&mut stream).await, &reverse);
     if matches!(direction, Direction::QueuedOutbound) {
         // At 128 KiB/s a full 180 KiB block spans the one-second idle
