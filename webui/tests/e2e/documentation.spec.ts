@@ -100,10 +100,22 @@ test("documentation shows one example queue on desktop and phone", async ({ page
   await expect(downloads.getByLabel(`Category for ${jobs[0].name}`)).toHaveValue("Maps");
   await capture("desktop-downloads.png");
 
+  await page.setViewportSize({ width: 1440, height: 1000 });
   await page.getByRole("link", { name: "Search", exact: true }).click();
   const table = page.getByRole("table", { name: "Search results" });
   await expect(table.getByText("In downloads", { exact: true })).toBeVisible();
   await expect(table.getByText(results[1].displayName)).toBeVisible();
+  await expect(table.getByRole("row").last()).toBeInViewport({ ratio: 1 });
+  const minimum = page.getByPlaceholder("Minimum complete sources");
+  expect(await minimum.evaluate(input => {
+    const style = getComputedStyle(input);
+    const context = document.createElement("canvas").getContext("2d")!;
+    context.font = style.fontSize + " " + style.fontFamily;
+    const available = input.clientWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight);
+    return available - context.measureText(input.getAttribute("placeholder")!).width;
+  })).toBeGreaterThanOrEqual(16);
+  const paused = page.getByRole("checkbox", { name: "Queue paused" });
+  expect(await paused.evaluate(box => box.clientWidth === box.clientHeight)).toBe(true);
   await capture("webui-desktop-search.png");
 
   await page.setViewportSize({ width: 390, height: 800 });
@@ -111,6 +123,7 @@ test("documentation shows one example queue on desktop and phone", async ({ page
   await nav.getByRole("link", { name: "Downloads" }).click();
   const actions = downloads.getByRole("button", { name: `Actions for ${jobs[0].name}`, exact: true });
   await expect(actions).toBeVisible();
+  await expect(downloads.getByRole("columnheader", { name: "Progress" })).toBeInViewport({ ratio: 1 });
   await capture("phone-downloads.png");
 
   await actions.click();
@@ -121,6 +134,9 @@ test("documentation shows one example queue on desktop and phone", async ({ page
   await sheet.getByRole("button", { name: "Download details" }).click();
   await expect(page).toHaveURL("/downloads/1");
   await expect(page.getByRole("progressbar", { name: "Download progress" })).toBeVisible();
+  const edit = await page.getByRole("button", { name: "Edit download name" }).boundingBox();
+  const stop = await page.getByRole("button", { name: "Stop download" }).boundingBox();
+  expect(stop!.y - (edit!.y + edit!.height)).toBeGreaterThanOrEqual(8);
   await capture("webui-phone-download-detail.png");
 
   await nav.getByRole("link", { name: "Library" }).click();
