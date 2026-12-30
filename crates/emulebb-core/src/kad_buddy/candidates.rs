@@ -20,6 +20,20 @@ pub(crate) struct CandidateCache {
 }
 
 impl CandidateCache {
+    /// Count unexpired local hints. This does not test reachability or imply
+    /// that the current route, policy or cooldown permits a request.
+    pub(crate) fn counts(&self, now_s: i64) -> (usize, usize) {
+        let mut retained = 0;
+        let mut silent = 0;
+        for entry in &self.entries {
+            if (0..RETENTION_S).contains(&now_s.saturating_sub(entry.verified_at_s)) {
+                retained += 1;
+                silent += usize::from(entry.unanswered != 0);
+            }
+        }
+        (retained, silent)
+    }
+
     fn prune(&mut self, now_s: i64) {
         let before = self.entries.len();
         self.entries

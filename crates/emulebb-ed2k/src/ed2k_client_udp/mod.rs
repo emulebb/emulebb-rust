@@ -62,9 +62,9 @@ pub(crate) use registry::{PendingReask, ReaskPendingRegistry};
 #[cfg(feature = "packet-diagnostics")]
 pub use runtime::DiagnosticQueuedSourceReask;
 pub use runtime::{
-    ReaskCommand, ReaskCommandReceiver, ReaskDetachArgs, ReaskEvent, ReaskEventReceiver,
-    ReaskEventSender, ReaskSourceHandle, reask_command_channel, reask_event_channel,
-    run_ed2k_udp_reask_loop,
+    BuddyReaskAdmissions, ReaskCommand, ReaskCommandReceiver, ReaskDetachArgs, ReaskEvent,
+    ReaskEventReceiver, ReaskEventSender, ReaskSourceHandle, reask_command_channel,
+    reask_event_channel, run_ed2k_udp_reask_loop,
 };
 pub(crate) use service::{ReaskInboundOutcome, ReaskService, ReaskTickOutput, TransferReaskInfo};
 pub(crate) use source_set::ReaskSourceSet;

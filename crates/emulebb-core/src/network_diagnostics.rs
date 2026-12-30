@@ -169,12 +169,28 @@ pub struct ForwardedPortDiagnostics {
     pub bind_conflict: bool,
 }
 
+/// Read-only aggregate evidence. No contact, file, or endpoint identifiers.
+#[derive(Debug, Clone, Default, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct KadRecoveryDiagnostics {
+    pub probe_grading_paused: bool,
+    pub held_contacts: usize,
+    pub aging_pauses: u64,
+    pub probes_while_paused: u64,
+    pub buddy_candidates: usize,
+    pub unanswered_buddy_candidates: usize,
+    pub buddy_reasks_accepted: u64,
+    pub buddy_reasks_full: u64,
+    pub buddy_reasks_closed: u64,
+}
+
 #[derive(Debug, Clone, Default, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NetworkDiagnostics {
     pub readiness: NetworkReadiness,
     pub forwarded_port: ForwardedPortDiagnostics,
     pub buddy_serving: emulebb_ed2k::buddy_socket::BuddyServingStatus,
+    pub kad_recovery: KadRecoveryDiagnostics,
     pub egress: NetworkEgressDiagnostics,
     pub ed2k_server_verdict: Ed2kServerVerdict,
     pub ed2k_callback_refresh_pending: bool,
@@ -290,6 +306,29 @@ impl EmulebbCore {
         } else {
             Default::default()
         };
+        let probe = dht.routing_probe_health();
+        let reasks = self
+            .ed2k_reask_handle
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|handle| handle.buddy_reask_admissions())
+            .unwrap_or_default();
+        let (buddy_candidates, unanswered_buddy_candidates) = self
+            .kad_buddy_candidates
+            .lock()
+            .counts(OffsetDateTime::now_utc().unix_timestamp());
+        let kad_recovery = KadRecoveryDiagnostics {
+            probe_grading_paused: probe.paused,
+            held_contacts: probe.held_contacts,
+            aging_pauses: probe.pauses,
+            probes_while_paused: probe.probes_while_paused,
+            buddy_candidates,
+            unanswered_buddy_candidates,
+            buddy_reasks_accepted: reasks.accepted,
+            buddy_reasks_full: reasks.full,
+            buddy_reasks_closed: reasks.closed,
+        };
         // The assignment and the running listeners must come from one
         // owner. A concurrent replacement retires the previous owner
         // under the same watch lock before publishing the new assignment.
@@ -335,6 +374,7 @@ impl EmulebbCore {
         NetworkDiagnostics {
             forwarded_port,
             buddy_serving,
+            kad_recovery,
             readiness: NetworkReadiness::Ready,
             egress,
             ed2k_server_verdict: server_verdict,
@@ -449,6 +489,17 @@ mod tests {
                     "lastConfirmedAtUnixSecs": null,
                     "lastChangedAtUnixSecs": null,
                     "bindConflict": false,
+                },
+                "kadRecovery": {
+                    "probeGradingPaused": false,
+                    "heldContacts": 0,
+                    "agingPauses": 0,
+                    "probesWhilePaused": 0,
+                    "buddyCandidates": 0,
+                    "unansweredBuddyCandidates": 0,
+                    "buddyReasksAccepted": 0,
+                    "buddyReasksFull": 0,
+                    "buddyReasksClosed": 0,
                 },
                 "buddyServing": {
                     "eligible": false,

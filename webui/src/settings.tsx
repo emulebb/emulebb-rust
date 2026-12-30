@@ -85,6 +85,7 @@ export function SettingsView(props: {
   const diagnostics = props.networkStatus?.diagnostics;
   const assignment = diagnostics?.forwardedPort;
   const serving = diagnostics?.buddyServing;
+  const recovery = diagnostics?.kadRecovery;
   const rendezvous = serving?.rendezvous;
   const binding = props.networkStatus?.binding;
   const ready = fields?.every((field) => draft[field.key]);
@@ -242,6 +243,23 @@ export function SettingsView(props: {
       </div>}
       {serving && serving.pending + serving.active > serving.capacity &&
         <p role="status">New Buddy offers are paused. Existing connections and pending offers can finish.</p>}
+      {recovery && diagnostics?.readiness === "ready" && <>
+        {recovery.probeGradingPaused && <p role="status">Kad has stopped aging contacts after several networks went silent. Recovery probes continue.</p>}
+        <details>
+          <summary>Kad recovery</summary>
+          <div class="view-grid compact-grid">
+            <Metric label="Contacts held for recheck" value={String(recovery.heldContacts)} />
+            <Metric label="Aging pauses" value={String(recovery.agingPauses)} />
+            <Metric label="Probes during pauses" value={String(recovery.probesWhilePaused)} />
+            <Metric label="Buddy candidates in memory" value={String(recovery.buddyCandidates)} />
+            <Metric label="Candidates with missed replies" value={String(recovery.unansweredBuddyCandidates)} />
+            <Metric label="Buddy reasks admitted" value={String(recovery.buddyReasksAccepted)} />
+            <Metric label="Reask queue full" value={String(recovery.buddyReasksFull)} />
+            <Metric label="Reask queue closed" value={String(recovery.buddyReasksClosed)} />
+          </div>
+          <p class="hint">Reask counts describe the local queue. A peer may still be unreachable. Counts reset with the listener.</p>
+        </details>
+      </>}
       {rendezvous && rendezvous.received > 0 && <div class="view-grid compact-grid">
         <Metric label="Rendezvous forwarded" value={rendezvous.written + " of " + rendezvous.received + " requests"} />
         <Metric label="Endpoint hints sent" value={String(rendezvous.hints)} />
@@ -330,6 +348,9 @@ const buddyLimitLabel: Record<BuddyServingLimit, string> = {
 };
 
 function settingHint(field: SettingField): string | undefined {
+  if (field.key === "network.rememberKadBuddies") {
+    return "Save up to 16 recently verified candidates for 14 days. Turning this off clears saved candidates immediately and keeps current connections. Kad checks each candidate again before use.";
+  }
   if (field.key === "network.autoSeedDiscovery") {
     return "On startup, download initial lists for enabled networks that still need them. Turn this off to supply server.met or nodes.dat yourself. Changes take effect after restart.";
   }

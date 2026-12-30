@@ -139,6 +139,10 @@ impl EmulebbCore {
         previous: &SettingsValues,
         values: &SettingsValues,
     ) {
+        if previous.network.remember_kad_buddies != values.network.remember_kad_buddies {
+            tracing::info!(target: "kad_buddy", enabled = values.network.remember_kad_buddies,
+                "Updated Kad Buddy candidate retention across restarts");
+        }
         let sharing = &values.sharing;
         if sharing.kad_publish_max_packets_per_second
             != previous.sharing.kad_publish_max_packets_per_second

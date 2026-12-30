@@ -38,6 +38,20 @@ are available for public testing. Prebuilt packages need no Rust toolchain.
   can keep the verified file without downloading it again.
 - When your public IP address changes, the daemon rechecks how peers can
   reach you and refreshes the contact details it publishes on Kad.
+- Bring your own `server.met` or `nodes.dat` in **Servers** or **Kad**. Each
+  upload accepts up to 8 KiB. To stop automatic downloads of missing lists,
+  turn off **Fetch initial discovery lists automatically** and restart.
+- In **Settings**, adjust **Kad publishing packets per second** (2–128)
+  and **Maximum Kad Buddy slots** (0–8) while the daemon runs. The daemon
+  uses less capacity on constrained hosts or busy networks. Zero Buddy
+  slots stops hosting other peers. You can still use a Buddy yourself.
+- Turn off **Remember Kad Buddies across restarts** to clear saved
+  candidates without interrupting a live connection. The default keeps up
+  to 16 hints for 14 days. Kad verifies each peer again before use.
+- Open **Diagnostics** to check for overdue Kad announcements, blocked
+  peer traffic, storage waits and slow database work. A publication
+  acknowledgement means a peer accepted a store. Confirm discovery with
+  a search from another client.
 
 ## WebUI on desktop and phone
 

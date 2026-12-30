@@ -117,6 +117,10 @@
         "value": 20020
       }
     },
+    "rememberKadBuddies": {
+      "mode": "default",
+      "value": true
+    },
     "servers": {
       "acceptServerListUpdates": {
         "mode": "default",
