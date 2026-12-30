@@ -934,6 +934,10 @@ td {
   overflow-wrap: anywhere;
 }
 
+.library-sharing-actions {
+  margin-block: 0.5rem;
+}
+
 .library-share-choice {
   align-items: center;
   display: inline-flex;
@@ -2078,6 +2082,11 @@ td {
     padding-inline: 0.25rem;
   }
 
+  /* Separate the first three summary columns from rates and sharing controls on a phone. */
+  .table-wrap > :is(.transfers-table, .library-files-table) > :is(thead, tbody) > tr > :nth-child(4) {
+    padding-inline-start: 1.5rem;
+  }
+
   .table-wrap > .transfers-table > :is(thead, tbody) > tr > .download-table-actions {
     display: none;
   }
@@ -2247,6 +2256,20 @@ td {
   .library-selected > .library-list-panel,
   .library-view:not(.library-selected) > .library-detail-panel {
     display: none;
+  }
+
+  .library-sharing-actions {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .library-sharing-actions > [role="status"] {
+    grid-column: 1 / -1;
+  }
+
+  .library-sharing-actions > .btn {
+    height: auto;
+    white-space: normal;
   }
 
   .library-files-search > .copy-row {

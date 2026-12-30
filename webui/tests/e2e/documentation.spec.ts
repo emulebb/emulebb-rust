@@ -141,5 +141,10 @@ test("documentation shows one example queue on desktop and phone", async ({ page
 
   await nav.getByRole("link", { name: "Library" }).click();
   await expect(page.getByRole("table", { name: "Library files" }).getByText(library[0].displayName)).toBeVisible();
+  const sharing = page.getByRole("group", { name: "File sharing" });
+  const toolbar = await page.getByRole("button", { name: "Refresh page", exact: true }).boundingBox();
+  const controls = await sharing.boundingBox();
+  expect(controls!.y - (toolbar!.y + toolbar!.height)).toBeGreaterThanOrEqual(8);
+  await expect(sharing.getByRole("button", { name: "Disable sharing for selected" })).toBeInViewport({ ratio: 1 });
   await capture("webui-phone-library.png");
 });
