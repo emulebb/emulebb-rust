@@ -15,6 +15,24 @@ const RESTART: usize = PERIOD - 900 / STEP_S;
 const EPOCH_S: i64 = 1_700_000_000;
 
 #[test]
+fn sustained_refresh_respects_the_foreground_packet_reserve() {
+    // Compare whole refresh cycles over the common five-day period. Even
+    // with instant completions, both deadlines must fit the same budget.
+    let horizon = 120 * 60 * 60;
+    let sources = horizon / KAD_SOURCE_REPUBLISH_INTERVAL.as_secs();
+    let keywords = horizon / KAD_KEYWORD_REPUBLISH_INTERVAL.as_secs();
+    let available = horizon * u64::from(emulebb_kad_dht::PUBLICATION_WINDOW_PPS);
+    let packets = |fanout, per_term| {
+        let files = 100_000_u64;
+        let starts = sources * files + keywords * files.div_ceil(per_term);
+        starts * crate::kad_publish_capacity::estimated_packets(fanout) as u64
+    };
+    assert!(packets(8, 1) <= available);
+    assert!(packets(10, 32) <= available);
+    assert!(packets(10, 1) > available);
+}
+
+#[test]
 #[ignore = "100k distinct keywords with simultaneous source expiry and a controlled service clock"]
 fn unique_terms_and_source_refresh_share_the_adaptive_capacity() {
     const FILES: usize = 100_000;
@@ -86,6 +104,8 @@ fn mixed_refresh<const FANOUT: usize, const GROUP: usize>() -> MixedRefresh {
     }
     let mut terms = 0;
     let mut sources = 0;
+    let mut source_starts = 0;
+    let mut keyword_starts = 0;
     let mut seen = vec![false; TOTAL];
     let mut source_seen = vec![false; TOTAL];
     let mut last_keyword = Duration::ZERO;
@@ -122,6 +142,7 @@ fn mixed_refresh<const FANOUT: usize, const GROUP: usize>() -> MixedRefresh {
                     }
                 }
                 source_turns -= 1;
+                source_starts += 1;
                 credit -= service_cost;
                 modeled_datagrams += service_cost;
             }
@@ -149,6 +170,7 @@ fn mixed_refresh<const FANOUT: usize, const GROUP: usize>() -> MixedRefresh {
                     terms += 1;
                 }
                 keyword_turns -= 1;
+                keyword_starts += 1;
                 last_keyword = elapsed(tick);
                 credit -= service_cost;
                 modeled_datagrams += service_cost;
@@ -159,12 +181,16 @@ fn mixed_refresh<const FANOUT: usize, const GROUP: usize>() -> MixedRefresh {
         }
     }
     eprintln!(
-        "kad_deadline_model kind=mixed group={GROUP} fanout={FANOUT} cost={service_cost} eligible={TOTAL} keyword_files={terms} distinct_sources={sources} first_window={first_window} max_source_late_s={} max_term_late_s={} modeled_datagrams={modeled_datagrams} elapsed={:?}",
+        "kad_deadline_model kind=mixed group={GROUP} fanout={FANOUT} cost={service_cost} eligible={TOTAL} keyword_files={terms} distinct_sources={sources} source_starts={source_starts} keyword_starts={keyword_starts} first_window={first_window} max_source_late_s={} max_term_late_s={} modeled_datagrams={modeled_datagrams} elapsed={:?}",
         last_source.as_secs(),
         last_keyword.as_secs(),
         timer.elapsed()
     );
     assert_eq!(sources, TOTAL);
+    assert_eq!(
+        modeled_datagrams,
+        (source_starts + keyword_starts) * service_cost
+    );
     assert!(
         modeled_datagrams
             <= emulebb_kad_dht::PUBLICATION_WINDOW_PPS as usize
