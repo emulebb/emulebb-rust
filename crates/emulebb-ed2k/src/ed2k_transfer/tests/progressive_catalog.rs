@@ -78,7 +78,7 @@ pub(super) fn persisted_catalog(root: &std::path::Path, count: u128) -> Metadata
 async fn progressive_catalog_requires_explicit_initial_hydration() {
     let root = unique_test_dir("progressive-catalog");
     let database_path = root.join("metadata.sqlite");
-    let mut metadata = persisted_catalog(&root, 3);
+    let metadata = persisted_catalog(&root, 3);
 
     let copy_path = root.join("copy-of-catalog-2.bin");
     std::fs::write(&copy_path, [2, 2]).unwrap();

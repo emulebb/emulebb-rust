@@ -294,14 +294,16 @@ pub(super) async fn process(
         Value::Headers(page) => page.items.as_mut_slice(),
         _ => &mut [],
     };
-    let mut collecting = headers
-        .iter_mut()
-        .filter(|h| matches!(h.data.status.as_str(), "queued" | "running"))
-        .peekable();
-    if collecting.peek().is_some() {
+    // Carry an index, not a borrowing filter iterator, across the lock wait.
+    let first = headers
+        .iter()
+        .position(|h| matches!(h.data.status.as_str(), "queued" | "running"));
+    if let Some(first) = first {
         let state = state.lock().await;
-        for header in collecting {
-            if !state.searches.contains_key(&header.id.to_string()) {
+        for header in &mut headers[first..] {
+            if matches!(header.data.status.as_str(), "queued" | "running")
+                && !state.searches.contains_key(&header.id.to_string())
+            {
                 header.data.status = "error".into();
                 header.data.status_reason = Some(search_transition::STORAGE_FAILURE.into());
             }
