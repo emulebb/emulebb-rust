@@ -18,6 +18,7 @@ import yaml
 
 from check_rust_client_policy import RELEASE_BUILDER_LAUNCHES, WINDOWS_PROFILE_IMPORT_TEST
 from check_stable_jobs import OPTIONAL_CALLERS
+from nightly_release import verify_windows_profile_import_cases
 from release_publish import (
     OPENBSD_ARM64_DEFERRALS, PUBLIC_RELEASE_CHANNELS, ROOT, SEMVER_RE, SHA256_RE,
     checked_checkout, expected_native_bsd_deferral, workspace_version,
@@ -131,14 +132,42 @@ with TemporaryDirectory() as directory:
                    check=True, env=environment, timeout=60)
 
 
-def check_windows_profile_import_collection(harness: Path, contract: Path) -> None:
+def check_windows_profile_import_collection(source: Path, harness: Path, contract: Path) -> None:
     """Collect the exact Windows profile tests before building any packages."""
-    environment = {key: value for key, value in os.environ.items() if key not in {"GH_TOKEN", "GITHUB_TOKEN"}}
+    # The pytest item name matches the JUnit name on both Linux and Windows.
+    # Keep the terminal report separate so color, paths and summaries cannot affect the comparison.
+    script = """
+from contextlib import redirect_stdout
+import json
+import sys
+
+import pytest
+
+class Cases:
+    def pytest_collection_finish(self, session):
+        self.names = [item.name for item in session.items]
+
+cases = Cases()
+with redirect_stdout(sys.stderr):
+    status = pytest.main(sys.argv[1:], plugins=[cases])
+if status:
+    raise SystemExit(status)
+print(json.dumps(cases.names))
+"""
+    inherited = {"PATH", "SYSTEMROOT", "TEMP", "TMP", "TMPDIR", "LANG", "LC_ALL", "LC_CTYPE",
+                 "LD_LIBRARY_PATH",
+                 "EMULEBB_WORKSPACE_ROOT", "EMULEBB_WORKSPACE_OUTPUT_ROOT"}
+    environment = {key: value for key, value in os.environ.items() if key in inherited}
+    environment["PYTEST_DISABLE_PLUGIN_AUTOLOAD"] = "1"
     environment["EMULEBB_REST_OPENAPI_CONTRACT_PATH"] = str(contract)
-    subprocess.run([
-        sys.executable, "-I", "-B", "-m", "pytest", "-p", "no:cacheprovider", "--collect-only", "-m", "native",
+    result = subprocess.run([
+        sys.executable, "-I", "-B", "-c", script, "-p", "no:cacheprovider", "--collect-only", "-m", "native",
         WINDOWS_PROFILE_IMPORT_TEST,
-    ], cwd=harness, check=True, env=environment)
+    ], cwd=harness, check=True, env=environment, stdout=subprocess.PIPE, text=True, timeout=60)
+    names = json.loads(result.stdout)
+    if not isinstance(names, list) or not all(isinstance(name, str) for name in names):
+        raise RuntimeError("Expected a list of Windows profile import case names from pytest")
+    verify_windows_profile_import_cases(source, names)
 
 
 def builder_module(builder: Path, name: str):
@@ -493,7 +522,7 @@ def main() -> None:
     contract, openapi_sha256 = check_openapi_digest(source, tooling)
     check_openapi_routes(source, harness, contract)
     if args.channel == "stable":
-        check_windows_profile_import_collection(harness, contract)
+        check_windows_profile_import_collection(source, harness, contract)
     check_apk_peer_profile(source, apk_harness, contract)
     attestation = check_prepared_builder(builder, args.builder_sha, args.prepared_image)
     if os.environ.get("REPORT_GNU_ADMISSION") == "true":

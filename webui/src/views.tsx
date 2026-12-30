@@ -1,5 +1,5 @@
 import type { ComponentChildren } from "preact";
-import { useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from "preact/hooks";
+import { useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "preact/hooks";
 import { ReportedNameTooltip, SearchObservations } from "./searchObservations";
 import { SearchLocalLabels } from "./searchLocalEvidence";
 import {
@@ -8,9 +8,12 @@ import {
 import { LibraryTags } from "./libraryTags";
 import { clearEd2kHandoff, isEd2kFileLink, readEd2kHandoff } from "./ed2kHandoff";
 import { PageVisible, useRefreshRead } from "./useRefreshRead";
+import { DownloadNameEditor } from "./downloadNameEditor";
+import { createDownloadWithChoice, OperationCancelledError } from "./downloadChoice";
+import { type BrowseSelection, PEER_SELECTION_LIMIT, PeerDownloadFile, PeerDownloadQueue } from "./peerDownloads";
 import { readCategoryPage } from "./categoryPages";
 import { DiagnosticsStorage } from "./diagnosticsStorage";
-import { pathForDownload } from "./routes";
+import { pathForDownload, pathForRoute } from "./routes";
 import {
   Ban,
   Clipboard,
@@ -40,6 +43,7 @@ import {
   Category,
   ClientBan,
   SettingsSnapshot,
+  DownloadBatchItem,
   DownloadDetail,
   DownloadSummary,
   Stats,
@@ -47,6 +51,7 @@ import {
   Friend,
   IpFilterStatus,
   KadNode,
+  KadPublishCoverage,
   KadStatus,
   LogRecord,
   NatStatus,
@@ -96,30 +101,14 @@ import {
   stringField
 } from "./format";
 
-export type RunFunction = (
-  operation: () => Promise<unknown>,
-  success: string,
+export type ActionNotice = { text: string; tone?: "success" | "info" | "warning" };
+export type RunFunction = <T>(
+  operation: () => Promise<T>,
+  success: string | ((result: T) => ActionNotice),
   options?: { refresh?: boolean }
 ) => Promise<void>;
 
-export class OperationCancelledError extends Error {
-  constructor() {
-    super("Operation cancelled");
-    this.name = "OperationCancelledError";
-  }
-}
-
-async function createDownloadWithChoice<T>(create: (redownload: boolean) => Promise<T>): Promise<T> {
-  try {
-    return await create(false);
-  } catch (caught) {
-    if (!(caught instanceof RestError) || caught.code !== "LOCAL_CONTENT_CHOICE_REQUIRED") throw caught;
-    if (!window.confirm("This content is already recorded locally. Download again? Existing library files will be preserved.")) {
-      throw new OperationCancelledError();
-    }
-    return create(true);
-  }
-}
+export { OperationCancelledError };
 
 type LinkOutcome = {
   name: string;
@@ -187,6 +176,7 @@ export function Overview(props: {
   snapshot: Snapshot | null;
   stats: Partial<Stats>;
   transfers: DownloadSummary[] | null;
+  snapshotStale?: boolean;
   previewFailed?: boolean;
   libraryScan: LibraryScan | null;
   kad: KadStatus;
@@ -206,12 +196,13 @@ export function Overview(props: {
         value={props.stats.downloadSpeedKiBps == null ? "n/a" : formatKiBRate(props.stats.downloadSpeedKiBps)}
       />
       <Metric
-        label="Upload"
+        label={props.snapshotStale ? "Upload (30 s, stale)" : "Upload (last 30 s)"}
         value={props.stats.uploadSpeedKiBps == null ? "n/a" : formatKiBRate(props.stats.uploadSpeedKiBps)}
       />
       <Metric label="Downloads" value={props.snapshot?.downloads ? `${props.snapshot.downloads.unfinished} unfinished / ${props.snapshot.downloads.completed} completed` : "n/a"} />
       <Metric label="Download work" value={resources ? `${resources.active} active / ${resources.preparing} preparing / ${resources.waiting} waiting` : "n/a"} />
-      <Metric label="Uploads" value={`${props.stats.activeUploads ?? "unknown"}/${props.stats.waitingUploads ?? "unknown"}`} />
+      <Metric label={props.snapshotStale ? "Uploads (stale)" : "Uploads"}
+        value={`${props.stats.activeUploads ?? "unknown"} active / ${props.stats.waitingUploads ?? "unknown"} waiting`} />
       <Metric label="Shared" value={String(props.snapshot?.status?.runtimeDiagnostics?.sharedFileCount ?? "n/a")} />
       <Metric label="Kad" value={kadState} />
 
@@ -240,6 +231,8 @@ export function Overview(props: {
             </div>
           ))}
         </div>
+        <p class="muted">eD2K servers do not acknowledge individual files. Kad shows publisher activity.
+          Independent discovery and successful downloads require separate peer checks.</p>
         {reload.completedReadBytes != null && reload.plannedReadBytes != null && (
           <ProgressLine
             label="Hash reads"
@@ -281,7 +274,14 @@ function startupStageRows(
   const status = snapshot?.status;
   const lifecycle = lifecycleLabel(status?.lifecycle);
   const activeHashes = reload.activeHashCount ?? hashingCount;
-  const ed2kPhase = stringField(status?.runtimeDiagnostics?.ed2kPublish, "phase") || "unavailable";
+  const publisher = status?.runtimeDiagnostics?.ed2kPublish;
+  const reported = stringField(publisher, "phase") || "unavailable";
+  const offers = publisher?.publishedEntries;
+  const noFiles = status?.runtimeDiagnostics?.sharedFileCount === 0;
+  // The last publisher cycle can outlive its connection or shared catalog.
+  const ed2kPhase = reported !== "published" ? reported
+    : noFiles ? "no files" : status?.servers?.connected === false ? "waiting"
+    : typeof offers === "number" && offers > 0 ? "offered" : "processed";
   const kadPhase = stringField(status?.runtimeDiagnostics?.kadPublish, "phase") || "unavailable";
   return [
     { label: "Core", status: lifecycle === "running" ? "complete" : lifecycle, detail: lifecycle },
@@ -296,7 +296,7 @@ function startupStageRows(
       detail: reload.hashedCount == null || reload.plannedHashCount == null
         ? "n/a" : `${reload.hashedCount}/${reload.plannedHashCount} files`
     },
-    { label: "eD2K publish", status: ed2kPhase, detail: ed2kPhase },
+    { label: "eD2K publish", status: ed2kPhase, detail: ed2kPhase === "offered" ? `${offers} offered` : ed2kPhase },
     { label: "Kad publish", status: kadPhase, detail: kadPhase }
   ];
 }
@@ -480,6 +480,7 @@ export function useDownloads(props: DownloadsViewProps, options?: {
   const selectedId = props.onSelectDownload ? props.downloadId ?? "" : localSelectedId;
   const [details, setDetails] = useState<DownloadDetail | null>(null);
   const [detailError, setDetailError] = useState("");
+  const [nameRevision, setNameRevision] = useState(0);
   const selectDownload = (id: string) => {
     if (id !== selectedId) {
       if (props.onSelectDownload) props.onSelectDownload(id || null);
@@ -535,7 +536,7 @@ export function useDownloads(props: DownloadsViewProps, options?: {
       if (!signal.aborted) setDetailError(errorMessage(caught));
     }
   }, [props.client, selectedId]);
-  useRefreshRead(selectedId ? readDownloadDetails : null, props.refreshGeneration);
+  useRefreshRead(selectedId ? readDownloadDetails : null, props.refreshGeneration + nameRevision);
   const changePage = (value: string | null) => {
     setPage(null);
     setListError("");
@@ -577,8 +578,27 @@ export function useDownloads(props: DownloadsViewProps, options?: {
   return {
     view, setView, category, setCategory, cursor, page, loading, listError,
     handoff, ed2kLinks, setEd2kLinks, stoppedCreate, setStoppedCreate, selectedId,
-    details, detailError, selectDownload, linksError, submittingLinks, linkResults, consumeHandoff, changePage, createDownloads, remove
+    details, detailError, selectDownload, linksError, submittingLinks, linkResults, consumeHandoff, changePage, createDownloads, remove,
+    refreshName: () => setNameRevision((value) => value + 1)
   };
+}
+
+function verificationNotice([item]: DownloadBatchItem[]): ActionNotice {
+  // Earlier daemons return the control status alone. A receipt cannot certify bytes.
+  switch (item?.verification) {
+    case "full":
+      if (item.status === "accepted" && item.httpStatus === 200) return { text: "Verified the entire download." };
+      break;
+    case "partial": return { tone: "info", text: "Verified the previously completed parts. The download is incomplete." };
+    case "partial-damaged": return { tone: "warning", text: "Some previously verified parts are damaged or missing." };
+    case "damaged": return { tone: "warning", text: "Verification found damaged or missing data." };
+    case "conflict": return { tone: "warning", text: "Verification found conflicting file hashes." };
+    case "no-verified-parts": return { tone: "info", text: "Verification skipped. No verified parts are available yet." };
+    case "no-storage": return { tone: "info", text: "Verification skipped. Download storage or size is unavailable." };
+    case "already-running": return { tone: "info", text: "Verification is already running." };
+    case "superseded": return { tone: "warning", text: "The download changed during verification. Check it again." };
+  }
+  return { tone: "info", text: "The daemon did not report what was verified." };
 }
 
 const downloadDetailSections = [
@@ -604,7 +624,8 @@ export function DownloadsView(props: DownloadsViewProps) {
   const {
     view, setView, category, setCategory, cursor, page, loading, listError,
     handoff, ed2kLinks, setEd2kLinks, stoppedCreate, setStoppedCreate, selectedId,
-    details, detailError, selectDownload, linksError, submittingLinks, linkResults, consumeHandoff, changePage, createDownloads, remove
+    details, detailError, selectDownload, linksError, submittingLinks, linkResults, consumeHandoff, changePage, createDownloads, remove,
+    refreshName
   } = useDownloads(props, { initialView: "all", onSelectionChange: () => setBrowse(null) });
   const detailSection = detailSelection?.id === selectedId ? detailSelection.section : "info";
   const showsDetailSection = (section: DownloadDetailSection) => !phoneLayout || detailSection === section;
@@ -628,8 +649,11 @@ export function DownloadsView(props: DownloadsViewProps) {
     }
   };
   const controlJob = (action: "start" | "stop" | "verify", id: string) => {
-    const messages = { start: "Download started", stop: "Download stopped", verify: "Download verified" };
-    void props.run(() => props.client.controlDownloads(action, [id]), messages[action]);
+    if (action === "verify") {
+      void props.run(() => props.client.controlDownloads(action, [id]), verificationNotice);
+      return;
+    }
+    void props.run(() => props.client.controlDownloads(action, [id]), action === "start" ? "Download started" : "Download stopped");
   };
   const changeColumn = (column: DownloadColumn, visible: boolean) => {
     const next = downloadColumns.filter((key) => key === column ? visible : columns.includes(key));
@@ -746,6 +770,8 @@ export function DownloadsView(props: DownloadsViewProps) {
         <span class="download-details-name">{details?.name ?? page?.data.find((job) => job.id === selectedId)?.name ?? selectedId}</span>
         {props.onSelectDownload && <button type="button" class="btn" onClick={() => selectDownload("")}>Back to downloads</button>}
       </div>
+      {details?.id === selectedId && <DownloadNameEditor key={selectedId} job={details}
+        client={props.client} run={props.run} reload={refreshName} />}
       {props.onSelectDownload && details && details.state !== "completed" &&
         <div class="download-detail-actions">
           {details.intent === "stopped" ? <button type="button" class="btn"
@@ -860,7 +886,6 @@ const peerBrowseStatus: Record<PeerBrowsePage["status"], string> = {
 type SavedPeerPage = Pick<PeerBrowsePage, "total" | "offset" | "files"> & { savedAt: number };
 type PeerBrowseListing = Omit<PeerBrowsePage, "browseId">;
 type BrowsedFile = PeerBrowsePage["files"][number];
-type BrowseSelection = Pick<BrowsedFile, "fileHash" | "displayName" | "sizeBytes">;
 
 function PeerFileName({ file }: { file: BrowsedFile }) {
   const metadata = file.peerMetadata;
@@ -882,22 +907,37 @@ function SourceBrowsePanel(props: { path: string; peer: string; client: RestClie
   const [offset, setOffset] = useState(0);
   const [page, setPage] = useState<PeerBrowseListing | null>(null);
   const [savedAt, setSavedAt] = useState<number | null>(null);
+  const filterHint = useId();
   const [filter, setFilter] = useState("");
   const [directory, setDirectory] = useState("");
   const [selection, setSelection] = useState<Map<string, BrowseSelection>>(new Map());
-  const [queueStatus, setQueueStatus] = useState("");
-  const [queueing, setQueueing] = useState(false);
+  const downloads = useContext(PeerDownloadQueue);
+  const [stopped, setStopped] = useState(false);
+  const [review, setReview] = useState(false);
+  const listing = useRef("");
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(true);
 
-  useEffect(() => {
-    if (!request) return;
-    let cancelled = false;
+  const switchListing = (nextRequest: number) => {
     setBrowseId("");
-    setError("");
-    setLoading(true);
+    setOffset(0);
+    setSelection(new Map());
+    listing.current = "";
+    setReview(false);
+    setRequest(nextRequest);
+  };
+
+  const beginRead = () => {
     setPage(null);
     setSavedAt(null);
+    setError("");
+    setLoading(true);
+  };
+
+  useLayoutEffect(() => {
+    if (!request) return;
+    let cancelled = false;
+    beginRead();
     void props.client.post<PeerBrowseStart>(props.path).then((value) => {
       if (!cancelled) setBrowseId(value.browseId);
     }).catch((caught) => {
@@ -910,8 +950,11 @@ function SourceBrowsePanel(props: { path: string; peer: string; client: RestClie
   }, [props.client, props.path, request]);
 
   const visible = useContext(PageVisible);
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!visible || (!browseId && (!props.snapshot || request))) return;
+    // Invalidate the old rows before the new filter or page becomes actionable.
+    // Only the explicit selection survives navigation within this listing.
+    beginRead();
     const controller = new AbortController();
     const { signal } = controller;
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -921,80 +964,103 @@ function SourceBrowsePanel(props: { path: string; peer: string; client: RestClie
         if (filter) query.set("filter", filter);
         if (directory) query.set("directory", directory);
         let value: PeerBrowseListing;
+        let identity: string;
         if (browseId) {
-          value = await props.client.get<PeerBrowsePage>(`${props.path}/${encodeSegment(browseId)}?${query}`, signal);
+          const live = await props.client.get<PeerBrowsePage>(`${props.path}/${encodeSegment(browseId)}?${query}`, signal);
+          if (signal.aborted) return;
+          if (live.browseId !== browseId) {
+            setSelection(new Map());
+            throw new Error("The peer listing changed. Browse again.");
+          }
+          identity = JSON.stringify([props.path, "live", live.browseId]);
+          value = live;
         } else {
           const saved = await props.client.get<SavedPeerPage>(`${props.snapshot}?${query}`, signal);
-          if (!signal.aborted) setSavedAt(saved.savedAt);
+          if (signal.aborted) return;
+          identity = JSON.stringify([props.snapshot, "saved", saved.savedAt]);
+          setSavedAt(saved.savedAt);
           value = { ...saved, status: "complete" };
         }
-        if (signal.aborted) return;
+        if (listing.current !== identity) setSelection(new Map());
+        listing.current = identity;
         setPage(value);
         if (value.status === "pending") timer = setTimeout(() => void loadPage(), 1_000);
       } catch (caught) {
-        if (!signal.aborted) setError(errorMessage(caught));
+        if (!signal.aborted) {
+          setPage(null);
+          setError(errorMessage(caught));
+        }
       } finally {
         if (!signal.aborted) setLoading(false);
       }
     };
-    setLoading(true);
-    setError("");
     void loadPage();
     return () => { controller.abort(); clearTimeout(timer); };
   }, [visible, props.client, props.path, props.snapshot, request, browseId, offset, filter, directory]);
 
-  const fileKey = (file: BrowsedFile) => `${file.fileHash}:${file.sizeBytes}`;
+  const fileKey = (file: BrowseSelection) => `${file.fileHash.toLowerCase()}:${file.sizeBytes}`;
   const toggle = (file: BrowsedFile) => setSelection((current) => {
     const next = new Map(current);
     if (next.has(fileKey(file))) next.delete(fileKey(file));
-    else next.set(fileKey(file), {
+    else if (next.size < PEER_SELECTION_LIMIT) next.set(fileKey(file), {
       fileHash: file.fileHash, displayName: file.displayName, sizeBytes: file.sizeBytes,
     });
     return next;
   });
-  const queue = async () => {
-    setQueueing(true);
-    const results: string[] = [];
-    try {
-      for (const file of selection.values()) {
-        try {
-          await createDownloadWithChoice((redownload) => props.client.post("downloads", {
-            source: { type: "content", hash: file.fileHash, name: file.displayName, sizeBytes: file.sizeBytes },
-            intent: "started", redownload,
-          }));
-          results.push(`${file.displayName}: queued`);
-        } catch (caught) { results.push(`${file.displayName}: ${errorMessage(caught)}`); }
-      }
-      setQueueStatus(results.join("\n"));
-    } finally { setQueueing(false); }
+  const queue = () => {
+    if (page?.status !== "complete") return;
+    const source = savedAt === null ? { peer: props.peer, browseId } : { peer: props.peer, savedAt };
+    if (downloads?.submit(source, stopped ? "stopped" : "started", [...selection.values()])) {
+      setSelection(new Map());
+    }
   };
-
+  const full = selection.size >= PEER_SELECTION_LIMIT;
   const status = page ? peerBrowseStatus[page.status] : "Requesting shared files…";
   return <section class="panel card">
     <div class="section-title"><h2>Shared files from {props.peer}</h2>
       <div class="row-actions">
-        {props.canBrowse !== false && <button type="button" class="btn" disabled={loading || page?.status === "pending"} onClick={() => { setOffset(0); setSelection(new Map()); setRequest(request + 1); }}>Browse now</button>}
+        {props.canBrowse !== false && <button type="button" class="btn" disabled={loading || page?.status === "pending"} onClick={() => switchListing(request + 1)}>Browse now</button>}
         <button type="button" class="btn" disabled={loading || offset === 0} onClick={() => setOffset(Math.max(0, offset - peerBrowsePageSize))}>Previous</button>
         <button type="button" class="btn" disabled={loading || !page || offset + page.files.length >= page.total} onClick={() => setOffset(offset + peerBrowsePageSize)}>Next</button>
         <button type="button" class="btn" onClick={props.close}>Close</button>
       </div>
     </div>
-    {props.snapshot && request > 0 && <button type="button" class="btn" onClick={() => {setBrowseId(""); setOffset(0); setRequest(0);}}>View last saved list</button>}
+    {props.snapshot && request > 0 && <button type="button" class="btn" onClick={() => switchListing(0)}>View last saved list</button>}
     {savedAt !== null && <p>Saved {new Date(savedAt * 1000).toLocaleString()}</p>}
     <div class="form-row">
-      <input class="form-control" aria-label="Filter shared files" placeholder="Filter files" maxLength={64} value={filter} onInput={(event) => {setOffset(0); setFilter(event.currentTarget.value);}} />
+      <span id={filterHint} class="visually-hidden">Matches file names and folder names.</span>
+      <input class="form-control" aria-label="Filter shared files" aria-describedby={filterHint}
+        placeholder="Filter names and folders" maxLength={64} value={filter}
+        onInput={(event) => {setOffset(0); setFilter(event.currentTarget.value);}} />
       <button type="button" class="btn" disabled={!directory} onClick={() => {setOffset(0); setDirectory("");}}>All folders</button>
       {directory && <span>{directory}</span>}
-      <button type="button" class="btn" disabled={queueing || !selection.size || page?.status !== "complete"} onClick={() => void queue()}>Queue selected ({selection.size})</button>
+      <label class="check"><input class="form-check-input" type="checkbox" checked={stopped}
+        onInput={event => setStopped(event.currentTarget.checked)} />Add stopped</label>
+      <button type="button" class="btn" disabled={!downloads?.ready || !selection.size || page?.status !== "complete"} onClick={queue}>
+        Queue selected ({selection.size})
+      </button>
+      <button type="button" class="btn" disabled={!selection.size} onClick={() => setSelection(new Map())}>Clear selection</button>
     </div>
-    {queueStatus && <pre role="status">{queueStatus}</pre>}
+    <p class="text-secondary" role="status">
+      {full ? `Selection limit reached (${PEER_SELECTION_LIMIT}). Deselect a file to add another.`
+        : `Select up to ${PEER_SELECTION_LIMIT} files across pages of this list.`}
+      {!downloads?.ready && " Review peer download results before starting another batch."}
+    </p>
+    {selection.size > 0 && <button type="button" class="btn" aria-expanded={review} onClick={() => setReview(!review)}>
+      Review selected files
+    </button>}
+    {selection.size > 0 && review && <ol class="peer-download-files" aria-label="Selected peer files" tabIndex={0}>
+        {[...selection.values()].map(file => <li key={fileKey(file)}><PeerDownloadFile file={file} /></li>)}
+    </ol>}
     {error ? <div class="notice alert alert-danger" role="alert">{error}</div>
       : <p role="status">{status}{page && page.total > 0 ? ` · ${page.total} files` : ""}</p>}
-    {page && <TableScroll label="Peer shared files"><table class="table table-vcenter card-table">
+    {page && <TableScroll label="Peer shared files" pinFirstColumn><table class="table table-vcenter card-table">
       <thead><tr><th>Select</th><th>Name</th><th>Directory</th><th>Size</th><th>File hash</th></tr></thead>
       <tbody>
         {page.files.map((file, index) => <tr key={`${page.offset + index}:${file.fileHash}`}>
-          <td><input type="checkbox" aria-label={`Select ${file.displayName}`} disabled={page.status !== "complete"} checked={selection.has(fileKey(file))} onChange={() => toggle(file)} /></td>
+          <td><label class="check peer-select"><input class="form-check-input" type="checkbox" aria-label={`Select ${file.displayName}`}
+            disabled={page.status !== "complete" || (full && !selection.has(fileKey(file)))}
+            checked={selection.has(fileKey(file))} onChange={() => toggle(file)} /></label></td>
           <td><PeerFileName file={file} /></td><td>{file.directory ? <button type="button" class="btn" onClick={() => {setOffset(0); setDirectory(file.directory ?? "");}}>{file.directory}</button> : "—"}</td><td>{formatBytes(file.sizeBytes)}</td><td>{file.fileHash}</td>
         </tr>)}
         {page.status === "complete" && page.files.length === 0 && <EmptyRow colSpan={5} text="No shared files." />}
@@ -1089,6 +1155,19 @@ function serverResultNotice(reason: string) {
     case "global-udp-receive-interrupted": return "The global search stopped receiving UDP replies early.";
     default: return null;
   }
+}
+
+function emptySearchResults(search: SearchItem | undefined | null, pageTotal?: number): string {
+  if ((search?.resultCount ?? 0) > 0 || (pageTotal ?? 0) > 0) {
+    return "This page is empty. The search has results on other pages or outside this view.";
+  }
+  const observed = search?.progress?.observedCandidates;
+  const filtered = search?.progress?.locallyFilteredCandidates;
+  if (observed === 0) return "The daemon has observed no candidate results so far.";
+  if (observed != null && observed > 0 && filtered === observed) {
+    return `Local filters excluded all ${observed.toLocaleString()} candidate observations. Try relaxing a filter.`;
+  }
+  return "No results.";
 }
 
 export function SearchView(props: SearchViewProps) {
@@ -1536,6 +1615,14 @@ export function SearchView(props: SearchViewProps) {
                   <ReportedNameTooltip client={props.client} session={props.selectedSearchId}
                     claim={result.id} name={result.displayName ?? result.hash} />
                   <SearchLocalLabels local={result.local} />
+                  {result.nameWarning?.reason === "conflicting-titles" && (
+                    <span class="search-result-media">
+                      Check the name. {result.nameWarning.distinctTitles} conflicting titles were reported by{" "}
+                      {result.nameWarning.reportingNetworks} networks for this file.{" "}
+                      {result.nameWarning.truncated && `Sampled ${result.nameWarning.observationsReviewed} observations. `}
+                      Review the reported names before downloading.
+                    </span>
+                  )}
                   {result.complete && <span class="search-result-complete">Complete file</span>}
                   {result.directory && <span class="search-result-directory">Folder: {result.directory}</span>}
                   {mediaSummary && <span class="search-result-media">{mediaSummary}</span>}
@@ -1571,7 +1658,7 @@ export function SearchView(props: SearchViewProps) {
               );
             })}
             {results.length === 0 && !props.readError && (
-              <EmptyRow colSpan={9} text={resultLoading ? "Loading results…" : "No results."} />
+              <EmptyRow colSpan={9} text={resultLoading ? "Loading results…" : emptySearchResults(displayedSearch, props.resultPage?.meta.total)} />
             )}
           </tbody>
         </table>
@@ -1637,6 +1724,7 @@ const ROOT_WATCH_LABEL: Record<LibraryRootWatchState, string> = {
 };
 
 export function SharingView(props: {
+  onOpenRoot?: (id: string) => void;
   refreshGeneration: number;
   directories: LibraryScan | null;
   ignores: SharedFileIgnores | null;
@@ -1772,6 +1860,12 @@ export function SharingView(props: {
                         void props.run(() => removeRoot(root.id), "Folder removed");
                       }
                     }} />}
+                    <div><a class="table-item-link" tabIndex={0} aria-label={`Files for ${displayPath(root.path)}`}
+                      href={pathForRoute({ tab: "library", rootId: root.id })} onClick={(event) => {
+                        if (!props.onOpenRoot || event.button !== 0 || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+                        event.preventDefault();
+                        props.onOpenRoot(root.id);
+                      }}>Files</a></div>
                   </td>
                 </tr>
               ))}
@@ -2719,6 +2813,45 @@ export function NetworkHealthView(props: {
   );
 }
 
+function DiscoveryFileImport(props: { name: "server.met" | "nodes.dat"; client: RestClient; run: RunFunction }) {
+  const [file, setFile] = useState<File | null>(null);
+  const [sending, setSending] = useState(false);
+  const help = useId();
+  const invalid = file !== null && (file.size === 0 || file.size > 8192);
+  return (
+    <form onSubmit={(event) => {
+      event.preventDefault();
+      if (!file || sending || invalid) return;
+      const form = event.currentTarget;
+      setSending(true);
+      void props.run(async () => {
+        const result = await props.client.importDiscovery(props.name, file);
+        form.reset();
+        setFile(null);
+        return result;
+      }, (result) => {
+        const counts = `${props.name} read ${result.recordsRead} records and accepted ${result.recordsAccepted}.`;
+        if (!result.recordsRead) return { text: counts + " Empty list confirmed. Existing records are unchanged.", tone: "info" };
+        if (!result.recordsAccepted) return { text: counts + " Choose another list with eligible addresses.", tone: "warning" };
+        return { text: counts + (result.bootstrapOnly ? " Kad will use these hints until restart." : "") };
+      }).finally(() => setSending(false));
+    }}>
+      <div class="form-row">
+        <label>Local {props.name}
+          <input class="form-control" type="file" aria-describedby={help} aria-invalid={invalid}
+            disabled={sending} onChange={(event) => setFile(event.currentTarget.files?.[0] ?? null)} />
+        </label>
+        <button class="btn" type="submit" disabled={!file || sending || invalid}>
+          {sending ? "Importing…" : "Import local file"}
+        </button>
+      </div>
+      <small id={help} class={invalid ? "field-error" : ""}>
+        {invalid ? "Choose a file between 1 and 8192 bytes." : "Up to 8 KiB. Importing a local file leaves network settings unchanged."}
+      </small>
+    </form>
+  );
+}
+
 export function ServersView(props: { status: Status; client: RestClient; run: RunFunction }) {
   const [address, setAddress] = useState("");
   const [port, setPort] = useState("4661");
@@ -2844,6 +2977,7 @@ export function ServersView(props: { status: Status; client: RestClient; run: Ru
         <button class="btn" type="submit" disabled={!importUrl.trim() || Boolean(serverImportUrlError)}><Download size={16} />Import</button>
       </form>
       {serverImportUrlError && <p class="field-error">{serverImportUrlError}</p>}
+      <DiscoveryFileImport name="server.met" client={props.client} run={props.run} />
       <div class="form-row">
         <input class="form-control" value={filter} placeholder="Filter endpoint, host, IP, name" onInput={(event) => setFilter(event.currentTarget.value)} />
       </div>
@@ -3011,6 +3145,7 @@ export function KadView(props: { kad: KadStatus; client: RestClient; run: RunFun
         <button class="btn" type="submit" disabled={!importUrl.trim() || Boolean(kadImportUrlError)}><Download size={16} />Import</button>
       </form>
       {kadImportUrlError && <p class="field-error">{kadImportUrlError}</p>}
+      <DiscoveryFileImport name="nodes.dat" client={props.client} run={props.run} />
       <form class="form-row" onSubmit={(event) => {
         event.preventDefault();
         const parsedPort = parseEndpointPort(bootstrapPort);
@@ -3468,7 +3603,7 @@ export function FriendsView(props: { friends: Friend[]; client: RestClient; run:
       <button type="button" class="btn" aria-pressed={view === "known"} onClick={() => setView("known")}>Known Clients</button>
       <button type="button" class="btn" aria-pressed={view === "friends"} onClick={() => setView("friends")}>Friends</button>
     </nav>
-    {browsePeer && <SourceBrowsePanel key={browsePeer.id} client={props.client}
+    {browsePeer && <SourceBrowsePanel key={`${browsePeer.id}:${browsePeer.lastSuccessfulAt}`} client={props.client}
       path={`peers/${encodeSegment(browsePeer.id)}/operations/browse`}
       peer={browsePeer.friendName || browsePeer.endpoint}
       snapshot={browsePeer.lastSuccessfulAt === null ? undefined : `peers/${encodeSegment(browsePeer.id)}/browse-snapshot`}
@@ -3678,6 +3813,97 @@ export type EventStreamStatus = {
   retryIntervalMs: number;
 };
 
+const publicationLimits: Record<KadPublishCoverage["limitingFactor"], string> = {
+  none: "available capacity",
+  host: "host resources",
+  operator: "the configured packet limit",
+  upload: "the upload budget",
+  contacts: "available contacts",
+  destinationWindow: "the destination pacing window",
+  slots: "concurrent lookup slots",
+  pressure: "recent network pressure"
+};
+
+function KadPublication({ coverage }: { coverage: KadPublishCoverage }) {
+  const count = (value: number) => `${coverage.countsTruncated ? "≥" : ""}${value}`;
+  const limit = publicationLimits[coverage.limitingFactor] ?? "available capacity";
+  return (
+    <section class="panel card" aria-labelledby="publication-heading">
+      <div class="section-title"><h2 id="publication-heading">Kad publication</h2></div>
+      <p>
+        {coverage.eligibleFiles} eligible files{coverage.indexComplete ? "." : " so far. Indexing is in progress."}
+        {" "}Packet budget {coverage.publishPacketsPerSecond}/s, effective ceiling {coverage.effectiveMaxPacketsPerSecond}/s,
+        configured ceiling {coverage.operatorMaxPacketsPerSecond}/s.
+      </p>
+      {coverage.capacityLimited && <p class="update-warning">Refresh may fall behind due to {limit}.</p>}
+      <div class="view-grid">
+        <Metric label="Sources awaiting first publication" value={String(coverage.firstSourceDue)} />
+        <Metric label="Overdue sources" value={String(coverage.overdueSources)} />
+        <Metric label="Longest source delay" value={formatDurationMs(coverage.maxSourceOverdueMillis)} />
+        <Metric label="Files awaiting first keyword" value={String(coverage.firstKeywordDue)} />
+        <Metric label="Overdue keyword files" value={String(coverage.overdueKeywords)} />
+        <Metric label="Longest keyword delay" value={formatDurationMs(coverage.maxKeywordOverdueMillis)} />
+      </div>
+      <p class="hint">
+        Distinct files in the current five-hour window ({formatDurationMs(coverage.windowSeconds * 1000)} elapsed).
+        {coverage.countsTruncated && " Counts marked ≥ are lower bounds."}
+        {" "}A store acknowledgement alone cannot verify that another client can find a file.
+      </p>
+      <div class="view-grid">
+        <Metric label="Source attempts" value={count(coverage.attemptedFiles)} />
+        <Metric label="Source acknowledgements" value={count(coverage.acknowledgedFiles)} />
+        <Metric label="Source slots" value={String(coverage.sourceSlots)} />
+        <Metric label="Keyword attempts" value={count(coverage.attemptedKeywordFiles)} />
+        <Metric label="Keyword acknowledgements" value={count(coverage.acknowledgedKeywordFiles)} />
+        <Metric label="Keyword slots" value={String(coverage.keywordSlots)} />
+      </div>
+      <p class="hint">
+        Since network start, {coverage.lookupDatagrams} lookup packets, {coverage.storeDatagrams} store packets
+        and {coverage.destinationDeferrals} destination deferrals.
+      </p>
+    </section>
+  );
+}
+
+function SubsystemHealth({ diagnostics }: { diagnostics: RuntimeDiagnostics }) {
+  const owner = diagnostics.persistence;
+  if (!owner) return null;
+  const blocked = (value?: boolean) => value == null ? "Unavailable" : value ? "Blocked" : "Allowed";
+  const waiting = diagnostics.downloadsWaitingForStorage;
+  return (
+    <section class="panel card" aria-labelledby="subsystem-heading">
+      <div class="section-title"><h2 id="subsystem-heading">Subsystem health</h2></div>
+      <div class="view-grid">
+        <Metric label="Outbound peer traffic" value={blocked(diagnostics.p2pEgressBlocked)} />
+        <Metric label="Diagnostic output" value={blocked(diagnostics.diagnosticOutputBlocked)} />
+        <Metric label="Waiting for storage" value={waiting == null ? "Unavailable" : String(waiting)} />
+        <Metric label="Database worker" value={owner.faulted ? "Faulted" : owner.available ? "Running" : "Not started"} />
+        <Metric label="Busy rejections" value={String(owner.busy)} />
+      </div>
+      <p class="hint">The storage count covers up to 256 downloads observed in the last 30 seconds.</p>
+      {owner.faulted && <p class="update-warning">The database worker failed. Check the daemon log before retrying changes.</p>}
+      {owner.available && <details>
+        <summary>Database work by class</summary>
+        <p class="hint">
+          Stages taking at least {owner.slowThresholdMs} ms count as slow. One request can increment several counters.
+          Counts reset when the database worker starts.
+        </p>
+        {(["operator", "bulk", "background"] as const).map((category) => {
+          const counters = owner[category];
+          return (
+            <p key={category}>
+              <strong>{{ operator: "Operator", bulk: "Bulk", background: "Background" }[category]}</strong>
+              {" "}· Admitted {counters.admitted} · Slow admissions {counters.slowAdmission}
+              {" "}· Slow queue waits {counters.slowQueue} · Slow operations {counters.slowService}
+              {" "}· Slow result deliveries {counters.slowPublication}
+            </p>
+          );
+        })}
+      </details>}
+    </section>
+  );
+}
+
 export function DiagnosticsView(props: {
   app: unknown;
   capabilities: unknown;
@@ -3687,7 +3913,7 @@ export function DiagnosticsView(props: {
   client: RestClient;
   run: RunFunction;
 }) {
-  const [bundleFileName, setBundleFileName] = useState("");
+  const [downloadName, setDownloadName] = useState("");
   const diagnostics = props.runtimeDiagnostics ?? {};
   const resources = diagnostics.processResources;
   const eventStream = props.eventStreamStatus;
@@ -3703,18 +3929,28 @@ export function DiagnosticsView(props: {
         ? "Connecting"
         : "Polling";
 
+  const downloadJson = (value: unknown, fileName: string) => {
+    const blob = new Blob([`${JSON.stringify(value, null, 2)}\n`], { type: "application/json" });
+    const url = URL.createObjectURL(blob);
+    try {
+      const anchor = document.createElement("a");
+      anchor.href = url;
+      anchor.download = fileName;
+      anchor.click();
+      setDownloadName(fileName);
+    } finally {
+      URL.revokeObjectURL(url);
+    }
+  };
+
+  const downloadSupport = async () => {
+    const report = await props.client.supportReport();
+    downloadJson(report, `emulebb-rust-support-report-${report.capturedAt}.json`);
+  };
+
   const captureBundle = async () => {
     const bundle = await props.client.captureDiagnosticBundle(16 * 1024 * 1024);
-    const stamp = String(bundle.capturedAt);
-    const fileName = `emulebb-rust-diagnostic-bundle-${stamp}.json`;
-    const blob = new Blob([`${JSON.stringify(bundle, null, 2)}\n`], { type: "application/json" });
-    const url = URL.createObjectURL(blob);
-    const anchor = document.createElement("a");
-    anchor.href = url;
-    anchor.download = fileName;
-    anchor.click();
-    URL.revokeObjectURL(url);
-    setBundleFileName(fileName);
+    downloadJson(bundle, `emulebb-rust-diagnostic-bundle-${bundle.capturedAt}.json`);
   };
 
   return (
@@ -3723,6 +3959,21 @@ export function DiagnosticsView(props: {
         <div class="section-title">
           <h2>Diagnostics</h2>
         </div>
+        <p class="hint">
+          For support, the limited report includes build details and recent event times, severity,
+          components and error categories. It excludes credentials, settings, paths, content and
+          peer identifiers, and raw log messages. Review the file before sharing. Nothing is sent automatically.
+        </p>
+        <div class="row-actions">
+          <button class="btn" type="button" onClick={() => void props.run(downloadSupport, "Support report downloaded")}>
+            <FileText size={15} />
+            Download support report
+          </button>
+        </div>
+        <p class="hint">
+          For private troubleshooting only. The full bundle includes the API key, local paths,
+          content and peer identifiers and raw logs. Keep it private.
+        </p>
         <div class="row-actions">
           <button class="btn" type="button" onClick={() => {
             if (window.confirm(
@@ -3735,7 +3986,7 @@ export function DiagnosticsView(props: {
             Capture private bundle
           </button>
         </div>
-        {bundleFileName && <p class="hint">Downloaded: {bundleFileName}</p>}
+        {downloadName && <p class="hint">Downloaded: {downloadName}</p>}
         <div class="form-row danger-row">
           <button class="btn"
             type="button"
@@ -3768,6 +4019,8 @@ export function DiagnosticsView(props: {
               : `CPU average over ${(resources.cpuSampleIntervalMs / 1000).toFixed(1)} s.`}`}
         </p>
       </section>
+      {diagnostics.kadPublish?.coverage && <KadPublication coverage={diagnostics.kadPublish.coverage} />}
+      <SubsystemHealth diagnostics={diagnostics} />
       <DiagnosticsStorage client={props.client} focused={props.focusStorage} />
       <section class="view-grid">
         <Metric label="Process" value={String(diagnostics.processId ?? "n/a")} />

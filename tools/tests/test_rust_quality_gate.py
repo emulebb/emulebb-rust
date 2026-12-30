@@ -288,10 +288,28 @@ class TestDiagnosticsGate(unittest.TestCase):
                 report = QUALITY_GATE.execute_gate("gate", [("pass", [])], env)
             self.assertNotEqual(*runs)
             self.assertTrue((runs[0] / "payload").exists())
+            self.assertEqual(json.loads((runs[0] / ".run.json").read_text())["status"], "failed")
             self.assertFalse(runs[1].exists())
             self.assertFalse((output / "cache/tmp").exists())
             self.assertNotIn("EMULEBB_RUST_TEST_SCRATCH", env)
             self.assertEqual(json.loads(report.read_text())["scratch"], runs[1].relative_to(output).as_posix())
+
+    def test_failure_preserves_changed_marker_and_original_error(self) -> None:
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory).resolve()
+            env = {"EMULEBB_WORKSPACE_OUTPUT_ROOT": str(output)}
+
+            def check(label, command, child):
+                marker = Path(child["TEMP"]) / ".run.json"
+                marker.write_text("{}", encoding="utf-8")
+                raise RuntimeError("step failed")
+
+            with mock.patch.object(QUALITY_GATE, "run_step", side_effect=check):
+                with self.assertRaisesRegex(RuntimeError, "step failed"):
+                    QUALITY_GATE.execute_gate("gate", [("replace", [])], env)
+            self.assertEqual([p.read_text() for p in output.rglob(".run.json")], ["{}"])
 
     def test_gate_honors_nested_retention_and_detects_replacement(self) -> None:
         from unittest import mock

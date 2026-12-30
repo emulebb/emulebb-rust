@@ -379,9 +379,6 @@ jobs:
       EMULEBB_SOURCE_REVISION: ${{ github.sha }}
       MINIUPNP_ROOT: ${{ github.workspace }}/.ci/emulebb-miniupnp
       PCPNATPMP_ROOT: ${{ github.workspace }}/.ci/emulebb-libpcpnatpmp
-      SHUTDOWN_HARNESS_REF: ac8bcae2151bfeba48ca967400f98553f2c1ce37
-      SHUTDOWN_TOOLING_REF: c6631016c32a793d117827c695d3117b8a942dc5
-      SHUTDOWN_CONTRACT_SHA256: 3a683b572e1807f7bbcad3e111dbdd01c6a0eb8a590848ca616c9bfe58509883
     steps:
       - name: Verify the requested immutable ARM64 candidate
         shell: bash
@@ -407,21 +404,31 @@ jobs:
           ref: ${{ env.PCPNATPMP_REF }}
           path: .ci/emulebb-libpcpnatpmp
           persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.15.3"
+      - name: Read the pinned REST inputs from the selected source
+        id: shutdown-inputs
+        run: python -I -B tools/rest_ci_replay.py source-inputs
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: emulebb/emulebb-build-tests
-          ref: ${{ env.SHUTDOWN_HARNESS_REF }}
+          ref: ${{ steps.shutdown-inputs.outputs.harnessSha }}
           path: .ci/shutdown-harness
           persist-credentials: false
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: emulebb/emulebb-tooling
-          ref: ${{ env.SHUTDOWN_TOOLING_REF }}
+          ref: ${{ steps.shutdown-inputs.outputs.toolingSha }}
           path: .ci/shutdown-tooling
           persist-credentials: false
 
       - name: Verify exact checked-out inputs
         shell: bash
+        env:
+          SHUTDOWN_HARNESS_REF: ${{ steps.shutdown-inputs.outputs.harnessSha }}
+          SHUTDOWN_TOOLING_REF: ${{ steps.shutdown-inputs.outputs.toolingSha }}
+          SHUTDOWN_CONTRACT_SHA256: ${{ steps.shutdown-inputs.outputs.openapiSha256 }}
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$EXPECTED_SOURCE_SHA"
@@ -432,9 +439,6 @@ jobs:
           contract=".ci/shutdown-tooling/docs/products/emulebb-rust/api/REST-API-OPENAPI.yaml"
           printf '%s  %s\n' "$SHUTDOWN_CONTRACT_SHA256" "$contract" | shasum -a 256 -c
 
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: "3.15.3"
       - run: python -m pip install -r tools/requirements-ci.txt
       - uses: dtolnay/rust-toolchain@4c1076c8ca0c844a9e464ff36e47574445b0b40a # 1.101.0
       - name: Resolve the standalone dependency cache target
@@ -459,6 +463,7 @@ jobs:
       - name: Build and stop the exact standalone daemon
         shell: bash
         env:
+          SHUTDOWN_CONTRACT_SHA256: ${{ steps.shutdown-inputs.outputs.openapiSha256 }}
           EMULEBB_WORKSPACE_OUTPUT_ROOT: ${{ runner.temp }}/emulebb-shutdown
           CARGO_TARGET_DIR: ${{ runner.temp }}/emulebb-shutdown/builds/rust/target
         run: |

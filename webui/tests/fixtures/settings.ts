@@ -21,6 +21,7 @@ const integer = (min: number, max: number, step = 1): SettingRule => ({ kind: "i
 export const settingsSurfaceFixture: SettingsSurface = {
   fields: [
     field("network.autoConnect", { kind: "boolean" }),
+    field("network.autoSeedDiscovery", { kind: "boolean" }),
     field("network.nickname", { kind: "text", minBytes: 1, maxBytes: 128, forbidControls: true, requireNonblank: false }),
     field("network.wireIdentity", { kind: "wireIdentity" }),
     field("network.p2p.bindIp", { kind: "ipv4" }, "restart", "none", true),
@@ -43,6 +44,8 @@ export const settingsSurfaceFixture: SettingsSurface = {
     field("storage.incomingDirectory", { kind: "path" }),
     field("storage.tempDirectory", { kind: "path" }),
     field("sharing.scanOnStartup", { kind: "boolean" }),
+    field("sharing.kadBuddyMaxSlots", integer(0, 8), "live", "slots"),
+    field("sharing.kadPublishMaxPacketsPerSecond", integer(2, 128), "live", "packets per second"),
     field("security.vpnGuard.mode", { kind: "vpnMode" }),
     field("security.vpnGuard.allowedPublicIpCidrs", { kind: "ipv4Cidrs" }, "restart", "networks"),
     field("security.ipFilter.filePath", { kind: "path" }, "restart", "none", true)

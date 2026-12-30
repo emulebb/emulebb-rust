@@ -56,7 +56,6 @@ import {
 } from "./api";
 import { errorMessage, formatKiBRate } from "./format";
 import {
-  type AppRoute,
   type Tab,
   pathForRoute,
   routeFromPathname
@@ -75,13 +74,16 @@ import {
   SharingView,
   DownloadsView,
   UploadsView,
+  type ActionNotice,
   type EventStreamStatus,
   type SearchViewProps
 } from "./views";
 import { UpdateWarning } from "./components";
+import { PeerDownloads } from "./peerDownloads";
 import "@tabler/core/dist/css/tabler.min.css";
 import "./styles.css";
-import { SettingsView, type SettingsStatusCard } from "./settings";
+import { SettingsView, focusSettingsSection, type SettingsStatusCard } from "./settings";
+import { useBrowserRoute } from "./useBrowserRoute";
 import { PageVisible, useDownloadInvalidation, usePageVisible, useRefreshRead } from "./useRefreshRead";
 
 const API_KEY_STORAGE = "emulebb.webui.apiKey";
@@ -123,18 +125,6 @@ const pollingEventStreamStatus: EventStreamStatus = {
   pollIntervalMs: REFRESH_INTERVAL_MS,
   retryIntervalMs: EVENT_STREAM_RETRY_MS
 };
-
-type BrowserRoute = AppRoute & { notFound?: true };
-
-function currentRoute(): BrowserRoute {
-  const parsed = routeFromPathname(window.location.pathname);
-  if (!parsed) return { tab: "overview", notFound: true };
-  const path = pathForRoute(parsed);
-  if (window.location.pathname !== path) {
-    window.history.replaceState(null, "", path + window.location.search + window.location.hash);
-  }
-  return parsed;
-}
 
 export function App({ appearance }: { appearance: Appearance }) {
   const [appearancePreference, setAppearancePreference] = useState(appearance.getPreference);
@@ -201,7 +191,6 @@ export function App({ appearance }: { appearance: Appearance }) {
   const [authError, setAuthError] = useState("");
   const [authAttempt, setAuthAttempt] = useState(0);
   const [storageWarning, setStorageWarning] = useState("");
-  const [route, setRoute] = useState<BrowserRoute>(currentRoute);
   const [snapshot, setSnapshot] = useState<Snapshot | null>(null);
   const [downloadPreview, setDownloadPreview] = useState<DownloadSummary[] | null>(null);
   const [appInfo, setAppInfo] = useState<AppInfo | null>(null);
@@ -233,7 +222,7 @@ export function App({ appearance }: { appearance: Appearance }) {
   const [searchSessionNextCursor, setSearchSessionNextCursor] = useState<string | null>(null);
   const [searchSort, setSearchSort] = useState("sources");
   const [searchOrder, setSearchOrder] = useState("desc");
-  const [notice, setNotice] = useState<{ text: string } | null>(null);
+  const [notice, setNotice] = useState<ActionNotice | null>(null);
   const message = notice?.text ?? "";
   const setMessage = useCallback((text: string) => setNotice(text ? { text } : null), []);
   useEffect(() => {
@@ -288,39 +277,22 @@ export function App({ appearance }: { appearance: Appearance }) {
     setSearchOrder("desc");
   }, []);
 
-  const navigate = useCallback((nextRoute: AppRoute, replace = false, suffix?: string) => {
+  const closeMenus = useCallback(() => {
     setMobileMenuExpanded(false);
     setAppearanceOpen(false);
-    setSupportingReadError("");
-    const path = pathForRoute(nextRoute);
-    const currentSuffix = window.location.search + window.location.hash;
-    if (window.location.pathname !== path || (suffix !== undefined && suffix !== currentSuffix)) {
-      window.history[replace ? "replaceState" : "pushState"](null, "", path + (suffix ?? ""));
-    }
-    setRoute(nextRoute);
   }, []);
-
-  const navigateToTab = useCallback((nextTab: Tab) => {
+  const onNavigate = useCallback(() => {
+    closeMenus();
     setSettingsSectionTarget(null);
-    navigate({ tab: nextTab });
-  }, [navigate]);
+    setSupportingReadError("");
+  }, [closeMenus]);
+  const { route, navigate, registerSettingsDraft } = useBrowserRoute(onNavigate, closeMenus);
+  const navigateToTab = useCallback((tab: Tab) => navigate({ tab }), [navigate]);
 
   const navigateToSearch = useCallback((searchId: string, replace = false) => {
     const suffix = replace ? window.location.search + window.location.hash : undefined;
     navigate({ tab: "search", searchId }, replace, suffix);
   }, [navigate]);
-
-  useEffect(() => {
-    const syncRoute = () => {
-      setSettingsSectionTarget(null);
-      setMobileMenuExpanded(false);
-      setAppearanceOpen(false);
-      setSupportingReadError("");
-      setRoute(currentRoute());
-    };
-    window.addEventListener("popstate", syncRoute);
-    return () => window.removeEventListener("popstate", syncRoute);
-  }, []);
 
   const tab = route.tab;
   const needsRecentSearch = !route.searchId;
@@ -349,6 +321,10 @@ export function App({ appearance }: { appearance: Appearance }) {
         if (!cancelled) {
           setAppInfo(nextAppInfo);
           setCapabilities(nextCapabilities);
+          const authenticated = session.current.signal;
+          client.setApiKey(apiKey, () => {
+            if (!cancelled && !authenticated.aborted) logOut();
+          });
           setAuthState("authenticated");
           setMessage(authAttempt > 0 ? "API key verified" : "");
         }
@@ -363,6 +339,7 @@ export function App({ appearance }: { appearance: Appearance }) {
     void authenticate();
     return () => {
       cancelled = true;
+      client.setApiKey("");
     };
   }, [apiKey, authAttempt, resetProtectedState]);
 
@@ -699,18 +676,19 @@ export function App({ appearance }: { appearance: Appearance }) {
     setAuthAttempt((value) => value + 1);
   };
 
-  const run = async (
-    operation: () => Promise<unknown>,
-    success: string,
+  const run = async <T,>(
+    operation: () => Promise<T>,
+    success: string | ((result: T) => ActionNotice),
     options: { refresh?: boolean } = {}
   ) => {
     const signal = session.current.signal;
     setError("");
     setMessage("");
     try {
-      await operation();
+      const result = await operation();
       if (signal.aborted) return;
-      setMessage(success);
+      if (typeof success === "string") setMessage(success);
+      else setNotice(success(result));
       if (options.refresh !== false) {
         refresh();
       }
@@ -747,8 +725,12 @@ export function App({ appearance }: { appearance: Appearance }) {
   };
 
   const stats: Partial<Stats> = snapshot?.status?.stats ?? {};
+  // Mark a stalled poll even before its request rejects. The existing refresh
+  // cadence also renders while an earlier snapshot read is still outstanding.
+  const snapshotStale = snapshot !== null && (Boolean(refreshError) || !visible ||
+    (snapshotUpdatedAt.current !== null && Date.now() - snapshotUpdatedAt.current.getTime() >= 2 * REFRESH_INTERVAL_MS));
   const freshnessWarning = [
-    showsLibraryScan && refreshError && (snapshot ? "Dashboard data is stale." : "Dashboard unavailable."),
+    showsLibraryScan && (snapshotStale || refreshError) && (snapshot ? "Dashboard data is stale." : "Dashboard unavailable."),
     showsLibraryScan && libraryScanError && (libraryScan ? "Library scan data is stale." : "Library scan unavailable."),
     tab === "sharing" && supportingReadError && (sharedFileIgnores ? "Share ignores are stale." : "Share ignores unavailable."),
     showsPreview && previewError && (downloadPreview ? "Recent downloads are stale." : "Recent downloads unavailable.")
@@ -775,14 +757,14 @@ export function App({ appearance }: { appearance: Appearance }) {
         ? undefined
         : "disconnected";
   const unfinishedDownloads = snapshot?.downloads?.unfinished ?? 0;
-  const downloadRate = formatKiBRate(stats.downloadSpeedKiBps);
-  const uploadRate = formatKiBRate(stats.uploadSpeedKiBps);
+  const downloadRate = stats.downloadSpeedKiBps == null ? "n/a" : formatKiBRate(stats.downloadSpeedKiBps);
+  const uploadRate = stats.uploadSpeedKiBps == null ? "n/a" : formatKiBRate(stats.uploadSpeedKiBps);
   useEffect(() => {
     const original = document.title;
     if (authState !== "authenticated" || !snapshot) return;
-    document.title = `↓ ${downloadRate} · ↑ ${uploadRate} | ${original}`;
+    document.title = snapshotStale ? `Stale rates | ${original}` : `↓ ${downloadRate} · ↑ ${uploadRate} (30 s) | ${original}`;
     return () => { document.title = original; };
-  }, [authState, Boolean(snapshot), downloadRate, uploadRate]);
+  }, [authState, Boolean(snapshot), snapshotStale, downloadRate, uploadRate]);
   const kadStatus = kad.connected ? "Connected" : kad.running ? "Starting" : "Stopped";
 
   const tabs: { tab: Tab; label: string; icon: ComponentChildren; value?: string; state?: TabStatus }[] = [
@@ -791,7 +773,7 @@ export function App({ appearance }: { appearance: Appearance }) {
     { tab: "servers", label: "Servers", icon: <Server size={16} />, value: snapshot ? serverConnectionLabel : undefined, state: snapshot ? serverConnectionStyle : undefined },
     { tab: "search", label: "Search", icon: <Search size={16} />, value: selectedSearch ? `${selectedSearch.resultCount.toLocaleString()} results` : undefined },
     { tab: "downloads", label: "Downloads", icon: <Download size={16} />, value: snapshot?.downloads ? `${unfinishedDownloads.toLocaleString()} unfinished` : undefined },
-    { tab: "uploads", label: "Uploads", icon: <UploadCloud size={16} />, value: typeof stats.activeUploads === "number" ? `${stats.activeUploads.toLocaleString()} active` : undefined },
+    { tab: "uploads", label: "Uploads", icon: <UploadCloud size={16} />, value: snapshotStale ? "Stale" : typeof stats.activeUploads === "number" ? `${stats.activeUploads.toLocaleString()} active` : undefined },
     { tab: "library", label: "Library", icon: <Share2 size={16} />, value: typeof stats.sharedFiles === "number" ? `${stats.sharedFiles.toLocaleString()} shared` : undefined },
     { tab: "sharing", label: "Sharing", icon: <FolderTree size={16} /> },
     { tab: "categories", label: "Categories", icon: <ListChecks size={16} /> },
@@ -916,8 +898,7 @@ export function App({ appearance }: { appearance: Appearance }) {
   const phoneTabs = PHONE_PRIMARY_TABS.flatMap((key) => tabs.filter((item) => item.tab === key));
   const phoneToolsTabs = tabs.filter(({ tab }) => !PHONE_PRIMARY_TABS.includes(tab));
   const navigateFromPhone = (nextTab: Tab) => {
-    navigateToTab(nextTab);
-    window.scrollTo(0, 0);
+    if (navigateToTab(nextTab)) window.scrollTo(0, 0);
   };
   return (
     <div class="page">
@@ -930,8 +911,10 @@ export function App({ appearance }: { appearance: Appearance }) {
             </nav>}
           <div class="header-tools">
             {authState === "authenticated" && snapshot && <div class="header-transfer-rates">
-              <span><Download size={15} aria-hidden="true" /><span class="visually-hidden">Download rate </span>{downloadRate}</span>
-              <span><UploadCloud size={15} aria-hidden="true" /><span class="visually-hidden">Upload rate </span>{uploadRate}</span>
+              {snapshotStale ? <span>Stale rates</span> : <>
+                <span><Download size={15} aria-hidden="true" /><span class="visually-hidden">Download rate </span>{downloadRate}</span>
+                <span><UploadCloud size={15} aria-hidden="true" /><span class="visually-hidden">Recent upload rate </span>{uploadRate} <small>30 s</small></span>
+              </>}
             </div>}
             {authState === "authenticated" && <UpdateWarning message={
               refreshError || (showsPreview ? previewError : "") || (showsLibraryScan ? libraryScanError : "") || (tab === "network" ? settingsReadError : "") || supportingReadError
@@ -975,11 +958,12 @@ export function App({ appearance }: { appearance: Appearance }) {
             </section> : authState !== "authenticated" && authForm}
 
             {!route.notFound && authState === "authenticated" && (
+              <PeerDownloads client={client} session={sessionSignal}>
               <PageVisible.Provider value={visible}>
                 {/* WHY: Keep feedback in a stable sibling so an action cannot remount the active view. */}
                 <div class="desktop-action-feedback">
-                  {message && <div class="notice alert alert-success" role="status">{message}</div>}
-                  {error && <div class="notice alert alert-danger">{error}</div>}
+                  {message && <div class={`notice alert alert-${notice?.tone ?? "success"}`} role="status">{message}</div>}
+                  {error && <div class="notice alert alert-danger" role="alert">{error}</div>}
                   {freshnessWarning && <div class="notice alert alert-warning">{freshnessWarning}</div>}
                 </div>
 
@@ -987,6 +971,7 @@ export function App({ appearance }: { appearance: Appearance }) {
               <Overview
                 snapshot={snapshot}
                 stats={stats}
+                snapshotStale={snapshotStale}
                 transfers={downloadPreview}
                 previewFailed={Boolean(previewError)}
                 libraryScan={libraryScan}
@@ -997,6 +982,7 @@ export function App({ appearance }: { appearance: Appearance }) {
             {tab === "search" && <SearchView {...searchProps} />}
             {tab === "sharing" && (
               <SharingView
+                onOpenRoot={(rootId) => navigate({ tab: "library", rootId })}
                 refreshGeneration={refreshGeneration}
                 directories={libraryScan}
                 ignores={sharedFileIgnores}
@@ -1011,7 +997,9 @@ export function App({ appearance }: { appearance: Appearance }) {
                 client={client}
                 run={run}
                 fileHash={route.fileHash}
-                onSelectFile={(hash) => navigate({ tab: "library", fileHash: hash ?? undefined })}
+                rootId={route.rootId ?? ""}
+                onSelectRoot={(rootId) => navigate({ tab: "library", rootId, fileHash: route.fileHash }, true)}
+                onSelectFile={(hash) => navigate({ tab: "library", rootId: route.rootId, fileHash: hash ?? undefined })}
               />
             )}
             {tab === "uploads" && <UploadsView refreshGeneration={refreshGeneration} client={client} run={run} />}
@@ -1043,6 +1031,7 @@ export function App({ appearance }: { appearance: Appearance }) {
                 probeVpnGuard={() => runStatusAction<VpnGuardStatus>("vpnGuard", "vpn-guard/operations/probe", setVpnGuardStatus, "VPN Guard probe completed")}
                 reloadIpFilter={() => runStatusAction<IpFilterStatus>("ipFilter", "ip-filter/operations/reload", setIpFilterStatus, "IP filter reloaded")}
                 focusedSection={settingsSectionTarget}
+                registerDraft={registerSettingsDraft}
                 client={client}
                 run={run}
                 sessionSignal={sessionSignal}
@@ -1050,14 +1039,16 @@ export function App({ appearance }: { appearance: Appearance }) {
                   if (!sessionSignal.aborted) setSettings(nextSettings);
                 }}
                 openSection={(name) => {
-                  navigateToTab(settingsSectionTabs[name] ?? "settings");
-                  setSettingsSectionTarget(name);
+                  const destination = settingsSectionTabs[name] ?? "settings";
+                  if (destination === "settings") focusSettingsSection(name);
+                  else if (navigateToTab(destination)) setSettingsSectionTarget(name);
                 }}
               />
             )}
             {tab === "diagnostics" && <DiagnosticsView app={appInfo} capabilities={capabilities} runtimeDiagnostics={runtimeDiagnostics} eventStreamStatus={eventStreamStatus} client={client} run={run} focusStorage={settingsSectionTarget === "storage"} />}
                 {tab === "logs" && <LogsView logs={logs} client={client} run={run} />}
               </PageVisible.Provider>
+              </PeerDownloads>
             )}
           </div>
         </div>
