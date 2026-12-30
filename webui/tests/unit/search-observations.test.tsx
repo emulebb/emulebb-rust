@@ -55,6 +55,25 @@ describe("filename disagreement", () => {
 });
 
 describe("ReportedNameTooltip", () => {
+  it("reveals a focused name below the viewport before positioning its preview", async () => {
+    const client = new RestClient();
+    const getPage = vi.spyOn(client, "getPage").mockResolvedValue({ data: [row("1", "Manual.pdf")], meta: meta(null) });
+    render(<ReportedNameTooltip client={client} session="7" claim="11" name="Guide.pdf" />);
+    const name = screen.getByText("Guide.pdf");
+    let top = window.innerHeight + 100;
+    vi.spyOn(name, "getBoundingClientRect").mockImplementation(() => new DOMRect(20, top, 90, 20));
+    name.scrollIntoView = (options) => {
+      if (typeof options === "object" && options.behavior === "instant") top = window.innerHeight - 20;
+    };
+    act(() => name.focus());
+    await screen.findByText("Manual.pdf");
+    expect(screen.getByRole("tooltip")).toHaveStyle({ bottom: "20px" });
+    fireEvent.scroll(document);
+    expect(name).toHaveFocus();
+    expect(screen.getByRole("tooltip")).toHaveTextContent("Manual.pdf");
+    expect(getPage).toHaveBeenCalledOnce();
+  });
+
   it("keeps one pending request as keyboard focus scrolls a result into view", async () => {
     const client = new RestClient();
     let resolvePage!: (page: { data: SearchObservation[]; meta: ReturnType<typeof meta> }) => void;

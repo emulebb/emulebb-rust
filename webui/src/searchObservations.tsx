@@ -65,7 +65,12 @@ export function ReportedNameTooltip(props: {
   const width = Math.min(360, window.innerWidth - 16);
   const above = rect && rect.bottom > window.innerHeight / 2;
   return <><strong tabIndex={0} aria-describedby={anchor ? id : undefined}
-    onFocus={(event) => show(event.currentTarget)}
+    onFocus={(event) => {
+      // WHY: The page can smooth-scroll to an offscreen name even when the table fits.
+      // Reveal it before measuring so intermediate scroll events cannot dismiss the preview.
+      event.currentTarget.scrollIntoView?.({ block: "nearest", inline: "nearest", behavior: "instant" });
+      show(event.currentTarget);
+    }}
     onBlur={() => setPreview(null)}
     onMouseEnter={(event) => show(event.currentTarget)}
     onMouseLeave={(event) => {
