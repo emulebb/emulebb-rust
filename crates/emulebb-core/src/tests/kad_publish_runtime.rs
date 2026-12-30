@@ -666,7 +666,8 @@ async fn stale_keyword_ack_and_busy_outcomes_settle_only_the_original_rows() {
     let runtime = publish_loop_fixture("kad-publication-replacement").await;
     let files = [[0x11; 16], [0x22; 16]].map(|hash| Ed2kHash::from_bytes(hash).to_string());
     let keyword = "sample";
-    let target = NodeId::from_bytes([0x33; 16]);
+    let target = keyword_target(keyword);
+    let retired = "retired";
     let mut schedule = kad_publish_schedule::KadPublishSchedule::new();
     let started_at = Instant::now();
     let replacement = started_at + Duration::from_secs(2);
@@ -677,7 +678,11 @@ async fn stale_keyword_ack_and_busy_outcomes_settle_only_the_original_rows() {
         schedule.mark_keyword_published(hash, keyword, started_at);
     }
     schedule.mark_notes_published(&files[0], started_at);
+    schedule.mark_keyword_published(&files[0], retired, started_at);
     runtime.file_publication.keyword_started(&files, keyword);
+    runtime
+        .file_publication
+        .keyword_started(&files[..1], retired);
     schedule.retain_only([files[1].as_str()]);
     runtime.file_publication.forget(&files[0]);
     schedule.mark_keyword_published(&files[0], keyword, replacement);
@@ -687,6 +692,16 @@ async fn stale_keyword_ack_and_busy_outcomes_settle_only_the_original_rows() {
         .keyword_started(&files[..1], keyword);
     let original = files.to_vec();
     let replaced = files[0].clone();
+    let loaded_reply = || {
+        Ok(PublishAttemptStats {
+            attempted_contacts: 1,
+            acked_contacts: 1,
+            fully_acked_keyword_contacts: 1,
+            total_load: 100,
+            load_responses: 1,
+            ..Default::default()
+        })
+    };
     for outcome in [
         KadSharedPublishOutcome {
             advertisements: Default::default(),
@@ -695,12 +710,16 @@ async fn stale_keyword_ack_and_busy_outcomes_settle_only_the_original_rows() {
             keyword: Some((keyword.to_string(), target)),
             source: None,
             started_at,
-            result: Ok(PublishAttemptStats {
-                attempted_contacts: 1,
-                acked_contacts: 1,
-                fully_acked_keyword_contacts: 1,
-                ..Default::default()
-            }),
+            result: loaded_reply(),
+        },
+        KadSharedPublishOutcome {
+            advertisements: Default::default(),
+            kind: KadSharedPublishKind::Keyword,
+            file_hashes: vec![replaced.clone()],
+            keyword: Some((retired.to_string(), keyword_target(retired))),
+            source: None,
+            started_at,
+            result: loaded_reply(),
         },
         KadSharedPublishOutcome {
             advertisements: Default::default(),
@@ -742,6 +761,18 @@ async fn stale_keyword_ack_and_busy_outcomes_settle_only_the_original_rows() {
     assert_eq!(published_count, 1);
     assert!(schedule.owns_keyword_attempt(&files[0], keyword, replacement));
     assert!(schedule.owns_notes_attempt(&files[0], replacement));
+    // A live sibling still reports load for the whole word. A fully
+    // withdrawn batch must leave neither a pacing nor a durable load hold.
+    let now = Instant::now();
+    assert!(schedule.keyword_due(&files[0], retired, now));
+    let next_refresh = replacement + kad_publish_schedule::KAD_KEYWORD_REPUBLISH_INTERVAL;
+    assert!(!schedule.keyword_due(&files[0], keyword, next_refresh));
+    let holds = runtime
+        .metadata_store
+        .load_kad_keyword_load_deferrals(OffsetDateTime::now_utc().unix_timestamp())
+        .unwrap();
+    assert_eq!(holds.len(), 1);
+    assert_eq!(holds[0].target_node_id, target.to_be_bytes());
     assert_eq!(
         runtime.file_publication.snapshot(&files[0]).keywords[keyword].phase,
         crate::shared_file_publication::TrackedPublishPhase::Publishing
