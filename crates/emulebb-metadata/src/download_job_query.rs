@@ -4,7 +4,7 @@ use rusqlite::{params, params_from_iter};
 use std::collections::BTreeMap;
 
 use crate::download_job_store::{JOB_COLUMNS, JOB_PAGE_BYTES, job_row_bytes, row_job};
-use crate::transfer_store::transfer_counts_from_connection;
+use crate::transfer_store::{TRANSFER_COUNTS_SQL, transfer_counts_from_row};
 use crate::{DownloadJobRecord, JobId, JobToken, MetadataStore, MetadataTransferCounts};
 
 pub const DOWNLOAD_CHANGE_BATCH_LIMIT: usize = 1_024;
@@ -277,19 +277,29 @@ fn page_sql(query: &DownloadJobQuery) -> String {
     )
 }
 
-fn waiting_download_count_from_connection(
+fn transfer_summary(conn: &rusqlite::Connection) -> Result<(u64, MetadataTransferCounts)> {
+    Ok(conn
+        .prepare_cached(TRANSFER_COUNTS_SQL)?
+        .query_row([], |row| {
+            Ok((
+                crate::sql_value::unsigned(row, 2)?,
+                transfer_counts_from_row(row)?,
+            ))
+        })?)
+}
+
+fn exclude_selected_from_waiting(
     conn: &rusqlite::Connection,
     selected: &[JobId],
+    mut waiting: u64,
 ) -> Result<u64> {
+    if selected.is_empty() {
+        return Ok(waiting);
+    }
     ensure!(
         selected.windows(2).all(|pair| pair[0] < pair[1]),
         "selected download IDs must be sorted and unique"
     );
-    let mut waiting: u64 = conn.query_row(
-        "SELECT awaiting_execution FROM download_job_counts WHERE id=1",
-        [],
-        |row| crate::sql_value::unsigned(row, 0),
-    )?;
     let mut stmt = conn.prepare_cached(
         "SELECT EXISTS(SELECT 1 FROM download_jobs WHERE id=?1
              AND removed_at_s IS NULL AND finalized_at_s IS NULL
@@ -316,7 +326,12 @@ impl MetadataStore {
     pub fn waiting_download_count(&self, selected: &[JobId]) -> Result<u64> {
         let mut conn = self.connection()?;
         let tx = conn.transaction()?;
-        waiting_download_count_from_connection(&tx, selected)
+        let waiting = tx.query_row(
+            "SELECT awaiting_execution FROM download_job_counts WHERE id=1",
+            [],
+            |row| crate::sql_value::unsigned(row, 0),
+        )?;
+        exclude_selected_from_waiting(&tx, selected, waiting)
     }
 
     /// Read the queue and historical counts from the same SQLite snapshot.
@@ -325,10 +340,17 @@ impl MetadataStore {
         selected: &[JobId],
     ) -> Result<(u64, MetadataTransferCounts)> {
         let mut conn = self.download_read_connection()?;
+        // One row is already a coherent SQLite snapshot. Only the exact
+        // cohort checks need a transaction spanning multiple statements.
+        if selected.is_empty() {
+            return transfer_summary(&conn);
+        }
         let tx = conn.transaction()?;
-        let waiting = waiting_download_count_from_connection(&tx, selected)?;
-        let counts = transfer_counts_from_connection(&tx)?;
-        Ok((waiting, counts))
+        let (waiting, counts) = transfer_summary(&tx)?;
+        Ok((
+            exclude_selected_from_waiting(&tx, selected, waiting)?,
+            counts,
+        ))
     }
 
     /// One coherent, byte-bounded read. Subsequent requests are live pages:
