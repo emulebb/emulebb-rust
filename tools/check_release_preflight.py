@@ -65,24 +65,44 @@ def check_openapi_digest(source: Path, tooling: Path) -> tuple[Path, str]:
     return contract, observed
 
 
-def check_app_channels(contract: Path) -> None:
+def checked_api_schemas(contract: Path) -> dict:
     """Verify every compiled daemon channel, even when host CI uses a development binary."""
     expected = PUBLIC_RELEASE_CHANNELS | {"development", "candidate"}
     try:
         document = yaml.safe_load(contract.read_bytes())
-        channel = document["components"]["schemas"]["App"]["properties"]["channel"]
+        schemas = document["components"]["schemas"]
+        channel = schemas["App"]["properties"]["channel"]
         values = channel["enum"]
         if (channel["type"] == "string" and isinstance(values, list) and len(values) == len(expected)
                 and all(isinstance(value, str) for value in values) and set(values) == expected):
-            return
+            return schemas
     except (KeyError, TypeError, yaml.YAMLError) as exc:
         raise RuntimeError("Missing or malformed OpenAPI App.channel schema") from exc
     raise RuntimeError(f"OpenAPI App.channel must list exactly {sorted(expected)}")
 
 
+def check_kad_fixture(source: Path, schemas: dict) -> None:
+    """Exercise the browser's actual sample against the pinned daemon response."""
+    from jsonschema import Draft202012Validator
+
+    path = source / "webui/tests/fixtures/kad.json"
+    if path.is_symlink() or not path.is_file() or not path.resolve().is_relative_to(source.resolve()):
+        raise RuntimeError("Kad WebUI fixture must belong to the checked Rust source")
+    sample = json.loads(path.read_bytes())
+    # Keep local component references, including the UDP firewall verdict.
+    schema = {"components": {"schemas": schemas}, "$ref": "#/components/schemas/Kad"}
+    if not isinstance(schemas.get("Kad"), dict):
+        raise RuntimeError("Missing OpenAPI Kad schema")
+    error = next(Draft202012Validator(schema).iter_errors(sample), None)
+    if error:
+        raise RuntimeError(f"Kad WebUI fixture differs from OpenAPI at {error.json_path}: {error.message}")
+    if not all(type(sample.get(key)) is int and sample[key] > 0 for key in ("indexedKeywords", "indexedSources")):
+        raise RuntimeError("Kad WebUI fixture must exercise positive keyword and source counts")
+
+
 def check_openapi_routes(source: Path, harness: Path, contract: Path) -> None:
     """Run the exact Harness metadata check without booting the daemon."""
-    check_app_channels(contract)
+    check_kad_fixture(source, checked_api_schemas(contract))
     checker = harness / "scripts/check-rust-openapi-routes.py"
     if checker.is_symlink() or not checker.is_file() or not checker.resolve().is_relative_to(harness):
         raise RuntimeError("OpenAPI route checker must belong to the exact Harness checkout")

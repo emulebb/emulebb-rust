@@ -87,7 +87,7 @@ import {
   boolField,
   errorMessage,
   identityNameError,
-  firewallLabel,
+  kadConnectionLabel,
   formatBytes,
   formatExactSearchBytes,
   formatDurationMs,
@@ -184,8 +184,7 @@ export function Overview(props: {
   const server = props.snapshot?.status?.servers;
   const serverState = server?.connected ? "connected" : server?.connecting ? "connecting"
     : server?.connected === false ? "disconnected" : "unavailable";
-  const kadState = props.kad.connected ? "Connected" : props.kad.bootstrapping ? "Bootstrapping"
-    : props.kad.enabled === false ? "Disabled" : props.kad.connected === false ? "Idle" : "n/a";
+  const kadState = kadConnectionLabel(props.kad);
   const resources = props.stats.downloadResources;
   const reload = props.libraryScan?.reloadProgress ?? props.snapshot?.status?.runtimeDiagnostics?.sharedDirectoryReloadProgress ?? {};
   const startupStages = startupStageRows(props.snapshot, reload, props.libraryScan?.hashingCount);
@@ -251,7 +250,7 @@ export function Overview(props: {
           <span>Server</span>
           <strong>{serverState}</strong>
           <span>Kad UDP firewall</span>
-          <strong>{firewallLabel(props.kad.firewalled)}</strong>
+          <strong>{props.kad.firewallState ?? "unknown"}</strong>
           <span>Shared bytes</span>
           <strong>n/a</strong>
         </div>
@@ -2308,7 +2307,7 @@ export function UploadsView(props: { refreshGeneration: number; client: RestClie
   }, [filter, rows, sort]);
   const activeRows = visibleRows.filter((row) => row.lane === "active");
   const queueRows = visibleRows.filter((row) => row.lane === "queue");
-  const selected = rows.find((row) => row.key === selectedKey) ?? visibleRows[0];
+  const selected = visibleRows.find((row) => row.key === selectedKey) ?? visibleRows[0];
   // WHY: a missing lane makes combined counts incomplete, even if the other page is empty.
   const complete = active.page !== null && queue.page !== null;
   const metric = (value: number | string | undefined, error: string) =>
@@ -2634,6 +2633,7 @@ export function NetworkHealthView(props: {
   const uploads = activeUploads.page?.data;
   const uploadQueue = waitingUploads.page?.data;
   const [nodes, setNodes] = useState<KadNode[]>([]);
+  const [nodeCount, setNodeCount] = useState<number>();
   const [sources, setSources] = useState<NetworkDownloadSource[]>([]);
   const [filter, setFilter] = useState("");
   const [selectedKey, setSelectedKey] = useState("");
@@ -2686,7 +2686,8 @@ export function NetworkHealthView(props: {
           )
         ]);
         if (!cancelled) {
-          setNodes(nodePage.items ?? []);
+          setNodes(nodePage.items);
+          setNodeCount(nodePage.total);
           setSources(sourcePages.flat());
         }
       } catch (caught) {
@@ -2722,7 +2723,7 @@ export function NetworkHealthView(props: {
       row.bindPolicy
     ].some((value) => value.toLowerCase().includes(needle)));
   }, [filter, rows]);
-  const selected = rows.find((row) => row.key === selectedKey) ?? filteredRows[0];
+  const selected = filteredRows.find((row) => row.key === selectedKey) ?? filteredRows[0];
   const dnsBlocked = rows.filter((row) => row.dnsStatus === "blockedByBindPolicy").length;
   const dnsFailed = rows.filter((row) => row.dnsStatus === "failed").length;
   const unresolved = rows.filter((row) => !row.host && row.dnsStatus && !["resolved", "not-requested"].includes(row.dnsStatus)).length;
@@ -2730,7 +2731,7 @@ export function NetworkHealthView(props: {
   return (
     <section class="view-stack">
       <section class="view-grid">
-        <Metric label="Kad Nodes" value={String(nodes.length)} />
+        <Metric label="Kad Nodes" value={String(nodeCount ?? props.kad.contactCount ?? "n/a")} />
         <Metric label="Servers" value={`${props.serverStatus?.connected ? 1 : 0}/${props.serverStatus?.serverCount ?? "unknown"}`} />
         <Metric label="Peer Endpoints (page)" value={String(sources.length + (uploads?.length ?? 0) + (uploadQueue?.length ?? 0))} />
         <Metric label="DNS Pending" value={String(unresolved)} />
@@ -2741,7 +2742,7 @@ export function NetworkHealthView(props: {
       <section class="panel card">
         <div class="section-title">
           <h2>Kad Graph</h2>
-          <span>{props.kad.connected ? "connected" : props.kad.running ? "running" : "stopped"}</span>
+          <span>{kadConnectionLabel(props.kad)}</span>
         </div>
         <KadGraph nodes={nodes} selectedNodeId={selected?.kind === "Kad" ? selected.key.replace(/^kad:/, "") : ""} onSelect={(nodeId) => setSelectedKey(`kad:${nodeId}`)} />
       </section>
@@ -3071,14 +3072,21 @@ export function KadView(props: { kad: KadStatus; client: RestClient; run: RunFun
   const bootstrapPortError = endpointPortError(bootstrapPort, "Bootstrap port");
   const kadImportUrlError = urlImportError(importUrl, "nodes.dat URL");
 
-  const loadNodes = async () => {
-    const page = await props.client.get<Page<KadNode>>("kad/nodes?limit=100");
-    setNodes(page.items ?? []);
-  };
-
+  const [refresh, setRefresh] = useState(0);
+  const [nodeError, setNodeError] = useState("");
   useEffect(() => {
-    void loadNodes();
-  }, [props.kad.contactCount, props.kad.connected]);
+    const controller = new AbortController();
+    void props.client.get<Page<KadNode>>("kad/nodes?limit=100", controller.signal)
+      .then((page) => {
+        if (controller.signal.aborted) return;
+        setNodes(page.items);
+        setNodeError("");
+      })
+      .catch((error) => {
+        if (!controller.signal.aborted) setNodeError(errorMessage(error));
+      });
+    return () => controller.abort();
+  }, [props.client, props.kad.contactCount, props.kad.connected, refresh]);
 
   const filteredNodes = useMemo(() => {
     const needle = filter.trim().toLowerCase();
@@ -3094,27 +3102,28 @@ export function KadView(props: { kad: KadStatus; client: RestClient; run: RunFun
       node.tcpPort
     ].some((value) => String(value ?? "").toLowerCase().includes(needle)));
   }, [filter, nodes]);
-  const selected = useMemo(() => {
-    if (!nodes.length) {
-      return undefined;
-    }
-    return nodes.find((node) => node.nodeId === selectedNodeId) ?? nodes[0];
-  }, [nodes, selectedNodeId]);
+  const selected = filteredNodes.find((node) => node.nodeId === selectedNodeId) ?? filteredNodes[0];
 
   return (
     <section class="panel card">
       <div class="section-title">
         <h2>Kad</h2>
         <div class="row-actions">
-          <button class="btn" type="button" onClick={() => void loadNodes()}><RefreshCw size={15} />Refresh</button>
-          <button class="btn" type="button" disabled={Boolean(props.kad.running)} onClick={() => void props.run(() => props.client.post("kad/operations/start"), "Kad started")}><Play size={15} />Start</button>
+          <button class="btn" type="button" onClick={() => setRefresh((value) => value + 1)}><RefreshCw size={15} />Refresh</button>
+          <button class="btn" type="button" disabled={Boolean(props.kad.running || props.kad.operationQueued)}
+            onClick={() => void props.run(() => props.client.post<KadStatus>("kad/operations/start"), (result) => {
+              if (result.blockedByVpnGuard) return { text: "Kad is waiting for VPN Guard.", tone: "warning" };
+              if (result.operationQueued) return { text: "Kad start queued.", tone: "info" };
+              if (!result.running) return { text: "Kad is still stopped. Check network settings.", tone: "warning" };
+              return { text: result.alreadyRunning ? "Kad is already running." : "Kad started." };
+            })}><Play size={15} />Start</button>
           <button class="btn" type="button" disabled={!props.kad.running} onClick={() => void props.run(() => props.client.post("kad/operations/stop"), "Kad stopped; the server connection remains available")}><Pause size={15} />Stop</button>
           <button class="btn" type="button" disabled={!props.kad.running} onClick={() => void props.run(() => props.client.post("kad/operations/recheck-firewall"), "Kad firewall recheck started")}><Shield size={15} />Recheck</button>
         </div>
       </div>
       <div class="notice alert alert-info" role="status">
-        Kad network: {props.kad.connected ? "Connected" : props.kad.running ? props.kad.bootstrapping ? "Bootstrapping" : "Starting" : "Stopped"}.
-        {!props.kad.running && " You can import nodes.dat now; validated contacts are saved in your profile database for the next Start."}
+        Kad network: {kadConnectionLabel(props.kad)}.
+        {!props.kad.running && " You can import nodes.dat before starting Kad. Bootstrap-only hints last until the daemon restarts."}
       </div>
       <div class="kv compact">
         <span>Running</span>
@@ -3122,23 +3131,23 @@ export function KadView(props: { kad: KadStatus; client: RestClient; run: RunFun
         <span>Connected</span>
         <strong>{props.kad.connected ? "yes" : "no"}</strong>
         <span>UDP firewall</span>
-        <strong>{firewallLabel(props.kad.firewalled)}</strong>
+        <strong>{props.kad.firewallState ?? "unknown"}</strong>
         <span>Bootstrapping</span>
         <strong>{yesNo(props.kad.bootstrapping)}</strong>
         <span>Contacts</span>
-        <strong>{props.kad.contactCount ?? props.kad.nodes ?? 0}</strong>
+        <strong>{props.kad.contactCount ?? props.kad.nodes ?? "n/a"}</strong>
         <span>Users/files</span>
-        <strong>{props.kad.users ?? 0} / {props.kad.files ?? 0}</strong>
+        <strong>{props.kad.users ?? "n/a"} / {props.kad.files ?? "n/a"}</strong>
         <span>Keywords</span>
-        <strong>{props.kad.indexedKeywordCount ?? 0}</strong>
+        <strong>{props.kad.indexedKeywords ?? "n/a"}</strong>
         <span>Sources</span>
-        <strong>{props.kad.indexedSourceCount ?? 0}</strong>
+        <strong>{props.kad.indexedSources ?? "n/a"}</strong>
       </div>
       <form class="form-row" onSubmit={(event) => {
         event.preventDefault();
         const url = parseUrlImportText(importUrl);
         if (url) {
-          void props.run(() => props.client.post("kad/operations/import-nodes-url", { url }), "Kad contacts saved in your profile database");
+          void props.run(() => props.client.post("kad/operations/import-nodes-url", { url }), "Kad list imported. Bootstrap-only hints last until the daemon restarts.");
         }
       }}>
         <input class="form-control" value={importUrl} placeholder="nodes.dat URL" aria-invalid={kadImportUrlError ? "true" : "false"} onInput={(event) => setImportUrl(event.currentTarget.value)} />
@@ -3162,6 +3171,9 @@ export function KadView(props: { kad: KadStatus; client: RestClient; run: RunFun
       <div class="form-row">
         <input class="form-control" value={filter} placeholder="Filter Kad node, IP, host, state" onInput={(event) => setFilter(event.currentTarget.value)} />
       </div>
+      {nodeError && <div class="notice alert alert-warning" role="alert">
+        Could not refresh Kad nodes. {nodes.length > 0 && "Showing the last list. "}{nodeError}
+      </div>}
       <TableScroll label="Kad nodes" pinFirstColumn>
         <table class="table table-vcenter card-table">
           <thead>
@@ -3189,7 +3201,7 @@ export function KadView(props: { kad: KadStatus; client: RestClient; run: RunFun
                 <td>{shortTime(node.lastSeen)}</td>
               </tr>
             ))}
-            {filteredNodes.length === 0 && <EmptyRow colSpan={8} text="No Kad nodes." />}
+            {filteredNodes.length === 0 && <EmptyRow colSpan={8} text={nodes.length ? "No matching Kad nodes." : nodeError ? "Kad nodes unavailable." : "No Kad nodes."} />}
           </tbody>
         </table>
       </TableScroll>
