@@ -458,6 +458,21 @@ async fn unavailable_handoff_releases_locally_without_a_churn_penalty() {
     run_continuation(false, UploadEnd::Unavailable).await;
 }
 
+#[tokio::test]
+async fn sibling_completion_preserves_upload_on_a_queued_source() {
+    run_continuation(false, UploadEnd::SiblingQueued).await;
+}
+
+#[tokio::test]
+async fn redundant_block_owner_preserves_upload_on_a_prepared_connection() {
+    run_continuation(true, UploadEnd::SiblingLeased).await;
+}
+
+#[tokio::test]
+async fn sibling_completion_closes_an_idle_source_without_handoff() {
+    run_continuation(false, UploadEnd::SiblingIdle).await;
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum UploadEnd {
     Cancel,
@@ -466,6 +481,9 @@ enum UploadEnd {
     Finish,
     Shutdown,
     Unavailable,
+    SiblingQueued,
+    SiblingLeased,
+    SiblingIdle,
 }
 
 async fn run_continuation(prepared: bool, end: UploadEnd) {
@@ -598,7 +616,24 @@ async fn exercise_continuation(prepared: bool, end: UploadEnd) {
             read_packet(&mut stream).await,
             encode_start_upload_req(&hash)
         );
-        let slot = start_reverse_upload(&mut stream, runtime, &reverse, [0x42; 16]).await;
+        let queued = matches!(end, UploadEnd::SiblingQueued | UploadEnd::SiblingIdle);
+        if queued {
+            stream
+                .write_all(&super::encode_queue_ranking(1))
+                .await
+                .unwrap();
+        }
+        let slot = if end == UploadEnd::SiblingIdle {
+            // Fence receipt of the queue rank without opening an upload.
+            stream
+                .write_all(&encode_packet(OP_EMULEPROT, OP_PUBLICIP_REQ, &[]))
+                .await
+                .unwrap();
+            assert_eq!(read_packet(&mut stream).await[5], OP_PUBLICIP_ANSWER);
+            uuid::Uuid::nil()
+        } else {
+            start_reverse_upload(&mut stream, runtime, &reverse, [0x42; 16]).await
+        };
         if end == UploadEnd::CancelledFirst {
             stream
                 .write_all(&encode_packet(OP_EDONKEYPROT, OP_CANCELTRANSFER, &[]))
@@ -607,7 +642,11 @@ async fn exercise_continuation(prepared: bool, end: UploadEnd) {
         }
         let waiter = if matches!(
             end,
-            UploadEnd::Disconnect | UploadEnd::Finish | UploadEnd::Unavailable
+            UploadEnd::Disconnect
+                | UploadEnd::Finish
+                | UploadEnd::Unavailable
+                | UploadEnd::SiblingQueued
+                | UploadEnd::SiblingLeased
         ) {
             let mut other = upload_peer_identity_from_socket("192.0.2.92:4662".parse().unwrap());
             other.user_hash = Some([0x92; 16]);
@@ -620,28 +659,63 @@ async fn exercise_continuation(prepared: bool, end: UploadEnd) {
         } else {
             None
         };
-        stream.write_all(&encode_accept_upload_req()).await.unwrap();
-        let request = read_packet(&mut stream).await;
-        assert_eq!(request[5], OP_REQUESTPARTS);
-        assert_eq!(
-            decode_request_parts_payload(&request[6..], false).unwrap(),
-            (hash, vec![(0, size)])
-        );
-        stream
-            .write_all(&encode_sending_part(&hash, 0, size, &payload, false).unwrap())
-            .await
-            .unwrap();
+        if !queued {
+            stream.write_all(&encode_accept_upload_req()).await.unwrap();
+            let request = read_packet(&mut stream).await;
+            assert_eq!(request[5], OP_REQUESTPARTS);
+            assert_eq!(
+                decode_request_parts_payload(&request[6..], false).unwrap(),
+                (hash, vec![(0, size)])
+            );
+        }
+        if queued || end == UploadEnd::SiblingLeased {
+            // A different peer delivered the last piece. A queued peer has no
+            // lease to retire; a redundant lease can wake before the Core drain.
+            runtime
+                .store_piece_data(job.token, 0, &payload)
+                .await
+                .unwrap();
+            if end == UploadEnd::SiblingLeased {
+                runtime.retire_redundant_piece_leases(
+                    job.token,
+                    0,
+                    "192.0.2.48:4662".parse().unwrap(),
+                );
+            } else {
+                runtime.settle_completed_direct_peers(job.token).await;
+            }
+            if end != UploadEnd::SiblingIdle {
+                assert_eq!(
+                    read_packet(&mut stream).await,
+                    encode_packet(OP_EDONKEYPROT, OP_CANCELTRANSFER, &[])
+                );
+            }
+        } else {
+            stream
+                .write_all(&encode_sending_part(&hash, 0, size, &payload, false).unwrap())
+                .await
+                .unwrap();
+        }
         (stream, slot, waiter)
     };
     // A must settle before the peer asks for the second half of B.
     let (outcome, (mut stream, slot, waiter)) = tokio::join!(Box::pin(download), peer);
-    assert_eq!(outcome, Ed2kPeerDownloadOutcome::Completed);
+    let expected = match end {
+        UploadEnd::SiblingQueued | UploadEnd::SiblingLeased | UploadEnd::SiblingIdle => {
+            Ed2kPeerDownloadOutcome::AcceptedButIncomplete
+        }
+        _ => Ed2kPeerDownloadOutcome::Completed,
+    };
+    assert_eq!(outcome, expected);
     assert!(runtime.manifest(job.token).await.unwrap().completed);
     assert_eq!(
         runtime.download_connection_route(job.token, addr.into()),
         DownloadConnectionRoute::Idle
     );
-    if !matches!(end, UploadEnd::Unavailable | UploadEnd::CancelledFirst) {
+    if !matches!(
+        end,
+        UploadEnd::Unavailable | UploadEnd::CancelledFirst | UploadEnd::SiblingIdle
+    ) {
         assert_eq!(runtime.live_peer_connections_from(addr.ip()), 1);
         let queue = runtime.upload_queue_snapshot().await;
         let active = queue
@@ -678,7 +752,7 @@ async fn exercise_continuation(prepared: bool, end: UploadEnd) {
         assert_eq!(active.uploaded_bytes, 4096);
     }
     match end {
-        UploadEnd::Cancel => stream
+        UploadEnd::Cancel | UploadEnd::SiblingQueued | UploadEnd::SiblingLeased => stream
             .write_all(&encode_packet(OP_EDONKEYPROT, OP_CANCELTRANSFER, &[]))
             .await
             .unwrap(),
@@ -692,7 +766,7 @@ async fn exercise_continuation(prepared: bool, end: UploadEnd) {
             .unwrap(),
         UploadEnd::Disconnect => stream.shutdown().await.unwrap(),
         UploadEnd::Shutdown => shutdown.cancel(),
-        UploadEnd::Unavailable | UploadEnd::CancelledFirst => {}
+        UploadEnd::Unavailable | UploadEnd::CancelledFirst | UploadEnd::SiblingIdle => {}
     }
     let mut tail = Vec::new();
     stream.read_to_end(&mut tail).await.unwrap();

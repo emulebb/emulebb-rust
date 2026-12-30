@@ -306,6 +306,12 @@ where
                 break;
             }
             if completed_primary_manifest {
+                if !active_downloads.is_empty() {
+                    // A queued source can own a reverse upload without holding a block lease.
+                    transfer_runtime
+                        .settle_completed_direct_peers(job_token)
+                        .await;
+                }
                 abort_and_drain_direct_downloads(
                     &mut active_downloads,
                     &mut detached_reask_endpoints,

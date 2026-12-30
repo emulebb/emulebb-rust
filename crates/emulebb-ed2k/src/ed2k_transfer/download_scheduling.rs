@@ -83,6 +83,39 @@ impl Ed2kTransferRuntime {
         }))
     }
 
+    /// Observe completion of the primary job for this physical connection.
+    pub(crate) fn direct_completion(
+        &self,
+        token: JobToken,
+    ) -> Option<tokio::sync::watch::Receiver<bool>> {
+        Some(
+            self.active_job_session(token)?
+                .get(&token.job_id)?
+                .direct_completion
+                .subscribe(),
+        )
+    }
+
+    /// Give established peers a chance to hand off live reverse uploads before
+    /// Core aborts leftover dials. No connection means no subscribers or delay.
+    pub async fn settle_completed_direct_peers(&self, token: JobToken) {
+        let Some(signal) = self.active_job_session(token).and_then(|sessions| {
+            sessions
+                .get(&token.job_id)
+                .map(|session| session.direct_completion.clone())
+        }) else {
+            return;
+        };
+        if signal.send(true).is_err() {
+            return;
+        }
+        // WHY: a stalled transport must not hold a completed job indefinitely.
+        // The connection owner uses a shorter grace to retire partial frames.
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(1), signal.closed()).await;
+        // A later recheck may reopen the same storage generation.
+        signal.send_replace(false);
+    }
+
     pub(crate) fn download_yield_signal(
         &self,
         token: JobToken,
