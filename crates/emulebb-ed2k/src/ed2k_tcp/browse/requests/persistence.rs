@@ -361,6 +361,60 @@ mod tests {
         assert!(snapshot.is_some());
     }
 
+    #[test]
+    #[ignore = "controlled known-peer admission burst on a paused blocking pool"]
+    fn known_peer_retention_observation_admission_is_bounded() {
+        let store = MetadataStore::in_memory().unwrap();
+        let registry = PeerBrowseRegistry::with_store(store.clone(), Arc::new(BanStore::new()));
+        let permits = &registry.persistence.as_ref().unwrap().observations;
+        let capacity = permits.available_permits();
+        assert_eq!(capacity, 64);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        let (resume, paused) = std::sync::mpsc::channel();
+        let (started, ready) = std::sync::mpsc::channel();
+        let gate = runtime.spawn_blocking(move || {
+            started.send(()).unwrap();
+            let _ = paused.recv();
+        });
+        ready.recv_timeout(Duration::from_secs(5)).unwrap();
+        runtime.block_on(async {
+            let mut sessions = Vec::new();
+            for index in 1..=96u8 {
+                let endpoint = format!("192.0.2.{index}:4662").parse().unwrap();
+                let session = registry
+                    .register([index; 16], endpoint, true, false, Ed2kStringEncoding::Utf8)
+                    .unwrap();
+                session.observe_connected(true);
+                sessions.push(session);
+            }
+            assert_eq!(permits.available_permits(), 0);
+            resume.send(()).unwrap();
+            gate.await.unwrap();
+            let _drained = tokio::time::timeout(
+                Duration::from_secs(10),
+                permits.acquire_many(capacity as u32),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            let rows = store
+                .list_known_peers(unix_seconds(), None, 100, None)
+                .unwrap();
+            assert_eq!(rows.len(), capacity);
+            assert!(rows.iter().all(|row| row.direct_route));
+            eprintln!(
+                "known-peer-burst submitted={} admitted={} admission_misses={}",
+                sessions.len(),
+                rows.len(),
+                sessions.len() - rows.len()
+            );
+        });
+    }
+
     #[tokio::test]
     async fn automatic_browse_only_occurs_on_future_capable_connections() {
         let root = tempfile::tempdir().unwrap();

@@ -1023,6 +1023,8 @@ mod tests {
     };
     use emulebb_kad_proto::Ed2kHash;
 
+    mod page_cost;
+
     const HASH: [u8; 16] = [3; 16];
 
     fn endpoint() -> SocketAddr {

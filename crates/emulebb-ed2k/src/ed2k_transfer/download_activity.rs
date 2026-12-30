@@ -5,6 +5,9 @@ use std::time::{Duration, Instant};
 use super::Ed2kTransferRuntime;
 use emulebb_metadata::{DownloadRouteSource, JobToken};
 
+#[cfg(test)]
+mod availability;
+
 const DOWNLOAD_ACTIVITY_STALE_AFTER: Duration = Duration::from_secs(30);
 
 /// Borrowed diagnostic scalars. A source page never needs to clone a peer's
@@ -401,9 +404,13 @@ impl Ed2kTransferRuntime {
         let Some(sessions) = self.active_job_session(token) else {
             return false;
         };
+        #[cfg(test)]
+        let waiting = Instant::now();
         let Ok(mut sources) = self.download_sources.lock() else {
             return false;
         };
+        #[cfg(test)]
+        let _probe = availability::Probe::entered(waiting, 0);
         let peers = sources.entry(token).or_default();
         evict_stale_sources(peers, now);
         let entry = peers
@@ -836,9 +843,14 @@ impl Ed2kTransferRuntime {
             return None;
         }
         let mut counts = vec![0u32; part_total as usize];
+        #[cfg(test)]
+        let waiting = Instant::now();
         let Ok(sources) = self.download_sources.lock() else {
             return budget.is_none().then_some(counts);
         };
+        #[cfg(test)]
+        let mut probe =
+            availability::Probe::entered(waiting, counts.capacity() * std::mem::size_of::<u32>());
         let Some(peers) = sources.get(&token) else {
             return Some(counts);
         };
@@ -868,6 +880,11 @@ impl Ed2kTransferRuntime {
             .collect::<Vec<_>>();
         live.sort_unstable_by_key(|peer| peer.user_hash);
         let mut seen = vec![0u8; counts.len().div_ceil(8)];
+        #[cfg(test)]
+        probe.scratch(
+            live.capacity() * std::mem::size_of::<&Ed2kSourceActivity>(),
+            seen.capacity(),
+        );
         let mut previous = None;
         for peer in live {
             if peer.user_hash.is_none() || peer.user_hash != previous {
