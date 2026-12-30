@@ -445,6 +445,11 @@ pub(crate) fn search_summary_response(
             "lengthSeconds":s.media_length_seconds,"bitrateKbps":s.media_bitrate_kbps,"codec":s.media_codec},
         "rating":s.rating,"aichHash":(!s.aich_hash.is_empty()).then_some(&s.aich_hash),"complete":s.complete,"directory":s.directory,
         "extension":ed2k_file_extension(&s.name).unwrap_or_default(),
+        "nameWarning":row.title_conflict.map(|evidence|json!({
+            "reason":"conflicting-titles",
+            "distinctTitles":evidence.titles, "reportingNetworks":evidence.reporting_networks,
+            "observationsReviewed":evidence.observations_reviewed, "truncated":evidence.truncated,
+        })),
         "local":{"inLibrary":row.local.in_library,"onDisk":row.local.on_disk,"shared":row.local.shared,
             "downloadId":row.local.download_id.map(|id|id.to_string()),
             "lastCompletedAt":row.local.last_completed_at_s,

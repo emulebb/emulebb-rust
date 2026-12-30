@@ -212,7 +212,8 @@ pub use search_model::{
     MetadataSearchResultHeader, MetadataSearchResultObservation, MetadataSearchResultSort,
     MetadataSearchResultSummary, MetadataSearchResultsQuery, MetadataSearchSortOrder,
     MetadataSearchSpec, MetadataSearchStatus, MetadataSearchTransition,
-    MetadataSearchTransitionReceipt, MetadataSortedSearchResults, MissingSearchParent,
+    MetadataSearchTransitionReceipt, MetadataSortedSearchResults, MetadataTitleConflict,
+    MissingSearchParent,
 };
 pub use search_store::{MetadataSearchCommitUncertain, normalized_search_query};
 pub use shared_membership_store::ObservedRootChanged;
