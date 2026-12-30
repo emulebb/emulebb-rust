@@ -14,6 +14,7 @@ mod from_150;
 mod from_151;
 mod from_152;
 mod from_153;
+mod from_154;
 
 pub(super) const STEPS: &[Migration] = &[
     from_147::STEP,
@@ -23,4 +24,5 @@ pub(super) const STEPS: &[Migration] = &[
     from_151::STEP,
     from_152::STEP,
     from_153::STEP,
+    from_154::STEP,
 ];

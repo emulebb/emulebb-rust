@@ -15,7 +15,10 @@ it("reads and filters an offline peer's stored browse before queueing a file", a
   const peer = { id: "3", userHash: hash, endpoint: "192.0.2.20:4662", friendName: null,
     connected: false, browseAvailable: false, lastSeenAt: 100, lastAttemptAt: 150,
     lastAttemptStatus: "timeout", lastSuccessfulAt: 120 };
-  const file = { fileHash: hash, displayName: "Canary.bin", sizeBytes: 12, directory: "Samples" };
+  const file = {
+    fileHash: hash, displayName: "Canary.bin", sizeBytes: 12, directory: "Samples",
+    peerMetadata: { rating: 4, artist: "Écho", lengthSeconds: 61, bitrateKbps: 320 },
+  };
   const get = vi.spyOn(client, "get").mockResolvedValue({ files: [file], total: 1, offset: 0, savedAt: 120 });
   const getPage = vi.spyOn(client, "getPage").mockImplementation(async (path) => {
     const continued = path.includes("cursor=");
@@ -35,6 +38,8 @@ it("reads and filters an offline peer's stored browse before queueing a file", a
   expect(getPage).toHaveBeenLastCalledWith("peers?limit=50", expect.any(AbortSignal));
   fireEvent.click(await screen.findByRole("button", { name: "View saved files" }));
   expect(await screen.findByText("Canary.bin")).toBeVisible();
+  expect(screen.getByText("Reported by peer")).toBeVisible();
+  expect(screen.getByText("Rated 4/5 · Artist: Écho · 1:01 · 320 kbps")).toBeVisible();
   expect(post).not.toHaveBeenCalled();
   fireEvent.input(screen.getByRole("textbox", { name: "Filter shared files" }), { target: { value: "canary" } });
   await waitFor(() => expect(get).toHaveBeenLastCalledWith("peers/3/browse-snapshot?offset=0&limit=100&filter=canary", expect.any(AbortSignal)));
@@ -141,6 +146,7 @@ describe("DownloadsView", () => {
     expect(within(lowId).getByRole("button", { name: "Shared-file browsing unavailable" })).toBeDisabled();
     fireEvent.click(within(direct).getByRole("button", { name: "Browse shared files" }));
     expect(await screen.findByText("Canary.bin")).toBeVisible();
+    expect(screen.queryByText("Reported by peer")).not.toBeInTheDocument();
     expect(post).toHaveBeenCalledWith("downloads/1/sources/7/operations/browse");
   });
 

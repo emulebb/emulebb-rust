@@ -275,6 +275,7 @@ export type PeerBrowsePage = {
     fileHash: string;
     displayName: string;
     sizeBytes: number;
+    peerMetadata?: Partial<SearchResultMedia> & { rating?: number };
   }>;
 };
 

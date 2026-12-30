@@ -780,15 +780,9 @@ impl PeerBrowseRegistry {
         let id = target.search;
         let r = state.searches.get(&id)?;
         if opcode == OP_ASKSHAREDDENIEDANS {
-            state.finish(
-                id,
-                if payload.is_empty() {
-                    PeerBrowseStatus::Denied
-                } else {
-                    PeerBrowseStatus::Malformed
-                },
-                now,
-            );
+            // Stock and aMule use the opcode as the verdict. A peer's
+            // optional trailing data cannot grant access or supply files.
+            state.finish(id, PeerBrowseStatus::Denied, now);
             return None;
         }
         let strings = r.strings;
@@ -909,11 +903,16 @@ fn read_files(
     let directory: Option<Arc<str>> = raw_dir
         .filter(|_| !files.is_empty())
         .map(|raw| strings.decode(raw).into());
-    // Charge heap capacity for filenames, the result slice and shared directory string,
+    // Charge filenames and optional metadata, the result slice and shared directory string,
     // plus a conservative allowance for chunk and reference-count allocations.
     let charge = files
         .iter()
-        .map(|file| file.display_name.capacity() + size_of::<PeerBrowseResult>())
+        .map(|file| {
+            let extra = file.metadata.as_deref().map_or(0, |metadata| {
+                std::mem::size_of_val(metadata) + metadata.heap_bytes()
+            });
+            file.display_name.capacity() + size_of::<PeerBrowseResult>() + extra
+        })
         .sum::<usize>()
         + directory
             .as_ref()
@@ -957,6 +956,8 @@ mod tests {
                 strings: Ed2kStringEncoding::Utf8,
                 emule_family: true,
                 compact_tags: true,
+                integer_media_length: true,
+                numeric_media_tags: false,
                 local_endpoint: None,
                 supports_large_files: true,
             },
@@ -971,6 +972,7 @@ mod tests {
             file_hash: Ed2kHash(hash),
             display_name: format!("Sample-{n:06}.pdf"),
             file_size: n + 1,
+            metadata: None,
         }
     }
 
@@ -1099,6 +1101,52 @@ mod tests {
     }
 
     #[test]
+    fn an_explicit_denial_with_trailing_data_never_supplies_entries() {
+        let reg = PeerBrowseRegistry::default();
+        let mut guard = session(&reg, false);
+        let id = reg.start(Some(HASH), endpoint()).unwrap().search_id;
+        assert!(guard.try_recv().is_some());
+        let body = response(None, &[file(9)]);
+        assert!(
+            guard
+                .handle_reply(OP_ASKSHAREDDENIEDANS, &body[6..])
+                .is_none()
+        );
+        let page = reg.page(id, 0, 1).unwrap();
+        assert_eq!(page.status, PeerBrowseStatus::Denied);
+        assert!(page.files.is_empty());
+    }
+
+    #[test]
+    fn peer_claims_charge_box_and_text_capacity_only_for_rich_entries() {
+        let decode = |row| {
+            let packet = response(None, &[row]);
+            let Received::Files(rows, charge) =
+                read_files(&packet[6..], Ed2kStringEncoding::Utf8, 1, None).unwrap()
+            else {
+                panic!("expected a file reply");
+            };
+            (rows, charge)
+        };
+        let (plain, base) = decode(file(3));
+        assert!(plain[0].file.metadata.is_none());
+        let mut rich = file(3);
+        rich.metadata = Some(Box::new(emulebb_metadata::PeerBrowseMetadata {
+            rating: 4,
+            artist: "Écho".into(),
+            length_seconds: 123,
+            ..Default::default()
+        }));
+        let (rows, charge) = decode(rich.clone());
+        assert_eq!(rows[0].file, rich);
+        let metadata = rows[0].file.metadata.as_deref().unwrap();
+        assert_eq!(
+            charge - base,
+            std::mem::size_of_val(metadata) + metadata.heap_bytes()
+        );
+    }
+
+    #[test]
     fn capability_denial_disconnect_timeout_and_stale_reply_are_distinct() {
         let reg = PeerBrowseRegistry::default();
         let mut guard = session(&reg, false);
@@ -1200,11 +1248,24 @@ mod tests {
             let ask = next.take().unwrap();
             assert_eq!(split_browse_directory(&ask[6..]).unwrap().0, label);
             let first = (i * 10_000) as u64;
-            let rows: Vec<_> = (first..first + 10_000).map(file).collect();
+            let mut rows: Vec<_> = (first..first + 10_000).map(file).collect();
+            // A metadata-bearing record on each directory boundary must stay
+            // attached to its own file when the caller pages across chunks.
+            rows[0].metadata = Some(Box::new(emulebb_metadata::PeerBrowseMetadata {
+                rating: 3,
+                title: format!("Title {i}"),
+                ..Default::default()
+            }));
             let frame = response(Some(label), &rows);
             next = guard.handle_reply(frame[5], &frame[6..]);
         }
         assert!(next.is_none());
+        let boundary = reg.page(id, 89_999, 2).unwrap();
+        assert!(boundary.files[0].file.metadata.is_none());
+        assert_eq!(
+            boundary.files[1].file.metadata.as_ref().unwrap().title,
+            "Title 9"
+        );
         let last = reg.page(id, 99_998, MAX_PAGE).unwrap();
         assert_eq!(last.total, 100_000);
         assert_eq!(last.status, PeerBrowseStatus::Complete);

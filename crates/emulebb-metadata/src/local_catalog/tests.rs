@@ -236,20 +236,37 @@ fn large_catalog_uses_hash_seeks_and_path_cursors() {
     assert!(affected_next[0].0 > affected_first.last().unwrap().0);
     // Browse is one row per currently eligible content. Private root names
     // never enter the consumer and a withdrawn membership disappears at once.
+    store
+        .connection()
+        .unwrap()
+        .execute(
+            "UPDATE known_files SET rating=2, media_extractor_version=1, media_title='Last entry'
+         WHERE id=100000",
+            [],
+        )
+        .unwrap();
     let mut browsed = 0;
     store
-        .visit_verified_peer_files(MetadataPeerBrowseView::Flat, 0..=i64::MAX, 32, |file| {
+        .visit_verified_peer_files(MetadataPeerBrowseView::Flat, 0..=i64::MAX, 32, 1, |file| {
             assert_ne!(file.id, 1);
             assert_eq!(file.name, format!("sample-{:06}.bin", file.id));
             assert_eq!(file.size, 32);
+            if file.id == 100_000 {
+                let metadata = file.metadata.as_deref().unwrap();
+                assert_eq!(
+                    (metadata.rating, metadata.title.as_str()),
+                    (2, "Last entry")
+                );
+            }
             browsed += 1;
             Ok(true)
         })
         .unwrap();
     assert_eq!(browsed, 99_999);
+    assert_peer_browse_metadata(&store);
     assert_peer_partial_views(&store);
     store
-        .visit_verified_peer_files(MetadataPeerBrowseView::Flat, 1..=10, 31, |_| {
+        .visit_verified_peer_files(MetadataPeerBrowseView::Flat, 1..=10, 31, 1, |_| {
             panic!("peer size ceiling must exclude every 32-byte file")
         })
         .unwrap();
@@ -259,7 +276,7 @@ fn large_catalog_uses_hash_seeks_and_path_cursors() {
         .execute("UPDATE known_files SET sharing_enabled=0 WHERE id=2", [])
         .unwrap();
     store
-        .visit_verified_peer_files(MetadataPeerBrowseView::Flat, 2..=2, 32, |_| {
+        .visit_verified_peer_files(MetadataPeerBrowseView::Flat, 2..=2, 32, 1, |_| {
             panic!("individual sharing disable must override physical library presence")
         })
         .unwrap();
@@ -694,6 +711,69 @@ fn large_catalog_uses_hash_seeks_and_path_cursors() {
 
 // Reuse the physically verified sample at known_file_id 2 to exercise both
 // authorities for one hash, including the independent stopped download source.
+fn assert_peer_browse_metadata(store: &MetadataStore) {
+    let read = |view, version| {
+        let mut files = Vec::new();
+        store
+            .visit_verified_peer_files(view, 3..=4, 32, version, |row| {
+                files.push(row.metadata);
+                Ok(true)
+            })
+            .unwrap();
+        files
+    };
+    use MetadataPeerBrowseView::{CompleteDirectory, Flat};
+    assert_eq!(read(Flat, 1), [None, None]);
+    store
+        .connection()
+        .unwrap()
+        .execute(
+            "UPDATE known_files SET rating=4,media_extractor_version=1,media_artist='Écho',
+        media_album='Uno',media_title='Two',media_codec='FLAC',media_length_seconds=42,
+        media_bitrate_kbps=320 WHERE id=3",
+            [],
+        )
+        .unwrap();
+    let expected = crate::PeerBrowseMetadata {
+        rating: 4,
+        artist: "Écho".into(),
+        album: "Uno".into(),
+        title: "Two".into(),
+        codec: "FLAC".into(),
+        length_seconds: 42,
+        bitrate_kbps: 320,
+    };
+    for view in [Flat, CompleteDirectory] {
+        assert_eq!(read(view, 1), [Some(Box::new(expected.clone())), None]);
+        assert_eq!(
+            read(view, 2),
+            [
+                Some(Box::new(crate::PeerBrowseMetadata {
+                    rating: 4,
+                    ..Default::default()
+                })),
+                None
+            ]
+        );
+    }
+    store
+        .connection()
+        .unwrap()
+        .execute(
+            "UPDATE known_files SET media_artist=?1, media_album=?2, media_title='  ' WHERE id=3",
+            rusqlite::params!["é".repeat(513), "bad\0value"],
+        )
+        .unwrap();
+    let files = read(Flat, 1);
+    let result = files[0].as_ref().unwrap();
+    assert!(result.artist.is_empty() && result.album.is_empty() && result.title.is_empty());
+    assert_eq!(result.codec, "FLAC");
+    store.connection().unwrap().execute(
+        "UPDATE known_files SET rating=0, media_extractor_version=0, media_artist='', media_album='',
+        media_title='', media_codec='', media_length_seconds=0, media_bitrate_kbps=0 WHERE id=3", [],
+    ).unwrap();
+}
+
 fn assert_peer_partial_views(store: &MetadataStore) {
     use MetadataPeerBrowseView::{DirectoryList, Flat, IncompleteDirectory};
     let token = store
@@ -708,10 +788,27 @@ fn assert_peer_partial_views(store: &MetadataStore) {
         .unwrap()
         .job
         .token;
+    store.connection().unwrap().execute(
+        "UPDATE known_files SET rating=4, media_extractor_version=1, media_title='Complete only'
+         WHERE id=2", [],
+    ).unwrap();
     let read = |view| {
         let mut found = Vec::new();
         let queue = store
-            .visit_verified_peer_files(view, 2..=2, 32, |file| {
+            .visit_verified_peer_files(view, 2..=2, 32, 1, |file| {
+                let metadata = file.metadata.as_deref().unwrap();
+                assert_eq!(metadata.rating, 4);
+                if file.partial {
+                    assert_eq!(
+                        *metadata,
+                        crate::PeerBrowseMetadata {
+                            rating: 4,
+                            ..Default::default()
+                        }
+                    );
+                } else {
+                    assert_eq!(metadata.title, "Complete only");
+                }
                 found.push((file.partial, file.name));
                 Ok(true)
             })

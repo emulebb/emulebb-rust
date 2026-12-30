@@ -320,13 +320,86 @@ fn prior_source_profile(profile: &Path, revision: i64) -> Connection {
 }
 
 #[test]
+fn schema_154_keeps_sparse_peer_files_settings_and_original_backup() {
+    let temp = tempfile::tempdir().unwrap();
+    let profile = temp.path();
+    let db = old_profile(profile, 154);
+    db.execute_batch(ENSURE_COMPATIBILITY_TABLE).unwrap();
+    db.execute_batch(
+        "DROP TABLE peer_browse_snapshot_metadata;
+         INSERT INTO profile_compatibility(id, stable_schema) VALUES (1,154);
+         INSERT INTO known_peers(id, user_hash, endpoint, direct_route, last_seen_at_s, browse_generation)
+           VALUES (9,x'11111111111111111111111111111111','192.0.2.1:4662',1,100,3);
+         INSERT INTO peer_browse_snapshots VALUES (9,3,100,99);
+         INSERT INTO peer_browse_snapshot_files
+           VALUES (9,0,'Library',x'22222222222222222222222222222222','Sample.bin',10,'sample bin library');",
+    )
+    .unwrap();
+    let overrides = r#"{"transfers":{"maxConcurrentDownloads":null}}"#;
+    db.execute(
+        "UPDATE app_settings SET overrides_json = ?, revision = 7 WHERE id=1",
+        [overrides],
+    )
+    .unwrap();
+    let identity = profile_identity(&db).unwrap();
+    drop(db);
+
+    let prepared = prepare_owned(
+        profile,
+        "stable",
+        migrations::MIN_SUPPORTED_SCHEMA,
+        migrations::STEPS,
+    )
+    .unwrap();
+    let backup = backup_directory(profile, prepared.pending.as_ref().unwrap().id);
+    prepared.finish(profile).unwrap();
+
+    for (directory, revision) in [(backup.as_path(), 154), (profile, SCHEMA_VERSION)] {
+        let db = existing_database(directory).unwrap().unwrap();
+        assert_eq!(schema_version(&db).unwrap(), revision);
+        assert_eq!(profile_identity(&db).unwrap(), identity);
+        assert_eq!(
+            fs::read_to_string(directory.join(PROFILE_SETTINGS_FILE)).unwrap(),
+            BOOTSTRAP
+        );
+        let settings = db
+            .query_row(
+                "SELECT revision, overrides_json FROM app_settings",
+                [],
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
+            )
+            .unwrap();
+        assert_eq!(settings, (7, overrides.to_owned()));
+        let charge: i64 = db.query_row(
+            "SELECT logical_bytes FROM peer_browse_snapshots WHERE peer_id=9 AND attempt_generation=3",
+            [], |row| row.get(0),
+        ).unwrap();
+        assert_eq!(charge, 99);
+        let has_metadata: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='peer_browse_snapshot_metadata')",
+            [], |row| row.get(0),
+        ).unwrap();
+        assert_eq!(has_metadata, revision == SCHEMA_VERSION);
+    }
+    let store = MetadataStore::open(profile.join(PROFILE_METADATA_FILE)).unwrap();
+    let page = store
+        .saved_peer_browse(9, "sample", Some("Library"), 0, 1)
+        .unwrap()
+        .unwrap();
+    assert_eq!((page.saved_at_s, page.total), (100, 1));
+    assert_eq!(page.files[0].file_hash, [0x22; 16]);
+    assert!(page.files[0].metadata.is_none());
+}
+
+#[test]
 fn schema_153_keeps_kad_clocks_without_inventing_a_source_route() {
     let temp = tempfile::tempdir().unwrap();
     let profile = temp.path();
     let db = old_profile(profile, 153);
     db.execute_batch(ENSURE_COMPATIBILITY_TABLE).unwrap();
     db.execute_batch(
-        "ALTER TABLE kad_outbound_publish_schedule DROP COLUMN source_route;
+        "DROP TABLE peer_browse_snapshot_metadata;
+         ALTER TABLE kad_outbound_publish_schedule DROP COLUMN source_route;
          ALTER TABLE kad_outbound_publish_schedule DROP COLUMN buddy_kad_port;
          ALTER TABLE kad_outbound_publish_schedule DROP COLUMN buddy_ip;
          ALTER TABLE kad_outbound_publish_schedule DROP COLUMN source_udp_port;

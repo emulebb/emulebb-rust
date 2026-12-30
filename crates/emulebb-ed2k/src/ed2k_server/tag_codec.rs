@@ -20,15 +20,15 @@ pub(crate) enum DecodedTagValue {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) enum DecodedTagName {
+pub(crate) enum DecodedTagName {
     Numeric(u8),
     Text(String),
 }
 
 #[derive(Debug, Clone, PartialEq)]
-pub(super) struct DecodedTag {
-    pub(super) name: DecodedTagName,
-    pub(super) value: Option<DecodedTagValue>,
+pub(crate) struct DecodedTag {
+    pub(crate) name: DecodedTagName,
+    pub(crate) value: Option<DecodedTagValue>,
     pub(super) base_type: u8,
 }
 
@@ -42,7 +42,7 @@ pub(crate) fn push_u32_tag(payload: &mut Vec<u8>, name: u8, value: u32) {
 /// Write a legacy textual-name tag with an exact UINT32 value type.
 ///
 /// Capability negotiation and legacy server offers use this exact wire type.
-pub(super) fn push_named_u32_tag(payload: &mut Vec<u8>, name: &str, value: u32) {
+pub(crate) fn push_named_u32_tag(payload: &mut Vec<u8>, name: &str, value: u32) {
     payload.push(TAGTYPE_UINT32);
     payload.extend_from_slice(
         &u16::try_from(name.len())
@@ -90,8 +90,7 @@ pub(crate) fn push_short_int_tag(payload: &mut Vec<u8>, name: u8, value: u64) {
 }
 
 /// `WriteNewEd2kTag` integer encoding with a legacy textual tag name.
-#[cfg(test)]
-pub(super) fn push_named_int_tag(payload: &mut Vec<u8>, name: &str, value: u64) {
+pub(crate) fn push_named_int_tag(payload: &mut Vec<u8>, name: &str, value: u64) {
     let (tag_type, value_bytes): (u8, Vec<u8>) = if value <= u64::from(u8::MAX) {
         (TAGTYPE_UINT8, vec![value as u8])
     } else if value <= u64::from(u16::MAX) {
@@ -160,7 +159,7 @@ pub(crate) fn push_short_string_tag(
 }
 
 /// Write a textual-name string tag with the selected stock tag format.
-pub(super) fn push_named_string_tag(
+pub(crate) fn push_named_string_tag(
     payload: &mut Vec<u8>,
     name: &str,
     value: &str,
@@ -228,7 +227,7 @@ pub(crate) fn decode_tag_value(
     Ok((numeric_name, tag.value, rest))
 }
 
-pub(super) fn decode_tag_details(
+pub(crate) fn decode_tag_details(
     mut bytes: &[u8],
     encoding: Ed2kStringEncoding,
 ) -> Result<(DecodedTag, &[u8])> {

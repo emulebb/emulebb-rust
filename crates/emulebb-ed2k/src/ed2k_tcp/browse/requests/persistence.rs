@@ -281,6 +281,7 @@ async fn save_on_completion(
                     file_hash: row.file.file_hash.0,
                     display_name: &row.file.display_name,
                     size_bytes: row.file.file_size,
+                    metadata: row.file.metadata.as_deref(),
                 }
             }))
         });
@@ -329,6 +330,7 @@ mod tests {
                     file_hash: emulebb_kad_proto::Ed2kHash([number; 16]),
                     display_name: format!("Sample-{number}.bin"),
                     file_size: 10,
+                    metadata: None,
                 },
             });
             state
@@ -353,6 +355,7 @@ mod tests {
                     file_hash: row.file.file_hash.0,
                     display_name: &row.file.display_name,
                     size_bytes: row.file.file_size,
+                    metadata: row.file.metadata.as_deref(),
                 }
             }));
         assert!(snapshot.is_some());

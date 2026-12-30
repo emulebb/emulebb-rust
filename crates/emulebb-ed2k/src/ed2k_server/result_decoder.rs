@@ -360,14 +360,14 @@ fn decode_search_result_entry(payload: &[u8]) -> Result<(Ed2kSearchFile, &[u8])>
     ))
 }
 
-fn decode_media_length(value: &DecodedTagValue) -> Option<u32> {
+pub(crate) fn decode_media_length(value: &DecodedTagValue) -> Option<u32> {
     match value {
         DecodedTagValue::String(value) => parse_media_length(value),
         _ => decode_media_u32(value),
     }
 }
 
-fn decode_media_u32(value: &DecodedTagValue) -> Option<u32> {
+pub(crate) fn decode_media_u32(value: &DecodedTagValue) -> Option<u32> {
     match value {
         DecodedTagValue::Unsigned(value) => u32::try_from(*value).ok(),
         DecodedTagValue::String(value) => value.trim().parse().ok(),

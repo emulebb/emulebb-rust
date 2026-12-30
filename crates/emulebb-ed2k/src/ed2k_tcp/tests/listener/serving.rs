@@ -676,6 +676,7 @@ async fn listener_disconnects_browse_on_oversized_directory_answer() {
         file_hash: Ed2kHash::from_bytes([0x71; 16]),
         display_name: "valid.bin".into(),
         file_size: 42,
+        metadata: None,
     };
     tokio::time::timeout(Duration::from_secs(5), async {
         read_until_opcode(&mut stream, OP_EDONKEYPROT, OP_ASKSHAREDDIRS).await;
@@ -691,6 +692,8 @@ async fn listener_disconnects_browse_on_oversized_directory_answer() {
             PeerBrowseEncoding {
                 strings: Ed2kStringEncoding::Utf8,
                 compact_tags: true,
+                integer_media_length: true,
+                numeric_media_tags: false,
                 emule_family: true,
                 supports_large_files: true,
                 local_endpoint: None,

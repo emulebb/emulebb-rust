@@ -247,7 +247,7 @@ mod shared_file_publication;
 mod source_publish;
 mod transfer_control_api;
 pub use peer_browse_api::{
-    KnownPeerView, PEER_BROWSE_MAX_OFFSET, SavedBrowseFile, SavedBrowsePage,
+    KnownPeerView, PEER_BROWSE_MAX_OFFSET, PeerBrowseFileView, SavedBrowsePage,
 };
 mod transfer_create_api;
 pub use transfer_create_api::DownloadCreateReply;
