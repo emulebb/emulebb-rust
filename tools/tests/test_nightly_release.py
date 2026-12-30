@@ -311,6 +311,27 @@ class TestNightlyNotes(unittest.TestCase):
         self.assertNotIn("incompatible with the previous build", rendered)
         self.assertNotIn("experimental profile", rendered)
 
+    def test_readme_matches_the_migration_registry_and_rejects_stale_ranges(self) -> None:
+        NIGHTLY.verify_profile_guidance(NIGHTLY.ROOT)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for name, text in (
+                (NIGHTLY.METADATA_SCHEMA_PATH, "pub const SCHEMA_VERSION: i64 = 205;"),
+                (NIGHTLY.PROFILE_MIGRATION_PATH, "pub(super) const MIN_SUPPORTED_SCHEMA: i64 = 190;"),
+            ):
+                path = root / name
+                path.parent.mkdir(parents=True)
+                path.write_text(text, encoding="utf-8")
+            readme = root / "README.md"
+            valid = "Schema 205 opens directly. For schemas\n190–204, a backup is required."
+            readme.write_text(valid, encoding="utf-8")
+            NIGHTLY.verify_profile_guidance(root)
+            for stale in (valid.replace("205", "204"), valid.replace("190", "191"),
+                          valid.replace("204", "203"), valid + " " + valid, ""):
+                with self.subTest(stale=stale), self.assertRaisesRegex(RuntimeError, "README.md"):
+                    readme.write_text(stale, encoding="utf-8")
+                    NIGHTLY.verify_profile_guidance(root)
+
     def test_numbered_highlights_stay_with_their_stable_release(self) -> None:
         for channel, version in (("stable", "0.1.2"), ("candidate", "0.1.2"), ("stable", "0.1.3")):
             with self.subTest(channel=channel, version=version):
@@ -327,6 +348,8 @@ class TestNightlyNotes(unittest.TestCase):
                     self.assertIn("source replies", notes)
                     self.assertIn("public IP change", notes)
                     self.assertIn("retries the scan", notes)
+                    for marker in ("LowID recovery", "VPN port", "check-backup", "Kad", "support report"):
+                        self.assertIn(marker, notes)
                 else:
                     self.assertNotIn("What changed in 0.1.2", notes)
 
