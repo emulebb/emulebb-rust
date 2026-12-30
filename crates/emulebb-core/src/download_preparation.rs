@@ -41,6 +41,7 @@ pub(crate) struct PreparedDownloadSource {
 pub(crate) enum DownloadPreparation {
     Waiting,
     Direct(PreparedDownloadSource),
+    Handoff(Box<crate::download_attempts::HandoffRequest>),
     Callback(Box<crate::download_callback::PreparedCallbackSource>),
     Finalization,
 }
@@ -478,6 +479,11 @@ impl EmulebbCore {
                 lease,
             }),
             DirectSourceAdmission::Deferred(retry_delay) => {
+                if retry_delay.is_none() {
+                    state
+                        .download_source_registry
+                        .remember_waiting_job(source, token, hash);
+                }
                 tracing::trace!(job_id = %token.job_id, ?retry_delay, "remembered direct source lease unavailable");
                 None
             }
