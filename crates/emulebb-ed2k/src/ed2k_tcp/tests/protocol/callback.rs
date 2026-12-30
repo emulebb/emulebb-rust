@@ -498,6 +498,57 @@ async fn adopted_callback_session_accepts_simultaneous_hello() {
 }
 
 #[tokio::test]
+async fn crossed_hellos_keep_the_callback_identity_request() {
+    let runtime = ListenerTestRuntime::new(
+        "ed2k-callback-crossed-hellos",
+        listener_hello_identity(),
+        [0x9C; 16],
+        0x3456_789A,
+    )
+    .await;
+    let requester = TcpListener::bind(test_bind_addr()).await.unwrap();
+    let endpoint = requester.local_addr().unwrap();
+    let peer = Ed2kHelloIdentity {
+        tcp_port: endpoint.port(),
+        ..peer_hello_identity()
+    };
+    let peer_ident = test_peer_secure_ident();
+    let (callbacks, shutdown, supervisor) = runtime.spawn_callback_session_supervisor();
+    callbacks
+        .try_start(callback_request(endpoint, Some(peer.user_hash), None))
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (mut stream, _) = requester.accept().await.unwrap();
+        answer_crossed_hellos(
+            &mut stream,
+            &peer,
+            &peer_ident,
+            runtime.secure_ident.public_key_der(),
+            ED2K_SECURE_IDENT_KEY_AND_SIGNATURE_NEEDED,
+        )
+        .await;
+        // The ordered reply proves the listener processed the signature.
+        stream
+            .write_all(&encode_packet(OP_EMULEPROT, OP_PUBLICIP_REQ, &[]))
+            .await
+            .unwrap();
+        let reply = read_packet(&mut stream).await;
+        assert_eq!(reply, encode_public_ip_answer(test_bind_ip()));
+    })
+    .await
+    .unwrap();
+    stop_callback_supervisor(shutdown, supervisor).await;
+    assert_eq!(
+        runtime
+            .transfer_runtime
+            .pinned_secure_ident_public_key(peer.user_hash)
+            .unwrap()
+            .as_deref(),
+        Some(peer_ident.public_key_der())
+    );
+}
+
+#[tokio::test]
 async fn inbound_callback_claim_is_scoped_to_the_server_route() {
     let mut runtime = ListenerTestRuntime::new(
         "ed2k-inbound-ticketed-callback",
