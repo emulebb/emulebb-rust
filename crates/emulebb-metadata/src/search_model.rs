@@ -165,6 +165,8 @@ pub struct MetadataSearchNameQuality {
 #[derive(Debug, Clone)]
 pub struct MetadataSearchNameVote {
     pub normalized_name: String,
+    /// Canonical fallback for this spelling only. A specific field always wins.
+    pub inferred_file_type: Option<&'static str>,
     pub reporter_endpoint: Option<std::net::SocketAddrV4>,
     pub origin: crate::MetadataObservationOrigin,
     pub quality: MetadataSearchNameQuality,

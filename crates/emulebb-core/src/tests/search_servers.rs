@@ -1,6 +1,7 @@
 use super::*;
 use emulebb_metadata::MetadataServerUpdate;
 
+mod kad_eligibility;
 mod session_metadata;
 mod udp_restart;
 

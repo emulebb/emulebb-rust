@@ -3688,6 +3688,7 @@ fn deleting_last_job_preserves_known_file_knowledge_and_search_links() {
                 session_id,
                 name_votes: vec![crate::MetadataSearchNameVote {
                     normalized_name: "Scenario.File.bin".into(),
+                    inferred_file_type: None,
                     origin: crate::MetadataObservationOrigin::Server,
                     reporter_endpoint: Some("192.0.2.9:4661".parse().unwrap()),
                     quality: crate::MetadataSearchNameQuality {

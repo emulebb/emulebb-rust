@@ -265,7 +265,7 @@ fn automatic_search_queue_lane(
     match SearchQueueLane::for_method(&request.method) {
         Some(SearchQueueLane::Server) => Ok(SearchQueueLane::Server),
         Some(SearchQueueLane::Kad) => {
-            crate::kad_public_search::kad_public_search_keyword(&request.query)?;
+            crate::kad_public_search::eligible_keyword(request)?;
             Ok(SearchQueueLane::Kad)
         }
         // The queue only sees compatible lanes, even when the server is busy
@@ -281,11 +281,11 @@ fn automatic_search_queue_lane(
             (false, false) => bail!("search networks are disabled in settings.core"),
             (true, false) => Ok(SearchQueueLane::Server),
             (false, true) => {
-                crate::kad_public_search::kad_public_search_keyword(&request.query)?;
+                crate::kad_public_search::eligible_keyword(request)?;
                 Ok(SearchQueueLane::Kad)
             }
             (true, true) => Ok(
-                if crate::kad_public_search::kad_public_search_keyword(&request.query).is_ok() {
+                if crate::kad_public_search::eligible_keyword(request).is_ok() {
                     SearchQueueLane::Auto
                 } else {
                     SearchQueueLane::Server
