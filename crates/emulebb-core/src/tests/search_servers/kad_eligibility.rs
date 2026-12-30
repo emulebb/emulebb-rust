@@ -68,6 +68,41 @@ fn requests() -> [(SearchCreate, &'static str, &'static str); 4] {
 }
 
 #[tokio::test]
+async fn automatic_mixed_search_dispatches_once_when_only_kad_is_ready() {
+    let core = fixture(true);
+    let search = core
+        .create_search(SearchCreate {
+            query: "(linux OR ubuntu) AND debian".into(),
+            method: "automatic".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    {
+        let mut queue = core.search_queue.lock();
+        let now = std::time::Instant::now();
+        let ready = |server| SearchBackendReadiness { server, kad: true };
+        let tick = queue.tick(now, ready(false));
+        let [dispatch] = tick.dispatches.as_slice() else {
+            panic!("one Kad dispatch expected");
+        };
+        assert_eq!(dispatch.lane, ConcreteSearchLane::Kad);
+        assert_eq!(dispatch.entry.search_id, search.id);
+        assert_eq!(dispatch.entry.request, search.spec);
+        assert_eq!(dispatch.entry.send_attempts, 1);
+        queue.finish(dispatch.lane);
+        assert!(
+            queue
+                .tick(now + SEARCH_QUEUE_DRAIN_SLOT, ready(true))
+                .dispatches
+                .is_empty()
+        );
+        assert!(queue.release_drain_task_if_idle());
+    }
+    core.drain_persistence().await.unwrap();
+}
+
+#[tokio::test]
 async fn kad_only_rejects_impossible_searches_before_allocation_but_accepts_the_ceiling() {
     let core = fixture(false);
     for (mut request, reason, _) in requests() {

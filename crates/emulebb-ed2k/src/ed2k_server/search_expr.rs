@@ -113,12 +113,71 @@ pub fn encode_kad_search_expression(term: &str, criteria: &SearchCriteria) -> Re
     encode_request_tree(term, criteria, SearchTarget::Kad)
 }
 
-/// Return filename terms, including phrase delimiters, for a pure AND tree.
-/// Kad can prefer a rarer unquoted term as its lookup key. OR/NOT trees
-/// return `None` because changing their primary key can exclude valid results.
-pub fn flat_and_search_terms(term: &str) -> Result<Option<Vec<String>>> {
-    let expression = parse_search_expression(term)?;
-    Ok(expression.as_ref().and_then(flatten_and_terms))
+/// Pick one lookup term without changing the restrictive expression.
+/// A pure conjunction uses stock longest-term rearrangement. A mixed
+/// expression prefers the first eligible operand required by every match.
+/// Keep the original first word if there is no such operand.
+pub fn select_kad_search_keyword(
+    query: &str,
+    initial: &str,
+    usable: impl Fn(&str) -> bool,
+) -> Result<String> {
+    let Some(root) = parse_search_expression(query)? else {
+        return Ok(initial.to_owned());
+    };
+    // WHY: an OR branch alone cannot cover the other alternative, and a
+    // matching filename must exclude the right side of NOT. Defer only AND
+    // siblings, bounded by the same operator budget as the wire expression.
+    let mut pending = [&root; MAX_SEARCH_OPERATORS];
+    let mut depth = 0;
+    let mut node = &root;
+    let mut leading = true;
+    let mut mixed = false;
+    let mut required = None;
+    let mut longest = initial;
+    loop {
+        match node {
+            SearchExprNode::And(left, right) => {
+                let slot = pending
+                    .get_mut(depth)
+                    .context("ED2K search expression too complex")?;
+                *slot = right;
+                depth += 1;
+                node = left;
+                continue;
+            }
+            SearchExprNode::Not(left, _) => {
+                mixed = true;
+                node = left;
+                continue;
+            }
+            SearchExprNode::Or(_, _) => mixed = true,
+            SearchExprNode::Term(word) => {
+                // The original first word can also begin a quoted phrase.
+                if leading && usable(initial) {
+                    required = Some(initial);
+                }
+                if usable(word) {
+                    required.get_or_insert(word.as_str());
+                    if word.len() > longest.len() {
+                        longest = word;
+                    }
+                }
+            }
+        }
+        if depth == 0 {
+            break;
+        }
+        leading = false;
+        depth -= 1;
+        node = pending[depth];
+    }
+    let selected = if mixed {
+        required.unwrap_or(initial)
+    } else {
+        longest
+    };
+    Ok(selected.to_owned())
 }
 
 /// Encode an OP_SEARCHREQUEST expression for `term` plus server-side metatag
@@ -575,6 +634,19 @@ mod extension_tests;
 #[cfg(test)]
 mod criteria_tests {
     use super::*;
+
+    fn flat_and_search_terms(term: &str) -> Result<Option<Vec<String>>> {
+        let expression = parse_search_expression(term)?;
+        Ok(expression.as_ref().and_then(flatten_and_terms))
+    }
+
+    #[test]
+    fn kad_term_selection_respects_the_deferred_operand_limit() {
+        let limit = ["alpha"; MAX_SEARCH_OPERATORS + 1].join(" ");
+        let choose = |query: &str| select_kad_search_keyword(query, "alpha", |_| true);
+        assert_eq!(choose(&limit).unwrap(), "alpha");
+        assert!(choose(&format!("{limit} beta")).is_err());
+    }
 
     fn kw(term: &str) -> Vec<u8> {
         // string param: 01 <u16 len> <bytes>

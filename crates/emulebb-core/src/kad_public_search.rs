@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 
 use anyhow::{Context, Result, ensure};
-use emulebb_ed2k::ed2k_server::{encode_kad_search_expression, flat_and_search_terms};
+use emulebb_ed2k::ed2k_server::{encode_kad_search_expression, select_kad_search_keyword};
 use emulebb_kad_dht::{
     DhtNode, RpcWorkClass, SearchResult as KadSearchResult, types::MAX_KAD_KEYWORD_AVAILABILITY,
 };
@@ -235,41 +235,22 @@ fn kad_public_search_request(request: &SearchCreate) -> Result<(SearchKeyReq, St
 
 fn kad_public_search_keyword(query: &str) -> Result<String> {
     let expression = query.trim();
-    let mut keyword = expression
-        .split(' ')
-        .find(|part| !part.is_empty())
-        .unwrap_or_default()
-        .to_string();
-    if keyword.starts_with('"') {
-        let len = keyword.len();
-        if len > 1 && keyword.ends_with('"') {
-            keyword = keyword[1..len - 1].to_string();
+    let mut first = expression.split(' ').next().unwrap_or_default();
+    if first.starts_with('"') {
+        let len = first.len();
+        if len > 1 && first.ends_with('"') {
+            first = &first[1..len - 1];
         } else if expression
             .char_indices()
             .skip(1)
             .any(|(index, char)| char == '"' && index > len)
         {
-            keyword = keyword[1..].to_string();
+            first = &first[1..];
         }
     }
-    // Stock eMule enables RearrangeKadSearchKeywords by default. For a pure
-    // AND expression it chooses the longest valid unquoted term as the primary
-    // Kad lookup key, which avoids hammering common buckets such as "the" and
-    // normally yields a much more selective result set. OR and NOT trees must
-    // keep their original first term because changing their lookup bucket can
-    // make the boolean predicate incomplete.
-    if let Some(terms) = flat_and_search_terms(expression)? {
-        for candidate in terms {
-            if candidate.len() >= 3
-                && candidate.len() > keyword.len()
-                && !candidate
-                    .chars()
-                    .any(|character| INV_KAD_KEYWORD_CHARS.contains(character))
-            {
-                keyword = candidate;
-            }
-        }
-    }
+    let keyword = select_kad_search_keyword(expression, first, |word| {
+        word.len() >= 3 && !word.chars().any(|ch| INV_KAD_KEYWORD_CHARS.contains(ch))
+    })?;
     // Match kad_keyword_words: measure UTF-8 bytes before the frozen table
     // folds the chosen key, after any stock-compatible AND rearrangement.
     let keyword = keyword.trim();
@@ -346,6 +327,12 @@ mod tests {
             (r#""AND" HD"#, "and"),
             ("Sample OR ab", "sample"),
             ("Sample NOT ab", "sample"),
+            ("linux AND (ubuntu OR debian)", "linux"),
+            ("linux OR ubuntu AND HD", "linux"),
+            ("linux NOT (ubuntu AND debian)", "linux"),
+            ("(linux OR ubuntu) AND (debian NOT extra)", "debian"),
+            ("HD NOT ubuntu AND debian", "debian"),
+            (r#""red pine" AND (ubuntu OR debian)"#, "red"),
             (r#""Sample ab""#, "sample"),
             ("\u{5c71}", "\u{5c71}"),
             ("\u{e9}x", "\u{e9}x"),
@@ -359,6 +346,9 @@ mod tests {
             "ab cd",
             "ab OR Sample",
             "ab NOT Sample",
+            "HD NOT (ubuntu AND debian)",
+            "(linux OR ubuntu) NOT debian",
+            "(linux OR ubuntu AND debian",
             r#""ab Sample""#,
             "\u{e9}",
         ] {
@@ -386,6 +376,31 @@ mod tests {
             );
             retain_matching_keyword_names(&mut result, &primary, &wire.restrictive_payload);
             assert_eq!(result.names, ["HD.MP3"]);
+        }
+    }
+
+    #[test]
+    fn mixed_search_looks_up_the_required_term_and_keeps_both_alternatives() {
+        for query in ["(linux OR ubuntu) AND debian", "linux OR ubuntu AND debian"] {
+            let (wire, primary) = kad_public_search_request(&request(query)).unwrap();
+            assert_eq!(primary, "debian", "{query}");
+            assert_eq!(wire.target, keyword_hash_target("debian"));
+            assert_eq!(
+                wire.restrictive_payload,
+                b"\x00\x00\x00\x01\x01\x05\x00linux\x01\x06\x00ubuntu\x01\x06\x00debian"
+            );
+            let mut result = KadSearchResult::from_tags(
+                Ed2kHash::from_bytes([1; 16]),
+                vec![
+                    Tag::filename("linux.debian.bin"),
+                    Tag::filename("ubuntu.debian.bin"),
+                    Tag::filename("debian.bin"),
+                    Tag::filename("ubuntu.bin"),
+                    Tag::filesize(4096),
+                ],
+            );
+            retain_matching_keyword_names(&mut result, &primary, &wire.restrictive_payload);
+            assert_eq!(result.names, ["linux.debian.bin", "ubuntu.debian.bin"]);
         }
     }
 
