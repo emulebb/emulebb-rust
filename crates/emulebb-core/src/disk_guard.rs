@@ -88,6 +88,13 @@ type VolumeKeys = HashMap<PathBuf, String>;
 pub(crate) type StorageAdmission = tokio::sync::Mutex<Arc<VolumeKeys>>;
 type StorageGate<'a> = tokio::sync::MutexGuard<'a, Arc<VolumeKeys>>;
 
+#[derive(Clone, Copy)]
+enum StorageProbe<'a> {
+    Download,
+    Retry(JobToken),
+    Delivery(&'a Path),
+}
+
 enum StorageCheck<'a> {
     Ready(StorageGate<'a>),
     Superseded,
@@ -370,12 +377,12 @@ impl EmulebbCore {
         &'a self,
         admission: StorageGate<'_>,
         input: &[StorageSpaceReservation],
-        fresh_temp: Option<&Path>,
+        probe: StorageProbe<'_>,
     ) -> Result<StorageCheck<'a>> {
         let previous = Arc::clone(&admission);
         drop(admission);
         let mut known = previous.clone();
-        if let Some(path) = fresh_temp
+        if let StorageProbe::Delivery(path) = probe
             && known.contains_key(path)
         {
             Arc::make_mut(&mut known).remove(path);
@@ -387,6 +394,19 @@ impl EmulebbCore {
         else {
             return Ok(StorageCheck::Waiting);
         };
+        #[cfg(test)]
+        remount_tests::hold_receipt().await;
+        // The mount can change while native space inspection is pending.
+        // Check the durable allocation after every successful retry probe,
+        // before reacquiring the gate. A superseded snapshot will try again.
+        if let StorageProbe::Retry(token) = probe
+            && !self
+                .ed2k_transfers
+                .download_storage_ready_for_retry(token)
+                .await?
+        {
+            return Ok(StorageCheck::Waiting);
+        }
         let mut current = self.download_attempts.storage_admission.lock().await;
         // Another successful admission can spend space measured by this probe,
         // even if its lease has already ended. Retry on a fresh cohort instead.
@@ -401,17 +421,20 @@ impl EmulebbCore {
         &self,
         guard: &DownloadAttemptGuard,
     ) -> Result<DownloadStorageCapacity> {
-        // Revalidate the candidate before taking the shared reservation gate.
-        // A replacement volume may have plenty of free space. It must not
-        // clear the wait or trigger source acquisition for the original job.
-        if guard.was_waiting_for_storage()
-            && !self
+        // Reject a known unavailable allocation before probing its volumes.
+        let probe = if guard.was_waiting_for_storage() {
+            let token = guard.token();
+            if !self
                 .ed2k_transfers
-                .download_storage_ready_for_retry(guard.token())
+                .download_storage_ready_for_retry(token)
                 .await?
-        {
-            return Ok(DownloadStorageCapacity::Waiting);
-        }
+            {
+                return Ok(DownloadStorageCapacity::Waiting);
+            }
+            StorageProbe::Retry(token)
+        } else {
+            StorageProbe::Download
+        };
         // One immediate retry covers competing admissions without extending the deadline.
         for _ in 0..2 {
             let admission = self.download_attempts.storage_admission.lock().await;
@@ -426,7 +449,10 @@ impl EmulebbCore {
             };
             // If the caller times out, the native probe still owns its blocking
             // capacity until it returns. Only this live receipt can reserve space.
-            let _admission = match self.inspect_storage_cohort(admission, &input, None).await? {
+            let _admission = match self
+                .inspect_storage_cohort(admission, &input, probe)
+                .await?
+            {
                 StorageCheck::Ready(gate) => gate,
                 StorageCheck::Superseded => continue,
                 StorageCheck::Waiting => break,
@@ -552,7 +578,7 @@ impl emulebb_ed2k::ed2k_transfer::DeliverySpace for DeliveryBudget<'_> {
                 };
                 input.push(copy.clone());
                 let _admission = match core
-                    .inspect_storage_cohort(admission, &input, Some(&temp.path))
+                    .inspect_storage_cohort(admission, &input, StorageProbe::Delivery(&temp.path))
                     .await?
                 {
                     StorageCheck::Ready(gate) => gate,
@@ -583,6 +609,9 @@ fn accepts_storage(job: &DownloadJobRecord, token: JobToken) -> bool {
         && job.storage_failure.is_none()
         && job.intent == DownloadIntent::Started
 }
+#[cfg(test)]
+mod remount_tests;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1030,8 +1059,7 @@ mod tests {
             let mut current = gate.lock().await;
             *current = Arc::default();
         };
-        let ((), receipt) =
-            tokio::join!(biased; competing, core.inspect_storage_cohort(admission, &input, None));
+        let ((), receipt) = tokio::join!(biased; competing, core.inspect_storage_cohort(admission, &input, StorageProbe::Download));
         assert!(matches!(receipt.unwrap(), StorageCheck::Superseded));
     }
 
