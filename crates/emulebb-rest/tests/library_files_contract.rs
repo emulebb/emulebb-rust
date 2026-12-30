@@ -1,7 +1,4 @@
-use std::{
-    sync::Arc,
-    time::{SystemTime, UNIX_EPOCH},
-};
+use std::sync::Arc;
 
 use axum::{
     body::{Body, to_bytes},
@@ -585,16 +582,12 @@ async fn library_root_creation_and_scan_share_recursive_files() {
 }
 
 fn unique_test_dir(name: &str) -> std::path::PathBuf {
-    let stamp = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .expect("system clock before unix epoch")
-        .as_nanos();
-    let path = rust_test_tmp_root().join(format!(
-        "emulebb-rest-{name}-{}-{stamp}",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(&path);
-    std::fs::create_dir_all(&path).expect("create test dir");
+    let root = rust_test_tmp_root();
+    assert!(root.is_absolute(), "test scratch must be absolute");
+    std::fs::create_dir_all(&root).expect("create test scratch parent");
+    let id = uuid::Uuid::new_v4().simple();
+    let path = root.join(format!("emulebb-rest-{name}-{id}"));
+    std::fs::create_dir(&path).expect("reserve fresh test scratch");
     path
 }
 

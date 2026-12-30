@@ -4,7 +4,7 @@ mod node;
 mod overlap;
 mod transfer;
 
-pub use fixtures::{file_hash, node_id, unique_test_dir};
+pub use fixtures::{file_hash, node_id};
 pub use node::LocalKadSwarm;
 #[cfg(feature = "packet-diagnostics")]
 pub use overlap::watch_persisted_sources;

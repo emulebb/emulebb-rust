@@ -993,7 +993,10 @@ impl EmulebbCore {
     }
 
     pub fn new_in_memory(version: impl Into<String>, index: FileIndex) -> Result<Self> {
-        Self::new(version, index, unique_runtime_dir("emulebb-core-transfers"))
+        // The default incoming directory is a sibling of the transfer store.
+        // Reserve the parent so two in-memory clients never share completions.
+        let profile = reserve_runtime_dir("core")?;
+        Self::new(version, index, profile.join("transfers"))
     }
 
     async fn upload_client_for_control(
@@ -8336,18 +8339,25 @@ fn path_is_within(path: &str, dir: &std::path::Path) -> bool {
     candidate == base || candidate.starts_with(&format!("{base}\\"))
 }
 
-fn unique_runtime_dir(name: &str) -> std::path::PathBuf {
-    let stamp = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .expect("system clock before unix epoch")
-        .as_nanos();
-    let path = rust_test_tmp_root().join(format!(
-        "emulebb-rust-{name}-{}-{stamp}",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(&path);
-    std::fs::create_dir_all(&path).expect("create runtime dir");
-    path
+#[cfg(test)]
+fn unique_runtime_dir(name: &str) -> PathBuf {
+    reserve_runtime_dir(name).expect("reserve a private runtime directory")
+}
+
+fn reserve_runtime_dir(name: &str) -> std::io::Result<PathBuf> {
+    let root = rust_test_tmp_root();
+    if !root.is_absolute() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "runtime scratch must be absolute",
+        ));
+    }
+    std::fs::create_dir_all(&root)?;
+    let id = uuid::Uuid::new_v4().simple();
+    let path = root.join(format!("emulebb-rust-{name}-{id}"));
+    // A collision never authorizes cleanup of an existing profile.
+    std::fs::create_dir(&path)?;
+    Ok(path)
 }
 
 fn rust_test_tmp_root() -> std::path::PathBuf {
