@@ -19,6 +19,9 @@ async fn two_inbound_buddy_sessions_route_independently_through_one_listener() {
         0x1122_3344,
     )
     .await;
+    let file = runtime
+        .seed_verified_upload_file("buddy-upload.bin", vec![0x61; 4096])
+        .await;
     let address = runtime.peer_addr;
     let task = runtime.spawn_listener_connections(3);
     let registry = &runtime.buddy_registry;
@@ -93,16 +96,87 @@ async fn two_inbound_buddy_sessions_route_independently_through_one_listener() {
     assert!(send(second, 10).is_some());
     received(&mut b, second, 10).await;
     let mut next = connect(first).await;
+    transfers.apply_kad_buddy_max_slots(1);
     assert!(send(first, 8).is_some());
     received(&mut next, first, 8).await;
     assert_eq!(
         (status().active, status().written, status().forwarded_bytes),
         (2, 4, 193)
     );
+    // Only one of the two held sockets has ordinary work at revocation.
+    request_upload_file(&mut b, &file.file_hash).await;
+    wait_for_upload_accept_timeout(&mut b).await;
+    transfers.apply_kad_buddy_max_slots(0);
+    registry.clear_inbound();
+    transfers.apply_kad_buddy_max_slots(2);
+    let count = tokio::time::timeout(Duration::from_secs(5), next.read(&mut [0; 1]))
+        .await
+        .expect("an idle revoked Buddy must close before the ordinary peer timeout")
+        .unwrap();
+    assert_eq!(count, 0);
+    assert!(!registry.has_inbound());
+    request_upload_parts(&mut b, &file.file_hash, &[(0, 4096)]).await;
+    assert_eq!(
+        read_upload_bytes(&mut b, &file.file_hash, 0, 4096).await,
+        file.payload
+    );
     b.shutdown().await.unwrap();
-    next.shutdown().await.unwrap();
     task.await.unwrap();
     assert_eq!(status().active, 0);
+}
+
+#[tokio::test]
+async fn held_inbound_buddy_revocation_preserves_a_queued_browse() {
+    use crate::buddy_socket::ExpectedInboundBuddy;
+    use crate::ed2k_tcp::PeerBrowseStatus;
+
+    let mut runtime = ListenerTestRuntime::new(
+        "buddy-pending-browse",
+        listener_hello_identity(),
+        [0x3c; 16],
+        0x1122_3344,
+    )
+    .await;
+    let task = runtime.spawn_listener_connections(1);
+    let mut peer = peer_hello_identity();
+    peer.client_id = 7;
+    let id = ExpectedInboundBuddy {
+        ip: test_bind_ip(),
+        user_hash: peer.user_hash,
+        buddy_id: NodeId::from_bytes([0x25; 16]),
+    };
+    let transfers = &runtime.transfer_runtime;
+    let registry = &runtime.buddy_registry;
+    assert!(
+        registry
+            .reserve_inbound(id, peer.tcp_port, transfers)
+            .unwrap()
+            .commit()
+    );
+    let mut stream = connect_peer_and_exchange_hello(runtime.peer_addr, peer.clone()).await;
+    assert!(registry.has_inbound());
+
+    // Queue the request and revoke the hold before the listener can send it.
+    let browse = transfers.peer_browse_registry();
+    let endpoint = SocketAddr::from((id.ip, peer.tcp_port));
+    let request = browse.start(Some(id.user_hash), endpoint).unwrap();
+    transfers.apply_kad_buddy_max_slots(0);
+    registry.clear_inbound();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        read_until_opcode(&mut stream, OP_EDONKEYPROT, OP_ASKSHAREDDIRS).await;
+        stream
+            .write_all(&encode_shared_browse_denied_answer())
+            .await
+            .unwrap();
+        stream.shutdown().await.unwrap();
+        task.await.unwrap();
+    })
+    .await
+    .expect("the pending browse must finish on the original socket");
+    assert_eq!(
+        browse.page(request.search_id, 0, 1).unwrap().status,
+        PeerBrowseStatus::Denied
+    );
 }
 
 #[tokio::test]

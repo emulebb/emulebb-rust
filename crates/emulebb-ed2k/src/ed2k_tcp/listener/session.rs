@@ -474,9 +474,18 @@ pub(in crate::ed2k_tcp) async fn handle_connection(
                             hold.attachment.completed(dht, &frame).await;
                             continue;
                         }
-                        // Registry dropped the sender (buddy relation cleared).
                         None => {
+                            // WHY: a revoked Buddy has no reason to wait through the
+                            // ordinary peer idle timeout. Keep the socket only for
+                            // work that still owns it independently of the relay.
                             buddy_hold = None;
+                            if !upload.upload_queue.is_attached()
+                                && upload.requested_file_hash.is_none()
+                                && port_test_registration.is_none()
+                                && transport.browse.detach_if_idle()
+                            {
+                                break Ok(());
+                            }
                             continue;
                         }
                     }
