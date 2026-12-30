@@ -17,12 +17,7 @@ async fn outbound_peer_ban_interrupts_a_throttled_frame_before_dispatch_can_resu
 
 #[tokio::test]
 async fn scheduler_yield_retires_a_stalled_partial_upload_without_reusing_the_stream() {
-    tokio::time::timeout(
-        Duration::from_secs(10),
-        run_duplex_upload(DuplexCase::YieldPartialFrame),
-    )
-    .await
-    .expect("a paced upload blocked the download scheduler");
+    run_duplex_upload(DuplexCase::YieldPartialFrame).await;
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -97,12 +92,19 @@ async fn run_duplex_upload(case: DuplexCase) {
         .unwrap()
         .expect("upload file metadata is present");
 
-    let cases = seed_hashset_cases(&transfer_runtime).await;
+    // Only the cancellation case requests these five additional jobs.
+    // Build them and the identity outside the socket deadline.
+    let cases = if case == DuplexCase::Cancel {
+        seed_hashset_cases(&transfer_runtime).await
+    } else {
+        Vec::new()
+    };
+    let secure = test_peer_secure_ident();
     let listener = TcpListener::bind((test_bind_ip(), 0)).await.unwrap();
     let peer_addr = listener.local_addr().unwrap();
     let payload_for_server = download_payload.clone();
     let runtime_for_server = Arc::clone(&transfer_runtime);
-    let server = tokio::spawn(async move {
+    let server = Box::pin(async move {
         let (mut stream, _) = listener.accept().await.unwrap();
 
         let hello = read_packet(&mut stream).await;
@@ -211,10 +213,11 @@ async fn run_duplex_upload(case: DuplexCase) {
             // chunk wait. The first chunk proves the socket is mid-frame.
             let request = encode_request_parts_batch(&upload_hash, &[(0, 4096)]).unwrap();
             stream.write_all(&request).await.unwrap();
-            let mut header = [0; 6];
-            stream.read_exact(&mut header).await.unwrap();
-            let size = u32::from_le_bytes(header[1..5].try_into().unwrap()) as usize + 5;
-            assert!(size > 536);
+            let expected =
+                encode_sending_part(&upload_hash, 0, 4096, &upload_payload, false).unwrap();
+            let mut chunk = [0; 536];
+            stream.read_exact(&mut chunk).await.unwrap();
+            assert_eq!(chunk, expected[..chunk.len()]);
             if case == DuplexCase::YieldPartialFrame {
                 assert!(
                     runtime_for_server
@@ -246,7 +249,10 @@ async fn run_duplex_upload(case: DuplexCase) {
                 .await
                 .expect("partial frame retained its socket")
                 .unwrap();
-            assert!(header.len() + tail.len() < size);
+            assert!(
+                tail.is_empty(),
+                "no packet may follow a retired partial frame"
+            );
             return;
         }
         // Reasking on the same upload must not repeat the description.
@@ -388,51 +394,63 @@ async fn run_duplex_upload(case: DuplexCase) {
             .unwrap();
     });
 
-    let result = download_file_from_peer_test!(
-        test_bind_ip(),
-        &Ed2kFoundSource {
-            file_hash: download_hash,
-            ip: test_bind_ip(),
-            tcp_port: peer_addr.port(),
-            client_id: u32::from_le_bytes(test_bind_ip().octets()),
-            low_id: false,
-            obfuscated: false,
-            obfuscation_options: None,
-            user_hash: None,
-            source_server: None,
-            buddy_id: None,
-            buddy_endpoint: None,
-            source_udp_port: None,
-        },
-        Ed2kHelloIdentity {
-            advertisement: Default::default(),
-            user_hash: [0x11; 16],
-            client_id: 0,
-            tcp_port: 41001,
-            udp_port: 41000,
-            server_ip: 0,
-            server_port: 0,
-            connect_options: emule_connect_options(false),
-            direct_udp_callback: false,
-        },
-        &Arc::new(
-            Ed2kSecureIdent::from_private_key(generate_stock_ed2k_ident_keypair().unwrap())
-                .unwrap(),
-        ),
-        &transfer_runtime,
-        "download.epub".to_string(),
-        download_payload.len() as u64,
-        Duration::from_secs(3),
-    )
-    .await;
+    let download = async {
+        download_file_from_peer_test!(
+            test_bind_ip(),
+            &Ed2kFoundSource {
+                file_hash: download_hash,
+                ip: test_bind_ip(),
+                tcp_port: peer_addr.port(),
+                client_id: u32::from_le_bytes(test_bind_ip().octets()),
+                low_id: false,
+                obfuscated: false,
+                obfuscation_options: None,
+                user_hash: None,
+                source_server: None,
+                buddy_id: None,
+                buddy_endpoint: None,
+                source_udp_port: None,
+            },
+            Ed2kHelloIdentity {
+                advertisement: Default::default(),
+                user_hash: [0x11; 16],
+                client_id: 0,
+                tcp_port: 41001,
+                udp_port: 41000,
+                server_ip: 0,
+                server_port: 0,
+                connect_options: emule_connect_options(false),
+                direct_udp_callback: false,
+            },
+            &secure,
+            &transfer_runtime,
+            "download.epub".to_string(),
+            download_payload.len() as u64,
+            Duration::from_secs(3),
+        )
+        .await
+    };
+    let exchange = async { tokio::join!(download, server).0 };
+    let result = if case == DuplexCase::YieldPartialFrame {
+        tokio::time::timeout(Duration::from_secs(10), exchange)
+            .await
+            .expect("a paced upload blocked the download scheduler")
+    } else {
+        exchange.await
+    };
     if partial {
-        server.await.unwrap();
-        assert!(!matches!(result, Ok(Ed2kPeerDownloadOutcome::Completed)));
+        if case == DuplexCase::YieldPartialFrame {
+            assert_eq!(
+                result.unwrap(),
+                Ed2kPeerDownloadOutcome::AcceptedButIncomplete
+            );
+        } else {
+            assert!(!matches!(result, Ok(Ed2kPeerDownloadOutcome::Completed)));
+        }
         assert!(transfer_runtime.upload_queue_snapshot().await.is_empty());
         return;
     }
     if case == DuplexCase::BeforeHello {
-        server.await.unwrap();
         assert!(result.is_err(), "pre-HELLO admission must close the socket");
         assert!(transfer_runtime.upload_queue_snapshot().await.is_empty());
         return;
@@ -445,7 +463,6 @@ async fn run_duplex_upload(case: DuplexCase) {
             .unwrap()
             .completed
     );
-    server.await.unwrap();
 }
 
 #[tokio::test]
