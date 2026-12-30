@@ -169,9 +169,19 @@ async fn paced_probe_rechecks_current_route_and_filter_before_dispatch() {
         PublicAddress,
         Restart,
         Filter,
+        Port,
+        Refresh,
+        Busy,
     }
 
-    for change in [Change::PublicAddress, Change::Restart, Change::Filter] {
+    for change in [
+        Change::PublicAddress,
+        Change::Restart,
+        Change::Filter,
+        Change::Port,
+        Change::Refresh,
+        Change::Busy,
+    ] {
         let (dht, socket, peer) = fixture(3).await;
         let blocked = Arc::new(AtomicBool::new(false));
         let current = Arc::clone(&blocked);
@@ -204,7 +214,27 @@ async fn paced_probe_rechecks_current_route_and_filter_before_dispatch() {
                 dht.set_running(true);
             }
             Change::Filter => blocked.store(true, Ordering::Release),
+            Change::Port => {
+                let mut moved = peer.clone();
+                moved.udp_port = if peer.udp_port == 4672 { 4673 } else { 4672 };
+                dht.add_contact(moved.clone()).await.unwrap();
+                let current = dht.routing_probe_contact(&peer.id).await.unwrap();
+                assert_eq!(current.udp_port, moved.udp_port);
+            }
+            Change::Refresh => {
+                let mut fresh = peer.clone();
+                fresh.received_hello_packet = true;
+                dht.add_contact(fresh).await.unwrap();
+                assert!(dht.routing_probe_contact(&peer.id).await.is_none());
+            }
+            Change::Busy => {}
         }
+        let expected = dht.routing_contacts().await.pop().unwrap();
+        let busy = if matches!(change, Change::Busy) {
+            Some(dht.inner.routing_table.lock().await)
+        } else {
+            None
+        };
         tokio::time::advance(Duration::from_secs(1)).await;
         assert!(matches!(
             tokio::time::timeout(Duration::from_secs(2), probe)
@@ -212,6 +242,7 @@ async fn paced_probe_rechecks_current_route_and_filter_before_dispatch() {
                 .unwrap(),
             Err(DhtError::Net(NetError::RequestCancelled))
         ));
+        drop(busy);
         tokio::time::resume();
         let maintenance = dht
             .rpc_observability()
@@ -226,9 +257,7 @@ async fn paced_probe_rechecks_current_route_and_filter_before_dispatch() {
             std::io::ErrorKind::WouldBlock
         );
         let retained = dht.routing_contacts().await.pop().unwrap();
-        assert_eq!(retained.probe_type, peer.probe_type);
-        assert_eq!(retained.expires_at, peer.expires_at);
-        assert_eq!(retained.last_type_set_at, None);
+        assert!(watch::Stamp::from(&retained) == watch::Stamp::from(&expected));
     }
 }
 

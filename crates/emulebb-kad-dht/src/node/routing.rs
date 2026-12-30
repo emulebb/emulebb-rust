@@ -301,6 +301,19 @@ impl DhtNode {
         Some(contact.clone())
     }
 
+    fn probe_still_due(&self, probe: &Contact, epoch: u64) -> bool {
+        // WHY: A HELLO or port change can invalidate the target during pacing.
+        // A busy table defers this probe without grading it or blocking UDP.
+        let Ok(table) = self.inner.routing_table.try_lock() else {
+            return false;
+        };
+        table.get(&probe.id).is_some_and(|current| {
+            watch::Stamp::from(current) == watch::Stamp::from(probe)
+                && current.is_expired_at(std::time::SystemTime::now())
+                && self.probe_watch().eligible(current, epoch)
+        })
+    }
+
     /// Send the maintenance HELLO for a freshly revalidated contact. Only a
     /// dispatched probe can start the two-minute wait for a reply.
     pub async fn send_routing_probe(
@@ -326,6 +339,7 @@ impl DhtNode {
                     probe.kad_version,
                     self.ip_filter().as_ref(),
                 )
+                && self.probe_still_due(probe, epoch)
         };
         self.inner
             .rpc

@@ -142,7 +142,7 @@ async fn exercise(case: Case) -> usize {
         },
         choice: std::sync::Mutex::new(None),
     };
-    let (owner, loan) = tokio::sync::watch::channel(());
+    let (loan, owner) = tokio::sync::watch::channel(false);
     let started = std::time::Instant::now();
     let peer = async {
         let (mut stream, _) = listener.accept().await.unwrap();
@@ -296,7 +296,11 @@ async fn exercise(case: Case) -> usize {
         report.file_outcomes
     };
     let ((target, greetings, first_payload), results) = tokio::join!(peer, client);
-    assert_eq!(owner.receiver_count(), 0);
+    assert!(owner.has_changed().is_err());
+    assert_eq!(
+        *owner.borrow(),
+        !case.reconnect() && case != Case::RouteChanged
+    );
     if case == Case::RouteChanged {
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].outcome, Ed2kPeerDownloadOutcome::Completed);

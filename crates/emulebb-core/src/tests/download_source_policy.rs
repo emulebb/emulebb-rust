@@ -1371,6 +1371,23 @@ async fn late_file_selection_rechecks_both_jobs_lease_and_source_limits() {
         );
     }
     assert!(state.active_download_peer_endpoints.is_empty());
+    drop(state);
+    // No request for B went out. Both selections remain eligible for
+    // another peer once the old dispatcher has released its reservation.
+    assert!(a.live_peer_handoff().is_none());
+    assert!(b.live_peer_handoff().is_none());
+    let (_, retry) = core
+        .download_attempts
+        .begin_peer_handoff(a.token(), b.token())
+        .expect("aborted reservation must allow a later handoff");
+    retry.send(true).unwrap();
+    drop(retry);
+    assert!(b.live_peer_handoff().is_none());
+    assert!(
+        core.download_attempts
+            .begin_peer_handoff(b.token(), a.token())
+            .is_none()
+    );
 }
 
 #[tokio::test]
