@@ -43,7 +43,7 @@ use emulebb_ed2k::{
         ed2k_server_list_event_channel, new_ed2k_server_search_channel,
         publish_shared_catalog_via_background_session, request_callback_via_background_session,
         request_callback_via_udp_server, run_ed2k_server_loop, search_keyword_udp_servers,
-        search_keyword_via_background_session, search_source_udp_server_batches,
+        search_keyword_via_background_session,
     },
     ed2k_tcp::{
         BuddyLinkEnd, Ed2kCallbackSessionHandle, Ed2kEstablishedPeerContext, Ed2kHelloIdentity,
@@ -2855,11 +2855,12 @@ impl EmulebbCore {
         // hundreds of OP_LOGINREQUEST attempts and server closes before
         // OP_IDCHANGE, which is both non-stock and hostile to public servers.
         let udp_source_cap = self.ed2k_transfers.source_supplement_cap();
+        let connect_timeout_secs = config.connect_timeout_secs;
         if allow_server_source_refresh
             && !cancel.is_cancelled()
             && has_background_search
             && should_query_server_udp_source_supplement(sources.len(), udp_source_cap)
-            && let Ok(mut walk) = self.ed2k_udp_source_walk.try_lock()
+            && let Ok(mut walk) = Arc::clone(&self.ed2k_udp_source_walk).try_lock_owned()
         {
             let batch = {
                 let state = self.state.lock().await;
@@ -2874,53 +2875,11 @@ impl EmulebbCore {
                 )
             };
             if !batch.targets.is_empty() {
-                let dead_server_endpoints = self
-                    .ed2k_dead_server_endpoints(config.dead_server_retries)
-                    .await;
-                let result = search_source_udp_server_batches(
-                    Ed2kUdpSourceBatchSearchOptions {
-                        bind_ip: network.bind_ip,
-                        config: &config,
-                        preferred_endpoint,
-                        excluded_endpoint: global_udp_source_search_excluded_endpoint(
-                            has_background_search,
-                            preferred_endpoint,
-                        ),
-                        dead_server_endpoints: &dead_server_endpoints,
-                        max_attempts: global_udp_source_batch_server_attempts(&config),
-                        targets: &batch.targets,
-                        last_sent_at: walk.last_sent_at,
-                        timeout: Duration::from_secs(config.connect_timeout_secs.max(15)),
-                        cancel,
-                    },
-                    |hashes, sent_at| walk.record_send(hashes, sent_at),
-                )
-                .await;
-                drop(walk);
-                match result {
-                    Ok(results_by_hash) => {
-                        self.apply_udp_source_results(
-                            network,
-                            &batch,
-                            file_hash,
-                            results_by_hash,
-                            cancel,
-                            |reported| {
-                                remember_discovery(
-                                    &reported,
-                                    emulebb_metadata::DownloadDiscoverySource::ServerUdp,
-                                );
-                                merge_download_sources(&mut sources, reported);
-                            },
-                        )
-                        .await?;
-                    }
-                    Err(error) => tracing::warn!(
-                        "ED2K UDP source batch search failed file_hash={} target_count={} error={error}",
-                        file_hash,
-                        batch.targets.len()
-                    ),
-                }
+                let found = self
+                    .udp_source_results(config, preferred_endpoint, walk, batch, file_hash, cancel)
+                    .await?;
+                remember_discovery(&found, emulebb_metadata::DownloadDiscoverySource::ServerUdp);
+                merge_download_sources(&mut sources, found);
             }
         }
         if cancel.is_cancelled() {
@@ -2939,9 +2898,7 @@ impl EmulebbCore {
             }
         {
             let timeout = Duration::from_secs(
-                config
-                    .connect_timeout_secs
-                    .max(ED2K_DOWNLOAD_KAD_SOURCE_TIMEOUT_FLOOR_SECS),
+                connect_timeout_secs.max(ED2K_DOWNLOAD_KAD_SOURCE_TIMEOUT_FLOOR_SECS),
             );
             let existing_source_count = sources.len();
             let started = Instant::now();

@@ -131,10 +131,10 @@ impl EmulebbCore {
         }
         let core = self.clone();
         let current = current.clone();
-        let cancel = cancel.child_token();
+        let requester = cancel.child_token();
         let (send, receive) = oneshot::channel();
         self.ed2k_download_tasks.spawn(move |shutdown| async move {
-            if shutdown.is_cancelled() || cancel.is_cancelled() {
+            if shutdown.is_cancelled() || requester.is_cancelled() {
                 return;
             }
             let batch = match walk
@@ -154,18 +154,31 @@ impl EmulebbCore {
             // retains the other downloads and all unsent reservations through
             // network shutdown. The walk lock bounds this to one task.
             let reply = batch.transfers.contains_key(&hash).then_some(send);
+            // WHY: a stopped requester withdraws unsent writes, but a sibling
+            // already charged for GETSOURCES still owns its one reply window.
+            let shared = batch.targets.iter().any(|target| target.file_hash != hash);
+            let session = session.with_requester(hash, &requester);
             let work =
-                core.run_connected_source_batch(session, &batch, hash, reply, timeout, &cancel);
+                core.run_connected_source_batch(session, &batch, hash, reply, timeout, &shutdown);
             tokio::pin!(work);
             tokio::select! {
                 () = shutdown.cancelled() => {
-                    cancel.cancel();
+                    requester.cancel();
+                    work.await;
+                },
+                () = requester.cancelled(), if !shared => {
+                    // This token is private to the supervised frame.
+                    shutdown.cancel();
                     work.await;
                 },
                 () = &mut work => {}
             }
         });
-        receive.await.unwrap_or_else(|_| Ok(Vec::new()))
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => Ok(Vec::new()),
+            reply = receive => reply.unwrap_or_else(|_| Ok(Vec::new())),
+        }
     }
 
     pub(crate) async fn run_connected_source_batch(

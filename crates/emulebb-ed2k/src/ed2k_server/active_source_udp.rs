@@ -392,12 +392,37 @@ async fn drain_source_udp_responses(
 ///
 /// Sends paced datagrams up to the per-server file budget. Reports each
 /// successful datagram to the caller before waiting for replies.
+pub async fn search_source_udp_server_batches(
+    options: Ed2kUdpSourceBatchSearchOptions<'_>,
+    on_sent: impl FnMut(&[Ed2kHash], Instant),
+) -> Result<HashMap<Ed2kHash, Vec<Ed2kUdpSourceSearchResult>>> {
+    search_source_batches(options, None, on_sent).await
+}
+
+impl Ed2kUdpSourceBatchSearchOptions<'_> {
+    /// Stop sending with the requester, but keep the original reply window
+    /// for hashes already sent on behalf of other downloads.
+    pub async fn search_with_sibling_drain(
+        self,
+        requester: Ed2kHash,
+        shutdown: &CancellationToken,
+        on_sent: impl FnMut(&[Ed2kHash], Instant),
+    ) -> Result<HashMap<Ed2kHash, Vec<Ed2kUdpSourceSearchResult>>> {
+        tokio::select! {
+            biased;
+            () = shutdown.cancelled() => Ok(HashMap::new()),
+            result = search_source_batches(self, Some((requester, shutdown)), on_sent) => result,
+        }
+    }
+}
+
 #[expect(
     clippy::cognitive_complexity,
     reason = "linear protocol orchestration flow"
 )]
-pub async fn search_source_udp_server_batches(
+async fn search_source_batches(
     options: Ed2kUdpSourceBatchSearchOptions<'_>,
+    siblings: Option<(Ed2kHash, &CancellationToken)>,
     mut on_sent: impl FnMut(&[Ed2kHash], Instant),
 ) -> Result<HashMap<Ed2kHash, Vec<Ed2kUdpSourceSearchResult>>> {
     let Ed2kUdpSourceBatchSearchOptions {
@@ -453,6 +478,7 @@ pub async fn search_source_udp_server_batches(
     let per_server_timeout = timeout.max(Duration::from_secs(5));
     let mut queried_servers = Vec::new();
     let mut sent_requests = HashMap::new();
+    let mut sibling_deadline = None;
     if let Some(last_sent_at) = last_sent_at {
         tokio::select! {
             biased;
@@ -462,14 +488,14 @@ pub async fn search_source_udp_server_batches(
     }
 
     // Stock keeps a file cursor on each server across paced datagrams.
-    for (attempt_index, configured_server) in configured_servers
+    'servers: for (attempt_index, configured_server) in configured_servers
         .into_iter()
         .take(max_attempts.max(1))
         .enumerate()
     {
         let resolved = tokio::select! {
             biased;
-            _ = cancel.cancelled() => return Ok(results_by_hash),
+            _ = cancel.cancelled() => break 'servers,
             result = resolve_server_entry(&configured_server, bind_ip, config) => result,
         };
         let resolved_server = match resolved {
@@ -500,7 +526,7 @@ pub async fn search_source_udp_server_batches(
         while !remaining.is_empty() {
             let send = tokio::select! {
                 biased;
-                _ = cancel.cancelled() => return Ok(results_by_hash),
+                _ = cancel.cancelled() => break 'servers,
                 result = send_udp_source_search_batch(&socket, &resolved_server, remaining) => result,
             };
             let sent = match send {
@@ -514,6 +540,14 @@ pub async fn search_source_udp_server_batches(
             };
             let sent_at = TokioInstant::now();
             on_sent(&sent.hashes, sent_at.into_std());
+            if let Some((owner, shutdown)) = siblings
+                && (sibling_deadline.is_some() || sent.hashes.iter().any(|hash| *hash != owner))
+            {
+                sibling_deadline = Some((
+                    sent_at + UDP_SOURCE_SERVER_WALK_INTERVAL + per_server_timeout,
+                    shutdown,
+                ));
+            }
             remaining = &remaining[sent.hashes.len()..];
             sent_requests.extend(
                 sent.hashes
@@ -538,7 +572,7 @@ pub async fn search_source_udp_server_batches(
                 last_error = Some(error);
                 tokio::select! {
                     biased;
-                    _ = cancel.cancelled() => return Ok(results_by_hash),
+                    _ = cancel.cancelled() => break 'servers,
                     _ = tokio::time::sleep_until(deadline) => {}
                 }
             }
@@ -547,7 +581,10 @@ pub async fn search_source_udp_server_batches(
 
     // Final listen tail after the last server was queried (the reask response window is
     // independent of the send cadence).
-    let deadline = TokioInstant::now() + per_server_timeout;
+    // WHY: the owner may have stopped in the middle of a paced walk.
+    // Keep already-sent siblings, without starting a fresh timeout on stop.
+    let (deadline, drain_cancel) =
+        sibling_deadline.unwrap_or_else(|| (TokioInstant::now() + per_server_timeout, cancel));
     if !queried_servers.is_empty()
         && let Some(error) = drain_source_udp_responses(
             &socket,
@@ -555,7 +592,7 @@ pub async fn search_source_udp_server_batches(
             &sent_requests,
             deadline,
             &mut results_by_hash,
-            cancel,
+            drain_cancel,
         )
         .await
     {
