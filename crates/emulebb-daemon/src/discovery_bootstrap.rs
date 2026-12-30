@@ -290,12 +290,28 @@ mod tests {
         DiscoveryDomain, DiscoveryInitializationStatus, MetadataServerCreate, MetadataStore,
     };
 
-    fn core_for_store(metadata: &MetadataStore) -> EmulebbCore {
+    fn profile_core(metadata: &MetadataStore) -> EmulebbCore {
         EmulebbCore::new_in_memory(
             "test",
             emulebb_index::FileIndex::from_metadata_store(metadata.clone()),
         )
         .unwrap()
+    }
+
+    // Tests exercising providers opt in explicitly on every platform.
+    fn opted_in_core(metadata: &MetadataStore) -> EmulebbCore {
+        set_automatic(metadata, true);
+        profile_core(metadata)
+    }
+
+    fn set_automatic(metadata: &MetadataStore, enabled: bool) {
+        let edit = serde_json::from_value(serde_json::json!({
+            "set": {"network": {"autoSeedDiscovery": enabled}}
+        }))
+        .unwrap();
+        metadata
+            .edit_app_settings(&edit, std::path::Path::new("."))
+            .unwrap();
     }
 
     fn one_server_met() -> Vec<u8> {
@@ -317,9 +333,62 @@ mod tests {
         bytes
     }
 
+    async fn assert_discovery_attempts(metadata: &MetadataStore, servers: bool, kad: bool) {
+        use std::cell::Cell;
+        let core = profile_core(metadata);
+        let server_calls = Cell::new(0);
+        let kad_calls = Cell::new(0);
+        for _ in 0..2 {
+            let server_result = seed_servers_with(&core, |_| async {
+                server_calls.set(server_calls.get() + 1);
+                anyhow::bail!("offline")
+            })
+            .await
+            .unwrap();
+            let kad_result = seed_kad_with(&core, || async {
+                kad_calls.set(kad_calls.get() + 1);
+                anyhow::bail!("offline")
+            })
+            .await
+            .unwrap();
+            assert_eq!(
+                server_result,
+                if servers {
+                    Seed::Pending
+                } else {
+                    Seed::Skipped
+                }
+            );
+            assert_eq!(kad_result, if kad { Seed::Pending } else { Seed::Skipped });
+        }
+        assert_eq!(
+            server_calls.get(),
+            usize::from(servers) * 2 * TRUSTED_SERVER_MET_URLS.len()
+        );
+        assert_eq!(kad_calls.get(), usize::from(kad) * 2);
+        assert!(core.server_discovery_pending().unwrap());
+        assert!(core.kad_discovery_pending().await.unwrap());
+        core.drain_persistence().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn discovery_permissions_survive_startup_retries_and_reopen() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("metadata.db");
+        for choice in [None, Some(true), Some(false)] {
+            if let Some(enabled) = choice {
+                set_automatic(&MetadataStore::open(&path).unwrap(), enabled);
+            }
+            let permitted = choice.unwrap_or(cfg!(not(target_os = "android")));
+            for _ in 0..2 {
+                let metadata = MetadataStore::open(&path).unwrap();
+                assert_discovery_attempts(&metadata, permitted, permitted).await;
+            }
+        }
+    }
+
     #[tokio::test]
     async fn discovery_permissions_gate_each_provider_on_initial_and_retry_attempts() {
-        use std::cell::Cell;
         for (automatic, servers, kad) in [
             (false, true, true),
             (true, false, true),
@@ -332,47 +401,7 @@ mod tests {
                     "autoSeedDiscovery": automatic, "ed2kEnabled": servers, "kadEnabled": kad
                 }})).unwrap(), ..Default::default()
             }, std::path::Path::new(".")).unwrap();
-            let core = core_for_store(&metadata);
-            let server_calls = Cell::new(0);
-            let kad_calls = Cell::new(0);
-            for _ in 0..2 {
-                let server_result = seed_servers_with(&core, |_| async {
-                    server_calls.set(server_calls.get() + 1);
-                    anyhow::bail!("offline")
-                })
-                .await
-                .unwrap();
-                let kad_result = seed_kad_with(&core, || async {
-                    kad_calls.set(kad_calls.get() + 1);
-                    anyhow::bail!("offline")
-                })
-                .await
-                .unwrap();
-                assert_eq!(
-                    server_result,
-                    if automatic && servers {
-                        Seed::Pending
-                    } else {
-                        Seed::Skipped
-                    }
-                );
-                assert_eq!(
-                    kad_result,
-                    if automatic && kad {
-                        Seed::Pending
-                    } else {
-                        Seed::Skipped
-                    }
-                );
-            }
-            assert_eq!(
-                server_calls.get(),
-                usize::from(automatic && servers) * 2 * TRUSTED_SERVER_MET_URLS.len()
-            );
-            assert_eq!(kad_calls.get(), usize::from(automatic && kad) * 2);
-            assert!(core.server_discovery_pending().unwrap());
-            assert!(core.kad_discovery_pending().await.unwrap());
-            core.drain_persistence().await.unwrap();
+            assert_discovery_attempts(&metadata, automatic && servers, automatic && kad).await;
         }
     }
 
@@ -382,7 +411,7 @@ mod tests {
         let path = temp.path().join("metadata.db");
         {
             let metadata = MetadataStore::open(&path).unwrap();
-            let core = core_for_store(&metadata);
+            let core = opted_in_core(&metadata);
             let mut servers = one_server_met();
             servers[9..11].fill(0);
             let mut nodes = one_nodes_dat();
@@ -402,7 +431,7 @@ mod tests {
             core.drain_persistence().await.unwrap();
         }
         let metadata = MetadataStore::open(&path).unwrap();
-        let core = core_for_store(&metadata);
+        let core = opted_in_core(&metadata);
         assert_eq!(
             seed_servers_with(&core, |_| async { panic!("unexpected server fetch") })
                 .await
@@ -431,7 +460,7 @@ mod tests {
         use std::cell::Cell;
 
         let metadata = MetadataStore::in_memory().unwrap();
-        let core = core_for_store(&metadata);
+        let core = opted_in_core(&metadata);
         let (stop, mut shutdown) = watch::channel(false);
         let pending = Discovery {
             servers: Seed::Ready,
@@ -492,11 +521,7 @@ mod tests {
 
     #[tokio::test]
     async fn pending_kad_retries_until_initialized() {
-        let core = emulebb_core::EmulebbCore::new_in_memory(
-            "test",
-            emulebb_index::FileIndex::in_memory().unwrap(),
-        )
-        .unwrap();
+        let core = opted_in_core(&MetadataStore::in_memory().unwrap());
         seed_kad_with(&core, || async {
             Err(anyhow::anyhow!("source unavailable"))
         })
@@ -521,7 +546,7 @@ mod tests {
 
         for interrupted in [DiscoveryDomain::Servers, DiscoveryDomain::Kad] {
             let metadata = MetadataStore::in_memory().unwrap();
-            let core = core_for_store(&metadata);
+            let core = opted_in_core(&metadata);
             // The old fetch can report revocation after the current route is
             // already ready. Only the typed error can distinguish that case.
             let (_sender, mut shutdown) = watch::channel(false);
@@ -579,7 +604,7 @@ mod tests {
     #[tokio::test]
     async fn server_seed_publishes_into_the_live_list() {
         let metadata = MetadataStore::in_memory().unwrap();
-        let core = core_for_store(&metadata);
+        let core = opted_in_core(&metadata);
         assert_eq!(
             core.initialize_server_discovery(async { Ok(one_server_met()) })
                 .await
@@ -601,7 +626,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("metadata.db");
         let metadata = MetadataStore::open(&path).unwrap();
-        let core = core_for_store(&metadata);
+        let core = opted_in_core(&metadata);
         let calls = AtomicUsize::new(0);
         seed_servers_with(&core, |_| {
             calls.fetch_add(1, Ordering::SeqCst);
@@ -627,7 +652,7 @@ mod tests {
         drop(core);
         drop(metadata);
         let metadata = MetadataStore::open(&path).unwrap();
-        let core = core_for_store(&metadata);
+        let core = opted_in_core(&metadata);
         calls.store(0, Ordering::SeqCst);
         seed_servers_with(&core, |url| {
             let attempt = calls.fetch_add(1, Ordering::SeqCst);
@@ -659,7 +684,7 @@ mod tests {
     #[tokio::test]
     async fn concurrent_server_mutation_wins_over_bootstrap_response() {
         let metadata = MetadataStore::in_memory().unwrap();
-        let core = core_for_store(&metadata);
+        let core = opted_in_core(&metadata);
         seed_servers_with(&core, |_| async {
             core.create_server_resource(&MetadataServerCreate {
                 address: "203.0.113.8".into(),
@@ -696,7 +721,7 @@ mod tests {
         use std::sync::atomic::{AtomicUsize, Ordering};
 
         let metadata = MetadataStore::in_memory().unwrap();
-        let core = core_for_store(&metadata);
+        let core = opted_in_core(&metadata);
         let calls = AtomicUsize::new(0);
         seed_servers_with(&core, |url| {
             let attempt = calls.fetch_add(1, Ordering::SeqCst);
