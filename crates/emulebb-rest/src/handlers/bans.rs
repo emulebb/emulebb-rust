@@ -16,11 +16,11 @@ use serde_json::{Value, json};
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Request {
-    #[serde(default = "legacy_scope", deserialize_with = "explicit_scope")]
+    #[serde(default = "all_available_keys", deserialize_with = "explicit_scope")]
     scope: BanScope,
 }
 
-fn legacy_scope() -> BanScope {
+fn all_available_keys() -> BanScope {
     BanScope::Both
 }
 
@@ -36,25 +36,21 @@ fn explicit_scope<'de, D: serde::Deserializer<'de>>(input: D) -> Result<BanScope
 /// Only omission preserves the original operation. Never treat an explicit
 /// null, spelling error or duplicate field as authority to block both keys.
 pub(super) fn parse_scope(body: &[u8]) -> Result<BanScope, Box<Response>> {
-    if body.iter().all(u8::is_ascii_whitespace) {
+    if body.is_empty() {
         return Ok(BanScope::Both);
     }
-    let request = body
-        .trim_ascii()
-        .starts_with(b"{")
-        .then(|| serde_json::from_slice::<Request>(body).ok())
-        .flatten()
-        .ok_or_else(|| {
-            Box::new(
-                api_error(
-                    StatusCode::BAD_REQUEST,
-                    ErrorCode::InvalidArgument,
-                    "expected a ban object with optional scope peer or ipv4",
-                )
-                .into_response(),
-            )
-        })?;
-    Ok(request.scope)
+    // A derived struct also accepts a positional array. Only an omitted body
+    // or an empty object may select both keys.
+    if !body.trim_ascii_start().starts_with(b"{") {
+        return Err(api_error(
+            StatusCode::BAD_REQUEST,
+            ErrorCode::InvalidArgument,
+            "expected a ban object with optional scope peer or ipv4",
+        )
+        .into_response()
+        .into());
+    }
+    Ok(parse_required_json_body::<Request>(body)?.scope)
 }
 
 pub(super) fn response(outcome: BanOutcome) -> Value {
