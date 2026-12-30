@@ -416,6 +416,17 @@ fn global_udp_source_batch_attempts_cover_effective_server_list() {
     assert_eq!(configured_server_attempts(&config), 3);
     assert_eq!(global_udp_source_batch_server_attempts(&config), 3);
 
+    // Directory additions need not repeat the configured endpoints.
+    config
+        .server_entries
+        .push(emulebb_ed2k::config::Ed2kServerEntry {
+            host: "extra.example".into(),
+            port: 4661,
+            ..Default::default()
+        });
+    assert_eq!(global_udp_source_batch_server_attempts(&config), 4);
+    assert_eq!(configured_server_attempts(&config), 3);
+
     config.server_endpoints.clear();
     assert_eq!(global_udp_source_batch_server_attempts(&config), 1);
 }

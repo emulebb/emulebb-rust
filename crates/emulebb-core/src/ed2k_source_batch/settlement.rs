@@ -19,9 +19,47 @@ use std::{net::SocketAddr, time::Duration};
 use tokio::sync::{OwnedMutexGuard, oneshot};
 use tokio_util::sync::CancellationToken;
 
+/// Active transfers consume one merged update. A cold job must be able to
+/// probe a durable direct endpoint while other servers and Kad are pending.
+pub(crate) enum SourceDelivery {
+    Merged,
+    Prepare(Option<oneshot::Sender<()>>),
+}
+
+impl SourceDelivery {
+    pub(crate) async fn retain_for_probe(
+        &mut self,
+        core: &EmulebbCore,
+        job: &DownloadSourceTarget,
+        hash: Ed2kHash,
+        sources: &[Ed2kFoundSource],
+        origin: DownloadDiscoverySource,
+        cancel: &CancellationToken,
+    ) -> Result<()> {
+        if let Self::Prepare(ready) = self
+            && !sources.is_empty()
+            && core
+                .ed2k_transfers
+                .remember_discovered_sources(job.token, hash, sources, |_| Some(origin), cancel)
+                .await?
+            && sources.iter().any(Ed2kFoundSource::is_direct_dialable)
+            && let Some(signal) = ready.take()
+        {
+            let _ = signal.send(());
+        }
+        Ok(())
+    }
+}
+
+pub(crate) struct UdpSourceRequest {
+    pub(crate) hash: Ed2kHash,
+    pub(crate) cancel: CancellationToken,
+    pub(crate) delivery: SourceDelivery,
+}
+
 impl EmulebbCore {
-    /// Only a sibling persists here. The initiating job writes its merged set
-    /// once, with the first discovery mechanism for each route-aware identity.
+    /// Only siblings persist here. The requester either retains server
+    /// arrivals for preparation or commits the whole merged refresh.
     pub(super) async fn settle_server_source_reply(
         &self,
         network: &Ed2kNetworkConfig,
@@ -90,8 +128,7 @@ impl EmulebbCore {
         preferred_endpoint: Option<SocketAddr>,
         mut walk: OwnedMutexGuard<Ed2kUdpSourceWalk>,
         batch: Ed2kUdpSourceBatch,
-        current: Ed2kHash,
-        cancel: &CancellationToken,
+        mut request: UdpSourceRequest,
     ) -> Result<Vec<Ed2kFoundSource>> {
         let Some(network) = self.admitted_ed2k_network() else {
             return Ok(Vec::new());
@@ -100,7 +137,8 @@ impl EmulebbCore {
             .ed2k_dead_server_endpoints(config.dead_server_retries)
             .await;
         let core = self.clone();
-        let requester = cancel.clone();
+        let cancel = request.cancel.clone();
+        let cancel_walk = request.cancel.clone();
         let (send, receive) = oneshot::channel();
         self.ed2k_download_tasks.spawn(move |shutdown| async move {
             let options = Ed2kUdpSourceBatchSearchOptions {
@@ -113,33 +151,20 @@ impl EmulebbCore {
                 targets: &batch.targets,
                 last_sent_at: walk.last_sent_at,
                 timeout: Duration::from_secs(config.connect_timeout_secs.max(15)),
-                cancel: &requester,
+                cancel: &cancel_walk,
             };
-            let result = options
-                .search_with_sibling_drain(current, &shutdown, |hashes, sent_at| {
-                    walk.record_send(hashes, sent_at);
-                })
-                .await;
-            drop(walk);
-            let replies = match result {
-                Ok(replies) => replies,
-                Err(error) => {
-                    tracing::warn!(%current, target_count = batch.targets.len(), %error, "ED2K UDP source batch search failed");
-                    return;
-                }
-            };
-            let mut primary = Vec::new();
-            let result = core
-                .apply_udp_source_results(
-                    &network,
-                    &batch,
-                    current,
-                    replies.into_iter().filter(|(hash, _)| *hash != current || !requester.is_cancelled()),
-                    &shutdown,
-                    |rows| merge_download_sources(&mut primary, rows),
-                )
-                .await;
-            let _ = send.send(result.map(|()| primary));
+            // Keep socket reads and SQLite writes separate but bounded by
+            // backpressure. Both futures finish under the same walk lease.
+            let (tx, rx) = tokio::sync::mpsc::channel(4);
+            let search = options.stream_with_sibling_drain(
+                request.hash, &shutdown, |hashes, sent_at| walk.record_send(hashes, sent_at), tx,
+            );
+            let apply = core.apply_udp_source_results(&network, &batch, &mut request, rx, &shutdown);
+            let (search, result) = tokio::join!(search, apply);
+            if let Err(error) = search {
+                tracing::warn!(hash = %request.hash, target_count = batch.targets.len(), %error, "ED2K UDP source batch search failed");
+            }
+            let _ = send.send(result);
         });
         tokio::select! {
             biased;
@@ -152,51 +177,65 @@ impl EmulebbCore {
         &self,
         network: &Ed2kNetworkConfig,
         batch: &Ed2kUdpSourceBatch,
-        current: Ed2kHash,
-        replies: impl IntoIterator<Item = (Ed2kHash, Vec<Ed2kUdpSourceSearchResult>)>,
-        cancel: &CancellationToken,
-        mut accept: impl FnMut(Vec<Ed2kFoundSource>),
-    ) -> Result<()> {
+        request: &mut UdpSourceRequest,
+        mut replies: tokio::sync::mpsc::Receiver<(Ed2kHash, Ed2kUdpSourceSearchResult)>,
+        shutdown: &CancellationToken,
+    ) -> Result<Vec<Ed2kFoundSource>> {
+        let mut primary = Vec::new();
         let mut primary_error = None;
-        for (hash, results) in replies {
+        while let Some((hash, mut result)) = replies.recv().await {
+            if shutdown.is_cancelled() {
+                break;
+            }
             let Some(job) = batch.transfers.get(&hash) else {
                 continue;
             };
-            let sibling = (hash != current).then_some(DownloadDiscoverySource::ServerUdp);
-            for mut result in results {
-                if cancel.is_cancelled() {
-                    break;
-                }
-                let count = result.sources.len();
-                match self
+            let current = hash == request.hash;
+            if current && request.cancel.is_cancelled() {
+                continue;
+            }
+            let count = result.sources.len();
+            let origin = DownloadDiscoverySource::ServerUdp;
+            let applied = async {
+                if let Some((before, after)) = self
                     .settle_server_source_reply(
                         network,
                         job,
                         hash,
                         &mut result.sources,
-                        sibling,
-                        cancel,
+                        (!current).then_some(origin),
+                        shutdown,
                     )
-                    .await
+                    .await?
                 {
-                    Ok(Some((before, after))) => {
-                        // Preserve the UDP receive trace through this exact registry change.
-                        emit_server_udp_source_result_applied(&result, hash, count, before, after);
-                        if hash == current {
-                            accept(result.sources);
-                        }
+                    // Preserve the UDP receive trace through this exact registry change.
+                    emit_server_udp_source_result_applied(&result, hash, count, before, after);
+                    if current {
+                        request
+                            .delivery
+                            .retain_for_probe(
+                                self,
+                                job,
+                                hash,
+                                &result.sources,
+                                origin,
+                                &request.cancel,
+                            )
+                            .await?;
+                        merge_download_sources(&mut primary, result.sources);
                     }
-                    Ok(None) => {}
-                    Err(error) => {
-                        tracing::warn!(%hash, job_id = job.token.job_id.get(), generation = job.token.generation,
-                            server = %result.server_endpoint, %error, "could not apply UDP source reply");
-                        if hash == current {
-                            primary_error.get_or_insert(error);
-                        }
-                    }
+                }
+                Ok::<_, anyhow::Error>(())
+            }
+            .await;
+            if let Err(error) = applied {
+                tracing::warn!(%hash, job_id = job.token.job_id.get(), generation = job.token.generation,
+                    %error, "could not apply UDP source reply");
+                if current {
+                    primary_error.get_or_insert(error);
                 }
             }
         }
-        primary_error.map_or(Ok(()), Err)
+        primary_error.map_or(Ok(primary), Err)
     }
 }

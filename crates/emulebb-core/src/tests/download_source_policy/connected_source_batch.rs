@@ -1,4 +1,4 @@
-//! Exercise the connected TCP walk independently of global UDP, Kad and cached hints.
+//! Exercise the connected TCP walk and its handoff to supplemental source discovery.
 
 use super::*;
 use crate::ed2k_source_batch::DownloadSourceTarget;
@@ -86,7 +86,14 @@ async fn exercise_waiting_download(delay_first: bool) {
     assert!(core.state.lock().await.transfers.is_empty());
     let network = core.admitted_ed2k_network().unwrap();
     let cancel = CancellationToken::new();
-    let lookup = core.acquire_ed2k_sources(&network, &a, first, &cancel, true, false);
+    let lookup = core.acquire_ed2k_sources(
+        &network,
+        &a,
+        first,
+        &cancel,
+        true,
+        crate::ed2k_source_batch::SourceDelivery::Prepare(None),
+    );
     let script = async {
         let sent = request(&mut stream, 1024).await;
         assert_eq!(sent, first);
@@ -612,4 +619,5 @@ async fn reconnect_discards_the_old_inbox_and_refunds_the_whole_unsent_frame() {
     core.disconnect_ed2k().await.unwrap();
 }
 
+mod mixed_timing;
 mod settlement;

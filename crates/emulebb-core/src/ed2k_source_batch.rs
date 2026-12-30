@@ -15,6 +15,7 @@ mod kad;
 mod settlement;
 pub(crate) use connected::ConnectedSourceWalk;
 pub(crate) use kad::{KadSourceHistory, claim_kad_source_refresh};
+pub(crate) use settlement::{SourceDelivery, UdpSourceRequest};
 
 /// Discovery needs scalar job authority, not a hydrated execution or UI row.
 #[derive(Clone, Debug)]
