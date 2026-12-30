@@ -73,14 +73,15 @@ fn complete_defaults_and_metadata_have_exactly_the_same_typed_leaves() {
     let values = saved.values();
     assert!(values.validate().is_empty());
     let specs = setting_specs();
-    assert_eq!(specs.len(), 67);
+    // Pin the reviewed public inventory once. Other checks compare against the catalog.
+    assert_eq!(specs.len(), 68);
     assert_eq!(
         specs
             .iter()
             .map(|spec| spec.key)
             .collect::<HashSet<_>>()
             .len(),
-        67
+        specs.len()
     );
     let plain = serde_json::to_value(values).unwrap();
     let document = serde_json::to_value(&saved).unwrap();
