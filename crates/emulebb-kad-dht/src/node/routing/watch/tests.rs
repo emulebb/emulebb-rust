@@ -221,12 +221,34 @@ fn a_second_outage_preserves_the_last_routes_without_resetting_the_pause_forever
     assert_eq!(table.len(), BATCH);
     assert!(table.lookup_contacts(&id(1), BATCH).is_empty());
 
-    // Expiring a pause is not proof of recovery. With no new matched reply,
-    // the same stale rows must retire after their final response window.
+    // The second pause protects the rows until it expires, without
+    // resetting the original retention deadline on each transition.
     let expired = second + MAX_PAUSE;
-    dispatch(&mut watch, &mut table, expired);
-    watch.sweep(&mut table, 0, Some(reply), expired + SILENCE, wall);
+    watch.sweep(&mut table, 0, Some(reply), expired - MATURITY, wall);
+    assert_eq!(table.len(), BATCH);
+    assert!(watch.paused.is_some());
+    assert!(
+        watch
+            .sweep(&mut table, 0, Some(reply), expired, wall)
+            .is_empty()
+    );
     assert_eq!(watch.health().pauses, 2);
+    assert!(watch.held.is_empty());
+    assert!(table.is_empty());
+
+    // In contrast, a first pause with no reply permits a final retry. Its
+    // timeout must retire the peers without starting a second pause.
+    let (mut table, mut watch) = dispatched(4, 4, start);
+    watch.sweep(&mut table, 0, None, first, wall);
+    let expired = first + MAX_PAUSE;
+    let last = watch.sweep(&mut table, 0, None, expired, wall);
+    assert_eq!(last.len(), BATCH);
+    for probe in last {
+        let peer = table.get(&probe.id).unwrap().clone();
+        watch.sent(&mut table, &peer, 0, expired);
+    }
+    watch.sweep(&mut table, 0, None, expired + SILENCE, wall);
+    assert_eq!(watch.health().pauses, 1);
     assert!(watch.held.is_empty());
     assert!(table.is_empty());
 }
