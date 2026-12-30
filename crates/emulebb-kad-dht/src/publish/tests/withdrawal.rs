@@ -34,7 +34,7 @@ fn fixture() -> (RpcManager, Arc<MockTransport>) {
 }
 
 #[tokio::test(start_paused = true)]
-async fn store_lookup_defers_only_when_every_query_is_locally_paced() {
+async fn store_lookup_distinguishes_local_refusals_from_remote_timeouts() {
     let (rpc, transport) = fixture();
     let receiver = rpc.start();
     let publisher = NodeId::from_bytes([7; 16]);
@@ -92,15 +92,22 @@ async fn store_lookup_defers_only_when_every_query_is_locally_paced() {
     ));
     assert!(transport.drain_outgoing().is_empty());
 
-    // One real timeout alongside the refusal remains a failed lookup.
+    // One real timeout must survive alongside the local refusal.
     add_peer(&mut *table.lock().await, 2);
+    let mixed = resolve().await.unwrap_err();
+    assert!(!mixed.is_rate_limited());
+    assert!(matches!(mixed, DhtError::PublishLookupPartiallyPaced));
+    let sent = transport.drain_outgoing();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].0, close_publish_contact(2, 2).addr);
+
+    // Once both peers have credit, silence alone is a normal lookup failure.
+    tokio::time::advance(emulebb_kad_net::DESTINATION_WINDOW).await;
     assert!(matches!(
         resolve().await,
         Err(DhtError::PublishNoClosestContacts)
     ));
-    let sent = transport.drain_outgoing();
-    assert_eq!(sent.len(), 1);
-    assert_eq!(sent[0].0, close_publish_contact(2, 2).addr);
+    assert_eq!(transport.drain_outgoing().len(), 2);
 
     tokio::time::advance(emulebb_kad_net::DESTINATION_WINDOW).await;
     let answer = async {

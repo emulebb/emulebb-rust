@@ -3852,7 +3852,7 @@ enum KadSharedPublishError {
     Busy,
     TimedOut,
     DestinationDeferred,
-    Failed(String),
+    Failed(DhtError),
 }
 
 impl From<DhtError> for KadSharedPublishError {
@@ -3861,7 +3861,7 @@ impl From<DhtError> for KadSharedPublishError {
             DhtError::SearchBusy => Self::Busy,
             DhtError::SearchTimeout => Self::TimedOut,
             err if err.is_rate_limited() => Self::DestinationDeferred,
-            err => Self::Failed(err.to_string()),
+            err => Self::Failed(err),
         }
     }
 }
@@ -5428,6 +5428,24 @@ async fn drain_completed_kad_publish_tasks(
                 );
             }
             Err(KadSharedPublishError::Failed(error)) => {
+                // A silent contact (such as the retired Buddy) must not cost
+                // five hours when the other indexes were locally unreachable.
+                // Keep the failure visible. No STORE was sent in this case.
+                let retry = outcome.kind == KadSharedPublishKind::Source
+                    && matches!(error, DhtError::PublishLookupPartiallyPaced)
+                    && schedule.take_source_lookup_retry(&primary_file_hash);
+                if retry {
+                    rewind_kad_publish_admission(
+                        &runtime.metadata_store,
+                        schedule,
+                        outcome.kind,
+                        &outcome.file_hashes,
+                        keyword,
+                        KadPublishRollback::Paced {
+                            now: Instant::now(),
+                        },
+                    );
+                }
                 record_kad_file_publication_failure(
                     runtime,
                     outcome.kind,
@@ -5440,14 +5458,15 @@ async fn drain_completed_kad_publish_tasks(
                     diag_publish_kind(outcome.kind),
                     &primary_file_hash,
                     outcome.file_hashes.len(),
-                    "failed",
+                    if retry { "lookupRetry" } else { "failed" },
                     elapsed_ms,
-                    &error,
+                    &error.to_string(),
                 );
                 tracing::debug!(
                     file_hash = %primary_file_hash,
                     kind = outcome.kind.label(),
                     elapsed_ms,
+                    retry_after_pacing = retry,
                     "Kad shared-file publish attempt failed: {error}"
                 );
             }

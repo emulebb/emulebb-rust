@@ -1164,11 +1164,11 @@ async fn locally_paced_file_publications_release_only_owned_clocks_for_restart()
     let mut schedule = kad_publish_schedule::KadPublishSchedule::new();
     let mut tasks = JoinSet::new();
     let mut active = KadSharedPublishActiveCounts::default();
-    let [refused, replaced, timeout] =
-        [0x21, 0x42, 0x63].map(|byte| Ed2kHash::from_bytes([byte; 16]).to_string());
+    let [refused, replaced, timeout, mixed] =
+        [0x21, 0x42, 0x63, 0x84].map(|byte| Ed2kHash::from_bytes([byte; 16]).to_string());
     let start = Instant::now() - Duration::from_secs(3);
     let endpoint = Some("198.51.100.10:4672".parse().unwrap());
-    for hash in [&refused, &replaced, &timeout] {
+    for hash in [&refused, &replaced, &timeout, &mixed] {
         for kind in [KadSharedPublishKind::Source, KadSharedPublishKind::Notes] {
             let source = if kind == KadSharedPublishKind::Source {
                 runtime.file_publication.source_started(hash);
@@ -1197,6 +1197,8 @@ async fn locally_paced_file_publications_release_only_owned_clocks_for_restart()
             active.started(kind);
             let error = if hash == &timeout {
                 KadSharedPublishError::from(DhtError::SearchTimeout)
+            } else if hash == &mixed {
+                KadSharedPublishError::from(DhtError::PublishLookupPartiallyPaced)
             } else {
                 KadSharedPublishError::DestinationDeferred
             };
@@ -1246,6 +1248,9 @@ async fn locally_paced_file_publications_release_only_owned_clocks_for_restart()
     assert!(!schedule.notes_due(&refused, early));
     assert!(schedule.source_due(&refused, due, endpoint));
     assert!(schedule.notes_due(&refused, due));
+    assert!(!schedule.source_due(&mixed, early, endpoint));
+    assert!(schedule.source_due(&mixed, due, endpoint));
+    assert!(!schedule.notes_due(&mixed, due));
     assert!(schedule.owns_source_attempt(&replaced, replacement));
     assert!(schedule.owns_notes_attempt(&replaced, before));
     assert_eq!(
@@ -1261,6 +1266,8 @@ async fn locally_paced_file_publications_release_only_owned_clocks_for_restart()
     hydrate_kad_outbound_publish_schedule(store, &mut restored);
     assert!(restored.source_due(&refused, before, endpoint));
     assert!(restored.notes_due(&refused, before));
+    assert!(restored.source_due(&mixed, before, endpoint));
+    assert!(!restored.notes_due(&mixed, due));
     for hash in [&replaced, &timeout] {
         assert!(!restored.source_due(hash, due, endpoint));
         assert!(!restored.notes_due(hash, due));

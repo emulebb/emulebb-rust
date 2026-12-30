@@ -141,6 +141,7 @@ impl<T: Copy> FileClock<T> {
 struct FilePublishState {
     indexed: order::Deadlines,
     last_source: FileClock<SourcePublication>,
+    mixed_lookup_retry_used: bool,
     last_notes: FileClock<i64>,
     keywords: HashMap<String, i64>,
     keyword_terms: Vec<String>,
@@ -603,6 +604,11 @@ impl KadPublishSchedule {
         let at_nanos = self.monotonic_nanos(now);
         let state = self.files.entry(file_hash.to_string()).or_default();
         let first = state.last_source.started().is_none();
+        // Replacing an elapsed or retired attempt starts a fresh interval.
+        // Local deferral and a busy slot must preserve the retry limit.
+        if !first {
+            state.mixed_lookup_retry_used = false;
+        }
         state.last_source = FileClock::Started(SourcePublication {
             at_nanos,
             origin: SourceOrigin::Live {
@@ -666,6 +672,16 @@ impl KadPublishSchedule {
             state.last_notes = retry.map_or(FileClock::Due, FileClock::DeferredUntil);
             self.notes_clock_changed(file_hash);
         }
+    }
+
+    /// Grant one extra source lookup when pacing and timeouts together
+    /// prevented a STORE. The caller has checked the current attempt owner.
+    pub(crate) fn take_source_lookup_retry(&mut self, file_hash: &str) -> bool {
+        let Some(state) = self.files.get_mut(file_hash) else {
+            return false;
+        };
+        state.last_source.started().is_some()
+            && !std::mem::replace(&mut state.mixed_lookup_retry_used, true)
     }
 
     /// Reset SOURCE for the next tick or the supplied local retry deadline.
@@ -1191,6 +1207,34 @@ mod tests {
         let second = schedule.mark_source_published("file", now, None);
         assert!(schedule.owns_source_attempt("file", second));
         assert!(!schedule.source_due("file", now, None));
+    }
+
+    #[test]
+    fn mixed_source_retry_survives_busy_and_paced_deferrals_only_once_per_interval() {
+        let mut schedule = KadPublishSchedule::new();
+        let now = Instant::now();
+        let retry = now + emulebb_kad_dht::DESTINATION_WINDOW;
+        assert!(!schedule.take_source_lookup_retry("file"));
+        schedule.mark_source_published("file", now, None);
+        assert!(schedule.take_source_lookup_retry("file"));
+        schedule.reset_source("file", Some(retry));
+        assert!(!schedule.take_source_lookup_retry("file"));
+
+        // Losing a slot or finding all contacts paced does not buy
+        // another retry for an unanswered lookup on this turn.
+        schedule.mark_source_published("file", retry, None);
+        schedule.reset_source("file", None);
+        schedule.mark_source_published("file", retry, None);
+        let next = retry + emulebb_kad_dht::DESTINATION_WINDOW;
+        schedule.reset_source("file", Some(next));
+        schedule.mark_source_published("file", next, None);
+        assert!(!schedule.take_source_lookup_retry("file"));
+        assert!(!schedule.source_due("file", next + emulebb_kad_dht::DESTINATION_WINDOW, None));
+
+        let renewal = next + KAD_SOURCE_REPUBLISH_INTERVAL;
+        assert!(schedule.source_due("file", renewal, None));
+        schedule.mark_source_published("file", renewal, None);
+        assert!(schedule.take_source_lookup_retry("file"));
     }
 
     #[test]
