@@ -428,6 +428,139 @@ async fn exercise_pacing(direction: Direction, cancel: bool, window: RequestWind
     );
 }
 
+#[tokio::test]
+async fn cancelled_compressed_upload_credits_only_the_tcp_accepted_prefix() {
+    for before_first_write in [true, false] {
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            interrupt_compressed_frame(before_first_write),
+        )
+        .await
+        .expect("compressed frame did not reach the intended cancellation point");
+    }
+}
+
+async fn interrupt_compressed_frame(before_first_write: bool) {
+    use crate::ed2k_tcp::{
+        Ed2kPeerConnectionOrigin, Ed2kPeerDispatcher,
+        listener::session::{
+            upload_payload::{UploadPayloadQueue, UploadPayloadRequest, queue_upload_payload},
+            upload_queue::ListenerUploadQueue,
+        },
+    };
+
+    let root = unique_test_dir("ed2k-compressed-frame-cancellation");
+    let runtime = Ed2kTransferRuntime::load_or_create(&root).unwrap();
+    runtime
+        .configure_upload_queue(Ed2kUploadQueueConfig {
+            upload_limit_bytes_per_sec: 1,
+            ..Default::default()
+        })
+        .await;
+    // One compressed packet large enough for several paced writes. Completing
+    // this packet would account for the entire logical block.
+    let mut data = incompressible_blocks();
+    data.truncate(8192);
+    data[2048..].fill(0);
+    let file = seed_verified_upload(&runtime, "paced.txt", data).await;
+    let end = file.payload.len() as u64;
+    let frames =
+        build_upload_part_packets(&file.file_hash, "paced.txt", 0, end, &file.payload, true)
+            .unwrap();
+    assert_eq!(frames.len(), 1);
+    let frame = &frames[0];
+    assert_eq!(frame.packet[5], OP_COMPRESSEDPART);
+    assert_eq!(frame.logical_bytes, end);
+    let chunk = runtime
+        .upload_payload_send_chunk_len(frame.packet.len())
+        .await;
+    assert!(chunk > 30 && chunk < frame.packet.len());
+
+    let listener = TcpListener::bind(test_bind_addr()).await.unwrap();
+    let mut receiver = TcpStream::connect(listener.local_addr().unwrap())
+        .await
+        .unwrap();
+    let (stream, addr) = listener.accept().await.unwrap();
+    let mut peer = upload_peer_identity_from_socket(addr);
+    peer.user_hash = Some(PEER);
+    let mut transport = Ed2kTransport::from_parts(
+        stream,
+        VecDeque::new(),
+        None,
+        None,
+        Ed2kTransportMode::Plaintext,
+    );
+    let mut queue = ListenerUploadQueue::new();
+    let mut pending = UploadPayloadQueue::default();
+    let request = encode_request_parts_batch(&file.file_hash, &[(0, end)]).unwrap();
+    queue_upload_payload(
+        &mut pending,
+        UploadPayloadRequest {
+            transfer_runtime: &runtime,
+            upload_queue: &mut queue,
+            peer_upload_identity: peer,
+            peer_ident_verified: false,
+            peer_supports_secure_ident: false,
+            allow_compression: true,
+            transport: &mut transport,
+            peer_addr: addr,
+            opcode: request[5],
+            payload: &request[6..],
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(read_packet(&mut receiver).await, encode_accept_upload_req());
+    let mut dispatcher = Ed2kPeerDispatcher::new(
+        transport,
+        addr,
+        Ed2kPeerConnectionOrigin::InboundAccepted(tokio::time::Instant::now()),
+    );
+    assert!(
+        pending
+            .advance(&runtime, &mut queue, &mut dispatcher)
+            .await
+            .unwrap()
+    );
+
+    // Fill the first budget interval after preparation so the writer itself
+    // waits on its first reservation. Otherwise only the second write waits.
+    if before_first_write {
+        runtime.reserve_upload_payload_budget(60).await;
+    }
+    let initial = runtime.next_upload_send_at().await;
+    let mut accepted = vec![0; if before_first_write { 0 } else { chunk }];
+    tokio::select! {
+        result = pending.advance(&runtime, &mut queue, &mut dispatcher) => {
+            panic!("paced frame finished before cancellation: {result:?}");
+        }
+        () = async {
+            if before_first_write {
+                while runtime.next_upload_send_at().await == initial {
+                    tokio::task::yield_now().await;
+                }
+            } else {
+                receiver.read_exact(&mut accepted).await.unwrap();
+            }
+        } => {}
+    }
+    drop(dispatcher);
+    let mut tail = Vec::new();
+    receiver.read_to_end(&mut tail).await.unwrap();
+    assert!(tail.is_empty());
+    assert_eq!(accepted, frame.packet[..accepted.len()]);
+    assert_eq!(runtime.upload_queue_snapshot().await[0].uploaded_bytes, 0);
+    pending.clear();
+    queue.release(&runtime).await;
+    assert_eq!(
+        runtime
+            .peer_credit_by_hash(PEER)
+            .unwrap()
+            .map_or(0, |credit| credit.uploaded_bytes),
+        accepted.len() as u64
+    );
+}
+
 #[test]
 fn compressed_payload_is_credited_only_after_the_last_fragment() {
     let mut data = incompressible_blocks();
