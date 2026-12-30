@@ -3976,6 +3976,7 @@ async fn run_kad_shared_file_publish_loop(
     let mut last_publish_snapshot = std::time::Instant::now();
     let mut capacity_log = kad_publish_diagnostics::CapacityLog::default();
     let mut last_load_deferral_prune = Instant::now();
+    let mut tick = Instant::now();
     while !shutdown.load(Ordering::SeqCst) {
         if last_load_deferral_prune.elapsed() >= KAD_KEYWORD_LOAD_DEFERRAL_PRUNE_INTERVAL {
             last_load_deferral_prune = Instant::now();
@@ -4008,6 +4009,7 @@ async fn run_kad_shared_file_publish_loop(
                 diagnostics.notes_budget = KAD_NOTES_PUBLISH_BUDGET;
             });
             tokio::time::sleep(Duration::from_secs(KAD_SHARED_FILE_PUBLISH_RETRY_SECS)).await;
+            tick = Instant::now();
             continue;
         }
 
@@ -4041,12 +4043,13 @@ async fn run_kad_shared_file_publish_loop(
             last_publish_snapshot = std::time::Instant::now();
         }
 
-        let tick_secs = KAD_SHARED_FILE_PUBLISH_TICK_SECS;
-        for _ in 0..tick_secs {
-            if shutdown.load(Ordering::SeqCst) {
+        tick = kad_publish_capacity::next_tick(tick, Instant::now());
+        while !shutdown.load(Ordering::SeqCst) {
+            let now = Instant::now();
+            if now >= tick {
                 break;
             }
-            tokio::time::sleep(Duration::from_secs(1)).await;
+            tokio::time::sleep_until(tick.min(now + Duration::from_secs(1)).into()).await;
         }
     }
     kad_publish_diagnostics::record(&runtime.diagnostics, |diagnostics| {

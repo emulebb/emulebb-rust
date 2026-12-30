@@ -1,5 +1,27 @@
 use super::*;
 
+#[test]
+fn five_hour_refresh_does_not_accumulate_tick_work_or_replay_misses() {
+    let epoch = Instant::now();
+    let mut tick = epoch;
+    for _ in 0..9_000 {
+        tick = next_tick(tick, tick + Duration::from_millis(30));
+    }
+    assert_eq!(tick - epoch, Duration::from_secs(5 * 60 * 60));
+    let completed = tick + Duration::from_secs(5);
+    assert_eq!(
+        next_tick(tick, completed),
+        completed + Duration::from_secs(TICK)
+    );
+}
+
+#[test]
+fn low_store_fanout_still_pays_for_a_full_lookup() {
+    for (fanout, packets) in [(1, 11), (4, 14), (8, 18), (10, 22)] {
+        assert_eq!(estimated_packets(fanout), packets);
+    }
+}
+
 fn lot(count: usize) -> PublishDemand {
     PublishDemand {
         eligible: count,

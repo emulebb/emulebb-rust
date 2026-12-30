@@ -14,6 +14,26 @@ use std::{
     time::{Duration, Instant},
 };
 
+/// Charge work to the current tick. Keep the monotonic cadence through
+/// ordinary scheduler jitter, but never replay missed publication bursts.
+pub(super) fn next_tick(start: Instant, completed: Instant) -> Instant {
+    let period = Duration::from_secs(TICK);
+    let deadline = start + period;
+    if completed >= deadline {
+        completed + period
+    } else {
+        deadline
+    }
+}
+
+/// A one-chunk publish traverses at least K contacts even at low fanout.
+/// Reserve two extra lookup sends at high fanout. The RPC pacer charges
+/// actual attempts, including retries and extra keyword chunks.
+pub(super) fn estimated_packets(fanout: usize) -> usize {
+    let stores = fanout.clamp(1, 32);
+    stores + emulebb_kad_proto::constants::K.max(stores + 2)
+}
+
 // The existing class ceilings are interactive 4, source discovery 1 and maintenance 1.
 pub(super) const FOREGROUND_PPS: u32 = 6;
 const SOURCE_SECONDS: usize =
@@ -335,7 +355,7 @@ impl Capacity {
         let keywords = wanted(demand.keyword_eligible, KEYWORD_SECONDS, 120);
         let due_sources = sources.min(source_due);
         let due_keywords = keywords.min(keyword_due);
-        let per_start = network.fanout.clamp(1, 32).saturating_mul(2) + 2;
+        let per_start = estimated_packets(network.fanout);
         let packets = |starts: usize| {
             let count = starts.saturating_mul(per_start).div_ceil(TICK as usize);
             u32::try_from(count).unwrap_or(u32::MAX)
