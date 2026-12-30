@@ -156,12 +156,12 @@ const KEYWORD_LOAD_DEFER_THRESHOLD: u32 = 20;
 const KEYWORD_LOAD_DEFER_FULL_SECS: u64 = 7 * 24 * 60 * 60;
 
 #[derive(Debug, Default)]
-struct KeywordLoadDeferrals {
+struct KeywordDeferrals {
     by_target: HashMap<[u8; 16], Instant>,
     by_deadline: BTreeSet<(Instant, [u8; 16])>,
 }
 
-impl KeywordLoadDeferrals {
+impl KeywordDeferrals {
     fn insert(&mut self, target: [u8; 16], deadline: Instant, limit: usize) -> bool {
         if let Some(&old_deadline) = self.by_target.get(&target) {
             if old_deadline >= deadline {
@@ -215,7 +215,10 @@ pub(crate) struct KadPublishSchedule {
     membership: Option<(emulebb_ed2k::ed2k_transfer::ShareMembershipRevision, usize)>,
     /// Per-keyword load deferrals (oracle `CIndexed::AddLoad` keyed by the
     /// keyword target id — global across files sharing the keyword).
-    keyword_load_deferrals: KeywordLoadDeferrals,
+    keyword_load_deferrals: KeywordDeferrals,
+    // Local RPC admission resets with the process. Never persist this as
+    // remote load or as a successful 24-hour publication.
+    keyword_pacing: KeywordDeferrals,
     quiet: Option<QuietScan>,
     next_cursor: usize,
     last_source_attempt: u64,
@@ -235,7 +238,8 @@ impl KadPublishSchedule {
             index: selection::Index::default(),
             files: HashMap::new(),
             membership: None,
-            keyword_load_deferrals: KeywordLoadDeferrals::default(),
+            keyword_load_deferrals: KeywordDeferrals::default(),
+            keyword_pacing: KeywordDeferrals::default(),
             quiet: None,
             next_cursor: 0,
             last_source_attempt: 0,
@@ -292,12 +296,46 @@ impl KadPublishSchedule {
         }) {
             return false;
         }
-        self.keyword_load_deferrals.by_target.is_empty()
-            || self
-                .keyword_load_deferrals
-                .by_target
-                .get(&crate::keyword_target(keyword).to_be_bytes())
-                .is_none_or(|&deadline| now >= deadline)
+        if self.keyword_load_deferrals.by_target.is_empty()
+            && self.keyword_pacing.by_target.is_empty()
+        {
+            return true;
+        }
+        let target = crate::keyword_target(keyword).to_be_bytes();
+        [&self.keyword_load_deferrals, &self.keyword_pacing]
+            .into_iter()
+            .all(|holds| {
+                holds
+                    .by_target
+                    .get(&target)
+                    .is_none_or(|&deadline| now >= deadline)
+            })
+    }
+
+    /// Successive batches for a word converge on the same contacts. One
+    /// 150-file batch already consumes their three KEY permits. Keep this
+    /// independent of the per-file clocks so other terms remain eligible.
+    pub(crate) fn pace_keyword(&mut self, target: NodeId, now: Instant) {
+        // Ten starts per two seconds, plus up to 32 in-flight completions
+        // over a minute. Keep a hard bound even if those limits change.
+        const MAX_TARGETS: usize = 512;
+        self.keyword_pacing.prune(now);
+        self.keyword_pacing.insert(
+            target.to_be_bytes(),
+            now + emulebb_kad_dht::DESTINATION_WINDOW,
+            MAX_TARGETS,
+        );
+    }
+
+    /// A busy lookup never acquired a permit. Only the owner of this
+    /// reservation may cancel it, even if the same target was reused.
+    pub(crate) fn cancel_keyword_pacing(&mut self, target: NodeId, started_at: Instant) {
+        let id = target.to_be_bytes();
+        let until = started_at + emulebb_kad_dht::DESTINATION_WINDOW;
+        if self.keyword_pacing.by_target.get(&id) == Some(&until) {
+            self.keyword_pacing.by_target.remove(&id);
+            self.keyword_pacing.by_deadline.remove(&(until, id));
+        }
     }
 
     /// Apply the average `KADEMLIA2_PUBLISH_RES` load of a completed keyword
@@ -1060,7 +1098,7 @@ mod tests {
             starts + 1 + crate::KAD_KEYWORD_PUBLISH_IN_FLIGHT_CAP
         );
 
-        let mut deferrals = KeywordLoadDeferrals::default();
+        let mut deferrals = KeywordDeferrals::default();
         let start = Instant::now();
         let earlier = start + Duration::from_secs(10);
         let later = start + Duration::from_secs(20);

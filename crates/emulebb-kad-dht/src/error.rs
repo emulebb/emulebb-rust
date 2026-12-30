@@ -40,6 +40,14 @@ pub enum DhtError {
     UnexpectedPacket,
 }
 
+impl DhtError {
+    /// No packet was admitted for the rate-limited operation. A timeout,
+    /// partial fanout or an unreported result is not proof of local refusal.
+    pub fn is_rate_limited(&self) -> bool {
+        matches!(self, Self::Net(emulebb_kad_net::NetError::RateLimited))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::DhtError;
