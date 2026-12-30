@@ -214,19 +214,25 @@ async fn stopped_download_browses_a_disconnected_hashless_link_source() {
         unreachable!()
     };
     *hash = ordinary.file_hash.to_string();
-    assert!(requester.create_download(mismatch).await.is_err());
+    assert!(
+        after_mutation_capacity(|| requester.create_download(mismatch.clone()))
+            .await
+            .is_err()
+    );
 
-    let (new, reply) = requester
-        .create_download(selected("Second.bin", DownloadIntent::Stopped))
-        .await
-        .unwrap();
+    let (new, reply) = after_mutation_capacity(|| {
+        requester.create_download(selected("Second.bin", DownloadIntent::Stopped))
+    })
+    .await
+    .unwrap();
     assert!(new);
     let selected_id = reply.id;
     drop(reply);
-    let (new, duplicate) = requester
-        .create_download(selected("Second.bin", DownloadIntent::Started))
-        .await
-        .unwrap();
+    let (new, duplicate) = after_mutation_capacity(|| {
+        requester.create_download(selected("Second.bin", DownloadIntent::Started))
+    })
+    .await
+    .unwrap();
     assert!(!new);
     assert_eq!(duplicate.id, selected_id);
     drop(duplicate);
@@ -263,10 +269,11 @@ async fn stopped_download_browses_a_disconnected_hashless_link_source() {
     requester
         .ed2k_transfers
         .ban_client(None, Some(network.user_hash));
-    let (_, blocked) = requester
-        .create_download(selected("Blocked.bin", DownloadIntent::Stopped))
-        .await
-        .unwrap();
+    let (_, blocked) = after_mutation_capacity(|| {
+        requester.create_download(selected("Blocked.bin", DownloadIntent::Stopped))
+    })
+    .await
+    .unwrap();
     assert!(
         requester
             .download_sources_page(blocked.id, 0, 10)
