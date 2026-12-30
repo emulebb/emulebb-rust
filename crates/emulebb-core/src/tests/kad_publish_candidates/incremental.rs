@@ -173,11 +173,46 @@ fn oldest_refresh_first_and_the_tenth_start_is_reserved_per_class() {
     schedule.mark_source_published(&rows[9].entry.file_hash, now, None);
     let next = select(&mut schedule, &catalog, &publication, now);
     assert_eq!(next.source_scan[0].entry.file_hash, catalog[9].file_hash);
-    schedule.reset_source(&catalog[0].file_hash);
+    schedule.reset_source(&catalog[0].file_hash, None);
     schedule.reset_keyword(&catalog[1].file_hash, "archive");
     let after = schedule.demand(now);
     assert_eq!((after.source_first, after.source_overdue), (3, 11));
     assert_eq!((after.keyword_first, after.keyword_overdue), (4, 11));
+}
+
+#[test]
+fn local_refusal_keeps_exact_retry_deadlines_through_reindexing() {
+    let mut schedule = KadPublishSchedule::new();
+    let publication = SharedKadFilePublication::default();
+    let mut catalog = IndexedSharedCatalog::from_entries((0..WIDTH * 2).map(entry).collect());
+    let now = Instant::now();
+    let retry = now + emulebb_kad_dht::DESTINATION_WINDOW;
+    let hash = catalog[0].file_hash.clone();
+    let id = hash.parse().unwrap();
+    catalog.update_by_hash(&id, |row| row.rating = 4);
+    for row in catalog.iter() {
+        schedule.mark_source_published(&row.file_hash, now, None);
+        schedule.mark_keyword_published(&row.file_hash, "archive", now);
+    }
+    schedule.mark_notes_published(&hash, now);
+    for _ in 0..2 {
+        select(&mut schedule, &catalog, &publication, now);
+    }
+    schedule.reset_source(&hash, Some(retry));
+    schedule.reset_notes(&hash, Some(retry));
+    catalog.update_by_hash(&id, |row| row.rating = 5);
+
+    let early = retry - Duration::from_nanos(1);
+    let held = select(&mut schedule, &catalog, &publication, early);
+    assert!(held.source_scan.is_empty());
+    assert_eq!(held.best_notes_hash, None);
+    assert_eq!(schedule.demand(early).source_overdue, 0);
+    let due = select(&mut schedule, &catalog, &publication, retry);
+    assert_eq!(due.best_notes_hash.as_ref(), Some(&hash));
+    assert_eq!(due.source_scan.len(), 1);
+    assert_eq!(due.source_scan[0].entry.file_hash, hash);
+    assert!(due.source_scan[0].source_selected);
+    assert_eq!(schedule.demand(retry).source_overdue, 1);
 }
 
 #[test]
@@ -218,7 +253,7 @@ fn renamed_partial_and_notes_reconcile_under_one_slot_journal() {
         row.verified_complete = false;
         row.complete_parts.push(true);
     });
-    schedule.reset_source(&hash);
+    schedule.reset_source(&hash, None);
     let partial = select(&mut schedule, &catalog, &publication, now);
     assert_eq!(partial.source_scan.len(), 1);
     assert!(!partial.source_scan[0].completed);

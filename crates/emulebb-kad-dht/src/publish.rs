@@ -7,7 +7,7 @@
 
 use crate::error::DhtError;
 use crate::traversal::{
-    MoreResultsMode, TraversalConfig, TraversalContact, TraversalKind, run_traversal,
+    LookupPacing, MoreResultsMode, TraversalConfig, TraversalContact, TraversalKind, run_traversal,
 };
 use emulebb_kad_net::{NetError, RpcManager, RpcWorkClass};
 use emulebb_kad_proto::constants::{
@@ -357,7 +357,11 @@ async fn resolve_publish_contacts(
     .await;
 
     if traversal.closest.is_empty() {
-        return Err(DhtError::PublishNoClosestContacts);
+        return Err(match traversal.lookup_pacing {
+            LookupPacing::AllRefused => NetError::RateLimited.into(),
+            LookupPacing::RefusedAndTimedOut => DhtError::PublishLookupPartiallyPaced,
+            LookupPacing::Inconclusive => DhtError::PublishNoClosestContacts,
+        });
     }
     let closest_contacts_considered = traversal.closest.len() as u32;
 

@@ -11,7 +11,7 @@
 pub mod refresh;
 
 use crate::types::KadSearchTerminalReason;
-use emulebb_kad_net::{RpcManager, RpcWorkClass, SearchResponseRegistration};
+use emulebb_kad_net::{NetError, RpcManager, RpcWorkClass, SearchResponseRegistration};
 use emulebb_kad_proto::{
     Ed2kHash, KadPacket, NodeId, Tag,
     constants::{
@@ -213,12 +213,39 @@ pub struct TraversalConfig {
     pub res_contact_sink: Option<KadResContactSink>,
 }
 
+/// Pacing evidence for phase 1, independent of any phase-2 sends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LookupPacing {
+    /// No local refusal, or a reply, another error or an unresolved query.
+    Inconclusive,
+    /// All launched requests were refused locally.
+    AllRefused,
+    /// Some requests were refused locally and every other request timed out.
+    RefusedAndTimedOut,
+}
+
+impl LookupPacing {
+    fn classify(launched: usize, refused: usize, timed_out: usize) -> Self {
+        // WHY: Only a complete accounting can distinguish local pacing from
+        // other errors, replies, or tasks lost to cancellation or a deadline.
+        if refused == 0 || refused + timed_out != launched {
+            Self::Inconclusive
+        } else if timed_out == 0 {
+            Self::AllRefused
+        } else {
+            Self::RefusedAndTimedOut
+        }
+    }
+}
+
 /// Final traversal outcome returned to the caller.
 pub struct TraversalResult {
     /// Routing-table contacts supplied to phase 1.
     pub routing_seed_count: usize,
     /// Contacts that answered at least one phase-1 lookup request.
     pub responding_contact_count: usize,
+    /// Local pacing evidence from the lookup phase.
+    pub lookup_pacing: LookupPacing,
     /// Cost and unique-contact yield of stock-shaped FIND_VALUE_MORE reasks.
     pub more_results: MoreResultsStats,
     /// K closest nodes that responded.
@@ -309,6 +336,7 @@ struct LookupPhaseConfig<'a> {
 }
 
 struct LookupPhaseResult {
+    lookup_pacing: LookupPacing,
     responded: Vec<TraversalContact>,
     closest: Vec<TraversalContact>,
     last_lookup_response_at: Option<Instant>,
@@ -370,6 +398,7 @@ pub(crate) async fn run_traversal_with_dispatch(
     // ── Phase 1: Req/Res traversal to find K closest nodes ──────────────────
 
     let LookupPhaseResult {
+        lookup_pacing,
         responded,
         closest,
         last_lookup_response_at,
@@ -429,6 +458,7 @@ pub(crate) async fn run_traversal_with_dispatch(
     TraversalResult {
         routing_seed_count,
         responding_contact_count: responded.len(),
+        lookup_pacing,
         more_results,
         closest,
         search_entries: search_phase.search_entries,
@@ -495,12 +525,16 @@ async fn run_lookup_phase(
     let mut more_asked = HashSet::<NodeId>::new();
     let mut more_results = MoreResultsStats::default();
     let more_reask_limit = config.more_results.reask_limit();
+    let mut launched = 0;
+    let mut rate_limited = 0;
+    let mut timed_out = 0;
 
     loop {
         if lookup_deadline_reached(config.cancel, config.deadline) {
             break;
         }
         let remaining = config.deadline - Instant::now();
+        let in_flight = join_set.len();
         // Stalled value lookup with its two closest tried contacts dead: re-ask
         // the closest responded contact for MORE close nodes (count 11 instead of
         // the value-lookup 2), so a duplicate-of-dead closest set does not hide
@@ -552,6 +586,9 @@ async fn run_lookup_phase(
                 }
             }
         }
+        // WHY: Count every launch before joining. A panic, deadline or aborted
+        // query must never let a partially completed walk look locally deferred.
+        launched += join_set.len() - in_flight;
         if join_set.is_empty() {
             break;
         }
@@ -561,6 +598,11 @@ async fn run_lookup_phase(
         else {
             break;
         };
+        match &query_result {
+            Err(NetError::RateLimited) => rate_limited += 1,
+            Err(NetError::Timeout { .. }) => timed_out += 1,
+            _ => {}
+        }
         if handle_lookup_response(
             &mut candidates,
             &mut seen,
@@ -588,6 +630,7 @@ async fn run_lookup_phase(
         config.closest_limit,
         last_lookup_response_at,
         more_results,
+        LookupPacing::classify(launched, rate_limited, timed_out),
     )
 }
 
@@ -993,6 +1036,7 @@ fn build_lookup_phase_result(
     closest_limit: usize,
     last_lookup_response_at: Option<Instant>,
     more_results: MoreResultsStats,
+    lookup_pacing: LookupPacing,
 ) -> LookupPhaseResult {
     let responded = candidates
         .iter()
@@ -1002,6 +1046,7 @@ fn build_lookup_phase_result(
     let closest: Vec<TraversalContact> = responded.iter().take(closest_limit).cloned().collect();
     log_lookup_phase_summary(&candidates, closest.len(), more_results);
     LookupPhaseResult {
+        lookup_pacing,
         responded,
         closest,
         last_lookup_response_at,
@@ -1701,6 +1746,13 @@ fn is_lan_ip(ip: Ipv4Addr) -> bool {
 
 fn ipv4_prefix_24(ip: Ipv4Addr) -> u32 {
     u32::from_be_bytes(ip.octets()) & 0xFFFF_FF00
+}
+
+#[test]
+fn incomplete_lookup_cannot_prove_pacing() {
+    // A missing join disqualifies both otherwise conclusive outcomes.
+    assert_eq!(LookupPacing::classify(2, 1, 0), LookupPacing::Inconclusive);
+    assert_eq!(LookupPacing::classify(3, 1, 1), LookupPacing::Inconclusive);
 }
 
 #[cfg(test)]

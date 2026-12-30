@@ -23,14 +23,17 @@ fn sustained_refresh_respects_the_foreground_packet_reserve() {
     let sources = horizon / KAD_SOURCE_REPUBLISH_INTERVAL.as_secs();
     let keywords = horizon / KAD_KEYWORD_REPUBLISH_INTERVAL.as_secs();
     let available = horizon * u64::from(emulebb_kad_dht::PUBLICATION_WINDOW_PPS);
-    let packets = |fanout, per_term| {
+    let packets = |stores: u64, lookups: u64, per_term| {
         let files = 100_000_u64;
         let starts = sources * files + keywords * files.div_ceil(per_term);
-        starts * crate::kad_publish_capacity::estimated_packets(fanout) as u64
+        starts * (stores + lookups)
     };
-    assert!(packets(8, 1) <= available);
-    assert!(packets(10, 32) <= available);
-    assert!(packets(10, 1) > available);
+    // Both variants traverse at least K contacts. Fewer STORE destinations
+    // cannot guarantee a shorter lookup under churn.
+    assert!(packets(8, 10, 1) <= available);
+    assert!(packets(8, 12, 1) > available);
+    assert!(packets(10, 10, 1) > available);
+    assert!(packets(10, 12, 32) <= available);
 }
 
 #[test]
@@ -44,18 +47,24 @@ fn unique_terms_and_source_refresh_share_the_adaptive_capacity() {
         assert!(result.last_keyword + elapsed(1) <= KAD_KEYWORD_REPUBLISH_INTERVAL);
     };
     for files in CATALOG_SIZES {
-        check(files, mixed_refresh(files, 8, 1, MixedStart::Cold));
-        check(files, mixed_refresh(files, 8, 1, MixedStart::Renewal));
+        check(files, mixed_refresh(files, 8, 10, 1, MixedStart::Cold));
+        check(files, mixed_refresh(files, 8, 10, 1, MixedStart::Renewal));
     }
     // At ten contacts the same budget still fits batched keywords.
-    check(FILES, mixed_refresh(FILES, 10, 32, MixedStart::Renewal));
+    check(FILES, mixed_refresh(FILES, 10, 12, 32, MixedStart::Renewal));
     // Negative control. Even before retries, refreshing 100k sources every
     // five hours AND 100k separate keywords daily at 22 sends per start
     // requires 148 pps. Check the actual shortfall and both lanes' progress.
-    let constrained = mixed_refresh(FILES, 10, 1, MixedStart::Renewal);
+    let constrained = mixed_refresh(FILES, 10, 12, 1, MixedStart::Renewal);
     assert!((85_000..FILES).contains(&constrained.first_window));
     assert!((88_000..FILES).contains(&constrained.keyword_files));
     assert!(constrained.last_source + elapsed(1) > KAD_SOURCE_REPUBLISH_INTERVAL);
+
+    // Keep the planner's own estimate. Change only the service cost so two
+    // extra lookup requests cannot disappear when the STORE count changes.
+    let longer_walk = mixed_refresh(FILES, 8, 12, 1, MixedStart::Renewal);
+    assert!(longer_walk.first_window < FILES || longer_walk.keyword_files < FILES);
+    check(FILES, mixed_refresh(FILES, 8, 12, 32, MixedStart::Renewal));
 }
 
 enum MixedStart {
@@ -70,10 +79,16 @@ struct MixedRefresh {
     last_keyword: Duration,
 }
 
-fn mixed_refresh(files: usize, fanout: usize, group: usize, start: MixedStart) -> MixedRefresh {
+fn mixed_refresh(
+    files: usize,
+    fanout: usize,
+    lookups: usize,
+    group: usize,
+    start: MixedStart,
+) -> MixedRefresh {
     use crate::kad_publish_capacity::{Capacity, Limits, Network, Traffic};
-    // Use the production one-chunk cost including the lookup width floor.
-    let service_cost = crate::kad_publish_capacity::estimated_packets(fanout);
+    assert!(lookups >= emulebb_kad_proto::constants::K.max(fanout));
+    let service_cost = lookups + fanout;
     let term = |i: usize| format!("archive{:06}", (i - 1) / group + 1);
     let catalog = IndexedSharedCatalog::from_entries(
         (1..=files)
@@ -237,7 +252,7 @@ fn mixed_refresh(files: usize, fanout: usize, group: usize, start: MixedStart) -
     }
     assert_eq!(indexed, if cold { files } else { 0 });
     eprintln!(
-        "kad_deadline_model kind=mixed phase={phase} group={group} fanout={fanout} cost={service_cost} eligible={files} index_ticks={index_ticks} keyword_files={terms} distinct_sources={sources} source_starts={source_starts} keyword_starts={keyword_starts} first_window={first_window} last_distinct_source_start_s={} last_distinct_keyword_start_s={} modeled_datagrams={modeled_datagrams} elapsed={:?}",
+        "kad_deadline_model kind=mixed phase={phase} group={group} fanout={fanout} lookups={lookups} cost={service_cost} eligible={files} index_ticks={index_ticks} keyword_files={terms} distinct_sources={sources} source_starts={source_starts} keyword_starts={keyword_starts} first_window={first_window} last_distinct_source_start_s={} last_distinct_keyword_start_s={} modeled_datagrams={modeled_datagrams} elapsed={:?}",
         last_source.as_secs(),
         last_keyword.as_secs(),
         timer.elapsed()
