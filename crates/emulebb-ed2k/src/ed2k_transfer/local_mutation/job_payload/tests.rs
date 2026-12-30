@@ -3,6 +3,62 @@ use md4::Digest;
 use transfer::{Ed2kTransferRuntime, test_support::admit_download_job};
 
 #[tokio::test]
+async fn catalog_rebuild_guard_rechecks_missing_restored_and_replaced_payloads() {
+    let root = tempfile::tempdir().unwrap();
+    let runtime = Ed2kTransferRuntime::load_or_create(root.path()).unwrap();
+    let bytes = b"independent catalog candidate";
+    let hash = emulebb_kad_proto::Ed2kHash::from_bytes(md4::Md4::digest(bytes).into());
+    let job = admit_download_job(&runtime, hash, "payload.bin".into(), bytes.len() as u64);
+    runtime.ensure_job(&job).await.unwrap();
+    runtime
+        .store_md4_hashset(job.token, Vec::new())
+        .await
+        .unwrap();
+    // A waiting download without verified ranges contributes no offer.
+    assert_eq!(runtime.refresh_complete_shared_catalog().await.unwrap(), 0);
+    assert!(runtime.can_reuse_complete_shared_catalog().await.unwrap());
+    runtime
+        .append_piece_block(job.token, 0, 0, bytes.len() as u64, bytes)
+        .await
+        .unwrap();
+    assert!(!runtime.can_reuse_complete_shared_catalog().await.unwrap());
+    assert_eq!(runtime.refresh_complete_shared_catalog().await.unwrap(), 1);
+    let candidate = runtime
+        .metadata
+        .download_payload_candidate(&hash.to_string())
+        .unwrap()
+        .unwrap();
+    let path = crate::long_path::long_path(&candidate.storage.path);
+    let marker = transfer::metadata::transfer_directory_authority_marker_path(
+        &path,
+        candidate.storage.marker_id,
+    );
+    let held = path.join("held-marker");
+    // Keep the payload fingerprint unchanged while its allocation vanishes.
+    std::fs::rename(&marker, &held).unwrap();
+    assert!(!runtime.can_reuse_complete_shared_catalog().await.unwrap());
+    assert_eq!(runtime.refresh_complete_shared_catalog().await.unwrap(), 0);
+    std::fs::rename(&held, &marker).unwrap();
+    assert!(!runtime.can_reuse_complete_shared_catalog().await.unwrap());
+    assert_eq!(runtime.refresh_complete_shared_catalog().await.unwrap(), 1);
+
+    let payload = path.join(transfer::PAYLOAD_FILE_NAME);
+    std::fs::remove_file(&payload).unwrap();
+    std::fs::write(&payload, vec![0; bytes.len()]).unwrap();
+    assert!(!runtime.can_reuse_complete_shared_catalog().await.unwrap());
+    assert_eq!(runtime.refresh_complete_shared_catalog().await.unwrap(), 0);
+    assert!(!runtime.can_reuse_complete_shared_catalog().await.unwrap());
+
+    runtime
+        .remove_download_job(job.token.job_id, false, None)
+        .await
+        .unwrap();
+    assert_eq!(runtime.refresh_complete_shared_catalog().await.unwrap(), 0);
+    assert!(runtime.can_reuse_complete_shared_catalog().await.unwrap());
+    runtime.local_mutations.seal_and_drain().await.unwrap();
+}
+
+#[tokio::test]
 async fn payload_pages_advance_over_unverified_jobs_and_reject_replaced_bytes() {
     let root = tempfile::tempdir().unwrap();
     let runtime = Ed2kTransferRuntime::load_or_create(root.path()).unwrap();

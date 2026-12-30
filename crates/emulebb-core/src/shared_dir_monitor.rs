@@ -7,6 +7,7 @@
 //!
 //! Raw native events enter a bounded queue directly. Settling and coalescing
 //! retain at most one bounded batch, without a per-file native identity cache.
+mod fsevents;
 mod recovery;
 
 use anyhow::Context;
@@ -318,7 +319,12 @@ impl MonitorIngress {
                     self.require_scan();
                     return;
                 }
-                self.try_send_actions(actions_for_events(std::slice::from_ref(&event)));
+                let actions = if cfg!(target_os = "macos") {
+                    fsevents::actions(&event)
+                } else {
+                    actions_for_events(std::slice::from_ref(&event))
+                };
+                self.try_send_actions(actions);
             }
             Err(error) => {
                 self.native_faulted.store(true, Ordering::Release);
@@ -395,7 +401,8 @@ pub(crate) struct SharedDirMonitor {
 
 impl SharedDirMonitor {
     fn matches(&self, roots: &[MetadataSharedDirectoryRoot], ids: &[(PathBuf, i64)]) -> bool {
-        if self.watcher.is_none()
+        if self.ingress.is_none()
+            || self.consumer.is_finished()
             || self.native_faulted.load(Ordering::Acquire)
             || self.binding_ids.as_slice() != ids
         {
@@ -507,7 +514,7 @@ impl Drop for SharedDirMonitor {
 ///
 /// `apply` receives each [`MonitorAction`] and applies it (share / remove) on
 /// the async side; it is the bridge back into the core's existing share / unshare
-/// paths. Returns `None` when no accessible root opts into watching. Failed
+/// paths. Returns `None` when no root opts into watching. Offline roots and failed
 /// subscriptions retain an owned consumer so their loss notices are persisted.
 #[cfg(test)]
 fn start_monitor<F, Fut>(
@@ -518,7 +525,7 @@ where
     F: Fn(MonitorAction) -> Fut + Send + 'static,
     Fut: std::future::Future<Output = ()> + Send + 'static,
 {
-    start_monitor_with_registration(roots, apply, register_recursive_watch)
+    start_monitor_with_registration(roots, None, apply, register_recursive_watch)
 }
 
 fn register_recursive_watch(watcher: &mut RecommendedWatcher, path: &Path) -> notify::Result<()> {
@@ -527,6 +534,7 @@ fn register_recursive_watch(watcher: &mut RecommendedWatcher, path: &Path) -> no
 
 fn start_monitor_with_registration<F, Fut>(
     roots: &[MetadataSharedDirectoryRoot],
+    known_paths: Option<Arc<tokio::sync::Mutex<crate::core_state::CoreState>>>,
     apply: F,
     mut register: impl FnMut(&mut RecommendedWatcher, &Path) -> notify::Result<()>,
 ) -> Option<SharedDirMonitor>
@@ -534,10 +542,7 @@ where
     F: Fn(MonitorAction) -> Fut + Send + 'static,
     Fut: std::future::Future<Output = ()> + Send + 'static,
 {
-    if roots
-        .iter()
-        .all(|root| !root.watch_enabled || !root.accessible)
-    {
+    if roots.iter().all(|root| !root.watch_enabled) {
         return None;
     }
 
@@ -552,24 +557,37 @@ where
     let error_ingress = ingress.clone();
     let handler = move |result| ingress.handle_event(result);
 
-    let mut watcher = match notify::recommended_watcher(handler) {
-        Ok(watcher) => watcher,
-        Err(error) => {
-            tracing::warn!(
-                error = %error,
-                "native shared-directory watcher unavailable",
-            );
-            error_ingress.try_send_actions([MonitorAction::ScanRequired(Vec::new())]);
-            return Some(SharedDirMonitor {
-                watcher: None,
-                ingress: Some(error_ingress),
-                watched_roots: Vec::new(),
-                binding_ids: Arc::new(Vec::new()),
-                native_faulted,
-                consumer: tokio::spawn(run_consumer(action_rx, scan_required, stop_rx, apply)),
-                stop,
-            });
-        }
+    // Keep the subscription and its bounded consumer available for rearm
+    // when every watched volume is offline. No native thread is needed yet.
+    let watcher = if roots
+        .iter()
+        .any(|root| root.watch_enabled && root.accessible)
+    {
+        notify::recommended_watcher(handler)
+            .inspect_err(|error| {
+                tracing::warn!(%error, "native shared-directory watcher unavailable");
+                error_ingress.try_send_actions([MonitorAction::ScanRequired(Vec::new())]);
+            })
+            .ok()
+    } else {
+        None
+    };
+    let Some(mut watcher) = watcher else {
+        return Some(SharedDirMonitor {
+            watcher: None,
+            ingress: Some(error_ingress),
+            watched_roots: Vec::new(),
+            binding_ids: Arc::new(Vec::new()),
+            native_faulted,
+            consumer: tokio::spawn(run_consumer(
+                action_rx,
+                scan_required,
+                stop_rx,
+                known_paths,
+                apply,
+            )),
+            stop,
+        });
     };
 
     let mut watched_roots = Vec::new();
@@ -604,7 +622,13 @@ where
     // Registration closes the unobserved interval before this subscription.
     // A scan already in flight must not acknowledge that interval accidentally.
     error_ingress.try_send_actions([MonitorAction::ScanRequired(watched_roots.clone())]);
-    let consumer = tokio::spawn(run_consumer(action_rx, scan_required, stop_rx, apply));
+    let consumer = tokio::spawn(run_consumer(
+        action_rx,
+        scan_required,
+        stop_rx,
+        known_paths,
+        apply,
+    ));
     Some(SharedDirMonitor {
         watcher: Some(watcher),
         ingress: Some(error_ingress),
@@ -639,6 +663,7 @@ async fn run_consumer<F, Fut>(
     mut action_rx: Receiver<MonitorAction>,
     scan_required: Arc<AtomicBool>,
     mut stop: tokio::sync::watch::Receiver<bool>,
+    known_paths: Option<Arc<tokio::sync::Mutex<crate::core_state::CoreState>>>,
     apply: F,
 ) where
     F: Fn(MonitorAction) -> Fut + Send + 'static,
@@ -675,7 +700,23 @@ async fn run_consumer<F, Fut>(
             continue;
         }
 
-        for action in coalesce_actions(with_burst_loss(coalesce_actions(pending))) {
+        let mut actions = coalesce_actions(with_burst_loss(coalesce_actions(pending)));
+        if let Some(state) = &known_paths
+            && !*stop.borrow()
+            && actions
+                .windows(2)
+                .any(|pair| matches!(pair, [MonitorAction::Share(_), MonitorAction::Share(_)]))
+            && actions
+                .iter()
+                .any(|action| matches!(action, MonitorAction::ScanRequired(_)))
+        {
+            tokio::select! {
+                biased;
+                _ = stop.changed() => {},
+                state = state.lock() => fsevents::order_candidates(&mut actions, &state.monitor_shared_hashes),
+            }
+        }
+        for action in actions {
             if matches!(action, MonitorAction::ScanRequired(_)) {
                 apply(action).await;
             } else if !*stop.borrow() {
@@ -1880,9 +1921,11 @@ fn publish_watch_coverage(
     bindings: &[(PathBuf, i64)],
     monitor: Option<&SharedDirMonitor>,
 ) {
+    // An offline subscription still owns its immutable ID. Its first
+    // healthy observation must restore recursive coverage before scanning.
     let eligible = roots
         .iter()
-        .filter(|root| root.watch_enabled && root.accessible)
+        .filter(|root| root.watch_enabled)
         .map(|root| monitor_shared_key(&root.path))
         .collect::<HashSet<_>>();
     let watched = monitor
@@ -2003,9 +2046,11 @@ async fn replace_shared_directory_watch(
 
     let root_ids = Arc::clone(&binding_ids);
     let applier = core.clone();
+    let known_paths = cfg!(target_os = "macos").then(|| Arc::clone(&core.state));
     let registered = tokio::task::spawn_blocking(move || {
         let monitor = start_monitor_with_registration(
             &roots,
+            known_paths,
             move |action| {
                 let applier = applier.clone();
                 let root_ids = Arc::clone(&root_ids);
@@ -3468,7 +3513,7 @@ mod tests {
         ingress.try_send_actions([share("/root/busy.bin"), loss_notice(&["/root/changed.bin"])]);
         let signal = Arc::clone(&started);
         let sink = Arc::clone(&applied);
-        let consumer = tokio::spawn(run_consumer(rx, required, stop_rx, move |action| {
+        let consumer = tokio::spawn(run_consumer(rx, required, stop_rx, None, move |action| {
             let signal = Arc::clone(&signal);
             let sink = Arc::clone(&sink);
             async move {
@@ -3502,7 +3547,7 @@ mod tests {
         drop(ingress);
         let applied = Arc::new(Mutex::new(Vec::new()));
         let sink = Arc::clone(&applied);
-        run_consumer(rx, required, stop_rx, move |action| {
+        run_consumer(rx, required, stop_rx, None, move |action| {
             let sink = Arc::clone(&sink);
             async move {
                 sink.lock().unwrap().push(action);
@@ -3884,12 +3929,18 @@ mod tests {
         drop(ingress);
         let sink = Arc::clone(&applied);
         let (_stop, stop_rx) = tokio::sync::watch::channel(false);
-        let consumer = tokio::spawn(run_consumer(rx, scan_required, stop_rx, move |action| {
-            let sink = Arc::clone(&sink);
-            async move {
-                sink.lock().unwrap().push(action);
-            }
-        }));
+        let consumer = tokio::spawn(run_consumer(
+            rx,
+            scan_required,
+            stop_rx,
+            None,
+            move |action| {
+                let sink = Arc::clone(&sink);
+                async move {
+                    sink.lock().unwrap().push(action);
+                }
+            },
+        ));
         consumer.await.unwrap();
         Arc::try_unwrap(applied).unwrap().into_inner().unwrap()
     }
@@ -3959,20 +4010,26 @@ mod tests {
         let started = Arc::clone(&loss_started);
         let release = Arc::clone(&release_loss);
         let (_stop, stop_rx) = tokio::sync::watch::channel(false);
-        let consumer = tokio::spawn(run_consumer(rx, scan_required, stop_rx, move |action| {
-            let sink = Arc::clone(&sink);
-            let count = Arc::clone(&count);
-            let started = Arc::clone(&started);
-            let release = Arc::clone(&release);
-            async move {
-                sink.lock().unwrap().push(action.clone());
-                if matches!(action, MonitorAction::ScanRequired(_)) {
-                    count.fetch_add(1, Ordering::AcqRel);
-                    started.notify_one();
-                    release.notified().await;
+        let consumer = tokio::spawn(run_consumer(
+            rx,
+            scan_required,
+            stop_rx,
+            None,
+            move |action| {
+                let sink = Arc::clone(&sink);
+                let count = Arc::clone(&count);
+                let started = Arc::clone(&started);
+                let release = Arc::clone(&release);
+                async move {
+                    sink.lock().unwrap().push(action.clone());
+                    if matches!(action, MonitorAction::ScanRequired(_)) {
+                        count.fetch_add(1, Ordering::AcqRel);
+                        started.notify_one();
+                        release.notified().await;
+                    }
                 }
-            }
-        }));
+            },
+        ));
 
         tokio::time::timeout(Duration::from_secs(1), loss_started.notified())
             .await
@@ -4024,7 +4081,7 @@ mod tests {
         let (_stop, stop_rx) = tokio::sync::watch::channel(false);
         let (applied, mut observed) = tokio::sync::mpsc::unbounded_channel();
         ingress.try_send_actions([share("/root/sample.bin")]);
-        let consumer = tokio::spawn(run_consumer(rx, required, stop_rx, move |action| {
+        let consumer = tokio::spawn(run_consumer(rx, required, stop_rx, None, move |action| {
             let applied = applied.clone();
             async move {
                 applied.send(action).unwrap();
@@ -4049,7 +4106,7 @@ mod tests {
         let (stop, stop_rx) = tokio::sync::watch::channel(false);
         let (applied, mut observed) = tokio::sync::mpsc::unbounded_channel();
         ingress.try_send_actions([share("/root/sample.bin")]);
-        let consumer = tokio::spawn(run_consumer(rx, required, stop_rx, move |action| {
+        let consumer = tokio::spawn(run_consumer(rx, required, stop_rx, None, move |action| {
             let applied = applied.clone();
             async move {
                 applied.send(action).unwrap();

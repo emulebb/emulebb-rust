@@ -16,6 +16,19 @@ pub(crate) const ELIGIBLE: &str = "j.payload_complete=1 AND j.final_rehash_pendi
     AND j.removed_at_s IS NULL AND j.finalized_at_s IS NULL
     AND j.delete_requested_at_s IS NULL AND j.internal_storage_retired=0
     AND NOT EXISTS(SELECT 1 FROM download_retirements r WHERE r.job_id=j.id)";
+// Both catalog walks can admit a download independently of its ordinary
+// root copies. Use the production predicates, including verified ranges,
+// without looking through completed or removed history.
+static DOWNLOAD_SHARE_CANDIDATES: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+    format!(
+        "SELECT EXISTS(SELECT 1 FROM download_jobs j INDEXED BY download_jobs_unfinished_page_idx
+                        WHERE {ELIGIBLE})
+             OR EXISTS(SELECT 1 FROM download_jobs t INDEXED BY download_jobs_unfinished_page_idx
+                        WHERE {})",
+        crate::local_catalog::SHAREABLE_PARTIAL,
+    )
+});
+
 const IDS: &str = "SELECT id FROM download_jobs INDEXED BY download_jobs_visible_page_idx
     WHERE removed_at_s IS NULL AND id>?1 ORDER BY id LIMIT ?2";
 
@@ -132,6 +145,15 @@ fn read(conn: &Connection, id: JobId, allowance: usize) -> Result<PayloadRead> {
     })))
 }
 impl MetadataStore {
+    /// A root scan cannot revalidate an independent download allocation.
+    /// Include eligible rows even when their most recent native probe failed.
+    pub fn has_download_share_candidates(&self) -> Result<bool> {
+        let conn = self.connection()?;
+        Ok(conn
+            .prepare_cached(&DOWNLOAD_SHARE_CANDIDATES)?
+            .query_row([], |row| row.get(0))?)
+    }
+
     /// At most `limit` indexed visible IDs are examined, even when all are
     /// history/ineligible. No full manifest, piece map or source list is read.
     pub fn download_payloads_after(

@@ -273,7 +273,16 @@ fn overlapping_roots_withdraw_independently_and_keep_hash_cache() {
         )
         .unwrap();
     assert_eq!(store.active_shared_content_count().unwrap(), 1);
-    store.connection().unwrap().execute_batch("CREATE TEMP TRIGGER keep_active_membership BEFORE UPDATE OF removed_at_s ON main.shared_file_memberships WHEN new.removed_at_s IS NOT NULL BEGIN SELECT RAISE(ABORT,'live member withdrawn during scan'); END;").unwrap();
+    let revision = store.share_catalog_revision().unwrap();
+    store
+        .connection()
+        .unwrap()
+        .execute_batch(
+            "UPDATE shared_file_memberships SET last_seen_at_s=0;
+         CREATE TEMP TRIGGER keep_active_membership BEFORE UPDATE ON main.shared_file_memberships
+         BEGIN SELECT RAISE(ABORT,'unchanged member rewritten during scan'); END;",
+        )
+        .unwrap();
     store
         .replace_root_memberships(
             &root,
@@ -286,6 +295,29 @@ fn overlapping_roots_withdraw_independently_and_keep_hash_cache() {
         .unwrap()
         .execute_batch("DROP TRIGGER keep_active_membership;")
         .unwrap();
+    assert_eq!(store.share_catalog_revision().unwrap(), revision);
+    store
+        .connection()
+        .unwrap()
+        .execute("DELETE FROM temp.session_verified_local_paths", [])
+        .unwrap();
+    let unverified = store.share_catalog_revision().unwrap();
+    assert_ne!(unverified, revision);
+    store
+        .replace_root_memberships(
+            &root,
+            &store.shared_root_scan_watermark(&root).unwrap(),
+            std::slice::from_ref(&verified_file),
+        )
+        .unwrap();
+    let restored = store.share_catalog_revision().unwrap();
+    assert_ne!(restored, unverified);
+    store
+        .connection()
+        .unwrap()
+        .execute("UPDATE known_files SET rating=3", [])
+        .unwrap();
+    assert_ne!(store.share_catalog_revision().unwrap(), restored);
     let (withdrawn, complete, partial) = store
         .withdraw_shared_path_with_projection(&file, hash, Some(&fingerprint))
         .unwrap();
@@ -415,4 +447,202 @@ fn overlapping_roots_withdraw_independently_and_keep_hash_cache() {
         1
     );
     assert_eq!(store.active_shared_content_count().unwrap(), 0);
+}
+
+fn inventory_fixture(root: &Path, count: i64) -> Result<MetadataStore> {
+    let store = MetadataStore::in_memory()?;
+    let id = store.create_library_root(root, false, true)?.unwrap().id;
+    {
+        let mut conn = store.connection()?;
+        let tx = conn.transaction()?;
+        tx.execute("WITH RECURSIVE files(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM files WHERE n<?1)
+            INSERT INTO known_files(id,ed2k_hash,size_bytes,display_name,first_seen_at_s,last_seen_at_s,updated_at_s)
+            SELECT n,CAST(printf('%016d',n) AS BLOB),32,printf('file-%06d.bin',n),0,0,0 FROM files",[count])?;
+        {
+            let mut paths=tx.prepare("INSERT INTO local_paths(id,display_path,native_path,search_key,sort_key,file_name_search_key,platform)
+                VALUES(?1,?2,?3,?2,?2,?4,?5)")?;
+            let mut instances=tx.prepare("INSERT INTO local_file_instances(path_id,known_file_id,size_bytes,native_identity,verified_fingerprint,verified_at_s)
+                VALUES(?1,?2,32,?3,?4,0)")?;
+            for n in 1..=count {
+                let name = format!("file-{n:06}.bin");
+                let path = NativePath::from(root.join(&name));
+                paths.execute(params![
+                    n + 1,
+                    path.display_path(),
+                    path.storage_bytes(),
+                    name,
+                    NativePath::platform()
+                ])?;
+                let fingerprint = NativeFileFingerprint {
+                    identity: NativeFileIdentity::Unix {
+                        device_id: 1,
+                        inode_number: u64::try_from(n)?,
+                    },
+                    size_bytes: 32,
+                    modified: NativeFileTimestamp::new(1, 0).unwrap(),
+                    changed: None,
+                };
+                instances.execute(params![
+                    n + 1,
+                    n,
+                    fingerprint.identity.storage_bytes(),
+                    fingerprint.storage_bytes()
+                ])?;
+            }
+        }
+        tx.execute("INSERT INTO shared_file_memberships(root_id,path_id,known_file_id,relative_path,first_seen_at_s,last_seen_at_s)
+            SELECT ?1,id+1,id,display_name,0,0 FROM known_files",[id])?;
+        tx.execute("INSERT INTO temp.session_verified_local_paths SELECT path_id,verified_fingerprint FROM local_file_instances",[])?;
+        tx.commit()?;
+    }
+    Ok(store)
+}
+
+// This fixture measures only the final writer transaction. Walking, hashing
+// and bounded native validation precede the measured section.
+fn validated_inventory(
+    store: &MetadataStore,
+    root: &Path,
+    count: usize,
+) -> Result<(MetadataScanInventory, MetadataRootScanWatermark)> {
+    let cut = store.shared_root_scan_watermark(root)?;
+    let stage = store.begin_scan_inventory(|| Ok(()))?;
+    store.connection()?.execute(
+        "INSERT INTO temp.scan_inventory(root_id,native_path,size_bytes,disk_key,fingerprint,relative_path,checked)
+         SELECT ?1,p.native_path,32,'disk',i.verified_fingerprint,k.display_name,1
+         FROM local_file_instances i JOIN local_paths p ON p.id=i.path_id
+         JOIN known_files k ON k.id=i.known_file_id WHERE k.id<=?2",
+         params![cut.root_id,i64::try_from(count)?]
+    )?;
+    assert_eq!(
+        store.seal_scan_inventory(stage, [(cut, count, false)])?,
+        count
+    );
+    Ok((stage, cut))
+}
+
+#[test]
+fn staged_reload_rejects_late_claim_cleanup_and_cancelled_commit() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let store = inventory_fixture(root, 3)?;
+    let (old, _) = validated_inventory(&store, root, 3)?;
+    let (current, cut) = validated_inventory(&store, root, 3)?;
+    let cancelled = || -> Result<()> {
+        // Both decisions must observe cancellation under the same writer
+        // lock that protects the generation and the admission transaction.
+        assert!(store.try_connection()?.is_none());
+        Err(RootScanSuperseded.into())
+    };
+    assert!(
+        store
+            .begin_scan_inventory(cancelled)
+            .unwrap_err()
+            .is::<RootScanSuperseded>()
+    );
+    assert!(
+        store
+            .finish_scan_inventory(old)
+            .unwrap_err()
+            .is::<RootScanSuperseded>()
+    );
+    assert!(
+        store
+            .commit_scan_inventory_root(root, &cut, current, false, cancelled)
+            .unwrap_err()
+            .is::<RootScanSuperseded>()
+    );
+    assert_eq!(store.shared_root_scan_watermark(root)?, cut);
+    assert!(current.matches_active_root(&*store.connection()?, cut)?);
+    store.commit_scan_inventory_root(root, &cut, current, false, || Ok(()))?;
+    assert_ne!(store.shared_root_scan_watermark(root)?, cut);
+    Ok(())
+}
+
+#[test]
+fn staged_root_shortcut_requires_exact_evidence_and_defers_to_reservations() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let store = inventory_fixture(root, 3)?;
+    let (stage, cut) = validated_inventory(&store, root, 3)?;
+    assert!(stage.matches_active_root(&*store.connection()?, cut)?);
+    store.connection()?.execute_batch(
+        "CREATE TEMP TRIGGER reject_restamp BEFORE INSERT ON session_verified_local_paths
+         BEGIN SELECT RAISE(ABORT,'exact root was replayed'); END;",
+    )?;
+    store.commit_scan_inventory_root(root, &cut, stage, false, || Ok(()))?;
+    store
+        .connection()?
+        .execute_batch("DROP TRIGGER reject_restamp;")?;
+
+    let (stage, cut) = validated_inventory(&store, root, 3)?;
+    store.connection()?.execute(
+        "DELETE FROM temp.session_verified_local_paths WHERE path_id=2",
+        [],
+    )?;
+    assert!(!stage.matches_active_root(&*store.connection()?, cut)?);
+    store.commit_scan_inventory_root(root, &cut, stage, false, || Ok(()))?;
+    assert_eq!(
+        store.connection()?.query_row(
+            "SELECT count(*) FROM temp.session_verified_local_paths",
+            [],
+            |row| row.get::<_, i64>(0)
+        )?,
+        3
+    );
+
+    let (stage, cut) = validated_inventory(&store, root, 3)?;
+    store.connection()?.execute(
+        "UPDATE temp.scan_inventory SET fingerprint=(SELECT verified_fingerprint FROM local_file_instances WHERE path_id=3)
+         WHERE native_path=(SELECT native_path FROM local_paths WHERE id=2)",[]
+    )?;
+    assert!(!stage.matches_active_root(&*store.connection()?, cut)?);
+
+    let (stage, cut) = validated_inventory(&store, root, 3)?;
+    let name = Path::new("file-000001.bin");
+    let file = root.join(name);
+    let current = store.local_file_instance(&file)?.unwrap();
+    assert!(store.admit_local_path_to_root(root, &file, name, &current.verified_fingerprint)?);
+    assert!(!stage.matches_active_root(&*store.connection()?, cut)?);
+    store.commit_scan_inventory_root(root, &cut, stage, false, || Ok(()))?;
+    let (stage, cut) = validated_inventory(&store, root, 3)?;
+    let reserved = crate::delivery_exclusion_store::exclusion_path(&file)?;
+    store.connection()?.execute(
+        "INSERT INTO download_delivery_exclusions(platform,native_path,reservation_id,originating_job_id,parent_identity)
+            VALUES(?1,?2,?3,1,x'01')",params![NativePath::platform(),NativePath::from(reserved).storage_bytes(),uuid::Uuid::new_v4().to_string()])?;
+    store.commit_scan_inventory_root(root, &cut, stage, false, || Ok(()))?;
+    let withdrawn:bool=store.connection()?.query_row(
+        "SELECT removed_at_s IS NOT NULL FROM shared_file_memberships
+         WHERE root_id=?1 AND path_id=(SELECT id FROM local_paths WHERE platform=?2 AND native_path=?3)",
+        params![cut.root_id,NativePath::platform(),NativePath::from(file.as_path()).storage_bytes()],
+        |row|row.get(0)
+    )?;
+    assert!(withdrawn);
+    assert_eq!(store.active_shared_content_count()?, 2);
+    Ok(())
+}
+
+#[test]
+#[ignore = "explicit 50k writer timing with synthetic in-memory metadata"]
+fn staged_root_writer_timing_50k() -> Result<()> {
+    let root = std::env::temp_dir().join("synthetic-staged-root");
+    let store = inventory_fixture(&root, 50_000)?;
+    for count in [50_000, 49_500] {
+        for force_replay in [true, false] {
+            store.connection()?.execute("UPDATE shared_file_memberships SET removed_at_s=NULL WHERE removed_at_s IS NOT NULL",[])?;
+            // A pending watcher loss forces the complete replay path under
+            // exactly the same SQLite setup and membership evidence.
+            store.connection()?.execute(
+                "UPDATE shared_directory_roots SET scan_required=?1",
+                [force_replay],
+            )?;
+            let (stage, cut) = validated_inventory(&store, &root, count)?;
+            let started = std::time::Instant::now();
+            store.commit_scan_inventory_root(&root, &cut, stage, false, || Ok(()))?;
+            let writer = started.elapsed();
+            assert_eq!(store.active_shared_content_count()?, count);
+            eprintln!("staged root rows={count} force_replay={force_replay} writer={writer:?}");
+        }
+    }
+    Ok(())
 }

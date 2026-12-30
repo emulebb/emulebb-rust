@@ -16,7 +16,7 @@ use crate::{
     MetadataTransferDeliveryAttempt, NativePath,
 };
 
-fn exclusion_path(path: &Path) -> Result<PathBuf> {
+pub(crate) fn exclusion_path(path: &Path) -> Result<PathBuf> {
     crate::download_job_store::validate_job_path(path)?;
     let parent = path.parent().context("delivery path has no parent")?;
     let name = path.file_name().context("delivery path has no filename")?;
@@ -49,7 +49,7 @@ pub(crate) fn path_is_excluded(conn: &Connection, path: &Path) -> Result<bool> {
     normalized_path_is_excluded(conn, &normalized)
 }
 
-fn normalized_path_is_excluded(conn: &Connection, normalized: &Path) -> Result<bool> {
+pub(crate) fn normalized_path_is_excluded(conn: &Connection, normalized: &Path) -> Result<bool> {
     let native = NativePath::from(normalized);
     Ok(conn
         .prepare_cached(

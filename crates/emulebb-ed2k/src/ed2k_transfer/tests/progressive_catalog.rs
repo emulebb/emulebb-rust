@@ -22,10 +22,8 @@ fn path_evidence(
     (fingerprint, evidence.secondary())
 }
 
-#[tokio::test]
-async fn progressive_catalog_requires_explicit_initial_hydration() {
-    let root = unique_test_dir("progressive-catalog");
-    std::fs::create_dir_all(&root).unwrap();
+pub(super) fn persisted_catalog(root: &std::path::Path, count: u128) -> MetadataStore {
+    std::fs::create_dir_all(root).unwrap();
     let database_path = root.join("metadata.sqlite");
     let mut metadata = MetadataStore::open(&database_path).unwrap();
     metadata
@@ -37,7 +35,7 @@ async fn progressive_catalog_requires_explicit_initial_hydration() {
             accessible: true,
         }])
         .unwrap();
-    for sequence in 1..=3u128 {
+    for sequence in 1..=count {
         let file_hash = format!("{sequence:032x}");
         let file_name = format!("catalog-{sequence}.bin");
         let path = root.join(&file_name);
@@ -64,7 +62,7 @@ async fn progressive_catalog_requires_explicit_initial_hydration() {
         assert!(
             metadata
                 .admit_local_path_to_root(
-                    &root,
+                    root,
                     &path,
                     std::path::Path::new(&file_name),
                     &fingerprint
@@ -72,6 +70,15 @@ async fn progressive_catalog_requires_explicit_initial_hydration() {
                 .unwrap()
         );
     }
+
+    metadata
+}
+
+#[tokio::test]
+async fn progressive_catalog_requires_explicit_initial_hydration() {
+    let root = unique_test_dir("progressive-catalog");
+    let database_path = root.join("metadata.sqlite");
+    let mut metadata = persisted_catalog(&root, 3);
 
     let copy_path = root.join("copy-of-catalog-2.bin");
     std::fs::write(&copy_path, [2, 2]).unwrap();

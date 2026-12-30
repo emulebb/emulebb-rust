@@ -405,8 +405,9 @@ pub struct Ed2kTransferRuntime {
     known_server_ports: parking_lot::RwLock<HashMap<Ipv4Addr, Option<u16>>>,
     browse_catalog_reads: tokio::sync::Semaphore,
     /// Keyset cursor for a persisted catalog intentionally loaded only through
-    /// the first publishable startup cohort. `pending` is claimed atomically so
-    /// at most one background hydration pass can append the remaining pages.
+    /// the first publishable startup cohort. Serialize page owners separately
+    /// from readiness: an in-flight or cancelled pass cannot prove absence.
+    catalog_hydration_owner: Mutex<()>,
     shared_catalog_hydration_cursor: StdMutex<Option<String>>,
     shared_payload_hydration_cursor: StdMutex<Option<emulebb_metadata::JobId>>,
     shared_local_hydration_done: AtomicBool,
@@ -975,7 +976,8 @@ impl Ed2kTransferRuntime {
         } else {
             (
                 transfer_sql::completed_catalog_from_metadata_store(&metadata, &|| true)?
-                    .expect("initial catalog construction is not cancelled"),
+                    .expect("initial catalog construction is not cancelled")
+                    .catalog,
                 false,
             )
         };
@@ -1035,6 +1037,7 @@ impl Ed2kTransferRuntime {
             shared_catalog_hydration_cursor: StdMutex::new(None),
             shared_payload_hydration_cursor: StdMutex::new(None),
             shared_local_hydration_done: AtomicBool::new(false),
+            catalog_hydration_owner: Mutex::new(()),
             shared_catalog_hydration_pending: AtomicBool::new(hydration_pending),
             servable_shared_hash_cache: Arc::new(StdMutex::new(ServableSharedHashCache::default())),
             callback_tickets: Arc::new(StdMutex::new(callback::CallbackTicketStore::default())),

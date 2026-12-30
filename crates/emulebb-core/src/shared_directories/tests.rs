@@ -276,6 +276,7 @@ async fn watched_child_keeps_its_policy_without_duplicate_hash_planning() {
             retained,
             Arc::new(SharedFileIgnorePolicy::default()),
             metadata,
+            || true,
         )
         .await
         .unwrap();
@@ -986,6 +987,298 @@ async fn reload_returns_cached_files_after_admitting_new_memberships() {
         0
     );
     fs::remove_dir_all(root).ok();
+}
+
+#[tokio::test]
+async fn warm_reload_reuses_only_a_current_complete_catalog() {
+    let root = scratch_dir("warm-reload");
+    let path = root.join("Current.bin");
+    fs::write(&path, b"unchanged bytes").unwrap();
+    let core =
+        EmulebbCore::new_in_memory("test", emulebb_index::FileIndex::in_memory().unwrap()).unwrap();
+    configure_test_root(&core, &root).await;
+    let catalog = core.ed2k_transfers.shared_catalog();
+    let first = core.reload_shared_directories().await.unwrap();
+    assert_eq!(first.len(), 1);
+    let published = catalog.read().await.source_membership_revision();
+    let first_scan = core
+        .metadata_store
+        .shared_root_scan_completion(&root)
+        .unwrap()
+        .unwrap();
+    let second = core.reload_shared_directories().await.unwrap();
+    assert_eq!(second[0].hash, first[0].hash);
+    assert!(catalog.read().await.publication_inputs_current(&published));
+    assert_eq!(
+        core.metadata_store
+            .shared_root_scan_completion(&root)
+            .unwrap(),
+        Some((first_scan.0, first_scan.1 + 1))
+    );
+
+    // A cancelled prior root transaction leaves safety dirty. A sequence
+    // of unchanged commits cannot clear it on behalf of the missing owner.
+    drop(
+        core.ed2k_transfers
+            .begin_category_root_mutation()
+            .await
+            .unwrap(),
+    );
+    assert!(
+        !core
+            .ed2k_transfers
+            .can_reuse_complete_shared_catalog()
+            .await
+            .unwrap()
+    );
+    core.reload_shared_directories().await.unwrap();
+    assert!(!catalog.read().await.publication_inputs_current(&published));
+
+    // Even identical SQL evidence is insufficient after an in-memory edit.
+    catalog.write().await.replace_with(Vec::new());
+    assert!(
+        !core
+            .ed2k_transfers
+            .can_reuse_complete_shared_catalog()
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        core.reload_shared_directories().await.unwrap()[0].hash,
+        first[0].hash
+    );
+
+    fs::remove_file(&path).unwrap();
+    assert!(core.reload_shared_directories().await.unwrap().is_empty());
+    assert!(catalog.read().await.is_empty());
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn staged_reload_inline_successor_reclaims_interrupted_inventory() -> Result<()> {
+    let root = scratch_dir("inline-claim");
+    let path = root.join("Sample.bin");
+    fs::write(&path, b"sample")?;
+    let core = EmulebbCore::new_in_memory("test", FileIndex::in_memory()?)?;
+    let store = &core.metadata_store;
+    store.create_library_root(&root, false, true)?.unwrap();
+    let cut = store.shared_root_scan_watermark(&root)?;
+    let old = store.begin_scan_inventory(|| Ok(()))?;
+    let file = emulebb_metadata::MetadataScanFile {
+        path: long_path(&path),
+        file_size: 6,
+        disk_key: "disk".into(),
+        fingerprint: None,
+    };
+    store.append_scan_inventory(old, [(cut, file)])?;
+
+    // The predecessor went away before sealing. An inline walk must also
+    // revoke it, without ever publishing the abandoned observations.
+    let inline = scan_current_roots(&core, store.shared_directory_roots()?).await?;
+    assert!(inline.stage.is_none());
+    assert_eq!(inline.files.len(), 1);
+    assert!(
+        store
+            .seal_scan_inventory(old, [(cut, 1, false)])
+            .unwrap_err()
+            .is::<RootScanSuperseded>()
+    );
+    core.begin_shutdown();
+    let error = persist_scanned_roots(&core, inline.root_files)
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        error.downcast_ref::<crate::persistence_owner::PersistenceError>(),
+        Some(crate::persistence_owner::PersistenceError::Closing)
+    ));
+    assert_eq!(store.shared_root_scan_watermark(&root)?, cut);
+    core.drain_persistence().await?;
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn staged_reload_observes_shutdown_even_without_file_candidates() -> Result<()> {
+    let root = scratch_dir("cancel-walk");
+    fs::write(root.join("known.met"), b"ignored")?;
+    let core = EmulebbCore::new_in_memory("test", FileIndex::in_memory()?)?;
+    let store = &core.metadata_store;
+    store.create_library_root(&root, false, true)?.unwrap();
+    let cut = store.shared_root_scan_watermark(&root)?;
+    let worker = core.clone();
+    let checks = Cell::new(0);
+    let result = scan_shared_directory_roots(
+        store.shared_directory_roots()?,
+        load_shared_file_ignore_policy(&core)?,
+        store.clone(),
+        move || {
+            checks.set(checks.get() + 1);
+            if checks.get() == 4 {
+                worker.begin_shutdown();
+            }
+            !worker.is_shutting_down()
+        },
+    )
+    .await;
+    let Err(error) = result else {
+        panic!("shutdown cannot return an apparently complete scan");
+    };
+    assert!(matches!(
+        error.downcast_ref::<crate::persistence_owner::PersistenceError>(),
+        Some(crate::persistence_owner::PersistenceError::Closing)
+    ));
+    assert_eq!(store.shared_root_scan_watermark(&root)?, cut);
+    core.drain_persistence().await?;
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn cold_scan_hash_queue_replays_all_pages_in_native_path_order() {
+    let root = scratch_dir("cold-page");
+    let core = EmulebbCore::new_in_memory("test", FileIndex::in_memory().unwrap()).unwrap();
+    configure_test_root(&core, &root).await;
+    let rows = emulebb_metadata::MetadataScanInventory::PAGE_ROWS;
+    let mut paths = (0..rows + 3)
+        .map(|index| root.join(format!("candidate-{index:04}.bin")))
+        .collect::<Vec<_>>();
+    // UTF-16LE and bytewise components order these names differently.
+    paths.extend([root.join("\u{0100}.bin"), root.join("z.bin")]);
+    for path in &paths {
+        fs::write(path, b"payload").unwrap();
+    }
+    paths.sort();
+    let scan = scan_shared_files(&core).await.unwrap();
+    let (stage, count) = scan.stage.unwrap();
+    assert_eq!(count, paths.len());
+    let plan = inventory::plan_scan(
+        &core,
+        scan.files,
+        scan.stage,
+        ReloadScope::Full,
+        scan.ignore_rules_revision,
+    )
+    .await
+    .unwrap();
+    assert_eq!(plan.stats.planned_hash_count, count);
+    let mut queue = plan.to_hash;
+    assert_eq!(queue.buffered(), 0);
+    queue.publish(&core).await.unwrap();
+    let progress = reload_progress_snapshot(&core);
+    assert_eq!(progress.planned_hash_bytes, count as u64 * 7);
+    assert_eq!(progress.upcoming.len(), 50);
+    assert_eq!(progress.upcoming[49].id, "hash-000049");
+    assert_eq!(queue.buffered(), rows);
+    for (index, expected) in paths.into_iter().enumerate() {
+        let target = queue.next(&core).await.unwrap().unwrap();
+        assert_eq!(target.path, expected);
+        assert_eq!(target.key, long_path(&expected));
+        assert_eq!(target.reason, "new");
+        assert_eq!(target.id, format!("hash-{index:06}"));
+        assert_eq!(target.order, index);
+        assert!(queue.buffered() < rows);
+    }
+    assert!(queue.next(&core).await.unwrap().is_none());
+    core.metadata_store.finish_scan_inventory(stage).unwrap();
+    assert!(
+        core.metadata_store
+            .scan_hash_page(stage, None)
+            .unwrap_err()
+            .is::<RootScanSuperseded>()
+    );
+    fs::remove_dir_all(&root).unwrap();
+}
+
+#[tokio::test]
+async fn staged_reload_preserves_newer_points_and_rejects_interrupted_or_old_batches() {
+    let root = scratch_dir("staged-reload");
+    let original = root.join("Previous.bin");
+    fs::write(&original, b"previously published").unwrap();
+    let core = EmulebbCore::new_in_memory("test", FileIndex::in_memory().unwrap()).unwrap();
+    configure_test_root(&core, &root).await;
+    let first = core
+        .reload_shared_directories()
+        .await
+        .unwrap()
+        .pop()
+        .unwrap();
+    let store = &core.metadata_store;
+    let prior = store.shared_root_scan_completion(&root).unwrap();
+    let rows = emulebb_metadata::MetadataScanInventory::PAGE_ROWS;
+    for index in 0..rows {
+        fs::write(
+            root.join(format!("Copy-{index:03}.bin")),
+            b"identical payload",
+        )
+        .unwrap();
+    }
+    let interrupted = scan_shared_files(&core).await.unwrap();
+    let (old, count) = interrupted.stage.unwrap();
+    assert_eq!(count, rows + 1);
+    assert!(interrupted.files.is_empty());
+    let cut = interrupted
+        .root_files
+        .iter()
+        .find(|snapshot| snapshot.root == root)
+        .unwrap()
+        .watermark;
+    let page = store.scan_inventory_page(old, Some(cut), None).unwrap();
+    assert_eq!(page.len(), rows);
+    let checks = page
+        .into_iter()
+        .map(|file| (file.path, None))
+        .collect::<Vec<_>>();
+    store
+        .validate_scan_inventory_page(old, cut, &checks)
+        .unwrap();
+    assert!(
+        store
+            .commit_scan_inventory_root(&root, &cut, old, false, || Ok(()))
+            .is_err()
+    );
+    assert_eq!(store.shared_root_scan_completion(&root).unwrap(), prior);
+    assert!(core.share(&first.hash).await.is_some());
+
+    let scan = scan_shared_files(&core).await.unwrap();
+    assert!(
+        store
+            .scan_inventory_page(old, None, None)
+            .unwrap_err()
+            .is::<RootScanSuperseded>()
+    );
+    let added = root.join("New.bin");
+    fs::write(&added, b"newer point admission").unwrap();
+    let admission = core
+        .share_local_file(LocalShareCreate {
+            path: added.to_string_lossy().into_owned(),
+            name: None,
+        })
+        .await
+        .unwrap();
+    persist_scanned_roots(&core, scan.root_files).await.unwrap();
+    assert!(
+        publish_reload_catalog(&core, false, || true)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert!(core.share(&first.hash).await.is_some());
+    assert!(core.share(&admission.hash).await.is_some());
+
+    let cold = core.reload_shared_directories().await.unwrap();
+    assert_eq!(cold.len(), 3);
+    let catalog = core.ed2k_transfers.shared_catalog();
+    let published = catalog.read().await.source_membership_revision();
+    assert_eq!(core.reload_shared_directories().await.unwrap().len(), 3);
+    let progress = core.shared_directories().await.reload_progress;
+    assert_eq!(progress.scanned_count, rows + 2);
+    assert_eq!(progress.reused_count, rows + 2);
+    assert_eq!(progress.planned_hash_count, 0);
+    assert!(catalog.read().await.publication_inputs_current(&published));
+    fs::remove_file(original).unwrap();
+    assert_eq!(core.reload_shared_directories().await.unwrap().len(), 2);
+    assert!(core.share(&first.hash).await.is_none());
+    fs::remove_dir_all(root).unwrap();
 }
 
 #[tokio::test]
@@ -1881,7 +2174,12 @@ async fn exercise_incomplete_stat_restart(base: &Path) {
         .unwrap();
     assert!(core.share(&admission.hash).await.is_some());
     persist_scanned_roots(&core, scan.root_files).await.unwrap();
-    assert!(publish_reload_catalog(&core, false, || true).await.unwrap());
+    assert!(
+        publish_reload_catalog(&core, false, || true)
+            .await
+            .unwrap()
+            .is_some()
+    );
     assert!(core.share(&original.hash).await.is_none());
     assert!(core.share(&admission.hash).await.is_some());
     core.drain_persistence().await.unwrap();
@@ -1936,10 +2234,14 @@ async fn root_scan_keeps_successful_membership_separate_from_offline_root() {
         .to_vec();
     metadata.replace_shared_directory_roots(&roots).unwrap();
     let offline_watermark = metadata.shared_root_scan_watermark(&offline).unwrap();
-    let scan =
-        scan_shared_directory_roots(roots, Arc::new(SharedFileIgnorePolicy::default()), metadata)
-            .await
-            .unwrap();
+    let scan = scan_shared_directory_roots(
+        roots,
+        Arc::new(SharedFileIgnorePolicy::default()),
+        metadata,
+        || true,
+    )
+    .await
+    .unwrap();
     assert_eq!(scan.root_files.len(), 1);
     assert_eq!(scan.root_files[0].files.len(), 1);
     assert_eq!(scan.files.len(), 1);
@@ -2087,7 +2389,12 @@ async fn failed_full_scan_preserves_replacement_and_new_share_but_withdraws_offl
             .is_none()
     );
     assert!(core.shared_root_unpublished.load(Ordering::Acquire));
-    assert!(publish_reload_catalog(&core, true, || true).await.unwrap());
+    assert!(
+        publish_reload_catalog(&core, true, || true)
+            .await
+            .unwrap()
+            .is_some()
+    );
     assert!(!core.shared_root_unpublished.load(Ordering::Acquire));
     let offered = core.shares().await;
     assert_eq!(offered.len(), 2);
@@ -2174,7 +2481,12 @@ async fn successful_full_scan_keeps_newer_point_share_and_prunes_only_older_miss
         .await
         .unwrap();
     persist_scanned_roots(&core, scan.root_files).await.unwrap();
-    assert!(publish_reload_catalog(&core, false, || true).await.unwrap());
+    assert!(
+        publish_reload_catalog(&core, false, || true)
+            .await
+            .unwrap()
+            .is_some()
+    );
     assert_eq!(
         store.shared_root_scan_completion(&root).unwrap(),
         Some((root_id, 1))
@@ -2199,7 +2511,12 @@ async fn successful_full_scan_keeps_newer_point_share_and_prunes_only_older_miss
     persist_scanned_roots(&core, current.root_files)
         .await
         .unwrap();
-    assert!(publish_reload_catalog(&core, false, || true).await.unwrap());
+    assert!(
+        publish_reload_catalog(&core, false, || true)
+            .await
+            .unwrap()
+            .is_some()
+    );
     let offered = core.shares().await;
     assert_eq!(offered.len(), 1);
     assert_eq!(offered[0].hash, sibling_share.hash);
@@ -2384,6 +2701,7 @@ async fn outdated_ignore_snapshot_cannot_admit_or_withdraw_root_membership() {
             roots.clone(),
             load_shared_file_ignore_policy(&core).unwrap(),
             store.clone(),
+            || true,
         )
     };
     let rule = "*.private.bin";

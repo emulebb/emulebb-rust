@@ -90,6 +90,7 @@ pub use peer_browse_store::{
     PeerBrowseStatus, SavedPeerBrowse, SavedPeerFile,
 };
 mod library_projection;
+pub use library_projection::MetadataShareCatalogRevision;
 mod library_query;
 pub use library_query::{
     LibraryFileQuery, LibraryFileSort, LibraryFileView, MetadataLibraryCursorExpired,
@@ -143,6 +144,7 @@ mod search_model;
 mod search_store;
 mod shared_membership_store;
 pub use library_scan_store::{MetadataRootScanWatermark, RootScanSuperseded};
+pub use shared_membership_store::{MetadataScanFile, MetadataScanInventory};
 mod snapshot;
 mod sql_value;
 mod store;

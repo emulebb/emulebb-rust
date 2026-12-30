@@ -966,15 +966,28 @@ async fn run_inner(
             // wait for a 100k-file catalog load or exhaustive filesystem scan.
             let sharing_core = Arc::clone(&core);
             let initial_shared_directory_reload = profile.initial_shared_directory_reload;
+            let mut hydration_stop = shutdown_rx.clone();
             background.spawn(async move {
                     sharing_core.start_shared_directory_monitor().await;
-                    match sharing_core.hydrate_shared_catalog().await {
-                        Ok(hydrated) if hydrated > 0 => {
-                            tracing::info!(hydrated, "background shared catalog hydration complete");
-                        }
-                        Ok(_) => {}
-                        Err(error) => {
-                            tracing::warn!(%error, "background shared catalog hydration failed; continuing");
+                    for attempt in 0..=2 {
+                        match sharing_core.hydrate_shared_catalog().await {
+                            Ok(hydrated) => {
+                                if hydrated > 0 {
+                                    tracing::info!(hydrated, "background shared catalog hydration complete");
+                                }
+                                break;
+                            }
+                            Err(error) if attempt < 2 => {
+                                let delay = Duration::from_secs(1 << attempt);
+                                tracing::warn!(%error, ?delay, "retrying incomplete shared catalog hydration");
+                                tokio::select! {
+                                    _ = hydration_stop.wait_for(|stopping| *stopping) => return,
+                                    () = tokio::time::sleep(delay) => {}
+                                }
+                            }
+                            Err(error) => {
+                                tracing::warn!(%error, "catalog incomplete, unknown UDP reasks stay silent until a successful rebuild");
+                            }
                         }
                     }
                     if !initial_shared_directory_reload {
