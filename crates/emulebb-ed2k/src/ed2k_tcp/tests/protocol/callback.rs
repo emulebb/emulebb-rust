@@ -12,6 +12,10 @@ async fn callback_preparation_waits_for_start_skip_or_cancellation_without_early
             0x12345678,
         )
         .await;
+        let check_firewall = decision == 0;
+        if check_firewall {
+            runtime.set_kad_running(true);
+        }
         let payload = vec![0x63; 16];
         let hash = Ed2kHash::from_bytes(Md4::digest(&payload).into());
         let job = crate::ed2k_transfer::test_support::admit_download_job(
@@ -93,6 +97,14 @@ async fn callback_preparation_waits_for_start_skip_or_cancellation_without_early
                 .unwrap();
             let request = read_until_opcode(&mut stream, OP_EMULEPROT, OP_MULTIPACKET_EXT2).await;
             assert!(request.windows(16).any(|bytes| bytes == hash.0));
+            if check_firewall {
+                // The server ticket has been claimed and the metadata reader
+                // owns this socket. The existing relationship biases both replies.
+                FirewallProbe::bind()
+                    .await
+                    .assert_reply(&mut stream, 1)
+                    .await;
+            }
             stream
                 .write_all(&encode_startup_multipacket_ext2_answer(
                     &hash,
@@ -1782,6 +1794,42 @@ async fn firewall_udp_reply_uses_only_the_announced_key() {
     }
 }
 
+struct FirewallProbe {
+    internal: tokio::net::UdpSocket,
+    external: tokio::net::UdpSocket,
+}
+
+impl FirewallProbe {
+    async fn bind() -> Self {
+        Self {
+            internal: tokio::net::UdpSocket::bind(test_bind_addr()).await.unwrap(),
+            external: tokio::net::UdpSocket::bind(test_bind_addr()).await.unwrap(),
+        }
+    }
+
+    async fn assert_reply(&self, peer: &mut TcpStream, error_code: u8) {
+        let request = FirewallCheckUdpRequest {
+            internal_udp_port: self.internal.local_addr().unwrap().port(),
+            external_udp_port: self.external.local_addr().unwrap().port(),
+            sender_udp_key: 0,
+        };
+        let packet = encode_packet(OP_EMULEPROT, OP_FWCHECKUDPREQ, &request.encode());
+        peer.write_all(&packet).await.unwrap();
+        for (socket, udp_port) in [
+            (&self.internal, request.internal_udp_port),
+            (&self.external, request.external_udp_port),
+        ] {
+            assert_eq!(
+                read_firewall_udp_reply(socket).await,
+                FirewallUdp {
+                    error_code,
+                    udp_port
+                }
+            );
+        }
+    }
+}
+
 #[tokio::test]
 async fn firewall_udp_reply_marks_an_attached_uploader_as_biased() {
     let mut runtime = ListenerTestRuntime::new(
@@ -1798,49 +1846,14 @@ async fn firewall_udp_reply_marks_an_attached_uploader_as_biased() {
         .await;
     let listener = runtime.spawn_listener_connections(1);
     let mut peer = connect_peer_and_exchange_hello(runtime.peer_addr, peer_hello_identity()).await;
-    let internal = tokio::net::UdpSocket::bind((test_bind_ip(), 0))
-        .await
-        .unwrap();
-    let external = tokio::net::UdpSocket::bind((test_bind_ip(), 0))
-        .await
-        .unwrap();
-    let request = FirewallCheckUdpRequest {
-        internal_udp_port: internal.local_addr().unwrap().port(),
-        external_udp_port: external.local_addr().unwrap().port(),
-        sender_udp_key: 0,
-    };
-    let packet = encode_packet(OP_EMULEPROT, OP_FWCHECKUDPREQ, &request.encode());
-    peer.write_all(&packet).await.unwrap();
-    for (socket, port) in [
-        (&internal, request.internal_udp_port),
-        (&external, request.external_udp_port),
-    ] {
-        assert_eq!(
-            read_firewall_udp_reply(socket).await,
-            FirewallUdp {
-                error_code: 0,
-                udp_port: port
-            }
-        );
-    }
+    let probe = FirewallProbe::bind().await;
+    probe.assert_reply(&mut peer, 0).await;
 
     peer.write_all(&encode_start_upload_req(&file.file_hash))
         .await
         .unwrap();
     read_until_opcode(&mut peer, OP_EDONKEYPROT, OP_ACCEPTUPLOADREQ).await;
-    peer.write_all(&packet).await.unwrap();
-    for (socket, port) in [
-        (&internal, request.internal_udp_port),
-        (&external, request.external_udp_port),
-    ] {
-        assert_eq!(
-            read_firewall_udp_reply(socket).await,
-            FirewallUdp {
-                error_code: 1,
-                udp_port: port
-            }
-        );
-    }
+    probe.assert_reply(&mut peer, 1).await;
 
     drop(peer);
     listener.await.unwrap();
