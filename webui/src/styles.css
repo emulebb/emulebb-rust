@@ -1035,8 +1035,9 @@ td {
 }
 
 .search-filters .form-row input[type="number"] {
-  /* WHY: Leave room for the longer hints and the browser's stepper before wrapping the row. */
-  flex-basis: 16rem;
+  /* WHY: Size for the 24-character hints, padding and number stepper even
+     with a wide system font. A lone field can still shrink on a phone. */
+  flex-basis: max(16rem, 32ch);
 }
 
 .search-result-options .check {

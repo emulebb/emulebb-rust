@@ -106,17 +106,30 @@ test("documentation shows one example queue on desktop and phone", async ({ page
   await expect(table.getByText("In downloads", { exact: true })).toBeVisible();
   await expect(table.getByText(results[1].displayName)).toBeVisible();
   await expect(table.getByRole("row").last()).toBeInViewport({ ratio: 1 });
-  const minimum = page.getByPlaceholder("Minimum complete sources");
-  expect(await minimum.evaluate(input => {
-    const style = getComputedStyle(input);
-    const context = document.createElement("canvas").getContext("2d")!;
-    context.font = style.fontSize + " " + style.fontFamily;
-    const available = input.clientWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight);
-    return available - context.measureText(input.getAttribute("placeholder")!).width;
-  })).toBeGreaterThanOrEqual(16);
+  const filters = page.getByRole("group", { name: "Advanced search filters" }).getByRole("spinbutton");
+  const checkFilterWidths = async () => {
+    const clearances = await filters.evaluateAll(inputs => {
+      const context = document.createElement("canvas").getContext("2d")!;
+      return inputs.map(input => {
+        const style = getComputedStyle(input);
+        context.font = style.fontSize + " " + style.fontFamily;
+        const available = input.clientWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight);
+        const hint = input.getAttribute("placeholder")!;
+        return { hint, space: available - context.measureText(hint).width };
+      });
+    });
+    expect(clearances.map(field => field.hint)).toContain("Minimum complete sources");
+    for (const { hint, space } of clearances) expect(space, hint).toBeGreaterThanOrEqual(16);
+  };
+  await checkFilterWidths();
   const paused = page.getByRole("checkbox", { name: "Queue paused" });
   expect(await paused.evaluate(box => box.clientWidth === box.clientHeight)).toBe(true);
   await capture("webui-desktop-search.png");
+
+  // Exercise a wider fallback even on hosts with compact system fonts.
+  const fallback = await page.addStyleTag({ content: '.search-filters input[type="number"] { font-family: monospace; font-size: 1.125rem }' });
+  await checkFilterWidths();
+  await fallback.evaluate(style => { style.parentNode?.removeChild(style); });
 
   await page.setViewportSize({ width: 390, height: 800 });
   const nav = page.getByRole("navigation", { name: "Phone views" });
