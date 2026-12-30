@@ -112,6 +112,17 @@ fn apply_emule_info_profile(
     );
 }
 
+fn is_part_response(header: (u8, u8)) -> bool {
+    matches!(
+        header,
+        (OP_EDONKEYPROT, OP_SENDINGPART)
+            | (
+                OP_EMULEPROT,
+                OP_SENDINGPART_I64 | OP_COMPRESSEDPART | OP_COMPRESSEDPART_I64
+            )
+    )
+}
+
 fn check_queue_rank_flood(
     transfer_runtime: &Ed2kTransferRuntime,
     peer_addr: SocketAddr,
@@ -521,6 +532,7 @@ pub(in crate::ed2k_tcp) async fn drive_download_session(
             if manifest.md4_hashset_acquired
                 && session_state.upload_accepted
                 && (manifest.pieces.len() == 1 || session_state.peer_part_bitmap.is_some())
+                && !session_state.part_response_timed_out(tokio::time::Instant::now())
             {
                 match pump_download_request_window(
                     transport,
@@ -660,7 +672,23 @@ pub(in crate::ed2k_tcp) async fn drive_download_session(
                     if !active {
                         return Ok(Ed2kPeerDownloadOutcome::AcceptedButIncomplete);
                     }
-                    continue;
+                    if !session_state.part_response_timed_out(tokio::time::Instant::now()) {
+                        continue;
+                    }
+                    // WHY: while committing one paced upload frame this owner
+                    // could not read a timely reverse block. Poll the socket once
+                    // without waiting, ahead of any further upload. Only normal
+                    // part validation can refresh the expired deadline. A partial
+                    // frame must take the terminal timeout path, never resume.
+                    first_read_poll = None;
+                    tokio::select! {
+                        biased;
+                        input = transport.read_packet_diagnostic("native_download", peer_addr, "session") => match input {
+                            Ok(Some(packet)) if is_part_response((packet.protocol, packet.opcode)) => Some(Ok(Some(packet))),
+                            _ => None,
+                        },
+                        () = std::future::ready(()) => None,
+                    }
                 }
                 PeerOrBrowse::AichWork => {
                     if aich_source.as_ref().is_some_and(|source| {
@@ -731,7 +759,9 @@ pub(in crate::ed2k_tcp) async fn drive_download_session(
                 }
                 None => {
                     upload_facet.poll_on_timeout(transfer_runtime, transport, peer_addr).await?;
-                    if read_timeout < download_read_timeout {
+                    if read_timeout < download_read_timeout
+                        && !session_state.part_response_timed_out(tokio::time::Instant::now())
+                    {
                         continue;
                     }
                     if fallback_poll_delay.is_some() {
@@ -1960,10 +1990,7 @@ pub(in crate::ed2k_tcp) async fn drive_download_session(
                     // distinct outcome lets the driver do both.
                     return Ok(Ed2kPeerDownloadOutcome::FileNotFound);
                 }
-                (OP_EDONKEYPROT, OP_SENDINGPART)
-                | (OP_EMULEPROT, OP_SENDINGPART_I64)
-                | (OP_EMULEPROT, OP_COMPRESSEDPART)
-                | (OP_EMULEPROT, OP_COMPRESSEDPART_I64) => {
+                header if is_part_response(header) => {
                     if !session_state.upload_accepted && session_state.last_upload_grant_at.is_some() {
                         continue;
                     }
