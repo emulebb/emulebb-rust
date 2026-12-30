@@ -18,7 +18,7 @@ import yaml
 
 from check_rust_client_policy import RELEASE_BUILDER_LAUNCHES, WINDOWS_PROFILE_IMPORT_TEST
 from check_stable_jobs import OPTIONAL_CALLERS
-from nightly_release import verify_windows_profile_import_cases
+from nightly_release import verify_profile_guidance, verify_windows_profile_import_cases
 from release_publish import (
     OPENBSD_ARM64_DEFERRALS, PUBLIC_RELEASE_CHANNELS, ROOT, SEMVER_RE, SHA256_RE,
     checked_checkout, expected_native_bsd_deferral, workspace_version,
@@ -507,6 +507,7 @@ def main() -> None:
     if args.channel == "stable":
         check_stable_apk_validator(args.apk_builder_sha, args.validator_sha)
     source = checked_checkout(ROOT, args.source_sha, label="Release preflight control")
+    verify_profile_guidance(source)
     builder = checked_checkout(args.builder_repo, args.builder_sha, label="Prepared image Builder")
     tooling = checked_checkout(args.tooling_repo, args.tooling_sha, label="Release OpenAPI Tooling")
     harness = checked_checkout(args.harness_repo, args.harness_sha, label="Release OpenAPI Harness")
