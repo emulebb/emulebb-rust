@@ -324,14 +324,29 @@ fn prior_source_profile(profile: &Path, revision: i64) -> Connection {
 
 #[test]
 fn schema_157_preserves_discovery_preferences_and_uses_the_original_seed_default() {
+    check_discovery_upgrade(157, true);
+}
+
+#[test]
+fn schema_158_preserves_disabled_seed_discovery_and_defaults_to_remembering_hints() {
+    check_discovery_upgrade(158, false);
+}
+
+fn check_discovery_upgrade(version: i64, auto_seed_discovery: bool) {
     let temp = tempfile::tempdir().unwrap();
     let profile = temp.path();
-    let db = old_profile(profile, 157);
+    let db = old_profile(profile, version);
     db.execute_batch(ENSURE_COMPATIBILITY_TABLE).unwrap();
-    db.execute_batch("INSERT INTO profile_compatibility(id,stable_schema) VALUES (1,157);")
-        .unwrap();
-    let overrides =
-        r#"{"network":{"autoConnect":false,"ed2kEnabled":false},"sharing":{"kadBuddyMaxSlots":0}}"#;
+    db.execute(
+        "INSERT INTO profile_compatibility(id,stable_schema) VALUES (1,?1)",
+        [version],
+    )
+    .unwrap();
+    let overrides = if auto_seed_discovery {
+        r#"{"network":{"autoConnect":false,"ed2kEnabled":false},"sharing":{"kadBuddyMaxSlots":0}}"#
+    } else {
+        r#"{"network":{"autoConnect":false,"ed2kEnabled":false,"autoSeedDiscovery":false},"sharing":{"kadBuddyMaxSlots":0}}"#
+    };
     db.execute(
         "UPDATE app_settings SET overrides_json=?,revision=18 WHERE id=1",
         [overrides],
@@ -348,7 +363,7 @@ fn schema_157_preserves_discovery_preferences_and_uses_the_original_seed_default
     .unwrap();
     let backup = backup_directory(profile, upgrade.pending.as_ref().unwrap().id);
     upgrade.finish(profile).unwrap();
-    for (directory, version) in [(backup.as_path(), 157), (profile, SCHEMA_VERSION)] {
+    for (directory, version) in [(backup.as_path(), version), (profile, SCHEMA_VERSION)] {
         let db = existing_database(directory).unwrap().unwrap();
         assert_eq!(schema_version(&db).unwrap(), version);
         assert_eq!(profile_identity(&db).unwrap(), identity);
@@ -365,7 +380,8 @@ fn schema_157_preserves_discovery_preferences_and_uses_the_original_seed_default
     let metadata = reopened.open_metadata_store().unwrap();
     let settings = metadata.load_app_settings().unwrap();
     let values = settings.saved.values();
-    assert!(values.network.auto_seed_discovery);
+    assert_eq!(values.network.auto_seed_discovery, auto_seed_discovery);
+    assert!(values.network.remember_kad_buddies);
     assert!(!values.network.auto_connect);
     assert!(!values.network.ed2k_enabled);
     assert_eq!(values.sharing.kad_buddy_max_slots, 0);

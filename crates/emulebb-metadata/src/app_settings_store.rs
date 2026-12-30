@@ -97,6 +97,14 @@ fn read(conn: &Connection) -> Result<MetadataAppSettings> {
     Ok(snapshot)
 }
 
+pub(crate) fn remembers_kad_buddies(conn: &Connection) -> Result<bool> {
+    Ok(read_document(conn)?
+        .saved
+        .network
+        .remember_kad_buddies
+        .value)
+}
+
 fn read_document(conn: &Connection) -> Result<MetadataAppSettings> {
     let (revision, document) = conn.query_row(
         "SELECT revision,overrides_json FROM app_settings WHERE id=1",
@@ -208,6 +216,11 @@ impl crate::MetadataStore {
                 |row| row.get(0),
             )?)?;
             return Err(MetadataSettingsWriteError::Conflict { actual }.into());
+        }
+        // The preference and removal of any saved candidates must have the
+        // same commit outcome. Current sockets and in-memory hints are separate.
+        if !prepared.snapshot.saved.network.remember_kad_buddies.value {
+            tx.execute("DELETE FROM kad_buddy_candidates", [])?;
         }
         // A COMMIT error must not become a promise that no durable write took
         // place. The runtime owner will handle this typed uncertainty explicitly.

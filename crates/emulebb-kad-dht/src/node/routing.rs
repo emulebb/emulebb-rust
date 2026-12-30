@@ -11,6 +11,19 @@ use tracing::{debug, warn};
 
 pub(super) mod watch;
 
+/// Process-local evidence from the current Kad routing maintenance owner.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct RoutingProbeHealth {
+    /// True only while grading of dispatched probes is suspended.
+    pub paused: bool,
+    /// Expired contacts still awaiting bounded revalidation.
+    pub held_contacts: usize,
+    /// Number of broad-silence transitions since startup of this DHT.
+    pub pauses: u64,
+    /// Recovery datagrams actually sent while grading was paused.
+    pub probes_while_paused: u64,
+}
+
 /// Routing-table mutation produced while processing a Kad HELLO packet.
 #[derive(Debug)]
 pub enum HelloRoutingMutation {
@@ -197,7 +210,14 @@ impl DhtNode {
             .map_err(DhtError::from)
     }
 
-    // Always acquired inside the routing-table lock, never across I/O.
+    /// Copy bounded counters without reading the routing table or waiting for I/O.
+    #[must_use]
+    pub fn routing_probe_health(&self) -> RoutingProbeHealth {
+        self.probe_watch().health()
+    }
+
+    // When both locks are needed take the routing table first. Never hold
+    // the watch over I/O or acquire the table from its snapshot path.
     fn probe_watch(&self) -> std::sync::MutexGuard<'_, watch::ProbeWatch> {
         self.inner
             .probe_watch
@@ -292,12 +312,30 @@ impl DhtNode {
         // Keep the routing lock out of pacing and UDP I/O, then let a racing
         // HELLO refresh or endpoint replacement win over this older probe.
         let epoch = self.inner.rpc.udp_probe_epoch();
-        self.send_packet_with_class(
-            addr_from_contact(probe),
-            &KadPacket::HelloReq(hello),
-            RpcWorkClass::Maintenance,
-        )
-        .await?;
+        // Revalidate at dispatch, after both the class and destination pacers.
+        let current = || {
+            self.is_running()
+                && self.inner.rpc.udp_probe_epoch() == epoch
+                && !self
+                    .inner
+                    .persistence_sealed
+                    .load(std::sync::atomic::Ordering::Acquire)
+                && crate::traversal::contact_endpoint_allowed(
+                    probe.ip,
+                    probe.udp_port,
+                    probe.kad_version,
+                    self.ip_filter().as_ref(),
+                )
+        };
+        self.inner
+            .rpc
+            .send_with_class_when(
+                addr_from_contact(probe),
+                &KadPacket::HelloReq(hello),
+                RpcWorkClass::Maintenance,
+                &current,
+            )
+            .await?;
         self.record_sent_probe(probe, epoch, tokio::time::Instant::now())
             .await;
         Ok(())

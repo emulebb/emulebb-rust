@@ -56,6 +56,8 @@ describe("NAT status", () => {
       }] }, null, { diagnostics: {
         readiness: "ready", egress: { ed2kServer: null, stun: null }, ed2kServerVerdict: "high_id",
         ed2kCallbackRefreshPending: true, kadTcpVerdict: "firewalled", kadUdpVerdict: "open",
+        kadRecovery: { probeGradingPaused: true, heldContacts: 4, agingPauses: 1, probesWhilePaused: 7,
+          buddyCandidates: 5, unansweredBuddyCandidates: 1, buddyReasksAccepted: 32, buddyReasksFull: 2, buddyReasksClosed: 0 },
         buddyServing: { eligible: true, capacity: 8, active: 2, pending: 1, available: 5, oldestSecs: 70,
           admitted: 3, refused: 1, expired: 0, callbacks: 3, reasks: 1, dropped: 2, limited: 1, written: 3, forwardedBytes: 120,
           rendezvous: { received: 12, queued: 5, written: 4, hints: 2, punches: 2, failures: 2,
@@ -70,6 +72,10 @@ describe("NAT status", () => {
     expect(screen.getByText("Serving Kad Buddies").parentElement).toHaveTextContent("2 / 8");
     expect(screen.getByText("Available slots").parentElement).toHaveTextContent("5");
     expect(screen.queryByText("Buddy slot limit")).toBeNull();
+    expect(screen.getByText(/stopped aging contacts/)).toBeInTheDocument();
+    fireEvent.click(screen.getByText("Kad recovery"));
+    expect(screen.getByText("Contacts held for recheck").parentElement).toHaveTextContent("4");
+    expect(screen.getByText("Reask queue full").parentElement).toHaveTextContent("2");
     expect(screen.getByText("Buddy signals written").parentElement).toHaveTextContent("3");
     expect(screen.getByText("Buddy requests dropped").parentElement).toHaveTextContent("2 (1 rate limited)");
     expect(screen.getByText("Rendezvous forwarded").parentElement).toHaveTextContent("4 of 12 requests");
@@ -158,6 +164,23 @@ describe("canonical settings", () => {
     expect(parseSetting(field, { ...draft, text })).toBe(text);
     expect(parseSetting(field, { ...draft, text: "\ufeff" })).toBe("\ufeff");
     expect(parseSetting(field, { ...draft, unset: true })).toBeNull();
+  });
+
+  it("turns off Buddy retention independently of serving and first-run discovery", async () => {
+    const { patch, session } = mount();
+    const name = "Remember Kad Buddies across restarts";
+    const input = screen.getByLabelText(name, { exact: true });
+    expect(input).toBeChecked();
+    expect(input).toHaveAccessibleDescription(/clears saved candidates/);
+    useCustom(name);
+    fireEvent.click(input);
+    save();
+    await waitFor(() => expect(patch).toHaveBeenCalledWith({
+      expectedRevision: "9007199254740993", set: { network: { rememberKadBuddies: false } }
+    }, session.signal));
+    await waitFor(() => expect(input).toBeEnabled());
+    expect(input).not.toBeChecked();
+    expect(screen.queryByText("Saved changes require a daemon restart.")).toBeNull();
   });
 
   it("validates both Kad limits and saves zero Buddy slots as a live setting", async () => {

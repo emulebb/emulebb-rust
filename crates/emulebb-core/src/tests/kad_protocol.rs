@@ -1,3 +1,4 @@
+mod buddy_refresh;
 mod publish_admission;
 
 use super::*;
@@ -681,6 +682,16 @@ async fn publication_runtime(
     })
     .await
     .unwrap();
+    protocol_runtime(core, network, reachability_writer, dht).await
+}
+
+async fn protocol_runtime(
+    core: &EmulebbCore,
+    network: Ed2kNetworkConfig,
+    reachability_writer: RuntimeReachabilityWriter,
+    dht: DhtNode,
+) -> KadLocalStoreRuntime {
+    let bind_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
     KadLocalStoreRuntime {
         dht,
         local_store: Arc::new(Mutex::new(KadLocalStore::new(network.kad_local_store))),

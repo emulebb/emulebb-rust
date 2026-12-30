@@ -339,8 +339,8 @@ pub use network_binding::NetworkBindingStatus;
 pub use network_diagnostics::{
     AssignmentStatus, Ed2kServerVerdict, EndpointDiagnostics, EndpointRole,
     ForwardedPortDiagnostics, GatewayGrantDiagnostics, InboundDiagnostics, KadFirewallVerdict,
-    NetworkDiagnostics, NetworkEgressDiagnostics, NetworkReadiness, PublicIpObservation,
-    PublicIpObservationSource,
+    KadRecoveryDiagnostics, NetworkDiagnostics, NetworkEgressDiagnostics, NetworkReadiness,
+    PublicIpObservation, PublicIpObservationSource,
 };
 use network_status_defaults::{ed2k_starting_status, ed2k_stopped_status, kad_starting_status};
 use search_query::{SearchNetworkMethod, search_criteria_from_request};
@@ -733,6 +733,7 @@ impl EmulebbCore {
         let core_state = profile_state::load_core_state(&metadata_store, shared_directories)?;
         let network_settings = &core_state.settings.values().network;
         let kad_buddy_candidates = if network_settings.kad_enabled
+            && network_settings.remember_kad_buddies
             && ed2k_network
                 .as_ref()
                 .is_some_and(|network| network.kad_buddy_enabled)

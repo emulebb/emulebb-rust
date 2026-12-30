@@ -985,6 +985,20 @@ async fn network_returns_runtime_binding_status_directly() {
     assert_eq!(assignment["status"], "configured");
     assert_eq!(assignment["bindConflict"], false);
     assert!(assignment["port"].is_null());
+    let recovery = &value["data"]["diagnostics"]["kadRecovery"];
+    assert_eq!(recovery["probeGradingPaused"], false);
+    for field in [
+        "heldContacts",
+        "agingPauses",
+        "probesWhilePaused",
+        "buddyCandidates",
+        "unansweredBuddyCandidates",
+        "buddyReasksAccepted",
+        "buddyReasksFull",
+        "buddyReasksClosed",
+    ] {
+        assert_eq!(recovery[field], 0, "{field}");
+    }
     let serving = &value["data"]["diagnostics"]["buddyServing"];
     assert_eq!(serving["eligible"], false);
     assert_eq!(serving["limitingFactor"], "disabled");
