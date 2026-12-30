@@ -111,8 +111,8 @@ the release's `SHA256SUMS` before installing.
 | --- | --- | --- |
 | **Windows (64-bit)** | x64, ARM64 | Portable ZIP or Scoop manifest |
 | **Windows 10 (32-bit)** | x86 | Portable ZIP when listed in the release |
-| **Debian and Ubuntu** | x86_64, ARM64 | DEB and AppImage builds for both CPUs |
-| **Portable Linux** | x86_64, ARM64 | Standalone static musl archive (`.tar.zst`) |
+| **Debian and Ubuntu** | x86_64, ARM64 | DEB package |
+| **Portable Linux** | x86_64, ARM64 | AppImage for compatible GNU/Linux systems or a static musl archive (`.tar.zst`) |
 | **Fedora** | x86_64, ARM64 | RPM |
 | **Arch Linux** | x86_64, ARM64 | Pacman package (`.pkg.tar.zst`), including Arch Linux ARM when listed in the release |
 | **IBM Z Linux** | s390x | GNU/Linux portable archive (`.tar.zst`) when listed in the release |
