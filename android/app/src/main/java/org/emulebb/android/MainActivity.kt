@@ -226,7 +226,8 @@ class MainActivity : Activity() {
         }
         regenerate = button("Regenerate API key") { key.setText(ShellFiles.newKey()) }
         save = button("Save settings", R.id.save_settings) { saveSettings(false) }
-        label("Starting enables the eD2K/Kad peer service; new profiles connect automatically. Incoming files are shared automatically.")
+        label("Starting enables eD2K and Kad. New profiles connect to known peers and share Incoming files automatically.")
+        label("To find peers, import lists in Servers or Kad in the WebUI. Automatic list downloads are off by default. You can enable them in Settings.")
         storagePaths = label("", R.id.storage_paths)
         start = button("Start", R.id.start_service) { saveSettings(true) }
         stop = button("Stop daemon", R.id.stop_service) { requestStop(exit = false) }
