@@ -174,12 +174,26 @@ impl RpcManager {
                         let response_target = correlated_response_target(&packet);
                         let pending_correlation = {
                             let pending = inner.pending.lock();
-                            find_pending_correlation(
-                                &pending,
-                                from,
-                                response_opcode,
-                                response_target,
-                            )
+                            // A dropped fanout can race the final budget check
+                            // of another generation using the same endpoint.
+                            if is_publish_opcode(response_opcode)
+                                && response_target.is_some_and(|target| {
+                                    inner.destinations.lock().is_retired(
+                                        from.ip(),
+                                        response_opcode,
+                                        target,
+                                    )
+                                })
+                            {
+                                None
+                            } else {
+                                find_pending_correlation(
+                                    &pending,
+                                    from,
+                                    response_opcode,
+                                    response_target,
+                                )
+                            }
                         };
                         let tracked_correlation = if response_target.is_none() {
                             tracked_request_opcode_for_response(

@@ -62,6 +62,9 @@ impl Drop for PendingGuard {
         if !self.removed
             && let Some(entry) = self.inner.pending.lock().remove(&self.id)
         {
+            if is_publish_opcode(entry.request_opcode) {
+                self.inner.destinations.lock().retire_store(&entry);
+            }
             emit_rpc_terminal(self.id, &entry, None, "cancelled", None);
         }
     }
@@ -384,21 +387,27 @@ impl RpcManager {
         }
         // WHY: a saturated peer must not consume global or work-class slots
         // while other contacts are ready. Recheck atomically after the wait.
-        let limit = Limit::for_request(addr.ip(), packet.opcode(), work_class);
+        let targeted_reply = targeted_request_reply(packet);
+        let limit = Limit::for_request(addr.ip(), packet.opcode(), work_class)
+            .map(|limit| limit.with_response(targeted_reply));
+        let deferred = |_: &NetError| {
+            self.inner
+                .observability
+                .lock()
+                .record_destination_deferral(work_class)
+        };
         if let Some(limit) = limit {
-            self.inner.destinations.lock().check(limit)?;
+            let check = self.inner.destinations.lock().check(limit);
+            check.inspect_err(deferred)?;
         }
-        let budget_started = std::time::Instant::now();
-        self.rate_limiter_for_class(work_class).acquire().await;
-        self.inner.global_rate_limiter.acquire().await;
+        let budget_started = tokio::time::Instant::now();
+        let class_credit = self.rate_limiter_for_class(work_class).reserve().await;
+        let global_credit = self.inner.global_rate_limiter.reserve().await;
         let permit = limit
             .map(|limit| Permit::reserve(&self.inner.destinations, limit))
-            .transpose()?;
+            .transpose()
+            .inspect_err(deferred)?;
         let wait_millis = budget_started.elapsed().as_millis() as u64;
-        self.inner
-            .observability
-            .lock()
-            .record_work_class_send(work_class, wait_millis);
         // eMule packs any Kad datagram whose cleartext exceeds 200 bytes
         // (0xE4 -> 0xE5, zlib body); a stock node always does, so pack before
         // obfuscation to stay wire-identical (the header byte rides inside the
@@ -480,7 +489,6 @@ impl RpcManager {
         );
         let wire = ObfuscationLayer::encrypt_outbound(outbound, &encoded);
         self.inner.recent_udp.lock().record_send(addr.ip())?;
-        let targeted_reply = targeted_request_reply(packet);
         let mut detached_guard = None;
         {
             let mut pending = self.inner.pending.lock();
@@ -539,14 +547,23 @@ impl RpcManager {
             );
         }
         let send_result = if may_dispatch() {
+            // After handoff a cancelled future cannot prove the datagram
+            // was unsent. Spend both rate tokens at this boundary.
+            class_credit.commit();
+            global_credit.commit();
             self.inner.transport.send_raw(addr, &wire).await
         } else {
             Err(NetError::RequestCancelled)
         };
-        if send_result.is_ok()
-            && let Some(permit) = permit
-        {
-            permit.sent();
+        if send_result.is_ok() {
+            if let Some(permit) = permit {
+                permit.sent();
+            }
+            self.inner.observability.lock().record_work_class_send(
+                work_class,
+                packet.opcode(),
+                wait_millis,
+            );
         }
         let (outcome, drop_reason, detail) = match &send_result {
             Ok(()) => (KadUdpOutcome::SendSucceeded, None, None),

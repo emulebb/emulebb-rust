@@ -18,6 +18,9 @@
 //! over-publishes keywords ~48x and sources ~10x versus the master and risks a
 //! live-network ban. This tracker restores the per-file, per-kind due gating.
 
+mod order;
+mod selection;
+
 use crate::source_publish::SourcePublishReachability;
 use emulebb_kad_proto::NodeId;
 use emulebb_metadata::{
@@ -40,6 +43,21 @@ pub(crate) const KAD_SOURCE_REPUBLISH_INTERVAL: Duration = Duration::from_secs(5
 /// `KADEMLIAREPUBLISHTIMEN = HR2S(24)` (24h), Opcodes.h:77
 /// (`CKnownFile::PublishNotes`).
 pub(crate) const KAD_NOTES_REPUBLISH_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// Distinct files. A completed file contributes only its next keyword,
+/// regardless of the number of words or the size of its last packet.
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PublishDemand {
+    pub eligible: usize,
+    pub source_first: usize,
+    pub source_overdue: usize,
+    pub keyword_eligible: usize,
+    pub keyword_first: usize,
+    pub keyword_overdue: usize,
+    pub max_source_overdue: Duration,
+    pub max_keyword_overdue: Duration,
+    pub complete: bool,
+}
 
 /// Inputs to the master `CSharedFileList::Publish` firewall/buddy gate.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -94,6 +112,7 @@ fn elapsed_since_publish(now_nanos: i64, published_nanos: i64) -> Duration {
 
 #[derive(Debug, Clone, Default)]
 struct FilePublishState {
+    indexed: order::Deadlines,
     last_source: Option<SourcePublication>,
     last_notes: Option<i64>,
     keywords: HashMap<String, i64>,
@@ -191,6 +210,7 @@ struct QuietScan {
 pub(crate) struct KadPublishSchedule {
     // A signed offset keeps publish ages from before this process or boot.
     clock_epoch: Instant,
+    index: selection::Index,
     files: HashMap<String, FilePublishState>,
     membership: Option<(emulebb_ed2k::ed2k_transfer::ShareMembershipRevision, usize)>,
     /// Per-keyword load deferrals (oracle `CIndexed::AddLoad` keyed by the
@@ -212,6 +232,7 @@ impl KadPublishSchedule {
     pub(crate) fn new() -> Self {
         Self {
             clock_epoch: Instant::now(),
+            index: selection::Index::default(),
             files: HashMap::new(),
             membership: None,
             keyword_load_deferrals: KeywordLoadDeferrals::default(),
@@ -297,16 +318,16 @@ impl KadPublishSchedule {
         let seconds = KEYWORD_LOAD_DEFER_FULL_SECS * u64::from(node_load.min(100)) / 100;
         let target_node_id = target.to_be_bytes();
         self.prune_keyword_load_deferrals(now);
-        self.keyword_load_deferrals
-            .insert(
-                target_node_id,
-                now + Duration::from_secs(seconds),
-                KAD_KEYWORD_LOAD_DEFERRAL_LIMIT,
-            )
-            .then_some(MetadataKadKeywordLoadDeferral {
-                target_node_id,
-                deferred_until_s: wall_now_s.saturating_add(seconds as i64),
-            })
+        let inserted = self.keyword_load_deferrals.insert(
+            target_node_id,
+            now + Duration::from_secs(seconds),
+            KAD_KEYWORD_LOAD_DEFERRAL_LIMIT,
+        );
+        self.index.rescan |= inserted;
+        inserted.then_some(MetadataKadKeywordLoadDeferral {
+            target_node_id,
+            deferred_until_s: wall_now_s.saturating_add(seconds as i64),
+        })
     }
 
     pub(crate) fn hydrate_keyword_load_deferral(
@@ -329,7 +350,9 @@ impl KadPublishSchedule {
     }
 
     pub(crate) fn prune_keyword_load_deferrals(&mut self, now: Instant) {
+        let count = self.keyword_load_deferrals.by_target.len();
         self.keyword_load_deferrals.prune(now);
+        self.index.rescan |= self.keyword_load_deferrals.by_target.len() != count;
     }
 
     /// A changed public address invalidates old source attempts in constant
@@ -338,7 +361,10 @@ impl KadPublishSchedule {
         if let Some(ip) = ip {
             match self.last_source_ip.replace(ip) {
                 // The first address may differ from a restored advertisement.
-                None => self.quiet = None,
+                None => {
+                    self.quiet = None;
+                    self.index.rescan = true;
+                }
                 Some(old) if old != ip => self.retire_source_attempts(),
                 Some(_) => {}
             }
@@ -382,6 +408,7 @@ impl KadPublishSchedule {
         let previous = self.last_source_route.replace(route);
         if previous.is_none() || verified != self.source_udp_verified {
             self.quiet = None;
+            self.index.rescan = true;
         }
         self.source_udp_verified = verified;
         if previous.is_some_and(|old| {
@@ -399,6 +426,7 @@ impl KadPublishSchedule {
 
     fn retire_source_attempts(&mut self) {
         self.quiet = None;
+        self.index.rescan = true;
         self.retired_source_attempt = Some(self.last_source_attempt);
     }
 
@@ -453,11 +481,14 @@ impl KadPublishSchedule {
     /// Record that the file's keyword was (re)published at `now`.
     pub(crate) fn mark_keyword_published(&mut self, file_hash: &str, keyword: &str, now: Instant) {
         let published_at = self.monotonic_nanos(now);
-        self.files
+        let first = self
+            .files
             .entry(file_hash.to_string())
             .or_default()
             .keywords
-            .insert(keyword.to_string(), published_at);
+            .insert(keyword.to_string(), published_at)
+            .is_none();
+        self.keyword_clock_changed(file_hash, Some((now, first)));
     }
 
     // A withdrawal or filename change can release a file for a new start
@@ -495,16 +526,16 @@ impl KadPublishSchedule {
         self.last_source_attempt = generation.get();
         let attempt = SourcePublishAttempt(generation);
         let at_nanos = self.monotonic_nanos(now);
-        self.files
-            .entry(file_hash.to_string())
-            .or_default()
-            .last_source = Some(SourcePublication {
+        let state = self.files.entry(file_hash.to_string()).or_default();
+        let first = state.last_source.is_none();
+        state.last_source = Some(SourcePublication {
             at_nanos,
             origin: SourceOrigin::Live {
                 buddy_endpoint,
                 attempt,
             },
         });
+        self.source_clock_changed(file_hash, Some(first));
         attempt
     }
 
@@ -558,6 +589,7 @@ impl KadPublishSchedule {
         self.quiet = None;
         if let Some(state) = self.files.get_mut(file_hash) {
             state.last_notes = None;
+            self.notes_clock_changed(file_hash);
         }
     }
 
@@ -572,6 +604,7 @@ impl KadPublishSchedule {
         self.quiet = None;
         if let Some(state) = self.files.get_mut(file_hash) {
             state.last_source = None;
+            self.source_clock_changed(file_hash, None);
         }
     }
 
@@ -585,6 +618,7 @@ impl KadPublishSchedule {
         self.quiet = None;
         if let Some(state) = self.files.get_mut(file_hash) {
             state.keywords.remove(keyword);
+            self.keyword_clock_changed(file_hash, None);
         }
     }
 
@@ -595,6 +629,7 @@ impl KadPublishSchedule {
             .entry(file_hash.to_string())
             .or_default()
             .last_notes = Some(published_at);
+        self.notes_clock_changed(file_hash);
     }
 
     /// Wall-clock ms of the file's last **source** publish (0 = never), for the
@@ -641,6 +676,7 @@ impl KadPublishSchedule {
         now: Instant,
     ) {
         self.quiet = None;
+        self.index.rescan = true;
         let elapsed_s = wall_now_s.saturating_sub(publish.published_at_s).max(0);
         let age = Duration::from_secs(elapsed_s as u64);
         let published_at = self
@@ -763,6 +799,10 @@ impl KadPublishSchedule {
         catalog: &emulebb_ed2k::ed2k_transfer::IndexedSharedCatalog,
         publication: &crate::shared_file_publication::SharedKadFilePublication,
     ) -> usize {
+        self.index.dirty |= self
+            .membership
+            .as_ref()
+            .is_none_or(|(revision, _)| !catalog.publication_inputs_current(revision));
         if let Some((revision, count)) = &mut self.membership
             && let Some(changes) = catalog.source_membership_changes(revision)
         {
@@ -771,7 +811,9 @@ impl KadPublishSchedule {
                     *count += 1;
                 } else {
                     *count -= 1;
-                    self.files.remove(hash);
+                    if let Some(mut state) = self.files.remove(hash) {
+                        self.index.forget(hash, &mut state);
+                    }
                     publication.forget(hash);
                 }
             }
@@ -786,7 +828,13 @@ impl KadPublishSchedule {
                 .iter()
                 .filter(|entry| entry.is_share_source())
                 .count();
-            self.files.retain(|hash, _| keep(hash));
+            self.files.retain(|hash, state| {
+                let active = keep(hash);
+                if !active {
+                    self.index.forget(hash, state);
+                }
+                active
+            });
             publication.retain_matching(keep);
             count
         } else {
@@ -797,7 +845,13 @@ impl KadPublishSchedule {
                 .filter(|entry| entry.is_share_source())
                 .map(|entry| entry.file_hash.as_str())
                 .collect();
-            self.files.retain(|hash, _| keep.contains(hash.as_str()));
+            self.files.retain(|hash, state| {
+                let active = keep.contains(hash.as_str());
+                if !active {
+                    self.index.forget(hash, state);
+                }
+                active
+            });
             publication.retain_matching(|hash| keep.contains(hash));
             keep.len()
         };

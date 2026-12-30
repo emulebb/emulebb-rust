@@ -39,6 +39,59 @@ fn make_rpc_with_shared_transport(
     RpcManager::new(transport, obfuscation, RpcConfig::default())
 }
 
+fn publication_rates(global: u32, publish: u32) -> RpcManager {
+    make_rpc(RpcConfig {
+        max_outbound_pps: global,
+        class_budgets: RpcClassBudgetConfig {
+            publish_max_outbound_pps: publish,
+            ..Default::default()
+        },
+        ..Default::default()
+    })
+}
+
+fn assert_publication_rates(rpc: &RpcManager, global: u32, publish: u32) {
+    let snapshot = rpc.observability();
+    assert_eq!(snapshot.global_max_outbound_pps, global);
+    let expected = RpcClassBudgetConfig {
+        publish_max_outbound_pps: publish,
+        ..Default::default()
+    };
+    assert_eq!(snapshot.work_classes.len(), 4);
+    for row in snapshot.work_classes {
+        assert_eq!(
+            row.max_outbound_pps,
+            expected.max_outbound_pps_for(row.class)
+        );
+    }
+}
+
+#[test]
+fn publication_rates_follow_demand_without_raising_other_class_limits() {
+    let rpc = publication_rates(32, 30);
+    let observer = rpc.clone();
+    assert_publication_rates(&observer, 32, 30);
+    for (request, global, publish) in [(2, 8, 2), (20, 26, 20), (u32::MAX, 32, 30), (0, 7, 1)] {
+        assert_eq!(rpc.set_publish_rate(request), publish);
+        assert_publication_rates(&observer, global, publish);
+    }
+    let rpc = publication_rates(8, 40);
+    assert_eq!(rpc.set_publish_rate(40), 8);
+    assert_publication_rates(&rpc, 8, 8);
+    let rpc = publication_rates(u32::MAX, u32::MAX);
+    assert_eq!(rpc.set_publish_rate(u32::MAX), u32::MAX);
+    assert_publication_rates(&rpc, u32::MAX, u32::MAX);
+}
+
+#[test]
+fn an_unlimited_class_or_global_configuration_opts_out_of_dynamic_pacing() {
+    for (global, publish) in [(0, 0), (0, 16), (22, 0)] {
+        let rpc = publication_rates(global, publish);
+        assert_eq!(rpc.set_publish_rate(2), publish);
+        assert_publication_rates(&rpc, global, publish);
+    }
+}
+
 #[test]
 fn kad_contact_liveness_expires_and_is_cleared_when_stopped() {
     let rpc = make_rpc(RpcConfig::default());

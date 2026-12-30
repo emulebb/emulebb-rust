@@ -18,6 +18,8 @@ use std::{
 };
 use tokio::sync::Mutex;
 
+mod direct;
+
 const SEED_LIMIT: usize = 8;
 const SEED_TTL: Duration = Duration::from_secs(30 * 3_600);
 const FANOUT: usize = 8;
@@ -181,7 +183,7 @@ async fn try_publish(topology: Topology, seeds: &[u8], budget: usize) -> Attempt
             .collect::<Vec<_>>();
         acknowledgers.sort_unstable();
         acknowledgers.dedup();
-        record_publish_results(&mut stats, "source", "publish_source", true, replies);
+        record_publish_results(&mut stats, "source", "publish_source", true, replies).unwrap();
         (stats, acknowledgers)
     };
     let mut result = Attempt::default();

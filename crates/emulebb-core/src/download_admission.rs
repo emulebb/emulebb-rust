@@ -68,16 +68,23 @@ impl std::str::FromStr for PersistenceQualification {
     }
 }
 
+fn host_resources() -> Option<effective_resources::Resources> {
+    let mut system = sysinfo::System::new().ok()?;
+    system.refresh_memory();
+    effective_resources::detect(&system)
+}
+
+pub(crate) fn publication_resources() -> Option<(usize, u64)> {
+    host_resources().map(|resources| (resources.cpus, resources.memory_bytes))
+}
+
 pub(crate) fn persistence_limits(policy: PersistenceQualification) -> TransferPersistenceLimits {
     #[cfg(feature = "persistence-qualification")]
     let detect_resources = policy != PersistenceQualification::Fixed;
     #[cfg(not(feature = "persistence-qualification"))]
     let detect_resources = true;
     let resources = if detect_resources {
-        sysinfo::System::new().ok().and_then(|mut system| {
-            system.refresh_memory();
-            effective_resources::detect(&system)
-        })
+        host_resources()
     } else {
         None
     };

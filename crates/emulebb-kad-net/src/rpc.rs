@@ -179,7 +179,6 @@ struct RpcInner {
     harvest_rate_limiter: RateLimiter,
     maintenance_rate_limiter: RateLimiter,
     publish_rate_limiter: RateLimiter,
-    max_outbound_pps: u32,
     class_budgets: RpcClassBudgetConfig,
     tracker: Mutex<PacketTracker>,
     outbound_tracker: Mutex<OutboundRequestTracker>,
@@ -246,7 +245,6 @@ impl RpcManager {
                     .class_budgets
                     .max_outbound_pps_for(RpcWorkClass::Publish),
             ),
-            max_outbound_pps: config.max_outbound_pps,
             class_budgets: config.class_budgets,
             tracker: Mutex::new(PacketTracker::new(
                 config.max_inbound_per_ip,

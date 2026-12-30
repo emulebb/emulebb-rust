@@ -423,7 +423,97 @@ async fn queued_grant_after_ack_rank_5() {
     exercise_queued_grant(GrantEnd::AfterAck(5)).await;
 }
 
+#[tokio::test]
+async fn queued_rediscovery_without_a_udp_slot_keeps_the_request_deadline() {
+    exercise_queued_grant(GrantEnd::Deadline { refresh: false }).await;
+}
+
+#[tokio::test]
+async fn queued_rediscovery_after_a_last_second_ack_cancels_the_old_deadline() {
+    exercise_queued_grant(GrantEnd::Deadline { refresh: true }).await;
+}
+
+async fn assert_queued_deadline(
+    mut service: crate::ed2k_client_udp::ReaskService,
+    args: crate::ed2k_client_udp::ReaskDetachArgs,
+    refresh: bool,
+) {
+    use crate::ed2k_client_udp::{
+        FILE_REASK_TIME, OP_REASKACK, ReaskCommand, ReaskInboundOutcome, TransferReaskInfo,
+        reask_event_channel, runtime::apply_reask_command, state::ReaskAction,
+    };
+
+    let (events, mut rx) = reask_event_channel();
+    let udp = args.endpoint;
+    let requested = args.last_tcp_file_request.expect("TCP file request");
+    let original = requested + FILE_REASK_TIME;
+    let now = || tokio::time::Instant::now().into_std();
+    tokio::time::pause();
+    // Delayed handoff cannot make registration the start of the interval.
+    tokio::time::advance(Duration::from_secs(7)).await;
+    let mut due = original;
+    let reply_timeout = Duration::from_secs(30);
+    loop {
+        let stop = if refresh && due == original {
+            original - Duration::from_secs(2)
+        } else {
+            due
+        };
+        while now() < stop {
+            apply_reask_command(&mut service, &events, ReaskCommand::Register(args.clone()));
+            let out = service.tick_paced(now(), reply_timeout, |_| None);
+            assert!(out.send.is_empty() && out.retry_tcp.is_empty());
+            let source = service.source(udp).unwrap();
+            assert_eq!(source.tcp_eligible_at, Some(due));
+            assert_eq!(source.udp_failed, 0);
+            assert!(rx.try_recv().is_err());
+            tokio::time::advance((stop - now()).min(Duration::from_secs(40))).await;
+        }
+        if stop == due {
+            break;
+        }
+        let out = service.tick(now(), reply_timeout, |_| TransferReaskInfo {
+            file_size: Some(32_768),
+            part_status: None,
+            complete_source_count: 0,
+        });
+        assert_eq!(out.send.len(), 1);
+        assert!(out.retry_tcp.is_empty());
+        assert!(service.mark_reask_sent(udp, None, now()));
+        tokio::time::advance(Duration::from_secs(1)).await;
+        let ack = [OP_EMULEPROT, OP_REASKACK, 0, 0, 12, 0];
+        assert!(matches!(
+            service.handle_inbound(&ack, SocketAddr::from(udp), now()),
+            ReaskInboundOutcome::RoutedReply {
+                lease_id: Some(93),
+                action: ReaskAction::UpdatedRank(12),
+                ..
+            }
+        ));
+        due = now() + FILE_REASK_TIME;
+        tokio::time::advance(original - now()).await;
+        // Reenter at the exact former deadline with no further UDP slots.
+    }
+    let elapsed = if refresh {
+        FILE_REASK_TIME * 2 - Duration::from_secs(1)
+    } else {
+        FILE_REASK_TIME
+    };
+    assert_eq!(now() - requested, elapsed);
+    let out = service.tick_paced(now(), reply_timeout, |_| None);
+    assert_eq!(out.retry_tcp.len(), 1);
+    let released = &out.retry_tcp[0];
+    assert_eq!(released.lease_id, Some(93));
+    assert_eq!(released.job_token, args.job_token);
+    assert_eq!(released.file_hash, args.file_hash);
+    assert_eq!(released.lease_endpoint, (udp.0, args.tcp_port));
+    let repeated = service.tick_paced(now(), reply_timeout, |_| None);
+    assert!(repeated.retry_tcp.is_empty());
+    assert!(rx.try_recv().is_err());
+}
+
 enum GrantEnd {
+    Deadline { refresh: bool },
     Complete,
     ReverseFirst,
     AfterAck(u16),
@@ -582,6 +672,10 @@ async fn exercise_queued_grant(end: GrantEnd) {
     };
     let authority = crate::reachability::ReachabilityRuntimeAuthority::new();
     let mut service = ReaskService::new([0x11; 16], 4, authority.reader());
+    if let GrantEnd::Deadline { refresh } = end {
+        assert_queued_deadline(service, args, refresh).await;
+        return;
+    }
     let (events, mut rx) = reask_event_channel();
     let udp = args.endpoint;
     assert_eq!(args.lease_id, Some(93));

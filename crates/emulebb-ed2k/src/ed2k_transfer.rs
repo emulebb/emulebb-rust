@@ -173,8 +173,8 @@ pub use callback_preparation::{
     Ed2kCallbackPreparation, Ed2kCallbackPreparationId, Ed2kCallbackPreparationOutcome,
 };
 pub use catalog::{
-    Ed2kMediaMetadata, Ed2kSharedCatalog, Ed2kSharedEntry, Ed2kSharedRange, IndexedSharedCatalog,
-    ShareMembershipRevision, SharedFileMutation,
+    Advertisement, AdvertisementKind, Ed2kMediaMetadata, Ed2kSharedCatalog, Ed2kSharedEntry,
+    Ed2kSharedRange, IndexedSharedCatalog, ShareMembershipRevision, SharedFileMutation,
 };
 pub(crate) use completion_rehash::mark_final_rehash_pending;
 pub use deliver::{

@@ -31,13 +31,28 @@ impl RpcManager {
         self.inner.observability.lock().matched_response_count()
     }
 
+    /// Adjust publishing within the configured class and global ceilings.
+    /// Keep room for the normal four interactive, one harvest and one
+    /// maintenance datagram per second. Explicit unlimited rates opt out.
+    pub fn set_publish_rate(&self, pps: u32) -> u32 {
+        const NON_PUBLISH_HEADROOM: u32 = 6;
+        self.inner.publish_rate_limiter.set_class_rate(
+            &self.inner.global_rate_limiter,
+            pps,
+            NON_PUBLISH_HEADROOM,
+        )
+    }
+
     /// Snapshot the current tracker and response-handling counters.
     #[must_use]
     pub fn observability(&self) -> RpcObservabilitySnapshot {
-        self.inner
-            .observability
-            .lock()
-            .snapshot(self.inner.max_outbound_pps, self.inner.class_budgets)
+        let (publish, global) = self
+            .inner
+            .publish_rate_limiter
+            .class_rates(&self.inner.global_rate_limiter);
+        let mut classes = self.inner.class_budgets;
+        classes.publish_max_outbound_pps = publish;
+        self.inner.observability.lock().snapshot(global, classes)
     }
 
     /// Register a peer's announced receiver verify key for obfuscated replies.

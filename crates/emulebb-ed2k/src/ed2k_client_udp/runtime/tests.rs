@@ -1242,6 +1242,22 @@ fn timely_ack_owns_the_next_deadline_and_duplicate_registration_cannot_steal_it(
         1
     );
     assert!(svc.mark_reask_sent(endpoint, None, sent));
+    // A new Kad observation can name this same UDP endpoint via a Buddy.
+    // It has no direct lease and must not displace the pending TCP waiter.
+    let buddy = ReaskDetachArgs {
+        low_id: true,
+        lease_id: None,
+        last_tcp_file_request: None,
+        initial_reask_delay: Duration::ZERO,
+        buddy_endpoint: Some((Ipv4Addr::new(192, 0, 2, 4), 4672)),
+        buddy_id: Some(*b"0123456789abcdef"),
+        ..waiter.clone()
+    };
+    apply_reask_command(&mut svc, &events, ReaskCommand::Register(buddy));
+    assert!(rx.try_recv().is_err());
+    let owner = svc.source(endpoint).unwrap();
+    assert!(!owner.low_id);
+    assert_eq!(owner.tcp_eligible_at, Some(deadline));
     let mut conflicting = waiter;
     conflicting.file_hash = Ed2kHash::from_bytes([0x77; 16]);
     conflicting.lease_id = Some(74);

@@ -363,17 +363,23 @@ async fn publication_leaves_lookup_capacity_and_charges_each_keyword_datagram() 
     assert_eq!(rpc.pending_len(), 0);
     assert_eq!(start.elapsed(), Duration::ZERO);
 
-    let source = KadPacket::PublishSourceReq(PublishSourceReq {
+    let request = PublishSourceReq {
         target: NodeId::from_bytes([91; 16]),
         publisher_id: NodeId::ZERO,
         tags: Vec::new(),
-    });
-    for addr in [peer, changed] {
-        rpc.send_with_class(addr, &source, Publish).await.unwrap();
-    }
-    assert_eq!(transport.drain_outgoing().len(), 2);
+    };
+    let legacy = KadPacket::LegacyPublishSourceReq(request.clone());
+    let source = KadPacket::PublishSourceReq(request);
+    rpc.send_with_class(peer, &legacy, Publish).await.unwrap();
+    rpc.send_with_class(changed, &source, Publish)
+        .await
+        .unwrap();
+    let wire = transport.drain_outgoing();
+    assert_eq!(wire.len(), 2);
+    assert_eq!(&wire[0].1[..2], &[0xe4, 0x40]);
+    assert_eq!(&wire[1].1[..2], &[0xe4, 0x44]);
     tokio::time::advance(Duration::from_millis(WINDOW_MS - 1)).await;
-    for packet in [&source, &chunks[0], &search] {
+    for packet in [&source, &legacy, &chunks[0], &search] {
         assert!(matches!(
             rpc.send(changed, packet).await,
             Err(NetError::RateLimited)
@@ -382,10 +388,10 @@ async fn publication_leaves_lookup_capacity_and_charges_each_keyword_datagram() 
         assert!(matches!(transport.drain_outgoing().as_slice(), [(addr, _)] if *addr == alternate));
     }
     tokio::time::advance(Duration::from_millis(1)).await;
-    for packet in [&source, &chunks[0], &search] {
+    for packet in [&source, &legacy, &chunks[0], &search] {
         rpc.send(peer, packet).await.unwrap();
     }
-    assert_eq!(transport.drain_outgoing().len(), 3);
+    assert_eq!(transport.drain_outgoing().len(), 4);
     receiver.abort();
 }
 
@@ -407,4 +413,116 @@ async fn cancelled_dispatch_does_not_spend_destination_credit() {
         rpc.send(addr, &packet).await.unwrap();
     }
     assert_eq!(transport.drain_outgoing().len(), 3);
+}
+
+#[tokio::test(start_paused = true)]
+async fn publication_tracks_transport_sends_and_destination_rejections_by_class() {
+    use RpcWorkClass::{Harvest, Interactive, Publish};
+    let (rpc, transport) = unthrottled_rpc();
+    let peer = SocketAddr::from((CROWDED_IP, 4672));
+    let changed = SocketAddr::from((CROWDED_IP, 4673));
+    let source = PublishSourceReq {
+        target: NodeId::from_bytes([42; 16]),
+        publisher_id: NodeId::ZERO,
+        tags: Vec::new(),
+    };
+    for packet in [
+        request_for(1),
+        keyword_chunk(0),
+        keyword_chunk(50),
+        keyword_chunk(100),
+        KadPacket::PublishSourceReq(source.clone()),
+        KadPacket::LegacyPublishSourceReq(source),
+        KadPacket::PublishNotesReq(emulebb_kad_proto::PublishNotesReq {
+            target: NodeId::from_bytes([43; 16]),
+            publisher_id: NodeId::ZERO,
+            tags: Vec::new(),
+        }),
+    ] {
+        rpc.send_with_class(peer, &packet, Publish).await.unwrap();
+    }
+    assert!(matches!(
+        rpc.send_with_class(changed, &keyword_chunk(0), Publish)
+            .await,
+        Err(NetError::RateLimited)
+    ));
+    for class in [Interactive, Harvest] {
+        rpc.send_with_class(changed, &request_for(2), class)
+            .await
+            .unwrap();
+    }
+    assert_eq!(transport.drain_outgoing().len(), 9);
+    let snapshot = rpc.observability();
+    let counts = |class| {
+        let row = snapshot
+            .work_classes
+            .iter()
+            .find(|entry| entry.class == class)
+            .unwrap();
+        (
+            row.sent_packets,
+            row.lookup_datagrams,
+            row.store_datagrams,
+            row.destination_deferrals,
+        )
+    };
+    assert_eq!(counts(Publish), (7, 1, 6, 1));
+    assert_eq!(counts(Interactive), (1, 1, 0, 0));
+    assert_eq!(counts(Harvest), (1, 1, 0, 0));
+}
+
+#[tokio::test(start_paused = true)]
+async fn withdrawn_store_returns_class_and_global_credit_after_wait() {
+    use RpcWorkClass::Publish;
+    let transport = Arc::new(MockTransport::new(make_local_addr()));
+    let rpc = RpcManager::new(
+        transport.clone(),
+        ObfuscationLayer::new(NodeId::ZERO, 0, false),
+        RpcConfig {
+            max_outbound_pps: 1,
+            class_budgets: RpcClassBudgetConfig {
+                publish_max_outbound_pps: 1,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    );
+    let peer = make_peer_addr();
+    let start = tokio::time::Instant::now();
+    rpc.send_with_class(peer, &request_for(1), Publish)
+        .await
+        .unwrap();
+    let packet = keyword_chunk(0);
+    let cancelled = rpc
+        .request_with_class_and_metadata_when(
+            peer,
+            &packet,
+            opcode::PUBLISH_RES,
+            RESPONSE_TIMEOUT,
+            Publish,
+            &|| false,
+        )
+        .await;
+    assert!(matches!(cancelled, Err(NetError::RequestCancelled)));
+    let waited = start.elapsed();
+    assert!(waited >= Duration::from_secs(1));
+    rpc.send_with_class(peer, &packet, Publish).await.unwrap();
+    assert_eq!(start.elapsed(), waited);
+    assert_eq!(transport.drain_outgoing().len(), 2);
+    let row = rpc
+        .observability()
+        .work_classes
+        .into_iter()
+        .find(|entry| entry.class == Publish)
+        .unwrap();
+    assert_eq!(
+        (
+            row.sent_packets,
+            row.lookup_datagrams,
+            row.store_datagrams,
+            row.destination_deferrals
+        ),
+        (2, 1, 1, 0)
+    );
+    assert_eq!(row.delayed_packets, 0);
 }

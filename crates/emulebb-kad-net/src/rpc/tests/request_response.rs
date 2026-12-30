@@ -246,3 +246,86 @@ async fn test_rate_limiter() {
         assert!(result.is_ok());
     }
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_cancelled_store_reply_cannot_acknowledge_a_rapid_replacement() {
+    use emulebb_kad_proto::{NodeId, PublishRes, PublishSourceReq};
+    let transport = Arc::new(MockTransport::new(make_local_addr()));
+    let rpc = RpcManager::new(
+        transport.clone(),
+        ObfuscationLayer::new(NodeId::ZERO, 0, false),
+        RpcConfig {
+            max_outbound_pps: 0,
+            class_budgets: RpcClassBudgetConfig {
+                publish_max_outbound_pps: 0,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    );
+    let receiver = rpc.start();
+    let old = make_peer_addr();
+    let changed = SocketAddr::new(old.ip(), old.port() + 1);
+    let alternate = "127.0.0.2:4672".parse().unwrap();
+    let target = NodeId::from_bytes([5; 16]);
+    let packet = KadPacket::PublishSourceReq(PublishSourceReq {
+        target,
+        publisher_id: NodeId::ZERO,
+        tags: Vec::new(),
+    });
+    let window = Duration::from_secs(5);
+    let send = |peer| {
+        rpc.request_with_class(
+            peer,
+            &packet,
+            opcode::PUBLISH_RES,
+            window,
+            RpcWorkClass::Publish,
+        )
+    };
+    let mut first = Box::pin(send(old));
+    tokio::select! {
+        biased;
+        _=&mut first=>panic!("the first store must be waiting for its reply"),
+        ()=tokio::task::yield_now()=>{}
+    }
+    assert_eq!(transport.drain_outgoing().len(), 1);
+    drop(first);
+    assert_eq!(rpc.pending_len(), 0);
+    // Same-IP port changes are equivalent in the existing pending matcher.
+    for peer in [old, changed] {
+        assert!(matches!(send(peer).await, Err(NetError::RateLimited)));
+    }
+    assert!(transport.drain_outgoing().is_empty());
+    let ack = |load| {
+        KadPacket::PublishRes(PublishRes {
+            target,
+            load,
+            options: None,
+        })
+        .encode()
+        .unwrap()
+    };
+    let (result, ()) = tokio::join!(
+        biased;
+        send(alternate),
+        async{
+            assert!(matches!(transport.drain_outgoing().as_slice(),[(addr,_)] if *addr==alternate));
+            transport.inject(ack(90),old).await;
+            transport.inject(ack(4),alternate).await;
+        }
+    );
+    assert!(matches!(result,Ok(KadPacket::PublishRes(reply)) if reply.load==4));
+    tokio::time::advance(window).await;
+    let (result, ()) = tokio::join!(
+        biased;
+        send(changed),
+        async{
+            assert!(matches!(transport.drain_outgoing().as_slice(),[(addr,_)] if *addr==changed));
+            transport.inject(ack(6),changed).await;
+        }
+    );
+    assert!(matches!(result,Ok(KadPacket::PublishRes(reply)) if reply.load==6));
+    assert_eq!(rpc.pending_len(), 0);
+    receiver.abort();
+}
