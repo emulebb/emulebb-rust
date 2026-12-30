@@ -45,8 +45,8 @@ struct MixedRefresh {
 fn mixed_refresh<const FANOUT: usize, const GROUP: usize>() -> MixedRefresh {
     use crate::kad_publish_capacity::{Capacity, Limits, Network, Traffic};
     const TOTAL: usize = 100_000;
-    // Include a full lookup, a STORE per contact and two spare datagrams.
-    let service_cost = 2 * FANOUT + 2;
+    // Use the production one-chunk cost including the lookup width floor.
+    let service_cost = crate::kad_publish_capacity::estimated_packets(FANOUT);
     let term = |i: usize| format!("archive{:06}", (i - 1) / GROUP + 1);
     let catalog = IndexedSharedCatalog::from_entries(
         (1..=TOTAL)
