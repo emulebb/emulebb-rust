@@ -10,6 +10,52 @@ fn hash(byte: u8) -> Ed2kHash {
 }
 
 #[test]
+fn handoff_requests_require_live_storage_and_spare_capacity() {
+    use tokio::sync::oneshot;
+
+    let control = Arc::new(DownloadAttemptControl::with_limit(Some(2)));
+    let donor = control.try_enter(token(1, 1), hash(1)).unwrap();
+    let request = |from| {
+        let (admitted, response) = oneshot::channel();
+        let (_claim, claimed) = oneshot::channel();
+        let queued = control.request_handoff(
+            from,
+            HandoffRequest {
+                token: token(2, 1),
+                hash: hash(2),
+                remaining: 16,
+                deadline: tokio::time::Instant::now() + Duration::from_secs(1),
+                admitted,
+                claimed,
+            },
+        );
+        (queued, response)
+    };
+    assert!(!request(donor.token()).0);
+    assert_eq!(donor.reserve_storage(), Some(false));
+    assert!(!request(token(1, 2)).0);
+    control.apply_concurrency_limit(Some(1));
+    assert!(!request(donor.token()).0);
+    control.apply_concurrency_limit(Some(2));
+    let preparing = control.try_prepare(token(2, 1), hash(2)).unwrap();
+    assert!(!request(donor.token()).0);
+    drop(preparing);
+    let (queued, response) = request(donor.token());
+    assert!(queued);
+    assert!(!request(donor.token()).0);
+    drop(response);
+    assert!(control.take_handoff_requests().is_empty());
+    let (queued, _response) = request(donor.token());
+    assert!(queued);
+    assert_eq!(control.take_handoff_requests().len(), 1);
+    let (queued, _response) = request(donor.token());
+    assert!(queued);
+    donor.cancellation().cancel();
+    assert!(control.take_handoff_requests().is_empty());
+    assert!(!request(donor.token()).0);
+}
+
+#[test]
 fn resource_observation_preserves_draining_owners_and_separates_preparation() {
     let control = Arc::new(DownloadAttemptControl::with_limit(Some(1)));
     let active = control.try_enter(token(1, 1), hash(1)).unwrap();

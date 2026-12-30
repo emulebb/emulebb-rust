@@ -27,6 +27,7 @@ pub(crate) enum AdmissionDenied {
 pub(crate) struct DownloadAttemptControl {
     state: Mutex<State>,
     pub(crate) changed: tokio::sync::Notify,
+    pub(super) handoff_requested: tokio::sync::Notify,
     pub(crate) deliveries: crate::disk_guard::DeliveryReservations,
     pub(crate) search_callbacks: crate::transfer_create_api::SearchCallbacks,
     pub(crate) storage_admission: crate::disk_guard::StorageAdmission,
@@ -108,6 +109,19 @@ struct Entry {
     // Keep at most one negotiated switch per selection in either direction.
     // If the dispatcher exits before switching, a later peer can try again.
     handoff: Option<PeerHandoff>,
+    request: Option<Box<HandoffRequest>>,
+}
+
+/// One short admission opportunity at a clean boundary. The scheduler
+/// rebinds the borrower to its new execution before the socket owner may
+/// claim it. Dropping either side abandons the offer without a reask.
+pub(crate) struct HandoffRequest {
+    pub(super) token: JobToken,
+    pub(super) hash: Ed2kHash,
+    pub(super) remaining: u64,
+    pub(super) deadline: tokio::time::Instant,
+    pub(super) admitted: tokio::sync::oneshot::Sender<JobToken>,
+    pub(super) claimed: tokio::sync::oneshot::Receiver<()>,
 }
 
 #[derive(Clone)]
@@ -419,6 +433,7 @@ impl DownloadAttemptControl {
                 storage_reserved: false,
                 yielding: false,
                 handoff: None,
+                request: None,
             },
         );
         Ok(DownloadAttemptGuard {
@@ -430,6 +445,54 @@ impl DownloadAttemptControl {
             reask: None,
         })
     }
+    /// The number of pending requests cannot exceed the active cohort.
+    /// Only one of a job's concurrent direct peers may request a borrower.
+    pub(super) fn request_handoff(&self, from: JobToken, request: HandoffRequest) -> bool {
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        if state.entries.contains_key(&request.token.job_id)
+            || state
+                .entries
+                .values()
+                .filter(|entry| entry.kind == Kind::Active)
+                .count()
+                >= state.active_limit()
+        {
+            return false;
+        }
+        let Some(owner) = state.entries.get_mut(&from.job_id) else {
+            return false;
+        };
+        if owner.token != from
+            || owner.kind != Kind::Active
+            || !owner.storage_reserved
+            || owner.yielding
+            || owner.cancel.is_cancelled()
+            || owner
+                .handoff
+                .as_ref()
+                .is_some_and(PeerHandoff::blocks_switch)
+            || owner.request.is_some()
+        {
+            return false;
+        }
+        owner.request = Some(Box::new(request));
+        self.handoff_requested.notify_one();
+        true
+    }
+
+    pub(super) fn take_handoff_requests(&self) -> Vec<HandoffRequest> {
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        state
+            .entries
+            .values_mut()
+            .filter_map(|entry| {
+                let request = entry.request.take()?;
+                (!entry.cancel.is_cancelled() && !entry.yielding && !request.admitted.is_closed())
+                    .then_some(*request)
+            })
+            .collect()
+    }
+
     pub(crate) fn begin_peer_handoff(
         &self,
         from: JobToken,

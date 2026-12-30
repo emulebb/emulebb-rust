@@ -1,5 +1,6 @@
 use super::*;
 use crate::download_preparation::DownloadPreparation;
+mod late_file;
 
 pub(crate) fn local_preparation_core(
     root: &Path,
