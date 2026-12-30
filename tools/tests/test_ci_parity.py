@@ -467,6 +467,14 @@ class CiParityTests(unittest.TestCase):
         self.assertIn("check --manifest-path fuzz/Cargo.toml --locked --bins", compile_step["run"])
         self.assertEqual(steps["Run bounded parser fuzz targets"]["if"], "${{ !inputs.compile_only }}")
 
+        routing = steps["Exercise seeded Kad routing sequences"]
+        self.assertEqual(routing["if"], "${{ !inputs.compile_only }}")
+        self.assertEqual(routing["env"]["EMULEBB_ROUTING_SEED"], "${{ github.run_id }}")
+        self.assertNotIn("timeout-minutes", routing)
+        self.assertIn("cargo test --locked -p emulebb-kad-routing --test routing_model", routing["run"])
+        self.assertIn('grep -q "^routing-budget seed=$EMULEBB_ROUTING_SEED cases=12 "', routing["run"])
+        self.assertIn('/fuzz/reports/', steps["Retain fuzz logs and crashing inputs"]["with"]["path"])
+
     def test_persistence_verifies_provider_checkouts_before_expensive_work(self):
         workflow = yaml.safe_load((ROOT / ".github/workflows/persistence-qualification.yml").read_text(encoding="utf-8"))
         for name, guard, subsequent in (
