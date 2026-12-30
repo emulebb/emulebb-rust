@@ -10,6 +10,7 @@ async fn publish_loop_fixture(scratch_name: &str) -> KadPublishLoopRuntime {
     let core = EmulebbCore::new_in_memory("test", FileIndex::in_memory().unwrap()).unwrap();
     let bind = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
     KadPublishLoopRuntime {
+        ceiling: Arc::clone(&core.kad_publish_ceiling),
         reachability: core.ed2k_reachability.clone(),
         dht: DhtNode::new(DhtConfig {
             bind_addr: Some(bind),
@@ -33,6 +34,37 @@ async fn publish_loop_fixture(scratch_name: &str) -> KadPublishLoopRuntime {
         ),
         kad_notes_dirty: Arc::clone(&core.kad_notes_dirty),
         file_publication: core.kad_file_publication.clone(),
+    }
+}
+
+#[tokio::test]
+async fn idle_publication_releases_borrowed_credit_and_forgets_withdrawn_demand() {
+    let runtime = publish_loop_fixture("kad-empty-live-limit").await;
+    let mut active = KadSharedPublishActiveCounts::default();
+    active.capacity.coverage.eligible_files = 100_000;
+    active.capacity.coverage.overdue_keywords = 90;
+    active.capacity.coverage.publish_packets_per_second = 96;
+    active.capacity.coverage.capacity_limited = true;
+    let mut schedule = kad_publish_schedule::KadPublishSchedule::new();
+    let mut tasks = JoinSet::new();
+    for limit in [64, 2] {
+        *runtime.ceiling.lock().unwrap() = limit;
+        assert_eq!(
+            publish_kad_due_shared_files(&runtime, &mut schedule, &mut tasks, &mut active)
+                .await
+                .unwrap(),
+            0
+        );
+        let diag = kad_publish_diagnostics::snapshot(&runtime.diagnostics);
+        assert_eq!(diag.phase, "idle");
+        let coverage = diag.coverage;
+        assert_eq!(coverage.eligible_files, 0);
+        assert_eq!(coverage.overdue_keywords, 0);
+        assert_eq!(coverage.operator_max_packets_per_second, limit);
+        assert!(coverage.publish_packets_per_second <= coverage.effective_max_packets_per_second);
+        assert!(coverage.effective_max_packets_per_second <= limit);
+        assert!(coverage.index_complete);
+        assert!(!coverage.capacity_limited);
     }
 }
 

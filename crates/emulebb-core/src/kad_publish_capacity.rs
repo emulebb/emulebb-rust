@@ -20,7 +20,7 @@ const SOURCE_SECONDS: usize =
     super::kad_publish_schedule::KAD_SOURCE_REPUBLISH_INTERVAL.as_secs() as usize;
 const KEYWORD_SECONDS: usize =
     super::kad_publish_schedule::KAD_KEYWORD_REPUBLISH_INTERVAL.as_secs() as usize;
-const MAX_PPS: u32 = 256;
+const MAX_PPS: u32 = emulebb_kad_dht::PUBLICATION_WINDOW_PPS;
 const MAX_SOURCES: usize = 96;
 const MAX_KEYWORDS: usize = 32;
 const MAX_IDENTITIES: usize = 131_072;
@@ -117,6 +117,7 @@ impl From<&RpcObservabilitySnapshot> for Traffic {
 #[derive(Debug, Clone, Copy)]
 pub(super) struct Network {
     pub contacts: usize,
+    pub operator_pps: u32,
     pub fanout: usize,
     pub pool: usize,
     pub upload_limit: u64,
@@ -219,6 +220,10 @@ pub(super) struct Capacity {
     source: Service,
     keyword: Service,
     traffic: Traffic,
+    // Carry fractional estimated work only. Neither remainder creates
+    // transport credit, which is owned exclusively by the RPC pacers.
+    packet_remainder: usize,
+    source_remainder: usize,
     window: Window,
     cooldown: u8,
 }
@@ -243,6 +248,8 @@ impl Capacity {
             source: Service::default(),
             keyword: Service::default(),
             traffic: Traffic::default(),
+            packet_remainder: 0,
+            source_remainder: 0,
             window: Window::new(now),
             cooldown: 0,
         }
@@ -310,9 +317,7 @@ impl Capacity {
         network: Network,
         active: bool,
     ) -> u32 {
-        if now.saturating_duration_since(self.window.start).as_secs() >= SOURCE_SECONDS as u64 {
-            self.window = Window::new(now);
-        }
+        self.sample_demand(now, demand);
         let limits = Limits::for_pool(network.pool);
         let pressure = self.pressure(network);
         let source_due = demand.source_first.saturating_add(demand.source_overdue);
@@ -327,7 +332,7 @@ impl Capacity {
                 .max(1)
         };
         let sources = wanted(demand.eligible, SOURCE_SECONDS, 120);
-        let keywords = wanted(demand.keyword_eligible, KEYWORD_SECONDS, 300);
+        let keywords = wanted(demand.keyword_eligible, KEYWORD_SECONDS, 120);
         let due_sources = sources.min(source_due);
         let due_keywords = keywords.min(keyword_due);
         let per_start = network.fanout.clamp(1, 32).saturating_mul(2) + 2;
@@ -342,7 +347,12 @@ impl Capacity {
         // Approximate the aggregate of the per-IP rolling budgets before
         // dispatch. Only the actual destination tracker may grant a send.
         let routes = u32::try_from(network.contacts / 12).unwrap_or(u32::MAX);
-        let ceiling = limits.pps.min(wire).min(routes).max(BASE_PPS);
+        let ceiling = network
+            .operator_pps
+            .min(limits.pps)
+            .min(wire)
+            .min(routes)
+            .max(BASE_PPS);
         let work = demand
             .eligible
             .saturating_mul(per_start)
@@ -351,7 +361,7 @@ impl Capacity {
                 demand
                     .keyword_eligible
                     .saturating_mul(per_start)
-                    .saturating_mul(15),
+                    .saturating_mul(5),
             );
         let scale_needed = work > SOURCE_SECONDS * 20 * BASE_PPS as usize;
         let scaled = scale_needed && limits.pps > BASE_PPS;
@@ -377,7 +387,9 @@ impl Capacity {
             target
         };
         let rate = requested.min(ceiling);
-        self.apply_rate(rate, limits, sources, keywords, per_start);
+        // Allocate this tick's starts by due work. A held lane still gets
+        // its baseline opportunity for an entry discovered during selection.
+        self.apply_rate(rate, limits, due_sources, due_keywords, per_start);
         let pending = source_due > 0 || keyword_due > 0;
         let needs = packets(sources.saturating_add(keywords));
         let limited = scale_needed
@@ -385,6 +397,40 @@ impl Capacity {
                 || self.source.slots(sources) > limits.source
                 || self.keyword.slots(keywords) > limits.keyword
                 || (pending && (pressure || self.cooldown > 0)));
+        let coverage = &mut self.coverage;
+        coverage.capacity_limited = limited;
+        coverage.operator_max_packets_per_second = network.operator_pps;
+        coverage.effective_max_packets_per_second = ceiling;
+        use super::kad_publish_diagnostics::KadPublishLimit;
+        coverage.limiting_factor = if !limited {
+            KadPublishLimit::None
+        } else if pending && (pressure || self.cooldown > 0) {
+            KadPublishLimit::Pressure
+        } else if self.source.slots(sources) > limits.source
+            || self.keyword.slots(keywords) > limits.keyword
+        {
+            KadPublishLimit::Slots
+        } else if ceiling == MAX_PPS {
+            KadPublishLimit::DestinationWindow
+        } else if limits.pps == ceiling {
+            KadPublishLimit::Host
+        } else if network.operator_pps == ceiling {
+            KadPublishLimit::Operator
+        } else if wire.max(BASE_PPS) == ceiling {
+            KadPublishLimit::Upload
+        } else {
+            KadPublishLimit::Contacts
+        };
+        coverage.lookup_datagrams = self.traffic.lookups;
+        coverage.store_datagrams = self.traffic.stores;
+        coverage.destination_deferrals = self.traffic.deferrals;
+        rate
+    }
+
+    fn sample_demand(&mut self, now: Instant, demand: PublishDemand) {
+        if now.saturating_duration_since(self.window.start).as_secs() >= SOURCE_SECONDS as u64 {
+            self.window = Window::new(now);
+        }
         let coverage = &mut self.coverage;
         coverage.eligible_files = demand.eligible;
         coverage.first_source_due = demand.source_first;
@@ -394,12 +440,18 @@ impl Capacity {
         coverage.max_source_overdue_millis = millis(demand.max_source_overdue);
         coverage.max_keyword_overdue_millis = millis(demand.max_keyword_overdue);
         coverage.index_complete = demand.complete;
-        coverage.capacity_limited = limited;
-        coverage.lookup_datagrams = self.traffic.lookups;
-        coverage.store_datagrams = self.traffic.stores;
-        coverage.destination_deferrals = self.traffic.deferrals;
         coverage.window_seconds = now.saturating_duration_since(self.window.start).as_secs();
-        rate
+    }
+
+    /// An idle publisher keeps historical ACK counts until the end of the
+    /// window, but no longer claims active demand or borrowed throughput.
+    pub(super) fn pause(&mut self, now: Instant, operator_pps: u32, demand: PublishDemand) {
+        self.sample_demand(now, demand);
+        self.apply_rate(BASE_PPS, Limits::for_host(None), 0, 0, 1);
+        self.coverage.operator_max_packets_per_second = operator_pps;
+        self.coverage.effective_max_packets_per_second = BASE_PPS;
+        self.coverage.capacity_limited = false;
+        self.coverage.limiting_factor = Default::default();
     }
 
     fn apply_rate(
@@ -411,6 +463,8 @@ impl Capacity {
         cost: usize,
     ) {
         if rate <= BASE_PPS {
+            self.packet_remainder = 0;
+            self.source_remainder = 0;
             self.source_starts = 1;
             self.keyword_starts = 1;
             self.coverage.source_slots = SOURCE_BASE;
@@ -418,17 +472,19 @@ impl Capacity {
             self.coverage.publish_packets_per_second = rate;
             return;
         }
-        let starts = (rate as usize * TICK as usize) / cost;
-        let source_share = starts
+        // Truncating 256/22 on every two-second tick would lose 5,727
+        // opportunities in a five-hour window. Round across ticks instead.
+        let packets = rate as usize * TICK as usize + self.packet_remainder.min(cost - 1);
+        let starts = packets / cost;
+        self.packet_remainder = packets % cost;
+        let total = sources.saturating_add(keywords).max(1);
+        let share = starts
             .saturating_mul(sources)
-            .div_ceil(sources.saturating_add(keywords))
-            .max(1);
-        self.source_starts = source_share.min(sources).min(24);
-        self.keyword_starts = starts
-            .saturating_sub(self.source_starts)
-            .max(1)
-            .min(keywords)
-            .min(10);
+            .saturating_add(self.source_remainder.min(total - 1));
+        self.source_remainder = share % total;
+        let assigned = (share / total).max(1).min(sources).min(24);
+        self.source_starts = assigned.max(1);
+        self.keyword_starts = starts.saturating_sub(assigned).min(keywords).clamp(1, 10);
         self.coverage.source_slots = self
             .source
             .slots(self.source_starts)

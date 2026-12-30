@@ -253,6 +253,7 @@ trait SettingType: Clone + Eq + Serialize + DeserializeOwned {
 macro_rules! setting_types { ($($ty:ty),*) => { $(impl SettingType for $ty {})* }; }
 setting_types!(
     bool,
+    u8,
     u16,
     u32,
     u64,

@@ -16,6 +16,7 @@ mod receive_loop;
 mod search_response_registry;
 
 pub use config::{MassiveFloodHandler, RpcClassBudgetConfig, RpcConfig, RpcWorkClass};
+pub use destination::PUBLICATION_WINDOW_PPS;
 pub use fresh_probe::KadUdpProbeReservation;
 use observability::RpcObservabilityState;
 pub use observability::{

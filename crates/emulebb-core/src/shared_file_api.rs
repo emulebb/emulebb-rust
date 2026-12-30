@@ -374,7 +374,16 @@ impl EmulebbCore {
     }
 
     pub fn kad_publish_diagnostics(&self) -> KadPublishDiagnostics {
-        kad_publish_diagnostics::snapshot(&self.kad_publish_diagnostics)
+        // An authenticated edit may have reduced the live pacer since the
+        // last tick. Report the installed operator limit even before bootstrap.
+        let operator = *self.kad_publish_ceiling.lock().unwrap();
+        let mut snapshot = kad_publish_diagnostics::snapshot(&self.kad_publish_diagnostics);
+        let coverage = &mut snapshot.coverage;
+        coverage.operator_max_packets_per_second = operator;
+        coverage.effective_max_packets_per_second =
+            coverage.effective_max_packets_per_second.min(operator);
+        coverage.publish_packets_per_second = coverage.publish_packets_per_second.min(operator);
+        snapshot
     }
 
     pub fn ed2k_publish_diagnostics(&self) -> Ed2kPublishDiagnostics {

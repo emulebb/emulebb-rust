@@ -1,6 +1,33 @@
 use super::*;
 
 #[tokio::test]
+async fn live_kad_limits_update_and_can_be_restored_without_restarting() {
+    let core = EmulebbCore::new_in_memory("test", FileIndex::in_memory().unwrap()).unwrap();
+    let original = core.state.lock().await.settings.values().clone();
+    let mut next = original.clone();
+    next.sharing.kad_buddy_max_slots = 0;
+    next.sharing.kad_publish_max_packets_per_second = 2;
+    core.apply_live_settings(&original, &next).await;
+    assert_eq!(core.ed2k_transfers.kad_buddy_max_slots(), 0);
+    assert_eq!(*core.kad_publish_ceiling.lock().unwrap(), 2);
+    let limits = core.kad_publish_diagnostics().coverage;
+    assert_eq!(limits.operator_max_packets_per_second, 2);
+    assert!(limits.publish_packets_per_second <= limits.effective_max_packets_per_second);
+    core.apply_live_settings(&next, &original).await;
+    assert_eq!(core.ed2k_transfers.kad_buddy_max_slots(), 8);
+    assert_eq!(
+        *core.kad_publish_ceiling.lock().unwrap(),
+        emulebb_kad_dht::PUBLICATION_WINDOW_PPS
+    );
+    assert_eq!(
+        core.kad_publish_diagnostics()
+            .coverage
+            .operator_max_packets_per_second,
+        emulebb_kad_dht::PUBLICATION_WINDOW_PPS
+    );
+}
+
+#[tokio::test]
 async fn dashboard_counts_wait_for_sql_without_blocking_network_status_or_using_the_live_cohort() {
     let core = EmulebbCore::new_in_memory("test", FileIndex::in_memory().unwrap()).unwrap();
     for (hash, intent) in [
@@ -2376,6 +2403,61 @@ async fn vpn_guard_restores_requested_lanes_and_honors_stop_during_revocation() 
     core.drain_persistence().await.unwrap();
 }
 
+/// Install an attached loopback DHT without starting discovery or external traffic.
+pub(crate) async fn install_checkpoint_fixture(
+    core: &EmulebbCore,
+    config: DhtConfig,
+    server_task: JoinHandle<()>,
+) {
+    let owner = core
+        .persistence_owner
+        .owner(&core.metadata_store, &core.state)
+        .unwrap();
+    let id = owner.load_or_create_kad_node_id().await.unwrap();
+    let dht = DhtNode::new(DhtConfig {
+        bind_addr: Some("127.0.0.1:0".parse().unwrap()),
+        node_id: emulebb_kad_proto::NodeId::from_bytes(*id.as_bytes()),
+        ..config
+    })
+    .await
+    .unwrap();
+    owner.attach_kad(&dht).await.unwrap().commit();
+    dht.add_contact(emulebb_kad_routing::Contact::new(
+        emulebb_kad_proto::NodeId::from_bytes([78; 16]),
+        Ipv4Addr::LOCALHOST,
+        4672,
+        4662,
+        9,
+    ))
+    .await
+    .unwrap();
+    let (server_control, _rx) = ed2k_server_control_channel(true);
+    let (search_handle, _search_rx) = new_ed2k_server_search_channel(1);
+    *core.ed2k_runtime.lock().await = Some(Ed2kRuntime {
+        buddy_registry: crate::BuddySocketRegistry::new(),
+        local_endpoints: None,
+        search_handle,
+        server_state: Arc::new(RwLock::new(Ed2kServerState::default())),
+        server_control,
+        dht,
+        callback_sessions: ed2k_callback_session_channel().0,
+        kad_persistence_finished: false,
+        kad_publish_cache_checkpoint: None,
+        kad_firewall: Arc::new(Mutex::new(KadFirewallState::default())),
+        reachability: Arc::new(parking_lot::Mutex::new(
+            core.ed2k_reachability_authority.begin_runtime(),
+        )),
+        nat: Arc::new(NatManager::default()),
+        shutdown: Arc::new(AtomicBool::new(false)),
+        listener_task: None,
+        vpn_registration: None,
+        server_connect_plan: test_server_connect_plan_sender(),
+        server_task,
+        kad_firewall_recheck: None,
+        tasks: Vec::new(),
+    });
+}
+
 #[tokio::test]
 async fn final_kad_capture_survives_timed_out_network_cleanup() {
     let core = EmulebbCore::new_in_memory("test", FileIndex::in_memory().unwrap()).unwrap();
@@ -2415,53 +2497,12 @@ async fn final_kad_capture_survives_timed_out_network_cleanup() {
             emulebb_metadata::DiscoveryInitializationStatus::Initialized
         );
     }
-    let owner = core
-        .persistence_owner
-        .owner(&core.metadata_store, &core.state)
-        .unwrap();
-    let id = owner.load_or_create_kad_node_id().await.unwrap();
-    let dht = DhtNode::new(DhtConfig {
-        bind_addr: Some("127.0.0.1:0".parse().unwrap()),
-        node_id: emulebb_kad_proto::NodeId::from_bytes(*id.as_bytes()),
-        ..DhtConfig::default()
-    })
-    .await
-    .unwrap();
-    owner.attach_kad(&dht).await.unwrap().commit();
-    dht.add_contact(emulebb_kad_routing::Contact::new(
-        emulebb_kad_proto::NodeId::from_bytes([78; 16]),
-        Ipv4Addr::LOCALHOST,
-        4672,
-        4662,
-        9,
-    ))
-    .await
-    .unwrap();
-    let (server_control, _rx) = ed2k_server_control_channel(true);
-    let (search_handle, _search_rx) = new_ed2k_server_search_channel(1);
-    *core.ed2k_runtime.lock().await = Some(Ed2kRuntime {
-        buddy_registry: crate::BuddySocketRegistry::new(),
-        local_endpoints: None,
-        search_handle,
-        server_state: Arc::new(RwLock::new(Ed2kServerState::default())),
-        server_control,
-        dht,
-        callback_sessions: ed2k_callback_session_channel().0,
-        kad_persistence_finished: false,
-        kad_publish_cache_checkpoint: None,
-        kad_firewall: Arc::new(Mutex::new(KadFirewallState::default())),
-        reachability: Arc::new(parking_lot::Mutex::new(
-            core.ed2k_reachability_authority.begin_runtime(),
-        )),
-        nat: Arc::new(NatManager::default()),
-        shutdown: Arc::new(AtomicBool::new(false)),
-        listener_task: None,
-        vpn_registration: None,
-        server_connect_plan: test_server_connect_plan_sender(),
-        server_task: tokio::spawn(std::future::pending()),
-        kad_firewall_recheck: None,
-        tasks: Vec::new(),
-    });
+    install_checkpoint_fixture(
+        &core,
+        DhtConfig::default(),
+        tokio::spawn(std::future::pending()),
+    )
+    .await;
     // Hold only the reload execution gate. This proves shutdown scheduling
     // against owned reload work, not latency of an actual filesystem probe.
     let execution = core.shared_reload_gate.lock().await;

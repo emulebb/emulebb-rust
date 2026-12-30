@@ -14,6 +14,141 @@ const SERVICE_TICKS: usize = 2;
 const RESTART: usize = PERIOD - 900 / STEP_S;
 const EPOCH_S: i64 = 1_700_000_000;
 
+#[test]
+#[ignore = "100k distinct keywords with simultaneous source expiry and a controlled service clock"]
+fn unique_terms_and_source_refresh_share_the_adaptive_capacity() {
+    let (sources, keywords) = unique_refresh::<8>();
+    assert!(sources + elapsed(1) <= KAD_SOURCE_REPUBLISH_INTERVAL);
+    assert!(keywords + elapsed(1) <= KAD_KEYWORD_REPUBLISH_INTERVAL);
+    // At the stock default fanout, charging every operation its full
+    // estimate cannot fit both deadlines in the shared minute budget.
+    // Keep this negative control alongside the supported mixed workload.
+    let (sources, keywords) = unique_refresh::<10>();
+    assert!(sources + elapsed(1) > KAD_SOURCE_REPUBLISH_INTERVAL);
+    assert!(keywords + elapsed(1) <= KAD_KEYWORD_REPUBLISH_INTERVAL);
+}
+
+fn unique_refresh<const FANOUT: usize>() -> (Duration, Duration) {
+    use crate::kad_publish_capacity::{Capacity, Limits, Network, Traffic};
+    const TOTAL: usize = 100_000;
+    // Include a full lookup, a STORE per contact and two spare datagrams.
+    let service_cost = 2 * FANOUT + 2;
+    let term = |i: usize| format!("archive{i:06}");
+    let catalog = IndexedSharedCatalog::from_entries(
+        (1..=TOTAL)
+            .map(|n| {
+                let mut row = entry(n);
+                row.display_name = format!("{}.iso", term(n));
+                row
+            })
+            .collect(),
+    );
+    let epoch = Instant::now();
+    let mut schedule = KadPublishSchedule::new();
+    let publication = SharedKadFilePublication::default();
+    let mut capacity = Capacity::default();
+    let due = epoch + KAD_KEYWORD_REPUBLISH_INTERVAL;
+    let link = Network {
+        contacts: 4096,
+        pool: Limits::for_host(Some((8, 4 << 30))).searches(),
+        fanout: FANOUT,
+        operator_pps: emulebb_kad_dht::PUBLICATION_WINDOW_PPS,
+        upload_limit: 6_348_800,
+        upload_rate: 0,
+        traffic: Traffic::default(),
+    };
+    for (i, row) in catalog.iter().enumerate() {
+        schedule.mark_keyword_published(&row.file_hash, &term(i + 1), epoch);
+        schedule.mark_source_published(&row.file_hash, due - KAD_SOURCE_REPUBLISH_INTERVAL, None);
+    }
+    for _ in 0..TOTAL.div_ceil(WIDTH) {
+        let cold = select(
+            &mut schedule,
+            &catalog,
+            &publication,
+            due - Duration::from_nanos(1),
+        );
+        assert!(cold.source_scan.is_empty());
+    }
+    let mut terms = 0;
+    let mut sources = 0;
+    let mut seen = vec![false; TOTAL];
+    let mut source_seen = vec![false; TOTAL];
+    let mut last_keyword = Duration::ZERO;
+    let mut last_source = Duration::ZERO;
+    let mut modeled_datagrams = 0usize;
+    let mut carry = 0;
+    let mut first_window = 0;
+    let timer = Instant::now();
+    for tick in 0..(KAD_KEYWORD_REPUBLISH_INTERVAL.as_secs() as usize / STEP_S) {
+        let at = due + elapsed(tick);
+        let demand = schedule.demand(at);
+        let pps = capacity.adjust(at, demand, link, false) as usize;
+        // Retain at most one incomplete operation of accrued service.
+        assert!(pps <= emulebb_kad_dht::PUBLICATION_WINDOW_PPS as usize);
+        let mut credit = pps * STEP_S + carry;
+        carry = credit % service_cost;
+        let mut source_turns = capacity.source_starts;
+        let mut keyword_turns = capacity.keyword_starts;
+        let now_ms = (wall(tick) + KAD_KEYWORD_REPUBLISH_INTERVAL.as_secs() as i64) * 1000;
+        let rows = schedule.candidates(&catalog, &publication, None, at, now_ms, 48);
+        for row in &rows.source_scan {
+            if credit < service_cost || (source_turns == 0 && keyword_turns == 0) {
+                break;
+            }
+            let hash = &row.entry.file_hash;
+            let index = usize::from_str_radix(hash, 16).unwrap() - 1;
+            if source_turns > 0 && row.source_selected && schedule.source_due(hash, at, None) {
+                schedule.mark_source_published(hash, at, None);
+                if !std::mem::replace(&mut source_seen[index], true) {
+                    sources += 1;
+                    last_source = elapsed(tick);
+                    if tick < PERIOD {
+                        first_window += 1;
+                    }
+                }
+                source_turns -= 1;
+                credit -= service_cost;
+                modeled_datagrams += service_cost;
+            }
+            if credit >= service_cost
+                && keyword_turns > 0
+                && let Some(word) = row.keyword_terms.as_ref().and_then(|words| words.first())
+                && schedule.keyword_due(hash, word, at)
+            {
+                let packet = schedule.keyword_files(
+                    &catalog,
+                    now_ms,
+                    hash,
+                    word,
+                    KAD_KEYWORD_PUBLISH_FILE_LIMIT,
+                );
+                assert_eq!(packet.len(), 1);
+                assert_eq!(&packet[0].file_hash, hash);
+                assert_eq!(word, &term(index + 1));
+                assert!(!std::mem::replace(&mut seen[index], true));
+                schedule.mark_keyword_published(hash, word, at);
+                terms += 1;
+                keyword_turns -= 1;
+                last_keyword = elapsed(tick);
+                credit -= service_cost;
+                modeled_datagrams += service_cost;
+            }
+        }
+        if terms == TOTAL && sources == TOTAL {
+            break;
+        }
+    }
+    eprintln!(
+        "kad_deadline_model kind=unique fanout={FANOUT} cost={service_cost} eligible={TOTAL} distinct_terms={terms} distinct_sources={sources} first_window={first_window} max_source_late_s={} max_term_late_s={} modeled_datagrams={modeled_datagrams} elapsed={:?}",
+        last_source.as_secs(),
+        last_keyword.as_secs(),
+        timer.elapsed()
+    );
+    assert_eq!((terms, sources), (TOTAL, TOTAL));
+    (last_source, last_keyword)
+}
+
 fn elapsed(tick: usize) -> Duration {
     Duration::from_secs((tick * STEP_S) as u64)
 }

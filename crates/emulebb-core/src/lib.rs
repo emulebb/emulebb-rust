@@ -517,6 +517,9 @@ pub struct EmulebbCore {
     kad_publish_cache_writer: Arc<kad_publish_cache::KadPublishCacheWriter>,
     kad_snoop_queue: Option<Arc<Mutex<SnoopQueue>>>,
     ed2k_runtime: Arc<Mutex<Option<Ed2kRuntime>>>,
+    /// Serializes final Kad snapshots with removal of the owning runtime.
+    /// Persistence writers may need the runtime slot while applying live settings.
+    kad_finalization: Arc<Mutex<()>>,
     ed2k_server_udp_poll_schedule: Arc<ServerUdpPollSchedule>,
     ed2k_startup_serial: Arc<Mutex<()>>,
     ed2k_connected_source_walk: Arc<Mutex<ConnectedSourceWalk>>,
@@ -618,6 +621,7 @@ pub struct EmulebbCore {
     kad_file_publication: shared_file_publication::SharedKadFilePublication,
     ed2k_publish_diagnostics: ed2k_publish_diagnostics::SharedEd2kPublishDiagnostics,
     kad_publish_diagnostics: kad_publish_diagnostics::SharedKadPublishDiagnostics,
+    kad_publish_ceiling: Arc<std::sync::Mutex<u32>>,
     hostname_lookup_cache: Arc<hostname_lookup::HostNameLookupCache>,
     /// Connection-aware queue for network searches (`search_queue.rs` state
     /// machine + `search_queue_runtime.rs` drain task). `std::sync::Mutex` by
@@ -776,6 +780,15 @@ impl EmulebbCore {
                 &core_state,
             );
         }
+        let kad_publish_ceiling = Arc::new(std::sync::Mutex::new(
+            core_state
+                .settings
+                .values()
+                .sharing
+                .kad_publish_max_packets_per_second,
+        ));
+        ed2k_transfers
+            .apply_kad_buddy_max_slots(core_state.settings.values().sharing.kad_buddy_max_slots);
         // Connection budgets and source caps use the same admitted settings capture.
         ed2k_transfers.apply_download_coordinator_config(ed2k_download_coordinator_config(
             core_state.settings.values(),
@@ -889,6 +902,7 @@ impl EmulebbCore {
             kad_publish_cache_writer: Arc::default(),
             kad_snoop_queue,
             ed2k_runtime: Arc::new(Mutex::new(None)),
+            kad_finalization: Arc::new(Mutex::new(())),
             ed2k_server_udp_poll_schedule: Arc::default(),
             ed2k_startup_serial: Arc::new(Mutex::new(())),
             ed2k_connected_source_walk: Arc::default(),
@@ -948,6 +962,7 @@ impl EmulebbCore {
             kad_file_publication: shared_file_publication::SharedKadFilePublication::default(),
             ed2k_publish_diagnostics: ed2k_publish_diagnostics::new_shared(),
             kad_publish_diagnostics: kad_publish_diagnostics::new_shared(),
+            kad_publish_ceiling,
             hostname_lookup_cache: Arc::new(hostname_lookup::HostNameLookupCache::default()),
             search_queue: Arc::new(parking_lot::Mutex::new(SearchQueue::new())),
             download_events,
@@ -3670,6 +3685,7 @@ async fn run_configured_kad_bootstrap(dht: DhtNode, shutdown: Arc<AtomicBool>) {
 /// firewall/buddy state so the loop can apply the master
 /// `CSharedFileList::Publish` gate (see [`kad_publish_schedule::kad_publish_allowed`]).
 struct KadPublishLoopRuntime {
+    ceiling: Arc<std::sync::Mutex<u32>>,
     dht: DhtNode,
     reachability: ExternalReachability,
     transfer_runtime: Arc<Ed2kTransferRuntime>,
@@ -3684,6 +3700,20 @@ struct KadPublishLoopRuntime {
     /// edited); drained each tick into the daemon's publish schedule.
     kad_notes_dirty: Arc<std::sync::Mutex<HashSet<String>>>,
     file_publication: shared_file_publication::SharedKadFilePublication,
+}
+
+impl KadPublishLoopRuntime {
+    fn pause_capacity(
+        &self,
+        capacity: &mut kad_publish_capacity::Capacity,
+        demand: kad_publish_schedule::PublishDemand,
+    ) {
+        let ceiling = self.ceiling.lock().unwrap();
+        capacity.pause(Instant::now(), *ceiling, demand);
+        let rate = self.dht.set_publish_rate(KAD_PUBLISH_MAX_OUTBOUND_PPS);
+        capacity.coverage.publish_packets_per_second = rate;
+        capacity.coverage.effective_max_packets_per_second = rate;
+    }
 }
 
 /// Re-scan cadence for the shared-file publish loop. The master `Publish()` runs
@@ -3905,6 +3935,7 @@ async fn run_kad_shared_file_publish_loop(
     let mut publish_tasks = JoinSet::new();
     let mut active_counts = KadSharedPublishActiveCounts::default();
     let mut last_publish_snapshot = std::time::Instant::now();
+    let mut capacity_log = kad_publish_diagnostics::CapacityLog::default();
     let mut last_load_deferral_prune = Instant::now();
     while !shutdown.load(Ordering::SeqCst) {
         if last_load_deferral_prune.elapsed() >= KAD_KEYWORD_LOAD_DEFERRAL_PRUNE_INTERVAL {
@@ -3918,6 +3949,7 @@ async fn run_kad_shared_file_publish_loop(
             }
         }
         if !runtime.dht.is_bootstrapped() {
+            runtime.pause_capacity(&mut active_counts.capacity, Default::default());
             let in_flight_budget = kad_shared_file_publish_in_flight_budget(&runtime)
                 .min(active_counts.capacity.budget());
             let available_search_permits = runtime.dht.available_search_permits();
@@ -3964,9 +3996,9 @@ async fn run_kad_shared_file_publish_loop(
         if last_publish_snapshot.elapsed()
             >= Duration::from_secs(KAD_PUBLISH_SNAPSHOT_INTERVAL_SECS)
         {
-            diag_kad_event::kad_publish_snapshot(&kad_publish_diagnostics::snapshot(
-                &runtime.diagnostics,
-            ));
+            let snapshot = kad_publish_diagnostics::snapshot(&runtime.diagnostics);
+            capacity_log.observe(&snapshot.coverage);
+            diag_kad_event::kad_publish_snapshot(&snapshot);
             last_publish_snapshot = std::time::Instant::now();
         }
 
@@ -4295,6 +4327,13 @@ async fn publish_kad_due_shared_files(
         diagnostics.item_count = item_count;
     });
     if item_count == 0 {
+        runtime.pause_capacity(
+            &mut active_counts.capacity,
+            kad_publish_schedule::PublishDemand {
+                complete: true,
+                ..Default::default()
+            },
+        );
         kad_publish_diagnostics::record(&runtime.diagnostics, |diagnostics| {
             diagnostics.phase = "idle".to_string();
             diagnostics.running = true;
@@ -4335,6 +4374,7 @@ async fn publish_kad_due_shared_files(
     // emit PUBLISH_*_REQ while firewalled-and-unreachable (no buddy, UDP closed).
     let (gate, verified_open) = kad_publish_gate_input(runtime).await;
     if !kad_publish_schedule::kad_publish_allowed(gate) {
+        runtime.pause_capacity(&mut active_counts.capacity, schedule.demand(Instant::now()));
         let gate_block_reason = if !gate.kad_connected {
             "kadNotConnected"
         } else if gate.tcp_firewalled && !gate.buddy_connected && !gate.udp_open {
@@ -4459,7 +4499,8 @@ async fn publish_kad_due_shared_files(
         .transfer_runtime
         .upload_queue_capacity_snapshot()
         .await;
-    let pressure = kad_publish_capacity::Network {
+    let mut pressure = kad_publish_capacity::Network {
+        operator_pps: KAD_PUBLISH_MAX_OUTBOUND_PPS,
         contacts: runtime.dht.routing_table_size(),
         pool,
         fanout: network.kad_publish_contact_fanout,
@@ -4467,11 +4508,18 @@ async fn publish_kad_due_shared_files(
         upload_rate: upload.upload_rate_bytes_per_sec,
         traffic: kad_publish_capacity::Traffic::from(&runtime.dht.rpc_observability()),
     };
-    let requested = active_counts
-        .capacity
-        .adjust(now, demand, pressure, !publish_tasks.is_empty());
-    active_counts.capacity.coverage.publish_packets_per_second =
-        runtime.dht.set_publish_rate(requested);
+    {
+        // Serialize a live reduction with this send-budget update. No lock
+        // spans a catalog read, an upload observation, or an await.
+        let ceiling = runtime.ceiling.lock().unwrap();
+        pressure.operator_pps = *ceiling;
+        let requested =
+            active_counts
+                .capacity
+                .adjust(now, demand, pressure, !publish_tasks.is_empty());
+        active_counts.capacity.coverage.publish_packets_per_second =
+            runtime.dht.set_publish_rate(requested);
+    }
     let in_flight_budget =
         kad_shared_file_publish_in_flight_budget_for(pool).min(active_counts.capacity.budget());
     let mut available_publish_starts = runtime
@@ -6290,7 +6338,11 @@ const KAD_BUDDY_LINK_TIMEOUT: Duration = Duration::from_secs(10);
 /// target and ask a reachable candidate to be our buddy
 /// (`KADEMLIA_FINDBUDDY_REQ`). The `FINDBUDDY_RES` reply is recorded by the
 /// inbound dispatch. Re-search resumes automatically after a buddy is lost.
-async fn run_kad_buddy_loop(runtime: KadBuddyRuntime, shutdown: Arc<AtomicBool>) {
+async fn run_kad_buddy_loop(
+    runtime: KadBuddyRuntime,
+    transfers: Arc<Ed2kTransferRuntime>,
+    shutdown: Arc<AtomicBool>,
+) {
     let mut searches = tokio::task::JoinSet::<()>::new();
     let mut periodic_tick = tokio::time::interval_at(
         tokio::time::Instant::now() + Duration::from_secs(KAD_BUDDY_TICK_SECS),
@@ -6298,17 +6350,18 @@ async fn run_kad_buddy_loop(runtime: KadBuddyRuntime, shutdown: Arc<AtomicBool>)
     );
     periodic_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     while !shutdown.load(Ordering::SeqCst) {
-        tokio::select! {
-            _ = periodic_tick.tick() => {}
-            () = runtime.buddy_manager_wake.notified() => {}
+        let periodic = tokio::select! {
+            _ = periodic_tick.tick() => true,
+            () = runtime.buddy_manager_wake.notified() => false,
             result = searches.join_next(), if !searches.is_empty() => {
                 if let Some(Err(error)) = result
                     && !error.is_cancelled()
                 {
                     tracing::warn!("Kad buddy search task failed: {error}");
                 }
+                false
             }
-        }
+        };
         if shutdown.load(Ordering::SeqCst) {
             break;
         }
@@ -6334,6 +6387,26 @@ async fn run_kad_buddy_loop(runtime: KadBuddyRuntime, shutdown: Arc<AtomicBool>)
 
         let now = OffsetDateTime::now_utc();
         runtime.buddy_registry.reconcile_served();
+        // Search completions and manager wakes can arrive in bursts. Only
+        // sample the serving role on the fixed maintenance interval.
+        if periodic {
+            let eligibility = binding.map(|binding| {
+                buddy_eligibility(
+                    &runtime.dht,
+                    &runtime.reachability,
+                    &runtime.server_state,
+                    &runtime.kad_firewall,
+                    binding,
+                )
+            });
+            // Lock contention conveys no change in reachability.
+            if eligibility != Some(BuddyEligibility::Busy) {
+                let served = runtime
+                    .buddy_registry
+                    .serving_status(&transfers, eligibility == Some(BuddyEligibility::Current));
+                diag_kad_event::buddy_serving_snapshot(&served);
+            }
+        }
         let walk = {
             let mut state = runtime.kad_buddy.lock().await;
             if state.release_buddies_if_unneeded(need) {

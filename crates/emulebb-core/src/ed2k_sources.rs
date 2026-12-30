@@ -182,6 +182,7 @@ pub(crate) fn found_source_from_endpoint(
     }
 }
 
+#[cfg(test)]
 pub(crate) fn configured_server_attempts(config: &Ed2kRuntimeConfig) -> usize {
     config
         .server_entries

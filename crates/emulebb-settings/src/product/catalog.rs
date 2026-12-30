@@ -123,6 +123,8 @@ setting_group!(NetworkValues,SavedNetwork,NetworkPartial,"network", { leaves {
 setting_group!(SharingValues,SavedSharing,SharingPartial,"sharing", { leaves {
     scan_on_startup:bool = true => ("scanOnStartup",Rule::Boolean,Restart,"none"),
     kad_publishing_enabled:bool = true => ("kadPublishingEnabled",Rule::Boolean,Restart,"none"),
+    kad_publish_max_packets_per_second:u32 = 128 => ("kadPublishMaxPacketsPerSecond",Rule::Integer {min:2,max:128,step:1},Live,"packets per second"),
+    kad_buddy_max_slots:u8 = 8 => ("kadBuddyMaxSlots",Rule::Integer {min:0,max:8,step:1},Live,"slots"),
 } branches {
 }});
 

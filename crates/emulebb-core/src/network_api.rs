@@ -1246,6 +1246,7 @@ impl EmulebbCore {
         if kad_network_enabled && network.kad_publish_shared_files {
             tasks.push(tokio::spawn(run_kad_shared_file_publish_loop(
                 KadPublishLoopRuntime {
+                    ceiling: Arc::clone(&self.kad_publish_ceiling),
                     dht: dht.clone(),
                     reachability: self.ed2k_reachability.clone(),
                     transfer_runtime: Arc::clone(&self.ed2k_transfers),
@@ -1359,6 +1360,7 @@ impl EmulebbCore {
                     buddy_manager_wake: Arc::clone(&buddy_manager_wake),
                     network: network.clone(),
                 },
+                Arc::clone(&self.ed2k_transfers),
                 Arc::clone(&shutdown),
             )));
         }
@@ -1663,6 +1665,7 @@ impl EmulebbCore {
     ) -> Option<PeerRuntimeRecovery> {
         let _startup = self.ed2k_startup_serial.lock().await;
         let (mut runtime, recovery) = {
+            let _finalizing = self.kad_finalization.lock().await;
             let mut slot = self.ed2k_runtime.lock().await;
             if !slot.as_ref().is_some_and(|runtime| {
                 runtime
@@ -1699,7 +1702,12 @@ impl EmulebbCore {
         // Snapshot after senders have stopped while the retired DHT still owns
         // routing data. A failed snapshot must not skip NAT or task cleanup.
         if !runtime.kad_persistence_finished
-            && let Err(error) = self.finish_runtime_kad_persistence(&runtime).await
+            && let Err(error) = self
+                .finish_runtime_kad_persistence(
+                    &runtime.dht,
+                    runtime.kad_publish_cache_checkpoint.as_ref(),
+                )
+                .await
         {
             tracing::warn!(%error, "failed to persist Kad during P2P retirement");
         }
@@ -1716,19 +1724,22 @@ impl EmulebbCore {
         Some(recovery)
     }
 
-    async fn finish_runtime_kad_persistence(&self, runtime: &Ed2kRuntime) -> Result<()> {
+    async fn finish_runtime_kad_persistence(
+        &self,
+        dht: &DhtNode,
+        checkpoint: Option<&Arc<crate::kad_publish_cache::KadPublishCacheCheckpoint>>,
+    ) -> Result<()> {
         let persistence = self
             .persistence_owner
             .owner(&self.metadata_store, &self.state)?;
-        let publish_result = if let (Some(checkpoint), Some(local_store)) =
-            (&runtime.kad_publish_cache_checkpoint, &self.kad_local_store)
-        {
-            checkpoint.finish(local_store, &persistence).await
-        } else {
-            Ok(())
-        };
+        let publish_result =
+            if let (Some(checkpoint), Some(local_store)) = (checkpoint, &self.kad_local_store) {
+                checkpoint.finish(local_store, &persistence).await
+            } else {
+                Ok(())
+            };
         // WHY: A publish-cache failure must leave routing its own final save attempt.
-        let routing_result = persistence.finish_kad(&runtime.dht).await;
+        let routing_result = persistence.finish_kad(dht).await;
         if let Err(error) = routing_result {
             if let Err(cache_error) = publish_result {
                 tracing::warn!(%cache_error, "Kad publish cache final checkpoint failed");
@@ -1745,11 +1756,26 @@ impl EmulebbCore {
 
     /// Finish the final Kad snapshot while its source runtime is still owned.
     pub async fn finish_kad_persistence(&self) -> Result<()> {
-        let mut runtime = self.ed2k_runtime.lock().await;
-        if let Some(runtime) = runtime.as_mut()
-            && !runtime.kad_persistence_finished
+        // The persistence owner also publishes committed settings and server
+        // plans through the runtime slot. Never wait on it with that slot held.
+        // Serialize finalization separately so retirement cannot drop the
+        // source and concurrent disconnects still issue just one final save.
+        let _finalizing = self.kad_finalization.lock().await;
+        let (dht, checkpoint) = {
+            let slot = self.ed2k_runtime.lock().await;
+            let Some(runtime) = slot.as_ref().filter(|r| !r.kad_persistence_finished) else {
+                return Ok(());
+            };
+            (
+                runtime.dht.clone(),
+                runtime.kad_publish_cache_checkpoint.clone(),
+            )
+        };
+        self.finish_runtime_kad_persistence(&dht, checkpoint.as_ref())
+            .await?;
+        if let Some(runtime) = self.ed2k_runtime.lock().await.as_mut()
+            && runtime.dht.same_instance(&dht)
         {
-            self.finish_runtime_kad_persistence(runtime).await?;
             runtime.kad_persistence_finished = true;
         }
         Ok(())
@@ -1773,6 +1799,7 @@ impl EmulebbCore {
         // and the closed command channel lets the (aborted) loop wind down.
         *self.ed2k_reask_handle.lock().unwrap() = None;
         let runtime = {
+            let _finalizing = self.kad_finalization.lock().await;
             let mut slot = self.ed2k_runtime.lock().await;
             self.cancel_p2p_startup();
             self.state.lock().await.kad_requested = false;

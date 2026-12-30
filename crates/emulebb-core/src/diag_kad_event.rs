@@ -397,6 +397,7 @@ pub(crate) fn kad_publish_snapshot(diag: &crate::kad_publish_diagnostics::KadPub
         "inFlightBudget": diag.in_flight_budget,
         "availableSearchPermits": diag.available_search_permits,
         "budgetExhausted": diag.budget_exhausted,
+        "coverage": &diag.coverage,
         "sourceDueCount": diag.source_due_count,
         "sourceSkippedByBudget": diag.source_skipped_by_budget,
         "keywordDueCount": diag.keyword_due_count,
@@ -689,6 +690,35 @@ pub(crate) fn routing_summary(
         "contactWithUdpKey": counts.with_udp_key,
     });
     emit(FAMILY, "routing_summary", "info", json!({}), body);
+}
+
+/// Aggregate counters for inbound service. Keep endpoint and identity data
+/// out of the periodic operator log, even when the registry is busy.
+pub(crate) fn buddy_serving_snapshot(served: &emulebb_ed2k::buddy_socket::BuddyServingStatus) {
+    tracing::debug!(
+        eligible = served.eligible,
+        capacity = served.capacity,
+        limiting_factor = ?served.limiting_factor,
+        active = served.active,
+        pending = served.pending,
+        available = served.available,
+        refused = served.refused,
+        limited = served.limited,
+        dropped = served.dropped,
+        forwarded_bytes = served.forwarded_bytes,
+        "Kad Buddy serving capacity sample"
+    );
+    emit(
+        FAMILY,
+        "buddy",
+        "info",
+        json!({}),
+        json!({
+            "milestone": "buddy_serving_snapshot",
+            "action": "observe",
+            "buddyServing": served,
+        }),
+    );
 }
 
 /// Periodic local-store packet summary (rust superset): aggregates the inbound

@@ -19,6 +19,12 @@ const MAX_DATAGRAMS: usize = 8192;
 // for a minute of interactive searches and download discovery plus bursts.
 const FOREGROUND_RESERVE: usize = 512;
 
+/// Sustained publication ceiling for an otherwise idle IPv4 destination
+/// ledger. Interactive work, maintenance and per-IP budgets can reduce it.
+/// This is an upper bound for planning. Every datagram still needs a permit.
+pub const PUBLICATION_WINDOW_PPS: u32 =
+    ((MAX_DATAGRAMS - FOREGROUND_RESERVE) / WINDOW.as_secs() as usize) as u32;
+
 type Key = (Ipv4Addr, u8);
 
 #[derive(Clone, Copy)]
