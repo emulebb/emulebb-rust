@@ -14,6 +14,9 @@ use crate::{
 mod metadata;
 pub use metadata::PeerBrowseMetadata;
 
+#[cfg(test)]
+mod page_cost;
+
 const KNOWN_PEER_LIMIT: i64 = 10_000;
 const KNOWN_PEER_AGE_S: i64 = 30 * 86_400;
 const SNAPSHOT_BYTES: i64 = 256 * 1024 * 1024;
