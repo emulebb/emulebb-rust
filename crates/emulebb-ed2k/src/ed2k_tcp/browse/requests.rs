@@ -1,4 +1,5 @@
 //! One outstanding browse per established peer. The wire has no request identifier.
+mod filtered;
 mod persistence;
 use std::{
     collections::{BTreeMap, VecDeque},
@@ -135,6 +136,7 @@ struct RegistryState {
     connections: BTreeMap<u64, Connection>,
     searches: BTreeMap<u64, Record>,
     auto_starts: VecDeque<Instant>,
+    matches: Option<filtered::MatchIndex>,
 }
 
 impl RegistryState {
@@ -190,11 +192,20 @@ impl RegistryState {
         for id in expired {
             self.finish(id, PeerBrowseStatus::Timeout, now);
         }
+        let before = self.searches.len();
         self.searches.retain(|_, r| {
             r.persisting
                 || r.status == PeerBrowseStatus::Pending
                 || now.duration_since(r.touched) < RETENTION
         });
+        if before != self.searches.len()
+            && self
+                .matches
+                .as_ref()
+                .is_some_and(|index| !index.current(self))
+        {
+            self.matches = None;
+        }
     }
 
     fn connection_for(&self, hash: Option<[u8; 16]>, endpoint: SocketAddr) -> Option<u64> {
@@ -315,6 +326,7 @@ impl RegistryState {
 #[derive(Default, Clone)]
 pub struct PeerBrowseRegistry {
     state: Arc<Mutex<RegistryState>>,
+    filter_slot: Arc<Mutex<()>>,
     persistence: Option<Arc<persistence::BrowsePersistence>>,
 }
 
@@ -571,64 +583,6 @@ impl PeerBrowseRegistry {
             .connection
             .is_some_and(|id| state.connections.contains_key(&id));
         Ok((attached || record.direct_dial).then_some((endpoint, hash)))
-    }
-
-    pub fn filtered_page_for_peer(
-        &self,
-        hash: Option<[u8; 16]>,
-        endpoint: SocketAddr,
-        search_id: u64,
-        query: &PeerBrowseQuery,
-    ) -> Option<PeerBrowsePage> {
-        let PeerBrowseQuery {
-            offset,
-            limit,
-            filter,
-            directory,
-        } = query;
-        let (offset, limit, directory) = (*offset, *limit, directory.as_deref());
-        if filter.is_empty() && directory.is_none() {
-            return self.page_for_peer(hash, endpoint, search_id, offset, limit);
-        }
-        let (status, chunks) = {
-            let mut state = self.state.lock().ok()?;
-            state.expire(Instant::now());
-            let record = state.searches.get(&search_id)?;
-            if !record.matches_peer(hash, endpoint) {
-                return None;
-            }
-            (record.status, record.chunks.clone())
-        };
-        let filter = emulebb_metadata::normalize_search_text(filter);
-        let mut files = Vec::new();
-        let mut total = 0;
-        for file in chunks.iter().flat_map(|chunk| chunk.iter()) {
-            let label = file.directory.as_deref();
-            if directory.is_some_and(|directory| Some(directory) != label) {
-                continue;
-            }
-            if !filter.is_empty()
-                && !emulebb_metadata::normalize_search_text(&format!(
-                    "{} {}",
-                    file.file.display_name,
-                    label.unwrap_or("")
-                ))
-                .contains(&filter)
-            {
-                continue;
-            }
-            if total >= offset && files.len() < limit.min(MAX_PAGE) {
-                files.push(file.clone());
-            }
-            total += 1;
-        }
-        Some(PeerBrowsePage {
-            search_id,
-            status,
-            offset: offset.min(total),
-            total,
-            files,
-        })
     }
 }
 

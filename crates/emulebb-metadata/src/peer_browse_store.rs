@@ -13,6 +13,8 @@ use crate::{
 
 mod metadata;
 pub use metadata::PeerBrowseMetadata;
+mod saved_page;
+pub(crate) use saved_page::SavedPageCache;
 
 #[cfg(test)]
 mod page_cost;
@@ -417,74 +419,6 @@ impl MetadataStore {
         }
         tx.commit()?;
         Ok(())
-    }
-
-    pub fn saved_peer_browse(
-        &self,
-        id: i64,
-        filter: &str,
-        directory: Option<&str>,
-        offset: usize,
-        limit: usize,
-    ) -> Result<Option<SavedPeerBrowse>> {
-        let mut connection = self.connection()?;
-        let tx = connection.transaction()?;
-        let Some(saved_at_s) = tx
-            .query_row(
-                "SELECT saved_at_s FROM peer_browse_snapshots WHERE peer_id=?1",
-                [id],
-                |row| row.get(0),
-            )
-            .optional()?
-        else {
-            return Ok(None);
-        };
-        let filter = normalize_search_text(filter);
-        let predicate = "peer_id=?1 AND instr(search_text, ?2)>0 AND (?3 IS NULL OR directory=?3)";
-        let total: i64 = tx.query_row(
-            &format!("SELECT count(*) FROM peer_browse_snapshot_files WHERE {predicate}"),
-            params![id, filter, directory],
-            |row| row.get(0),
-        )?;
-        // WHY: page the original name/directory filter first so skipped files
-        // never require a metadata lookup or influence the number of results.
-        let mut query = tx.prepare(&format!(
-            "SELECT f.directory, f.file_hash, f.display_name, f.size_bytes,
-                    m.rating, m.artist, m.album, m.title, m.codec, m.length_seconds, m.bitrate_kbps
-             FROM (
-                 SELECT peer_id, ordinal, directory, file_hash, display_name, size_bytes
-                 FROM peer_browse_snapshot_files
-                 WHERE {predicate} ORDER BY ordinal LIMIT ?4 OFFSET ?5
-             ) AS f
-             LEFT JOIN peer_browse_snapshot_metadata m
-               ON m.peer_id=f.peer_id AND m.ordinal=f.ordinal
-             ORDER BY f.ordinal",
-        ))?;
-        let files = query
-            .query_map(
-                params![
-                    id,
-                    filter,
-                    directory,
-                    i64::try_from(limit)?,
-                    i64::try_from(offset)?
-                ],
-                |row| {
-                    Ok(SavedPeerFile {
-                        directory: row.get(0)?,
-                        file_hash: row.get(1)?,
-                        display_name: row.get(2)?,
-                        size_bytes: crate::sql_value::unsigned(row, 3)?,
-                        metadata: PeerBrowseMetadata::from_row(row, 4)?,
-                    })
-                },
-            )?
-            .collect::<rusqlite::Result<_>>()?;
-        Ok(Some(SavedPeerBrowse {
-            saved_at_s,
-            total: usize::try_from(total)?,
-            files,
-        }))
     }
 }
 

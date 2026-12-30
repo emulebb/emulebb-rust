@@ -61,13 +61,15 @@ enum Method {
     Union,
     Early,
     Packed,
+    Snapshot,
 }
 
-const METHODS: [Method; 4] = [
+const METHODS: [Method; 5] = [
     Method::Frequencies,
     Method::Union,
     Method::Early,
     Method::Packed,
+    Method::Snapshot,
 ];
 
 #[derive(Clone, Copy)]
@@ -83,6 +85,9 @@ impl Read {
     }
 
     fn count(self, runtime: &Ed2kTransferRuntime, method: Method) -> u32 {
+        if matches!(method, Method::Snapshot) {
+            return runtime.available_part_count_at(self.job, self.parts, self.now);
+        }
         if matches!(method, Method::Frequencies) {
             return self
                 .frequencies(runtime)
@@ -158,6 +163,43 @@ impl Read {
 
 fn endpoint(index: u8) -> SocketAddr {
     SocketAddr::from((Ipv4Addr::new(192, 0, 2, index), 4662))
+}
+
+#[tokio::test]
+async fn availability_summary_keeps_votes_beyond_the_snapshot_limit() {
+    use crate::ed2k_transfer::test_support::admit_download_job_with_piece_size;
+    let root = tempfile::tempdir().unwrap();
+    let runtime = Ed2kTransferRuntime::load_or_create(root.path()).unwrap();
+    let job = admit_download_job_with_piece_size(
+        &runtime,
+        Ed2kHash([0x6a; 16]),
+        "tail.bin".into(),
+        1025,
+        1,
+    );
+    drop(runtime.ensure_job(&job).await.unwrap());
+    let now = Instant::now();
+    for index in 0..1025 {
+        let mut bitmap = vec![false; 1025];
+        bitmap[index] = true;
+        assert!(runtime.note_download_source_part_bitmap_at(
+            job.token,
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 4662 + index as u16)),
+            None,
+            None,
+            bitmap,
+            now
+        ));
+    }
+    assert_eq!(runtime.available_part_count_at(job.token, 1025, now), 1025);
+    assert_eq!(
+        runtime.available_part_count_at(job.token, u32::MAX, now),
+        1025
+    );
+    assert_eq!(
+        runtime.available_part_count_at(job.token, 1025, now + Duration::from_secs(31)),
+        0
+    );
 }
 
 #[tokio::test]

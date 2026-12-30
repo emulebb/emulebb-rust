@@ -14,6 +14,7 @@ enum Method {
     Current,
     Specialized,
     Ordinals,
+    Production,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -29,7 +30,7 @@ fn plan(method: Method, text: &str, directory: Option<&str>) -> Plan {
         Plan::Current
     } else if text.is_empty() && directory.is_none() {
         Plan::Seek
-    } else if method == Method::Ordinals {
+    } else if matches!(method, Method::Ordinals | Method::Production) {
         Plan::Cached
     } else {
         Plan::Offset
@@ -75,6 +76,75 @@ fn statements(plan: Plan, text: &str, directory: Option<&str>) -> (String, Strin
     (prepare, page)
 }
 
+// Keep the original two-query implementation as an independent control.
+pub(super) fn control(
+    store: &MetadataStore,
+    id: i64,
+    filter: &str,
+    directory: Option<&str>,
+    offset: usize,
+    limit: usize,
+) -> Result<Option<SavedPeerBrowse>> {
+    let mut connection = store.connection()?;
+    let tx = connection.transaction()?;
+    let Some(saved_at_s) = tx
+        .query_row(
+            "SELECT saved_at_s FROM peer_browse_snapshots WHERE peer_id=?1",
+            [id],
+            |row| row.get(0),
+        )
+        .optional()?
+    else {
+        return Ok(None);
+    };
+    let filter = normalize_search_text(filter);
+    let predicate = "peer_id=?1 AND instr(search_text, ?2)>0 AND (?3 IS NULL OR directory=?3)";
+    let total: i64 = tx.query_row(
+        &format!("SELECT count(*) FROM peer_browse_snapshot_files WHERE {predicate}"),
+        params![id, filter, directory],
+        |row| row.get(0),
+    )?;
+    // WHY: page the original name/directory filter first so skipped files
+    // never require a metadata lookup or influence the number of results.
+    let mut query = tx.prepare(&format!(
+        "SELECT f.directory, f.file_hash, f.display_name, f.size_bytes,
+                    m.rating, m.artist, m.album, m.title, m.codec, m.length_seconds, m.bitrate_kbps
+             FROM (
+                 SELECT peer_id, ordinal, directory, file_hash, display_name, size_bytes
+                 FROM peer_browse_snapshot_files
+                 WHERE {predicate} ORDER BY ordinal LIMIT ?4 OFFSET ?5
+             ) AS f
+             LEFT JOIN peer_browse_snapshot_metadata m
+               ON m.peer_id=f.peer_id AND m.ordinal=f.ordinal
+             ORDER BY f.ordinal",
+    ))?;
+    let files = query
+        .query_map(
+            params![
+                id,
+                filter,
+                directory,
+                i64::try_from(limit)?,
+                i64::try_from(offset)?
+            ],
+            |row| {
+                Ok(SavedPeerFile {
+                    directory: row.get(0)?,
+                    file_hash: row.get(1)?,
+                    display_name: row.get(2)?,
+                    size_bytes: crate::sql_value::unsigned(row, 3)?,
+                    metadata: PeerBrowseMetadata::from_row(row, 4)?,
+                })
+            },
+        )?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(Some(SavedPeerBrowse {
+        saved_at_s,
+        total: usize::try_from(total)?,
+        files,
+    }))
+}
+
 #[derive(Default)]
 struct Scratch {
     key: Option<(i64, i64, String, Option<String>)>,
@@ -94,7 +164,13 @@ impl Scratch {
         offset: usize,
     ) -> Result<Option<SavedPeerBrowse>> {
         if method == Method::Current {
-            return store.saved_peer_browse(peer, filter, directory, offset, PAGE);
+            return control(store, peer, filter, directory, offset, PAGE);
+        }
+        if method == Method::Production {
+            let result = store.saved_peer_browse(peer, filter, directory, offset, PAGE)?;
+            self.peak = self.peak.max(store.saved_page_cache.retained_bytes());
+            assert!(self.peak <= SNAPSHOT_MAX_FILES * size_of::<u32>() + 8192);
+            return Ok(result);
         }
         let mut conn = store.connection()?;
         let tx = conn.transaction()?;
@@ -182,9 +258,23 @@ fn plans(store: &MetadataStore) {
         ("substring", WORD, None),
         ("both", WORD, Some(LABEL)),
     ] {
-        for method in [Method::Current, Method::Specialized, Method::Ordinals] {
+        for method in [
+            Method::Current,
+            Method::Specialized,
+            Method::Ordinals,
+            Method::Production,
+        ] {
             let selected = plan(method, filter, directory);
-            let (count, page) = statements(selected, filter, directory);
+            // Filtered production uses Specialized on a miss, then the
+            // Ordinals range query on repeated pages of the same snapshot.
+            let (count, page) = if method == Method::Production && selected == Plan::Seek {
+                (
+                    saved_page::DENSITY.to_owned(),
+                    statements(Plan::Cached, filter, directory).1,
+                )
+            } else {
+                statements(selected, filter, directory)
+            };
             for (kind, sql) in [("count", count), ("page", page)] {
                 let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
                 let args: [&dyn ToSql; 6] = [&1i64, &filter, &directory, &100, &0, &100];
@@ -200,7 +290,7 @@ fn plans(store: &MetadataStore) {
     }
 }
 
-fn fixture(size: usize) -> Vec<SavedPeerFile> {
+pub(super) fn fixture(size: usize) -> Vec<SavedPeerFile> {
     let width = size / 10;
     (0..size)
         .map(|ordinal| {
@@ -227,7 +317,7 @@ fn fixture(size: usize) -> Vec<SavedPeerFile> {
         .collect()
 }
 
-fn save(store: &MetadataStore, hash: [u8; 16], rows: &[SavedPeerFile]) -> i64 {
+pub(super) fn save(store: &MetadataStore, hash: [u8; 16], rows: &[SavedPeerFile]) -> i64 {
     let endpoint = "192.0.2.1:4662".parse().unwrap();
     let id = store
         .observe_browse_peer(hash, endpoint, true, 100)
@@ -349,6 +439,25 @@ fn replay(
             } else {
                 all.len()
             };
+            if method == Method::Production {
+                // Page zero verifies density or counts the filtered subset.
+                // A second filtered page builds ordinals once, then the range
+                // remains bounded by that page's actual first/last matches.
+                if page == 0 || (selected == Plan::Cached && page == 1) {
+                    examined += range;
+                }
+                examined += if selected == Plan::Seek {
+                    window.len()
+                } else if page == 0 {
+                    window.last().map_or(0, |last| last % range + 1)
+                } else {
+                    window
+                        .first()
+                        .zip(window.last())
+                        .map_or(0, |(first, last)| last - first + 1)
+                };
+                continue;
+            }
             examined += match selected {
                 Plan::Seek => 1 + window.len(),
                 Plan::Cached => {
@@ -396,7 +505,12 @@ fn peer_page_saved_full_traversal() {
         if size == SNAPSHOT_MAX_FILES {
             plans(&store);
         }
-        for method in [Method::Current, Method::Specialized, Method::Ordinals] {
+        for method in [
+            Method::Current,
+            Method::Specialized,
+            Method::Ordinals,
+            Method::Production,
+        ] {
             for (case, filter, directory) in [
                 ("empty", "", None),
                 ("directory", "", Some(LABEL)),

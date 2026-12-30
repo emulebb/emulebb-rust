@@ -1,4 +1,4 @@
-//! Single-builder, one-revision experiments. No live request stores a cache.
+//! Keep the original scan, two single-builder experiments and production on identical data.
 use super::*;
 use emulebb_metadata::normalize_search_text;
 
@@ -11,6 +11,7 @@ enum Method {
     Current,
     Text,
     Ordinals,
+    Live,
 }
 
 #[derive(Default)]
@@ -32,6 +33,65 @@ fn searchable(row: &PeerBrowseResult) -> String {
     ))
 }
 
+// Frozen unindexed control from 931a3b70. Keep it independent of production filtering.
+fn control_page(
+    reg: &PeerBrowseRegistry,
+    hash: Option<[u8; 16]>,
+    endpoint: SocketAddr,
+    search_id: u64,
+    query: &PeerBrowseQuery,
+) -> Option<PeerBrowsePage> {
+    let PeerBrowseQuery {
+        offset,
+        limit,
+        filter,
+        directory,
+    } = query;
+    let (offset, limit, directory) = (*offset, *limit, directory.as_deref());
+    if filter.is_empty() && directory.is_none() {
+        return reg.page_for_peer(hash, endpoint, search_id, offset, limit);
+    }
+    let (status, chunks) = {
+        let mut state = reg.state.lock().ok()?;
+        state.expire(Instant::now());
+        let record = state.searches.get(&search_id)?;
+        if !record.matches_peer(hash, endpoint) {
+            return None;
+        }
+        (record.status, record.chunks.clone())
+    };
+    let filter = emulebb_metadata::normalize_search_text(filter);
+    let mut files = Vec::new();
+    let mut total = 0;
+    for file in chunks.iter().flat_map(|chunk| chunk.iter()) {
+        let label = file.directory.as_deref();
+        if directory.is_some_and(|directory| Some(directory) != label) {
+            continue;
+        }
+        if !filter.is_empty()
+            && !emulebb_metadata::normalize_search_text(&format!(
+                "{} {}",
+                file.file.display_name,
+                label.unwrap_or("")
+            ))
+            .contains(&filter)
+        {
+            continue;
+        }
+        if total >= offset && files.len() < limit.min(MAX_PAGE) {
+            files.push(file.clone());
+        }
+        total += 1;
+    }
+    Some(PeerBrowsePage {
+        search_id,
+        status,
+        offset: offset.min(total),
+        total,
+        files,
+    })
+}
+
 impl Scratch {
     fn page(
         &mut self,
@@ -41,8 +101,10 @@ impl Scratch {
         query: &PeerBrowseQuery,
         method: Method,
     ) -> Option<PeerBrowsePage> {
-        if matches!(method, Method::Current) || query.filter.is_empty() && query.directory.is_none()
-        {
+        if matches!(method, Method::Current) {
+            return control_page(reg, Some(hash), endpoint(), id, query);
+        }
+        if matches!(method, Method::Live) || query.filter.is_empty() && query.directory.is_none() {
             return reg.filtered_page_for_peer(Some(hash), endpoint(), id, query);
         }
         let (revision, status, total, chunks) = {
@@ -198,7 +260,7 @@ fn append(peer: &PeerBrowseSession, label: &[u8], len: usize) {
 
 #[test]
 fn peer_page_reuse_checks_incoming_chunks_identity_status_and_expiry() {
-    for method in [Method::Text, Method::Ordinals] {
+    for method in [Method::Text, Method::Ordinals, Method::Live] {
         let reg = PeerBrowseRegistry::default();
         let (mut peer, id, labels) = begin(&reg);
         let mut scratch = Scratch::default();
@@ -231,6 +293,103 @@ fn peer_page_reuse_checks_incoming_chunks_identity_status_and_expiry() {
     }
 }
 
+#[test]
+fn peer_page_live_index_has_one_owner_and_matches_the_scan_across_boundaries() {
+    let reg = PeerBrowseRegistry::default();
+    let (peer, id, labels) = begin(&reg);
+    for label in &labels {
+        append(&peer, label, 60);
+    }
+    let compare = |q: PeerBrowseQuery| {
+        let expected = control_page(&reg, Some(HASH), endpoint(), id, &q).unwrap();
+        let actual = reg
+            .filtered_page_for_peer(Some(HASH), endpoint(), id, &q)
+            .unwrap();
+        assert_eq!(actual.status, expected.status);
+        assert_eq!(
+            (actual.total, actual.offset),
+            (expected.total, expected.offset)
+        );
+        assert_eq!(actual.files, expected.files);
+    };
+    compare(query("pdf", None, 58));
+    compare(PeerBrowseQuery {
+        limit: usize::MAX,
+        ..query("ＰＤＦ", None, 0)
+    });
+    compare(query("pdf", None, usize::MAX));
+    let usage = || {
+        let state = reg.state.lock().unwrap();
+        let index = state.matches.as_ref().unwrap();
+        (index.hits, index.retained_bytes())
+    };
+    assert_eq!(usage(), (2, 600 * size_of::<u32>() + 3));
+    // Simulate a concurrent reader without permitting a second builder.
+    let slot = reg.filter_slot.try_lock().unwrap();
+    compare(query(WORD, Some(LABEL), 0));
+    drop(slot);
+    compare(query(&"x".repeat(8193), None, 0));
+    compare(query("", Some(LABEL), 4));
+    compare(query("!", Some("album 03"), 0));
+    compare(query("", None, 59));
+    assert_eq!(usage(), (2, 600 * size_of::<u32>() + 3));
+    for q in [
+        query(WORD, Some(LABEL), 0),
+        query("Résumé file", Some(LABEL), 1),
+        query(WORD, Some("Album 02"), 0),
+        query(WORD, None, 2),
+        query("no match", None, 0),
+        query("no match", None, 1),
+    ] {
+        compare(q);
+    }
+    assert_eq!(usage(), (1, "no match".len()));
+    drop(peer);
+    compare(query("no match", None, 0));
+    assert_eq!(usage(), (0, "no match".len()), "session retired");
+    reg.state.lock().unwrap().expire(Instant::now() + RETENTION);
+    assert!(reg.state.lock().unwrap().matches.is_none());
+}
+
+#[test]
+fn peer_page_live_builder_rejects_new_replies_status_and_replaced_sessions() {
+    let reg = PeerBrowseRegistry::default();
+    let (mut peer, id, labels) = begin(&reg);
+    let q = query(WORD, None, 0);
+    let read = |id, hash| reg.filtered_page_for_peer(Some(hash), endpoint(), id, &q);
+    let take = || reg.state.lock().unwrap().matches.take().unwrap();
+    append(&peer, &labels[0], 20);
+    assert_eq!(read(id, HASH).unwrap().total, 1);
+    let old = take();
+    append(&peer, &labels[1], 20);
+    assert!(!old.current(&reg.state.lock().unwrap()));
+    assert_eq!(read(id, HASH).unwrap().total, 2);
+    let partial = take();
+    assert!(peer.handle_reply(OP_ASKSHAREDDENIEDANS, &[]).is_none());
+    assert!(!partial.current(&reg.state.lock().unwrap()));
+    let denied = read(id, HASH).unwrap();
+    assert_eq!((denied.status, denied.total), (PeerBrowseStatus::Denied, 2));
+    let next = reg.start(Some(HASH), endpoint()).unwrap().search_id;
+    assert!(peer.try_recv().is_some());
+    assert_eq!(read(next, HASH).unwrap().total, 0);
+    drop(peer);
+    let other = [7; 16];
+    let mut replacement = reg
+        .register(other, endpoint(), true, false, Ed2kStringEncoding::Utf8)
+        .unwrap();
+    let latest = reg.start(Some(other), endpoint()).unwrap().search_id;
+    assert!(replacement.try_recv().is_some());
+    let packet = response(None, &[file(1)]);
+    assert!(replacement.handle_reply(packet[5], &packet[6..]).is_none());
+    assert!(read(id, other).is_none());
+    assert!(read(latest, HASH).is_none());
+    let new_page = read(latest, other).unwrap();
+    assert_eq!(
+        (new_page.status, new_page.total),
+        (PeerBrowseStatus::Complete, 0)
+    );
+}
+
 fn replay(
     reg: &PeerBrowseRegistry,
     id: u64,
@@ -238,6 +397,10 @@ fn replay(
     case: &str,
     filters: &[(&str, Option<&str>)],
 ) {
+    if matches!(method, Method::Live) {
+        // Keep first-page costs independent of the preceding replay.
+        reg.state.lock().unwrap().matches = None;
+    }
     let chunks = reg.state.lock().unwrap().searches[&id].chunks.clone();
     let all: Vec<_> = chunks.iter().flat_map(|chunk| chunk.iter()).collect();
     let mut scratch = Scratch::default();
@@ -285,6 +448,24 @@ fn replay(
                 if !needle.is_empty() {
                     scratch.normalized += candidates;
                 }
+            } else if matches!(method, Method::Live) {
+                // Every first page in this fixture has a distinct normalized
+                // key. Count one label probe per chunk for exact directories.
+                if needle.is_empty() || page == 0 {
+                    scratch.rows += usize::from(directory.is_some()) * chunks.len();
+                }
+                if !needle.is_empty() && page == 0 {
+                    scratch.rows += candidates;
+                    scratch.normalized += candidates;
+                } else {
+                    scratch.rows += actual.files.len();
+                }
+                let state = reg.state.lock().unwrap();
+                if !needle.is_empty() {
+                    let index = state.matches.as_ref().expect("live match list");
+                    assert_eq!(index.hits, page, "one indexed scan per filter");
+                    scratch.peak = scratch.peak.max(index.retained_bytes());
+                }
             }
         }
     }
@@ -313,7 +494,12 @@ fn peer_page_live_full_traversal() {
             append(&peer, label, size / labels.len());
         }
         assert_eq!(reg.page(id, 0, 1).unwrap().total, size);
-        for method in [Method::Current, Method::Text, Method::Ordinals] {
+        for method in [
+            Method::Current,
+            Method::Text,
+            Method::Ordinals,
+            Method::Live,
+        ] {
             for (case, filter, directory) in [
                 ("empty", "", None),
                 ("directory", "", Some(LABEL)),
