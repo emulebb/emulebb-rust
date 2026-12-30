@@ -15,6 +15,8 @@ use std::{
 };
 use tokio_util::sync::CancellationToken;
 
+mod allocation;
+
 const MIB: u64 = 1024 * 1024;
 const MIN_AUTOMATIC_FLOOR: u64 = 64 * MIB;
 const MAX_AUTOMATIC_FLOOR: u64 = 1024 * MIB;
@@ -127,7 +129,7 @@ fn inspect_volumes_with(
         .chain(input.iter().filter(|item| !item.required))
     {
         if !item.required
-            && !probes.contains_key(&item.path)
+            && !probes.contains_key(item.path.as_path())
             && let Some(key) = known.get(&item.path)
             && volumes.get(key).is_none_or(|volume| !volume.required)
         {
@@ -135,7 +137,7 @@ fn inspect_volumes_with(
             continue;
         }
         let probe = probes
-            .entry(&item.path)
+            .entry(item.path.as_path())
             .or_insert_with(|| inspect(&item.path));
         let Some((key, space)) = probe else {
             if item.required {
@@ -161,23 +163,12 @@ fn inspect_volumes_with(
             volumes.get_mut(key).expect("inserted volume").required = true;
         }
     }
-    volumes
-        .values()
-        .filter(|volume| volume.required)
-        .all(|volume| {
-            volume.space.is_some_and(|space| {
-                volume_meets_reservation(
-                    space.available_bytes,
-                    volume.reserved_bytes,
-                    volume_floor_bytes(
-                        space.total_bytes,
-                        volume.free_floor_bytes,
-                        volume.automatic_floor,
-                    ),
-                )
-            })
-        })
-        .then_some(current)
+    for (key, volume) in volumes.iter().filter(|(_, volume)| volume.required) {
+        allocation::check_volume(key, volume, input, &probes, &inspect, |item| {
+            item.fully_allocated_directory().map(volume_key)
+        })?;
+    }
+    Some(current)
 }
 impl EmulebbCore {
     #[must_use]
@@ -330,6 +321,7 @@ impl EmulebbCore {
         }
         let mut input = Vec::with_capacity(1 + 2 * tokens.len());
         input.push(StorageSpaceReservation {
+            payload: None,
             path: self.profile_dir.clone(),
             bytes: 0,
             floor: settings.min_free_profile_bytes,
@@ -355,6 +347,11 @@ impl EmulebbCore {
                 checked_paths = Some(paths.clone());
             }
             input.push(StorageSpaceReservation {
+                payload: job.storage.as_ref().and_then(|storage| {
+                    let expected = job.expected_size_bytes?;
+                    (storage.identity.is_some() && job.checkpointed_bytes < expected)
+                        .then(|| (storage.clone(), expected))
+                }),
                 path: paths.temp,
                 bytes: job
                     .expected_size_bytes
@@ -364,6 +361,7 @@ impl EmulebbCore {
                 required,
             });
             input.push(StorageSpaceReservation {
+                payload: None,
                 path: paths.incoming,
                 bytes: job.expected_size_bytes.unwrap_or(0),
                 floor: settings.min_free_incoming_bytes,
@@ -564,6 +562,7 @@ impl emulebb_ed2k::ed2k_transfer::DeliverySpace for DeliveryBudget<'_> {
                 let paths = core.resolve_download_storage_paths(&job).await;
                 drop(job);
                 let temp = StorageSpaceReservation {
+                    payload: None,
                     path: paths.temp,
                     bytes: 0,
                     floor: settings.min_free_temp_bytes,
@@ -571,6 +570,7 @@ impl emulebb_ed2k::ed2k_transfer::DeliverySpace for DeliveryBudget<'_> {
                 };
                 input.push(temp.clone());
                 let copy = StorageSpaceReservation {
+                    payload: None,
                     path: directory.to_owned(),
                     bytes,
                     floor: settings.min_free_incoming_bytes,
@@ -967,6 +967,7 @@ mod tests {
     #[test]
     fn a_disjoint_admitted_volume_is_skipped_but_aliases_still_share_capacity() {
         let reservation = |name: &str, bytes, required| StorageSpaceReservation {
+            payload: None,
             path: name.into(),
             bytes,
             floor: 10,
@@ -1049,6 +1050,7 @@ mod tests {
         let gate = &core.download_attempts.storage_admission;
         let admission = gate.lock().await;
         let input = [StorageSpaceReservation {
+            payload: None,
             path: std::env::temp_dir(),
             bytes: 1,
             floor: 1,
@@ -1069,18 +1071,21 @@ mod tests {
         let fits = |available: u64, bytes: u64, floor: u64, other: u64| {
             let input = [
                 StorageSpaceReservation {
+                    payload: None,
                     path: "incoming".into(),
                     bytes: bytes * GIB,
                     floor: floor * GIB,
                     required: true,
                 },
                 StorageSpaceReservation {
+                    payload: None,
                     path: "category".into(),
                     bytes: other * GIB,
                     floor: GIB,
                     required: false,
                 },
                 StorageSpaceReservation {
+                    payload: None,
                     path: "temp".into(),
                     bytes: 30 * GIB,
                     floor: GIB,
@@ -1119,6 +1124,7 @@ mod tests {
             generation: 1,
         };
         let path = |name: &str, bytes, floor| StorageSpaceReservation {
+            payload: None,
             path: name.into(),
             bytes,
             floor,
@@ -1159,6 +1165,7 @@ mod tests {
     #[test]
     fn storage_inspection_fails_closed_at_an_unattainable_floor() {
         let input = [StorageSpaceReservation {
+            payload: None,
             path: std::env::temp_dir(),
             bytes: 1,
             floor: u64::MAX,
