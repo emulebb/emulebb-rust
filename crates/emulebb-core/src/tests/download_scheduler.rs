@@ -1095,7 +1095,59 @@ async fn queued_rediscovery_dials_only_at_the_renewed_deadline() {
     exercise_link_source_selection(LinkSourceCase::Queued { refresh: true }).await;
 }
 
+#[tokio::test]
+async fn peer_advertising_only_a_udp_port_gets_a_tcp_reask_after_cooldown() {
+    exercise_link_source_selection(LinkSourceCase::TcpReask).await;
+}
+
+/// Both contacts queue the same small file and then close. The peer advertises
+/// the same UDP port in both greetings, but negotiates a UDP version only when
+/// the scheduler returns over TCP.
+async fn queue_link_source(listener: &TcpListener, file: Ed2kHash, version: u8) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpStream;
+
+    async fn read(stream: &mut TcpStream, opcode: u8) -> Vec<u8> {
+        let mut header = [0; 6];
+        stream.read_exact(&mut header).await.unwrap();
+        assert_eq!((header[0], header[5]), (0xe3, opcode));
+        let size = u32::from_le_bytes(header[1..5].try_into().unwrap()) as usize;
+        assert!((1..=4096).contains(&size));
+        let mut body = vec![0; size - 1];
+        stream.read_exact(&mut body).await.unwrap();
+        body
+    }
+
+    let (mut stream, _) = listener.accept().await.unwrap();
+    read(&mut stream, 0x01).await;
+    // OP_HELLOANSWER with CT_EMULE_UDPPORTS and CT_EMULE_MISCOPTIONS1.
+    let mut answer = vec![0xe3, 49, 0, 0, 0, 0x4c];
+    answer.extend([0x31; 16]);
+    answer.extend(Ipv4Addr::LOCALHOST.octets());
+    answer.extend(listener.local_addr().unwrap().port().to_le_bytes());
+    answer.extend(2_u32.to_le_bytes());
+    answer.extend([3, 1, 0, 0xf9]);
+    answer.extend(4672_u32.to_le_bytes());
+    answer.extend([3, 1, 0, 0xfa, 0, 0, 0, version]);
+    answer.extend([0; 6]);
+    stream.write_all(&answer).await.unwrap();
+
+    assert_eq!(read(&mut stream, 0x58).await, file.0);
+    let mut name = vec![0xe3, 29, 0, 0, 0, 0x59];
+    name.extend(file.0);
+    name.extend(b"\x0a\0Sample.bin");
+    stream.write_all(&name).await.unwrap();
+    assert_eq!(read(&mut stream, 0x54).await, file.0);
+    // Legacy OP_QUEUERANK. Detach is only considered when the stream ends.
+    stream
+        .write_all(&[0xe3, 5, 0, 0, 0, 0x5c, 1, 0, 0, 0])
+        .await
+        .unwrap();
+    stream.shutdown().await.unwrap();
+}
+
 enum LinkSourceCase {
+    TcpReask,
     Queued { refresh: bool },
     LinkOnly,
     Banned,
@@ -1146,6 +1198,75 @@ async fn exercise_link_source_selection(case: LinkSourceCase) {
     let parked = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     let endpoint = (Ipv4Addr::LOCALHOST, parked.local_addr().unwrap().port());
     let stamp = tokio::time::Instant::now().into_std();
+    if matches!(case, LinkSourceCase::TcpReask) {
+        use emulebb_ed2k::{ReaskCommand, reask_command_channel};
+        let (handle, mut commands) = reask_command_channel();
+        let link = direct_test_source(file, Ipv4Addr::LOCALHOST, source_port);
+        for version in [0, 4] {
+            let round = CancellationToken::new();
+            let peer = async {
+                queue_link_source(&listener, file, version).await;
+                if version == 0 {
+                    // Wait for the lease to settle before ending this scheduler turn.
+                    // The attempt can otherwise be asleep until the source is due.
+                    while core
+                        .state
+                        .lock()
+                        .await
+                        .active_download_peer_endpoints
+                        .contains_key(&(link.ip, link.tcp_port))
+                    {
+                        assert!(
+                            commands.try_recv().is_err(),
+                            "a UDP port alone cannot detach the source"
+                        );
+                        tokio::task::yield_now().await;
+                    }
+                } else {
+                    let ReaskCommand::Register(request) =
+                        commands.recv().await.expect("negotiated v4 reask")
+                    else {
+                        panic!("unexpected queue command")
+                    };
+                    assert_eq!(request.file_hash, file);
+                    assert_eq!(request.job_token, token);
+                    assert_eq!(request.endpoint, (Ipv4Addr::LOCALHOST, 4672));
+                    assert_eq!(request.udp_version, 4);
+                }
+                round.cancel();
+            };
+            let result = tokio::time::timeout(Duration::from_secs(5), async {
+                tokio::join!(
+                    core.run_ed2k_download_attempt(&transfer, token, &round, None, Some(&handle)),
+                    peer
+                )
+                .0
+            })
+            .await
+            .unwrap_or_else(|_| panic!("v{version} queue exchange stalled"))
+            .unwrap();
+            assert!(matches!(result, None | Some("downloading")));
+            assert!(commands.try_recv().is_err(), "unexpected UDP registration");
+            if version == 0 {
+                let (early, _, delay) = core
+                    .acquire_direct_download_source_leases(token, file, std::slice::from_ref(&link))
+                    .await;
+                assert!(
+                    early.is_empty(),
+                    "TCP fallback must respect the retry window"
+                );
+                let left = delay.expect("ordinary TCP cooldown");
+                assert!(
+                    left > Duration::ZERO
+                        && left <= ed2k_download_retry::ED2K_DIRECT_SOURCE_RETRY_COOLDOWN
+                );
+                tokio::time::pause();
+                tokio::time::advance(left + Duration::from_secs(1)).await;
+                tokio::time::resume();
+            }
+        }
+        return;
+    }
     if matches!(case, LinkSourceCase::Busy | LinkSourceCase::Banned) {
         let mut waiting = direct_test_source(file, endpoint.0, endpoint.1);
         waiting.user_hash = Some([0x52; 16]);
