@@ -16,19 +16,39 @@ fn apply_value(
 }
 
 #[test]
+fn kad_service_limits_are_independent_validated_live_settings() {
+    let initial = SavedSettings::default();
+    let publish = "sharing.kadPublishMaxPacketsPerSecond";
+    let serving = "sharing.kadBuddyMaxSlots";
+    let constrained = apply_value(&initial, publish, &json!(2)).unwrap();
+    let stopped = apply_value(&constrained, serving, &json!(0)).unwrap();
+    let values = stopped.values();
+    assert_eq!(values.sharing.kad_publish_max_packets_per_second, 2);
+    assert_eq!(values.sharing.kad_buddy_max_slots, 0);
+    assert!(values.sharing.kad_publishing_enabled && values.network.kad_enabled);
+    let plan = SettingsApplicationPlan::new(&initial.values(), &values).unwrap();
+    assert!(plan.pending_restart().is_empty());
+    assert_eq!(plan.candidate(), &values);
+    for (field, value) in [(publish, 1), (publish, 129), (serving, 9), (serving, -1)] {
+        let edit = apply_value(&initial, field, &json!(value));
+        assert!(edit.is_err() || !edit.unwrap().values().validate().is_empty());
+    }
+}
+
+#[test]
 fn complete_defaults_and_metadata_have_exactly_the_same_typed_leaves() {
     let saved = SavedSettings::default();
     let values = saved.values();
     assert!(values.validate().is_empty());
     let specs = setting_specs();
-    assert_eq!(specs.len(), 64);
+    assert_eq!(specs.len(), 66);
     assert_eq!(
         specs
             .iter()
             .map(|spec| spec.key)
             .collect::<HashSet<_>>()
             .len(),
-        64
+        66
     );
     let plain = serde_json::to_value(values).unwrap();
     let document = serde_json::to_value(&saved).unwrap();

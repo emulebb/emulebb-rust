@@ -453,6 +453,7 @@ mod tests {
                 "buddyServing": {
                     "eligible": false,
                     "capacity": 0,
+                    "limitingFactor": "disabled",
                     "active": 0,
                     "pending": 0,
                     "available": 0,

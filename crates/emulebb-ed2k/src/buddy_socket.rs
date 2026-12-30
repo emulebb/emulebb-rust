@@ -30,9 +30,12 @@
 //! - `srchybrid/kademlia/net/KademliaUDPListener.cpp`
 //!   `Process_KADEMLIA_CALLBACK_REQ` (`pBuddy->socket->SendPacket`).
 
+/// Maximum concurrent offers and attachments, independent of our own Buddy.
+pub(crate) const MAX_SERVED_BUDDIES: u8 = 8;
+
 mod serving;
 pub use serving::{
-    BuddyEligibility, BuddyRefusal, BuddyServingStatus, InboundBuddyAttachment,
+    BuddyEligibility, BuddyRefusal, BuddyServingLimit, BuddyServingStatus, InboundBuddyAttachment,
     InboundBuddyReservation, RendezvousStatus,
 };
 
@@ -188,6 +191,8 @@ mod tests {
     use crate::ed2k_transfer::Ed2kTransferRuntime;
     use std::net::SocketAddr;
     use tokio::sync::mpsc;
+
+    mod capacity;
 
     fn buddy_id(byte: u8) -> NodeId {
         NodeId::from_bytes([byte; 16])

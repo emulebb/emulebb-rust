@@ -231,6 +231,7 @@ fn ed2k_link_parser_keeps_placeholder_sources_anonymous_until_a_usable_hash_arri
 
 mod category_persistence;
 mod core_config;
+pub(crate) use core_config::install_checkpoint_fixture;
 mod download_endgame;
 pub(crate) mod download_preparation;
 mod download_scheduler;

@@ -913,6 +913,7 @@ async fn network_returns_runtime_binding_status_directly() {
     assert!(assignment["port"].is_null());
     let serving = &value["data"]["diagnostics"]["buddyServing"];
     assert_eq!(serving["eligible"], false);
+    assert_eq!(serving["limitingFactor"], "disabled");
     for field in [
         "capacity",
         "active",

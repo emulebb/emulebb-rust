@@ -534,6 +534,7 @@ pub struct Ed2kTransferRuntime {
     /// every handler exit path. An `AtomicUsize` so the listener's accept loop
     /// can check/bump it without holding the coordinator mutex across an await.
     inbound_connections: Arc<AtomicUsize>,
+    served_buddy_policy: parking_lot::Mutex<inbound_admission::ServedBuddyPolicy>,
     /// Every established ED2K peer TCP connection, inbound or outbound and
     /// independent of its current upload/download role. Upload per-IP admission
     /// consults this registry instead of looking only at upload waiters.
@@ -1095,6 +1096,11 @@ impl Ed2kTransferRuntime {
                 coordinator_config,
             ))),
             inbound_connections: Arc::new(AtomicUsize::new(0)),
+            served_buddy_policy: parking_lot::Mutex::new(
+                inbound_admission::ServedBuddyPolicy::new(
+                    upload_queue_config.upload_limit_bytes_per_sec,
+                ),
+            ),
             peer_connections,
             next_upload_connection_id: AtomicU64::new(1),
             session_downloaded_bytes: AtomicU64::new(0),

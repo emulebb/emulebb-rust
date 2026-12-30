@@ -98,10 +98,8 @@ impl Ed2kTransferRuntime {
 
     /// Apply inbound uploader queue policy to the live runtime.
     pub async fn apply_upload_queue_policy(&self, policy: &Ed2kUploadQueueRuntimeConfig) {
-        self.upload_queue
-            .lock()
-            .await
-            .configure(upload_queue_config_from_policy(policy));
+        self.configure_upload_queue(upload_queue_config_from_policy(policy))
+            .await;
     }
 
     /// Return the currently active inbound uploader queue policy.
@@ -127,10 +125,13 @@ impl Ed2kTransferRuntime {
             .capacity_snapshot(Instant::now())
     }
 
-    /// Override inbound uploader queue policy for controlled scenarios and tests.
-    #[cfg(test)]
+    /// Keep the synchronous reader independent of queue contention. Publish
+    /// under the same guard so concurrent policy writes cannot reorder.
     pub(crate) async fn configure_upload_queue(&self, config: super::Ed2kUploadQueueConfig) {
-        self.upload_queue.lock().await.configure(config);
+        let mut queue = self.upload_queue.lock().await;
+        queue.configure(config);
+        self.served_buddy_policy.lock().upload_bytes_per_sec =
+            queue.config().upload_limit_bytes_per_sec;
     }
 
     /// Admit or refresh one inbound uploader session and return the queue-visible state.

@@ -201,6 +201,14 @@
     }
   },
   "sharing": {
+    "kadBuddyMaxSlots": {
+      "mode": "default",
+      "value": 8
+    },
+    "kadPublishMaxPacketsPerSecond": {
+      "mode": "default",
+      "value": 128
+    },
     "kadPublishingEnabled": {
       "mode": "default",
       "value": true

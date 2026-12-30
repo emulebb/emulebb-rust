@@ -139,15 +139,61 @@ impl EmulebbCore {
         previous: &SettingsValues,
         values: &SettingsValues,
     ) {
+        let sharing = &values.sharing;
+        if sharing.kad_publish_max_packets_per_second
+            != previous.sharing.kad_publish_max_packets_per_second
+        {
+            // The publisher samples the limit once per tick. Apply a reduction to
+            // outstanding paced sends immediately, without minting fresh credit.
+            let runtime = self.ed2k_runtime.lock().await;
+            let mut current = self.kad_publish_ceiling.lock().unwrap();
+            let next = sharing.kad_publish_max_packets_per_second;
+            if next < *current
+                && let Some(runtime) = runtime.as_ref()
+            {
+                let active = runtime
+                    .dht
+                    .rpc_observability()
+                    .work_classes
+                    .into_iter()
+                    .find(|row| row.class == emulebb_kad_dht::RpcWorkClass::Publish)
+                    .map_or(crate::KAD_PUBLISH_MAX_OUTBOUND_PPS, |row| {
+                        row.max_outbound_pps
+                    });
+                runtime.dht.set_publish_rate(next.min(active));
+            }
+            *current = next;
+            tracing::info!(target:"kad_capacity",operator_pps=next,"Updated Kad publication ceiling");
+        }
         let upload_base = self
             .ed2k_network
             .as_ref()
             .map(|network| &network.ed2k.upload_queue);
         let upload_policy = crate::core_settings::ed2k_upload_queue_policy(upload_base, values);
-        if upload_policy != crate::core_settings::ed2k_upload_queue_policy(upload_base, previous) {
+        let upload_changed =
+            upload_policy != crate::core_settings::ed2k_upload_queue_policy(upload_base, previous);
+        let coordinator = crate::core_settings::ed2k_download_coordinator_config(values);
+        let coordinator_changed =
+            coordinator != crate::core_settings::ed2k_download_coordinator_config(previous);
+        if upload_changed
+            || coordinator_changed
+            || sharing.kad_buddy_max_slots != previous.sharing.kad_buddy_max_slots
+        {
             self.ed2k_transfers
-                .apply_upload_queue_policy(&upload_policy)
+                .apply_admission_limits(
+                    upload_changed.then_some(&upload_policy),
+                    coordinator_changed.then_some(coordinator),
+                    sharing.kad_buddy_max_slots,
+                )
                 .await;
+        }
+        if sharing.kad_buddy_max_slots != previous.sharing.kad_buddy_max_slots {
+            if sharing.kad_buddy_max_slots == 0
+                && let Some(runtime) = self.ed2k_runtime.lock().await.as_ref()
+            {
+                runtime.buddy_registry.clear_inbound();
+            }
+            tracing::info!(target:"kad_capacity",operator_slots=sharing.kad_buddy_max_slots,"Updated served Buddy limit");
         }
         if values.transfers.download_limit_bytes_per_second
             != previous.transfers.download_limit_bytes_per_second
@@ -155,11 +201,6 @@ impl EmulebbCore {
             self.ed2k_transfers
                 .apply_download_limit(values.transfers.download_limit_bytes_per_second)
                 .await;
-        }
-        let coordinator = crate::core_settings::ed2k_download_coordinator_config(values);
-        if coordinator != crate::core_settings::ed2k_download_coordinator_config(previous) {
-            self.ed2k_transfers
-                .apply_download_coordinator_config(coordinator);
         }
         let visibility = values.transfers.upload.shared_files_visibility;
         if visibility != previous.transfers.upload.shared_files_visibility {

@@ -14,6 +14,7 @@ fn lot(count: usize) -> PublishDemand {
 fn network() -> Network {
     Network {
         contacts: 4096,
+        operator_pps: MAX_PPS,
         fanout: 10,
         pool: Limits::for_host(Some((8, 4096 * MIB))).searches(),
         upload_limit: 6_348_800,
@@ -84,12 +85,40 @@ fn a_small_library_and_a_one_cpu_host_keep_their_stock_limits() {
 }
 
 #[test]
+fn an_idle_lane_cannot_consume_the_others_share_of_a_large_refresh() {
+    let demand = lot(100_000);
+    let both = converge(demand, network());
+    let sources = converge(
+        PublishDemand {
+            keyword_first: 0,
+            ..demand
+        },
+        network(),
+    );
+    let keywords = converge(
+        PublishDemand {
+            source_first: 0,
+            ..demand
+        },
+        network(),
+    );
+    assert!(sources.source_starts >= both.source_starts);
+    assert!(keywords.keyword_starts >= both.keyword_starts);
+    assert_eq!((sources.keyword_starts, keywords.source_starts), (1, 1));
+    assert!(keywords.keyword_starts * KEYWORD_SECONDS / TICK as usize >= demand.keyword_eligible);
+    assert_eq!(
+        sources.coverage.limiting_factor,
+        crate::kad_publish_diagnostics::KadPublishLimit::DestinationWindow
+    );
+}
+
+#[test]
 fn larger_cohorts_raise_starts_only_with_sufficient_upload_and_routing_headroom() {
-    for (n, minimum) in [(20_000, 3), (50_000, 6), (100_000, 12)] {
+    for (n, minimum) in [(20_000, 3), (50_000, 6), (100_000, 9)] {
         let capacity = converge(lot(n), network());
         assert!(capacity.source_starts >= minimum);
-        assert!(capacity.keyword_starts >= 2);
-        assert!(!capacity.coverage.capacity_limited);
+        assert!(capacity.keyword_starts >= if n >= 50_000 { 2 } else { 1 });
+        assert_eq!(capacity.coverage.capacity_limited, n == 100_000);
         assert!(capacity.slots(Kind::Source) >= 2 * capacity.source_starts);
         assert_eq!(capacity.slots(Kind::Notes), 1);
         let low = converge(
@@ -102,6 +131,44 @@ fn larger_cohorts_raise_starts_only_with_sufficient_upload_and_routing_headroom(
         assert!(low.coverage.capacity_limited);
         assert!(low.coverage.publish_packets_per_second <= 20);
     }
+}
+
+#[test]
+fn sustained_rate_respects_the_minute_window_and_fractional_starts() {
+    let link = network();
+    let start = Instant::now();
+    let source_only = PublishDemand {
+        keyword_eligible: 0,
+        keyword_first: 0,
+        ..lot(100_000)
+    };
+    let mut capacity = Capacity::new(start);
+    let mut starts = 0;
+    let mut credit = 0;
+    let mut mixed = Capacity::new(start);
+    let mut source_count = 0;
+    let mut keyword_count = 0;
+    for tick in 0..SOURCE_SECONDS / TICK as usize {
+        let now = start + Duration::from_secs(tick as u64 * TICK);
+        let rate = capacity.adjust(now, source_only, link, true);
+        assert!(rate <= MAX_PPS);
+        if rate > BASE_PPS {
+            credit += rate as usize * TICK as usize;
+            // Before one full operation fits, the baseline may start a
+            // paced lookup. Count only whole estimated work here.
+            if rate as usize * TICK as usize >= 22 {
+                starts += capacity.source_starts;
+            }
+        }
+        mixed.adjust(now, lot(100_000), Network { fanout: 8, ..link }, true);
+        source_count += mixed.source_starts;
+        keyword_count += mixed.keyword_starts;
+    }
+    assert!(starts >= source_only.eligible);
+    assert!(starts * 22 <= credit);
+    assert!(source_count >= 100_000);
+    assert!(keyword_count * KEYWORD_SECONDS / SOURCE_SECONDS >= 100_000);
+    assert_eq!(MAX_PPS, 128);
 }
 
 #[test]
@@ -146,6 +213,31 @@ fn latency_drives_slots_but_failures_destination_pressure_and_transfers_cut_the_
         );
     }
     assert!(capacity.adjust(start + Duration::from_secs(TICK * 7), demand, link, true) > last);
+}
+
+#[test]
+fn live_operator_ceiling_cannot_be_overridden_by_a_busy_refresh() {
+    let mut capacity = converge(lot(100_000), network());
+    let now = capacity.window.start + Duration::from_secs(300);
+    let limited = Network {
+        operator_pps: 2,
+        ..network()
+    };
+    assert_eq!(capacity.adjust(now, lot(100_000), limited, true), 2);
+    assert_eq!(
+        capacity.coverage.limiting_factor,
+        crate::kad_publish_diagnostics::KadPublishLimit::Operator
+    );
+    assert_eq!(capacity.budget(), 8);
+    assert_eq!(
+        capacity.adjust(
+            now + Duration::from_secs(TICK),
+            lot(100_000),
+            network(),
+            true
+        ),
+        4
+    );
 }
 
 #[test]

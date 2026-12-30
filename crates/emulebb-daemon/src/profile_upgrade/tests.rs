@@ -320,6 +320,49 @@ fn prior_source_profile(profile: &Path, revision: i64) -> Connection {
 }
 
 #[test]
+fn schema_155_preserves_sparse_overrides_and_defaults_new_kad_limits() {
+    let temp = tempfile::tempdir().unwrap();
+    let profile = temp.path();
+    let db = old_profile(profile, 155);
+    db.execute_batch(ENSURE_COMPATIBILITY_TABLE).unwrap();
+    db.execute_batch("INSERT INTO profile_compatibility(id,stable_schema) VALUES (1,155);")
+        .unwrap();
+    let overrides =
+        r#"{"sharing":{"kadPublishingEnabled":false},"transfers":{"maxConcurrentDownloads":null}}"#;
+    db.execute(
+        "UPDATE app_settings SET overrides_json=?,revision=11 WHERE id=1",
+        [overrides],
+    )
+    .unwrap();
+    let identity = profile_identity(&db).unwrap();
+    drop(db);
+    let upgrade = prepare_owned(
+        profile,
+        "stable",
+        migrations::MIN_SUPPORTED_SCHEMA,
+        migrations::STEPS,
+    )
+    .unwrap();
+    let backup = backup_directory(profile, upgrade.pending.as_ref().unwrap().id);
+    upgrade.finish(profile).unwrap();
+    for (directory, expected) in [(backup.as_path(), 155), (profile, SCHEMA_VERSION)] {
+        let db = existing_database(directory).unwrap().unwrap();
+        assert_eq!(schema_version(&db).unwrap(), expected);
+        assert_eq!(profile_identity(&db).unwrap(), identity);
+        let saved = db
+            .query_row(
+                "SELECT revision,overrides_json FROM app_settings WHERE id=1",
+                [],
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
+            )
+            .unwrap();
+        assert_eq!(saved, (11, overrides.to_owned()));
+    }
+    let reopened = crate::DaemonProfile::load(Some(profile.to_owned())).unwrap();
+    assert!(!reopened.kad.publish_shared_files_enabled);
+}
+
+#[test]
 fn schema_154_keeps_sparse_peer_files_settings_and_original_backup() {
     let temp = tempfile::tempdir().unwrap();
     let profile = temp.path();

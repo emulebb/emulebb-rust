@@ -10,8 +10,11 @@ use tokio::time::Instant;
 use tokio_util::sync::{CancellationToken, DropGuard};
 
 mod assistance;
+mod capacity;
 mod limits;
 use assistance::{Assistance, Delivery};
+pub use capacity::BuddyServingLimit;
+use capacity::ServingCapacity;
 
 /// Availability of the selected route for one offered relationship.
 /// Transient lock contention cannot grant access or evict an unrelated peer.
@@ -31,11 +34,13 @@ pub enum BuddyRefusal {
     Capacity,
 }
 
-const MAX_SERVED: usize = 8;
+const MAX_SERVED: usize = super::MAX_SERVED_BUDDIES as usize;
 const OFFER_TTL: Duration = Duration::from_secs(120);
 const RELAY_WINDOW: Duration = Duration::from_secs(60);
 const MAX_REQUESTERS: usize = 256;
 const SLOT_BYTES: usize = 64 * 1024;
+const AGGREGATE_RELAY_BYTES: usize = 512 * 1024;
+const _: () = assert!(MAX_SERVED * SLOT_BYTES <= AGGREGATE_RELAY_BYTES);
 
 /// A single identity and endpoint claim from the offer through socket close.
 /// The listener may attach before the UDP send completes. In that case only
@@ -46,6 +51,7 @@ struct ServedBuddy {
     since: Instant,
     generation: u64,
     committed: bool,
+    enabled: CancellationToken,
     eligible: Box<dyn Fn() -> BuddyEligibility + Send + Sync>,
     socket: Option<InboundBuddySocket>,
     traffic: RelayBudget,
@@ -68,6 +74,14 @@ impl ServedBuddy {
 
     fn active(&self) -> bool {
         self.committed && self.socket.is_some()
+    }
+
+    fn eligibility(&self) -> BuddyEligibility {
+        if self.enabled.is_cancelled() {
+            BuddyEligibility::Revoked
+        } else {
+            (self.eligible)()
+        }
     }
 
     fn expired(&self, now: Instant) -> bool {
@@ -231,7 +245,9 @@ pub struct RendezvousStatus {
 #[serde(rename_all = "camelCase")]
 pub struct BuddyServingStatus {
     pub eligible: bool,
+    /// Effective offer limit. Existing commitments can exceed a reduced limit.
     pub capacity: usize,
+    pub limiting_factor: BuddyServingLimit,
     pub pending: usize,
     pub active: usize,
     pub available: usize,
@@ -275,7 +291,7 @@ impl ServedBuddies {
                 self.totals.expired = self.totals.expired.saturating_add(1);
                 return false;
             }
-            (slot.eligible)() != BuddyEligibility::Revoked
+            slot.eligibility() != BuddyEligibility::Revoked
         });
     }
 
@@ -318,7 +334,8 @@ impl ServedBuddies {
         // aMule KadServedBuddyPolicy.h reserves the last third for
         // transport-capable peers when this daemon can actually help them.
         // Existing slots are never displaced. Small budgets reserve zero.
-        let cap = serving_capacity(transfers.concurrent_connection_cap());
+        let capacity = ServingCapacity::current(transfers);
+        let cap = capacity.slots;
         let reserved = assist.relays
             && assist.transports == 0
             && self
@@ -327,7 +344,7 @@ impl ServedBuddies {
                 .filter(|s| s.assist.transports == 0)
                 .count()
                 >= cap - cap / 3;
-        if reserved || self.available(transfers) == 0 {
+        if reserved || self.available(&capacity) == 0 {
             return Err(BuddyRefusal::Capacity);
         }
         let endpoint = transfers
@@ -341,6 +358,7 @@ impl ServedBuddies {
             since: now,
             generation,
             committed: false,
+            enabled: capacity.enabled,
             eligible: Box::new(eligible),
             socket: None,
             traffic: RelayBudget::default(),
@@ -349,24 +367,22 @@ impl ServedBuddies {
         Ok(generation)
     }
 
-    fn available(&self, transfers: &Ed2kTransferRuntime) -> usize {
-        let limit = transfers.concurrent_connection_cap();
-        let free = serving_capacity(limit).saturating_sub(self.slots.len());
-        if limit == 0 {
-            return free;
+    fn available(&self, capacity: &ServingCapacity) -> usize {
+        // A reduction stops new offers. Pending reservations keep their
+        // existing expiry and attached peers keep their eligibility checks.
+        let mut free = capacity.slots;
+        let mut headroom = capacity.inbound_headroom;
+        for entry in &self.slots {
+            if entry.enabled.is_cancelled() {
+                continue;
+            }
+            free = free.saturating_sub(1);
+            // Attached sockets already count against the listener.
+            if entry.socket.is_none() {
+                headroom = headroom.saturating_sub(1);
+            }
         }
-        // Attached sockets already count against the listener. Offered slots
-        // without a socket must also fit in its remaining connection budget.
-        let waiting = self
-            .slots
-            .iter()
-            .filter(|entry| entry.socket.is_none())
-            .count();
-        free.min(
-            limit
-                .saturating_sub(transfers.inbound_connection_count())
-                .saturating_sub(waiting),
-        )
+        free.min(headroom)
     }
 
     fn usable(&mut self, generation: u64) -> bool {
@@ -381,20 +397,12 @@ impl ServedBuddies {
             self.totals.expired = self.totals.expired.saturating_add(1);
             BuddyEligibility::Revoked
         } else {
-            (slot.eligible)()
+            slot.eligibility()
         };
         if state == BuddyEligibility::Revoked {
             self.remove(generation);
         }
         state
-    }
-}
-
-fn serving_capacity(limit: usize) -> usize {
-    if limit == 0 {
-        MAX_SERVED
-    } else {
-        (limit / 10).clamp(1, MAX_SERVED)
     }
 }
 
@@ -590,16 +598,21 @@ impl BuddySocketRegistry {
     ) -> BuddyServingStatus {
         let inner = self.lock();
         let serving = &inner.serving;
+        let capacity = ServingCapacity::current(transfers);
         let mut status = serving.totals;
-        status.eligible = eligible;
-        status.capacity = serving_capacity(transfers.concurrent_connection_cap());
-        status.available = if eligible {
-            serving.available(transfers)
+        status.eligible = eligible && capacity.limiting_factor != BuddyServingLimit::Disabled;
+        status.capacity = capacity.slots;
+        status.limiting_factor = capacity.limiting_factor;
+        status.available = if status.eligible {
+            serving.available(&capacity)
         } else {
             0
         };
         let now = Instant::now();
         for slot in &serving.slots {
+            if slot.enabled.is_cancelled() {
+                continue;
+            }
             if slot.active()
                 && let Some(socket) = &slot.socket
             {
@@ -616,7 +629,11 @@ impl BuddySocketRegistry {
 
     #[must_use]
     pub fn has_inbound(&self) -> bool {
-        self.lock().serving.slots.iter().any(ServedBuddy::active)
+        self.lock()
+            .serving
+            .slots
+            .iter()
+            .any(|slot| slot.active() && !slot.enabled.is_cancelled())
     }
 
     #[must_use]
@@ -625,7 +642,7 @@ impl BuddySocketRegistry {
             .serving
             .slots
             .iter()
-            .any(|slot| slot.matches(id))
+            .any(|slot| slot.matches(id) && !slot.enabled.is_cancelled())
     }
 
     pub fn attach_expected(
@@ -651,7 +668,7 @@ impl BuddySocketRegistry {
         }
         let slot = serving.get_mut(generation)?;
         let (sender, receiver) = tokio::sync::mpsc::channel(MAX_PENDING_RELAYS);
-        let revoked = CancellationToken::new();
+        let revoked = slot.enabled.child_token();
         slot.socket = Some(InboundBuddySocket {
             sender,
             revoked: revoked.clone(),
@@ -797,7 +814,7 @@ impl ServedBuddies {
         let frame = encode(slot.identity.buddy_id);
         let now = Instant::now();
         let len = frame.bytes.len();
-        if !self.traffic.permits(now, len, MAX_SERVED * SLOT_BYTES)
+        if !self.traffic.permits(now, len, AGGREGATE_RELAY_BYTES)
             || !slot.traffic.admit(from, kind, now, len)
         {
             self.totals.record_limit(kind);
