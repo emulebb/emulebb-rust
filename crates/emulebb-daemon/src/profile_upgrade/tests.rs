@@ -789,6 +789,91 @@ fn schema_151_preserves_port_and_mapping_ownership_on_the_backed_up_upgrade() {
 }
 
 #[test]
+fn schema_150_preserves_verified_share_and_reuses_it_on_first_scan() -> Result<()> {
+    use emulebb_core::EmulebbCore;
+    use emulebb_index::FileIndex;
+
+    let temp = tempfile::tempdir()?;
+    let profile = temp.path().join("profile");
+    let root = temp.path().join("library");
+    fs::create_dir(&root)?;
+    fs::write(root.join("Sample.bin"), b"unchanged shared payload")?;
+    let root = fs::canonicalize(root)?;
+    drop(crate::DaemonProfile::load(Some(profile.clone()))?);
+    // Use a fresh runtime per scan so no seed worker can outlive its database.
+    let scan = |seed: bool| -> Result<_> {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?
+            .block_on(async {
+                let index = FileIndex::open(profile.join(PROFILE_METADATA_FILE))?;
+                if seed {
+                    // Register directly to avoid a competing detached scan.
+                    index
+                        .metadata_store()
+                        .create_library_root(&root, false, true)?
+                        .unwrap();
+                }
+                let core = EmulebbCore::new("test", index, temp.path().join("transfers"))?;
+                let shares = core.reload_shared_directories().await?;
+                assert_eq!(shares.len(), 1);
+                let progress = core.shared_directories().await.reload_progress;
+                assert_eq!(progress.phase, "idle");
+                assert_eq!(progress.scanned_count, 1);
+                Ok((shares.into_iter().next().unwrap().hash, progress))
+            })
+    };
+    let (hash, initial) = scan(true)?;
+    assert_eq!(initial.hashed_count, 1);
+
+    let db = prior_source_profile(&profile, 150);
+    db.execute_batch(ENSURE_COMPATIBILITY_TABLE)?;
+    db.execute_batch(
+        "INSERT INTO profile_compatibility(id,stable_schema) VALUES (1,150);
+         UPDATE app_settings SET overrides_json='{}' WHERE id=1;",
+    )?;
+    let cache = |db: &Connection| {
+        db.query_row(
+            "SELECT path_id, known_file_id, native_identity, verified_fingerprint, verified_at_s
+             FROM local_file_instances",
+            [],
+            |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, Vec<u8>>(2)?,
+                    row.get::<_, Vec<u8>>(3)?,
+                    row.get::<_, i64>(4)?,
+                ))
+            },
+        )
+    };
+    let before = cache(&db)?;
+    drop(db);
+    let prepared = prepare_owned(
+        &profile,
+        "stable",
+        migrations::MIN_SUPPORTED_SCHEMA,
+        migrations::STEPS,
+    )?;
+    let backup = backup_directory(&profile, prepared.pending.as_ref().unwrap().id);
+    prepared.finish(&profile)?;
+    for (directory, version) in [(&backup, 150), (&profile, SCHEMA_VERSION)] {
+        let db = existing_database(directory)?.unwrap();
+        assert_eq!(schema_version(&db)?, version);
+        assert_eq!(cache(&db)?, before);
+    }
+
+    let (reopened_hash, first) = scan(false)?;
+    assert_eq!(reopened_hash, hash);
+    assert_eq!(first.reused_count, 1);
+    assert_eq!(first.planned_hash_count, 0);
+    assert_eq!(first.hashed_count, 0);
+    assert_eq!(first.completed_read_bytes, 0);
+    Ok(())
+}
+
+#[test]
 fn schema_150_canonicalizes_keyword_ids_and_preserves_identity_settings_and_backup() {
     let temp = tempfile::tempdir().unwrap();
     let profile = temp.path();
