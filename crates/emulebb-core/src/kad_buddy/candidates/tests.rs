@@ -41,29 +41,53 @@ fn begin(
     cancel
 }
 
+// Run the checkpoint writer to completion in a different process. A cached
+// route, open SQLite connection or in-memory lease cannot survive this boundary.
 #[tokio::test]
 async fn verified_buddy_checkpoint_reopens_as_a_hint_and_requires_fresh_admission() {
-    let root = unique_runtime_dir("buddy-hints-checkpoint");
-    let database = root.join("metadata.sqlite");
-    let core = EmulebbCore::new(
-        "test",
-        FileIndex::open(&database).unwrap(),
-        root.join("transfers"),
-    )
-    .unwrap();
-    let network = network();
-    let now = OffsetDateTime::now_utc();
-    let mut live = state();
-    let buddy = offer(1, now);
-    live.remember_verified_link(&network, own(), BINDING, &buddy);
-    let owner = core
-        .persistence_owner
-        .owner(&core.metadata_store, &core.state)
+    const WRITER: &str = "EMULEBB_TEST_BUDDY_CHECKPOINT_DIR";
+    if let Some(dir) = std::env::var_os(WRITER) {
+        let root = std::path::PathBuf::from(dir);
+        assert!(root.read_dir().unwrap().next().is_none());
+        let network = test_network_config_with_store(&root, Default::default(), Default::default());
+        let core = EmulebbCore::new(
+            "test",
+            FileIndex::open(root.join("metadata.sqlite")).unwrap(),
+            root.join("transfers"),
+        )
         .unwrap();
-    finish_candidates(&live.hints.cache, &owner).await.unwrap();
-    drop(owner);
-    core.drain_persistence().await.unwrap();
-    drop(core);
+        let mut live = state();
+        let buddy = offer(1, OffsetDateTime::now_utc());
+        live.remember_verified_link(&network, own(), (BINDING.0, 55), &buddy);
+        let owner = core
+            .persistence_owner
+            .owner(&core.metadata_store, &core.state)
+            .unwrap();
+        finish_candidates(&live.hints.cache, &owner).await.unwrap();
+        drop(owner);
+        core.drain_persistence().await.unwrap();
+        return;
+    }
+
+    let root = unique_runtime_dir("buddy-hints-checkpoint");
+    let name = concat!(
+        module_path!(),
+        "::verified_buddy_checkpoint_reopens_as_a_hint_and_requires_fresh_admission"
+    );
+    let result = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", name.split_once("::").unwrap().1, "--nocapture"])
+        .env(WRITER, &root)
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "checkpoint writer failed: {result:?}"
+    );
+    let database = root.join("metadata.sqlite");
+    assert!(database.is_file());
+    let network = test_network_config_with_store(&root, Default::default(), Default::default());
+    let now = OffsetDateTime::now_utc();
+    let buddy = offer(1, now);
     let store = MetadataStore::open(&database).unwrap();
     let mut fresh =
         KadBuddyState::new().with_candidates(load_candidates(&store), Arc::new(BanStore::new()));
