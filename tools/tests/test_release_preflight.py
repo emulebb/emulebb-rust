@@ -331,6 +331,33 @@ class ReleasePreflightTests(unittest.TestCase):
                         PREFLIGHT.check_openapi_routes(root, root, contract)
                     process.assert_not_called()
 
+    def test_kad_webui_fixture_rejects_old_names_and_uninformative_counters(self) -> None:
+        schemas = {
+            "FirewallState": {"enum": ["unknown", "open", "firewalled"]},
+            "Kad": {
+                "type": "object", "additionalProperties": False, "required": ["firewallState"],
+                "properties": {
+                    "firewallState": {"$ref": "#/components/schemas/FirewallState"},
+                    "indexedKeywords": {"type": "integer"}, "indexedSources": {"type": "integer"},
+                },
+            },
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory)
+            fixture = source / "webui/tests/fixtures/kad.json"
+            fixture.parent.mkdir(parents=True)
+            good = {"firewallState": "open", "indexedKeywords": 8, "indexedSources": 2}
+            fixture.write_text(json.dumps(good), encoding="utf-8")
+            PREFLIGHT.check_kad_fixture(source, schemas)
+            for invalid in [{"firewalled": False}, {"firewallState": False}, {"indexedKeywordCount": 8},
+                            {"indexedSourceCount": 2}, {"indexedSources": 0}]:
+                with self.subTest(invalid=invalid), self.assertRaisesRegex(RuntimeError, "Kad WebUI fixture"):
+                    fixture.write_text(json.dumps(good | invalid), encoding="utf-8")
+                    PREFLIGHT.check_kad_fixture(source, schemas)
+            with self.assertRaisesRegex(RuntimeError, "positive"):
+                fixture.write_text(json.dumps({"firewallState": "open"}), encoding="utf-8")
+                PREFLIGHT.check_kad_fixture(source, schemas)
+
     def test_openapi_routes_use_selected_sources_and_exclude_github_credentials(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve()
@@ -341,9 +368,13 @@ class ReleasePreflightTests(unittest.TestCase):
             contract = root / "openapi.yaml"
             contract.write_text(
                 "components:\n  schemas:\n    App:\n      properties:\n        channel:\n"
-                "          type: string\n          enum: [stable, nightly, development, beta, candidate]\n",
+                "          type: string\n          enum: [stable, nightly, development, beta, candidate]\n"
+                "    Kad: {type: object}\n",
                 encoding="utf-8",
             )
+            fixture = source / "webui/tests/fixtures/kad.json"
+            fixture.parent.mkdir(parents=True)
+            fixture.write_text('{"indexedKeywords": 2, "indexedSources": 4}', encoding="utf-8")
             with patch.dict(os.environ, {"GH_TOKEN": "fixture-token", "GITHUB_TOKEN": "fixture-token"}), \
                     patch.object(PREFLIGHT.subprocess, "run") as process:
                 PREFLIGHT.check_openapi_routes(source, harness, contract)
