@@ -828,12 +828,17 @@ impl Ed2kTransferRuntime {
                         .job_token
                         .context("missing partial download token")?;
                     capacity_revision = self.local_mutations.capacity_revision();
-                    if !self.partial_allocation_available(token).await? {
-                        // WHY: a detached allocation still has verified checkpoints.
-                        // Hide those parts before status replies and cached reader
-                        // admission, retaining ownership and file-request progress.
-                        partial.verified_ranges.clear();
-                        partial.has_payload_authority = false;
+                    let len = self.partial_readable_bytes(token).await?;
+                    if len < partial.file_size {
+                        // A range can span many verified pieces. Preserve complete
+                        // pieces before EOF but never advertise a truncated piece.
+                        // The durable map remains under verification ownership.
+                        let through = len - len.checked_rem(partial.piece_size).unwrap_or(len);
+                        partial.verified_ranges.retain_mut(|range| {
+                            range.end = range.end.min(through);
+                            range.start < range.end
+                        });
+                        partial.has_payload_authority &= !partial.verified_ranges.is_empty();
                     }
                 }
                 Ok::<_, anyhow::Error>(view)

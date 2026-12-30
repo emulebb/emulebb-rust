@@ -809,12 +809,14 @@ impl MetadataStore {
             }
         }
         let generation = i64::try_from(token.generation)?;
-        // WHY: advancing the existing callback fence prevents a late success from
-        // erasing the fault or completing delivery from the failed attempt.
+        // A concurrent promotion can fail after durable delivery. Its old path
+        // must remain eligible for reconciliation, never a fresh delivery.
+        // Advancing the callback fence still protects pending storage faults.
         let applied = tx.execute("UPDATE download_jobs SET execution_generation=execution_generation+1,
             storage_failure_code=?3,storage_failure_message=?4,storage_failed_at_s=?5,updated_at_s=?6
             WHERE id=?1 AND execution_generation=?2 AND execution_generation<9223372036854775807
-            AND removed_at_s IS NULL AND finalized_at_s IS NULL AND delete_requested_at_s IS NULL",
+             AND (?3 != 'DELIVERY_FAILED' OR delivery_state='pending')
+             AND removed_at_s IS NULL AND finalized_at_s IS NULL AND delete_requested_at_s IS NULL",
             params![token.job_id,generation,failure.code(),failure.message(),failure.failed_at_s(),unix_s()])? != 0;
         let job = read_job(&tx, token.job_id)?;
         tx.commit()?;

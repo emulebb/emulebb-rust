@@ -31,6 +31,29 @@ impl EmulebbCore {
         .map(Some)
     }
 
+    pub(crate) fn browse_endpoint_allowed(
+        &self,
+        network: &Ed2kNetworkConfig,
+        endpoint: std::net::SocketAddrV4,
+        user_hash: Option<[u8; 16]>,
+    ) -> bool {
+        let reachability = self.ed2k_reachability.snapshot();
+        endpoint.port() != 0
+            && !endpoint.ip().is_unspecified()
+            && !endpoint.ip().is_multicast()
+            && !endpoint.ip().is_broadcast()
+            && !network.ip_filter.is_filtered(*endpoint.ip())
+            && user_hash != Some(network.user_hash)
+            && endpoint != std::net::SocketAddrV4::new(network.bind_ip, network.listen_port)
+            && !reachability.public_ip().is_some_and(|public_ip| {
+                endpoint
+                    == std::net::SocketAddrV4::new(
+                        public_ip,
+                        reachability.advertised_tcp_port(network.listen_port),
+                    )
+            })
+    }
+
     pub(crate) async fn start_peer_browse(
         &self,
         endpoint: std::net::SocketAddrV4,
@@ -52,23 +75,9 @@ impl EmulebbCore {
         // Never hand the old source/route to a newly accepting supervisor.
         let runtime = self.ed2k_runtime.lock().await;
         ensure!(!revoke.is_cancelled(), "peer browse route retired");
-        let reachability = self.ed2k_reachability.snapshot();
         let can_dial = runtime.is_some()
             && direct
-            && endpoint.port() != 0
-            && !endpoint.ip().is_unspecified()
-            && !endpoint.ip().is_multicast()
-            && !endpoint.ip().is_broadcast()
-            && !network.ip_filter.is_filtered(*endpoint.ip())
-            && user_hash != Some(network.user_hash)
-            && endpoint != std::net::SocketAddrV4::new(network.bind_ip, network.listen_port)
-            && !reachability.public_ip().is_some_and(|public_ip| {
-                endpoint
-                    == std::net::SocketAddrV4::new(
-                        public_ip,
-                        reachability.advertised_tcp_port(network.listen_port),
-                    )
-            });
+            && self.browse_endpoint_allowed(&network, endpoint, user_hash);
         let (start, dial) = registry.start_or_dial(user_hash, endpoint.into(), can_dial)?;
         if let Some(dial) = dial {
             let hello = self.ed2k_hello_identity(&network);

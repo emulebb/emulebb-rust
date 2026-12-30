@@ -61,6 +61,7 @@ pub use category_cache::{
     PreparedDownloadPatch,
 };
 mod completion_rehash;
+pub use completion_rehash::PayloadRecheck;
 mod delivered_verification;
 pub use delivered_verification::DeliveredOutputVerification;
 mod corruption_blackbox;
@@ -178,7 +179,8 @@ pub use catalog::{
 };
 pub(crate) use completion_rehash::mark_final_rehash_pending;
 pub use deliver::{
-    DeliveryPreflightError, DeliverySpace, DeliverySpacePending, Ed2kDeliveryOutcome,
+    DeliveryPreflightError, DeliverySpace, DeliverySpacePending, DisplacedDelivery,
+    Ed2kDeliveryOutcome,
 };
 pub(crate) use download_activity::DownloadActivityPeer;
 use download_activity::{Ed2kDownloadActivity, Ed2kSourceActivity};

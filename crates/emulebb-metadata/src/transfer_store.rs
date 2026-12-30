@@ -1586,6 +1586,25 @@ impl super::MetadataStore {
         &self,
         token: JobToken,
     ) -> Result<crate::TransferRetirementRequestOutcome> {
+        self.retire_delivered_job(token, None)
+    }
+
+    /// Finish an already delivered job whose output was independently
+    /// confirmed absent or replaced. No local instance may be invented for it.
+    pub fn request_displaced_delivery_retirement(
+        &self,
+        token: JobToken,
+        registered_path: &Path,
+        recorded: &NativeFileFingerprint,
+    ) -> Result<crate::TransferRetirementRequestOutcome> {
+        self.retire_delivered_job(token, Some((registered_path, recorded)))
+    }
+
+    fn retire_delivered_job(
+        &self,
+        token: JobToken,
+        displaced: Option<(&Path, &NativeFileFingerprint)>,
+    ) -> Result<crate::TransferRetirementRequestOutcome> {
         use crate::TransferRetirementRequestOutcome;
         let id = token.job_id;
         let mut conn = self.connection()?;
@@ -1596,21 +1615,47 @@ impl super::MetadataStore {
                 SELECT download_jobs.id, download_jobs.finalized_at_s IS NULL
                 FROM download_jobs
                 JOIN known_files ON known_files.id = download_jobs.known_file_id
-                JOIN verified_local_content ON verified_local_content.known_file_id = known_files.id
+                LEFT JOIN verified_local_content ON verified_local_content.known_file_id = known_files.id
                 WHERE download_jobs.id = ?1 AND download_jobs.execution_generation=?2 AND download_jobs.intent='started'
+                  AND ((?3 IS NULL AND verified_local_content.known_file_id IS NOT NULL)
+                    OR (?3 IS NOT NULL AND download_jobs.source_fingerprint=?3
+                      AND download_jobs.delivered_path_id IS NOT NULL
+                      AND download_jobs.storage_failure_code IS NULL
+                      AND NOT EXISTS(SELECT 1 FROM download_delivery_attempts WHERE job_id=?1)))
                   AND download_jobs.payload_complete = 1
                   AND download_jobs.final_rehash_pending=0 AND download_jobs.internal_storage_retired=0
                   AND download_jobs.delivery_state = 'delivered'
                   AND download_jobs.removed_at_s IS NULL
                   AND download_jobs.delete_requested_at_s IS NULL
                 "#,
-                params![id,i64::try_from(token.generation)?],
+                params![id, i64::try_from(token.generation)?, displaced.map(|(_, fp)| fp.storage_bytes())],
                 |row| Ok((row.get::<_, i64>(0)?, row.get::<_, bool>(1)?)),
             )
             .optional()?;
         let Some((job_id, newly_finalized)) = completion else {
             return Ok(TransferRetirementRequestOutcome::Ineligible);
         };
+        if newly_finalized && let Some((path, recorded)) = displaced {
+            // An earlier pass may have admitted this path before interruption.
+            // Withdraw only the exact old fingerprint, including its Windows
+            // long-path spelling. A watcher's replacement and siblings survive.
+            tx.execute(
+                "UPDATE shared_file_memberships SET removed_at_s=?5
+                 WHERE removed_at_s IS NULL AND path_id IN (
+                    SELECT i.path_id FROM download_jobs j
+                    JOIN local_file_instances i ON i.known_file_id=j.known_file_id
+                    WHERE j.id=?1 AND i.verified_fingerprint=?2
+                      AND i.path_id IN (j.delivered_path_id, (
+                        SELECT id FROM local_paths WHERE platform=?3 AND native_path=?4)))",
+                params![
+                    job_id,
+                    recorded.storage_bytes(),
+                    NativePath::platform(),
+                    NativePath::from(path).storage_bytes(),
+                    unix_s()
+                ],
+            )?;
+        }
         tx.execute(
             "UPDATE download_jobs SET finalized_at_s=coalesce(finalized_at_s,?2), updated_at_s=?2 WHERE id=?1",
             params![job_id, crate::store::unix_s()],

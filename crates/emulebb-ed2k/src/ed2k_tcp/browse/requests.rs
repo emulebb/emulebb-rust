@@ -113,6 +113,9 @@ struct Record {
     revision: u64,
     automatic: bool,
     persisting: bool,
+    // A dedicated outbound browse closes its socket immediately on success.
+    // Retain the proven direct route only with this short-lived result.
+    direct_dial: bool,
 }
 
 impl Record {
@@ -136,6 +139,11 @@ struct RegistryState {
 
 impl RegistryState {
     fn next_id(&mut self) -> Option<u64> {
+        // IDs are returned as decimal strings. A stale UI from an earlier
+        // daemon must not select a different peer's first browse after restart.
+        if self.next == 0 {
+            self.next = rand::random::<u64>() >> 1;
+        }
         self.next = self.next.checked_add(1)?;
         Some(self.next)
     }
@@ -154,6 +162,10 @@ impl RegistryState {
         if let Some(connection) = record.connection
             && let Some(conn) = self.connections.get_mut(&connection)
         {
+            record.direct_dial &= status == PeerBrowseStatus::Complete
+                && conn.direct_route
+                && conn.allows
+                && !conn.abandoned;
             conn.pending = None;
             conn.abandoned |= on_wire
                 && matches!(
@@ -229,6 +241,7 @@ impl RegistryState {
                 peer,
                 strings: Ed2kStringEncoding::from_unicode_support(false),
                 status: PeerBrowseStatus::Pending,
+                direct_dial: matches!(phase, Phase::Connecting),
                 phase,
                 touched: now,
                 chunks: VecDeque::new(),
@@ -484,6 +497,80 @@ impl PeerBrowseRegistry {
             return None;
         }
         state.page(search_id, offset, limit)
+    }
+
+    /// Match an exact file from a completed, unexpired browse. Only the
+    /// observed peer can supply a direct hint. No saved snapshot is consulted.
+    /// The caller runs this bounded scan off the async executor.
+    pub fn selected_download_peer(
+        &self,
+        search_id: u64,
+        file_hash: [u8; 16],
+        size: u64,
+        name: &str,
+    ) -> Result<Option<(std::net::SocketAddrV4, [u8; 16])>> {
+        let lock = || {
+            self.state
+                .lock()
+                .map_err(|_| anyhow::anyhow!("peer browse registry unavailable"))
+        };
+        let chunks = {
+            let mut state = lock()?;
+            let now = Instant::now();
+            state.expire(now);
+            let record = state
+                .searches
+                .get(&search_id)
+                .context("peer browse expired")?;
+            ensure!(
+                record.status == PeerBrowseStatus::Complete
+                    && now.duration_since(record.touched) < RETENTION,
+                "peer browse is not current and complete"
+            );
+            record.chunks.clone()
+        };
+        // Clone only shared references as in filtered paging. Never scan up to
+        // 100,000 names while holding the peer command/response mutex.
+        ensure!(
+            chunks.iter().flat_map(|chunk| chunk.iter()).any(|row| {
+                row.file.file_hash.0 == file_hash
+                    && row.file.file_size == size
+                    && row.file.display_name == name
+            }),
+            "file does not match the completed peer browse"
+        );
+        drop(chunks);
+        let mut state = lock()?;
+        let now = Instant::now();
+        state.expire(now);
+        let record = state
+            .searches
+            .get(&search_id)
+            .context("peer browse expired")?;
+        let peer = record.peer;
+        ensure!(
+            now.duration_since(record.touched) < RETENTION
+                && !state.searches.iter().any(|(&id, other)| id > search_id
+                    && (other.peer.endpoint == peer.endpoint
+                        || (peer.hash.is_some() && other.peer.hash == peer.hash))),
+            "peer browse expired or superseded"
+        );
+        let (Some(hash), SocketAddr::V4(endpoint)) = (peer.hash, peer.endpoint) else {
+            return Ok(None);
+        };
+        if state.connections.values().any(|conn| {
+            (conn.peer.endpoint == peer.endpoint || conn.peer.hash == peer.hash)
+                && (!conn.peer.matches(Some(hash), peer.endpoint)
+                    || !conn.direct_route
+                    || !conn.allows
+                    || conn.abandoned)
+        }) {
+            return Ok(None);
+        }
+        let attached = record
+            .connection
+            .is_some_and(|id| state.connections.contains_key(&id));
+        Ok((attached || record.direct_dial).then_some((endpoint, hash)))
     }
 
     pub fn filtered_page_for_peer(
@@ -1005,6 +1092,92 @@ mod tests {
             reg.page_for_peer(Some([8; 16]), endpoint(), id, 0, 8)
                 .is_none()
         );
+    }
+
+    #[test]
+    fn selection_requires_an_exact_current_result_and_a_direct_route() {
+        let reg = PeerBrowseRegistry::default();
+        let mut guard = session(&reg, false);
+        let id = reg.start(Some(HASH), endpoint()).unwrap().search_id;
+        let row = file(7);
+        let resolve = |row: &PeerBrowseFile| {
+            reg.selected_download_peer(id, row.file_hash.0, row.file_size, &row.display_name)
+        };
+        assert!(
+            resolve(&row).is_err(),
+            "pending browse cannot supply a selection"
+        );
+        assert!(guard.try_recv().is_some());
+        let frame = response(None, std::slice::from_ref(&row));
+        assert!(guard.handle_reply(frame[5], &frame[6..]).is_none());
+        assert_eq!(resolve(&row).unwrap(), None, "no direct route negotiated");
+        reg.state
+            .lock()
+            .unwrap()
+            .connections
+            .get_mut(&guard.id)
+            .unwrap()
+            .direct_route = true;
+        let (source, hash) = resolve(&row).unwrap().unwrap();
+        assert_eq!(SocketAddr::V4(source), endpoint());
+        assert_eq!(hash, HASH);
+        for other in [
+            PeerBrowseFile {
+                file_hash: file(9).file_hash,
+                ..row.clone()
+            },
+            PeerBrowseFile {
+                file_size: 1000,
+                ..row.clone()
+            },
+            PeerBrowseFile {
+                display_name: "Other.pdf".into(),
+                ..row.clone()
+            },
+        ] {
+            assert!(resolve(&other).is_err());
+        }
+        guard.update(false, false, Ed2kStringEncoding::Utf8);
+        assert_eq!(resolve(&row).unwrap(), None, "negotiation changed");
+        drop(guard);
+        assert_eq!(
+            resolve(&row).unwrap(),
+            None,
+            "an existing session disconnected"
+        );
+        reg.state.lock().unwrap().expire(Instant::now() + RETENTION);
+        assert!(resolve(&row).is_err(), "retired listing cannot be reused");
+    }
+
+    #[test]
+    fn completed_direct_browse_keeps_a_hint_until_superseded() {
+        let reg = PeerBrowseRegistry::default();
+        let (start, dial) = reg.start_or_dial(None, endpoint(), true).unwrap();
+        let mut guard = session(&reg, false);
+        dial.unwrap().attach(&guard).unwrap();
+        reg.state
+            .lock()
+            .unwrap()
+            .connections
+            .get_mut(&guard.id)
+            .unwrap()
+            .direct_route = true;
+        assert!(guard.try_recv().is_some());
+        let row = file(1);
+        let frame = response(None, std::slice::from_ref(&row));
+        assert!(guard.handle_reply(frame[5], &frame[6..]).is_none());
+        drop(guard);
+        let resolve = || {
+            reg.selected_download_peer(
+                start.search_id,
+                row.file_hash.0,
+                row.file_size,
+                &row.display_name,
+            )
+        };
+        assert_eq!(resolve().unwrap().unwrap().1, HASH);
+        let _next = reg.start_or_dial(Some(HASH), endpoint(), true).unwrap();
+        assert!(resolve().is_err());
     }
 
     #[test]

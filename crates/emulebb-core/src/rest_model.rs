@@ -833,6 +833,12 @@ pub enum DownloadCreateSource {
         name: String,
         size_bytes: Option<u64>,
     },
+    PeerBrowse {
+        browse_id: String,
+        hash: String,
+        name: String,
+        size_bytes: u64,
+    },
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

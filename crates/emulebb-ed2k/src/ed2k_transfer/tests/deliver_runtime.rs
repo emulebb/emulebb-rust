@@ -1680,13 +1680,13 @@ async fn materialize_reconciles_replaced_output_without_overwriting_it() {
     let unrelated_replacement = vec![0xA5; verified_payload.len()];
     fs::write(&delivered, &unrelated_replacement).unwrap();
 
-    assert_eq!(
+    assert!(matches!(
         runtime
             .materialize_completed_payload(hash.token, &incoming)
             .await
             .unwrap(),
-        Ed2kDeliveryOutcome::AlreadyDelivered(delivered.clone())
-    );
+        Ed2kDeliveryOutcome::Displaced(proof) if proof.token == hash.token
+    ));
     assert_eq!(fs::read(&delivered).unwrap(), unrelated_replacement);
     assert!(!incoming.join("Replaced_01.mkv").exists());
     let manifest = runtime.manifest(hash.token).await.unwrap();
@@ -1711,13 +1711,13 @@ async fn materialize_does_not_recreate_deleted_recorded_output() {
         .unwrap();
     fs::remove_file(&delivered).unwrap();
 
-    assert_eq!(
+    assert!(matches!(
         runtime
             .materialize_completed_payload(hash.token, &incoming)
             .await
             .unwrap(),
-        Ed2kDeliveryOutcome::AlreadyDelivered(delivered.clone())
-    );
+        Ed2kDeliveryOutcome::Displaced(proof) if proof.token == hash.token
+    ));
     assert!(!delivered.exists());
     assert!(!incoming.join("Missing.Output_01.mkv").exists());
     assert_eq!(
@@ -1749,13 +1749,13 @@ async fn completed_delivery_stays_recorded_after_output_and_payload_loss() {
     fs::write(&delivered, &unrelated_replacement).unwrap();
     fs::remove_file(runtime.payload_path(hash.token.job_id).unwrap()).unwrap();
 
-    assert_eq!(
+    assert!(matches!(
         runtime
             .materialize_completed_payload(hash.token, &incoming)
             .await
             .unwrap(),
-        Ed2kDeliveryOutcome::AlreadyDelivered(delivered.clone())
-    );
+        Ed2kDeliveryOutcome::Displaced(proof) if proof.token == hash.token
+    ));
     assert_eq!(fs::read(&delivered).unwrap(), unrelated_replacement);
     assert!(!incoming.join("Pending.Output_01.mkv").exists());
     let manifest = runtime.manifest(hash.token).await.unwrap();
@@ -1764,6 +1764,59 @@ async fn completed_delivery_stays_recorded_after_output_and_payload_loss() {
         manifest.delivered_path.as_deref(),
         Some(delivered.as_path())
     );
+}
+
+#[tokio::test]
+async fn recorded_delivery_rejects_displaced_proof_after_same_generation_refresh() {
+    let root = unique_test_dir("recorded-delivery-refresh");
+    let runtime = Ed2kTransferRuntime::load_or_create(&root).unwrap();
+    let payload = b"original payload";
+    let job = ingest_completed_bytes(&runtime, "Returned.bin", payload).await;
+    let incoming = root.join("incoming");
+    let Ed2kDeliveryOutcome::Delivered(path) = runtime
+        .materialize_completed_payload(job.token, &incoming)
+        .await
+        .unwrap()
+    else {
+        panic!("expected new delivery")
+    };
+    fs::rename(&path, root.join("processed.bin")).unwrap();
+    let Ed2kDeliveryOutcome::Displaced(stale) = runtime
+        .materialize_completed_payload(job.token, &incoming)
+        .await
+        .unwrap()
+    else {
+        panic!("expected displaced delivery")
+    };
+    fs::write(&path, payload).unwrap();
+    assert_eq!(
+        runtime
+            .materialize_completed_payload(job.token, &incoming)
+            .await
+            .unwrap(),
+        Ed2kDeliveryOutcome::AlreadyDelivered(path.clone())
+    );
+    assert!(
+        !runtime
+            .complete_displaced_download(stale, None)
+            .await
+            .unwrap()
+    );
+    let current = runtime
+        .metadata
+        .download_job(job.token.job_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(current.token, job.token);
+    assert!(current.finalized_at_s.is_none());
+    assert!(
+        runtime
+            .metadata
+            .download_job_retirement(job.token.job_id)
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(fs::read(&path).unwrap(), payload);
 }
 
 #[tokio::test]

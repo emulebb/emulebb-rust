@@ -2,7 +2,7 @@
 use crate::EmulebbCore;
 use anyhow::{Result, ensure};
 use emulebb_ed2k::ed2k_transfer::{
-    DeliveryPreflightError, Ed2kDeliveryOutcome, LocalMutationError,
+    DeliveryPreflightError, DisplacedDelivery, Ed2kDeliveryOutcome, LocalMutationError,
 };
 use emulebb_kad_proto::Ed2kHash;
 use emulebb_metadata::{JobId, JobToken};
@@ -51,7 +51,7 @@ impl EmulebbCore {
             return Ok(false);
         }
         let result: Result<bool> = async {
-            match self
+            let displaced = match self
                 .ed2k_transfers
                 .materialize_with_space(
                     token,
@@ -60,10 +60,13 @@ impl EmulebbCore {
                 )
                 .await?
             {
-                Ed2kDeliveryOutcome::Delivered(_) | Ed2kDeliveryOutcome::AlreadyDelivered(_) => {}
+                Ed2kDeliveryOutcome::Delivered(_) | Ed2kDeliveryOutcome::AlreadyDelivered(_) => {
+                    None
+                }
+                Ed2kDeliveryOutcome::Displaced(proof) => Some(proof),
                 Ed2kDeliveryOutcome::NotCompleted => return Ok(false),
-            }
-            self.promote_delivered_download(token).await?;
+            };
+            self.promote_delivered_download(token, displaced).await?;
             Ok(true)
         }
         .await;
@@ -114,13 +117,11 @@ impl EmulebbCore {
         result
     }
 
-    async fn promote_delivered_download(&self, token: JobToken) -> Result<()> {
-        crate::shared_directories::sync_implicit_shared_directory_roots(self).await?;
-        let (path, fingerprint) = self
-            .ed2k_transfers
-            .register_delivered_local_content(token)
-            .await?;
-        let normalized_path = crate::long_path(&path);
+    async fn promote_delivered_download(
+        &self,
+        token: JobToken,
+        displaced: Option<DisplacedDelivery>,
+    ) -> Result<()> {
         let job = self
             .ed2k_transfers
             .download_job(token.job_id)
@@ -130,27 +131,18 @@ impl EmulebbCore {
         let hash = job.file_hash.clone();
         let file_hash: Ed2kHash = hash.parse()?;
         drop(job);
-        let admission = crate::shared_dir_monitor::admit_delivered_path(
-            self,
-            &normalized_path,
-            &fingerprint,
-            &hash,
-        )
-        .await?;
-        // The verified output remains authoritative if its former category
-        // destination ceased to be a sharing root before finalization.
-        ensure!(
-            !matches!(
-                admission,
-                crate::shared_dir_monitor::VerifiedPathAdmission::Ineligible
-            ),
-            "delivered output could not be admitted under a configured sharing root"
-        );
-        if !self
-            .ed2k_transfers
-            .complete_download_job(token, Some(self.download_change_observer()))
-            .await?
-        {
+        let observer = Some(self.download_change_observer());
+        let completed = if let Some(proof) = displaced {
+            self.ed2k_transfers
+                .complete_displaced_download(proof, observer)
+                .await?
+        } else {
+            self.admit_delivered_output(token, &hash).await?;
+            self.ed2k_transfers
+                .complete_download_job(token, observer)
+                .await?
+        };
+        if !completed {
             let current = self.ed2k_transfers.download_job(token.job_id).await?;
             ensure!(
                 current.as_ref().is_some_and(|job| job.token == token
@@ -173,6 +165,30 @@ impl EmulebbCore {
         drop(state);
         self.download_attempts.changed.notify_waiters();
         self.queue_ed2k_shared_catalog_publish();
+        Ok(())
+    }
+
+    async fn admit_delivered_output(&self, token: JobToken, hash: &str) -> Result<()> {
+        crate::shared_directories::sync_implicit_shared_directory_roots(self).await?;
+        let (path, fingerprint) = self
+            .ed2k_transfers
+            .register_delivered_local_content(token)
+            .await?;
+        let admission = crate::shared_dir_monitor::admit_delivered_path(
+            self,
+            &crate::long_path(&path),
+            &fingerprint,
+            hash,
+        )
+        .await?;
+        // An eligible output can remain outside the current sharing roots.
+        ensure!(
+            !matches!(
+                admission,
+                crate::shared_dir_monitor::VerifiedPathAdmission::Ineligible
+            ),
+            "delivered output could not be admitted under a configured sharing root"
+        );
         Ok(())
     }
 
