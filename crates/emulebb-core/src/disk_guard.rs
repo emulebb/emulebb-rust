@@ -81,31 +81,74 @@ fn volume_floor_bytes(total_bytes: u64, fixed_floor: u64, automatic: bool) -> u6
         fixed_floor
     }
 }
+
+// Each successful check replaces the previous bounded cohort. Arc identity
+// fences receipts without exposing a generation counter to native workers.
+type VolumeKeys = HashMap<PathBuf, String>;
+pub(crate) type StorageAdmission = tokio::sync::Mutex<Arc<VolumeKeys>>;
+type StorageGate<'a> = tokio::sync::MutexGuard<'a, Arc<VolumeKeys>>;
+
+enum StorageCheck<'a> {
+    Ready(StorageGate<'a>),
+    Superseded,
+    Waiting,
+}
+
 /// Runs only inside the native filesystem owner. Volume identification may
 /// touch unavailable mounts, so it cannot execute on an async Core worker.
-fn sufficient_storage(input: &[StorageSpaceReservation]) -> bool {
-    sufficient_storage_with(input, |path| {
+fn inspect_volumes(input: &[StorageSpaceReservation], known: &VolumeKeys) -> Option<VolumeKeys> {
+    inspect_volumes_with(input, known, |path| {
         let anchor = disk_space::volume_probe_directory(path)?;
         Some((volume_key(&anchor), disk_space::volume_space(&anchor)))
     })
 }
 
-fn sufficient_storage_with(
+fn inspect_volumes_with(
     input: &[StorageSpaceReservation],
+    known: &VolumeKeys,
     inspect: impl Fn(&Path) -> Option<(String, Option<disk_space::VolumeSpace>)>,
-) -> bool {
-    let mut volumes = HashMap::new();
+) -> Option<VolumeKeys> {
+    let mut volumes = HashMap::<String, ProtectedVolume>::new();
     let mut probes = HashMap::new();
-    for item in input {
+    let mut current = VolumeKeys::new();
+    // Resolve required paths first. A previous identity can exclude a disjoint
+    // reservation, never supply free bytes. Recheck aliases on a shared volume
+    // for the lowest observed space, combined bytes and highest floor.
+    for item in input
+        .iter()
+        .filter(|item| item.required)
+        .chain(input.iter().filter(|item| !item.required))
+    {
+        if !item.required
+            && !probes.contains_key(&item.path)
+            && let Some(key) = known.get(&item.path)
+            && volumes.get(key).is_none_or(|volume| !volume.required)
+        {
+            current.insert(item.path.clone(), key.clone());
+            continue;
+        }
         let probe = probes
             .entry(&item.path)
             .or_insert_with(|| inspect(&item.path));
         let Some((key, space)) = probe else {
             if item.required {
-                return false;
+                return None;
+            }
+            // A missing alias cannot erase the live claim on its admitted pool.
+            if let Some(key) = known.get(&item.path)
+                && let Some(volume) = volumes.get(key)
+            {
+                let space = volume.space;
+                reserve_on_volume_key(&mut volumes, key.clone(), space, item.bytes, item.floor);
+                current.insert(item.path.clone(), key.clone());
             }
             continue;
         };
+        // Some platforms fall back to the complete native path. Never retain
+        // a large fallback key; an uncached path gets the ordinary fresh probe.
+        if key.len() <= 1024 {
+            current.insert(item.path.clone(), key.clone());
+        }
         reserve_on_volume_key(&mut volumes, key.clone(), *space, item.bytes, item.floor);
         if item.required {
             volumes.get_mut(key).expect("inserted volume").required = true;
@@ -127,6 +170,7 @@ fn sufficient_storage_with(
                 )
             })
         })
+        .then_some(current)
 }
 impl EmulebbCore {
     #[must_use]
@@ -322,6 +366,37 @@ impl EmulebbCore {
         Ok((input, checked_paths))
     }
 
+    async fn inspect_storage_cohort<'a>(
+        &'a self,
+        admission: StorageGate<'_>,
+        input: &[StorageSpaceReservation],
+        fresh_temp: Option<&Path>,
+    ) -> Result<StorageCheck<'a>> {
+        let previous = Arc::clone(&admission);
+        drop(admission);
+        let mut known = previous.clone();
+        if let Some(path) = fresh_temp
+            && known.contains_key(path)
+        {
+            Arc::make_mut(&mut known).remove(path);
+        }
+        let Some(keys) = self
+            .ed2k_transfers
+            .inspect_storage_space(input, known, inspect_volumes)
+            .await?
+        else {
+            return Ok(StorageCheck::Waiting);
+        };
+        let mut current = self.download_attempts.storage_admission.lock().await;
+        // Another successful admission can spend space measured by this probe,
+        // even if its lease has already ended. Retry on a fresh cohort instead.
+        if !Arc::ptr_eq(&current, &previous) {
+            return Ok(StorageCheck::Superseded);
+        }
+        *current = Arc::new(keys);
+        Ok(StorageCheck::Ready(current))
+    }
+
     async fn probe_download_storage(
         &self,
         guard: &DownloadAttemptGuard,
@@ -337,45 +412,50 @@ impl EmulebbCore {
         {
             return Ok(DownloadStorageCapacity::Waiting);
         }
-        let _admission = self.download_attempts.storage_admission.lock().await;
-        if guard.cancellation().is_cancelled() {
-            return Ok(DownloadStorageCapacity::Ineligible);
+        // One immediate retry covers competing admissions without extending the deadline.
+        for _ in 0..2 {
+            let admission = self.download_attempts.storage_admission.lock().await;
+            if guard.cancellation().is_cancelled() {
+                return Ok(DownloadStorageCapacity::Ineligible);
+            }
+            let token = guard.token();
+            let settings = self.effective_settings().await?.storage;
+            let (input, checked_paths) = self.storage_cohort(Some(token), &settings).await?;
+            let Some(checked_paths) = checked_paths else {
+                return Ok(DownloadStorageCapacity::Ineligible);
+            };
+            // If the caller times out, the native probe still owns its blocking
+            // capacity until it returns. Only this live receipt can reserve space.
+            let _admission = match self.inspect_storage_cohort(admission, &input, None).await? {
+                StorageCheck::Ready(gate) => gate,
+                StorageCheck::Superseded => continue,
+                StorageCheck::Waiting => break,
+            };
+            if guard.cancellation().is_cancelled() {
+                return Ok(DownloadStorageCapacity::Ineligible);
+            }
+            if self.current_download_storage_paths(guard).await?.as_ref() != Some(&checked_paths) {
+                return Ok(DownloadStorageCapacity::Waiting);
+            }
+            let reserved = self
+                .ed2k_transfers
+                .with_current_started_download(token, guard.hash(), || {
+                    let was_waiting = guard.reserve_storage()?;
+                    if was_waiting {
+                        self.download_events.changed(token.job_id);
+                    }
+                    Some(())
+                })
+                .await?
+                .flatten()
+                .is_some();
+            return Ok(if reserved {
+                DownloadStorageCapacity::Ready(checked_paths)
+            } else {
+                DownloadStorageCapacity::Ineligible
+            });
         }
-        let token = guard.token();
-        let settings = self.effective_settings().await?.storage;
-        let (input, checked_paths) = self.storage_cohort(Some(token), &settings).await?;
-        let Some(checked_paths) = checked_paths else {
-            return Ok(DownloadStorageCapacity::Ineligible);
-        };
-        // If the caller times out, the native probe still owns its blocking
-        // capacity until it returns. Only this live receipt can reserve space.
-        let sufficient = self
-            .ed2k_transfers
-            .inspect_storage_space(&input, sufficient_storage)
-            .await?;
-        if guard.cancellation().is_cancelled() {
-            return Ok(DownloadStorageCapacity::Ineligible);
-        }
-        if !sufficient {
-            return Ok(DownloadStorageCapacity::Waiting);
-        }
-        let reserved = self
-            .ed2k_transfers
-            .with_current_started_download(token, guard.hash(), || {
-                let was_waiting = guard.reserve_storage()?;
-                if was_waiting {
-                    self.download_events.changed(token.job_id);
-                }
-                Some(())
-            })
-            .await?
-            .flatten()
-            .is_some();
-        Ok(if reserved {
-            DownloadStorageCapacity::Ready(checked_paths)
-        } else {
-            DownloadStorageCapacity::Ineligible
-        })
+        Ok(DownloadStorageCapacity::Waiting)
     }
 }
 
@@ -436,49 +516,59 @@ impl emulebb_ed2k::ed2k_transfer::DeliverySpace for DeliveryBudget<'_> {
     ) -> Result<Option<CopyLease>> {
         let core = self.0;
         let reserve = async {
-            let _admission = core.download_attempts.storage_admission.lock().await;
-            let reservations = &core.download_attempts.deliveries;
-            {
-                let copies = reservations.0.lock().expect("delivery reservations");
-                if copies.len() >= 4 || copies.contains_key(&token) {
+            for _ in 0..2 {
+                let admission = core.download_attempts.storage_admission.lock().await;
+                let reservations = &core.download_attempts.deliveries;
+                {
+                    let copies = reservations.0.lock().expect("delivery reservations");
+                    if copies.len() >= 4 || copies.contains_key(&token) {
+                        return Ok(None);
+                    }
+                }
+                let settings = core.effective_settings().await?.storage;
+                let (mut input, _) = core.storage_cohort(None, &settings).await?;
+                // A shared temp volume keeps its floor, but the existing payload
+                // needs no additional allocation on a separate temp volume.
+                let Some(job) = core.ed2k_transfers.download_job(token.job_id).await? else {
+                    return Ok(None);
+                };
+                if !accepts_storage(&job, token) || !job.payload_verified {
                     return Ok(None);
                 }
+                let paths = core.resolve_download_storage_paths(&job).await;
+                drop(job);
+                let temp = StorageSpaceReservation {
+                    path: paths.temp,
+                    bytes: 0,
+                    floor: settings.min_free_temp_bytes,
+                    required: false,
+                };
+                input.push(temp.clone());
+                let copy = StorageSpaceReservation {
+                    path: directory.to_owned(),
+                    bytes,
+                    floor: settings.min_free_incoming_bytes,
+                    required: true,
+                };
+                input.push(copy.clone());
+                let _admission = match core
+                    .inspect_storage_cohort(admission, &input, Some(&temp.path))
+                    .await?
+                {
+                    StorageCheck::Ready(gate) => gate,
+                    StorageCheck::Superseded => continue,
+                    StorageCheck::Waiting => break,
+                };
+                let Some(job) = core.ed2k_transfers.download_job(token.job_id).await? else {
+                    return Ok(None);
+                };
+                if !accepts_storage(&job, token) || !job.payload_verified {
+                    return Ok(None);
+                }
+                // Other probes count this copy only when they share its volume.
+                return Ok(Some(reservations.retain(token, temp, copy)));
             }
-            let settings = core.effective_settings().await?.storage;
-            let (mut input, _) = core.storage_cohort(None, &settings).await?;
-            // A shared temp volume keeps its floor, but the existing payload
-            // needs no additional allocation on a separate temp volume.
-            let Some(job) = core.ed2k_transfers.download_job(token.job_id).await? else {
-                return Ok(None);
-            };
-            if !accepts_storage(&job, token) || !job.payload_verified {
-                return Ok(None);
-            }
-            let paths = core.resolve_download_storage_paths(&job).await;
-            drop(job);
-            let temp = StorageSpaceReservation {
-                path: paths.temp,
-                bytes: 0,
-                floor: settings.min_free_temp_bytes,
-                required: false,
-            };
-            input.push(temp.clone());
-            let copy = StorageSpaceReservation {
-                path: directory.to_owned(),
-                bytes,
-                floor: settings.min_free_incoming_bytes,
-                required: true,
-            };
-            input.push(copy.clone());
-            if !core
-                .ed2k_transfers
-                .inspect_storage_space(&input, sufficient_storage)
-                .await?
-            {
-                return Ok(None);
-            }
-            // Other probes count this copy only when they share its volume.
-            Ok(Some(reservations.retain(token, temp, copy)))
+            Ok(None)
         };
         tokio::time::timeout(STORAGE_ADMISSION_DEADLINE, reserve)
             .await
@@ -496,6 +586,13 @@ fn accepts_storage(job: &DownloadJobRecord, token: JobToken) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn sufficient_storage_with(
+        input: &[StorageSpaceReservation],
+        inspect: impl Fn(&Path) -> Option<(String, Option<disk_space::VolumeSpace>)>,
+    ) -> bool {
+        inspect_volumes_with(input, &VolumeKeys::new(), inspect).is_some()
+    }
 
     #[tokio::test(start_paused = true)]
     async fn first_storage_admission_reprobes_changed_paths_before_payload() {
@@ -839,6 +936,106 @@ mod tests {
     }
 
     #[test]
+    fn a_disjoint_admitted_volume_is_skipped_but_aliases_still_share_capacity() {
+        let reservation = |name: &str, bytes, required| StorageSpaceReservation {
+            path: name.into(),
+            bytes,
+            floor: 10,
+            required,
+        };
+        let profile = reservation("profile", 0, true);
+        let mut remote = reservation("remote", 60, true);
+        let local = reservation("local", 60, true);
+        let volume = |name: &str, available| {
+            Some((
+                name.to_owned(),
+                Some(disk_space::VolumeSpace {
+                    available_bytes: available,
+                    total_bytes: 100,
+                }),
+            ))
+        };
+        let ready = |path: &Path| {
+            volume(
+                if path == Path::new("profile") {
+                    "local"
+                } else {
+                    "remote"
+                },
+                100,
+            )
+        };
+        let known = inspect_volumes_with(
+            &[profile.clone(), remote.clone()],
+            &VolumeKeys::new(),
+            ready,
+        )
+        .unwrap();
+        remote.required = false;
+        let mut input = [profile, remote, local];
+        let known = inspect_volumes_with(&input, &known, |path| {
+            assert_ne!(path, Path::new("remote"), "stalled foreign probe");
+            volume("local", 100)
+        })
+        .expect("healthy admission");
+        // A new alias requiring that same remote pool must take a fresh sample.
+        input[2] = reservation("remote-alias", 31, true);
+        assert!(
+            inspect_volumes_with(&input, &known, |path| {
+                if path == Path::new("remote-alias") {
+                    None
+                } else {
+                    ready(path)
+                }
+            })
+            .is_none()
+        );
+        assert!(inspect_volumes_with(&input, &known, ready).is_none());
+        assert!(
+            inspect_volumes_with(&input, &known, |path| {
+                if path == Path::new("remote") {
+                    None
+                } else {
+                    ready(path)
+                }
+            })
+            .is_none()
+        );
+        input[2].bytes = 30;
+        assert!(inspect_volumes_with(&input, &known, ready).is_some());
+        // Releasing the original owner makes its charge and cached key disappear.
+        input[2].bytes = 90;
+        let after =
+            inspect_volumes_with(&[input[0].clone(), input[2].clone()], &known, ready).unwrap();
+        assert!(!after.contains_key(Path::new("remote")));
+    }
+
+    #[tokio::test]
+    async fn a_newer_reservation_fences_an_in_flight_capacity_probe() {
+        let core = EmulebbCore::new_in_memory(
+            "storage-generation",
+            emulebb_index::FileIndex::in_memory().unwrap(),
+        )
+        .unwrap();
+        let gate = &core.download_attempts.storage_admission;
+        let admission = gate.lock().await;
+        let input = [StorageSpaceReservation {
+            path: std::env::temp_dir(),
+            bytes: 1,
+            floor: 1,
+            required: true,
+        }];
+        // Queue a second owner before the receipt can reacquire the FIFO gate.
+        let competing = async {
+            let mut current = gate.lock().await;
+            *current = Arc::default();
+        };
+        let ((), receipt) =
+            tokio::join!(biased; competing, core.inspect_storage_cohort(admission, &input, None));
+        assert!(matches!(receipt.unwrap(), StorageCheck::Superseded));
+    }
+
+    #[test]
     fn delivery_budget_counts_only_incremental_copies_on_the_destination_volume() {
         const GIB: u64 = 1024 * MIB;
         let fits = |available: u64, bytes: u64, floor: u64, other: u64| {
@@ -939,6 +1136,6 @@ mod tests {
             floor: u64::MAX,
             required: true,
         }];
-        assert!(!sufficient_storage(&input));
+        assert!(inspect_volumes(&input, &VolumeKeys::new()).is_none());
     }
 }

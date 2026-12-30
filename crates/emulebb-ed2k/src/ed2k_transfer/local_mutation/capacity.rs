@@ -456,8 +456,8 @@ impl CapacityLease {
     }
     #[cfg(test)]
     pub(super) fn pause_after_probe(&self) {
-        #[cfg(test)]
-        if let Some((reached, release)) = self.control.probe_gate.lock().unwrap().take() {
+        let gate = self.control.probe_gate.lock().unwrap().take();
+        if let Some((reached, release)) = gate {
             let _ = reached.send(());
             let _ = release.recv();
         }

@@ -266,6 +266,16 @@ impl DownloadSourceRegistry {
             .count()
     }
 
+    /// One row per live (peer identity, file) pair, irrespective of how
+    /// many times TCP, UDP or Kad reported it. Shared peers count once per file.
+    pub(crate) fn live_candidate_files(&self, now: Instant) -> impl Iterator<Item = Ed2kHash> + '_ {
+        self.peers
+            .values()
+            .flatten()
+            .filter(move |candidate| !is_stale(candidate, now))
+            .map(|candidate| candidate.file_hash)
+    }
+
     pub(crate) fn a4af_candidate_count(&self) -> usize {
         self.peers
             .values()

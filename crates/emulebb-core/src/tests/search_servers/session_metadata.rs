@@ -25,15 +25,9 @@ async fn server_pair(label: &str) -> (EmulebbCore, [TcpListener; 2], std::path::
     (core, listeners, database)
 }
 
-async fn server_directory(
-    label: &str,
-    endpoints: [SocketAddr; 2],
-    auto_connect_static_only: bool,
-) -> (EmulebbCore, std::path::PathBuf) {
-    let root = unique_runtime_dir(label);
-    let database = root.join("profile.sqlite");
+pub(super) fn loopback_network(root: &Path) -> Ed2kNetworkConfig {
     let mut network = test_network_config_with_store(
-        &root,
+        root,
         KadLocalStoreConfig::default(),
         SnoopQueueConfig::default(),
     );
@@ -48,8 +42,19 @@ async fn server_directory(
     network.ed2k.enable_udp_reask = false;
     network.ed2k.egress_route = EgressRoute::DirectSystemRoute;
     network.ed2k.reconnect_enabled = false;
-    network.ed2k.auto_connect_static_only = auto_connect_static_only;
     network.ed2k.safe_server_connect = false;
+    network
+}
+
+async fn server_directory(
+    label: &str,
+    endpoints: [SocketAddr; 2],
+    auto_connect_static_only: bool,
+) -> (EmulebbCore, std::path::PathBuf) {
+    let root = unique_runtime_dir(label);
+    let database = root.join("profile.sqlite");
+    let mut network = loopback_network(&root);
+    network.ed2k.auto_connect_static_only = auto_connect_static_only;
     network.ed2k.obfuscation_enabled = false;
     network.ed2k.server_endpoints = endpoints.iter().map(ToString::to_string).collect();
     let core = EmulebbCore::new_with_network(
@@ -83,7 +88,7 @@ async fn server_directory(
     (core, database)
 }
 
-async fn login(listener: &TcpListener) -> TcpStream {
+pub(super) async fn login(listener: &TcpListener) -> TcpStream {
     let (mut stream, _) = listener.accept().await.unwrap();
     let (protocol, opcode, _) = read_frame(&mut stream).await;
     assert_eq!((protocol, opcode), (0xe3, 0x01));
@@ -161,6 +166,16 @@ fn sample_range(minimum: u64, large_files: bool) -> Vec<u8> {
     packet
 }
 
+async fn udp_destination(a: SocketAddr) -> (SocketAddr, UdpSocket) {
+    let mut udp = UdpSocket::bind(LOOPBACK).await.unwrap();
+    // A server's UDP search port is its directory port plus four.
+    if udp.local_addr().unwrap().port().checked_sub(4) == Some(a.port()) {
+        udp = UdpSocket::bind(LOOPBACK).await.unwrap();
+    }
+    let b = SocketAddr::from((Ipv4Addr::LOCALHOST, udp.local_addr().unwrap().port() - 4));
+    (b, udp)
+}
+
 #[tokio::test]
 async fn global_udp_size_bounds_are_independent_of_the_connected_tcp_server() {
     const LARGEFILES: u32 = 0x100;
@@ -172,12 +187,7 @@ async fn global_udp_size_bounds_are_independent_of_the_connected_tcp_server() {
     ] {
         let listener = TcpListener::bind(LOOPBACK).await.unwrap();
         let a = listener.local_addr().unwrap();
-        let mut udp = UdpSocket::bind(LOOPBACK).await.unwrap();
-        // A server's UDP search port is its directory port plus four.
-        if udp.local_addr().unwrap().port().checked_sub(4) == Some(a.port()) {
-            udp = UdpSocket::bind(LOOPBACK).await.unwrap();
-        }
-        let b = SocketAddr::from((Ipv4Addr::LOCALHOST, udp.local_addr().unwrap().port() - 4));
+        let (b, udp) = udp_destination(a).await;
         let (core, _) = server_directory("global-size", [a, b], false).await;
         core.note_ed2k_server_status(
             &b.to_string(),
@@ -225,14 +235,8 @@ async fn global_udp_size_bounds_are_independent_of_the_connected_tcp_server() {
                 None,
             );
             let servers = async {
-                loop {
-                    let (protocol, opcode, body) = read_frame(&mut stream).await;
-                    if opcode == 0x16 {
-                        assert_eq!(protocol, 0xe3);
-                        assert_eq!(body, sample_range(minimum, tcp_flags != 0));
-                        break;
-                    }
-                }
+                let body = read_keyword(&mut stream).await;
+                assert_eq!(body, sample_range(minimum, tcp_flags != 0));
                 send(&mut stream, 0xe3, 0x33, &0u32.to_le_bytes()).await;
                 let mut packet = [0; 128];
                 loop {
@@ -255,6 +259,132 @@ async fn global_udp_size_bounds_are_independent_of_the_connected_tcp_server() {
         .await
         .expect("connected search and independent UDP sweep");
     }
+}
+
+async fn read_keyword(stream: &mut TcpStream) -> Vec<u8> {
+    loop {
+        let (protocol, opcode, body) = read_frame(stream).await;
+        if opcode == 0x16 {
+            assert_eq!(protocol, 0xe3);
+            return body;
+        }
+    }
+}
+
+async fn retire_during_lookup(clear: bool) {
+    let listener = TcpListener::bind(LOOPBACK).await.unwrap();
+    let a = listener.local_addr().unwrap();
+    let (b, udp) = udp_destination(a).await;
+    let (core, _) = server_directory("global-dns-cancel", [a, b], false).await;
+    core.note_ed2k_server_metadata(
+        &b.to_string(),
+        None,
+        None,
+        Some("localhost".into()),
+        None,
+        vec![],
+    )
+    .await
+    .unwrap();
+    core.connect_ed2k_server(&a.to_string())
+        .await
+        .unwrap()
+        .unwrap();
+    let mut stream = login(&listener).await;
+    accept_login(&core, &mut stream, &listener).await;
+
+    let request = |query: &str| SearchCreate {
+        query: query.into(),
+        method: "global".into(),
+        ..Default::default()
+    };
+    let first = core.create_search(request("retired")).await.unwrap();
+    let original = read_keyword(&mut stream).await;
+
+    // Tokio runs lookup_host("localhost", port) on the blocking pool. Hold
+    // its sole worker before the TCP reply starts the global sweep. Dropping
+    // release on test failure also unblocks the worker during runtime shutdown.
+    let (ready, started) = tokio::sync::oneshot::channel();
+    let (release, gate) = tokio::sync::oneshot::channel::<()>();
+    let worker = tokio::task::spawn_blocking(move || {
+        ready.send(()).unwrap();
+        gate.blocking_recv()
+    });
+    started.await.unwrap();
+    send(&mut stream, 0xe3, 0x33, &0u32.to_le_bytes()).await;
+    loop {
+        let progress = core
+            .search_progress(&first.id)
+            .await
+            .expect("active search");
+        if progress.phase == "global-server-sweep" {
+            assert_eq!(
+                (progress.completed_units, progress.total_units),
+                (0, Some(1))
+            );
+            break;
+        }
+        sleep(POLL).await;
+    }
+    if clear {
+        core.clear_searches().await.unwrap();
+    } else {
+        assert!(core.delete_search(&first.id).await.unwrap());
+    }
+
+    // The real queue must dispatch its next search before DNS can finish.
+    let second = core.create_search(request("current")).await.unwrap();
+    let current = read_keyword(&mut stream).await;
+    assert_ne!(original, current);
+    release.send(()).unwrap();
+    worker.await.unwrap().unwrap();
+    send(&mut stream, 0xe3, 0x33, &0u32.to_le_bytes()).await;
+    let mut packet = [0; 128];
+    loop {
+        let n = udp.recv(&mut packet).await.unwrap();
+        if packet[..n].starts_with(&[0xe3, 0x98]) {
+            assert_eq!(&packet[2..n], current.as_slice(), "late retired search");
+            break;
+        }
+    }
+    assert!(core.stop_search(&second.id).await.unwrap());
+    while let Ok(n) = udp.try_recv(&mut packet) {
+        assert!(
+            !packet[..n].starts_with(&[0xe3, 0x98]),
+            "extra global query"
+        );
+    }
+    assert!(core.search_progress(&first.id).await.is_none());
+    assert!(
+        core.metadata_store
+            .search_header(first.id.parse().unwrap())
+            .unwrap()
+            .is_none()
+    );
+    core.disconnect_ed2k().await.unwrap();
+}
+
+fn run_lookup_retirement(clear: bool) {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap()
+        .block_on(async {
+            timeout(BUDGET * 2, retire_during_lookup(clear))
+                .await
+                .expect("the next search must not wait for the retired lookup");
+        });
+}
+
+#[test]
+fn removing_a_global_search_releases_the_lane_during_dns() {
+    run_lookup_retirement(false);
+}
+
+#[test]
+fn clearing_searches_releases_the_global_lane_during_dns() {
+    run_lookup_retirement(true);
 }
 
 #[tokio::test]

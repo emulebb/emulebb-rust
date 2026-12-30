@@ -83,6 +83,125 @@ async fn stream_baseline_precedes_identity_only_create_and_remove_notifications(
     );
 }
 
+#[tokio::test]
+async fn stalled_authenticated_bodies_and_observers_leave_download_commands_responsive() {
+    use crate::request_body_policy::MAX_API_REQUEST_BODY_BYTES;
+    use axum::body::Bytes;
+    use emulebb_ed2k::ed2k_transfer::TransferPersistenceLimits;
+    use futures_util::stream;
+    use std::{convert::Infallible, sync::Weak, time::Duration};
+    use tokio::time::{Instant, timeout_at};
+
+    const READS: usize = 4;
+    const PREFIX: usize = MAX_API_REQUEST_BODY_BYTES - 1;
+    let core =
+        Arc::new(EmulebbCore::new_in_memory("test", FileIndex::in_memory().unwrap()).unwrap());
+    let app = router(
+        core.clone(),
+        RestServerSettings {
+            api_key: "secret".into(),
+            web_root_dir: None,
+        },
+    );
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let subscribe = async |cursor: Option<&str>| {
+        let mut request = Request::get("/api/v1/events").header("X-API-Key", "secret");
+        if let Some(id) = cursor {
+            request = request.header("Last-Event-ID", id);
+        }
+        let request = request.body(Body::empty()).unwrap();
+        let response = app.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let mut stream = response.into_body().into_data_stream();
+        let frame = timeout_at(deadline, stream.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        (stream, String::from_utf8(frame.to_vec()).unwrap())
+    };
+    let (observer, initial) = subscribe(None).await;
+    let cursor = initial
+        .lines()
+        .find_map(|s| s.strip_prefix("id: "))
+        .unwrap();
+
+    // Take a weak reference only when middleware pulls each distinct body.
+    // Never send EOF. The partial requests must not own a handler or a writer.
+    let body_deadline = crate::RemoteBodyDeadline(deadline + Duration::from_secs(30));
+    let mut reads = tokio::task::JoinSet::new();
+    let mut owners = Vec::new();
+    for _ in 0..READS {
+        let (started, pulled) = tokio::sync::oneshot::channel();
+        let prefix = stream::once(async move {
+            let bytes = Arc::<[u8]>::from(vec![b' '; PREFIX]);
+            started.send(Arc::downgrade(&bytes)).unwrap();
+            Ok::<_, Infallible>(Bytes::from_owner(bytes))
+        });
+        let request = Request::post("/api/v1/downloads")
+            .header("X-API-Key", "secret")
+            .header(header::CONTENT_TYPE, "application/json")
+            .extension(body_deadline)
+            .body(Body::from_stream(prefix.chain(stream::pending())))
+            .unwrap();
+        reads.spawn(app.clone().oneshot(request));
+        owners.push(timeout_at(deadline, pulled).await.unwrap().unwrap());
+    }
+    let buffered = || {
+        owners
+            .iter()
+            .filter_map(Weak::upgrade)
+            .map(|bytes| bytes.len())
+            .sum::<usize>()
+    };
+    assert_eq!(buffered(), READS * PREFIX);
+
+    let browse = request_response(&app, "GET", "/api/v1/downloads", None);
+    let response = timeout_at(deadline, browse).await.expect("operator list");
+    assert_eq!(response.status(), StatusCode::OK);
+    let mut pages = response.into_body().into_data_stream();
+    let page = pages.next().await.unwrap().unwrap();
+    drop(pages);
+    // A zero-byte projection leaves only the wire backing charged against
+    // the isolated transfer budget. Probe both sides of its exact boundary.
+    let reserve = async |bytes| {
+        let counts = core.download_counts().await.unwrap();
+        let probe = counts.try_project(0, |_| Ok(())).unwrap();
+        probe.try_project(bytes, |_| Ok(()))
+    };
+    let limit = TransferPersistenceLimits::default().transient_bytes();
+    reserve(limit - page.len()).await.unwrap();
+    let error = reserve(limit - page.len() + 1).await.unwrap_err();
+    assert!(matches!(
+        error.downcast_ref::<emulebb_core::LocalMutationError>(),
+        Some(emulebb_core::LocalMutationError::Busy)
+    ));
+
+    timeout_at(deadline, create(&app, 0x72, Some(16), "stopped"))
+        .await
+        .expect("operator create and detail read");
+    let queued = core.download_event_diagnostics();
+    assert_eq!(queued.subscriber_count, 1);
+    assert_eq!(queued.queued_event_count, 1);
+    assert_eq!(queued.latest_event_id, 1);
+    assert_eq!(buffered(), READS * PREFIX);
+    drop(page);
+    reserve(limit).await.unwrap();
+    drop(observer);
+    assert_eq!(core.download_event_diagnostics().subscriber_count, 0);
+
+    let (stream, text) = subscribe(Some(cursor)).await;
+    let expected = format!("id: {}:{}", queued.epoch, queued.latest_event_id);
+    assert!(text.lines().any(|line| line == expected));
+    assert!(text.contains("event: sync.reset"));
+    assert!(text.contains(r#""reason":"reconnect""#));
+    drop(stream);
+    assert_eq!(core.download_event_diagnostics().subscriber_count, 0);
+    reads.shutdown().await;
+    assert_eq!(buffered(), 0);
+    assert_eq!(core.download_counts().await.unwrap().unfinished, 1);
+}
+
 async fn create(app: &Router, hash: u8, size: Option<u64>, intent: &str) -> Value {
     let response=request_response(app,"POST","/api/v1/downloads",Some(json!({
         "source":{"type":"content","hash":format!("{hash:02x}").repeat(16),"name":"Sample.bin","sizeBytes":size},"intent":intent

@@ -15,7 +15,7 @@ use emulebb_ed2k::ed2k_server::{
 };
 use emulebb_kad_proto::Ed2kHash;
 use emulebb_metadata::DownloadDiscoverySource;
-use std::{net::SocketAddr, time::Duration};
+use std::{collections::HashMap, net::SocketAddr, time::Duration};
 use tokio::sync::{OwnedMutexGuard, oneshot};
 use tokio_util::sync::CancellationToken;
 
@@ -153,11 +153,39 @@ impl EmulebbCore {
                 timeout: Duration::from_secs(config.connect_timeout_secs.max(15)),
                 cancel: &cancel_walk,
             };
+            // Match the connected TCP generation fence. Prepare only the
+            // bounded server windows and carry no content locks across I/O.
+            let mut permits = HashMap::new();
+            for target in options.admission_targets() {
+                let hash = target.file_hash;
+                let job = &batch.transfers[&hash];
+                if !core.download_attempts.may_discover(job.token, hash) {
+                    continue;
+                }
+                let permit = tokio::select! {
+                    biased;
+                    () = shutdown.cancelled() => return,
+                    () = cancel_walk.cancelled() => return,
+                    result = core.ed2k_transfers.download_source_permit(job.token, hash, job.size_bytes) => result,
+                };
+                match permit {
+                    Ok(Some(permit)) => {
+                        permits.insert(hash, (job.token, permit));
+                    }
+                    Ok(None) => {}
+                    Err(error) => tracing::debug!(%hash, %error, "UDP source request admission deferred"),
+                }
+            }
+            let eligible = |hash, size| {
+                permits.get(&hash).is_some_and(|(token, permit)| {
+                    core.download_attempts.may_discover(*token, hash) && permit.admits(hash, size)
+                })
+            };
             // Keep socket reads and SQLite writes separate but bounded by
             // backpressure. Both futures finish under the same walk lease.
             let (tx, rx) = tokio::sync::mpsc::channel(4);
             let search = options.stream_with_sibling_drain(
-                request.hash, &shutdown, |hashes, sent_at| walk.record_send(hashes, sent_at), tx,
+                request.hash, &shutdown, eligible, |hashes, sent_at| walk.record_send(hashes, sent_at), tx,
             );
             let apply = core.apply_udp_source_results(&network, &batch, &mut request, rx, &shutdown);
             let (search, result) = tokio::join!(search, apply);
