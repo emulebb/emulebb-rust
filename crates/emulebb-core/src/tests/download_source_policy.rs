@@ -680,6 +680,57 @@ async fn ordinary_download_probes_a_known_peer_before_waiting_for_discovery() {
 }
 
 #[tokio::test]
+async fn waiting_kad_preparation_registers_the_real_buddy_before_a_payload_slot() {
+    use emulebb_ed2k::{ReaskCommand, reask_command_channel};
+    let CallbackFixture {
+        core,
+        target,
+        mut source,
+        receiver,
+        ..
+    } = callback_fixture().await;
+    let (handle, mut commands) = reask_command_channel();
+    *core.ed2k_reask_handle.lock().unwrap() = Some(handle);
+    let guard = core
+        .download_attempts
+        .try_prepare(target.token, target.hash)
+        .unwrap();
+    assert!(
+        guard.reask.is_none(),
+        "the selected payload path has not run"
+    );
+    let buddy = [
+        0x21, 0x43, 0x65, 0x87, 0xaf, 0xfe, 0x13, 0x33, 0xe4, 0x93, 0xac, 0x6a, 0x70, 0xe1, 0x0e,
+        0x8f,
+    ];
+    source.buddy_id = Some(buddy);
+    source.buddy_endpoint = Some((Ipv4Addr::LOCALHOST, receiver.local_addr().unwrap().port()));
+    source.obfuscation_options = None;
+    let cancel = CancellationToken::new();
+    let _ = core
+        .prepare_callback_source(&guard, &source, &[false], &cancel)
+        .await
+        .unwrap();
+    let ReaskCommand::Register(args) = commands.try_recv().expect("Kad-only queue registration")
+    else {
+        panic!("unexpected reask command")
+    };
+    assert_eq!(args.job_token, target.token);
+    assert_eq!(args.file_hash, target.hash);
+    assert_eq!(args.buddy_id, Some(buddy));
+    assert_eq!(args.buddy_endpoint, source.buddy_endpoint);
+    assert_eq!(args.endpoint, (source.ip, source.source_udp_port.unwrap()));
+    assert_eq!(args.initial_reask_delay, Duration::ZERO);
+    assert!(commands.try_recv().is_err());
+    cancel.cancel();
+    let _ = core
+        .prepare_callback_source(&guard, &source, &[false], &cancel)
+        .await
+        .unwrap();
+    assert!(commands.try_recv().is_err());
+}
+
+#[tokio::test]
 async fn direct_callback_preparation_dispatches_udp_routes_without_hydration_or_udp_reask() {
     let CallbackFixture {
         core,

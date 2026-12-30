@@ -182,6 +182,44 @@ impl EmulebbCore {
         }
     }
 
+    /// A queued job can learn a Kad-only source without ever acquiring a
+    /// payload slot. The process UDP owner already preserves the first clock
+    /// on rediscovery, including a pending response on the same endpoint.
+    pub(crate) fn register_waiting_buddy(
+        &self,
+        guard: &crate::download_attempts::DownloadAttemptGuard,
+        source: &Ed2kFoundSource,
+        network: &crate::Ed2kNetworkConfig,
+    ) {
+        let Some((ip, port)) = source.buddy_endpoint else {
+            return;
+        };
+        let handle = self.ed2k_reask_handle.lock().unwrap().clone();
+        if handle.is_none()
+            || !source.has_kad_buddy_reask_target()
+            || !emulebb_ed2k::ed2k_transfer::KadCallbackSender::relay_allowed(
+                (ip, port).into(),
+                source.ip,
+                &network.ip_filter,
+                &self.ed2k_transfers.ban_store(),
+            )
+            || source.user_hash.is_some_and(|peer| {
+                self.ed2k_transfers
+                    .pending_direct_callback_hashes(guard.token(), guard.hash())
+                    .contains(&peer)
+            })
+        {
+            return;
+        }
+        crate::ed2k_buddy_reask::detach_kad_buddy_sources_for_reask(
+            handle.as_ref(),
+            guard.token(),
+            guard.hash(),
+            std::iter::once(source),
+            &mut Default::default(),
+        );
+    }
+
     /// Register before dispatch, then retain only metadata until selection admits payload.
     pub(crate) async fn prepare_callback_source<'a>(
         &self,
@@ -238,6 +276,7 @@ impl EmulebbCore {
         let result: anyhow::Result<Option<_>> = async {
             let dispatch = async {
                 let pending = if crate::kad_callback_initiator::is_kad_callback_candidate(source) {
+                    self.register_waiting_buddy(guard, source, network);
                     self.send_kad_buddy_callbacks(
                         network,
                         &target,

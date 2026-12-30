@@ -353,6 +353,17 @@ impl EmulebbCore {
         drop_self_sources(&mut discovered, &own);
         discovered
             .retain(|source| crate::source_allowed_by_policy(source, &network.ip_filter, &bans));
+        // Anonymous LowID sources cannot authenticate a TCP callback. They
+        // remain eligible for the same bounded UDP reask route.
+        for source in discovered
+            .iter()
+            .filter(|s| s.user_hash.is_none() && s.has_kad_buddy_reask_target())
+        {
+            if cancel.is_cancelled() || shutdown.is_cancelled() {
+                return Ok(DownloadPreparation::Waiting);
+            }
+            self.register_waiting_buddy(guard, source, network);
+        }
         for (primary, alternate) in kad_callback_routes(&discovered) {
             for source in std::iter::once(primary).chain(alternate) {
                 if cancel.is_cancelled() || shutdown.is_cancelled() {
