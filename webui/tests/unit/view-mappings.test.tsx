@@ -19,6 +19,7 @@ describe("canonical view mappings", () => {
     expect(status("Server")).toHaveTextContent("unavailable");
     expect(status("Kad")).toHaveTextContent("n/a");
     expect(status("Download")).toHaveTextContent("n/a");
+    expect(status("Upload (last 30 s)")).toHaveTextContent("n/a");
     expect(screen.queryByText("No downloads.")).not.toBeInTheDocument();
     expect(screen.queryByText("Hash reads")).not.toBeInTheDocument();
 
@@ -34,6 +35,22 @@ describe("canonical view mappings", () => {
     expect(status("Hashing")).toHaveTextContent("idle");
     expect(status("Download")).toHaveTextContent("0 B/s");
     expect(screen.getByText("No downloads.")).toBeVisible();
+  });
+
+  it("keeps the last server cycle separate from the current connection and shared catalog", () => {
+    const view = (connected: boolean, sharedFileCount: number) => <Overview snapshot={{ status: {
+      servers: { connected }, runtimeDiagnostics: {
+        sharedFileCount, ed2kPublish: { phase: "published", publishedEntries: 1 }, kadPublish: { phase: "waiting" }
+      }
+    } }} stats={{}} transfers={[]} kad={{ connected: true }} libraryScan={null} />;
+    const rendered = render(view(true, 1));
+    const phase = () => screen.getByText("eD2K publish").nextElementSibling;
+    expect(phase()).toHaveTextContent("offered");
+    expect(screen.getByText("Kad publish").nextElementSibling).toHaveTextContent("waiting");
+    rendered.rerender(view(false, 1));
+    expect(phase()).toHaveTextContent("waiting");
+    rendered.rerender(view(true, 0));
+    expect(phase()).toHaveTextContent("no files");
   });
 
   it("coalesces slow root reads, marks stale rows and pauses while hidden without losing the form", async () => {

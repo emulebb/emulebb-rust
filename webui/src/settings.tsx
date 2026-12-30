@@ -1,6 +1,6 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "preact/hooks";
 import { RefreshCw, Save } from "lucide-preact";
-import { RestClient, RestError, type ForwardedPortDiagnostics, type IpFilterStatus, type KadFirewallVerdict, type NatStatus, type NetworkReadiness, type NetworkStatus, type VpnGuardStatus } from "./api";
+import { RestClient, RestError, type BuddyServingLimit, type ForwardedPortDiagnostics, type IpFilterStatus, type KadFirewallVerdict, type NatStatus, type NetworkReadiness, type NetworkStatus, type VpnGuardStatus } from "./api";
 import { OperationCancelledError, type RunFunction } from "./views";
 import { errorMessage } from "./format";
 import { Metric } from "./components";
@@ -10,6 +10,13 @@ import {
 } from "./settingsModel";
 
 export type SettingsStatusCard = "network" | "nat" | "vpnGuard" | "ipFilter";
+
+export function focusSettingsSection(name: string) {
+  const element = Array.from(document.querySelectorAll<HTMLElement>("[data-settings-section]"))
+    .find((item) => item.dataset.settingsSection === name);
+  element?.scrollIntoView?.({ block: "start", behavior: "smooth" });
+  element?.focus({ preventScroll: true });
+}
 
 export function SettingsView(props: {
   settings: SettingsSnapshot | null;
@@ -29,6 +36,7 @@ export function SettingsView(props: {
   run: RunFunction;
   onSettingsSaved: (settings: SettingsSnapshot) => void;
   openSection: (name: string) => void;
+  registerDraft?: (restore: (() => void) | null) => void;
 }) {
   // WHY: A late read on tab re-entry must not replace a draft or silently
   // advance its save revision. Keep the original fields and snapshot together.
@@ -42,20 +50,35 @@ export function SettingsView(props: {
   const baseline = useMemo<SettingsDraft>(() => snapshot && fields ? settingsDraft(snapshot, fields) : {}, [snapshot, fields]);
   const draft = edit?.draft ?? baseline;
   const [busy, setBusy] = useState(false);
-  const admission = useRef(false);
+  const admission = useRef<AbortSignal | null>(null);
+  const release = (signal: AbortSignal) => {
+    if (admission.current !== signal) return;
+    admission.current = null;
+    setBusy(false);
+  };
   const [needsReload, setNeedsReload] = useState(false);
   const [saveError, setSaveError] = useState("");
   const [issues, setIssues] = useState<Record<string, string>>({});
   const clearEdit = () => {
     setEdit(null); setNeedsReload(false); setSaveError(""); setIssues({});
   };
-  useLayoutEffect(clearEdit, [props.sessionSignal]);
+  const editor = useRef<HTMLElement>(null);
+  const lastControl = useRef<HTMLElement | null>(null);
+  useLayoutEffect(() => {
+    // A request from an ended session must neither hold this editor busy
+    // nor clear a newer session's admission when the old request finishes.
+    const reset = () => {
+      admission.current = null;
+      setBusy(false);
+      lastControl.current = null;
+      clearEdit();
+    };
+    reset();
+    props.sessionSignal.addEventListener("abort", reset, { once: true });
+    return () => props.sessionSignal.removeEventListener("abort", reset);
+  }, [props.sessionSignal]);
   useEffect(() => {
-    if (!props.focusedSection) return;
-    const element = Array.from(document.querySelectorAll<HTMLElement>("[data-settings-section]"))
-      .find((item) => item.dataset.settingsSection === props.focusedSection);
-    element?.scrollIntoView({ block: "start", behavior: "smooth" });
-    element?.focus({ preventScroll: true });
+    if (props.focusedSection) focusSettingsSection(props.focusedSection);
   }, [props.focusedSection, editorLoaded]);
 
   const mappings = props.natStatus?.mappings?.length;
@@ -69,6 +92,31 @@ export function SettingsView(props: {
   useLayoutEffect(() => {
     if (edit && !dirty && !needsReload) clearEdit();
   }, [edit, dirty, needsReload]);
+  useLayoutEffect(() => {
+    const signal = props.sessionSignal;
+    if (!dirty || signal.aborted) return;
+    const beforeUnload = (event: BeforeUnloadEvent) => {
+      if (signal.aborted) return;
+      event.preventDefault();
+      event.returnValue = true;
+    };
+    const unregister = () => {
+      props.registerDraft?.(null);
+      window.removeEventListener("beforeunload", beforeUnload);
+    };
+    props.registerDraft?.(() => {
+      if (signal.aborted) return;
+      const target = lastControl.current;
+      if (target?.isConnected && !target.matches(":disabled")) target.focus();
+      else editor.current?.focus();
+    });
+    window.addEventListener("beforeunload", beforeUnload);
+    signal.addEventListener("abort", unregister, { once: true });
+    return () => {
+      signal.removeEventListener("abort", unregister);
+      unregister();
+    };
+  }, [dirty, props.registerDraft, props.sessionSignal]);
   const errors = new Map<string, string>();
   if (ready && fields) for (const field of fields) {
     try { parseSetting(field, draft[field.key]); }
@@ -86,15 +134,15 @@ export function SettingsView(props: {
     if (!snapshot || !fields || admission.current || !ready || !dirty || errors.size || needsReload) return;
     const patch = settingsPatch(snapshot, fields, draft);
     if (!patch) return;
-    admission.current = true; setBusy(true); setSaveError(""); setIssues({});
+    admission.current = signal; setBusy(true); setSaveError(""); setIssues({});
     try {
       const next = await props.client.patchSettings(patch, signal);
       // WHY: A completed server write or response can outlive browser cancellation.
-      if (signal.aborted) return;
+      if (signal.aborted || admission.current !== signal) return;
       clearEdit();
       props.onSettingsSaved(next);
     } catch (caught) {
-      if (signal.aborted) return;
+      if (signal.aborted || admission.current !== signal) return;
       const reload = !(caught instanceof RestError) || caught.status === 409 || caught.status >= 500;
       setNeedsReload(reload);
       setSaveError(reload ? `${errorMessage(caught)} Your edits are kept. Read the current settings before another save.` : errorMessage(caught));
@@ -104,23 +152,26 @@ export function SettingsView(props: {
           && typeof item.message === "string" && fields.some((field) => field.key === item.key)).map((item) => [item.key, item.message])));
       }
       throw caught;
-    } finally { admission.current = false; setBusy(false); }
+    } finally { release(signal); }
   };
   const reload = async () => {
     const signal = props.sessionSignal;
     if (signal.aborted) throw new OperationCancelledError();
     if (!fields || admission.current) return;
-    admission.current = true; setBusy(true);
+    admission.current = signal; setBusy(true);
     try {
       const next = await props.client.getSettings(signal);
-      if (signal.aborted) return;
+      if (signal.aborted || admission.current !== signal) return;
       clearEdit();
       props.onSettingsSaved(next);
     }
-    finally { admission.current = false; setBusy(false); }
+    finally { release(signal); }
   };
 
-  return <section class="panel card">
+  return <section class="panel card" ref={editor} tabIndex={-1} onFocusCapture={(event) => {
+    const target = event.target;
+    if (target instanceof HTMLElement && target.closest(".setting-editor")) lastControl.current = target;
+  }}>
     <div class="section-title"><h2>Settings</h2>{snapshot && surface && <div class="settings-actions">
       <button class="btn" type="button" disabled={busy} onClick={() => void props.run(reload, "Settings reloaded")}><RefreshCw size={15} />{dirty || needsReload ? "Discard and reload" : "Reload"}</button>
       <button class="btn" type="button" disabled={busy || !dirty} onClick={() => {
@@ -180,13 +231,17 @@ export function SettingsView(props: {
           {assignment.bindConflict && <p role="status" class="field-error">Port in use or restricted. Check that the daemon can bind both TCP and UDP on the tunnel. Automatic startup will retry.</p>}
         </>}
       </div>}
-      {serving && serving.capacity > 0 && <div class="view-grid compact-grid">
+      {serving && (serving.capacity > 0 || serving.limitingFactor) && <div class="view-grid compact-grid">
         <Metric label="Serving Kad Buddies" value={serving.active + " / " + serving.capacity} />
-        <Metric label="Available slots" value={serving.eligible ? String(serving.available) : "Awaiting reachability"} />
+        {serving.limitingFactor && <Metric label="Buddy slot limit" value={buddyLimitLabel[serving.limitingFactor] ?? "Unknown"} />}
+        <Metric label="Available slots" value={serving.eligible || serving.limitingFactor === "disabled"
+          ? String(serving.available) : "Awaiting reachability"} />
         <Metric label="Pending offers" value={String(serving.pending)} />
         <Metric label="Buddy signals written" value={String(serving.written)} />
         <Metric label="Buddy requests dropped" value={serving.dropped + " (" + serving.limited + " rate limited)"} />
       </div>}
+      {serving && serving.pending + serving.active > serving.capacity &&
+        <p role="status">New Buddy offers are paused. Existing connections and pending offers can finish.</p>}
       {rendezvous && rendezvous.received > 0 && <div class="view-grid compact-grid">
         <Metric label="Rendezvous forwarded" value={rendezvous.written + " of " + rendezvous.received + " requests"} />
         <Metric label="Endpoint hints sent" value={String(rendezvous.hints)} />
@@ -265,6 +320,29 @@ function localTime(seconds: number) {
   return new Date(seconds * 1000).toLocaleString();
 }
 
+const buddyLimitLabel: Record<BuddyServingLimit, string> = {
+  disabled: "Serving disabled",
+  operator: "Configured slot limit",
+  hardCeiling: "Daemon maximum",
+  connections: "Connection limit",
+  upload: "Upload limit",
+  uploadUnspecified: "No upload limit specified",
+};
+
+function settingHint(field: SettingField): string | undefined {
+  if (field.key === "network.autoSeedDiscovery") {
+    return "On startup, download initial lists for enabled networks that still need them. Turn this off to supply server.met or nodes.dat yourself. Changes take effect after restart.";
+  }
+  if (field.rule.kind !== "integer") return undefined;
+  if (field.key === "sharing.kadBuddyMaxSlots") {
+    return `Set 0 to stop serving other peers immediately. This daemon can still use its own Buddy. Upload and connection limits may reduce the maximum of ${field.rule.max} slots.`;
+  }
+  if (field.key === "sharing.kadPublishMaxPacketsPerSecond") {
+    return `Limit Kad file announcements to ${field.rule.min}–${field.rule.max} packets per second. Peer and network limits may reduce the rate.`;
+  }
+  return undefined;
+}
+
 const kadVerdictLabel: Record<KadFirewallVerdict, string> = {
   unknown: "Unknown", open: "Open", firewalled: "Firewalled"
 };
@@ -306,6 +384,8 @@ function SettingEditor(props: { field: SettingField; draft: SettingDraft; busy: 
   tcpPort?: string | null | undefined; saved: SettingsValue; schema: Record<string, unknown>; onChange: (draft: SettingDraft) => void }) {
   const { field, draft } = props;
   const label = settingLabel(field.key);
+  const hint = settingHint(field);
+  const hintId = hint ? "setting-hint-" + field.key : undefined;
   const volumeReserve = ["storage.minFreeProfileBytes", "storage.minFreeTempBytes", "storage.minFreeIncomingBytes"].includes(field.key);
   const disabled = props.busy || draft.mode === "default" || draft.unset;
   const list = ["dnsServers", "natBackends", "ipv4Cidrs"].includes(field.rule.kind);
@@ -323,6 +403,7 @@ function SettingEditor(props: { field: SettingField; draft: SettingDraft; busy: 
   return <fieldset class="setting-editor" disabled={props.busy}>
     <legend>{label} {field.application === "restart" && <span class="setting-badge">Restart</span>}</legend>
     <code class="setting-key">{field.key}</code>
+    {hint && <small id={hintId}>{hint}</small>}
     {field.rule.kind === "forwardedPortSource" && draft.text !== "configured" &&
       <small>Use a selected tunnel interface with VPN Guard set to Block. Disable automatic mapping and clear its initial requirement and external IP override. Both listeners will wait for one assigned port. Saved TCP and UDP values stay unchanged.</small>}
     <label class="check"><input class="form-check-input" type="checkbox" checked={draft.mode === "default"}
@@ -331,13 +412,13 @@ function SettingEditor(props: { field: SettingField; draft: SettingDraft; busy: 
         : { ...draft, mode: "custom" })} />Use default</label>
     {field.nullable && draft.mode === "custom" && <label class="check"><input class="form-check-input" type="checkbox" checked={draft.unset}
       aria-label={`Not set for ${label}`} onInput={(event) => props.onChange({ ...draft, unset: event.currentTarget.checked })} />{field.rule.kind === "integer" ? "Automatic" : "Not set"}</label>}
-    {field.rule.kind === "boolean" ? <label class="check"><input class="form-check-input" type="checkbox" aria-label={label}
+    {field.rule.kind === "boolean" ? <label class="check"><input class="form-check-input" type="checkbox" aria-label={label} aria-describedby={hintId}
       disabled={disabled} checked={draft.text === "true"} onInput={(event) => change(String(event.currentTarget.checked))} />Enabled</label>
       : list ? <label><span>{label}</span><textarea class="form-control" aria-label={label} disabled={disabled} value={draft.text}
         onInput={(event) => change(event.currentTarget.value)} /><small>One value per line, in order.</small></label>
       : values.length ? <label><span>{label}</span><select class="form-select" aria-label={label} disabled={disabled} value={draft.text}
         onChange={(event) => change(event.currentTarget.value)}>{values.map((value) => <option value={value} key={value}>{valueLabel(value)}</option>)}</select></label>
-      : <label><span>{label}</span><input class="form-control" aria-label={label} aria-invalid={props.error ? "true" : "false"}
+      : <label><span>{label}</span><input class="form-control" aria-label={label} aria-describedby={hintId} aria-invalid={props.error ? "true" : "false"}
         inputMode={field.rule.kind === "integer" ? "numeric" : "text"} disabled={disabled} value={draft.text} onInput={(event) => change(event.currentTarget.value)} /></label>}
     {props.tcpPort !== undefined && <button type="button" class="btn" disabled={props.busy || props.tcpPort === null}
       onClick={() => { if (props.tcpPort) props.onChange({ mode: "custom", text: props.tcpPort, unset: false }); }}>

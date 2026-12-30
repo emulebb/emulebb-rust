@@ -79,6 +79,47 @@ describe("Settings status ownership", () => {
     expect(await screen.findByText("42")).toBeInTheDocument();
   });
 
+  it("keeps conflicted edits and focus until discard, then clears the document warning after save", async () => {
+    const { readSettings } = mount();
+    const prompt = vi.fn(() => false);
+    vi.stubGlobal("confirm", prompt);
+    const mayUnload = () => window.dispatchEvent(new Event("beforeunload", { cancelable: true }));
+    const patch = vi.spyOn(RestClient.prototype, "patchSettings")
+      .mockRejectedValueOnce(new RestError("Settings changed.", 409, "SETTINGS_CONFLICT"))
+      .mockImplementation(async (edit) => applySettingsFixture(settingsFixture(), edit));
+    const nickname = await screen.findByLabelText("Nickname", { exact: true });
+    expect(mayUnload()).toBe(true);
+    fireEvent.click(screen.getByLabelText("Use default for Nickname"));
+    nickname.focus();
+    fireEvent.input(nickname, { target: { value: "Private draft" } });
+    click("Save");
+    await screen.findByText(/Your edits are kept/);
+    expect(mayUnload()).toBe(false);
+    click("Open NAT");
+    expect(document.activeElement).toHaveAttribute("data-settings-section", "nat");
+    expect(prompt).not.toHaveBeenCalled();
+    click("Open Logs");
+    await waitFor(() => expect(nickname).toHaveFocus());
+    expect(prompt).toHaveBeenCalledOnce();
+    expect(window.location.pathname).toBe("/settings");
+    expect(nickname).toHaveValue("Private draft");
+    expect(readSettings).toHaveBeenCalledOnce();
+    expect(mayUnload()).toBe(false);
+    click("Discard and reload");
+    await waitFor(() => expect(nickname).toHaveValue("https://emulebb.org"));
+    expect(mayUnload()).toBe(true);
+    fireEvent.click(screen.getByLabelText("Use default for Nickname"));
+    fireEvent.input(nickname, { target: { value: "Saved" } });
+    expect(mayUnload()).toBe(false);
+    click("Save");
+    await screen.findByText("Settings saved");
+    expect(mayUnload()).toBe(true);
+    expect(patch).toHaveBeenCalledTimes(2);
+    click("Open Logs");
+    expect(prompt).toHaveBeenCalledOnce();
+    expect(window.location.pathname).toBe("/logs");
+  });
+
   it.each(["clean", "dirty", "conflicted"])("handles a delayed read on re-entry with a %s editor", async (state) => {
     const { readSettings } = mount();
     const patch = vi.spyOn(RestClient.prototype, "patchSettings")

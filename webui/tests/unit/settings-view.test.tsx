@@ -69,6 +69,7 @@ describe("NAT status", () => {
     expect(screen.getByText("Granted mappings").parentElement).toHaveTextContent("1");
     expect(screen.getByText("Serving Kad Buddies").parentElement).toHaveTextContent("2 / 8");
     expect(screen.getByText("Available slots").parentElement).toHaveTextContent("5");
+    expect(screen.queryByText("Buddy slot limit")).toBeNull();
     expect(screen.getByText("Buddy signals written").parentElement).toHaveTextContent("3");
     expect(screen.getByText("Buddy requests dropped").parentElement).toHaveTextContent("2 (1 rate limited)");
     expect(screen.getByText("Rendezvous forwarded").parentElement).toHaveTextContent("4 of 12 requests");
@@ -88,7 +89,7 @@ describe("NAT status", () => {
     mount(settingsFixture(), { enabled: false }, null, { diagnostics: {
       readiness: "starting", egress: { ed2kServer: null, stun: null }, ed2kServerVerdict: "unknown",
       ed2kCallbackRefreshPending: false, kadTcpVerdict: "unknown", kadUdpVerdict: "unknown",
-      buddyServing: { eligible: false, capacity: 0, active: 0, pending: 0, available: 0, oldestSecs: 0,
+      buddyServing: { eligible: false, capacity: 0, limitingFactor: "disabled", active: 0, pending: 0, available: 0, oldestSecs: 0,
         admitted: 0, refused: 0, expired: 0, callbacks: 0, reasks: 0, dropped: 0, limited: 0, written: 0, forwardedBytes: 0,
           rendezvous: { received: 0, queued: 0, written: 0, hints: 0, punches: 0, failures: 0,
             incompatible: 0, refused: 0, unknown: 0, limited: 0, malformed: 0, expired: 0 } },
@@ -96,6 +97,8 @@ describe("NAT status", () => {
         lastChangedAtUnixSecs: 1_800_000_000, lastConfirmedAtUnixSecs: 1_800_000_001 },
       endpoints: []
     } });
+    expect(screen.getByText("Buddy slot limit").parentElement).toHaveTextContent("Serving disabled");
+    expect(screen.getByText("Available slots").parentElement).toHaveTextContent("0");
     expect(screen.getByText("Port source").parentElement).toHaveTextContent("Gluetun");
     expect(screen.getByText("Assigned peer port").parentElement).toHaveTextContent("45678");
     expect(screen.getByText(/Port in use or restricted/)).toBeInTheDocument();
@@ -105,6 +108,28 @@ describe("NAT status", () => {
     expect(screen.queryByText(/server ID applies to the previous assignment/)).toBeNull();
     expect(screen.queryByText("Rendezvous forwarded")).toBeNull();
     expect(screen.queryByText("eD2K peer TCP listener")).toBeNull();
+  });
+
+  it.each([
+    { limitingFactor: "upload" as const, capacity: 0, reason: "Upload limit" },
+    { limitingFactor: "operator" as const, capacity: 2, reason: "Configured slot limit" },
+    { limitingFactor: "connections" as const, capacity: 2, reason: "Connection limit" },
+  ])("explains why new Buddy offers pause after a $limitingFactor reduction", ({ limitingFactor, capacity, reason }) => {
+    mount(settingsFixture(), null, null, { diagnostics: {
+      readiness: "ready", egress: { ed2kServer: null, stun: null }, ed2kServerVerdict: "high_id",
+      ed2kCallbackRefreshPending: false, kadTcpVerdict: "open", kadUdpVerdict: "open",
+      buddyServing: { eligible: true, capacity, limitingFactor, active: 2, pending: 1, available: 0, oldestSecs: 70,
+        admitted: 3, refused: 1, expired: 0, callbacks: 3, reasks: 1, dropped: 2, limited: 1, written: 3, forwardedBytes: 120,
+        rendezvous: { received: 0, queued: 0, written: 0, hints: 0, punches: 0, failures: 0,
+          incompatible: 0, refused: 0, unknown: 0, limited: 0, malformed: 0, expired: 0 } },
+      forwardedPort: { source: "configured", status: "configured", port: null, bindConflict: false,
+        lastConfirmedAtUnixSecs: null, lastChangedAtUnixSecs: null },
+      endpoints: [],
+    } });
+    expect(screen.getByText("Serving Kad Buddies").parentElement).toHaveTextContent(`2 / ${capacity}`);
+    expect(screen.getByText("Buddy slot limit").parentElement).toHaveTextContent(reason);
+    expect(screen.getByText("Available slots").parentElement).toHaveTextContent("0");
+    expect(screen.getByText(/New Buddy offers are paused/)).toHaveAttribute("role", "status");
   });
 
   it.each<NatStatus>([
@@ -133,6 +158,32 @@ describe("canonical settings", () => {
     expect(parseSetting(field, { ...draft, text })).toBe(text);
     expect(parseSetting(field, { ...draft, text: "\ufeff" })).toBe("\ufeff");
     expect(parseSetting(field, { ...draft, unset: true })).toBeNull();
+  });
+
+  it("validates both Kad limits and saves zero Buddy slots as a live setting", async () => {
+    const { patch, session } = mount();
+    const slots = "Maximum Kad Buddy slots";
+    const rate = "Kad publishing packets per second";
+    const input = screen.getByLabelText(slots, { exact: true });
+    expect(input).toHaveValue("8");
+    expect(input).toHaveAccessibleDescription(/can still use its own Buddy/);
+    expect(screen.getByLabelText(rate, { exact: true })).toHaveAccessibleDescription(/2–128 packets per second/);
+    useCustom(slots);
+    useCustom(rate);
+    fill(slots, "9");
+    fill(rate, "1");
+    expect(screen.getByRole("button", { name: /^Save$/ })).toBeDisabled();
+    fill(slots, "0");
+    expect(screen.getByRole("button", { name: /^Save$/ })).toBeDisabled();
+    fill(rate, "2");
+    save();
+    await waitFor(() => expect(patch).toHaveBeenCalledWith({
+      expectedRevision: "9007199254740993",
+      set: { sharing: { kadBuddyMaxSlots: 0, kadPublishMaxPacketsPerSecond: 2 } }
+    }, session.signal));
+    await waitFor(() => expect(input).toBeEnabled());
+    expect(input).toHaveValue("0");
+    expect(screen.queryByText("Saved changes require a daemon restart.")).toBeNull();
   });
 
   it("copies a validated TCP port once and saves two independent settings in one revision", async () => {
@@ -272,13 +323,14 @@ describe("canonical settings", () => {
     let complete!: (value: SettingsSnapshot) => void;
     const held = new Promise<SettingsSnapshot>((resolve) => { complete = resolve; });
     const nickname = screen.getByLabelText<HTMLInputElement>("Nickname", { exact: true });
-    let expectedNickname = nickname.value;
+    const savedNickname = nickname.value;
     if (method === "PATCH") {
       patch.mockReturnValueOnce(held);
-      expectedNickname = "Held draft";
+      const expectedNickname = "Held draft";
       useCustom("Nickname");
       fill("Nickname", expectedNickname);
       save();
+      expect(nickname).toHaveValue(expectedNickname);
       expect(patch).toHaveBeenCalledExactlyOnceWith(
         { expectedRevision: "9007199254740993", set: { network: { nickname: expectedNickname } } },
         session.signal,
@@ -289,15 +341,17 @@ describe("canonical settings", () => {
       expect(read).toHaveBeenCalledExactlyOnceWith(session.signal);
     }
 
+    await act(async () => { session.abort(); });
+    expect(nickname).toHaveValue(savedNickname);
+    expect(screen.getByRole("button", { name: /^Reload$/ })).toBeEnabled();
     await act(async () => {
-      session.abort();
       complete(applySettingsFixture(settingsFixture(), {
         expectedRevision: "9007199254740993", set: { network: { nickname: "Previous session" } },
       }));
       await held;
     });
     expect(saved).not.toHaveBeenCalled();
-    expect(nickname).toHaveValue(expectedNickname);
+    expect(nickname).toHaveValue(savedNickname);
   });
 
   it("reports live application failure without claiming that saved values are running", () => {

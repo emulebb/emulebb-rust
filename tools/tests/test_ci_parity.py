@@ -332,13 +332,24 @@ class CiParityTests(unittest.TestCase):
         self.assertNotIn("needs", shutdown)
         for name in ("change-scope", "single-active-pr", "optional-platform-ci"):
             self.assertIn(f"!({lane})", jobs[name]["if"])
-        for pin in ("SHUTDOWN_HARNESS_REF", "SHUTDOWN_TOOLING_REF"):
-            self.assertRegex(shutdown["env"][pin], r"^[a-f0-9]{40}$")
-        self.assertRegex(shutdown["env"]["SHUTDOWN_CONTRACT_SHA256"], r"^[a-f0-9]{64}$")
-        manifest = json.loads((ROOT / "tools/ci-toolchain.json").read_bytes())
-        self.assertEqual(shutdown["env"]["SHUTDOWN_HARNESS_REF"], manifest["inputs"]["emulebb-build-tests"])
-        self.assertEqual(shutdown["env"]["SHUTDOWN_TOOLING_REF"], manifest["inputs"]["emulebb-tooling"])
-        self.assertEqual(shutdown["env"]["SHUTDOWN_CONTRACT_SHA256"], manifest["openapi_sha256"])
+        steps = shutdown["steps"]
+        inputs = next(step for step in steps if step.get("id") == "shutdown-inputs")
+        self.assertEqual(inputs["run"], "python -I -B tools/rest_ci_replay.py source-inputs")
+        checked = next(step for step in steps if step.get("name") == "Verify exact checked-out inputs")
+        smoke = next(step for step in steps if step.get("name") == "Build and stop the exact standalone daemon")
+        for repo, pin, field in (
+            ("emulebb-build-tests", "SHUTDOWN_HARNESS_REF", "harnessSha"),
+            ("emulebb-tooling", "SHUTDOWN_TOOLING_REF", "toolingSha"),
+        ):
+            checkout = next(step for step in steps if step.get("with", {}).get("repository") == f"emulebb/{repo}")
+            self.assertLess(steps.index(inputs), steps.index(checkout))
+            expected = "${{ steps.shutdown-inputs.outputs." + field + " }}"
+            self.assertEqual(checkout["with"]["ref"], expected)
+            self.assertEqual(checked["env"][pin], expected)
+            self.assertIn(f'"${pin}"', checked["run"])
+        for step in (checked, smoke):
+            self.assertEqual(step["env"]["SHUTDOWN_CONTRACT_SHA256"], "${{ steps.shutdown-inputs.outputs.openapiSha256 }}")
+            self.assertIn('"$SHUTDOWN_CONTRACT_SHA256"', step["run"])
         script = "\n".join(step.get("run", "") for step in shutdown["steps"])
         self.assertIn('test "$EXPECTED_SOURCE_SHA" = "$GITHUB_SHA"', script)
         self.assertIn("cargo build --locked -p emulebb-daemon --bin emulebb-rust", script)

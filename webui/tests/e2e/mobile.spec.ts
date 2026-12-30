@@ -83,6 +83,7 @@ for (const width of [320, 390]) {
     await actions.getByRole("button", { name: "Start download", exact: true }).click();
     await trigger.click();
     await actions.getByRole("button", { name: "Verify download", exact: true }).click();
+    await expect(page.getByText("The daemon did not report what was verified.")).toBeVisible();
     expect(controls).toEqual(["downloads/stop", "downloads/start", "downloads/verify"]);
     await expect(page).toHaveURL("/downloads?from=phone");
     await trigger.click();

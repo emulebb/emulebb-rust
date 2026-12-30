@@ -19,6 +19,7 @@ export type AppRoute = {
   searchId?: string;
   downloadId?: string;
   fileHash?: string;
+  rootId?: string;
 };
 
 const TAB_PATHS: Record<Tab, string> = {
@@ -40,8 +41,14 @@ const TAB_PATHS: Record<Tab, string> = {
 
 const PATH_TABS = new Map(Object.entries(TAB_PATHS).map(([tab, path]) => [path, tab as Tab]));
 
-export function routeFromPathname(pathname: string): AppRoute | null {
+export function routeFromPathname(pathname: string, search = ""): AppRoute | null {
   const normalized = normalizePathname(pathname);
+  const fileMatch = /^\/library\/([0-9a-fA-F]{32})$/.exec(normalized);
+  if (normalized === TAB_PATHS.library || fileMatch) {
+    const ids = new URLSearchParams(search).getAll("rootId");
+    if (ids.length > 1 || (ids.length && !isResourceId(ids[0]))) return null;
+    return { tab: "library", fileHash: fileMatch?.[1].toLowerCase(), rootId: ids[0] };
+  }
   const tab = PATH_TABS.get(normalized);
   if (tab) {
     return { tab };
@@ -51,11 +58,9 @@ export function routeFromPathname(pathname: string): AppRoute | null {
   if (searchMatch && isSearchId(searchMatch[1])) return { tab: "search", searchId: searchMatch[1] };
 
   const downloadMatch = /^\/downloads\/([1-9]\d{0,18})$/.exec(normalized);
-  if (downloadMatch && isDownloadId(downloadMatch[1])) {
+  if (downloadMatch && isResourceId(downloadMatch[1])) {
     return { tab: "downloads", downloadId: downloadMatch[1] };
   }
-  const fileMatch = /^\/library\/([0-9a-fA-F]{32})$/.exec(normalized);
-  if (fileMatch) return { tab: "library", fileHash: fileMatch[1].toLowerCase() };
   return null;
 }
 
@@ -73,12 +78,15 @@ export function pathForSearch(searchId: string): string {
 export function pathForRoute(route: AppRoute): string {
   if (route.tab === "search" && route.searchId) return pathForSearch(route.searchId);
   if (route.tab === "downloads" && route.downloadId) return pathForDownload(route.downloadId);
-  if (route.tab === "library" && route.fileHash) return pathForLibraryFile(route.fileHash);
+  if (route.tab === "library") {
+    const path = route.fileHash ? pathForLibraryFile(route.fileHash) : pathForTab("library");
+    return route.rootId ? `${path}?rootId=${encodeURIComponent(route.rootId)}` : path;
+  }
   return pathForTab(route.tab);
 }
 
 export function pathForDownload(downloadId: string): string {
-  if (!isDownloadId(downloadId)) throw new Error(`Invalid download id: ${downloadId}`);
+  if (!isResourceId(downloadId)) throw new Error(`Invalid download id: ${downloadId}`);
   return `/downloads/${downloadId}`;
 }
 
@@ -87,7 +95,7 @@ export function pathForLibraryFile(fileHash: string): string {
   return `/library/${fileHash.toLowerCase()}`;
 }
 
-function isDownloadId(value: string): boolean {
+function isResourceId(value: string): boolean {
   return /^[1-9]\d{0,18}$/.test(value) && BigInt(value) <= 9_223_372_036_854_775_807n;
 }
 

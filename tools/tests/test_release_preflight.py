@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import importlib.util
 from io import StringIO
 import json
 import os
@@ -264,11 +265,12 @@ class ReleasePreflightTests(unittest.TestCase):
             stable[stable.index("--apk-builder-sha") + 1] = "6" * 40
             with (patch.object(sys, "argv", stable), patch.object(sys, "stdout", new_callable=StringIO),
                   patch.object(PREFLIGHT, "workspace_version", return_value="0.1.1"),
-                  patch.object(PREFLIGHT, "check_windows_profile_import_collection"),
+                  patch.object(PREFLIGHT, "check_windows_profile_import_collection") as collect,
                   patch.object(PREFLIGHT, "check_linux_appstream") as appstream,
                   patch.object(PREFLIGHT, "check_stable_inventory", return_value=[]) as inventory,
                   patch.object(PREFLIGHT, "check_freebsd_catalogs", return_value=[]) as catalogs):
                 PREFLIGHT.main()
+                collect.assert_called_once_with(PREFLIGHT.ROOT, harness, Path("openapi.yaml"))
                 appstream.assert_called_once_with(PREFLIGHT.ROOT, builder, "0.1.1")
                 inventory.assert_called_once_with(PREFLIGHT.ROOT, validator, "0.1.1", "6" * 40, "5" * 40)
                 catalogs.assert_called_once_with(validator)
@@ -357,13 +359,21 @@ class ReleasePreflightTests(unittest.TestCase):
     def test_windows_collection_uses_the_release_selector_and_pinned_contract(self) -> None:
         harness = Path("pinned-harness")
         contract = Path("pinned-tooling/openapi.yaml")
-        with (patch.dict(os.environ, {"GH_TOKEN": "fixture-token", "GITHUB_TOKEN": "fixture-token"}),
-              patch.object(PREFLIGHT.subprocess, "run") as process):
-            PREFLIGHT.check_windows_profile_import_collection(harness, contract)
+        source = Path("selected-rust")
+        names = ["collected-case"]
+        with (patch.dict(os.environ, {"GH_TOKEN": "fixture-token", "GITHUB_TOKEN": "fixture-token",
+                                      "PYTEST_ADDOPTS": "-k wrong", "PYTEST_PLUGINS": "unselected",
+                                      "LD_LIBRARY_PATH": "/hosted/libraries"}),
+              patch.object(PREFLIGHT.subprocess, "run") as process,
+              patch.object(PREFLIGHT, "verify_windows_profile_import_cases") as verify):
+            process.return_value.stdout = json.dumps(names)
+            PREFLIGHT.check_windows_profile_import_collection(source, harness, contract)
+            verify.assert_called_once_with(source, names)
 
-        self.assertEqual(process.call_args.args[0], [
-            sys.executable, "-I", "-B", "-m", "pytest", "-p", "no:cacheprovider", "--collect-only", "-m", "native",
-            PREFLIGHT.WINDOWS_PROFILE_IMPORT_TEST,
+        command = process.call_args.args[0]
+        self.assertEqual(command[:4], [sys.executable, "-I", "-B", "-c"])
+        self.assertEqual(command[5:], [
+            "-p", "no:cacheprovider", "--collect-only", "-m", "native", PREFLIGHT.WINDOWS_PROFILE_IMPORT_TEST,
         ])
         self.assertEqual(process.call_args.kwargs["cwd"], harness)
         self.assertTrue(process.call_args.kwargs["check"])
@@ -371,6 +381,45 @@ class ReleasePreflightTests(unittest.TestCase):
         self.assertEqual(environment["EMULEBB_REST_OPENAPI_CONTRACT_PATH"], str(contract))
         self.assertNotIn("GH_TOKEN", environment)
         self.assertNotIn("GITHUB_TOKEN", environment)
+        self.assertEqual(environment["LD_LIBRARY_PATH"], "/hosted/libraries")
+        self.assertNotIn("PYTEST_ADDOPTS", environment)
+        self.assertNotIn("PYTEST_PLUGINS", environment)
+        self.assertEqual(environment["PYTEST_DISABLE_PLUGIN_AUTOLOAD"], "1")
+
+    @unittest.skipUnless(importlib.util.find_spec("pytest"), "requires the release preflight dependencies")
+    def test_collects_windows_only_cases_and_rejects_stale_harness_before_packaging(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            source, harness = root / "source", root / "harness"
+            schema = source / "crates/emulebb-metadata/src/schema.rs"
+            schema.parent.mkdir(parents=True)
+            path, test = PREFLIGHT.WINDOWS_PROFILE_IMPORT_TEST.split("::")
+            suite = harness / path
+            suite.parent.mkdir(parents=True)
+            (harness / "pytest.ini").write_text(
+                "[pytest]\nmarkers = native\naddopts = -ra -m 'not native'\n", encoding="utf-8")
+
+            def collect(target: int, latest_fixture: int) -> None:
+                schema.write_text(f"pub const SCHEMA_VERSION: i64 = {target};\n", encoding="utf-8")
+                profiles = ["current", *(f"schema-{n}" for n in range(latest_fixture, 148, -1)), "published-nightly"]
+                suite.write_text(
+                    "import pytest\n"
+                    "@pytest.mark.native\n"
+                    "@pytest.mark.skipif(True, reason='Windows only')\n"
+                    "@pytest.mark.parametrize('flavor', ['stock', 'mfc'])\n"
+                    f"@pytest.mark.parametrize('profile', {profiles!r})\n"
+                    f"def {test}(flavor, profile):\n"
+                    "    raise AssertionError('collect only')\n", encoding="utf-8")
+                PREFLIGHT.check_windows_profile_import_collection(source, harness, root / "openapi.yaml")
+
+            collect(154, 153)
+            with self.assertRaisesRegex(RuntimeError, "schema 155.*Expected 16 cases, got 14") as caught:
+                collect(155, 153)
+            for flavor in ("stock", "mfc"):
+                self.assertIn(f"schema-154-{flavor}", str(caught.exception))
+            collect(155, 154)
+            self.assertFalse((harness / ".pytest_cache").exists())
+            self.assertFalse((suite.parent / "__pycache__").exists())
 
     def test_apk_preflight_reads_each_exact_role_through_the_pinned_checker(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

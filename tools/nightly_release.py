@@ -13,6 +13,7 @@ import tempfile
 import time
 import tomllib
 import xml.etree.ElementTree as ET
+from collections import Counter
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -497,6 +498,8 @@ def render_notes(
             "- In **Downloads**, open **Sources** to see how the client found a peer and which connection route it uses.",
             "- In **Search**, set **Minimum complete sources** with **Automatic** to use eD2K servers for that filter. "
             "If a server search ends early, you can still use the results and see why the list may be incomplete.",
+            "- When browsing shared files, **Reported by peer** shows ratings and media details in live and saved lists. "
+            "These details stay separate from your own ratings and library.",
             "- Stopping a download keeps source replies that are still on their way for other files.",
             "- After a public IP change, the daemon checks reachability again and refreshes the contact details it publishes on Kad.",
             "- When part of a shared folder is unreadable, the daemon retries the scan automatically, even after a restart.",
@@ -987,9 +990,35 @@ def download_profile_upgrade_fixture(output: Path, platform: str = "windows-x64"
         download.replace(output)
 
 
+def required_windows_profile_import_cases(target: int) -> set[str]:
+    """Return the exact pytest names for the selected Rust metadata schema."""
+    # The published Nightly supplies schema 147. Reconstructed profile imports
+    # start at 149. Rust migration tests exercise the intermediate 148 format.
+    if target < 150:
+        raise RuntimeError(f"Windows profile imports require schema 150 or newer, got {target}")
+    profiles = ["current", "published-nightly", *(f"schema-{n}" for n in range(149, target))]
+    test = "test_operator_import_reuses_shareddir_hashes_with_existing_profile"
+    return {f"{test}[{profile}-{flavor}]" for profile in profiles for flavor in ("stock", "mfc")}
+
+
+def verify_windows_profile_import_cases(source_root: Path, names: Sequence[str]) -> None:
+    """Apply the same case requirements to early collection and the final Windows report."""
+    target = metadata_schema_version((source_root / METADATA_SCHEMA_PATH).read_text(encoding="utf-8"))
+    required = required_windows_profile_import_cases(target)
+    observed = Counter(names)
+    if observed != Counter(required):
+        missing = sorted(required - observed.keys())
+        unexpected = sorted(observed.keys() - required)
+        duplicates = sorted(name for name, count in observed.items() if count > 1)
+        raise RuntimeError(
+            f"Incomplete Windows import matrix for schema {target}. Expected {len(required)} cases, got {len(names)}. "
+            f"Missing {missing}, unexpected {unexpected}, duplicates {duplicates}. "
+            "Check the pinned Harness profile fixtures against the selected Rust source."
+        )
+
+
 def verify_windows_profile_imports(report: Path, source_root: Path) -> None:
     """Require a passing stock and MFC import for every supported fixture."""
-    target = metadata_schema_version((source_root / METADATA_SCHEMA_PATH).read_text(encoding="utf-8"))
     document = ET.parse(report).getroot()
     suites = document.findall("testsuite")
     if document.tag != "testsuites" or len(suites) != 1:
@@ -1000,16 +1029,7 @@ def verify_windows_profile_imports(report: Path, source_root: Path) -> None:
             or suite.get("tests") != str(len(cases))
             or any(node.tag in {"skipped", "failure", "error"} for case in cases for node in case)):
         raise RuntimeError("Stable profile import and upgrade tests must pass without skips")
-    # The published Nightly supplies schema 147. Reconstructed profile imports
-    # start at 149. Rust migration tests exercise the intermediate 148 format.
-    if target < 150 or len(cases) != 2 * (target - 149 + 2):
-        raise RuntimeError(f"Incomplete Windows import matrix for schema {target}")
-    profiles = ["current", "published-nightly", *(f"schema-{n}" for n in range(149, target))]
-    test = "test_operator_import_reuses_shareddir_hashes_with_existing_profile"
-    required = {f"{test}[{profile}-{flavor}]" for profile in profiles for flavor in ("stock", "mfc")}
-    missing = required.difference(case.get("name") for case in cases)
-    if missing:
-        raise RuntimeError(f"Missing Windows profile import cases: {sorted(missing)}")
+    verify_windows_profile_import_cases(source_root, [case.get("name", "") for case in cases])
 
 
 def verify_profile_upgrade_fixtures(builder: Path, builder_sha: str, *, desktop_baseline: str = "nightly",

@@ -323,6 +323,7 @@ class TestNightlyNotes(unittest.TestCase):
                     self.assertLess(notes.index("Retry delivery"), notes.index("## Profile compatibility"))
                     self.assertIn("**Sources**", notes)
                     self.assertIn("**Minimum complete sources**", notes)
+                    self.assertIn("**Reported by peer**", notes)
                     self.assertIn("source replies", notes)
                     self.assertIn("public IP change", notes)
                     self.assertIn("retries the scan", notes)
@@ -615,6 +616,24 @@ class TestNightlyGatesAndRetention(unittest.TestCase):
                 NIGHTLY.download_profile_upgrade_fixture(output, platform, baseline="stable")
                 self.assertEqual(output.read_bytes(), payload)
 
+    def test_windows_import_matrix_rejects_duplicates_extras_and_wrong_names(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            source = Path(folder)
+            schema = source / NIGHTLY.METADATA_SCHEMA_PATH
+            schema.parent.mkdir(parents=True)
+            schema.write_text("pub const SCHEMA_VERSION: i64 = 155;\n", encoding="utf-8")
+            cases = sorted(NIGHTLY.required_windows_profile_import_cases(155))
+            self.assertEqual(len(cases), 16)
+            NIGHTLY.verify_windows_profile_import_cases(source, cases)
+            for actual, detail in (([*cases, cases[0]], "duplicates"),
+                                   ([*cases, "extra"], "unexpected"),
+                                   ([*cases[:-1], "wrong-name"], "unexpected"),
+                                   ([*cases[:-1], cases[0]], "duplicates")):
+                with self.subTest(actual=actual), self.assertRaisesRegex(RuntimeError, detail + r" \['"):
+                    NIGHTLY.verify_windows_profile_import_cases(source, actual)
+            with self.assertRaisesRegex(RuntimeError, "schema 150 or newer"):
+                NIGHTLY.required_windows_profile_import_cases(149)
+
     def test_windows_profile_evidence_must_cover_both_flavors_and_every_schema(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
@@ -634,6 +653,9 @@ class TestNightlyGatesAndRetention(unittest.TestCase):
             for fault in (valid.replace('skipped="0"', 'skipped="1"'),
                           valid.replace('/>', '><skipped/></testcase>', 1),
                           valid.replace('/>', '><failure/></testcase>', 1),
+                          valid.replace('/>', '><error/></testcase>', 1),
+                          valid.replace('tests="8"', 'tests="9"'),
+                          valid.replace(f'name="{names[1]}"', ""),
                           valid.replace(names[0], names[1]), valid.replace(names[3], names[2]),
                           valid.replace(f'<testcase name="{names[-1]}"/>', "")):
                 with self.subTest(fault=fault), self.assertRaises(RuntimeError):

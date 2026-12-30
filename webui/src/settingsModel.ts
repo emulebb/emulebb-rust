@@ -117,6 +117,9 @@ export function settingsPatch(snapshot: SettingsSnapshot, fields: SettingField[]
 }
 
 export function settingLabel(key: string): string {
+  if (key === "network.autoSeedDiscovery") return "Fetch initial discovery lists automatically";
+  if (key === "sharing.kadBuddyMaxSlots") return "Maximum Kad Buddy slots";
+  if (key === "sharing.kadPublishMaxPacketsPerSecond") return "Kad publishing packets per second";
   if (key === "network.wireIdentity") return "Client identity";
   if (key === "network.p2p.forwardedPortSource") return "Peer port source";
   if (key === "network.p2p.tcpPort") return "TCP listening port";

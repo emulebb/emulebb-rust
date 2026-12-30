@@ -44,6 +44,78 @@ describe("DiagnosticsView", () => {
     }
   });
 
+  it("distinguishes a stopped database worker, congestion and blocked subsystems", () => {
+    const counters = { admitted: 13, slowAdmission: 0, slowQueue: 1, slowService: 0, slowPublication: 0 };
+    const view = (available: boolean, faulted: boolean) => (
+      <DiagnosticsView
+        app={{}} capabilities={{}} client={new RestClient()}
+        run={async (operation) => { await operation(); }}
+        eventStreamStatus={{
+          mode: "polling", enabled: true, connected: false, reconnectAttempts: 0,
+          pollIntervalMs: 1_000, retryIntervalMs: 1_000
+        }}
+        runtimeDiagnostics={{
+          p2pEgressBlocked: true, diagnosticOutputBlocked: false, downloadsWaitingForStorage: 11,
+          persistence: { available, faulted, busy: 7, slowThresholdMs: 100, operator: counters,
+            bulk: { ...counters, slowService: 4 }, background: counters }
+        }}
+      />
+    );
+    const { rerender } = render(view(false, false));
+    const panel = within(screen.getByRole("region", { name: "Subsystem health" }));
+    expect(panel.getByText("Database worker").parentElement).toHaveTextContent("Not started");
+    expect(panel.queryByText(/database worker failed/)).toBeNull();
+    rerender(view(true, false));
+    expect(panel.getByText("Outbound peer traffic").parentElement).toHaveTextContent("Blocked");
+    expect(panel.getByText("Diagnostic output").parentElement).toHaveTextContent("Allowed");
+    expect(panel.getByText("Waiting for storage").parentElement).toHaveTextContent("11");
+    expect(panel.getByText("Busy rejections").parentElement).toHaveTextContent("7");
+    fireEvent.click(panel.getByText("Database work by class"));
+    expect(panel.getByText("Bulk").parentElement).toHaveTextContent("Slow operations 4");
+    expect(panel.getByText("Operator").parentElement).toHaveTextContent("Slow queue waits 1");
+    rerender(view(true, true));
+    expect(panel.getByText("Database worker").parentElement).toHaveTextContent("Faulted");
+    expect(panel.getByText(/database worker failed/)).toBeInTheDocument();
+  });
+
+  it("separates first publication, late refresh, local acknowledgements and destination pressure", () => {
+    const props = {
+      app: {}, capabilities: {}, client: new RestClient(),
+      eventStreamStatus: {
+        mode: "polling" as const, enabled: true, connected: false, reconnectAttempts: 0,
+        pollIntervalMs: 1_000, retryIntervalMs: 1_000
+      },
+      run: async (operation: () => Promise<unknown>) => { await operation(); }
+    };
+    const coverage = {
+      eligibleFiles: 100_000, firstSourceDue: 11, overdueSources: 2, firstKeywordDue: 8, overdueKeywords: 3,
+      attemptedFiles: 51, acknowledgedFiles: 44, attemptedKeywordFiles: 92, acknowledgedKeywordFiles: 69,
+      maxSourceOverdueMillis: 27_000, maxKeywordOverdueMillis: 15_000, sourceSlots: 8, keywordSlots: 4,
+      publishPacketsPerSecond: 86, operatorMaxPacketsPerSecond: 128, effectiveMaxPacketsPerSecond: 128,
+      capacityLimited: true, limitingFactor: "destinationWindow" as const, countsTruncated: true,
+      indexComplete: false, windowSeconds: 34, lookupDatagrams: 522, storeDatagrams: 316, destinationDeferrals: 12
+    };
+    const renderView = (value?: typeof coverage) => (
+      <DiagnosticsView {...props} runtimeDiagnostics={{ kadPublish: { phase: "running", coverage: value } }} />
+    );
+    const { rerender } = render(renderView(coverage));
+    const region = within(screen.getByRole("region", { name: "Kad publication" }));
+    expect(region.getByText(/100000 eligible files so far/)).toHaveTextContent("Packet budget 86/s");
+    expect(region.getByText(/may fall behind/)).toHaveTextContent("destination pacing window");
+    expect(region.getByText("Overdue sources").parentElement).toHaveTextContent("2");
+    expect(region.getByText("Longest keyword delay").parentElement).toHaveTextContent("15s");
+    expect(region.getByText("Source attempts").parentElement).toHaveTextContent("≥51");
+    expect(region.getByText("Keyword acknowledgements").parentElement).toHaveTextContent("≥69");
+    expect(region.getByText(/lower bounds/)).toHaveTextContent("another client");
+    expect(region.getByText(/12 destination deferrals/)).toBeInTheDocument();
+    rerender(renderView({ ...coverage, capacityLimited: false, indexComplete: true, countsTruncated: false }));
+    expect(region.queryByText(/may fall behind|lower bounds|Indexing is in progress/)).toBeNull();
+    expect(region.getByText("44")).toBeInTheDocument();
+    rerender(renderView());
+    expect(screen.queryByRole("region", { name: "Kad publication" })).toBeNull();
+    expect(screen.getByText("Kad Publish").parentElement).toHaveTextContent("running");
+  });
+
   it("downloads caller-owned inline diagnostic bundles", async () => {
     const bundle = {
       schema: "emulebb.diagnostic-bundle.v8" as const,

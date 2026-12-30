@@ -424,7 +424,7 @@ test("loads mocked dashboard data and navigates primary views", async ({ page })
   await expect(primaryViews.getByRole("link", { name: "Uploads", exact: true })).toHaveAccessibleDescription("2 active");
   await expect(topbar.locator(".header-transfer-rates")).toContainText("2.0 KiB/s");
   await expect(topbar.locator(".header-transfer-rates")).toContainText("1.0 KiB/s");
-  await expect(page).toHaveTitle("↓ 2.0 KiB/s · ↑ 1.0 KiB/s | eMuleBB WebUI");
+  await expect(page).toHaveTitle("↓ 2.0 KiB/s · ↑ 1.0 KiB/s (30 s) | eMuleBB WebUI");
   await expect(page.getByRole("button", { name: "Refresh", exact: true })).toHaveCount(0);
   const destinations = ["Dashboard", "Kad", "Servers", "Search", "Downloads", "Uploads", "Library",
     "Sharing", "Categories", "Peers", "Network", "Settings", "Diagnostics", "Logs"];
@@ -1076,7 +1076,7 @@ test("runs the complete server, Kad, search, download, and reconnect workflow", 
   await page.getByRole("link", { name: "Servers" }).click();
   const serversPanel = page.locator("section.panel").filter({ has: page.getByRole("heading", { name: "Servers" }) });
   await expect(serversPanel.getByText(/Server network: Disconnected/)).toBeVisible();
-  await serversPanel.getByRole("button", { name: "Import" }).click();
+  await serversPanel.getByRole("button", { name: "Import", exact: true }).click();
   await expect(page.getByText("server.met imported; the server list is ready")).toBeVisible();
   await serversPanel.locator("tbody tr", { hasText: "192.0.2.10:4661" }).getByTitle("Connect").click();
   await expect(serversPanel.getByText(/Server network: LowID/)).toBeVisible();
@@ -1087,7 +1087,7 @@ test("runs the complete server, Kad, search, download, and reconnect workflow", 
   await page.getByRole("link", { name: "Kad", exact: true }).click();
   const kadPanel = page.locator("section.panel").filter({ has: page.getByRole("heading", { name: "Kad" }) });
   await expect(kadPanel.getByText(/Kad network: Stopped/)).toBeVisible();
-  await kadPanel.getByRole("button", { name: "Import" }).click();
+  await kadPanel.getByRole("button", { name: "Import", exact: true }).click();
   await expect(page.getByText("Kad contacts saved in your profile database")).toBeVisible();
   await kadPanel.getByRole("button", { name: "Start" }).click();
   await expect(kadPanel.getByText(/Kad network: Connected/)).toBeVisible();
@@ -1375,6 +1375,39 @@ test("section resource operation forms validate endpoint addresses and ports", a
   expect(JSON.parse(bootstrapPost?.body ?? "{}")).toEqual({ address: "203.0.113.10", port: 4672 });
 });
 
+test("local discovery validates bytes and sends the selected file to its own endpoint", async ({ page }) => {
+  await page.route("**/api/v1/**", installMockApi([]));
+  for (const [section, name, path] of [
+    ["Servers", "server.met", "servers/operations/import-met-file"],
+    ["Kad", "nodes.dat", "kad/operations/import-nodes-file"]
+  ] as const) {
+    const received: Buffer[] = [];
+    await page.route("**/api/v1/" + path, async (route) => {
+      const request = route.request();
+      expect(request.method()).toBe("POST");
+      expect(request.headers()["content-type"]).toBe("application/octet-stream");
+      received.push(request.postDataBuffer()!);
+      await route.fulfill({ json: { data: { ok: true, recordsRead: 0, recordsAccepted: 0, bootstrapOnly: false } } });
+    });
+    await page.goto("/");
+    await page.getByRole("link", { name: section, exact: true }).click();
+    const file = page.getByLabel("Local " + name, { exact: true });
+    const submit = page.getByRole("button", { name: "Import local file" });
+    await expect(submit).toBeDisabled();
+    const mimeType = "application/octet-stream";
+    await file.setInputFiles({ name, mimeType, buffer: Buffer.alloc(8193) });
+    await expect(file).toHaveAttribute("aria-invalid", "true");
+    await expect(submit).toBeDisabled();
+    const buffer = Buffer.from(name === "server.met" ? [0xe0, 0, 0, 0, 0] : [0, 0, 0, 0]);
+    await file.setInputFiles({ name, mimeType, buffer });
+    await submit.click();
+    await expect(page.getByText(/Empty list confirmed/)).toBeVisible();
+    expect(received).toEqual([buffer]);
+    await expect(file).toHaveValue("");
+    await expect(submit).toBeDisabled();
+  }
+});
+
 test("section resource import forms validate HTTP URLs", async ({ page }) => {
   const requests: RecordedApiRequest[] = [];
   await page.route("**/api/v1/**", installMockApi(requests));
@@ -1383,7 +1416,7 @@ test("section resource import forms validate HTTP URLs", async ({ page }) => {
 
   await page.getByRole("link", { name: "Servers" }).click();
   const serversPanel = page.locator("section.panel").filter({ has: page.getByRole("heading", { name: "Servers" }) });
-  const serverImportButton = serversPanel.getByRole("button", { name: "Import" });
+  const serverImportButton = serversPanel.getByRole("button", { name: "Import", exact: true });
   const initialServerImportPosts = requests.filter((request) => request.method === "POST" && request.path === "servers/operations/import-met-url").length;
   const urlImportError = "must start with http:// or https://, include a host, contain no whitespace or control characters, and be at most 2048 characters.";
   const serverUrlError = `server.met URL ${urlImportError}`;
@@ -1409,7 +1442,7 @@ test("section resource import forms validate HTTP URLs", async ({ page }) => {
 
   await page.getByRole("link", { name: "Kad", exact: true }).click();
   const kadPanel = page.locator("section.panel").filter({ has: page.getByRole("heading", { name: "Kad" }) });
-  const kadImportButton = kadPanel.getByRole("button", { name: "Import" });
+  const kadImportButton = kadPanel.getByRole("button", { name: "Import", exact: true });
   const initialKadImportPosts = requests.filter((request) => request.method === "POST" && request.path === "kad/operations/import-nodes-url").length;
   await expect(kadPanel.getByPlaceholder("nodes.dat URL")).toHaveValue("https://upd.emule-security.org/nodes.dat");
   await expect(kadImportButton).toBeEnabled();
@@ -1554,12 +1587,13 @@ test("shared file metadata form validates rating and priority contract", async (
   await page.goto("/");
   await page.getByRole("link", { name: "Library" }).click();
   const metadataPanel = page.locator("section.panel").filter({ has: page.getByRole("heading", { name: "Metadata" }) });
-  await expect(metadataPanel.getByText("Published", { exact: true })).toBeVisible();
+  await expect(metadataPanel.getByText("Offered", { exact: true })).toBeVisible();
   await expect(metadataPanel.getByText("Partial", { exact: true })).toBeVisible();
   const epoch = await page.evaluate(() => new Date(0).toLocaleString());
   const success = await page.evaluate(() => new Date(1_700_000_000 * 1000).toLocaleString());
-  await expect(metadataPanel.locator("dd").filter({ hasText: "1/2 keywords" })).toHaveAttribute("title", `Last confirmed success: ${epoch}`);
-  await expect(metadataPanel.locator("dd").filter({ hasText: "Published" })).toHaveAttribute("title", `Sent to the connected server; eD2K servers do not acknowledge individual files. Last confirmed success: ${success}`);
+  await expect(metadataPanel.getByText(`Last successful publish · ${epoch}`, { exact: true })).toBeVisible();
+  await expect(metadataPanel.getByText(`Last offer · ${success}`, { exact: true })).toBeVisible();
+  await expect(metadataPanel.getByText(/eD2K servers do not acknowledge individual files/)).toBeVisible();
 
   await expect(metadataPanel.getByText("Publishing", { exact: true })).toBeVisible();
   await expect(metadataPanel.getByText("Shared Sample.bin")).toBeVisible();
@@ -1732,6 +1766,68 @@ test("library locations browse one cached copy page at a time", async ({ page })
   await expect(locations.getByRole("button", { name: "Next page" })).toBeDisabled();
   const latest = requests.filter((request) => request.path.endsWith("/locations")).at(-1);
   expect(new URLSearchParams(latest?.query ?? "").get("cursor")).toBe("location-next");
+});
+
+test("Settings guards document reload and canceled Forward without replacing the draft", async ({ page }) => {
+  await page.route("**/api/v1/**", installMockApi([]));
+  await page.goto("/settings");
+  const nickname = page.getByLabel("Nickname", { exact: true });
+  const logs = page.getByRole("navigation", { name: "Primary views" }).getByRole("link", { name: "Logs" });
+  await logs.click();
+  await page.goBack();
+  await page.getByLabel("Use default for Nickname").uncheck();
+  await nickname.fill("Unsaved nickname");
+
+  const beforeReload = page.waitForEvent("dialog");
+  await page.evaluate(() => { setTimeout(() => location.reload(), 0); });
+  const warning = await beforeReload;
+  expect(warning.type()).toBe("beforeunload");
+  await warning.dismiss();
+  await expect(nickname).toHaveValue("Unsaved nickname");
+
+  const beforeForward = page.waitForEvent("dialog");
+  await page.evaluate(() => { setTimeout(() => history.forward(), 0); });
+  const leave = await beforeForward;
+  expect(leave.type()).toBe("confirm");
+  await leave.dismiss();
+  await expect(page).toHaveURL("/settings");
+  await expect(nickname).toBeFocused();
+  await expect(nickname).toHaveValue("Unsaved nickname");
+  await page.getByRole("button", { name: "Save", exact: true }).click();
+  await expect(page.getByText("Settings saved", { exact: true })).toBeVisible();
+  await page.goForward();
+  await expect(page).toHaveURL("/logs");
+  await page.goBack();
+  await expect(nickname).toHaveValue("Unsaved nickname");
+  await page.reload();
+  await expect(nickname).toHaveValue("Unsaved nickname");
+});
+
+test("a rejected live Settings session clears private edits and the unload warning", async ({ page }) => {
+  const fallback = installMockApi([]);
+  let expired = false;
+  await page.route("**/api/v1/**", (route) => {
+    if (expired && new URL(route.request().url()).pathname === "/api/v1/snapshot") {
+      return route.fulfill({ status: 401, json: { error: { code: "UNAUTHORIZED", message: "Session ended" } } });
+    }
+    return fallback(route);
+  });
+  await page.clock.install();
+  await page.goto("/settings");
+  const field = page.getByLabel("Nickname", { exact: true });
+  await page.getByLabel("Use default for Nickname").uncheck();
+  await field.fill("Private nickname");
+  expired = true;
+  await page.clock.fastForward(10_000);
+  await expect(page.getByRole("heading", { name: "Connect to the local daemon" })).toBeVisible();
+  await expect(field).toHaveCount(0);
+  expect(await page.evaluate(() => window.dispatchEvent(new Event("beforeunload", { cancelable: true })))).toBe(true);
+  expect(await page.evaluate(() => sessionStorage.getItem("emulebb.webui.apiKey"))).toBeNull();
+  expired = false;
+  await page.getByPlaceholder("X-API-Key").fill("fixture");
+  await page.getByRole("button", { name: "Connect" }).click();
+  await expect(field).toHaveValue("https://emulebb.org");
+  await expect(page.getByRole("button", { name: "Save", exact: true })).toBeDisabled();
 });
 
 test("settings preserve modes, exact revisions and application status", async ({ page }) => {

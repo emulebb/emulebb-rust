@@ -118,6 +118,7 @@ def execute_gate(gate: str, commands: list[tuple[str, list[str]]], env: dict[str
     receipt = {"producer": "rust-quality-gate", "pid": os.getpid(), "status": "running"}
     with marker.open("x", encoding="utf-8") as stream:
         json.dump(receipt, stream)
+        owner = os.fstat(stream.fileno())
     child = env.copy()
     for key in ("EMULEBB_RUST_TEST_SCRATCH", "TEMP", "TMP", "TMPDIR"):
         child[key] = str(scratch)
@@ -126,6 +127,12 @@ def execute_gate(gate: str, commands: list[tuple[str, list[str]]], env: dict[str
     try:
         report = _run_checks(gate, commands, child, output, scratch)
     except BaseException:
+        # Preserve failed fixtures for Builder's retention period. A stale
+        # running marker can be mistaken for a new process reusing this PID.
+        try:
+            _mark_failed(scratch, identity, marker, owner, receipt)
+        except (OSError, ValueError, RuntimeError) as error:
+            print(f"Left unverified Rust gate marker unchanged: {error}", file=sys.stderr)
         print(f"Retained failed Rust gate scratch: {scratch}", flush=True)
         raise
     if not os.path.samestat(identity, _direct_directory(scratch)):
@@ -140,6 +147,20 @@ def execute_gate(gate: str, commands: list[tuple[str, list[str]]], env: dict[str
         raise RuntimeError(f"Replaced Rust gate scratch: {scratch}")
     shutil.rmtree(scratch)
     return report
+
+
+def _mark_failed(scratch: Path, identity: os.stat_result, marker: Path,
+                 owner: os.stat_result, receipt: dict) -> None:
+    if not os.path.samestat(identity, _direct_directory(scratch)) or not os.path.samestat(owner, marker.lstat()):
+        raise RuntimeError(f"Replaced Rust gate owner: {marker}")
+    with marker.open("r+", encoding="utf-8") as stream:
+        actual = os.fstat(stream.fileno())
+        if (not os.path.samestat(owner, actual) or actual.st_nlink != 1
+                or json.load(stream) != receipt):
+            raise RuntimeError(f"Changed Rust gate receipt: {marker}")
+        stream.seek(0)
+        json.dump({**receipt, "status": "failed"}, stream)
+        stream.truncate()
 
 
 def _held(scratch: Path) -> bool:

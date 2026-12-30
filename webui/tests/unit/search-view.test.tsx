@@ -17,6 +17,39 @@ function TestSearchView(props: Omit<ComponentProps<typeof SearchView>, "pendingD
 }
 
 describe("SearchView", () => {
+  it("distinguishes observed local exclusions from empty pages and preserves the transport outcome", () => {
+    const item: SearchItem = {
+      id: "7", query: "sample", status: "stopped", statusReason: "Stopped by operator", resultCount: 0
+    };
+    const view = (observed?: number, filtered?: number, count = 0, total = 0) => {
+      const detail: SearchItem = { ...item, resultCount: count, progress: observed == null ? null : {
+        phase: "stopped", unit: "servers", completedUnits: 1, totalUnits: 3,
+        observedCandidates: observed, locallyFilteredCandidates: filtered
+      } };
+      return <TestSearchView
+        searches={[item]} selectedSearch={detail} selectedSearchId={item.id}
+        resultPage={{ data: [], meta: { apiVersion: "v1", nextCursor: null, hasMore: false, total } }}
+        resultCursor={null} sessionCursor={null} sessionNextCursor={null}
+        selectSearchSessionsPage={() => {}} categories={[]} client={new RestClient()}
+        run={async (operation) => { await operation(); }} selectSearch={() => {}}
+        searchSort="sources" searchOrder="desc" selectSearchSort={() => {}} selectSearchPage={() => {}}
+        onSearchCreated={() => {}} onSearchDeleted={() => {}} onSearchesCleared={() => {}} />;
+    };
+    const { rerender } = render(view(2, 2));
+    expect(screen.getByText(/Local filters excluded all 2 candidate observations/)).toBeInTheDocument();
+    expect(screen.getByText("Stopped by operator")).toBeInTheDocument();
+    rerender(view(0, 0));
+    expect(screen.getByText(/observed no candidate results/)).toBeInTheDocument();
+    for (const current of [view(2, 2, 1), view(0, 0, 0, 3)]) {
+      rerender(current);
+      expect(screen.getByText(/This page is empty/)).toBeInTheDocument();
+    }
+    for (const current of [view(3, 1), view(2), view()]) {
+      rerender(current);
+      expect(screen.getByText("No results.")).toBeInTheDocument();
+    }
+  });
+
   it("preserves a valid destination and requires a new choice after a deletion races with queueing", async () => {
     const client = new RestClient();
     const submit = vi.spyOn(client, "postWithStatus")
@@ -42,6 +75,18 @@ describe("SearchView", () => {
     const { rerender } = render(<TestSearchView {...props} />);
     const destination = screen.getByRole("combobox", { name: "Download destination" });
     const download = screen.getByRole("button", { name: "Download" });
+    const page = props.resultPage!;
+    rerender(<TestSearchView {...props} resultPage={{ ...page, data: [{
+      ...page.data[0], nameWarning: {
+        reason: "conflicting-titles", distinctTitles: 3, reportingNetworks: 6,
+        observationsReviewed: 32, truncated: true
+      }
+    }] }} />);
+    expect(screen.getByText(/3 conflicting titles/)).toHaveTextContent("6 networks");
+    expect(screen.getByText(/3 conflicting titles/)).toHaveTextContent("Sampled 32 observations");
+    expect(download).toBeEnabled();
+    rerender(<TestSearchView {...props} />);
+    expect(screen.queryByText(/conflicting titles/)).toBeNull();
     fireEvent.input(destination, { target: { value: "Videos" } });
     rerender(<TestSearchView {...props} categories={["Videos", "Other"]} />);
     expect(destination).toHaveValue("Videos");
