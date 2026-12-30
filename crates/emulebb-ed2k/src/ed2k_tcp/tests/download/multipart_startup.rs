@@ -286,3 +286,108 @@ async fn combined_replies_use_the_same_needed_part_gate() {
         exercise(reply, TAIL_ONLY).await;
     }
 }
+
+#[tokio::test]
+async fn returning_grant_without_a_fresh_bitmap_waits_for_multipart_status() {
+    use crate::ed2k_tcp::{
+        Ed2kPeerConnectionOrigin, Ed2kPeerDispatcher, PeerUploadFacet,
+        download::{DownloadConnectionState, session::PreparedDownloadSession},
+    };
+
+    let root = unique_test_dir("ed2k-multipart-returning-grant");
+    let runtime = Ed2kTransferRuntime::load_or_create(&root).unwrap();
+    let hash = Ed2kHash::from_bytes(Md4::digest(HASHES.concat()).into());
+    let job = admit_download_job(&runtime, hash, "Alpha.bin".into(), SIZE);
+    runtime.ensure_job(&job).await.unwrap();
+    runtime
+        .store_md4_hashset(job.token, HASHES.to_vec())
+        .await
+        .unwrap();
+
+    let listener = TcpListener::bind((test_bind_ip(), 0)).await.unwrap();
+    let mut peer = TcpStream::connect(listener.local_addr().unwrap())
+        .await
+        .unwrap();
+    let (socket, addr) = listener.accept().await.unwrap();
+    let mut dispatcher = Ed2kPeerDispatcher::new(
+        Ed2kTransport::from_parts(
+            socket,
+            VecDeque::new(),
+            None,
+            None,
+            Ed2kTransportMode::Plaintext,
+        ),
+        addr,
+        Ed2kPeerConnectionOrigin::InboundAccepted(tokio::time::Instant::now()),
+    );
+    let hello = decode_hello_answer_profile(&Reply::Separate.hello(addr)[6..]).unwrap();
+    let mut connection = DownloadConnectionState::from_inbound_hello(
+        &hello,
+        &Ed2kPeerSecureIdentState::default(),
+        true,
+    );
+    let prepared = PreparedDownloadSession::returning_grant(
+        EmuleTcpPacket {
+            protocol: OP_EDONKEYPROT,
+            opcode: OP_ACCEPTUPLOADREQ,
+            payload: Vec::new(),
+        },
+        &connection,
+        hello.identity.user_hash,
+        hello.connect_options,
+        Default::default(),
+        None,
+    );
+    let server = async move {
+        Reply::Separate.expect_request(&mut peer, hash, SIZE).await;
+        // The grant is already active. Neither a block request nor a
+        // second queue request may precede the fresh status.
+        barrier(&mut peer).await;
+        peer.write_all(&encode_file_status(&hash, TAIL_ONLY))
+            .await
+            .unwrap();
+        let frame = read_packet(&mut peer).await;
+        assert_eq!(frame[5], OP_REQUESTPARTS);
+        assert_eq!(
+            decode_request_parts_payload(&frame[6..], false).unwrap(),
+            (hash, vec![(ED2K_PART_SIZE, SIZE)])
+        );
+    };
+    let secure = test_peer_secure_ident();
+    let file_hash_hex = hash.to_string();
+    let mut upload = PeerUploadFacet::new(addr);
+    let client = drive_download_session(DownloadSessionOptions {
+        job_token: job.token,
+        dispatcher: &mut dispatcher,
+        peer_addr: addr,
+        connection_route: crate::ed2k_transfer::DownloadConnectionRoute::DirectTcp,
+        route_source: addr.into(),
+        hello_identity: test_download_identity(),
+        secure_ident: &secure,
+        transfer_runtime: &runtime,
+        file_hash: hash,
+        file_hash_hex: &file_hash_hex,
+        timeout: Duration::from_secs(5),
+        send_initial_requests: true,
+        source_exchange_plan: Default::default(),
+        initial_hello_complete: true,
+        initial_secure_ident_started: true,
+        peer_user_hash: Some(hello.identity.user_hash),
+        peer_connect_options: Some(hello.connect_options),
+        connection_state: Some(&mut connection),
+        prepared_state: Some(prepared),
+        established_context: None,
+        upload_facet: &mut upload,
+        upload_context: None,
+        reask_register: None,
+    });
+    let ((), result) = tokio::time::timeout(Duration::from_secs(15), async {
+        tokio::join!(server, Box::pin(client))
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        result.unwrap(),
+        Ed2kPeerDownloadOutcome::AcceptedButIncomplete
+    );
+}

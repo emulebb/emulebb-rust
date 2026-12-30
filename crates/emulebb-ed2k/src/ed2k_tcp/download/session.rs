@@ -516,7 +516,12 @@ pub(in crate::ed2k_tcp) async fn drive_download_session(
                 }
             }
 
-            if manifest.md4_hashset_acquired && session_state.upload_accepted {
+            // WHY: a returning grant can outlive its cached bitmap. ACCEPT
+            // preserves the slot, but does not prove multipart availability.
+            if manifest.md4_hashset_acquired
+                && session_state.upload_accepted
+                && (manifest.pieces.len() == 1 || session_state.peer_part_bitmap.is_some())
+            {
                 match pump_download_request_window(
                     transport,
                     peer_addr,
