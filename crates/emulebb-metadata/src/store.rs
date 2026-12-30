@@ -79,6 +79,7 @@ type StorageInitializer = Box<dyn FnOnce() -> Result<InitialProfileStorage>>;
 pub struct MetadataStore {
     pub(crate) conn: Arc<Mutex<Connection>>,
     download_reader: Option<Arc<Mutex<Connection>>>,
+    pub(crate) saved_page_cache: Arc<crate::peer_browse_store::SavedPageCache>,
     ignore_rules_revision: Arc<AtomicU64>,
     // Close both connections before releasing the process profile lease.
     _profile_lease: Option<Arc<ProfileLeaseGuard>>,
@@ -164,6 +165,7 @@ impl MetadataStore {
         let mut store = Self {
             conn: Arc::new(Mutex::new(conn)),
             download_reader: None,
+            saved_page_cache: Arc::default(),
             ignore_rules_revision: Arc::default(),
             _profile_lease: profile_lease,
             initialized_new_schema: false,
