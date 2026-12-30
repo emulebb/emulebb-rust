@@ -80,13 +80,55 @@ fn automatic_discovery_has_a_durable_separate_restart_switch() {
 }
 
 #[test]
+fn public_stun_permission_survives_a_round_trip_independently_of_list_downloads() {
+    let initial = SavedSettings::default();
+    let field = "network.publicStun";
+    let default = cfg!(not(target_os = "android"));
+    assert_eq!(initial.values().network.public_stun, default);
+    for seed in [false, true] {
+        let lists = apply_value(&initial, "network.autoSeedDiscovery", &json!(seed)).unwrap();
+        assert_eq!(lists.values().network.public_stun, default);
+        for enabled in [false, true] {
+            let edited = apply_value(&lists, field, &json!(enabled)).unwrap();
+            let bytes = edited.to_overrides_json_bytes().unwrap();
+            let stored: Value = serde_json::from_slice(&bytes).unwrap();
+            // Setting the current default explicitly clears a sparse override.
+            assert_eq!(
+                stored["network"].get("publicStun"),
+                (enabled != default).then_some(json!(enabled)).as_ref()
+            );
+            let saved = SavedSettings::decode_overrides(&bytes).unwrap();
+            assert_eq!(saved.values().network.public_stun, enabled);
+            assert_eq!(saved.values().network.auto_seed_discovery, seed);
+            let plan = SettingsApplicationPlan::new(&lists.values(), &saved.values()).unwrap();
+            assert_eq!(
+                plan.pending_restart().len(),
+                usize::from(enabled != default)
+            );
+            assert_eq!(plan.candidate(), &lists.values());
+        }
+    }
+    // A custom choice already stored on another target remains custom even
+    // when its value coincides with the local default.
+    let imported = json!({"network":{"publicStun":default}});
+    let saved = SavedSettings::decode_overrides(&serde_json::to_vec(&imported).unwrap()).unwrap();
+    assert_eq!(saved.network.public_stun.mode, ValueMode::Custom);
+    assert_eq!(saved.network.public_stun.value, default);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&saved.to_overrides_json_bytes().unwrap()).unwrap(),
+        imported
+    );
+    assert!(apply_value(&initial, field, &json!("true")).is_err());
+}
+
+#[test]
 fn complete_defaults_and_metadata_have_exactly_the_same_typed_leaves() {
     let saved = SavedSettings::default();
     let values = saved.values();
     assert!(values.validate().is_empty());
     let specs = setting_specs();
     // Pin the reviewed public inventory once. Other checks compare against the catalog.
-    assert_eq!(specs.len(), 68);
+    assert_eq!(specs.len(), 69);
     assert_eq!(
         specs
             .iter()
@@ -101,10 +143,12 @@ fn complete_defaults_and_metadata_have_exactly_the_same_typed_leaves() {
     // runtime code always uses the typed declaration, never this test fixture.
     let mut fixture: Value =
         serde_json::from_str(include_str!("../../tests/fixtures/default-settings.json")).unwrap();
-    // The shared snapshot is the non-Android target. Check its one platform delta.
-    assert_eq!(fixture["network"]["autoSeedDiscovery"]["value"], true);
-    if cfg!(target_os = "android") {
-        fixture["network"]["autoSeedDiscovery"]["value"] = json!(false);
+    // The shared snapshot is for non-Android targets.
+    for key in ["autoSeedDiscovery", "publicStun"] {
+        assert_eq!(fixture["network"][key]["value"], true);
+        if cfg!(target_os = "android") {
+            fixture["network"][key]["value"] = json!(false);
+        }
     }
     assert_eq!(
         document, fixture,
