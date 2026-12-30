@@ -265,6 +265,6 @@ async fn buddy_search_rechecks_need_and_binding_and_cannot_undo_a_replacement() 
         .await
         .expect("discard stale walk");
     assert_eq!(dht.available_search_permits(), 2);
-    assert_eq!(state.last_search, Some((tick(3), replacement)));
+    assert_eq!(state.active_search(), Some((tick(3), replacement)));
     assert!(state.has_outgoing_buddy());
 }
