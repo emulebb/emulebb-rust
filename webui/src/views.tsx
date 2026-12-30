@@ -860,6 +860,21 @@ const peerBrowseStatus: Record<PeerBrowsePage["status"], string> = {
 type SavedPeerPage = Pick<PeerBrowsePage, "total" | "offset" | "files"> & { savedAt: number };
 type PeerBrowseListing = Omit<PeerBrowsePage, "browseId">;
 type BrowsedFile = PeerBrowsePage["files"][number];
+type BrowseSelection = Pick<BrowsedFile, "fileHash" | "displayName" | "sizeBytes">;
+
+function PeerFileName({ file }: { file: BrowsedFile }) {
+  const metadata = file.peerMetadata;
+  const details = [
+    metadata?.rating ? `Rated ${metadata.rating}/5` : "",
+    mediaSummaryText(metadata),
+  ].filter(Boolean).join(" · ");
+  return <>
+    <bdi>{file.displayName}</bdi>
+    {details && <div class="text-secondary text-wrap text-break small">
+      <strong>Reported by peer</strong> · <bdi>{details}</bdi>
+    </div>}
+  </>;
+}
 
 function SourceBrowsePanel(props: { path: string; peer: string; client: RestClient; close: () => void; snapshot?: string; canBrowse?: boolean }) {
   const [browseId, setBrowseId] = useState("");
@@ -869,7 +884,7 @@ function SourceBrowsePanel(props: { path: string; peer: string; client: RestClie
   const [savedAt, setSavedAt] = useState<number | null>(null);
   const [filter, setFilter] = useState("");
   const [directory, setDirectory] = useState("");
-  const [selection, setSelection] = useState<Map<string, BrowsedFile>>(new Map());
+  const [selection, setSelection] = useState<Map<string, BrowseSelection>>(new Map());
   const [queueStatus, setQueueStatus] = useState("");
   const [queueing, setQueueing] = useState(false);
   const [error, setError] = useState("");
@@ -932,7 +947,9 @@ function SourceBrowsePanel(props: { path: string; peer: string; client: RestClie
   const toggle = (file: BrowsedFile) => setSelection((current) => {
     const next = new Map(current);
     if (next.has(fileKey(file))) next.delete(fileKey(file));
-    else next.set(fileKey(file), file);
+    else next.set(fileKey(file), {
+      fileHash: file.fileHash, displayName: file.displayName, sizeBytes: file.sizeBytes,
+    });
     return next;
   });
   const queue = async () => {
@@ -978,7 +995,7 @@ function SourceBrowsePanel(props: { path: string; peer: string; client: RestClie
       <tbody>
         {page.files.map((file, index) => <tr key={`${page.offset + index}:${file.fileHash}`}>
           <td><input type="checkbox" aria-label={`Select ${file.displayName}`} disabled={page.status !== "complete"} checked={selection.has(fileKey(file))} onChange={() => toggle(file)} /></td>
-          <td>{file.displayName}</td><td>{file.directory ? <button type="button" class="btn" onClick={() => {setOffset(0); setDirectory(file.directory ?? "");}}>{file.directory}</button> : "—"}</td><td>{formatBytes(file.sizeBytes)}</td><td>{file.fileHash}</td>
+          <td><PeerFileName file={file} /></td><td>{file.directory ? <button type="button" class="btn" onClick={() => {setOffset(0); setDirectory(file.directory ?? "");}}>{file.directory}</button> : "—"}</td><td>{formatBytes(file.sizeBytes)}</td><td>{file.fileHash}</td>
         </tr>)}
         {page.status === "complete" && page.files.length === 0 && <EmptyRow colSpan={5} text="No shared files." />}
       </tbody>
@@ -1504,7 +1521,7 @@ export function SearchView(props: SearchViewProps) {
           </thead>
           <tbody>
             {results.map((result) => {
-              const mediaSummary = searchResultMediaSummary(result.media);
+              const mediaSummary = mediaSummaryText(result.media);
               const pending = resultPending(result.id);
               const active = result.local.downloadId !== null;
               return (
@@ -1581,20 +1598,20 @@ export function SearchView(props: SearchViewProps) {
   );
 }
 
-function searchResultMediaSummary(media?: SearchResultMedia): string {
+function mediaSummaryText(media?: Partial<SearchResultMedia>): string {
   if (!media) {
     return "";
   }
-  const title = media.title.trim();
-  const artist = media.artist.trim();
-  const album = media.album.trim();
-  const codec = media.codec.trim();
+  const title = media.title?.trim();
+  const artist = media.artist?.trim();
+  const album = media.album?.trim();
+  const codec = media.codec?.trim();
   const fields = [
     title ? `Title: ${title}` : "",
     artist ? `Artist: ${artist}` : "",
     album ? `Album: ${album}` : "",
-    media.lengthSeconds > 0 ? formatMediaDuration(media.lengthSeconds) : "",
-    media.bitrateKbps > 0 ? `${media.bitrateKbps.toLocaleString()} kbps` : "",
+    media.lengthSeconds && media.lengthSeconds > 0 ? formatMediaDuration(media.lengthSeconds) : "",
+    media.bitrateKbps && media.bitrateKbps > 0 ? `${media.bitrateKbps.toLocaleString()} kbps` : "",
     codec ? `Codec: ${codec}` : ""
   ];
   return fields.filter(Boolean).join(" · ");

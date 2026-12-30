@@ -158,6 +158,7 @@ use result_decoder::{
     decode_found_sources, decode_search_result_page, decode_udp_found_source_sets,
     decode_udp_search_result_pages,
 };
+pub(crate) use result_decoder::{decode_media_length, decode_media_u32};
 pub use search_expr::{SearchCriteria, encode_kad_search_expression, flat_and_search_terms};
 use search_expr::{encode_search_request, encode_search_request_with_criteria};
 pub use server_control::{
@@ -183,6 +184,7 @@ use source_utils::{
     annotate_found_sources_server, ipv4_from_client_id, merge_found_sources, validate_found_sources,
 };
 pub use startup::OfferFilesPublishStats;
+pub(crate) use startup::format_media_length;
 use startup::{
     Ed2kUdpSourceRequestTarget, ServerSessionRole, encode_login_request, encode_source_request,
     encode_udp_search_request, encode_udp_source_request_batch, send_connected_server_startup,
@@ -375,13 +377,13 @@ const FT_AICH_HASH: u8 = 0x27;
 const FT_COMPLETE_SOURCES: u8 = 0x30;
 const FT_FOLDERNAME: u8 = 0x38;
 const FT_FILESIZE_HI: u8 = 0x3A;
-const FT_MEDIA_ARTIST: u8 = 0xD0;
-const FT_MEDIA_ALBUM: u8 = 0xD1;
-const FT_MEDIA_TITLE: u8 = 0xD2;
-const FT_MEDIA_LENGTH: u8 = 0xD3;
-const FT_MEDIA_BITRATE: u8 = 0xD4;
-const FT_MEDIA_CODEC: u8 = 0xD5;
-const FT_FILERATING: u8 = 0xF7;
+pub(crate) const FT_MEDIA_ARTIST: u8 = 0xD0;
+pub(crate) const FT_MEDIA_ALBUM: u8 = 0xD1;
+pub(crate) const FT_MEDIA_TITLE: u8 = 0xD2;
+pub(crate) const FT_MEDIA_LENGTH: u8 = 0xD3;
+pub(crate) const FT_MEDIA_BITRATE: u8 = 0xD4;
+pub(crate) const FT_MEDIA_CODEC: u8 = 0xD5;
+pub(crate) const FT_FILERATING: u8 = 0xF7;
 const OFFER_FILE_COMPLETE_SENTINEL_CLIENT_ID: u32 = 0xFBFB_FBFB;
 const OFFER_FILE_COMPLETE_SENTINEL_CLIENT_PORT: u16 = 0xFBFB;
 const OFFER_FILE_INCOMPLETE_SENTINEL_CLIENT_ID: u32 = 0xFCFC_FCFC;

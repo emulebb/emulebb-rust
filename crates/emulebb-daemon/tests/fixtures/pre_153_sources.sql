@@ -1,5 +1,6 @@
 -- Test-only. Restore the source columns and indexes in a fresh fixture
 -- before selecting a pre-153 metadata schema.
+DROP TABLE peer_browse_snapshot_metadata;
 ALTER TABLE kad_outbound_publish_schedule DROP COLUMN source_route;
 ALTER TABLE kad_outbound_publish_schedule DROP COLUMN buddy_kad_port;
 ALTER TABLE kad_outbound_publish_schedule DROP COLUMN buddy_ip;

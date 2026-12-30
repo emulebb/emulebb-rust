@@ -1258,6 +1258,7 @@ async fn listener_established_session_tolerates_unknown_opcodes_and_continues() 
         file_hash,
         display_name: "peer-only.bin".into(),
         file_size: 42,
+        metadata: None,
     };
     stream
         .write_all(
@@ -1267,6 +1268,8 @@ async fn listener_established_session_tolerates_unknown_opcodes_and_continues() 
                 PeerBrowseEncoding {
                     strings: Ed2kStringEncoding::Utf8,
                     compact_tags: true,
+                    integer_media_length: true,
+                    numeric_media_tags: false,
                     emule_family: true,
                     supports_large_files: true,
                     local_endpoint: None,

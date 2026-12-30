@@ -289,7 +289,7 @@ fn encode_offered_files_catalog(
     }
 }
 
-fn format_media_length(seconds: u32) -> String {
+pub(crate) fn format_media_length(seconds: u32) -> String {
     let hours = seconds / 3_600;
     let minutes = (seconds % 3_600) / 60;
     let seconds = seconds % 60;

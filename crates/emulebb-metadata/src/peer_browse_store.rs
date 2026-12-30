@@ -11,6 +11,9 @@ use crate::{
     text::{normalize_bounded_search_text, normalize_search_text},
 };
 
+mod metadata;
+pub use metadata::PeerBrowseMetadata;
+
 const KNOWN_PEER_LIMIT: i64 = 10_000;
 const KNOWN_PEER_AGE_S: i64 = 30 * 86_400;
 const SNAPSHOT_BYTES: i64 = 256 * 1024 * 1024;
@@ -83,6 +86,7 @@ pub struct SavedPeerFile {
     pub file_hash: [u8; 16],
     pub display_name: String,
     pub size_bytes: u64,
+    pub metadata: Option<Box<PeerBrowseMetadata>>,
 }
 
 pub struct PeerBrowseSnapshotRow<'a> {
@@ -90,6 +94,7 @@ pub struct PeerBrowseSnapshotRow<'a> {
     pub file_hash: [u8; 16],
     pub display_name: &'a str,
     pub size_bytes: u64,
+    pub metadata: Option<&'a PeerBrowseMetadata>,
 }
 
 struct PreparedPeerBrowseRow<'a> {
@@ -98,6 +103,7 @@ struct PreparedPeerBrowseRow<'a> {
     display_name: &'a str,
     size_bytes: i64,
     search_text: Box<str>,
+    metadata: Option<&'a PeerBrowseMetadata>,
 }
 
 /// Rows borrow the immutable browse results through the database write.
@@ -126,6 +132,10 @@ impl<'a> PeerBrowseSnapshot<'a> {
             remaining = remaining.checked_sub(64)?;
             remaining = remaining.checked_sub(row.display_name.len())?;
             remaining = remaining.checked_sub(directory.len())?;
+            let metadata = row.metadata.filter(|value| !value.is_empty());
+            if let Some(value) = metadata {
+                remaining = remaining.checked_sub(value.snapshot_bytes()?)?;
+            }
             let search_text = normalize_bounded_search_text(
                 row.display_name
                     .chars()
@@ -140,6 +150,7 @@ impl<'a> PeerBrowseSnapshot<'a> {
                 display_name: row.display_name,
                 size_bytes,
                 search_text: search_text.into_boxed_str(),
+                metadata,
             });
         }
         Some(Self {
@@ -347,16 +358,35 @@ impl MetadataStore {
                      (peer_id, ordinal, directory, file_hash, display_name, size_bytes, search_text)
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
                 )?;
+                let mut insert_metadata = tx.prepare(
+                    "INSERT INTO peer_browse_snapshot_metadata
+                     (peer_id, ordinal, rating, artist, album, title, codec, length_seconds, bitrate_kbps)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                )?;
                 for (ordinal, file) in snapshot.rows.into_iter().enumerate() {
+                    let ordinal = i64::try_from(ordinal)?;
                     insert.execute(params![
                         attempt.peer_id,
-                        i64::try_from(ordinal)?,
+                        ordinal,
                         file.directory,
                         file.file_hash,
                         file.display_name,
                         file.size_bytes,
                         file.search_text.as_ref()
                     ])?;
+                    if let Some(value) = file.metadata {
+                        insert_metadata.execute(params![
+                            attempt.peer_id,
+                            ordinal,
+                            value.rating,
+                            value.artist,
+                            value.album,
+                            value.title,
+                            value.codec,
+                            value.length_seconds,
+                            value.bitrate_kbps,
+                        ])?;
+                    }
                 }
             }
             tx.execute(
@@ -401,9 +431,19 @@ impl MetadataStore {
             params![id, filter, directory],
             |row| row.get(0),
         )?;
+        // WHY: page the original name/directory filter first so skipped files
+        // never require a metadata lookup or influence the number of results.
         let mut query = tx.prepare(&format!(
-            "SELECT directory, file_hash, display_name, size_bytes FROM peer_browse_snapshot_files
-             WHERE {predicate} ORDER BY ordinal LIMIT ?4 OFFSET ?5",
+            "SELECT f.directory, f.file_hash, f.display_name, f.size_bytes,
+                    m.rating, m.artist, m.album, m.title, m.codec, m.length_seconds, m.bitrate_kbps
+             FROM (
+                 SELECT peer_id, ordinal, directory, file_hash, display_name, size_bytes
+                 FROM peer_browse_snapshot_files
+                 WHERE {predicate} ORDER BY ordinal LIMIT ?4 OFFSET ?5
+             ) AS f
+             LEFT JOIN peer_browse_snapshot_metadata m
+               ON m.peer_id=f.peer_id AND m.ordinal=f.ordinal
+             ORDER BY f.ordinal",
         ))?;
         let files = query
             .query_map(
@@ -419,7 +459,8 @@ impl MetadataStore {
                         directory: row.get(0)?,
                         file_hash: row.get(1)?,
                         display_name: row.get(2)?,
-                        size_bytes: row.get::<_, i64>(3)? as u64,
+                        size_bytes: crate::sql_value::unsigned(row, 3)?,
+                        metadata: PeerBrowseMetadata::from_row(row, 4)?,
                     })
                 },
             )?
@@ -431,6 +472,9 @@ impl MetadataStore {
         }))
     }
 }
+
+#[cfg(test)]
+mod metadata_tests;
 
 #[cfg(test)]
 mod tests {
@@ -524,6 +568,7 @@ mod tests {
             file_hash: [2; 16],
             display_name,
             size_bytes: 10,
+            metadata: None,
         };
         store
             .finish_peer_browse(
@@ -603,6 +648,7 @@ mod tests {
                 file_hash: [2; 16],
                 display_name: name,
                 size_bytes: 10,
+                metadata: None,
             }])
         };
         store
@@ -669,6 +715,7 @@ mod tests {
             file_hash: [2; 16],
             display_name: "Sample Title.bin",
             size_bytes: 10,
+            metadata: None,
         };
         store
             .finish_peer_browse(

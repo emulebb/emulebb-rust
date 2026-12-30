@@ -28,7 +28,12 @@ fn size_ceiling(peer: PeerBrowseEncoding) -> u64 {
     }
 }
 
-fn browse_file(hash: [u8; 16], name: String, size: u64) -> PeerBrowseFile {
+fn browse_file(
+    hash: [u8; 16],
+    name: String,
+    size: u64,
+    metadata: Option<Box<emulebb_metadata::PeerBrowseMetadata>>,
+) -> PeerBrowseFile {
     // A backslash can be a literal Unix basename character but is a path
     // separator to Windows peers. Keep such a share browsable by its hash.
     let display_name =
@@ -41,6 +46,7 @@ fn browse_file(hash: [u8; 16], name: String, size: u64) -> PeerBrowseFile {
         file_hash: Ed2kHash(hash),
         display_name,
         file_size: size,
+        metadata,
     }
 }
 
@@ -56,7 +62,7 @@ pub(super) async fn flat_files(
             size_ceiling(peer),
             (Vec::new(), 4usize),
             move |(files, bytes), row| {
-                let file = browse_file(row.hash, row.name, row.size);
+                let file = browse_file(row.hash, row.name, row.size, row.metadata);
                 *bytes += browse_file_entry_len(&file, peer)?;
                 if *bytes > BROWSE_MAX_PAYLOAD {
                     return Err(BrowseReplyTooLarge.into());
@@ -111,6 +117,18 @@ fn observe(digest: &mut Sha256, file: &PeerBrowseFile) {
     digest.update(file.file_size.to_le_bytes());
     digest.update((file.display_name.len() as u64).to_le_bytes());
     digest.update(file.display_name.as_bytes());
+    // Keep directory requests bound to the rating and media that determined
+    // their page boundary, even if a later edit has the same encoded length.
+    digest.update([u8::from(file.metadata.is_some())]);
+    if let Some(m) = file.metadata.as_deref() {
+        digest.update([m.rating]);
+        digest.update(m.length_seconds.to_le_bytes());
+        digest.update(m.bitrate_kbps.to_le_bytes());
+        for field in [&m.artist, &m.album, &m.title, &m.codec] {
+            digest.update((field.len() as u64).to_le_bytes());
+            digest.update(field.as_bytes());
+        }
+    }
 }
 
 impl DirectoryBuilder {
@@ -194,7 +212,7 @@ impl BrowseDirectories {
                 size_ceiling(peer),
                 DirectoryBuilder::default(),
                 move |builder, row| {
-                    let file = browse_file(row.hash, row.name, row.size);
+                    let file = browse_file(row.hash, row.name, row.size, row.metadata);
                     let bytes = browse_file_entry_len(&file, peer)?;
                     if row.partial {
                         return Ok(builder.add_partial(&file, bytes));
@@ -250,7 +268,7 @@ impl BrowseDirectories {
                 size_ceiling(peer),
                 (Vec::new(), Sha256::new(), 2 + raw_label.len() + 4),
                 move |(files, digest, bytes), row| {
-                    let file = browse_file(row.hash, row.name, row.size);
+                    let file = browse_file(row.hash, row.name, row.size, row.metadata);
                     *bytes += browse_file_entry_len(&file, peer)?;
                     if *bytes > BROWSE_MAX_PAYLOAD || files.len() == max_files {
                         // Mark stale even if the accepted prefix happens to match.
@@ -282,7 +300,7 @@ mod tests {
         for id in 1..=100_000i64 {
             let mut hash = [0; 16];
             hash[..8].copy_from_slice(&id.to_le_bytes());
-            let file = browse_file(hash, format!("Sample {id}.bin"), 42);
+            let file = browse_file(hash, format!("Sample {id}.bin"), 42, None);
             builder.add(id, &file, 70).unwrap();
         }
         builder.finish_directory().unwrap();
@@ -293,9 +311,31 @@ mod tests {
     }
 
     #[test]
+    fn an_equal_length_claim_change_invalidates_the_directory_plan() {
+        let digest = |rating: u8, artist: &str, album: &str| {
+            let file = browse_file(
+                [1; 16],
+                "Track.mp3".into(),
+                42,
+                Some(Box::new(emulebb_metadata::PeerBrowseMetadata {
+                    artist: artist.into(),
+                    album: album.into(),
+                    rating,
+                    ..Default::default()
+                })),
+            );
+            let mut digest = Sha256::new();
+            observe(&mut digest, &file);
+            digest.finalize()
+        };
+        assert_ne!(digest(4, "ab", "c"), digest(3, "ab", "c"));
+        assert_ne!(digest(4, "ab", "c"), digest(4, "a", "bc"));
+    }
+
+    #[test]
     fn directory_byte_boundary_includes_raw_label_and_count() {
         let mut builder = DirectoryBuilder::default();
-        let file = browse_file([1; 16], "Sample.bin".into(), 42);
+        let file = browse_file([1; 16], "Sample.bin".into(), 42, None);
         builder
             .add(1, &file, BROWSE_MAX_PAYLOAD - DIRECTORY_HEADER_BYTES)
             .unwrap();
@@ -326,7 +366,7 @@ mod tests {
 
     #[test]
     fn oversized_incomplete_folder_preserves_the_complete_directory_plan() {
-        let file = browse_file([1; 16], "Partial Sample.bin".into(), 64);
+        let file = browse_file([1; 16], "Partial Sample.bin".into(), 64, None);
         let mut builder = DirectoryBuilder::default();
         builder.add(1, &file, 70).unwrap();
         let remaining = BROWSE_MAX_PAYLOAD - 2 - INCOMPLETE_FILES.len() - 4;

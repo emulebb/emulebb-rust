@@ -124,13 +124,18 @@ impl Ed2kTransferRuntime {
             if cancelled.is_cancelled() {
                 return Ok((state, false));
             }
-            let has_queue =
-                metadata.visit_verified_peer_files(view, ids, max_file_size, |file| {
+            let has_queue = metadata.visit_verified_peer_files(
+                view,
+                ids,
+                max_file_size,
+                super::transfer_sql::MEDIA_METADATA_EXTRACTOR_VERSION,
+                |file| {
                     if cancelled.is_cancelled() {
                         return Ok(false);
                     }
                     visit(&mut state, file)
-                })?;
+                },
+            )?;
             Ok((state, has_queue))
         })
         .await?

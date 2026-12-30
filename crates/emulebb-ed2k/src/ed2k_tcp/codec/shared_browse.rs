@@ -1,13 +1,17 @@
 //! eD2K peer shared-list records and opaque directory labels.
 use anyhow::{Context, Result, ensure};
 use emulebb_kad_proto::Ed2kHash;
+use emulebb_metadata::PeerBrowseMetadata;
 
 use crate::{
     Ed2kFileType,
     ed2k_server::{
-        FT_FILENAME, FT_FILESIZE, FT_FILETYPE, TAGTYPE_UINT64,
+        FT_FILENAME, FT_FILERATING, FT_FILESIZE, FT_FILETYPE, FT_MEDIA_ALBUM, FT_MEDIA_ARTIST,
+        FT_MEDIA_BITRATE, FT_MEDIA_CODEC, FT_MEDIA_LENGTH, FT_MEDIA_TITLE, TAGTYPE_UINT64,
+        decode_media_length, decode_media_u32, format_media_length,
         tag_codec::{
-            DecodedTagValue, decode_tag_value, push_short_int_tag, push_short_string_tag,
+            DecodedTagName, DecodedTagValue, decode_tag_details, push_named_int_tag,
+            push_named_string_tag, push_named_u32_tag, push_short_int_tag, push_short_string_tag,
             push_string_tag, push_u32_tag,
         },
     },
@@ -31,6 +35,8 @@ pub struct PeerBrowseFile {
     pub file_hash: Ed2kHash,
     pub display_name: String,
     pub file_size: u64,
+    /// Only verified local media is offered. Received values remain peer assertions.
+    pub metadata: Option<Box<PeerBrowseMetadata>>,
 }
 
 /// Negotiated wire capabilities and this client's reachable HighID endpoint.
@@ -38,6 +44,10 @@ pub struct PeerBrowseFile {
 pub(in crate::ed2k_tcp) struct PeerBrowseEncoding {
     pub strings: Ed2kStringEncoding,
     pub compact_tags: bool,
+    /// eMule accepts integer durations from 0.42.4 and compact tags from 0.42.7.
+    pub integer_media_length: bool,
+    /// aMule uses numeric media IDs and integer durations.
+    pub numeric_media_tags: bool,
     pub emule_family: bool,
     pub supports_large_files: bool,
     pub local_endpoint: Option<(u32, u16)>,
@@ -69,6 +79,132 @@ fn check_display_name(name: &str) -> Result<()> {
     Ok(())
 }
 
+// Stock 0.72a SharedFileList.cpp:CreateOfferedFilePacket uses textual media
+// names even with WriteNewEd2kTag. aMule's KnownFile.cpp uses numeric IDs.
+type MediaField = (u8, &'static str);
+const ARTIST: MediaField = (FT_MEDIA_ARTIST, "Artist");
+const ALBUM: MediaField = (FT_MEDIA_ALBUM, "Album");
+const TITLE: MediaField = (FT_MEDIA_TITLE, "Title");
+const LENGTH: MediaField = (FT_MEDIA_LENGTH, "length");
+const BITRATE: MediaField = (FT_MEDIA_BITRATE, "bitrate");
+const CODEC: MediaField = (FT_MEDIA_CODEC, "codec");
+
+fn field_id(name: DecodedTagName) -> Option<u8> {
+    match name {
+        DecodedTagName::Numeric(id) => Some(id),
+        DecodedTagName::Text(label) => [ARTIST, ALBUM, TITLE, LENGTH, BITRATE, CODEC]
+            .into_iter()
+            .find_map(|(id, name)| name.eq_ignore_ascii_case(&label).then_some(id)),
+    }
+}
+
+fn valid_text(value: &str) -> bool {
+    value.len() <= PeerBrowseMetadata::MAX_TEXT_BYTES
+        && !value.trim().is_empty()
+        && !value.contains('\0')
+}
+
+fn write_numeric_tag(payload: &mut Vec<u8>, id: u8, value: u32, peer: PeerBrowseEncoding) {
+    if peer.compact_tags {
+        push_short_int_tag(payload, id, u64::from(value));
+    } else {
+        push_u32_tag(payload, id, value);
+    }
+}
+
+fn write_media_string(
+    payload: &mut Vec<u8>,
+    peer: PeerBrowseEncoding,
+    (id, name): MediaField,
+    value: &str,
+) -> u32 {
+    if !valid_text(value) {
+        return 0;
+    }
+    if !peer.numeric_media_tags {
+        push_named_string_tag(payload, name, value, peer.strings, peer.compact_tags);
+    } else if peer.compact_tags {
+        push_short_string_tag(payload, id, value, peer.strings);
+    } else {
+        push_string_tag(payload, id, value, peer.strings);
+    }
+    1
+}
+
+fn write_media_int(
+    payload: &mut Vec<u8>,
+    peer: PeerBrowseEncoding,
+    (id, name): MediaField,
+    value: u32,
+) -> u32 {
+    if value == 0 {
+        return 0;
+    }
+    if peer.numeric_media_tags {
+        write_numeric_tag(payload, id, value, peer);
+    } else if peer.compact_tags {
+        push_named_int_tag(payload, name, u64::from(value));
+    } else {
+        push_named_u32_tag(payload, name, value);
+    }
+    1
+}
+
+fn write_media(
+    payload: &mut Vec<u8>,
+    peer: PeerBrowseEncoding,
+    metadata: &PeerBrowseMetadata,
+) -> u32 {
+    let mut count = write_media_string(payload, peer, ARTIST, &metadata.artist);
+    count += write_media_string(payload, peer, ALBUM, &metadata.album);
+    count += write_media_string(payload, peer, TITLE, &metadata.title);
+    let seconds = metadata.length_seconds;
+    if seconds != 0 && !peer.numeric_media_tags && !peer.integer_media_length {
+        count += write_media_string(payload, peer, LENGTH, &format_media_length(seconds));
+    } else {
+        count += write_media_int(payload, peer, LENGTH, seconds);
+    }
+    count += write_media_int(payload, peer, BITRATE, metadata.bitrate_kbps);
+    count + write_media_string(payload, peer, CODEC, &metadata.codec)
+}
+
+// Optional peer assertions are independent. Keep the first valid value across
+// both naming styles and ignore malformed values with a known wire length.
+fn read_metadata(metadata: &mut PeerBrowseMetadata, id: u8, value: DecodedTagValue) {
+    if let DecodedTagValue::String(text) = &value
+        && !valid_text(text)
+    {
+        return;
+    }
+    match (id, value) {
+        (FT_FILERATING, DecodedTagValue::Unsigned(packed)) if metadata.rating == 0 => {
+            // SearchFile.cpp uses the low byte. The high byte is a percentage.
+            if let Ok(rating) = u16::try_from(packed) {
+                metadata.rating = rating.to_le_bytes()[0] / 51;
+            }
+        }
+        (FT_MEDIA_ARTIST, DecodedTagValue::String(text)) if metadata.artist.is_empty() => {
+            metadata.artist = text;
+        }
+        (FT_MEDIA_ALBUM, DecodedTagValue::String(text)) if metadata.album.is_empty() => {
+            metadata.album = text;
+        }
+        (FT_MEDIA_TITLE, DecodedTagValue::String(text)) if metadata.title.is_empty() => {
+            metadata.title = text;
+        }
+        (FT_MEDIA_LENGTH, value) if metadata.length_seconds == 0 => {
+            metadata.length_seconds = decode_media_length(&value).unwrap_or_default();
+        }
+        (FT_MEDIA_BITRATE, value) if metadata.bitrate_kbps == 0 => {
+            metadata.bitrate_kbps = decode_media_u32(&value).unwrap_or_default();
+        }
+        (FT_MEDIA_CODEC, DecodedTagValue::String(text)) if metadata.codec.is_empty() => {
+            metadata.codec = text;
+        }
+        _ => {}
+    }
+}
+
 fn write_file(
     payload: &mut Vec<u8>,
     file: &PeerBrowseFile,
@@ -94,11 +230,12 @@ fn write_file(
         .flatten()
         .map(|(_, suffix)| suffix)
         .filter(|suffix| !suffix.is_empty());
-    let count = 2 + u32::from(file_type.is_some()) + u32::from(file_format.is_some());
+    let mut count = 2 + u32::from(file_type.is_some()) + u32::from(file_format.is_some());
     payload.extend_from_slice(&file.file_hash.0);
     payload.extend_from_slice(&id.to_le_bytes());
     payload.extend_from_slice(&port.to_le_bytes());
-    payload.extend_from_slice(&count.to_le_bytes());
+    let tag_count_offset = payload.len();
+    payload.extend_from_slice(&[0; 4]);
     let write_string = if peer.compact_tags {
         push_short_string_tag
     } else {
@@ -113,6 +250,12 @@ fn write_file(
     } else {
         push_u32_tag(payload, FT_FILESIZE, u32::try_from(file.file_size)?);
     }
+    if let Some(meta) = file.metadata.as_deref()
+        && (1..=5).contains(&meta.rating)
+    {
+        write_numeric_tag(payload, FT_FILERATING, u32::from(meta.rating) * 51, peer);
+        count += 1;
+    }
     if let Some(term) = file_type {
         write_string(payload, FT_FILETYPE, term, peer.strings);
     }
@@ -124,6 +267,10 @@ fn write_file(
             peer.strings,
         );
     }
+    if let Some(meta) = file.metadata.as_deref() {
+        count += write_media(payload, peer, meta);
+    }
+    payload[tag_count_offset..tag_count_offset + 4].copy_from_slice(&count.to_le_bytes());
     Ok(true)
 }
 
@@ -181,17 +328,26 @@ pub(in crate::ed2k_tcp) fn decode_browse_files(
         let tag_count = u32::from_le_bytes(header[22..26].try_into()?);
         let mut name = None;
         let mut size = None;
+        let mut metadata = PeerBrowseMetadata::default();
         for _ in 0..tag_count {
-            let (key, value, next) = decode_tag_value(tags, strings)?;
-            match (key, value) {
+            let (tag, next) = decode_tag_details(tags, strings)?;
+            match (field_id(tag.name), tag.value) {
                 (Some(FT_FILENAME), Some(DecodedTagValue::String(value))) => {
                     ensure!(name.is_none(), "duplicate offered filename");
-                    check_display_name(&value)?;
-                    name = Some(value);
+                    // A Unix peer can share a literal backslash in a basename.
+                    // Use the same path-free fallback as our catalog without
+                    // discarding unrelated records or passing a path to a client.
+                    name = Some(if value.contains('\\') && !value.contains(['/', '\0']) {
+                        hex::encode(file_hash.0)
+                    } else {
+                        check_display_name(&value)?;
+                        value
+                    });
                 }
                 (Some(FT_FILESIZE), Some(DecodedTagValue::Unsigned(value))) => {
                     ensure!(size.replace(value).is_none(), "duplicate offered filesize");
                 }
+                (Some(id), Some(value)) => read_metadata(&mut metadata, id, value),
                 _ => {}
             }
             tags = next;
@@ -200,10 +356,12 @@ pub(in crate::ed2k_tcp) fn decode_browse_files(
             file_hash,
             display_name: name.context("missing offered filename")?,
             file_size: size.context("missing offered filesize")?,
+            metadata: (!metadata.is_empty()).then(|| Box::new(metadata)),
         });
         rest = tags;
     }
-    ensure!(rest.is_empty(), "trailing shared-file list data");
+    // Stock and aMule ignore extensions after the declared records, including
+    // the optional one-byte search continuation marker. Never decode them as files.
     Ok(files)
 }
 
@@ -268,18 +426,23 @@ pub(in crate::ed2k_tcp) fn decode_browse_dirs(
         dirs.push(label.to_vec());
         rest = next;
     }
-    ensure!(rest.is_empty(), "trailing shared-directory list data");
+    // A directory extension cannot add another label or trigger an extra request.
     Ok(dirs)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ed2k_server::tag_codec::decode_tag_value;
+
+    mod metadata;
 
     fn peer() -> PeerBrowseEncoding {
         PeerBrowseEncoding {
             strings: Ed2kStringEncoding::Utf8,
             compact_tags: true,
+            integer_media_length: true,
+            numeric_media_tags: false,
             emule_family: true,
             supports_large_files: true,
             local_endpoint: Some((0x1234_5678, 4662)),
@@ -291,6 +454,34 @@ mod tests {
             file_hash: Ed2kHash([0x45; 16]),
             display_name: "A".into(),
             file_size: size,
+            metadata: None,
+        }
+    }
+
+    #[test]
+    fn unix_backslash_in_one_offer_does_not_hide_its_siblings() {
+        let mut unix = file(123);
+        unix.display_name = "head-tail.bin".into();
+        let mut sibling = file(42);
+        sibling.file_hash = Ed2kHash([0x72; 16]);
+        for compact in [true, false] {
+            let caps = PeerBrowseEncoding {
+                compact_tags: compact,
+                ..peer()
+            };
+            let mut frame =
+                encode_browse_files(&[unix.clone(), sibling.clone()], None, caps).unwrap();
+            let index = frame.windows(9).position(|w| w == b"head-tail").unwrap();
+            frame[index + 4] = b'\\';
+            let files = decode_browse_files(&frame[6..], caps.strings, 2).unwrap();
+            assert_eq!(files.len(), 2);
+            assert_eq!(files[0].display_name, hex::encode(unix.file_hash.0));
+            assert_eq!(files[0].file_hash, unix.file_hash);
+            assert_eq!(files[1], sibling);
+            for invalid in [0, b'/'] {
+                frame[index + 4] = invalid;
+                assert!(decode_browse_files(&frame[6..], caps.strings, 2).is_err());
+            }
         }
     }
 
@@ -528,14 +719,12 @@ mod tests {
     }
 
     #[test]
-    fn reject_truncated_uncounted_and_overbudget_replies() {
+    fn reject_truncated_and_overbudget_replies() {
         let mut payload = encode_browse_files(&[file(1)], None, peer())
             .unwrap()
             .split_off(6);
         assert!(decode_browse_files(&payload, peer().strings, 0).is_err());
-        payload.push(0);
-        assert!(decode_browse_files(&payload, peer().strings, 1).is_err());
-        payload.truncate(payload.len() - 2);
+        payload.pop();
         assert!(decode_browse_files(&payload, peer().strings, 1).is_err());
         assert!(decode_browse_dirs(&[1, 0, 0, 0, 2, 0, 1], 1).is_err());
         let labels = vec![vec![b'x'; 62_500]; 32];
