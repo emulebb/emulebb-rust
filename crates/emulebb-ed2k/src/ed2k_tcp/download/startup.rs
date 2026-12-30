@@ -79,6 +79,36 @@ pub struct Ed2kPeerDownloadFile {
     pub current_source_count: usize,
 }
 
+/// A clean point at which the existing dispatcher could negotiate one more file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Ed2kPeerFileBoundary {
+    Completed,
+    /// All useful gaps are leased elsewhere. The remote grant has been released.
+    Contended,
+}
+
+/// The target's scheduler owns cancellation and waits for the loan to drop
+/// before closing its storage. No socket or grant is transferred to the target.
+pub struct Ed2kPeerFileChoice {
+    pub file: Ed2kPeerDownloadFile,
+    pub permit: crate::ed2k_transfer::DownloadSourcePermit,
+    pub cancel: [tokio_util::sync::CancellationToken; 2],
+    pub loan: tokio::sync::watch::Receiver<()>,
+}
+
+pub trait Ed2kPeerFileSelector: Send + Sync {
+    /// Recheck the admitted route after releasing the previous grant.
+    fn route_current(&self, peer: SocketAddr, identity: [u8; 16]) -> bool;
+
+    /// Select only a currently admitted transfer for the observed peer.
+    fn select(
+        &self,
+        peer: SocketAddr,
+        identity: [u8; 16],
+        boundary: Ed2kPeerFileBoundary,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<Ed2kPeerFileChoice>> + Send + '_>>;
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Ed2kPeerFileDownloadOutcome {
     /// Actual connected endpoint and decoded hello identity, absent when no
@@ -133,6 +163,15 @@ pub async fn download_file_from_peer(
 pub async fn download_files_from_peer(
     options: Ed2kPeerDownloadOptions<'_>,
     alternate_files: Vec<Ed2kPeerDownloadFile>,
+) -> Result<Ed2kPeerDownloadReport> {
+    download_files_from_peer_with_selector(options, alternate_files, None).await
+}
+
+/// Direct downloads retain the scheduler's source lease until this returns.
+pub async fn download_files_from_peer_with_selector(
+    options: Ed2kPeerDownloadOptions<'_>,
+    alternate_files: Vec<Ed2kPeerDownloadFile>,
+    selector: Option<&dyn Ed2kPeerFileSelector>,
 ) -> Result<Ed2kPeerDownloadReport> {
     let Ed2kPeerDownloadOptions {
         job_token,
@@ -245,6 +284,7 @@ pub async fn download_files_from_peer(
                 peer_user_hash: peer.user_hash,
                 peer_connect_options: peer.obfuscation_options,
                 prepared: None,
+                selector,
                 upload_context: upload_context.as_ref(),
                 established_context: established_context.as_ref(),
                 reask_register,

@@ -1225,6 +1225,199 @@ async fn assert_a4af_handoff_order(prefer_rare: bool) {
 }
 
 #[tokio::test]
+async fn late_file_selection_rechecks_both_jobs_lease_and_source_limits() {
+    use crate::direct_file_selector::DirectFileSelector;
+    use emulebb_ed2k::ed2k_tcp::{Ed2kPeerFileBoundary, Ed2kPeerFileSelector};
+    let root = unique_runtime_dir("late-file-lease");
+    let (core, _) = super::download_preparation::local_preparation_core(&root, [0xa1; 16], Some(2));
+    let current = Ed2kHash([0x71; 16]);
+    let target = Ed2kHash([0x72; 16]);
+    let ip = Ipv4Addr::new(192, 0, 2, 34);
+    let mut source = direct_test_source(current, ip, 4662);
+    let identity = [0x77; 16];
+    source.user_hash = Some(identity);
+    let endpoint = source_endpoint_key(&source);
+    let peer = SocketAddr::from(endpoint);
+    with_file_source_limit(&core, 1);
+    let enter = async |hash| {
+        let mut transfer = a4af_test_transfer_with_size(&core, hash, "downloading", 32_768);
+        let selected = core
+            .ed2k_transfers
+            .begin_download_job_execution(transfer.job_token(), Some(&core.transfer_root))
+            .await
+            .unwrap();
+        let token = selected.as_ref().unwrap().token;
+        drop(selected);
+        transfer.execution_generation = token.generation;
+        let job =
+            emulebb_ed2k::ed2k_transfer::new_transfer_job(token, hash, "Sample.bin".into(), 32_768);
+        core.ed2k_transfers.ensure_job(&job).await.unwrap();
+        let guard = core.download_attempts.try_enter(token, hash).unwrap();
+        assert_eq!(guard.reserve_storage(), Some(false));
+        core.state.lock().await.transfers.insert(hash, transfer);
+        guard
+    };
+    let a = enter(current).await;
+    core.register_download_source_candidates(current, std::slice::from_ref(&source))
+        .await;
+    let (granted, _, _) = core
+        .acquire_direct_download_source_leases(a.token(), current, std::slice::from_ref(&source))
+        .await;
+    assert_eq!(granted.len(), 1);
+    let lease = core
+        .state
+        .lock()
+        .await
+        .download_source_registry
+        .source_lease_id(&source, current)
+        .unwrap();
+    let selector = DirectFileSelector {
+        core: core.clone(),
+        network: core.admitted_ed2k_network().unwrap(),
+        primary: a.token(),
+        file: current,
+        leases: HashMap::from([(endpoint, lease)]),
+    };
+    let choose = async |boundary| selector.select(peer, identity, boundary).await;
+    let completed = Ed2kPeerFileBoundary::Completed;
+    assert!(choose(completed).await.is_none());
+    let b = enter(target).await;
+    let alternate = Ed2kFoundSource {
+        file_hash: target,
+        ..source.clone()
+    };
+    core.register_download_source_candidates(target, std::slice::from_ref(&alternate))
+        .await;
+    assert!(selector.select(peer, [0x78; 16], completed).await.is_none());
+    assert!(
+        choose(Ed2kPeerFileBoundary::Contended).await.is_none(),
+        "no productive backup"
+    );
+    core.state
+        .lock()
+        .await
+        .transfers
+        .get_mut(&target)
+        .unwrap()
+        .stopped = true;
+    assert!(choose(completed).await.is_none());
+    core.state
+        .lock()
+        .await
+        .transfers
+        .get_mut(&target)
+        .unwrap()
+        .stopped = false;
+    let other = direct_test_source(target, ip, 4663);
+    core.register_download_source_candidates(target, std::slice::from_ref(&other))
+        .await;
+    let (granted, _, _) = core
+        .acquire_direct_download_source_leases(b.token(), target, std::slice::from_ref(&other))
+        .await;
+    assert_eq!(granted.len(), 1);
+    assert!(choose(completed).await.is_none(), "file cap reached");
+    core.release_direct_download_source_leases(b.token(), &[source_endpoint_key(&other)])
+        .await;
+    let choice = choose(completed)
+        .await
+        .expect("the newly admitted target qualifies");
+    assert_eq!(choice.file.job_token, b.token());
+    assert_eq!(choice.file.file_hash, target);
+    {
+        let state = core.state.lock().await;
+        assert_eq!(state.active_download_peer_endpoints.len(), 1);
+        assert_eq!(state.active_download_peer_endpoints[&endpoint], a.token());
+        let registry = &state.download_source_registry;
+        assert_eq!(registry.leased_peer_count_for_file(current), 1);
+        assert_eq!(registry.leased_peer_count_for_file(target), 1);
+        assert_eq!(registry.source_lease_id(&source, current), Some(lease));
+        assert!(
+            registry
+                .endpoint_retry_delay(
+                    Instant::now(),
+                    crate::ed2k_download_retry::ED2K_DIRECT_SOURCE_RETRY_COOLDOWN,
+                    &alternate,
+                    target,
+                    b.token().job_id
+                )
+                .is_some()
+        );
+    }
+    assert!(
+        core.download_attempts
+            .begin_peer_handoff(b.token(), a.token())
+            .is_none()
+    );
+    assert!(choose(completed).await.is_none());
+    let drain = b.drain_peer_handoff();
+    tokio::pin!(drain);
+    tokio::select! {
+        biased;
+        ()=&mut drain=>panic!("target retired before its peer left"),
+        ()=choice.cancel[1].cancelled()=>{}
+    }
+    drop(choice);
+    drain.await;
+    assert!(!a.cancellation().is_cancelled());
+    core.release_direct_download_source_leases(a.token(), &[endpoint])
+        .await;
+    let state = core.state.lock().await;
+    for hash in [current, target] {
+        assert_eq!(
+            state
+                .download_source_registry
+                .leased_peer_count_for_file(hash),
+            0
+        );
+    }
+    assert!(state.active_download_peer_endpoints.is_empty());
+}
+
+#[tokio::test]
+async fn late_file_needs_a_recent_report_of_the_missing_part_from_the_same_peer() {
+    let core = EmulebbCore::new_in_memory("test", FileIndex::in_memory().unwrap()).unwrap();
+    let transfer = a4af_test_transfer_with_size(&core, Ed2kHash([0x71; 16]), "downloading", 32_768);
+    let token = transfer.job_token();
+    for (age, parts, rare) in [
+        (45, vec![true], false),
+        (2, vec![false], false),
+        (0, vec![true], true),
+    ] {
+        core.ed2k_transfers
+            .remember_source_availability(
+                token,
+                Ed2kSourceHint {
+                    ip: "192.0.2.44".into(),
+                    tcp_port: 4662,
+                    user_hash: Some("77".repeat(16)),
+                    connect_options: None,
+                    file_comment: String::new(),
+                    file_rating: 0,
+                },
+                32_768,
+                parts,
+                Instant::now() - Duration::from_secs(age),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            core.ed2k_transfers
+                .download_source_has_rare_part(token, [0x77; 16])
+                .await
+                .unwrap(),
+            rare
+        );
+        assert!(
+            !core
+                .ed2k_transfers
+                .download_source_has_rare_part(token, [0x78; 16])
+                .await
+                .unwrap()
+        );
+    }
+}
+
+#[tokio::test]
 async fn a4af_multi_file_peer_is_reused_and_not_double_engaged() {
     // A4AF source-set leg 1: a peer registered for two of our files is engaged for
     // exactly one file at a time; the second file defers the same peer

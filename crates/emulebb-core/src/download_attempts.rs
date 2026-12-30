@@ -105,6 +105,9 @@ struct Entry {
     ready: Option<ReadyObservation>,
     storage_reserved: bool,
     yielding: bool,
+    // A selected execution can participate in at most one late switch,
+    // in either direction. The receiver lives on the original dispatcher.
+    handoff: Option<(CancellationToken, tokio::sync::watch::Sender<()>)>,
 }
 
 struct ReadyObservation {
@@ -382,6 +385,7 @@ impl DownloadAttemptControl {
                 ready: None,
                 storage_reserved: false,
                 yielding: false,
+                handoff: None,
             },
         );
         Ok(DownloadAttemptGuard {
@@ -393,6 +397,38 @@ impl DownloadAttemptControl {
             reask: None,
         })
     }
+    pub(crate) fn begin_peer_handoff(
+        &self,
+        from: JobToken,
+        to: JobToken,
+    ) -> Option<([CancellationToken; 2], tokio::sync::watch::Receiver<()>)> {
+        if from.job_id == to.job_id {
+            return None;
+        }
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let [Some(primary), Some(target)] =
+            state.entries.get_disjoint_mut([&from.job_id, &to.job_id])
+        else {
+            return None;
+        };
+        let available = |entry: &Entry, token| {
+            entry.token == token
+                && entry.kind == Kind::Active
+                && entry.storage_reserved
+                && !entry.cancel.is_cancelled()
+                && !entry.yielding
+                && entry.handoff.is_none()
+        };
+        if !available(primary, from) || !available(target, to) {
+            return None;
+        }
+        let cancel = target.cancel.child_token();
+        let (sender, receiver) = tokio::sync::watch::channel(());
+        primary.handoff = Some((cancel.clone(), sender.clone()));
+        target.handoff = Some((cancel.clone(), sender));
+        Some(([primary.cancel.clone(), cancel], receiver))
+    }
+
     pub(crate) fn owns(&self, token: JobToken) -> bool {
         self.state
             .lock()
@@ -639,6 +675,28 @@ impl Drop for DownloadVerificationGuard {
     }
 }
 impl DownloadAttemptGuard {
+    pub(crate) fn live_peer_handoff(
+        &self,
+    ) -> Option<(CancellationToken, tokio::sync::watch::Sender<()>)> {
+        let state = self.control.state.lock().unwrap_or_else(|p| p.into_inner());
+        let entry = state
+            .entries
+            .get(&self.token.job_id)
+            .filter(|entry| entry.nonce == self.nonce && entry.token == self.token)?;
+        entry
+            .handoff
+            .as_ref()
+            .filter(|(_, sender)| sender.receiver_count() != 0)
+            .cloned()
+    }
+
+    pub(crate) async fn drain_peer_handoff(&self) {
+        if let Some((cancel, sender)) = self.live_peer_handoff() {
+            cancel.cancel();
+            sender.closed().await;
+        }
+    }
+
     pub(crate) fn was_waiting_for_storage(&self) -> bool {
         self.control
             .state

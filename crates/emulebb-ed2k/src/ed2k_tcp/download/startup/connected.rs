@@ -11,6 +11,7 @@ pub(in crate::ed2k_tcp) struct ConnectedDownloadOptions<'a> {
     pub peer_user_hash: Option<[u8; 16]>,
     pub peer_connect_options: Option<u8>,
     pub prepared: Option<PreparedDownloadSession>,
+    pub selector: Option<&'a dyn Ed2kPeerFileSelector>,
     pub upload_context: Option<&'a Ed2kPeerUploadContext>,
     pub established_context: Option<&'a Ed2kEstablishedPeerContext>,
     pub reask_register: Option<crate::ed2k_client_udp::ReaskSourceHandle>,
@@ -49,6 +50,7 @@ pub(in crate::ed2k_tcp) async fn drive_connected_download_files(
         peer_user_hash,
         peer_connect_options,
         mut prepared,
+        selector,
         upload_context,
         established_context,
         reask_register,
@@ -74,13 +76,18 @@ pub(in crate::ed2k_tcp) async fn drive_connected_download_files(
                 primary: file.job_token,
                 completed,
                 clean: false,
+                boundary: None,
+                alternate: None,
             })
     });
     let mut stalled = false;
     let alternate = files
         .get(1)
         .map(|file| (file.job_token, file.file_hash, file.current_source_count));
-    for (file_index, file) in files.into_iter().enumerate() {
+    let mut files = std::collections::VecDeque::from(files);
+    let mut loan = None;
+    while let Some(file) = files.pop_front() {
+        let file_index = report.file_outcomes.len();
         let file_hash_hex = file.file_hash.to_string();
         if file_index != 0 {
             dump_ed2k_tcp_download_meta(
@@ -116,7 +123,12 @@ pub(in crate::ed2k_tcp) async fn drive_connected_download_files(
             established_context,
             upload_facet: &mut *upload_facet,
             upload_context,
-            reask_register: reask_register.clone(),
+            // A UDP waiter belongs to its original job and endpoint lease.
+            reask_register: if loan.is_none() {
+                reask_register.clone()
+            } else {
+                None
+            },
         };
         let session_result = drive_until_boundary(options, stop.as_mut())
             .await
@@ -170,6 +182,74 @@ pub(in crate::ed2k_tcp) async fn drive_connected_download_files(
                     file_hash: file.file_hash,
                     outcome,
                 });
+                if file_index == 0
+                    && !stalled
+                    && !upload_facet.upload_queue.has_active_grant()
+                    && let (Some(selector), Some(owner), Some(hash)) = (
+                        selector,
+                        stop.as_mut(),
+                        connection_state.observed_peer_hash(),
+                    )
+                    && let Some(boundary) = owner.boundary.take()
+                    && (files.is_empty() || boundary == Ed2kPeerFileBoundary::Contended)
+                    && !owner.requested()
+                    && !transfer_runtime.download_yield_requested(file.job_token)
+                    && let Ok(Some(choice)) = tokio::time::timeout(
+                        Duration::from_millis(250),
+                        selector.select(peer_addr, hash, boundary),
+                    )
+                    .await
+                    && choice.file.file_hash != file.file_hash
+                    && choice.file.job_token.job_id != file.job_token.job_id
+                    && !owner.requested()
+                    && !choice.cancel.iter().any(|cancel| cancel.is_cancelled())
+                {
+                    // Contention already sent CANCELTRANSFER. End a completed
+                    // slot explicitly before requesting the next file. Never
+                    // carry acceptance or a partial frame across the boundary.
+                    if boundary == Ed2kPeerFileBoundary::Completed {
+                        use crate::ed2k_tcp::{OP_CANCELTRANSFER, OP_EDONKEYPROT, encode_packet};
+                        let packet = encode_packet(OP_EDONKEYPROT, OP_CANCELTRANSFER, &[]);
+                        if !matches!(
+                            tokio::time::timeout(
+                                Duration::from_millis(250),
+                                transport.write_all_diagnostic(
+                                    "native_download",
+                                    peer_addr,
+                                    "cancel_completed_handoff",
+                                    &packet
+                                )
+                            )
+                            .await,
+                            Ok(Ok(_))
+                        ) {
+                            stalled = true;
+                            break;
+                        }
+                    }
+                    if !selector.route_current(peer_addr, hash)
+                        || !choice
+                            .permit
+                            .admits(choice.file.file_hash, choice.file.file_size)
+                        || transfer_runtime.download_yield_requested(file.job_token)
+                        || transfer_runtime.download_yield_requested(choice.file.job_token)
+                    {
+                        break;
+                    }
+                    // A stalled target must not hold primary settlement.
+                    owner.clean = false;
+                    owner.alternate = Some((
+                        choice.cancel,
+                        tokio::time::Instant::now() + timeout.min(Duration::from_secs(30)),
+                    ));
+                    loan = Some(choice.loan);
+                    files.clear();
+                    files.push_back(choice.file);
+                    if owner.requested() {
+                        break;
+                    }
+                    continue;
+                }
                 if !outcome.can_reuse_connection()
                     || stop.as_ref().is_some_and(DirectPeerStop::requested)
                 {
@@ -186,6 +266,7 @@ pub(in crate::ed2k_tcp) async fn drive_connected_download_files(
             }
         }
     }
+    drop(loan);
     let reusable = report.terminal_error.is_none()
         && report
             .file_outcomes
@@ -213,7 +294,7 @@ async fn drive_until_boundary(
     options: DownloadSessionOptions<'_>,
     stop: Option<&mut DirectPeerStop>,
 ) -> Option<Result<Ed2kPeerDownloadOutcome>> {
-    let mut signal = stop.as_ref().map(|stop| stop.completed.clone());
+    let mut signal = stop.as_deref().cloned();
     let session = drive_download_session_with_stop(options, stop);
     tokio::pin!(session);
     tokio::select! {

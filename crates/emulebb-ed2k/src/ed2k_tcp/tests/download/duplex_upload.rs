@@ -573,25 +573,33 @@ async fn exercise_continuation(prepared: bool, end: UploadEnd) {
             .await
             .unwrap()
         } else {
-            download_file_from_peer(Ed2kPeerDownloadOptions {
-                job_token: job.token,
-                bind_ip: test_bind_ip(),
-                egress_route: crate::networking::EgressRoute::StrictInterface,
-                peer: &source,
-                hello_identity: listener_hello_identity(),
-                hello_udp_reachability: None,
-                secure_ident: &fixture.secure_ident,
-                transfer_runtime: runtime,
-                display_name: "A.bin".into(),
-                file_size: size,
-                current_source_count: 0,
-                timeout,
-                upload_context,
-                established_context,
-                reask_register: None,
-            })
+            crate::ed2k_tcp::download_files_from_peer_with_selector(
+                Ed2kPeerDownloadOptions {
+                    job_token: job.token,
+                    bind_ip: test_bind_ip(),
+                    egress_route: crate::networking::EgressRoute::StrictInterface,
+                    peer: &source,
+                    hello_identity: listener_hello_identity(),
+                    hello_udp_reachability: None,
+                    secure_ident: &fixture.secure_ident,
+                    transfer_runtime: runtime,
+                    display_name: "A.bin".into(),
+                    file_size: size,
+                    current_source_count: 0,
+                    timeout,
+                    upload_context,
+                    established_context,
+                    reask_register: None,
+                },
+                Vec::new(),
+                (end == UploadEnd::Cancel).then_some(
+                    &super::late_file::ReverseUpload as &dyn crate::ed2k_tcp::Ed2kPeerFileSelector,
+                ),
+            )
             .await
             .unwrap()
+            .file_outcomes[0]
+                .outcome
         }
     };
     let peer = async {

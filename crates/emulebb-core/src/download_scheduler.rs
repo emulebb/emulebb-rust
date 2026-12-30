@@ -626,6 +626,16 @@ impl EmulebbCore {
                     .download_source_registry
                     .has_ready_reask(token, tokio::time::Instant::now().into_std());
             }
+            // Another selected job owns the physical connection. Keep
+            // this execution alive through the bounded file negotiation.
+            if let Some((_, handoff)) = guard.live_peer_handoff() {
+                return tokio::select! {
+                    biased;
+                    () = shutdown.cancelled() => false,
+                    () = cancel.cancelled() => false,
+                    () = handoff.closed() => true,
+                };
+            }
             if !waiting {
                 // A release could race the preceding round. Consume an
                 // already latched wake before relinquishing this selection.
@@ -838,6 +848,7 @@ impl EmulebbCore {
             );
             match result {
                 Ok(Some("completed")) => {
+                    guard.drain_peer_handoff().await;
                     #[cfg(test)]
                     {
                         let gate = self.download_delivery_gate.lock().await.take();
@@ -1058,6 +1069,7 @@ impl EmulebbCore {
         shutdown: &CancellationToken,
     ) -> Option<JobToken> {
         guard.cancellation().cancel();
+        guard.drain_peer_handoff().await;
         // Retire on the same UDP owner used by this selection, including
         // on disconnect or VPN route loss. A closed UDP channel still has
         // to drain grants handed to the TCP listener before Native can seal.

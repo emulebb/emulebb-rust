@@ -50,8 +50,9 @@ use emulebb_ed2k::{
         Ed2kListenerOptions, Ed2kPeerDownloadFile, Ed2kPeerDownloadOptions,
         Ed2kPeerDownloadOutcome, Ed2kPeerDownloadReport, Ed2kPeerUploadContext, Ed2kSecureIdent,
         HelloBuddySnapshot, OutboundBuddyLinkOptions, PeerHelloUdpReachability,
-        download_files_from_peer, ed2k_callback_session_channel, emule_connect_options,
-        run_ed2k_listener, run_outbound_buddy_link, set_live_hello_buddy_snapshot,
+        download_files_from_peer_with_selector, ed2k_callback_session_channel,
+        emule_connect_options, run_ed2k_listener, run_outbound_buddy_link,
+        set_live_hello_buddy_snapshot,
     },
     ed2k_transfer::{
         ED2K_CALLBACK_TICKET_MAX_LIFETIME, ED2K_PART_SIZE, Ed2kCallbackReservation,
@@ -124,6 +125,7 @@ mod diag_sched;
 #[cfg(feature = "packet-diagnostics")]
 mod diagnostic_protocol_fixture;
 mod direct_download_runtime;
+mod direct_file_selector;
 mod discovery_fetch;
 mod discovery_fetch_bound;
 mod disk_guard;
@@ -1339,10 +1341,10 @@ impl EmulebbCore {
         {
             return Ok(None);
         }
-        let admitted = self.admitted_ed2k_network();
-        let Some(network) = admitted.as_deref() else {
+        let Some(admitted) = self.admitted_ed2k_network() else {
             return Ok(Some("queued"));
         };
+        let network = admitted.as_ref();
         let config = self.effective_ed2k_config(&network.ed2k).await;
         let file_hash: Ed2kHash = transfer
             .hash
@@ -1617,11 +1619,21 @@ impl EmulebbCore {
                 // Captured per-call into each peer attempt so a queued + UDP-eligible
                 // source can detach onto the reask loop (None when reask is off).
                 let reask_register = reask.cloned();
-                let reask_leases = reask_register.as_ref().map(|_| {
-                    ordinary_leases
+                let selector = Arc::new(direct_file_selector::DirectFileSelector {
+                    core: self.clone(),
+                    network: Arc::clone(&admitted),
+                    primary: job_token,
+                    file: file_hash,
+                    leases: ordinary_leases
                         .iter()
-                        .map(|(source, lease)| (source_endpoint_key(source), lease.0))
-                        .collect::<std::collections::HashMap<_, _>>()
+                        .map(|(source, lease)| (source_endpoint_key(source), *lease))
+                        .chain(prepared.as_ref().map(|ready| {
+                            (
+                                source_endpoint_key(&ready.reservation.source),
+                                ready.reservation.lease,
+                            )
+                        }))
+                        .collect(),
                 });
                 let egress_route = network.egress_route.clone();
                 if prepared
@@ -1631,6 +1643,7 @@ impl EmulebbCore {
                     return Ok(None);
                 }
                 let prepared_execution = prepared.take().map(|ready| {
+                    let selector = Arc::clone(&selector);
                     let alternate_files = a4af_alternates
                         .get(&source_endpoint_key(&ready.reservation.source))
                         .cloned()
@@ -1657,7 +1670,14 @@ impl EmulebbCore {
                         download: Box::pin(async move {
                             core.run_prepared_source(&reservation, async move {
                                 ready.peer.remember_availability(job_token).await?;
-                                ready.peer.download_files(options, alternate_files).await
+                                ready
+                                    .peer
+                                    .download_files_with_selector(
+                                        options,
+                                        alternate_files,
+                                        Some(selector.as_ref()),
+                                    )
+                                    .await
                             })
                             .await
                         }),
@@ -1696,9 +1716,10 @@ impl EmulebbCore {
                           connect_timeout| {
                         let endpoint = source_endpoint_key(&source);
                         let reask_register = reask_register.as_ref().and_then(|handle| {
-                            let lease = *reask_leases.as_ref()?.get(&endpoint)?;
+                            let lease = selector.leases.get(&endpoint)?.0;
                             Some(handle.for_direct_lease(job_token, file_hash, endpoint, lease))
                         });
+                        let selector = Arc::clone(&selector);
                         let a4af_alternates = Arc::clone(&a4af_alternates);
                         let upload_context = upload_context.clone();
                         let established_context = established_context.clone();
@@ -1709,7 +1730,7 @@ impl EmulebbCore {
                                 .get(&source_endpoint_key(&source))
                                 .cloned()
                                 .unwrap_or_default();
-                            download_files_from_peer(
+                            download_files_from_peer_with_selector(
                                 Ed2kPeerDownloadOptions {
                                     job_token,
                                     bind_ip,
@@ -1728,6 +1749,7 @@ impl EmulebbCore {
                                     reask_register,
                                 },
                                 alternate_files,
+                                Some(selector.as_ref()),
                             )
                             .await
                         }

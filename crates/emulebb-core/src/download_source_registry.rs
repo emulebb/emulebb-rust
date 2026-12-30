@@ -72,6 +72,7 @@ struct SourceAttempt {
 pub(crate) struct DownloadSourceLease {
     id: DownloadSourceLeaseId,
     file_hash: Ed2kHash,
+    alternate: Option<Ed2kHash>,
     client: Option<emulebb_ed2k::ed2k_transfer::Ed2kPeerEndpointGuard>,
 }
 
@@ -382,11 +383,37 @@ impl DownloadSourceRegistry {
         let lease = slot.insert(DownloadSourceLease {
             id: lease_id,
             file_hash,
+            alternate: None,
             client: None,
         });
         self.last_attempted_endpoints
             .insert((endpoint, file_hash), SourceAttempt { at: now, lease_id });
         Some(lease)
+    }
+
+    /// One physical endpoint and one owner. The borrowed file occupies
+    /// its own source slot and receives only its own ordinary reask clock.
+    pub(crate) fn reserve_peer_handoff(
+        &mut self,
+        endpoint: (Ipv4Addr, u16),
+        lease_id: DownloadSourceLeaseId,
+        file: Ed2kHash,
+        now: Instant,
+    ) -> bool {
+        let Some(lease) = self
+            .leased_peers
+            .get_mut(&direct_peer(endpoint))
+            .filter(|lease| {
+                lease.id == lease_id && lease.file_hash != file && lease.alternate.is_none()
+            })
+        else {
+            return false;
+        };
+        lease.alternate = Some(file);
+        *self.leased_per_file.entry(file).or_default() += 1;
+        self.last_attempted_endpoints
+            .insert((endpoint, file), SourceAttempt { at: now, lease_id });
+        true
     }
 
     pub(crate) fn source_lease_id(
@@ -742,13 +769,15 @@ impl DownloadSourceRegistry {
         let Some(lease) = self.leased_peers.remove(&peer) else {
             return;
         };
-        let count = self
-            .leased_per_file
-            .get_mut(&lease.file_hash)
-            .expect("each leased peer occupies one slot for its file");
-        *count -= 1;
-        if *count == 0 {
-            self.leased_per_file.remove(&lease.file_hash);
+        for file in std::iter::once(lease.file_hash).chain(lease.alternate) {
+            let count = self
+                .leased_per_file
+                .get_mut(&file)
+                .expect("each leased peer occupies one slot for its file");
+            *count -= 1;
+            if *count == 0 {
+                self.leased_per_file.remove(&file);
+            }
         }
     }
 
@@ -834,7 +863,7 @@ fn compatible_peer(rows: &[DownloadSourceCandidate], hash: Option<[u8; 16]>) -> 
 
 /// Whether `candidate` has not been refreshed within [`CANDIDATE_LIVENESS_TTL`]
 /// of `now` (a saturating elapsed so a future `last_seen` never reads as stale).
-fn is_stale(candidate: &DownloadSourceCandidate, now: Instant) -> bool {
+pub(crate) fn is_stale(candidate: &DownloadSourceCandidate, now: Instant) -> bool {
     now.saturating_duration_since(candidate.last_seen) > CANDIDATE_LIVENESS_TTL
 }
 
