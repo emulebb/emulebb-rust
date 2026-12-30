@@ -924,7 +924,10 @@ impl EmulebbCore {
         let (search_handle, search_inbox) = new_ed2k_server_search_channel(32);
         let server_state = Arc::new(RwLock::new(Ed2kServerState::default()));
         let kad_firewall = Arc::new(Mutex::new(KadFirewallState::default()));
-        let kad_buddy = Arc::new(Mutex::new(KadBuddyState::new()));
+        let kad_buddy = Arc::new(Mutex::new(KadBuddyState::new().with_candidates(
+            Arc::clone(&self.kad_buddy_candidates),
+            self.ed2k_transfers.ban_store(),
+        )));
         // Persistent Kad buddy-socket registry shared by inbound dispatch,
         // listener, outbound buddy link, and buddy-management loop.
         let buddy_registry = BuddySocketRegistry::new();
@@ -1738,6 +1741,13 @@ impl EmulebbCore {
             } else {
                 Ok(())
             };
+        // The clean disconnect owns the last hint snapshot. There is no
+        // socket evidence to restore and no detached writer on a retired route.
+        let buddy_result =
+            kad_buddy::finish_candidates(&self.kad_buddy_candidates, &persistence).await;
+        if let Err(error) = &buddy_result {
+            tracing::warn!(%error, "Kad Buddy candidate checkpoint failed");
+        }
         // WHY: A publish-cache failure must leave routing its own final save attempt.
         let routing_result = persistence.finish_kad(dht).await;
         if let Err(error) = routing_result {
@@ -1746,7 +1756,8 @@ impl EmulebbCore {
             }
             return Err(error.into());
         }
-        publish_result
+        publish_result?;
+        buddy_result
     }
 
     /// Finish the upload queue snapshot before daemon network teardown.

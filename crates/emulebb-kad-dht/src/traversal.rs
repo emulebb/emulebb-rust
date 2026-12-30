@@ -1106,10 +1106,31 @@ async fn run_search_phase(rpc: &RpcManager, config: SearchPhaseConfig<'_>) -> Se
     let mut search_response_registrations = Vec::new();
     let should_collect_search_entries = result_tx.is_none();
     let result_tx = result_tx;
+    // Normal REQ slots already refill immediately up to ALPHA. Only the
+    // value-search jump-start can be idle here. Keep the one-second walk,
+    // MORE selection, response grace, store timing and all deadlines intact.
+    let eligible = matches!(
+        work_class,
+        RpcWorkClass::Interactive | RpcWorkClass::Harvest
+    ) && matches!(
+        kind,
+        TraversalKind::Keyword { .. } | TraversalKind::Source { .. } | TraversalKind::Notes { .. }
+    );
+    let epoch = rpc.udp_probe_epoch();
+    let initial_wait = || {
+        if eligible && epoch == rpc.udp_probe_epoch() {
+            rpc.lookup_progress_wait()
+                .unwrap_or(jumpstart_idle_grace)
+                .min(jumpstart_idle_grace)
+        } else {
+            jumpstart_idle_grace
+        }
+    };
+    let wait = initial_wait();
     let mut next_emit_at = compute_initial_jumpstart_emit_at(
         last_lookup_response_at,
         Instant::now(),
-        jumpstart_idle_grace,
+        wait,
         emit_deadline,
     );
 
@@ -1161,6 +1182,19 @@ async fn run_search_phase(rpc: &RpcManager, config: SearchPhaseConfig<'_>) -> Se
         }
         if pending_contacts.is_empty() || now < next_emit_at {
             continue;
+        }
+        if dispatch.attempted == 0 && wait < jumpstart_idle_grace {
+            // A rebind or stale sample while asleep invalidates the shorter
+            // grace. Never let re-evaluation move the fixed search deadline.
+            next_emit_at = compute_initial_jumpstart_emit_at(
+                last_lookup_response_at,
+                now,
+                initial_wait(),
+                emit_deadline,
+            );
+            if next_emit_at > now {
+                continue;
+            }
         }
 
         if let Some((next, sent)) = emit_next_search_packet(
@@ -1536,7 +1570,7 @@ fn search_phase_receiver_closed(error: tokio::sync::broadcast::error::RecvError)
 ///
 /// Traversal frequently queries freshly discovered contacts before they are persisted in the
 /// routing table, so the traversal itself must seed the RPC obfuscation cache with their Kad IDs.
-fn register_traversal_identity(rpc: &RpcManager, contact: &TraversalContact) {
+pub(crate) fn register_traversal_identity(rpc: &RpcManager, contact: &TraversalContact) {
     if contact.id != NodeId::ZERO {
         rpc.register_peer_identity_if_absent(contact.addr, contact.id);
     }
@@ -1646,7 +1680,7 @@ pub(crate) fn contact_endpoint_allowed(
         && ip_filter.is_none_or(|filter| !filter(ip))
 }
 
-fn passes_search_tolerance(target: NodeId, contact: &TraversalContact) -> bool {
+pub(crate) fn passes_search_tolerance(target: NodeId, contact: &TraversalContact) -> bool {
     match contact.addr.ip() {
         IpAddr::V4(ip) if is_lan_ip(ip) => true,
         IpAddr::V4(_) => distance_high32(target.distance(&contact.id)) <= SEARCHTOLERANCE,

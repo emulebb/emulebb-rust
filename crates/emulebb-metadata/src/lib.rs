@@ -80,6 +80,7 @@ pub use download_peer_store::{
 };
 mod identity_model;
 mod identity_store;
+mod kad_buddy_store;
 mod kad_publish_model;
 mod kad_publish_store;
 mod kad_routing_store;
@@ -167,6 +168,7 @@ pub use download_job_store::{
 };
 pub use identity_model::MetadataLocalIdentity;
 pub use identity_store::KadNodeId;
+pub use kad_buddy_store::KadBuddyCandidate;
 pub use kad_publish_model::{
     KAD_KEYWORD_LOAD_DEFERRAL_LIMIT, MetadataKadKeywordLoadDeferral, MetadataKadKeywordPublish,
     MetadataKadNotePublish, MetadataKadOutboundKeyword, MetadataKadOutboundPublish,

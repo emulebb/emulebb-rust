@@ -30,6 +30,9 @@ use emulebb_kad_proto::{Ed2kHash, NodeId, Tag, TagName, TagValue, tag_name};
 use time::{OffsetDateTime, SignedDuration};
 use tokio_util::sync::CancellationToken;
 
+mod candidates;
+pub(crate) use candidates::{SharedCandidates, allow_hint, finish_candidates, load_candidates};
+
 const MAX_RESERVE_BUDDY_OFFERS: usize = 8;
 const MAX_REFUSED_BUDDY_IPS: usize = 64;
 const BUDDY_REFUSAL_COOLDOWN: Duration = Duration::from_secs(60 * 60);
@@ -177,8 +180,9 @@ impl OutgoingBuddyRefusals {
 }
 
 /// Process-local state for acquiring our own Buddy.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default)]
 pub struct KadBuddyState {
+    hints: candidates::CandidateRound,
     /// The buddy we acquired for ourselves while firewalled. Also at most one.
     outgoing: Option<OutgoingBuddy>,
     outgoing_connecting: bool,
@@ -298,6 +302,7 @@ impl KadBuddyState {
             || self
                 .outgoing_refusals
                 .contains(buddy.tcp_addr, binding, monotonic_now)
+            || !self.hints.matches_reply(buddy)
         {
             return false;
         }
@@ -374,6 +379,7 @@ impl KadBuddyState {
         buddy: OutgoingBuddy,
         lease: CancellationToken,
     ) {
+        self.hints.clear();
         self.outgoing_connecting = false;
         self.reserve_buddy_offers.clear();
         if let Some(previous) = self.publication_cancel.replace(lease) {
@@ -387,6 +393,7 @@ impl KadBuddyState {
     /// `SetFindBuddy()`). The next [`Self::should_search`] is also forced by
     /// clearing the search cooldown so the re-search happens promptly.
     pub fn clear_outgoing_buddy(&mut self) {
+        self.hints.clear();
         self.outgoing = None;
         self.outgoing_connecting = false;
         self.reserve_buddy_offers.clear();

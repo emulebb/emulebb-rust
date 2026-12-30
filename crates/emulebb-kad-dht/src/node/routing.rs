@@ -9,6 +9,8 @@ use emulebb_kad_routing::{
 use std::net::{IpAddr, SocketAddr};
 use tracing::{debug, warn};
 
+pub(super) mod watch;
+
 /// Routing-table mutation produced while processing a Kad HELLO packet.
 #[derive(Debug)]
 pub enum HelloRoutingMutation {
@@ -195,6 +197,14 @@ impl DhtNode {
             .map_err(DhtError::from)
     }
 
+    // Always acquired inside the routing-table lock, never across I/O.
+    fn probe_watch(&self) -> std::sync::MutexGuard<'_, watch::ProbeWatch> {
+        self.inner
+            .probe_watch
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     /// Run one oracle small-timer routing-maintenance sweep over the table:
     /// seed expiry windows, drop dead+expired contacts, and return the per-leaf
     /// lowest-quality expired contacts to HELLO-probe (oracle
@@ -203,7 +213,20 @@ impl DhtNode {
         &self,
     ) -> Vec<emulebb_kad_routing::ProbeCandidate> {
         let mut table = self.inner.routing_table.lock().await;
-        let outcome = table.small_timer_maintenance(std::time::SystemTime::now());
+        if self
+            .inner
+            .persistence_sealed
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return Vec::new();
+        }
+        let probes = self.probe_watch().sweep(
+            &mut table,
+            self.inner.rpc.udp_probe_epoch(),
+            self.inner.rpc.last_matched_reply(),
+            tokio::time::Instant::now(),
+            std::time::SystemTime::now(),
+        );
         // Check under the routing lock. The nonblocking size accessor also
         // reports zero during contention and cannot establish a lost route.
         if table.is_empty()
@@ -214,7 +237,7 @@ impl DhtNode {
         {
             self.bootstrap_sweep().restart();
         }
-        outcome.probes
+        probes
     }
 
     /// Take the next due big-timer random `FindNode` target: the first leaf
@@ -248,7 +271,9 @@ impl DhtNode {
             .inner
             .persistence_sealed
             .load(std::sync::atomic::Ordering::Acquire)
-            || contact.is_dead()
+            || !self
+                .probe_watch()
+                .eligible(contact, self.inner.rpc.udp_probe_epoch())
             || !contact.is_expired_at(std::time::SystemTime::now())
         {
             return None;
@@ -266,28 +291,27 @@ impl DhtNode {
         // WHY: Local rejection or cancellation tells us nothing about the peer.
         // Keep the routing lock out of pacing and UDP I/O, then let a racing
         // HELLO refresh or endpoint replacement win over this older probe.
+        let epoch = self.inner.rpc.udp_probe_epoch();
         self.send_packet_with_class(
             addr_from_contact(probe),
             &KadPacket::HelloReq(hello),
             RpcWorkClass::Maintenance,
         )
         .await?;
-        self.record_sent_probe(probe).await;
+        self.record_sent_probe(probe, epoch, tokio::time::Instant::now())
+            .await;
         Ok(())
     }
 
-    async fn record_sent_probe(&self, probe: &Contact) {
+    async fn record_sent_probe(&self, probe: &Contact, epoch: u64, sent: tokio::time::Instant) {
         let mut table = self.inner.routing_table.lock().await;
-        if let Some(current) = table.get(&probe.id)
-            && current.ip == probe.ip
-            && current.udp_port == probe.udp_port
-            && current.kad_version == probe.kad_version
-            && current.created_at == probe.created_at
-            && current.probe_type == probe.probe_type
-            && current.expires_at == probe.expires_at
+        if self.inner.rpc.kad_enabled()
+            && epoch == self.inner.rpc.udp_probe_epoch()
+            && let Some(current) = table.get(&probe.id)
+            && watch::Stamp::from(current) == watch::Stamp::from(probe)
             && current.is_expired_at(std::time::SystemTime::now())
         {
-            table.checking_type(&probe.id);
+            self.probe_watch().sent(&mut table, probe, epoch, sent);
         }
     }
 
@@ -311,7 +335,7 @@ impl DhtNode {
             .routing_table
             .lock()
             .await
-            .get_closest(target, limit)
+            .closest_non_dead(target, limit)
     }
 
     /// Keyspace-spread contact sample for the `KADEMLIA2_BOOTSTRAP_RES`
@@ -394,7 +418,8 @@ impl DhtNode {
         contacts
             .into_iter()
             .filter(|contact| {
-                !contact.udp_firewalled
+                !contact.is_dead()
+                    && !contact.udp_firewalled
                     && contact.udp_port != 0
                     && contact.tcp_port != 0
                     && contact.id != own_id

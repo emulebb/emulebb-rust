@@ -323,10 +323,80 @@ fn prior_source_profile(profile: &Path, revision: i64) -> Connection {
 }
 
 #[test]
+fn schema_156_adds_empty_buddy_hints_and_preserves_controls_and_backup() {
+    let temp = tempfile::tempdir().unwrap();
+    let profile = temp.path();
+    let db = old_profile(profile, 156);
+    db.execute_batch(ENSURE_COMPATIBILITY_TABLE).unwrap();
+    db.execute_batch("DROP TABLE kad_buddy_candidates;
+        INSERT INTO profile_compatibility(id,stable_schema) VALUES (1,156);
+        INSERT INTO known_files(id,ed2k_hash,display_name,first_seen_at_s,last_seen_at_s,updated_at_s)
+        VALUES (23,zeroblob(16),'retained.bin',0,0,0);").unwrap();
+    let overrides = r#"{"sharing":{"kadBuddyMaxSlots":0,"kadPublishMaxPacketsPerSecond":7},"transfers":{"maxConcurrentDownloads":null}}"#;
+    db.execute(
+        "UPDATE app_settings SET overrides_json=?,revision=12 WHERE id=1",
+        [overrides],
+    )
+    .unwrap();
+    let identity = profile_identity(&db).unwrap();
+    drop(db);
+    let upgrade = prepare_owned(
+        profile,
+        "stable",
+        migrations::MIN_SUPPORTED_SCHEMA,
+        migrations::STEPS,
+    )
+    .unwrap();
+    let backup = backup_directory(profile, upgrade.pending.as_ref().unwrap().id);
+    upgrade.finish(profile).unwrap();
+    for (directory, expected) in [(backup.as_path(), 156), (profile, SCHEMA_VERSION)] {
+        let db = existing_database(directory).unwrap().unwrap();
+        assert_eq!(schema_version(&db).unwrap(), expected);
+        assert_eq!(profile_identity(&db).unwrap(), identity);
+        assert_eq!(
+            db.query_row(
+                "SELECT display_name FROM known_files WHERE id=23",
+                [],
+                |row| row.get::<_, String>(0)
+            )
+            .unwrap(),
+            "retained.bin"
+        );
+        assert_eq!(
+            db.query_row(
+                "SELECT revision,overrides_json FROM app_settings WHERE id=1",
+                [],
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+            )
+            .unwrap(),
+            (12, overrides.to_owned())
+        );
+        let has_candidates: bool = db
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='kad_buddy_candidates')",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(has_candidates, expected == SCHEMA_VERSION);
+    }
+    let reopened = crate::DaemonProfile::load(Some(profile.to_owned())).unwrap();
+    assert!(
+        reopened
+            .open_metadata_store()
+            .unwrap()
+            .load_kad_buddy_candidates()
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
 fn schema_155_preserves_sparse_overrides_and_defaults_new_kad_limits() {
     let temp = tempfile::tempdir().unwrap();
     let profile = temp.path();
     let db = old_profile(profile, 155);
+    db.execute_batch("DROP TABLE kad_buddy_candidates").unwrap();
     db.execute_batch(ENSURE_COMPATIBILITY_TABLE).unwrap();
     db.execute_batch("INSERT INTO profile_compatibility(id,stable_schema) VALUES (1,155);")
         .unwrap();
@@ -372,7 +442,8 @@ fn schema_154_keeps_sparse_peer_files_settings_and_original_backup() {
     let db = old_profile(profile, 154);
     db.execute_batch(ENSURE_COMPATIBILITY_TABLE).unwrap();
     db.execute_batch(
-        "DROP TABLE peer_browse_snapshot_metadata;
+        "DROP TABLE kad_buddy_candidates;
+         DROP TABLE peer_browse_snapshot_metadata;
          INSERT INTO profile_compatibility(id, stable_schema) VALUES (1,154);
          INSERT INTO known_peers(id, user_hash, endpoint, direct_route, last_seen_at_s, browse_generation)
            VALUES (9,x'11111111111111111111111111111111','192.0.2.1:4662',1,100,3);
@@ -444,7 +515,8 @@ fn schema_153_keeps_kad_clocks_without_inventing_a_source_route() {
     let db = old_profile(profile, 153);
     db.execute_batch(ENSURE_COMPATIBILITY_TABLE).unwrap();
     db.execute_batch(
-        "DROP TABLE peer_browse_snapshot_metadata;
+        "DROP TABLE kad_buddy_candidates;
+         DROP TABLE peer_browse_snapshot_metadata;
          ALTER TABLE kad_outbound_publish_schedule DROP COLUMN source_route;
          ALTER TABLE kad_outbound_publish_schedule DROP COLUMN buddy_kad_port;
          ALTER TABLE kad_outbound_publish_schedule DROP COLUMN buddy_ip;

@@ -110,10 +110,22 @@ async fn paused_probe_preserves_the_first_lookup_after_resume() {
         dht.send_routing_probe(&peer, hello(&dht)).await,
         Err(DhtError::Net(NetError::KadStopped))
     ));
+    assert!(matches!(socket.try_recv_from(&mut [0; 512]),
+        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock));
     assert_eq!(dht.closest_contacts_max_type(&peer.id, 1, 2).await.len(), 1);
     let start = std::time::Instant::now();
     dht.set_running(true);
     let receiver = dht.start();
+    assert_first_lookup(dht, socket, peer, start, receiver).await;
+}
+
+async fn assert_first_lookup(
+    dht: DhtNode,
+    socket: UdpSocket,
+    peer: Contact,
+    start: std::time::Instant,
+    receiver: tokio::task::JoinHandle<()>,
+) {
     let answer = async {
         let (KadPacket::Req(request), from) = receive(&socket).await else {
             panic!("expected a lookup without rebootstrap");
@@ -134,11 +146,109 @@ async fn paused_probe_preserves_the_first_lookup_after_resume() {
     let outcome = outcome.expect("the first lookup should complete without a retry");
     assert!(outcome.responded);
     assert_eq!(outcome.reqs_sent, 1);
+    assert!(dht.inner.rpc.last_matched_reply().is_some());
+    dht.set_running(false);
+    assert!(dht.inner.rpc.last_matched_reply().is_none());
+    dht.set_running(true);
+    assert!(dht.inner.rpc.last_matched_reply().is_none());
     eprintln!(
         "retained_routes=1 lookup_requests={} elapsed={:?}",
         outcome.reqs_sent,
         start.elapsed()
     );
+}
+
+#[tokio::test]
+async fn broad_silence_loopback_hello_reconfirms_before_first_lookup() {
+    let (dht, socket, peer) = fixture(2).await;
+    let epoch = dht.inner.rpc.udp_probe_epoch();
+    // Model dispatch receipts, never send to the synthetic /24s. Only the
+    // fifth contact (loopback) participates in real HELLO and lookup I/O.
+    {
+        let mut table = dht.inner.routing_table.lock().await;
+        let sent = tokio::time::Instant::now() - Duration::from_secs(121);
+        for i in 1..=4 {
+            let mut other = peer.clone();
+            other.id = NodeId::from_bytes([i; 16]);
+            other.ip = std::net::Ipv4Addr::new(10, 1, i, 1);
+            other.probe_type = 3;
+            table.add_contact(other.clone()).unwrap();
+            dht.probe_watch().sent(&mut table, &other, epoch, sent);
+        }
+    }
+    let probes = dht.routing_small_timer_maintenance().await;
+    assert_eq!(probes.len(), 1);
+    assert_eq!(probes[0].id, peer.id);
+    let probe = dht.routing_probe_contact(&peer.id).await.unwrap();
+    let receiver = dht.start();
+    let mut packets = dht.subscribe_packets();
+    dht.send_routing_probe(&probe, hello(&dht)).await.unwrap();
+    let (KadPacket::HelloReq(_), from) = receive(&socket).await else {
+        panic!("expected one HELLO");
+    };
+    assert!(dht.routing_probe_contact(&peer.id).await.is_none());
+    socket
+        .send_to(&KadPacket::Ping.encode().unwrap(), from)
+        .await
+        .unwrap();
+    let ping = tokio::time::timeout(Duration::from_secs(3), packets.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(ping.packet, KadPacket::Ping));
+    assert!(dht.inner.rpc.last_matched_reply().is_none());
+    assert_eq!(
+        dht.inner
+            .routing_table
+            .lock()
+            .await
+            .get(&peer.id)
+            .unwrap()
+            .probe_type,
+        2
+    );
+    let start = std::time::Instant::now();
+    let reply = KadPacket::HelloRes(emulebb_kad_proto::HelloRes {
+        node_id: peer.id,
+        tcp_port: peer.tcp_port,
+        version: peer.kad_version,
+        tags: vec![],
+    });
+    socket
+        .send_to(&reply.encode().unwrap(), from)
+        .await
+        .unwrap();
+    let packet = tokio::time::timeout(Duration::from_secs(3), packets.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let KadPacket::HelloRes(response) = &packet.packet else {
+        panic!("expected HELLO_RES");
+    };
+    let result = dht
+        .add_contact_from_hello(
+            packet.reply_target(),
+            response.node_id,
+            response.tcp_port,
+            response.version,
+            &response.tags,
+            packet.receiver_verify_key_valid,
+        )
+        .await;
+    assert!(matches!(result.mutation, HelloRoutingMutation::Updated));
+    assert!(dht.inner.rpc.last_matched_reply().is_some());
+    assert!(dht.routing_small_timer_maintenance().await.is_empty());
+    {
+        let mut table = dht.inner.routing_table.lock().await;
+        for i in 1..=4 {
+            assert!(table.remove(&NodeId::from_bytes([i; 16])));
+        }
+        let fresh = table.get(&peer.id).unwrap();
+        assert_eq!(fresh.probe_type, 0);
+        assert_ne!(fresh.expires_at, peer.expires_at);
+    }
+    eprintln!("modeled_silent_sites=4 loopback_probes=1 reconfirmed=1");
+    assert_first_lookup(dht, socket, peer, start, receiver).await;
 }
 
 #[tokio::test]
@@ -169,7 +279,12 @@ async fn probe_completion_cannot_demote_a_racing_hello_or_replacement_endpoint()
     let mut moved = peer.clone();
     moved.udp_port = if peer.udp_port == 4672 { 4673 } else { 4672 };
     dht.add_contact(moved.clone()).await.unwrap();
-    dht.record_sent_probe(&peer).await;
+    dht.record_sent_probe(
+        &peer,
+        dht.inner.rpc.udp_probe_epoch(),
+        tokio::time::Instant::now(),
+    )
+    .await;
     let current = dht.routing_probe_contact(&peer.id).await.unwrap();
     assert_eq!(current.udp_port, moved.udp_port);
     assert_eq!(current.probe_type, 2);
@@ -179,7 +294,12 @@ async fn probe_completion_cannot_demote_a_racing_hello_or_replacement_endpoint()
         .add_contact_from_hello(reply, peer.id, peer.tcp_port, peer.kad_version, &[], true)
         .await;
     assert!(matches!(outcome.mutation, HelloRoutingMutation::Updated));
-    dht.record_sent_probe(&current).await;
+    dht.record_sent_probe(
+        &current,
+        dht.inner.rpc.udp_probe_epoch(),
+        tokio::time::Instant::now(),
+    )
+    .await;
     let refreshed = dht.routing_contacts().await.pop().unwrap();
     assert_eq!(refreshed.probe_type, 0);
     assert_eq!(

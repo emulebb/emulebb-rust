@@ -20,7 +20,7 @@ use emulebb_kad_proto::{
 };
 use emulebb_kad_routing::Contact;
 use std::collections::HashSet;
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddrV4};
 use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 
@@ -240,6 +240,35 @@ impl DhtNode {
         work_class: RpcWorkClass,
         refused_buddy_ips: HashSet<Ipv4Addr>,
     ) -> Result<impl Future<Output = ()> + Send + use<>, KadSearchStartError> {
+        let walk = self.try_find_buddy_search_with_hints(
+            request,
+            work_class,
+            refused_buddy_ips,
+            Vec::new(),
+            |_| false,
+        )?;
+        Ok(async move {
+            let _ = walk.await;
+        })
+    }
+
+    /// Keep half of the ordinary FINDBUDDY budget available to fresh contacts.
+    pub const MAX_BUDDY_HINT_PROBES: usize = SEARCHFINDBUDDY_TOTAL / 2;
+
+    /// A previous verified link may give an existing routing seed an early
+    /// FINDBUDDY turn. The caller owns its identity and current route checks.
+    /// Only actual sends consume turns or count toward unanswered history.
+    pub fn try_find_buddy_search_with_hints<F>(
+        &self,
+        request: FindBuddyReq,
+        work_class: RpcWorkClass,
+        mut refused_buddy_ips: HashSet<Ipv4Addr>,
+        hints: Vec<(SocketAddrV4, u16)>,
+        may_dispatch: F,
+    ) -> Result<impl Future<Output = Vec<SocketAddrV4>> + Send + use<F>, KadSearchStartError>
+    where
+        F: Fn(SocketAddrV4) -> bool + Send + Sync + 'static,
+    {
         let target = request.buddy_id;
         let permit = self
             .try_acquire_search_permit(target)
@@ -256,16 +285,75 @@ impl DhtNode {
             let initial = node
                 .closest_search_contacts(target, K.saturating_add(refused_buddy_ips.len()))
                 .await;
+            let started = tokio::time::Instant::now();
+            let mut sent = Vec::new();
+            if !hints.is_empty() {
+                let deadline = started + Duration::from_secs(1);
+                let filter = node.ip_filter();
+                let packet = emulebb_kad_proto::KadPacket::FindBuddyReq(request.clone());
+                for (endpoint, tcp_port) in hints {
+                    if sent.len() >= Self::MAX_BUDDY_HINT_PROBES
+                        || tokio::time::Instant::now() >= deadline
+                    {
+                        break;
+                    }
+                    let Some(contact) = initial.iter().find(|contact| {
+                        contact.addr == std::net::SocketAddr::V4(endpoint)
+                            && contact.tcp_port == tcp_port
+                            && contact.id != NodeId::ZERO
+                    }) else {
+                        continue;
+                    };
+                    let ip = *endpoint.ip();
+                    let allowed = || {
+                        node.is_running()
+                            && crate::traversal::contact_endpoint_allowed(
+                                ip,
+                                endpoint.port(),
+                                contact.version,
+                                filter.as_ref(),
+                            )
+                            && may_dispatch(endpoint)
+                    };
+                    if refused_buddy_ips.contains(&ip)
+                        || !crate::traversal::passes_search_tolerance(target, contact)
+                        || !allowed()
+                    {
+                        continue;
+                    }
+                    crate::traversal::register_traversal_identity(&node.inner.rpc, contact);
+                    let send = node.inner.rpc.send_with_class_when(
+                        contact.addr,
+                        &packet,
+                        work_class,
+                        &allowed,
+                    );
+                    match tokio::time::timeout_at(deadline, send).await {
+                        Ok(Ok(())) => {
+                            refused_buddy_ips.insert(ip);
+                            sent.push(endpoint);
+                        }
+                        Ok(Err(_)) => continue,
+                        Err(_) => break,
+                    }
+                }
+                tracing::debug!(sent = sent.len(), "Kad Buddy early candidate requests");
+                if !sent.is_empty() {
+                    // A prompt verified connection cancels the search. Silent
+                    // candidates must never consume the normal lookup window.
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                }
+            }
             let config = TraversalConfig {
                 target,
                 search_kind: TraversalKind::FindBuddy {
                     request,
                     refused_buddy_ips,
                 },
-                timeout: FIND_BUDDY_LOOKUP_TIMEOUT,
+                timeout: FIND_BUDDY_LOOKUP_TIMEOUT.saturating_sub(started.elapsed()),
                 response_grace: Duration::ZERO,
                 query_timeout: Duration::from_secs(10),
-                phase2_fanout: SEARCHFINDBUDDY_TOTAL,
+                phase2_fanout: SEARCHFINDBUDDY_TOTAL - sent.len(),
                 more_results: MoreResultsMode::RecoveryOnly,
                 cancel: CancellationToken::new(),
                 result_tx: None,
@@ -274,6 +362,7 @@ impl DhtNode {
                 res_contact_sink: Some(node.res_contact_sink()),
             };
             let _ = run_traversal(&node.inner.rpc, initial, config).await;
+            sent
         })
     }
 

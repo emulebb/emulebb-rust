@@ -67,6 +67,65 @@ fn tick(n: i64) -> OffsetDateTime {
 }
 
 #[tokio::test]
+async fn exact_current_buddy_seed_gets_an_early_turn_and_silence_still_runs_a_lookup() {
+    for (tcp_port, allowed, early) in [
+        (4662, true, true),
+        (4663, true, false),
+        (4662, false, false),
+    ] {
+        let (runtime, peer) = fixture().await;
+        let dht = &runtime.dht;
+        let receiver = dht.start();
+        let SocketAddr::V4(endpoint) = peer.local_addr().unwrap() else {
+            unreachable!()
+        };
+        let request = build_kad_find_buddy_request(
+            dht.own_id(),
+            runtime.network.user_hash,
+            &runtime.ed2k_listener,
+            &runtime.reachability,
+        )
+        .unwrap();
+        let target = request.buddy_id;
+        let walk = dht
+            .try_find_buddy_search_with_hints(
+                request,
+                RpcWorkClass::Interactive,
+                HashSet::new(),
+                vec![(endpoint, tcp_port)],
+                move |probe| allowed && probe == endpoint,
+            )
+            .unwrap();
+        let task = tokio::spawn(walk);
+        let mut buf = [0; 512];
+        // A remembered matching seed can receive FINDBUDDY in the first
+        // packet. Changing the TCP endpoint or revoking policy restores the
+        // normal lookup order. An unanswered early request also falls back.
+        if early {
+            let (n, _) = timeout(Duration::from_secs(3), peer.recv_from(&mut buf))
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(
+                matches!(KadPacket::decode(&buf[..n]).unwrap(),KadPacket::FindBuddyReq(req) if req.buddy_id == target)
+            );
+        }
+        let (n, _) = timeout(Duration::from_secs(3), peer.recv_from(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(KadPacket::decode(&buf[..n]).unwrap(),KadPacket::Req(req) if req.target == target)
+        );
+        task.abort();
+        let _ = task.await;
+        assert_eq!(dht.available_search_permits(), 2);
+        receiver.abort();
+        let _ = receiver.await;
+    }
+}
+
+#[tokio::test]
 async fn busy_or_duplicate_buddy_search_retries_on_the_next_tick_then_honors_cooldown() {
     let (runtime, peer) = fixture().await;
     let dht = &runtime.dht;
