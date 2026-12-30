@@ -112,7 +112,7 @@ export function useLibrarySharing(
     {file.sharingEnabled ? "Enabled" : "Disabled"}
   </label>;
   const controls = <>
-    <div class="row-actions" role="group" aria-label="File sharing">
+    <div class="row-actions library-sharing-actions" role="group" aria-label="File sharing">
       <span role="status">{busy ? "Saving sharing changes…" : `${selected.length} of ${MAX_SELECTION} selected`}</span>
       <button class="btn" type="button" disabled={blocked || !page.length}
         onClick={() => setChecked(new Set(page.slice(0, MAX_SELECTION).map((row) => row.hash)))}>
