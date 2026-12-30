@@ -16,6 +16,8 @@ pub enum DhtError {
     PublishFailed,
     #[error("publish failed - no closest contacts")]
     PublishNoClosestContacts,
+    #[error("publish lookup failed - some requests were locally paced and the rest timed out")]
+    PublishLookupPartiallyPaced,
     #[error(
         "publish failed - no contact within tolerance (closest contacts considered: {closest_contacts_considered})"
     )]
@@ -58,6 +60,7 @@ mod tests {
         assert!(DhtError::BootstrapFailed.to_string().is_ascii());
         assert!(DhtError::PublishFailed.to_string().is_ascii());
         assert!(DhtError::PublishNoClosestContacts.to_string().is_ascii());
+        assert!(DhtError::PublishLookupPartiallyPaced.to_string().is_ascii());
         assert!(
             DhtError::PublishNoAcceptedContacts {
                 closest_contacts_considered: 3
