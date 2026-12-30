@@ -59,6 +59,7 @@ pub use vpn_guard_monitor::HostedRouteChanges;
 pub use emulebb_core::PersistenceQualification;
 pub use profile_import::{ProfileImportApplySummary, apply_profile_import};
 pub use profile_ownership::ProfileLease;
+pub use profile_upgrade::check_upgrade_backup;
 pub use shutdown::{ProcessSignals, ShutdownRequest, ShutdownSignal};
 
 pub const PROFILE_SETTINGS_FILE: &str = "emulebb-rust-settings.toml";

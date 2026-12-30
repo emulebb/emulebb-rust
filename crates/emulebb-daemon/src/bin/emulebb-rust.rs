@@ -21,7 +21,7 @@ use emulebb_daemon::{PersistenceQualification, run_with_persistence_qualificatio
 struct Cli {
     #[arg(
         long,
-        help = "Profile directory. Startup defaults to the executable directory. Required before settings or import. Relative paths use the caller's working directory."
+        help = "Profile directory. Startup defaults to the executable directory. Required before settings, import or check-backup. Relative paths use the caller's working directory."
     )]
     profile: Option<PathBuf>,
     #[command(subcommand)]
@@ -32,6 +32,17 @@ struct Cli {
 enum CliCommand {
     #[command(hide = true)]
     BuildInfo,
+    #[command(
+        about = "Check a native upgrade backup offline without restoring or changing files",
+        after_help = "Stop the daemon and all offline commands. Copy only the UUID from .emulebb-upgrade-<UUID>/backup in the original profile.\n  emulebb-rust --profile PATH check-backup UUID\nA passing check cannot verify external payloads. Manual rollback requires the matching earlier binary."
+    )]
+    CheckBackup {
+        #[arg(
+            value_name = "UUID",
+            help = "ID of one upgrade backup under the selected profile"
+        )]
+        id: uuid::Uuid,
+    },
     #[command(
         about = "Read or edit one saved application setting while the daemon is stopped",
         after_help = "  emulebb-rust --profile PATH settings get network.nickname"
@@ -91,6 +102,14 @@ async fn main() -> Result<()> {
             "{}",
             serde_json::json!({ "sqliteRuntimeVersion": rusqlite::version() })
         );
+        return Ok(());
+    }
+    if let Some(CliCommand::CheckBackup { id }) = &cli.command {
+        let profile = cli
+            .profile
+            .as_deref()
+            .context("--profile is required for check-backup")?;
+        println!("{}", emulebb_daemon::check_upgrade_backup(profile, *id)?);
         return Ok(());
     }
     if let Some(CliCommand::Settings { operation }) = &cli.command {

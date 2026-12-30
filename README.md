@@ -163,12 +163,21 @@ settings; mutable client settings live in the profile database.
 Startup may fetch discovery inputs and start configured networking.
 
 **To upgrade**, stop the old daemon and start the new version with the same
-profile. Schema 155 opens directly. For schemas 147–154, the daemon backs up
+profile. Schema 156 opens directly. For schemas 147–155, the daemon backs up
 the database and any existing bootstrap TOML before upgrading the database
 and saved settings. The TOML stays unchanged. For earlier schemas, keep
 the original profile and start with a fresh one. The
 [getting-started guide](https://emulebb.org/emulebb-tooling/products/emulebb-rust/reference/GUIDE-GETTING-STARTED/)
 covers everyday operation, shutdown and troubleshooting.
+
+Before manual rollback, stop the daemon and close other profile tools. In
+the original profile, copy the UUID from the chosen
+`.emulebb-upgrade-<UUID>/backup` directory name. Run
+`emulebb-rust --profile PATH check-backup UUID` before moving any files.
+This offline check verifies the database, profile identity and optional
+bootstrap. The file timestamp is only a hint about the age of saved progress.
+Keep external payloads in place and use the matching earlier binary for
+restoration. The check leaves files untouched and cannot verify payloads.
 
 ## Use the API
 
