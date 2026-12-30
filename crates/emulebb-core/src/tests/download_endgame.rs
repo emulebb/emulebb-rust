@@ -385,7 +385,7 @@ async fn run_final_block(winner: Role, geometry: Geometry, extra: bool) {
             // Real stopped partial sources advertise only their verified first part.
             let token = admit_scheduler_test_job(
                 &seed.ed2k_transfers,
-                &root.join(format!("seed-{id}")),
+                &seed.transfer_root,
                 hash,
                 "endgame.bin".into(),
                 size as u64,

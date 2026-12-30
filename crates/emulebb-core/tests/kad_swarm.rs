@@ -1,4 +1,6 @@
 mod kad_swarm_support;
+#[path = "support/test_dir.rs"]
+mod test_dir;
 
 use std::time::Duration;
 
@@ -6,9 +8,9 @@ use emulebb_core::{DownloadCreate, DownloadCreateSource, LocalShare};
 use emulebb_kad_proto::{Ed2kHash, PublishEntry, Tag, TagValue, tag_name};
 use kad_swarm_support::{
     LocalKadSwarm, deterministic_payload, file_hash, free_lan_tcp_port, node_id, open_network_core,
-    unique_test_dir, wait_for_completed_download, wait_for_kad_connected,
-    wait_for_published_source,
+    wait_for_completed_download, wait_for_kad_connected, wait_for_published_source,
 };
+use test_dir::unique_test_dir;
 use tokio_stream::StreamExt;
 use tokio_util::sync::CancellationToken;
 

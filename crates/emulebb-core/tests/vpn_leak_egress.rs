@@ -18,6 +18,9 @@
 //! (tools/vpn_leak_local_gate.py) — CI cannot reproduce a real multi-NIC tunnel.
 #![cfg(feature = "egress-audit")]
 
+#[path = "support/test_dir.rs"]
+mod test_dir;
+
 use std::{
     net::{IpAddr, Ipv4Addr, SocketAddr},
     path::Path,
@@ -31,6 +34,7 @@ use emulebb_core::{Ed2kNetworkConfig, EmulebbCore, VpnGuardConfig};
 use emulebb_ed2k::{NatConfig, config::Ed2kRuntimeConfig, ed2k_tcp::Ed2kSecureIdent};
 use emulebb_index::{FileIndex, KadLocalStoreConfig, SnoopQueueConfig};
 use emulebb_kad_dht::socket_opts::egress_audit;
+use test_dir::unique_test_dir;
 
 /// The deterministic local interface used to exercise egress pinning in CI.
 fn tunnel_ip() -> Ipv4Addr {
@@ -45,7 +49,7 @@ fn tunnel_if_index() -> u32 {
 
 #[tokio::test]
 async fn tunnel_up_every_p2p_socket_is_bound_and_pinned_to_the_tunnel() {
-    let transfer_root = unique_runtime_dir("leak-egress-up");
+    let transfer_root = unique_test_dir("leak-egress-up");
     let bound = Arc::new(AtomicBool::new(true));
     let network = tunnel_network_config(&transfer_root, true, Some(Arc::clone(&bound)));
     let core = build_core(&transfer_root, network);
@@ -84,7 +88,7 @@ async fn tunnel_up_every_p2p_socket_is_bound_and_pinned_to_the_tunnel() {
 
 #[tokio::test]
 async fn tunnel_down_opens_zero_p2p_sockets_but_control_plane_answers() {
-    let transfer_root = unique_runtime_dir("leak-egress-down");
+    let transfer_root = unique_test_dir("leak-egress-down");
     // Tunnel not confirmed: fail closed.
     let network = tunnel_network_config(&transfer_root, false, None);
     let core = build_core(&transfer_root, network);
@@ -115,7 +119,7 @@ async fn tunnel_down_opens_zero_p2p_sockets_but_control_plane_answers() {
 
 #[tokio::test]
 async fn tunnel_pulled_mid_run_opens_no_new_p2p_socket() {
-    let transfer_root = unique_runtime_dir("leak-egress-pull");
+    let transfer_root = unique_test_dir("leak-egress-pull");
     let bound = Arc::new(AtomicBool::new(true));
     let network = tunnel_network_config(&transfer_root, true, Some(Arc::clone(&bound)));
     let core = build_core(&transfer_root, network);
@@ -142,7 +146,7 @@ async fn tunnel_pulled_mid_run_opens_no_new_p2p_socket() {
 
 async fn live_tunnel_loss_stops_new_sockets_and_recovery_repins_them() {
     use std::time::Duration;
-    let root = unique_runtime_dir("leak-live-recovery");
+    let root = unique_test_dir("leak-live-recovery");
     let network = tunnel_network_config(&root, true, Some(Arc::new(AtomicBool::new(true))));
     let core = build_core(&root, network);
     let (stop, shutdown) = tokio::sync::watch::channel(false);
@@ -297,28 +301,4 @@ fn tunnel_network_config(
         ip_filter_path: None,
         ip_filter_level: emulebb_ed2k::ipfilter::DEFAULT_FILTER_LEVEL,
     }
-}
-
-fn unique_runtime_dir(name: &str) -> std::path::PathBuf {
-    let stamp = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .expect("system clock before unix epoch")
-        .as_nanos();
-    let path = rust_test_tmp_root().join(format!(
-        "emulebb-rust-{name}-{}-{stamp}",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(&path);
-    std::fs::create_dir_all(&path).expect("create runtime dir");
-    path
-}
-
-fn rust_test_tmp_root() -> std::path::PathBuf {
-    if let Some(root) = std::env::var_os("EMULEBB_RUST_TEST_SCRATCH") {
-        return std::path::PathBuf::from(root);
-    }
-    std::env::var_os("EMULEBB_WORKSPACE_OUTPUT_ROOT")
-        .map(std::path::PathBuf::from)
-        .map(|root| root.join("tmp").join("emulebb-rust-tests"))
-        .unwrap_or_else(|| std::env::temp_dir().join("emulebb-rust-tests"))
 }

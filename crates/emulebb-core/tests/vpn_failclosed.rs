@@ -14,6 +14,9 @@
 //! degrading to unpinned egress) is unit-tested in
 //! `emulebb_ed2k::networking::resolve_bind_if_index_matches_a_present_address_and_rejects_absent`.
 
+#[path = "support/test_dir.rs"]
+mod test_dir;
+
 use std::{
     net::{IpAddr, Ipv4Addr, SocketAddr},
     path::Path,
@@ -26,10 +29,11 @@ use std::{
 use emulebb_core::{Ed2kNetworkConfig, EmulebbCore, VpnGuardConfig};
 use emulebb_ed2k::{NatConfig, config::Ed2kRuntimeConfig, ed2k_tcp::Ed2kSecureIdent};
 use emulebb_index::{FileIndex, KadLocalStoreConfig, SnoopQueueConfig};
+use test_dir::unique_test_dir;
 
 #[tokio::test]
 async fn data_plane_fails_closed_when_tunnel_down_control_plane_unaffected() {
-    let transfer_root = unique_runtime_dir("vpn-failclosed-down");
+    let transfer_root = unique_test_dir("vpn-failclosed-down");
     let mut network = test_network_config(&transfer_root);
     network.vpn_guard = VpnGuardConfig {
         mode: emulebb_settings::product::VpnMode::Block,
@@ -79,7 +83,7 @@ async fn data_plane_fails_closed_when_tunnel_down_control_plane_unaffected() {
 #[tokio::test]
 async fn data_plane_recovers_when_tunnel_is_confirmed() {
     // Fail-closed, not bricked: once the tunnel binds, the data plane comes up.
-    let transfer_root = unique_runtime_dir("vpn-failclosed-recover");
+    let transfer_root = unique_test_dir("vpn-failclosed-recover");
     let runtime_bound = Arc::new(AtomicBool::new(false));
     let mut network = test_network_config(&transfer_root);
     network.vpn_guard = VpnGuardConfig {
@@ -108,7 +112,7 @@ async fn data_plane_recovers_when_tunnel_is_confirmed() {
 fn direct_route_rejects_conflicting_guard_or_named_interface() {
     use emulebb_ed2k::networking::EgressRoute;
     for case in ["allowed", "guard-mode", "named-interface"] {
-        let root = unique_runtime_dir(case);
+        let root = unique_test_dir(case);
         let mut network = test_network_config(&root);
         // This is an auto-resolved address in the public runtime shape, not
         // evidence of an operator-selected bind IP.
@@ -180,28 +184,4 @@ fn test_network_config(root: &Path) -> Ed2kNetworkConfig {
         ip_filter_path: None,
         ip_filter_level: emulebb_ed2k::ipfilter::DEFAULT_FILTER_LEVEL,
     }
-}
-
-fn unique_runtime_dir(name: &str) -> std::path::PathBuf {
-    let stamp = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .expect("system clock before unix epoch")
-        .as_nanos();
-    let path = rust_test_tmp_root().join(format!(
-        "emulebb-rust-{name}-{}-{stamp}",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(&path);
-    std::fs::create_dir_all(&path).expect("create runtime dir");
-    path
-}
-
-fn rust_test_tmp_root() -> std::path::PathBuf {
-    if let Some(root) = std::env::var_os("EMULEBB_RUST_TEST_SCRATCH") {
-        return std::path::PathBuf::from(root);
-    }
-    std::env::var_os("EMULEBB_WORKSPACE_OUTPUT_ROOT")
-        .map(std::path::PathBuf::from)
-        .map(|root| root.join("tmp").join("emulebb-rust-tests"))
-        .unwrap_or_else(|| std::env::temp_dir().join("emulebb-rust-tests"))
 }

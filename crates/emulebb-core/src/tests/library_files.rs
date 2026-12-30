@@ -166,8 +166,7 @@ fn core_with_copyless_library() -> (EmulebbCore, String) {
             }],
         )
         .unwrap();
-    let core =
-        EmulebbCore::new("test", index, unique_runtime_dir("library-file-contract")).unwrap();
+    let core = EmulebbCore::new_in_memory("test", index).unwrap();
     (core, hash)
 }
 
