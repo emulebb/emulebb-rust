@@ -7,6 +7,7 @@ use crate::kad_publish_schedule::SourcePublishAttempt;
 use emulebb_metadata::MetadataKadOutboundKeyword;
 use std::collections::VecDeque;
 
+const CATALOG_SIZES: [usize; 4] = [128, 20_000, 50_000, 100_000];
 const STEP_S: usize = 2;
 const PERIOD: usize = KAD_SOURCE_REPUBLISH_INTERVAL.as_secs() as usize / STEP_S;
 const CYCLES: usize = 3;
@@ -33,24 +34,33 @@ fn sustained_refresh_respects_the_foreground_packet_reserve() {
 }
 
 #[test]
-#[ignore = "100k distinct keywords with simultaneous source expiry and a controlled service clock"]
+#[ignore = "controlled mixed cold starts and simultaneous renewal, no network"]
 fn unique_terms_and_source_refresh_share_the_adaptive_capacity() {
     const FILES: usize = 100_000;
-    // An eight-contact walk and a ten-contact walk with same-keyword
-    // batching must cover both deadlines under the real minute ceiling.
-    for result in [mixed_refresh::<8, 1>(), mixed_refresh::<10, 32>()] {
-        assert_eq!(result.first_window, FILES);
-        assert_eq!(result.keyword_files, FILES);
+    let check = |files, result: MixedRefresh| {
+        assert_eq!(result.first_window, files);
+        assert_eq!(result.keyword_files, files);
         assert!(result.last_source + elapsed(1) <= KAD_SOURCE_REPUBLISH_INTERVAL);
         assert!(result.last_keyword + elapsed(1) <= KAD_KEYWORD_REPUBLISH_INTERVAL);
+    };
+    for files in CATALOG_SIZES {
+        check(files, mixed_refresh(files, 8, 1, MixedStart::Cold));
+        check(files, mixed_refresh(files, 8, 1, MixedStart::Renewal));
     }
+    // At ten contacts the same budget still fits batched keywords.
+    check(FILES, mixed_refresh(FILES, 10, 32, MixedStart::Renewal));
     // Negative control. Even before retries, refreshing 100k sources every
     // five hours AND 100k separate keywords daily at 22 sends per start
     // requires 148 pps. Check the actual shortfall and both lanes' progress.
-    let constrained = mixed_refresh::<10, 1>();
+    let constrained = mixed_refresh(FILES, 10, 1, MixedStart::Renewal);
     assert!((85_000..FILES).contains(&constrained.first_window));
     assert!((88_000..FILES).contains(&constrained.keyword_files));
     assert!(constrained.last_source + elapsed(1) > KAD_SOURCE_REPUBLISH_INTERVAL);
+}
+
+enum MixedStart {
+    Cold,
+    Renewal,
 }
 
 struct MixedRefresh {
@@ -60,14 +70,13 @@ struct MixedRefresh {
     last_keyword: Duration,
 }
 
-fn mixed_refresh<const FANOUT: usize, const GROUP: usize>() -> MixedRefresh {
+fn mixed_refresh(files: usize, fanout: usize, group: usize, start: MixedStart) -> MixedRefresh {
     use crate::kad_publish_capacity::{Capacity, Limits, Network, Traffic};
-    const TOTAL: usize = 100_000;
     // Use the production one-chunk cost including the lookup width floor.
-    let service_cost = crate::kad_publish_capacity::estimated_packets(FANOUT);
-    let term = |i: usize| format!("archive{:06}", (i - 1) / GROUP + 1);
+    let service_cost = crate::kad_publish_capacity::estimated_packets(fanout);
+    let term = |i: usize| format!("archive{:06}", (i - 1) / group + 1);
     let catalog = IndexedSharedCatalog::from_entries(
-        (1..=TOTAL)
+        (1..=files)
             .map(|n| {
                 let mut row = entry(n);
                 row.display_name = format!("{}.iso", term(n));
@@ -79,35 +88,52 @@ fn mixed_refresh<const FANOUT: usize, const GROUP: usize>() -> MixedRefresh {
     let mut schedule = KadPublishSchedule::new();
     let publication = SharedKadFilePublication::default();
     let mut capacity = Capacity::default();
-    let due = epoch + KAD_KEYWORD_REPUBLISH_INTERVAL;
     let link = Network {
         contacts: 4096,
         pool: Limits::for_host(Some((8, 4 << 30))).searches(),
-        fanout: FANOUT,
+        fanout,
         operator_pps: emulebb_kad_dht::PUBLICATION_WINDOW_PPS,
         upload_limit: 6_348_800,
         upload_rate: 0,
         traffic: Traffic::default(),
     };
-    for (i, row) in catalog.iter().enumerate() {
-        schedule.mark_keyword_published(&row.file_hash, &term(i + 1), epoch);
-        schedule.mark_source_published(&row.file_hash, due - KAD_SOURCE_REPUBLISH_INTERVAL, None);
-    }
-    for _ in 0..TOTAL.div_ceil(WIDTH) {
-        let cold = select(
-            &mut schedule,
-            &catalog,
-            &publication,
-            due - Duration::from_nanos(1),
-        );
-        assert!(cold.source_scan.is_empty());
-    }
+    // As in the daemon, reconcile membership before sampling demand. Only
+    // renewal may build the index before the clock starts charging for work.
+    assert_eq!(schedule.reconcile_catalog(&catalog, &publication), files);
+    let cold = matches!(start, MixedStart::Cold);
+    let (phase, offset) = match start {
+        MixedStart::Cold => ("cold", Duration::ZERO),
+        MixedStart::Renewal => {
+            let due = epoch + KAD_KEYWORD_REPUBLISH_INTERVAL;
+            for (i, row) in catalog.iter().enumerate() {
+                schedule.mark_keyword_published(&row.file_hash, &term(i + 1), epoch);
+                schedule.mark_source_published(
+                    &row.file_hash,
+                    due - KAD_SOURCE_REPUBLISH_INTERVAL,
+                    None,
+                );
+            }
+            let before = due - Duration::from_nanos(1);
+            for _ in 0..files.div_ceil(WIDTH) {
+                let held = select(&mut schedule, &catalog, &publication, before);
+                assert!(held.source_scan.is_empty());
+            }
+            assert!(schedule.demand(before).complete);
+            ("renewal", KAD_KEYWORD_REPUBLISH_INTERVAL)
+        }
+    };
+    let due = epoch + offset;
+    let mut indexed = 0;
+    let mut index_ticks = 0usize;
+    // Keep the small catalog on the daemon's full walk and retain the
+    // narrower ranking window used by the existing scale controls.
+    let budget = if files <= WIDTH { WIDTH } else { 48 };
     let mut terms = 0;
     let mut sources = 0;
     let mut source_starts = 0;
     let mut keyword_starts = 0;
-    let mut seen = vec![false; TOTAL];
-    let mut source_seen = vec![false; TOTAL];
+    let mut seen = vec![false; files];
+    let mut source_seen = vec![false; files];
     let mut last_keyword = Duration::ZERO;
     let mut last_source = Duration::ZERO;
     let mut modeled_datagrams = 0usize;
@@ -117,6 +143,12 @@ fn mixed_refresh<const FANOUT: usize, const GROUP: usize>() -> MixedRefresh {
     for tick in 0..(KAD_KEYWORD_REPUBLISH_INTERVAL.as_secs() as usize / STEP_S) {
         let at = due + elapsed(tick);
         let demand = schedule.demand(at);
+        if cold {
+            assert_eq!(demand.source_first + sources, indexed);
+            assert_eq!(demand.keyword_first + terms, indexed);
+        } else {
+            assert_eq!((demand.source_first, demand.keyword_first), (0, 0));
+        }
         let pps = capacity.adjust(at, demand, link, false) as usize;
         // Retain at most one incomplete operation of accrued service.
         assert!(pps <= emulebb_kad_dht::PUBLICATION_WINDOW_PPS as usize);
@@ -124,8 +156,29 @@ fn mixed_refresh<const FANOUT: usize, const GROUP: usize>() -> MixedRefresh {
         carry = credit % service_cost;
         let mut source_turns = capacity.source_starts;
         let mut keyword_turns = capacity.keyword_starts;
-        let now_ms = (wall(tick) + KAD_KEYWORD_REPUBLISH_INTERVAL.as_secs() as i64) * 1000;
-        let rows = schedule.candidates(&catalog, &publication, None, at, now_ms, 48);
+        // A small catalog stays at baseline. Alternate single-operation
+        // credits so the model's source-first loop cannot starve keywords.
+        if files <= WIDTH
+            && credit / service_cost == 1
+            && keyword_starts < source_starts
+            && terms < files
+        {
+            source_turns = 0;
+        }
+        let now_ms = (wall(tick) + offset.as_secs() as i64) * 1000;
+        let rows = schedule.candidates(&catalog, &publication, None, at, now_ms, budget);
+        let (observed, _, _) = schedule.candidate_work();
+        assert!(observed <= WIDTH);
+        indexed += observed;
+        if observed > 0 {
+            index_ticks += 1;
+            if indexed == files && files > WIDTH {
+                assert!(
+                    sources > 0 && terms > 0,
+                    "no mixed starts before the index filled"
+                );
+            }
+        }
         for row in &rows.source_scan {
             if credit < service_cost || (source_turns == 0 && keyword_turns == 0) {
                 break;
@@ -159,7 +212,7 @@ fn mixed_refresh<const FANOUT: usize, const GROUP: usize>() -> MixedRefresh {
                     word,
                     KAD_KEYWORD_PUBLISH_FILE_LIMIT,
                 );
-                assert!((1..=GROUP.min(50)).contains(&packet.len()));
+                assert!((1..=group.min(50)).contains(&packet.len()));
                 assert_eq!(&packet[0].file_hash, hash);
                 assert_eq!(word, &term(index + 1));
                 let hashes: Vec<_> = packet.into_iter().map(|row| row.file_hash).collect();
@@ -178,17 +231,18 @@ fn mixed_refresh<const FANOUT: usize, const GROUP: usize>() -> MixedRefresh {
                 modeled_datagrams += service_cost;
             }
         }
-        if terms == TOTAL && sources == TOTAL {
+        if terms == files && sources == files {
             break;
         }
     }
+    assert_eq!(indexed, if cold { files } else { 0 });
     eprintln!(
-        "kad_deadline_model kind=mixed group={GROUP} fanout={FANOUT} cost={service_cost} eligible={TOTAL} keyword_files={terms} distinct_sources={sources} source_starts={source_starts} keyword_starts={keyword_starts} first_window={first_window} max_source_late_s={} max_term_late_s={} modeled_datagrams={modeled_datagrams} elapsed={:?}",
+        "kad_deadline_model kind=mixed phase={phase} group={group} fanout={fanout} cost={service_cost} eligible={files} index_ticks={index_ticks} keyword_files={terms} distinct_sources={sources} source_starts={source_starts} keyword_starts={keyword_starts} first_window={first_window} last_distinct_source_start_s={} last_distinct_keyword_start_s={} modeled_datagrams={modeled_datagrams} elapsed={:?}",
         last_source.as_secs(),
         last_keyword.as_secs(),
         timer.elapsed()
     );
-    assert_eq!(sources, TOTAL);
+    assert_eq!(sources, files);
     assert_eq!(
         modeled_datagrams,
         (source_starts + keyword_starts) * service_cost
@@ -536,7 +590,7 @@ fn drive_sources(count: usize, cap: usize) {
 #[test]
 #[ignore = "controlled 15h source clock and service model, no network"]
 fn cold_restart_and_two_refresh_windows_at_fixed_service_capacity() {
-    for count in [128, 20_000, 50_000, 100_000] {
+    for count in CATALOG_SIZES {
         drive_sources(count, 12);
     }
 }
@@ -550,10 +604,15 @@ fn fixed_one_start_per_tick_leaves_a_measurable_100k_shortfall() {
 #[test]
 #[ignore = "controlled 24h keyword rollover and bounded packet selection, no network"]
 fn complete_keyword_cohort_at_24h_without_restarting_held_files() {
-    const TOTAL: usize = 100_000;
+    for files in CATALOG_SIZES {
+        drive_keyword_renewal(files);
+    }
+}
+
+fn drive_keyword_renewal(files: usize) {
     const WORD: &str = "archive";
     let started = Instant::now();
-    let catalog = IndexedSharedCatalog::from_entries((1..=TOTAL).map(entry).collect());
+    let catalog = IndexedSharedCatalog::from_entries((1..=files).map(entry).collect());
     let mut schedule = KadPublishSchedule::new();
     let publication = SharedKadFilePublication::default();
     let epoch = Instant::now();
@@ -563,16 +622,16 @@ fn complete_keyword_cohort_at_24h_without_restarting_held_files() {
         schedule.mark_keyword_published(&row.file_hash, WORD, epoch);
         schedule.mark_source_published(&row.file_hash, before, None);
     }
-    for _ in 0..TOTAL.div_ceil(WIDTH) {
+    for _ in 0..files.div_ceil(WIDTH) {
         let quiet = select(&mut schedule, &catalog, &publication, before);
         assert!(quiet.source_scan.is_empty());
     }
     let held = schedule.demand(before);
     assert!(held.complete);
-    assert_eq!(held.keyword_eligible, TOTAL);
+    assert_eq!(held.keyword_eligible, files);
     assert_eq!((held.keyword_overdue, held.keyword_first), (0, 0));
 
-    let mut seen = vec![false; TOTAL];
+    let mut seen = vec![false; files];
     let mut sent = 0;
     let mut packets = 0;
     let mut ranked = 0;
@@ -582,7 +641,7 @@ fn complete_keyword_cohort_at_24h_without_restarting_held_files() {
     // Source work can come due again but doesn't consume this keyword lane.
     let cadence = elapsed(1) + emulebb_kad_dht::DESTINATION_WINDOW;
     let target = crate::keyword_target(WORD);
-    while sent < TOTAL {
+    while sent < files {
         let offset = cadence * packets;
         assert!(
             offset + elapsed(1) <= KAD_KEYWORD_REPUBLISH_INTERVAL,
@@ -593,7 +652,7 @@ fn complete_keyword_cohort_at_24h_without_restarting_held_files() {
         let selection = schedule.candidates(&catalog, &publication, None, at, wall_s * 1000, 8);
         let demand = schedule.demand(at);
         if demand.complete {
-            assert_eq!(demand.keyword_overdue, TOTAL - sent);
+            assert_eq!(demand.keyword_overdue, files - sent);
         }
         let work = schedule.candidate_work();
         assert_eq!((work.0, work.1), (0, 0));
@@ -644,7 +703,7 @@ fn complete_keyword_cohort_at_24h_without_restarting_held_files() {
     assert_eq!(final_demand.keyword_overdue, 0);
     assert!(seen.into_iter().all(|present| present));
     eprintln!(
-        "kad_deadline_model kind=keyword eligible={TOTAL} interval_h=24 distinct_completed={sent} packets={packets} synthetic_service_s={} max_late_s={} ranked={ranked} peak_ranked={peak} elapsed={:?}",
+        "kad_deadline_model kind=keyword phase=renewal eligible={files} interval_h=24 distinct_completed={sent} packets={packets} synthetic_service_s={} max_late_s={} ranked={ranked} peak_ranked={peak} elapsed={:?}",
         elapsed_to_completion.as_secs(),
         max_late.as_secs(),
         started.elapsed()
