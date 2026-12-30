@@ -1342,77 +1342,38 @@ async fn partial_payload_loss_clips_status_before_any_read_and_preserves_owned_p
             .encode_part_status_body(),
         [3, 0, 3]
     );
+    // A non-regular occupant or inaccessible allocation is not proof of
+    // lost bytes. Keep all authority until we can inspect owned storage.
     fs::rename(&path, &saved).unwrap();
-    // The allocation remains owned. Missing, non-regular and truncated
-    // backing are different from an unavailable volume.
-    for scenario in ["missing", "directory", "short", "prefix"] {
-        match scenario {
-            "missing" => {}
-            "directory" => fs::create_dir(&path).unwrap(),
-            "short" => {
-                fs::remove_dir(&path).unwrap();
-                fs::File::create(&path)
-                    .unwrap()
-                    .set_len(ED2K_PART_SIZE - 1)
-                    .unwrap();
-            }
-            "prefix" => {
-                fs::write(&path, &bytes).unwrap();
-                fs::OpenOptions::new()
-                    .write(true)
-                    .open(&path)
-                    .unwrap()
-                    .set_len(2 * ED2K_PART_SIZE - 1)
-                    .unwrap();
-            }
-            _ => unreachable!(),
-        }
-        let prefix = scenario == "prefix";
-        let expected_bits = [3, 0, u8::from(prefix)];
-        let entry = runtime.local_entry(&hash).await.unwrap().unwrap();
-        assert_eq!(entry.encode_part_status_body(), expected_bits, "{scenario}");
-        assert_eq!(entry.verified_ranges.len(), usize::from(prefix));
-        if prefix {
-            assert_eq!(entry.verified_ranges[0].end, ED2K_PART_SIZE);
-        }
-        let request = runtime
-            .local_file_request_entry(&hash)
+    fs::create_dir(&path).unwrap();
+    assert_eq!(
+        runtime
+            .local_entry(&hash)
             .await
             .unwrap()
-            .unwrap();
-        assert_eq!(request.encode_part_status_body(), expected_bits);
-        assert_eq!(
-            runtime.local_servable_entry(&hash).await.unwrap().is_some(),
-            prefix
-        );
-        assert_eq!(
-            runtime
-                .partial_source_storage_available(&job.file_hash)
-                .await
-                .unwrap(),
-            prefix
-        );
-        assert!(
-            runtime
-                .download_storage_ready_for_retry(job.token)
-                .await
-                .unwrap()
-        );
-        assert!(!runtime.download_storage_unavailable(job.token));
-        assert_eq!(
-            runtime.metadata.download_job(job.token.job_id).unwrap(),
-            expected
-        );
-        assert_eq!(
-            runtime
-                .metadata
-                .download_job_manifest(job.token.job_id)
-                .unwrap(),
-            checkpoint
-        );
-    }
-    fs::remove_file(&path).unwrap();
-    fs::rename(saved, path).unwrap();
+            .unwrap()
+            .encode_part_status_body(),
+        [3, 0, 0]
+    );
+    assert!(
+        !runtime
+            .partial_source_storage_available(&job.file_hash)
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        runtime.metadata.download_job(job.token.job_id).unwrap(),
+        expected
+    );
+    assert_eq!(
+        runtime
+            .metadata
+            .download_job_manifest(job.token.job_id)
+            .unwrap(),
+        checkpoint
+    );
+    fs::remove_dir(&path).unwrap();
+    fs::rename(&saved, &path).unwrap();
     assert_eq!(
         runtime
             .local_entry(&hash)
@@ -1422,6 +1383,116 @@ async fn partial_payload_loss_clips_status_before_any_read_and_preserves_owned_p
             .encode_part_status_body(),
         [3, 0, 3]
     );
+
+    let expected = expected.unwrap();
+    let mut runtime = runtime;
+    for (scenario, cutoff, surviving) in [
+        ("prefix", Some(2 * ED2K_PART_SIZE - 1), 1_u8),
+        ("short", Some(ED2K_PART_SIZE - 1), 0),
+        ("missing", None, 0),
+    ] {
+        runtime.invalidate_payload_handle(job.token);
+        if let Some(len) = cutoff {
+            fs::File::options()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_len(len)
+                .unwrap();
+        } else {
+            fs::remove_file(&path).unwrap();
+        }
+        let expected_bits = [3, 0, surviving];
+        let entry = runtime.local_entry(&hash).await.unwrap().unwrap();
+        assert_eq!(entry.encode_part_status_body(), expected_bits, "{scenario}");
+        assert_eq!(entry.verified_ranges.len(), usize::from(surviving));
+        if surviving != 0 {
+            assert_eq!(entry.verified_ranges[0].end, ED2K_PART_SIZE);
+        }
+
+        // Filling a sparse hole restores the length, never the lost bytes.
+        fs::File::options()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&path)
+            .unwrap()
+            .set_len(2 * ED2K_PART_SIZE)
+            .unwrap();
+        assert_eq!(
+            runtime
+                .local_entry(&hash)
+                .await
+                .unwrap()
+                .unwrap()
+                .encode_part_status_body(),
+            expected_bits
+        );
+        drop(runtime);
+        runtime = Ed2kTransferRuntime::load_or_create(&root).unwrap();
+        let current = runtime
+            .metadata
+            .download_job(job.token.job_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(current.token, expected.token);
+        assert_eq!(current.storage, expected.storage);
+        assert_eq!(current.intent, expected.intent);
+        assert_eq!(
+            current.checkpointed_bytes,
+            u64::from(surviving) * ED2K_PART_SIZE
+        );
+        assert_eq!(
+            runtime
+                .local_entry(&hash)
+                .await
+                .unwrap()
+                .unwrap()
+                .encode_part_status_body(),
+            expected_bits
+        );
+        let request = runtime.local_file_request_entry(&hash).await.unwrap();
+        if let Some(request) = request {
+            assert_eq!(request.encode_part_status_body(), expected_bits);
+        } else {
+            assert_eq!(surviving, 0);
+        }
+        assert_eq!(
+            runtime.local_servable_entry(&hash).await.unwrap().is_some(),
+            surviving != 0
+        );
+        assert_eq!(
+            runtime
+                .partial_source_storage_available(&job.file_hash)
+                .await
+                .unwrap(),
+            surviving != 0
+        );
+        assert!(
+            runtime
+                .download_storage_ready_for_retry(job.token)
+                .await
+                .unwrap()
+        );
+        assert!(!runtime.download_storage_unavailable(job.token));
+        // A new download attempt must reclaim its resident writer after reopen.
+        drop(runtime.ensure_job(&job).await.unwrap());
+        for index in u32::from(surviving)..2 {
+            runtime
+                .store_piece_data(job.token, index, &bytes)
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            runtime
+                .local_entry(&hash)
+                .await
+                .unwrap()
+                .unwrap()
+                .encode_part_status_body(),
+            [3, 0, 3]
+        );
+    }
 }
 
 #[tokio::test]

@@ -1,4 +1,4 @@
-//! Startup reconciliation between persisted download authority and `pieces.bin`.
+//! Reconcile persisted download authority with the actual extent of `pieces.bin`.
 
 use std::{
     path::{Path, PathBuf},
@@ -139,8 +139,11 @@ impl Ed2kTransferRuntime {
                 *manifest == *snapshot,
                 "persisted ED2K download {file_hash} changed during storage reconciliation"
             );
-            let reset_pieces =
-                reconcile_manifest_payload_len(&mut manifest, payload_len.unwrap_or(0));
+            let reset_pieces = reconcile_manifest_payload_len(
+                &mut manifest,
+                payload_len.unwrap_or(0),
+                LossScope::Startup,
+            );
             if persist_reconciled_manifest(self, &manifest, reset_pieces, &_manifest_guard).await? {
                 reconciliation.demoted_downloads =
                     reconciliation.demoted_downloads.saturating_add(1);
@@ -589,71 +592,103 @@ async fn remove_file_if_exists(path: &Path) -> Result<()> {
     }
 }
 
-fn reconcile_manifest_payload_len(manifest: &mut Ed2kResumeManifest, payload_len: u64) -> usize {
-    manifest.payload_fingerprint = None;
-    let claimed_relative_ends = manifest
-        .pieces
-        .iter()
-        .map(|piece| {
-            let part_len = expected_piece_length(
-                manifest.file_size,
-                manifest.piece_size,
-                u64::from(piece.piece_index),
+impl Ed2kTransferRuntime {
+    /// Called only on confirmed loss inside the same owned directory while
+    /// holding its I/O lock. Never read or hash sparse holes on a peer request.
+    pub(super) async fn retire_lost_partial_ranges(
+        &self,
+        token: emulebb_metadata::JobToken,
+        payload_len: u64,
+        io: &super::store::ScopedLockGuard<emulebb_metadata::JobId>,
+    ) -> Result<u64> {
+        let Some(snapshot) = self.load_manifest_optional_unlocked(token).await? else {
+            return Ok(0);
+        };
+        if snapshot.completed
+            || snapshot.final_rehash_pending
+            || snapshot.verified_ranges.is_empty()
+        {
+            return Ok(0);
+        }
+        let mut manifest = snapshot.edit()?;
+        let reset = reconcile_manifest_payload_len(&mut manifest, payload_len, LossScope::Live);
+        if reset != 0 {
+            self.store_payload_verified_manifest(&manifest, io.clone())
+                .await?;
+            self.upsert_verified_catalog_entry_cached(&manifest).await;
+            tracing::warn!(
+                event = "partial_payload_loss",
+                job_id = %token.job_id,
+                payload_len,
+                reset_pieces = reset,
+                "withdrew unavailable partial data and requeued affected pieces"
             );
-            if piece.state == Ed2kTransferState::Verified || piece.ich_corrupted {
-                part_len
-            } else if piece.block_bitmap.is_some() {
-                piece
-                    .resolve_block_bitmap(part_len)
-                    .highest_present_end()
-                    .max(piece.bytes_written.min(part_len))
-            } else {
-                piece.bytes_written.min(part_len)
-            }
-        })
-        .collect::<Vec<_>>();
-    let claimed_payload_end = manifest
-        .pieces
-        .iter()
-        .zip(&claimed_relative_ends)
-        .filter_map(|(piece, claimed_relative_end)| {
-            if *claimed_relative_end == 0 {
-                None
-            } else {
-                Some(
-                    u64::from(piece.piece_index)
-                        .saturating_mul(manifest.piece_size)
-                        .saturating_add(*claimed_relative_end),
-                )
-            }
-        })
-        .max()
-        .unwrap_or(0);
+        }
+        Ok(manifest
+            .verified_ranges
+            .last()
+            .map_or(0, |range| range.end.min(payload_len)))
+    }
+}
 
-    let mut reset_pieces = 0usize;
-    if claimed_payload_end > payload_len {
-        for (piece, claimed_relative_end) in manifest.pieces.iter_mut().zip(claimed_relative_ends) {
-            if claimed_relative_end == 0 {
+#[derive(Clone, Copy)]
+enum LossScope {
+    // Keep the conservative startup rule when no live writer witnessed the file.
+    Startup,
+    // The live owner can retain complete parts before the observed cutoff.
+    Live,
+}
+
+fn reconcile_manifest_payload_len(
+    manifest: &mut Ed2kResumeManifest,
+    payload_len: u64,
+    scope: LossScope,
+) -> usize {
+    manifest.payload_fingerprint = None;
+    let claimed_end = |piece: &super::Ed2kPieceState| {
+        let index = u64::from(piece.piece_index);
+        let part_len = expected_piece_length(manifest.file_size, manifest.piece_size, index);
+        let claimed = if piece.state == Ed2kTransferState::Verified || piece.ich_corrupted {
+            part_len
+        } else if piece.block_bitmap.is_some() {
+            piece
+                .resolve_block_bitmap(part_len)
+                .highest_present_end()
+                .max(piece.bytes_written.min(part_len))
+        } else {
+            piece.bytes_written.min(part_len)
+        };
+        (claimed != 0).then(|| {
+            index
+                .saturating_mul(manifest.piece_size)
+                .saturating_add(claimed)
+        })
+    };
+    // Do not allocate a second part map. A live loss needs one pass only.
+    let reset_all = matches!(scope, LossScope::Startup)
+        && manifest
+            .pieces
+            .iter()
+            .filter_map(claimed_end)
+            .any(|end| end > payload_len);
+    let mut reset = 0;
+    if reset_all || matches!(scope, LossScope::Live) {
+        for piece in &mut manifest.pieces {
+            if !claimed_end(piece).is_some_and(|end| reset_all || end > payload_len) {
                 continue;
             }
             piece.state = Ed2kTransferState::Missing;
             piece.bytes_written = 0;
             piece.block_bitmap = None;
             piece.ich_corrupted = false;
-            reset_pieces = reset_pieces.saturating_add(1);
+            reset += 1;
         }
     }
-
-    let previous_ranges = manifest.verified_ranges.clone();
     rebuild_verified_ranges(manifest);
     if manifest.final_rehash_pending && !manifest.is_fully_verified() {
         manifest.final_rehash_pending = false;
     }
-    if reset_pieces == 0 && manifest.verified_ranges == previous_ranges {
-        0
-    } else {
-        reset_pieces
-    }
+    reset
 }
 
 async fn persist_reconciled_manifest(

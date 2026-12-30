@@ -80,8 +80,6 @@ async fn partial_payload_loss_skips_due_source_until_verified_sparse_tail_return
     drop(transfer.store_md4_hashset(token, hashes).await.unwrap());
     transfer.store_piece_data(token, 1, tail).await.unwrap();
     let path = transfer.payload_path(token.job_id).unwrap();
-    let saved = path.with_extension("saved");
-    fs::rename(&path, &saved).unwrap();
 
     let authority = ReachabilityRuntimeAuthority::new();
     let lease = authority.begin_runtime();
@@ -100,31 +98,44 @@ async fn partial_payload_loss_skips_due_source_until_verified_sparse_tail_return
     super::rotation::join_private_index(&runtime.dht, &peer).await;
     let mut tasks = JoinSet::new();
     let mut active = KadSharedPublishActiveCounts::default();
-    // A fresh schedule for each case makes this a due physical check even
-    // inside the short retry delay. No upload or downloader opens the file.
     for truncated in [false, true] {
         if truncated {
-            fs::File::create(&path).unwrap().set_len(size - 1).unwrap();
+            fs::File::options()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_len(size - 1)
+                .unwrap();
+        } else {
+            fs::remove_file(&path).unwrap();
         }
-        let mut schedule = kad_publish_schedule::KadPublishSchedule::new();
+        // Let the due SOURCE probe discover the loss before any peer lookup.
+        // A fresh schedule bypasses the short probe delay on the second pass.
+        for regrown in [false, true] {
+            if regrown {
+                fs::File::create(&path).unwrap().set_len(size).unwrap();
+            }
+            let mut schedule = kad_publish_schedule::KadPublishSchedule::new();
+            publish_kad_due_shared_files(&runtime, &mut schedule, &mut tasks, &mut active)
+                .await
+                .unwrap();
+            let snapshot = kad_publish_diagnostics::snapshot(&runtime.diagnostics);
+            assert_eq!(snapshot.source_due_count, usize::from(!regrown));
+            assert_eq!(snapshot.source_attempted, 0);
+            assert!(tasks.is_empty());
+            assert!(schedule.source_due(&request.file_hash, Instant::now(), None));
+            if !regrown {
+                assert!(!schedule.partial_probe_due(hash.0, Instant::now()));
+            }
+            assert_eq!(
+                peer.try_recv_from(&mut [0; 1024]).unwrap_err().kind(),
+                std::io::ErrorKind::WouldBlock
+            );
+        }
         let entry = transfer.local_entry(&hash).await.unwrap().unwrap();
         assert_eq!(entry.encode_part_status_body(), [2, 0, 0]);
-        publish_kad_due_shared_files(&runtime, &mut schedule, &mut tasks, &mut active)
-            .await
-            .unwrap();
-        let snapshot = kad_publish_diagnostics::snapshot(&runtime.diagnostics);
-        assert_eq!(snapshot.source_due_count, 1);
-        assert_eq!(snapshot.source_attempted, 0);
-        assert!(tasks.is_empty());
-        assert!(schedule.source_due(&request.file_hash, Instant::now(), None));
-        assert!(!schedule.partial_probe_due(hash.0, Instant::now()));
-        assert_eq!(
-            peer.try_recv_from(&mut [0; 1024]).unwrap_err().kind(),
-            std::io::ErrorKind::WouldBlock
-        );
+        transfer.store_piece_data(token, 1, tail).await.unwrap();
     }
-    fs::remove_file(&path).unwrap();
-    fs::rename(saved, path).unwrap();
     assert_eq!(
         transfer
             .local_entry(&hash)
