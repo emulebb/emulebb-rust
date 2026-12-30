@@ -474,6 +474,9 @@ impl MetadataStore {
 }
 
 #[cfg(test)]
+mod retention_control;
+
+#[cfg(test)]
 mod metadata_tests;
 
 #[cfg(test)]
