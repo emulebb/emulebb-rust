@@ -166,10 +166,29 @@ def minimum_upgrade_schema_at_ref(ref: str, *, root: Path) -> int | None:
     if not git_output("ls-tree", "--name-only", ref, "--", PROFILE_MIGRATION_PATH, root=root):
         return None
     text = git_output("show", f"{ref}:{PROFILE_MIGRATION_PATH}", root=root)
+    return minimum_upgrade_schema(text)
+
+
+def minimum_upgrade_schema(text: str) -> int:
+    """Read the same migration floor from release sources and the current tree."""
     matches = UPGRADE_FLOOR_RE.findall(text)
     if len(matches) != 1 or int(matches[0]) < 1:
         raise RuntimeError("profile migration registry must declare exactly one supported schema floor")
     return int(matches[0])
+
+
+def verify_profile_guidance(root: Path) -> None:
+    """Keep the user-visible upgrade instructions aligned with the actual migrator."""
+    target = metadata_schema_version((root / METADATA_SCHEMA_PATH).read_text(encoding="utf-8"))
+    floor = minimum_upgrade_schema((root / PROFILE_MIGRATION_PATH).read_text(encoding="utf-8"))
+    readme = " ".join((root / "README.md").read_text(encoding="utf-8").split())
+    direct = re.findall(r"\bSchema (\d+) opens directly\b", readme)
+    upgrades = re.findall(r"\bschemas (\d+)[–-](\d+)\b", readme)
+    expected = [(str(floor), str(target - 1))] if floor < target else []
+    if direct != [str(target)] or upgrades != expected:
+        raise RuntimeError(
+            f"README.md upgrade guidance is stale. Direct schema {target}, supported upgrade floor {floor}."
+        )
 
 
 def matching_nightly_tags(base_version: str, tags: Sequence[str]) -> list[str]:
@@ -493,16 +512,38 @@ def render_notes(
         lines.extend((
             "## What changed in 0.1.2",
             "",
-            "- If a verified download cannot reach its destination, fix the folder or free up space, "
-            "then choose **Retry delivery** in the download details. The client reuses the verified data.",
-            "- In **Downloads**, open **Sources** to see how the client found a peer and which connection route it uses.",
-            "- In **Search**, set **Minimum complete sources** with **Automatic** to use eD2K servers for that filter. "
-            "If a server search ends early, you can still use the results and see why the list may be incomplete.",
-            "- When browsing shared files, **Reported by peer** shows ratings and media details in live and saved lists. "
-            "These details stay separate from your own ratings and library.",
-            "- Stopping a download keeps source replies that are still on their way for other files.",
-            "- After a public IP change, the daemon checks reachability again and refreshes the contact details it publishes on Kad.",
-            "- When part of a shared folder is unreadable, the daemon retries the scan automatically, even after a restart.",
+            "- **Search and discovery.** Automatic search keeps incompatible filters on the server route. Set "
+            "**Minimum complete sources** when you need it. Partial results, local exclusions and conflicting "
+            "names are easier to spot. Import a local `server.met` or `nodes.dat` and choose whether to fetch "
+            "missing lists at startup.",
+            "- **Transfer progress.** Check **Sources** and the wait reason for a job. The client can try known "
+            "peers while discovery continues, negotiate another eligible download on an existing connection and "
+            "keep unrelated source replies and uploads active.",
+            "- **Delivery.** Edit an unfinished name before delivery. After a storage failure, restore space or "
+            "access and check whether delivery retries automatically. Use **Retry delivery** when offered to "
+            "reuse the verified file.",
+            "- **Sharing and browsing.** Change sharing for selected files and check individual outcomes. "
+            "**Reported by peer** separates remote ratings and media details from your own metadata. The daemon "
+            "retries the scan when part of a shared folder becomes unreadable.",
+            "- **Kad.** Publication prioritizes overdue work, makes room for new files and responds to resource "
+            "pressure. You can limit packet rate and Buddy service. Check attempted and acknowledged files "
+            "separately in Diagnostics.",
+            "- **LowID recovery.** The daemon rechecks saved Buddy candidates, retries locally rejected "
+            "registrations and temporarily protects contacts during widespread UDP silence. Compatible IPv4 "
+            "peers can use a Buddy to coordinate a direct connection. Restrictive NAT can still block it.",
+            "- **Network changes.** After a public IP change the daemon rechecks reachability. Follow an "
+            "externally assigned VPN port or use one local number for TCP and UDP. See the [networking "
+            "guide](https://emulebb.org/emulebb-tooling/products/emulebb-rust/reference/GUIDE-NETWORKING/) "
+            "before changing bindings.",
+            "- **Operations.** Inspect storage delays, download a limited support report or verify an upgrade "
+            "backup offline with `check-backup`. Full diagnostic bundles contain credentials. Review and "
+            "revoke individual peer or IP bans on the Uploads page. Use the [API "
+            "guide](https://emulebb.org/emulebb-tooling/products/emulebb-rust/api/GUIDE-API-CONSUMERS/) for the "
+            "updated settings, per-item outcomes and recovery counters.",
+            "- **Packages.** Check the package index below for this release's exact systems, architectures, "
+            "containers and checksums. The [platform "
+            "guide](https://emulebb.org/emulebb-tooling/products/emulebb-rust/reference/GUIDE-DOWNLOADS-PLATFORMS/) "
+            "explains which checks ran on each kind of build.",
             "",
         ))
     lines.extend(("## Profile compatibility", ""))
