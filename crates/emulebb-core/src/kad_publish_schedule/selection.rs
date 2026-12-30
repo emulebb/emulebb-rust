@@ -520,9 +520,18 @@ impl KadPublishSchedule {
             return Vec::new();
         };
         let now = self.index.now.unwrap_or(self.clock_epoch);
-        let mut selected = (start..catalog.len())
-            .chain(0..start)
-            .take(limit.saturating_mul(2))
+        // Equal-priority shares rank newer catalog slots first. A strictly
+        // forward scan fragments a group when its highest slot triggers
+        // the refresh. Inspect both sides in the same bounded row budget.
+        // Limit the two arcs together so a short catalog cannot repeat a file.
+        let len = catalog.len();
+        let preceding = (limit - 1).min(len - 1);
+        let following = limit.min(len - 1 - preceding);
+        let before = (0..start).rev().chain((start + 1..len).rev());
+        let after = (start + 1..len).chain(0..start);
+        let mut selected = std::iter::once(start)
+            .chain(before.take(preceding))
+            .chain(after.take(following))
             .filter_map(|sequence| {
                 let entry = &catalog[sequence];
                 if !kad_keyword_publish_eligible(entry)
