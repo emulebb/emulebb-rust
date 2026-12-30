@@ -3,13 +3,15 @@
 //! original ports and identity identical across the UDP and TCP exchanges.
 use super::*;
 use crate::{
-    BuddyLinkEnd, BuddySocketRegistry, OutboundBuddyLinkOptions, buddy_hello_identity,
-    build_kad_find_buddy_request, ed2k_callback_session_channel, run_outbound_buddy_link,
+    BuddyLinkEnd, BuddySocketRegistry, Ed2kListenerOptions, OutboundBuddyLinkOptions,
+    PortTestRegistry, buddy_hello_identity, build_kad_find_buddy_request,
+    ed2k_callback_session_channel, new_ed2k_server_search_channel, run_ed2k_listener,
+    run_outbound_buddy_link, tests::admit_scheduler_test_job,
 };
-use emulebb_ed2k::networking::EgressBinding;
+use emulebb_ed2k::{ed2k_tcp::encode_kad_callback_relay_frame, networking::EgressBinding};
 use emulebb_kad_dht::{DhtConfig, DhtNode, RpcWorkClass};
 use emulebb_kad_proto::{
-    KadPacket,
+    CallbackReq, KadPacket,
     packet::{FindBuddyRes, Res},
 };
 use emulebb_kad_routing::Contact;
@@ -25,6 +27,8 @@ const LOCAL: Ipv4Addr = Ipv4Addr::LOCALHOST;
 async fn restart_hint_skips_one_lookup_but_still_requires_a_verified_tcp_hello() {
     let mut network = network();
     network.ed2k.obfuscation_enabled = false;
+    let listener = Arc::new(TcpListener::bind((LOCAL, 0)).await.unwrap());
+    network.listen_port = listener.local_addr().unwrap().port();
     let tcp = TcpListener::bind((LOCAL, 0)).await.unwrap();
     let udp = UdpSocket::bind((LOCAL, 0)).await.unwrap();
     let mut buddy = offer(1, OffsetDateTime::now_utc());
@@ -74,7 +78,7 @@ async fn restart_hint_skips_one_lookup_but_still_requires_a_verified_tcp_hello()
         let request = build_kad_find_buddy_request(
             own(),
             network.user_hash,
-            &TcpListener::bind((LOCAL, 0)).await.unwrap(),
+            &listener,
             &core.ed2k_reachability,
         )
         .unwrap();
@@ -116,6 +120,8 @@ async fn restart_hint_skips_one_lookup_but_still_requires_a_verified_tcp_hello()
         // covers the ordinary walk if a candidate never responds.
         task.abort();
         let _ = task.await;
+        let (callback_sessions, callback_session_inbox) = ed2k_callback_session_channel();
+        let callback_sessions = callback_sessions.track_endpoints(&core.ed2k_transfers);
         let link = run_outbound_buddy_link(
             OutboundBuddyLinkOptions {
                 binding: EgressBinding::new(LOCAL, EgressRoute::DirectSystemRoute),
@@ -126,7 +132,7 @@ async fn restart_hint_skips_one_lookup_but_still_requires_a_verified_tcp_hello()
                 hello_udp_reachability: None,
                 dht: dht.clone(),
                 transfer_runtime: Arc::clone(&core.ed2k_transfers),
-                callback_sessions: ed2k_callback_session_channel().0,
+                callback_sessions: callback_sessions.clone(),
                 registry: registry.clone(),
                 reask_handle: None,
                 timeout: Duration::from_secs(5),
@@ -146,11 +152,50 @@ async fn restart_hint_skips_one_lookup_but_still_requires_a_verified_tcp_hello()
                     started.elapsed()
                 );
                 state.remember_verified_link(&network, own(), BINDING, &offer);
-                lease.cancel();
+                if !warm {
+                    lease.cancel();
+                }
                 Some(token)
             },
         );
-        let (result, _peer) = tokio::join!(link, answer(&tcp, buddy.client_hash.0, wrong_hash));
+        let peer = async {
+            let mut stream = answer(&tcp, network.user_hash, buddy.client_hash.0, wrong_hash).await;
+            if warm && !wrong_hash {
+                // Installing the fresh lease closes the hint round. Wait for that
+                // transition before relaying anything on the recovered connection.
+                cancel.cancelled().await;
+                assert!(registry.is_outbound_buddy(LOCAL, buddy.client_hash.0));
+                let serve = run_ed2k_listener(Ed2kListenerOptions {
+                    egress_route: EgressRoute::DirectSystemRoute,
+                    listener: Arc::clone(&listener),
+                    dht: dht.clone(),
+                    server_state: Default::default(),
+                    server_search: new_ed2k_server_search_channel(1).0,
+                    kad_firewall: Default::default(),
+                    secure_ident: Arc::clone(&network.secure_ident),
+                    transfer_runtime: Arc::clone(&core.ed2k_transfers),
+                    hello_identity: buddy_hello_identity(&network, &core.ed2k_reachability),
+                    cancel: lease.clone(),
+                    ip_filter: network.ip_filter.clone(),
+                    reachability: core.ed2k_reachability.clone(),
+                    buddy_registry: registry.clone(),
+                    port_test_registry: PortTestRegistry::new(),
+                    callback_sessions,
+                    callback_session_inbox,
+                    callback_timeout: Duration::from_secs(5),
+                    detect_tcp_error_flooder: false,
+                    tcp_error_flooder_interval: Duration::from_secs(1),
+                    tcp_error_flooder_threshold: 1,
+                });
+                let relay = async {
+                    verify_callback(&mut stream, &core, target, network.user_hash).await;
+                    lease.cancel();
+                };
+                tokio::join!(serve, relay);
+            }
+            stream
+        };
+        let (result, _peer) = tokio::join!(link, peer);
         if wrong_hash {
             let error = result.unwrap_err();
             assert!(format!("{error:#}").contains("identity does not match FINDBUDDY_RES"));
@@ -227,14 +272,53 @@ async fn receive_offer(
     (offer, packets)
 }
 
-async fn answer(tcp: &TcpListener, mut hash: [u8; 16], wrong_hash: bool) -> TcpStream {
+async fn verify_callback(
+    stream: &mut TcpStream,
+    core: &EmulebbCore,
+    buddy_id: NodeId,
+    user_hash: [u8; 16],
+) {
+    let requester = TcpListener::bind((LOCAL, 0)).await.unwrap();
+    let file_hash = Ed2kHash::from_bytes(*b"buddy-restart-01");
+    admit_scheduler_test_job(
+        &core.ed2k_transfers,
+        &core.transfer_root,
+        file_hash,
+        "callback.bin".into(),
+        1,
+    )
+    .await;
+    let request = CallbackReq {
+        buddy_id,
+        file_hash,
+        tcp_port: requester.local_addr().unwrap().port(),
+        crypt: None,
+    };
+    let frame = encode_kad_callback_relay_frame(buddy_id.0, &request, LOCAL);
+    stream.write_all(&frame).await.unwrap();
+    let _callback = accept_hello(&requester, user_hash).await;
+}
+
+async fn accept_hello(tcp: &TcpListener, user_hash: [u8; 16]) -> TcpStream {
     let (mut stream, _) = tcp.accept().await.unwrap();
     assert_eq!(stream.read_u8().await.unwrap(), 0xe3);
     let size = stream.read_u32_le().await.unwrap();
-    assert!((1..=4096).contains(&size));
+    assert!((18..=4096).contains(&size));
     let mut hello = vec![0; size as usize];
     stream.read_exact(&mut hello).await.unwrap();
     assert_eq!(hello[0], 0x01);
+    assert_eq!(hello[1], 16);
+    assert_eq!(hello[2..18], user_hash);
+    stream
+}
+
+async fn answer(
+    tcp: &TcpListener,
+    user_hash: [u8; 16],
+    mut hash: [u8; 16],
+    wrong_hash: bool,
+) -> TcpStream {
+    let mut stream = accept_hello(tcp, user_hash).await;
     if wrong_hash {
         hash[0] ^= 1;
     }
