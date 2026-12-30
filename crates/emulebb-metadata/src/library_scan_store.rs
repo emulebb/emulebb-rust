@@ -18,12 +18,12 @@ pub struct MetadataRootScanWatermark {
     pub(crate) ignore_rules_revision: u64,
 }
 
-/// The scan's filesystem evidence predates a newer root-loss observation.
+/// The root's admission, loss or scan revision changed during the walk.
 #[derive(Debug)]
 pub struct RootScanSuperseded;
 impl std::fmt::Display for RootScanSuperseded {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("root loss changed during scan")
+        f.write_str("a newer root change or completed scan superseded this scan")
     }
 }
 impl std::error::Error for RootScanSuperseded {}

@@ -316,9 +316,16 @@ fn scan_completions_advance_with_identical_calendar_times_and_survive_reopen() {
         "CREATE TEMP TRIGGER freeze_scan_clock AFTER UPDATE OF last_scanned_at_s ON shared_directory_roots
          WHEN new.last_scanned_at_s!=0 BEGIN UPDATE shared_directory_roots SET last_scanned_at_s=0 WHERE id=new.id; END;"
     ).unwrap();
-    let watermark = store.shared_root_scan_watermark(&path).unwrap();
     for revision in 1..=2 {
+        let watermark = store.shared_root_scan_watermark(&path).unwrap();
         finish(&store, &path, &watermark).unwrap();
+        // An overlapping walk cannot replay its earlier membership even
+        // when the wall clock did not advance between completions.
+        assert!(
+            finish(&store, &path, &watermark)
+                .unwrap_err()
+                .is::<RootScanSuperseded>()
+        );
         assert_eq!(store.shared_root_last_scan_s(&path).unwrap(), Some(0));
         assert_eq!(
             store.shared_root_scan_completion(&path).unwrap(),

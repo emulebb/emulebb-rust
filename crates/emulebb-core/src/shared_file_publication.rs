@@ -257,6 +257,40 @@ mod tests {
     }
 
     #[test]
+    fn renamed_keyword_ack_preserves_the_rest_of_the_batch() {
+        let publication = SharedKadFilePublication::default();
+        let hashes = ["first".to_owned(), "second".to_owned()];
+        publication.keyword_started(&hashes, "original");
+        publication.keyword_started(&hashes[..1], "retained");
+        publication.source_started(&hashes[0]);
+        publication.retain_keywords(&hashes[0], &["retained".into()]);
+        publication.keyword_finished(&hashes, "original", Some(42));
+        let renamed = publication.snapshot(&hashes[0]);
+        assert!(
+            !renamed.keywords.contains_key("original"),
+            "retired keyword recovered"
+        );
+        assert_eq!(
+            renamed.keywords["retained"].phase,
+            TrackedPublishPhase::Publishing
+        );
+        assert!(renamed.source.is_some());
+        let sibling = publication.snapshot(&hashes[1]);
+        assert_eq!(sibling.keywords["original"].last_success_at_s, Some(42));
+        assert_eq!(
+            sibling.keywords["original"].phase,
+            TrackedPublishPhase::Published
+        );
+        publication.keyword_busy(&hashes, "original");
+        assert!(
+            !publication
+                .snapshot(&hashes[0])
+                .keywords
+                .contains_key("original")
+        );
+    }
+
+    #[test]
     fn removed_files_are_pruned() {
         let publication = SharedKadFilePublication::default();
         publication.source_started("00112233445566778899AABBCCDDEEFF");

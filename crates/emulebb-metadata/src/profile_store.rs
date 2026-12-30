@@ -432,13 +432,20 @@ impl super::MetadataStore {
     pub fn delete_friend_timed(&self, user_hash: &str) -> Result<FriendWriteTiming> {
         let user_hash = decode_fixed_hex(user_hash, 16, "friend user hash")?;
         let waiting = std::time::Instant::now();
-        let conn = self.connection()?;
+        let mut conn = self.connection()?;
         let connection_wait = waiting.elapsed();
         let execution = std::time::Instant::now();
-        conn.execute(
-            "UPDATE friends SET deleted_at_s = ?1, browse_key_sha256 = NULL WHERE user_hash = ?2",
-            params![unix_s(), user_hash],
-        )?;
+        let tx = conn.transaction()?;
+        let now = unix_s();
+        if tx.execute(
+            "UPDATE friends SET deleted_at_s = ?1, browse_key_sha256 = NULL
+             WHERE user_hash = ?2 AND deleted_at_s IS NULL",
+            params![now, user_hash],
+        )? != 0
+        {
+            crate::peer_browse_store::prune_known_peers(&tx, now)?;
+        }
+        tx.commit()?;
         Ok(FriendWriteTiming {
             connection_wait,
             execution: execution.elapsed(),
