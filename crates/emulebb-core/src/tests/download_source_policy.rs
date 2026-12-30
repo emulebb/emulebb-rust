@@ -1376,6 +1376,14 @@ async fn late_file_selection_rechecks_both_jobs_lease_and_source_limits() {
     // another peer once the old dispatcher has released its reservation.
     assert!(a.live_peer_handoff().is_none());
     assert!(b.live_peer_handoff().is_none());
+    // Try the same peer through ordinary source admission, not just the
+    // scheduler. Only A has actually contacted it.
+    let (retried, _, _) = core
+        .acquire_direct_download_source_leases(b.token(), target, std::slice::from_ref(&alternate))
+        .await;
+    assert_eq!(retried.len(), 1, "an unsent switch charged B a reask");
+    core.release_direct_download_source_leases(b.token(), &[endpoint])
+        .await;
     let (_, retry) = core
         .download_attempts
         .begin_peer_handoff(a.token(), b.token())
