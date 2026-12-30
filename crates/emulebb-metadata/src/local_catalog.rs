@@ -225,14 +225,9 @@ pub(crate) fn catalog_entry(row: &Row<'_>) -> rusqlite::Result<MetadataTransferC
 }
 
 impl MetadataStore {
-    /// A SOURCE needs one complete verified data part below the physical EOF.
-    /// Persisted ranges coalesce consecutive verified pieces. The first range
-    /// therefore gives the earliest possible part end in one ordered seek.
-    pub fn partial_offer_within_payload(
-        &self,
-        token: crate::JobToken,
-        readable_bytes: u64,
-    ) -> Result<bool> {
+    /// Last verified byte boundary of an offerable partial job. A single
+    /// reverse seek also detects a lost tail when an intact prefix survives.
+    pub fn partial_offer_end(&self, token: crate::JobToken) -> Result<Option<u64>> {
         use rusqlite::OptionalExtension;
         let conn = self.connection()?;
         let Some((start, end, part_size, size)) = conn
@@ -243,7 +238,7 @@ impl MetadataStore {
                    AND t.finalized_at_s IS NULL AND t.delete_requested_at_s IS NULL
                    AND t.expected_size_bytes IS NOT NULL AND t.md4_hashset_acquired=1
                    AND t.payload_complete=0 AND t.final_rehash_pending=0
-                 ORDER BY r.start_offset,r.end_offset LIMIT 1",
+                 ORDER BY r.start_offset DESC,r.end_offset DESC LIMIT 1",
             )?
             .query_row(
                 params![token.job_id, i64::try_from(token.generation)?],
@@ -258,12 +253,14 @@ impl MetadataStore {
             )
             .optional()?
         else {
-            return Ok(false);
+            return Ok(None);
         };
         let first_end = start.saturating_add(part_size).min(size);
-        Ok(start < first_end
+        Ok((start < first_end
             && start.is_multiple_of(part_size)
-            && first_end <= end.min(readable_bytes))
+            && first_end <= end
+            && end <= size)
+            .then_some(end))
     }
 
     /// Read one bounded batch from a single connection snapshot without waiting
