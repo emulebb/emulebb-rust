@@ -2,7 +2,7 @@
 //!
 //! This module validates the Rust REST contract in a stable order: registered
 //! route, decoded unique query fields, query value checks, DELETE-body
-//! rejection, then JSON content-type validation.
+//! rejection, then request media type and JSON field validation.
 
 use crate::ErrorCode;
 
@@ -149,6 +149,24 @@ pub(crate) async fn validate_route_metadata(request: Request<Body>, next: Next) 
     }
     if let Err(response) = validate_destructive_query_confirmation(&method, &path, &query_fields) {
         return *response;
+    }
+    if method == "POST" && crate::request_body_policy::discovery_upload_limit(&path).is_some() {
+        let values = request.headers().get_all(header::CONTENT_TYPE);
+        let mut types = values.iter();
+        if !types.next().is_some_and(|value| {
+            value
+                .as_bytes()
+                .eq_ignore_ascii_case(b"application/octet-stream")
+        }) || types.next().is_some()
+        {
+            return api_error(
+                StatusCode::BAD_REQUEST,
+                ErrorCode::InvalidArgument,
+                "Content-Type must be application/octet-stream for discovery files",
+            )
+            .into_response();
+        }
+        return next.run(request).await;
     }
     if request.body().size_hint().upper() == Some(0) {
         return next.run(request).await;
@@ -615,6 +633,7 @@ fn route_query_fields(
         | ("GET", "/api/v1/ip-filter")
         | ("POST", "/api/v1/ip-filter/operations/reload")
         | ("GET", "/api/v1/kad")
+        | ("POST", "/api/v1/kad/operations/import-nodes-file")
         | ("POST", "/api/v1/kad/operations/import-nodes-url")
         | ("POST", "/api/v1/kad/operations/start")
         | ("POST", "/api/v1/kad/operations/stop")
@@ -623,6 +642,7 @@ fn route_query_fields(
         | ("POST", "/api/v1/servers")
         | ("POST", "/api/v1/servers/operations/connect")
         | ("POST", "/api/v1/servers/operations/disconnect")
+        | ("POST", "/api/v1/servers/operations/import-met-file")
         | ("POST", "/api/v1/servers/operations/import-met-url")
         | ("POST", "/api/v1/searches")
         | ("POST", "/api/v1/library/roots")

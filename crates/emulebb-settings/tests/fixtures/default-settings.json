@@ -4,6 +4,10 @@
       "mode": "default",
       "value": true
     },
+    "autoSeedDiscovery": {
+      "mode": "default",
+      "value": true
+    },
     "connections": {
       "callbackTimeoutSeconds": {
         "mode": "default",

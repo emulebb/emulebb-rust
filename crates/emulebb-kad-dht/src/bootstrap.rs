@@ -216,6 +216,14 @@ pub fn parse_bootstrap_only_nodes_dat(
     data: &[u8],
     own_id: NodeId,
 ) -> Result<Option<BootstrapOnlyNodes>, DhtError> {
+    Ok(parse_bootstrap_only_nodes_dat_with_count(data, own_id)?.map(|(_, nodes)| nodes))
+}
+
+/// Include complete source records before filtering and nearest-endpoint selection.
+pub fn parse_bootstrap_only_nodes_dat_with_count(
+    data: &[u8],
+    own_id: NodeId,
+) -> Result<Option<(usize, BootstrapOnlyNodes)>, DhtError> {
     let mut cursor = Cursor::new(data);
     let (count, layout) = read_nodes_dat_header(&mut cursor)?;
     if layout != NodesDatLayout::BootstrapOnly {
@@ -249,8 +257,9 @@ pub fn parse_bootstrap_only_nodes_dat(
             nearest.truncate(BOOTSTRAP_NODE_LIMIT);
         }
     })?;
-    Ok(Some(BootstrapOnlyNodes(
-        nearest.into_iter().map(|(_, endpoint)| endpoint).collect(),
+    Ok(Some((
+        count as usize,
+        BootstrapOnlyNodes(nearest.into_iter().map(|(_, endpoint)| endpoint).collect()),
     )))
 }
 
@@ -294,6 +303,13 @@ fn read_nodes_dat_header(cursor: &mut Cursor<&[u8]>) -> Result<(u32, NodesDatLay
         (first, NodesDatLayout::Legacy)
     };
     Ok(header)
+}
+
+/// An empty local import must end exactly at a supported routing header.
+/// The general parser also tolerates a damaged tail for partial recovery.
+pub fn is_empty_nodes_dat(data: &[u8]) -> bool {
+    let mut cursor = Cursor::new(data);
+    matches!(read_nodes_dat_header(&mut cursor), Ok((0, layout)) if layout != NodesDatLayout::BootstrapOnly && cursor.position() as usize == data.len())
 }
 
 /// Visit ordinary routing records without allocating from the advertised count.

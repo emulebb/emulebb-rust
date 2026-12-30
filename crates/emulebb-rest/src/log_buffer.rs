@@ -1,7 +1,7 @@
 //! Process-global recent-log ring buffer surfaced through `GET /api/v1/logs`.
 //!
 //! The daemon installs a tracing layer that calls [`record_log`]; the REST
-//! `logs` handler reads [`recent_logs`]. One buffer per process matches the
+//! `logs` handler reads [`recent_log_page`]. One buffer per process matches the
 //! single global logger.
 
 use std::collections::VecDeque;
@@ -24,9 +24,62 @@ pub struct LogRecord {
     pub debug: bool,
 }
 
-fn buffer() -> &'static Mutex<VecDeque<LogRecord>> {
-    static LOG_BUFFER: OnceLock<Mutex<VecDeque<LogRecord>>> = OnceLock::new();
-    LOG_BUFFER.get_or_init(|| Mutex::new(VecDeque::with_capacity(LOG_CAPACITY)))
+struct LogBuffer {
+    instance: uuid::Uuid,
+    clears: u64,
+    sequence: u64,
+    records: VecDeque<LogRecord>,
+}
+
+/// A newest-first tail and the state of its ring at the same instant.
+pub(crate) struct LogPage {
+    pub instance: uuid::Uuid,
+    pub clears: u64,
+    pub sequence: u64,
+    pub retained: usize,
+    pub items: Vec<LogRecord>,
+}
+
+impl LogBuffer {
+    fn new() -> Self {
+        Self {
+            instance: uuid::Uuid::new_v4(),
+            clears: 0,
+            sequence: 0,
+            records: VecDeque::with_capacity(LOG_CAPACITY),
+        }
+    }
+
+    fn push(&mut self, record: LogRecord) {
+        if self.records.len() >= LOG_CAPACITY {
+            self.records.pop_front();
+        }
+        self.records.push_back(record);
+        self.sequence = self.sequence.saturating_add(1);
+    }
+
+    fn page(&self, limit: usize) -> LogPage {
+        // WHY: A write between reading the cursor and cloning the tail could
+        // hide a gap. Both must come from the same locked buffer.
+        LogPage {
+            instance: self.instance,
+            clears: self.clears,
+            sequence: self.sequence,
+            retained: self.records.len(),
+            items: self.records.iter().rev().take(limit).cloned().collect(),
+        }
+    }
+
+    fn clear(&mut self) {
+        self.records.clear();
+        self.clears = self.clears.saturating_add(1);
+        self.sequence = 0;
+    }
+}
+
+fn buffer() -> &'static Mutex<LogBuffer> {
+    static LOG_BUFFER: OnceLock<Mutex<LogBuffer>> = OnceLock::new();
+    LOG_BUFFER.get_or_init(|| Mutex::new(LogBuffer::new()))
 }
 
 #[cfg(test)]
@@ -45,10 +98,7 @@ pub fn record_log(level: impl Into<String>, message: impl Into<String>, debug: b
         .map(|elapsed| elapsed.as_secs() as i64)
         .unwrap_or(0);
     let mut buf = buffer().lock().unwrap_or_else(|poison| poison.into_inner());
-    if buf.len() >= LOG_CAPACITY {
-        buf.pop_front();
-    }
-    buf.push_back(LogRecord {
+    buf.push(LogRecord {
         timestamp,
         level: level.into(),
         message: truncate_message(message.into()),
@@ -58,16 +108,22 @@ pub fn record_log(level: impl Into<String>, message: impl Into<String>, debug: b
 
 /// Returns at most `limit` recent log records, newest first.
 pub fn recent_logs(limit: usize) -> Vec<LogRecord> {
-    let buf = buffer().lock().unwrap_or_else(|poison| poison.into_inner());
-    buf.iter().rev().take(limit).cloned().collect()
+    recent_log_page(limit).items
+}
+
+pub(crate) fn recent_log_page(limit: usize) -> LogPage {
+    buffer()
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .page(limit)
 }
 
 /// The snapshot owns only the newest whole records that fit its JSON array.
 pub(crate) fn snapshot_logs(limit: usize) -> Vec<LogRecord> {
     let buf = buffer().lock().unwrap_or_else(|poison| poison.into_inner());
-    let mut logs = Vec::with_capacity(limit.min(buf.len()));
+    let mut logs = Vec::with_capacity(limit.min(buf.records.len()));
     let mut encoded_bytes = 2; // The empty array's brackets.
-    for record in buf.iter().rev().take(limit) {
+    for record in buf.records.iter().rev().take(limit) {
         let mut length = SnapshotLogWireLength(encoded_bytes + usize::from(!logs.is_empty()));
         if serde_json::to_writer(&mut length, record).is_err() {
             break;
@@ -120,6 +176,46 @@ pub fn clear_logs() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn same_second_polls_distinguish_limits_eviction_and_restart() {
+        let record = LogRecord {
+            timestamp: 42,
+            level: "info".into(),
+            message: "sample".into(),
+            debug: false,
+        };
+        let mut buffer = LogBuffer::new();
+        buffer.push(record.clone());
+        let first = buffer.page(1);
+        buffer.push(record.clone());
+        buffer.push(record.clone());
+        let limited = buffer.page(1);
+        assert_eq!(limited.instance, first.instance);
+        assert_eq!(limited.sequence - first.sequence, 2);
+        assert_eq!(limited.retained, 3);
+        assert_eq!(limited.items.len(), 1);
+        assert_eq!(limited.items[0].timestamp, first.items[0].timestamp);
+
+        for _ in 0..=LOG_CAPACITY {
+            buffer.push(record.clone());
+        }
+        let overflow = buffer.page(1);
+        assert_eq!(overflow.instance, limited.instance);
+        assert_eq!(overflow.clears, limited.clears);
+        assert_eq!(overflow.retained, LOG_CAPACITY);
+        assert_eq!(
+            overflow.sequence - limited.sequence,
+            LOG_CAPACITY as u64 + 1
+        );
+
+        let mut restarted = LogBuffer::new();
+        restarted.push(record);
+        let after = restarted.page(1);
+        assert_ne!(after.instance, first.instance);
+        assert_eq!(after.clears, first.clears);
+        assert_eq!(after.sequence, first.sequence);
+    }
 
     #[tokio::test]
     async fn records_caps_and_clears() {

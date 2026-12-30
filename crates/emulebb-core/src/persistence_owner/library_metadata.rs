@@ -98,6 +98,7 @@ pub(super) async fn process(
     let Some(edit) = edit else {
         return Ok(Response::LibraryMetadata(false));
     };
+    request.timing.publish();
     #[cfg(test)]
     let gate = publication_gate.lock().unwrap().clone();
     #[cfg(test)]

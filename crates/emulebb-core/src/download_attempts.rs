@@ -153,6 +153,16 @@ impl DownloadAttemptControl {
     }
 
     /// Only useful preparations and fresh storage observations explain a resource wait.
+    pub(crate) fn storage_wait_count(&self) -> usize {
+        let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let now = tokio::time::Instant::now();
+        state
+            .storage_waits
+            .values()
+            .filter(|observed| now.duration_since(**observed) < STORAGE_OBSERVATION_LIFETIME)
+            .count()
+    }
+
     pub(crate) fn resource_waits(&self) -> HashMap<JobToken, ResourceWait> {
         let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
         let now = tokio::time::Instant::now();

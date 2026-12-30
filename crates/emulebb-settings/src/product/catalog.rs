@@ -109,6 +109,7 @@ setting_group!(NetworkValues,SavedNetwork,NetworkPartial,"network", { leaves {
     ed2k_enabled:bool = true => ("ed2kEnabled",Rule::Boolean,Restart,"none"),
     kad_enabled:bool = true => ("kadEnabled",Rule::Boolean,Restart,"none"),
     auto_connect:bool = true => ("autoConnect",Rule::Boolean,Restart,"none"),
+    auto_seed_discovery:bool = true => ("autoSeedDiscovery",Rule::Boolean,Restart,"none"),
     nickname:String = DEFAULT_NICKNAME.into() => ("nickname",Rule::Text {min_bytes:1,max_bytes:128,forbid_controls:true,require_nonblank:false},Restart,"none"),
     wire_identity:WireIdentity = WireIdentity::default() => ("wireIdentity",Rule::WireIdentity,Restart,"none"),
 } branches {

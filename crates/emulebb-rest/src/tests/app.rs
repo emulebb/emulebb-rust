@@ -651,6 +651,80 @@ async fn status_reports_shared_catalog_count_without_catalog_listing() {
 }
 
 #[tokio::test]
+async fn blocked_p2p_egress_is_distinct_from_process_readiness() {
+    let root = unique_test_dir("diagnostic-readiness");
+    let mut network = crate::rest_test_support::test_network_config(&root);
+    network.vpn_guard.mode = emulebb_settings::product::VpnMode::Block;
+    network.vpn_interface_bound = false;
+    let core = Arc::new(
+        EmulebbCore::new_with_network(
+            "test",
+            FileIndex::in_memory().unwrap(),
+            &root,
+            Some(network),
+        )
+        .unwrap(),
+    );
+    let app = router(
+        core,
+        RestServerSettings {
+            api_key: "secret".into(),
+            web_root_dir: None,
+        },
+    );
+    let ready = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/healthz")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ready.status(), StatusCode::NO_CONTENT);
+    for (route, pointer) in [
+        ("/api/v1/diagnostics", "/data"),
+        ("/api/v1/status", "/data/runtimeDiagnostics"),
+    ] {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(route)
+                    .header("X-API-Key", "secret")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let value: Value = serde_json::from_slice(&body).unwrap();
+        let signals = value.pointer(pointer).unwrap();
+        assert_eq!(signals["p2pEgressBlocked"], true);
+        assert_eq!(signals["downloadsWaitingForStorage"], 0);
+        assert_eq!(signals["diagnosticOutputBlocked"], false);
+        let costs = &signals["persistence"];
+        assert_eq!(costs["faulted"], false);
+        assert_eq!(costs["slowThresholdMs"], 100);
+        for kind in ["bulk", "operator", "background"] {
+            let fields = costs[kind].as_object().unwrap();
+            assert_eq!(fields.len(), 5);
+            for key in [
+                "admitted",
+                "slowAdmission",
+                "slowQueue",
+                "slowService",
+                "slowPublication",
+            ] {
+                assert!(fields[key].is_u64());
+            }
+        }
+    }
+}
+
+#[tokio::test]
 async fn diagnostic_writer_health_is_exposed_on_status_and_snapshot() {
     let router = test_router();
     for (path, pointer) in [

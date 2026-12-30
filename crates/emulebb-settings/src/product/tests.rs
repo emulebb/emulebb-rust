@@ -36,19 +36,35 @@ fn kad_service_limits_are_independent_validated_live_settings() {
 }
 
 #[test]
+fn automatic_discovery_has_a_durable_separate_restart_switch() {
+    let initial = SavedSettings::default();
+    let field = "network.autoSeedDiscovery";
+    assert!(initial.values().network.auto_seed_discovery);
+    let offline = apply_value(&initial, field, &json!(false)).unwrap();
+    let saved =
+        SavedSettings::decode_overrides(&offline.to_overrides_json_bytes().unwrap()).unwrap();
+    assert!(!saved.values().network.auto_seed_discovery);
+    assert!(saved.values().network.auto_connect);
+    let plan = SettingsApplicationPlan::new(&initial.values(), &saved.values()).unwrap();
+    assert_eq!(plan.pending_restart().len(), 1);
+    assert!(plan.candidate().network.auto_seed_discovery);
+    assert!(apply_value(&initial, field, &json!("off")).is_err());
+}
+
+#[test]
 fn complete_defaults_and_metadata_have_exactly_the_same_typed_leaves() {
     let saved = SavedSettings::default();
     let values = saved.values();
     assert!(values.validate().is_empty());
     let specs = setting_specs();
-    assert_eq!(specs.len(), 66);
+    assert_eq!(specs.len(), 67);
     assert_eq!(
         specs
             .iter()
             .map(|spec| spec.key)
             .collect::<HashSet<_>>()
             .len(),
-        66
+        67
     );
     let plain = serde_json::to_value(values).unwrap();
     let document = serde_json::to_value(&saved).unwrap();

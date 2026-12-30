@@ -285,6 +285,7 @@ pub(super) async fn process(
     else {
         return Err(PersistenceError::Worker);
     };
+    request.timing.publish();
     // Startup interrupts all collecting rows, and this owner serializes
     // creation, finalization and removal. A collecting header without a
     // live session therefore lost its final write. Preserve the stored

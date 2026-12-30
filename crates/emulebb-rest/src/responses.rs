@@ -122,6 +122,7 @@ pub(crate) async fn status_response(state: &RestState) -> Result<Value> {
         shared_hashing_count,
         scan.reload_progress,
         &upload_policy,
+        guard.startup_blocked,
     )
     .await;
     Ok(json!({
@@ -146,6 +147,7 @@ pub(crate) async fn runtime_diagnostics_response(state: &RestState) -> Result<Va
         scan.hashing_count,
         scan.reload_progress,
         &upload_policy,
+        state.core.vpn_guard_status().startup_blocked,
     )
     .await)
 }
@@ -157,8 +159,13 @@ async fn runtime_diagnostics_response_with(
     shared_hashing_count: i64,
     shared_directory_reload_progress: impl serde::Serialize,
     upload_policy: &UploadPolicyMetrics,
+    p2p_egress_blocked: bool,
 ) -> Value {
     let process_resources = state.process_resources.snapshot().await;
+    let writer = state.core.diagnostic_writer_health();
+    let output_blocked = writer.storage_authority_faulted
+        || writer.writer_io_faulted
+        || writer.storage_block_reason.is_some();
     json!({
         "processId": std::process::id(),
         "processResources": process_resources,
@@ -166,7 +173,11 @@ async fn runtime_diagnostics_response_with(
         "sharedFileCount": shared_file_count,
         "sharedHashingCount": shared_hashing_count,
         "sharedDirectoryReloadProgress": shared_directory_reload_progress,
-        "diagnosticWriter": state.core.diagnostic_writer_health(),
+        "p2pEgressBlocked": p2p_egress_blocked,
+        "downloadsWaitingForStorage": state.core.download_storage_wait_count(),
+        "diagnosticOutputBlocked": output_blocked,
+        "persistence": state.core.persistence_diagnostics(),
+        "diagnosticWriter": writer,
         "ed2kPublish": state.core.ed2k_publish_diagnostics(),
         "kadPublish": state.core.kad_publish_diagnostics(),
         "downloadEvents": state.core.download_event_diagnostics(),

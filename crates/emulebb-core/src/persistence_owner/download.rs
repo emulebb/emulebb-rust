@@ -14,6 +14,10 @@ pub(super) struct DownloadCommand {
 }
 
 impl DownloadCommand {
+    pub(super) fn is_bulk(&self) -> bool {
+        self.is_verification() || self.ids.len() > 1
+    }
+
     pub(super) fn is_verification(&self) -> bool {
         matches!(self.action, DownloadAction::Verify)
     }

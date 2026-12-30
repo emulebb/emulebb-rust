@@ -1,4 +1,5 @@
 use super::*;
+use crate::persistence_owner::DiscoverySource;
 
 /// Periodic expiry prune cadence for shared in-memory client state, mirroring
 /// eMule `CClientList::Process` `BAN_CLEANUP_TIME` = `MIN2MS(20)` (20 minutes).
@@ -378,7 +379,38 @@ pub(super) async fn kad_checkpoint_interval() -> tokio::time::Interval {
     interval
 }
 
+/// A local discovery document can be valid even when it contributes no seeds.
+#[derive(Debug, Default)]
+pub struct DiscoveryImportReport {
+    /// Complete input records before endpoint and routing admission.
+    pub records_read: usize,
+    /// Committed records or, for edition 1, selected process-local hints.
+    pub records_accepted: usize,
+    pub bootstrap_only: bool,
+}
+
 impl EmulebbCore {
+    /// Admit caller-supplied nodes without route selection or a network fetch.
+    pub async fn import_kad_nodes_file(&self, data: &[u8]) -> Result<DiscoveryImportReport> {
+        if data.len() > crate::NODES_DAT_MAX_BYTES {
+            return Err(crate::PersistenceError::TooLarge.into());
+        }
+        let mut reservation = self.reserve_kad_import()?;
+        let bytes = data.to_vec();
+        reservation.finish_preparation()?;
+        self.persistence_owner
+            .owner(&self.metadata_store, &self.state)?
+            .import_kad_report(bytes, DiscoverySource::LocalFile, reservation)
+            .await?
+            .map_err(anyhow::Error::msg)
+    }
+
+    /// Merge a local server list and honor explicit empty initialization.
+    pub async fn import_server_met_file(&self, data: &[u8]) -> Result<DiscoveryImportReport> {
+        self.import_server_met_document(data, DiscoverySource::LocalFile)
+            .await
+    }
+
     pub async fn import_kad_nodes_url(&self, url: &str) -> Result<bool> {
         let url = validate_url_import(url)?;
         let mut reservation = self.reserve_kad_import()?;
@@ -488,11 +520,12 @@ impl EmulebbCore {
         owner
             .import_server_met_owned(
                 bytes,
-                true,
+                DiscoverySource::FirstRun,
                 reservation,
                 crate::server_list::ServerPlanPublisher::new(self),
             )
             .await?
+            .map(|report| report.records_accepted)
             .map_err(anyhow::Error::msg)
     }
 
@@ -513,7 +546,7 @@ impl EmulebbCore {
                 owner
                     .import_server_met_owned(
                         bytes,
-                        false,
+                        DiscoverySource::Import,
                         reservation,
                         crate::server_list::ServerPlanPublisher::new(self),
                     )
@@ -530,6 +563,17 @@ impl EmulebbCore {
 
     /// Import one bounded document through retained parse/commit/publication.
     pub async fn import_server_met_bytes(&self, data: &[u8]) -> Result<usize> {
+        Ok(self
+            .import_server_met_document(data, DiscoverySource::Import)
+            .await?
+            .records_accepted)
+    }
+
+    async fn import_server_met_document(
+        &self,
+        data: &[u8],
+        source: DiscoverySource,
+    ) -> Result<DiscoveryImportReport> {
         if data.len() > crate::SERVER_MET_MAX_BYTES {
             return Err(crate::PersistenceError::TooLarge.into());
         }
@@ -543,7 +587,7 @@ impl EmulebbCore {
         owner
             .import_server_met_owned(
                 bytes,
-                false,
+                source,
                 reservation,
                 crate::server_list::ServerPlanPublisher::new(self),
             )

@@ -160,6 +160,16 @@ pub(crate) async fn servers_disconnect(State(state): State<RestState>) -> impl I
     }
 }
 
+pub(crate) async fn servers_import_met_file(
+    State(state): State<RestState>,
+    body: Bytes,
+) -> impl IntoResponse {
+    match state.core.import_server_met_file(&body).await {
+        Ok(report) => super::discovery_import_response(report),
+        Err(error) => super::persistence::persistence_error(error),
+    }
+}
+
 pub(crate) async fn servers_import_met_url(
     State(state): State<RestState>,
     body: Bytes,

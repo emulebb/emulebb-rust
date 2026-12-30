@@ -283,7 +283,7 @@ pub(super) async fn process_runtime(
                     && saved.initialization
                         == emulebb_metadata::DiscoveryInitializationStatus::Initialized
                 {
-                    return Ok(Response::KadImported(Ok(0)));
+                    return Ok(Response::KadImported(Ok(DiscoveryImportReport::default())));
                 }
                 let revision = saved.revision;
                 let seed = if let Some(runtime) =
@@ -324,8 +324,9 @@ pub(super) async fn process_runtime(
                 else {
                     return Err(PersistenceError::Worker);
                 };
-                let (updated, accepted, records) = match outcome {
-                    KadMergeOutcome::BootstrapOnly(nodes) => {
+                request.timing.publish();
+                let (updated, report, records) = match outcome {
+                    KadMergeOutcome::BootstrapOnly(records_read, nodes) => {
                         let accepted = nodes.endpoints().len();
                         if let Some(dht) = kad_runtime
                             .as_ref()
@@ -337,19 +338,23 @@ pub(super) async fn process_runtime(
                         }
                         *recovery_seeds = Default::default();
                         *bootstrap_seeds = nodes;
-                        return Ok(Response::KadImported(Ok(accepted)));
+                        return Ok(Response::KadImported(Ok(DiscoveryImportReport {
+                            records_read,
+                            records_accepted: accepted,
+                            bootstrap_only: true,
+                        })));
                     }
                     KadMergeOutcome::Invalid(error) => {
                         return Ok(Response::KadImported(Err(error)));
                     }
-                    KadMergeOutcome::Conflict | KadMergeOutcome::NoAccepted => {
-                        return Ok(Response::KadImported(Ok(0)));
+                    KadMergeOutcome::NotApplied(report) => {
+                        return Ok(Response::KadImported(Ok(report)));
                     }
                     KadMergeOutcome::Applied {
                         revision,
-                        accepted,
+                        report,
                         records,
-                    } => (revision, accepted, records),
+                    } => (revision, report, records),
                 };
                 if let Some(runtime) = kad_runtime.as_mut().filter(|runtime| !runtime.finished) {
                     let published = runtime
@@ -371,7 +376,7 @@ pub(super) async fn process_runtime(
                     runtime.baseline = None;
                 }
                 *recovery_seeds = Default::default();
-                return Ok(Response::KadImported(Ok(accepted)));
+                return Ok(Response::KadImported(Ok(report)));
             }
             _ => unreachable!(),
         }
@@ -389,9 +394,24 @@ pub(super) fn merge_in_worker(
     #[cfg(test)] worker_started: &tokio::sync::Notify,
 ) -> Result<KadMergeOutcome, PersistenceError> {
     let own_id = emulebb_kad_proto::NodeId::from_bytes(*identity.as_bytes());
-    match emulebb_kad_dht::bootstrap::parse_bootstrap_only_nodes_dat(&input.bytes, own_id) {
-        Ok(Some(nodes)) if nodes.endpoints().is_empty() => return Ok(KadMergeOutcome::NoAccepted),
-        Ok(Some(nodes)) => return Ok(KadMergeOutcome::BootstrapOnly(nodes)),
+    if input.local_file && emulebb_kad_dht::bootstrap::is_empty_nodes_dat(&input.bytes) {
+        store
+            .initialize_empty_discovery(emulebb_metadata::DiscoveryDomain::Kad)
+            .map_err(|_| PersistenceError::Storage("database operation failed".into()))?;
+        return Ok(KadMergeOutcome::NotApplied(DiscoveryImportReport::default()));
+    }
+    match emulebb_kad_dht::bootstrap::parse_bootstrap_only_nodes_dat_with_count(
+        &input.bytes,
+        own_id,
+    ) {
+        Ok(Some((records_read, nodes))) if nodes.endpoints().is_empty() => {
+            return Ok(KadMergeOutcome::NotApplied(DiscoveryImportReport {
+                records_read,
+                bootstrap_only: true,
+                ..Default::default()
+            }));
+        }
+        Ok(Some((read, nodes))) => return Ok(KadMergeOutcome::BootstrapOnly(read, nodes)),
         Err(_) => return Ok(KadMergeOutcome::Invalid("invalid nodes.dat source".into())),
         Ok(None) => {}
     }
@@ -455,8 +475,17 @@ pub(super) fn merge_in_worker(
             return Ok(KadMergeOutcome::Invalid("invalid nodes.dat source".into()));
         }
     };
+    if input.local_file && declared == 0 {
+        return Ok(KadMergeOutcome::Invalid(
+            "invalid empty nodes.dat source".into(),
+        ));
+    }
+    let report = DiscoveryImportReport {
+        records_read: declared,
+        ..Default::default()
+    };
     if observed_accepted == 0 {
-        return Ok(KadMergeOutcome::NoAccepted);
+        return Ok(KadMergeOutcome::NotApplied(report));
     }
     let scratch_bytes = table.owned_bytes();
     if scratch_bytes > kad_scratch_tree_bound()? {
@@ -504,10 +533,13 @@ pub(super) fn merge_in_worker(
     match revision {
         Some(revision) => Ok(KadMergeOutcome::Applied {
             revision,
-            accepted,
+            report: DiscoveryImportReport {
+                records_accepted: accepted,
+                ..report
+            },
             records,
         }),
-        None => Ok(KadMergeOutcome::Conflict),
+        None => Ok(KadMergeOutcome::NotApplied(report)),
     }
 }
 
@@ -717,7 +749,29 @@ impl PersistenceOwner {
         pending_only: bool,
         reservation: DiscoveryImportReservation,
     ) -> Result<Result<usize, String>, PersistenceError> {
+        Ok(self
+            .import_kad_report(
+                bytes,
+                if pending_only {
+                    DiscoverySource::FirstRun
+                } else {
+                    DiscoverySource::Import
+                },
+                reservation,
+            )
+            .await?
+            .map(|report| report.records_accepted))
+    }
+
+    pub(crate) async fn import_kad_report(
+        &self,
+        bytes: Vec<u8>,
+        source: DiscoverySource,
+        reservation: DiscoveryImportReservation,
+    ) -> Result<Result<DiscoveryImportReport, String>, PersistenceError> {
+        let pending_only = source == DiscoverySource::FirstRun;
         let input = KadInput {
+            local_file: source == DiscoverySource::LocalFile,
             bytes,
             _ingress: reservation.lease,
         };

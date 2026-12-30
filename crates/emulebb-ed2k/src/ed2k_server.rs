@@ -176,7 +176,7 @@ pub use server_events::{
     MAX_SERVERS_FROM_ONE_LIST, ed2k_server_list_event_channel,
 };
 pub use server_failure::{Ed2kServerFailure, Ed2kServerFailurePhase, Ed2kServerFailureReason};
-pub use server_met::{ParsedServerMetEntry, parse_server_met};
+pub use server_met::{ParsedServerMetEntry, parse_server_met, parse_server_met_with_count};
 pub use server_status::ServerUdpPollSchedule;
 use session::{Ed2kPacket, ProbeSearchState, ServerSession, ServerSessionPhase};
 use session_driver::{clear_server_connection_state, run_one_server_session};
