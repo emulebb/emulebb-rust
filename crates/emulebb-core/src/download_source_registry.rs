@@ -5,6 +5,7 @@ use std::{
 };
 
 use emulebb_ed2k::ed2k_server::{Ed2kFoundSource, Ed2kFoundSourceKey};
+use emulebb_ed2k::ed2k_tcp::Ed2kPeerFileReservation;
 use emulebb_kad_proto::Ed2kHash;
 use emulebb_metadata::{JobId, JobToken};
 
@@ -72,7 +73,7 @@ struct SourceAttempt {
 pub(crate) struct DownloadSourceLease {
     id: DownloadSourceLeaseId,
     file_hash: Ed2kHash,
-    alternate: Option<Ed2kHash>,
+    alternate: Option<(Ed2kHash, Ed2kPeerFileReservation)>,
     client: Option<emulebb_ed2k::ed2k_transfer::Ed2kPeerEndpointGuard>,
 }
 
@@ -392,28 +393,26 @@ impl DownloadSourceRegistry {
     }
 
     /// One physical endpoint and one owner. The borrowed file occupies
-    /// its own source slot and receives only its own ordinary reask clock.
+    /// its own source slot. Only an admitted handoff keeps the reask clock.
     pub(crate) fn reserve_peer_handoff(
         &mut self,
         endpoint: (Ipv4Addr, u16),
         lease_id: DownloadSourceLeaseId,
         file: Ed2kHash,
         now: Instant,
-    ) -> bool {
-        let Some(lease) = self
+    ) -> Option<Ed2kPeerFileReservation> {
+        let lease = self
             .leased_peers
             .get_mut(&direct_peer(endpoint))
             .filter(|lease| {
                 lease.id == lease_id && lease.file_hash != file && lease.alternate.is_none()
-            })
-        else {
-            return false;
-        };
-        lease.alternate = Some(file);
+            })?;
+        let reservation = Ed2kPeerFileReservation::default();
+        lease.alternate = Some((file, reservation.clone()));
         *self.leased_per_file.entry(file).or_default() += 1;
         self.last_attempted_endpoints
             .insert((endpoint, file), SourceAttempt { at: now, lease_id });
-        true
+        Some(reservation)
     }
 
     pub(crate) fn source_lease_id(
@@ -573,18 +572,27 @@ impl DownloadSourceRegistry {
             return false;
         }
         self.release_lease(peer);
-        let key = ((source.ip, source.tcp_port), file_hash);
-        // WHY: the same job can reacquire the same peer, even within one clock
-        // tick; token/time checks alone could erase that newer attempt's stamp.
-        if not_started
-            && self
-                .last_attempted_endpoints
-                .get(&key)
-                .is_some_and(|attempt| attempt.lease_id == id)
+        if not_started {
+            self.forget_unsent_attempt((source.ip, source.tcp_port), file_hash, id);
+        }
+        true
+    }
+
+    fn forget_unsent_attempt(
+        &mut self,
+        endpoint: (Ipv4Addr, u16),
+        file: Ed2kHash,
+        id: DownloadSourceLeaseId,
+    ) {
+        // The same job can reacquire this peer within one clock tick.
+        let key = (endpoint, file);
+        if self
+            .last_attempted_endpoints
+            .get(&key)
+            .is_some_and(|attempt| attempt.lease_id == id)
         {
             self.last_attempted_endpoints.remove(&key);
         }
-        true
     }
 
     /// How long until `(source, file_hash)` may be re-dialed: the remainder of
@@ -769,7 +777,15 @@ impl DownloadSourceRegistry {
         let Some(lease) = self.leased_peers.remove(&peer) else {
             return;
         };
-        for file in std::iter::once(lease.file_hash).chain(lease.alternate) {
+        let alternate = lease.alternate.map(|(file, reservation)| {
+            if !reservation.close()
+                && let Some(endpoint) = direct_endpoint(&peer)
+            {
+                self.forget_unsent_attempt(endpoint, file, lease.id);
+            }
+            file
+        });
+        for file in std::iter::once(lease.file_hash).chain(alternate) {
             let count = self
                 .leased_per_file
                 .get_mut(&file)
@@ -831,13 +847,17 @@ impl DownloadSourceRegistry {
     /// requery and pruned by TTL). Returns the leased peer endpoints cleared so
     /// the caller can drop the matching `active_download_peer_endpoints` entries.
     pub(crate) fn reset_leases(&mut self) -> Vec<(Ipv4Addr, u16)> {
-        let cleared = self
+        // Settle the borrowed source on disconnect just as on ordinary exit.
+        let cleared: Vec<_> = self
             .leased_peers
             .keys()
             .filter_map(direct_endpoint)
             .collect();
-        self.leased_peers.clear();
-        self.leased_per_file.clear();
+        for &endpoint in &cleared {
+            self.release_endpoint(endpoint);
+        }
+        debug_assert!(self.leased_peers.is_empty());
+        debug_assert!(self.leased_per_file.is_empty());
         self.ready_reasks.clear();
         cleared
     }

@@ -210,17 +210,15 @@ impl DirectFileSelector {
                 .core
                 .download_attempts
                 .begin_peer_handoff(self.primary, token)?;
-            if !state
+            let reservation = state
                 .download_source_registry
-                .reserve_peer_handoff(endpoint, lease_id, hash, now)
-            {
-                return None;
-            }
+                .reserve_peer_handoff(endpoint, lease_id, hash, now)?;
             return Some(Ed2kPeerFileChoice {
                 file,
                 permit,
                 cancel,
                 loan,
+                reservation,
             });
         }
         None

@@ -242,7 +242,7 @@ pub(in crate::ed2k_tcp) async fn drive_connected_download_files(
                         choice.cancel,
                         tokio::time::Instant::now() + timeout.min(Duration::from_secs(30)),
                     ));
-                    if owner.requested() || choice.loan.send(true).is_err() {
+                    if owner.requested() || !choice.reservation.commit(&choice.loan) {
                         break;
                     }
                     loan = Some(choice.loan);
@@ -301,7 +301,7 @@ async fn drive_until_boundary(
         biased;
         result = &mut session => Some(result),
         () = DirectPeerStop::wait(signal.as_mut()) => {
-            tokio::time::timeout(Duration::from_millis(500), session).await.ok()
+            tokio::time::timeout(DirectPeerStop::GRACE, session).await.ok()
         }
     }
 }

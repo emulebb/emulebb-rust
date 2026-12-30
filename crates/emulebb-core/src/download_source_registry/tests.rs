@@ -19,6 +19,51 @@ fn job(file: Ed2kHash) -> emulebb_metadata::JobId {
 }
 
 #[test]
+fn handoff_release_charges_only_the_admitted_file_even_on_disconnect() {
+    let now = Instant::now();
+    let cooldown = Duration::from_secs(1200);
+    let source = source_with_hash([0x24; 16]);
+    let endpoint = (source.ip, source.tcp_port);
+    for reset in [false, true] {
+        for committed in [false, true] {
+            let mut registry = DownloadSourceRegistry::default();
+            for file in [FILE_A, FILE_B] {
+                registry.add_candidate(now, candidate(file, source.clone()));
+            }
+            let id = registry
+                .lease_best_for_file(now, cooldown, &source, FILE_A, job(FILE_A))
+                .unwrap()
+                .id;
+            let reserved = registry
+                .reserve_peer_handoff(endpoint, id, FILE_B, now)
+                .unwrap();
+            let (sender, receiver) = tokio::sync::watch::channel(false);
+            if committed {
+                assert!(reserved.commit(&sender));
+                assert!(!reserved.commit(&sender));
+            }
+            if reset {
+                assert_eq!(registry.reset_leases(), [endpoint]);
+            } else {
+                registry.release_endpoint(endpoint);
+            }
+            assert_eq!(registry.leased_peer_count(), 0);
+            assert_eq!(registry.leased_peer_count_for_file(FILE_A), 0);
+            assert_eq!(registry.leased_peer_count_for_file(FILE_B), 0);
+            if !committed {
+                // The dispatcher may still be between its route check and commit.
+                assert!(!reserved.commit(&sender));
+            }
+            assert_eq!(*receiver.borrow(), committed);
+            let delay =
+                |file| registry.endpoint_retry_delay(now, cooldown, &source, file, job(file));
+            assert_eq!(delay(FILE_A), Some(cooldown));
+            assert_eq!(delay(FILE_B), committed.then_some(cooldown));
+        }
+    }
+}
+
+#[test]
 fn no_socket_probe_settlement_preserves_newer_lease_and_real_attempt_cooldown() {
     let source = source_with_hash([0x24; 16]);
     let file = FILE_A;
