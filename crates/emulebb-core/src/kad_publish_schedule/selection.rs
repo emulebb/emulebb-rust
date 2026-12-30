@@ -309,6 +309,8 @@ impl KadPublishSchedule {
         {
             self.index.work = (0, 0, 0);
         }
+        // Pacing is transient and independent of the per-file deadline index.
+        self.keyword_pacing.prune(now);
         let budget = budget.min(KAD_SHARED_FILE_PUBLISH_SCAN_BUDGET);
         let indexed = catalog.indexed_source_filter().is_some();
         if indexed {
@@ -494,23 +496,25 @@ impl KadPublishSchedule {
     pub(crate) fn keyword_files(
         &self,
         catalog: &IndexedSharedCatalog,
+        now: Instant,
         now_unix_ms: i64,
         trigger: &str,
         keyword: &str,
         limit: usize,
     ) -> Vec<KadKeywordPublishCandidate> {
-        if limit == 0 {
+        // The catalog scan can predate admission, or be absent for a fallback.
+        // All rows in a packet share one target and one admission instant.
+        if limit == 0 || !self.keyword_target_available(keyword, now) {
             return Vec::new();
         }
+        let due = |entry: &Ed2kSharedEntry| self.keyword_file_due(&entry.file_hash, keyword, now);
         if catalog.len() <= KAD_SHARED_FILE_PUBLISH_SCAN_BUDGET
             || catalog.indexed_source_filter().is_none()
         {
-            let mut entries =
-                select_kad_keyword_files(catalog, now_unix_ms, trigger, keyword, limit);
-            if let Some(now) = self.index.now {
-                entries.retain(|row| self.keyword_due(&row.file_hash, keyword, now));
+            if !self.keyword_file_due(trigger, keyword, now) {
+                return Vec::new();
             }
-            return entries;
+            return select_kad_keyword_files(catalog, now_unix_ms, trigger, keyword, limit, due);
         }
         let Some(start) = trigger
             .parse::<Ed2kHash>()
@@ -519,7 +523,6 @@ impl KadPublishSchedule {
         else {
             return Vec::new();
         };
-        let now = self.index.now.unwrap_or(self.clock_epoch);
         // Priority and rank jitter can pick any slot in a keyword group.
         // Forward-only scans fragment a group when a later slot triggers it.
         // Inspect both sides in the same bounded row budget.
@@ -535,7 +538,7 @@ impl KadPublishSchedule {
             .filter_map(|sequence| {
                 let entry = &catalog[sequence];
                 if !kad_keyword_publish_eligible(entry)
-                    || !self.keyword_due(&entry.file_hash, keyword, now)
+                    || !due(entry)
                     || !crate::ed2k_sources::contains_publish_keyword(&entry.display_name, keyword)
                 {
                     return None;

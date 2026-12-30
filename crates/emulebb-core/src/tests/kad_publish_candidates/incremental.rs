@@ -27,6 +27,39 @@ fn select(
 }
 
 #[test]
+fn packet_uses_the_admission_instant_and_fills_vacancies_before_truncation() {
+    const WORD: &str = "archive";
+    let start = Instant::now();
+    let end = start + emulebb_kad_dht::DESTINATION_WINDOW;
+    let last_held = end - Duration::from_nanos(1);
+    let publication = SharedKadFilePublication::default();
+    for count in [10, WIDTH + KAD_KEYWORD_PUBLISH_FILE_LIMIT] {
+        let catalog = IndexedSharedCatalog::from_entries((1..=count).map(entry).collect());
+        let mut schedule = KadPublishSchedule::new();
+        let trigger = &catalog[0].file_hash;
+        let width = KAD_KEYWORD_PUBLISH_FILE_LIMIT.min(count / 2);
+        let packet =
+            |s: &KadPublishSchedule, at| s.keyword_files(&catalog, at, 1, trigger, WORD, width);
+        let cold = packet(&schedule, start);
+        assert_eq!(cold.len(), width);
+        let recent = &cold[1].file_hash;
+        schedule.mark_keyword_published(recent, WORD, start);
+        schedule.pace_keyword(crate::keyword_target(WORD), start);
+        assert!(packet(&schedule, last_held).is_empty());
+        select(&mut schedule, &catalog, &publication, last_held);
+        assert!(packet(&schedule, last_held).is_empty());
+        // No second scan at the deadline. A fresh sibling must take the
+        // recent member's place, even with a small, unindexed packet walk.
+        let ready = packet(&schedule, end);
+        assert_eq!(ready.len(), width);
+        assert_eq!(&ready[0].file_hash, trigger);
+        assert!(ready.iter().all(|row| &row.file_hash != recent));
+        schedule.mark_keyword_published(trigger, WORD, end);
+        assert!(packet(&schedule, end).is_empty());
+    }
+}
+
+#[test]
 fn keyword_group_includes_lower_slots_without_revisiting_the_trigger() {
     let count = WIDTH.max(KAD_KEYWORD_PUBLISH_FILE_LIMIT * 2) + 1;
     let catalog = IndexedSharedCatalog::from_entries(
@@ -50,6 +83,7 @@ fn keyword_group_includes_lower_slots_without_revisiting_the_trigger() {
     let trigger = &catalog[32].file_hash;
     let group = schedule.keyword_files(
         &catalog,
+        now,
         1,
         trigger,
         "collection",
@@ -63,6 +97,7 @@ fn keyword_group_includes_lower_slots_without_revisiting_the_trigger() {
         trigger,
         "collection",
         KAD_KEYWORD_PUBLISH_FILE_LIMIT,
+        |_| true,
     );
     assert_eq!(group[0].file_hash, *trigger);
     assert!(
@@ -72,7 +107,7 @@ fn keyword_group_includes_lower_slots_without_revisiting_the_trigger() {
             .map(|row| &row.file_hash))
     );
     let edge = &catalog[0].file_hash;
-    let wrapped = schedule.keyword_files(&catalog, 1, edge, "archive", count);
+    let wrapped = schedule.keyword_files(&catalog, now, 1, edge, "archive", count);
     assert_eq!(wrapped[0].file_hash, *edge);
     let unique: std::collections::BTreeSet<_> = wrapped.iter().map(|row| &row.file_hash).collect();
     assert_eq!(unique.len(), count - 32);
@@ -132,7 +167,7 @@ fn oldest_refresh_first_and_the_tenth_start_is_reserved_per_class() {
         assert_eq!(source.entry.file_hash, rows[9].entry.file_hash);
         assert_eq!(word.entry.file_hash, catalog[9].file_hash);
     }
-    let packet = schedule.keyword_files(&catalog, 1, &catalog[9].file_hash, "archive", 150);
+    let packet = schedule.keyword_files(&catalog, now, 1, &catalog[9].file_hash, "archive", 150);
     assert_eq!(packet[0].file_hash, catalog[9].file_hash);
     assert_eq!(packet.len(), 14);
     schedule.mark_source_published(&rows[9].entry.file_hash, now, None);
@@ -324,6 +359,7 @@ fn bounded_index_reaches_a_restored_tail_clock_under_churn_then_tracks_rollover(
     let start = Instant::now();
     let packet = schedule.keyword_files(
         &catalog,
+        keyword,
         1,
         trigger,
         "archive",

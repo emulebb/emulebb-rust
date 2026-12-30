@@ -3848,6 +3848,7 @@ struct KadSourcePublishCompletion {
 enum KadSharedPublishError {
     Busy,
     TimedOut,
+    KeywordDeferred,
     Failed(String),
 }
 
@@ -4159,12 +4160,21 @@ fn mark_kad_keyword_publish_started(
     started_at: Instant,
     published_at_ms: i64,
 ) {
-    let key = MetadataKadOutboundPublishKey::Keyword(
-        MetadataKadOutboundKeyword::new(keyword).expect("derived Kad keyword is nonempty"),
-    );
+    let term = MetadataKadOutboundKeyword::new(keyword).expect("derived Kad keyword is nonempty");
+    schedule.pace_keyword(keyword_target(keyword), started_at);
     for file_hash in file_hashes {
         schedule.mark_keyword_published(file_hash, keyword, started_at);
-        persist_kad_outbound_publish(metadata_store, file_hash, &key, published_at_ms, None);
+    }
+    if let Err(error) = metadata_store.upsert_kad_keyword_batch(
+        file_hashes,
+        &term,
+        published_at_ms / 1000,
+        OffsetDateTime::now_utc().unix_timestamp(),
+    ) {
+        tracing::warn!(
+            files = file_hashes.len(),
+            "failed to persist Kad keyword batch: {error:#}"
+        );
     }
 }
 
@@ -4207,48 +4217,50 @@ fn mark_kad_notes_publish_started(
     );
 }
 
-/// Roll back a Kad publish clock that was advanced at admission when the store
-/// search could not be CREATED (a `Busy` outcome: no search permit acquired, so
-/// no STORE packet was ever sent). Mirrors the oracle's immediate-retry reset for
-/// the `CSearchManager::PrepareLookup(...) == NULL` case — source
-/// `SetLastPublishTimeKadSrc(0, 0)` (SharedFileList.cpp:3389-3390) and notes
-/// `SetLastPublishTimeKadNotes(0)` (:3436-3437); the keyword kind is reset the
-/// same way so a permit-starved keyword store retries next tick rather than
-/// waiting the 24h interval. The persisted admission row is cleared too so a
-/// restart cannot re-hydrate the advanced clock. `TimedOut`/`Failed` are NOT
-/// rolled back: the oracle only resets when the lookup could not be created, and
-/// a search that WAS created and sent keeps its advanced clock (KnownFile.cpp:1839
-/// / SharedFileList.cpp:3342), which also avoids retrying timeout-heavy targets
-/// every tick.
-fn rollback_kad_publish_admission_on_busy(
+/// A search that ran keeps its admission clock even if it times out.
+/// Rewind only the rows the task still owns when a permit was unavailable,
+/// the advertisement was withdrawn or no STORE could leave the host.
+fn rewind_kad_publish_admission(
     metadata_store: &MetadataStore,
     schedule: &mut kad_publish_schedule::KadPublishSchedule,
     kind: KadSharedPublishKind,
     file_hashes: &[String],
     keyword: Option<&str>,
+    unstarted: Option<Instant>,
 ) {
     let key = match kind {
-        KadSharedPublishKind::Keyword => MetadataKadOutboundPublishKey::Keyword(
-            keyword
+        KadSharedPublishKind::Keyword => {
+            let term = keyword
                 .and_then(MetadataKadOutboundKeyword::new)
-                .expect("keyword publication carries its nonempty term"),
-        ),
+                .expect("keyword publication carries its nonempty term");
+            if let Some(at) = unstarted {
+                schedule.cancel_keyword_pacing(keyword_target(term.as_str()), at);
+            }
+            for hash in file_hashes {
+                schedule.reset_keyword(hash, term.as_str());
+            }
+            if let Err(error) = metadata_store.delete_kad_keyword_batch(file_hashes, &term) {
+                tracing::warn!(
+                    files = file_hashes.len(),
+                    "failed to clear Kad keyword batch: {error:#}"
+                );
+            }
+            return;
+        }
         KadSharedPublishKind::Source => MetadataKadOutboundPublishKey::Source,
         KadSharedPublishKind::Notes => MetadataKadOutboundPublishKey::Notes,
     };
     for file_hash in file_hashes {
-        match &key {
-            MetadataKadOutboundPublishKey::Keyword(keyword) => {
-                schedule.reset_keyword(file_hash, keyword.as_str());
-            }
-            MetadataKadOutboundPublishKey::Source => schedule.reset_source(file_hash),
-            MetadataKadOutboundPublishKey::Notes => schedule.reset_notes(file_hash),
+        if kind == KadSharedPublishKind::Source {
+            schedule.reset_source(file_hash);
+        } else {
+            schedule.reset_notes(file_hash);
         }
         if let Err(error) = metadata_store.delete_kad_outbound_publish(file_hash, &key) {
             tracing::warn!(
                 file_hash = %file_hash,
-                kind = kind.label(),
-                "failed to clear Kad publish row after busy rollback: {error:#}"
+                publish_kind = kind.label(),
+                "failed to clear Kad publish row after rollback: {error:#}"
             );
         }
     }
@@ -4660,7 +4672,6 @@ async fn publish_kad_due_shared_files(
     let mut keyword_skipped_by_budget = 0usize;
     let mut source_skipped_by_budget = 0usize;
     let mut notes_skipped_by_budget = 0usize;
-    let mut attempted_keywords_this_cycle = HashSet::new();
     // Our Kad node id is the notes publisher identity (master STORENOTES writes
     // GetKadID() into the second 128-bit field of KADEMLIA2_PUBLISH_NOTES_REQ).
     let notes_publisher_id = runtime.dht.own_id();
@@ -4685,9 +4696,7 @@ async fn publish_kad_due_shared_files(
             .unwrap_or_default()
             .iter()
             .find(|keyword| {
-                !keyword.is_empty()
-                    && schedule.keyword_due(&entry.file_hash, keyword, now)
-                    && !attempted_keywords_this_cycle.contains(keyword.as_str())
+                !keyword.is_empty() && schedule.keyword_due(&entry.file_hash, keyword, now)
             })
             .cloned();
         let keyword_due = due_keyword.is_some();
@@ -4862,7 +4871,6 @@ async fn publish_kad_due_shared_files(
                     keyword_skipped_by_budget += 1;
                 } else {
                     keyword_attempted += 1;
-                    attempted_keywords_this_cycle.insert(keyword.clone());
                     attempted_this_file = true;
                     let keyword_file_hashes: Vec<String> = keyword_entries
                         .iter()
@@ -4925,6 +4933,9 @@ async fn publish_kad_due_shared_files(
                                 Err(DhtError::SearchBusy) => Err(KadSharedPublishError::Busy),
                                 Err(DhtError::SearchTimeout) => {
                                     Err(KadSharedPublishError::TimedOut)
+                                }
+                                Err(error) if error.is_rate_limited() => {
+                                    Err(KadSharedPublishError::KeywordDeferred)
                                 }
                                 Err(error) => Err(KadSharedPublishError::Failed(error.to_string())),
                             },
@@ -5204,12 +5215,13 @@ async fn drain_completed_kad_publish_tasks(
                 if let Some(term) = keyword {
                     runtime.file_publication.keyword_busy(&withdrawn, term);
                 }
-                rollback_kad_publish_admission_on_busy(
+                rewind_kad_publish_admission(
                     &runtime.metadata_store,
                     schedule,
                     outcome.kind,
                     &withdrawn,
                     keyword,
+                    None,
                 );
             }
         }
@@ -5266,6 +5278,9 @@ async fn drain_completed_kad_publish_tasks(
                     // (average answering-node load > 20) is deferred up to 7
                     // days instead of republishing on the base interval.
                     if let Some((term, target)) = &outcome.keyword {
+                        // Measure from completion so slow lookups cannot spend
+                        // the next batch's destination permits before the STOREs.
+                        schedule.pace_keyword(*target, Instant::now());
                         match apply_kad_keyword_load_feedback(
                             &runtime.metadata_store,
                             schedule,
@@ -5322,7 +5337,13 @@ async fn drain_completed_kad_publish_tasks(
                     *notes_published += 1;
                 }
             },
-            Err(KadSharedPublishError::Busy) => {
+            Err(
+                failure @ (KadSharedPublishError::Busy | KadSharedPublishError::KeywordDeferred),
+            ) => {
+                let busy = matches!(failure, KadSharedPublishError::Busy);
+                if !busy && let Some((_, target)) = &outcome.keyword {
+                    schedule.pace_keyword(*target, Instant::now());
+                }
                 match outcome.kind {
                     KadSharedPublishKind::Keyword => {
                         if let Some(keyword) = keyword {
@@ -5336,23 +5357,25 @@ async fn drain_completed_kad_publish_tasks(
                     }
                     KadSharedPublishKind::Notes => {}
                 }
-                record_kad_publish_failure(runtime, outcome.kind, KadPublishFailureClass::Busy);
-                // A `Busy` outcome means the store search could not be created (no
-                // permit acquired, no packet sent) — the oracle `PrepareLookup ==
-                // NULL` case. Roll the clock advanced at admission back to due so
-                // the file retries next tick instead of waiting the full interval.
-                rollback_kad_publish_admission_on_busy(
+                let (class, reason) = if busy {
+                    (KadPublishFailureClass::Busy, "busy")
+                } else {
+                    (KadPublishFailureClass::Other, "destinationDeferred")
+                };
+                record_kad_publish_failure(runtime, outcome.kind, class);
+                rewind_kad_publish_admission(
                     &runtime.metadata_store,
                     schedule,
                     outcome.kind,
                     &outcome.file_hashes,
                     keyword,
+                    busy.then_some(outcome.started_at),
                 );
                 diag_kad_event::publish_failure(
                     diag_publish_kind(outcome.kind),
                     &primary_file_hash,
                     outcome.file_hashes.len(),
-                    "busy",
+                    reason,
                     elapsed_ms,
                     "",
                 );
@@ -5360,7 +5383,8 @@ async fn drain_completed_kad_publish_tasks(
                     file_hash = %primary_file_hash,
                     kind = outcome.kind.label(),
                     elapsed_ms,
-                    "Kad shared-file publish skipped: DHT search capacity busy"
+                    reason,
+                    "Kad shared-file publish deferred before STORE"
                 );
             }
             Err(KadSharedPublishError::TimedOut) => {
@@ -5720,8 +5744,14 @@ async fn kad_keyword_publish_entries_for_shared_catalog_keyword(
 ) -> Result<Vec<(String, KeywordPublishEntry, Advertisement)>> {
     let shared_catalog = runtime.shared_catalog();
     let guard = shared_catalog.read().await;
-    let mut selected =
-        schedule.keyword_files(&guard, now_unix_ms, triggering_file_hash, keyword, limit);
+    let mut selected = schedule.keyword_files(
+        &guard,
+        Instant::now(),
+        now_unix_ms,
+        triggering_file_hash,
+        keyword,
+        limit,
+    );
     let files = selected
         .iter()
         .map(|entry| (entry.file_hash.as_str(), entry.file_size))
@@ -5814,8 +5844,14 @@ fn kad_keyword_publish_entries_for_catalog_keyword(
     keyword: &str,
     limit: usize,
 ) -> Vec<(String, KeywordPublishEntry)> {
-    let selected =
-        select_kad_keyword_files(entries, now_unix_ms, triggering_file_hash, keyword, limit);
+    let selected = select_kad_keyword_files(
+        entries,
+        now_unix_ms,
+        triggering_file_hash,
+        keyword,
+        limit,
+        |_| true,
+    );
     kad_keyword_publish_entries_for_keyword(&selected, keyword, limit, 0)
 }
 
@@ -5825,6 +5861,7 @@ fn select_kad_keyword_files(
     triggering_file_hash: &str,
     keyword: &str,
     limit: usize,
+    due: impl Fn(&Ed2kSharedEntry) -> bool,
 ) -> Vec<KadKeywordPublishCandidate> {
     if limit == 0 {
         return Vec::new();
@@ -5855,7 +5892,8 @@ fn select_kad_keyword_files(
     // need owned names, metadata and keyword vectors.
     let mut ranked = Vec::with_capacity(limit.saturating_mul(2).min(entries.len()));
     for (sequence, entry) in eligible {
-        if !ed2k_sources::contains_publish_keyword(&entry.display_name, keyword)
+        if !due(entry)
+            || !ed2k_sources::contains_publish_keyword(&entry.display_name, keyword)
             || entry.parsed_hash().is_err()
         {
             continue;

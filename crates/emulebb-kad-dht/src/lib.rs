@@ -7,9 +7,9 @@ pub mod traversal;
 pub mod types;
 
 pub use emulebb_kad_net::{
-    ForeignDatagramHandler, KadReplyTarget, PUBLICATION_WINDOW_PPS, ReceivedKadPacket,
-    RpcClassBudgetConfig, RpcObservabilitySnapshot, RpcWorkClass, RpcWorkClassSnapshot,
-    socket_opts,
+    DESTINATION_WINDOW, ForeignDatagramHandler, KadReplyTarget, PUBLICATION_WINDOW_PPS,
+    ReceivedKadPacket, RpcClassBudgetConfig, RpcObservabilitySnapshot, RpcWorkClass,
+    RpcWorkClassSnapshot, socket_opts,
 };
 pub use error::DhtError;
 pub use node::{
