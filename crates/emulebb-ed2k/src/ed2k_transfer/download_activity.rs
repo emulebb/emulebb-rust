@@ -1,5 +1,6 @@
 use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use super::Ed2kTransferRuntime;
@@ -96,7 +97,7 @@ pub(super) struct Ed2kSourceActivity {
     window: DatarateWindow,
     /// Per-part availability advertised by the peer (OP_FILESTATUS). `None`
     /// until a status frame is seen.
-    part_bitmap: Option<Vec<bool>>,
+    part_bitmap: Option<Arc<[bool]>>,
     part_bitmap_at: Option<Instant>,
     /// Our queue position at this peer (OP_QUEUERANK / OP_QUEUERANKING). `None`
     /// until the peer sends a ranking.
@@ -399,6 +400,7 @@ impl Ed2kTransferRuntime {
         now: Instant,
         our_parts: Option<&[bool]>,
     ) -> bool {
+        let bitmap: Arc<[bool]> = bitmap.into();
         let (user_hash, connect_options) = identity;
         let user_hash = user_hash.filter(|hash| *hash != [0; 16]);
         let Some(sessions) = self.active_job_session(token) else {
@@ -433,7 +435,7 @@ impl Ed2kTransferRuntime {
             ours.len() == bitmap.len()
                 && ours
                     .iter()
-                    .zip(&bitmap)
+                    .zip(bitmap.iter())
                     .enumerate()
                     .any(|(index, (have, offered))| {
                         !*have
@@ -653,7 +655,7 @@ impl Ed2kTransferRuntime {
                 owner,
                 user_hash: peer.user_hash,
                 connect_options: peer.connect_options,
-                part_bitmap: peer.part_bitmap.clone(),
+                part_bitmap: peer.part_bitmap.as_deref().map(<[bool]>::to_vec),
                 download_speed_bytes_per_sec: source_speed_bytes_per_sec(peer, now),
                 transferring: is_transferring(peer, now),
                 available_parts: peer
@@ -956,10 +958,69 @@ impl Ed2kTransferRuntime {
 
     /// Number of parts available from at least one live source.
     pub fn available_part_count(&self, token: JobToken, part_total: u32) -> u32 {
-        self.available_sources_per_part(token, part_total)
-            .into_iter()
-            .filter(|count| *count > 0)
-            .count() as u32
+        self.available_part_count_at(token, part_total, Instant::now())
+    }
+
+    // WHY: a summary asks whether any live endpoint has a part. Duplicate
+    // identities cannot change a union. Scheduling still needs distinct votes.
+    fn available_part_count_at(&self, token: JobToken, part_total: u32, now: Instant) -> u32 {
+        const MAX_PARTS: u64 = emulebb_metadata::ED2K_MAX_FILE_SIZE.div_ceil(super::ED2K_PART_SIZE);
+        let parts = u64::from(part_total).min(MAX_PARTS) as usize;
+        if parts == 0 {
+            return 0;
+        }
+        // The immutable maps usually outlive this short read. Snapshot only
+        // references while holding the cross-job lock. Above the bound, fold
+        // excess reports in place so an unusual peer count cannot drop votes.
+        const MAX_MAPS: usize = 1024;
+        let mut covered = vec![0u8; parts];
+        let mut prefix = 0;
+        let mut merge = |map: &[bool]| {
+            if let Some(rest) = map.get(prefix..) {
+                for (flag, &present) in covered[prefix..].iter_mut().zip(rest) {
+                    *flag |= u8::from(present);
+                }
+                while prefix < parts && covered[prefix] != 0 {
+                    prefix += 1;
+                }
+            }
+            prefix == parts
+        };
+        let maps = {
+            #[cfg(test)]
+            let waiting = Instant::now();
+            let Ok(sources) = self.download_sources.lock() else {
+                return 0;
+            };
+            #[cfg(test)]
+            let mut probe = availability::Probe::entered(waiting, parts);
+            let Some(peers) = sources.get(&token) else {
+                return 0;
+            };
+            let mut maps = Vec::with_capacity(peers.len().min(MAX_MAPS));
+            #[cfg(test)]
+            probe.scratch(maps.capacity() * std::mem::size_of::<Arc<[bool]>>(), 0);
+            for peer in peers.values() {
+                let (Some(received), Some(map)) = (peer.part_bitmap_at, &peer.part_bitmap) else {
+                    continue;
+                };
+                if is_activity_stale(received, now) {
+                    continue;
+                }
+                if maps.len() < MAX_MAPS {
+                    maps.push(Arc::clone(map));
+                } else if merge(map) {
+                    return parts as u32;
+                }
+            }
+            maps
+        };
+        for map in maps {
+            if merge(&map) {
+                return parts as u32;
+            }
+        }
+        covered.into_iter().map(u32::from).sum()
     }
 
     pub fn download_speed_bytes_per_sec(&self, token: JobToken) -> u64 {
