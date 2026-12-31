@@ -1,10 +1,10 @@
 //! Header-only search transitions owned through SQL and derived publication.
 use super::*;
-use crate::{KadAichSearchVotes, SearchProgress};
+use crate::{KadAichSearchVotes, SearchProgress, core_state::KadAichSearchEvidence};
 use emulebb_metadata::{
     MetadataResolvedSearchMethod, MetadataSearchStatus, MetadataSearchTransition,
 };
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 
 #[derive(Clone, Copy)]
 pub(crate) enum Phase {
@@ -30,7 +30,7 @@ pub(crate) struct Transition {
     pub reason: Option<String>,
     pub method: Option<String>,
     pub method_token: &'static str,
-    pub votes: Option<HashMap<String, KadAichSearchVotes>>,
+    pub votes: Option<BTreeMap<String, KadAichSearchVotes>>,
 }
 
 const MAX_ATTEMPTS: u8 = 3;
@@ -121,24 +121,15 @@ pub(super) fn execute(
 impl PersistenceOwner {
     pub(crate) async fn transition_search(
         &self,
-        transition: Transition,
+        mut transition: Transition,
     ) -> Result<(), PersistenceError> {
+        // WHY: optional Kad evidence must never strand a finished search
+        // before the owner can admit its terminal write and bounded retries.
+        const { assert!(4 * KadAichSearchEvidence::MAX_BYTES <= MAX_BYTES / 2) };
         let votes = transition
             .votes
-            .as_ref()
-            .map_or(Some(0usize), |votes| {
-                votes.iter().try_fold(
-                    votes
-                        .capacity()
-                        .checked_mul(std::mem::size_of::<(String, KadAichSearchVotes)>())?,
-                    |bytes, (hash, votes)| {
-                        bytes
-                            .checked_add(hash.capacity())?
-                            .checked_add(votes.payload_bytes())
-                    },
-                )
-            })
-            .ok_or(PersistenceError::TooLarge)?;
+            .as_mut()
+            .map_or(0, KadAichSearchEvidence::bound_for_transition);
         let charge = transition
             .id
             .capacity()
