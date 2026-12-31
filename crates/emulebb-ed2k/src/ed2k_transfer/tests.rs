@@ -1329,6 +1329,71 @@ async fn partial_payload_fixture(
 }
 
 #[tokio::test]
+async fn partial_upload_reader_tracks_retired_and_reverified_parts() {
+    let root = unique_test_dir("partial-reader-freshness");
+    let runtime = Ed2kTransferRuntime::load_or_create(&root).unwrap();
+    let (hash, job, bytes) = partial_payload_fixture(&runtime).await;
+    let start = ED2K_PART_SIZE;
+    let end = start + 16;
+    let (_, mut cached) = runtime
+        .admit_upload_reader(&hash, None)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        cached.read_range(start, end).await.unwrap().unwrap(),
+        bytes[..16]
+    );
+
+    // An unchanged admission can reuse the verified part without another read.
+    let (_, mut cached) = runtime
+        .admit_upload_reader(&hash, Some(cached))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        cached.read_range(start, end).await.unwrap().unwrap(),
+        bytes[..16]
+    );
+    assert_eq!(cached.cache_hit_count(), 1);
+
+    // The job keeps its token and its first part, but the cached second part
+    // must no longer be visible on the next request.
+    fs::File::options()
+        .write(true)
+        .open(runtime.payload_path(job.token.job_id).unwrap())
+        .unwrap()
+        .set_len(ED2K_PART_SIZE)
+        .unwrap();
+    let (entry, mut clipped) = runtime
+        .admit_upload_reader(&hash, Some(cached))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(entry.encode_part_status_body(), [3, 0, 1]);
+    assert_eq!(clipped.read_range(start, end).await.unwrap(), None);
+    assert_eq!(
+        clipped.read_range(0, 16).await.unwrap().unwrap(),
+        bytes[..16]
+    );
+
+    runtime
+        .store_piece_data(job.token, 1, &bytes)
+        .await
+        .unwrap();
+    let (entry, mut repaired) = runtime
+        .admit_upload_reader(&hash, Some(clipped))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(entry.encode_part_status_body(), [3, 0, 3]);
+    assert_eq!(
+        repaired.read_range(start, end).await.unwrap().unwrap(),
+        bytes[..16]
+    );
+}
+
+#[tokio::test]
 async fn partial_payload_loss_clips_status_before_any_read_and_preserves_owned_progress() {
     let root = unique_test_dir("partial-payload-status");
     let runtime = Ed2kTransferRuntime::load_or_create(&root).unwrap();

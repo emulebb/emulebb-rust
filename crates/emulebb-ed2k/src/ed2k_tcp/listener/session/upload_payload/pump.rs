@@ -287,21 +287,27 @@ impl UploadPayloadQueue {
     }
 }
 
+/// Select the next fragment and the current contiguous read-ahead window.
+fn next_block(ranges: &VecDeque<UploadRange>) -> (u64, u64, u64) {
+    let range = ranges.front().expect("current upload range");
+    let start = range.cursor;
+    let end = start.saturating_add(ED2K_EMBLOCK_SIZE).min(range.end);
+    let contiguous = ranges.get(1).is_some_and(|next| next.start == end);
+    let ahead = if end < range.end || contiguous {
+        MAX_UPLOAD_REQUEST_RANGE_BYTES
+    } else {
+        end - start
+    };
+    (start, end, ahead)
+}
+
 impl ActiveReader {
     async fn prepare_block(
         &mut self,
         runtime: &Ed2kTransferRuntime,
         batch: &mut UploadBatch,
     ) -> Result<bool> {
-        let range = batch.ranges.front().expect("current upload range");
-        let start = range.cursor;
-        let end = start.saturating_add(ED2K_EMBLOCK_SIZE).min(range.end);
-        let contiguous = batch.ranges.get(1).is_some_and(|next| next.start == end);
-        let ahead = if end < range.end || contiguous {
-            MAX_UPLOAD_REQUEST_RANGE_BYTES
-        } else {
-            end - start
-        };
+        let (start, end, ahead) = next_block(&batch.ranges);
         let began = Instant::now();
         let Some(read) = self
             .work
@@ -361,6 +367,9 @@ fn report_batch(batch: &UploadBatch, cancelled: bool) {
     };
     emit_upload_request_outcome(&batch.peer_upload_identity, &batch.requested, outcome, diag);
 }
+
+#[cfg(test)]
+mod read_ahead;
 
 #[cfg(test)]
 mod tests {
