@@ -125,6 +125,11 @@ mod types {
             )
         }
 
+        #[cfg(test)]
+        pub(super) fn wall_confirmation(self) -> (SystemTime, SystemTime) {
+            (self.observed, self.expires)
+        }
+
         pub(crate) fn remaining_at(self, now: Instant, wall: SystemTime) -> Duration {
             if wall < self.observed {
                 return Duration::ZERO;

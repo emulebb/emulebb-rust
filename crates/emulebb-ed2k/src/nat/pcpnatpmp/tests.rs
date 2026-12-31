@@ -232,7 +232,39 @@ fn same_peer_number_keeps_native_and_direct_nat_pmp_leases_separate() {
     }
 }
 
+// time(NULL) stamps receipt in whole seconds. A coarse clock can still
+// report the previous second just after a precise wall-clock tick.
+fn native_expiry_window(
+    start: SystemTime,
+    observed: SystemTime,
+    grant: u64,
+) -> std::ops::RangeInclusive<u64> {
+    let seconds = |t: SystemTime| t.duration_since(UNIX_EPOCH).unwrap().as_secs();
+    (seconds(start).saturating_sub(1) + grant)..=(seconds(observed) + grant)
+}
+
+#[test]
+fn native_expiry_survives_clock_boundaries_but_rejects_stale_grants() {
+    let start = UNIX_EPOCH + Duration::from_millis(100_999);
+    // The native reply arrives in second 100. A deschedule between
+    // sampling Instant and SystemTime takes the latter into second 101.
+    let observed = start + Duration::from_millis(3);
+    let expiry = UNIX_EPOCH + Duration::from_secs(108);
+    let remaining = expiry.duration_since(observed).unwrap();
+    assert!(remaining < Duration::from_secs(7));
+    let window = native_expiry_window(start, observed, 8);
+    assert!(window.contains(&108));
+    assert!(!window.contains(&104));
+    assert!(!window.contains(&112));
+
+    let coarse = native_expiry_window(observed, observed, 8);
+    assert!(coarse.contains(&108));
+    assert!(!coarse.contains(&107));
+}
+
 fn exercise_translated_grants(native: bool, udp_port: u16) {
+    // Distinct grants keep a stale TCP reply outside the native clock window.
+    const TCP_GRANTS: [u64; 4] = [8, 12, 16, 20];
     let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     socket
         .set_read_timeout(Some(Duration::from_millis(100)))
@@ -307,7 +339,7 @@ fn exercise_translated_grants(native: bool, udp_port: u16) {
                     5
                 } else {
                     tcp_attempts += 1;
-                    7 + tcp_attempts
+                    4 + 4 * tcp_attempts
                 };
                 if response[3] == 0 {
                     active.insert((opcode, internal_port));
@@ -326,29 +358,29 @@ fn exercise_translated_grants(native: bool, udp_port: u16) {
     let mut fingerprint = fingerprint(endpoint);
     fingerprint.mappings[1].local_addr.set_port(udp_port);
     let mut state = WorkerState::default();
-    let rounds = if native {
-        [(8, true), (9, false), (10, false), (11, true)]
+    let udp_grants = if native {
+        [true, false, false, true]
     } else {
-        [(8, false), (9, true), (10, false), (11, true)]
+        [false, true, false, true]
     };
-    for (expected_tcp_lease, expected_udp) in rounds {
+    for (round, expected_udp) in udp_grants.into_iter().enumerate() {
         let mut requested = fingerprint.clone();
-        let tcp_only = native && expected_tcp_lease == 9;
+        let tcp_only = native && round == 1;
         if tcp_only {
             // Native timers use wall time. Let the five-second UDP flow
             // reach its half-life before servicing only TCP.
             thread::sleep(Duration::from_millis(2600));
             requested.mappings.truncate(1);
         }
+        let wall_start = SystemTime::now();
         let started = Instant::now();
         let outcome = reconcile_selected(&mut state, &config, requested).unwrap();
+        let finished = Instant::now();
+        let observed_during = wall_start..=SystemTime::now();
         assert_eq!(outcome.mappings[0].protocol, TransportProtocol::Tcp);
         assert_eq!(outcome.mappings.len(), if expected_udp { 2 } else { 1 });
         assert_eq!(outcome.preferred_error.is_none(), expected_udp || tcp_only);
-        assert_eq!(
-            !outcome.refused_mappings.is_empty(),
-            native && expected_tcp_lease == 10
-        );
+        assert_eq!(!outcome.refused_mappings.is_empty(), native && round == 2);
         if expected_udp {
             assert_eq!(outcome.mappings[1].protocol, TransportProtocol::Udp);
         }
@@ -356,23 +388,35 @@ fn exercise_translated_grants(native: bool, udp_port: u16) {
             let local_port = mapping.local_addr.port();
             assert_eq!(mapping.external_addr.port(), local_port + 1000);
             let seconds = if mapping.protocol == TransportProtocol::Tcp {
-                expected_tcp_lease
+                TCP_GRANTS[round]
             } else {
                 5
             };
-            let MappingLease::Finite(_) = mapping.lease else {
+            let MappingLease::Finite(deadline) = mapping.lease else {
                 panic!("expected a finite NAT-PMP grant");
             };
-            let expires_at = mapping.lease.valid_until().unwrap();
-            let granted = Duration::from_secs(seconds);
-            // The native library records expiry with whole-second precision.
-            let precision = if native {
-                Duration::from_secs(1)
-            } else {
-                Duration::ZERO
-            };
+            let (observed, expires) = deadline.wall_confirmation();
             assert!(
-                (started + granted - precision..=Instant::now() + granted).contains(&expires_at)
+                observed_during.contains(&observed),
+                "{observed_during:?}, got {mapping:?}"
+            );
+            let remaining = expires.duration_since(observed).unwrap();
+            if native {
+                let window = native_expiry_window(wall_start, observed, seconds);
+                let expiry = expires.duration_since(UNIX_EPOCH).unwrap();
+                assert!(
+                    expiry.subsec_nanos() == 0 && window.contains(&expiry.as_secs()),
+                    "round {round}, grant {seconds}s, expected {window:?}, got {mapping:?}"
+                );
+            } else {
+                assert_eq!(remaining, Duration::from_secs(seconds), "{mapping:?}");
+            }
+            // The timer projects only the remaining wall lifetime. Bracket
+            // the monotonic sample without assuming the clocks advance in step.
+            let valid = (started + remaining)..=(finished + remaining);
+            assert!(
+                valid.contains(&mapping.lease.valid_until().unwrap()),
+                "round {round}, grant {seconds}s, projected {valid:?}, got {mapping:?}"
             );
         }
     }

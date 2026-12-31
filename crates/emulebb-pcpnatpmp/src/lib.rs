@@ -859,8 +859,17 @@ mod tests {
                 t.duration_since(std::time::UNIX_EPOCH).unwrap().as_secs()
             };
             let lifetime = u64::from(request.lifetime_secs);
-            let valid = (seconds(start) + lifetime)..=(seconds(grant.observed_wall) + lifetime);
-            assert!(valid.contains(&seconds(grant.expires_wall)), "{grant:?}");
+            // A coarse time(NULL) tick can trail the precise start by one second.
+            let earliest = seconds(start).saturating_sub(1) + lifetime;
+            let latest = seconds(grant.observed_wall) + lifetime;
+            let expiry = grant
+                .expires_wall
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap();
+            assert!(
+                expiry.subsec_nanos() == 0 && (earliest..=latest).contains(&expiry.as_secs()),
+                "expected {earliest}..={latest}, got {grant:?}"
+            );
             client.release_all(Duration::from_millis(250));
         });
     }
