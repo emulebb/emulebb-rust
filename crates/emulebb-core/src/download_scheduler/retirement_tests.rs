@@ -4,7 +4,7 @@ use emulebb_index::FileIndex;
 use emulebb_metadata::{DownloadIntent, JobToken};
 use std::{net::Ipv4Addr, sync::atomic::Ordering};
 
-async fn prepared() -> (EmulebbCore, DownloadAttemptGuard, JobToken) {
+async fn admitted() -> (EmulebbCore, DownloadAttemptGuard, JobToken) {
     let core =
         EmulebbCore::new_in_memory("test", emulebb_index::FileIndex::in_memory().unwrap()).unwrap();
     let (_, created) = core
@@ -23,12 +23,78 @@ async fn prepared() -> (EmulebbCore, DownloadAttemptGuard, JobToken) {
     let id = created.id;
     drop(created);
     let job = core.ed2k_transfers.download_job(id).await.unwrap().unwrap();
-    let mut guard = core
+    let guard = core
         .download_attempts
         .try_enter(job.token, job.file_hash.parse().unwrap())
         .unwrap();
     let token = job.token;
     drop(job);
+    (core, guard, token)
+}
+
+#[tokio::test(start_paused = true)]
+async fn late_file_offer_releases_stalled_storage_without_marking_a_disk_wait() {
+    use crate::download_attempts::HandoffRequest;
+    use tokio::{sync::oneshot, time::Instant};
+
+    for abandon in [false, true] {
+        let (core, guard, token) = admitted().await;
+        let hash = guard.hash();
+        let held = core.download_attempts.storage_admission.lock().await;
+        let (admitted, receipt) = oneshot::channel();
+        let (_claim, claimed) = oneshot::channel();
+        let (_ticks, clock) = watch::channel(());
+        let started = Instant::now();
+        let budget = Duration::from_millis(200);
+        let request = HandoffRequest {
+            token,
+            hash,
+            remaining: 16,
+            deadline: started + budget,
+            admitted,
+            claimed,
+        };
+        let selected = core.run_selected_download(
+            guard,
+            DownloadPreparation::Handoff(Box::new(request)),
+            clock,
+            CancellationToken::new(),
+        );
+        let cancel_after = Duration::from_millis(20);
+        let observer = async {
+            if abandon {
+                tokio::time::sleep(cancel_after).await;
+                assert_eq!(core.download_attempts.resource_stats().active, 1);
+                drop(receipt);
+            } else {
+                assert!(receipt.await.is_err(), "no loan without a storage owner");
+            }
+        };
+        tokio::join!(selected, observer);
+        assert_eq!(
+            started.elapsed(),
+            if abandon { cancel_after } else { budget }
+        );
+        drop(held);
+        assert_eq!(core.download_attempts.resource_stats().active, 0);
+        assert!(core.download_attempts.storage_reservations().is_empty());
+        let job = core
+            .ed2k_transfers
+            .download_job(token.job_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(job.token, token);
+        assert_eq!(job.intent, DownloadIntent::Started);
+        assert!(job.storage.is_none() && job.storage_failure.is_none());
+        drop(job);
+        let next = core.download_attempts.try_prepare(token, hash).unwrap();
+        assert!(!next.was_waiting_for_storage());
+    }
+}
+
+async fn prepared() -> (EmulebbCore, DownloadAttemptGuard, JobToken) {
+    let (core, mut guard, token) = admitted().await;
     let started = core
         .ed2k_transfers
         .begin_download_job_execution(token, Some(&core.transfer_root))

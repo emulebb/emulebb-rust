@@ -14,7 +14,7 @@ pub(super) enum Offer {
 }
 
 impl HandoffRequest {
-    fn live(&self) -> bool {
+    pub(crate) fn live(&self) -> bool {
         !self.admitted.is_closed() && tokio::time::Instant::now() < self.deadline
     }
 }

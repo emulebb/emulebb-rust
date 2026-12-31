@@ -77,6 +77,34 @@ impl Sample {
     }
 }
 
+/// Keep the positive exchange independent of host I/O latency. A live
+/// blocking task prevents Tokio from jumping to the next timer while the
+/// socket or SQLite is pending. Its real-time limit also covers a lost wake.
+async fn finish_first_file(file: &Sample, peer: &mut TcpStream) -> Result<usize> {
+    struct Resume;
+    impl Drop for Resume {
+        fn drop(&mut self) {
+            tokio::time::resume();
+        }
+    }
+
+    let (release, wait) = std::sync::mpsc::channel::<()>();
+    let mut watchdog =
+        tokio::task::spawn_blocking(move || wait.recv_timeout(Duration::from_secs(15)));
+    tokio::time::pause();
+    let _resume = Resume;
+    let received = tokio::select! {
+        result = async {
+            file.send_part(peer).await;
+            peer.peek(&mut [0]).await
+        } => result?,
+        _ = &mut watchdog => anyhow::bail!("late file admission stalled with the scheduler clock held"),
+    };
+    drop(release);
+    let _ = watchdog.await?;
+    Ok(received)
+}
+
 #[tokio::test]
 async fn scheduler_reuses_one_greeting_for_a_late_explicit_link() {
     // This current-thread runtime includes the scheduler and the dispatcher.
@@ -157,8 +185,7 @@ async fn exercise(core: &EmulebbCore, listener: &TcpListener) -> Result<()> {
             .context("scheduler did not observe B on A's busy endpoint")?;
 
         let started = std::time::Instant::now();
-        first.send_part(&mut peer).await;
-        if peer.peek(&mut [0]).await? == 0 {
+        if finish_first_file(&first, &mut peer).await? == 0 {
             let stats = core.download_attempts.resource_stats();
             anyhow::bail!(
                 "scheduler closed the socket before requesting file B after {:?} (active={}, preparing={}, target={})",
