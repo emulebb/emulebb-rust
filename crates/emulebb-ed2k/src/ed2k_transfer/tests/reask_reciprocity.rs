@@ -583,18 +583,24 @@ async fn reask_transfer_info_advertises_partfile_bitmap_for_incomplete_download(
         vec![true, false],
     );
 
-    let info = runtime.reask_transfer_info(&file_hash).await;
+    let (token, info) = runtime
+        .reask_transfer_info(&file_hash)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(token, job.token);
     let part_status = info.part_status.expect("a partfile bitmap");
     assert_eq!(part_status.len(), 2);
     assert!(part_status.iter().all(|have| !have));
     // Only the all-parts source counts as complete.
     assert_eq!(info.complete_source_count, 1);
 
-    // An unknown file has no manifest, so no bitmap is advertised.
+    // An unknown file has no current reask owner.
     let unknown = runtime
         .reask_transfer_info(&Ed2kHash::from_bytes([0x99; 16]))
-        .await;
-    assert!(unknown.part_status.is_none());
+        .await
+        .unwrap();
+    assert!(unknown.is_none());
 }
 
 #[tokio::test]

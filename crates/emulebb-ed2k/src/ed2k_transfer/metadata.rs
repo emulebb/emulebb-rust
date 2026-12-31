@@ -1145,17 +1145,25 @@ impl Ed2kTransferRuntime {
     /// A content-only incoming protocol request resolves the sole current job
     /// once; every subsequent callback retains the returned generation.
     pub(crate) async fn resolve_protocol_job(&self, file_hash: &str) -> Result<Option<JobToken>> {
+        Ok(self
+            .protocol_download(file_hash.parse()?)
+            .await?
+            .map(|job| job.token))
+    }
+
+    pub(super) async fn protocol_download(
+        &self,
+        file_hash: Ed2kHash,
+    ) -> Result<Option<RetainedRead<emulebb_metadata::DownloadJobRecord>>> {
         let super::local_mutation::job_read::JobReadResult::Exact(job) = self
             .read_job_metadata(super::local_mutation::job_read::JobRead::Latest(
-                file_hash.parse::<Ed2kHash>()?.0,
+                file_hash.0,
             ))
             .await?
         else {
             unreachable!()
         };
-        Ok(job
-            .filter(|job| job.removed_at_s.is_none() && job.finalized_at_s.is_none())
-            .map(|job| job.token))
+        Ok(job.filter(|job| job.removed_at_s.is_none() && job.finalized_at_s.is_none()))
     }
 
     pub async fn serving_view(&self, file_hash: &str) -> Result<super::Ed2kFileServingView> {
