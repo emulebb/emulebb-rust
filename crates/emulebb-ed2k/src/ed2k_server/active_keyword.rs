@@ -54,8 +54,8 @@ pub struct Ed2kUdpKeywordSearchOptions<'a> {
     pub dead_server_endpoints: &'a [SocketAddr],
     pub query: &'a str,
     pub criteria: &'a SearchCriteria,
-    /// Optional live-result sink. The terminal return value remains the full
-    /// result set; this sink lets callers present pages during a long sweep.
+    /// Optional mirror for [`search_keyword_udp_servers`]. Required as the
+    /// sole destination for [`Self::stream`].
     pub result_sink: Option<mpsc::Sender<Ed2kServerSearchObservation>>,
     /// Optional `(completed, total)` server-walk progress sink.
     pub progress_sink: Option<&'a (dyn Fn(usize, usize) + Send + Sync + 'a)>,
@@ -100,7 +100,7 @@ async fn drain_keyword_udp_responses(
     mut deadline: TokioInstant,
     response_quiet_grace: Option<Duration>,
     result_sink: Option<&mpsc::Sender<Ed2kServerSearchObservation>>,
-    results: &mut Vec<Ed2kServerSearchObservation>,
+    mut results: Option<&mut Vec<Ed2kServerSearchObservation>>,
     cancel: &CancellationToken,
 ) -> Option<anyhow::Error> {
     if queried_servers.is_empty() {
@@ -150,19 +150,26 @@ async fn drain_keyword_udp_responses(
                             server_endpoint: response_server.base_endpoint(),
                             file,
                         };
-                        if let Some(result_sink) = result_sink {
-                            let sent = tokio::select! {
+                        if let Some(sink) = result_sink {
+                            let permit = tokio::select! {
                                 biased;
                                 () = cancel.cancelled() => return None,
-                                sent = result_sink.send(observation.clone()) => sent,
+                                permit = sink.reserve() => permit,
                             };
-                            if sent.is_err() {
+                            let Ok(permit) = permit else {
                                 return Some(anyhow::anyhow!(
                                     "keyword search result consumer closed"
                                 ));
+                            };
+                            // WHY: only a collecting caller with a live mirror needs
+                            // two owners. Move the daemon's row into the bounded lane.
+                            if let Some(rows) = results.as_mut() {
+                                rows.push(observation.clone());
                             }
+                            permit.send(observation);
+                        } else if let Some(rows) = results.as_mut() {
+                            rows.push(observation);
                         }
-                        results.push(observation);
                     }
                 }
             }
@@ -202,6 +209,7 @@ async fn send_keyword_search_to_server(
 /// A successful UDP send says nothing about delivery or the number of replies.
 #[derive(Debug, Default)]
 pub struct Ed2kUdpKeywordSearchReport {
+    /// Collected replies. Always empty for streaming searches.
     pub results: Vec<Ed2kServerSearchObservation>,
     pub sent: usize,
     /// Destinations where resolution or dispatch failed.
@@ -219,11 +227,26 @@ pub struct Ed2kUdpKeywordSearchReport {
 pub async fn search_keyword_udp_servers(
     options: Ed2kUdpKeywordSearchOptions<'_>,
 ) -> Result<Ed2kUdpKeywordSearchReport> {
-    search_keyword_udp_servers_with(options, resolve_server_entry).await
+    search_keyword_udp_servers_with(options, KeywordDelivery::Collect, resolve_server_entry).await
+}
+
+enum KeywordDelivery {
+    Collect,
+    StreamOnly,
+}
+
+impl Ed2kUdpKeywordSearchOptions<'_> {
+    /// Deliver replies in arrival order through the bounded result sink.
+    /// Return dispatch and receive status without retaining a second history.
+    pub async fn stream(self) -> Result<Ed2kUdpKeywordSearchReport> {
+        search_keyword_udp_servers_with(self, KeywordDelivery::StreamOnly, resolve_server_entry)
+            .await
+    }
 }
 
 async fn search_keyword_udp_servers_with(
     options: Ed2kUdpKeywordSearchOptions<'_>,
+    delivery: KeywordDelivery,
     resolve: impl AsyncFn(
         &ConfiguredServerEntry,
         Ipv4Addr,
@@ -241,6 +264,17 @@ async fn search_keyword_udp_servers_with(
         progress_sink,
         cancel,
     } = options;
+    let mut report = Ed2kUdpKeywordSearchReport::default();
+    let mut history = match delivery {
+        KeywordDelivery::Collect => Some(&mut report.results),
+        KeywordDelivery::StreamOnly => {
+            anyhow::ensure!(
+                result_sink.is_some(),
+                "streaming keyword search requires a result sink"
+            );
+            None
+        }
+    };
     let configured_servers =
         eligible_udp_keyword_search_servers(config, excluded_endpoint, dead_server_endpoints)?;
     if let Some(progress_sink) = progress_sink {
@@ -283,7 +317,6 @@ async fn search_keyword_udp_servers_with(
         config.egress_route.clone(),
     ))
     .await?;
-    let mut report = Ed2kUdpKeywordSearchReport::default();
     let mut queried_servers = Vec::new();
 
     for (attempt_index, configured_server) in configured_servers.into_iter().enumerate() {
@@ -347,7 +380,7 @@ async fn search_keyword_udp_servers_with(
             pacing_deadline,
             None,
             result_sink.as_ref(),
-            &mut report.results,
+            history.as_deref_mut(),
             cancel,
         )
         .await
@@ -378,7 +411,7 @@ async fn search_keyword_udp_servers_with(
         response_deadline,
         Some(UDP_KEYWORD_RESPONSE_GRACE),
         result_sink.as_ref(),
-        &mut report.results,
+        history,
         cancel,
     )
     .await
@@ -975,7 +1008,7 @@ mod tests {
             TokioInstant::now() + Duration::from_secs(2),
             None,
             Some(&result_sink),
-            &mut results,
+            Some(&mut results),
             &cancel,
         )
         .await;
@@ -1046,7 +1079,7 @@ mod tests {
             TokioInstant::now() + Duration::from_secs(2),
             Some(Duration::from_secs(4)),
             Some(&result_sink),
-            &mut results,
+            Some(&mut results),
             &cancel,
         )
         .await;
