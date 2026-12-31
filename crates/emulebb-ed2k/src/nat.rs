@@ -751,35 +751,6 @@ struct ManagerLoopState {
     reachability: Arc<dyn ReachabilityStrategy>,
 }
 
-/// Idle discovery cooldowns and permanent denials need no periodic work.
-/// With timed grants, keep the scheduled renewal responsive to host sleep
-/// without polling a gateway or clearing individual retry histories.
-async fn wait_for_refresh(next: Option<Instant>, status: &RwLock<NatStatus>) {
-    let Some(at) = next else {
-        return std::future::pending().await;
-    };
-    let now = Instant::now();
-    if !status
-        .read()
-        .await
-        .mappings
-        .iter()
-        .any(|grant| grant.lease.deadline().is_some() && grant.is_current_at(now))
-    {
-        tokio::time::sleep_until(at).await;
-        return;
-    }
-    let wake = MappingDeadline::after(now, at.saturating_duration_since(now));
-    loop {
-        let now = Instant::now();
-        let check = wake.next_check(now, SystemTime::now());
-        if check <= now {
-            return;
-        }
-        tokio::time::sleep_until(check).await;
-    }
-}
-
 async fn run_manager_loop(
     state: ManagerLoopState,
     initial_tx: ReconcileReply,
@@ -888,7 +859,7 @@ async fn run_manager_loop(
                 Some(request) => Some(request),
                 None => break,
             },
-            () = wait_for_refresh(next_attempt, &status) => None,
+            () = next_attempt.wait() => None,
         };
         manual = response.is_some();
     }

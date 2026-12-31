@@ -166,6 +166,93 @@ async fn advance(seconds: u64) {
     tokio::task::yield_now().await;
 }
 
+async fn automatic_attempt(
+    nat: &NatManager,
+    history: &mut retry::History,
+) -> (Result<()>, retry::RefreshSchedule) {
+    reconcile_once(
+        &nat.config,
+        &nat.mappings,
+        &nat.providers,
+        Arc::clone(&nat.status),
+        &nat.retirement,
+        history,
+        false,
+    )
+    .await
+}
+
+#[tokio::test(start_paused = true)]
+async fn full_and_udp_only_renewals_keep_their_deadline_before_the_first_wait() {
+    let second = Duration::from_secs(1);
+    for denied_tcp in [false, true] {
+        let gateway = Gateway::new(NatBackend::PcpNatpmp);
+        gateway.denied.store(denied_tcp, Ordering::SeqCst);
+        let mut nat = manager(NatRetryHistory::default(), &[&gateway]);
+        nat.config.require_initial_mapping = false;
+        let mut history = retry::History::default();
+        let (result, next) = automatic_attempt(&nat, &mut history).await;
+        assert_eq!(result.is_err(), denied_tcp);
+        assert_eq!(gateway.udp_attempts(), 1);
+        assert_eq!(
+            nat.status.read().await.mappings.len(),
+            if denied_tcp { 1 } else { 2 }
+        );
+
+        // One monotonic second and 150 wall seconds pass between confirming
+        // the 120-second grant and the manager's first poll of the timer.
+        let resumed = Instant::now() + second;
+        let wall = SystemTime::now() + 150 * second;
+        assert_eq!(next.next_check(resumed, wall), Some(resumed));
+        let attempts = if denied_tcp { 2 } else { 1 };
+        assert_eq!(gateway.attempts(), attempts);
+        if denied_tcp {
+            // Reproduce the same jump in the partial owner's private timer.
+            // Leave its monotonic deadline and the TCP refusal untouched.
+            let wake = retry::partial_pcp_renewal(&mut history);
+            let at = MappingLease::Finite(*wake).valid_until().unwrap();
+            let (start, end) = wake.wall_confirmation();
+            *wake =
+                MappingDeadline::from_confirmation(at, start - 150 * second, end - 150 * second);
+            tokio::time::advance(second).await;
+            assert!(automatic_attempt(&nat, &mut history).await.0.is_err());
+            assert_eq!(gateway.udp_attempts(), 2);
+            assert_eq!(gateway.attempts(), attempts + 1);
+            // The new grant re-arms the timer. An immediate wake is a no-op.
+            assert!(automatic_attempt(&nat, &mut history).await.0.is_err());
+            assert_eq!(gateway.attempts(), attempts + 1);
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn sleep_does_not_clear_discovery_cooldowns_or_rearm_denied_transports() {
+    for denied in [false, true] {
+        let gateway = Gateway::new(NatBackend::Upnp);
+        if denied {
+            gateway.denied.store(true, Ordering::SeqCst);
+            gateway.missing.store(true, Ordering::SeqCst);
+            gateway.optional_denied.store(true, Ordering::SeqCst);
+        } else {
+            gateway.fail(1);
+        }
+        let mut nat = manager(NatRetryHistory::default(), &[&gateway]);
+        nat.config.require_initial_mapping = false;
+        let mut history = retry::History::default();
+        let now = Instant::now();
+        let (result, next) = automatic_attempt(&nat, &mut history).await;
+        assert!(result.is_err());
+        let wall = SystemTime::now() + Duration::from_secs(7200);
+        assert_eq!(
+            next.next_check(now, wall),
+            (!denied).then_some(now + Duration::from_secs(3600)),
+        );
+        let attempts = gateway.attempts();
+        assert!(automatic_attempt(&nat, &mut history).await.0.is_err());
+        assert_eq!(gateway.attempts(), attempts);
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn discovery_cooldown_survives_same_route_restart_but_not_a_new_route() {
     let history = NatRetryHistory::default();

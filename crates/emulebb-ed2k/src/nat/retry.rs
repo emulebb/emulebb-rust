@@ -1,9 +1,9 @@
 //! Retry ownership is scoped to the route, independently of native client lifetimes.
 
 use super::{
-    Arc, Duration, Instant, ManagerRetirement, MappedEndpoint, MappingExposure, MappingLease,
-    MappingSpec, Mutex, NatBackend, NatConfig, NatStatus, Ordering, PortMappingProvider, Result,
-    RwLock, SystemTime, anyhow, bail,
+    Arc, Duration, Instant, ManagerRetirement, MappedEndpoint, MappingDeadline, MappingExposure,
+    MappingLease, MappingSpec, Mutex, NatBackend, NatConfig, NatStatus, Ordering,
+    PortMappingProvider, Result, RwLock, SystemTime, anyhow, bail,
 };
 
 const DISCOVERY_RETRY: Duration = Duration::from_secs(3600);
@@ -73,7 +73,87 @@ struct BackendHistory {
     required: Retry,
     preferred: Vec<(MappingSpec, Retry)>,
     // Independent wake-up while required mappings are unavailable.
-    partial_at: Option<Instant>,
+    partial: RefreshSchedule,
+}
+
+/// One selected owner can have a timed renewal alongside independent
+/// discovery and recovery cooldowns. Only the grant follows wall time.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct RefreshSchedule {
+    retry: Option<Instant>,
+    renewal: Option<MappingDeadline>,
+}
+
+impl RefreshSchedule {
+    fn retry_at(retry: Option<Instant>) -> Self {
+        Self {
+            retry,
+            renewal: None,
+        }
+    }
+
+    fn include_retry(&mut self, retry: Option<Instant>) {
+        self.retry = self.retry.into_iter().chain(retry).min();
+    }
+
+    fn include_partial(&mut self, partial: Self) {
+        // Only one backend may maintain a partial set of mappings.
+        debug_assert!(self.renewal.is_none());
+        self.include_retry(partial.retry);
+        self.renewal = partial.renewal;
+    }
+
+    fn scheduled(self) -> bool {
+        self.retry.is_some() || self.renewal.is_some()
+    }
+
+    fn include_grants(
+        &mut self,
+        config: &NatConfig,
+        status: &NatStatus,
+        now: Instant,
+        wall: SystemTime,
+    ) {
+        if status.mappings.is_empty() {
+            return;
+        }
+        let at = next_mapping_refresh(config, status, now, wall);
+        if status
+            .mappings
+            .iter()
+            .any(|grant| grant.lease.deadline().is_some())
+        {
+            // Anchor before publication. Sleep can occur even before the
+            // manager polls the timer for the first time.
+            self.renewal = Some(MappingDeadline::from_confirmation(
+                at,
+                wall,
+                wall.checked_add(at - now).unwrap_or(wall),
+            ));
+        } else {
+            self.include_retry(Some(at));
+        }
+    }
+
+    pub(super) fn next_check(self, now: Instant, wall: SystemTime) -> Option<Instant> {
+        self.retry
+            .into_iter()
+            .chain(self.renewal.map(|wake| wake.next_check(now, wall)))
+            .min()
+    }
+
+    pub(super) async fn wait(self) {
+        loop {
+            let now = Instant::now();
+            let Some(check) = self.next_check(now, SystemTime::now()) else {
+                return std::future::pending().await;
+            };
+            if check <= now {
+                return;
+            }
+            tokio::time::sleep_until(check).await;
+        }
+    }
 }
 
 #[derive(Default)]
@@ -184,7 +264,7 @@ impl BackendHistory {
         requested: &[MappingSpec],
         status: &NatStatus,
         now: Instant,
-    ) -> Option<Instant> {
+    ) -> RefreshSchedule {
         for (spec, retry) in &mut self.preferred {
             if requested.contains(spec) {
                 if has_current_mapping(spec, status, now) {
@@ -194,13 +274,14 @@ impl BackendHistory {
                 }
             }
         }
-        let renew = (!status.mappings.is_empty())
-            .then(|| next_mapping_refresh(config, status, now, SystemTime::now()));
-        self.preferred
-            .iter()
-            .filter_map(|(_, retry)| retry.deadline())
-            .chain(renew)
-            .min()
+        let mut next = RefreshSchedule::retry_at(
+            self.preferred
+                .iter()
+                .filter_map(|(_, retry)| retry.deadline())
+                .min(),
+        );
+        next.include_grants(config, status, now, SystemTime::now());
+        next
     }
 }
 
@@ -273,14 +354,14 @@ pub(super) async fn reconcile_once(
     retirement: &ManagerRetirement,
     state: &mut History,
     manual: bool,
-) -> (Result<()>, Option<Instant>) {
+) -> (Result<()>, RefreshSchedule) {
     let mut order = config.backend_order.clone();
     // Keep a working owner through renewals. A replacement manager starts
     // in configured order, subject to the route's existing cooldowns.
     let owner = status.read().await.backend;
     order.sort_by_key(|backend| Some(*backend) != owner);
     let mut errors = Vec::new();
-    let mut wakeups = Vec::new();
+    let mut wakeups = RefreshSchedule::default();
     // A mapping-specific TCP refusal is not a gateway outage. Let the
     // selected backend maintain UDP only after trying all full candidates.
     // Never start two competing partial owners, or accept UDP for strict startup.
@@ -295,7 +376,10 @@ pub(super) async fn reconcile_once(
             },
         };
         if retirement.is_requested() {
-            return (Err(anyhow!("NAT manager has stopped")), None);
+            return (
+                Err(anyhow!("NAT manager has stopped")),
+                RefreshSchedule::default(),
+            );
         }
         let Some(provider) = providers
             .iter()
@@ -313,19 +397,19 @@ pub(super) async fn reconcile_once(
             current == backend
         });
         if preferred_only {
-            let Some(due) = history.partial_at else {
+            let Some(due) = history.partial.next_check(now, SystemTime::now()) else {
                 continue;
             };
             if !manual && due > now {
-                wakeups.push(due);
+                wakeups.include_partial(history.partial);
                 continue;
             }
         } else if !manual && !history.required.ready(now) {
-            if eligible && history.partial_at.is_some() {
+            if eligible && history.partial.scheduled() {
                 partial.get_or_insert(backend);
             }
             errors.push(format!("{backend}: automatic retry deferred"));
-            wakeups.extend(history.required.deadline());
+            wakeups.include_retry(history.required.deadline());
             continue;
         }
         let mut requested = history.request(mappings, manual, now);
@@ -339,9 +423,9 @@ pub(super) async fn reconcile_once(
                 .filter_map(|(_, retry)| retry.deadline())
                 .min();
             if preferred_only {
-                history.partial_at = next;
+                history.partial = RefreshSchedule::retry_at(next);
             }
-            wakeups.extend(next);
+            wakeups.include_retry(next);
             errors.push(format!("{backend}: all mappings deferred"));
             continue;
         }
@@ -371,7 +455,10 @@ pub(super) async fn reconcile_once(
                     }
                 }
             }
-            return (Err(anyhow!("NAT manager has stopped")), None);
+            return (
+                Err(anyhow!("NAT manager has stopped")),
+                RefreshSchedule::default(),
+            );
         }
         // A previous native owner still draining is not a gateway failure.
         // Defer this local conflict without an hour of discovery backoff or
@@ -382,11 +469,11 @@ pub(super) async fn reconcile_once(
         {
             let retry = now + Duration::from_secs(1);
             if preferred_only {
-                history.partial_at = Some(retry);
+                history.partial = RefreshSchedule::retry_at(Some(retry));
             } else {
                 history.required.wait = Wait::Until(retry);
             }
-            wakeups.push(retry);
+            wakeups.include_retry(Some(retry));
             errors.push(format!("{backend}: local gateway worker busy"));
             break;
         }
@@ -412,8 +499,8 @@ pub(super) async fn reconcile_once(
                 snapshot.mappings.clear();
                 errors.push(format!("{backend} preferred: {error:#}"));
             }
-            history.partial_at = history.record_preferred(config, &requested, &snapshot, now);
-            wakeups.extend(history.partial_at);
+            history.partial = history.record_preferred(config, &requested, &snapshot, now);
+            wakeups.include_partial(history.partial);
             if snapshot.mappings.is_empty() {
                 live.mappings.retain(|grant| {
                     grant.lease.valid_until().is_some()
@@ -446,7 +533,7 @@ pub(super) async fn reconcile_once(
                 // UDP lease. Schedule from fresh evidence first so retaining
                 // its original expiry cannot reset the retry or renew it.
                 history.required.success();
-                history.partial_at = None;
+                history.partial = RefreshSchedule::default();
                 let next = history.record_preferred(config, &requested, &snapshot, now);
                 retain_timed_grants(mappings, &live, &mut snapshot, now);
                 *live = snapshot;
@@ -485,12 +572,14 @@ pub(super) async fn reconcile_once(
                         .iter()
                         .any(|spec| spec.exposure == MappingExposure::Preferred)
                 {
-                    history.partial_at.get_or_insert(now);
+                    if !history.partial.scheduled() {
+                        history.partial = RefreshSchedule::retry_at(Some(now));
+                    }
                     partial.get_or_insert(backend);
                 } else {
-                    history.partial_at = None;
+                    history.partial = RefreshSchedule::default();
                 }
-                wakeups.extend(history.required.deadline());
+                wakeups.include_retry(history.required.deadline());
                 errors.push(format!("{backend}: {error:#}"));
             }
         }
@@ -502,6 +591,45 @@ pub(super) async fn reconcile_once(
             "NAT reconcile failed after {count} {noun}: {}",
             errors.join("; ")
         )),
-        wakeups.into_iter().min(),
+        wakeups,
     )
+}
+
+#[cfg(test)]
+pub(super) fn partial_pcp_renewal(history: &mut History) -> &mut MappingDeadline {
+    history.pcp.partial.renewal.as_mut().unwrap()
+}
+
+#[cfg(test)]
+mod schedule_tests {
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn expired_partial_renewal_wakes_before_an_unrelated_retry() {
+        let now = Instant::now();
+        let wall = SystemTime::now() - Duration::from_secs(150);
+        let retry = now + Duration::from_secs(30);
+        let mut next = RefreshSchedule::retry_at(Some(retry));
+        let renewal = Duration::from_secs(60);
+        let partial = RefreshSchedule {
+            retry: None,
+            renewal: Some(MappingDeadline::from_confirmation(
+                now + renewal,
+                wall,
+                wall + renewal,
+            )),
+        };
+        next.include_partial(partial);
+        assert_eq!(
+            next.next_check(now, wall),
+            Some(now + Duration::from_secs(10))
+        );
+        assert_eq!(partial.next_check(now, wall + renewal), Some(now));
+        next.wait().await;
+        assert_eq!(Instant::now(), now);
+        assert_eq!(
+            RefreshSchedule::retry_at(Some(retry)).next_check(now, wall + renewal),
+            Some(retry)
+        );
+    }
 }
