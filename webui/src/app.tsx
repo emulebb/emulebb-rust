@@ -31,7 +31,6 @@ import {
 import {
   AppInfo,
   SettingsSnapshot,
-  Friend,
   IpFilterStatus,
   KadStatus,
   LogRecord,
@@ -87,7 +86,8 @@ import { useBrowserRoute } from "./useBrowserRoute";
 import { PageVisible, useDownloadInvalidation, usePageVisible, useRefreshRead } from "./useRefreshRead";
 
 const API_KEY_STORAGE = "emulebb.webui.apiKey";
-const SNAPSHOT_LIMIT = 500;
+// Only Logs uses log records. Snapshots require a positive log limit.
+const SNAPSHOT_LOG_LIMIT = 1;
 const LOG_LIMIT = 300;
 const SEARCH_RESULT_PAGE_SIZE = 100;
 const REFRESH_INTERVAL_MS = 10_000;
@@ -207,7 +207,6 @@ export function App({ appearance }: { appearance: Appearance }) {
   const [settingsReadError, setSettingsReadError] = useState("");
   const [settingsSectionTarget, setSettingsSectionTarget] = useState<string | null>(null);
   const [categories, setCategories] = useState<string[]>([]);
-  const [friends, setFriends] = useState<Friend[]>([]);
   const [libraryScan, setLibraryScan] = useState<LibraryScan | null>(null);
   const [libraryScanError, setLibraryScanError] = useState("");
   const [sharedFileIgnores, setSharedFileIgnores] = useState<SharedFileIgnores | null>(null);
@@ -258,7 +257,6 @@ export function App({ appearance }: { appearance: Appearance }) {
     setSettingsSurface(null);
     setSettingsReadError("");
     setCategories([]);
-    setFriends([]);
     setLibraryScan(null);
     setSharedFileIgnores(null);
     setLogs([]);
@@ -357,7 +355,7 @@ export function App({ appearance }: { appearance: Appearance }) {
 
   const readSnapshot = useCallback(async (signal: AbortSignal) => {
     try {
-      const next = await client.get<Snapshot>(`snapshot?limit=${SNAPSHOT_LIMIT}`, signal);
+      const next = await client.get<Snapshot>(`snapshot?limit=${SNAPSHOT_LOG_LIMIT}`, signal);
       if (signal.aborted) return;
       setSnapshot(next);
       snapshotUpdatedAt.current = new Date();
@@ -419,17 +417,14 @@ export function App({ appearance }: { appearance: Appearance }) {
       if (!signal.aborted) setSupportingReadError(errorMessage(caught));
     }
   }, []);
-  const showsCategorySelectors = tab === "downloads" || tab === "search";
+  const [peerCategoryDemand, setPeerCategoryDemand] = useState(false);
+  const showsCategorySelectors = !route.notFound && (tab === "downloads" || tab === "search" || peerCategoryDemand);
   useRefreshRead(reading && showsCategorySelectors ? readCategories : null, refreshGeneration);
 
-  const supportingTab = tab === "friends" || tab === "sharing" || tab === "diagnostics" || tab === "logs" ? tab : null;
+  const supportingTab = tab === "sharing" || tab === "diagnostics" || tab === "logs" ? tab : null;
   const readSupporting = useCallback(async (signal: AbortSignal) => {
     try {
-      if (supportingTab === "friends") {
-        const page = await client.get<Page<Friend>>("friends", signal);
-        if (signal.aborted) return;
-        setFriends(page.items ?? []);
-      } else if (supportingTab === "sharing") {
+      if (supportingTab === "sharing") {
         const ignores = await client.get<SharedFileIgnores>("library/ignores", signal);
         if (signal.aborted) return;
         setSharedFileIgnores(ignores);
@@ -556,8 +551,11 @@ export function App({ appearance }: { appearance: Appearance }) {
 
   const downloadSseEnabled = supportsDownloadSse(appInfo) || supportsDownloadSse(capabilities);
 
+  const diagnosticsVisible = reading && !route.notFound && tab === "diagnostics";
+  const watchDownloads = downloadTarget !== null || diagnosticsVisible;
+
   useLayoutEffect(() => {
-    if (!reading || !downloadSseEnabled || sessionSignal.aborted) {
+    if (!watchDownloads || !downloadSseEnabled || sessionSignal.aborted) {
       setEventStreamStatus(pollingEventStreamStatus);
       return;
     }
@@ -566,7 +564,7 @@ export function App({ appearance }: { appearance: Appearance }) {
     let lastEventId: string | undefined;
     let epoch: string | undefined;
     let reconnectAttempts = 0;
-    setEventStreamStatus({
+    if (diagnosticsVisible) setEventStreamStatus({
       mode: "connecting",
       enabled: true,
       connected: false,
@@ -578,7 +576,7 @@ export function App({ appearance }: { appearance: Appearance }) {
     const runStream = async () => {
       while (!closed && !sessionSignal.aborted) {
         try {
-          setEventStreamStatus((status) => ({
+          if (diagnosticsVisible) setEventStreamStatus((status) => ({
             ...status,
             mode: status.lastEventAt ? "reconnecting" : "connecting",
             enabled: true,
@@ -596,7 +594,7 @@ export function App({ appearance }: { appearance: Appearance }) {
             if (!initial || (epoch !== undefined && !repeatedBaseline)) invalidate();
             epoch = event.epoch;
             lastEventId = cursor ?? lastEventId;
-            setEventStreamStatus({
+            if (diagnosticsVisible) setEventStreamStatus({
               mode: "streaming",
               enabled: true,
               connected: true,
@@ -609,7 +607,7 @@ export function App({ appearance }: { appearance: Appearance }) {
             });
           }, { signal: controller.signal, lastEventId });
           if (!closed && !sessionSignal.aborted && !controller.signal.aborted) {
-            setEventStreamStatus((status) => ({
+            if (diagnosticsVisible) setEventStreamStatus((status) => ({
               ...status,
               mode: "reconnecting",
               enabled: true,
@@ -624,7 +622,7 @@ export function App({ appearance }: { appearance: Appearance }) {
             return;
           }
           reconnectAttempts += 1;
-          setEventStreamStatus((status) => ({
+          if (diagnosticsVisible) setEventStreamStatus((status) => ({
             ...status,
             mode: "reconnecting",
             enabled: true,
@@ -644,7 +642,7 @@ export function App({ appearance }: { appearance: Appearance }) {
       closed = true;
       controller.abort();
     };
-  }, [apiKey, reading, downloadSseEnabled, sessionSignal, invalidate]);
+  }, [apiKey, watchDownloads, diagnosticsVisible, downloadSseEnabled, sessionSignal, invalidate]);
 
   const resetSession = () => {
     session.current.abort();
@@ -958,7 +956,7 @@ export function App({ appearance }: { appearance: Appearance }) {
             </section> : authState !== "authenticated" && authForm}
 
             {!route.notFound && authState === "authenticated" && (
-              <PeerDownloads client={client} session={sessionSignal}>
+              <PeerDownloads client={client} session={sessionSignal} categories={categories} onCategoryDemand={setPeerCategoryDemand}>
               <PageVisible.Provider value={visible}>
                 {/* WHY: Keep feedback in a stable sibling so an action cannot remount the active view. */}
                 <div class="desktop-action-feedback">
@@ -1016,7 +1014,7 @@ export function App({ appearance }: { appearance: Appearance }) {
             {tab === "servers" && <ServersView status={snapshot?.status ?? {}} client={client} run={run} />}
             {tab === "kad" && <KadView kad={kad} client={client} run={run} />}
             {tab === "categories" && <CategoriesView client={client} run={run} refreshGeneration={refreshGeneration} />}
-            {tab === "friends" && <FriendsView friends={friends} client={client} run={run} />}
+            {tab === "friends" && <FriendsView refreshGeneration={refreshGeneration} client={client} run={run} />}
             {tab === "settings" && (
               <SettingsView
                 settings={settings}
