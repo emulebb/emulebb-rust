@@ -372,11 +372,10 @@ impl LocalMutationRegistry {
                         manifests.remove(&old.job_id);
                     }
                     drop(manifests);
-                    let mut storage = sessions.lock().map_err(|_| LocalMutationError::Unknown)?;
-                    if storage.get(&old.job_id).is_some_and(|s| s.token == old) {
-                        storage.remove(&old.job_id);
-                    }
-                    drop(storage);
+                    sessions
+                        .lock()
+                        .map_err(|_| LocalMutationError::Unknown)?
+                        .remove_if_current(old);
                     payloads
                         .lock()
                         .map_err(|_| LocalMutationError::Unknown)?
