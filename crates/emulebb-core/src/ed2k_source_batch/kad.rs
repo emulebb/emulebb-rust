@@ -15,6 +15,8 @@ use crate::{CoreState, EmulebbCore};
 
 const RECOVERY_DELAY: Duration = Duration::from_secs(30);
 const REVIEW_PAGE: usize = 64;
+const REVIEW_BACKLOG: Duration = Duration::from_secs(1);
+const REVIEW_IDLE: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Default)]
 pub(crate) struct KadSourceHistory {
@@ -86,26 +88,42 @@ impl KadSourceHistory {
             }
             self.reviews.pop_first();
             let entry = self.entries.get_mut(&hash).expect("one review per file");
-            // Defer before releasing the state lock, including on read failure
-            // or cancellation. Rechecking a live file never delays a claim.
-            entry.review = now + ED2K_KAD_SOURCE_REASK_BASE_COOLDOWN;
-            self.reviews.insert((entry.review, hash));
+            // WHY: an interrupted page must retain every obligation without
+            // making an idle daemon wait an hour to retry a failed read.
             if entry.owner.strong_count() == 0 {
+                entry.review = now + REVIEW_IDLE;
                 candidates.push(Review {
                     hash,
                     owner: entry.owner.clone(),
                 });
+            } else {
+                entry.review = now + ED2K_KAD_SOURCE_REASK_BASE_COOLDOWN;
             }
+            self.reviews.insert((entry.review, hash));
         }
         candidates
     }
 
-    fn forget_inactive(&mut self, review: Review) {
-        if let Some(entry) = self.entries.get(&review.hash)
+    fn finish_review(&mut self, review: Review, active: bool, now: Instant) {
+        if let Some(entry) = self.entries.get_mut(&review.hash)
             && entry.owner.ptr_eq(&review.owner)
         {
             self.reviews.remove(&(entry.review, review.hash));
-            self.entries.remove(&review.hash);
+            if active {
+                entry.review = now + ED2K_KAD_SOURCE_REASK_BASE_COOLDOWN;
+                self.reviews.insert((entry.review, review.hash));
+            } else {
+                self.entries.remove(&review.hash);
+            }
+        }
+    }
+
+    fn next_delay(&self, now: Instant) -> Duration {
+        // Even a page with no SQL candidates can leave more due reviews.
+        if self.reviews.first().is_some_and(|(at, _)| *at <= now) {
+            REVIEW_BACKLOG
+        } else {
+            REVIEW_IDLE
         }
     }
 }
@@ -149,33 +167,68 @@ pub(crate) fn claim_kad_source_refresh(
 }
 
 impl EmulebbCore {
-    /// Called by the serialized download cleanup turn. The resident transfer
-    /// map omits queued downloads, so check the durable active hash using the
-    /// existing indexed query. Hold no Core mutex across SQLite reads.
-    pub(crate) async fn maintain_kad_source_history(&self, now: Instant) -> anyhow::Result<()> {
-        let page = self.state.lock().await.kad_source_history.review_page(now);
-        if page.is_empty() {
-            return Ok(());
-        }
-        let metadata = self.metadata_store.clone();
-        let expired = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
-            let mut expired = Vec::new();
-            for review in page {
-                if metadata
-                    .active_download_job(&Ed2kHash(review.hash).to_string())?
-                    .is_none()
-                {
-                    expired.push(review);
-                }
+    /// The daemon owns one serial worker. Finish the current bounded page
+    /// before shutdown so a blocking read never outlives its tracked owner.
+    pub async fn run_kad_source_history_maintenance(
+        &self,
+        mut shutdown: tokio::sync::watch::Receiver<bool>,
+    ) {
+        while !*shutdown.borrow_and_update() && shutdown.has_changed().is_ok() {
+            let delay = self.maintain_kad_source_history(Instant::now()).await;
+            tokio::select! {
+                biased;
+                _ = shutdown.wait_for(|stopping| *stopping) => break,
+                () = tokio::time::sleep(delay) => {}
             }
-            Ok(expired)
-        })
-        .await??;
-        let mut state = self.state.lock().await;
-        for review in expired {
-            state.kad_source_history.forget_inactive(review);
         }
-        Ok(())
+    }
+
+    async fn maintain_kad_source_history(&self, now: Instant) -> Duration {
+        let metadata = self.metadata_store.clone();
+        self.review_kad_source_history(now, move |hash| metadata.has_unfinished_download(hash))
+            .await
+    }
+
+    async fn review_kad_source_history(
+        &self,
+        now: Instant,
+        mut active: impl FnMut(&[u8; 16]) -> anyhow::Result<bool> + Send + 'static,
+    ) -> Duration {
+        let page = {
+            let mut state = self.state.lock().await;
+            let history = &mut state.kad_source_history;
+            let page = history.review_page(now);
+            if page.is_empty() {
+                return history.next_delay(now);
+            }
+            page
+        };
+        // The resident map omits queued jobs. Only an expired obligation
+        // absent at its committed read can retire, and a newer claim wins.
+        let result = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+            let mut checked = Vec::with_capacity(page.len());
+            for review in page {
+                let keep = active(&review.hash)?;
+                checked.push((review, keep));
+            }
+            Ok(checked)
+        })
+        .await
+        .map_err(anyhow::Error::from)
+        .flatten();
+        let checked = match result {
+            Ok(checked) => checked,
+            Err(error) => {
+                tracing::warn!(%error, "Kad source history cleanup deferred");
+                return REVIEW_IDLE;
+            }
+        };
+        let mut state = self.state.lock().await;
+        let history = &mut state.kad_source_history;
+        for (review, active) in checked {
+            history.finish_review(review, active, now);
+        }
+        history.next_delay(now.max(Instant::now()))
     }
 }
 
