@@ -2156,12 +2156,28 @@ async fn automatic_route_replacement_retires_io_and_keeps_operator_intent() {
     monitor.await.unwrap();
     core.disconnect_ed2k().await.unwrap();
     core.drain_persistence().await.unwrap();
+    let publisher = Arc::clone(&core.shared_catalog_publish_worker);
     drop(core);
     tokio::task::yield_now().await;
     let remaining = metrics.num_alive_tasks();
+    let publisher_pending = publisher.load(Ordering::Acquire);
+    // There is one coalescing catalog worker per core. Once the sockets
+    // and storage are drained, let its debounce or offline retry elapse
+    // without sleeping on a real clock or advancing time during network I/O.
+    tokio::time::pause();
+    tokio::time::timeout(Duration::from_secs(15), async {
+        while publisher.load(Ordering::Acquire) || metrics.num_alive_tasks() != initial_tasks {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("catalog publisher and network tasks must retire after disconnect");
+    let settled = metrics.num_alive_tasks();
+    assert_eq!(settled, initial_tasks);
     eprintln!(
         "route replacements={CYCLES} retired_tasks={retired_tasks} initial_tasks={initial_tasks} \
-         peak_after_rebind={peak_after_rebind} tasks_after_drain={remaining}"
+         peak_after_rebind={peak_after_rebind} tasks_after_drain={remaining} \
+         publisher_pending={publisher_pending} tasks_after_timers={settled}"
     );
 }
 
