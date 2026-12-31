@@ -291,6 +291,7 @@ pub(crate) struct Ed2kCallbackHelloIdentity {
 pub struct Ed2kCallbackDispatchPermit {
     pub(super) ticket_id: Ed2kCallbackTicketId,
     pub(super) expires_at: std::time::Instant,
+    pub(super) server_receipt: Option<super::Ed2kServerCallbackReceipt>,
 }
 
 impl Ed2kCallbackDispatchPermit {

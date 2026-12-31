@@ -35,6 +35,7 @@ use super::{
 };
 use emulebb_kad_net::{NetError, RpcManager, RpcWorkClass};
 use emulebb_kad_proto::{KadPacket, NodeId, constants::KADEMLIA_FIND_NODE, opcode, packet::Req};
+use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
@@ -104,7 +105,8 @@ pub async fn run_node_refresh_lookup(
     config: NodeRefreshConfig,
 ) -> NodeRefreshOutcome {
     let mut outcome = NodeRefreshOutcome::default();
-    let mut candidates = initial_traversal_candidates(initial_candidates, config.target);
+    let mut candidates =
+        initial_traversal_candidates(initial_candidates, config.target, rpc.bound_endpoint());
     if candidates.is_empty() {
         return outcome;
     }
@@ -129,7 +131,7 @@ pub async fn run_node_refresh_lookup(
         tokio::select! {
             _ = config.cancel.cancelled() => break,
             joined = join_set.join_next(), if !join_set.is_empty() => {
-                if handle_refresh_join(joined, &mut candidates, &config, &mut outcome) {
+                if handle_refresh_join(joined, rpc.bound_endpoint(), &mut candidates, &config, &mut outcome) {
                     // First RES: the oracle clears m_mapPossible and stops the
                     // walk (Search.cpp:385-387) — no further REQs.
                     break;
@@ -222,6 +224,7 @@ fn send_next_refresh_req(
 /// good `RES` (which ends the refresh walk).
 fn handle_refresh_join(
     joined: Option<Result<RefreshQueryResult, tokio::task::JoinError>>,
+    local_endpoint: Option<SocketAddr>,
     candidates: &mut [TraversalCandidate],
     config: &NodeRefreshConfig,
     outcome: &mut NodeRefreshOutcome,
@@ -252,6 +255,7 @@ fn handle_refresh_join(
                 responder_addr,
                 KADEMLIA_FIND_NODE as usize,
                 config.ip_filter.as_ref(),
+                local_endpoint,
             ) else {
                 trace!("refresh lookup ignoring over-count RES from {}", contact_id);
                 if let Some(candidate) = candidate {
@@ -300,7 +304,6 @@ mod tests {
     use super::*;
     use emulebb_kad_net::{MockTransport, ObfuscationLayer, RpcClassBudgetConfig, RpcConfig};
     use emulebb_kad_proto::packet::{ContactEntry, Res};
-    use std::net::SocketAddr;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 

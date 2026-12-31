@@ -248,18 +248,23 @@ impl EmulebbCore {
     pub async fn prepare_buddy_relay_eligibility_fixture(
         &self,
     ) -> Result<BuddyRelayEligibilityFixtureState, BuddyRelayEligibilityFixtureError> {
-        let kad_firewall = self
+        let (kad_firewall, dht) = self
             .ed2k_runtime
             .lock()
             .await
             .as_ref()
-            .map(|runtime| std::sync::Arc::clone(&runtime.kad_firewall))
+            .map(|runtime| {
+                (
+                    std::sync::Arc::clone(&runtime.kad_firewall),
+                    runtime.dht.clone(),
+                )
+            })
             .ok_or_else(|| BuddyRelayEligibilityFixtureError {
                 kind: BuddyRelayEligibilityFixtureErrorKind::Ed2kRuntimeNotRunning,
                 message: "eD2K/Kad runtime is not running".to_string(),
             })?;
         let mut firewall = kad_firewall.lock().await;
-        firewall.prepare_buddy_relay_fixture(OffsetDateTime::now_utc());
+        firewall.prepare_buddy_relay_fixture(dht.udp_probe_binding(), OffsetDateTime::now_utc());
         let state = BuddyRelayEligibilityFixtureState {
             tcp_firewalled: firewall.tcp_firewalled().unwrap_or(true),
             udp_verified: firewall.udp_verified,

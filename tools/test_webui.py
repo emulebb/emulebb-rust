@@ -10,9 +10,10 @@ import subprocess
 import sys
 from pathlib import Path
 
+# Disable checkout bytecode before importing the adjacent helper.
 sys.dont_write_bytecode = True
 
-from webui_workspace import WebUiWorkspace, install_webui_dependencies, prepare_webui_workspace
+from webui_workspace import WebUiWorkspace, install_webui_dependencies, prepare_webui_workspace  # noqa: E402
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -36,7 +37,11 @@ def main(argv: list[str] | None = None) -> int:
         workspace_name = "webui-typecheck"
     elif args.unit_only:
         workspace_name = "webui-unit"
-    workspace = prepare_webui_workspace(workspace_name)
+    with prepare_webui_workspace(workspace_name).run_environment() as workspace:
+        return run_checks(npm, workspace, args)
+
+
+def run_checks(npm: str, workspace: WebUiWorkspace, args: argparse.Namespace) -> int:
     install_webui_dependencies(npm, workspace)
     if args.install_system_deps:
         run([npm, "exec", "--", "playwright", "install-deps", "chromium", "webkit"], workspace)

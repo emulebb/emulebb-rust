@@ -21,13 +21,18 @@ const integer = (min: number, max: number, step = 1): SettingRule => ({ kind: "i
 export const settingsSurfaceFixture: SettingsSurface = {
   fields: [
     field("network.autoConnect", { kind: "boolean" }),
+    field("network.autoSeedDiscovery", { kind: "boolean" }),
+    field("network.publicStun", { kind: "boolean" }),
+    field("network.rememberKadBuddies", { kind: "boolean" }, "live"),
     field("network.nickname", { kind: "text", minBytes: 1, maxBytes: 128, forbidControls: true, requireNonblank: false }),
     field("network.wireIdentity", { kind: "wireIdentity" }),
     field("network.p2p.bindIp", { kind: "ipv4" }, "restart", "none", true),
     field("network.p2p.bindInterface", {
       kind: "text", minBytes: 1, maxBytes: 256, forbidControls: false, requireNonblank: true
     }, "restart", "none", true),
+    field("network.p2p.forwardedPortSource", { kind: "forwardedPortSource" }),
     field("network.p2p.tcpPort", integer(1, 65535), "restart", "port"),
+    field("network.p2p.udpPort", integer(1, 65535), "restart", "port"),
     field("network.connections.maxConnections", integer(1, 2147483647), "live", "connections"),
     field("network.servers.keepaliveMinutes", integer(0, 1440), "restart", "whole minutes"),
     field("network.servers.safeConnect", { kind: "boolean" }),
@@ -41,12 +46,17 @@ export const settingsSurfaceFixture: SettingsSurface = {
     field("storage.incomingDirectory", { kind: "path" }),
     field("storage.tempDirectory", { kind: "path" }),
     field("sharing.scanOnStartup", { kind: "boolean" }),
+    field("sharing.kadBuddyMaxSlots", integer(0, 8), "live", "slots"),
+    field("sharing.kadPublishMaxPacketsPerSecond", integer(2, 128), "live", "packets per second"),
     field("security.vpnGuard.mode", { kind: "vpnMode" }),
     field("security.vpnGuard.allowedPublicIpCidrs", { kind: "ipv4Cidrs" }, "restart", "networks"),
     field("security.ipFilter.filePath", { kind: "path" }, "restart", "none", true)
   ],
   schemas: { SettingsValues: { type: "object", properties: {
-    network: { properties: { wireIdentity: { enum: ["emulebbRust", "stockEmule072a"] } } },
+    network: { properties: {
+      wireIdentity: { enum: ["emulebbRust", "stockEmule072a"] },
+      p2p: { properties: { forwardedPortSource: { enum: ["configured", "gluetun", "leaseFile"] } } }
+    } },
     security: { properties: { vpnGuard: { properties: { mode: { enum: ["off", "block"] } } } } }
   } } },
   bootstrap: ["bind_addr", "api_key", "web_root_dir"].map((key) => ({ path: `rest.${key}`, class: "bootstrapOnly", restartRequired: true,

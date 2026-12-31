@@ -4,7 +4,10 @@ import copy
 import hashlib
 import importlib.util
 import json
+import os
 from pathlib import Path
+import subprocess
+import sys
 import tempfile
 import unittest
 from zipfile import ZipFile
@@ -21,6 +24,32 @@ PINS = {"harnessSha": "c" * 40, "toolingSha": "d" * 40, "openapiSha256": "e" * 6
 
 
 class RestCiReplayTests(unittest.TestCase):
+    def test_shutdown_inputs_match_all_verified_manifest_values(self):
+        with tempfile.TemporaryDirectory() as folder:
+            output = Path(folder) / "outputs"
+            env = dict(os.environ, GITHUB_OUTPUT=str(output))
+            command = [sys.executable, "-I", "-B", str(REPLAY.REPO / "tools/rest_ci_replay.py"), "source-inputs"]
+            subprocess.run(command, cwd=folder, env=env, check=True, timeout=30)
+            manifest = json.loads((REPLAY.REPO / "tools/ci-toolchain.json").read_bytes())
+            self.assertEqual(output.read_text(encoding="utf-8").splitlines(), [
+                "harnessSha=" + manifest["inputs"]["emulebb-build-tests"],
+                "toolingSha=" + manifest["inputs"]["emulebb-tooling"],
+                "openapiSha256=" + manifest["openapi_sha256"],
+            ])
+
+    def test_source_inputs_reject_invalid_manifest_pins_before_output(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            (root / "tools").mkdir()
+            path = root / "tools/ci-toolchain.json"
+            for key in ("emulebb-build-tests", "emulebb-tooling", "openapi_sha256"):
+                manifest = json.loads((REPLAY.REPO / "tools/ci-toolchain.json").read_bytes())
+                target = manifest if key == "openapi_sha256" else manifest["inputs"]
+                target[key] += "\nextra=value"
+                path.write_text(json.dumps(manifest), encoding="utf-8")
+                with self.subTest(key=key), self.assertRaisesRegex(RuntimeError, "hexadecimal digest"):
+                    REPLAY.source_inputs(root)
+
     def test_only_the_exact_successful_producer_attempt_is_admitted(self):
         run = {
             "id": 11, "run_attempt": 2, "head_sha": SOURCE, "head_branch": BRANCH,

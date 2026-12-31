@@ -62,6 +62,74 @@ fn payload(store: &MetadataStore, marker: u8) -> MetadataDownloadPayload {
     }
 }
 #[test]
+fn catalog_rebuild_guard_tracks_payload_and_partial_offer_transitions() {
+    let store = MetadataStore::in_memory().unwrap();
+    assert!(!store.has_download_share_candidates().unwrap());
+    let job = payload(&store, 78);
+    assert!(store.has_download_share_candidates().unwrap());
+
+    let change = |sql: &str, eligible: bool| {
+        let before = store.share_catalog_revision().unwrap();
+        assert_eq!(
+            store
+                .connection()
+                .unwrap()
+                .execute(sql, [job.token.job_id])
+                .unwrap(),
+            1
+        );
+        assert_ne!(store.share_catalog_revision().unwrap(), before, "{sql}");
+        assert_eq!(
+            store.has_download_share_candidates().unwrap(),
+            eligible,
+            "{sql}"
+        );
+    };
+    change("INSERT INTO download_retirements(job_id) VALUES(?1)", false);
+    change("DELETE FROM download_retirements WHERE job_id=?1", true);
+    change(
+        "UPDATE download_jobs SET payload_fingerprint=NULL WHERE id=?1",
+        false,
+    );
+    // The existing verified range can still contribute a partial offer.
+    change(
+        "UPDATE download_jobs SET payload_complete=0 WHERE id=?1",
+        true,
+    );
+    change(
+        "UPDATE download_jobs SET aich_root=zeroblob(20),aich_root_origin='network_consensus' WHERE id=?1",
+        true,
+    );
+    change(
+        "DELETE FROM download_job_verified_ranges WHERE job_id=?1",
+        false,
+    );
+}
+
+#[test]
+fn catalog_rebuild_guard_skips_completed_and_removed_history() {
+    let store = MetadataStore::in_memory().unwrap();
+    let sql = format!("EXPLAIN QUERY PLAN {}", DOWNLOAD_SHARE_CANDIDATES.as_str());
+    let plans = store
+        .connection()
+        .unwrap()
+        .prepare(&sql)
+        .unwrap()
+        .query_map([], |row| row.get::<_, String>(3))
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap();
+    assert_eq!(
+        plans
+            .iter()
+            .filter(|plan| plan.contains("download_jobs_unfinished_page_idx"))
+            .count(),
+        2,
+        "{plans:?}"
+    );
+}
+
+#[test]
 fn payload_candidates_are_exact_generation_and_retirement_fenced() {
     let store = MetadataStore::in_memory().unwrap();
     let original = payload(&store, 11);

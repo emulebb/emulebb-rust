@@ -277,6 +277,10 @@ async fn cancelled_read_receiver_and_drain_keep_actual_worker_charged() {
     for (request, expected) in [
         (JobRead::Page(None, 1, false), 2 * 1024 * 1024 + 4096),
         (
+            JobRead::TransferStatusCounts(vec![JobId::new(1).unwrap()]),
+            4096 + std::mem::size_of::<JobId>(),
+        ),
+        (
             JobRead::ServerPage(Default::default()),
             emulebb_metadata::SERVER_READ_MAX_BYTES,
         ),

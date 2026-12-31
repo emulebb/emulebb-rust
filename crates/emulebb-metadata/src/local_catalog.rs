@@ -56,7 +56,7 @@ pub(crate) const VERIFIED_SHARE_EXISTS_SQL: &str = concat!(
     crate::local_catalog::unexcluded_identity_sql!("i"),
     " AND EXISTS(SELECT 1 FROM shared_file_memberships m JOIN shared_directory_roots r ON r.id=m.root_id WHERE m.path_id=i.path_id AND m.removed_at_s IS NULL AND r.enabled=1 AND r.deleted_at_s IS NULL AND r.accessible=1 AND r.shareable=1))"
 );
-const SHAREABLE_PARTIAL: &str = "t.expected_size_bytes IS NOT NULL AND t.payload_complete=0 AND t.final_rehash_pending=0 AND t.md4_hashset_acquired=1 AND t.removed_at_s IS NULL AND t.finalized_at_s IS NULL AND t.delete_requested_at_s IS NULL AND EXISTS(SELECT 1 FROM download_job_verified_ranges r WHERE r.job_id=t.id)";
+pub(crate) const SHAREABLE_PARTIAL: &str = "t.expected_size_bytes IS NOT NULL AND t.payload_complete=0 AND t.final_rehash_pending=0 AND t.md4_hashset_acquired=1 AND t.removed_at_s IS NULL AND t.finalized_at_s IS NULL AND t.delete_requested_at_s IS NULL AND EXISTS(SELECT 1 FROM download_job_verified_ranges r WHERE r.job_id=t.id)";
 static PARTIAL_SHARE_OFFER_SQL: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
     format!(
         "SELECT length(CAST(t.display_name AS BLOB)),length(CAST(k.upload_priority AS BLOB)),t.display_name,t.expected_size_bytes,k.upload_priority,k.rating,t.id,t.execution_generation FROM known_files k JOIN download_jobs t ON t.known_file_id=k.id WHERE k.ed2k_hash=?1 AND {SHAREABLE_PARTIAL}"
@@ -116,14 +116,39 @@ pub(crate) fn representative_path_with_order(verified_only: bool, order: &'stati
         ORDER BY {order} LIMIT 1"), verified=verified, order=order)
 }
 
-pub(crate) fn catalog_sql(exact: bool, verified_only: bool, instances: bool) -> String {
+#[derive(Clone, Copy)]
+pub(crate) enum CatalogProjection {
+    Entry,
+    Instance,
+    Rebuild,
+}
+
+pub(crate) fn catalog_sql(
+    exact: bool,
+    verified_only: bool,
+    projection: CatalogProjection,
+) -> String {
     let selection = if exact { "=" } else { ">" };
+    let instances = matches!(projection, CatalogProjection::Instance);
     let columns = if instances {
         "local_paths.platform, local_paths.native_path, lower(hex(known_files.ed2k_hash)), local_file_instances.size_bytes, local_file_instances.verified_fingerprint,local_file_instances.secondary_identity"
     } else {
         COLUMNS
     };
-    let representative = representative_path(verified_only);
+    // Hydration has to advance over withdrawn hashes just as it advances
+    // over stale paths. Project eligibility without removing those rows from
+    // the cursor, and select the same first copy as duplicate reconciliation.
+    let (representative, source) = if matches!(projection, CatalogProjection::Rebuild) {
+        (
+            representative_path_with_order(false, "candidate_paths.native_path"),
+            ", local_file_instances.path_id, local_file_instances.size_bytes,
+            local_file_instances.verified_fingerprint,
+            known_files.sharing_enabled = 1 AND EXISTS (
+                SELECT 1 FROM library_files l WHERE l.known_file_id = known_files.id)",
+        )
+    } else {
+        (representative_path(verified_only), "")
+    };
     let content = if instances {
         ""
     } else {
@@ -132,13 +157,39 @@ pub(crate) fn catalog_sql(exact: bool, verified_only: bool, instances: bool) -> 
     // WHY: start from the hash index so a page limit bounds work by content,
     // rather than ranking and sorting every path in the remaining library.
     format!(
-        "SELECT {columns} FROM known_files
+        "SELECT {columns}{source} FROM known_files
         {content}
         CROSS JOIN local_file_instances ON local_file_instances.path_id = ({representative})
         CROSS JOIN local_paths ON local_paths.id = local_file_instances.path_id
         WHERE known_files.ed2k_hash {selection} ?2
         ORDER BY known_files.ed2k_hash LIMIT ?1"
     )
+}
+
+/// Charge borrowed SQLite fields before materializing paths, names and media.
+/// Cover both the path and its derived display name. Fixed fields and row
+/// overhead follow the completed-transfer catalog's page accounting.
+pub(crate) fn rebuild_entry_bytes(row: &Row<'_>) -> Result<usize> {
+    use rusqlite::types::ValueRef;
+    let fingerprint_bytes = match row.get_ref(23)? {
+        ValueRef::Blob(bytes) if bytes.len() <= 1024 => bytes.len(),
+        ValueRef::Null => 0,
+        _ => anyhow::bail!("invalid shared copy fingerprint size"),
+    };
+    let mut bytes = 2048 + fingerprint_bytes;
+    for column in [4, 6, 13, 14, 15, 16, 19] {
+        let length = match row.get_ref(column)? {
+            ValueRef::Text(bytes) | ValueRef::Blob(bytes) => bytes.len(),
+            ValueRef::Null => 0,
+            _ => anyhow::bail!("invalid variable-length catalog field"),
+        };
+        anyhow::ensure!(
+            length <= 65_536 && (column != 13 || length != 0),
+            "catalog field exceeds metadata byte allowance"
+        );
+        bytes += length * if column == 13 { 4 } else { 2 };
+    }
+    Ok(bytes)
 }
 
 pub(crate) fn catalog_entry(row: &Row<'_>) -> rusqlite::Result<MetadataTransferCatalogEntry> {
@@ -174,6 +225,44 @@ pub(crate) fn catalog_entry(row: &Row<'_>) -> rusqlite::Result<MetadataTransferC
 }
 
 impl MetadataStore {
+    /// Last verified byte boundary of an offerable partial job. A single
+    /// reverse seek also detects a lost tail when an intact prefix survives.
+    pub fn partial_offer_end(&self, token: crate::JobToken) -> Result<Option<u64>> {
+        use rusqlite::OptionalExtension;
+        let conn = self.connection()?;
+        let Some((start, end, part_size, size)) = conn
+            .prepare_cached(
+                "SELECT r.start_offset,r.end_offset,t.part_size_bytes,t.expected_size_bytes
+                 FROM download_jobs t JOIN download_job_verified_ranges r ON r.job_id=t.id
+                 WHERE t.id=?1 AND t.execution_generation=?2 AND t.removed_at_s IS NULL
+                   AND t.finalized_at_s IS NULL AND t.delete_requested_at_s IS NULL
+                   AND t.expected_size_bytes IS NOT NULL AND t.md4_hashset_acquired=1
+                   AND t.payload_complete=0 AND t.final_rehash_pending=0
+                 ORDER BY r.start_offset DESC,r.end_offset DESC LIMIT 1",
+            )?
+            .query_row(
+                params![token.job_id, i64::try_from(token.generation)?],
+                |row| {
+                    Ok((
+                        crate::sql_value::unsigned::<u64>(row, 0)?,
+                        crate::sql_value::unsigned::<u64>(row, 1)?,
+                        crate::sql_value::unsigned::<u64>(row, 2)?,
+                        crate::sql_value::unsigned::<u64>(row, 3)?,
+                    ))
+                },
+            )
+            .optional()?
+        else {
+            return Ok(None);
+        };
+        let first_end = start.saturating_add(part_size).min(size);
+        Ok((start < first_end
+            && start.is_multiple_of(part_size)
+            && first_end <= end
+            && end <= size)
+            .then_some(end))
+    }
+
     /// Read one bounded batch from a single connection snapshot without waiting
     /// for a category writer; `None` signals that the connection is busy.
     pub fn try_verified_share_batch(

@@ -1,7 +1,8 @@
+import { supportReportFixture } from "../fixtures/supportReport";
 import { expect, test, type Page } from "@playwright/test";
 import { readFile } from "node:fs/promises";
 
-import { installMockApi, mockSnapshotFixture, mockDownloadFixture, type RecordedApiRequest } from "../fixtures/mockApi";
+import { installMockApi, mockSnapshotFixture, mockLibraryFileFixture, mockDownloadFixture, type RecordedApiRequest } from "../fixtures/mockApi";
 import { pathForRoute, type Tab } from "../../src/routes";
 
 const views: Tab[] = ["overview", "downloads", "search", "sharing", "library", "uploads", "network", "servers", "kad", "categories", "friends", "settings", "diagnostics", "logs"];
@@ -219,6 +220,41 @@ test("mobile forms, row actions and direct diagnostic buttons preserve request m
   expect(requests.find((request) => request.path === "diagnostics/crash-tests")?.body).toBe(JSON.stringify({ confirmCrash: true }));
 });
 
+test("mobile Safari smoke: downloads a limited support report without requesting the private bundle", async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  const requests: RecordedApiRequest[] = [];
+  const mock = installMockApi(requests);
+  let captures = 0;
+  await page.route("**/api/v1/**", async (route) => {
+    const request = route.request();
+    if (new URL(request.url()).pathname !== "/api/v1/diagnostics/support-report") {
+      await mock(route);
+      return;
+    }
+    captures++;
+    expect(request.method()).toBe("GET");
+    expect(request.headers()["x-api-key"]).toBe("sample-key");
+    expect(request.postData()).toBeNull();
+    await route.fulfill({ json: { data: supportReportFixture, meta: { apiVersion: "v1" } } });
+  });
+  await page.goto("/diagnostics");
+  await expect(page.getByText(/slow delivery timings and\s+deferred cleanup counts/)).toBeVisible();
+  await expect(page.getByText(/Review the file before sharing/)).toBeVisible();
+  await expect(page.getByText(/For private troubleshooting only/)).toBeVisible();
+  await noPageOverflow(page);
+  expect(captures).toBe(0);
+  const download = page.waitForEvent("download");
+  await page.getByRole("button", { name: "Download support report" }).click();
+  const file = await download;
+  expect(file.suggestedFilename()).toBe("emulebb-rust-support-report-1794657600.json");
+  const path = await file.path();
+  if (!path) throw new Error("Support download has no saved artifact");
+  expect(JSON.parse(await readFile(path, "utf-8"))).toEqual(supportReportFixture);
+  expect(captures).toBe(1);
+  expect(requests.some((entry) => entry.path === "diagnostics/bundles")).toBe(false);
+  await noPageOverflow(page);
+});
+
 test("mobile Safari smoke: menu, forms, table scrolling and both appearances", async ({ page }, testInfo) => {
   await page.setViewportSize({ width: 390, height: 844 });
   await page.route("**/api/v1/**", installMockApi([]));
@@ -239,6 +275,174 @@ test("mobile Safari smoke: menu, forms, table scrolling and both appearances", a
 });
 
 for (const width of [320, 390]) {
+  test(`phone workflow: Settings keeps conflicted edits through canceled navigation at ${width}px`, async ({ page }) => {
+    await page.setViewportSize({ width, height: 844 });
+    const fallback = installMockApi([]);
+    let writes = 0;
+    await page.route("**/api/v1/**", (route) => {
+      const request = route.request();
+      if (request.method() === "PATCH" && new URL(request.url()).pathname === "/api/v1/settings") {
+        writes++;
+        return route.fulfill({ status: 409, json: { error: { code: "SETTINGS_CONFLICT", message: "Revision changed." } } });
+      }
+      return fallback(route);
+    });
+    const prompts: string[] = [];
+    let discard = false;
+    page.on("dialog", async (dialog) => {
+      prompts.push(dialog.type());
+      if (discard) await dialog.accept();
+      else await dialog.dismiss();
+    });
+    await page.goto("/");
+    await page.getByRole("button", { name: "More", exact: true }).click();
+    await page.getByRole("navigation", { name: "More views" }).getByRole("link", { name: "Settings" }).click();
+    const nickname = page.getByLabel("Nickname", { exact: true });
+    const customize = page.getByLabel("Use default for Nickname", { exact: true });
+    const unload = () => page.evaluate(() => window.dispatchEvent(new Event("beforeunload", { cancelable: true })));
+    const entries = await page.evaluate(() => history.length);
+    await customize.uncheck();
+    await nickname.fill("Private draft");
+    await page.getByRole("button", { name: "Save", exact: true }).click();
+    await expect(page.getByText(/Your edits are kept/)).toBeVisible();
+    expect(await unload()).toBe(false);
+    expect(await page.evaluate(() => JSON.stringify([history.state, localStorage, sessionStorage]))).not.toContain("Private draft");
+    await page.getByRole("button", { name: "Open NAT", exact: true }).press("Enter");
+    await expect(page.locator('[data-settings-section="nat"]')).toBeFocused();
+    expect(prompts).toEqual([]);
+    await page.getByRole("button", { name: "Open Logs", exact: true }).press("Enter");
+    await expect(nickname).toBeFocused();
+    await expect(nickname).toHaveValue("Private draft");
+    await page.evaluate(() => history.back());
+    await expect.poll(() => prompts.length).toBe(2);
+    await expect(page).toHaveURL("/settings");
+    await expect(nickname).toBeFocused();
+    await expect(nickname).toHaveValue("Private draft");
+    await expect(page.getByRole("button", { name: "Save", exact: true })).toBeDisabled();
+    expect(await page.evaluate(() => history.length)).toBe(entries);
+    await noPageOverflow(page);
+
+    discard = true;
+    await page.evaluate(() => history.back());
+    await expect(page).toHaveURL("/");
+    expect(await unload()).toBe(true);
+    await page.evaluate(() => history.forward());
+    await expect(nickname).toHaveValue("https://emulebb.org");
+    expect(await unload()).toBe(true);
+    expect(writes).toBe(1);
+    expect(prompts).toEqual(["confirm", "confirm", "confirm"]);
+  });
+
+  test(`phone workflow: recent uploads, interrupted polling and publication evidence at ${width}px`, async ({ page }) => {
+    await page.setViewportSize({ width, height: 844 });
+    const requests: RecordedApiRequest[] = [];
+    const fallback = installMockApi(requests);
+    const snapshot = mockSnapshotFixture();
+    const stats = snapshot.status.stats;
+    stats.activeUploads = 1;
+    let interrupted = false;
+    const file = mockLibraryFileFixture();
+    await page.route("**/api/v1/**", (route) => {
+      const path = new URL(route.request().url()).pathname;
+      if (path === "/api/v1/snapshot") {
+        if (interrupted) return route.fulfill({ status: 503, json: { error: { code: "UNAVAILABLE", message: "Offline" } } });
+        return route.fulfill({ json: { data: snapshot } });
+      }
+      if (path === `/api/v1/library/files/${file.hash}`) return route.fulfill({ json: { data: file } });
+      return fallback(route);
+    });
+    await page.clock.install();
+    await page.goto("/");
+    const metric = (label: string) => page.locator("section.metric")
+      .filter({ has: page.getByText(label, { exact: true }) }).locator("strong");
+    const rate = metric("Upload (last 30 s)");
+    const sessions = metric("Uploads");
+    await expect(sessions).toHaveText("1 active / 3 waiting");
+    await expect(rate).toHaveText("1.0 KiB/s");
+    await expect(page.locator(".stage-row", { hasText: "eD2K publish" })).toContainText("1 offered");
+    await expect(page.locator(".stage-row", { hasText: "Kad publish" })).toContainText("waiting");
+    stats.activeUploads = 0;
+    await page.clock.fastForward(10_000);
+    await expect(sessions).toHaveText("0 active / 3 waiting");
+    await expect(rate).toHaveText("1.0 KiB/s");
+    interrupted = true;
+    await page.clock.fastForward(10_000);
+    await expect(metric("Upload (30 s, stale)")).toHaveText("1.0 KiB/s");
+    await expect(page.getByText("Dashboard data is stale.", { exact: true })).toBeVisible();
+    await expect(page).toHaveTitle(/^Stale rates/);
+    await noPageOverflow(page);
+    interrupted = false;
+    stats.uploadSpeedKiBps = 0;
+    await page.clock.fastForward(20_000);
+    await expect(rate).toHaveText("0 B/s");
+    await expect(sessions).toHaveText("0 active / 3 waiting");
+    stats.activeUploads = 1;
+    stats.uploadSpeedKiBps = 3;
+    await page.clock.fastForward(10_000);
+    await expect(rate).toHaveText("3.0 KiB/s");
+    await expect(sessions).toHaveText("1 active / 3 waiting");
+    expect(requests.some((request) => /^(library\/files|uploads|upload-queue|logs)/.test(request.path))).toBe(false);
+
+    await page.goto(`/library/${file.hash}`);
+    await expect(page.getByText("Offered", { exact: true })).toBeVisible();
+    await expect(page.getByText(/eD2K servers do not acknowledge individual files/)).toBeVisible();
+    await expect(page.getByText(/1\/2 keywords/)).toBeVisible();
+    await noPageOverflow(page);
+    file.publication.ed2k = { state: "waiting", lastSuccessAt: null };
+    await page.getByRole("button", { name: "Refresh file details" }).click();
+    await expect(page.locator("dd").filter({ hasText: "Waiting" })).toBeVisible();
+    await expect(page.getByText("Offered", { exact: true })).toHaveCount(0);
+    file.sharingEnabled = false;
+    await page.getByRole("button", { name: "Refresh file details" }).click();
+    await expect(page.getByText("Sharing is disabled for this file.")).toBeVisible();
+    await expect(page.getByText(/1\/2 keywords/)).toHaveCount(0);
+    await noPageOverflow(page);
+  });
+
+  test(`phone workflow: Overview labels failed reads and preserves common-prefix rows at ${width}px`, async ({ page }) => {
+    await page.setViewportSize({ width, height: 844 });
+    const fallback = installMockApi([]);
+    const [sample] = mockDownloadFixture();
+    const files = ["first", "second"].map((suffix, index) => ({
+      ...sample, id: String(index + 1), hash: String(index + 1).repeat(32),
+      name: "common-prefix-".repeat(18) + suffix + ".bin"
+    }));
+    let unavailable = true;
+    await page.route("**/api/v1/**", (route) => {
+      const path = new URL(route.request().url()).pathname;
+      if (unavailable && ["/api/v1/snapshot", "/api/v1/library/scan", "/api/v1/downloads"].includes(path)) {
+        return route.fulfill({ status: 503, json: { error: { code: "PERSISTENCE_BUSY", message: "Try again later" } } });
+      }
+      if (path === "/api/v1/downloads") {
+        return route.fulfill({ json: { data: files, meta: { apiVersion: "v1", nextCursor: null, hasMore: false } } });
+      }
+      return fallback(route);
+    });
+    await page.clock.install();
+    await page.goto("/");
+    const warning = page.locator(".notice.alert-warning");
+    await expect(warning).toHaveText("Dashboard unavailable. Library scan unavailable. Recent downloads unavailable.");
+    await expect(page.getByText("No downloads.")).toHaveCount(0);
+    await noPageOverflow(page);
+
+    unavailable = false;
+    await page.clock.fastForward(10_000);
+    await expect(warning).toHaveCount(0);
+    await expect(page.getByText("12 scanned", { exact: true })).toBeVisible();
+    unavailable = true;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      await page.clock.fastForward(10_000);
+      await expect(warning).toHaveText("Dashboard data is stale. Library scan data is stale. Recent downloads are stale.");
+      for (const file of files) await expect(page.getByText(file.name, { exact: true })).toBeVisible();
+      await expect(page.getByText("12 scanned", { exact: true })).toBeVisible();
+      await noPageOverflow(page);
+    }
+    unavailable = false;
+    await page.clock.fastForward(10_000);
+    await expect(warning).toHaveCount(0);
+    await noPageOverflow(page);
+  });
+
   test(`mobile Safari smoke: readable sharing paths and reference screenshots at ${width}px`, async ({ page }, testInfo) => {
     await page.setViewportSize({ width, height: 844 });
     await page.route("**/api/v1/**", installMockApi([]));
@@ -286,6 +490,20 @@ for (const width of [320, 390]) {
         return button.left >= container.left - 1 && button.right <= container.right + 1;
       })).toBe(true);
       await noPageOverflow(page);
+      await page.keyboard.press("Tab");
+      const files = table.getByRole("link", { name: /Files for/ }).first();
+      await expect(files).toBeFocused();
+      const request = page.waitForRequest((request) => new URL(request.url()).pathname === "/api/v1/library/files");
+      await page.keyboard.press("Enter");
+      await expect(page).toHaveURL("/library?rootId=1");
+      const filters = new URL((await request).url()).searchParams;
+      expect(filters.get("rootId")).toBe("1");
+      expect(filters.get("view")).toBe("allKnown");
+      await page.getByRole("button", { name: "Select page" }).click();
+      await expect(page.getByRole("button", { name: "Disable sharing for selected" })).toBeEnabled();
+      await noPageOverflow(page);
+      await page.goBack();
+      await expect(page).toHaveURL("/sharing");
     }
   });
 }

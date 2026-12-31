@@ -22,10 +22,8 @@ fn path_evidence(
     (fingerprint, evidence.secondary())
 }
 
-#[tokio::test]
-async fn progressive_catalog_requires_explicit_initial_hydration() {
-    let root = unique_test_dir("progressive-catalog");
-    std::fs::create_dir_all(&root).unwrap();
+pub(super) fn persisted_catalog(root: &std::path::Path, count: u128) -> MetadataStore {
+    std::fs::create_dir_all(root).unwrap();
     let database_path = root.join("metadata.sqlite");
     let mut metadata = MetadataStore::open(&database_path).unwrap();
     metadata
@@ -37,7 +35,7 @@ async fn progressive_catalog_requires_explicit_initial_hydration() {
             accessible: true,
         }])
         .unwrap();
-    for sequence in 1..=3u128 {
+    for sequence in 1..=count {
         let file_hash = format!("{sequence:032x}");
         let file_name = format!("catalog-{sequence}.bin");
         let path = root.join(&file_name);
@@ -64,7 +62,7 @@ async fn progressive_catalog_requires_explicit_initial_hydration() {
         assert!(
             metadata
                 .admit_local_path_to_root(
-                    &root,
+                    root,
                     &path,
                     std::path::Path::new(&file_name),
                     &fingerprint
@@ -72,6 +70,70 @@ async fn progressive_catalog_requires_explicit_initial_hydration() {
                 .unwrap()
         );
     }
+
+    metadata
+}
+
+#[tokio::test]
+async fn dirty_catalog_admits_a_dense_keyword_in_one_bounded_snapshot() {
+    let root = unique_test_dir("dirty-keyword-admission");
+    let metadata = persisted_catalog(&root, 150);
+    let runtime = Ed2kTransferRuntime::load_or_create_with_metadata_and_config_catalog_mode(
+        &root,
+        metadata.clone(),
+        &Ed2kRuntimeConfig::default(),
+        true,
+    )
+    .unwrap();
+    assert_eq!(runtime.hydrate_shared_catalog().await.unwrap(), 150);
+    runtime.category_root_dirty.store(true, Ordering::Release);
+    let hashes: Vec<_> = (1u128..=150).map(u128::to_be_bytes).collect();
+    let admit = |count| {
+        runtime.admit_shared_selection(&hashes[..count], true, |i, row| {
+            row.is_some_and(|entry| entry.file_size == i as u64 + 1)
+        })
+    };
+
+    // A busy reader is never a reason to accept the projected catalog.
+    let held = runtime
+        .share_eligibility
+        .try_batch(&hashes[..1])
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(admit(hashes.len()).await.unwrap().is_none());
+    drop(held);
+    runtime.local_mutations.wait_until_idle().await.unwrap();
+
+    // Compare releases of the same registry's work and result leases.
+    // The entire keyword packet must cost one eligibility read, like SOURCE.
+    let before = runtime.local_mutations.capacity_revision();
+    assert_eq!(admit(1).await.unwrap().unwrap(), [true]);
+    runtime.local_mutations.wait_until_idle().await.unwrap();
+    let single = runtime.local_mutations.capacity_revision();
+    assert!(single > before);
+    assert_eq!(admit(hashes.len()).await.unwrap().unwrap(), [true; 150]);
+    runtime.local_mutations.wait_until_idle().await.unwrap();
+    let batch = runtime.local_mutations.capacity_revision();
+    assert_eq!(batch - single, single - before);
+
+    // Revalidate a withdrawn sibling even when the catalog still has it.
+    assert_eq!(
+        metadata
+            .set_library_sharing_enabled(&format!("{:032x}", 149), false)
+            .unwrap(),
+        Some(true)
+    );
+    let mut expected = [true; 150];
+    expected[148] = false;
+    assert_eq!(admit(hashes.len()).await.unwrap().unwrap(), expected);
+}
+
+#[tokio::test]
+async fn progressive_catalog_requires_explicit_initial_hydration() {
+    let root = unique_test_dir("progressive-catalog");
+    let database_path = root.join("metadata.sqlite");
+    let metadata = persisted_catalog(&root, 3);
 
     let copy_path = root.join("copy-of-catalog-2.bin");
     std::fs::write(&copy_path, [2, 2]).unwrap();
@@ -112,6 +174,36 @@ async fn progressive_catalog_requires_explicit_initial_hydration() {
         "the batched lookup must see the stale preferred path first"
     );
 
+    let first_hash = format!("{:032x}", 1);
+    assert_eq!(
+        metadata
+            .set_library_sharing_enabled(&duplicate_hash, false)
+            .unwrap(),
+        Some(true)
+    );
+    let disabled = super::super::transfer_sql::completed_catalog_page_from_metadata_store(
+        &metadata,
+        Some(&first_hash),
+        1,
+    )
+    .unwrap();
+    assert!(disabled.entries.is_empty());
+    assert!(disabled.has_more);
+    assert_eq!(disabled.cursor.as_deref(), Some(duplicate_hash.as_str()));
+    assert_eq!(disabled.candidate_hashes.len(), 1);
+    // Inspect the next candidate without admitting it to the verified session.
+    let next = metadata
+        .active_local_catalog_page(disabled.cursor.as_deref(), 1)
+        .unwrap();
+    assert_eq!(next[0].entry.file_hash, format!("{:032x}", 3));
+    assert!(next[0].source.is_some());
+    assert_eq!(
+        metadata
+            .set_library_sharing_enabled(&duplicate_hash, true)
+            .unwrap(),
+        Some(true)
+    );
+
     let runtime = Ed2kTransferRuntime::load_or_create_with_metadata_and_config_catalog_mode(
         &root,
         metadata,
@@ -143,7 +235,16 @@ async fn progressive_catalog_requires_explicit_initial_hydration() {
         0
     );
     assert_eq!(runtime.shared_catalog_count().await, 0);
+    // A concurrent server or Kad check can occupy the single eligibility
+    // slot. Busy is not evidence that an independently verified file vanished.
+    let held = runtime
+        .share_eligibility
+        .try_batch(&[[0; 16]])
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(runtime.hydrate_shared_catalog().await.unwrap(), 2);
+    drop(held);
     assert_eq!(runtime.shared_catalog_count().await, 2);
     let page = runtime
         .query_share_entries(emulebb_metadata::MetadataSharedFileQuery {
@@ -194,6 +295,28 @@ async fn progressive_catalog_requires_explicit_initial_hydration() {
     let disabled = disabled_hash.parse::<Ed2kHash>().unwrap();
     let policy_metadata = runtime.metadata.clone();
     let eligibility = runtime.share_eligibility.clone();
+    let unrelated = eligibility.begin_mutation(&[[0xff; 16]]).unwrap();
+    let snapshot = eligibility.hydration_snapshot().unwrap();
+    let checked = super::super::transfer_sql::completed_catalog_page_from_metadata_store(
+        &policy_metadata,
+        None,
+        200,
+    )
+    .unwrap();
+    assert_eq!(checked.entries.len(), 2);
+    let mut isolated = super::super::IndexedSharedCatalog::default();
+    assert_eq!(
+        eligibility
+            .publish_hydrated_page(
+                &snapshot,
+                super::super::catalog::HydrationSource::Local(&checked.candidate_hashes),
+                &mut isolated,
+                checked.entries.clone()
+            )
+            .unwrap(),
+        Some(2)
+    );
+    drop(unrelated);
     let checkpoints = std::sync::atomic::AtomicUsize::new(0);
     let rebuilt = runtime
         .rebuild_complete_shared_catalog(move || {
@@ -215,6 +338,22 @@ async fn progressive_catalog_requires_explicit_initial_hydration() {
         (rebuilt.count, rebuilt.full_passes, rebuilt.repaired_hashes),
         (1, 1, 1)
     );
+    // The worker finished before the unshare. Reject the whole stale page
+    // even after the mutation guard is gone, leaving the caller's cursor intact.
+    let mut stale = super::super::IndexedSharedCatalog::default();
+    assert_eq!(
+        runtime
+            .share_eligibility
+            .publish_hydrated_page(
+                &snapshot,
+                super::super::catalog::HydrationSource::Local(&checked.candidate_hashes),
+                &mut stale,
+                checked.entries,
+            )
+            .unwrap(),
+        None
+    );
+    assert!(stale.is_empty());
     let catalog = catalog.read().await;
     assert_eq!(
         catalog
@@ -285,16 +424,13 @@ async fn byte_capped_catalog_pages_advance_past_rejected_candidate_without_skipp
     std::fs::remove_file(&files[0].1).unwrap();
     std::fs::write(&files[0].1, [0xff; 16]).unwrap();
     let metadata = MetadataStore::open(&database_path).unwrap();
-    for (_, path, fingerprint) in &files[1..] {
-        assert!(
-            metadata
-                .mark_session_verified_local_path(path, fingerprint)
-                .unwrap()
-        );
-    }
-    let short = metadata
-        .completed_transfer_catalog_entries_after(None, 200)
-        .unwrap();
+    assert!(
+        metadata
+            .completed_transfer_catalog_entries_after(None, 200)
+            .unwrap()
+            .is_empty()
+    );
+    let short = metadata.active_local_catalog_page(None, 200).unwrap();
     assert!(!short.is_empty() && short.len() < files.len() - 1);
     drop(short);
     let mut after = None;

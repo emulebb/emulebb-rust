@@ -170,6 +170,11 @@ pub struct MetadataAvailabilityStep {
     pub candidate: Option<MetadataAvailabilityCandidate>,
 }
 
+const UNFINISHED_DOWNLOAD_SQL: &str = "SELECT EXISTS(
+    SELECT 1 FROM known_files k JOIN download_jobs j
+    INDEXED BY download_jobs_unremoved_unfinished_content_idx ON j.known_file_id=k.id
+    WHERE k.ed2k_hash=?1 AND j.removed_at_s IS NULL AND j.finalized_at_s IS NULL)";
+
 const LIBRARY_SQL: &str = "SELECT i.path_id,length(p.native_path),length(i.verified_fingerprint),length(rp.native_path),
     p.platform,CASE WHEN length(p.native_path)<=65536 THEN p.native_path END,
     CASE WHEN length(i.verified_fingerprint)<=1024 THEN i.verified_fingerprint END,i.size_bytes,
@@ -197,6 +202,15 @@ const PAYLOAD_SQL: &str = "SELECT j.id,length(p.native_path),length(j.payload_fi
 impl MetadataStore {
     pub fn validate_download_availability(&self, cut: &MetadataAvailabilityCut) -> Result<()> {
         cut.check(self, &*self.connection()?)
+    }
+
+    /// Check committed membership, including stopped jobs, without loading a
+    /// job record. Each call releases the reader and its snapshot before the
+    /// next hash so a new admission is visible during a maintenance pass.
+    pub fn has_unfinished_download(&self, hash: &[u8; 16]) -> Result<bool> {
+        let conn = self.download_read_connection()?;
+        let mut query = conn.prepare_cached(UNFINISHED_DOWNLOAD_SQL)?;
+        Ok(query.query_row([hash.as_slice()], |row| row.get(0))?)
     }
 
     pub fn active_download_job(&self, hash: &str) -> Result<Option<crate::DownloadJobRecord>> {

@@ -16,6 +16,8 @@ pub enum DhtError {
     PublishFailed,
     #[error("publish failed - no closest contacts")]
     PublishNoClosestContacts,
+    #[error("publish lookup failed - some requests were locally paced and the rest timed out")]
+    PublishLookupPartiallyPaced,
     #[error(
         "publish failed - no contact within tolerance (closest contacts considered: {closest_contacts_considered})"
     )]
@@ -40,6 +42,14 @@ pub enum DhtError {
     UnexpectedPacket,
 }
 
+impl DhtError {
+    /// No packet was admitted for the rate-limited operation. A timeout,
+    /// partial fanout or an unreported result is not proof of local refusal.
+    pub fn is_rate_limited(&self) -> bool {
+        matches!(self, Self::Net(emulebb_kad_net::NetError::RateLimited))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::DhtError;
@@ -50,6 +60,7 @@ mod tests {
         assert!(DhtError::BootstrapFailed.to_string().is_ascii());
         assert!(DhtError::PublishFailed.to_string().is_ascii());
         assert!(DhtError::PublishNoClosestContacts.to_string().is_ascii());
+        assert!(DhtError::PublishLookupPartiallyPaced.to_string().is_ascii());
         assert!(
             DhtError::PublishNoAcceptedContacts {
                 closest_contacts_considered: 3

@@ -14,39 +14,234 @@
 //! entry is an unexpired ban.
 
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     net::Ipv4Addr,
     time::{Duration, Instant},
 };
 
 use parking_lot::Mutex;
+use uuid::Uuid;
 
 /// eMule `CLIENTBANTIME` -- the ban time-to-live (`Opcodes.h:118`,
 /// `HR2MS(4)` = 4 hours).
 pub const CLIENT_BAN_TIME: Duration = Duration::from_secs(4 * 60 * 60);
 
 /// Number of entries physically retained by each in-memory ban index.
-///
-/// This is a diagnostic snapshot, not an atomic view: concurrent updates may
-/// occur between reading the IP and user-hash indexes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BanStoreRetainedCounts {
     pub ip: usize,
     pub user_hash: usize,
 }
 
-/// Shared, in-memory client ban store keyed by both IPv4 address and 16-byte
-/// user hash, each entry carrying its expiry instant (placed-at + 4h TTL).
-///
-/// All methods take `&self`; the interior `Mutex` makes the store cheap to share
-/// behind an `Arc` across the inbound listener, the outbound download driver,
-/// the UDP reask runtime, and the core source-add path.
+/// The legacy operation selects all usable keys for a client.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BanScope {
+    Peer,
+    Ipv4,
+    Both,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BanOrigin {
+    Automatic,
+    Upload,
+    UploadQueue,
+    DownloadSource,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum BanKey {
+    Peer([u8; 16]),
+    Ipv4(Ipv4Addr),
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct ClientBan {
+    pub id: Uuid,
+    pub key: BanKey,
+    pub origin: BanOrigin,
+    pub expires_in_seconds: u64,
+}
+
+#[derive(Debug)]
+pub struct ClientBanPage {
+    pub entries: Vec<ClientBan>,
+    pub next_after: Option<Uuid>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BanOutcome {
+    pub scope: BanScope,
+    pub banned: bool,
+    pub changed: bool,
+    pub retired_uploads: usize,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct BanKeys {
+    pub(crate) ip: Option<Ipv4Addr>,
+    pub(crate) peer: Option<[u8; 16]>,
+}
+
+impl BanKeys {
+    pub(crate) fn new(ip: Option<Ipv4Addr>, peer: Option<[u8; 16]>) -> Self {
+        Self {
+            ip: ip.filter(|ip| !ip.is_unspecified()),
+            peer: peer.filter(|hash| *hash != [0; 16]),
+        }
+    }
+
+    pub(crate) fn select(self, scope: BanScope) -> anyhow::Result<Self> {
+        match scope {
+            BanScope::Both => {
+                anyhow::ensure!(
+                    self.ip.is_some() || self.peer.is_some(),
+                    "client has no usable ban target"
+                );
+                Ok(self)
+            }
+            BanScope::Peer => {
+                anyhow::ensure!(
+                    self.peer
+                        .as_ref()
+                        .is_some_and(emulebb_metadata::has_usable_peer_user_hash),
+                    "client has no usable peer identity"
+                );
+                Ok(Self { ip: None, ..self })
+            }
+            BanScope::Ipv4 => {
+                anyhow::ensure!(self.ip.is_some(), "client has no usable IPv4 address");
+                Ok(Self { peer: None, ..self })
+            }
+        }
+    }
+
+    fn targets(self) -> impl Iterator<Item = BanKey> {
+        self.ip
+            .map(BanKey::Ipv4)
+            .into_iter()
+            .chain(self.peer.map(BanKey::Peer))
+    }
+
+    fn scope(self) -> BanScope {
+        match (self.ip, self.peer) {
+            (Some(_), Some(_)) => BanScope::Both,
+            (Some(_), None) => BanScope::Ipv4,
+            _ => BanScope::Peer,
+        }
+    }
+}
+
+/// A removed row may revoke only the keys it placed. Keep this link only
+/// for operator entries, and expire it with the exact placement.
+#[derive(Clone, Copy, Debug)]
+struct Placement {
+    id: Uuid,
+    until: Instant,
+    origin: BanOrigin,
+    upload: Option<Uuid>,
+}
+
+#[derive(Debug, Default)]
+struct BanIndex {
+    entries: HashMap<BanKey, Placement>,
+    by_id: BTreeMap<Uuid, BanKey>,
+    // Original keys let an operation on a retired upload report an
+    // independent ban that still applies to the same peer.
+    uploads: HashMap<Uuid, BanKeys>,
+    address_count: usize,
+    next_reclaim: Option<Instant>,
+}
+
+impl BanIndex {
+    fn active(&self, key: BanKey, now: Instant) -> bool {
+        self.entries
+            .get(&key)
+            .is_some_and(|entry| entry.until > now)
+    }
+
+    fn remove(&mut self, key: BanKey) -> Option<Placement> {
+        let entry = self.entries.remove(&key)?;
+        self.by_id.remove(&entry.id);
+        self.address_count -= usize::from(matches!(key, BanKey::Ipv4(_)));
+        if let Some(upload) = entry.upload
+            && self.uploads.get(&upload).is_some_and(|original| {
+                !original.targets().any(|other| {
+                    self.entries
+                        .get(&other)
+                        .is_some_and(|ban| ban.upload == Some(upload))
+                })
+            })
+        {
+            self.uploads.remove(&upload);
+        }
+        Some(entry)
+    }
+
+    fn prune_expired(&mut self, now: Instant) {
+        self.next_reclaim = Some(now + CLIENT_BAN_TIME);
+        let BanIndex {
+            entries,
+            by_id,
+            uploads,
+            address_count,
+            ..
+        } = self;
+        entries.retain(|key, entry| {
+            if entry.until > now {
+                return true;
+            }
+            by_id.remove(&entry.id);
+            *address_count -= usize::from(matches!(key, BanKey::Ipv4(_)));
+            false
+        });
+        uploads.retain(|row, original| {
+            original.targets().any(|key| {
+                entries
+                    .get(&key)
+                    .is_some_and(|entry| entry.upload == Some(*row))
+            })
+        });
+    }
+
+    fn place(
+        &mut self,
+        keys: BanKeys,
+        origin: BanOrigin,
+        upload: Option<(Uuid, BanKeys)>,
+        now: Instant,
+    ) {
+        // Offline source controls outlive the network's maintenance loop.
+        // Sweep at most once per TTL on writes, never on packet admission.
+        if self.next_reclaim.is_none_or(|deadline| now >= deadline) {
+            self.prune_expired(now);
+        }
+        for key in keys.targets() {
+            self.remove(key);
+            let id = Uuid::new_v4();
+            self.entries.insert(
+                key,
+                Placement {
+                    id,
+                    until: now + CLIENT_BAN_TIME,
+                    origin,
+                    upload: upload.map(|(row, _)| row),
+                },
+            );
+            self.address_count += usize::from(matches!(key, BanKey::Ipv4(_)));
+            self.by_id.insert(id, key);
+        }
+        if let Some((id, original)) = upload {
+            self.uploads.insert(id, original);
+        }
+    }
+}
+
+/// Every scope uses the same four-hour monotonic expiry. Only placement
+/// changes touch the ordered index, peer lookups stay constant-time.
 #[derive(Debug, Default)]
 pub struct BanStore {
-    /// IP -> ban expiry (`m_bannedList`).
-    by_ip: Mutex<HashMap<Ipv4Addr, Instant>>,
-    /// User hash -> ban expiry (`m_bannedHashList`).
-    by_hash: Mutex<HashMap<[u8; 16], Instant>>,
+    inner: Mutex<BanIndex>,
 }
 
 impl BanStore {
@@ -65,13 +260,9 @@ impl BanStore {
 
     /// `ban`, parameterised on the placement instant for deterministic tests.
     pub fn ban_at(&self, ip: Option<Ipv4Addr>, user_hash: Option<[u8; 16]>, now: Instant) {
-        let until = now + CLIENT_BAN_TIME;
-        if let Some(ip) = ip.filter(|ip| !ip.is_unspecified()) {
-            self.by_ip.lock().insert(ip, until);
-        }
-        if let Some(user_hash) = user_hash.filter(|hash| hash != &[0u8; 16]) {
-            self.by_hash.lock().insert(user_hash, until);
-        }
+        self.inner
+            .lock()
+            .place(BanKeys::new(ip, user_hash), BanOrigin::Automatic, None, now);
     }
 
     /// Whether `ip` currently has an unexpired ban
@@ -83,7 +274,7 @@ impl BanStore {
 
     #[must_use]
     pub fn is_ip_banned_at(&self, ip: Ipv4Addr, now: Instant) -> bool {
-        Self::lookup_alive(&self.by_ip, &ip, now)
+        self.inner.lock().active(BanKey::Ipv4(ip), now)
     }
 
     /// Whether `user_hash` currently has an unexpired ban
@@ -95,7 +286,7 @@ impl BanStore {
 
     #[must_use]
     pub fn is_hash_banned_at(&self, user_hash: &[u8; 16], now: Instant) -> bool {
-        Self::lookup_alive(&self.by_hash, user_hash, now)
+        self.inner.lock().active(BanKey::Peer(*user_hash), now)
     }
 
     /// Whether the client identified by `ip` and/or `user_hash` is banned by
@@ -112,17 +303,17 @@ impl BanStore {
         user_hash: Option<&[u8; 16]>,
         now: Instant,
     ) -> bool {
-        user_hash.is_some_and(|hash| self.is_hash_banned_at(hash, now))
-            || ip.is_some_and(|ip| self.is_ip_banned_at(ip, now))
+        let index = self.inner.lock();
+        BanKeys::new(ip, user_hash.copied())
+            .targets()
+            .any(|key| index.active(key, now))
     }
 
     /// Lift any ban on `ip` and/or `user_hash` (the manual `UnBan` path).
     pub fn unban(&self, ip: Option<Ipv4Addr>, user_hash: Option<&[u8; 16]>) {
-        if let Some(ip) = ip {
-            self.by_ip.lock().remove(&ip);
-        }
-        if let Some(user_hash) = user_hash {
-            self.by_hash.lock().remove(user_hash);
+        let mut index = self.inner.lock();
+        for key in BanKeys::new(ip, user_hash.copied()).targets() {
+            index.remove(key);
         }
     }
 
@@ -130,24 +321,116 @@ impl BanStore {
     /// entries as not-banned (matching the master's tick comparison), so this is
     /// only a memory reclaim; it can be called periodically.
     pub fn prune_expired(&self, now: Instant) {
-        self.by_ip.lock().retain(|_, until| *until > now);
-        self.by_hash.lock().retain(|_, until| *until > now);
+        self.inner.lock().prune_expired(now);
     }
 
     /// Return the number of entries physically retained by each ban index.
     #[must_use]
     pub fn retained_entry_counts(&self) -> BanStoreRetainedCounts {
-        let ip = self.by_ip.lock().len();
-        let user_hash = self.by_hash.lock().len();
-        BanStoreRetainedCounts { ip, user_hash }
+        let index = self.inner.lock();
+        BanStoreRetainedCounts {
+            ip: index.address_count,
+            user_hash: index.entries.len() - index.address_count,
+        }
     }
 
-    fn lookup_alive<K: std::hash::Hash + Eq>(
-        map: &Mutex<HashMap<K, Instant>>,
-        key: &K,
+    /// Upload rows may disappear as a result of this operation. An old
+    /// row ID never grants authority over a subsequent placement.
+    pub(crate) fn operator(
+        &self,
+        live: Option<BanKeys>,
+        origin: BanOrigin,
+        row: Option<Uuid>,
+        scope: BanScope,
+        ban: bool,
         now: Instant,
-    ) -> bool {
-        map.lock().get(key).is_some_and(|until| *until > now)
+    ) -> anyhow::Result<Option<(BanKeys, BanOutcome)>> {
+        let mut index = self.inner.lock();
+        let original = match live {
+            Some(keys) => keys,
+            None if !ban => {
+                let Some(keys) = row.and_then(|id| index.uploads.get(&id).copied()) else {
+                    return Ok(None);
+                };
+                keys
+            }
+            None => return Ok(None),
+        };
+        let mut keys = original.select(scope)?;
+        if live.is_none() {
+            let owns = |key| {
+                index.entries.get(&key).is_some_and(|entry| {
+                    entry.upload == row && entry.origin == origin && entry.until > now
+                })
+            };
+            keys.ip = keys.ip.filter(|ip| owns(BanKey::Ipv4(*ip)));
+            keys.peer = keys.peer.filter(|peer| owns(BanKey::Peer(*peer)));
+            if keys.ip.is_none() && keys.peer.is_none() {
+                return Ok(None);
+            }
+        }
+        let mut changed = false;
+        if ban {
+            index.place(keys, origin, row.map(|id| (id, original)), now);
+            changed = true;
+        } else {
+            for key in keys.targets() {
+                changed |= index.remove(key).is_some_and(|entry| entry.until > now);
+            }
+        }
+        let banned = original.targets().any(|key| index.active(key, now));
+        Ok(Some((
+            keys,
+            BanOutcome {
+                scope: keys.scope(),
+                banned,
+                changed,
+                retired_uploads: 0,
+            },
+        )))
+    }
+
+    /// Examine at most one bounded page, including expired records awaiting
+    /// reclamation. A page with a continuation can contain no active bans.
+    pub fn page(&self, after: Option<Uuid>, limit: usize) -> anyhow::Result<ClientBanPage> {
+        use std::ops::Bound::{Excluded, Unbounded};
+        anyhow::ensure!(
+            (1..=100).contains(&limit),
+            "ban page limit must be 1 to 100"
+        );
+        let index = self.inner.lock();
+        let now = Instant::now();
+        let mut rows = index
+            .by_id
+            .range((after.map_or(Unbounded, Excluded), Unbounded));
+        let mut entries = Vec::with_capacity(limit);
+        let mut last = None;
+        for (&id, &key) in rows.by_ref().take(limit) {
+            last = Some(id);
+            let placement = index.entries[&key];
+            if placement.until > now {
+                let remaining = placement.until.duration_since(now);
+                entries.push(ClientBan {
+                    id,
+                    key,
+                    origin: placement.origin,
+                    expires_in_seconds: remaining.as_secs()
+                        + u64::from(remaining.subsec_nanos() != 0),
+                });
+            }
+        }
+        Ok(ClientBanPage {
+            entries,
+            next_after: if rows.next().is_some() { last } else { None },
+        })
+    }
+
+    /// A refreshed ban has a different ID even for the same address.
+    pub fn revoke(&self, id: Uuid) -> Option<BanKey> {
+        let mut index = self.inner.lock();
+        let key = *index.by_id.get(&id)?;
+        let entry = index.remove(key)?;
+        (entry.until > Instant::now()).then_some(key)
     }
 }
 
@@ -221,6 +504,34 @@ mod tests {
     }
 
     #[test]
+    fn offline_operator_bans_reclaim_expired_placements_without_a_network_timer() {
+        let bans = BanStore::new();
+        let start = Instant::now();
+        for batch in 0..4 {
+            let now = start + CLIENT_BAN_TIME * batch;
+            for i in 0..8_u8 {
+                let ip = Ipv4Addr::new(192, 0, batch as u8, i + 1);
+                let keys = BanKeys::new(Some(ip), None);
+                bans.operator(
+                    Some(keys),
+                    BanOrigin::DownloadSource,
+                    None,
+                    BanScope::Ipv4,
+                    true,
+                    now,
+                )
+                .unwrap()
+                .unwrap();
+            }
+            let index = bans.inner.lock();
+            assert_eq!(index.entries.len(), 8);
+            assert_eq!(index.by_id.len(), 8);
+            assert_eq!(index.address_count, 8);
+            assert!(index.uploads.is_empty());
+        }
+    }
+
+    #[test]
     fn prune_expired_reclaims_only_expired_entries() {
         let store = BanStore::new();
         let start = Instant::now();
@@ -247,10 +558,15 @@ mod tests {
                 user_hash: 1,
             }
         );
-        assert!(!store.by_ip.lock().contains_key(&expired_ip));
-        assert!(!store.by_hash.lock().contains_key(&HASH_A));
-        assert!(store.by_ip.lock().contains_key(&fresh_ip));
-        assert!(store.by_hash.lock().contains_key(&HASH_B));
+        {
+            let index = store.inner.lock();
+            assert_eq!(index.by_id.len(), 2);
+            assert!(!index.entries.contains_key(&BanKey::Ipv4(expired_ip)));
+            assert!(!index.entries.contains_key(&BanKey::Peer(HASH_A)));
+            for key in [BanKey::Ipv4(fresh_ip), BanKey::Peer(HASH_B)] {
+                assert_eq!(index.by_id.get(&index.entries[&key].id), Some(&key));
+            }
+        }
         assert!(store.is_banned_at(Some(fresh_ip), Some(&HASH_B), prune_at));
     }
 }

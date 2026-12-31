@@ -152,6 +152,99 @@ impl AsRef<[u8]> for DiagnosticBundleBody {
     }
 }
 
+fn capture_slot(state: &RestState) -> Result<tokio::sync::OwnedSemaphorePermit, Box<Response>> {
+    // WHY: a caller can retain a completed body indefinitely. Bound aggregate
+    // capture work and backing until that body is actually dropped, not queued.
+    state
+        .diagnostic_capture
+        .clone()
+        .try_acquire_owned()
+        .map_err(|reason| {
+            let response = api_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                ErrorCode::ServiceBusy,
+                "a diagnostic capture or its response is already active",
+            )
+            .into_response();
+            Box::new(match reason {
+                tokio::sync::TryAcquireError::NoPermits => {
+                    super::resource::retry_after_capacity(response)
+                }
+                tokio::sync::TryAcquireError::Closed => response,
+            })
+        })
+}
+
+fn diagnostic_response(bundle: Box<[u8]>, capture: tokio::sync::OwnedSemaphorePermit) -> Response {
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::CONTENT_LENGTH, bundle.len().to_string())
+        .body(Body::from(Bytes::from_owner(DiagnosticBundleBody {
+            bytes: bundle,
+            _capture: capture,
+        })))
+        .expect("diagnostic response must be valid")
+}
+
+/// Install the host's allowlisted support reader for its active profile.
+/// A worker retains the provider and its profile lease through cancellation.
+/// The request cannot select a path, a private bundle or an alternate reader.
+#[derive(Clone)]
+pub struct SupportReportCapture(
+    std::sync::Arc<dyn Fn() -> anyhow::Result<serde_json::Value> + Send + Sync>,
+);
+
+impl SupportReportCapture {
+    pub fn new(
+        read: impl Fn() -> anyhow::Result<serde_json::Value> + Send + Sync + 'static,
+    ) -> Self {
+        Self(std::sync::Arc::new(read))
+    }
+
+    fn encode(self) -> anyhow::Result<Box<[u8]>> {
+        const MAX_RESPONSE_BYTES: usize = 128 * 1024;
+        let report = (self.0)()?;
+        let (_, axum::Json(envelope)) = api_ok(report);
+        let bytes = crate::diagnostic_bundle::json_encoded_len(&envelope)?;
+        anyhow::ensure!(
+            bytes <= MAX_RESPONSE_BYTES,
+            "support report exceeds response budget"
+        );
+        let mut encoded = Vec::with_capacity(bytes);
+        serde_json::to_writer(&mut encoded, &envelope)?;
+        Ok(encoded.into_boxed_slice())
+    }
+}
+
+pub(crate) async fn support_report(
+    State(state): State<RestState>,
+    provider: Option<axum::Extension<SupportReportCapture>>,
+) -> Response {
+    let Some(axum::Extension(provider)) = provider else {
+        return api_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            ErrorCode::ServiceBusy,
+            "support report is unavailable for this listener",
+        )
+        .into_response();
+    };
+    let capture = match capture_slot(&state) {
+        Ok(permit) => permit,
+        Err(response) => return *response,
+    };
+    // Do not expose filesystem, worker or parser diagnostics to a support export.
+    match tokio::task::spawn_blocking(move || (provider.encode(), capture)).await {
+        Ok((Ok(bytes), permit)) => diagnostic_response(bytes, permit),
+        _ => api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            ErrorCode::InternalError,
+            "could not read the limited support report",
+        )
+        .into_response(),
+    }
+}
+
 pub(crate) async fn capture_diagnostic_bundle(
     State(state): State<RestState>,
     body: Bytes,
@@ -178,26 +271,12 @@ pub(crate) async fn capture_diagnostic_bundle(
         )
         .into_response();
     }
-    // WHY: a caller can retain a completed body indefinitely. Bound aggregate
-    // capture work and backing until that body is actually dropped, not queued.
-    let Ok(capture) = state.diagnostic_capture.clone().try_acquire_owned() else {
-        return api_error(
-            StatusCode::SERVICE_UNAVAILABLE,
-            ErrorCode::ServiceBusy,
-            "a diagnostic capture or its response is already active",
-        )
-        .into_response();
+    let capture = match capture_slot(&state) {
+        Ok(permit) => permit,
+        Err(response) => return *response,
     };
     match capture_bundle(&state, request.max_bytes, capture).await {
-        Ok((bundle, capture)) => Response::builder()
-            .status(StatusCode::OK)
-            .header(header::CONTENT_TYPE, "application/json")
-            .header(header::CONTENT_LENGTH, bundle.len().to_string())
-            .body(Body::from(Bytes::from_owner(DiagnosticBundleBody {
-                bytes: bundle,
-                _capture: capture,
-            })))
-            .expect("diagnostic bundle response must be valid"),
+        Ok((bundle, capture)) => diagnostic_response(bundle, capture),
         Err(error) if error.is::<tokio::task::JoinError>() => api_error(
             StatusCode::INTERNAL_SERVER_ERROR,
             ErrorCode::InternalError,

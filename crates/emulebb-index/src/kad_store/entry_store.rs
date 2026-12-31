@@ -12,6 +12,31 @@ use time::OffsetDateTime;
 
 use super::publish_journal::{MAX_PENDING_ROWS, PublishJournal};
 
+/// Result of admitting a source or note to the local Kad index.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KadFilePublishOutcome {
+    /// Added a new publisher at the stock pre-insertion load.
+    Inserted(u8),
+    /// Updated an existing publisher in place at the current load.
+    Refreshed(u8),
+    /// Recycled the oldest slot for this file.
+    Replaced,
+    /// The store did not accept the publication.
+    Refused,
+}
+
+impl KadFilePublishOutcome {
+    /// Only accepted publications may produce a KADEMLIA2_PUBLISH_RES.
+    #[must_use]
+    pub fn reply_load(self) -> Option<u8> {
+        match self {
+            Self::Inserted(load) | Self::Refreshed(load) => Some(load),
+            Self::Replaced => Some(100),
+            Self::Refused => None,
+        }
+    }
+}
+
 pub(super) trait FilePublish {
     fn observed_at(&self) -> OffsetDateTime;
     fn target(&self) -> NodeId;
@@ -59,15 +84,14 @@ impl<T: FilePublish> FileEntries<T> {
             .map(|(&position, &target)| (position, &self.buckets[&(target, position)]))
     }
 
-    /// Return the stock load computed from the pre-admission target count.
     pub(super) fn upsert(
         &mut self,
-        position: u64,
+        next_position: &mut u64,
         per_file_capacity: usize,
         capacity: usize,
         entry: T,
         on_change: impl FnOnce(Option<&T>, &T),
-    ) -> u8 {
+    ) -> KadFilePublishOutcome {
         let target = entry.target();
         let mut count = 0;
         let mut oldest = None;
@@ -90,21 +114,28 @@ impl<T: FilePublish> FileEntries<T> {
             self.by_age.remove(&(existing.observed_at(), key));
             self.by_age.insert((entry.observed_at(), key));
             *existing = entry;
-            return load;
+            return KadFilePublishOutcome::Refreshed(load);
         }
 
-        // WHY: Stock recycles only once the target already exceeds its cap.
-        // Global pressure must never displace a different file.
-        let previous = if count > per_file_capacity {
-            Some(self.remove(oldest.unwrap()))
-        } else if self.len() >= capacity {
-            return 100;
-        } else {
-            None
-        };
+        // WHY: Stock recycles only once this file exceeds its cap. A full
+        // store must still allow that replacement, which reports load 100.
+        let replace = count > per_file_capacity;
+        if !replace && self.len() >= capacity {
+            return KadFilePublishOutcome::Refused;
+        }
+
+        let position = *next_position;
+        *next_position = position
+            .checked_add(1)
+            .expect("Kad publish position exhausted");
+        let previous = replace.then(|| self.remove(oldest.unwrap()));
         on_change(previous.as_ref(), &entry);
         self.insert(position, entry);
-        if previous.is_some() { 100 } else { load }
+        if replace {
+            KadFilePublishOutcome::Replaced
+        } else {
+            KadFilePublishOutcome::Inserted(load)
+        }
     }
 
     fn insert(&mut self, position: u64, entry: T) {

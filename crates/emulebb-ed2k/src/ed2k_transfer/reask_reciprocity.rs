@@ -26,9 +26,9 @@ use crate::ed2k_client_udp::reciprocity::{
 };
 use crate::ed2k_client_udp::service::TransferReaskInfo;
 
+use super::Ed2kTransferRuntime;
 use super::model::Ed2kTransferState;
 use super::upload_queue::Ed2kWaitingReaskLookup;
-use super::{Ed2kSharedEntry, Ed2kTransferRuntime};
 
 #[cfg(feature = "packet-diagnostics")]
 const DIAGNOSTIC_QUEUE_PRESSURE_TTL: Duration = Duration::from_secs(30);
@@ -205,6 +205,27 @@ impl Ed2kTransferRuntime {
         ))
     }
 
+    /// Reacquire current bits after the queue lookup. Both lookups use
+    /// in-memory indexes. A busy owner can still return the queue rank.
+    fn partial_reask_parts(&self, hash: &Ed2kHash, file_size: u64) -> Option<Vec<bool>> {
+        let catalog = self.shared_catalog.try_read().ok()?;
+        let entry = catalog.entry_by_hash(hash)?;
+        if entry.verified_complete || entry.file_size != file_size {
+            return None;
+        }
+        let sessions = self.job_storage.try_lock().ok()?;
+        let session = sessions.for_hash(hash)?;
+        let (at, readable) = session.readable_payload?;
+        if session.storage_unavailable
+            || at.elapsed() >= super::store::ED2K_RESUME_CHECKPOINT_INTERVAL
+            || entry.verified_ranges.last()?.end > readable
+        {
+            return None;
+        }
+        drop(sessions);
+        Some(entry.complete_parts.clone())
+    }
+
     /// Build the uploader's reply to an inbound `OP_REASKFILEPING` (or `None` for
     /// the deliberate-silence cases). Locates the sender in the global upload
     /// queue by stock `(ip, udp_port, allow_unique_ip_fallback=true)` semantics,
@@ -234,20 +255,27 @@ impl Ed2kTransferRuntime {
         // The by-hash index resolves the unique non-hint entry in O(1); a bare
         // compatibility hint is never indexed and never servable, so the follow-up
         // `is_servable` filter reproduces the previous `find(servable && hash)` scan.
-        let serving_entry = {
+        let (file_size, is_partial, revision) = {
             let catalog = self.shared_catalog.read().await;
-            catalog
-                .index_by_hash(&file_hash)
-                .map(|idx| catalog[idx].clone())
-                .filter(Ed2kSharedEntry::is_servable)
+            let entry = catalog
+                .entry_by_hash(&file_hash)
+                .filter(|entry| entry.is_servable());
+            // Check readiness while the read guard still pins this lookup. A
+            // later page can add the hash. Silence preserves the remote queue.
+            if entry.is_none()
+                && self
+                    .shared_catalog_hydration_pending
+                    .load(std::sync::atomic::Ordering::Acquire)
+            {
+                return Ok(None);
+            }
+            let revision = entry
+                .filter(|entry| entry.verified_complete)
+                .map(|_| catalog.source_membership_revision());
+            let partial = entry.is_some_and(|entry| !entry.verified_complete);
+            (entry.map(|entry| entry.file_size), partial, revision)
         };
-        let file_shared = serving_entry.is_some();
-        let file_size = serving_entry.as_ref().map(|entry| entry.file_size);
-        let our_part_status = serving_entry.and_then(|e| {
-            // A complete file advertises full availability (`None` = complete, no
-            // partstatus bitmap); a partfile advertises its per-part bitmap.
-            (!e.verified_complete && !e.complete_parts.is_empty()).then(|| e.complete_parts.clone())
-        });
+        let file_shared = file_size.is_some();
 
         let now = Instant::now();
         let (lookup, actual_waiting_user_count, queue_size) = {
@@ -266,7 +294,13 @@ impl Ed2kTransferRuntime {
                 // waiter and uses that client's version for both wire shapes.
                 let (part_status, complete_source_count) =
                     decode_reask_file_ping_state(tail, client.udp_version, Some(file_size))?;
-                queue.refresh_waiting_reask_state(client, part_status, complete_source_count, now);
+                queue.refresh_waiting_reask_state(
+                    client,
+                    part_status,
+                    complete_source_count,
+                    revision,
+                    now,
+                );
             }
             (lookup, waiting_user_count, queue_size)
         };
@@ -317,6 +351,18 @@ impl Ed2kTransferRuntime {
             queue_size,
         };
 
+        // WHY: preserve the waiter's rank without probing disk per packet.
+        // A present but empty slice plus file_size encodes clear physical
+        // bits. Omitting the slice would advertise a complete source.
+        let our_part_status = file_size
+            .filter(|_| {
+                is_partial && req.file_matches && located.is_some_and(|peer| peer.udp_version > 3)
+            })
+            .map(|size| {
+                self.partial_reask_parts(&file_hash, size)
+                    .unwrap_or_default()
+            });
+
         // Framing comes from the located client; for an unlocated FileNotFound /
         // QueueFull we have no hash/crypt context, so reply in the clear.
         let framing = ReciprocityReplyFraming {
@@ -338,40 +384,66 @@ impl Ed2kTransferRuntime {
     /// to advertise in an outbound `OP_REASKFILEPING` (verified pieces, only for
     /// an incomplete partfile) and our complete-source count. Mirrors the
     /// partstatus eMule sends with a reask when `GetUDPVersion() > 3`.
-    pub(crate) async fn reask_transfer_info(&self, file_hash: &Ed2kHash) -> TransferReaskInfo {
-        let hex = file_hash.to_string();
-        let Ok(Some(token)) = self.resolve_protocol_job(&hex).await else {
-            return TransferReaskInfo {
-                file_size: None,
-                part_status: None,
-                complete_source_count: 0,
-            };
+    pub(crate) async fn reask_transfer_info(
+        &self,
+        file_hash: &Ed2kHash,
+    ) -> anyhow::Result<Option<(emulebb_metadata::JobToken, TransferReaskInfo)>> {
+        // Resolve ownership in the existing single read per admitted file.
+        // Read pressure defers a send without evicting its waiter.
+        let Some(job) = self.protocol_download(*file_hash).await?.filter(|job| {
+            job.intent == emulebb_metadata::DownloadIntent::Started
+                && job.storage_failure.is_none()
+                && !job.payload_verified
+        }) else {
+            return Ok(None);
         };
-        match self.manifest(token).await {
-            // Incomplete partfile: advertise which pieces we already hold.
-            Ok(manifest) if !manifest.completed && !manifest.pieces.is_empty() => {
-                let total_parts = manifest.pieces.len();
-                let part_status = manifest
-                    .pieces
-                    .iter()
-                    .map(|piece| piece.state == Ed2kTransferState::Verified)
-                    .collect();
-                // Complete-source hint: retained source status advertising every part
-                // (eMule `m_nCompleteSourcesCount`). Optional, gated on udp_version > 2.
-                let complete_source_count = self.known_complete_source_count(token, total_parts);
-                TransferReaskInfo {
-                    file_size: Some(manifest.file_size),
-                    part_status: Some(part_status),
-                    complete_source_count,
+        let token = job.token;
+        let allocated = job.storage.is_some();
+        drop(job);
+        if !allocated {
+            return Ok(Some((token, TransferReaskInfo::default())));
+        }
+        // WHY: a cached manifest can outlive pieces.bin. Recheck only the due
+        // file under the same job fence as TCP serving. A busy read must defer
+        // the ping, never turn an error into a complete-file status.
+        let io = self.lock_manifest(token).await;
+        let Some(manifest) = self
+            .load_manifest_optional_unlocked(token)
+            .await?
+            .filter(|manifest| !manifest.completed && !manifest.pieces.is_empty())
+        else {
+            return Ok(Some((token, TransferReaskInfo::default())));
+        };
+        let file_size = manifest.file_size;
+        let piece_size = manifest.piece_size;
+        let verified_end = manifest.verified_ranges.last().map_or(0, |range| range.end);
+        let mut parts = manifest
+            .pieces
+            .iter()
+            .map(|piece| piece.state == Ed2kTransferState::Verified)
+            .collect::<Vec<_>>();
+        // A loss may need the owner's manifest edit allowance for retirement.
+        drop(manifest);
+        if verified_end == 0 {
+            parts.fill(false);
+        } else {
+            let readable = self
+                .partial_readable_bytes(token, verified_end, &io)
+                .await?;
+            if readable < verified_end {
+                let through = usize::try_from(readable.checked_div(piece_size).unwrap_or(0))?;
+                if let Some(tail) = parts.get_mut(through..) {
+                    tail.fill(false);
                 }
             }
-            // Complete / unknown file: no partfile bitmap.
-            _ => TransferReaskInfo {
-                file_size: None,
-                part_status: None,
-                complete_source_count: 0,
-            },
         }
+        drop(io);
+        let info = TransferReaskInfo {
+            file_size: Some(file_size),
+            complete_source_count: self.known_complete_source_count(token, parts.len()),
+            part_status: Some(parts),
+        };
+        Ok(Some((token, info)))
     }
 }
 

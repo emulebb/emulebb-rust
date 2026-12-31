@@ -6,6 +6,9 @@ use emulebb_metadata::{
     MetadataTransferFileNameObservation, MetadataTransferSource,
 };
 
+mod search_callbacks;
+pub(crate) use search_callbacks::{SearchCallback, SearchCallbacks};
+
 // A name byte can take six JSON bytes. The remaining fields, including the
 // 64-byte ASCII category, decimal identities and success envelope, fit in 4 KiB.
 pub(crate) const DOWNLOAD_CREATE_WIRE_BYTES: usize = 6 * MAX_DOWNLOAD_NAME_BYTES + 4096;
@@ -110,9 +113,61 @@ impl EmulebbCore {
                 size: size_bytes,
                 evidence: DownloadAdmissionEvidence::default(),
             },
+            DownloadCreateSource::PeerBrowse {
+                browse_id,
+                hash,
+                name,
+                size_bytes,
+            } => {
+                let id = browse_id.parse::<u64>().context("invalid peer browse ID")?;
+                ensure!(
+                    id > 0 && id.to_string() == browse_id,
+                    "invalid peer browse ID"
+                );
+                let digest = hash.parse::<Ed2kHash>()?;
+                let registry = self.ed2k_transfers.peer_browse_registry().clone();
+                let (name, peer) = tokio::task::spawn_blocking(move || {
+                    registry
+                        .selected_download_peer(id, digest.0, size_bytes, &name)
+                        .map(|peer| (name, peer))
+                })
+                .await??;
+                let mut evidence = DownloadAdmissionEvidence::default();
+                if let Some((endpoint, user_hash)) = peer
+                    && let Ok((network, revoke)) = self.standalone_p2p_egress("browse download")
+                    && !revoke.is_cancelled()
+                    && self.browse_endpoint_allowed(&network, endpoint, Some(user_hash))
+                    && !self
+                        .ed2k_transfers
+                        .is_client_banned(Some(*endpoint.ip()), Some(&user_hash))
+                {
+                    // This is an ordinary remembered direct hint. Never grant
+                    // availability, reset a cooldown or dial outside scheduling.
+                    evidence.initial_peers.sources.push(MetadataTransferSource {
+                        ip: endpoint.ip().to_string(),
+                        tcp_port: endpoint.port(),
+                        user_hash: Some(hex::encode(user_hash)),
+                        connect_options: None,
+                        file_comment: String::new(),
+                        file_rating: 0,
+                    });
+                }
+                DownloadAdmissionInput {
+                    hash,
+                    name,
+                    size: Some(size_bytes),
+                    evidence,
+                }
+            }
         };
-        self.admit_download(input, request.category, request.intent, request.redownload)
-            .await
+        self.admit_download(
+            input,
+            request.category,
+            request.intent,
+            request.redownload,
+            None,
+        )
+        .await
     }
 
     pub async fn download_search_result(
@@ -141,6 +196,11 @@ impl EmulebbCore {
             lease: _seed_lease,
         } = owner.search_download_seed(session_id, claim_id).await?;
         let Some(seed) = value else { return Ok(None) };
+        let search_callback = if request.intent == emulebb_metadata::DownloadIntent::Started {
+            self.search_callback_hint(session_id, &seed).await
+        } else {
+            None
+        };
         let sources = search_source_hints(
             seed.source_client_id.zip(seed.source_client_port),
             seed.observations.iter().filter_map(|member| {
@@ -199,6 +259,7 @@ impl EmulebbCore {
             request.category,
             request.intent,
             request.redownload,
+            search_callback,
         )
         .await
         .map(Some)
@@ -210,6 +271,7 @@ impl EmulebbCore {
         category: Option<String>,
         intent: emulebb_metadata::DownloadIntent,
         redownload: bool,
+        search_callback: Option<SearchCallback>,
     ) -> Result<(bool, DownloadCreateReply)> {
         let DownloadAdmissionInput {
             hash,
@@ -236,6 +298,7 @@ impl EmulebbCore {
                 category,
                 redownload,
                 evidence,
+                search_callback,
                 runtime: Arc::clone(&self.ed2k_transfers),
                 attempts: Arc::clone(&self.download_attempts),
                 on_created: self.download_change_observer(),
@@ -265,7 +328,7 @@ impl EmulebbCore {
         };
         transfer.sources = transfer
             .sources
-            .max(self.ed2k_transfers.live_download_sources(token).len() as u32);
+            .max(self.ed2k_transfers.live_download_source_count(token));
         transfer.sources_transferring = self.ed2k_transfers.transferring_source_count(token);
         let speed_bps = self.ed2k_transfers.download_speed_bytes_per_sec(token);
         transfer.download_speed_ki_bps = speed_bps as f64 / 1024.0;

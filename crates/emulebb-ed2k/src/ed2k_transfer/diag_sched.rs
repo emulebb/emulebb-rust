@@ -67,7 +67,7 @@ pub(crate) fn upload_slot_closed(
 ) {
     let keys = upload_keys(peer, peer_hash, file_hash);
     // `reason` is the upload-funnel close cause (peer_cancelled | end_of_download |
-    // slot_recycled | rejected_never_granted | peer_disconnected) so rust vs MFC
+    // slot_recycled | rejected_never_granted | peer_disconnected | local_retirement) so rust vs MFC
     // "why did the upload peer leave" distributions diff directly.
     let body = json!({ "outcome": "closed", "reason": reason });
     emit(FAMILY, "upload_slot_closed", "info", keys, body);

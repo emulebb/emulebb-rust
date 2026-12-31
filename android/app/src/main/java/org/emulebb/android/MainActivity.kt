@@ -226,7 +226,9 @@ class MainActivity : Activity() {
         }
         regenerate = button("Regenerate API key") { key.setText(ShellFiles.newKey()) }
         save = button("Save settings", R.id.save_settings) { saveSettings(false) }
-        label("Starting enables the eD2K/Kad peer service; new profiles connect automatically. Incoming files are shared automatically.")
+        label("Starting enables eD2K and Kad. New profiles connect to known peers and share Incoming files automatically.")
+        label("Import lists in Servers or Kad in the WebUI. Automatic list downloads are off by default. Public STUN address checks are also off by default.")
+        label("Enable either in WebUI Settings and restart. Providers see your IP address and STUN servers see your UDP port. VPN Guard checks are separate.")
         storagePaths = label("", R.id.storage_paths)
         start = button("Start", R.id.start_service) { saveSettings(true) }
         stop = button("Stop daemon", R.id.stop_service) { requestStop(exit = false) }
@@ -261,7 +263,7 @@ class MainActivity : Activity() {
                 catch (_: android.content.ActivityNotFoundException) { error.text = "Install a browser to open the WebUI" }
             }
         }
-        label("Share version, service and Android details with recent app and daemon logs. The ZIP includes only share-safe log fields.")
+        label("The ZIP includes the app version, service state, Android version, device make and model, and supported processor types. Recent app and daemon events can include slow delivery timings and deferred cleanup counts. Choose who receives it.")
         shareDiagnostics = button("Share diagnostics", R.id.share_diagnostics) { shareDiagnosticReport() }
         label(if (television) "Enter the API key when the WebUI asks you to sign in."
             else "Client settings, sharing, transfers and diagnostics are available in the WebUI. Copy the API key into its sign-in screen.")

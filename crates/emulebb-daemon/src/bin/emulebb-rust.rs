@@ -21,7 +21,7 @@ use emulebb_daemon::{PersistenceQualification, run_with_persistence_qualificatio
 struct Cli {
     #[arg(
         long,
-        help = "Profile directory. Startup defaults to the executable directory. Required before settings or import. Relative paths use the caller's working directory."
+        help = "Profile directory. Startup defaults to the executable directory. Required before settings, import or check-backup. Relative paths use the caller's working directory."
     )]
     profile: Option<PathBuf>,
     #[command(subcommand)]
@@ -32,6 +32,17 @@ struct Cli {
 enum CliCommand {
     #[command(hide = true)]
     BuildInfo,
+    #[command(
+        about = "Check a native upgrade backup offline without restoring or changing files",
+        after_help = "Stop the daemon and all offline commands. Copy only the UUID from .emulebb-upgrade-<UUID>/backup in the original profile.\n  emulebb-rust --profile PATH check-backup UUID\nA passing check cannot verify external payloads. Manual rollback requires the matching earlier binary."
+    )]
+    CheckBackup {
+        #[arg(
+            value_name = "UUID",
+            help = "ID of one upgrade backup under the selected profile"
+        )]
+        id: uuid::Uuid,
+    },
     #[command(
         about = "Read or edit one saved application setting while the daemon is stopped",
         after_help = "  emulebb-rust --profile PATH settings get network.nickname"
@@ -93,6 +104,14 @@ async fn main() -> Result<()> {
         );
         return Ok(());
     }
+    if let Some(CliCommand::CheckBackup { id }) = &cli.command {
+        let profile = cli
+            .profile
+            .as_deref()
+            .context("--profile is required for check-backup")?;
+        println!("{}", emulebb_daemon::check_upgrade_backup(profile, *id)?);
+        return Ok(());
+    }
     if let Some(CliCommand::Settings { operation }) = &cli.command {
         use emulebb_daemon::{OfflineSettingsOperation, run_offline_settings};
         let path = cli
@@ -134,17 +153,20 @@ async fn main() -> Result<()> {
     }
     #[cfg(feature = "persistence-qualification")]
     let persistence_qualification = persistence_qualification_from_environment()?;
-    let signals = ProcessSignals::register();
+    let mut signals = ProcessSignals::register();
     let profile = DaemonProfile::load(cli.profile)?;
     // Keep profile ownership until the final diagnostic writer has drained too.
     let profile_lease = profile.profile_lease.clone();
     let logging_guard = logging::init(profile.profile_io_dir())?;
     #[cfg(not(feature = "persistence-qualification"))]
-    let result = run_with_process_signals(profile, signals).await;
+    let result = run_with_process_signals(profile, &mut signals).await;
     #[cfg(feature = "persistence-qualification")]
-    let result =
-        run_with_persistence_qualification_and_signals(profile, persistence_qualification, signals)
-            .await;
+    let result = run_with_persistence_qualification_and_signals(
+        profile,
+        persistence_qualification,
+        &mut signals,
+    )
+    .await;
     if let Err(error) = result.as_ref() {
         tracing::error!(error = ?error, "daemon terminated with an error");
     } else {
@@ -154,6 +176,8 @@ async fn main() -> Result<()> {
     let diagnostics = tokio::task::spawn_blocking(emulebb_diagnostics::shutdown_writer).await;
     logging_guard.shutdown().await;
     drop(profile_lease);
+    // Keep console subscriptions through the final log and ownership drains.
+    drop(signals);
     #[cfg(feature = "packet-diagnostics")]
     diagnostics.context("packet diagnostic writer shutdown task failed")??;
     result

@@ -28,7 +28,7 @@ permissions:
 env:
   FUZZ_TOOLCHAIN: nightly-2026-07-15
   MINIUPNP_REF: 4e7a10948004ca2085ac8103e14fc77edb898b4c
-  PCPNATPMP_REF: fc441bde5ecb3eb960be93e1cc6a880aff704cfc
+  PCPNATPMP_REF: 6dc6ed2b8458015483fcc48b5828752447aa7245
 
 jobs:
   parser-fuzz:
@@ -175,6 +175,20 @@ jobs:
               -artifact_prefix="$artifacts/" \
               2>&1 | tee "$reports/$target.log"
           done
+
+      - name: Exercise seeded Kad routing sequences
+        if: ${{ !inputs.compile_only }}
+        shell: bash
+        env:
+          CARGO_TARGET_DIR: ${{ runner.temp }}/emulebb-rust-out/builds/rust/target
+          FUZZ_OUTPUT: ${{ runner.temp }}/emulebb-rust-out/fuzz
+          EMULEBB_ROUTING_SEED: ${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          log="$FUZZ_OUTPUT/reports/routing-model.log"
+          cargo test --locked -p emulebb-kad-routing --test routing_model -- \
+            --nocapture --test-threads=1 2>&1 | tee "$log"
+          grep -q "^routing-budget seed=$EMULEBB_ROUTING_SEED cases=12 " "$log"
 
       - name: Retain fuzz logs and crashing inputs
         if: always()

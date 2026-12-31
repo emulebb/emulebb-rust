@@ -9,20 +9,25 @@ use crate::{client_udp_version::local_client_udp_version, ed2k_string::Ed2kStrin
 use super::client_software::StockUploadSoftware;
 use super::hello_buddy::hello_buddy_snapshot;
 use super::hello_miscoptions::{
-    MiscOptions1, decode_misc_options1, decode_misc_options2_connect_options,
+    MiscOptions1, decode_misc_options1, decode_misc_options2_connect_options, hello_crypt_options,
 };
 use super::{
     CT_EMULE_BUDDYIP, CT_EMULE_BUDDYUDP, CT_EMULE_MISCOPTIONS1, CT_EMULE_MISCOPTIONS2,
     CT_EMULE_UDPPORTS, CT_EMULE_VERSION, CT_MOD_VERSION, CT_NAME, CT_VERSION, EDONKEY_VERSION,
-    EMULE_ADVERTISED_KAD_VERSION, EMULE_CRYPT_REQUESTS, EMULE_CRYPT_SUPPORTS, EMULE_INFO_FEATURES,
-    EMULE_PROTOCOL_VERSION, EMULE_SECURE_IDENT_VERSION, EMULE_VERSION_MAJOR, EMULE_VERSION_MINOR,
-    EMULE_VERSION_SHORT, EMULE_VERSION_UPDATE, ET_COMMENTS, ET_COMPATIBLECLIENT, ET_COMPRESSION,
-    ET_EXTENDEDREQUEST, ET_FEATURES, ET_SOURCEEXCHANGE, ET_UDPPORT, ET_UDPVER, Ed2kHelloIdentity,
-    OP_EDONKEYPROT, OP_EMULEINFO, OP_EMULEINFOANSWER, OP_EMULEPROT, OP_HELLO, OP_HELLOANSWER,
-    TAG_SHORT_NAME_MASK, TAGTYPE_BLOB, TAGTYPE_BOOL, TAGTYPE_BOOLARRAY, TAGTYPE_BSOB,
-    TAGTYPE_FLOAT32, TAGTYPE_STR1, TAGTYPE_STR22, TAGTYPE_STRING, TAGTYPE_UINT8, TAGTYPE_UINT16,
-    TAGTYPE_UINT32, TAGTYPE_UINT64, encode_packet,
+    EMULE_ADVERTISED_KAD_VERSION, EMULE_INFO_FEATURES, EMULE_PROTOCOL_VERSION,
+    EMULE_SECURE_IDENT_VERSION, EMULE_VERSION_MAJOR, EMULE_VERSION_MINOR, EMULE_VERSION_SHORT,
+    EMULE_VERSION_UPDATE, ET_COMMENTS, ET_COMPATIBLECLIENT, ET_COMPRESSION, ET_EXTENDEDREQUEST,
+    ET_FEATURES, ET_SOURCEEXCHANGE, ET_UDPPORT, ET_UDPVER, Ed2kHelloIdentity, OP_EDONKEYPROT,
+    OP_EMULEINFO, OP_EMULEINFOANSWER, OP_EMULEPROT, OP_HELLO, OP_HELLOANSWER, TAG_SHORT_NAME_MASK,
+    TAGTYPE_BLOB, TAGTYPE_BOOL, TAGTYPE_BOOLARRAY, TAGTYPE_BSOB, TAGTYPE_FLOAT32, TAGTYPE_STR1,
+    TAGTYPE_STR22, TAGTYPE_STRING, TAGTYPE_UINT8, TAGTYPE_UINT16, TAGTYPE_UINT32, TAGTYPE_UINT64,
+    encode_packet,
 };
+
+// Shared aMule capability. This separate bitfield has no relationship
+// to bit 12 of CT_EMULE_MISCOPTIONS2 (direct UDP callback).
+const CT_MOD_MISCOPTIONS: u8 = 0xaa;
+const MOD_MISCOPT_KADCALLBACK_CRYPT: u32 = 1 << 12;
 
 pub(super) fn encode_hello_request(identity: &Ed2kHelloIdentity) -> Vec<u8> {
     encode_hello_request_with_share_policy(identity, false)
@@ -116,9 +121,7 @@ pub(super) fn emule_misc_options2(connect_options: u8, direct_udp_callback: bool
     // safely decoded and ignored for interoperability diagnostics.
     let supports_captcha = 0u32;
     let supports_source_exchange2 = 1u32;
-    let requires_crypt_layer = 0u32;
-    let requests_crypt_layer = u32::from((connect_options & EMULE_CRYPT_REQUESTS) != 0);
-    let supports_crypt_layer = u32::from((connect_options & EMULE_CRYPT_SUPPORTS) != 0);
+    let crypt_layer = u32::from(hello_crypt_options(connect_options));
     let ext_multipacket = 1u32;
     let supports_large_files = 1u32;
     let kad_version = EMULE_ADVERTISED_KAD_VERSION;
@@ -126,9 +129,7 @@ pub(super) fn emule_misc_options2(connect_options: u8, direct_udp_callback: bool
         | (direct_udp_callback << 12)
         | (supports_captcha << 11)
         | (supports_source_exchange2 << 10)
-        | (requires_crypt_layer << 9)
-        | (requests_crypt_layer << 8)
-        | (supports_crypt_layer << 7)
+        | (crypt_layer << 7)
         | (ext_multipacket << 5)
         | (supports_large_files << 4)
         | kad_version
@@ -148,7 +149,7 @@ fn append_recent_emule_hello_tags(
     // +2 tag bump (CT_EMULE_BUDDYIP + CT_EMULE_BUDDYUDP).
     let buddy = hello_buddy_snapshot();
     let mod_version = identity.advertisement.mod_version.as_deref();
-    let mut tag_count = 6 + u32::from(mod_version.is_some());
+    let mut tag_count = 7 + u32::from(mod_version.is_some());
     if buddy.is_some() {
         tag_count += 2;
     }
@@ -185,6 +186,7 @@ fn append_recent_emule_hello_tags(
         CT_EMULE_MISCOPTIONS2,
         emule_misc_options2(identity.connect_options, identity.direct_udp_callback),
     );
+    push_ed2k_u32_tag(payload, CT_MOD_MISCOPTIONS, MOD_MISCOPT_KADCALLBACK_CRYPT);
     push_ed2k_u32_tag(payload, CT_EMULE_VERSION, emule_version_tag());
 }
 
@@ -324,6 +326,11 @@ impl ExtendedRequestNegotiation {
             compression_version: profile.misc_options1.data_compression_version,
             version: profile.misc_options1.extended_requests_version,
         }
+    }
+
+    /// Official aMule sends zlib blocks only for the negotiated v1 format.
+    pub(super) fn supports_upload_compression(self) -> bool {
+        self.compression_version == 1
     }
 
     pub(super) fn apply_hello_answer(&mut self, profile: &DecodedHelloProfile) {
@@ -521,6 +528,7 @@ pub(super) struct DecodedHelloProfile {
     /// TCP-connect back instead of relying on a server/buddy callback. Consumed
     /// by the LowID upload-promote direct-callback path.
     pub(super) supports_direct_udp_callback: bool,
+    pub(super) relays_callback_crypt: bool,
     pub(super) connect_options: u8,
     pub(super) gpl_evildoer: bool,
     pub(super) misc_options1: MiscOptions1,
@@ -635,6 +643,7 @@ fn decode_hello_profile_from_type_payload(type_payload: &[u8]) -> Result<Decoded
     let mut supports_file_identifiers = false;
     let mut supports_large_files = false;
     let mut supports_direct_udp_callback = false;
+    let mut relays_callback_crypt = false;
     let mut connect_options = 0;
     let mut gpl_evildoer = false;
     let mut misc_options1 = MiscOptions1::default();
@@ -670,6 +679,11 @@ fn decode_hello_profile_from_type_payload(type_payload: &[u8]) -> Result<Decoded
             connect_options = decode_misc_options2_connect_options(misc_options2);
             supports_ext_multipacket = ((misc_options2 >> 5) & 1) != 0;
             supports_large_files = ((misc_options2 >> 4) & 1) != 0;
+        }
+        if tag.tag_name == Some(CT_MOD_MISCOPTIONS)
+            && let Some(bits) = decode_hello_tag_u32(&tag)
+        {
+            relays_callback_crypt = bits & MOD_MISCOPT_KADCALLBACK_CRYPT != 0;
         }
         if tag.tag_name == Some(CT_EMULE_MISCOPTIONS1)
             && let Some(misc_options1_value) = decode_hello_tag_u32(&tag)
@@ -729,6 +743,7 @@ fn decode_hello_profile_from_type_payload(type_payload: &[u8]) -> Result<Decoded
         supports_file_identifiers,
         supports_large_files,
         supports_direct_udp_callback,
+        relays_callback_crypt,
         connect_options,
         gpl_evildoer,
         misc_options1,

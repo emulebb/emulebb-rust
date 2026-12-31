@@ -71,7 +71,7 @@ async fn callback_session_with_completed_hello_starts_upload_flow() {
             Ed2kTransportMode::Plaintext,
         ),
         remote_addr,
-        Ed2kPeerConnectionOrigin::InboundAccepted,
+        Ed2kPeerConnectionOrigin::InboundAccepted(tokio::time::Instant::now()),
     );
     let secure_ident = Arc::new(
         Ed2kSecureIdent::from_private_key(generate_stock_ed2k_ident_keypair().unwrap()).unwrap(),
@@ -82,7 +82,7 @@ async fn callback_session_with_completed_hello_starts_upload_flow() {
         dispatcher: &mut transport,
         peer_addr: remote_addr,
         connection_route: crate::ed2k_transfer::DownloadConnectionRoute::DirectTcp,
-        route_source: None,
+        route_source: remote_addr.into(),
         hello_identity: Ed2kHelloIdentity {
             advertisement: Default::default(),
             user_hash: [0x11; 16],
@@ -100,7 +100,7 @@ async fn callback_session_with_completed_hello_starts_upload_flow() {
         file_hash_hex: &file_hash_hex,
         timeout: Duration::from_secs(3),
         send_initial_requests: true,
-        source_exchange_allowed: true,
+        source_exchange_plan: Default::default(),
         initial_hello_complete: true,
         initial_secure_ident_started: true,
         peer_user_hash: None,
@@ -108,7 +108,7 @@ async fn callback_session_with_completed_hello_starts_upload_flow() {
         connection_state: None,
         prepared_state: None,
         established_context: None,
-        upload_facet: None,
+        upload_facet: &mut crate::ed2k_tcp::PeerUploadFacet::new(remote_addr),
         upload_context: None,
         reask_register: None,
     })

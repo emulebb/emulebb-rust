@@ -4,6 +4,10 @@
       "mode": "default",
       "value": true
     },
+    "autoSeedDiscovery": {
+      "mode": "default",
+      "value": true
+    },
     "connections": {
       "callbackTimeoutSeconds": {
         "mode": "default",
@@ -100,6 +104,10 @@
         "mode": "default",
         "value": null
       },
+      "forwardedPortSource": {
+        "mode": "default",
+        "value": "configured"
+      },
       "tcpPort": {
         "mode": "default",
         "value": 20019
@@ -108,6 +116,14 @@
         "mode": "default",
         "value": 20020
       }
+    },
+    "publicStun": {
+      "mode": "default",
+      "value": true
+    },
+    "rememberKadBuddies": {
+      "mode": "default",
+      "value": true
     },
     "servers": {
       "acceptServerListUpdates": {
@@ -197,6 +213,14 @@
     }
   },
   "sharing": {
+    "kadBuddyMaxSlots": {
+      "mode": "default",
+      "value": 8
+    },
+    "kadPublishMaxPacketsPerSecond": {
+      "mode": "default",
+      "value": 128
+    },
     "kadPublishingEnabled": {
       "mode": "default",
       "value": true

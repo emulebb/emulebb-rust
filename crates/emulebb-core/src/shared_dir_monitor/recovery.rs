@@ -94,7 +94,9 @@ impl WatchCoverage {
                 continue;
             };
             root.rejoin = Some(cut);
-            if root.state == State::Watching {
+            if root.state == State::Watching
+                || (root.state == State::Degraded && root.failures == 0)
+            {
                 root.state = State::Degraded;
                 root.retry_at = now;
             }
@@ -140,6 +142,17 @@ impl WatchCoverage {
                     .min(RETRY_MAX);
                 root.retry_at = now + delay;
             }
+        }
+    }
+
+    fn defer_offline(&self, token: RecoveryToken, now: Instant) {
+        let mut state = self.state.lock().unwrap();
+        if state.epoch == token.epoch
+            && let Some(root) = state.roots.get_mut(&token.id)
+        {
+            // No registration was attempted. Keep the due slot available to
+            // siblings without imposing a failure backoff on the first return.
+            root.retry_at = now + RETRY_DELAY;
         }
     }
 
@@ -203,7 +216,7 @@ pub(super) async fn run_round(
         return Ok(());
     };
     if !root.accessible && rejoin.is_none() {
-        coverage.update(token, State::Degraded, Instant::now());
+        coverage.defer_offline(token, now);
         return Ok(());
     }
     let rejoin_is_current = || {
@@ -597,6 +610,152 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn missing_at_start_rearms_before_targeted_scan_and_recovers_descendant_events() {
+        let base = crate::unique_runtime_dir("missing-watched-root");
+        let base = emulebb_ed2k::long_path::normal_path(&base.canonicalize().unwrap()).into_owned();
+        let root = base.join("offline");
+        let core =
+            EmulebbCore::new_in_memory("test", emulebb_index::FileIndex::in_memory().unwrap())
+                .unwrap();
+        let store = &core.metadata_store;
+        let id = store
+            .create_library_root(&root, true, false)
+            .unwrap()
+            .unwrap()
+            .id;
+        core.state.lock().await.shared_directories = store.shared_directory_roots().unwrap();
+        core.shared_monitor_stopped.store(false, Ordering::Release);
+        super::super::rebuild_shared_directory_watch(&core).await;
+        {
+            let slot = core.shared_dir_monitor.lock().await;
+            let dormant = slot.as_ref().expect("offline subscription");
+            assert!(dormant.watcher.is_none());
+            assert!(dormant.watched_roots.is_empty());
+        }
+        let coverage = &core.shared_root_change.coverage;
+        assert_eq!(coverage.state(id), State::Degraded);
+        let mut previous = root_availability_snapshot(&core).await.unwrap().roots;
+        let mut pending = None;
+        run_round(&core, &mut pending, Instant::now() + RETRY_DELAY)
+            .await
+            .unwrap();
+        assert!(pending.is_none());
+
+        let nested = root.join("nested");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::write(nested.join("Before.bin"), b"before rearm").unwrap();
+        let mut rejoins = HashMap::new();
+        reconcile_root_availability(&core, &mut previous, &mut rejoins, true)
+            .await
+            .unwrap();
+        assert!(!core.shared_reload_running.load(Ordering::Acquire));
+        let gate = core.shared_reload_gate.lock().await;
+        run_round(&core, &mut pending, Instant::now())
+            .await
+            .unwrap();
+        assert_eq!(coverage.state(id), State::Reconciling);
+        assert!(pending.as_ref().unwrap().watching);
+        assert!(!store.library_root(id).unwrap().unwrap().accessible);
+        // WHY: a delayed FSEvents folder notice can supersede the first walk.
+        // Force that race at the identity probe, after the scan took its watermark.
+        let baseline = store.shared_root_scan_completion(&root).unwrap().unwrap();
+        let (entered, entered_rx) = oneshot::channel();
+        let (release, release_rx) = std::sync::mpsc::channel();
+        *core.shared_root_io_gate.lock().unwrap() = Some((entered, release_rx));
+        drop(gate);
+        tokio::time::timeout(Duration::from_secs(15), async {
+            entered_rx.await.unwrap();
+            super::super::mark_watcher_loss(
+                &core,
+                &[(monitor_shared_key(&root), id)],
+                std::slice::from_ref(&nested),
+            )
+            .await
+            .unwrap();
+            release.send(()).unwrap();
+
+            // Drive the health worker at its actual retry deadlines. Native
+            // notices can still invalidate a retry, but only a new loss may do so.
+            for attempt in 0..=3 {
+                crate::shared_directories::drain_reload(&core)
+                    .await
+                    .unwrap();
+                // Inspect the exact receipt before passing it on to run_round,
+                // which deliberately collapses all scan errors into Degraded.
+                let recovery = pending.as_mut().unwrap();
+                let result = recovery
+                    .result
+                    .try_recv()
+                    .expect("drained recovery must have a receipt");
+                if let Err(error) = &result {
+                    assert!(
+                        error.is::<emulebb_metadata::RootScanSuperseded>(),
+                        "unexpected watch recovery failure: {error:#}"
+                    );
+                }
+                let settled = result.is_ok();
+                let (sender, receipt) = oneshot::channel();
+                sender.send(result).unwrap();
+                recovery.result = receipt;
+                run_round(&core, &mut pending, Instant::now())
+                    .await
+                    .unwrap();
+                assert!(pending.is_none());
+                if settled {
+                    assert!(attempt > 0, "the first scan must reject the newer loss");
+                    break;
+                }
+                assert_eq!(coverage.state(id), State::Degraded);
+                assert_eq!(
+                    store.shared_root_scan_completion(&root).unwrap(),
+                    Some(baseline)
+                );
+                assert!(store.library_root(id).unwrap().unwrap().scan_required);
+                assert!(attempt < 3, "watch recovery did not converge");
+                reconcile_root_availability(&core, &mut previous, &mut rejoins, true)
+                    .await
+                    .unwrap();
+                let due = coverage.state.lock().unwrap().roots[&id].retry_at;
+                assert!(due > Instant::now(), "the retry must respect the cooldown");
+                run_round(&core, &mut pending, due).await.unwrap();
+                assert_eq!(coverage.state(id), State::Reconciling);
+                assert!(pending.as_ref().unwrap().watching);
+            }
+        })
+        .await
+        .expect("watch recovery must settle after a superseded walk");
+        assert_eq!(
+            store.shared_root_scan_completion(&root).unwrap(),
+            Some((id, baseline.1 + 1))
+        );
+        assert_eq!(coverage.state(id), State::Watching);
+        assert!(pending.is_none());
+        assert!(
+            core.shares()
+                .await
+                .iter()
+                .any(|share| share.name == "Before.bin")
+        );
+
+        std::fs::write(nested.join("After.bin"), b"after rearm").unwrap();
+        tokio::time::timeout(Duration::from_secs(15), async {
+            while !core
+                .shares()
+                .await
+                .iter()
+                .any(|share| share.name == "After.bin")
+            {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("recursive registration must survive targeted recovery");
+        stop_monitor_locked(&core).await.unwrap();
+        core.drain_persistence().await.unwrap();
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[tokio::test]
     async fn degraded_root_watch_reconciles_then_receives_native_events() {
         let core =
             EmulebbCore::new_in_memory("test", emulebb_index::FileIndex::in_memory().unwrap())
@@ -619,6 +778,7 @@ mod tests {
         let (events, mut messages) = tokio::sync::mpsc::unbounded_channel();
         let mut monitor = start_monitor_with_registration(
             &dirs,
+            None,
             move |action| {
                 if let MonitorAction::Share(path) = action {
                     let _ = events.send(path);

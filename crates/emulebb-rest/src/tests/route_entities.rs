@@ -597,6 +597,7 @@ async fn search_resources_use_bounded_scoped_cursors_and_all_twelve_global_sorts
     assert_eq!(status, StatusCode::OK);
     assert_eq!(metadata["data"]["resultCount"], 3);
     assert_eq!(metadata["data"]["status"], "completed");
+    assert_eq!(metadata["data"].get("progress"), Some(&Value::Null));
     assert!(metadata["data"]["createdAt"].is_number());
     let path = format!("/api/v1/searches/{id}/results");
     let (status, first) = request(
@@ -1317,6 +1318,10 @@ async fn search_creation_returns_committed_metadata_and_its_location() {
     let (status, metadata) = request(&app, "GET", &location, None).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(metadata["data"]["id"], body["data"]["id"]);
+    for row in [&body["data"], &metadata["data"]] {
+        assert_eq!(row["progress"]["observedCandidates"], 0);
+        assert_eq!(row["progress"]["locallyFilteredCandidates"], 0);
+    }
 }
 
 #[tokio::test]
@@ -1364,6 +1369,10 @@ async fn stop_search_preserves_collected_results_and_returns_no_content() {
     .await;
     assert_eq!(metadata["data"]["status"], "stopped");
     assert_eq!(metadata["data"]["resultCount"], 0);
+    let progress = &metadata["data"]["progress"];
+    assert_eq!(progress["phase"], "stopped");
+    assert_eq!(progress["observedCandidates"], 0);
+    assert_eq!(progress["locallyFilteredCandidates"], 0);
     assert_eq!(
         request(
             &app,

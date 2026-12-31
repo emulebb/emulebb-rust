@@ -359,9 +359,52 @@ fn open_native_directory(path: &Path) -> Option<(File, std::fs::Metadata)> {
 pub(super) fn native_directory_mount_id(directory: &File) -> Option<u64> {
     use rustix::fs::{AtFlags, StatxFlags, statx};
 
-    let stat = statx(directory, "", AtFlags::EMPTY_PATH, StatxFlags::MNT_ID).ok()?;
-    (stat.stx_mask & StatxFlags::MNT_ID.bits() != 0).then_some(stat.stx_mnt_id)
+    let reported = statx(directory, "", AtFlags::EMPTY_PATH, StatxFlags::MNT_ID)
+        .ok()
+        .filter(|stat| stat.stx_mask & StatxFlags::MNT_ID.bits() != 0)
+        .map(|stat| stat.stx_mnt_id);
+    #[cfg(target_os = "linux")]
+    let reported = linux_directory_mount_id(directory, reported);
+    reported
 }
+
+#[cfg(target_os = "linux")]
+fn linux_directory_mount_id(directory: &File, reported: Option<u64>) -> Option<u64> {
+    use std::os::fd::AsRawFd;
+
+    // WHY: older kernels can omit STATX_MNT_ID. fdinfo reports the same
+    // mount ID for this open handle, preserving bind-mount distinctions
+    // without reopening a path that may already name a replacement.
+    reported.filter(|&id| id != 0).or_else(|| {
+        let info = File::open(format!("/proc/self/fdinfo/{}", directory.as_raw_fd())).ok()?;
+        fdinfo_mount_id(info)
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn fdinfo_mount_id(info: impl std::io::Read) -> Option<u64> {
+    use std::io::Read;
+
+    const LIMIT: usize = 4096;
+    let mut record = String::new();
+    info.take(LIMIT as u64 + 1)
+        .read_to_string(&mut record)
+        .ok()?;
+    if record.len() > LIMIT || !record.ends_with('\n') {
+        return None;
+    }
+    let mut ids = record
+        .lines()
+        .filter_map(|line| line.trim_ascii_start().strip_prefix("mnt_id:"));
+    let value = ids.next()?.trim_ascii();
+    if ids.next().is_some() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    value.parse().ok().filter(|&id| id != 0)
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod mount_id_tests;
 
 #[cfg(unix)]
 fn open_directory_without_follow(path: &Path) -> std::io::Result<File> {

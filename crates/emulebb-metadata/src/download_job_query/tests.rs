@@ -5,6 +5,8 @@ use crate::{
     NativeFileIdentity, NativeFileTimestamp,
 };
 
+mod queue_accounting;
+
 fn add(
     store: &MetadataStore,
     hash: u8,
@@ -87,6 +89,48 @@ fn remembered_download_cursor_skips_stopped_jobs_and_source_less_history() {
 }
 
 #[test]
+fn delivery_waiters_never_return_to_peer_selection_but_final_rehash_still_runs() {
+    let store = MetadataStore::in_memory().unwrap();
+    let ready = add(&store, 1, None, 8).token;
+    let rehash = add(&store, 2, None, 8).token;
+    let conn = store.connection().unwrap();
+    for (token, pending) in [(ready, false), (rehash, true)] {
+        conn.execute(
+            "UPDATE download_jobs SET intent='started',payload_complete=1,
+                    final_rehash_pending=?2 WHERE id=?1",
+            params![token.job_id, pending],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO download_job_sources(job_id,ip,tcp_port,first_seen_at_s,last_seen_at_s)
+             VALUES(?1,'127.0.0.1',4662,1,1)",
+            [token.job_id],
+        )
+        .unwrap();
+    }
+    drop(conn);
+
+    let ordinary = store.download_jobs_after(None, 2, true).unwrap();
+    let remembered = store.remembered_download_candidates(None, 2).unwrap();
+    let listed = |token| {
+        (
+            ordinary.iter().any(|job| job.token == token),
+            remembered.candidates.iter().any(|job| job.token == token),
+        )
+    };
+    assert_eq!(listed(rehash), (true, true));
+    assert_eq!(remembered.next_after, Some(rehash.job_id));
+    // A prepared candidate may already be queued when verification commits.
+    let admitted = store.begin_download_job_execution(ready, None).unwrap();
+    assert_eq!((listed(ready), admitted.is_some()), ((false, false), false));
+    assert_eq!(
+        store.download_job(ready.job_id).unwrap().unwrap().token,
+        ready
+    );
+    assert_eq!(store.download_jobs_after(None, 2, false).unwrap().len(), 2);
+}
+
+#[test]
 fn waiting_counter_tracks_lifecycle_and_excludes_only_matching_selected_jobs() {
     let store = MetadataStore::in_memory().unwrap();
     let a = add(&store, 91, None, 8);
@@ -95,6 +139,9 @@ fn waiting_counter_tracks_lifecycle_and_excludes_only_matching_selected_jobs() {
     let bid = b.token.job_id;
     let check = |expected| {
         assert_eq!(store.waiting_download_count(&[]).unwrap(), expected);
+        assert_eq!(store.transfer_status_counts(&[]).unwrap().0, expected);
+        // Either ID can outlive its eligibility while the attempts drain.
+        assert_eq!(store.transfer_status_counts(&[aid, bid]).unwrap().0, 0);
         let actual: u64 = store.connection().unwrap().query_row(
             "SELECT count(*) FROM download_jobs WHERE removed_at_s IS NULL
              AND finalized_at_s IS NULL AND delete_requested_at_s IS NULL
@@ -119,6 +166,8 @@ fn waiting_counter_tracks_lifecycle_and_excludes_only_matching_selected_jobs() {
     assert_eq!(store.waiting_download_count(&[aid, bid]).unwrap(), 0);
     assert!(store.waiting_download_count(&[aid, aid]).is_err());
     assert!(store.waiting_download_count(&[bid, aid]).is_err());
+    assert!(store.transfer_status_counts(&[aid, aid]).is_err());
+    assert!(store.transfer_status_counts(&[bid, aid]).is_err());
     update(aid, "expected_size_bytes=NULL");
     check(1);
     assert_eq!(store.waiting_download_count(&[aid]).unwrap(), 1);
@@ -166,6 +215,45 @@ fn waiting_counter_tracks_lifecycle_and_excludes_only_matching_selected_jobs() {
         .unwrap();
     check(0);
     assert_eq!(store.waiting_download_count(&[bid]).unwrap(), 0);
+}
+
+#[test]
+fn dashboard_summary_without_owners_never_opens_job_rows_or_caches_a_fault() {
+    let store = MetadataStore::in_memory().unwrap();
+    let id = add(&store, 84, None, 8).token.job_id;
+    store
+        .connection()
+        .unwrap()
+        .execute_batch(
+            "UPDATE download_jobs SET intent='started';
+         CREATE TEMP VIEW download_jobs AS SELECT * FROM forbidden_job_reads;",
+        )
+        .unwrap();
+    let counts = MetadataTransferCounts {
+        total: 1,
+        completed: 0,
+    };
+    assert_eq!(store.transfer_status_counts(&[]).unwrap(), (1, counts));
+    assert!(store.transfer_status_counts(&[id]).is_err());
+    store
+        .connection()
+        .unwrap()
+        .execute_batch(
+            "DROP VIEW temp.download_jobs;
+         CREATE TEMP VIEW download_job_counts AS SELECT * FROM forbidden_count_reads;",
+        )
+        .unwrap();
+    assert!(store.transfer_status_counts(&[]).is_err());
+    store
+        .connection()
+        .unwrap()
+        .execute_batch(
+            "DROP VIEW temp.download_job_counts;
+         UPDATE download_jobs SET intent='stopped';",
+        )
+        .unwrap();
+    assert_eq!(store.transfer_status_counts(&[]).unwrap(), (0, counts));
+    assert_eq!(store.transfer_status_counts(&[id]).unwrap(), (0, counts));
 }
 
 #[test]

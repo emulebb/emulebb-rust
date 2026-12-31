@@ -52,6 +52,7 @@ emulebb-core = { path = "../emulebb-core" }
 emulebb-ed2k = { path = "../emulebb-ed2k" }
 emulebb-index = { path = "../emulebb-index" }
 emulebb-kad-dht = { path = "../emulebb-kad-dht" }
+emulebb-kad-proto = { path = "../emulebb-kad-proto" }
 emulebb-metadata = { path = "../emulebb-metadata" }
 emulebb-rest = { path = "../emulebb-rest" }
 emulebb-settings = { path = "../emulebb-settings" }
@@ -69,6 +70,12 @@ tracing.workspace = true
 tracing-appender.workspace = true
 tracing-subscriber.workspace = true
 uuid.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = ["Win32_Storage_FileSystem"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 rustix.workspace = true

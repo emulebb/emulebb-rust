@@ -9,6 +9,21 @@ use emulebb_kad_routing::{
 use std::net::{IpAddr, SocketAddr};
 use tracing::{debug, warn};
 
+pub(super) mod watch;
+
+/// Process-local evidence from the current Kad routing maintenance owner.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct RoutingProbeHealth {
+    /// True only while grading of dispatched probes is suspended.
+    pub paused: bool,
+    /// Expired contacts still awaiting bounded revalidation.
+    pub held_contacts: usize,
+    /// Number of broad-silence transitions since startup of this DHT.
+    pub pauses: u64,
+    /// Recovery datagrams actually sent while grading was paused.
+    pub probes_while_paused: u64,
+}
+
 /// Routing-table mutation produced while processing a Kad HELLO packet.
 #[derive(Debug)]
 pub enum HelloRoutingMutation {
@@ -130,6 +145,11 @@ impl DhtNode {
     ) -> Result<(HelloRoutingMutation, bool), RoutingError> {
         let mut contact = contact;
         let addr = addr_from_contact(&contact);
+        // A stale seed can refer to our actual socket under a different ID.
+        // A sibling behind the same NAT can legitimately share just the IP.
+        if contact.id == self.own_id() || self.inner.rpc.bound_endpoint() == Some(addr) {
+            return Err(RoutingError::SelfContact);
+        }
         if observed_hello_addr.is_none()
             && contact.udp_key == KadUdpKey::ZERO
             && let Some(known_udp_key) = self.known_peer_key(addr)
@@ -190,6 +210,21 @@ impl DhtNode {
             .map_err(DhtError::from)
     }
 
+    /// Copy bounded counters without reading the routing table or waiting for I/O.
+    #[must_use]
+    pub fn routing_probe_health(&self) -> RoutingProbeHealth {
+        self.probe_watch().health()
+    }
+
+    // When both locks are needed take the routing table first. Never hold
+    // the watch over I/O or acquire the table from its snapshot path.
+    fn probe_watch(&self) -> std::sync::MutexGuard<'_, watch::ProbeWatch> {
+        self.inner
+            .probe_watch
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     /// Run one oracle small-timer routing-maintenance sweep over the table:
     /// seed expiry windows, drop dead+expired contacts, and return the per-leaf
     /// lowest-quality expired contacts to HELLO-probe (oracle
@@ -198,7 +233,20 @@ impl DhtNode {
         &self,
     ) -> Vec<emulebb_kad_routing::ProbeCandidate> {
         let mut table = self.inner.routing_table.lock().await;
-        let outcome = table.small_timer_maintenance(std::time::SystemTime::now());
+        if self
+            .inner
+            .persistence_sealed
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return Vec::new();
+        }
+        let probes = self.probe_watch().sweep(
+            &mut table,
+            self.inner.rpc.udp_probe_epoch(),
+            self.inner.rpc.last_matched_reply(),
+            tokio::time::Instant::now(),
+            std::time::SystemTime::now(),
+        );
         // Check under the routing lock. The nonblocking size accessor also
         // reports zero during contention and cannot establish a lost route.
         if table.is_empty()
@@ -209,7 +257,7 @@ impl DhtNode {
         {
             self.bootstrap_sweep().restart();
         }
-        outcome.probes
+        probes
     }
 
     /// Take the next due big-timer random `FindNode` target: the first leaf
@@ -243,12 +291,27 @@ impl DhtNode {
             .inner
             .persistence_sealed
             .load(std::sync::atomic::Ordering::Acquire)
-            || contact.is_dead()
+            || !self
+                .probe_watch()
+                .eligible(contact, self.inner.rpc.udp_probe_epoch())
             || !contact.is_expired_at(std::time::SystemTime::now())
         {
             return None;
         }
         Some(contact.clone())
+    }
+
+    fn probe_still_due(&self, probe: &Contact, epoch: u64) -> bool {
+        // WHY: A HELLO or port change can invalidate the target during pacing.
+        // A busy table defers this probe without grading it or blocking UDP.
+        let Ok(table) = self.inner.routing_table.try_lock() else {
+            return false;
+        };
+        table.get(&probe.id).is_some_and(|current| {
+            watch::Stamp::from(current) == watch::Stamp::from(probe)
+                && current.is_expired_at(std::time::SystemTime::now())
+                && self.probe_watch().eligible(current, epoch)
+        })
     }
 
     /// Send the maintenance HELLO for a freshly revalidated contact. Only a
@@ -261,28 +324,46 @@ impl DhtNode {
         // WHY: Local rejection or cancellation tells us nothing about the peer.
         // Keep the routing lock out of pacing and UDP I/O, then let a racing
         // HELLO refresh or endpoint replacement win over this older probe.
-        self.send_packet_with_class(
-            addr_from_contact(probe),
-            &KadPacket::HelloReq(hello),
-            RpcWorkClass::Maintenance,
-        )
-        .await?;
-        self.record_sent_probe(probe).await;
+        let epoch = self.inner.rpc.udp_probe_epoch();
+        // Revalidate at dispatch, after both the class and destination pacers.
+        let current = || {
+            self.is_running()
+                && self.inner.rpc.udp_probe_epoch() == epoch
+                && !self
+                    .inner
+                    .persistence_sealed
+                    .load(std::sync::atomic::Ordering::Acquire)
+                && crate::traversal::contact_endpoint_allowed(
+                    probe.ip,
+                    probe.udp_port,
+                    probe.kad_version,
+                    self.ip_filter().as_ref(),
+                )
+                && self.probe_still_due(probe, epoch)
+        };
+        self.inner
+            .rpc
+            .send_with_class_when(
+                addr_from_contact(probe),
+                &KadPacket::HelloReq(hello),
+                RpcWorkClass::Maintenance,
+                &current,
+            )
+            .await?;
+        self.record_sent_probe(probe, epoch, tokio::time::Instant::now())
+            .await;
         Ok(())
     }
 
-    async fn record_sent_probe(&self, probe: &Contact) {
+    async fn record_sent_probe(&self, probe: &Contact, epoch: u64, sent: tokio::time::Instant) {
         let mut table = self.inner.routing_table.lock().await;
-        if let Some(current) = table.get(&probe.id)
-            && current.ip == probe.ip
-            && current.udp_port == probe.udp_port
-            && current.kad_version == probe.kad_version
-            && current.created_at == probe.created_at
-            && current.probe_type == probe.probe_type
-            && current.expires_at == probe.expires_at
+        if self.inner.rpc.kad_enabled()
+            && epoch == self.inner.rpc.udp_probe_epoch()
+            && let Some(current) = table.get(&probe.id)
+            && watch::Stamp::from(current) == watch::Stamp::from(probe)
             && current.is_expired_at(std::time::SystemTime::now())
         {
-            table.checking_type(&probe.id);
+            self.probe_watch().sent(&mut table, probe, epoch, sent);
         }
     }
 
@@ -306,7 +387,7 @@ impl DhtNode {
             .routing_table
             .lock()
             .await
-            .get_closest(target, limit)
+            .closest_non_dead(target, limit)
     }
 
     /// Keyspace-spread contact sample for the `KADEMLIA2_BOOTSTRAP_RES`
@@ -348,18 +429,31 @@ impl DhtNode {
     /// require a usable UDP and eD2k TCP port. Returned newest-first so a fresh
     /// lookup's contacts are preferred, matching the oracle's `AddHead` ordering.
     pub async fn firewall_check_helpers(&self, limit: usize) -> Vec<FirewallCheckHelper> {
-        self.firewall_check_helpers_with_version(limit, 6).await
+        self.firewall_check_helpers_matching(limit, |contact| contact.kad_version >= 6)
+            .await
     }
 
-    /// Select helpers that send proof over the inbound eD2K TCP connection.
+    /// Select modern helpers with a live receiver key for the current address.
     pub async fn tcp_firewall_check_helpers(&self, limit: usize) -> Vec<FirewallCheckHelper> {
-        self.firewall_check_helpers_with_version(limit, 7).await
+        if !self.inner.config.obfuscation_enabled || self.public_ip_for_udp_keys().is_none() {
+            return Vec::new();
+        }
+        // WHY: after a public IP change the contacts survive their receiver
+        // keys. Filter before the cap so newer unkeyed peers cannot hide a
+        // usable helper or turn a silently discarded probe into a closed vote.
+        self.firewall_check_helpers_matching(limit, |contact| {
+            contact.kad_version >= 7
+                && self
+                    .known_peer_key(addr_from_contact(contact))
+                    .is_some_and(|key| key != KadUdpKey::ZERO)
+        })
+        .await
     }
 
-    async fn firewall_check_helpers_with_version(
+    async fn firewall_check_helpers_matching(
         &self,
         limit: usize,
-        minimum_version: u8,
+        eligible: impl Fn(&Contact) -> bool,
     ) -> Vec<FirewallCheckHelper> {
         if limit == 0 {
             return Vec::new();
@@ -376,12 +470,13 @@ impl DhtNode {
         contacts
             .into_iter()
             .filter(|contact| {
-                contact.kad_version >= minimum_version
+                !contact.is_dead()
                     && !contact.udp_firewalled
                     && contact.udp_port != 0
                     && contact.tcp_port != 0
                     && contact.id != own_id
                     && local_ip != Some(contact.ip)
+                    && eligible(contact)
             })
             .take(limit)
             .map(|contact| FirewallCheckHelper {
@@ -492,6 +587,7 @@ fn log_routing_rejection(
 ) {
     match error {
         RoutingError::Sealed
+        | RoutingError::SelfContact
         | RoutingError::SenderKeyMismatch
         | RoutingError::HelloVersionRegression
         | RoutingError::LegacyHelloChanged => {}
@@ -960,12 +1056,33 @@ mod tests {
             42051,
             7,
         );
-        // A newer v6 helper must not consume the TCP selection limit.
+        // Newer unkeyed v7 and legacy v6 contacts must not consume the TCP cap.
         modern.created_at -= std::time::Duration::from_secs(60);
+        let addr = addr_from_contact(&modern);
         dht.add_contact(modern).await.unwrap();
+        dht.add_contact(Contact::new(
+            NodeId::from_bytes([0x46; 16]),
+            "203.0.113.16".parse().unwrap(),
+            42060,
+            42061,
+            7,
+        ))
+        .await
+        .unwrap();
+        dht.set_public_ip_for_udp_keys(Some(crate::test_bind_ip()))
+            .await;
+        assert!(dht.tcp_firewall_check_helpers(1).await.is_empty());
+        dht.register_peer_key(addr, 123);
         let tcp_helpers = dht.tcp_firewall_check_helpers(1).await;
         assert_eq!(tcp_helpers.len(), 1);
         assert_eq!(tcp_helpers[0].kad_version, 7);
+        assert_eq!(tcp_helpers[0].udp_port, addr.port());
+        dht.set_public_ip_for_udp_keys(Some("192.0.2.99".parse().unwrap()))
+            .await;
+        assert!(dht.tcp_firewall_check_helpers(1).await.is_empty());
+        assert_eq!(dht.firewall_check_helpers(8).await.len(), 3);
+        dht.register_peer_key(addr, 456);
+        assert_eq!(dht.tcp_firewall_check_helpers(1).await.len(), 1);
     }
 
     #[tokio::test]
@@ -977,18 +1094,39 @@ mod tests {
         })
         .await
         .unwrap();
+        // Use a distinct listener so the self-send guard cannot hide a stale binding.
+        let peer = tokio::net::UdpSocket::bind(bind).await.unwrap();
+        let endpoint = peer.local_addr().unwrap();
         let previous = dht.udp_probe_binding();
         dht.set_running(false);
         dht.set_running(true);
         assert!(matches!(
             dht.send_packet_for_probe_binding(
-                dht.bind_addr().unwrap(),
+                endpoint,
                 &emulebb_kad_proto::KadPacket::FirewalledAckRes,
                 previous
             )
             .await,
             Err(DhtError::Net(emulebb_kad_net::NetError::RequestCancelled)),
         ));
+        let mut buf = [0u8; 64];
+        assert_eq!(
+            peer.try_recv_from(&mut buf).unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        dht.send_packet_for_probe_binding(
+            endpoint,
+            &emulebb_kad_proto::KadPacket::FirewalledAckRes,
+            dht.udp_probe_binding(),
+        )
+        .await
+        .unwrap();
+        let (_, from) =
+            tokio::time::timeout(std::time::Duration::from_secs(1), peer.recv_from(&mut buf))
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(from, dht.bind_addr().unwrap());
     }
 
     #[tokio::test]

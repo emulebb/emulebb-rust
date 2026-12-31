@@ -1,11 +1,11 @@
 //! Slow/idle upload-slot recycle window (RUST-PAR-020 U-GAP2): the fork tracks
-//! TWO sustained-underfill windows off the same underfill-since clock -- a 2 s
+//! two sustained-underfill windows. Spare bandwidth alone starts the 2 s
 //! window that gates slow/idle active-slot RECYCLING
 //! (`HasSustainedBroadbandUnderfill`, UploadQueue.cpp:1047-1050, via
 //! `ShouldTrackSlowUploadSlots`, :1114) and a 10 s window that gates elastic slot
 //! OPENING (`HasSustainedElasticBroadbandUnderfill`, UploadQueue.cpp:1052-1055,
 //! via `AcceptNewClient`). The recycle window must be 2 s while elastic opening
-//! keeps the config-driven 10 s window.
+//! requires full base occupancy throughout the config-driven 10 s window.
 
 use std::time::{Duration, Instant};
 
@@ -130,6 +130,139 @@ fn elastic_slot_opening_still_waits_ten_seconds() {
         state.poll_session(&active, t0 + Duration::from_secs(11), false),
         Ed2kUploadSessionStatus::Granted
     );
+}
+
+fn elastic_queue() -> Ed2kUploadQueueState {
+    Ed2kUploadQueueState::new(Ed2kUploadQueueConfig {
+        granted_timeout: Duration::from_secs(60),
+        ..recycle_window_config()
+    })
+}
+
+#[test]
+fn elastic_opening_ignores_twenty_idle_seconds_and_capacity_polling() {
+    use Ed2kUploadSessionStatus::{Granted, Waiting};
+    for poll_status in [false, true] {
+        let mut queue = elastic_queue();
+        let idle = Instant::now();
+        if poll_status {
+            for second in 0..20 {
+                let status = queue.capacity_snapshot(idle + Duration::from_secs(second));
+                assert_eq!(status.underfill_since_ms, None);
+                assert!(!status.elastic_underfill);
+            }
+        }
+        let full = idle + Duration::from_secs(20);
+        let (a, status) = begin(&mut queue, 1, full);
+        assert_eq!(status, Granted);
+        let (b, status) = begin(&mut queue, 2, full + Duration::from_secs(2));
+        assert_eq!(status, Waiting { rank: 1 });
+        for second in 3..10 {
+            let now = full + Duration::from_secs(second);
+            assert_eq!(queue.note_uploaded_bytes(&a, 1024, now), Granted);
+            if poll_status {
+                let snapshot = queue.capacity_snapshot(now);
+                assert_eq!(snapshot.underfill_since_ms, Some(second * 1000));
+                assert!(!snapshot.elastic_underfill);
+            }
+        }
+        let boundary = full + Duration::from_secs(10);
+        assert_eq!(
+            queue.poll_session(&b, boundary - Duration::from_millis(1), false),
+            Waiting { rank: 1 }
+        );
+        if poll_status {
+            // Reading the newly available slot must not itself promote B.
+            let status = queue.capacity_snapshot(boundary);
+            assert!(status.elastic_underfill);
+            assert_eq!(status.active_slots, 2);
+            assert_eq!((status.active_sessions, status.waiting_sessions), (1, 1));
+        }
+        assert_eq!(queue.poll_session(&b, boundary, false), Granted);
+        assert_eq!(queue.poll_session(&a, boundary, false), Granted);
+    }
+}
+
+#[test]
+fn elastic_clock_restarts_when_a_waiter_refills_a_vacant_base_slot() {
+    use Ed2kUploadSessionStatus::{Granted, Waiting};
+    let mut queue = elastic_queue();
+    let start = Instant::now();
+    let (a, _) = begin(&mut queue, 1, start);
+    let (b, status) = begin(&mut queue, 2, start + Duration::from_secs(1));
+    assert_eq!(status, Waiting { rank: 1 });
+    let refill = start + Duration::from_secs(9);
+    queue.release_session(&a, refill);
+    assert_eq!(queue.poll_session(&b, refill, false), Granted);
+    let (c, status) = begin(&mut queue, 3, refill + Duration::from_secs(2));
+    assert_eq!(status, Waiting { rank: 1 });
+    assert_eq!(
+        queue.poll_session(&c, refill + Duration::from_millis(9999), false),
+        Waiting { rank: 1 }
+    );
+    assert_eq!(
+        queue.poll_session(&c, refill + Duration::from_secs(10), false),
+        Granted
+    );
+}
+
+#[test]
+fn elastic_clock_resets_on_budget_pressure_without_status_driving_rate_samples() {
+    use Ed2kUploadSessionStatus::{Granted, Waiting};
+    for poll_status in [false, true] {
+        let mut queue = elastic_queue();
+        let start = Instant::now();
+        let (a, _) = begin(&mut queue, 1, start);
+        queue.note_uploaded_bytes(&a, 256 * 1024, start + Duration::from_secs(8));
+        let (b, status) = begin(&mut queue, 2, start + Duration::from_secs(9));
+        assert_eq!(status, Waiting { rank: 1 });
+        if poll_status {
+            for second in 10..20 {
+                queue.capacity_snapshot(start + Duration::from_secs(second));
+            }
+        }
+        // The first scheduler observation with spare budget starts the new window.
+        let recovered = start + Duration::from_secs(20);
+        assert_eq!(
+            queue.poll_session(&b, recovered, false),
+            Waiting { rank: 1 }
+        );
+        assert_eq!(
+            queue.poll_session(&b, recovered + Duration::from_secs(9), false),
+            Waiting { rank: 1 }
+        );
+        assert_eq!(
+            queue.poll_session(&b, recovered + Duration::from_secs(10), false),
+            Granted
+        );
+    }
+}
+
+#[test]
+fn elastic_clock_requires_all_base_slots_and_unlimited_rate_never_opens_extras() {
+    use Ed2kUploadSessionStatus::{Granted, Waiting};
+    for limit in [0, 100 * 1024] {
+        let mut queue = Ed2kUploadQueueState::new(Ed2kUploadQueueConfig {
+            base_slots: 2,
+            upload_limit_bytes_per_sec: limit,
+            granted_timeout: Duration::from_secs(60),
+            ..recycle_window_config()
+        });
+        let start = Instant::now();
+        assert_eq!(begin(&mut queue, 1, start).1, Granted);
+        let full = start + Duration::from_secs(20);
+        assert_eq!(begin(&mut queue, 2, full).1, Granted);
+        let (c, status) = begin(&mut queue, 3, full + Duration::from_secs(2));
+        assert_eq!(status, Waiting { rank: 1 });
+        assert_eq!(
+            queue.poll_session(&c, full + Duration::from_secs(10), false),
+            if limit == 0 {
+                Waiting { rank: 1 }
+            } else {
+                Granted
+            }
+        );
+    }
 }
 
 /// RUST-PAR-024 GAP-1: a slot that uploaded a fast BURST and then stalls is

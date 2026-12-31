@@ -19,6 +19,7 @@ pub(in crate::ed2k_tcp) struct DownloadConnectionState {
     hello_complete: bool,
     secure_ident_started: bool,
     remote_supports_aich: bool,
+    remote_supports_large_files: bool,
     remote_supports_secure_ident: bool,
     remote_supports_file_identifiers: bool,
     remote_supports_multipacket: bool,
@@ -38,6 +39,24 @@ pub(in crate::ed2k_tcp) struct DownloadConnectionState {
 }
 
 impl DownloadConnectionState {
+    /// Hand the live identity back to the listener, including secure-ident
+    /// exchanges and legacy capabilities received during the download.
+    pub(in crate::ed2k_tcp) fn into_listener_state(
+        self,
+    ) -> (
+        Ed2kPeerSecureIdentState,
+        Option<BrowsePeer>,
+        EstablishedPeerIdentity,
+        ExtendedRequestNegotiation,
+    ) {
+        (
+            self.peer_secure_ident,
+            self.browse_peer,
+            self.peer_identity,
+            self.extended_requests,
+        )
+    }
+
     /// Expected discovery identity is never evidence of a completed hello.
     pub(in crate::ed2k_tcp) fn observed_peer_hash(&self) -> Option<[u8; 16]> {
         self.hello_complete.then_some(self.peer_user_hash).flatten()
@@ -54,6 +73,7 @@ impl DownloadConnectionState {
             hello_complete: true,
             secure_ident_started,
             remote_supports_aich: profile.supports_aich,
+            remote_supports_large_files: profile.supports_large_files,
             remote_supports_secure_ident: profile.supports_secure_ident,
             remote_supports_file_identifiers: profile.supports_file_identifiers,
             remote_supports_multipacket: profile.supports_multipacket,
@@ -80,6 +100,7 @@ pub(super) struct DownloadSessionState {
     pub(super) hello_complete: bool,
     pub(super) secure_ident_started: bool,
     pub(super) remote_supports_aich: bool,
+    pub(super) remote_supports_large_files: bool,
     pub(super) remote_supports_secure_ident: bool,
     pub(super) remote_supports_file_identifiers: bool,
     pub(super) remote_supports_multipacket: bool,
@@ -89,8 +110,10 @@ pub(super) struct DownloadSessionState {
     pub(super) remote_source_exchange_version: u8,
     pub(super) remote_supports_source_exchange: bool,
     pub(super) remote_supports_source_exchange2: bool,
+    pub(super) source_exchange_plan: crate::ed2k_transfer::SourceExchangePlan,
     pub(super) source_exchange_allowed: bool,
     pub(super) startup_file_requests_sent: bool,
+    pub(super) last_tcp_file_request: Option<std::time::Instant>,
     pub(super) startup_file_response_received: bool,
     pub(super) source_request_sent: bool,
     /// Whether a peer's file identifier / startup metadata has advertised an
@@ -109,6 +132,7 @@ pub(super) struct DownloadSessionState {
     pub(super) aich_hashset_answer_pending: bool,
     pub(super) hashset_requested_at: Option<Instant>,
     pub(super) upload_requested: bool,
+    pub(super) returning_grant_stop: Option<tokio_util::sync::CancellationToken>,
     /// The next queue-rank packet is solicited by OP_STARTUPLOADREQ (or by an
     /// accepted slot), matching MFC `m_fQueueRankPending`. Once consumed, ranks
     /// received while not downloading feed the unsolicited-rank flood guard.
@@ -189,6 +213,7 @@ impl DownloadSessionState {
             hello_complete: connection_state.hello_complete,
             secure_ident_started: connection_state.secure_ident_started,
             remote_supports_aich: connection_state.remote_supports_aich,
+            remote_supports_large_files: connection_state.remote_supports_large_files,
             remote_supports_secure_ident: connection_state.remote_supports_secure_ident,
             remote_supports_file_identifiers: connection_state.remote_supports_file_identifiers,
             remote_supports_multipacket: connection_state.remote_supports_multipacket,
@@ -198,8 +223,10 @@ impl DownloadSessionState {
             remote_source_exchange_version: connection_state.remote_source_exchange_version,
             remote_supports_source_exchange: connection_state.remote_supports_source_exchange,
             remote_supports_source_exchange2: connection_state.remote_supports_source_exchange2,
+            source_exchange_plan: Default::default(),
             source_exchange_allowed,
             startup_file_requests_sent: false,
+            last_tcp_file_request: None,
             startup_file_response_received: false,
             source_request_sent: false,
             peer_advertised_aich_root: None,
@@ -209,6 +236,7 @@ impl DownloadSessionState {
             aich_hashset_answer_pending: false,
             hashset_requested_at: None,
             upload_requested: false,
+            returning_grant_stop: None,
             queue_rank_pending: false,
             upload_accepted: false,
             last_upload_grant_at: None,
@@ -232,6 +260,21 @@ impl DownloadSessionState {
         }
     }
 
+    /// Extend an outstanding wire request only for validated progress.
+    pub(super) fn note_part_progress(&mut self) {
+        if let Some(deadline) = &mut self.part_response_deadline {
+            *deadline = Instant::now() + super::PART_RESPONSE_GRACE;
+        }
+    }
+
+    pub(super) fn part_response_timed_out(&self, now: Instant) -> bool {
+        self.upload_accepted
+            && self.queued_until.is_none()
+            && self
+                .part_response_deadline
+                .is_some_and(|deadline| now >= deadline)
+    }
+
     pub(super) fn connection_state(&self) -> DownloadConnectionState {
         DownloadConnectionState {
             peer_secure_ident: self.peer_secure_ident.clone(),
@@ -239,6 +282,7 @@ impl DownloadSessionState {
             hello_complete: self.hello_complete,
             secure_ident_started: self.secure_ident_started,
             remote_supports_aich: self.remote_supports_aich,
+            remote_supports_large_files: self.remote_supports_large_files,
             remote_supports_secure_ident: self.remote_supports_secure_ident,
             remote_supports_file_identifiers: self.remote_supports_file_identifiers,
             remote_supports_multipacket: self.remote_supports_multipacket,
@@ -315,7 +359,35 @@ mod tests {
     use crate::ed2k_tcp::{Ed2kHelloIdentity, decode_hello_profile, encode_hello_request};
 
     #[test]
-    fn inbound_hello_retains_client_udp_capability() {
+    fn payload_timeout_excludes_queue_waits_before_and_between_grants() {
+        let now = Instant::now();
+        let mut state = DownloadSessionState::new(true, false, false, None, None, None);
+        state.queued_until = Some(now);
+        assert!(!state.part_response_timed_out(now), "initial queue wait");
+        state.last_upload_grant_at = Some(now);
+        state.session_payload_down = 4096;
+        assert!(!state.part_response_timed_out(now), "returned to the queue");
+    }
+
+    #[test]
+    fn payload_timeout_needs_an_outstanding_request_at_its_deadline() {
+        let now = Instant::now();
+        let mut state = DownloadSessionState::new(true, false, false, None, None, None);
+        assert!(!state.part_response_timed_out(now), "waiting for metadata");
+        state.upload_accepted = true;
+        state.last_upload_grant_at = Some(now);
+        assert!(!state.part_response_timed_out(now), "no part requested");
+        let deadline = now + std::time::Duration::from_secs(10);
+        state.part_response_deadline = Some(deadline);
+        assert!(!state.part_response_timed_out(now));
+        assert!(state.part_response_timed_out(deadline), "first payload");
+        state.session_payload_down = 1024;
+        assert!(state.part_response_timed_out(deadline), "stalled payload");
+        state.part_response_deadline = None;
+        assert!(!state.part_response_timed_out(deadline), "request retired");
+    }
+
+    fn inbound_peer_profile() -> DecodedHelloProfile {
         let packet = encode_hello_request(&Ed2kHelloIdentity {
             advertisement: Default::default(),
             user_hash: [0x31; 16],
@@ -327,7 +399,30 @@ mod tests {
             connect_options: 0,
             direct_udp_callback: false,
         });
-        let mut profile = decode_hello_profile(&packet[6..]).expect("decode generated hello");
+        decode_hello_profile(&packet[6..]).expect("decode generated hello")
+    }
+
+    #[test]
+    fn callback_download_uses_only_the_negotiated_large_file_bit() {
+        let mut profile = inbound_peer_profile();
+        for supports_large_files in [false, true] {
+            profile.supports_large_files = supports_large_files;
+            let connection = DownloadConnectionState::from_inbound_hello(
+                &profile,
+                &Ed2kPeerSecureIdentState::default(),
+                false,
+            );
+            let state =
+                DownloadSessionState::new(true, false, false, None, None, Some(&connection));
+            assert_eq!(state.remote_supports_large_files, supports_large_files);
+        }
+        let unknown = DownloadSessionState::new(true, false, false, None, None, None);
+        assert!(!unknown.remote_supports_large_files);
+    }
+
+    #[test]
+    fn inbound_hello_retains_client_udp_capability() {
+        let mut profile = inbound_peer_profile();
         profile.misc_options1.udp_version = 3;
 
         let state = DownloadConnectionState::from_inbound_hello(

@@ -14,6 +14,7 @@ struct State {
 
 #[derive(Default)]
 pub(super) struct StartupNetwork {
+    pub(super) routes: emulebb_daemon::HostedRouteChanges,
     state: Mutex<State>,
     changed: Condvar,
 }
@@ -74,8 +75,14 @@ impl StartupNetwork {
         Ok(self.state.lock().map_err(|_| unavailable())?.generation)
     }
 
-    pub(super) fn changed(&self) -> Result<()> {
+    pub(super) fn changed(&self, replaced: bool) -> Result<()> {
         let mut state = self.state.lock().map_err(|_| unavailable())?;
+        if state.cancelled {
+            return Ok(());
+        }
+        if replaced {
+            self.routes.invalidate_p2p_route();
+        }
         state.generation = state.generation.wrapping_add(1);
         self.changed.notify_all();
         Ok(())
@@ -124,7 +131,7 @@ mod tests {
     fn network_change_during_attempt_cannot_be_lost_before_wait() {
         let signal = StartupNetwork::default();
         let generation = signal.generation().unwrap();
-        signal.changed().unwrap();
+        signal.changed(false).unwrap();
         assert_eq!(
             signal.wait(generation, Duration::from_secs(60)).unwrap(),
             Wake::Changed
@@ -138,7 +145,7 @@ mod tests {
         let worker =
             std::thread::spawn(move || worker_signal.wait(0, Duration::from_secs(60)).unwrap());
         signal.cancel().unwrap();
-        signal.changed().unwrap();
+        signal.changed(true).unwrap();
         assert_eq!(worker.join().unwrap(), Wake::Cancelled);
         assert_eq!(
             signal
@@ -168,7 +175,7 @@ mod tests {
                 |_| {
                     attempts += 1;
                     if attempts == 1 {
-                        signal.changed()?;
+                        signal.changed(true)?;
                         Err(NetworkStartupError::DefaultRouteUnavailable.into())
                     } else {
                         Ok(())
@@ -210,7 +217,7 @@ mod tests {
                 |_| {
                     attempts += 1;
                     signal.cancel()?;
-                    signal.changed()?;
+                    signal.changed(false)?;
                     Err(NetworkStartupError::DefaultRouteUnavailable.into())
                 },
                 |_| panic!("cancelled startup must not wait"),

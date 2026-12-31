@@ -21,6 +21,16 @@ pub(super) const INTERRUPT_COLLECTING_SQL: &str =
 
 pub(super) const SESSION_HASH_MEMBERSHIP_SQL: &str = "SELECT EXISTS(SELECT 1 FROM search_results INDEXED BY search_results_hash_idx WHERE session_id=?1 AND ed2k_hash=?2)";
 
+/// The transaction reached COMMIT. Reconcile the durable row before retrying.
+#[derive(Debug)]
+pub struct MetadataSearchCommitUncertain;
+impl std::fmt::Display for MetadataSearchCommitUncertain {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("search transition commit outcome is uncertain")
+    }
+}
+impl std::error::Error for MetadataSearchCommitUncertain {}
+
 impl super::MetadataStore {
     /// Allocate a never-reused session identity and commit its initial contents.
     /// Failed transactions publish neither the record nor its identity.
@@ -98,7 +108,7 @@ impl super::MetadataStore {
                 "UPDATE search_sessions
              SET status=?2, status_reason=?3, resolved_method=coalesce(?4,resolved_method),
                  updated_at_s=?5, completed_at_s=?6
-             WHERE id=?1 RETURNING result_count",
+             WHERE id=?1 AND status IN ('queued','running') RETURNING result_count",
                 params![
                     id,
                     change.status.as_str(),
@@ -111,7 +121,57 @@ impl super::MetadataStore {
                 |row| row.get(0),
             )
             .optional()?
-            .context("search no longer exists")?;
+            .context("search no longer collecting")?;
+        let receipt = Self::search_transition_receipt(&tx, id, result_count, incoming_hashes)?;
+        tx.commit().context(MetadataSearchCommitUncertain)?;
+        Ok(receipt)
+    }
+
+    /// Recover an exact terminal receipt without resubmitting a write. Only
+    /// a still-collecting row proves the terminal write can be tried again.
+    pub fn reconcile_search_transition(
+        &self,
+        id: i64,
+        change: &MetadataSearchTransition,
+        incoming_hashes: &[String],
+    ) -> Result<Option<crate::MetadataSearchTransitionReceipt>> {
+        ensure!(
+            matches!(
+                change.status,
+                MetadataSearchStatus::Completed | MetadataSearchStatus::Error
+            ),
+            "expected a terminal search transition"
+        );
+        let mut conn = self.connection()?;
+        let tx = conn.transaction()?;
+        let (collecting, committed, count): (bool, bool, i64) = tx.query_row(
+            "SELECT status IN ('queued','running'),
+                    status=?2 AND status_reason IS ?3 AND (?4 IS NULL OR resolved_method IS ?4)
+                      AND updated_at_s=?5 AND completed_at_s IS ?6,
+                    result_count FROM search_sessions WHERE id=?1",
+            params![
+                id,
+                change.status.as_str(),
+                change.status_reason,
+                change.resolved_method.map(|method| method.as_str()),
+                change.updated_at_s,
+                (change.status == MetadataSearchStatus::Completed).then_some(change.updated_at_s),
+            ],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )?;
+        if collecting {
+            return Ok(None);
+        }
+        ensure!(committed, "conflicting terminal search state");
+        Self::search_transition_receipt(&tx, id, count, incoming_hashes).map(Some)
+    }
+
+    fn search_transition_receipt(
+        tx: &rusqlite::Transaction<'_>,
+        id: i64,
+        result_count: i64,
+        incoming_hashes: &[String],
+    ) -> Result<crate::MetadataSearchTransitionReceipt> {
         let mut accepted_hashes = Vec::new();
         {
             let mut statement = tx.prepare_cached(SESSION_HASH_MEMBERSHIP_SQL)?;
@@ -125,7 +185,6 @@ impl super::MetadataStore {
             }
         }
         let result_count = result_count.try_into()?;
-        tx.commit()?;
         Ok(crate::MetadataSearchTransitionReceipt {
             result_count,
             accepted_hashes,
@@ -254,6 +313,25 @@ pub(crate) fn persist_projection(
         )?;
     }
     let name = name_votes::apply(tx, projection.session_id, claim_id, &projection.name_votes)?;
+    // Counts and quality only improve, so a new winner must be among the
+    // current votes. Otherwise keep the previous name's committed fallback.
+    // Never give a derived family a field quality of its own.
+    if let Some(inferred) = projection
+        .name_votes
+        .iter()
+        .filter(|vote| vote.normalized_name == name)
+        .filter_map(|vote| vote.inferred_file_type)
+        .min()
+    {
+        tx.execute(
+            "UPDATE search_results SET file_type=?3
+             WHERE session_id=?1 AND claim_id=?2 AND file_type<>?3
+               AND (name<>?4 OR ?3<>'Unknown')
+               AND NOT EXISTS (SELECT 1 FROM search_field_quality
+                   WHERE session_id=?1 AND claim_id=?2 AND field='file_type')",
+            params![projection.session_id, claim_id, inferred, name],
+        )?;
+    }
     tx.execute(
         "UPDATE search_results SET name=?3 WHERE session_id=?1 AND claim_id=?2",
         params![projection.session_id, claim_id, name],

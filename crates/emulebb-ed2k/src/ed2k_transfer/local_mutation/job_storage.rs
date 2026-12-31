@@ -50,6 +50,7 @@ impl LocalMutationRegistry {
                         && job.finalized_at_s.is_none(),
                     "stale or inactive job storage request"
                 );
+                let file_hash = job.file_hash.parse()?;
                 let mut storage = job
                     .storage
                     .context("job temp storage was not persisted before allocation")?;
@@ -87,7 +88,11 @@ impl LocalMutationRegistry {
                     );
                     storage.identity = Some(identity);
                 }
-                validate_storage(&storage)?;
+                if establish {
+                    validate_storage(&storage)?;
+                } else {
+                    validate_storage(&storage).map_err(transfer::OwnedStorageUnavailable)?;
+                }
                 // The short commit/publication fence starts only after physical
                 // work. Logical removal shares it without waiting this job's I/O
                 // guard, and a late allocation cannot resurrect a removed session.
@@ -121,26 +126,35 @@ impl LocalMutationRegistry {
                     let _ = release.recv();
                 }
                 let mut resident = resident.lock().map_err(|_| LocalMutationError::Unknown)?;
-                let (aich_recovery, new_useful_parts) = resident
+                let (aich_recovery, new_useful_parts, direct_completion) = resident
                     .get(&token.job_id)
                     .filter(|session| session.token == token)
                     .map(|session| {
                         (
                             Arc::clone(&session.aich_recovery),
                             Arc::clone(&session.new_useful_parts),
+                            session.direct_completion.clone(),
                         )
                     })
-                    .unwrap_or_default();
-                resident.insert(
-                    token.job_id,
-                    transfer::store::JobStorageSession {
-                        token,
-                        storage: storage.clone(),
-                        scheduling_yield: tokio_util::sync::CancellationToken::new(),
-                        new_useful_parts,
-                        aich_recovery,
-                    },
-                );
+                    .unwrap_or_else(|| {
+                        (
+                            Arc::default(),
+                            Arc::default(),
+                            tokio::sync::watch::channel(false).0,
+                        )
+                    });
+                resident.insert(transfer::store::JobStorageSession {
+                    token,
+                    storage: storage.clone(),
+                    storage_unavailable: false,
+                    payload_checked_at: None,
+                    file_hash,
+                    readable_payload: None,
+                    scheduling_yield: tokio_util::sync::CancellationToken::new(),
+                    direct_completion,
+                    new_useful_parts,
+                    aich_recovery,
+                });
                 Ok(storage)
             }));
             let (result, outcome) = match result {
@@ -265,6 +279,48 @@ impl transfer::Ed2kTransferRuntime {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn partial_reask_index_tracks_only_the_current_generation_and_hash() {
+        let root = crate::paths::unique_test_dir("reask-session-index");
+        let runtime = transfer::Ed2kTransferRuntime::load_or_create(&root).unwrap();
+        let hash = emulebb_kad_proto::Ed2kHash([0x11; 16]);
+        let job = transfer::test_support::admit_download_job(
+            &runtime,
+            hash,
+            "sample.bin".into(),
+            transfer::ED2K_PART_SIZE + 1,
+        );
+        drop(runtime.ensure_job(&job).await.unwrap());
+        runtime.note_readable_payload(job.token, 1);
+        let mut sessions = runtime.job_storage.lock().unwrap();
+        let mut next = sessions.for_hash(&hash).unwrap().clone();
+        assert!(next.readable_payload.is_some());
+        next.token.generation += 1;
+        let current = next.token;
+        sessions.insert(next.clone());
+        sessions.remove_if_current(job.token);
+        assert_eq!(sessions.for_hash(&hash).unwrap().token, current);
+        assert!(sessions.for_hash(&hash).unwrap().readable_payload.is_none());
+        drop(sessions);
+        runtime.note_readable_payload(job.token, 2);
+        let mut sessions = runtime.job_storage.lock().unwrap();
+        assert!(sessions.for_hash(&hash).unwrap().readable_payload.is_none());
+
+        let other = emulebb_kad_proto::Ed2kHash([0x22; 16]);
+        next.file_hash = other;
+        sessions.insert(next.clone());
+        assert!(sessions.for_hash(&hash).is_none());
+        assert_eq!(sessions.for_hash(&other).unwrap().token, current);
+
+        next.token.job_id = emulebb_metadata::JobId::new(current.job_id.get() + 1).unwrap();
+        let replacement = next.token;
+        sessions.insert(next);
+        sessions.remove_if_current(current);
+        assert_eq!(sessions.for_hash(&other).unwrap().token, replacement);
+        sessions.remove_if_current(replacement);
+        assert!(sessions.is_empty());
+    }
+
     #[tokio::test]
     async fn verification_reopen_never_allocates_or_adopts_unestablished_storage() {
         let root = crate::paths::unique_test_dir("verify-storage-no-allocation");

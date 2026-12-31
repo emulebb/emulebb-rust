@@ -8,11 +8,11 @@ mod codec;
 mod types;
 
 pub use types::{
-    BootstrapReq, BootstrapRes, CallbackReq, ContactEntry, FindBuddyReq, FindBuddyRes, FirewallUdp,
-    Firewalled2Req, FirewalledAckRes, FirewalledReq, FirewalledRes, HelloReq, HelloRes,
-    HelloResAck, LegacyPublishRes, LegacySearchKind, LegacySearchNotesReq, LegacySearchReq,
-    LegacySearchRes, Ping, Pong, PublishEntry, PublishKeyReq, PublishNotesReq, PublishRes,
-    PublishResAck, PublishSourceReq, Req, Res, SearchKeyReq, SearchNotesReq, SearchRes,
+    BootstrapReq, BootstrapRes, CallbackCrypt, CallbackReq, ContactEntry, FindBuddyReq,
+    FindBuddyRes, FirewallUdp, Firewalled2Req, FirewalledAckRes, FirewalledReq, FirewalledRes,
+    HelloReq, HelloRes, HelloResAck, LegacyPublishRes, LegacySearchKind, LegacySearchNotesReq,
+    LegacySearchReq, LegacySearchRes, Ping, Pong, PublishEntry, PublishKeyReq, PublishNotesReq,
+    PublishRes, PublishResAck, PublishSourceReq, Req, Res, SearchKeyReq, SearchNotesReq, SearchRes,
     SearchResultEntry, SearchSourceReq,
 };
 

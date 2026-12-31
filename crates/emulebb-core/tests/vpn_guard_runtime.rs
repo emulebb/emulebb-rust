@@ -1,3 +1,6 @@
+#[path = "support/test_dir.rs"]
+mod test_dir;
+
 use std::{
     net::{IpAddr, Ipv4Addr, SocketAddr},
     path::Path,
@@ -10,10 +13,11 @@ use std::{
 use emulebb_core::{Ed2kNetworkConfig, EmulebbCore, VpnGuardConfig};
 use emulebb_ed2k::{NatConfig, config::Ed2kRuntimeConfig, ed2k_tcp::Ed2kSecureIdent};
 use emulebb_index::{FileIndex, KadLocalStoreConfig, SnoopQueueConfig};
+use test_dir::unique_test_dir;
 
 #[tokio::test]
 async fn vpn_guard_uses_runtime_binding_state() {
-    let transfer_root = unique_runtime_dir("vpn-guard-runtime-bind");
+    let transfer_root = unique_test_dir("vpn-guard-runtime-bind");
     let runtime_bound = Arc::new(AtomicBool::new(false));
     let mut network = test_network_config(&transfer_root);
     network.vpn_guard = VpnGuardConfig {
@@ -75,28 +79,4 @@ fn test_network_config(root: &Path) -> Ed2kNetworkConfig {
         ip_filter_path: None,
         ip_filter_level: emulebb_ed2k::ipfilter::DEFAULT_FILTER_LEVEL,
     }
-}
-
-fn unique_runtime_dir(name: &str) -> std::path::PathBuf {
-    let stamp = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .expect("system clock before unix epoch")
-        .as_nanos();
-    let path = rust_test_tmp_root().join(format!(
-        "emulebb-rust-{name}-{}-{stamp}",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(&path);
-    std::fs::create_dir_all(&path).expect("create runtime dir");
-    path
-}
-
-fn rust_test_tmp_root() -> std::path::PathBuf {
-    if let Some(root) = std::env::var_os("EMULEBB_RUST_TEST_SCRATCH") {
-        return std::path::PathBuf::from(root);
-    }
-    std::env::var_os("EMULEBB_WORKSPACE_OUTPUT_ROOT")
-        .map(std::path::PathBuf::from)
-        .map(|root| root.join("tmp").join("emulebb-rust-tests"))
-        .unwrap_or_else(|| std::env::temp_dir().join("emulebb-rust-tests"))
 }

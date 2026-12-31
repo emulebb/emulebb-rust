@@ -16,7 +16,7 @@ use super::super::super::dump::dump_ed2k_tcp_listener_meta;
 use super::super::super::identity::{
     Ed2kPeerSecureIdentState, PeerSecureIdentVerificationOutcome,
     begin_persisted_secure_ident_probe, decode_public_key_payload, decode_secident_state,
-    decode_signature_payload, try_send_secure_ident_signature, verify_peer_secure_ident_signature,
+    decode_signature_payload, try_send_secure_ident_signature,
 };
 use super::super::super::{
     ED2K_SECURE_IDENT_KEY_AND_SIGNATURE_NEEDED, ED2K_SECURE_IDENT_SIGNATURE_NEEDED,
@@ -135,65 +135,20 @@ pub(super) async fn handle_signature(
 ) -> SignatureDisposition {
     match decode_signature_payload(payload) {
         Ok(signature) => {
-            if peer_secure_ident.challenge_for.is_none()
-                || peer_secure_ident.peer_public_key.is_none()
-            {
-                return SignatureDisposition::Ignored;
-            }
-            if let Some(user_hash) = peer_upload_identity.user_hash {
-                match transfer_runtime.pinned_secure_ident_public_key(user_hash) {
-                    Ok(pinned_public_key) => {
-                        peer_secure_ident.pinned_public_key = pinned_public_key;
-                    }
-                    Err(error) => {
-                        debug!("failed to hydrate pinned secure-ident pubkey: {error:#}");
-                        return SignatureDisposition::Ignored;
-                    }
-                }
-            }
-            let receiver_ip = peer_secure_ident
-                .signature_receiver_ipv4(&signature, transport.stream.local_addr().ok())
-                .await;
-            let verification = verify_peer_secure_ident_signature(
-                secure_ident,
-                peer_secure_ident,
-                &signature,
-                peer_addr,
-                receiver_ip,
-            );
-            if matches!(
-                verification,
-                PeerSecureIdentVerificationOutcome::Ignored
-                    | PeerSecureIdentVerificationOutcome::AlreadyAttempted { .. }
-            ) {
-                return SignatureDisposition::Ignored;
-            }
-            let mut verified = verification.verified();
-            let mut key_conflict = verification == PeerSecureIdentVerificationOutcome::KeyConflict;
-            if verification.newly_verified()
-                && let (Some(user_hash), Some(public_key)) = (
+            let verification = peer_secure_ident
+                .verify_and_bind(
+                    secure_ident,
+                    transfer_runtime,
                     peer_upload_identity.user_hash,
-                    peer_secure_ident.peer_public_key.as_deref(),
+                    &signature,
+                    peer_addr,
+                    transport.stream.local_addr().ok(),
                 )
-            {
-                match transfer_runtime.bind_verified_secure_ident(user_hash, public_key) {
-                    Ok(bind_outcome) => {
-                        peer_secure_ident.pinned_public_key =
-                            Some(bind_outcome.pinned_public_key().to_vec());
-                        if !bind_outcome.accepted() {
-                            key_conflict = true;
-                            verified = false;
-                            peer_secure_ident.peer_ident_verified = false;
-                            debug!("rejected mismatched secure-ident pubkey for pinned identity");
-                        }
-                    }
-                    Err(error) => {
-                        verified = false;
-                        peer_secure_ident.peer_ident_verified = false;
-                        debug!("failed to bind verified secure-ident pubkey: {error:#}");
-                    }
-                }
+                .await;
+            if !verification.admitted() {
+                return SignatureDisposition::Ignored;
             }
+            let verified = verification.verified();
             dump_ed2k_tcp_listener_meta(
                 peer_addr,
                 Some(transport.mode),
@@ -216,10 +171,8 @@ pub(super) async fn handle_signature(
             peer_upload_identity.ident_verified = verified;
             // WHY: stock gives an admitted signature failure neutral credit.
             // A conflict with a pinned identity is a separate queue verdict.
-            peer_upload_identity.ident_bad_guy = key_conflict;
-            if verified && verification.newly_verified() {
-                peer_secure_ident.verified_user_hash = peer_upload_identity.user_hash;
-            }
+            peer_upload_identity.ident_bad_guy =
+                verification == PeerSecureIdentVerificationOutcome::KeyConflict;
             SignatureDisposition::VerdictChanged
         }
         Err(error) => {

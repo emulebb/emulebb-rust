@@ -11,6 +11,7 @@ use std::{
 
 use tokio_util::sync::CancellationToken;
 
+use super::callback::SharedCallback;
 use super::{upload::Ed2kUploadTcpAsk, upload_cooldown::UploadCooldownTracker};
 use crate::ban_store::BanStore;
 
@@ -174,16 +175,17 @@ pub(crate) struct Ed2kUploadPeerIdentity {
     /// connect back through our live server only while both clients share this
     /// exact endpoint. Excluded from identity eq/hash.
     pub server_endpoint: Option<SocketAddr>,
+    /// A HELLO may corroborate a Kad route but cannot supply the Buddy ID.
+    /// This mutable route evidence never participates in identity equality.
+    pub buddy_endpoint: Option<SocketAddr>,
     /// Whether local policy has granted this peer the stock friend-slot fast path.
     pub friend_slot: bool,
     /// Whether the peer's secure-ident signature was RSA-verified (eMule
     /// `IS_IDENTIFIED`); only a verified peer's credit ratio benefits its score
     /// (`GetScoreRatio` neutral 1.0 otherwise). Excluded from identity eq/hash.
     pub ident_verified: bool,
-    /// Whether the peer presented a secure-ident public key + signature that
-    /// FAILED RSA verification (eMule `IS_IDBADGUY`): its upload score is zeroed
-    /// (`GetScoreBreakdown` early return). Distinct from `!ident_verified`, which
-    /// merely denies the credit benefit; a bad-guy is actively penalised.
+    /// A conflict with the pinned key zeroes the score (`IS_IDBADGUY`).
+    /// An admitted verification failure alone leaves the credit ratio neutral.
     /// Excluded from identity eq/hash.
     pub ident_bad_guy: bool,
     /// Whether the peer's advertised mod-version matches the known GPL-breaker
@@ -342,15 +344,21 @@ impl Ed2kUploadWorkGuard {
     /// Count the first admitted payload request in this upload stint once,
     /// across cloned handles and repeated request packets.
     pub(crate) fn claim_payload_acceptance(&self) -> bool {
-        !self.activity.accepted_payload.swap(true, Ordering::Relaxed)
+        !self.is_cancelled() && !self.activity.accepted_payload.swap(true, Ordering::Relaxed)
     }
 
     pub(crate) fn is_cancelled(&self) -> bool {
         self.cancel.is_cancelled()
     }
 
-    pub(crate) async fn cancelled(&self) {
-        self.cancel.cancelled().await;
+    /// A retired slot may race an immediately ready read, permit or socket.
+    /// Poll cancellation first, including when resuming a partial frame.
+    pub(crate) async fn while_active<F: Future>(&self, work: F) -> Option<F::Output> {
+        tokio::select! {
+            biased;
+            () = self.cancel.cancelled() => None,
+            value = work => Some(value),
+        }
     }
 
     pub(crate) fn note_wire_progress(&self, byte_count: u64) {
@@ -374,6 +382,10 @@ impl Drop for Ed2kUploadWorkGuard {
 pub(crate) enum Ed2kUploadCallbackRoute {
     DirectUdp {
         endpoint: SocketAddr,
+    },
+    KadBuddy {
+        endpoint: SocketAddr,
+        user_hash: [u8; 16],
     },
     Server {
         endpoint: SocketAddr,
@@ -570,8 +582,11 @@ impl Ed2kWaitingReaskLookup {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 struct Ed2kUploadSessionEntry {
+    // Retain the live client after the waiting socket closes. Dormant
+    // wait-time checkpoints do not create sessions or reserve an endpoint.
+    known_client: super::Ed2kPeerEndpointGuard,
     public_id: uuid::Uuid,
     phase: Ed2kUploadSessionPhase,
     connection_id: u64,
@@ -618,11 +633,9 @@ struct Ed2kUploadSessionEntry {
     file_size: u64,
     uploaded_bytes: u64,
     upload_started_at: Option<Instant>,
-    /// Accepted request keys from the current and immediately preceding
-    /// OP_REQUESTPARTS packet. Rust serves synchronously, while MFC leaves these
-    /// keys in `m_BlockRequests_keys` until its disk-I/O thread dequeues them;
-    /// retaining one packet generation preserves the same cross-packet
-    /// duplicate-queued diagnostic classification.
+    /// Pending requests span this and the preceding OP_REQUESTPARTS packet.
+    /// Once a range is fully sent, the served history owns it, even if the
+    /// next request arrives before that generation expires.
     queued_ranges: Vec<Ed2kUploadQueuedRange>,
     request_generation: u64,
     served_ranges: VecDeque<Ed2kUploadServedRange>,
@@ -633,9 +646,30 @@ struct Ed2kUploadSessionEntry {
     rate_meter: WindowedRateMeter,
     requester_part_status: Option<Vec<bool>>,
     requester_complete_source_count: Option<u16>,
+    // Only peer-supplied availability refreshes the estimate. Slot traffic
+    // and reattaching a cached filename request must not keep it alive.
+    requester_observation: Option<(Instant, super::ShareMembershipRevision)>,
 }
 
 impl Ed2kUploadSessionEntry {
+    fn clear_requester(&mut self) {
+        self.requester_part_status = None;
+        self.requester_complete_source_count = None;
+        self.requester_observation = None;
+    }
+
+    fn has_current_requester(&self, now: Instant, waiting_timeout: Duration) -> bool {
+        !self.cancel.is_cancelled()
+            && match self.phase {
+                Ed2kUploadSessionPhase::Waiting => {
+                    now.saturating_duration_since(self.last_activity) <= waiting_timeout
+                }
+                Ed2kUploadSessionPhase::Granted | Ed2kUploadSessionPhase::Uploading => {
+                    self.connected
+                }
+            }
+    }
+
     fn start_granted_stint(&mut self, now: Instant) {
         self.wait_before_grant = self.waiting_age_at(now);
         self.phase = Ed2kUploadSessionPhase::Granted;
@@ -650,6 +684,13 @@ struct Ed2kUploadCallbackPromotion {
     deadline: Option<Instant>,
     cancel: CancellationToken,
     route: Option<Ed2kUploadCallbackRoute>,
+    shared: Option<SharedCallback>,
+}
+
+impl Ed2kUploadCallbackPromotion {
+    fn rejected(&self) -> bool {
+        self.shared.as_ref().is_some_and(SharedCallback::rejected)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -699,8 +740,12 @@ pub(crate) struct Ed2kUploadFirewallContext {
 
 #[derive(Debug)]
 pub(super) struct Ed2kUploadQueueState {
+    pub(super) peer_connections: super::Ed2kPeerConnectionRegistry,
     config: Ed2kUploadQueueConfig,
     shared_catalog: Option<std::sync::Weak<tokio::sync::RwLock<super::IndexedSharedCatalog>>>,
+    /// None after the owning listener stops. Snapshots and policy edits
+    /// must not issue promotions while a replacement is pending.
+    listener: Option<CancellationToken>,
     sessions: HashMap<Ed2kUploadSessionKey, Ed2kUploadSessionEntry>,
     waiting_order: Vec<Ed2kUploadSessionKey>,
     wait_checkpoints: UploadWaitCheckpointState,
@@ -710,7 +755,11 @@ pub(super) struct Ed2kUploadQueueState {
     pending_promotions: Vec<Ed2kUploadSessionKey>,
     next_waiting_sequence: u64,
     next_promotion_generation: u64,
+    // The spare bandwidth clock also serves cooldown probes, productive
+    // retention and the separate two-second slow-slot recycling rule.
     underfill_since: Option<Instant>,
+    // Only the overlap of spare bandwidth and full base occupancy qualifies.
+    elastic_since: Option<Instant>,
     /// Wall-clock instant of the most recent slot open (grant or promotion): the
     /// analog of the oracle `m_nLastStartUpload` stamped on every AddUpNextClient
     /// (UploadQueue.cpp:370). Drives the 1/sec slot-open pacing gate.
@@ -734,8 +783,10 @@ pub(super) struct Ed2kUploadQueueState {
 impl Ed2kUploadQueueState {
     pub(super) fn new(config: Ed2kUploadQueueConfig) -> Self {
         Self {
+            peer_connections: super::Ed2kPeerConnectionRegistry::default(),
             config,
             shared_catalog: None,
+            listener: Some(CancellationToken::new()),
             sessions: HashMap::new(),
             waiting_order: Vec::new(),
             wait_checkpoints: UploadWaitCheckpointState::default(),
@@ -743,12 +794,60 @@ impl Ed2kUploadQueueState {
             next_waiting_sequence: 1,
             next_promotion_generation: 1,
             underfill_since: None,
+            elastic_since: None,
             last_slot_open: None,
             throttle_next_send_at: None,
             cooldown: UploadCooldownTracker::new(),
             ban_store: None,
             aggregate_rate_meter: WindowedRateMeter::new(AGGREGATE_RATE_WINDOW),
         }
+    }
+
+    // The listener and every child use the same cancellation tree. Even
+    // when cleanup order is reversed, the queue sees local retirement
+    // before interpreting a slot release as a peer failure. The next
+    // listener starts only after the previous owner has drained.
+    pub(super) fn attach_listener(&mut self, cancel: CancellationToken) {
+        self.detach_cancelled_listener();
+        self.listener = Some(cancel);
+    }
+
+    /// Revoke wire ownership at most once per cancelled listener. A local
+    /// shutdown is neither a missed request nor a reason to advance rank.
+    pub(super) fn detach_cancelled_listener(&mut self) -> bool {
+        let Some(listener) = &self.listener else {
+            return true;
+        };
+        if !listener.is_cancelled() {
+            return false;
+        }
+        self.listener = None;
+        self.elastic_since = None;
+        self.pending_promotions.clear();
+        self.sessions.retain(|_, session| {
+            if let Some(promotion) = session.callback_promotion.as_mut() {
+                promotion.cancel.cancel();
+                if promotion.route.take().is_some() || session.callback_promotion_suppressed {
+                    // Keep the earned missed turn for an ordinary reask,
+                    // never permission to claim the previous route's HELLO.
+                    promotion.deadline = None;
+                    session.callback_promotion_suppressed = true;
+                } else {
+                    // The old listener never dispatched this callback.
+                    session.callback_promotion = None;
+                }
+            }
+            if session.phase != Ed2kUploadSessionPhase::Waiting {
+                session.cancel.cancel();
+                return false;
+            }
+            session.connected = false;
+            session.promotion_deadline = None;
+            true
+        });
+        // Active entries have already left waiting_order. Keep each
+        // waiter's identity, clock, known routes and stable tie-breaker.
+        true
     }
 
     pub(super) fn set_shared_catalog(&mut self, catalog: &super::Ed2kSharedCatalog) {
@@ -774,6 +873,14 @@ impl Ed2kUploadQueueState {
     }
 
     pub(super) fn configure(&mut self, config: Ed2kUploadQueueConfig) {
+        if self.config.base_slots != config.base_slots
+            || self.config.elastic_percent != config.elastic_percent
+            || self.config.elastic_underfill != config.elastic_underfill
+            || self.config.upload_limit_bytes_per_sec != config.upload_limit_bytes_per_sec
+            || self.config.elastic_underfill_bytes_per_sec != config.elastic_underfill_bytes_per_sec
+        {
+            self.elastic_since = None;
+        }
         self.config = config;
         self.throttle_next_send_at = None;
         let now = Instant::now();
@@ -786,24 +893,65 @@ impl Ed2kUploadQueueState {
         self.config
     }
 
-    pub(super) fn capacity_snapshot(&mut self, now: Instant) -> Ed2kUploadQueueCapacitySnapshot {
-        self.reap_expired_sessions(now);
-        self.refresh_elastic_underfill(now);
+    // Like the management pages, status projects visible sessions without
+    // driving expiry, promotion, ranking or either scheduler clock.
+    pub(super) fn capacity_snapshot(&self, now: Instant) -> Ed2kUploadQueueCapacitySnapshot {
+        let mut waiting = 0;
+        let mut granted = 0;
+        let mut uploading = 0;
+        let mut productive = 0;
+        let listening = self
+            .listener
+            .as_ref()
+            .is_some_and(|token| !token.is_cancelled());
+        for session in self.sessions.values() {
+            if session.phase == Ed2kUploadSessionPhase::Waiting {
+                if now.saturating_duration_since(session.last_activity)
+                    <= self.config.waiting_timeout
+                {
+                    waiting += 1;
+                }
+                continue;
+            }
+            if !listening
+                || session
+                    .promotion_deadline
+                    .is_some_and(|deadline| deadline <= now)
+            {
+                continue;
+            }
+            if session.phase == Ed2kUploadSessionPhase::Granted {
+                granted += 1;
+            } else {
+                uploading += 1;
+            }
+            productive += usize::from(session.uploaded_bytes != 0);
+        }
+        let active = granted + uploading;
+        let rate = self.upload_rate_bytes_per_sec(now);
+        let base = self.base_slot_limit();
+        let eligible = active >= base
+            && self.config.upload_limit_bytes_per_sec != 0
+            && self.has_spare_bandwidth(rate);
         let snapshot = Ed2kUploadQueueCapacitySnapshot {
-            base_slots: self.base_slot_limit(),
+            base_slots: base,
             elastic_slots: self.elastic_slot_allowance(),
-            active_slots: self.effective_active_slot_limit(now),
-            active_sessions: self.active_session_count(),
-            waiting_sessions: self.waiting_session_count(),
-            active_granted_sessions: self.active_granted_session_count(),
-            active_uploading_sessions: self.active_uploading_session_count(),
-            active_never_uploaded_sessions: self.active_never_uploaded_session_count(),
-            active_productive_sessions: self.active_productive_session_count(),
-            upload_rate_bytes_per_sec: self.upload_rate_bytes_per_sec(now),
+            active_slots: if eligible {
+                self.effective_active_slot_limit(now)
+            } else {
+                base
+            },
+            active_sessions: active,
+            waiting_sessions: waiting,
+            active_granted_sessions: granted,
+            active_uploading_sessions: uploading,
+            active_never_uploaded_sessions: active - productive,
+            active_productive_sessions: productive,
+            upload_rate_bytes_per_sec: rate,
             upload_limit_bytes_per_sec: self.config.upload_limit_bytes_per_sec,
             elastic_underfill_bytes_per_sec: self.config.elastic_underfill_bytes_per_sec,
-            elastic_underfill: self.elastic_underfill_ready(now),
-            underfill_since_ms: self.underfill_since.map(|since| {
+            elastic_underfill: eligible && self.elastic_underfill_ready(now),
+            underfill_since_ms: self.elastic_since.filter(|_| eligible).map(|since| {
                 now.saturating_duration_since(since)
                     .as_millis()
                     .try_into()
@@ -872,6 +1020,9 @@ impl Ed2kUploadQueueState {
         live_same_ip_connections: usize,
         tcp_ask: Option<Ed2kUploadTcpAsk>,
     ) -> Ed2kUploadSessionStatus {
+        if self.detach_cancelled_listener() {
+            return Ed2kUploadSessionStatus::Rejected;
+        }
         self.reap_expired_sessions(now);
         // Banned-peer admission gate (master `AddClientToQueue`, UploadQueue.cpp:1854
         // `if (client->IsBanned()) return;`): a banned client is refused BEFORE any
@@ -954,6 +1105,7 @@ impl Ed2kUploadQueueState {
                     || (existing_key.peer.ident_verified && !key.peer.ident_verified)
                 {
                     session.reset_wait_evidence(wait_origin(now, tcp_ask.as_ref()));
+                    session.clear_requester();
                 }
                 if existing_key.file_hash != key.file_hash {
                     session
@@ -980,7 +1132,6 @@ impl Ed2kUploadQueueState {
                         session.accumulated_slow_upload = Duration::ZERO;
                         session.accumulated_zero_upload = Duration::ZERO;
                         session.last_slow_upload_sample_at = Some(now);
-                        self.last_slot_open = Some(now);
                     } else {
                         promotion.deadline = None;
                         promotion.route = None;
@@ -995,7 +1146,11 @@ impl Ed2kUploadQueueState {
                 session.credit_score_permille = credit_score_permille;
                 session.score_modifiers = score_modifiers;
                 session.file_size = file_size;
+                self.refresh_client_endpoint(&mut session, &key);
                 self.sessions.insert(key.clone(), session);
+                if consume_callback_entitlement {
+                    self.note_slot_open(now);
+                }
                 self.observe_authenticated_tcp_ask(&key, tcp_ask, now);
                 return self.status_for_key(&key, now);
             }
@@ -1058,6 +1213,9 @@ impl Ed2kUploadQueueState {
         self.sessions.insert(
             key.clone(),
             Ed2kUploadSessionEntry {
+                known_client: self
+                    .peer_connections
+                    .known_client(SocketAddr::new(key.peer.ip, key.peer.tcp_port)),
                 public_id: uuid::Uuid::new_v4(),
                 phase,
                 connection_id,
@@ -1090,6 +1248,7 @@ impl Ed2kUploadQueueState {
                 rate_meter: WindowedRateMeter::new(PER_SLOT_RATE_WINDOW),
                 requester_part_status: None,
                 requester_complete_source_count: None,
+                requester_observation: None,
             },
         );
         self.observe_authenticated_tcp_ask(&key, tcp_ask, now);
@@ -1097,7 +1256,7 @@ impl Ed2kUploadQueueState {
         // oracle stamping `m_nLastStartUpload` on every slot open
         // (UploadQueue.cpp:370): a fresh grant paces the next slot open.
         if phase == Ed2kUploadSessionPhase::Granted {
-            self.last_slot_open = Some(now);
+            self.note_slot_open(now);
         }
         self.trim_waiting_queue(now);
         // A newcomer admitted to the waiting queue may have left a free slot that
@@ -1128,6 +1287,9 @@ impl Ed2kUploadQueueState {
         handle: &Ed2kUploadSessionHandle,
         now: Instant,
     ) -> Option<Ed2kUploadWorkGuard> {
+        if handle.is_cancelled() || self.peer_is_banned(&handle.key.peer, now) {
+            return None;
+        }
         let session = self.sessions.get_mut(&handle.key)?;
         if session.connection_id != handle.connection_id
             || session.cancel.is_cancelled()
@@ -1158,11 +1320,20 @@ impl Ed2kUploadQueueState {
         refresh_activity: bool,
     ) -> Ed2kUploadSessionStatus {
         self.reap_expired_sessions(now);
+        let banned = self.peer_is_banned(&handle.key.peer, now);
+        if handle.is_cancelled() {
+            return Ed2kUploadSessionStatus::Stale;
+        }
         let Some(session) = self.sessions.get_mut(&handle.key) else {
             return Ed2kUploadSessionStatus::Stale;
         };
         if session.connection_id != handle.connection_id {
             return Ed2kUploadSessionStatus::Stale;
+        }
+        // Automatic cooldowns keep their wait position without promotion.
+        // Operator bans have already cancelled and retired matching rows.
+        if banned && session.phase != Ed2kUploadSessionPhase::Waiting {
+            return Ed2kUploadSessionStatus::Rejected;
         }
         if refresh_activity {
             session.connected = true;
@@ -1197,10 +1368,17 @@ impl Ed2kUploadQueueState {
         let Some(current) = self.sessions.get(&handle.key) else {
             return Ed2kUploadSessionStatus::Stale;
         };
-        if current.connection_id != handle.connection_id
+        if handle.is_cancelled()
+            || current.connection_id != handle.connection_id
             || (tcp_ask.is_some() && !Arc::ptr_eq(&current.activity, &handle.activity))
         {
             return Ed2kUploadSessionStatus::Stale;
+        }
+
+        if self.peer_is_banned(&handle.key.peer, now) || self.peer_is_banned(&peer, now) {
+            self.retire_session_key(&handle.key);
+            self.promote_waiters(now);
+            return Ed2kUploadSessionStatus::Rejected;
         }
 
         if let Some(collision) = self
@@ -1234,6 +1412,7 @@ impl Ed2kUploadQueueState {
             || (old_key.peer.ident_verified && !peer.ident_verified)
         {
             session.reset_wait_evidence(now);
+            session.clear_requester();
         }
         let low_id = peer.client_id.is_some_and(is_low_id_client_id);
         session.file_priority_score = file_priority_score;
@@ -1255,6 +1434,7 @@ impl Ed2kUploadQueueState {
                 *pending = new_key.clone();
             }
         }
+        self.refresh_client_endpoint(&mut session, &new_key);
         self.sessions.insert(new_key.clone(), session);
         handle.key = new_key.clone();
         self.observe_authenticated_tcp_ask(&new_key, tcp_ask, now);
@@ -1405,6 +1585,9 @@ impl Ed2kUploadQueueState {
             return Ed2kUploadSessionStatus::Stale;
         }
         session.last_activity = now;
+        session
+            .queued_ranges
+            .retain(|range| range.start != start || range.end != end);
         if start < end
             && !session
                 .served_ranges
@@ -1458,6 +1641,24 @@ impl Ed2kUploadQueueState {
     /// and ages out via the waiting timeout (MAX_PURGEQUEUETIME,
     /// UploadQueue.cpp:223) unless the peer re-asks first.
     pub(super) fn release_session(&mut self, handle: &Ed2kUploadSessionHandle, now: Instant) {
+        self.end_session(handle, now, false);
+    }
+
+    /// The local connection owner retired. Free the slot and promote a waiter
+    /// as on disconnect, but do not attribute a failed upload to the peer.
+    pub(super) fn retire_local_session(&mut self, handle: &Ed2kUploadSessionHandle, now: Instant) {
+        self.end_session(handle, now, true);
+    }
+
+    fn end_session(
+        &mut self,
+        handle: &Ed2kUploadSessionHandle,
+        now: Instant,
+        local_retirement: bool,
+    ) {
+        if self.detach_cancelled_listener() {
+            return;
+        }
         let Some(session) = self.sessions.get_mut(&handle.key) else {
             return;
         };
@@ -1483,7 +1684,8 @@ impl Ed2kUploadQueueState {
             // session ending never cools. `queued_at` is
             // the slot-grant time for an active session (reset on promotion), the
             // analog of the oracle's GetUpStartTimeDelay.
-            let short_failed = !handle.key.peer.friend_slot
+            let short_failed = !local_retirement
+                && !handle.key.peer.friend_slot
                 && now.saturating_duration_since(session.queued_at)
                     <= SHORT_FAILED_UPLOAD_COOLDOWN_MAX_AGE
                 && session.uploaded_bytes <= SHORT_FAILED_UPLOAD_COOLDOWN_MAX_PAYLOAD_BYTES;
@@ -1513,12 +1715,100 @@ impl Ed2kUploadQueueState {
     /// attempts without ever accepting an upload connection stops winning
     /// selection. The outbound connection failure supplies this signal.
     pub(super) fn note_failed_promotion(&mut self, peer: &Ed2kUploadPeerIdentity, now: Instant) {
-        if peer.friend_slot {
+        if self.detach_cancelled_listener() || peer.friend_slot {
             return;
         }
         let budget = self.config.upload_limit_bytes_per_sec;
         self.cooldown
             .set_churn_cooldown(peer.into(), false, budget, now);
+    }
+
+    pub(super) fn promote_after_unban(&mut self, now: Instant) {
+        self.promote_waiters(now);
+    }
+
+    pub(super) fn change_upload_ban(
+        &mut self,
+        id: &str,
+        waiting: bool,
+        scope: crate::ban_store::BanScope,
+        ban: bool,
+        now: Instant,
+    ) -> anyhow::Result<Option<crate::ban_store::BanOutcome>> {
+        use crate::ban_store::{BanKeys, BanOrigin};
+        let Ok(row) = uuid::Uuid::try_parse(id) else {
+            return Ok(None);
+        };
+        let live = match self.client_identity(id, now) {
+            Some(peer) => {
+                if (peer.phase == Ed2kUploadSessionPhaseSnapshot::Waiting) != waiting {
+                    return Ok(None);
+                }
+                let ip = if let IpAddr::V4(ip) = peer.ip {
+                    Some(ip)
+                } else {
+                    None
+                };
+                Some(BanKeys::new(ip, peer.user_hash))
+            }
+            None => None,
+        };
+        let origin = if waiting {
+            BanOrigin::UploadQueue
+        } else {
+            BanOrigin::Upload
+        };
+        self.change_ban(live, origin, Some(row), scope, ban, now)
+    }
+
+    pub(super) fn change_ban(
+        &mut self,
+        live: Option<crate::ban_store::BanKeys>,
+        origin: crate::ban_store::BanOrigin,
+        row: Option<uuid::Uuid>,
+        scope: crate::ban_store::BanScope,
+        ban: bool,
+        now: Instant,
+    ) -> anyhow::Result<Option<crate::ban_store::BanOutcome>> {
+        let store = self
+            .ban_store
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("upload ban store unavailable"))?;
+        let Some((selected, mut outcome)) = store.operator(live, origin, row, scope, ban, now)?
+        else {
+            return Ok(None);
+        };
+        if ban {
+            // Retire a whole address in one pass. Disconnecting a session
+            // normally preserves its wait time, which a banned row forfeits.
+            let matches = |key: &Ed2kUploadSessionKey| {
+                selected.ip.is_some_and(|ip| key.peer.ip == IpAddr::V4(ip))
+                    || selected
+                        .peer
+                        .is_some_and(|hash| key.peer.user_hash == Some(hash))
+            };
+            let before = self.sessions.len();
+            self.sessions.retain(|key, session| {
+                if !matches(key) {
+                    return true;
+                }
+                if let Some(promotion) = &session.callback_promotion {
+                    promotion.cancel.cancel();
+                }
+                session.cancel.cancel();
+                false
+            });
+            self.waiting_order.retain(|key| !matches(key));
+            self.pending_promotions.retain(|key| !matches(key));
+            outcome.retired_uploads = before - self.sessions.len();
+            self.reset_elastic_if_vacant();
+        }
+        if outcome.changed {
+            self.promote_waiters(now);
+        }
+        tracing::info!(?origin, scope = ?outcome.scope, ban, changed = outcome.changed, banned = outcome.banned,
+            retired_uploads = outcome.retired_uploads, "applied operator client ban control");
+        Ok(Some(outcome))
     }
 
     pub(super) fn release_client(
@@ -1552,6 +1842,31 @@ impl Ed2kUploadQueueState {
         self.reap_expired_sessions(now);
         self.promote_waiters(now);
         true
+    }
+
+    /// Only an unambiguous live HELLO at this exact TCP endpoint can
+    /// supply the identity omitted by a legacy callback. Never use an
+    /// IP-only match or a LowID number. Admission still checks bans.
+    pub(super) fn callback_identity(
+        &self,
+        endpoint: SocketAddr,
+        now: Instant,
+    ) -> Option<([u8; 16], u8)> {
+        let mut peers = self.sessions.iter().filter_map(|(key, session)| {
+            let peer = &key.peer;
+            (peer.ip == endpoint.ip()
+                && peer.tcp_port == endpoint.port()
+                && session.has_current_requester(now, self.config.waiting_timeout))
+            .then_some(peer)
+        });
+        let peer = peers.next()?;
+        let hash = peer
+            .user_hash
+            .filter(emulebb_metadata::has_usable_peer_user_hash)?;
+        let options = peer.connect_options;
+        peers
+            .all(|other| other.user_hash == Some(hash) && other.connect_options == options)
+            .then_some((hash, options))
     }
 
     /// Locate a waiting client with stock `GetWaitingClientByIP_UDP(..., true)`
@@ -1622,6 +1937,61 @@ impl Ed2kUploadQueueState {
             .unwrap_or(u32::MAX)
     }
 
+    /// Project only the selected completed keyword files. Queue admission
+    /// already keeps one session per peer (user hash, else IP and TCP port).
+    /// Borrow the current bitmaps and discard scratch after this packet.
+    pub(super) fn keyword_complete_sources(
+        &self,
+        catalog: &super::IndexedSharedCatalog,
+        files: &[(&str, u64)],
+        now: Instant,
+    ) -> Vec<u32> {
+        let selected = files
+            .iter()
+            .enumerate()
+            .map(|(index, &(hash, _))| (hash, index))
+            .collect::<HashMap<_, _>>();
+        let mut by_file = vec![Vec::new(); files.len()];
+        let max_age = self
+            .config
+            .waiting_timeout
+            .min(Duration::from_secs(DEFAULT_WAITING_TIMEOUT_SECS));
+        let mut is_current = catalog.current_source_observations();
+        for (key, session) in &self.sessions {
+            let Some(&index) = selected.get(key.file_hash.as_str()) else {
+                continue;
+            };
+            let Some((seen, revision)) = &session.requester_observation else {
+                continue;
+            };
+            let Some(parts) = session.requester_part_status.as_deref() else {
+                continue;
+            };
+            if session.file_size != files[index].1
+                || parts.is_empty()
+                || parts.len() as u64 != session.file_size.div_ceil(super::ED2K_PART_SIZE)
+                || now.saturating_duration_since(*seen) > max_age
+                || !session.has_current_requester(now, self.config.waiting_timeout)
+                || self.peer_is_banned(&key.peer, now)
+            {
+                continue;
+            }
+            // A withdrawal, replacement or lost journal invalidates an old
+            // report. Catalog accounting updates leave the identity intact.
+            if !is_current(revision, &key.file_hash) {
+                continue;
+            }
+            by_file[index].push((parts, session.requester_complete_source_count.unwrap_or(0)));
+        }
+        // Bound work even if every waiting peer supplied a maximum-size
+        // bitmap. Never estimate from an arbitrary subset of a file's peers.
+        let mut remaining_parts = 1_048_576;
+        by_file
+            .into_iter()
+            .map(|observations| estimate_complete_sources(&observations, &mut remaining_parts))
+            .collect()
+    }
+
     pub(super) fn visit_shared_file_sources(
         &self,
         file_hash: &str,
@@ -1629,19 +1999,10 @@ impl Ed2kUploadQueueState {
         mut visit: impl FnMut(&Ed2kUploadPeerIdentity, Option<&[bool]>) -> bool,
     ) {
         for (key, session) in &self.sessions {
-            if key.file_hash != file_hash || session.cancel.is_cancelled() {
-                continue;
-            }
-            let current = match session.phase {
-                Ed2kUploadSessionPhase::Waiting => {
-                    now.saturating_duration_since(session.last_activity)
-                        <= self.config.waiting_timeout
-                }
-                Ed2kUploadSessionPhase::Granted | Ed2kUploadSessionPhase::Uploading => {
-                    session.connected
-                }
-            };
-            if current && !visit(&key.peer, session.requester_part_status.as_deref()) {
+            if key.file_hash == file_hash
+                && session.has_current_requester(now, self.config.waiting_timeout)
+                && !visit(&key.peer, session.requester_part_status.as_deref())
+            {
                 break;
             }
         }
@@ -1652,16 +2013,25 @@ impl Ed2kUploadQueueState {
         handle: &Ed2kUploadSessionHandle,
         part_status: Option<&[bool]>,
         complete_source_count: u16,
+        observation: Option<(Instant, super::ShareMembershipRevision)>,
     ) {
         if let Some(session) = self.sessions.get_mut(&handle.key)
             && session.connected
             && session.connection_id == handle.connection_id
             && !session.cancel.is_cancelled()
         {
+            // A reattached TCP cache may trail a newer UDP reask.
+            if let (Some((previous, _)), Some((received, _))) =
+                (&session.requester_observation, &observation)
+                && previous > received
+            {
+                return;
+            }
             if session.requester_part_status.as_deref() != part_status {
                 session.requester_part_status = part_status.map(<[bool]>::to_vec);
             }
             session.requester_complete_source_count = Some(complete_source_count);
+            session.requester_observation = observation;
         }
     }
 
@@ -1672,6 +2042,7 @@ impl Ed2kUploadQueueState {
         client: &Ed2kWaitingReaskClient,
         requester_part_status: Option<Vec<bool>>,
         requester_complete_source_count: Option<u16>,
+        revision: Option<super::ShareMembershipRevision>,
         now: Instant,
     ) -> bool {
         let Some(session) = self.sessions.get_mut(&client.key) else {
@@ -1683,6 +2054,7 @@ impl Ed2kUploadQueueState {
         session.last_activity = now;
         session.requester_part_status = requester_part_status;
         session.requester_complete_source_count = requester_complete_source_count;
+        session.requester_observation = revision.map(|revision| (now, revision));
         true
     }
 
@@ -1696,12 +2068,26 @@ impl Ed2kUploadQueueState {
         connect_timeout: Duration,
         mut next_connection_id: impl FnMut() -> u64,
     ) -> Vec<Ed2kUploadPendingPromotion> {
-        if self.pending_promotions.is_empty() {
+        if self.detach_cancelled_listener() || self.pending_promotions.is_empty() {
             return Vec::new();
         }
         let keys = std::mem::take(&mut self.pending_promotions);
         let mut promotions = Vec::new();
         for key in keys {
+            // Operator controls already removed their rows under this lock.
+            // An automatic ban may also arrive between promotion and dispatch.
+            if self.peer_is_banned(&key.peer, now) {
+                if let Some(session) = self.sessions.get_mut(&key) {
+                    if session.phase == Ed2kUploadSessionPhase::Waiting {
+                        if let Some(promotion) = session.callback_promotion.take() {
+                            promotion.cancel.cancel();
+                        }
+                    } else if !session.connected {
+                        self.retire_session_key(&key);
+                    }
+                }
+                continue;
+            }
             let Some(session) = self.sessions.get_mut(&key) else {
                 continue;
             };
@@ -1783,9 +2169,27 @@ impl Ed2kUploadQueueState {
         true
     }
 
+    /// Bind only the original wait to the result of the shared send.
+    pub(super) fn share_callback(
+        &mut self,
+        permit: &Ed2kUploadCallbackPermit,
+        shared: SharedCallback,
+    ) {
+        if let Some(promotion) = self
+            .sessions
+            .get_mut(&permit.key)
+            .and_then(|session| session.callback_promotion.as_mut())
+            && promotion.generation == permit.generation
+            && promotion.route.is_some()
+        {
+            promotion.shared = Some(shared);
+        }
+    }
+
     /// Settle a callback that was proven unsent or refused by the server.
-    /// Only the matching live epoch can be changed; a late result cannot
-    /// disturb a successful HELLO claim or a newer callback generation.
+    /// A timed-out callback keeps its route for a possible late HELLO.
+    /// Remove that authority if the sender subsequently proves non-delivery,
+    /// but leave an earned turn available for an ordinary reask.
     pub(super) fn cancel_callback_known_not_sent(
         &mut self,
         permit: &Ed2kUploadCallbackPermit,
@@ -1798,10 +2202,13 @@ impl Ed2kUploadQueueState {
         let Some(promotion) = session.callback_promotion.as_mut() else {
             return false;
         };
+        let pending = match promotion.deadline {
+            Some(deadline) => deadline == permit.expires_at && !promotion.cancel.is_cancelled(),
+            None => now >= permit.expires_at && promotion.route.is_some(),
+        };
         if session.phase != Ed2kUploadSessionPhase::Waiting
             || promotion.generation != permit.generation
-            || promotion.deadline != Some(permit.expires_at)
-            || promotion.cancel.is_cancelled()
+            || !pending
         {
             return false;
         }
@@ -1828,6 +2235,7 @@ impl Ed2kUploadQueueState {
         let Some(old_key) = self.sessions.iter().find_map(|(key, session)| {
             let promotion = session.callback_promotion.as_ref()?;
             (session.phase == Ed2kUploadSessionPhase::Waiting
+                && !promotion.rejected()
                 && promotion.route.is_some_and(|route| {
                     callback_route_matches_hello(route, &key.peer, &observed_peer)
                 }))
@@ -1889,14 +2297,26 @@ impl Ed2kUploadQueueState {
             session.cancel.clone(),
             Arc::clone(&session.activity),
         );
+        self.refresh_client_endpoint(&mut session, &new_key);
         self.sessions.insert(new_key, session);
-        self.last_slot_open = Some(now);
+        self.note_slot_open(now);
         Ed2kUploadCallbackClaim::Granted(Box::new(Ed2kUploadGrantedPromotion {
             peer: observed_peer,
             file_hash: old_key.file_hash,
             handle,
             expires_at: now,
         }))
+    }
+
+    fn refresh_client_endpoint(
+        &self,
+        session: &mut Ed2kUploadSessionEntry,
+        key: &Ed2kUploadSessionKey,
+    ) {
+        let current = SocketAddr::new(key.peer.ip, key.peer.tcp_port);
+        if session.known_client.endpoint() != current {
+            session.known_client = self.peer_connections.known_client(current);
+        }
     }
 
     pub(super) fn snapshot(&mut self, now: Instant) -> Vec<Ed2kUploadQueueSnapshotEntry> {
@@ -2083,6 +2503,16 @@ impl Ed2kUploadQueueState {
         }
     }
 
+    /// Advise the dispatcher when to revisit the next uncommitted frame.
+    /// This does not claim capacity. Actual chunks still reserve globally.
+    pub(super) fn next_upload_send_at(&self) -> Option<Instant> {
+        if self.config.upload_limit_bytes_per_sec == 0 {
+            None
+        } else {
+            self.throttle_next_send_at
+        }
+    }
+
     pub(super) fn reserve_upload_payload(
         &mut self,
         byte_count: u64,
@@ -2205,6 +2635,7 @@ impl Ed2kUploadQueueState {
         }
         self.waiting_order.retain(|queued| queued != key);
         self.pending_promotions.retain(|queued| queued != key);
+        self.reset_elastic_if_vacant();
     }
 
     /// Apply the master `AddClientToQueue` firewalled-LowID callback guard
@@ -2351,6 +2782,9 @@ impl Ed2kUploadQueueState {
     }
 
     fn reap_expired_sessions(&mut self, now: Instant) {
+        // Retire active slots before evaluating idle, churn or strike
+        // penalties. The normal waiting timeout still applies offline.
+        self.detach_cancelled_listener();
         self.observe_wire_progress(now);
         self.refresh_elastic_underfill(now);
         let replacement_waiting = self.unbanned_waiters(now).next().is_some();
@@ -2370,8 +2804,10 @@ impl Ed2kUploadQueueState {
                     && session
                         .callback_promotion
                         .as_ref()
-                        .and_then(|promotion| promotion.deadline)
-                        .is_some_and(|deadline| deadline <= now)
+                        .is_some_and(|promotion| {
+                            promotion.rejected()
+                                || promotion.deadline.is_some_and(|deadline| deadline <= now)
+                        })
             })
             .map(|(key, _session)| key.clone())
             .collect::<Vec<_>>();
@@ -2382,6 +2818,10 @@ impl Ed2kUploadQueueState {
             let Some(promotion) = session.callback_promotion.as_mut() else {
                 continue;
             };
+            if promotion.rejected() {
+                promotion.route = None;
+                promotion.shared = None;
+            }
             promotion.cancel.cancel();
             promotion.deadline = None;
             session.callback_promotion_suppressed = true;
@@ -2512,7 +2952,7 @@ impl Ed2kUploadQueueState {
             // drop the peer: it stays on the waiting list, just skipped for
             // promotion until the cooldown expires.
             let requeue = !force_drop
-                && !key.peer.banned
+                && !self.peer_is_banned(&key.peer, now)
                 && !self.reject_queue_admission(
                     &key,
                     file_priority_score,
@@ -2791,6 +3231,9 @@ impl Ed2kUploadQueueState {
     }
 
     fn promote_waiters(&mut self, now: Instant) {
+        if self.detach_cancelled_listener() {
+            return;
+        }
         self.refresh_elastic_underfill(now);
         // Bound each maintenance pass to one new callback attempt. Retained
         // missed-turn entitlements do not block later passes from selecting a
@@ -2824,6 +3267,7 @@ impl Ed2kUploadQueueState {
                     deadline: None,
                     cancel: CancellationToken::new(),
                     route: None,
+                    shared: None,
                 });
                 if !self.pending_promotions.contains(&next_key) {
                     self.pending_promotions.push(next_key);
@@ -2865,7 +3309,7 @@ impl Ed2kUploadQueueState {
             // Stamp the slot-open pacing clock (oracle m_nLastStartUpload,
             // UploadQueue.cpp:370): stamped for the connect-out grant too, so the
             // disconnected-waiter promotions stagger 1/sec just like inline grants.
-            self.last_slot_open = Some(now);
+            self.note_slot_open(now);
         }
     }
 
@@ -2935,48 +3379,44 @@ impl Ed2kUploadQueueState {
         now: Instant,
         allow_detached_low_id: bool,
     ) -> Option<Ed2kUploadSessionKey> {
-        let ranked = self.ranked_waiting_keys(now);
-        for key in &ranked {
-            if !self.waiter_is_selectable(key, allow_detached_low_id, now) {
+        // Counting active sessions scans the session map. Do it at most once,
+        // and only if a cooldown probe could win.
+        let allow_probe = std::cell::LazyCell::new(|| self.open_base_slot_underfill());
+        let mut best = None;
+        for key in &self.waiting_order {
+            let Some(session) = self.sessions.get(key) else {
                 continue;
-            }
-            if !self
-                .cooldown
-                .is_cooled((&key.peer).into(), key.peer.friend_slot, now)
-            {
-                return Some((*key).clone());
-            }
-        }
-        // Everyone eligible is cooled down: probe only while a base slot idles.
-        if !self.open_base_slot_underfill() {
-            return None;
-        }
-        let mut best: Option<(&&Ed2kUploadSessionKey, Duration)> = None;
-        for key in &ranked {
-            if !self.waiter_is_selectable(key, allow_detached_low_id, now) {
+            };
+            if session.phase != Ed2kUploadSessionPhase::Waiting {
                 continue;
             }
             let peer = (&key.peer).into();
-            if !self.cooldown.can_probe(peer, now, true) {
+            let remaining = if key.peer.friend_slot {
+                None
+            } else {
+                self.cooldown.cooldown_remaining(peer, now)
+            };
+            // None (ordinary) precedes every probe. Break equal cooldowns by
+            // queue rank and keep the first exact tie if sequence numbers saturate.
+            let priority = (remaining, self.waiting_sort_key(key, session, now));
+            if best.is_some_and(|(current, _)| priority >= current) {
                 continue;
             }
-            let remaining = self
-                .cooldown
-                .cooldown_remaining(peer, now)
-                .unwrap_or_default();
-            // `ranked` is score-descending, so on an equal remaining cooldown the
-            // earlier (higher-score) waiter is kept -- only a strictly-lower
-            // remaining replaces it (fork PreferHigherUploadQueueScore tie-break).
-            if best.is_none_or(|(_, best_remaining)| remaining < best_remaining) {
-                best = Some((key, remaining));
+            if remaining.is_some() && !self.cooldown.can_probe(peer, now, *allow_probe) {
+                continue;
+            }
+            // Only a potential winner needs the live ban and catalog checks.
+            if self.waiter_is_selectable(key, session, allow_detached_low_id, now) {
+                best = Some((priority, key));
             }
         }
-        best.map(|(key, _)| (**key).clone())
+        best.map(|(_, key)| key.clone())
     }
 
     fn waiter_is_selectable(
         &self,
         key: &Ed2kUploadSessionKey,
+        session: &Ed2kUploadSessionEntry,
         allow_detached_low_id: bool,
         now: Instant,
     ) -> bool {
@@ -2985,9 +3425,6 @@ impl Ed2kUploadQueueState {
         if self.peer_is_banned(&key.peer, now) || !self.catalog_allows_waiting_file(key) {
             return false;
         }
-        let Some(session) = self.sessions.get(key) else {
-            return false;
-        };
         if session.connected {
             return true;
         }
@@ -3112,44 +3549,6 @@ impl Ed2kUploadQueueState {
             .count() as u64
     }
 
-    fn active_granted_session_count(&self) -> usize {
-        self.sessions
-            .values()
-            .filter(|session| session.phase == Ed2kUploadSessionPhase::Granted)
-            .count()
-    }
-
-    fn active_uploading_session_count(&self) -> usize {
-        self.sessions
-            .values()
-            .filter(|session| session.phase == Ed2kUploadSessionPhase::Uploading)
-            .count()
-    }
-
-    fn active_never_uploaded_session_count(&self) -> usize {
-        self.sessions
-            .values()
-            .filter(|session| {
-                matches!(
-                    session.phase,
-                    Ed2kUploadSessionPhase::Granted | Ed2kUploadSessionPhase::Uploading
-                ) && session.uploaded_bytes == 0
-            })
-            .count()
-    }
-
-    fn active_productive_session_count(&self) -> usize {
-        self.sessions
-            .values()
-            .filter(|session| {
-                matches!(
-                    session.phase,
-                    Ed2kUploadSessionPhase::Granted | Ed2kUploadSessionPhase::Uploading
-                ) && session.uploaded_bytes != 0
-            })
-            .count()
-    }
-
     fn base_slot_limit(&self) -> usize {
         self.config.base_slots.clamp(1, MAX_UP_CLIENTS_ALLOWED)
     }
@@ -3173,21 +3572,14 @@ impl Ed2kUploadQueueState {
     }
 
     fn elastic_underfill_ready(&self, now: Instant) -> bool {
-        self.elastic_slot_allowance() != 0 && self.sustained_upload_underfill_ready(now)
-    }
-
-    fn sustained_upload_underfill_ready(&self, now: Instant) -> bool {
-        self.config.upload_limit_bytes_per_sec != 0
-            && self.underfill_since.is_some_and(|underfill_since| {
-                now.saturating_duration_since(underfill_since) >= self.config.elastic_underfill
+        self.elastic_slot_allowance() != 0
+            && self.elastic_since.is_some_and(|since| {
+                now.saturating_duration_since(since) >= self.config.elastic_underfill
             })
     }
 
-    /// Sustained-underfill readiness for the slow/idle active-slot RECYCLE path
-    /// (oracle `HasSustainedBroadbandUnderfill`, UploadQueue.cpp:1047-1050): the
-    /// same underfill-since clock as the elastic-open window, but at the fork's
-    /// fixed 2 s threshold (`SLOW_RECYCLE_UNDERFILL_WINDOW`) instead of the 10 s
-    /// elastic-open window, so a slow/idle uploader is recycled ~8 s sooner.
+    /// Slow-slot recycling measures only spare bandwidth. Occupancy and
+    /// replacement pressure are checked separately by the recycling path.
     fn sustained_recycle_underfill_ready(&self, now: Instant) -> bool {
         self.config.upload_limit_bytes_per_sec != 0
             && self.underfill_since.is_some_and(|underfill_since| {
@@ -3217,19 +3609,46 @@ impl Ed2kUploadQueueState {
         self.sustained_recycle_underfill_ready(now)
     }
 
-    fn refresh_elastic_underfill(&mut self, now: Instant) {
-        if self.config.upload_limit_bytes_per_sec == 0 {
-            self.underfill_since = None;
-            return;
+    fn has_spare_bandwidth(&self, rate: u64) -> bool {
+        self.config.upload_limit_bytes_per_sec.saturating_sub(rate)
+            >= self.config.elastic_underfill_bytes_per_sec
+    }
+
+    // At these mutation boundaries every waiter has exactly one ordered
+    // key, including detached LowID callback candidates. Avoid another scan
+    // through the whole waiting list on every payload sample.
+    fn base_is_full(&self) -> bool {
+        self.sessions.len().saturating_sub(self.waiting_order.len()) >= self.base_slot_limit()
+    }
+
+    fn reset_elastic_if_vacant(&mut self) {
+        if !self.base_is_full() {
+            self.elastic_since = None;
         }
-        let spare_budget = self
-            .config
-            .upload_limit_bytes_per_sec
-            .saturating_sub(self.upload_rate_bytes_per_sec(now));
-        if spare_budget >= self.config.elastic_underfill_bytes_per_sec {
+    }
+
+    fn note_slot_open(&mut self, now: Instant) {
+        self.last_slot_open = Some(now);
+        if self.underfill_since.is_some() && self.base_is_full() {
+            self.elastic_since.get_or_insert(now);
+        }
+    }
+
+    fn refresh_elastic_underfill(&mut self, now: Instant) {
+        if self.config.upload_limit_bytes_per_sec != 0
+            && self.has_spare_bandwidth(self.upload_rate_bytes_per_sec(now))
+        {
             self.underfill_since.get_or_insert(now);
+            // aMule 64aeed6c: a fresh set of base uploaders needs the
+            // full configured interval to reach speed before adding slots.
+            if self.base_is_full() {
+                self.elastic_since.get_or_insert(now);
+            } else {
+                self.elastic_since = None;
+            }
         } else {
             self.underfill_since = None;
+            self.elastic_since = None;
         }
     }
 
@@ -3325,6 +3744,48 @@ impl Ed2kUploadQueueState {
     }
 }
 
+/// KnownFile.cpp::UpdatePartsInfo uses the rarest part frequency plus
+/// ourselves as one sample, then the upper median (<20 reports) or the
+/// 75th percentile. Keep a zero report as a sample, like stock. Count
+/// physical part zero and exclude the exact-multiple protocol padding bit.
+fn estimate_complete_sources(observations: &[(&[bool], u16)], remaining_parts: &mut usize) -> u32 {
+    let Some((first, _)) = observations.first() else {
+        return 1;
+    };
+    let parts = first.len();
+    let cost = parts.saturating_mul(observations.len());
+    if parts == 0 || parts > usize::from(u16::MAX) || cost > *remaining_parts {
+        return 1;
+    }
+    *remaining_parts -= cost;
+    let mut availability = vec![0_u16; parts];
+    let mut reports = Vec::with_capacity(observations.len() + 1);
+    for &(bitmap, report) in observations {
+        for (count, &present) in availability.iter_mut().zip(bitmap) {
+            *count = count.saturating_add(u16::from(present));
+        }
+        // Both stock and aMule discard larger Kad availability values.
+        // Keep the bitmap evidence even when the peer reports an invalid count.
+        reports.push(
+            if u32::from(report) <= emulebb_kad_dht::types::MAX_KAD_KEYWORD_AVAILABILITY {
+                report
+            } else {
+                0
+            },
+        );
+    }
+    let local = availability
+        .into_iter()
+        .min()
+        .unwrap_or(0)
+        .saturating_add(1);
+    reports.push(local);
+    let n = reports.len();
+    let rank = if n < 20 { n / 2 } else { 3 * n / 4 };
+    let (_, estimate, _) = reports.select_nth_unstable(rank);
+    u32::from(local.max(*estimate)).min(emulebb_kad_dht::types::MAX_KAD_KEYWORD_AVAILABILITY)
+}
+
 /// Oracle same-client resolution (`CUpDownClient::Compare`,
 /// DownloadClient.cpp:275): when both peers present a user hash, the hash alone
 /// decides (two same-endpoint clients with different hashes stay distinct);
@@ -3352,6 +3813,16 @@ fn callback_route_is_valid_for_peer(
                 && !endpoint.ip().is_unspecified()
                 && endpoint.port() != 0
         }
+        Ed2kUploadCallbackRoute::KadBuddy {
+            endpoint,
+            user_hash,
+        } => {
+            emulebb_metadata::has_usable_peer_user_hash(&user_hash)
+                && peer.user_hash == Some(user_hash)
+                && endpoint == SocketAddr::new(peer.ip, peer.tcp_port)
+                && endpoint.port() != 0
+                && !endpoint.ip().is_unspecified()
+        }
         Ed2kUploadCallbackRoute::Server {
             endpoint,
             client_id,
@@ -3369,6 +3840,14 @@ fn callback_route_matches_hello(
     expected: &Ed2kUploadPeerIdentity,
     observed: &Ed2kUploadPeerIdentity,
 ) -> bool {
+    if let Ed2kUploadCallbackRoute::KadBuddy {
+        endpoint,
+        user_hash,
+    } = route
+    {
+        return observed.user_hash == Some(user_hash)
+            && SocketAddr::new(observed.ip, observed.tcp_port) == endpoint;
+    }
     if let Some(expected_hash) = expected.user_hash.filter(|hash| *hash != [0; 16]) {
         return observed.user_hash == Some(expected_hash);
     }
@@ -3376,6 +3855,7 @@ fn callback_route_matches_hello(
         Ed2kUploadCallbackRoute::DirectUdp { endpoint } => {
             observed.ip == endpoint.ip() && observed.tcp_port == expected.tcp_port
         }
+        Ed2kUploadCallbackRoute::KadBuddy { .. } => false,
         Ed2kUploadCallbackRoute::Server {
             endpoint,
             client_id,
@@ -3411,6 +3891,8 @@ fn upload_payload_send_chunk_len(packet_len: usize, limit_bytes_per_sec: u64) ->
 }
 
 mod admission;
+#[cfg(test)]
+mod grant_tests;
 mod page;
 pub(super) use admission::hard_queue_limit;
 pub use page::{Ed2kUploadQueuePage, Ed2kUploadQueuePageError};
@@ -3441,6 +3923,7 @@ pub(super) fn test_support_peer() -> Ed2kUploadPeerIdentity {
         user_hash: Some([1; 16]),
         client_id: Some(0x0102_0304),
         server_endpoint: None,
+        buddy_endpoint: None,
         friend_slot: false,
         ident_verified: false,
         ident_bad_guy: false,
@@ -3459,6 +3942,131 @@ pub(super) fn test_support_peer() -> Ed2kUploadPeerIdentity {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn keyword_estimate_uses_rarest_physical_part_reports_and_packet_budget() {
+        let mut budget = 200;
+        assert_eq!(estimate_complete_sources(&[], &mut budget), 1);
+        let left: &[bool] = &[true, false];
+        let right: &[bool] = &[false, true];
+        assert_eq!(estimate_complete_sources(&[(right, 0); 3], &mut budget), 1);
+        assert_eq!(
+            estimate_complete_sources(&[(left, 0), (right, 0)], &mut budget),
+            2
+        );
+        assert_eq!(
+            estimate_complete_sources(&[(left, 2), (left, 3), (left, 99)], &mut budget),
+            3
+        );
+        assert_eq!(
+            estimate_complete_sources(&[(right, 65_500)], &mut budget),
+            65_500
+        );
+        assert_eq!(
+            estimate_complete_sources(&[(right, 65_501)], &mut budget),
+            1
+        );
+        assert_eq!(
+            estimate_complete_sources(&[(left, u16::MAX), (right, 0)], &mut budget),
+            2
+        );
+        // Discarding zero reports gives one outlier an artificial majority.
+        assert_eq!(
+            estimate_complete_sources(&[(right, 0), (right, 0), (right, 65_500)], &mut budget),
+            1
+        );
+        let mut reports = (1..=19).map(|n| (right, n)).collect::<Vec<_>>();
+        assert_eq!(estimate_complete_sources(&reports, &mut budget), 15);
+        reports.pop();
+        assert_eq!(estimate_complete_sources(&reports, &mut budget), 9);
+        let whole: &[bool] = &[true, true];
+        assert_eq!(estimate_complete_sources(&[(whole, 1); 3], &mut budget), 4);
+        let mut budget = 3;
+        assert_eq!(estimate_complete_sources(&[(whole, 1); 2], &mut budget), 1);
+        assert_eq!(budget, 3);
+        assert_eq!(estimate_complete_sources(&[(whole, 1)], &mut budget), 2);
+        assert_eq!(budget, 1);
+    }
+
+    #[test]
+    fn keyword_observations_replace_expire_and_never_follow_a_queue_file_switch() {
+        let mut queue = Ed2kUploadQueueState::new(Ed2kUploadQueueConfig::default());
+        let now = Instant::now();
+        let mut catalog = super::super::IndexedSharedCatalog::default();
+        let peer = test_support_peer();
+        let first = "45".repeat(16);
+        let second = "46".repeat(16);
+        let size = super::super::ED2K_PART_SIZE * 2;
+        let files = [(first.as_str(), size), (second.as_str(), size)];
+        let key = |file_hash: &String| Ed2kUploadSessionKey {
+            peer: peer.clone(),
+            file_hash: file_hash.clone(),
+        };
+        let handle = Ed2kUploadSessionHandle::new(peer.clone(), first.clone(), 1);
+        queue.begin_session(key(&first), 1, now, 1, 1000, 1000, size);
+        assert_eq!(
+            queue.keyword_complete_sources(&catalog, &files, now),
+            [1, 1]
+        );
+        let observe = |queue: &mut Ed2kUploadQueueState, bitmap: &[bool], report, revision| {
+            queue.observe_tcp_requester_file_state(&handle, Some(bitmap), report, revision);
+        };
+        let fresh = || Some((now, catalog.source_membership_revision()));
+        observe(&mut queue, &[false, true], 0, fresh());
+        assert_eq!(
+            queue.keyword_complete_sources(&catalog, &files, now),
+            [1, 1]
+        );
+        for _ in 0..2 {
+            observe(&mut queue, &[true, true], 0, fresh());
+            assert_eq!(
+                queue.keyword_complete_sources(&catalog, &files, now),
+                [2, 1]
+            );
+        }
+        observe(&mut queue, &[true, true], 10, None);
+        assert_eq!(
+            queue.keyword_complete_sources(&catalog, &files, now),
+            [1, 1]
+        );
+        observe(&mut queue, &[true], 10, fresh());
+        assert_eq!(
+            queue.keyword_complete_sources(&catalog, &files, now),
+            [1, 1]
+        );
+        observe(&mut queue, &[true, true], 3, fresh());
+        assert_eq!(
+            queue.keyword_complete_sources(&catalog, &files, now),
+            [3, 1]
+        );
+        assert_eq!(
+            queue.keyword_complete_sources(
+                &catalog,
+                &files,
+                now + Duration::from_secs(DEFAULT_WAITING_TIMEOUT_SECS + 1)
+            ),
+            [1, 1]
+        );
+        catalog.replace_with(Vec::new());
+        assert_eq!(
+            queue.keyword_complete_sources(&catalog, &files, now),
+            [1, 1]
+        );
+        observe(
+            &mut queue,
+            &[true, true],
+            3,
+            Some((now, catalog.source_membership_revision())),
+        );
+        queue.begin_session(key(&second), 1, now, 1, 1000, 1000, size);
+        let rebound = queue.sessions.get(&key(&second)).unwrap();
+        assert!(rebound.requester_part_status.is_none());
+        assert!(rebound.requester_complete_source_count.is_none());
+        assert_eq!(
+            queue.keyword_complete_sources(&catalog, &files, now),
+            [1, 1]
+        );
+    }
 
     #[test]
     fn counted_ranks_match_scheduler_order_and_preserve_saturated_sequence_ties() {
@@ -3511,6 +4119,42 @@ mod tests {
         assert_eq!(queue.rank_for_key(&unknown, now), 0);
     }
 
+    #[tokio::test]
+    async fn waiting_client_blocks_incoming_buddy_until_purged_but_not_a_fresh_tcp_check() {
+        let transfers = crate::ed2k_transfer::Ed2kTransferRuntime::load_or_create(
+            &crate::paths::unique_test_dir("kad-upload-queue-owner"),
+        )
+        .unwrap();
+        let mut queue = transfers.upload_queue.lock().await;
+        queue.config.base_slots = 1;
+        queue.config.elastic_percent = 0;
+        let now = Instant::now();
+        let file = "45".repeat(16);
+        let mut owner = test_support_peer();
+        owner.user_hash = Some([1; 16]);
+        let mut waiter = owner.clone();
+        waiter.ip = IpAddr::V4(std::net::Ipv4Addr::new(192, 0, 2, 27));
+        waiter.user_hash = Some([2; 16]);
+        let endpoint = SocketAddr::new(waiter.ip, waiter.tcp_port);
+        let handle = Ed2kUploadSessionHandle::new(waiter.clone(), file.clone(), 2);
+        for (id, peer) in [(1, owner), (2, waiter)] {
+            let key = Ed2kUploadSessionKey {
+                peer,
+                file_hash: file.clone(),
+            };
+            queue.begin_session(key, id, now, 1, 1000, 1000, 4096);
+        }
+        queue.release_session(&handle, now);
+        assert!(!queue.sessions[&handle.key].connected);
+        assert!(transfers.try_reserve_inbound_buddy(endpoint).is_none());
+        assert!(transfers.try_reserve_kad_tcp_helper(endpoint).is_some());
+        assert_eq!(
+            queue.purge_waiters_for_unshared_files(&Default::default()),
+            1
+        );
+        assert!(transfers.try_reserve_inbound_buddy(endpoint).is_some());
+    }
+
     #[test]
     fn default_waiting_timeout_matches_emule_purge_window() {
         assert_eq!(
@@ -3547,7 +4191,7 @@ mod tests {
                 ..Ed2kUploadQueueConfig::default()
             });
             let now = Instant::now();
-            queue.underfill_since = Some(now);
+            queue.elastic_since = Some(now);
 
             assert_eq!(queue.base_slot_limit(), expected_base);
             assert_eq!(queue.elastic_slot_allowance(), expected_elastic);

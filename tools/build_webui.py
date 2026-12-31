@@ -11,9 +11,10 @@ import subprocess
 import sys
 from pathlib import Path
 
+# Disable checkout bytecode before importing the adjacent helper.
 sys.dont_write_bytecode = True
 
-from webui_workspace import (
+from webui_workspace import (  # noqa: E402
     WebUiWorkspace,
     assert_paths_do_not_overlap,
     install_webui_dependencies,
@@ -38,7 +39,8 @@ def main(argv: list[str] | None = None) -> int:
                  else prepare_webui_workspace_at("webui-build", args.output_root))
     stage_dir = require_output_path(args.stage_dir, workspace.output_root, "--stage-dir")
     assert_paths_do_not_overlap(stage_dir, (workspace.source.parent, workspace.dist), "--stage-dir")
-    build_and_stage(stage_dir, workspace)
+    with workspace.run_environment() as staged:
+        build_and_stage(stage_dir, staged)
     return 0
 
 

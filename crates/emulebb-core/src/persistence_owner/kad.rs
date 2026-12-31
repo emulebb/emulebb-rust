@@ -63,6 +63,67 @@ impl KadPublishCacheWork {
     }
 }
 
+async fn load_routing_snapshot(
+    db: &mpsc::SyncSender<DbRequest>,
+) -> Result<KadRoutingSnapshot, PersistenceError> {
+    let (response, receive) = oneshot::channel();
+    db.send(DbRequest {
+        command: DbCommand::KadLoad,
+        response,
+    })
+    .map_err(|_| PersistenceError::Worker)?;
+    let DbResponse::KadLoaded(saved) = receive.await.map_err(|_| PersistenceError::Worker)?? else {
+        return Err(PersistenceError::Worker);
+    };
+    Ok(saved)
+}
+
+async fn checkpoint_bundle(
+    db: &mpsc::SyncSender<DbRequest>,
+    runtime: &KadRuntime,
+    mut records: Vec<RoutingSnapshotContact>,
+) -> Result<i64, PersistenceError> {
+    if runtime.baseline.is_none() {
+        // WHY: A live import commits before publishing its delta. Concurrent changes
+        // can survive publication, so only an exact match can skip the first write.
+        let saved = load_routing_snapshot(db).await?;
+        if saved.revision != runtime.revision {
+            return Err(PersistenceError::Storage("Kad revision conflict".into()));
+        }
+        // SQLite orders raw bytes, whereas Kad compares little-endian words.
+        records.sort_unstable_by_key(|record| record.node_id.0);
+        if records
+            .iter()
+            .map(kad_persistence::to_metadata)
+            .eq(saved.contacts)
+        {
+            return Ok(saved.revision);
+        }
+    }
+    let mut contacts = Vec::with_capacity(records.len());
+    if contacts.capacity() > KAD_RESERVED_CAPACITY {
+        return Err(PersistenceError::TooLarge);
+    }
+    contacts.extend(records.iter().map(kad_persistence::to_metadata));
+    drop(records);
+    let (response, receive) = oneshot::channel();
+    db.send(DbRequest {
+        command: DbCommand::KadReplace {
+            expected_revision: runtime.revision,
+            contacts,
+        },
+        response,
+    })
+    .map_err(|_| PersistenceError::Worker)?;
+    let DbResponse::KadReplaced(revision) = receive
+        .await
+        .map_err(|_| PersistenceError::CommitUnknown)??
+    else {
+        return Err(PersistenceError::Worker);
+    };
+    revision.ok_or_else(|| PersistenceError::Storage("Kad revision conflict".into()))
+}
+
 pub(super) async fn process_runtime(
     db: &mpsc::SyncSender<DbRequest>,
     request: &mut Request,
@@ -71,6 +132,7 @@ pub(super) async fn process_runtime(
     let KadRuntimeSlot {
         attached: kad_runtime,
         bootstrap_seeds,
+        recovery_seeds,
     } = slot;
     if matches!(
         &request.command,
@@ -85,26 +147,28 @@ pub(super) async fn process_runtime(
                 {
                     return Err(PersistenceError::Busy);
                 }
-                let (response, receive) = oneshot::channel();
-                db.send(DbRequest {
-                    command: DbCommand::KadLoad,
-                    response,
-                })
-                .map_err(|_| PersistenceError::Worker)?;
-                let DbResponse::KadLoaded(saved) =
-                    receive.await.map_err(|_| PersistenceError::Worker)??
-                else {
-                    return Err(PersistenceError::Worker);
-                };
+                let saved = load_routing_snapshot(db).await?;
                 let mut records = Vec::with_capacity(saved.contacts.len());
                 if records.capacity() > KAD_RESERVED_CAPACITY {
                     return Err(PersistenceError::TooLarge);
                 }
                 records.extend(saved.contacts.iter().map(kad_persistence::from_metadata));
+                let now = std::time::SystemTime::now();
                 let outcome = dht
-                    .restore_routing_snapshot(&records, std::time::SystemTime::now())
+                    .restore_routing_snapshot(&records, now)
                     .await
                     .map_err(|_| PersistenceError::Storage("invalid Kad routing state".into()))?;
+                // The old socket may have been retired for longer than every
+                // contact lifetime. Only an in-process handoff of the same
+                // checkpoint can retain the bounded, untrusted fallback.
+                let same_checkpoint = kad_runtime
+                    .as_ref()
+                    .is_some_and(|old| old.finished && old.revision == saved.revision);
+                let recovery = if same_checkpoint {
+                    dht.recovery_seeds_for_reattach(&records, &outcome, now, recovery_seeds)
+                } else {
+                    Default::default()
+                };
                 drop(records);
                 let baseline = if outcome.expired == 0 && outcome.rejected == 0 {
                     let projection = dht
@@ -121,6 +185,7 @@ pub(super) async fn process_runtime(
                     None
                 };
                 dht.set_bootstrap_only_nodes(bootstrap_seeds.clone());
+                dht.set_recovery_seeds(recovery);
                 *kad_runtime = Some(KadRuntime {
                     instance: dht.instance(),
                     dht: Some(dht),
@@ -145,6 +210,7 @@ pub(super) async fn process_runtime(
                 }
                 if final_snapshot {
                     dht.seal_persistence().await;
+                    *recovery_seeds = dht.pending_recovery_seeds();
                 }
                 let projection = dht
                     .capture_routing_projection()
@@ -166,29 +232,7 @@ pub(super) async fn process_runtime(
                     .capture_routing_bundle()
                     .await
                     .map_err(|_| PersistenceError::Worker)?;
-                let mut contacts = Vec::with_capacity(records.len());
-                if contacts.capacity() > KAD_RESERVED_CAPACITY {
-                    return Err(PersistenceError::TooLarge);
-                }
-                contacts.extend(records.iter().map(kad_persistence::to_metadata));
-                drop(records);
-                let (response, receive) = oneshot::channel();
-                db.send(DbRequest {
-                    command: DbCommand::KadReplace {
-                        expected_revision: runtime.revision,
-                        contacts,
-                    },
-                    response,
-                })
-                .map_err(|_| PersistenceError::Worker)?;
-                let DbResponse::KadReplaced(revision) = receive
-                    .await
-                    .map_err(|_| PersistenceError::CommitUnknown)??
-                else {
-                    return Err(PersistenceError::Worker);
-                };
-                runtime.revision = revision
-                    .ok_or_else(|| PersistenceError::Storage("Kad revision conflict".into()))?;
+                runtime.revision = checkpoint_bundle(db, runtime, records).await?;
                 let bytes = projection
                     .keys
                     .capacity()
@@ -234,22 +278,12 @@ pub(super) async fn process_runtime(
                     };
                     identity
                 };
-                let (response, receive) = oneshot::channel();
-                db.send(DbRequest {
-                    command: DbCommand::KadLoad,
-                    response,
-                })
-                .map_err(|_| PersistenceError::Worker)?;
-                let DbResponse::KadLoaded(saved) =
-                    receive.await.map_err(|_| PersistenceError::Worker)??
-                else {
-                    return Err(PersistenceError::Worker);
-                };
+                let saved = load_routing_snapshot(db).await?;
                 if pending_only
                     && saved.initialization
                         == emulebb_metadata::DiscoveryInitializationStatus::Initialized
                 {
-                    return Ok(Response::KadImported(Ok(0)));
+                    return Ok(Response::KadImported(Ok(DiscoveryImportReport::default())));
                 }
                 let revision = saved.revision;
                 let seed = if let Some(runtime) =
@@ -290,8 +324,9 @@ pub(super) async fn process_runtime(
                 else {
                     return Err(PersistenceError::Worker);
                 };
-                let (updated, accepted, records) = match outcome {
-                    KadMergeOutcome::BootstrapOnly(nodes) => {
+                request.timing.publish();
+                let (updated, report, records) = match outcome {
+                    KadMergeOutcome::BootstrapOnly(records_read, nodes) => {
                         let accepted = nodes.endpoints().len();
                         if let Some(dht) = kad_runtime
                             .as_ref()
@@ -299,21 +334,27 @@ pub(super) async fn process_runtime(
                             .and_then(|runtime| runtime.dht.as_ref())
                         {
                             dht.set_bootstrap_only_nodes(nodes.clone());
+                            dht.set_recovery_seeds(Default::default());
                         }
+                        *recovery_seeds = Default::default();
                         *bootstrap_seeds = nodes;
-                        return Ok(Response::KadImported(Ok(accepted)));
+                        return Ok(Response::KadImported(Ok(DiscoveryImportReport {
+                            records_read,
+                            records_accepted: accepted,
+                            bootstrap_only: true,
+                        })));
                     }
                     KadMergeOutcome::Invalid(error) => {
                         return Ok(Response::KadImported(Err(error)));
                     }
-                    KadMergeOutcome::Conflict | KadMergeOutcome::NoAccepted => {
-                        return Ok(Response::KadImported(Ok(0)));
+                    KadMergeOutcome::NotApplied(report) => {
+                        return Ok(Response::KadImported(Ok(report)));
                     }
                     KadMergeOutcome::Applied {
                         revision,
-                        accepted,
+                        report,
                         records,
-                    } => (revision, accepted, records),
+                    } => (revision, report, records),
                 };
                 if let Some(runtime) = kad_runtime.as_mut().filter(|runtime| !runtime.finished) {
                     let published = runtime
@@ -323,6 +364,9 @@ pub(super) async fn process_runtime(
                         .restore_routing_snapshot(&records, std::time::SystemTime::now())
                         .await
                         .map_err(|_| PersistenceError::CommitUnknown)?;
+                    if let Some(dht) = runtime.dht.as_ref() {
+                        dht.set_recovery_seeds(Default::default());
+                    }
                     tracing::debug!(
                         applied = published.accepted,
                         rejected = published.rejected,
@@ -331,7 +375,8 @@ pub(super) async fn process_runtime(
                     runtime.revision = updated;
                     runtime.baseline = None;
                 }
-                return Ok(Response::KadImported(Ok(accepted)));
+                *recovery_seeds = Default::default();
+                return Ok(Response::KadImported(Ok(report)));
             }
             _ => unreachable!(),
         }
@@ -349,9 +394,24 @@ pub(super) fn merge_in_worker(
     #[cfg(test)] worker_started: &tokio::sync::Notify,
 ) -> Result<KadMergeOutcome, PersistenceError> {
     let own_id = emulebb_kad_proto::NodeId::from_bytes(*identity.as_bytes());
-    match emulebb_kad_dht::bootstrap::parse_bootstrap_only_nodes_dat(&input.bytes, own_id) {
-        Ok(Some(nodes)) if nodes.endpoints().is_empty() => return Ok(KadMergeOutcome::NoAccepted),
-        Ok(Some(nodes)) => return Ok(KadMergeOutcome::BootstrapOnly(nodes)),
+    if input.local_file && emulebb_kad_dht::bootstrap::is_empty_nodes_dat(&input.bytes) {
+        store
+            .initialize_empty_discovery(emulebb_metadata::DiscoveryDomain::Kad)
+            .map_err(|_| PersistenceError::Storage("database operation failed".into()))?;
+        return Ok(KadMergeOutcome::NotApplied(DiscoveryImportReport::default()));
+    }
+    match emulebb_kad_dht::bootstrap::parse_bootstrap_only_nodes_dat_with_count(
+        &input.bytes,
+        own_id,
+    ) {
+        Ok(Some((records_read, nodes))) if nodes.endpoints().is_empty() => {
+            return Ok(KadMergeOutcome::NotApplied(DiscoveryImportReport {
+                records_read,
+                bootstrap_only: true,
+                ..Default::default()
+            }));
+        }
+        Ok(Some((read, nodes))) => return Ok(KadMergeOutcome::BootstrapOnly(read, nodes)),
         Err(_) => return Ok(KadMergeOutcome::Invalid("invalid nodes.dat source".into())),
         Ok(None) => {}
     }
@@ -415,8 +475,17 @@ pub(super) fn merge_in_worker(
             return Ok(KadMergeOutcome::Invalid("invalid nodes.dat source".into()));
         }
     };
+    if input.local_file && declared == 0 {
+        return Ok(KadMergeOutcome::Invalid(
+            "invalid empty nodes.dat source".into(),
+        ));
+    }
+    let report = DiscoveryImportReport {
+        records_read: declared,
+        ..Default::default()
+    };
     if observed_accepted == 0 {
-        return Ok(KadMergeOutcome::NoAccepted);
+        return Ok(KadMergeOutcome::NotApplied(report));
     }
     let scratch_bytes = table.owned_bytes();
     if scratch_bytes > kad_scratch_tree_bound()? {
@@ -464,10 +533,13 @@ pub(super) fn merge_in_worker(
     match revision {
         Some(revision) => Ok(KadMergeOutcome::Applied {
             revision,
-            accepted,
+            report: DiscoveryImportReport {
+                records_accepted: accepted,
+                ..report
+            },
             records,
         }),
-        None => Ok(KadMergeOutcome::Conflict),
+        None => Ok(KadMergeOutcome::NotApplied(report)),
     }
 }
 
@@ -597,6 +669,33 @@ impl PersistenceOwner {
         }
     }
 
+    pub(crate) async fn finish_kad_buddy_candidates(
+        &self,
+        candidates: &[emulebb_metadata::KadBuddyCandidate],
+    ) -> Result<(), PersistenceError> {
+        if candidates.len() > emulebb_metadata::KadBuddyCandidate::CAPACITY {
+            return Err(PersistenceError::TooLarge);
+        }
+        let charge = FIXED_CHARGE + std::mem::size_of_val(candidates);
+        let available = self.kad_persistence_available()?;
+        loop {
+            let notified = available.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            match self
+                .submit_reserved_inner(charge, true, || {
+                    Ok(Command::KadBuddyCandidates(candidates.into()))
+                })
+                .await
+            {
+                Ok(Response::KadCheckpointed) => return Ok(()),
+                Ok(_) => return Err(PersistenceError::Worker),
+                Err(PersistenceError::Busy) => notified.await,
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
     pub(crate) async fn persist_kad_publish_cache(
         &self,
         work: &KadPublishCacheWork,
@@ -650,7 +749,29 @@ impl PersistenceOwner {
         pending_only: bool,
         reservation: DiscoveryImportReservation,
     ) -> Result<Result<usize, String>, PersistenceError> {
+        Ok(self
+            .import_kad_report(
+                bytes,
+                if pending_only {
+                    DiscoverySource::FirstRun
+                } else {
+                    DiscoverySource::Import
+                },
+                reservation,
+            )
+            .await?
+            .map(|report| report.records_accepted))
+    }
+
+    pub(crate) async fn import_kad_report(
+        &self,
+        bytes: Vec<u8>,
+        source: DiscoverySource,
+        reservation: DiscoveryImportReservation,
+    ) -> Result<Result<DiscoveryImportReport, String>, PersistenceError> {
+        let pending_only = source == DiscoverySource::FirstRun;
         let input = KadInput {
+            local_file: source == DiscoverySource::LocalFile,
             bytes,
             _ingress: reservation.lease,
         };

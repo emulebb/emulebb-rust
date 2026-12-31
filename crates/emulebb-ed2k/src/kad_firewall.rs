@@ -83,7 +83,11 @@ const UDP_FIREWALL_CHECK_CLIENTS_TO_ASK: usize = 2;
 const UDP_VERIFICATION_INCONCLUSIVE_ROUND_LIMIT: u8 = 2;
 /// Maximum lifetime of a UDP verdict: aMule's two-hour recheck horizon plus its
 /// six-minute in-flight round deadline.
-const UDP_VERIFICATION_MAX_AGE_SECS: i64 = 2 * 60 * 60 + 6 * 60;
+pub(crate) const UDP_VERIFICATION_MAX_AGE_SECS: i64 = 2 * 60 * 60 + 6 * 60;
+
+pub(crate) fn udp_proof_is_current(verified_at: OffsetDateTime, now: OffsetDateTime) -> bool {
+    now >= verified_at && (now - verified_at).whole_seconds() < UDP_VERIFICATION_MAX_AGE_SECS
+}
 const EXTERNAL_PORT_DISCOVERY_REPORTERS: usize = 3;
 const INTERNAL_PORT_PREFERENCE_SECS: i64 = 10;
 
@@ -106,10 +110,16 @@ struct RecentExternalOpen {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+struct TcpOpenHelper {
+    reserved_at: Instant,
+    counted: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct TcpFirewallCheckRound {
     active_helpers: HashSet<IpAddr>,
     /// Requested TCP callbacks, including already-consumed acknowledgments.
-    tcp_open_helpers: HashMap<IpAddr, bool>,
+    tcp_open_helpers: HashMap<IpAddr, TcpOpenHelper>,
     completed_checks: usize,
 }
 
@@ -158,6 +168,8 @@ pub struct KadFirewallState {
     pub tcp_firewalled_verdict: Option<bool>,
     /// Time at which the current UDP verdict was established.
     udp_verified_at: Option<OffsetDateTime>,
+    /// Keep wall-clock adjustments from extending the original round.
+    udp_verified_since: Option<Instant>,
     /// Address and socket epoch of the completed verdict, independent of a recheck.
     udp_verified_binding: Option<(Option<Ipv4Addr>, u64)>,
     udp_peer_verification: Option<UdpPeerVerification>,
@@ -166,6 +178,8 @@ pub struct KadFirewallState {
     active_round: Option<UdpFirewallCheckRound>,
     udp_check_binding: Option<(Option<Ipv4Addr>, u64)>,
     recent_external_open: Option<RecentExternalOpen>,
+    /// The same public address and TCP assignment own the active and last settled checks.
+    tcp_endpoint: Option<crate::reachability::CallbackEndpoint>,
     active_tcp_round: Option<TcpFirewallCheckRound>,
     active_external_port_discovery: Option<ExternalPortDiscoveryRound>,
     discovered_external_udp_port: Option<u16>,
@@ -324,6 +338,9 @@ impl KadFirewallState {
         helper_ip: IpAddr,
         started_at: OffsetDateTime,
     ) -> bool {
+        if !self.tcp_endpoint_current() {
+            return false;
+        }
         let Some(round) = &mut self.active_tcp_round else {
             return false;
         };
@@ -335,7 +352,13 @@ impl KadFirewallState {
         self.tcp_recheck_active = true;
         self.last_tcp_check_started_at = Some(started_at);
         round.active_helpers.insert(helper_ip);
-        round.tcp_open_helpers.insert(helper_ip, false);
+        round.tcp_open_helpers.insert(
+            helper_ip,
+            TcpOpenHelper {
+                reserved_at: Instant::now(),
+                counted: false,
+            },
+        );
         self.add_tcp_firewall_check_ip(helper_ip, started_at);
         true
     }
@@ -359,6 +382,9 @@ impl KadFirewallState {
         reported_ip: IpAddr,
         observed_at: OffsetDateTime,
     ) -> FirewalledResponseOutcome {
+        if !self.tcp_endpoint_current() {
+            return FirewalledResponseOutcome::Ignored;
+        }
         let Some(round) = &mut self.active_tcp_round else {
             return FirewalledResponseOutcome::Ignored;
         };
@@ -699,6 +725,23 @@ impl KadFirewallState {
         self.last_error = Some(error.into());
     }
 
+    /// Retire exactly the translated route that went quiet or changed. This is
+    /// provisional, not evidence that we are firewalled. Retain the completed
+    /// round time so recovery requires two independent inbound helpers.
+    pub fn retire_udp_peer_verification(&mut self, expected: UdpPeerVerification) -> bool {
+        if self.udp_peer_verification != Some(expected) || self.active_round.is_some() {
+            return false;
+        }
+        self.udp_open = false;
+        self.udp_verified = false;
+        self.udp_verified_binding = None;
+        self.udp_peer_verification = None;
+        self.recent_external_open = None;
+        self.last_error =
+            Some("translated Kad UDP mapping changed or its confirmation expired".into());
+        true
+    }
+
     /// Invalidate a UDP verdict once repeated checks are inconclusive or its
     /// absolute lifetime exceeds the aMule-derived freshness window.
     ///
@@ -725,9 +768,12 @@ impl KadFirewallState {
     fn udp_verification_is_fresh(&self, now: OffsetDateTime) -> bool {
         self.udp_verified
             && self.udp_inconclusive_rounds < UDP_VERIFICATION_INCONCLUSIVE_ROUND_LIMIT
-            && self.udp_verified_at.is_some_and(|verified_at| {
-                (now - verified_at).whole_seconds() < UDP_VERIFICATION_MAX_AGE_SECS
+            && self.udp_verified_since.is_some_and(|start| {
+                start.elapsed().as_secs() < UDP_VERIFICATION_MAX_AGE_SECS as u64
             })
+            && self
+                .udp_verified_at
+                .is_some_and(|verified_at| udp_proof_is_current(verified_at, now))
     }
 
     /// A fresh open (`true`) or closed (`false`) verdict for this exact binding.
@@ -738,12 +784,8 @@ impl KadFirewallState {
         binding: (Option<Ipv4Addr>, u64),
         now: OffsetDateTime,
     ) -> Option<bool> {
-        (self.udp_verified_binding == Some(binding)
-            && self
-                .udp_verified_at
-                .is_some_and(|verified_at| now >= verified_at)
-            && self.udp_verification_is_fresh(now))
-        .then_some(self.udp_open)
+        (self.udp_verified_binding == Some(binding) && self.udp_verification_is_fresh(now))
+            .then_some(self.udp_open)
     }
 
     /// Proof survives an ordinary recheck only while its address and socket
@@ -777,17 +819,25 @@ impl KadFirewallState {
     /// handler. The harness must still drive the real FINDBUDDY request, held
     /// TCP buddy session, CALLBACK request, and OP_CALLBACK relay on wire.
     #[cfg(feature = "packet-diagnostics")]
-    pub fn prepare_buddy_relay_fixture(&mut self, prepared_at: OffsetDateTime) {
+    pub fn prepare_buddy_relay_fixture(
+        &mut self,
+        binding: (Option<Ipv4Addr>, u64),
+        prepared_at: OffsetDateTime,
+    ) {
+        self.cancel_udp_check();
         self.udp_open = true;
         self.udp_verified = true;
         self.udp_verified_at = Some(prepared_at);
-        self.udp_verified_binding = None;
+        self.udp_verified_since = Some(Instant::now());
+        // Supply a current verdict for admission, never a peer's public
+        // endpoint observation. The next socket epoch must prove itself.
+        self.udp_verified_binding = Some(binding);
         self.udp_peer_verification = None;
         self.udp_inconclusive_rounds = 0;
         self.last_udp_check_succeeded_at = Some(prepared_at);
         self.last_udp_check_failed_at = None;
-        self.active_round = None;
 
+        self.tcp_endpoint = None;
         self.tcp_firewalled_verdict = Some(false);
         self.tcp_recheck_active = false;
         self.active_tcp_round = None;
@@ -824,6 +874,7 @@ impl KadFirewallState {
         self.udp_open = open;
         self.udp_verified = true;
         self.udp_verified_at = Some(completed_at);
+        self.udp_verified_since = Some(Instant::now());
         self.udp_verified_binding = self.udp_check_binding;
         self.udp_inconclusive_rounds = 0;
         if open {

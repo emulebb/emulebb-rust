@@ -18,7 +18,7 @@ use super::{
 /// diagnostics, and duplicate-connection policy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::ed2k_tcp) enum Ed2kPeerConnectionOrigin {
-    InboundAccepted,
+    InboundAccepted(tokio::time::Instant),
     OutboundEstablished,
 }
 
@@ -179,7 +179,7 @@ mod tests {
         let mut inbound = Ed2kPeerDispatcher::new(
             plaintext_transport(inbound),
             inbound_peer,
-            Ed2kPeerConnectionOrigin::InboundAccepted,
+            Ed2kPeerConnectionOrigin::InboundAccepted(tokio::time::Instant::now()),
         );
 
         let request = encode_packet(OP_EDONKEYPROT, 0x58, b"request");
@@ -210,7 +210,10 @@ mod tests {
         assert_eq!(received.opcode, 0x59);
         assert_eq!(received.payload, b"response");
 
-        assert_eq!(inbound.origin(), Ed2kPeerConnectionOrigin::InboundAccepted);
+        assert!(matches!(
+            inbound.origin(),
+            Ed2kPeerConnectionOrigin::InboundAccepted(_)
+        ));
         assert_eq!(
             outbound.origin(),
             Ed2kPeerConnectionOrigin::OutboundEstablished
@@ -232,7 +235,7 @@ mod tests {
         let mut dispatcher = Ed2kPeerDispatcher::new(
             plaintext_transport(inbound),
             addr,
-            Ed2kPeerConnectionOrigin::InboundAccepted,
+            Ed2kPeerConnectionOrigin::InboundAccepted(tokio::time::Instant::now()),
         );
         let frame = encode_packet(OP_EDONKEYPROT, 0x58, b"payload");
         sender.write_all(&frame[..2]).await.unwrap();

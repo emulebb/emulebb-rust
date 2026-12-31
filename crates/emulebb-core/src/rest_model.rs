@@ -318,6 +318,20 @@ impl SearchSpec {
         self.artist = self.artist.trim().to_string();
     }
 
+    /// Validate the raw REST count before narrowing and before Core queues work.
+    /// Kad advertises availability, which does not imply a complete copy.
+    pub fn validate_min_complete_sources(method: &str, minimum: Option<u64>) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            minimum.is_none_or(|value| value <= 1_000_000),
+            "minCompleteSources must be an unsigned number in the range 0..1000000"
+        );
+        anyhow::ensure!(
+            method != "kad" || minimum.unwrap_or_default() == 0,
+            "minCompleteSources must be zero or omitted for Kad searches"
+        );
+        Ok(())
+    }
+
     /// Validate transport-independent search invariants at the core boundary.
     pub fn validate(&self) -> anyhow::Result<()> {
         anyhow::ensure!(
@@ -356,11 +370,10 @@ impl SearchSpec {
             self.min_availability.is_none_or(|value| value <= 1_000_000),
             "minAvailability must be an unsigned number in the range 0..1000000"
         );
-        anyhow::ensure!(
-            self.min_complete_sources
-                .is_none_or(|value| value <= 1_000_000),
-            "minCompleteSources must be an unsigned number in the range 0..1000000"
-        );
+        Self::validate_min_complete_sources(
+            &self.method,
+            self.min_complete_sources.map(u64::from),
+        )?;
         for (field, value) in [
             ("extension", self.extension.as_str()),
             ("codec", self.codec.as_str()),
@@ -398,6 +411,13 @@ pub struct SearchProgress {
     pub total_units: Option<u32>,
     /// Human-readable unit label such as `servers`; empty for unbounded phases.
     pub unit: String,
+    /// Observations considered by local filters, including repeated hits.
+    /// A Kad entry with several names counts once.
+    #[serde(default)]
+    pub observed_candidates: u64,
+    /// Subset excluded entirely by local matching, independent of transport status.
+    #[serde(default)]
+    pub locally_filtered_candidates: u64,
 }
 
 impl SearchProgress {
@@ -412,7 +432,24 @@ impl SearchProgress {
             completed_units: u32::try_from(completed_units).unwrap_or(u32::MAX),
             total_units: total_units.map(|value| u32::try_from(value).unwrap_or(u32::MAX)),
             unit: unit.into(),
+            ..Self::default()
         }
+    }
+
+    pub(crate) fn observe(&mut self, count: u64, filtered: bool) {
+        self.observed_candidates = self.observed_candidates.saturating_add(count);
+        if filtered {
+            self.locally_filtered_candidates =
+                self.locally_filtered_candidates.saturating_add(count);
+        }
+    }
+
+    /// A new phase or dispatch attempt resets work units only.
+    pub(crate) fn change_phase(&mut self, next: Self) {
+        self.phase = next.phase;
+        self.completed_units = next.completed_units;
+        self.total_units = next.total_units;
+        self.unit = next.unit;
     }
 }
 
@@ -789,58 +826,6 @@ fn observations_are_equivalent(
         && left.directory == right.directory
 }
 
-#[cfg(test)]
-mod search_result_name_tests {
-    use super::{SearchResult, SearchResultMedia, SearchResultObservation};
-    use time::OffsetDateTime;
-
-    fn observation(name: &str, origin: &str) -> SearchResultObservation {
-        SearchResultObservation {
-            origin: origin.to_string(),
-            reporter_endpoint: None,
-            name: name.to_string(),
-            size_bytes: Some(1024),
-            sources: 1,
-            complete_sources: 0,
-            source_client_id: None,
-            source_client_port: None,
-            file_type: "doc".to_string(),
-            media: SearchResultMedia::default(),
-            rating: None,
-            aich_hash: String::new(),
-            complete: false,
-            directory: String::new(),
-            observed_at: OffsetDateTime::now_utc(),
-        }
-    }
-
-    #[test]
-    fn search_display_name_uses_normalized_majority_and_retains_raw_observations() {
-        let mut alternate = observation("Wrong.bin", "server");
-        alternate.rating = Some(0);
-        let result = SearchResult::from_observations(
-            "search".to_string(),
-            "doc".to_string(),
-            "00112233445566778899aabbccddeeff".to_string(),
-            alternate,
-            [
-                observation("Caf%C3%A9.bin", "global"),
-                observation("Cafe\u{301}.bin", "kad"),
-            ],
-        );
-
-        assert_eq!(result.name, "Café.bin");
-        assert_eq!(result.rating, Some(0));
-        assert_eq!(result.observations.len(), 3);
-        assert!(
-            result
-                .observations
-                .iter()
-                .any(|observation| observation.name == "Caf%C3%A9.bin")
-        );
-    }
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct DownloadCreate {
@@ -872,6 +857,12 @@ pub enum DownloadCreateSource {
         name: String,
         size_bytes: Option<u64>,
     },
+    PeerBrowse {
+        browse_id: String,
+        hash: String,
+        name: String,
+        size_bytes: u64,
+    },
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -883,6 +874,12 @@ pub struct DownloadUpdate {
         skip_serializing_if = "Option::is_none"
     )]
     pub name: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "crate::rest_model_serde::deserialize_present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub expected_name: Option<String>,
     #[serde(
         default,
         deserialize_with = "crate::rest_model_serde::deserialize_present",
@@ -1423,5 +1420,57 @@ impl Default for SearchResultDownloadCreate {
             intent: emulebb_metadata::DownloadIntent::Started,
             redownload: false,
         }
+    }
+}
+
+#[cfg(test)]
+mod search_result_name_tests {
+    use super::{SearchResult, SearchResultMedia, SearchResultObservation};
+    use time::OffsetDateTime;
+
+    fn observation(name: &str, origin: &str) -> SearchResultObservation {
+        SearchResultObservation {
+            origin: origin.to_string(),
+            reporter_endpoint: None,
+            name: name.to_string(),
+            size_bytes: Some(1024),
+            sources: 1,
+            complete_sources: 0,
+            source_client_id: None,
+            source_client_port: None,
+            file_type: "doc".to_string(),
+            media: SearchResultMedia::default(),
+            rating: None,
+            aich_hash: String::new(),
+            complete: false,
+            directory: String::new(),
+            observed_at: OffsetDateTime::now_utc(),
+        }
+    }
+
+    #[test]
+    fn search_display_name_uses_normalized_majority_and_retains_raw_observations() {
+        let mut alternate = observation("Wrong.bin", "server");
+        alternate.rating = Some(0);
+        let result = SearchResult::from_observations(
+            "search".to_string(),
+            "doc".to_string(),
+            "00112233445566778899aabbccddeeff".to_string(),
+            alternate,
+            [
+                observation("Caf%C3%A9.bin", "global"),
+                observation("Cafe\u{301}.bin", "kad"),
+            ],
+        );
+
+        assert_eq!(result.name, "Café.bin");
+        assert_eq!(result.rating, Some(0));
+        assert_eq!(result.observations.len(), 3);
+        assert!(
+            result
+                .observations
+                .iter()
+                .any(|observation| observation.name == "Caf%C3%A9.bin")
+        );
     }
 }

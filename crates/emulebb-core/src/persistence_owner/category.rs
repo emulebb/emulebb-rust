@@ -478,6 +478,7 @@ pub(super) async fn process(
             else {
                 return Err(PersistenceError::Worker);
             };
+            request.timing.publish();
             #[cfg(test)]
             {
                 let gate = publication_gate.lock().unwrap().clone();
@@ -528,6 +529,7 @@ pub(super) async fn process(
             else {
                 return Err(PersistenceError::Worker);
             };
+            request.timing.publish();
             #[cfg(test)]
             {
                 let gate = publication_gate.lock().unwrap().clone();
@@ -582,6 +584,7 @@ pub(super) async fn process(
             else {
                 return Err(PersistenceError::Worker);
             };
+            request.timing.publish();
             #[cfg(test)]
             {
                 let gate = publication_gate.lock().unwrap().clone();
@@ -613,6 +616,7 @@ pub(super) async fn process(
                     state,
                     command,
                     &mut request.permit,
+                    &mut request.timing,
                     #[cfg(test)]
                     publication_gate,
                 )
@@ -624,6 +628,7 @@ pub(super) async fn process(
                 state,
                 db,
                 command,
+                &mut request.timing,
                 #[cfg(test)]
                 publication_gate,
             )
@@ -806,6 +811,7 @@ pub(super) async fn process(
     let Some(value) = category else {
         return Ok(Response::Category(Ok(None)));
     };
+    request.timing.publish();
     let category = profile_state::category_from_metadata(value);
     let mut state = state.lock().await;
     if deleting {

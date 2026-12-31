@@ -171,6 +171,7 @@ mod tests {
                     &tags,
                     at,
                 )
+                .reply_load()
                 .unwrap();
         };
         let ttl = store.config.source_ttl;

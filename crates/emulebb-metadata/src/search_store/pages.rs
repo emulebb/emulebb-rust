@@ -1,6 +1,7 @@
 //! Indexed search browsing with independent row and owned-byte bounds.
 mod local_evidence;
 mod sorted;
+mod title_conflict;
 use super::*;
 use crate::{
     MetadataSearchHeader, MetadataSearchObservationScope, MetadataSearchPage,
@@ -400,6 +401,7 @@ fn attach_evidence(
             })
             .optional()?;
     }
+    title_conflict::attach(conn, session_id, results)?;
     local_evidence::attach(conn, results)
 }
 
@@ -411,6 +413,7 @@ fn result_from_row(row: &Row<'_>) -> Result<MetadataSearchResultHeader> {
         size_bytes: decode_optional_u64(row.get(2)?, 2)?,
         local: Default::default(),
         reported_source_counts: None,
+        title_conflict: None,
         summary: MetadataSearchResultSummary {
             name: row.get(3)?,
             source_count: row.get(4)?,

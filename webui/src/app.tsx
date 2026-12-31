@@ -31,7 +31,6 @@ import {
 import {
   AppInfo,
   SettingsSnapshot,
-  Friend,
   IpFilterStatus,
   KadStatus,
   LogRecord,
@@ -54,9 +53,8 @@ import {
   DownloadEventRuntimeDiagnostics,
   VpnGuardStatus
 } from "./api";
-import { errorMessage, formatKiBRate } from "./format";
+import { errorMessage, formatKiBRate, kadConnectionLabel } from "./format";
 import {
-  type AppRoute,
   type Tab,
   pathForRoute,
   routeFromPathname
@@ -75,17 +73,21 @@ import {
   SharingView,
   DownloadsView,
   UploadsView,
+  type ActionNotice,
   type EventStreamStatus,
   type SearchViewProps
 } from "./views";
 import { UpdateWarning } from "./components";
+import { PeerDownloads } from "./peerDownloads";
 import "@tabler/core/dist/css/tabler.min.css";
 import "./styles.css";
-import { SettingsView, type SettingsStatusCard } from "./settings";
-import { useRefreshRead } from "./useRefreshRead";
+import { SettingsView, focusSettingsSection, type SettingsStatusCard } from "./settings";
+import { useBrowserRoute } from "./useBrowserRoute";
+import { PageVisible, useDownloadInvalidation, usePageVisible, useRefreshRead } from "./useRefreshRead";
 
 const API_KEY_STORAGE = "emulebb.webui.apiKey";
-const SNAPSHOT_LIMIT = 500;
+// Only Logs uses log records. Snapshots require a positive log limit.
+const SNAPSHOT_LOG_LIMIT = 1;
 const LOG_LIMIT = 300;
 const SEARCH_RESULT_PAGE_SIZE = 100;
 const REFRESH_INTERVAL_MS = 10_000;
@@ -123,18 +125,6 @@ const pollingEventStreamStatus: EventStreamStatus = {
   pollIntervalMs: REFRESH_INTERVAL_MS,
   retryIntervalMs: EVENT_STREAM_RETRY_MS
 };
-
-type BrowserRoute = AppRoute & { notFound?: true };
-
-function currentRoute(): BrowserRoute {
-  const parsed = routeFromPathname(window.location.pathname);
-  if (!parsed) return { tab: "overview", notFound: true };
-  const path = pathForRoute(parsed);
-  if (window.location.pathname !== path) {
-    window.history.replaceState(null, "", path + window.location.search + window.location.hash);
-  }
-  return parsed;
-}
 
 export function App({ appearance }: { appearance: Appearance }) {
   const [appearancePreference, setAppearancePreference] = useState(appearance.getPreference);
@@ -201,9 +191,8 @@ export function App({ appearance }: { appearance: Appearance }) {
   const [authError, setAuthError] = useState("");
   const [authAttempt, setAuthAttempt] = useState(0);
   const [storageWarning, setStorageWarning] = useState("");
-  const [route, setRoute] = useState<BrowserRoute>(currentRoute);
   const [snapshot, setSnapshot] = useState<Snapshot | null>(null);
-  const [downloadPreview, setDownloadPreview] = useState<DownloadSummary[]>([]);
+  const [downloadPreview, setDownloadPreview] = useState<DownloadSummary[] | null>(null);
   const [appInfo, setAppInfo] = useState<AppInfo | null>(null);
   const [capabilities, setCapabilities] = useState<unknown>(null);
   const [runtimeDiagnostics, setRuntimeDiagnostics] = useState<RuntimeDiagnostics | null>(null);
@@ -218,7 +207,6 @@ export function App({ appearance }: { appearance: Appearance }) {
   const [settingsReadError, setSettingsReadError] = useState("");
   const [settingsSectionTarget, setSettingsSectionTarget] = useState<string | null>(null);
   const [categories, setCategories] = useState<string[]>([]);
-  const [friends, setFriends] = useState<Friend[]>([]);
   const [libraryScan, setLibraryScan] = useState<LibraryScan | null>(null);
   const [libraryScanError, setLibraryScanError] = useState("");
   const [sharedFileIgnores, setSharedFileIgnores] = useState<SharedFileIgnores | null>(null);
@@ -233,7 +221,7 @@ export function App({ appearance }: { appearance: Appearance }) {
   const [searchSessionNextCursor, setSearchSessionNextCursor] = useState<string | null>(null);
   const [searchSort, setSearchSort] = useState("sources");
   const [searchOrder, setSearchOrder] = useState("desc");
-  const [notice, setNotice] = useState<{ text: string } | null>(null);
+  const [notice, setNotice] = useState<ActionNotice | null>(null);
   const message = notice?.text ?? "";
   const setMessage = useCallback((text: string) => setNotice(text ? { text } : null), []);
   useEffect(() => {
@@ -243,6 +231,7 @@ export function App({ appearance }: { appearance: Appearance }) {
   }, [notice]);
   const [error, setError] = useState("");
   const [refreshError, setRefreshError] = useState("");
+  const [previewError, setPreviewError] = useState("");
   const snapshotUpdatedAt = useRef<Date | null>(null);
   const [supportingReadError, setSupportingReadError] = useState("");
   const [refreshGeneration, setRefreshGeneration] = useState(0);
@@ -255,7 +244,7 @@ export function App({ appearance }: { appearance: Appearance }) {
     setSnapshot(null);
     snapshotUpdatedAt.current = null;
     setLibraryScanError("");
-    setDownloadPreview([]);
+    setDownloadPreview(null);
     setAppInfo(null);
     setCapabilities(null);
     setRuntimeDiagnostics(null);
@@ -268,7 +257,6 @@ export function App({ appearance }: { appearance: Appearance }) {
     setSettingsSurface(null);
     setSettingsReadError("");
     setCategories([]);
-    setFriends([]);
     setLibraryScan(null);
     setSharedFileIgnores(null);
     setLogs([]);
@@ -277,6 +265,7 @@ export function App({ appearance }: { appearance: Appearance }) {
     setSearchError(null);
     setSearchSessionsError("");
     setRefreshError("");
+    setPreviewError("");
     setSupportingReadError("");
     setSearchSessionCursor(null);
     setSearchSessionNextCursor(null);
@@ -286,39 +275,22 @@ export function App({ appearance }: { appearance: Appearance }) {
     setSearchOrder("desc");
   }, []);
 
-  const navigate = useCallback((nextRoute: AppRoute, replace = false, suffix?: string) => {
+  const closeMenus = useCallback(() => {
     setMobileMenuExpanded(false);
     setAppearanceOpen(false);
-    setSupportingReadError("");
-    const path = pathForRoute(nextRoute);
-    const currentSuffix = window.location.search + window.location.hash;
-    if (window.location.pathname !== path || (suffix !== undefined && suffix !== currentSuffix)) {
-      window.history[replace ? "replaceState" : "pushState"](null, "", path + (suffix ?? ""));
-    }
-    setRoute(nextRoute);
   }, []);
-
-  const navigateToTab = useCallback((nextTab: Tab) => {
+  const onNavigate = useCallback(() => {
+    closeMenus();
     setSettingsSectionTarget(null);
-    navigate({ tab: nextTab });
-  }, [navigate]);
+    setSupportingReadError("");
+  }, [closeMenus]);
+  const { route, navigate, registerSettingsDraft } = useBrowserRoute(onNavigate, closeMenus);
+  const navigateToTab = useCallback((tab: Tab) => navigate({ tab }), [navigate]);
 
   const navigateToSearch = useCallback((searchId: string, replace = false) => {
     const suffix = replace ? window.location.search + window.location.hash : undefined;
     navigate({ tab: "search", searchId }, replace, suffix);
   }, [navigate]);
-
-  useEffect(() => {
-    const syncRoute = () => {
-      setSettingsSectionTarget(null);
-      setMobileMenuExpanded(false);
-      setAppearanceOpen(false);
-      setSupportingReadError("");
-      setRoute(currentRoute());
-    };
-    window.addEventListener("popstate", syncRoute);
-    return () => window.removeEventListener("popstate", syncRoute);
-  }, []);
 
   const tab = route.tab;
   const needsRecentSearch = !route.searchId;
@@ -347,6 +319,10 @@ export function App({ appearance }: { appearance: Appearance }) {
         if (!cancelled) {
           setAppInfo(nextAppInfo);
           setCapabilities(nextCapabilities);
+          const authenticated = session.current.signal;
+          client.setApiKey(apiKey, () => {
+            if (!cancelled && !authenticated.aborted) logOut();
+          });
           setAuthState("authenticated");
           setMessage(authAttempt > 0 ? "API key verified" : "");
         }
@@ -361,37 +337,52 @@ export function App({ appearance }: { appearance: Appearance }) {
     void authenticate();
     return () => {
       cancelled = true;
+      client.setApiKey("");
     };
   }, [apiKey, authAttempt, resetProtectedState]);
 
+  const visible = usePageVisible();
+  const reading = visible && authState === "authenticated";
+  const showsPreview = !route.notFound && (tab === "overview" || tab === "network");
+  const downloadTarget = !reading || route.notFound ? null : showsPreview ? "preview" : tab === "downloads" ? "downloads" : null;
+  const { generation: downloadGeneration, invalidate, refreshNow } =
+    useDownloadInvalidation(downloadTarget, REFRESH_INTERVAL_MS, sessionSignal);
+
   const refresh = useCallback(() => {
     setRefreshGeneration((value) => value + 1);
-  }, []);
+    refreshNow();
+  }, [refreshNow]);
 
   const readSnapshot = useCallback(async (signal: AbortSignal) => {
-    const [snapshotResult, previewResult] = await Promise.allSettled([
-      client.get<Snapshot>(`snapshot?limit=${SNAPSHOT_LIMIT}`, signal),
-      client.getPage<DownloadSummary>("downloads?view=all&limit=12", signal)
-    ]);
-    if (signal.aborted) return;
-    if (snapshotResult.status === "fulfilled") {
-      const next = snapshotResult.value;
+    try {
+      const next = await client.get<Snapshot>(`snapshot?limit=${SNAPSHOT_LOG_LIMIT}`, signal);
+      if (signal.aborted) return;
       setSnapshot(next);
       snapshotUpdatedAt.current = new Date();
       setAppInfo((current) => current ?? next.app ?? null);
-    }
-    if (previewResult.status === "fulfilled") setDownloadPreview(previewResult.value.data);
-    if (snapshotResult.status === "rejected") {
+      setRefreshError("");
+    } catch (caught) {
+      if (signal.aborted) return;
       const lastUpdate = snapshotUpdatedAt.current;
-      const failure = errorMessage(snapshotResult.reason);
+      const failure = errorMessage(caught);
       setRefreshError(lastUpdate
         ? `Dashboard: ${failure}. Last dashboard update at ${lastUpdate.toLocaleTimeString()}`
         : `Dashboard: ${failure}`);
-    } else {
-      setRefreshError(previewResult.status === "rejected" ? errorMessage(previewResult.reason) : "");
     }
   }, []);
-  useRefreshRead(authState === "authenticated" ? readSnapshot : null, refreshGeneration);
+  useRefreshRead(reading ? readSnapshot : null, refreshGeneration);
+
+  const readPreview = useCallback(async (signal: AbortSignal) => {
+    try {
+      const result = await client.getPage<DownloadSummary>("downloads?view=all&limit=12", signal);
+      if (signal.aborted) return;
+      setDownloadPreview(result.data);
+      setPreviewError("");
+    } catch (caught) {
+      if (!signal.aborted) setPreviewError(errorMessage(caught));
+    }
+  }, []);
+  useRefreshRead(downloadTarget === "preview" ? readPreview : null, downloadGeneration);
 
   const readLibraryScan = useCallback(async (signal: AbortSignal) => {
     try {
@@ -405,15 +396,15 @@ export function App({ appearance }: { appearance: Appearance }) {
     }
   }, []);
   const showsLibraryScan = !route.notFound && (tab === "overview" || tab === "sharing");
-  useRefreshRead(authState === "authenticated" && showsLibraryScan ? readLibraryScan : null, refreshGeneration);
+  useRefreshRead(reading && showsLibraryScan ? readLibraryScan : null, refreshGeneration);
 
   useEffect(() => {
-    if (authState !== "authenticated") return;
-    // WHY: The periodic read picks up download events too, so event bursts cannot
-    // start extra reads or reorder rows between scheduled updates.
-    const timer = window.setInterval(refresh, REFRESH_INTERVAL_MS);
+    if (!reading) return;
+    const timer = window.setInterval(() => {
+      if (!document.hidden && !sessionSignal.aborted) setRefreshGeneration((value) => value + 1);
+    }, REFRESH_INTERVAL_MS);
     return () => window.clearInterval(timer);
-  }, [authState, refresh]);
+  }, [reading, sessionSignal]);
 
   const readCategories = useCallback(async (signal: AbortSignal) => {
     try {
@@ -426,56 +417,38 @@ export function App({ appearance }: { appearance: Appearance }) {
       if (!signal.aborted) setSupportingReadError(errorMessage(caught));
     }
   }, []);
-  const showsCategorySelectors = tab === "downloads" || tab === "search";
-  useRefreshRead(authState === "authenticated" && showsCategorySelectors ? readCategories : null, refreshGeneration);
+  const [peerCategoryDemand, setPeerCategoryDemand] = useState(false);
+  const showsCategorySelectors = !route.notFound && (tab === "downloads" || tab === "search" || peerCategoryDemand);
+  useRefreshRead(reading && showsCategorySelectors ? readCategories : null, refreshGeneration);
 
-  useEffect(() => {
-    if (authState !== "authenticated" || tab !== "friends") {
-      return;
-    }
-    let cancelled = false;
-    const loadFriends = async () => {
-      try {
-        const nextFriends = await client.get<Page<Friend>>("friends");
-        if (!cancelled) {
-          setSupportingReadError("");
-          setFriends(nextFriends.items ?? []);
-        }
-      } catch (caught) {
-        if (!cancelled) {
-          setSupportingReadError(errorMessage(caught));
-        }
+  const supportingTab = tab === "sharing" || tab === "diagnostics" || tab === "logs" ? tab : null;
+  const readSupporting = useCallback(async (signal: AbortSignal) => {
+    try {
+      if (supportingTab === "sharing") {
+        const ignores = await client.get<SharedFileIgnores>("library/ignores", signal);
+        if (signal.aborted) return;
+        setSharedFileIgnores(ignores);
+      } else if (supportingTab === "diagnostics") {
+        // Keep the refresh in flight until both reads settle, even if one fails early.
+        const [runtime, events] = await Promise.allSettled([
+          client.get<RuntimeDiagnostics>("diagnostics", signal),
+          client.get<DownloadEventRuntimeDiagnostics>("events/status", signal)
+        ]);
+        if (signal.aborted) return;
+        if (runtime.status === "rejected") throw runtime.reason;
+        if (events.status === "rejected") throw events.reason;
+        setRuntimeDiagnostics({ ...runtime.value, downloadEvents: events.value });
+      } else if (supportingTab === "logs") {
+        const page = await client.get<Page<LogRecord> | LogRecord[]>(`logs?limit=${LOG_LIMIT}`, signal);
+        if (signal.aborted) return;
+        setLogs(Array.isArray(page) ? page : page.items ?? []);
       }
-    };
-    void loadFriends();
-    return () => {
-      cancelled = true;
-    };
-  }, [tab, refreshGeneration, authState]);
-
-  useEffect(() => {
-    if (authState !== "authenticated" || tab !== "sharing") {
-      return;
+      setSupportingReadError("");
+    } catch (caught) {
+      if (!signal.aborted) setSupportingReadError(errorMessage(caught));
     }
-    let cancelled = false;
-    const loadSharing = async () => {
-      try {
-        const nextSharedFileIgnores = await client.get<SharedFileIgnores>("library/ignores");
-        if (!cancelled) {
-          setSupportingReadError("");
-          setSharedFileIgnores(nextSharedFileIgnores);
-        }
-      } catch (caught) {
-        if (!cancelled) {
-          setSupportingReadError(errorMessage(caught));
-        }
-      }
-    };
-    void loadSharing();
-    return () => {
-      cancelled = true;
-    };
-  }, [tab, refreshGeneration, authState]);
+  }, [supportingTab]);
+  useRefreshRead(reading && !route.notFound && supportingTab ? readSupporting : null, refreshGeneration);
 
   const readsSettings = tab === "settings" || tab === "network";
   useEffect(() => {
@@ -528,60 +501,6 @@ export function App({ appearance }: { appearance: Appearance }) {
     return () => { cancelled = true; };
   }, [tab, authState, sessionSignal]);
 
-  useEffect(() => {
-    if (authState !== "authenticated" || tab !== "diagnostics") {
-      return;
-    }
-    let cancelled = false;
-    const loadDiagnostics = async () => {
-      try {
-        const [nextRuntimeDiagnostics, nextDownloadEventDiagnostics] = await Promise.all([
-          client.get<RuntimeDiagnostics>("diagnostics"),
-          client.get<DownloadEventRuntimeDiagnostics>("events/status")
-        ]);
-        if (!cancelled) {
-          setSupportingReadError("");
-          setRuntimeDiagnostics({
-            ...nextRuntimeDiagnostics,
-            downloadEvents: nextDownloadEventDiagnostics
-          });
-        }
-      } catch (caught) {
-        if (!cancelled) {
-          setSupportingReadError(errorMessage(caught));
-        }
-      }
-    };
-    void loadDiagnostics();
-    return () => {
-      cancelled = true;
-    };
-  }, [tab, refreshGeneration, authState]);
-
-  useEffect(() => {
-    if (authState !== "authenticated" || tab !== "logs") {
-      return;
-    }
-    let cancelled = false;
-    const loadLogs = async () => {
-      try {
-        const nextLogs = await client.get<Page<LogRecord> | LogRecord[]>(`logs?limit=${LOG_LIMIT}`);
-        if (!cancelled) {
-          setSupportingReadError("");
-          setLogs(Array.isArray(nextLogs) ? nextLogs : nextLogs.items ?? []);
-        }
-      } catch (caught) {
-        if (!cancelled) {
-          setSupportingReadError(errorMessage(caught));
-        }
-      }
-    };
-    void loadLogs();
-    return () => {
-      cancelled = true;
-    };
-  }, [tab, refreshGeneration, authState]);
-
   const forgetSearch = useCallback((searchId: string) => {
     setSearches((current) => current.filter((search) => search.id !== searchId));
     setSelectedSearch((current) => current?.id === searchId ? null : current);
@@ -626,22 +545,26 @@ export function App({ appearance }: { appearance: Appearance }) {
     setSearchError(failure ? { key: searchResultKey, message: errorMessage(failure.reason) } : null);
   }, [route.searchId, searchSort, searchOrder, selectedSearchCursor, searchResultKey, sessionSignal, forgetSearch]);
 
-  const searchActive = authState === "authenticated" && tab === "search";
+  const searchActive = reading && tab === "search";
   useRefreshRead(searchActive ? readSearchSessions : null, refreshGeneration);
   useRefreshRead(searchActive ? readSearchResults : null, refreshGeneration);
 
   const downloadSseEnabled = supportsDownloadSse(appInfo) || supportsDownloadSse(capabilities);
 
-  useEffect(() => {
-    if (authState !== "authenticated" || !downloadSseEnabled) {
+  const diagnosticsVisible = reading && !route.notFound && tab === "diagnostics";
+  const watchDownloads = downloadTarget !== null || diagnosticsVisible;
+
+  useLayoutEffect(() => {
+    if (!watchDownloads || !downloadSseEnabled || sessionSignal.aborted) {
       setEventStreamStatus(pollingEventStreamStatus);
       return;
     }
     const controller = new AbortController();
     let closed = false;
     let lastEventId: string | undefined;
+    let epoch: string | undefined;
     let reconnectAttempts = 0;
-    setEventStreamStatus({
+    if (diagnosticsVisible) setEventStreamStatus({
       mode: "connecting",
       enabled: true,
       connected: false,
@@ -651,9 +574,9 @@ export function App({ appearance }: { appearance: Appearance }) {
     });
 
     const runStream = async () => {
-      while (!closed) {
+      while (!closed && !sessionSignal.aborted) {
         try {
-          setEventStreamStatus((status) => ({
+          if (diagnosticsVisible) setEventStreamStatus((status) => ({
             ...status,
             mode: status.lastEventAt ? "reconnecting" : "connecting",
             enabled: true,
@@ -663,8 +586,15 @@ export function App({ appearance }: { appearance: Appearance }) {
             retryIntervalMs: EVENT_STREAM_RETRY_MS
           }));
           await client.streamDownloadEvents((event: DownloadEvent, cursor?: string) => {
+            if (closed || sessionSignal.aborted || controller.signal.aborted || document.hidden) return;
+            // The initial baseline is covered by the visible read. Treat cursors
+            // as opaque, including IDs outside the exact JavaScript integer range.
+            const initial = event.type === "sync.reset" && event.reason === "initial";
+            const repeatedBaseline = event.epoch === epoch && cursor !== undefined && cursor === lastEventId;
+            if (!initial || (epoch !== undefined && !repeatedBaseline)) invalidate();
+            epoch = event.epoch;
             lastEventId = cursor ?? lastEventId;
-            setEventStreamStatus({
+            if (diagnosticsVisible) setEventStreamStatus({
               mode: "streaming",
               enabled: true,
               connected: true,
@@ -676,8 +606,8 @@ export function App({ appearance }: { appearance: Appearance }) {
               retryIntervalMs: EVENT_STREAM_RETRY_MS
             });
           }, { signal: controller.signal, lastEventId });
-          if (!closed && !controller.signal.aborted) {
-            setEventStreamStatus((status) => ({
+          if (!closed && !sessionSignal.aborted && !controller.signal.aborted) {
+            if (diagnosticsVisible) setEventStreamStatus((status) => ({
               ...status,
               mode: "reconnecting",
               enabled: true,
@@ -688,11 +618,11 @@ export function App({ appearance }: { appearance: Appearance }) {
             }));
           }
         } catch (streamError) {
-          if (closed || controller.signal.aborted) {
+          if (closed || sessionSignal.aborted || controller.signal.aborted) {
             return;
           }
           reconnectAttempts += 1;
-          setEventStreamStatus((status) => ({
+          if (diagnosticsVisible) setEventStreamStatus((status) => ({
             ...status,
             mode: "reconnecting",
             enabled: true,
@@ -712,7 +642,7 @@ export function App({ appearance }: { appearance: Appearance }) {
       closed = true;
       controller.abort();
     };
-  }, [apiKey, authState, downloadSseEnabled]);
+  }, [apiKey, watchDownloads, diagnosticsVisible, downloadSseEnabled, sessionSignal, invalidate]);
 
   const resetSession = () => {
     session.current.abort();
@@ -744,18 +674,19 @@ export function App({ appearance }: { appearance: Appearance }) {
     setAuthAttempt((value) => value + 1);
   };
 
-  const run = async (
-    operation: () => Promise<unknown>,
-    success: string,
+  const run = async <T,>(
+    operation: () => Promise<T>,
+    success: string | ((result: T) => ActionNotice),
     options: { refresh?: boolean } = {}
   ) => {
     const signal = session.current.signal;
     setError("");
     setMessage("");
     try {
-      await operation();
+      const result = await operation();
       if (signal.aborted) return;
-      setMessage(success);
+      if (typeof success === "string") setMessage(success);
+      else setNotice(success(result));
       if (options.refresh !== false) {
         refresh();
       }
@@ -764,6 +695,8 @@ export function App({ appearance }: { appearance: Appearance }) {
         return;
       }
       setError(errorMessage(caught));
+      // Re-read the active view once. Only the operator may resubmit a write.
+      if (caught instanceof RestError && typeof caught.recovery === "string") refresh();
     }
   };
 
@@ -790,7 +723,16 @@ export function App({ appearance }: { appearance: Appearance }) {
   };
 
   const stats: Partial<Stats> = snapshot?.status?.stats ?? {};
-  const transfers = downloadPreview;
+  // Mark a stalled poll even before its request rejects. The existing refresh
+  // cadence also renders while an earlier snapshot read is still outstanding.
+  const snapshotStale = snapshot !== null && (Boolean(refreshError) || !visible ||
+    (snapshotUpdatedAt.current !== null && Date.now() - snapshotUpdatedAt.current.getTime() >= 2 * REFRESH_INTERVAL_MS));
+  const freshnessWarning = [
+    showsLibraryScan && (snapshotStale || refreshError) && (snapshot ? "Dashboard data is stale." : "Dashboard unavailable."),
+    showsLibraryScan && libraryScanError && (libraryScan ? "Library scan data is stale." : "Library scan unavailable."),
+    tab === "sharing" && supportingReadError && (sharedFileIgnores ? "Share ignores are stale." : "Share ignores unavailable."),
+    showsPreview && previewError && (downloadPreview ? "Recent downloads are stale." : "Recent downloads unavailable.")
+  ].filter(Boolean).join(" ");
   const kad: KadStatus = snapshot?.kad ?? {};
   const serverStatus = snapshot?.status?.servers;
   const serverConnected = Boolean(serverStatus?.connected);
@@ -813,23 +755,23 @@ export function App({ appearance }: { appearance: Appearance }) {
         ? undefined
         : "disconnected";
   const unfinishedDownloads = snapshot?.downloads?.unfinished ?? 0;
-  const downloadRate = formatKiBRate(stats.downloadSpeedKiBps);
-  const uploadRate = formatKiBRate(stats.uploadSpeedKiBps);
+  const downloadRate = stats.downloadSpeedKiBps == null ? "n/a" : formatKiBRate(stats.downloadSpeedKiBps);
+  const uploadRate = stats.uploadSpeedKiBps == null ? "n/a" : formatKiBRate(stats.uploadSpeedKiBps);
   useEffect(() => {
     const original = document.title;
     if (authState !== "authenticated" || !snapshot) return;
-    document.title = `↓ ${downloadRate} · ↑ ${uploadRate} | ${original}`;
+    document.title = snapshotStale ? `Stale rates | ${original}` : `↓ ${downloadRate} · ↑ ${uploadRate} (30 s) | ${original}`;
     return () => { document.title = original; };
-  }, [authState, Boolean(snapshot), downloadRate, uploadRate]);
-  const kadStatus = kad.connected ? "Connected" : kad.running ? "Starting" : "Stopped";
+  }, [authState, Boolean(snapshot), snapshotStale, downloadRate, uploadRate]);
+  const kadStatus = kadConnectionLabel(kad);
 
   const tabs: { tab: Tab; label: string; icon: ComponentChildren; value?: string; state?: TabStatus }[] = [
     { tab: "overview", label: "Dashboard", icon: <Activity size={16} /> },
-    { tab: "kad", label: "Kad", icon: <Shield size={16} />, value: snapshot ? kadStatus : undefined, state: snapshot ? kad.connected ? "connected" : kad.running ? "warning" : "disconnected" : undefined },
+    { tab: "kad", label: "Kad", icon: <Shield size={16} />, value: snapshot ? kadStatus : undefined, state: snapshot ? kad.blockedByVpnGuard ? "warning" : kad.connected ? "connected" : kad.running ? "warning" : "disconnected" : undefined },
     { tab: "servers", label: "Servers", icon: <Server size={16} />, value: snapshot ? serverConnectionLabel : undefined, state: snapshot ? serverConnectionStyle : undefined },
     { tab: "search", label: "Search", icon: <Search size={16} />, value: selectedSearch ? `${selectedSearch.resultCount.toLocaleString()} results` : undefined },
     { tab: "downloads", label: "Downloads", icon: <Download size={16} />, value: snapshot?.downloads ? `${unfinishedDownloads.toLocaleString()} unfinished` : undefined },
-    { tab: "uploads", label: "Uploads", icon: <UploadCloud size={16} />, value: typeof stats.activeUploads === "number" ? `${stats.activeUploads.toLocaleString()} active` : undefined },
+    { tab: "uploads", label: "Uploads", icon: <UploadCloud size={16} />, value: snapshotStale ? "Stale" : typeof stats.activeUploads === "number" ? `${stats.activeUploads.toLocaleString()} active` : undefined },
     { tab: "library", label: "Library", icon: <Share2 size={16} />, value: typeof stats.sharedFiles === "number" ? `${stats.sharedFiles.toLocaleString()} shared` : undefined },
     { tab: "sharing", label: "Sharing", icon: <FolderTree size={16} /> },
     { tab: "categories", label: "Categories", icon: <ListChecks size={16} /> },
@@ -898,7 +840,7 @@ export function App({ appearance }: { appearance: Appearance }) {
     }
   };
   const downloadsProps = {
-    categories, client, run, refreshGeneration, downloadId: route.downloadId,
+    categories, client, run, refreshGeneration: downloadGeneration, downloadId: route.downloadId,
     onSelectDownload: (id: string | null) => navigate({ tab: "downloads", downloadId: id ?? undefined }),
     onDownloadRemoved: (id: string) => {
       if (sessionSignal.aborted) return;
@@ -954,8 +896,7 @@ export function App({ appearance }: { appearance: Appearance }) {
   const phoneTabs = PHONE_PRIMARY_TABS.flatMap((key) => tabs.filter((item) => item.tab === key));
   const phoneToolsTabs = tabs.filter(({ tab }) => !PHONE_PRIMARY_TABS.includes(tab));
   const navigateFromPhone = (nextTab: Tab) => {
-    navigateToTab(nextTab);
-    window.scrollTo(0, 0);
+    if (navigateToTab(nextTab)) window.scrollTo(0, 0);
   };
   return (
     <div class="page">
@@ -968,11 +909,13 @@ export function App({ appearance }: { appearance: Appearance }) {
             </nav>}
           <div class="header-tools">
             {authState === "authenticated" && snapshot && <div class="header-transfer-rates">
-              <span><Download size={15} aria-hidden="true" /><span class="visually-hidden">Download rate </span>{downloadRate}</span>
-              <span><UploadCloud size={15} aria-hidden="true" /><span class="visually-hidden">Upload rate </span>{uploadRate}</span>
+              {snapshotStale ? <span>Stale rates</span> : <>
+                <span><Download size={15} aria-hidden="true" /><span class="visually-hidden">Download rate </span>{downloadRate}</span>
+                <span><UploadCloud size={15} aria-hidden="true" /><span class="visually-hidden">Recent upload rate </span>{uploadRate} <small>30 s</small></span>
+              </>}
             </div>}
             {authState === "authenticated" && <UpdateWarning message={
-              refreshError || (showsLibraryScan ? libraryScanError : "") || (tab === "network" ? settingsReadError : "") || supportingReadError
+              refreshError || (showsPreview ? previewError : "") || (showsLibraryScan ? libraryScanError : "") || (tab === "network" ? settingsReadError : "") || supportingReadError
             } />}
             <div class="appearance-control" ref={appearanceControl}>
               <button type="button" class="header-icon" ref={appearanceButton} aria-label="Appearance" title="Appearance"
@@ -1013,18 +956,22 @@ export function App({ appearance }: { appearance: Appearance }) {
             </section> : authState !== "authenticated" && authForm}
 
             {!route.notFound && authState === "authenticated" && (
-              <>
+              <PeerDownloads client={client} session={sessionSignal} categories={categories} onCategoryDemand={setPeerCategoryDemand}>
+              <PageVisible.Provider value={visible}>
                 {/* WHY: Keep feedback in a stable sibling so an action cannot remount the active view. */}
                 <div class="desktop-action-feedback">
-                  {message && <div class="notice alert alert-success" role="status">{message}</div>}
-                  {error && <div class="notice alert alert-danger">{error}</div>}
+                  {message && <div class={`notice alert alert-${notice?.tone ?? "success"}`} role="status">{message}</div>}
+                  {error && <div class="notice alert alert-danger" role="alert">{error}</div>}
+                  {freshnessWarning && <div class="notice alert alert-warning">{freshnessWarning}</div>}
                 </div>
 
                 {tab === "overview" && (
               <Overview
                 snapshot={snapshot}
                 stats={stats}
-                transfers={transfers}
+                snapshotStale={snapshotStale}
+                transfers={downloadPreview}
+                previewFailed={Boolean(previewError)}
                 libraryScan={libraryScan}
                 kad={kad}
               />
@@ -1033,6 +980,7 @@ export function App({ appearance }: { appearance: Appearance }) {
             {tab === "search" && <SearchView {...searchProps} />}
             {tab === "sharing" && (
               <SharingView
+                onOpenRoot={(rootId) => navigate({ tab: "library", rootId })}
                 refreshGeneration={refreshGeneration}
                 directories={libraryScan}
                 ignores={sharedFileIgnores}
@@ -1047,7 +995,9 @@ export function App({ appearance }: { appearance: Appearance }) {
                 client={client}
                 run={run}
                 fileHash={route.fileHash}
-                onSelectFile={(hash) => navigate({ tab: "library", fileHash: hash ?? undefined })}
+                rootId={route.rootId ?? ""}
+                onSelectRoot={(rootId) => navigate({ tab: "library", rootId, fileHash: route.fileHash }, true)}
+                onSelectFile={(hash) => navigate({ tab: "library", rootId: route.rootId, fileHash: hash ?? undefined })}
               />
             )}
             {tab === "uploads" && <UploadsView refreshGeneration={refreshGeneration} client={client} run={run} />}
@@ -1055,7 +1005,7 @@ export function App({ appearance }: { appearance: Appearance }) {
               <NetworkHealthView
                 refreshGeneration={refreshGeneration}
                 serverStatus={serverStatus}
-                transfers={transfers}
+                transfers={downloadPreview ?? []}
                 kad={kad}
                 settings={settings}
                 client={client}
@@ -1064,7 +1014,7 @@ export function App({ appearance }: { appearance: Appearance }) {
             {tab === "servers" && <ServersView status={snapshot?.status ?? {}} client={client} run={run} />}
             {tab === "kad" && <KadView kad={kad} client={client} run={run} />}
             {tab === "categories" && <CategoriesView client={client} run={run} refreshGeneration={refreshGeneration} />}
-            {tab === "friends" && <FriendsView friends={friends} client={client} run={run} />}
+            {tab === "friends" && <FriendsView refreshGeneration={refreshGeneration} client={client} run={run} />}
             {tab === "settings" && (
               <SettingsView
                 settings={settings}
@@ -1079,6 +1029,7 @@ export function App({ appearance }: { appearance: Appearance }) {
                 probeVpnGuard={() => runStatusAction<VpnGuardStatus>("vpnGuard", "vpn-guard/operations/probe", setVpnGuardStatus, "VPN Guard probe completed")}
                 reloadIpFilter={() => runStatusAction<IpFilterStatus>("ipFilter", "ip-filter/operations/reload", setIpFilterStatus, "IP filter reloaded")}
                 focusedSection={settingsSectionTarget}
+                registerDraft={registerSettingsDraft}
                 client={client}
                 run={run}
                 sessionSignal={sessionSignal}
@@ -1086,14 +1037,16 @@ export function App({ appearance }: { appearance: Appearance }) {
                   if (!sessionSignal.aborted) setSettings(nextSettings);
                 }}
                 openSection={(name) => {
-                  navigateToTab(settingsSectionTabs[name] ?? "settings");
-                  setSettingsSectionTarget(name);
+                  const destination = settingsSectionTabs[name] ?? "settings";
+                  if (destination === "settings") focusSettingsSection(name);
+                  else if (navigateToTab(destination)) setSettingsSectionTarget(name);
                 }}
               />
             )}
             {tab === "diagnostics" && <DiagnosticsView app={appInfo} capabilities={capabilities} runtimeDiagnostics={runtimeDiagnostics} eventStreamStatus={eventStreamStatus} client={client} run={run} focusStorage={settingsSectionTarget === "storage"} />}
                 {tab === "logs" && <LogsView logs={logs} client={client} run={run} />}
-              </>
+              </PageVisible.Provider>
+              </PeerDownloads>
             )}
           </div>
         </div>

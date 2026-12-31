@@ -1,6 +1,7 @@
 use super::config::{RpcClassBudgetConfig, RpcWorkClass};
 use super::packet_info::opcode_name;
 use crate::tracker::{PacketTrackerAction, PacketTrackerBucket};
+use emulebb_kad_proto::opcode;
 use std::collections::HashMap;
 use time::OffsetDateTime;
 
@@ -41,6 +42,12 @@ pub struct RpcWorkClassSnapshot {
     pub max_outbound_pps: u32,
     /// Count of packets sent under this class.
     pub sent_packets: u64,
+    /// Successful traversal REQ datagrams, including widening requests.
+    pub lookup_datagrams: u64,
+    /// Successful keyword, source (including legacy) and note STORE datagrams.
+    pub store_datagrams: u64,
+    /// Local destination pacing refusals before transport handoff.
+    pub destination_deferrals: u64,
     /// Count of sends that had to wait for budget.
     pub delayed_packets: u64,
     /// Aggregate wait introduced by class/global budget acquisition.
@@ -82,6 +89,9 @@ pub(super) struct RpcResponseCounters {
 #[derive(Debug, Default, Clone, Copy)]
 pub(super) struct RpcWorkClassCounters {
     sent_packets: u64,
+    lookup_datagrams: u64,
+    store_datagrams: u64,
+    destination_deferrals: u64,
     delayed_packets: u64,
     total_wait_millis: u64,
     last_sent_at: Option<OffsetDateTime>,
@@ -144,14 +154,41 @@ impl RpcObservabilityState {
             .accepted_unsolicited += 1;
     }
 
-    pub(super) fn record_work_class_send(&mut self, work_class: RpcWorkClass, wait_millis: u64) {
+    pub(super) fn record_destination_deferral(&mut self, work_class: RpcWorkClass) {
+        self.work_classes
+            .entry(work_class)
+            .or_default()
+            .destination_deferrals += 1;
+    }
+
+    pub(super) fn record_work_class_send(
+        &mut self,
+        work_class: RpcWorkClass,
+        operation: u8,
+        wait_millis: u64,
+    ) {
         let counters = self.work_classes.entry(work_class).or_default();
         counters.sent_packets += 1;
+        match operation {
+            opcode::REQ => counters.lookup_datagrams += 1,
+            opcode::PUBLISH_KEY_REQ
+            | opcode::PUBLISH_SOURCE_REQ
+            | opcode::PUBLISH_REQ_LEGACY
+            | opcode::PUBLISH_NOTES_REQ => counters.store_datagrams += 1,
+            _ => {}
+        }
         counters.total_wait_millis += wait_millis;
         if wait_millis > 0 {
             counters.delayed_packets += 1;
         }
         counters.last_sent_at = Some(OffsetDateTime::now_utc());
+    }
+
+    pub(super) fn matched_response_count(&self) -> u64 {
+        self.response_opcodes
+            .values()
+            .map(|c| c.matched_pending)
+            .sum()
     }
 
     pub(super) fn snapshot(
@@ -201,6 +238,9 @@ impl RpcObservabilityState {
                 class: work_class,
                 max_outbound_pps: class_budgets.max_outbound_pps_for(work_class),
                 sent_packets: counters.sent_packets,
+                lookup_datagrams: counters.lookup_datagrams,
+                store_datagrams: counters.store_datagrams,
+                destination_deferrals: counters.destination_deferrals,
                 delayed_packets: counters.delayed_packets,
                 total_wait_millis: counters.total_wait_millis,
                 last_sent_at: counters.last_sent_at,

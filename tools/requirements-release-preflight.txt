@@ -1,0 +1,6 @@
+# Shared by CI source contracts and the release workflow's source check.
+-r requirements-ci.txt
+click==8.5.1
+pydantic==2.14.4
+psutil==7.2.2
+pytest==9.1.1

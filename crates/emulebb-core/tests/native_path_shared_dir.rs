@@ -1,10 +1,10 @@
 #![cfg(unix)]
 
-use std::{
-    fs,
-    path::PathBuf,
-    time::{SystemTime, UNIX_EPOCH},
-};
+#[path = "support/test_dir.rs"]
+mod test_dir;
+
+use std::fs;
+use test_dir::unique_test_dir;
 
 use emulebb_core::EmulebbCore;
 use emulebb_index::FileIndex;
@@ -23,7 +23,6 @@ async fn non_utf8_shared_path_survives_restart_rename_and_delete() {
     let payload = b"non-UTF-8 native path payload";
     if let Err(error) = fs::write(&source_path, payload) {
         eprintln!("skipping non-UTF-8 path test: filesystem rejected name: {error}");
-        let _ = fs::remove_dir_all(&runtime_dir);
         return;
     }
 
@@ -73,8 +72,6 @@ async fn non_utf8_shared_path_survives_restart_rename_and_delete() {
     fs::remove_file(&renamed_path).unwrap();
     assert!(core.reload_shared_directories().await.unwrap().is_empty());
     assert!(core.shares().await.is_empty());
-
-    let _ = fs::remove_dir_all(&runtime_dir);
 }
 
 #[cfg(target_os = "linux")]
@@ -163,7 +160,6 @@ async fn unicode_alias_to_native_root_survives_restart_without_merging_display_s
 
     core.drain_persistence().await.unwrap();
     drop(core);
-    fs::remove_dir_all(runtime).unwrap();
 }
 
 #[cfg(target_os = "linux")]
@@ -192,7 +188,6 @@ async fn native_incoming_root_scans_the_saved_path_and_ignores_its_display_sibli
 
     core.drain_persistence().await.unwrap();
     drop(core);
-    fs::remove_dir_all(runtime).unwrap();
 }
 
 async fn wait_for_detached_reload(core: &EmulebbCore) {
@@ -204,26 +199,4 @@ async fn wait_for_detached_reload(core: &EmulebbCore) {
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
     panic!("detached shared-directory reload did not finish in time");
-}
-
-fn unique_test_dir(name: &str) -> PathBuf {
-    let stamp = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .expect("system clock before unix epoch")
-        .as_nanos();
-    let root = std::env::var_os("EMULEBB_RUST_TEST_SCRATCH")
-        .map(PathBuf::from)
-        .or_else(|| {
-            std::env::var_os("EMULEBB_WORKSPACE_OUTPUT_ROOT")
-                .map(PathBuf::from)
-                .map(|path| path.join("tmp"))
-        })
-        .unwrap_or_else(std::env::temp_dir);
-    let path = root.join(format!(
-        "emulebb-core-{name}-{}-{stamp}",
-        std::process::id()
-    ));
-    let _ = fs::remove_dir_all(&path);
-    fs::create_dir_all(&path).expect("create test dir");
-    path
 }

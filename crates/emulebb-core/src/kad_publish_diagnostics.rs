@@ -3,10 +3,58 @@ use std::sync::{Arc, Mutex};
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum KadPublishLimit {
+    #[default]
+    None,
+    Host,
+    Operator,
+    Upload,
+    Contacts,
+    DestinationWindow,
+    Slots,
+    Pressure,
+}
+
+/// Distinct local admissions and acknowledgements in the current five-hour
+/// window. RPC traffic is cumulative for the active network runtime.
+/// Neither a sent datagram nor a STORE reply proves remote discoverability.
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct KadPublishCoverage {
+    pub eligible_files: usize,
+    pub first_source_due: usize,
+    pub overdue_sources: usize,
+    pub first_keyword_due: usize,
+    pub overdue_keywords: usize,
+    pub attempted_files: usize,
+    pub acknowledged_files: usize,
+    pub attempted_keyword_files: usize,
+    pub acknowledged_keyword_files: usize,
+    pub max_source_overdue_millis: u64,
+    pub max_keyword_overdue_millis: u64,
+    pub source_slots: usize,
+    pub keyword_slots: usize,
+    pub publish_packets_per_second: u32,
+    pub lookup_datagrams: u64,
+    pub store_datagrams: u64,
+    pub destination_deferrals: u64,
+    pub capacity_limited: bool,
+    pub operator_max_packets_per_second: u32,
+    pub effective_max_packets_per_second: u32,
+    pub limiting_factor: KadPublishLimit,
+    pub index_complete: bool,
+    pub window_seconds: u64,
+    pub counts_truncated: bool,
+}
+
 /// Path-free snapshot of the latest Kad shared-file publish loop state.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct KadPublishDiagnostics {
+    #[serde(default)]
+    pub coverage: KadPublishCoverage,
     pub phase: String,
     pub running: bool,
     pub bootstrapped: bool,
@@ -42,6 +90,7 @@ pub struct KadPublishDiagnostics {
     pub failed_count: usize,
     pub timed_out_count: usize,
     pub busy_count: usize,
+    /// Files in acknowledged batches, including repeated publications.
     pub keyword_published_total: usize,
     pub source_published_total: usize,
     pub notes_published_total: usize,
@@ -54,6 +103,7 @@ pub struct KadPublishDiagnostics {
     pub keyword_attempted_contacts_total: u32,
     pub source_attempted_contacts_total: u32,
     pub notes_attempted_contacts_total: u32,
+    /// Contact batches acknowledged in full. A keyword can need several STOREs.
     pub keyword_acked_contacts_total: u32,
     pub source_acked_contacts_total: u32,
     pub notes_acked_contacts_total: u32,
@@ -70,6 +120,7 @@ pub struct KadPublishDiagnostics {
 impl Default for KadPublishDiagnostics {
     fn default() -> Self {
         Self {
+            coverage: KadPublishCoverage::default(),
             phase: "idle".to_string(),
             running: false,
             bootstrapped: false,
@@ -155,4 +206,68 @@ pub(crate) fn record(
     };
     update(&mut guard);
     guard.updated_at = Some(OffsetDateTime::now_utc().unix_timestamp());
+}
+
+/// Emit a transition only after two consecutive observations agree. This
+/// prevents a single slow batch from repeatedly paging a daemon operator.
+#[derive(Default)]
+pub(crate) struct CapacityLog {
+    previous_sample: bool,
+    reported: bool,
+}
+
+impl CapacityLog {
+    fn transition(&mut self, limited: bool) -> bool {
+        let stable = std::mem::replace(&mut self.previous_sample, limited) == limited;
+        if !stable || self.reported == limited {
+            return false;
+        }
+        self.reported = limited;
+        true
+    }
+
+    pub(crate) fn observe(&mut self, coverage: &KadPublishCoverage) {
+        if self.transition(coverage.capacity_limited) {
+            tracing::info!(
+                capacity_limited = coverage.capacity_limited,
+                limiting_factor = ?coverage.limiting_factor,
+                packets_per_second = coverage.publish_packets_per_second,
+                effective_ceiling = coverage.effective_max_packets_per_second,
+                operator_ceiling = coverage.operator_max_packets_per_second,
+                eligible_files = coverage.eligible_files,
+                overdue_sources = coverage.overdue_sources,
+                overdue_keywords = coverage.overdue_keywords,
+                "Kad publication capacity changed"
+            );
+        }
+        tracing::debug!(
+            limiting_factor = ?coverage.limiting_factor,
+            source_slots = coverage.source_slots,
+            keyword_slots = coverage.keyword_slots,
+            packets_per_second = coverage.publish_packets_per_second,
+            destination_deferrals = coverage.destination_deferrals,
+            max_source_overdue_ms = coverage.max_source_overdue_millis,
+            max_keyword_overdue_ms = coverage.max_keyword_overdue_millis,
+            "Kad publication capacity sample"
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::CapacityLog;
+
+    #[test]
+    fn capacity_changes_require_two_samples_and_never_repeat_while_steady() {
+        let mut log = CapacityLog::default();
+        assert_eq!(
+            [
+                false, true, false, true, true, true, false, true, false, false, false
+            ]
+            .map(|sample| log.transition(sample)),
+            [
+                false, false, false, false, true, false, false, false, false, true, false
+            ]
+        );
+    }
 }

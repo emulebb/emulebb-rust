@@ -78,6 +78,102 @@ fn sample_mapping() -> MappingSpec {
 }
 
 #[tokio::test(start_paused = true)]
+async fn resumed_tunnel_drops_only_expired_grants_for_status_hello_and_server_login() {
+    // Model a clock that counted just one second of a 90-second suspend.
+    // TCP was granted 60 seconds and UDP 120, on the same listener number.
+    let second = Duration::from_secs(1);
+    let start = Instant::now();
+    let wall = SystemTime::now() - 90 * second;
+    let deadline =
+        |n: u32| MappingDeadline::from_confirmation(start + n * second, wall, wall + n * second);
+    let short = deadline(60);
+    assert_eq!(short.remaining_at(start, wall), 60 * second);
+    assert_eq!(short.next_check(start, wall), start + 10 * second);
+    assert_eq!(
+        short.remaining_at(start + second, wall + 45 * second),
+        15 * second
+    );
+    assert!(short.remaining_at(start + second, wall - second).is_zero());
+    assert!(
+        short
+            .remaining_at(start + 60 * second, wall + second)
+            .is_zero()
+    );
+    assert!(
+        short
+            .remaining_at(start + second, wall + 90 * second)
+            .is_zero()
+    );
+    assert!(!MappingLease::Unknown(short).is_current_at(start, wall + 90 * second));
+    assert!(MappingLease::Permanent.is_current_at(start, wall + 90 * second));
+
+    let authority = crate::reachability::ReachabilityRuntimeAuthority::new();
+    let reader = authority.reader();
+    let runtime = authority.begin_runtime();
+    let writer = runtime.writer();
+    let mut session = writer.begin_server_session().unwrap();
+    let _ = session.activate();
+    let login = session.writer();
+    let bound = 45678;
+    writer.set_nat_mapped_ports(crate::reachability::NatPortGrant::new(51000, None), None);
+    let mapped = reader.callback_endpoint(bound);
+    let publisher = NatPortPublisher::new(writer, bound, bound);
+    let mapping = |protocol: TransportProtocol, port: u16, seconds| MappedEndpoint {
+        name: format!("{protocol:?}"),
+        protocol,
+        local_addr: ([192, 0, 2, 7], bound).into(),
+        external_addr: ([203, 0, 113, 7], port).into(),
+        lease: MappingLease::Finite(deadline(seconds)),
+        backend: NatBackend::PcpNatpmp,
+    };
+    let mut status = NatStatus {
+        mappings: vec![
+            mapping(TransportProtocol::Tcp, 51000, 60),
+            mapping(TransportProtocol::Udp, 51000, 120),
+        ],
+        ..NatStatus::default()
+    };
+    tokio::time::advance(second).await;
+    let visible = status.snapshot().mappings;
+    assert_eq!(visible.len(), 1);
+    assert_eq!(visible[0].protocol, TransportProtocol::Udp);
+    assert!(visible[0].lease_expires_in_secs.unwrap() <= 30);
+    // A delayed native reconcile completing after resume cannot reset either
+    // deadline when the port publisher takes ownership.
+    publisher.on_nat_status_changed(status.clone()).await;
+    assert_eq!(reader.advertised_tcp_port(bound), bound);
+    assert_eq!(reader.advertised_udp_port(bound), 51000);
+    assert_eq!(
+        tokio::time::timeout(second, login.wait_for_callback_port_change(&mapped, None))
+            .await
+            .unwrap(),
+        Some(bound)
+    );
+    let fallback = reader.callback_endpoint(bound);
+    status.mappings[0] = mapping(TransportProtocol::Tcp, 52000, 120);
+    // A partially aged grant may still be useful, but scheduling from its
+    // monotonic upper bound here would miss the remaining renewal window.
+    assert_eq!(
+        retry::next_mapping_refresh(
+            &NatConfig::default(),
+            &status,
+            start + second,
+            wall + 90 * second
+        ),
+        start + 16 * second
+    );
+    publisher.on_nat_status_changed(status).await;
+    assert_eq!(reader.advertised_tcp_port(bound), 52000);
+    assert_eq!(reader.advertised_udp_port(bound), 51000);
+    assert_eq!(
+        tokio::time::timeout(second, login.wait_for_callback_port_change(&fallback, None))
+            .await
+            .unwrap(),
+        Some(52000)
+    );
+}
+
+#[tokio::test(start_paused = true)]
 async fn nat_port_publisher_keeps_renewed_short_grant_past_original_deadline() {
     let provider = Arc::new(FakeProvider {
         grant_secs: Some(6),
@@ -167,22 +263,16 @@ async fn short_grant_renews_before_expiry_and_expires_after_renewal_failure() {
 }
 
 #[test]
-fn renewal_uses_earliest_grant_and_retries_missing_preferred_mapping() {
+fn renewal_uses_earliest_grant() {
     let config = NatConfig::default();
     let now = Instant::now();
-    let normal = Duration::from_secs(3300);
+    let wall = SystemTime::now();
     let mut preferred = sample_mapping();
     preferred.exposure = MappingExposure::Preferred;
     let mut status = NatStatus::default();
     assert_eq!(
-        next_mapping_refresh(
-            &config,
-            std::slice::from_ref(&preferred),
-            &status,
-            normal,
-            now
-        ),
-        PREFERRED_MAPPING_RETRY
+        retry::next_mapping_refresh(&config, &status, now, wall),
+        now + Duration::from_secs(3300)
     );
 
     status.mappings.push(MappedEndpoint {
@@ -190,14 +280,16 @@ fn renewal_uses_earliest_grant_and_retries_missing_preferred_mapping() {
         protocol: preferred.protocol,
         local_addr: preferred.local_addr,
         external_addr: preferred.local_addr,
-        lease: MappingLease::Finite {
-            expires_at: now + Duration::from_secs(8),
-        },
+        lease: MappingLease::Finite(MappingDeadline::from_confirmation(
+            now + Duration::from_secs(8),
+            wall,
+            wall + Duration::from_secs(8),
+        )),
         backend: NatBackend::PcpNatpmp,
     });
     assert_eq!(
-        next_mapping_refresh(&config, &[preferred], &status, normal, now),
-        Duration::from_secs(4)
+        retry::next_mapping_refresh(&config, &status, now, wall),
+        now + Duration::from_secs(4)
     );
 }
 
@@ -217,6 +309,40 @@ fn built_in_providers_use_explicit_backend_ids() {
         .collect::<Vec<_>>();
 
     assert_eq!(provider_names, [NatBackend::PcpNatpmp, NatBackend::Upnp]);
+}
+
+#[tokio::test]
+async fn a_missing_selected_interface_cannot_fall_back_to_either_gateway() {
+    use crate::networking::{EgressBinding, EgressRoute};
+    let source = std::net::Ipv4Addr::LOCALHOST;
+    let binding = EgressBinding::new(source, EgressRoute::UnavailableInterface);
+    let config = NatConfig {
+        enabled: true,
+        bind_ip: Some(source.to_string()),
+        pcp_server_ip: Some(source.to_string()),
+        igd_ip: Some(source.to_string()),
+        ..NatConfig::default()
+    };
+    let mut mapping = sample_mapping();
+    mapping.local_addr.set_ip(source.into());
+    for provider in port_mapping_providers_for(binding) {
+        let status = Arc::new(RwLock::new(NatStatus::default()));
+        let error = provider
+            .reconcile(&config, std::slice::from_ref(&mapping), Arc::clone(&status))
+            .await
+            .unwrap_err();
+        match provider.backend() {
+            NatBackend::PcpNatpmp => {
+                assert!(error.to_string().contains("not admitted"), "{error:#}")
+            }
+            NatBackend::Upnp => {
+                assert!(error.is::<super::miniupnpc::UnpinnableUpnp>());
+                assert!(retry::permanent_refusal(&error));
+            }
+        }
+        assert!(status.read().await.mappings.is_empty());
+        provider.release(&config).await.unwrap();
+    }
 }
 
 #[tokio::test]
@@ -279,9 +405,12 @@ async fn reconcile_once_uses_configured_default_order() {
         &[sample_mapping()],
         &[pcp_natpmp.clone(), upnp.clone()],
         Arc::clone(&status),
-        &CancellationToken::new(),
+        &ManagerRetirement::default(),
+        &mut retry::History::default(),
+        false,
     )
     .await
+    .0
     .unwrap();
 
     let status = status.read().await.clone();
@@ -320,9 +449,12 @@ async fn reconcile_once_falls_back_to_pcp_natpmp_backend() {
         &[sample_mapping()],
         &[pcp_natpmp.clone(), upnp.clone()],
         Arc::clone(&status),
-        &CancellationToken::new(),
+        &ManagerRetirement::default(),
+        &mut retry::History::default(),
+        false,
     )
     .await
+    .0
     .unwrap();
 
     assert_eq!(pcp_natpmp.reconcile_calls.load(Ordering::SeqCst), 1);
@@ -546,7 +678,7 @@ async fn cancelled_start_wait_does_not_orphan_an_in_flight_grant() {
         let manager = Arc::clone(&manager);
         tokio::spawn(async move { manager.stop().await })
     };
-    manager.shutdown.cancelled().await;
+    manager.retirement.requested.cancelled().await;
     assert_eq!(provider.releases.load(Ordering::SeqCst), 0);
     provider.finish.notify_one();
     stopping.await.unwrap().unwrap();
@@ -618,3 +750,6 @@ async fn status_snapshot_detaches_current_state() {
     assert_eq!(snapshot.backend, Some(NatBackend::Upnp));
     assert_eq!(snapshot.observed_external_addresses, ["203.0.113.10"]);
 }
+
+#[path = "retry_tests.rs"]
+mod retry_tests;

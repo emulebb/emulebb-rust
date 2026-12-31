@@ -25,7 +25,7 @@ pub fn open_network_core(
     bootstrap: SocketAddr,
     listen_port: u16,
     user_hash: [u8; 16],
-    publish_shared_files: bool,
+    seed_witness: Option<SocketAddr>,
 ) -> (EmulebbCore, MetadataStore) {
     std::fs::create_dir_all(root).expect("create core root");
     let index = FileIndex::open(root.join("metadata.sqlite")).expect("open metadata");
@@ -40,7 +40,7 @@ pub fn open_network_core(
             bootstrap,
             listen_port,
             user_hash,
-            publish_shared_files,
+            seed_witness,
         )),
     )
     .expect("open network core");
@@ -52,6 +52,76 @@ pub async fn wait_for_kad_connected(core: &EmulebbCore) {
         core.status().await.kad.connected
     })
     .await;
+}
+
+/// Keep Kad as the only discovery route. This local server witnesses the
+/// publisher's TCP listener and never accepts a download client's search.
+pub async fn verify_seed_listener(
+    core: &EmulebbCore,
+    user_hash: [u8; 16],
+    listener: tokio::net::TcpListener,
+) -> (SocketAddr, tokio::net::TcpStream) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpStream;
+
+    // A live listener alone cannot authorize publication. Wait for the real
+    // scheduler to make that decision before supplying reachability evidence.
+    wait_until(
+        "Kad publish gate did not withhold the unverified source",
+        || async {
+            let status = core.kad_publish_diagnostics();
+            status.gate_block_reason == "firewalledWithoutBuddyOrUdp" && status.item_count == 2
+        },
+    )
+    .await;
+    assert_eq!(
+        core.kad_publish_diagnostics()
+            .source_attempted_contacts_total,
+        0
+    );
+    let seed = core
+        .network_diagnostics()
+        .await
+        .endpoints
+        .into_iter()
+        .find(|endpoint| endpoint.role == emulebb_core::EndpointRole::Ed2kPeerTcp)
+        .expect("bound eD2K listener")
+        .local_address;
+    assert_eq!(seed.ip(), Ipv4Addr::LOCALHOST);
+    assert_ne!(seed.port(), 0);
+
+    let stream = tokio::time::timeout(Duration::from_secs(10), async {
+        let (mut stream, remote) = listener.accept().await.unwrap();
+        assert_eq!(remote.ip(), seed.ip());
+        let mut header = [0u8; 6];
+        stream.read_exact(&mut header).await.unwrap();
+        assert_eq!((header[0], header[5]), (0xe3, 0x01), "OP_LOGINREQUEST");
+        let length = u32::from_le_bytes(header[1..5].try_into().unwrap()) as usize;
+        assert!((23..=65_536).contains(&length));
+        let mut login = vec![0; length - 1];
+        stream.read_exact(&mut login).await.unwrap();
+        assert_eq!(&login[..16], &user_hash);
+        assert_eq!(u16::from_le_bytes([login[20], login[21]]), seed.port());
+        drop(
+            TcpStream::connect(seed)
+                .await
+                .expect("connect back to the seeder"),
+        );
+        // OP_IDCHANGE carries the observed loopback IPv4 as a HighID.
+        stream
+            .write_all(&[0xe3, 5, 0, 0, 0, 0x40, 127, 0, 0, 1])
+            .await
+            .unwrap();
+        stream
+    })
+    .await
+    .expect("seeder login and TCP connect-back");
+    wait_until("seeder did not accept the witnessed HighID", || async {
+        let status = core.status().await.ed2k;
+        status.connected && status.firewalled == Some(false)
+    })
+    .await;
+    (seed, stream)
 }
 
 pub async fn wait_for_published_source(node: &LocalKadNode, share: &LocalShare, seed: SocketAddr) {
@@ -218,13 +288,19 @@ fn test_network_config(
     bootstrap: SocketAddr,
     listen_port: u16,
     user_hash: [u8; 16],
-    publish_shared_files: bool,
+    seed_witness: Option<SocketAddr>,
 ) -> Ed2kNetworkConfig {
-    let dummy_server_port = free_lan_tcp_port(bind_ip);
+    let server =
+        seed_witness.unwrap_or_else(|| SocketAddr::new(bind_ip.into(), free_lan_tcp_port(bind_ip)));
     let mut config = Ed2kRuntimeConfig {
-        server_endpoints: vec![format!("{bind_ip}:{dummy_server_port}")],
+        server_endpoints: vec![server.to_string()],
         obfuscation_enabled: false,
-        connect_timeout_secs: 1,
+        // Keep the seed's login pending until the first Kad publication decision.
+        connect_timeout_secs: if seed_witness.is_some() {
+            TRANSFER_TIMEOUT.as_secs()
+        } else {
+            1
+        },
         max_parallel_download_peers: 1,
         keyword_server_attempt_budget: 1,
         exact_hash_keyword_server_attempt_budget: 1,
@@ -264,7 +340,7 @@ fn test_network_config(
         kad_passive_replay_enabled: false,
         kad_bootstrap_endpoints: vec![bootstrap.to_string()],
         kad_bootstrap_min_routing_contacts: 1,
-        kad_publish_shared_files: publish_shared_files,
+        kad_publish_shared_files: seed_witness.is_some(),
         kad_republish_interval_secs: 1,
         kad_publish_contact_fanout: 4,
         kad_udp_firewall_check_enabled: false,

@@ -17,6 +17,7 @@ const PARTS_SQL: &str = "SELECT piece_index,state,present_bytes,ich_corrupted
 #[derive(Debug)]
 pub struct MetadataDownloadDetail {
     pub job: DownloadJobRecord,
+    pub name_editable: bool,
     pub delivered_path: Option<PathBuf>,
     pub ownership: MetadataTransferDeliveryOwnership,
 }
@@ -44,6 +45,9 @@ pub struct MetadataDownloadPartPage {
 #[derive(Debug)]
 pub struct MetadataDownloadVerifiedParts {
     pub file_size_bytes: u64,
+    /// An indexed direct endpoint exists. Eligibility and availability still
+    /// require the normal peer checks.
+    pub has_direct_hint: bool,
     /// Data parts only; an exact-multiple protocol EOF slice is not included.
     pub verified_parts: Vec<bool>,
 }
@@ -59,7 +63,10 @@ impl MetadataStore {
         let tx = conn.transaction()?;
         let geometry = tx
             .query_row(
-                "SELECT expected_size_bytes,part_size_bytes FROM download_jobs
+                "SELECT expected_size_bytes,part_size_bytes,
+                EXISTS(SELECT 1 FROM download_job_sources INDEXED BY download_job_sources_identity_idx
+                       WHERE job_id=?1 AND low_client_id IS NULL AND kad_low_id=0)
+            FROM download_jobs
             WHERE id=?1 AND execution_generation=?2 AND intent='started'
             AND removed_at_s IS NULL AND finalized_at_s IS NULL
             AND delete_requested_at_s IS NULL AND storage_failure_code IS NULL
@@ -69,11 +76,12 @@ impl MetadataStore {
                     Ok((
                         crate::sql_value::unsigned::<u64>(row, 0)?,
                         crate::sql_value::unsigned::<u64>(row, 1)?,
+                        row.get::<_, bool>(2)?,
                     ))
                 },
             )
             .optional()?;
-        let Some((size, part_size)) = geometry else {
+        let Some((size, part_size, has_direct_hint)) = geometry else {
             return Ok(None);
         };
         ensure!(part_size > 0, "invalid part size");
@@ -103,6 +111,7 @@ impl MetadataStore {
         tx.commit()?;
         Ok(Some(MetadataDownloadVerifiedParts {
             file_size_bytes: size,
+            has_direct_hint,
             verified_parts,
         }))
     }
@@ -116,12 +125,13 @@ impl MetadataStore {
         let sql = format!(
             "SELECT {JOB_COLUMNS},d.platform,
             CASE WHEN length(d.native_path)<=65536 THEN d.native_path END,
-            length(d.native_path),j.delivery_ownership
+            length(d.native_path),j.delivery_ownership,{}
             FROM download_jobs j JOIN known_files k ON k.id=j.known_file_id
             LEFT JOIN local_paths p ON p.id=j.selected_temp_path_id
             LEFT JOIN local_paths storage ON storage.id=j.storage_path_id
             LEFT JOIN local_paths d ON d.id=j.delivered_path_id
-            WHERE j.id=?1 AND j.removed_at_s IS NULL"
+            WHERE j.id=?1 AND j.removed_at_s IS NULL",
+            crate::download_patch_store::NAME_EDITABLE_SQL
         );
         let mut stmt = conn.prepare_cached(&sql)?;
         let mut rows = stmt.query([id])?;
@@ -143,6 +153,7 @@ impl MetadataStore {
         };
         let detail = MetadataDownloadDetail {
             job: row_job(row)?,
+            name_editable: row.get(36)?,
             delivered_path: optional_path_from_row(row, 32, 33)?,
             ownership,
         };

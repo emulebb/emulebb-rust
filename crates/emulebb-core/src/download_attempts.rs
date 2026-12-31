@@ -8,6 +8,8 @@ use std::{
 };
 use tokio_util::sync::CancellationToken;
 
+mod handoff;
+
 const MAX_VERIFICATIONS: usize = 2;
 const MAX_STORAGE_WAITS: usize = 256;
 const STORAGE_RETRY_DELAY: Duration = Duration::from_secs(5);
@@ -27,7 +29,10 @@ pub(crate) enum AdmissionDenied {
 pub(crate) struct DownloadAttemptControl {
     state: Mutex<State>,
     pub(crate) changed: tokio::sync::Notify,
-    pub(crate) storage_admission: tokio::sync::Mutex<()>,
+    pub(super) handoff_requested: tokio::sync::Notify,
+    pub(crate) deliveries: crate::disk_guard::DeliveryReservations,
+    pub(crate) search_callbacks: crate::transfer_create_api::SearchCallbacks,
+    pub(crate) storage_admission: crate::disk_guard::StorageAdmission,
 }
 #[derive(Default)]
 struct State {
@@ -103,10 +108,56 @@ struct Entry {
     ready: Option<ReadyObservation>,
     storage_reserved: bool,
     yielding: bool,
+    // Keep at most one negotiated switch per selection in either direction.
+    // If the dispatcher exits before switching, a later peer can try again.
+    handoff: Option<PeerHandoff>,
+    request: Option<handoff::Offer>,
+}
+
+/// One short admission opportunity at a clean boundary. The scheduler
+/// rebinds the borrower to its new execution before the socket owner may
+/// claim it. Dropping either side abandons the offer without a reask.
+pub(crate) struct HandoffRequest {
+    pub(super) token: JobToken,
+    pub(super) hash: Ed2kHash,
+    pub(super) remaining: u64,
+    pub(super) deadline: tokio::time::Instant,
+    pub(super) admitted: tokio::sync::oneshot::Sender<JobToken>,
+    pub(super) claimed: tokio::sync::oneshot::Receiver<()>,
+}
+
+#[derive(Clone)]
+pub(crate) struct PeerHandoff {
+    cancel: CancellationToken,
+    switched: tokio::sync::watch::Receiver<bool>,
+}
+
+impl PeerHandoff {
+    fn live(&self) -> bool {
+        // The original socket dispatcher is the only sender.
+        self.switched.has_changed().is_ok()
+    }
+
+    fn blocks_switch(&self) -> bool {
+        self.live() || *self.switched.borrow()
+    }
+
+    pub(crate) async fn released(mut self) {
+        // A committed switch wakes this receiver once. The dispatcher must
+        // also drop its loan before either job can close its storage.
+        while self.switched.changed().await.is_ok() {}
+    }
 }
 
 struct ReadyObservation {
     deadline: Option<tokio::time::Instant>,
+}
+
+/// Resource pressure evidenced by the scheduler for one exact job generation.
+#[derive(Clone, Copy)]
+pub(crate) enum ResourceWait {
+    Capacity,
+    Storage { eligible_at: tokio::time::Instant },
 }
 
 pub(crate) struct DisplacementOwner {
@@ -124,18 +175,34 @@ pub(crate) struct AttemptStats {
     pub selected: Vec<JobId>,
 }
 
-/// This guard owns only scalar controls. Drop needs neither an async runtime,
-/// Core state nor the task set that is currently executing the attempt.
+/// Selection also retains its own network sender through execution retirement.
+/// Drop needs neither an async runtime, Core state nor the running task set.
 pub(crate) struct DownloadAttemptGuard {
     control: Arc<DownloadAttemptControl>,
     token: JobToken,
     nonce: u64,
     cancel: CancellationToken,
     wake: Arc<tokio::sync::Notify>,
+    pub(crate) reask: Option<crate::ReaskSourceHandle>,
 }
 impl DownloadAttemptControl {
-    /// Only useful preparations and fresh storage observations explain a resource wait.
+    #[cfg(test)]
     pub(crate) fn resource_waiting_jobs(&self) -> Vec<JobToken> {
+        self.resource_waits().into_keys().collect()
+    }
+
+    /// Only useful preparations and fresh storage observations explain a resource wait.
+    pub(crate) fn storage_wait_count(&self) -> usize {
+        let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let now = tokio::time::Instant::now();
+        state
+            .storage_waits
+            .values()
+            .filter(|observed| now.duration_since(**observed) < STORAGE_OBSERVATION_LIFETIME)
+            .count()
+    }
+
+    pub(crate) fn resource_waits(&self) -> HashMap<JobToken, ResourceWait> {
         let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
         let now = tokio::time::Instant::now();
         state
@@ -149,9 +216,14 @@ impl DownloadAttemptControl {
                         .as_ref()
                         .is_some_and(|ready| ready.deadline.is_none_or(|deadline| deadline > now))
             })
-            .map(|entry| entry.token)
+            .map(|entry| (entry.token, ResourceWait::Capacity))
             .chain(state.storage_waits.iter().filter_map(|(token, observed)| {
-                (now.duration_since(*observed) < STORAGE_OBSERVATION_LIFETIME).then_some(*token)
+                (now.duration_since(*observed) < STORAGE_OBSERVATION_LIFETIME).then_some((
+                    *token,
+                    ResourceWait::Storage {
+                        eligible_at: *observed + STORAGE_RETRY_DELAY,
+                    },
+                ))
             }))
             .collect()
     }
@@ -185,6 +257,55 @@ impl DownloadAttemptControl {
             selected,
         }
     }
+    /// A detached queue position is worth keeping while the scheduler has
+    /// spare capacity. Never pin the last preparation slot, displace ready
+    /// work, or resist a reduced memory or concurrency budget.
+    pub(crate) fn can_keep_idle_waiter(&self, token: JobToken) -> bool {
+        let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let now = tokio::time::Instant::now();
+        if !state.entries.get(&token.job_id).is_some_and(|entry| {
+            entry.token == token
+                && entry.kind == Kind::Active
+                && !entry.cancel.is_cancelled()
+                && !entry.yielding
+        }) || state.entries.len() >= state.window.total
+            || state.window.preparing == 0
+        {
+            return false;
+        }
+        let mut active = 0;
+        for entry in state.entries.values() {
+            if entry.kind == Kind::Active {
+                active += 1;
+            } else if !entry.cancel.is_cancelled()
+                && entry
+                    .ready
+                    .as_ref()
+                    .is_some_and(|ready| ready.deadline.is_none_or(|deadline| deadline > now))
+            {
+                return false;
+            }
+        }
+        active <= state.active_limit()
+    }
+
+    /// The selected owner can be in a per-source cooldown when its queued
+    /// peer becomes ready. Use that owner's existing, latched notification.
+    pub(crate) async fn retry_notified(&self, token: JobToken) {
+        let wake = self
+            .state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .entries
+            .get(&token.job_id)
+            .filter(|entry| entry.token == token)
+            .map(|entry| Arc::clone(&entry.wake));
+        match wake {
+            Some(wake) => wake.notified().await,
+            None => std::future::pending::<()>().await,
+        }
+    }
+
     pub(crate) fn apply_admission_window(
         &self,
         window: crate::download_admission::AdmissionWindow,
@@ -288,7 +409,10 @@ impl DownloadAttemptControl {
             .count()
             >= limit
             || state.entries.len() >= state.window.total
-            || state.entries.values().any(|entry| entry.hash == hash)
+            || state.entries.values().any(|entry| {
+                entry.hash == hash
+                    || (kind == Kind::Preparation && entry.has_pending_handoff(token))
+            })
         {
             return Err(AdmissionDenied::Busy);
         }
@@ -313,6 +437,8 @@ impl DownloadAttemptControl {
                 ready: None,
                 storage_reserved: false,
                 yielding: false,
+                handoff: None,
+                request: None,
             },
         );
         Ok(DownloadAttemptGuard {
@@ -321,6 +447,7 @@ impl DownloadAttemptControl {
             nonce,
             cancel,
             wake,
+            reask: None,
         })
     }
     pub(crate) fn owns(&self, token: JobToken) -> bool {
@@ -333,6 +460,28 @@ impl DownloadAttemptControl {
                 entry.kind == Kind::Active && entry.token == token && !entry.cancel.is_cancelled()
             })
     }
+
+    /// A queued job can be discovered before it has an attempt. An old
+    /// execution for the same content must still drain before reuse.
+    pub(crate) fn may_discover(&self, token: JobToken, hash: Ed2kHash) -> bool {
+        let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        !state
+            .verifications
+            .values()
+            .any(|entry| entry.token.job_id == token.job_id || entry.hash == hash)
+            && state
+                .storage_waits
+                .get(&token)
+                .is_none_or(|at| at.elapsed() >= STORAGE_RETRY_DELAY)
+            && state
+                .entries
+                .values()
+                .filter(|entry| entry.token.job_id == token.job_id || entry.hash == hash)
+                .all(|entry| {
+                    entry.token == token && entry.hash == hash && !entry.cancel.is_cancelled()
+                })
+    }
+
     /// Preparation may record peer observations, but never grants payload or
     /// passive-request authority (which continues to require `owns`).
     pub(crate) fn owns_observation(&self, token: JobToken) -> bool {
@@ -444,6 +593,7 @@ impl DownloadAttemptControl {
         }
     }
     pub(crate) fn cancel_all(&self) {
+        self.search_callbacks.retire();
         let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
         for entry in state.entries.values() {
             entry.cancel.cancel();
@@ -546,6 +696,26 @@ impl Drop for DownloadVerificationGuard {
     }
 }
 impl DownloadAttemptGuard {
+    pub(crate) fn live_peer_handoff(&self) -> Option<PeerHandoff> {
+        let state = self.control.state.lock().unwrap_or_else(|p| p.into_inner());
+        let entry = state
+            .entries
+            .get(&self.token.job_id)
+            .filter(|entry| entry.nonce == self.nonce && entry.token == self.token)?;
+        entry
+            .handoff
+            .as_ref()
+            .filter(|handoff| handoff.live())
+            .cloned()
+    }
+
+    pub(crate) async fn drain_peer_handoff(&self) {
+        if let Some(handoff) = self.live_peer_handoff() {
+            handoff.cancel.cancel();
+            handoff.released().await;
+        }
+    }
+
     pub(crate) fn was_waiting_for_storage(&self) -> bool {
         self.control
             .state

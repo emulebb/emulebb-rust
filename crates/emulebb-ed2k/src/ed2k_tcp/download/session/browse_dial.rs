@@ -12,6 +12,9 @@ use crate::networking::EgressBinding;
 use super::*;
 
 const FLOW: &str = "peer_browse";
+// Large native listings can take several successful request/response rounds.
+// Limit the whole connection separately from the 90-second wait for progress.
+const MAX_BROWSE_DURATION: Duration = Duration::from_secs(5 * 60);
 
 /// Route and identity options for a known directly dialable peer.
 pub struct PeerBrowseDialOptions<'a> {
@@ -52,14 +55,7 @@ pub async fn browse_disconnected_peer(
         dial.finish(PeerBrowseStatus::Limit);
         return;
     };
-    // Also bound writes and catalog work while the shared source permit is held.
-    let result = tokio::time::timeout(
-        options.connect_timeout.saturating_add(IDLE_TIMEOUT),
-        drive_browse(&mut dial, &options),
-    )
-    .await
-    .map_err(anyhow::Error::from)
-    .and_then(std::convert::identity);
+    let result = drive_browse(&mut dial, &options).await;
     if let Err(error) = result {
         dial.finish(if error.is::<tokio::time::error::Elapsed>() {
             PeerBrowseStatus::Timeout
@@ -76,6 +72,7 @@ async fn drive_browse(
 ) -> Result<()> {
     let remote = SocketAddr::V4(options.endpoint);
     let runtime = options.runtime;
+    let _endpoint = runtime.track_peer_endpoint(remote);
     let needs_hello = async {
         let transport = Ed2kTransport::connect_outgoing(
             FLOW,
@@ -107,6 +104,26 @@ async fn drive_browse(
     };
     let deadline = tokio::time::Instant::now() + options.connect_timeout;
     let (mut dispatcher, _connected) = tokio::time::timeout_at(deadline, needs_hello).await??;
+    // Bound writes as well as reads while holding the source permit. Record a
+    // timeout before the dispatcher drops its session and marks it disconnected.
+    let exchange = exchange_browse(dial, options, &mut dispatcher, deadline);
+    match tokio::time::timeout_at(deadline + MAX_BROWSE_DURATION, exchange).await {
+        Ok(result) => result,
+        Err(_) => {
+            dial.finish(PeerBrowseStatus::Timeout);
+            Ok(())
+        }
+    }
+}
+
+async fn exchange_browse(
+    dial: &mut PeerBrowseDial,
+    options: &PeerBrowseDialOptions<'_>,
+    dispatcher: &mut Ed2kPeerDispatcher,
+    deadline: tokio::time::Instant,
+) -> Result<()> {
+    let remote = SocketAddr::V4(options.endpoint);
+    let runtime = options.runtime;
     let mut session = DownloadSessionState::new(
         false,
         false,
@@ -123,10 +140,11 @@ async fn drive_browse(
             deadline.saturating_duration_since(tokio::time::Instant::now())
         };
         let input = read_peer_or_browse(
-            &mut dispatcher,
+            dispatcher,
             remaining,
             FLOW,
             remote,
+            None,
             std::future::pending(),
         )
         .await;
@@ -155,7 +173,8 @@ async fn drive_browse(
                     .await?;
                 continue;
             }
-            PeerOrBrowse::AichWork => unreachable!("browse-only peers have no AICH work"),
+            PeerOrBrowse::Upload => unreachable!("browse-only peers have no upload slot"),
+            PeerOrBrowse::LocalWork => unreachable!("browse-only peers have no download work"),
         };
         match (packet.protocol, packet.opcode) {
             (OP_EDONKEYPROT, OP_HELLO | OP_HELLOANSWER) => {
@@ -231,7 +250,7 @@ async fn drive_browse(
             }
             (OP_EMULEPROT, OP_SECIDENTSTATE) if session.hello_complete => {
                 secure_ident::handle_secident_state(
-                    &mut dispatcher,
+                    dispatcher,
                     remote,
                     options.secure_ident,
                     &mut session,
@@ -242,7 +261,7 @@ async fn drive_browse(
             }
             (OP_EMULEPROT, OP_PUBLICKEY) if session.hello_complete => {
                 secure_ident::handle_public_key(
-                    &mut dispatcher,
+                    dispatcher,
                     remote,
                     options.secure_ident,
                     &mut session,
@@ -252,7 +271,7 @@ async fn drive_browse(
             }
             (OP_EMULEPROT, OP_SIGNATURE) if session.hello_complete => {
                 secure_ident::handle_signature(
-                    &dispatcher,
+                    dispatcher,
                     remote,
                     options.secure_ident,
                     &mut session,
@@ -467,8 +486,9 @@ mod tests {
             assert_eq!(dht.udp_probe_binding(), binding);
             assert_eq!(
                 authority.reader().advertised_udp_port(bound_port),
-                translated_port
+                gateway_port
             );
+            assert!(!authority.reader().udp_port_is_peer_confirmed());
             let mut packets = encode_hello_request(&hello(PUBLISHER_HASH));
             packets.extend(encode_packet(
                 OP_EMULEPROT,
@@ -506,11 +526,10 @@ mod tests {
         dht_task.abort();
     }
 
-    async fn fixture_publisher(
+    async fn accept_browse_fixture(
         listener: TcpListener,
         hash: [u8; 16],
-        files: Option<Vec<PeerBrowseFile>>,
-    ) {
+    ) -> (Ed2kTransport, std::net::SocketAddr) {
         let (socket, remote) = listener.accept().await.unwrap();
         let mut transport = Ed2kTransport::accept(socket, Some(hash)).await.unwrap();
         let request = transport
@@ -533,6 +552,102 @@ mod tests {
             .write_all_diagnostic(FLOW, remote, "fixture", &encode_hello_answer(&hello(hash)))
             .await
             .unwrap();
+        (transport, remote)
+    }
+
+    async fn paced_directory_browse(delays: &[u64], expected: PeerBrowseStatus) {
+        let (listener, endpoint) = listener().await;
+        let root = tempfile::tempdir().unwrap();
+        let runtime = Ed2kTransferRuntime::load_or_create(root.path()).unwrap();
+        let secure_ident = Ed2kSecureIdent::generate().unwrap();
+        let registry = runtime.peer_browse_registry();
+        let (start, dial) = registry
+            .start_or_dial(Some(PUBLISHER_HASH), endpoint.into(), true)
+            .unwrap();
+        let peer = async {
+            let (mut transport, remote) = accept_browse_fixture(listener, PUBLISHER_HASH).await;
+            let labels: Vec<_> = (0..delays.len() - 1)
+                .map(|n| format!("Page {n}").into_bytes())
+                .collect();
+            for (index, &seconds) in delays.iter().enumerate() {
+                let request = loop {
+                    let packet = transport
+                        .read_packet_diagnostic(FLOW, remote, "paced-publisher")
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    if packet.opcode != OP_SECIDENTSTATE {
+                        break packet;
+                    }
+                };
+                let answer = if index == 0 {
+                    assert_eq!(request.opcode, OP_ASKSHAREDDIRS);
+                    encode_browse_dirs(&labels).unwrap()
+                } else {
+                    assert_eq!(request.opcode, OP_ASKSHAREDFILESDIR);
+                    let label = &labels[index - 1];
+                    assert_eq!(
+                        crate::ed2k_tcp::codec::shared_browse::split_browse_directory(
+                            &request.payload
+                        )
+                        .unwrap()
+                        .0,
+                        *label
+                    );
+                    let mut answer = request.payload.clone();
+                    answer.extend(0u32.to_le_bytes());
+                    encode_packet(
+                        OP_EDONKEYPROT,
+                        crate::ed2k_tcp::OP_ASKSHAREDFILESDIRANS,
+                        &answer,
+                    )
+                };
+                // Advance only while a request is outstanding. Pausing during
+                // socket I/O would let Tokio skip ahead to unrelated deadlines.
+                tokio::time::pause();
+                tokio::time::advance(Duration::from_secs(seconds)).await;
+                tokio::time::resume();
+                if expected == PeerBrowseStatus::Timeout && index + 1 == delays.len() {
+                    assert!(
+                        tokio::time::timeout(
+                            Duration::from_secs(5),
+                            transport.read_packet_diagnostic(FLOW, remote, "paced-publisher")
+                        )
+                        .await
+                        .unwrap()
+                        .unwrap()
+                        .is_none()
+                    );
+                    return;
+                }
+                transport
+                    .write_all_diagnostic(FLOW, remote, "paced-publisher", &answer)
+                    .await
+                    .unwrap();
+            }
+        };
+        tokio::join!(
+            browse_disconnected_peer(dial.unwrap(), options(endpoint, &runtime, &secure_ident)),
+            peer,
+        );
+        let page = registry.page(start.search_id, 0, 1).unwrap();
+        assert_eq!(page.status, expected, "directory reply delays {delays:?}");
+        assert!(!registry.peer_state(Some(PUBLISHER_HASH), endpoint.into()).1);
+    }
+
+    #[tokio::test]
+    async fn disconnected_browse_allows_progress_but_bounds_silence_and_total_lifetime() {
+        paced_directory_browse(&[60, 60], PeerBrowseStatus::Complete).await;
+        paced_directory_browse(&[5, 92], PeerBrowseStatus::Timeout).await;
+        paced_directory_browse(&[78, 78, 78, 78], PeerBrowseStatus::Timeout).await;
+    }
+
+    async fn fixture_publisher(
+        listener: TcpListener,
+        hash: [u8; 16],
+        files: Option<Vec<PeerBrowseFile>>,
+    ) {
+        let (mut transport, remote) = accept_browse_fixture(listener, hash).await;
         let Some(files) = files else {
             assert!(
                 transport
@@ -546,6 +661,8 @@ mod tests {
         let encoding = PeerBrowseEncoding {
             strings: Ed2kStringEncoding::Utf8,
             compact_tags: true,
+            integer_media_length: true,
+            numeric_media_tags: false,
             emule_family: true,
             supports_large_files: true,
             local_endpoint: None,
@@ -635,6 +752,7 @@ mod tests {
             display_name: "Sample.bin".into(),
             file_hash: Ed2kHash([0x67; 16]),
             file_size: 4096,
+            metadata: None,
         };
         let mut options = options(endpoint, &runtime, &secure_ident);
         options.expected_hash = expected_hash;
@@ -684,6 +802,7 @@ mod tests {
                     display_name: "Legacy.bin".into(),
                     file_hash: Ed2kHash([0x17; 16]),
                     file_size: 4096,
+                    metadata: None,
                 };
                 let peer = async {
                     let (socket, remote) = listener.accept().await.unwrap();
@@ -764,6 +883,8 @@ mod tests {
                                 let encoding = PeerBrowseEncoding {
                                     strings: Ed2kStringEncoding::Utf8,
                                     compact_tags: false,
+                                    integer_media_length: false,
+                                    numeric_media_tags: false,
                                     emule_family: false,
                                     supports_large_files: false,
                                     local_endpoint: None,

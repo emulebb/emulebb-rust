@@ -3,6 +3,7 @@ mod accepted;
 mod exchange;
 use super::*;
 use crate::ed2k_server::Ed2kFoundSource;
+use crate::ed2k_tcp::peer_upload::{ConnectedPeer, PeerConnectionGuards};
 use crate::ed2k_tcp::{
     Ed2kPeerConnectionOrigin, Ed2kTransport, EmuleTcpPacket, PeerHelloUdpReachability,
     PeerSourceExchangeRequest, encode_hello_request_with_share_policy,
@@ -73,6 +74,7 @@ pub struct Ed2kPreparedPeer {
     preparation: Option<tokio::sync::OwnedSemaphorePermit>,
     _connection: Ed2kSourceConnectionPermit,
     _peer_connection: Ed2kPeerConnectionGuard,
+    _endpoint: crate::ed2k_transfer::Ed2kPeerEndpointGuard,
 }
 
 impl std::fmt::Debug for Ed2kPreparedPeer {
@@ -173,9 +175,19 @@ impl Ed2kPreparedPeer {
     /// Continue selected files on this one connection, retaining HELLO/security
     /// across A4AF transitions and reporting earlier outcomes if a later file fails.
     pub async fn download_files(
+        self: Box<Self>,
+        options: Ed2kPreparedDownloadOptions,
+        alternate_files: Vec<super::super::startup::Ed2kPeerDownloadFile>,
+    ) -> Result<super::super::startup::Ed2kPeerDownloadReport> {
+        self.download_files_with_selector(options, alternate_files, None)
+            .await
+    }
+
+    pub async fn download_files_with_selector(
         mut self: Box<Self>,
         options: Ed2kPreparedDownloadOptions,
         alternate_files: Vec<super::super::startup::Ed2kPeerDownloadFile>,
+        selector: Option<&dyn super::super::startup::Ed2kPeerFileSelector>,
     ) -> Result<super::super::startup::Ed2kPeerDownloadReport> {
         use super::super::startup::{
             ConnectedDownloadOptions, Ed2kPeerDownloadFile, drive_connected_download_files,
@@ -218,15 +230,7 @@ impl Ed2kPreparedPeer {
         drop(self.preparation.take());
         let mut state = self.state.take().expect("prepared state has one owner");
         state.startup_file_requests_sent = true;
-        state.source_exchange_allowed = runtime
-            .should_request_source_exchange(
-                token,
-                peer_addr,
-                Some(self.availability.user_hash),
-                options.current_source_count,
-                std::time::Instant::now(),
-            )
-            .await;
+        state.source_exchange_allowed = true;
         remember_connected_peer_source(
             runtime,
             token,
@@ -251,31 +255,36 @@ impl Ed2kPreparedPeer {
             "rejected prepared peer identity"
         );
         let connection_state = state.connection_state();
-        let result = drive_connected_download_files(
+        drive_connected_download_files(
             ConnectedDownloadOptions {
-                dispatcher: &mut self.dispatcher,
-                peer_addr,
+                peer: Box::new(ConnectedPeer {
+                    dispatcher: self.dispatcher,
+                    upload: upload_facet,
+                    connection: connection_state,
+                    guards: PeerConnectionGuards {
+                        _peer: self._peer_connection,
+                        endpoint: Some(self._endpoint),
+                        _source: Some(self._connection),
+                    },
+                }),
                 hello_identity: self.hello_identity.clone(),
                 secure_ident: self.secure_ident.as_ref(),
                 transfer_runtime: runtime,
                 timeout: options.timeout,
                 peer_user_hash: Some(self.availability.user_hash),
                 peer_connect_options: Some(self.profile.connect_options),
-                connection_state,
                 prepared: Some(PreparedDownloadSession {
                     state,
                     metadata: std::mem::take(&mut self.metadata),
                 }),
+                selector,
                 established_context: options.established_context.as_ref(),
-                upload_facet: &mut upload_facet,
                 upload_context: options.upload_context.as_ref(),
                 reask_register: options.reask_register,
             },
             files,
         )
-        .await;
-        upload_facet.release(runtime).await;
-        result
+        .await
     }
 }
 
@@ -327,6 +336,7 @@ async fn run_probe(
             .is_banned(Some(options.peer.ip), options.peer.user_hash.as_ref()),
         "banned probe source"
     );
+    let endpoint = runtime.track_peer_endpoint(peer_addr);
     let transport = Ed2kTransport::connect_outgoing(
         "source_probe",
         crate::networking::EgressBinding::new(options.bind_ip, options.egress_route.clone()),
@@ -380,6 +390,7 @@ async fn run_probe(
             secure_ident: options.secure_ident.as_ref(),
             runtime,
             parts,
+            upload: None,
             accepted_callback_dht: None,
         },
         state,
@@ -405,6 +416,7 @@ async fn run_probe(
                 preparation: Some(preparation),
                 _connection: connection,
                 _peer_connection: _peer,
+                _endpoint: endpoint,
             }))
         }
     })

@@ -85,11 +85,11 @@ async fn run_server_loop(options: Ed2kServerLoopOptions, udp_status_interval: Du
     let Ed2kServerLoopOptions {
         bind_ip,
         nat,
-        mut server_connect_plan,
+        server_connect_plan,
         hello_identity,
         shared_catalog,
         state,
-        search_inbox,
+        mut search_inbox,
         kad_firewall,
         shutdown,
         server_control,
@@ -101,10 +101,12 @@ async fn run_server_loop(options: Ed2kServerLoopOptions, udp_status_interval: Du
     } = options;
     let server_enabled = server_control.enabled_flag();
     let reconnect_signal = server_control.wake_signal();
-    let search_inbox = Arc::new(tokio::sync::Mutex::new(search_inbox));
-    let initial_plan = server_connect_plan.borrow().clone();
-    let initial_config = initial_plan.config();
-    let session_context_base = ServerSessionContext {
+    search_inbox.retire().await;
+    let search_inbox = Arc::new(Mutex::new(search_inbox));
+    let mut server_connect_plan = ServerPlanCursor::new(server_connect_plan);
+    let initial_config = server_connect_plan.current.config();
+    let (poll_sessions, selected_session) = watch::channel(None);
+    let mut session_context_base = ServerSessionContext {
         bind_ip,
         egress_route: initial_config.egress_route.clone(),
         nat,
@@ -112,6 +114,7 @@ async fn run_server_loop(options: Ed2kServerLoopOptions, udp_status_interval: Du
         nickname: initial_config.server_nickname(),
         last_client_id: Arc::new(AtomicU32::new(hello_identity.client_id)),
         smart_id: Arc::default(),
+        tcp_history: Arc::default(),
         probe_search_term: initial_config.probe_search_term.clone(),
         shared_catalog,
         state: Arc::clone(&state),
@@ -123,10 +126,12 @@ async fn run_server_loop(options: Ed2kServerLoopOptions, udp_status_interval: Du
         connect_timeout: Duration::from_secs(initial_config.server_connect_timeout_secs.max(1)),
         rotation_interval: (initial_config.session_rotation_secs > 0)
             .then(|| Duration::from_secs(initial_config.session_rotation_secs)),
+        callback_relogin_after: None,
         shutdown: Arc::clone(&shutdown),
         session_cancel: CancellationToken::new(),
         public_ip,
         udp_poll_schedule,
+        poll_sessions,
         udp_status_interval,
         activation: ServerSessionActivation::active(),
         server_list_events,
@@ -138,8 +143,8 @@ async fn run_server_loop(options: Ed2kServerLoopOptions, udp_status_interval: Du
     let description_cancel = CancellationToken::new();
     let mut description_task = AbortOnDropTask::new(tokio::spawn(poll_server_descriptions(
         bind_ip,
-        server_connect_plan.clone(),
-        Arc::clone(&state),
+        server_connect_plan.changes.clone(),
+        selected_session,
         session_context_base.public_ip.clone(),
         Arc::clone(&session_context_base.udp_poll_schedule),
         Arc::clone(&shutdown),
@@ -154,7 +159,7 @@ async fn run_server_loop(options: Ed2kServerLoopOptions, udp_status_interval: Du
             server_control.acknowledge_disabled();
             tokio::select! {
                 () = reconnect_signal.notified() => {},
-                changed = server_connect_plan.changed() => {
+                changed = server_connect_plan.changes.changed() => {
                     if changed.is_err() {
                         break;
                     }
@@ -164,12 +169,11 @@ async fn run_server_loop(options: Ed2kServerLoopOptions, udp_status_interval: Du
             continue;
         }
 
-        let plan = server_connect_plan.borrow_and_update().clone();
+        let plan = server_connect_plan.accept().clone();
         let session_context = session_context_for_config(&session_context_base, plan.config());
         let failed_attempt_reconnect_delay =
             Duration::from_secs(plan.config().reconnect_interval_secs.max(1));
-        let reconnect_enabled = plan.config().reconnect_enabled;
-        let configured_servers = match configured_server_entries(plan.config()) {
+        let mut configured_servers = match configured_server_entries(plan.config()) {
             Ok(entries) => entries,
             Err(error) => {
                 warn!("invalid live ED2K server connection plan: {error}");
@@ -188,6 +192,7 @@ async fn run_server_loop(options: Ed2kServerLoopOptions, udp_status_interval: Du
                 }
             }
         };
+        session_context.tcp_history.apply(&mut configured_servers);
         let mut attempted_any = false;
         let target_endpoint = plan.mode().directed_endpoint();
         let selected_servers = selected_configured_servers(
@@ -204,6 +209,9 @@ async fn run_server_loop(options: Ed2kServerLoopOptions, udp_status_interval: Du
                     && (max_attempts > 1 || session_context.smart_id.prefers_high_id())))
         {
             let config = plan.config();
+            // Only the winner draws commands. Retire the shared lanes once
+            // per cycle, after every losing attempt has stopped.
+            search_inbox.lock().await.reopen();
             let outcome = run_parallel_server_cycle(
                 selected_servers,
                 &session_context,
@@ -217,51 +225,44 @@ async fn run_server_loop(options: Ed2kServerLoopOptions, udp_status_interval: Du
                 },
             )
             .await;
-            match outcome {
+            search_inbox.lock().await.retire().await;
+            let reconnect = match outcome {
                 ParallelServerCycleOutcome::Shutdown => break,
                 ParallelServerCycleOutcome::PlanChanged => continue,
                 ParallelServerCycleOutcome::Exhausted
-                | ParallelServerCycleOutcome::SessionEnded
-                | ParallelServerCycleOutcome::ReconnectRequested => {}
-            }
-            if matches!(outcome, ParallelServerCycleOutcome::ReconnectRequested)
-                && !server_enabled.load(Ordering::SeqCst)
-            {
-                continue;
-            }
-            if !reconnect_enabled {
-                if matches!(outcome, ParallelServerCycleOutcome::ReconnectRequested) {
-                    continue;
+                | ParallelServerCycleOutcome::SessionEnded => false,
+                ParallelServerCycleOutcome::ReconnectRequested => true,
+                ParallelServerCycleOutcome::CallbackPortChanged => {
+                    session_context_base.callback_relogin_after = Some(Arc::default());
+                    true
                 }
-                info!(
-                    "ED2K automatic server reconnect disabled by settings; waiting for an explicit retry request"
-                );
-                if wait_for_explicit_retry(&mut server_connect_plan, &reconnect_signal, &shutdown)
-                    .await
-                {
-                    continue;
-                }
-                break;
-            }
-            let delay = if matches!(
-                outcome,
-                ParallelServerCycleOutcome::SessionEnded
-                    | ParallelServerCycleOutcome::ReconnectRequested
-            ) {
-                ESTABLISHED_SESSION_RECONNECT_DELAY
-            } else {
-                failed_attempt_reconnect_delay
             };
-            if matches!(
+            let reconnect_enabled = server_connect_plan.current.config().reconnect_enabled;
+            let control = if reconnect {
+                if !server_enabled.load(Ordering::SeqCst) || !reconnect_enabled {
+                    continue;
+                }
                 wait_for_loop_control(
-                    delay,
+                    ESTABLISHED_SESSION_RECONNECT_DELAY,
                     &mut server_connect_plan,
                     &reconnect_signal,
                     &shutdown,
                 )
-                .await,
-                ServerLoopControl::Shutdown
-            ) {
+                .await
+            } else if !reconnect_enabled
+                || matches!(outcome, ParallelServerCycleOutcome::SessionEnded)
+            {
+                wait_for_reconnect(&mut server_connect_plan, &reconnect_signal, &shutdown).await
+            } else {
+                wait_for_loop_control(
+                    failed_attempt_reconnect_delay,
+                    &mut server_connect_plan,
+                    &reconnect_signal,
+                    &shutdown,
+                )
+                .await
+            };
+            if control == ServerLoopControl::Shutdown {
                 break;
             }
             continue;
@@ -272,11 +273,9 @@ async fn run_server_loop(options: Ed2kServerLoopOptions, udp_status_interval: Du
                 break 'server_loop;
             }
             attempted_any = true;
-            let mut retry_delay = failed_attempt_reconnect_delay;
-            let mut retry_reason = "connect_or_session_end";
             let resolve_result = tokio::select! {
                 result = resolve_tcp_server_candidates(&configured_server, bind_ip, plan.config()) => Some(result),
-                changed = server_connect_plan.changed() => {
+                changed = server_connect_plan.changes.changed() => {
                     if changed.is_err() {
                         break 'server_loop;
                     }
@@ -289,9 +288,10 @@ async fn run_server_loop(options: Ed2kServerLoopOptions, udp_status_interval: Du
                 clear_server_connection_state(&state).await;
                 continue 'server_loop;
             };
-            match resolve_result {
+            let was_connected = match resolve_result {
                 Ok(candidates) => {
                     let server = &candidates.primary;
+                    search_inbox.lock().await.reopen();
                     let outcome = run_controlled_server_session(
                         &candidates,
                         &configured_server,
@@ -302,23 +302,27 @@ async fn run_server_loop(options: Ed2kServerLoopOptions, udp_status_interval: Du
                         &reachability_writer,
                     )
                     .await;
+                    search_inbox.lock().await.retire().await;
                     match outcome {
                         ControlledServerSessionOutcome::Finished {
                             result: Ok(ServerSessionExit::ContinueOrder),
-                            plan_changed,
+                            was_connected,
+                        } => was_connected,
+                        ControlledServerSessionOutcome::ReconnectRequested
+                        | ControlledServerSessionOutcome::Finished {
+                            result: Ok(ServerSessionExit::CallbackPortChanged),
+                            ..
                         } => {
-                            (retry_delay, retry_reason) =
-                                session_end_retry_delay(true, failed_attempt_reconnect_delay);
-                            if plan_changed {
-                                continue 'server_loop;
+                            if matches!(outcome, ControlledServerSessionOutcome::Finished { .. }) {
+                                session_context_base.callback_relogin_after = Some(Arc::default());
                             }
-                        }
-                        ControlledServerSessionOutcome::ReconnectRequested => {
                             clear_server_connection_state(&state).await;
                             if !server_enabled.load(Ordering::SeqCst) {
                                 continue 'server_loop;
                             }
-                            if reconnect_enabled && !shutdown.load(Ordering::Relaxed) {
+                            if server_connect_plan.current.config().reconnect_enabled
+                                && !shutdown.load(Ordering::Relaxed)
+                            {
                                 let endpoint = server.base_endpoint().to_string();
                                 dump_ed2k_server_loop_meta(
                                     &endpoint,
@@ -370,16 +374,11 @@ async fn run_server_loop(options: Ed2kServerLoopOptions, udp_status_interval: Du
                         }
                         ControlledServerSessionOutcome::Finished {
                             result: Err(error),
-                            plan_changed,
+                            was_connected,
                         } => {
-                            let was_connected = state.read().await.connected;
                             let failure =
                                 Ed2kServerFailure::from_session_error(&error, was_connected);
                             clear_server_connection_state(&state).await;
-                            (retry_delay, retry_reason) = session_end_retry_delay(
-                                was_connected,
-                                failed_attempt_reconnect_delay,
-                            );
                             let endpoint = server.base_endpoint().to_string();
                             dump_ed2k_server_loop_meta(
                                 &endpoint,
@@ -396,9 +395,7 @@ async fn run_server_loop(options: Ed2kServerLoopOptions, udp_status_interval: Du
                                 server.base_endpoint(),
                                 server.entry.display_name()
                             );
-                            if plan_changed {
-                                continue 'server_loop;
-                            }
+                            was_connected
                         }
                     }
                 }
@@ -416,14 +413,23 @@ async fn run_server_loop(options: Ed2kServerLoopOptions, udp_status_interval: Du
                         configured_server.base_endpoint_text(),
                         configured_server.display_name()
                     );
+                    false
                 }
-            }
+            };
 
-            if reconnect_enabled
-                && !shutdown.load(Ordering::Relaxed)
-                && (server_index + 1 == selected_server_count
-                    || retry_reason == "established_session_drop")
+            // A failed login may try the next candidate. Once login succeeded,
+            // moving to any other candidate would itself be a reconnect.
+            if !server_connect_plan.current.config().reconnect_enabled {
+                if was_connected {
+                    break;
+                }
+                continue;
+            }
+            if !shutdown.load(Ordering::Relaxed)
+                && (server_index + 1 == selected_server_count || was_connected)
             {
+                let (retry_delay, retry_reason) =
+                    session_end_retry_delay(was_connected, failed_attempt_reconnect_delay);
                 let endpoint = configured_server.base_endpoint_text();
                 dump_ed2k_server_loop_meta(
                     &endpoint,
@@ -434,20 +440,27 @@ async fn run_server_loop(options: Ed2kServerLoopOptions, udp_status_interval: Du
                         retry_delay.as_millis()
                     ),
                 );
-                match wait_for_loop_control(
-                    retry_delay,
-                    &mut server_connect_plan,
-                    &reconnect_signal,
-                    &shutdown,
-                )
-                .await
-                {
+                let control = if was_connected {
+                    wait_for_reconnect(&mut server_connect_plan, &reconnect_signal, &shutdown).await
+                } else {
+                    wait_for_loop_control(
+                        retry_delay,
+                        &mut server_connect_plan,
+                        &reconnect_signal,
+                        &shutdown,
+                    )
+                    .await
+                };
+                match control {
                     ServerLoopControl::DelayElapsed => {
                         dump_ed2k_server_loop_meta(
                             &endpoint,
                             "retry_delay_complete",
                             format!("server loop retry delay completed reason={retry_reason}"),
                         );
+                        if was_connected && server_connect_plan.current != plan {
+                            continue 'server_loop;
+                        }
                     }
                     ServerLoopControl::PlanChanged | ServerLoopControl::ReconnectRequested => {
                         dump_ed2k_server_loop_meta(
@@ -464,15 +477,13 @@ async fn run_server_loop(options: Ed2kServerLoopOptions, udp_status_interval: Du
                 }
             }
         }
-        if !reconnect_enabled {
-            info!(
-                "ED2K automatic server reconnect disabled by settings; waiting for an explicit retry request"
-            );
-            if wait_for_explicit_retry(&mut server_connect_plan, &reconnect_signal, &shutdown).await
+        if !server_connect_plan.current.config().reconnect_enabled {
+            if wait_for_reconnect(&mut server_connect_plan, &reconnect_signal, &shutdown).await
+                == ServerLoopControl::Shutdown
             {
-                continue;
+                break;
             }
-            break;
+            continue;
         }
 
         if !attempted_any && !shutdown.load(Ordering::Relaxed) {
@@ -541,13 +552,13 @@ async fn wait_for_shutdown(shutdown: &Arc<std::sync::atomic::AtomicBool>) {
 
 async fn wait_for_loop_control(
     delay: Duration,
-    server_connect_plan: &mut watch::Receiver<Ed2kServerConnectPlan>,
+    server_connect_plan: &mut ServerPlanCursor,
     reconnect_signal: &Notify,
     shutdown: &Arc<std::sync::atomic::AtomicBool>,
 ) -> ServerLoopControl {
     tokio::select! {
         () = tokio::time::sleep(delay) => ServerLoopControl::DelayElapsed,
-        changed = server_connect_plan.changed() => {
+        changed = server_connect_plan.changes.changed() => {
             if changed.is_ok() {
                 ServerLoopControl::PlanChanged
             } else {
@@ -559,22 +570,68 @@ async fn wait_for_loop_control(
     }
 }
 
-async fn wait_for_explicit_retry(
-    server_connect_plan: &mut watch::Receiver<Ed2kServerConnectPlan>,
+// The TCP supervisor must remember which request it has acted on. Reading
+// the newest watch value only after a disconnect could swallow a racing retry.
+struct ServerPlanCursor {
+    changes: watch::Receiver<Ed2kServerConnectPlan>,
+    current: Ed2kServerConnectPlan,
+}
+
+impl ServerPlanCursor {
+    fn new(mut changes: watch::Receiver<Ed2kServerConnectPlan>) -> Self {
+        let current = changes.borrow_and_update().clone();
+        Self { changes, current }
+    }
+
+    fn accept(&mut self) -> &Ed2kServerConnectPlan {
+        self.current = self.changes.borrow_and_update().clone();
+        &self.current
+    }
+}
+
+// Only an operator request can bypass the established-session backoff. A
+// directory refresh can change eligibility or policy without requesting a dial.
+async fn wait_for_reconnect(
+    plans: &mut ServerPlanCursor,
     reconnect_signal: &Notify,
     shutdown: &Arc<std::sync::atomic::AtomicBool>,
-) -> bool {
-    tokio::select! {
-        changed = server_connect_plan.changed() => changed.is_ok(),
-        () = reconnect_signal.notified() => true,
-        () = wait_for_shutdown(shutdown) => false,
+) -> ServerLoopControl {
+    let delay = if plans.current.config().reconnect_enabled {
+        ESTABLISHED_SESSION_RECONNECT_DELAY
+    } else {
+        info!(
+            "ED2K automatic server reconnect disabled by settings; waiting for an explicit retry request"
+        );
+        Duration::ZERO
+    };
+    let cooldown = tokio::time::sleep(delay);
+    tokio::pin!(cooldown);
+    loop {
+        let next = plans.changes.borrow_and_update().clone();
+        if !next.same_request(&plans.current) {
+            return ServerLoopControl::PlanChanged;
+        }
+        tokio::select! {
+            biased;
+            () = wait_for_shutdown(shutdown) => return ServerLoopControl::Shutdown,
+            () = reconnect_signal.notified() => return ServerLoopControl::ReconnectRequested,
+            changed = plans.changes.changed() => {
+                if changed.is_err() {
+                    return ServerLoopControl::Shutdown;
+                }
+            }
+            () = &mut cooldown, if next.config().reconnect_enabled => {
+                plans.current = next;
+                return ServerLoopControl::DelayElapsed;
+            }
+        }
     }
 }
 
 enum ControlledServerSessionOutcome {
     Finished {
         result: Result<ServerSessionExit, Error>,
-        plan_changed: bool,
+        was_connected: bool,
     },
     PlanChanged,
     ReconnectRequested,
@@ -586,7 +643,7 @@ async fn run_controlled_server_session(
     configured_server: &ConfiguredServerEntry,
     context: &ServerSessionContext,
     search_inbox: &Arc<Mutex<Ed2kServerSearchInbox>>,
-    server_connect_plan: &mut watch::Receiver<Ed2kServerConnectPlan>,
+    server_connect_plan: &mut ServerPlanCursor,
     reconnect_signal: &Notify,
     runtime_reachability: &RuntimeReachabilityWriter,
 ) -> ControlledServerSessionOutcome {
@@ -608,29 +665,31 @@ async fn run_controlled_server_session(
         None,
     );
     tokio::pin!(session);
-    let mut plan_changed = false;
+    // Accepted IDCHANGE assigns a new generation. Unlike the connected flag,
+    // it survives a session retiring its state before the driver returns.
+    let initial_generation = context.state.read().await.session_generation;
     loop {
         tokio::select! {
             result = &mut session => {
                 reachability.retire();
-                return ControlledServerSessionOutcome::Finished { result, plan_changed };
+                let was_connected = context.state.read().await.session_generation != initial_generation;
+                return ControlledServerSessionOutcome::Finished { result, was_connected };
             }
-            changed = server_connect_plan.changed() => {
+            changed = server_connect_plan.changes.changed() => {
                 if changed.is_err() {
                     reachability.retire();
                     session_cancel.cancel();
                     let _ = (&mut session).await;
                     return ControlledServerSessionOutcome::Shutdown;
                 }
-                let next_plan = server_connect_plan.borrow_and_update().clone();
-                let connected = context.state.read().await.connected;
-                if !connected || !plan_allows_configured_server(&next_plan, configured_server) {
+                let next_plan = server_connect_plan.accept();
+                let connected = context.state.read().await.session_generation != initial_generation;
+                if !connected || !plan_allows_configured_server(next_plan, configured_server) {
                     reachability.retire();
                     session_cancel.cancel();
                     let _ = (&mut session).await;
                     return ControlledServerSessionOutcome::PlanChanged;
                 }
-                plan_changed = true;
             }
             () = reconnect_signal.notified() => {
                 reachability.retire();
@@ -653,6 +712,7 @@ enum ParallelServerCycleOutcome {
     Exhausted,
     SessionEnded,
     PlanChanged,
+    CallbackPortChanged,
     ReconnectRequested,
     Shutdown,
 }
@@ -690,7 +750,7 @@ async fn run_parallel_server_cycle<Fut>(
     configured_servers: Vec<ConfiguredServerEntry>,
     context: &ServerSessionContext,
     search_inbox: &Arc<Mutex<Ed2kServerSearchInbox>>,
-    server_connect_plan: &mut watch::Receiver<Ed2kServerConnectPlan>,
+    server_connect_plan: &mut ServerPlanCursor,
     reconnect_signal: &Notify,
     runtime_reachability: &RuntimeReachabilityWriter,
     resolve: impl Fn(ConfiguredServerEntry) -> Fut,
@@ -701,12 +761,11 @@ where
     let public_state = &context.state;
     {
         let mut state = public_state.write().await;
+        state.retire_session();
         state.connecting = true;
-        state.connected = false;
-        state.endpoint = None;
     }
     let max_attempts = max_simultaneous_server_attempts(
-        server_connect_plan.borrow().config().safe_server_connect,
+        server_connect_plan.current.config().safe_server_connect,
         None,
     );
     let connect_options = context.hello_identity.connect_options;
@@ -739,7 +798,7 @@ where
             .await;
         }
 
-        match server_connect_plan.has_changed() {
+        match server_connect_plan.changes.has_changed() {
             Ok(true) => {
                 resolving.set(None);
                 return retire_parallel_cycle(
@@ -828,7 +887,10 @@ where
                 Ok(Ok(ServerSessionExit::IntentionalShutdown)) => {
                     return ParallelServerCycleOutcome::Shutdown;
                 }
-                Ok(Ok(ServerSessionExit::ContinueOrder)) => {}
+                // Only the activated winner can observe a callback change.
+                Ok(Ok(
+                    ServerSessionExit::ContinueOrder | ServerSessionExit::CallbackPortChanged,
+                )) => {}
                 // A failed probe is not a failed server while its clear
                 // endpoint is still eligible in the next pass.
                 Ok(Err(_)) if can_fall_back => {}
@@ -882,7 +944,7 @@ where
         }
         let (configured, result) = tokio::select! {
             biased;
-            changed = server_connect_plan.changed() => {
+            changed = server_connect_plan.changes.changed() => {
                 resolving.set(None);
                 let outcome = if changed.is_ok() {
                     ParallelServerCycleOutcome::PlanChanged
@@ -1001,10 +1063,9 @@ async fn mirror_winning_server_session(
     mut winner: ParallelServerAttempt,
     public_state: &Arc<RwLock<Ed2kServerState>>,
     context: &ServerSessionContext,
-    server_connect_plan: &mut watch::Receiver<Ed2kServerConnectPlan>,
+    server_connect_plan: &mut ServerPlanCursor,
     reconnect_signal: &Notify,
 ) -> ParallelServerCycleOutcome {
-    let mut plan_changed = false;
     *public_state.write().await = winner.state.read().await.clone();
     if winner.reachability.activate() == ReachabilityUpdate::RejectedStale {
         winner.activation.retire();
@@ -1017,9 +1078,12 @@ async fn mirror_winning_server_session(
     loop {
         *public_state.write().await = winner.state.read().await.clone();
         if winner.task.is_finished() {
-            let mut outcome = match winner.task.join().await {
+            let outcome = match winner.task.join().await {
                 Ok(Ok(ServerSessionExit::IntentionalShutdown)) => {
                     ParallelServerCycleOutcome::Shutdown
+                }
+                Ok(Ok(ServerSessionExit::CallbackPortChanged)) => {
+                    ParallelServerCycleOutcome::CallbackPortChanged
                 }
                 Ok(Ok(ServerSessionExit::ContinueOrder)) => {
                     ParallelServerCycleOutcome::SessionEnded
@@ -1038,16 +1102,13 @@ async fn mirror_winning_server_session(
                     ParallelServerCycleOutcome::SessionEnded
                 }
             };
-            if plan_changed && matches!(outcome, ParallelServerCycleOutcome::SessionEnded) {
-                outcome = ParallelServerCycleOutcome::PlanChanged;
-            }
             winner.reachability.retire();
             clear_server_connection_state(public_state).await;
             return outcome;
         }
         tokio::select! {
             () = tokio::time::sleep(PARALLEL_ATTEMPT_POLL_INTERVAL) => {}
-            changed = server_connect_plan.changed() => {
+            changed = server_connect_plan.changes.changed() => {
                 if changed.is_err() {
                     winner.reachability.retire();
                     winner.activation.retire();
@@ -1056,9 +1117,8 @@ async fn mirror_winning_server_session(
                     clear_server_connection_state(public_state).await;
                     return ParallelServerCycleOutcome::Shutdown;
                 }
-                let next_plan = server_connect_plan.borrow_and_update().clone();
-                let connected = winner.state.read().await.connected;
-                if !connected || !plan_allows_configured_server(&next_plan, &winner.configured) {
+                let next_plan = server_connect_plan.accept();
+                if !plan_allows_configured_server(next_plan, &winner.configured) {
                     winner.reachability.retire();
                     winner.activation.retire();
                     winner.cancel.cancel();
@@ -1066,7 +1126,6 @@ async fn mirror_winning_server_session(
                     clear_server_connection_state(public_state).await;
                     return ParallelServerCycleOutcome::PlanChanged;
                 }
-                plan_changed = true;
             }
             () = reconnect_signal.notified() => {
                 winner.reachability.retire();
@@ -1146,16 +1205,33 @@ fn plan_allows_configured_server(
     let Ok(configured_servers) = configured_server_entries(plan.config()) else {
         return false;
     };
-    selected_configured_servers(
+    plan_allows_endpoint(
+        plan,
         &configured_servers,
-        plan.mode().directed_endpoint(),
-        plan.mode().is_automatic() && plan.config().auto_connect_static_only,
+        &configured_server.base_endpoint_text(),
     )
-    .iter()
-    .any(|candidate| {
-        candidate
-            .base_endpoint_text()
-            .eq_ignore_ascii_case(&configured_server.base_endpoint_text())
+}
+
+// The TCP supervisor and detached UDP task can observe a directory update
+// in either order. Both must authorize the login against the same policy.
+pub(super) fn plan_allows_endpoint(
+    plan: &Ed2kServerConnectPlan,
+    configured: &[ConfiguredServerEntry],
+    endpoint: &str,
+) -> bool {
+    if plan
+        .mode()
+        .directed_endpoint()
+        .is_some_and(|target| !target.eq_ignore_ascii_case(endpoint))
+    {
+        return false;
+    }
+    let static_only = plan.mode().is_automatic() && plan.config().auto_connect_static_only;
+    configured.iter().any(|candidate| {
+        (!static_only || candidate.static_server)
+            && candidate
+                .base_endpoint_text()
+                .eq_ignore_ascii_case(endpoint)
     })
 }
 
@@ -1175,6 +1251,9 @@ fn session_end_retry_delay(
 
 #[cfg(test)]
 mod tests {
+    mod reconnect;
+    mod retirement;
+
     use std::sync::atomic::AtomicBool;
 
     use tokio::{
@@ -1192,7 +1271,7 @@ mod tests {
         ed2k_server::{
             Ed2kBackgroundSearchInterrupted, Ed2kServerConnectMode, Ed2kServerControlHandle,
             Ed2kServerListEventReceiver, Ed2kServerSearchHandle, OP_IDCHANGE, OP_LOGINREQUEST,
-            OP_SEARCHREQUEST, OP_SERVERIDENT, OP_SERVERLIST, OP_SERVERMESSAGE,
+            OP_SEARCHREQUEST, OP_SERVERIDENT, OP_SERVERLIST, OP_SERVERMESSAGE, OP_SERVERSTATUS,
             ServerUdpPollSchedule, ed2k_server_control_channel, ed2k_server_list_event_channel,
             encode_packet, new_ed2k_server_search_channel, search_keyword_via_background_session,
         },
@@ -1212,7 +1291,7 @@ mod tests {
         server_control: Ed2kServerControlHandle,
         search: Ed2kServerSearchHandle,
         events: Ed2kServerListEventReceiver,
-        _reachability_lease: ReachabilityRuntimeLease,
+        reachability_lease: ReachabilityRuntimeLease,
         task: JoinHandle<()>,
     }
 
@@ -1297,7 +1376,7 @@ mod tests {
             server_control,
             search,
             events,
-            _reachability_lease: reachability_lease,
+            reachability_lease,
             task,
         }
     }
@@ -1410,6 +1489,10 @@ mod tests {
     }
 
     async fn accept_login_on(listener: &TcpListener) -> TcpStream {
+        accept_login_with_port(listener).await.0
+    }
+
+    async fn accept_login_with_port(listener: &TcpListener) -> (TcpStream, u16) {
         let (mut stream, _) = timeout(Duration::from_secs(5), listener.accept())
             .await
             .expect("server loop should connect")
@@ -1424,7 +1507,111 @@ mod tests {
             usize::try_from(u32::from_le_bytes(header[1..5].try_into().unwrap())).unwrap() - 1;
         let mut payload = vec![0; payload_len];
         stream.read_exact(&mut payload).await.unwrap();
-        stream
+        (
+            stream,
+            u16::from_le_bytes(payload[20..22].try_into().unwrap()),
+        )
+    }
+
+    #[tokio::test]
+    async fn serial_login_refreshes_its_callback_port_only_after_admission() {
+        verify_callback_port_refresh(false).await;
+    }
+
+    #[tokio::test]
+    async fn parallel_winner_refreshes_its_callback_port_only_after_admission() {
+        verify_callback_port_refresh(true).await;
+    }
+
+    // Each path needs its own runtime. The virtual advances of one case
+    // must not reduce the next case's real-clock connect budget.
+    async fn verify_callback_port_refresh(parallel: bool) {
+        use crate::reachability::NatPortGrant;
+
+        let listener = TcpListener::bind((crate::test_bind_ip(), 0)).await.unwrap();
+        let endpoint = listener.local_addr().unwrap();
+        let mut config = test_config(vec![endpoint.to_string()], !parallel);
+        config.reconnect_enabled = false;
+        // Dial deadlines use the real monotonic clock. Keep that separate
+        // budget above the virtual time advanced for the grant timer.
+        config.server_connect_timeout_secs = 600;
+        let mode = if parallel {
+            // Trigger the parallel admission path without a second network peer.
+            config.obfuscation_enabled = true;
+            Ed2kServerConnectMode::Automatic
+        } else {
+            Ed2kServerConnectMode::Directed(endpoint.to_string())
+        };
+        let runtime = spawn_test_server_loop(Ed2kServerConnectPlan::new(config, mode));
+        let writer = runtime.reachability_lease.writer();
+        if parallel {
+            reject_encrypted_probe(&listener).await;
+        }
+        let (mut first, port) = accept_login_with_port(&listener).await;
+        assert_eq!(port, 4662);
+        writer.set_nat_mapped_ports(NatPortGrant::new(41001, None), None);
+        // The mapping arrived after sending OP_LOGINREQUEST but before
+        // OP_IDCHANGE. Never cancel a pending attempt on that evidence.
+        assert!(
+            timeout(Duration::from_millis(120), listener.accept())
+                .await
+                .is_err()
+        );
+        establish_login(&mut first).await;
+        let (mut second, port) = accept_login_with_port(&listener).await;
+        assert_eq!(port, 41001);
+        // A slow replacement must not consume part of the cooldown.
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(20)).await;
+        tokio::time::resume();
+        establish_login(&mut second).await;
+        wait_for_connected_endpoint(&runtime.state, endpoint).await;
+        let client_id = runtime.state.read().await.client_id;
+        assert!(client_id.is_some());
+        let check_listener = |state: &Ed2kServerState, expected| {
+            assert!(state.connected);
+            assert_eq!(state.client_id, client_id);
+            assert_eq!(
+                state.tcp_firewalled(),
+                expected,
+                "login proof crossed assignments"
+            );
+        };
+        check_listener(&*runtime.state.read().await, Some(false));
+        writer.set_nat_mapped_ports(
+            NatPortGrant::new(
+                41001,
+                Some(tokio::time::Instant::now() + Duration::from_secs(600)),
+            ),
+            NatPortGrant::new(42002, None),
+        );
+        check_listener(&*runtime.state.read().await, Some(false));
+        tokio::time::pause();
+        writer.set_nat_mapped_ports(NatPortGrant::new(41002, None), None);
+        check_listener(&*runtime.state.read().await, None);
+        writer.set_nat_mapped_ports(NatPortGrant::new(41001, None), None);
+        check_listener(&*runtime.state.read().await, None);
+        writer.set_nat_mapped_ports(NatPortGrant::new(41002, None), None);
+        tokio::time::advance(Duration::from_secs(285)).await;
+        tokio::task::yield_now().await;
+        tokio::time::resume();
+        assert!(
+            timeout(Duration::from_millis(120), listener.accept())
+                .await
+                .is_err(),
+            "slow login consumed the callback cooldown"
+        );
+        writer.set_nat_mapped_ports(NatPortGrant::new(41003, None), None);
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(16)).await;
+        tokio::task::yield_now().await;
+        tokio::time::resume();
+        let (mut third, port) = accept_login_with_port(&listener).await;
+        assert_eq!(port, 41003);
+        establish_login(&mut third).await;
+        wait_for_connected_endpoint(&runtime.state, endpoint).await;
+        check_listener(&*runtime.state.read().await, Some(false));
+        stop_test_server_loop(runtime).await;
     }
 
     #[tokio::test]
@@ -1612,6 +1799,10 @@ mod tests {
         for &client_id in assignments {
             establish_login_with_id(&mut peer, client_id).await;
         }
+        assert_deferred_without_publication(&mut peer).await;
+    }
+
+    async fn assert_deferred_without_publication(peer: &mut TcpStream) {
         let mut byte = [0];
         let read = timeout(Duration::from_secs(2), peer.read(&mut byte))
             .await
@@ -1623,6 +1814,66 @@ mod tests {
                     .is_err_and(|error| error.kind() == std::io::ErrorKind::ConnectionReset),
             "deferred session must close before startup: {read:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn smart_id_accepts_the_first_cold_automatic_low_id_without_seeking_a_better_server() {
+        let first = TcpListener::bind((crate::test_bind_ip(), 0)).await.unwrap();
+        let second = TcpListener::bind((crate::test_bind_ip(), 0)).await.unwrap();
+        let endpoint = first.local_addr().unwrap();
+        let config = test_config(
+            vec![
+                endpoint.to_string(),
+                second.local_addr().unwrap().to_string(),
+            ],
+            true,
+        );
+        let runtime = spawn_test_server_loop(Ed2kServerConnectPlan::new(
+            config,
+            Ed2kServerConnectMode::Automatic,
+        ));
+        let mut peer = accept_login(first).await;
+        establish_login_with_id(&mut peer, 9).await;
+        wait_for_connected_endpoint(&runtime.state, endpoint).await;
+        assert_eq!(runtime.state.read().await.client_id, Some(9));
+        assert!(
+            timeout(Duration::from_millis(100), second.accept())
+                .await
+                .is_err()
+        );
+        stop_test_server_loop(runtime).await;
+    }
+
+    #[tokio::test]
+    async fn smart_id_keeps_an_in_flight_automatic_high_id_candidate_after_deferring_low_id() {
+        let (runtime, _seed) = seed_smart_id().await;
+        let low = TcpListener::bind((crate::test_bind_ip(), 0)).await.unwrap();
+        let high = TcpListener::bind((crate::test_bind_ip(), 0)).await.unwrap();
+        let endpoint = high.local_addr().unwrap();
+        let config = test_config(
+            vec![low.local_addr().unwrap().to_string(), endpoint.to_string()],
+            false,
+        );
+        runtime.plan.send_replace(Ed2kServerConnectPlan::new(
+            config,
+            Ed2kServerConnectMode::Automatic,
+        ));
+        // No replies until both servers received a login. A second dial
+        // to the winning endpoint cannot satisfy this test.
+        let (mut loser, mut winner) = tokio::join!(accept_login(low), accept_login(high));
+        send_server_status(&mut loser, 11, 101).await;
+        establish_login_with_id(&mut loser, 0).await;
+        establish_login_with_id(&mut loser, 7).await;
+        assert_deferred_without_publication(&mut loser).await;
+        assert_ne!(runtime.state.read().await.client_id, Some(7));
+        let id = u32::from_le_bytes([0x44, 0x33, 0x22, 0x11]);
+        establish_login_with_id(&mut winner, id).await;
+        wait_for_connected_endpoint(&runtime.state, endpoint).await;
+        assert_eq!(runtime.state.read().await.client_id, Some(id));
+        assert_eq!(runtime.state.read().await.server_users, None);
+        assert_eq!(runtime.state.read().await.server_files, None);
+        assert_eq!(runtime.reachability.octets(), id.to_le_bytes());
+        stop_test_server_loop(runtime).await;
     }
 
     #[tokio::test]
@@ -1916,6 +2167,171 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn directed_login_never_inherits_the_last_servers_verified_tcp_port() {
+        let first = TcpListener::bind((crate::test_bind_ip(), 0)).await.unwrap();
+        let second = TcpListener::bind((crate::test_bind_ip(), 0)).await.unwrap();
+        let crypt = TcpListener::bind((crate::test_bind_ip(), 0)).await.unwrap();
+        let first_addr = first.local_addr().unwrap();
+        let second_addr = second.local_addr().unwrap();
+        let crypt_port = crypt.local_addr().unwrap().port();
+        let mut config = test_config(vec![first_addr.to_string(), second_addr.to_string()], true);
+        config.obfuscation_enabled = true;
+        config.server_entries.push(crate::config::Ed2kServerEntry {
+            host: first_addr.ip().to_string(),
+            port: first_addr.port(),
+            obfuscation_port_tcp: crypt_port,
+            ..Default::default()
+        });
+        let runtime = spawn_test_server_loop(Ed2kServerConnectPlan::new(
+            config.clone(),
+            Ed2kServerConnectMode::Directed(first_addr.to_string()),
+        ));
+        let (mut stream, mut send_cipher, _, _) = timeout(
+            Duration::from_secs(5),
+            crate::ed2k_server::tests::accept_obfuscated_login(crypt),
+        )
+        .await
+        .unwrap();
+        let mut assignment = encode_packet(OP_IDCHANGE, &[0x10, 0x20, 0x30, 0x40], false).unwrap();
+        send_cipher.apply(&mut assignment);
+        stream.write_all(&assignment).await.unwrap();
+        wait_for_connected_endpoint(&runtime.state, first_addr).await;
+        assert_eq!(
+            runtime.state.read().await.server_obfuscation_port_tcp,
+            Some(crypt_port)
+        );
+
+        runtime.plan.send_replace(Ed2kServerConnectPlan::new(
+            config,
+            Ed2kServerConnectMode::Directed(second_addr.to_string()),
+        ));
+        reject_encrypted_probe(&second).await;
+        let mut plain = accept_login_on(&second).await;
+        establish_login(&mut plain).await;
+        wait_for_connected_endpoint(&runtime.state, second_addr).await;
+        assert_eq!(runtime.state.read().await.server_obfuscation_port_tcp, None);
+        stop_test_server_loop(runtime).await;
+    }
+
+    #[tokio::test]
+    async fn selected_plaintext_id_change_supplies_the_next_encrypted_listener() {
+        let base = TcpListener::bind((crate::test_bind_ip(), 0)).await.unwrap();
+        let alternate = TcpListener::bind((crate::test_bind_ip(), 0)).await.unwrap();
+        let endpoint = base.local_addr().unwrap();
+        let port = alternate.local_addr().unwrap().port();
+        let mut config = test_config(vec![endpoint.to_string()], true);
+        config.obfuscation_enabled = true;
+        config.reconnect_enabled = false;
+        let mut runtime = spawn_test_server_loop(Ed2kServerConnectPlan::new(
+            config,
+            Ed2kServerConnectMode::Directed(endpoint.to_string()),
+        ));
+        let assignment = |advertised: u16| {
+            let words = [
+                0x4030_2010_u32,
+                super::super::SERVER_TCP_FLAG_TCPOBFUSCATION,
+                u32::from(endpoint.port()),
+                0,
+                u32::from(advertised),
+                5555,
+            ];
+            let payload = words.map(u32::to_le_bytes).concat();
+            encode_packet(OP_IDCHANGE, &payload, false).unwrap()
+        };
+
+        reject_encrypted_probe(&base).await;
+        let mut plain = accept_login_on(&base).await;
+        plain.write_all(&assignment(port)).await.unwrap();
+        for event in [
+            Ed2kServerListEvent::ConnectSucceeded {
+                endpoint: endpoint.to_string(),
+                obfuscation_tcp_port: None,
+            },
+            Ed2kServerListEvent::TcpListenerAdvertised {
+                endpoint: endpoint.to_string(),
+                port,
+            },
+        ] {
+            assert_eq!(
+                timeout(Duration::from_secs(2), runtime.events.recv())
+                    .await
+                    .unwrap(),
+                Some(event)
+            );
+        }
+        assert_eq!(runtime.state.read().await.endpoint, Some(endpoint));
+
+        // No UDP feedback or plan refresh. History alone must select the
+        // advertised port despite the failed probe on the ordinary port.
+        runtime.server_control.request_reconnect();
+        let (mut crypt, mut send_cipher, _, _) = timeout(
+            Duration::from_secs(5),
+            crate::ed2k_server::tests::accept_obfuscated_login(alternate),
+        )
+        .await
+        .unwrap();
+        let mut conflicting = assignment(endpoint.port());
+        send_cipher.apply(&mut conflicting);
+        crypt.write_all(&conflicting).await.unwrap();
+        assert_eq!(
+            timeout(Duration::from_secs(2), runtime.events.recv())
+                .await
+                .unwrap(),
+            Some(Ed2kServerListEvent::ConnectSucceeded {
+                endpoint: endpoint.to_string(),
+                obfuscation_tcp_port: Some(port),
+            })
+        );
+        {
+            let state = runtime.state.read().await;
+            assert_eq!(state.endpoint, Some(endpoint));
+            assert_eq!(state.server_obfuscation_port_tcp, Some(port));
+        }
+        assert!(runtime.events.try_recv().is_err());
+        stop_test_server_loop(runtime).await;
+    }
+
+    #[tokio::test]
+    async fn speculative_ordinary_port_is_dialled_once_across_automatic_and_directed_sweeps() {
+        for (safe, directed, udp_metadata) in [
+            (true, false, true),
+            (false, false, false),
+            (false, true, true),
+        ] {
+            let listener = TcpListener::bind((crate::test_bind_ip(), 0)).await.unwrap();
+            let endpoint = listener.local_addr().unwrap();
+            let mut config = test_config(vec![endpoint.to_string()], safe);
+            config.obfuscation_enabled = true;
+            if udp_metadata {
+                config.server_entries.push(crate::config::Ed2kServerEntry {
+                    host: endpoint.ip().to_string(),
+                    port: endpoint.port(),
+                    udp_flags: super::super::SERVER_UDP_FLAG_EXT_GETSOURCES2,
+                    udp_key: 42,
+                    udp_key_ip: 1,
+                    obfuscation_port_udp: 4777,
+                    ..Default::default()
+                });
+            }
+            let mode = if directed {
+                Ed2kServerConnectMode::Directed(endpoint.to_string())
+            } else {
+                Ed2kServerConnectMode::Automatic
+            };
+            let runtime = spawn_test_server_loop(Ed2kServerConnectPlan::new(config, mode));
+            reject_encrypted_probe(&listener).await;
+            let mut first = accept_login_on(&listener).await;
+            establish_login(&mut first).await;
+            wait_for_connected_endpoint(&runtime.state, endpoint).await;
+            runtime.server_control.request_reconnect();
+            let mut second = accept_login_on(&listener).await;
+            establish_login(&mut second).await;
+            wait_for_connected_endpoint(&runtime.state, endpoint).await;
+            stop_test_server_loop(runtime).await;
+        }
+    }
+
+    #[tokio::test]
     async fn plaintext_pass_waits_for_pending_encrypted_login() {
         let first = TcpListener::bind((crate::test_bind_ip(), 0)).await.unwrap();
         let second = TcpListener::bind((crate::test_bind_ip(), 0)).await.unwrap();
@@ -1978,6 +2394,52 @@ mod tests {
                 .is_err()
         );
         stop_test_server_loop(runtime).await;
+    }
+
+    #[tokio::test]
+    async fn obfuscated_server_login_advertises_peer_preferences() {
+        use crate::ed2k_server::{
+            CT_SERVER_FLAGS,
+            tag_codec::{DecodedTagValue, decode_tag_value},
+        };
+        use crate::ed2k_string::Ed2kStringEncoding;
+
+        let preferred = emule_connect_options(true);
+        for (options, expected) in [
+            (preferred, 0x0719),
+            (preferred | EMULE_CRYPT_REQUIRES, 0x0f19),
+        ] {
+            let listener = TcpListener::bind((crate::test_bind_ip(), 0)).await.unwrap();
+            let mut config = test_config(vec![listener.local_addr().unwrap().to_string()], true);
+            config.obfuscation_enabled = true;
+            let runtime = spawn_test_server_loop_with_connect_options(
+                Ed2kServerConnectPlan::new(config, Ed2kServerConnectMode::Automatic),
+                options,
+            );
+            let (_stream, _, _, login) = timeout(
+                Duration::from_secs(5),
+                crate::ed2k_server::tests::accept_obfuscated_login(listener),
+            )
+            .await
+            .expect("the endpoint-only server should receive the obfuscated login");
+            stop_test_server_loop(runtime).await;
+
+            // The six-byte header precedes the hash, client ID, TCP port and tag count.
+            assert_eq!(login[5], OP_LOGINREQUEST);
+            let count = u32::from_le_bytes(login[28..32].try_into().unwrap());
+            let mut tags = &login[32..];
+            let mut flags = Vec::new();
+            for _ in 0..count {
+                let (name, value, rest) =
+                    decode_tag_value(tags, Ed2kStringEncoding::Legacy).unwrap();
+                if name == Some(CT_SERVER_FLAGS) {
+                    flags.push(value);
+                }
+                tags = rest;
+            }
+            assert!(tags.is_empty());
+            assert_eq!(flags, [Some(DecodedTagValue::Unsigned(expected))]);
+        }
     }
 
     #[tokio::test]
@@ -2129,7 +2591,7 @@ mod tests {
             false,
         );
         let candidates = configured_server_entries(&config).unwrap();
-        let (_plan, mut plan_rx) = watch::channel(Ed2kServerConnectPlan::new(
+        let (_plan, plan_rx) = watch::channel(Ed2kServerConnectPlan::new(
             config.clone(),
             Ed2kServerConnectMode::Automatic,
         ));
@@ -2157,6 +2619,7 @@ mod tests {
             nickname: config.server_nickname(),
             last_client_id: Arc::new(AtomicU32::new(0)),
             smart_id: Arc::default(),
+            tcp_history: Arc::default(),
             probe_search_term: None,
             shared_catalog: Arc::new(RwLock::new(IndexedSharedCatalog::default())),
             state: Arc::clone(&state),
@@ -2164,10 +2627,12 @@ mod tests {
             keepalive_interval: None,
             connect_timeout: Duration::from_secs(2),
             rotation_interval: None,
+            callback_relogin_after: None,
             shutdown: Arc::new(AtomicBool::new(false)),
             session_cancel: CancellationToken::new(),
             public_ip: authority.reader(),
             udp_poll_schedule: Arc::default(),
+            poll_sessions: tokio::sync::watch::Sender::new(None),
             udp_status_interval: super::super::session_driver::SERVER_UDP_STATUS_TICK,
             activation: ServerSessionActivation::active(),
             server_list_events: None,
@@ -2177,6 +2642,7 @@ mod tests {
         };
         let reconnect = Notify::new();
         let writer = reachability.writer();
+        let mut plan_rx = ServerPlanCursor::new(plan_rx);
         let cycle = run_parallel_server_cycle(
             candidates,
             &context,
@@ -2230,6 +2696,7 @@ mod tests {
                 .await
                 .unwrap();
             send_pre_login_metadata(&mut stream, "Losing server", "0.0", "loser.example").await;
+            send_server_status(&mut stream, 11, 101).await;
             let _ = loser_sent.send(());
             drain_until_closed(stream).await;
         });
@@ -2237,7 +2704,13 @@ mod tests {
         let winning_server = tokio::spawn(async move {
             let mut stream = accept_login(winning_listener).await;
             loser_sent_rx.await.unwrap();
+            send_server_status(&mut stream, 22, 202).await;
             send_pre_login_metadata(&mut stream, "Winning café", "1.0", "winner.example").await;
+            send_server_status(&mut stream, 33, 303).await;
+            stream
+                .write_all(&encode_packet(OP_SERVERSTATUS, &[0; 7], false).unwrap())
+                .await
+                .unwrap();
             establish_login_with_id(&mut stream, winning_id).await;
             drain_until_closed(stream).await;
         });
@@ -2293,9 +2766,13 @@ mod tests {
         timeout(Duration::from_secs(2), async {
             loop {
                 let state = runtime.state.read().await;
-                if state.server_name.as_deref() == Some("Winning café") {
-                    assert_eq!(state.server_version.as_deref(), Some("1.0"));
+                if state.server_version.as_deref() == Some("1.0") {
+                    assert_eq!(state.server_name.as_deref(), Some("Winning café"));
                     assert_eq!(state.server_dynamic_host.as_deref(), Some("winner.example"));
+                    assert_eq!(
+                        (state.server_users, state.server_files),
+                        (Some(33), Some(303))
+                    );
                     break;
                 }
                 drop(state);
@@ -2323,6 +2800,109 @@ mod tests {
                 .await
                 .expect("parallel test server should observe connection closure")
                 .unwrap();
+        }
+    }
+
+    async fn send_server_status(stream: &mut TcpStream, users: u32, files: u32) {
+        let payload = [users.to_le_bytes(), files.to_le_bytes()].concat();
+        stream
+            .write_all(&encode_packet(OP_SERVERSTATUS, &payload, false).unwrap())
+            .await
+            .unwrap();
+    }
+
+    async fn wait_for_server_status(runtime: &TestServerLoop, users: u32, files: u32) {
+        timeout(Duration::from_secs(2), async {
+            loop {
+                let state = runtime.state.read().await;
+                if state.server_users == Some(users) {
+                    assert_eq!(state.server_files, Some(files));
+                    break;
+                }
+                drop(state);
+                tokio::time::sleep(PARALLEL_ATTEMPT_POLL_INTERVAL).await;
+            }
+        })
+        .await
+        .expect("status should reach the selected server");
+    }
+
+    #[tokio::test]
+    async fn automatic_sequential_login_retires_the_failed_candidates_metadata() {
+        let first = TcpListener::bind((crate::test_bind_ip(), 0)).await.unwrap();
+        let second = TcpListener::bind((crate::test_bind_ip(), 0)).await.unwrap();
+        let endpoint = second.local_addr().unwrap();
+        let mut config = test_config(
+            vec![
+                first.local_addr().unwrap().to_string(),
+                endpoint.to_string(),
+            ],
+            true,
+        );
+        config.reconnect_enabled = false;
+        let runtime = spawn_test_server_loop(Ed2kServerConnectPlan::new(
+            config,
+            Ed2kServerConnectMode::Automatic,
+        ));
+        let mut failed = accept_login(first).await;
+        send_pre_login_metadata(&mut failed, "First", "17.6", "alpha.example").await;
+        send_server_status(&mut failed, 11, 101).await;
+        wait_for_server_status(&runtime, 11, 101).await;
+        assert_eq!(
+            runtime.state.read().await.server_name.as_deref(),
+            Some("First")
+        );
+        drop(failed);
+
+        let mut selected = accept_login(second).await;
+        {
+            let state = runtime.state.read().await;
+            assert_eq!(state.endpoint, Some(endpoint));
+            assert!(state.connecting);
+            assert_eq!((state.server_users, state.server_files), (None, None));
+            assert!(state.server_name.is_none() && state.server_dynamic_host.is_none());
+        }
+        establish_login(&mut selected).await;
+        wait_for_connected_endpoint(&runtime.state, endpoint).await;
+        send_server_status(&mut selected, 44, 404).await;
+        wait_for_server_status(&runtime, 44, 404).await;
+        assert!(runtime.state.read().await.server_version.is_none());
+        stop_test_server_loop(runtime).await;
+    }
+
+    #[tokio::test]
+    async fn single_pending_and_directed_logins_accept_status_in_either_order() {
+        for (directed, status_first) in [(false, true), (false, false), (true, true), (true, false)]
+        {
+            let listener = TcpListener::bind((crate::test_bind_ip(), 0)).await.unwrap();
+            let endpoint = listener.local_addr().unwrap();
+            let mut config = test_config(vec![endpoint.to_string()], true);
+            // Connect options put even a single automatic target behind activation.
+            config.obfuscation_enabled = !directed;
+            let mode = if directed {
+                Ed2kServerConnectMode::Directed(endpoint.to_string())
+            } else {
+                Ed2kServerConnectMode::Automatic
+            };
+            let runtime = spawn_test_server_loop(Ed2kServerConnectPlan::new(config, mode));
+            if !directed {
+                reject_encrypted_probe(&listener).await;
+            }
+            let mut stream = accept_login(listener).await;
+            if status_first {
+                send_server_status(&mut stream, 22, 202).await;
+                if directed {
+                    wait_for_server_status(&runtime, 22, 202).await;
+                }
+            }
+            establish_login(&mut stream).await;
+            wait_for_connected_endpoint(&runtime.state, endpoint).await;
+            if status_first {
+                wait_for_server_status(&runtime, 22, 202).await;
+            }
+            send_server_status(&mut stream, 44, 404).await;
+            wait_for_server_status(&runtime, 44, 404).await;
+            stop_test_server_loop(runtime).await;
         }
     }
 
@@ -2547,6 +3127,7 @@ mod tests {
             let mut release_rx = release_rx.clone();
             stale_servers.push(tokio::spawn(async move {
                 let mut stream = accept_login(listener).await;
+                send_server_status(&mut stream, 11, 101).await;
                 accepted.send(()).await.unwrap();
                 release_rx.wait_for(|released| *released).await.unwrap();
                 let high_id = u32::from_le_bytes([0x10, 0x20, 0x30, 0x40]);
@@ -2583,6 +3164,8 @@ mod tests {
         release.send_replace(true);
 
         wait_for_connected_endpoint(&runtime.state, replacement_endpoint).await;
+        assert_eq!(runtime.state.read().await.server_users, None);
+        assert_eq!(runtime.state.read().await.server_files, None);
         stop_test_server_loop(runtime).await;
         stale_servers.push(replacement_server);
         for server in stale_servers {
@@ -2591,5 +3174,112 @@ mod tests {
                 .expect("test server should observe connection closure")
                 .unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn metadata_poll_starts_on_low_id_and_stops_with_the_selected_session() {
+        use super::super::tests::bind_status_poll_test_server;
+        use super::super::{OP_EDONKEYPROT, OP_GLOBSERVSTATREQ, OP_GLOBSERVSTATRES};
+
+        let (primary, _active_udp) = bind_status_poll_test_server().await;
+        let first = primary.local_addr().unwrap();
+        let (other, udp) = bind_status_poll_test_server().await;
+        let second = other.local_addr().unwrap();
+        let runtime = spawn_test_server_loop(Ed2kServerConnectPlan::new(
+            test_config(vec![first.to_string(), second.to_string()], true),
+            Ed2kServerConnectMode::Directed(first.to_string()),
+        ));
+        let mut peer = accept_login_on(&primary).await;
+        let mut data = [0u8; 128];
+        assert!(
+            timeout(Duration::from_millis(150), udp.recv_from(&mut data))
+                .await
+                .is_err()
+        );
+        establish_login_with_id(&mut peer, 42).await;
+        let (len, client) = timeout(Duration::from_secs(2), udp.recv_from(&mut data))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(len, 6);
+        assert_eq!(&data[..2], &[OP_EDONKEYPROT, OP_GLOBSERVSTATREQ]);
+        assert_eq!(runtime.reachability.get(), None);
+        timeout(
+            Duration::from_secs(2),
+            runtime.server_control.disable_and_wait(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let mut late = vec![OP_EDONKEYPROT, OP_GLOBSERVSTATRES];
+        late.extend_from_slice(&data[2..6]);
+        late.extend_from_slice(&123u32.to_le_bytes());
+        late.extend_from_slice(&456u32.to_le_bytes());
+        udp.send_to(&late, client).await.unwrap();
+        // A reply to a retired UDP port can report ICMP port unreachable
+        // to the sender (WSAECONNRESET on Windows). Keep checking the
+        // original window for a datagram even after that notification.
+        timeout(Duration::from_millis(250), async {
+            let reply = udp.recv_from(&mut data).await;
+            if reply.as_ref().is_err_and(|error| {
+                error.kind() == std::io::ErrorKind::ConnectionRefused
+                    || cfg!(windows) && error.kind() == std::io::ErrorKind::ConnectionReset
+            }) {
+                return udp.recv_from(&mut data).await;
+            }
+            reply
+        })
+        .await
+        .expect_err("a retired status response must not trigger a description request");
+        stop_test_server_loop(runtime).await;
+    }
+
+    #[tokio::test]
+    async fn metadata_poll_connected_status_loses_authority_after_public_address_round_trip() {
+        use super::super::tests::bind_status_poll_test_server;
+        use super::super::{OP_EDONKEYPROT, OP_GLOBSERVSTATREQ, OP_GLOBSERVSTATRES};
+
+        let (listener, udp) = bind_status_poll_test_server().await;
+        let endpoint = listener.local_addr().unwrap().to_string();
+        let runtime = spawn_test_server_loop_with_status_interval(
+            Ed2kServerConnectPlan::new(
+                test_config(vec![endpoint.clone()], true),
+                Ed2kServerConnectMode::Directed(endpoint),
+            ),
+            emule_connect_options(false),
+            Duration::from_millis(50),
+            Arc::default(),
+        );
+        let writer = runtime.reachability_lease.writer();
+        let first = std::net::Ipv4Addr::new(198, 51, 100, 10);
+        writer.set_fallback_public_ip(first);
+        let mut peer = accept_login_on(&listener).await;
+        establish_login_with_id(&mut peer, 42).await;
+        let mut data = [0u8; 128];
+        let (len, client) = timeout(Duration::from_secs(2), udp.recv_from(&mut data))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(len, 6);
+        assert_eq!(&data[..2], &[OP_EDONKEYPROT, OP_GLOBSERVSTATREQ]);
+        assert_eq!(runtime.reachability.get(), Some(first));
+        writer.set_fallback_public_ip(std::net::Ipv4Addr::new(198, 51, 100, 11));
+        writer.set_fallback_public_ip(first);
+        let mut reply = vec![OP_EDONKEYPROT, OP_GLOBSERVSTATRES];
+        reply.extend_from_slice(&data[2..6]);
+        reply.extend_from_slice(&123u32.to_le_bytes());
+        reply.extend_from_slice(&456u32.to_le_bytes());
+        udp.send_to(&reply, client).await.unwrap();
+        assert!(
+            timeout(Duration::from_millis(250), udp.recv_from(&mut data))
+                .await
+                .is_err()
+        );
+        {
+            let state = runtime.state.read().await;
+            assert!(state.connected);
+            assert_eq!(state.server_users, None);
+        }
+        stop_test_server_loop(runtime).await;
     }
 }

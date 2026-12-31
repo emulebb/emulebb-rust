@@ -66,6 +66,7 @@ pub(super) use multipacket::{
 pub(super) use upload::{
     build_upload_part_packets, decode_compressed_part_fragment, decode_request_parts_payload,
     decode_sending_part_payload, encode_request_parts_batch, inflate_compressed_part_fragment,
+    request_parts_require_i64,
 };
 #[cfg(test)]
 pub(super) use upload::{encode_compressed_part_fragment, encode_sending_part};
@@ -177,6 +178,7 @@ pub(super) struct KadCallbackRequest {
     pub(super) file_hash: Ed2kHash,
     pub(super) peer_ip: Ipv4Addr,
     pub(super) peer_tcp_port: u16,
+    pub(super) credentials: Option<super::callback_crypt::Credentials>,
     pub(super) trailing_len: usize,
 }
 
@@ -190,6 +192,7 @@ pub(super) fn decode_kad_callback_payload(payload: &[u8]) -> Result<KadCallbackR
         file_hash: Ed2kHash::from_kad_uint128_wire_bytes(payload[16..32].try_into().unwrap()),
         peer_ip: Ipv4Addr::from(raw_peer_ip.to_be_bytes()),
         peer_tcp_port: u16::from_le_bytes(payload[36..38].try_into().unwrap()),
+        credentials: super::callback_crypt::Credentials::from_callback(&payload[38..]),
         trailing_len: payload.len() - 38,
     })
 }

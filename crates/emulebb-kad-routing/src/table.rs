@@ -160,16 +160,32 @@ impl RoutingTable {
 
     /// Get up to `n` contacts closest to `target` by XOR distance.
     pub fn get_closest(&self, target: &NodeId, n: usize) -> Vec<Contact> {
-        let mut result = Vec::new();
-        self.root
-            .get_closest(target, &self.own_id, usize::MAX, &mut result);
-        result.sort_by(|a, b| {
-            let da = a.id.distance(target);
-            let db = b.id.distance(target);
-            da.cmp(&db)
-        });
-        result.truncate(n);
-        result
+        self.closest_where(target, n, |_| true)
+    }
+
+    /// Nearest potential helpers, excluding dead contacts awaiting retirement.
+    pub fn closest_non_dead(&self, target: &NodeId, n: usize) -> Vec<Contact> {
+        self.closest_where(target, n, |c| !c.is_dead())
+    }
+
+    /// Outbound walks use verified, live grades 0 through 3. Only a cold
+    /// table may supply unverified dial hints, without changing their trust.
+    pub fn lookup_contacts(&self, target: &NodeId, n: usize) -> Vec<Contact> {
+        let now = std::time::SystemTime::now();
+        let current = |c: &Contact| !c.is_dead() && !c.is_expired_at(now);
+        let warm = self.closest_where(target, n, |c| c.verified && current(c));
+        if !warm.is_empty() {
+            return warm;
+        }
+        let cold_limit = n.min(emulebb_kad_proto::K);
+        let hints = self.closest_where(target, cold_limit, current);
+        if !hints.is_empty() {
+            return hints;
+        }
+        // WHY: After suspend or the first maintenance sweep every live
+        // contact may be due for probing. Keep one bucket of dial hints
+        // without altering their expiry, grade or verification.
+        self.closest_where(target, cold_limit, |c| !c.is_dead())
     }
 
     /// Get up to `n` IP-verified contacts closest to `target` by XOR distance
@@ -181,14 +197,19 @@ impl RoutingTable {
     /// out an unverified (potentially source-spoofed) contact. Bootstrap uses
     /// [`bootstrap_contacts`](Self::bootstrap_contacts).
     pub fn get_closest_max_type(&self, target: &NodeId, n: usize, max_type: u8) -> Vec<Contact> {
+        self.closest_where(target, n, |c| c.verified && c.probe_type <= max_type)
+    }
+
+    fn closest_where(
+        &self,
+        target: &NodeId,
+        n: usize,
+        eligible: impl Fn(&Contact) -> bool,
+    ) -> Vec<Contact> {
         let mut result = Vec::new();
         self.root
-            .get_closest_max_type(target, &self.own_id, usize::MAX, max_type, &mut result);
-        result.sort_by(|a, b| {
-            let da = a.id.distance(target);
-            let db = b.id.distance(target);
-            da.cmp(&db)
-        });
+            .get_closest_where(target, &self.own_id, n, &mut result, &eligible);
+        result.sort_unstable_by_key(|c| c.id.distance(target));
         result.truncate(n);
         result
     }
@@ -273,6 +294,11 @@ impl RoutingTable {
     /// Returns our own node ID.
     pub fn own_id(&self) -> &NodeId {
         &self.own_id
+    }
+
+    #[cfg(test)]
+    pub(super) fn nearest_test_root(&self) -> &RoutingZone {
+        &self.root
     }
 
     /// Find a contact by ID.
@@ -385,6 +411,9 @@ impl RoutingTable {
         let mut contacts = Vec::new();
         self.root
             .top_depth_contacts(LOG_BASE_EXPONENT, rng, &mut contacts);
+        // Held dead entries must never be sent to a bootstrap peer or
+        // promoted to fresh candidates on restart via nodes.dat.
+        contacts.retain(|contact| !contact.is_dead());
         contacts.truncate(max);
         contacts
     }
@@ -399,19 +428,28 @@ impl RoutingTable {
         &mut self,
         now: std::time::SystemTime,
     ) -> crate::maintenance::SmallTimerOutcome {
+        self.small_timer_retaining(now, |_| false)
+    }
+
+    /// Defer removal of individually identified dead records pending local
+    /// route recovery. No grade or expiration is changed by retention.
+    pub fn small_timer_retaining(
+        &mut self,
+        now: std::time::SystemTime,
+        retain: impl Fn(&Contact) -> bool,
+    ) -> crate::maintenance::SmallTimerOutcome {
         if self.sealed {
             return crate::maintenance::SmallTimerOutcome::default();
         }
-        // Snapshot the IP of every dead+expired contact before the sweep deletes
-        // it so bookkeeping can be released by id afterwards.
-        let removed_ips: std::collections::HashMap<NodeId, Ipv4Addr> = self
-            .all_contacts()
-            .into_iter()
-            .filter(|c| c.is_dead() && c.is_expired_at(now))
-            .map(|c| (c.id, c.ip))
-            .collect();
+        // Release bookkeeping only for IDs the sweep actually removes.
+        let mut removed_ips = HashMap::new();
+        self.visit_contacts(|contact| {
+            if contact.is_dead() && contact.is_expired_at(now) {
+                removed_ips.insert(contact.id, contact.ip);
+            }
+        });
         let mut outcome = crate::maintenance::SmallTimerOutcome::default();
-        self.root.small_timer_sweep(now, &mut outcome);
+        self.root.small_timer_sweep(now, &mut outcome, &retain);
         for id in &outcome.removed {
             if let Some(ip) = removed_ips.get(id) {
                 self.release_ip_bookkeeping(*ip);

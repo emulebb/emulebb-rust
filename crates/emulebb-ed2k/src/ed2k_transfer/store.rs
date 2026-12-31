@@ -1,6 +1,6 @@
 //! Manifest store, cache, and checkpoint helpers for the ED2K transfer runtime.
 
-use std::{path::PathBuf, sync::Arc, time::Duration};
+use std::{collections::HashMap, path::PathBuf, sync::Arc, time::Duration};
 
 use anyhow::{Context, Result};
 use emulebb_kad_proto::Ed2kHash;
@@ -12,7 +12,7 @@ use super::{
     ED2K_EMBLOCK_SIZE, Ed2kResumeManifest, Ed2kTransferJob, Ed2kTransferRuntime, PAYLOAD_FILE_NAME,
 };
 
-const ED2K_RESUME_CHECKPOINT_INTERVAL: Duration = Duration::from_secs(2);
+pub(super) const ED2K_RESUME_CHECKPOINT_INTERVAL: Duration = Duration::from_secs(2);
 // Batch the durable mid-piece progress checkpoint: persist once per this many
 // received bytes (or on the interval above), instead of committing SQLite (a
 // WAL fsync under `synchronous = FULL`) for every 180 K block. The crash-loss
@@ -43,11 +43,37 @@ impl ServingView {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum CheckpointTarget {
+    Retirement,
+    FinalDrain,
+}
+
+/// Outcome of a completed sweep with at least one failed job. The error
+/// chain retains the first cause, regardless of how many jobs failed.
+#[derive(Debug)]
+pub struct DownloadCheckpointFailures {
+    pub checkpointed: usize,
+    pub failed: usize,
+    pub first_token: JobToken,
+}
+
+impl std::fmt::Display for DownloadCheckpointFailures {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "final ED2K download checkpoints ({} persisted, {} failed, first failure for {:?})",
+            self.checkpointed, self.failed, self.first_token
+        )
+    }
+}
+
 impl Ed2kTransferRuntime {
     /// Flush and persist every cache-only download progress update.
     ///
     /// Callers must first quiesce or abort download writers so no new dirty
-    /// progress can race this final checkpoint.
+    /// progress can race this final checkpoint. Returns the number persisted
+    /// or an error with [`DownloadCheckpointFailures`] after trying every token.
     pub async fn checkpoint_dirty_download_progress(&self) -> Result<usize> {
         let dirty_tokens = self
             .manifest_checkpoint_state
@@ -58,17 +84,41 @@ impl Ed2kTransferRuntime {
             .map(|(token, _)| *token)
             .collect::<Vec<_>>();
         let mut checkpointed = 0;
+        let mut failed = 0;
+        let mut first_failure = None;
 
+        // WHY: One unavailable volume must not suppress unrelated checkpoints.
+        // Keep the exact generation checks and bound diagnostics to one cause.
         for token in dirty_tokens {
-            checkpointed += usize::from(self.checkpoint_download_progress(token).await?);
+            match self
+                .checkpoint_download_progress(token, CheckpointTarget::FinalDrain)
+                .await
+            {
+                Ok(persisted) => checkpointed += usize::from(persisted),
+                Err(error) => {
+                    failed += 1;
+                    first_failure.get_or_insert((token, error));
+                }
+            }
         }
 
+        if let Some((first_token, error)) = first_failure {
+            return Err(error.context(DownloadCheckpointFailures {
+                checkpointed,
+                failed,
+                first_token,
+            }));
+        }
         Ok(checkpointed)
     }
 
     /// Checkpoint one quiesced selection without scanning or flushing another
     /// active job. Both shutdown and ordinary slot retirement use this path.
-    pub(super) async fn checkpoint_download_progress(&self, token: JobToken) -> Result<bool> {
+    pub(super) async fn checkpoint_download_progress(
+        &self,
+        token: JobToken,
+        target: CheckpointTarget,
+    ) -> Result<bool> {
         let manifest_guard = self.lock_manifest(token).await;
         let Some(current_piece) = self
             .manifest_checkpoint_state
@@ -89,11 +139,21 @@ impl Ed2kTransferRuntime {
             .with_context(|| {
                 format!("dirty ED2K download {token:?} is missing its cached manifest")
             })?;
-        // WHY: cached payload writes precede their row checkpoint, so restart
-        // cannot observe progress beyond cleanly written payload bytes.
-        let mut file = self.take_payload_handle(token).await?;
-        file.flush().await?;
-        self.store_payload_handle(token, file);
+        // As on explicit stop, a dirty entry is published only after its
+        // payload write has flushed. When retiring a disconnected writer we
+        // can persist those exact deltas without reopening a missing volume.
+        // A failed flush or metadata commit is still an error. The final
+        // shutdown sweep reports every unavailable writer to its caller.
+        match self.take_payload_handle(token).await {
+            Ok(mut file) => {
+                file.flush().await?;
+                self.store_payload_handle(token, file);
+            }
+            Err(error)
+                if matches!(target, CheckpointTarget::Retirement)
+                    && error.is::<super::OwnedStorageUnavailable>() => {}
+            Err(error) => return Err(error),
+        }
         self.store_manifest_piece_progress_unlocked(&manifest, current_piece, manifest_guard)
             .await
             .with_context(|| {
@@ -731,8 +791,7 @@ impl Ed2kTransferRuntime {
     pub(super) fn active_job_session(
         &self,
         token: JobToken,
-    ) -> Option<std::sync::MutexGuard<'_, std::collections::HashMap<JobId, JobStorageSession>>>
-    {
+    ) -> Option<std::sync::MutexGuard<'_, JobStorageSessions>> {
         let sessions = self.job_storage.lock().ok()?;
         if sessions
             .get(&token.job_id)
@@ -754,13 +813,102 @@ impl Ed2kTransferRuntime {
     }
 }
 
+/// Both indexes share the existing storage lock. Only resident jobs own
+/// entries. Inbound UDP lookups never scan active sessions or access SQL.
+#[derive(Debug, Default)]
+pub(super) struct JobStorageSessions {
+    by_id: HashMap<JobId, JobStorageSession>,
+    by_hash: HashMap<Ed2kHash, JobToken>,
+}
+
+impl JobStorageSessions {
+    pub(super) fn get(&self, id: &JobId) -> Option<&JobStorageSession> {
+        self.by_id.get(id)
+    }
+
+    pub(super) fn get_mut(&mut self, id: &JobId) -> Option<&mut JobStorageSession> {
+        self.by_id.get_mut(id)
+    }
+
+    pub(super) fn for_hash(&self, hash: &Ed2kHash) -> Option<&JobStorageSession> {
+        let token = self.by_hash.get(hash)?;
+        self.get(&token.job_id)
+            .filter(|session| session.token == *token && session.file_hash == *hash)
+    }
+
+    pub(super) fn insert(&mut self, mut session: JobStorageSession) {
+        if self
+            .get(&session.token.job_id)
+            .is_some_and(|old| old.file_hash != session.file_hash)
+        {
+            self.remove(&session.token.job_id);
+        }
+        session.readable_payload = None;
+        self.by_hash.insert(session.file_hash, session.token);
+        self.by_id.insert(session.token.job_id, session);
+    }
+
+    pub(super) fn remove_if_current(&mut self, token: JobToken) {
+        if self
+            .get(&token.job_id)
+            .is_some_and(|job| job.token == token)
+        {
+            self.remove(&token.job_id);
+        }
+    }
+
+    pub(super) fn remove(&mut self, id: &JobId) -> Option<JobStorageSession> {
+        let session = self.by_id.remove(id)?;
+        // WHY: a redownload may already own this hash while retirement of
+        // the older allocation is still settling.
+        if self.by_hash.get(&session.file_hash) == Some(&session.token) {
+            self.by_hash.remove(&session.file_hash);
+        }
+        if self.by_id.is_empty() {
+            self.by_id.shrink_to_fit();
+            self.by_hash.shrink_to_fit();
+        }
+        Some(session)
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_empty(&self) -> bool {
+        self.by_id.is_empty() && self.by_hash.is_empty()
+    }
+
+    #[cfg(test)]
+    pub(super) fn len(&self) -> usize {
+        self.by_id.len()
+    }
+
+    #[cfg(test)]
+    pub(super) fn contains_key(&self, id: &JobId) -> bool {
+        self.by_id.contains_key(id)
+    }
+}
+
+impl std::ops::Index<&JobId> for JobStorageSessions {
+    type Output = JobStorageSession;
+
+    fn index(&self, id: &JobId) -> &Self::Output {
+        &self.by_id[id]
+    }
+}
+
 /// Current resident execution for one selected physical allocation. Logical
 /// removal/stop retires this cache entry before old I/O may return its handle.
 #[derive(Debug, Clone)]
 pub(super) struct JobStorageSession {
     pub(super) token: JobToken,
     pub(super) storage: emulebb_metadata::DownloadJobStorage,
+    pub(super) storage_unavailable: bool,
+    pub(super) payload_checked_at: Option<tokio::time::Instant>,
+    pub(super) file_hash: Ed2kHash,
+    /// Last checked extent for a UDP reply. A writer's directory check alone
+    /// cannot prove the length of pieces.bin.
+    pub(super) readable_payload: Option<(tokio::time::Instant, u64)>,
     pub(super) scheduling_yield: tokio_util::sync::CancellationToken,
+    pub(super) direct_completion: tokio::sync::watch::Sender<bool>,
     pub(super) new_useful_parts: Arc<tokio::sync::Notify>,
     pub(super) aich_recovery: Arc<super::aich_demand::AichRecoveryWork>,
 }

@@ -31,6 +31,29 @@ impl EmulebbCore {
         .map(Some)
     }
 
+    pub(crate) fn browse_endpoint_allowed(
+        &self,
+        network: &Ed2kNetworkConfig,
+        endpoint: std::net::SocketAddrV4,
+        user_hash: Option<[u8; 16]>,
+    ) -> bool {
+        let reachability = self.ed2k_reachability.snapshot();
+        endpoint.port() != 0
+            && !endpoint.ip().is_unspecified()
+            && !endpoint.ip().is_multicast()
+            && !endpoint.ip().is_broadcast()
+            && !network.ip_filter.is_filtered(*endpoint.ip())
+            && user_hash != Some(network.user_hash)
+            && endpoint != std::net::SocketAddrV4::new(network.bind_ip, network.listen_port)
+            && !reachability.public_ip().is_some_and(|public_ip| {
+                endpoint
+                    == std::net::SocketAddrV4::new(
+                        public_ip,
+                        reachability.advertised_tcp_port(network.listen_port),
+                    )
+            })
+    }
+
     pub(crate) async fn start_peer_browse(
         &self,
         endpoint: std::net::SocketAddrV4,
@@ -45,35 +68,19 @@ impl EmulebbCore {
                 .is_client_banned(Some(*endpoint.ip()), user_hash.as_ref()),
             "peer is banned"
         );
-        let admitted = self.admitted_ed2k_network();
-        let network = admitted.as_deref().filter(|network| {
-            let reachability = self.ed2k_reachability.snapshot();
-            !self.vpn_guard_status().startup_blocked
-                && !network.ip_filter.is_filtered(*endpoint.ip())
-                && user_hash != Some(network.user_hash)
-                && endpoint != std::net::SocketAddrV4::new(network.bind_ip, network.listen_port)
-                && !reachability.public_ip().is_some_and(|public_ip| {
-                    endpoint
-                        == std::net::SocketAddrV4::new(
-                            public_ip,
-                            reachability.advertised_tcp_port(network.listen_port),
-                        )
-                })
-        });
-        // Keep the runtime generation live until the supervisor admits the
-        // job-independent browse task. It then owns cancellation on disconnect.
+        let (network, revoke) = self
+            .standalone_p2p_egress("peer browse")
+            .map_err(anyhow::Error::msg)?;
+        // WHY: retirement can replace the supervisor's generation while we wait.
+        // Never hand the old source/route to a newly accepting supervisor.
         let runtime = self.ed2k_runtime.lock().await;
-        let can_dial = network.is_some()
-            && runtime.is_some()
+        ensure!(!revoke.is_cancelled(), "peer browse route retired");
+        let can_dial = runtime.is_some()
             && direct
-            && endpoint.port() != 0
-            && !endpoint.ip().is_unspecified()
-            && !endpoint.ip().is_multicast()
-            && !endpoint.ip().is_broadcast();
+            && self.browse_endpoint_allowed(&network, endpoint, user_hash);
         let (start, dial) = registry.start_or_dial(user_hash, endpoint.into(), can_dial)?;
         if let Some(dial) = dial {
-            let network = network.expect("direct browse requires the network configuration");
-            let hello = self.ed2k_hello_identity(network);
+            let hello = self.ed2k_hello_identity(&network);
             let server_state = runtime
                 .as_ref()
                 .map(|runtime| Arc::clone(&runtime.server_state));
@@ -99,6 +106,7 @@ impl EmulebbCore {
                 };
                 tokio::select! {
                     biased;
+                    () = revoke.cancelled() => {},
                     () = shutdown.cancelled() => {},
                     () = browse_disconnected_peer(dial, options) => {},
                 }
@@ -192,20 +200,32 @@ impl EmulebbCore {
         self.delete_friend(user_hash).await
     }
 
+    pub async fn change_download_source_ban(
+        &self,
+        id: emulebb_metadata::JobId,
+        source_id: DownloadSourceId,
+        scope: BanScope,
+        ban: bool,
+    ) -> Result<Option<BanOutcome>> {
+        let Some(source) = self.download_source(id, source_id).await? else {
+            return Ok(None);
+        };
+        let (ip, user_hash) = download_source_ban_keys(&source)?;
+        self.ed2k_transfers
+            .change_source_ban(ip, user_hash, scope, ban)
+            .await
+            .map(Some)
+    }
+
     pub async fn ban_download_source(
         &self,
         id: emulebb_metadata::JobId,
         source_id: DownloadSourceId,
     ) -> Result<Option<bool>> {
-        let Some(source) = self.download_source(id, source_id).await? else {
-            return Ok(None);
-        };
-        // Back the manual source ban with the enforced ban store (IP + user
-        // hash, 4h TTL) so the source is rejected on the next connect / source
-        // add (eMule CUpDownClient::Ban).
-        let (ip, user_hash) = download_source_ban_keys(&source)?;
-        self.ed2k_transfers.ban_client(ip, user_hash);
-        Ok(Some(true))
+        Ok(self
+            .change_download_source_ban(id, source_id, BanScope::Both, true)
+            .await?
+            .map(|outcome| outcome.banned))
     }
 
     pub async fn unban_download_source(
@@ -213,14 +233,10 @@ impl EmulebbCore {
         id: emulebb_metadata::JobId,
         source_id: DownloadSourceId,
     ) -> Result<Option<bool>> {
-        let Some(source) = self.download_source(id, source_id).await? else {
-            return Ok(None);
-        };
-        let (ip, user_hash) = download_source_ban_keys(&source)?;
-        self.ed2k_transfers
-            .ban_store()
-            .unban(ip, user_hash.as_ref());
-        Ok(Some(false))
+        Ok(self
+            .change_download_source_ban(id, source_id, BanScope::Both, false)
+            .await?
+            .map(|outcome| outcome.banned))
     }
 
     pub async fn remove_download_source(
@@ -258,4 +274,30 @@ fn download_source_ban_keys(
         "download source has no peer address or user hash to ban"
     );
     Ok((ip, hash))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn browse_waiting_for_runtime_rejects_a_retired_route() {
+        let root = unique_runtime_dir("browse-retired-route");
+        let (core, _) = crate::tests::download_preparation::local_preparation_core_with_port(
+            &root, [0x52; 16], None, 0,
+        );
+        core.connect_ed2k().await.unwrap();
+        let peer = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let SocketAddr::V4(endpoint) = peer.local_addr().unwrap() else {
+            unreachable!();
+        };
+        let runtime = core.ed2k_runtime.lock().await;
+        let mut browse = std::pin::pin!(core.start_peer_browse(endpoint, None, None, true));
+        assert!(futures_util::poll!(browse.as_mut()).is_pending());
+        core.publish_p2p_binding(None, None, false);
+        drop(runtime);
+        assert!(browse.await.is_err());
+        core.disconnect_ed2k().await.unwrap();
+        core.drain_persistence().await.unwrap();
+    }
 }

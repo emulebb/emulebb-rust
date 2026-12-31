@@ -374,6 +374,11 @@ pub(crate) fn encode_reask_callback_udp(
 /// or drop a legacy udp_version <= 3 sender). We still require a full file hash so
 /// the relayed `OP_REASKCALLBACKTCP` carries a decodable hash.
 pub(crate) fn decode_reask_callback_udp(body: &[u8]) -> Result<ReaskCallbackUdp> {
+    // Two hashes, the 16-bit part count and its largest bitfield, then
+    // the source count. Bound the copy before allocating a held relay.
+    if body.len() > 32 + 2 + 8192 + 2 {
+        bail!("oversized OP_REASKCALLBACKUDP body ({})", body.len());
+    }
     if body.len() < 32 {
         bail!("short OP_REASKCALLBACKUDP body ({})", body.len());
     }
@@ -590,6 +595,8 @@ mod tests {
         assert!(decode_reask_ack(&[], 2).is_err());
         assert!(decode_part_status(&[1], 0).is_err());
         assert!(decode_reask_callback_udp(&[0u8; 20]).is_err()); // < 32 (two hashes)
+        assert!(decode_reask_callback_udp(&[1; 8228]).is_ok());
+        assert!(decode_reask_callback_udp(&[1; 8229]).is_err());
     }
 
     fn buddy() -> Ed2kHash {

@@ -321,6 +321,33 @@ async fn source_file_description_matches_identity_and_survives_rediscovery_and_r
         });
     assert_eq!(sources[0].file_comment, "verified source comment");
     assert_eq!(sources[0].file_rating, 5);
+
+    // Explicit withdrawal by the peer differs from a fresh source hint.
+    reloaded
+        .remember_source_file_description(
+            job.token,
+            Ed2kSourceHint {
+                ip: "198.51.100.48".to_string(),
+                tcp_port: 53002,
+                user_hash: Some(user_hash),
+                connect_options: None,
+                file_comment: String::new(),
+                file_rating: 0,
+            },
+        )
+        .await
+        .unwrap();
+    let page = reloaded
+        .download_comments_after(job.token, 0, 10)
+        .await
+        .unwrap();
+    assert!(page.comments.is_empty());
+    let peers = reloaded
+        .download_sources_after(job.token, 0, 10)
+        .await
+        .unwrap();
+    assert_eq!(peers.sources.len(), 1);
+    assert_eq!(peers.sources[0].source.tcp_port, 4662);
 }
 
 #[tokio::test]

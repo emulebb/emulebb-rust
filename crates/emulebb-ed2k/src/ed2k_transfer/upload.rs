@@ -88,17 +88,33 @@ impl Ed2kSecureIdentBindOutcome {
 }
 
 impl Ed2kTransferRuntime {
+    pub(crate) async fn attach_upload_listener(&self, cancel: tokio_util::sync::CancellationToken) {
+        self.upload_queue.lock().await.attach_listener(cancel);
+    }
+
+    pub(crate) async fn detach_cancelled_upload_listener(&self) {
+        self.upload_queue.lock().await.detach_cancelled_listener();
+    }
+
     /// Apply inbound uploader queue policy to the live runtime.
     pub async fn apply_upload_queue_policy(&self, policy: &Ed2kUploadQueueRuntimeConfig) {
-        self.upload_queue
-            .lock()
-            .await
-            .configure(upload_queue_config_from_policy(policy));
+        self.configure_upload_queue(upload_queue_config_from_policy(policy))
+            .await;
     }
 
     /// Return the currently active inbound uploader queue policy.
     pub async fn upload_queue_policy_snapshot(&self) -> Ed2kUploadQueueRuntimeConfig {
         upload_queue_policy_from_config(self.upload_queue.lock().await.config())
+    }
+
+    pub(crate) async fn known_callback_identity(
+        &self,
+        endpoint: std::net::SocketAddr,
+    ) -> Option<([u8; 16], u8)> {
+        self.upload_queue
+            .lock()
+            .await
+            .callback_identity(endpoint, Instant::now())
     }
 
     /// Return the current rate-aware upload slot capacity state.
@@ -109,10 +125,13 @@ impl Ed2kTransferRuntime {
             .capacity_snapshot(Instant::now())
     }
 
-    /// Override inbound uploader queue policy for controlled scenarios and tests.
-    #[cfg(test)]
+    /// Keep the synchronous reader independent of queue contention. Publish
+    /// under the same guard so concurrent policy writes cannot reorder.
     pub(crate) async fn configure_upload_queue(&self, config: super::Ed2kUploadQueueConfig) {
-        self.upload_queue.lock().await.configure(config);
+        let mut queue = self.upload_queue.lock().await;
+        queue.configure(config);
+        self.served_buddy_policy.lock().upload_bytes_per_sec =
+            queue.config().upload_limit_bytes_per_sec;
     }
 
     /// Admit or refresh one inbound uploader session and return the queue-visible state.
@@ -332,16 +351,42 @@ impl Ed2kTransferRuntime {
         );
     }
 
+    /// Read the already selected complete files under the caller's catalog
+    /// guard. Never wait on the upload queue or issue a peer query for a tag.
+    pub fn keyword_complete_sources(
+        &self,
+        catalog: &super::IndexedSharedCatalog,
+        files: &[(&str, u64)],
+    ) -> anyhow::Result<Vec<u32>> {
+        anyhow::ensure!(
+            files.len() <= 200,
+            "keyword source sample exceeds packet limit"
+        );
+        if files.is_empty() {
+            return Ok(Vec::new());
+        }
+        let Ok(queue) = self.upload_queue.try_lock() else {
+            return Ok(vec![1; files.len()]);
+        };
+        Ok(queue.keyword_complete_sources(catalog, files, Instant::now()))
+    }
+
     pub(crate) async fn observe_tcp_requester_file_state(
         &self,
         handle: &Ed2kUploadSessionHandle,
         part_status: Option<&[bool]>,
         complete_source_count: u16,
+        observation: Option<(Instant, super::ShareMembershipRevision)>,
     ) {
         self.upload_queue
             .lock()
             .await
-            .observe_tcp_requester_file_state(handle, part_status, complete_source_count);
+            .observe_tcp_requester_file_state(
+                handle,
+                part_status,
+                complete_source_count,
+                observation,
+            );
     }
 
     /// Purge upload-queue waiters whose requested file is no longer shared
@@ -595,6 +640,10 @@ impl Ed2kTransferRuntime {
             .note_uploaded_bytes(handle, byte_count, now)
     }
 
+    pub(crate) async fn next_upload_send_at(&self) -> Option<Instant> {
+        self.upload_queue.lock().await.next_upload_send_at()
+    }
+
     pub(crate) async fn reserve_upload_payload_budget(
         &self,
         byte_count: u64,
@@ -630,6 +679,18 @@ impl Ed2kTransferRuntime {
             .lock()
             .await
             .release_session(handle, Instant::now());
+        self.flush_released_upload(handle).await;
+    }
+
+    pub(crate) async fn retire_local_upload_session(&self, handle: &Ed2kUploadSessionHandle) {
+        self.upload_queue
+            .lock()
+            .await
+            .retire_local_session(handle, Instant::now());
+        self.flush_released_upload(handle).await;
+    }
+
+    async fn flush_released_upload(&self, handle: &Ed2kUploadSessionHandle) {
         // Drain any demand-upload bytes a contended per-fragment `try_write` left
         // parked for this file (RUST-PAR-025 Note-1). Session release is off the
         // hot path, so this final flush may block briefly on the catalog write lock
@@ -647,11 +708,17 @@ impl Ed2kTransferRuntime {
     /// promote-connect could not be established (RUST-PAR-020 U-GAP3: the fork's
     /// failed-admission / no-socket removal, UploadQueue.cpp:330-339,841-856).
     /// Called from the promote-connect driver's failure path.
-    pub(crate) async fn note_failed_upload_promotion(&self, peer: &Ed2kUploadPeerIdentity) {
-        self.upload_queue
-            .lock()
-            .await
-            .note_failed_promotion(peer, Instant::now());
+    pub(crate) async fn note_failed_upload_promotion(
+        &self,
+        peer: &Ed2kUploadPeerIdentity,
+        handle: &Ed2kUploadSessionHandle,
+    ) {
+        let mut queue = self.upload_queue.lock().await;
+        // A grant cancelled while connect was pending is not a failed dial.
+        // Check under the retirement lock before charging an IP-wide cooldown.
+        if !handle.is_cancelled() {
+            queue.note_failed_promotion(peer, Instant::now());
+        }
     }
 
     /// Drain the granted-but-disconnected waiter promotions that need an
@@ -715,6 +782,55 @@ impl Ed2kTransferRuntime {
             connection_id,
             live_same_ip_connections,
         )
+    }
+
+    /// Resolve the row and phase, apply the operator decision and retire any
+    /// affected upload ownership without dropping the queue guard between steps.
+    pub async fn change_upload_ban(
+        &self,
+        id: &str,
+        waiting: bool,
+        scope: crate::ban_store::BanScope,
+        ban: bool,
+    ) -> anyhow::Result<Option<crate::ban_store::BanOutcome>> {
+        self.upload_queue
+            .lock()
+            .await
+            .change_upload_ban(id, waiting, scope, ban, Instant::now())
+    }
+
+    pub async fn change_source_ban(
+        &self,
+        ip: Option<std::net::Ipv4Addr>,
+        peer: Option<[u8; 16]>,
+        scope: crate::ban_store::BanScope,
+        ban: bool,
+    ) -> anyhow::Result<crate::ban_store::BanOutcome> {
+        use crate::ban_store::{BanKeys, BanOrigin};
+        self.upload_queue
+            .lock()
+            .await
+            .change_ban(
+                Some(BanKeys::new(ip, peer)),
+                BanOrigin::DownloadSource,
+                None,
+                scope,
+                ban,
+                Instant::now(),
+            )?
+            .ok_or_else(|| anyhow::anyhow!("missing download source identity"))
+    }
+
+    pub async fn revoke_client_ban(&self, id: uuid::Uuid) -> Option<crate::ban_store::BanKey> {
+        let mut queue = self.upload_queue.lock().await;
+        let key = self.ban_store.revoke(id)?;
+        queue.promote_after_unban(Instant::now());
+        let scope = match key {
+            crate::ban_store::BanKey::Ipv4(_) => "ipv4",
+            crate::ban_store::BanKey::Peer(_) => "peer",
+        };
+        tracing::info!(scope, "revoked a client ban");
+        Some(key)
     }
 
     /// Release one queue-visible upload client selected from REST management state.

@@ -2,7 +2,6 @@ use super::*;
 use emulebb_index::FileIndex;
 use emulebb_metadata::MetadataFileImportRecord;
 use std::fs;
-use std::sync::atomic::AtomicU64;
 
 #[tokio::test]
 async fn watched_root_recovery_reconciles_deletion_and_creation_without_scanning_sibling() {
@@ -214,13 +213,13 @@ async fn background_scan_reports_failure_and_clears_it_on_retry() {
 
 /// Allocate a unique scratch directory under the system temp root.
 fn scratch_dir(label: &str) -> PathBuf {
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
-    let unique = COUNTER.fetch_add(1, Ordering::Relaxed);
+    // A retained profile can outlive its process and the OS can reuse the PID.
+    // Claim a fresh directory exclusively, even when a previous run failed.
     let dir = std::env::temp_dir().join(format!(
-        "emulebb-shared-scan-{label}-{}-{unique}",
-        std::process::id(),
+        "emulebb-shared-scan-{label}-{}",
+        uuid::Uuid::new_v4().simple(),
     ));
-    fs::create_dir_all(&dir).expect("create scratch dir");
+    fs::create_dir(&dir).expect("reserve fresh scratch dir");
     dir
 }
 
@@ -277,6 +276,7 @@ async fn watched_child_keeps_its_policy_without_duplicate_hash_planning() {
             retained,
             Arc::new(SharedFileIgnorePolicy::default()),
             metadata,
+            || true,
         )
         .await
         .unwrap();
@@ -990,6 +990,300 @@ async fn reload_returns_cached_files_after_admitting_new_memberships() {
 }
 
 #[tokio::test]
+async fn warm_reload_reuses_only_a_current_complete_catalog() {
+    let root = scratch_dir("warm-reload");
+    let path = root.join("Current.bin");
+    fs::write(&path, b"unchanged bytes").unwrap();
+    let core =
+        EmulebbCore::new_in_memory("test", emulebb_index::FileIndex::in_memory().unwrap()).unwrap();
+    configure_test_root(&core, &root).await;
+    let catalog = core.ed2k_transfers.shared_catalog();
+    let first = core.reload_shared_directories().await.unwrap();
+    assert_eq!(first.len(), 1);
+    let published = catalog.read().await.source_membership_revision();
+    let first_scan = core
+        .metadata_store
+        .shared_root_scan_completion(&root)
+        .unwrap()
+        .unwrap();
+    let second = core.reload_shared_directories().await.unwrap();
+    assert_eq!(second[0].hash, first[0].hash);
+    assert!(catalog.read().await.publication_inputs_current(&published));
+    assert_eq!(
+        core.metadata_store
+            .shared_root_scan_completion(&root)
+            .unwrap(),
+        Some((first_scan.0, first_scan.1 + 1))
+    );
+
+    // A cancelled prior root transaction leaves safety dirty. A sequence
+    // of unchanged commits cannot clear it on behalf of the missing owner.
+    drop(
+        core.ed2k_transfers
+            .begin_category_root_mutation()
+            .await
+            .unwrap(),
+    );
+    assert!(
+        !core
+            .ed2k_transfers
+            .can_reuse_complete_shared_catalog()
+            .await
+            .unwrap()
+    );
+    core.reload_shared_directories().await.unwrap();
+    assert!(!catalog.read().await.publication_inputs_current(&published));
+
+    // Even identical SQL evidence is insufficient after an in-memory edit.
+    catalog.write().await.replace_with(Vec::new());
+    assert!(
+        !core
+            .ed2k_transfers
+            .can_reuse_complete_shared_catalog()
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        core.reload_shared_directories().await.unwrap()[0].hash,
+        first[0].hash
+    );
+
+    fs::remove_file(&path).unwrap();
+    assert!(core.reload_shared_directories().await.unwrap().is_empty());
+    assert!(catalog.read().await.is_empty());
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn staged_reload_inline_successor_reclaims_interrupted_inventory() -> Result<()> {
+    let root = scratch_dir("inline-claim");
+    let path = root.join("Sample.bin");
+    fs::write(&path, b"sample")?;
+    let core = EmulebbCore::new_in_memory("test", FileIndex::in_memory()?)?;
+    let store = &core.metadata_store;
+    store.create_library_root(&root, false, true)?.unwrap();
+    let cut = store.shared_root_scan_watermark(&root)?;
+    let old = store.begin_scan_inventory(|| Ok(()))?;
+    let file = emulebb_metadata::MetadataScanFile {
+        path: long_path(&path),
+        file_size: 6,
+        disk_key: "disk".into(),
+        fingerprint: None,
+    };
+    store.append_scan_inventory(old, [(cut, file)])?;
+
+    // The predecessor went away before sealing. An inline walk must also
+    // revoke it, without ever publishing the abandoned observations.
+    let inline = scan_current_roots(&core, store.shared_directory_roots()?).await?;
+    assert!(inline.stage.is_none());
+    assert_eq!(inline.files.len(), 1);
+    assert!(
+        store
+            .seal_scan_inventory(old, [(cut, 1, false)])
+            .unwrap_err()
+            .is::<RootScanSuperseded>()
+    );
+    core.begin_shutdown();
+    let error = persist_scanned_roots(&core, inline.root_files)
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        error.downcast_ref::<crate::persistence_owner::PersistenceError>(),
+        Some(crate::persistence_owner::PersistenceError::Closing)
+    ));
+    assert_eq!(store.shared_root_scan_watermark(&root)?, cut);
+    core.drain_persistence().await?;
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn staged_reload_observes_shutdown_even_without_file_candidates() -> Result<()> {
+    let root = scratch_dir("cancel-walk");
+    fs::write(root.join("known.met"), b"ignored")?;
+    let core = EmulebbCore::new_in_memory("test", FileIndex::in_memory()?)?;
+    let store = &core.metadata_store;
+    store.create_library_root(&root, false, true)?.unwrap();
+    let cut = store.shared_root_scan_watermark(&root)?;
+    let worker = core.clone();
+    let checks = Cell::new(0);
+    let result = scan_shared_directory_roots(
+        store.shared_directory_roots()?,
+        load_shared_file_ignore_policy(&core)?,
+        store.clone(),
+        move || {
+            checks.set(checks.get() + 1);
+            if checks.get() == 4 {
+                worker.begin_shutdown();
+            }
+            !worker.is_shutting_down()
+        },
+    )
+    .await;
+    let Err(error) = result else {
+        panic!("shutdown cannot return an apparently complete scan");
+    };
+    assert!(matches!(
+        error.downcast_ref::<crate::persistence_owner::PersistenceError>(),
+        Some(crate::persistence_owner::PersistenceError::Closing)
+    ));
+    assert_eq!(store.shared_root_scan_watermark(&root)?, cut);
+    core.drain_persistence().await?;
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn cold_scan_hash_queue_replays_all_pages_in_native_path_order() {
+    let root = scratch_dir("cold-page");
+    let core = EmulebbCore::new_in_memory("test", FileIndex::in_memory().unwrap()).unwrap();
+    configure_test_root(&core, &root).await;
+    let rows = emulebb_metadata::MetadataScanInventory::PAGE_ROWS;
+    let mut paths = (0..rows + 3)
+        .map(|index| root.join(format!("candidate-{index:04}.bin")))
+        .collect::<Vec<_>>();
+    // UTF-16LE and bytewise components order these names differently.
+    paths.extend([root.join("\u{0100}.bin"), root.join("z.bin")]);
+    for path in &paths {
+        fs::write(path, b"payload").unwrap();
+    }
+    paths.sort();
+    let scan = scan_shared_files(&core).await.unwrap();
+    let (stage, count) = scan.stage.unwrap();
+    assert_eq!(count, paths.len());
+    let plan = inventory::plan_scan(
+        &core,
+        scan.files,
+        scan.stage,
+        ReloadScope::Full,
+        scan.ignore_rules_revision,
+    )
+    .await
+    .unwrap();
+    assert_eq!(plan.stats.planned_hash_count, count);
+    let mut queue = plan.to_hash;
+    assert_eq!(queue.buffered(), 0);
+    queue.publish(&core).await.unwrap();
+    let progress = reload_progress_snapshot(&core);
+    assert_eq!(progress.planned_hash_bytes, count as u64 * 7);
+    assert_eq!(progress.upcoming.len(), 50);
+    assert_eq!(progress.upcoming[49].id, "hash-000049");
+    assert_eq!(queue.buffered(), rows);
+    for (index, expected) in paths.into_iter().enumerate() {
+        let target = queue.next(&core).await.unwrap().unwrap();
+        // Windows enumeration opens the verbatim path even for short names.
+        let expected = long_path(&expected);
+        assert_eq!(target.path, expected);
+        assert_eq!(target.key, expected);
+        assert_eq!(target.reason, "new");
+        assert_eq!(target.id, format!("hash-{index:06}"));
+        assert_eq!(target.order, index);
+        assert!(queue.buffered() < rows);
+    }
+    assert!(queue.next(&core).await.unwrap().is_none());
+    core.metadata_store.finish_scan_inventory(stage).unwrap();
+    assert!(
+        core.metadata_store
+            .scan_hash_page(stage, None)
+            .unwrap_err()
+            .is::<RootScanSuperseded>()
+    );
+    fs::remove_dir_all(&root).unwrap();
+}
+
+#[tokio::test]
+async fn staged_reload_preserves_newer_points_and_rejects_interrupted_or_old_batches() {
+    let root = scratch_dir("staged-reload");
+    let original = root.join("Previous.bin");
+    fs::write(&original, b"previously published").unwrap();
+    let core = EmulebbCore::new_in_memory("test", FileIndex::in_memory().unwrap()).unwrap();
+    configure_test_root(&core, &root).await;
+    let first = core
+        .reload_shared_directories()
+        .await
+        .unwrap()
+        .pop()
+        .unwrap();
+    let store = &core.metadata_store;
+    let prior = store.shared_root_scan_completion(&root).unwrap();
+    let rows = emulebb_metadata::MetadataScanInventory::PAGE_ROWS;
+    for index in 0..rows {
+        fs::write(
+            root.join(format!("Copy-{index:03}.bin")),
+            b"identical payload",
+        )
+        .unwrap();
+    }
+    let interrupted = scan_shared_files(&core).await.unwrap();
+    let (old, count) = interrupted.stage.unwrap();
+    assert_eq!(count, rows + 1);
+    assert!(interrupted.files.is_empty());
+    let cut = interrupted
+        .root_files
+        .iter()
+        .find(|snapshot| snapshot.root == root)
+        .unwrap()
+        .watermark;
+    let page = store.scan_inventory_page(old, Some(cut), None).unwrap();
+    assert_eq!(page.len(), rows);
+    let checks = page
+        .into_iter()
+        .map(|file| (file.path, None))
+        .collect::<Vec<_>>();
+    store
+        .validate_scan_inventory_page(old, cut, &checks)
+        .unwrap();
+    assert!(
+        store
+            .commit_scan_inventory_root(&root, &cut, old, false, || Ok(()))
+            .is_err()
+    );
+    assert_eq!(store.shared_root_scan_completion(&root).unwrap(), prior);
+    assert!(core.share(&first.hash).await.is_some());
+
+    let scan = scan_shared_files(&core).await.unwrap();
+    assert!(
+        store
+            .scan_inventory_page(old, None, None)
+            .unwrap_err()
+            .is::<RootScanSuperseded>()
+    );
+    let added = root.join("New.bin");
+    fs::write(&added, b"newer point admission").unwrap();
+    let admission = core
+        .share_local_file(LocalShareCreate {
+            path: added.to_string_lossy().into_owned(),
+            name: None,
+        })
+        .await
+        .unwrap();
+    persist_scanned_roots(&core, scan.root_files).await.unwrap();
+    assert!(
+        publish_reload_catalog(&core, false, || true)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert!(core.share(&first.hash).await.is_some());
+    assert!(core.share(&admission.hash).await.is_some());
+
+    let cold = core.reload_shared_directories().await.unwrap();
+    assert_eq!(cold.len(), 3);
+    let catalog = core.ed2k_transfers.shared_catalog();
+    let published = catalog.read().await.source_membership_revision();
+    assert_eq!(core.reload_shared_directories().await.unwrap().len(), 3);
+    let progress = core.shared_directories().await.reload_progress;
+    assert_eq!(progress.scanned_count, rows + 2);
+    assert_eq!(progress.reused_count, rows + 2);
+    assert_eq!(progress.planned_hash_count, 0);
+    assert!(catalog.read().await.publication_inputs_current(&published));
+    fs::remove_file(original).unwrap();
+    assert_eq!(core.reload_shared_directories().await.unwrap().len(), 2);
+    assert!(core.share(&first.hash).await.is_none());
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
 async fn synchronous_and_detached_reloads_share_one_execution_gate() {
     let core =
         EmulebbCore::new_in_memory("test", emulebb_index::FileIndex::in_memory().unwrap()).unwrap();
@@ -1166,6 +1460,121 @@ async fn incremental_reload_skips_unchanged_failed_source_and_retries_changed_id
     assert_eq!(retried.stats.new_count, 1);
     assert_eq!(retried.stats.skipped_failed_count, 0);
     fs::remove_dir_all(&root).ok();
+}
+
+#[tokio::test]
+async fn reload_failure_cooldown_expires_only_for_retryable_sources() {
+    let root = scratch_dir("reload-failure-expiry");
+    let source = root.join("Sample.bin");
+    fs::write(&source, b"unchanged file").unwrap();
+    let core = EmulebbCore::new_in_memory("test", FileIndex::in_memory().unwrap()).unwrap();
+    let (key, size, fingerprint) = Ed2kTransferRuntime::scanned_source_identity(&source).unwrap();
+    for (reason, delay) in [
+        (INGEST_FAILURE, INGEST_RETRY_SECONDS),
+        (INGEST_IO_FAILURE, IO_RETRY_SECONDS),
+    ] {
+        core.metadata_store
+            .upsert_shared_source_failure(&key, size, fingerprint.as_ref(), reason)
+            .unwrap();
+        let failures = core.metadata_store.shared_source_failures().unwrap();
+        let retry_at = failures[0].updated_at_s + delay;
+        for (now, expected) in [(retry_at - 1, 0), (retry_at, 1)] {
+            let plan = plan_incremental_reload_at(
+                &core,
+                vec![scanned_file(&source)],
+                ReloadScope::Full,
+                now,
+            )
+            .await
+            .unwrap();
+            assert_eq!(plan.to_hash.len(), expected);
+        }
+    }
+    core.metadata_store
+        .upsert_shared_source_failure(&key, size, fingerprint.as_ref(), "excluded")
+        .unwrap();
+    let plan = plan_incremental_reload_at(
+        &core,
+        vec![scanned_file(&source)],
+        ReloadScope::Full,
+        i64::MAX,
+    )
+    .await
+    .unwrap();
+    assert!(plan.to_hash.is_empty());
+    fs::remove_dir_all(&root).unwrap();
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn reload_retries_unchanged_unwatched_source_after_writer_closes_and_restart() {
+    let dir = scratch_dir("reload-sharing-conflict");
+    let root = dir.join("shared");
+    fs::create_dir(&root).unwrap();
+    let source = root.join("Sample.bin");
+    fs::write(&source, b"stable bytes").unwrap();
+    let db = dir.join("metadata.sqlite");
+    let transfers = dir.join("transfers");
+    let core = EmulebbCore::new("test", FileIndex::open(&db).unwrap(), &transfers).unwrap();
+    configure_test_root(&core, &root).await;
+    let writer = fs::OpenOptions::new().write(true).open(&source).unwrap();
+    let scanned = scanned_file(&source);
+    let fingerprint = scanned.source_fingerprint.clone().unwrap();
+    let plan = plan_incremental_reload(&core, vec![scanned]).await.unwrap();
+    let revision = core.metadata_store.shared_ignore_rules_revision();
+    assert!(
+        !hash_reload_targets(&core, plan.to_hash, revision)
+            .await
+            .unwrap()
+    );
+    assert!(core.shares().await.is_empty());
+    let failures = core.metadata_store.shared_source_failures().unwrap();
+    assert_eq!(failures.len(), 1);
+    assert_eq!(failures[0].reason, INGEST_IO_FAILURE);
+    let retry_at = failures[0].updated_at_s + IO_RETRY_SECONDS;
+    assert!(
+        plan_incremental_reload(&core, vec![scanned_file(&source)])
+            .await
+            .unwrap()
+            .to_hash
+            .is_empty()
+    );
+    drop(writer);
+    core.drain_persistence().await.unwrap();
+    drop(core);
+
+    let restarted = EmulebbCore::new("test", FileIndex::open(&db).unwrap(), &transfers).unwrap();
+    let scanned = scanned_file(&source);
+    assert!(fingerprint.safely_matches(scanned.source_fingerprint.as_ref().unwrap()));
+    let plan = plan_incremental_reload_at(&restarted, vec![scanned], ReloadScope::Full, retry_at)
+        .await
+        .unwrap();
+    assert_eq!(plan.to_hash.len(), 1);
+    let revision = restarted.metadata_store.shared_ignore_rules_revision();
+    assert!(
+        hash_reload_targets(&restarted, plan.to_hash, revision)
+            .await
+            .unwrap()
+    );
+    assert!(
+        restarted
+            .metadata_store
+            .shared_source_failures()
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        restarted.reload_shared_directories().await.unwrap().len(),
+        1
+    );
+    assert!(
+        plan_incremental_reload(&restarted, vec![scanned_file(&source)])
+            .await
+            .unwrap()
+            .to_hash
+            .is_empty()
+    );
+    restarted.drain_persistence().await.unwrap();
 }
 
 #[tokio::test]
@@ -1651,6 +2060,165 @@ fn unreadable_root_is_skipped_without_aborting() {
     assert!(output.is_empty());
 }
 
+fn fail_walk_at(core: &EmulebbCore, path: Option<&Path>) {
+    let mut policy = (*load_shared_file_ignore_policy(core).unwrap()).clone();
+    policy.unreadable = path.map(long_path);
+    *core.shared_file_ignore_cache.policy.lock().unwrap() = Some(Arc::new(policy));
+}
+
+async fn finish_incomplete_retry(core: &EmulebbCore) {
+    fail_walk_at(core, None);
+    tokio::time::pause();
+    tokio::time::advance(INCOMPLETE_RETRY_DELAY).await;
+    tokio::time::resume();
+    tokio::time::timeout(std::time::Duration::from_secs(10), drain_reload(core))
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn incomplete_walk_retries_unwatched_subtree_without_rehashing_healthy_sibling() {
+    let root = scratch_dir("incomplete-walk");
+    let missed = root.join("missed");
+    let healthy = root.join("healthy");
+    fs::create_dir(&missed).unwrap();
+    fs::create_dir(&healthy).unwrap();
+    let source = missed.join("Retained.bin");
+    let deleted = missed.join("Deleted.bin");
+    let changed = healthy.join("Changed.bin");
+    fs::write(&source, b"retained bytes").unwrap();
+    fs::write(&deleted, b"deleted bytes").unwrap();
+    fs::write(&changed, b"original bytes").unwrap();
+    fs::write(healthy.join("Ignored.part"), b"ignored bytes").unwrap();
+    let core = EmulebbCore::new_in_memory("test", FileIndex::in_memory().unwrap()).unwrap();
+    configure_test_root(&core, &root).await;
+    let initial = core.reload_shared_directories().await.unwrap();
+    assert_eq!(initial.len(), 3);
+    let retained = initial
+        .iter()
+        .find(|share| share.name == "Retained.bin")
+        .unwrap();
+    let store = &core.metadata_store;
+    let completion = store.shared_root_scan_completion(&root).unwrap().unwrap();
+    let status = || store.library_root(completion.0).unwrap().unwrap();
+    assert!(!status().scan_required);
+
+    fail_walk_at(&core, Some(&missed));
+    fs::write(&changed, b"a different and longer payload").unwrap();
+    let visible = core.reload_shared_directories().await.unwrap();
+    assert_eq!(visible.len(), 1);
+    assert_eq!(visible[0].name, "Changed.bin");
+    assert!(initial.iter().all(|item| item.hash != visible[0].hash));
+    assert!(core.share(&retained.hash).await.is_none());
+    assert!(status().accessible && status().scan_required);
+    assert_eq!(
+        store.shared_root_scan_completion(&root).unwrap(),
+        Some(completion)
+    );
+
+    fs::remove_file(&deleted).unwrap();
+    finish_incomplete_retry(&core).await;
+    assert!(!status().scan_required);
+    assert_eq!(core.shares().await.len(), 2);
+    assert!(core.share(&retained.hash).await.is_some());
+    assert!(core.share(&visible[0].hash).await.is_some());
+    assert_eq!(core.shared_directory_reload_progress().hashed_count, 0);
+    core.drain_persistence().await.unwrap();
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn incomplete_stat_preserves_newer_admission_and_rearms_on_startup() {
+    let base = scratch_dir("incomplete-stat");
+    // Drop runtime-owned SQLite handles before removing the Windows profile.
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(exercise_incomplete_stat_restart(&base));
+    fs::remove_dir_all(base).unwrap();
+}
+
+async fn exercise_incomplete_stat_restart(base: &Path) {
+    let root = base.join("shared");
+    fs::create_dir(&root).unwrap();
+    let file = root.join("Sample.bin");
+    fs::write(&file, b"original sample").unwrap();
+    let db = base.join("metadata.sqlite");
+    let transfers = base.join("transfers");
+    let open = || EmulebbCore::new("test", FileIndex::open(&db).unwrap(), &transfers).unwrap();
+    let core = open();
+    configure_test_root(&core, &root).await;
+    let original = core
+        .reload_shared_directories()
+        .await
+        .unwrap()
+        .pop()
+        .unwrap();
+    let (id, _) = core
+        .metadata_store
+        .shared_root_scan_completion(&root)
+        .unwrap()
+        .unwrap();
+    fail_walk_at(&core, Some(&file));
+    let scan = scan_shared_files(&core).await.unwrap();
+    let added = root.join("New.bin");
+    fs::write(&added, b"newer sample").unwrap();
+    // The public entry point assigns membership and a point revision.
+    // The scan worker's hash-only helper has no root intent.
+    let admission = core
+        .share_local_file(LocalShareCreate {
+            path: added.to_str().unwrap().to_owned(),
+            name: None,
+        })
+        .await
+        .unwrap();
+    assert!(core.share(&admission.hash).await.is_some());
+    persist_scanned_roots(&core, scan.root_files).await.unwrap();
+    assert!(
+        publish_reload_catalog(&core, false, || true)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert!(core.share(&original.hash).await.is_none());
+    assert!(core.share(&admission.hash).await.is_some());
+    core.drain_persistence().await.unwrap();
+    drop(core);
+
+    let restarted = open();
+    let status = || restarted.metadata_store.library_root(id).unwrap().unwrap();
+    assert!(status().scan_required);
+    fail_walk_at(&restarted, Some(&file));
+    // The configured startup pass encounters the same fault. No watcher
+    // event or second manual reload is available after access returns.
+    restarted
+        .reload_shared_directories_detached()
+        .await
+        .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while !restarted
+            .shared_reload_control
+            .state
+            .lock()
+            .unwrap()
+            .sleeping
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(status().scan_required);
+    assert!(restarted.share(&original.hash).await.is_none());
+    finish_incomplete_retry(&restarted).await;
+    assert!(!status().scan_required);
+    assert!(restarted.share(&original.hash).await.is_some());
+    assert!(restarted.share(&admission.hash).await.is_some());
+    restarted.drain_persistence().await.unwrap();
+}
+
 #[tokio::test]
 async fn root_scan_keeps_successful_membership_separate_from_offline_root() {
     let available = scratch_dir("available-root");
@@ -1668,10 +2236,14 @@ async fn root_scan_keeps_successful_membership_separate_from_offline_root() {
         .to_vec();
     metadata.replace_shared_directory_roots(&roots).unwrap();
     let offline_watermark = metadata.shared_root_scan_watermark(&offline).unwrap();
-    let scan =
-        scan_shared_directory_roots(roots, Arc::new(SharedFileIgnorePolicy::default()), metadata)
-            .await
-            .unwrap();
+    let scan = scan_shared_directory_roots(
+        roots,
+        Arc::new(SharedFileIgnorePolicy::default()),
+        metadata,
+        || true,
+    )
+    .await
+    .unwrap();
     assert_eq!(scan.root_files.len(), 1);
     assert_eq!(scan.root_files[0].files.len(), 1);
     assert_eq!(scan.files.len(), 1);
@@ -1819,7 +2391,12 @@ async fn failed_full_scan_preserves_replacement_and_new_share_but_withdraws_offl
             .is_none()
     );
     assert!(core.shared_root_unpublished.load(Ordering::Acquire));
-    assert!(publish_reload_catalog(&core, true, || true).await.unwrap());
+    assert!(
+        publish_reload_catalog(&core, true, || true)
+            .await
+            .unwrap()
+            .is_some()
+    );
     assert!(!core.shared_root_unpublished.load(Ordering::Acquire));
     let offered = core.shares().await;
     assert_eq!(offered.len(), 2);
@@ -1906,7 +2483,12 @@ async fn successful_full_scan_keeps_newer_point_share_and_prunes_only_older_miss
         .await
         .unwrap();
     persist_scanned_roots(&core, scan.root_files).await.unwrap();
-    assert!(publish_reload_catalog(&core, false, || true).await.unwrap());
+    assert!(
+        publish_reload_catalog(&core, false, || true)
+            .await
+            .unwrap()
+            .is_some()
+    );
     assert_eq!(
         store.shared_root_scan_completion(&root).unwrap(),
         Some((root_id, 1))
@@ -1931,7 +2513,12 @@ async fn successful_full_scan_keeps_newer_point_share_and_prunes_only_older_miss
     persist_scanned_roots(&core, current.root_files)
         .await
         .unwrap();
-    assert!(publish_reload_catalog(&core, false, || true).await.unwrap());
+    assert!(
+        publish_reload_catalog(&core, false, || true)
+            .await
+            .unwrap()
+            .is_some()
+    );
     let offered = core.shares().await;
     assert_eq!(offered.len(), 1);
     assert_eq!(offered[0].hash, sibling_share.hash);
@@ -2116,6 +2703,7 @@ async fn outdated_ignore_snapshot_cannot_admit_or_withdraw_root_membership() {
             roots.clone(),
             load_shared_file_ignore_policy(&core).unwrap(),
             store.clone(),
+            || true,
         )
     };
     let rule = "*.private.bin";
@@ -2233,6 +2821,21 @@ fn initial_publish_cohort_is_small_first_and_bounded() {
 
 #[tokio::test]
 async fn empty_catalog_bootstrap_makes_files_publishable_before_full_scan() {
+    assert_initial_publish_cohort(true, true).await;
+}
+
+#[tokio::test]
+async fn cold_start_can_publish_before_the_first_root_health_tick() {
+    // Startup discards cached health even for a persisted, accessible root.
+    assert_initial_publish_cohort(false, true).await;
+}
+
+#[tokio::test]
+async fn cold_start_does_not_restore_a_withdrawn_root_from_a_partial_walk() {
+    assert_initial_publish_cohort(false, false).await;
+}
+
+async fn assert_initial_publish_cohort(cached_accessible: bool, durable_accessible: bool) {
     use std::future::{Future, poll_fn};
 
     let root = scratch_dir("initial-publish");
@@ -2250,7 +2853,7 @@ async fn empty_catalog_bootstrap_makes_files_publishable_before_full_scan() {
         watch_enabled: false,
         monitor_owned: false,
         shareable: true,
-        accessible: true,
+        accessible: cached_accessible,
     }];
     core.metadata_store
         .clone()
@@ -2259,7 +2862,7 @@ async fn empty_catalog_bootstrap_makes_files_publishable_before_full_scan() {
             watch_enabled: false,
             monitor_owned: false,
             shareable: true,
-            accessible: true,
+            accessible: durable_accessible,
         }])
         .unwrap();
 
@@ -2284,7 +2887,17 @@ async fn empty_catalog_bootstrap_makes_files_publishable_before_full_scan() {
     .unwrap();
 
     assert_eq!(bootstrap.progress.hashed_count, 3);
-    assert_eq!(core.ed2k_transfers.shared_catalog_count().await, 3);
+    let expected = if durable_accessible { 3 } else { 0 };
+    assert_eq!(core.ed2k_transfers.shared_catalog_count().await, expected);
+    assert_eq!(
+        core.state.lock().await.shared_directories[0].accessible,
+        cached_accessible,
+        "a partial scan must not replace the root health observation"
+    );
+    assert_eq!(
+        core.metadata_store.shared_directory_roots().unwrap()[0].accessible,
+        durable_accessible
+    );
     let progress = reload_progress_snapshot(&core);
     assert_eq!(progress.phase, "hashing");
     assert_eq!(progress.hashed_count, 3);

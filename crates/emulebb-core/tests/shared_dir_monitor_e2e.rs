@@ -14,11 +14,15 @@
 //! robust against settle-window jitter; the test is expected to take several
 //! seconds because the settle window is ~2s.
 
+#[path = "support/test_dir.rs"]
+mod test_dir;
+
 use std::{
     fs,
     path::PathBuf,
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant},
 };
+use test_dir::unique_test_dir;
 
 use emulebb_core::EmulebbCore;
 use emulebb_index::FileIndex;
@@ -48,18 +52,8 @@ async fn poll_share_presence(core: &EmulebbCore, name: &str, present: bool) -> b
     }
 }
 
-// SKIP on macOS: the auto-remove leg depends on a filesystem *delete* event
-// reaching `notify` promptly, but the macOS FSEvents backend coalesces/delays
-// delete events unreliably under CI load, so the removal is not observed within
-// any practical timeout even though the watcher is healthy (the create leg
-// passes). macOS is a compile/test-viable-only platform (not release-supported;
-// Windows x64 is the release target, Linux is runtime-proven), so this
-// behavioral watcher test runs on Linux + Windows where the delete event is
-// deterministic.
-#[cfg_attr(
-    target_os = "macos",
-    ignore = "macOS FSEvents delete-event latency; watcher is release-tested on Linux + Windows"
-)]
+// Exercise the native FSEvents path too. A one-sided rename or a delayed
+// removal must converge through the same verified, settled file checks.
 #[tokio::test(flavor = "multi_thread")]
 async fn live_monitor_auto_shares_relocates_and_removes_a_dropped_file() {
     let runtime_dir = unique_test_dir("monitor-e2e");
@@ -179,28 +173,4 @@ async fn live_monitor_auto_shares_relocates_and_removes_a_dropped_file() {
     // --- clean teardown: stop is idempotent and must not panic ---
     core.stop_shared_directory_monitor().await.unwrap();
     core.stop_shared_directory_monitor().await.unwrap(); // second stop is a no-op, not a panic
-
-    let _ = fs::remove_dir_all(&runtime_dir);
-}
-
-fn unique_test_dir(name: &str) -> PathBuf {
-    let stamp = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .expect("system clock before unix epoch")
-        .as_nanos();
-    let root = std::env::var_os("EMULEBB_RUST_TEST_SCRATCH")
-        .map(PathBuf::from)
-        .or_else(|| {
-            std::env::var_os("EMULEBB_WORKSPACE_OUTPUT_ROOT")
-                .map(PathBuf::from)
-                .map(|path| path.join("tmp"))
-        })
-        .unwrap_or_else(std::env::temp_dir);
-    let path = root.join(format!(
-        "emulebb-core-{name}-{}-{stamp}",
-        std::process::id()
-    ));
-    let _ = fs::remove_dir_all(&path);
-    fs::create_dir_all(&path).expect("create test dir");
-    path
 }

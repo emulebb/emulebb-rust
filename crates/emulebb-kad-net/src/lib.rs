@@ -19,10 +19,10 @@ pub use error::NetError;
 pub use obfuscation::ObfuscationLayer;
 pub use rate_limit::RateLimiter;
 pub use rpc::{
-    ForeignDatagramHandler, KadIpFilter, KadReplyTarget, KadUdpProbeReservation, ReceivedKadPacket,
-    RpcClassBudgetConfig, RpcConfig, RpcManager, RpcObservabilitySnapshot,
-    RpcResponseOpcodeSnapshot, RpcTrackerBucketSnapshot, RpcWorkClass, RpcWorkClassSnapshot,
-    SearchResponseRegistration,
+    DESTINATION_WINDOW, ForeignDatagramHandler, KadIpFilter, KadReplyTarget,
+    KadUdpProbeReservation, PUBLICATION_WINDOW_PPS, ReceivedKadPacket, RpcClassBudgetConfig,
+    RpcConfig, RpcManager, RpcObservabilitySnapshot, RpcResponseOpcodeSnapshot,
+    RpcTrackerBucketSnapshot, RpcWorkClass, RpcWorkClassSnapshot, SearchResponseRegistration,
 };
 pub use tracker::PacketTracker;
 pub use transport::{MockTransport, Transport, UdpTransport};

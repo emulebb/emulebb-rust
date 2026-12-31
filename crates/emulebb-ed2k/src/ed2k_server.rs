@@ -64,25 +64,28 @@ mod udp_callback;
 mod udp_runtime;
 pub use active_callback::{Ed2kCallbackRequestOptions, request_callback_on_server};
 pub use active_keyword::{
-    Ed2kKeywordSearchOptions, Ed2kUdpKeywordSearchOptions, search_keyword_servers,
-    search_keyword_udp_servers,
+    Ed2kKeywordSearchOptions, Ed2kUdpKeywordSearchOptions, Ed2kUdpKeywordSearchReport,
+    search_keyword_servers, search_keyword_udp_servers,
 };
 pub use active_source::{Ed2kSourceSearchOptions, search_source_servers};
 pub use active_source_udp::{
     Ed2kUdpSourceBatchSearchOptions, Ed2kUdpSourceBatchTarget, Ed2kUdpSourceSearchOptions,
     Ed2kUdpSourceSearchResult, search_source_udp_server_batches, search_source_udp_servers,
 };
+pub use background::source_batch::Ed2kServerSourceBatch;
+#[cfg(test)]
+use background::source_batch::search_source_batch_via_background_session;
 use background::{
     BackgroundSearchFailure, BackgroundServerSearchContext, BackgroundServerSearchRequest,
     PendingBackgroundServerSearch, fail_background_search_request, fail_pending_background_search,
     handle_background_udp_packet, log_search_result_page, start_background_server_search,
 };
 pub use background::{
-    Ed2kBackgroundCallbackDispatchOutcome, Ed2kBackgroundKeywordSearchOutcome,
-    Ed2kBackgroundSearchInterrupted, Ed2kServerSearchHandle, Ed2kServerSearchInbox,
-    Ed2kServerSourceBatchTarget, Ed2kServerSourceSearchResult, new_ed2k_server_search_channel,
-    publish_shared_catalog_via_background_session, request_callback_via_background_session,
-    search_keyword_via_background_session, search_source_batch_via_background_session,
+    Ed2kBackgroundCallbackDispatchOutcome, Ed2kBackgroundCallbackTarget,
+    Ed2kBackgroundKeywordSearchOutcome, Ed2kBackgroundSearchInterrupted, Ed2kServerSearchHandle,
+    Ed2kServerSearchInbox, Ed2kServerSourceBatchTarget, Ed2kServerSourceSearchResult,
+    new_ed2k_server_search_channel, publish_shared_catalog_via_background_session,
+    request_callback_via_background_session, search_keyword_via_background_session,
     search_source_via_background_session,
 };
 use diagnostics::{
@@ -155,7 +158,8 @@ use result_decoder::{
     decode_found_sources, decode_search_result_page, decode_udp_found_source_sets,
     decode_udp_search_result_pages,
 };
-pub use search_expr::{SearchCriteria, encode_kad_search_expression, flat_and_search_terms};
+pub(crate) use result_decoder::{decode_media_length, decode_media_u32};
+pub use search_expr::{SearchCriteria, encode_kad_search_expression, select_kad_search_keyword};
 use search_expr::{encode_search_request, encode_search_request_with_criteria};
 pub use server_control::{
     Ed2kServerControlHandle, Ed2kServerControlReceiver, ed2k_server_control_channel,
@@ -172,7 +176,7 @@ pub use server_events::{
     MAX_SERVERS_FROM_ONE_LIST, ed2k_server_list_event_channel,
 };
 pub use server_failure::{Ed2kServerFailure, Ed2kServerFailurePhase, Ed2kServerFailureReason};
-pub use server_met::{ParsedServerMetEntry, parse_server_met};
+pub use server_met::{ParsedServerMetEntry, parse_server_met, parse_server_met_with_count};
 pub use server_status::ServerUdpPollSchedule;
 use session::{Ed2kPacket, ProbeSearchState, ServerSession, ServerSessionPhase};
 use session_driver::{clear_server_connection_state, run_one_server_session};
@@ -180,13 +184,12 @@ use source_utils::{
     annotate_found_sources_server, ipv4_from_client_id, merge_found_sources, validate_found_sources,
 };
 pub use startup::OfferFilesPublishStats;
+pub(crate) use startup::format_media_length;
 use startup::{
     Ed2kUdpSourceRequestTarget, ServerSessionRole, encode_login_request, encode_source_request,
-    encode_udp_search_request, encode_udp_source_request_batch,
-    login_identity_for_server_transport, send_connected_server_startup,
+    encode_udp_search_request, encode_udp_source_request_batch, send_connected_server_startup,
     send_due_offer_files_advertisement, source_request_opcode, wait_for_offer_files_settle,
 };
-pub(crate) use startup::{ed2k_file_type_search_term, ed2k_offer_file_type};
 #[cfg(test)]
 use startup::{encode_offer_files_payload, offer_files_catalog_fingerprint, server_capabilities};
 use tag_codec::decode_ed2k_string;
@@ -374,25 +377,13 @@ const FT_AICH_HASH: u8 = 0x27;
 const FT_COMPLETE_SOURCES: u8 = 0x30;
 const FT_FOLDERNAME: u8 = 0x38;
 const FT_FILESIZE_HI: u8 = 0x3A;
-const FT_MEDIA_ARTIST: u8 = 0xD0;
-const FT_MEDIA_ALBUM: u8 = 0xD1;
-const FT_MEDIA_TITLE: u8 = 0xD2;
-const FT_MEDIA_LENGTH: u8 = 0xD3;
-const FT_MEDIA_BITRATE: u8 = 0xD4;
-const FT_MEDIA_CODEC: u8 = 0xD5;
-const FT_FILERATING: u8 = 0xF7;
-// ED2K search-ID file types (eserver 17.6+, OtherFunctions.h `ED2KFT_*`): the
-// integer FT_FILETYPE value published in OP_OFFERFILES. `GetED2KFileTypeSearchID`
-// folds Archive/CD-image to PROGRAM ("Pro"); an unknown type (ANY) publishes no
-// FT_FILETYPE tag at all. The earlier rust values (audio=7/video=8/archive=6)
-// were a non-stock enum.
-const ED2K_FILETYPE_ANY: u8 = 0;
-const ED2K_FILETYPE_AUDIO: u8 = 1;
-const ED2K_FILETYPE_VIDEO: u8 = 2;
-const ED2K_FILETYPE_IMAGE: u8 = 3;
-const ED2K_FILETYPE_PROGRAM: u8 = 4;
-const ED2K_FILETYPE_DOCUMENT: u8 = 5;
-
+pub(crate) const FT_MEDIA_ARTIST: u8 = 0xD0;
+pub(crate) const FT_MEDIA_ALBUM: u8 = 0xD1;
+pub(crate) const FT_MEDIA_TITLE: u8 = 0xD2;
+pub(crate) const FT_MEDIA_LENGTH: u8 = 0xD3;
+pub(crate) const FT_MEDIA_BITRATE: u8 = 0xD4;
+pub(crate) const FT_MEDIA_CODEC: u8 = 0xD5;
+pub(crate) const FT_FILERATING: u8 = 0xF7;
 const OFFER_FILE_COMPLETE_SENTINEL_CLIENT_ID: u32 = 0xFBFB_FBFB;
 const OFFER_FILE_COMPLETE_SENTINEL_CLIENT_PORT: u16 = 0xFBFB;
 const OFFER_FILE_INCOMPLETE_SENTINEL_CLIENT_ID: u32 = 0xFCFC_FCFC;

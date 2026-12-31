@@ -80,6 +80,44 @@ async fn verification_survives_abort_drains_execution_and_does_not_block_other_c
 }
 
 #[tokio::test]
+async fn duplicate_verification_cannot_certify_a_previously_completed_job() {
+    let (core, owner) = setup();
+    let token = verified_payload(&core, b"known good").await;
+    let job = core
+        .metadata_store
+        .download_job(token.job_id)
+        .unwrap()
+        .unwrap();
+    let guard = core
+        .download_attempts
+        .try_verify(token, job.file_hash.parse().unwrap())
+        .unwrap();
+    let batch = core
+        .control_downloads(DownloadAction::Verify, &[token.job_id])
+        .await
+        .unwrap();
+    assert_eq!(batch.results()[0].outcome, Ok(DownloadChange::Unchanged));
+    assert_eq!(
+        batch.results()[0].verification,
+        Some(crate::DownloadVerification::AlreadyRunning)
+    );
+    drop(batch);
+    drop(guard);
+    let batch = core
+        .control_downloads(DownloadAction::Verify, &[token.job_id])
+        .await
+        .unwrap();
+    assert_eq!(batch.results()[0].outcome, Ok(DownloadChange::Changed));
+    assert_eq!(
+        batch.results()[0].verification,
+        Some(crate::DownloadVerification::Full)
+    );
+    drop(batch);
+    owner.close_and_drain().await.unwrap();
+    assert_eq!(tests::usage(&owner), (0, 0));
+}
+
+#[tokio::test]
 async fn verification_preserves_stopped_intent_and_continues_after_item_failure() {
     let (core, owner) = setup();
     let broken = verified_payload(&core, b"missing internal payload").await;
@@ -112,6 +150,12 @@ async fn verification_preserves_stopped_intent_and_continues_after_item_failure(
     );
     assert_eq!(batch.results()[1].outcome, Ok(DownloadChange::Unchanged));
     assert_eq!(batch.results()[2].outcome, Ok(DownloadChange::NotFound));
+    assert_eq!(batch.results()[0].verification, None);
+    assert_eq!(
+        batch.results()[1].verification,
+        Some(crate::DownloadVerification::NoStorage)
+    );
+    assert_eq!(batch.results()[2].verification, None);
     assert_eq!(
         core.metadata_store
             .download_job(stopped.token.job_id)
@@ -305,7 +349,11 @@ async fn completed_verification_reports_output_damage_without_reopening_history(
     let payload = b"completed output payload";
     let token = verified_payload(&core, payload).await;
     core.ed2k_transfers
-        .materialize_completed_payload(token, &core.transfer_root.join("incoming"))
+        .materialize_with_space(
+            token,
+            &core.transfer_root.join("incoming"),
+            &crate::disk_guard::DeliveryBudget(&core),
+        )
         .await
         .unwrap();
     let (output, _) = core
@@ -358,6 +406,143 @@ async fn completed_verification_reports_output_damage_without_reopening_history(
 }
 
 #[tokio::test]
+async fn recorded_delivery_finalizes_after_move_or_replacement_without_adopting_a_file() {
+    use emulebb_ed2k::ed2k_transfer::Ed2kDeliveryOutcome;
+    use emulebb_metadata::MetadataTransferDeliveryState;
+    use std::fs;
+
+    for replacement in [false, true] {
+        let root = crate::unique_runtime_dir("recorded-delivery-displaced");
+        let incoming = root.join("incoming");
+        let database = root.join("metadata.sqlite");
+        let reopen = || {
+            EmulebbCore::new(
+                "test",
+                FileIndex::open(&database).unwrap(),
+                root.join("transfers"),
+            )
+            .unwrap()
+            .with_incoming_dir(incoming.clone())
+        };
+        let payload = b"only the internal and original copies are verified";
+        let unrelated = vec![0x7b; payload.len()];
+        let moved = root.join("processed.bin");
+        let (token, output, hash) = {
+            let core = reopen();
+            let token = verified_payload(&core, payload).await;
+            let Ed2kDeliveryOutcome::Delivered(output) = core
+                .ed2k_transfers
+                .materialize_with_space(token, &incoming, &crate::disk_guard::DeliveryBudget(&core))
+                .await
+                .unwrap()
+            else {
+                panic!("expected new delivery");
+            };
+            let before = core
+                .metadata_store
+                .download_job(token.job_id)
+                .unwrap()
+                .unwrap();
+            assert!(before.finalized_at_s.is_none());
+            let unavailable = root.join("unmounted");
+            fs::rename(&incoming, &unavailable).unwrap();
+            assert_eq!(core.maintain_download_delivery().await.unwrap(), 1);
+            assert_eq!(
+                core.metadata_store
+                    .download_job(token.job_id)
+                    .unwrap()
+                    .unwrap(),
+                before
+            );
+            assert!(!incoming.exists());
+            fs::rename(&unavailable, &incoming).unwrap();
+            fs::rename(&output, &moved).unwrap();
+            if replacement {
+                fs::write(&output, &unrelated).unwrap();
+            }
+            assert_eq!(
+                fs::read(core.ed2k_transfers.payload_path(token.job_id).unwrap()).unwrap(),
+                payload
+            );
+            core.drain_persistence().await.unwrap();
+            (token, output, before.file_hash)
+        };
+        let completed = {
+            let core = reopen();
+            assert_eq!(core.maintain_download_delivery().await.unwrap(), 1);
+            assert_eq!(core.maintain_download_delivery().await.unwrap(), 0);
+            let job = core
+                .metadata_store
+                .download_job(token.job_id)
+                .unwrap()
+                .unwrap();
+            assert_eq!(job.token, token);
+            assert_eq!(job.delivery_state, MetadataTransferDeliveryState::Delivered);
+            assert!(job.finalized_at_s.is_some() && job.storage_failure.is_none());
+            assert!(core.share(&hash).await.is_none());
+            assert!(core.download_attempts.snapshot().is_empty());
+            assert!(
+                core.ed2k_transfers
+                    .retire_download_storage(token.job_id)
+                    .await
+                    .unwrap()
+            );
+            core.drain_persistence().await.unwrap();
+            job.finalized_at_s
+        };
+        let core = reopen();
+        assert_eq!(core.maintain_download_delivery().await.unwrap(), 0);
+        let job = core
+            .metadata_store
+            .download_job(token.job_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(job.delivery_state, MetadataTransferDeliveryState::Delivered);
+        assert_eq!(job.finalized_at_s, completed);
+        assert!(job.internal_storage_retired);
+        let detail = core.download_detail(token.job_id).await.unwrap().unwrap();
+        assert_eq!(detail.summary.state, crate::DownloadState::Completed);
+        assert!(detail.delivery_retry.is_none() && detail.failure.is_none());
+        let value = serde_json::to_value(&*detail).unwrap();
+        assert_eq!(
+            value["delivery"]["displayPath"],
+            crate::normal_path_display(&output)
+        );
+        drop(detail);
+        assert_eq!(
+            core.start_download(token.job_id)
+                .await
+                .unwrap_err()
+                .downcast_ref::<DownloadControlError>(),
+            Some(&DownloadControlError::Completed)
+        );
+        let error = core.verify_download(token.job_id).await.unwrap_err();
+        let expected = if replacement {
+            DownloadControlError::OutputDamaged
+        } else {
+            DownloadControlError::OutputMissing
+        };
+        assert_eq!(
+            error.downcast_ref::<DownloadControlError>(),
+            Some(&expected)
+        );
+        assert!(core.share(&hash).await.is_none());
+        assert!(core.download_attempts.snapshot().is_empty());
+        assert_eq!(fs::read(&moved).unwrap(), payload);
+        if replacement {
+            assert_eq!(fs::read(&output).unwrap(), unrelated);
+        } else {
+            assert!(!output.exists());
+        }
+        assert_eq!(
+            fs::read_dir(&incoming).unwrap().count(),
+            usize::from(replacement)
+        );
+        core.drain_persistence().await.unwrap();
+    }
+}
+
+#[tokio::test]
 async fn verification_checks_recorded_delivery_before_job_finalization() {
     use emulebb_ed2k::ed2k_transfer::{Ed2kDeliveryOutcome, LocalMutationError};
     use emulebb_metadata::MetadataTransferDeliveryState;
@@ -367,7 +552,11 @@ async fn verification_checks_recorded_delivery_before_job_finalization() {
     let token = verified_payload(&core, payload).await;
     let Ed2kDeliveryOutcome::Delivered(output) = core
         .ed2k_transfers
-        .materialize_completed_payload(token, &core.transfer_root.join("incoming"))
+        .materialize_with_space(
+            token,
+            &core.transfer_root.join("incoming"),
+            &crate::disk_guard::DeliveryBudget(&core),
+        )
         .await
         .unwrap()
     else {

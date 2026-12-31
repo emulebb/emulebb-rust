@@ -92,17 +92,20 @@ async fn prepare_projection(
 ) -> Result<Option<PreparedProjection>, PersistenceError> {
     let mut accepted = vec![publication.result.clone()];
     crate::search_query::apply_search_filters(&mut accepted, &publication.request);
-    let Some(result) = accepted.pop() else {
-        return Ok(None);
-    };
-    let state = publication.state.lock().await;
-    let Some(search) = state.searches.get(&publication.search_id) else {
+    let mut state = publication.state.lock().await;
+    let Some(search) = state.searches.get_mut(&publication.search_id) else {
         return Ok(None);
     };
     if !matches!(search.status.as_str(), "queued" | "running") {
         return Ok(None);
     }
+    // Count the candidate once, before merging or expanding its aliases.
+    // Late observations can feed the corpus but cannot change a settled search.
+    search.progress.observe(1, accepted.is_empty());
     drop(state);
+    let Some(result) = accepted.pop() else {
+        return Ok(None);
+    };
     let vote_bytes = result
         .observations
         .iter()
@@ -267,6 +270,7 @@ pub(super) async fn process(
         DbResponse::ContentObserved(committed) => committed,
         _ => return Err(PersistenceError::Worker),
     };
+    request.timing.publish();
     #[cfg(test)]
     let gate = publication_gate.lock().unwrap().clone();
     #[cfg(test)]

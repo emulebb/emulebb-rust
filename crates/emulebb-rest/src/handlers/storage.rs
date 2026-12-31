@@ -274,6 +274,19 @@ fn unavailable(message: &'static str) -> Response {
     .into_response()
 }
 
+fn read_error(error: anyhow::Error) -> Response {
+    let limited = matches!(
+        error.downcast_ref::<LocalMutationError>(),
+        Some(LocalMutationError::Busy)
+    );
+    let response = super::persistence::persistence_error(error);
+    if limited {
+        super::resource::retry_after_capacity(response)
+    } else {
+        response
+    }
+}
+
 pub(crate) async fn storage(State(state): State<RestState>) -> Response {
     let pool = &state.storage_probe;
     let Ok(_request) = pool.request.try_acquire() else {
@@ -291,7 +304,7 @@ pub(crate) async fn storage(State(state): State<RestState>) -> Response {
                 Some(LocalMutationError::Busy | LocalMutationError::TooLarge)
             ) =>
         {
-            return super::persistence::persistence_error(error);
+            return read_error(error);
         }
         Ok(Err(_)) => return unavailable("Storage capacity is temporarily unavailable"),
         Err(_) => return unavailable("Storage inventory timed out"),
@@ -302,7 +315,8 @@ pub(crate) async fn storage(State(state): State<RestState>) -> Response {
     let probe = StorageProbe::start(directories, pool, deadline, StorageCapacity::probe);
     match probe.finish(deadline).await {
         Some(storage) => {
-            super::resource::retained_json(&retained, &super::resource::item_document(storage))
+            super::resource::try_retained_json(&retained, &super::resource::item_document(storage))
+                .unwrap_or_else(read_error)
         }
         None => unavailable("Storage capacity is temporarily unavailable"),
     }
@@ -313,6 +327,21 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::sync::oneshot;
+
+    #[test]
+    fn only_a_capacity_refusal_offers_a_storage_retry_delay() {
+        for error in [
+            LocalMutationError::Unknown,
+            LocalMutationError::Closing,
+            LocalMutationError::Committed,
+        ] {
+            let response = read_error(error.into());
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+            assert!(!response.headers().contains_key("retry-after"));
+        }
+        let busy = read_error(LocalMutationError::Busy.into());
+        assert_eq!(busy.headers()["retry-after"], "1");
+    }
 
     fn shared_roles() -> Vec<Role> {
         vec![Role {

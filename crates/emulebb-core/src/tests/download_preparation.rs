@@ -1,5 +1,6 @@
 use super::*;
 use crate::download_preparation::DownloadPreparation;
+mod late_file;
 
 pub(crate) fn local_preparation_core(
     root: &Path,
@@ -48,7 +49,7 @@ pub(crate) fn local_preparation_core_with_port(
             FileIndex::in_memory().unwrap(),
             serde_json::json!({"network":{"kadEnabled":false}, "transfers":{"maxConcurrentDownloads":max_concurrent}}),
         ),
-        root,
+        root.join("transfers"),
         Some(network.clone()),
     )
     .unwrap();
@@ -64,6 +65,10 @@ async fn stopped_download_browses_a_disconnected_hashless_link_source() {
     let library = root.join("library");
     std::fs::create_dir_all(&library).unwrap();
     std::fs::write(library.join("Sample.bin"), [0x61; 2048]).unwrap();
+    let second = [0x62; 2048];
+    std::fs::write(library.join("Second.bin"), second).unwrap();
+    std::fs::write(library.join("Ordinary.bin"), [0x63; 2048]).unwrap();
+    std::fs::write(library.join("Blocked.bin"), [0x64; 2048]).unwrap();
     let (seed, network) = local_preparation_core(&root.join("seed"), [0x61; 16], None);
     seed.create_library_root(&library.to_string_lossy(), false)
         .await
@@ -140,8 +145,16 @@ async fn stopped_download_browses_a_disconnected_hashless_link_source() {
     .await
     .unwrap();
     assert_eq!(page.status, PeerBrowseStatus::Complete);
-    assert_eq!(page.total, 1);
-    let row = &page.files[0].file;
+    assert_eq!(page.total, 4);
+    let advertised = |name: &str| {
+        &page
+            .files
+            .iter()
+            .find(|row| row.file.display_name == name)
+            .unwrap()
+            .file
+    };
+    let row = advertised("Sample.bin");
     assert_eq!(row.file_hash.to_string(), hash);
     assert_eq!(row.file_size, 2048);
     assert_eq!(row.display_name, "Sample.bin");
@@ -155,6 +168,122 @@ async fn stopped_download_browses_a_disconnected_hashless_link_source() {
     assert_eq!(after.token, before.token);
     assert_eq!(after.expected_size_bytes, None);
     drop((before, after, admitted));
+
+    // Discovery is unavailable. Only Sample had a link source. An ordinary
+    // content admission for another advertised file has no implicit hint.
+    let ordinary = advertised("Ordinary.bin");
+    let (_, plain) = requester
+        .create_download(DownloadCreate {
+            source: DownloadCreateSource::Content {
+                hash: ordinary.file_hash.to_string(),
+                name: ordinary.display_name.clone(),
+                size_bytes: Some(ordinary.file_size),
+            },
+            intent: DownloadIntent::Stopped,
+            category: None,
+            redownload: false,
+        })
+        .await
+        .unwrap();
+    assert!(
+        requester
+            .download_sources_page(plain.id, 0, 10)
+            .await
+            .unwrap()
+            .unwrap()
+            .sources
+            .is_empty()
+    );
+    drop(plain);
+    let selected = |name: &str, intent| {
+        let file = advertised(name);
+        DownloadCreate {
+            source: DownloadCreateSource::PeerBrowse {
+                browse_id: start.search_id.to_string(),
+                hash: file.file_hash.to_string(),
+                name: file.display_name.clone(),
+                size_bytes: file.file_size,
+            },
+            intent,
+            category: None,
+            redownload: false,
+        }
+    };
+    let mut mismatch = selected("Second.bin", DownloadIntent::Started);
+    let DownloadCreateSource::PeerBrowse { hash, .. } = &mut mismatch.source else {
+        unreachable!()
+    };
+    *hash = ordinary.file_hash.to_string();
+    assert!(
+        after_mutation_capacity(|| requester.create_download(mismatch.clone()))
+            .await
+            .is_err()
+    );
+
+    let (new, reply) = after_mutation_capacity(|| {
+        requester.create_download(selected("Second.bin", DownloadIntent::Stopped))
+    })
+    .await
+    .unwrap();
+    assert!(new);
+    let selected_id = reply.id;
+    drop(reply);
+    let (new, duplicate) = after_mutation_capacity(|| {
+        requester.create_download(selected("Second.bin", DownloadIntent::Started))
+    })
+    .await
+    .unwrap();
+    assert!(!new);
+    assert_eq!(duplicate.id, selected_id);
+    drop(duplicate);
+    let stopped = requester
+        .ed2k_transfers
+        .download_job(selected_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stopped.intent, DownloadIntent::Stopped);
+    assert!(stopped.storage.is_none());
+    drop(stopped);
+    let sources = requester
+        .download_sources_page(selected_id, 0, 10)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(sources.sources.len(), 1);
+    assert_eq!(sources.sources[0].endpoint, endpoint);
+    assert_eq!(
+        sources.sources[0].user_hash,
+        Some(hex::encode(network.user_hash))
+    );
+    drop(sources);
+    requester.start_download(selected_id).await.unwrap();
+    let hash = advertised("Second.bin").file_hash.to_string();
+    assert_ready_job_published(&requester, selected_id, &hash).await;
+    let share = requester.share(&hash).await.unwrap();
+    assert_eq!(std::fs::read(&share.path).unwrap(), second);
+    drop(share);
+
+    // A current display result is still usable as content after a ban, but
+    // cannot seed a new direct source.
+    requester
+        .ed2k_transfers
+        .ban_client(None, Some(network.user_hash));
+    let (_, blocked) = after_mutation_capacity(|| {
+        requester.create_download(selected("Blocked.bin", DownloadIntent::Stopped))
+    })
+    .await
+    .unwrap();
+    assert!(
+        requester
+            .download_sources_page(blocked.id, 0, 10)
+            .await
+            .unwrap()
+            .unwrap()
+            .sources
+            .is_empty()
+    );
+    drop(blocked);
     requester.disconnect_ed2k().await.unwrap();
     seed.disconnect_ed2k().await.unwrap();
 }
@@ -725,7 +854,7 @@ async fn prepared_connection_survives_local_hydration_busy_and_delivers_without_
             .lock()
             .await
             .download_source_registry
-            .endpoint_retry_delay(Instant::now(), cooldown, &source, hash,)
+            .endpoint_retry_delay(Instant::now(), cooldown, &source, hash, id)
             .unwrap()
             > Duration::from_secs(19 * 60)
     );
@@ -777,7 +906,7 @@ async fn prepared_connection_survives_local_hydration_busy_and_delivers_without_
             .lock()
             .await
             .download_source_registry
-            .endpoint_retry_delay(Instant::now(), cooldown, &source, hash,)
+            .endpoint_retry_delay(Instant::now(), cooldown, &source, hash, id)
             .unwrap()
             > Duration::from_secs(19 * 60),
         "recovery must not erase the network cooldown"
@@ -860,7 +989,13 @@ async fn expired_prepared_sources_settle_before_and_after_begin_handoff() {
         assert!(
             state
                 .download_source_registry
-                .endpoint_retry_delay(Instant::now(), Duration::from_secs(20 * 60), &source, hash,)
+                .endpoint_retry_delay(
+                    Instant::now(),
+                    Duration::from_secs(20 * 60),
+                    &source,
+                    hash,
+                    original.job_id
+                )
                 .is_none(),
             "unused connection expiry must not penalize its peer at stage {stage}"
         );

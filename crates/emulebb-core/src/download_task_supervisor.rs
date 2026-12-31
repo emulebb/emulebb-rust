@@ -3,7 +3,7 @@
 use std::future::Future;
 use std::time::Duration;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use parking_lot::Mutex;
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
@@ -17,10 +17,10 @@ struct DownloadTaskState {
     tasks: JoinSet<()>,
 }
 
-#[derive(Debug, Eq, PartialEq)]
+#[derive(Debug)]
 pub(crate) struct DownloadTaskShutdownReport {
     pub(crate) forced_task_count: usize,
-    pub(crate) checkpointed_transfer_count: Option<usize>,
+    pub(crate) checkpoint: Result<usize>,
 }
 
 /// Owns the current ED2K download-task generation.
@@ -118,27 +118,19 @@ impl DownloadTaskSupervisor {
             0
         };
 
-        let checkpointed_transfer_count =
-            match tokio::time::timeout(checkpoint_timeout, final_checkpoint).await {
-                Ok(Ok(checkpointed)) => Some(checkpointed),
-                Ok(Err(error)) => {
-                    tracing::warn!(
-                        "failed to persist final ED2K download progress during shutdown: {error:#}"
-                    );
-                    None
-                }
-                Err(_) => {
-                    tracing::warn!(
-                        timeout_ms = checkpoint_timeout.as_millis(),
-                        "final ED2K download progress checkpoint exceeded shutdown deadline"
-                    );
-                    None
-                }
-            };
+        let checkpoint = tokio::time::timeout(checkpoint_timeout, final_checkpoint)
+            .await
+            .with_context(|| {
+                format!(
+                    "final ED2K download progress checkpoint exceeded shutdown deadline ({} ms)",
+                    checkpoint_timeout.as_millis()
+                )
+            })
+            .flatten();
 
         DownloadTaskShutdownReport {
             forced_task_count,
-            checkpointed_transfer_count,
+            checkpoint,
         }
     }
 
@@ -184,7 +176,43 @@ mod tests {
             .await;
 
         assert_eq!(report.forced_task_count, 0);
-        assert_eq!(report.checkpointed_transfer_count, Some(1));
+        assert_eq!(report.checkpoint.unwrap(), 1);
+        assert!(supervisor.is_empty());
+    }
+
+    #[tokio::test]
+    async fn checkpoint_failure_reaches_caller_and_allows_a_new_generation() {
+        let supervisor = DownloadTaskSupervisor::new();
+        let error = std::io::Error::from(std::io::ErrorKind::NotFound);
+        let report = supervisor.stop_and_drain(async { Err(error.into()) }).await;
+        assert!(report.checkpoint.unwrap_err().is::<std::io::Error>());
+
+        supervisor.start();
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        supervisor.spawn(move |_| async move { sender.send(()).unwrap() });
+        let next = supervisor
+            .stop_and_drain(async move {
+                receiver.await?;
+                Ok(0)
+            })
+            .await;
+        assert_eq!(next.checkpoint.unwrap(), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn checkpoint_deadline_is_a_shutdown_failure() {
+        let supervisor = DownloadTaskSupervisor::new();
+        let started_at = tokio::time::Instant::now();
+        let report = supervisor.stop_and_drain(std::future::pending()).await;
+
+        assert_eq!(started_at.elapsed(), DOWNLOAD_CHECKPOINT_TIMEOUT);
+        assert_eq!(report.forced_task_count, 0);
+        assert!(
+            report
+                .checkpoint
+                .unwrap_err()
+                .is::<tokio::time::error::Elapsed>()
+        );
         assert!(supervisor.is_empty());
     }
 
@@ -215,7 +243,7 @@ mod tests {
         let report = shutdown.await.unwrap();
         assert_eq!(started_at.elapsed(), Duration::from_secs(5));
         assert_eq!(report.forced_task_count, 1);
-        assert_eq!(report.checkpointed_transfer_count, Some(0));
+        assert_eq!(report.checkpoint.unwrap(), 0);
         assert!(dropped.load(Ordering::SeqCst));
         assert!(supervisor.is_empty());
     }

@@ -34,14 +34,14 @@ pub(super) fn validate_search_create_body_fields(object: &JsonObject) -> Result<
             "minAvailability must be an unsigned number in the range 0..1000000",
         ));
     }
-    if let Some(min_complete_sources) =
-        parse_optional_unsigned_body_field(object, "minCompleteSources")?
-        && min_complete_sources > 1_000_000
-    {
-        return Err(invalid_body_error(
-            "minCompleteSources must be an unsigned number in the range 0..1000000",
-        ));
-    }
+    emulebb_core::SearchCreate::validate_min_complete_sources(
+        object
+            .get("method")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("automatic"),
+        parse_optional_unsigned_body_field(object, "minCompleteSources")?,
+    )
+    .map_err(|error| invalid_body_error(error.to_string()))?;
     if let Some(min_bitrate) = parse_optional_unsigned_body_field(object, "minBitrateKbps")?
         && min_bitrate > u64::from(u32::MAX)
     {

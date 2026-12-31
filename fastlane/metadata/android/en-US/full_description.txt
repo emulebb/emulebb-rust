@@ -1,0 +1,17 @@
+Run an eD2K and Kad client on an Android phone, tablet or TV. Start the foreground service from eMuleBB and manage it from your browser. Transfers can continue after you close the browser. Start the service again after a reboot.
+
+Search for files, follow download progress, set transfer limits and choose which folders to share. Completed downloads in the Incoming folder are shared automatically. Only download and share files you have permission to distribute.
+
+To get started, review the storage folders, tap Start and wait for Running. Copy the API key, then tap Open WebUI and enter the key. On a TV you can use a browser on another device on your trusted local network. Keep the key private. The WebUI listens on port 20017 on all IPv4 interfaces by default.
+
+You can use app storage or, on supported devices, grant all-files access to use shared folders. The profile and incomplete transfers stay in app storage. Uninstalling deletes this data.
+
+On Android, automatic list downloads are off by default. In the WebUI, import a server.met file in Servers or a nodes.dat file in Kad. You can also enter a list URL or add a server. To fetch missing lists, enable “Fetch initial discovery lists automatically” in Settings and restart the service.
+
+Automatic downloads use upd.emule-security.org. The server list can also come from emuling.gitlab.io or www.gruk.org. List providers and peers you contact can see your IP address.
+
+To find your public IPv4 address after P2P starts, enable "Use public STUN servers" in Settings and restart. This is off by default. Google, Cloudflare, Nextcloud or Twilio can see your IP address and UDP port. Peers and servers can still report your address when this is off.
+
+If you set VPN Guard to Block and specify allowed public IP networks, it uses STUN and HTTPS to check your address regardless of this setting. These services see your IP address and port.
+
+This F-Droid build requires 64-bit ARM Android 9 or later. It uses a different signing key from the GitHub builds. Switching between them requires uninstalling first. Save any files you want to keep outside app storage before switching.

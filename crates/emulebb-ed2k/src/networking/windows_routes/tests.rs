@@ -1,8 +1,28 @@
-use super::{default_route_indices, indices_from_rows};
+use super::{default_routes, routes_from_rows};
+use std::{collections::HashSet, net::Ipv4Addr};
 use windows_sys::Win32::{
     NetworkManagement::IpHelper::{IP_ADDRESS_PREFIX, MIB_IPFORWARD_ROW2},
     Networking::WinSock::{AF_INET, AF_INET6, SOCKADDR_IN, SOCKADDR_INET},
 };
+
+fn indices_from_rows(rows: &[MIB_IPFORWARD_ROW2]) -> HashSet<u32> {
+    routes_from_rows(rows).into_keys().collect()
+}
+
+#[test]
+fn gateway_replacement_on_the_same_adapter_changes_the_route_snapshot() {
+    let mut row = route(8, 0);
+    let before = routes_from_rows(&[row]);
+    let mut next = SOCKADDR_IN {
+        sin_family: AF_INET,
+        ..Default::default()
+    };
+    next.sin_addr.S_un.S_addr = u32::from_ne_bytes([192, 0, 2, 1]);
+    row.NextHop = SOCKADDR_INET { Ipv4: next };
+    let after = routes_from_rows(&[row]);
+    assert_eq!(before[&8], [Ipv4Addr::UNSPECIFIED].into());
+    assert_eq!(after[&8], [Ipv4Addr::new(192, 0, 2, 1)].into());
+}
 
 fn route(index: u32, prefix_length: u8) -> MIB_IPFORWARD_ROW2 {
     MIB_IPFORWARD_ROW2 {
@@ -52,5 +72,5 @@ fn specific_expired_loopback_and_non_ipv4_routes_are_not_defaults() {
 
 #[test]
 fn native_route_snapshot_is_readable_without_requiring_a_default_route() {
-    default_route_indices().expect("read native IPv4 route snapshot, including on offline hosts");
+    default_routes().expect("read native IPv4 route snapshot, including on offline hosts");
 }

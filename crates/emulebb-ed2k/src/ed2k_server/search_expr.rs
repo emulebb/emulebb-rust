@@ -51,6 +51,8 @@ pub struct SearchCriteria {
     /// eD2k file type label (e.g. "Video"/"Audio"/"Pro"); internal "Arc"/"Iso"
     /// are mapped to "Pro" on the wire like the oracle.
     pub file_type: Option<String>,
+    /// Full suffix for local filtering. Only eD2K server packets reduce a
+    /// compound suffix to its final component.
     pub extension: Option<String>,
     pub min_size: Option<u64>,
     pub max_size: Option<u64>,
@@ -108,16 +110,74 @@ pub(super) fn encode_search_request(term: &str) -> Result<Vec<u8>> {
 /// self-contained predicate and lets the receiver and caller verify identical
 /// semantics for quoted and boolean expressions.
 pub fn encode_kad_search_expression(term: &str, criteria: &SearchCriteria) -> Result<Vec<u8>> {
-    encode_search_request_with_criteria(term, criteria, true)
+    encode_request_tree(term, criteria, SearchTarget::Kad)
 }
 
-/// Return the filename terms when the parsed keyword expression is a pure AND
-/// tree. Kad uses this shape to choose a rarer primary lookup key without
-/// changing the full restrictive expression. OR/NOT expressions return
-/// `None`, matching eMule's refusal to rearrange those trees.
-pub fn flat_and_search_terms(term: &str) -> Result<Option<Vec<String>>> {
-    let expression = parse_search_expression(term)?;
-    Ok(expression.as_ref().and_then(flatten_and_terms))
+/// Pick one lookup term without changing the restrictive expression.
+/// A pure conjunction uses stock longest-term rearrangement. A mixed
+/// expression prefers the first eligible operand required by every match.
+/// Keep the original first word if there is no such operand.
+pub fn select_kad_search_keyword(
+    query: &str,
+    initial: &str,
+    usable: impl Fn(&str) -> bool,
+) -> Result<String> {
+    let Some(root) = parse_search_expression(query)? else {
+        return Ok(initial.to_owned());
+    };
+    // WHY: an OR branch alone cannot cover the other alternative, and a
+    // matching filename must exclude the right side of NOT. Defer only AND
+    // siblings, bounded by the same operator budget as the wire expression.
+    let mut pending = [&root; MAX_SEARCH_OPERATORS];
+    let mut depth = 0;
+    let mut node = &root;
+    let mut leading = true;
+    let mut mixed = false;
+    let mut required = None;
+    let mut longest = initial;
+    loop {
+        match node {
+            SearchExprNode::And(left, right) => {
+                let slot = pending
+                    .get_mut(depth)
+                    .context("ED2K search expression too complex")?;
+                *slot = right;
+                depth += 1;
+                node = left;
+                continue;
+            }
+            SearchExprNode::Not(left, _) => {
+                mixed = true;
+                node = left;
+                continue;
+            }
+            SearchExprNode::Or(_, _) => mixed = true,
+            SearchExprNode::Term(word) => {
+                // The original first word can also begin a quoted phrase.
+                if leading && usable(initial) {
+                    required = Some(initial);
+                }
+                if usable(word) {
+                    required.get_or_insert(word.as_str());
+                    if word.len() > longest.len() {
+                        longest = word;
+                    }
+                }
+            }
+        }
+        if depth == 0 {
+            break;
+        }
+        leading = false;
+        depth -= 1;
+        node = pending[depth];
+    }
+    let selected = if mixed {
+        required.unwrap_or(initial)
+    } else {
+        longest
+    };
+    Ok(selected.to_owned())
 }
 
 /// Encode an OP_SEARCHREQUEST expression for `term` plus server-side metatag
@@ -131,6 +191,23 @@ pub(super) fn encode_search_request_with_criteria(
     criteria: &SearchCriteria,
     supports_64bit: bool,
 ) -> Result<Vec<u8>> {
+    encode_request_tree(term, criteria, SearchTarget::Server { supports_64bit })
+}
+
+enum SearchTarget {
+    Server { supports_64bit: bool },
+    Kad,
+}
+
+fn encode_request_tree(
+    term: &str,
+    criteria: &SearchCriteria,
+    target: SearchTarget,
+) -> Result<Vec<u8>> {
+    let supports_64bit = match target {
+        SearchTarget::Server { supports_64bit } => supports_64bit,
+        SearchTarget::Kad => true,
+    };
     let keyword_expression = parse_search_expression(term)?;
     let keyword = encode_keyword_payload(keyword_expression.as_ref())?;
 
@@ -205,9 +282,16 @@ pub(super) fn encode_search_request_with_criteria(
         ));
     }
     if let Some(extension) = criteria.extension.as_deref() {
-        let ext = extension.trim().trim_start_matches('.');
-        if !ext.is_empty() {
-            constraints.push(encode_string_meta_node(FT_FILEFORMAT, ext)?);
+        let suffix = extension.trim().trim_start_matches('.');
+        // eD2K servers compare only the text after the last dot. Keep the
+        // complete suffix (including interior empty components) for the local
+        // filter. A trailing dot leaves no server format to constrain.
+        let format = match target {
+            SearchTarget::Server { .. } => suffix.rsplit_once('.').map_or(suffix, |(_, last)| last),
+            SearchTarget::Kad => suffix,
+        };
+        if !format.is_empty() {
+            constraints.push(encode_string_meta_node(FT_FILEFORMAT, format)?);
         }
     }
 
@@ -307,9 +391,9 @@ fn encode_string_meta_node(meta_tag_id: u8, value: &str) -> Result<Vec<u8>> {
 
 /// `03 <u32>|08 <u64> <op> <u16 1><tagid>` — numeric parameter with comparison
 /// operator and a 1-byte metatag id (oracle `WriteMetaDataSearchParam(id, op,
-/// value)`). Values above `u32::MAX` use the 64-bit form only when the target
-/// server advertises LARGEFILES; older servers receive the stock-compatible
-/// saturated 32-bit value instead.
+/// value)`). Emit a 64-bit leaf only when needed and supported. Legacy TCP keeps
+/// its saturated encoding. Global UDP uses it only for a wide maximum after
+/// checking that the minimum fits the destination's numeric width.
 fn encode_numeric_meta_node(
     meta_tag_id: u8,
     operator: u8,
@@ -435,7 +519,9 @@ fn tokenize_search_expression(input: &str) -> Result<Vec<SearchToken>> {
                 }
                 let phrase = phrase.trim();
                 if !phrase.is_empty() {
-                    tokens.push(SearchToken::Term(phrase.to_string()));
+                    // Both server and Kad receivers use the quotes to distinguish
+                    // a phrase from independent words after AND flattening.
+                    tokens.push(SearchToken::Term(format!("\"{phrase}\"")));
                 }
             }
             _ => {
@@ -543,8 +629,24 @@ enum SearchBinaryOperator {
 }
 
 #[cfg(test)]
+mod extension_tests;
+
+#[cfg(test)]
 mod criteria_tests {
     use super::*;
+
+    fn flat_and_search_terms(term: &str) -> Result<Option<Vec<String>>> {
+        let expression = parse_search_expression(term)?;
+        Ok(expression.as_ref().and_then(flatten_and_terms))
+    }
+
+    #[test]
+    fn kad_term_selection_respects_the_deferred_operand_limit() {
+        let limit = ["alpha"; MAX_SEARCH_OPERATORS + 1].join(" ");
+        let choose = |query: &str| select_kad_search_keyword(query, "alpha", |_| true);
+        assert_eq!(choose(&limit).unwrap(), "alpha");
+        assert!(choose(&format!("{limit} beta")).is_err());
+    }
 
     fn kw(term: &str) -> Vec<u8> {
         // string param: 01 <u16 len> <bytes>
@@ -562,6 +664,87 @@ mod criteria_tests {
                 .unwrap();
         assert_eq!(only_kw, kw("linux"));
         assert_eq!(via_criteria, only_kw);
+    }
+
+    #[test]
+    fn server_keeps_short_and_common_words_in_one_string_node() {
+        for query in ["sample 2", "sample AND 2"] {
+            assert_eq!(encode_search_request(query).unwrap(), kw("sample 2"));
+        }
+        let query = "map of the valley";
+        assert_eq!(encode_search_request(query).unwrap(), kw(query));
+    }
+
+    #[test]
+    fn server_phrases_survive_flattening_and_mixed_boolean_trees() {
+        let criteria = SearchCriteria::default();
+        for supports_64bit in [false, true] {
+            let encode = |query| {
+                encode_search_request_with_criteria(query, &criteria, supports_64bit).unwrap()
+            };
+            assert_eq!(encode("Alpha Beta"), b"\x01\x0a\x00Alpha Beta");
+            assert_eq!(encode("\"Alpha Beta\""), b"\x01\x0c\x00\"Alpha Beta\"");
+            assert_eq!(
+                encode("Delta \"Alpha Beta\""),
+                b"\x01\x12\x00Delta \"Alpha Beta\""
+            );
+            assert_eq!(
+                encode("Delta AND (\"Alpha OR Beta\" OR Gamma)"),
+                b"\x00\x00\x01\x05\x00Delta\x00\x01\x01\x0f\x00\"Alpha OR Beta\"\x01\x05\x00Gamma"
+            );
+        }
+    }
+
+    #[test]
+    fn server_phrase_quotes_apply_only_to_keywords() {
+        let criteria = SearchCriteria {
+            title: Some("Alpha Beta".to_string()),
+            ..SearchCriteria::default()
+        };
+        assert_eq!(
+            encode_search_request_with_criteria("\"Alpha Beta\"", &criteria, false).unwrap(),
+            b"\x00\x00\x01\x0c\x00\"Alpha Beta\"\x02\x0a\x00Alpha Beta\x01\x00\xd2"
+        );
+    }
+
+    #[test]
+    fn server_phrases_count_as_one_term_and_include_quotes_in_the_byte_limit() {
+        assert!(encode_search_request("\"Alpha Beta").is_err());
+        assert_eq!(encode_search_request("Alpha \" \"").unwrap(), kw("Alpha"));
+        let at_limit = ["\"Alpha OR Beta\""; MAX_SEARCH_OPERATORS + 1].join(" ");
+        assert!(encode_search_request(&at_limit).is_ok());
+        assert!(encode_search_request(&format!("{at_limit} Gamma")).is_err());
+
+        let oversized = "a".repeat(usize::from(u16::MAX) - 1);
+        assert!(encode_search_request(&format!("\"{oversized}\"")).is_err());
+    }
+
+    #[test]
+    fn kad_quoted_phrases_survive_boolean_operators() {
+        let criteria = SearchCriteria::default();
+        let encode = |query| encode_kad_search_expression(query, &criteria).unwrap();
+        assert_eq!(encode("\"red pine\""), b"\x01\x0a\x00\"red pine\"");
+        assert_eq!(encode("red pine"), b"\x01\x08\x00red pine");
+        assert_eq!(encode("song \"\""), kw("song"));
+        assert_eq!(
+            encode("\"red pine\" NOT trailer"),
+            b"\x00\x02\x01\x0a\x00\"red pine\"\x01\x07\x00trailer"
+        );
+    }
+
+    #[test]
+    fn kad_lookup_terms_and_restrictive_payload_preserve_phrase_boundaries() {
+        let query = "\"Alpha OR Beta\" Gamma";
+        assert_eq!(
+            flat_and_search_terms(query).unwrap(),
+            Some(vec!["\"Alpha OR Beta\"".to_string(), "Gamma".to_string()])
+        );
+        assert_eq!(
+            encode_kad_search_expression(query, &SearchCriteria::default()).unwrap(),
+            kw("\"Alpha OR Beta\" Gamma")
+        );
+        assert!(flat_and_search_terms("\"Alpha Beta").is_err());
+        assert!(encode_kad_search_expression("\"Alpha Beta", &SearchCriteria::default()).is_err());
     }
 
     #[test]

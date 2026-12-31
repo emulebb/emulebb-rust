@@ -24,6 +24,7 @@ fn update_bytes(update: &DownloadUpdate) -> usize {
         .name
         .as_ref()
         .map_or(0, String::capacity)
+        .saturating_add(update.expected_name.as_ref().map_or(0, String::capacity))
         .saturating_add(
             update
                 .category
@@ -70,6 +71,7 @@ pub(super) async fn process(
     state: &Arc<Mutex<CoreState>>,
     db: &mpsc::SyncSender<DbRequest>,
     command: DownloadPatchCommand,
+    timing: &mut diagnostics::Timing,
     #[cfg(test)] publication_gate: &StdMutex<Option<Arc<PublicationGate>>>,
 ) -> Result<Response, PersistenceError> {
     let category_id = match command.update.category {
@@ -91,6 +93,7 @@ pub(super) async fn process(
     };
     let patch = MetadataDownloadPatch {
         name: command.update.name,
+        expected_name: command.update.expected_name,
         category_id,
         size_bytes: command.update.size_bytes,
     };
@@ -147,6 +150,7 @@ pub(super) async fn process(
         Ok(None) => return Ok(Response::DownloadPatched(Ok(DownloadChange::NotFound))),
         Ok(Some(value)) => value,
     };
+    timing.publish();
     #[cfg(test)]
     let gate = publication_gate.lock().unwrap().clone();
     #[cfg(test)]

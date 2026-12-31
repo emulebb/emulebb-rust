@@ -9,7 +9,10 @@ use emulebb_metadata::{
 pub(super) enum SqlCommand {
     Create(MetadataServerCreate),
     Import(MetadataServerImport),
-    ImportMet { bytes: Vec<u8>, pending_only: bool },
+    ImportMet {
+        bytes: Vec<u8>,
+        source: DiscoverySource,
+    },
     ReadImported(i64),
     Update(i64, MetadataServerUpdate),
     Delete(i64),
@@ -21,10 +24,16 @@ pub(super) struct ServerCommand {
     _ingress: Option<ByteLease>,
 }
 
+impl ServerCommand {
+    pub(super) fn is_bulk(&self) -> bool {
+        matches!(self.operation, SqlCommand::ImportMet { .. })
+    }
+}
+
 pub(super) enum ServerWrite {
     Created(i64, MetadataServer),
     Imported(i64, MetadataServer),
-    ImportedMet(Vec<i64>),
+    ImportedMet(usize, Vec<i64>),
     ImportRejected(String),
     Updated(MetadataServer, MetadataServerUpdate),
     Deleted(String),
@@ -33,7 +42,7 @@ pub(super) enum ServerWrite {
 
 pub(super) enum ServerOutcome {
     Identity(i64),
-    Imported(Result<usize, String>),
+    Imported(Result<DiscoveryImportReport, String>),
     Changed(bool),
 }
 
@@ -216,10 +225,10 @@ impl PersistenceOwner {
     pub(crate) async fn import_server_met_owned(
         &self,
         bytes: Vec<u8>,
-        pending_only: bool,
+        source: DiscoverySource,
         reservation: DiscoveryImportReservation,
         publisher: ServerPlanPublisher,
-    ) -> Result<Result<usize, String>, PersistenceError> {
+    ) -> Result<Result<DiscoveryImportReport, String>, PersistenceError> {
         if bytes.len() > crate::SERVER_MET_MAX_BYTES
             || bytes.capacity() > crate::SERVER_MET_MAX_BYTES
         {
@@ -245,10 +254,7 @@ impl PersistenceOwner {
         match self
             .submit_reserved(charge, || {
                 Ok(Command::Servers(ServerCommand {
-                    operation: SqlCommand::ImportMet {
-                        bytes,
-                        pending_only,
-                    },
+                    operation: SqlCommand::ImportMet { bytes, source },
                     publisher,
                     _ingress: Some(reservation.lease),
                 }))
@@ -275,27 +281,39 @@ pub(super) fn execute(
             let record = store.import_server_resource(&input)?;
             Ok(Ok(ServerWrite::Imported(record.id, record.server)))
         }
-        SqlCommand::ImportMet {
-            bytes,
-            pending_only,
-        } => {
-            let entries = match emulebb_ed2k::ed2k_server::parse_server_met(&bytes) {
-                Ok(entries) if !entries.is_empty() => entries,
-                Ok(_) => {
+        SqlCommand::ImportMet { bytes, source } => {
+            let (read, entries) =
+                match emulebb_ed2k::ed2k_server::parse_server_met_with_count(&bytes) {
+                    Ok(decoded) => decoded,
+                    Err(error) => return Ok(Ok(ServerWrite::ImportRejected(error.to_string()))),
+                };
+            if entries.is_empty() {
+                if source != DiscoverySource::LocalFile {
                     return Ok(Ok(ServerWrite::ImportRejected(
                         "server.met contains no usable records".into(),
                     )));
                 }
-                Err(error) => return Ok(Ok(ServerWrite::ImportRejected(error.to_string()))),
-            };
+                if read == 0 {
+                    // WHY: the prefix parser can also return zero for truncated
+                    // input. Only a complete empty list may suppress first-run seeding.
+                    if !matches!(bytes.as_slice(), [_, 0, 0, 0, 0]) {
+                        return Ok(Ok(ServerWrite::ImportRejected(
+                            "incomplete server.met source".into(),
+                        )));
+                    }
+                    store.initialize_empty_discovery(emulebb_metadata::DiscoveryDomain::Servers)?;
+                }
+                return Ok(Ok(ServerWrite::ImportedMet(read, Vec::new())));
+            }
             let entries = entries.into_iter().map(|entry| MetadataServerImport {
                 address: entry.ip.to_string(),
                 port: entry.port,
                 name: entry.name,
             });
-            let ids = store.import_server_resources(entries, pending_only)?;
+            let ids =
+                store.import_server_resources(entries, source == DiscoverySource::FirstRun)?;
             tracing::info!(accepted = ids.len(), "server.met import committed");
-            Ok(Ok(ServerWrite::ImportedMet(ids)))
+            Ok(Ok(ServerWrite::ImportedMet(read, ids)))
         }
         SqlCommand::ReadImported(id) => {
             let record = store
@@ -377,6 +395,7 @@ pub(super) async fn process(
         Ok(write) => write,
         Err(error) => return Ok(Response::Servers(Err(error))),
     };
+    request.timing.publish();
     #[cfg(test)]
     let gate = publication_gate.lock().unwrap().clone();
     #[cfg(test)]
@@ -385,7 +404,7 @@ pub(super) async fn process(
         gate.release.notified().await;
     }
     let write = match write {
-        ServerWrite::ImportedMet(ids) => {
+        ServerWrite::ImportedMet(read, ids) => {
             let count = ids.len();
             for id in ids {
                 let (response, receive) = oneshot::channel();
@@ -403,8 +422,16 @@ pub(super) async fn process(
                 };
                 publish_imported(&mut *state.lock().await, snapshot);
             }
-            command.publisher.refresh().await;
-            return Ok(Response::Servers(Ok(ServerOutcome::Imported(Ok(count)))));
+            if count > 0 {
+                command.publisher.refresh().await;
+            }
+            return Ok(Response::Servers(Ok(ServerOutcome::Imported(Ok(
+                DiscoveryImportReport {
+                    records_read: read,
+                    records_accepted: count,
+                    bootstrap_only: false,
+                },
+            )))));
         }
         write => write,
     };
@@ -469,7 +496,9 @@ pub(super) async fn process(
                 state.disabled_servers.insert(endpoint);
                 ServerOutcome::Changed(true)
             }
-            ServerWrite::Missing | ServerWrite::ImportedMet(_) | ServerWrite::ImportRejected(_) => {
+            ServerWrite::Missing
+            | ServerWrite::ImportedMet(..)
+            | ServerWrite::ImportRejected(_) => {
                 unreachable!()
             }
         }

@@ -2,7 +2,7 @@
 //!
 //! This module validates the Rust REST contract in a stable order: registered
 //! route, decoded unique query fields, query value checks, DELETE-body
-//! rejection, then JSON content-type validation.
+//! rejection, then request media type and JSON field validation.
 
 use crate::ErrorCode;
 
@@ -36,6 +36,23 @@ pub(crate) async fn validate_route_metadata(request: Request<Body>, next: Next) 
         .map(MatchedPath::as_str);
     let parameterized = matched.is_none_or(|template| template.contains('{'));
     let route = matched.unwrap_or(&path);
+    // This export takes no inputs. Reject them before query diagnostics
+    // could reflect arbitrary names into the limited report error response.
+    if route == "/api/v1/diagnostics/support-report"
+        && matches!(method.as_str(), "GET" | "HEAD")
+        && (request.uri().query().is_some_and(|q| !q.is_empty())
+            || request
+                .extensions()
+                .get::<BufferedApiRequestBody>()
+                .is_some_and(|b| !b.as_bytes().is_empty()))
+    {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            ErrorCode::InvalidArgument,
+            "support report accepts no query or body",
+        )
+        .into_response();
+    }
     let Some(allowed_query_fields) = route_query_fields(&method, route, parameterized) else {
         return next.run(request).await;
     };
@@ -63,7 +80,9 @@ pub(crate) async fn validate_route_metadata(request: Request<Body>, next: Next) 
             && let Err(error) = parse_bounded_query_value(
                 value,
                 1,
-                if path == "/api/v1/downloads"
+                if path == "/api/v1/bans" {
+                    100
+                } else if path == "/api/v1/downloads"
                     || path.starts_with("/api/v1/downloads/")
                     || path.starts_with("/api/v1/library/")
                     || path.starts_with("/api/v1/searches")
@@ -130,6 +149,24 @@ pub(crate) async fn validate_route_metadata(request: Request<Body>, next: Next) 
     }
     if let Err(response) = validate_destructive_query_confirmation(&method, &path, &query_fields) {
         return *response;
+    }
+    if method == "POST" && crate::request_body_policy::discovery_upload_limit(&path).is_some() {
+        let values = request.headers().get_all(header::CONTENT_TYPE);
+        let mut types = values.iter();
+        if !types.next().is_some_and(|value| {
+            value
+                .as_bytes()
+                .eq_ignore_ascii_case(b"application/octet-stream")
+        }) || types.next().is_some()
+        {
+            return api_error(
+                StatusCode::BAD_REQUEST,
+                ErrorCode::InvalidArgument,
+                "Content-Type must be application/octet-stream for discovery files",
+            )
+            .into_response();
+        }
+        return next.run(request).await;
     }
     if request.body().size_hint().upper() == Some(0) {
         return next.run(request).await;
@@ -402,6 +439,7 @@ fn validate_path_parameters(method: &str, path: &str) -> Result<(), Box<Response
             parse_peer_browse_id(&decode_path_parameter(browse_id, "browseId")?)?;
         }
         ("GET", ["uploads", client_id])
+        | ("POST", ["bans", client_id, "operations", "revoke"])
         | ("POST", ["uploads", client_id, "operations", _])
         | ("GET", ["upload-queue", client_id])
         | ("POST", ["upload-queue", client_id, "operations", _]) => {
@@ -581,6 +619,7 @@ fn route_query_fields(
         | ("GET", "/api/v1/status")
         | ("GET", "/api/v1/stats")
         | ("GET", "/api/v1/diagnostics")
+        | ("GET", "/api/v1/diagnostics/support-report")
         | ("GET", "/api/v1/storage")
         | ("GET", "/api/v1/network")
         | ("GET", "/api/v1/nat")
@@ -594,6 +633,7 @@ fn route_query_fields(
         | ("GET", "/api/v1/ip-filter")
         | ("POST", "/api/v1/ip-filter/operations/reload")
         | ("GET", "/api/v1/kad")
+        | ("POST", "/api/v1/kad/operations/import-nodes-file")
         | ("POST", "/api/v1/kad/operations/import-nodes-url")
         | ("POST", "/api/v1/kad/operations/start")
         | ("POST", "/api/v1/kad/operations/stop")
@@ -602,6 +642,7 @@ fn route_query_fields(
         | ("POST", "/api/v1/servers")
         | ("POST", "/api/v1/servers/operations/connect")
         | ("POST", "/api/v1/servers/operations/disconnect")
+        | ("POST", "/api/v1/servers/operations/import-met-file")
         | ("POST", "/api/v1/servers/operations/import-met-url")
         | ("POST", "/api/v1/searches")
         | ("POST", "/api/v1/library/roots")
@@ -619,7 +660,7 @@ fn route_query_fields(
             _ => NONE,
         }),
         ("GET", "/api/v1/servers") => Some(CURSOR_PAGE),
-        ("GET", "/api/v1/searches") => Some(SEARCH_PAGE),
+        ("GET", "/api/v1/searches" | "/api/v1/bans") => Some(SEARCH_PAGE),
         ("GET", "/api/v1/snapshot") => Some(SNAPSHOT),
         ("GET", "/api/v1/library/files") => Some(LIBRARY_FILES),
         ("GET", "/api/v1/uploads") => Some(CURSOR_PAGE),
@@ -677,6 +718,7 @@ fn route_query_fields_for_parameterized(
         | ("GET", ["downloads", _, "sources", _])
         | ("GET", ["uploads", _])
         | ("GET", ["upload-queue", _]) => Some(NONE),
+        ("POST", ["bans", _, "operations", "revoke"]) => Some(NONE),
         ("POST", ["nat", "operations", "refresh"])
         | ("POST", ["servers", _, "operations", "connect"])
         | ("POST", ["vpn-guard", "operations", "probe"])

@@ -13,6 +13,8 @@ from unittest import mock
 
 
 SCRIPT_PATH = Path(__file__).resolve().parents[1] / "nightly_release.py"
+# Resolve the same sibling modules when this file runs without the rest of the suite.
+sys.path.insert(0, str(SCRIPT_PATH.parent))
 SPEC = importlib.util.spec_from_file_location("nightly_release", SCRIPT_PATH)
 assert SPEC is not None and SPEC.loader is not None
 NIGHTLY = importlib.util.module_from_spec(SPEC)
@@ -309,6 +311,66 @@ class TestNightlyNotes(unittest.TestCase):
         self.assertNotIn("incompatible with the previous build", rendered)
         self.assertNotIn("experimental profile", rendered)
 
+    def test_readme_matches_the_migration_registry_and_rejects_stale_ranges(self) -> None:
+        NIGHTLY.verify_profile_guidance(NIGHTLY.ROOT)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for name, text in (
+                (NIGHTLY.METADATA_SCHEMA_PATH, "pub const SCHEMA_VERSION: i64 = 205;"),
+                (NIGHTLY.PROFILE_MIGRATION_PATH, "pub(super) const MIN_SUPPORTED_SCHEMA: i64 = 190;"),
+            ):
+                path = root / name
+                path.parent.mkdir(parents=True)
+                path.write_text(text, encoding="utf-8")
+            readme = root / "README.md"
+            valid = "Schema 205 opens directly. For schemas\n190–204, a backup is required."
+            readme.write_text(valid, encoding="utf-8")
+            NIGHTLY.verify_profile_guidance(root)
+            for stale in (valid.replace("205", "204"), valid.replace("190", "191"),
+                          valid.replace("204", "203"), valid + " " + valid, ""):
+                with self.subTest(stale=stale), self.assertRaisesRegex(RuntimeError, "README.md"):
+                    readme.write_text(stale, encoding="utf-8")
+                    NIGHTLY.verify_profile_guidance(root)
+
+    def test_numbered_highlights_stay_with_their_stable_release(self) -> None:
+        for channel, version in (("stable", "0.1.2"), ("candidate", "0.1.2"), ("stable", "0.1.3")):
+            with self.subTest(channel=channel, version=version):
+                notes = NIGHTLY.render_notes(
+                    version=version, channel=channel, previous_ref="rust-v0.1.1",
+                    source_sha="9" * 40, schema_version=154, previous_schema_version=152,
+                    minimum_upgrade_schema=147, changes=(),
+                )
+                if (channel, version) == ("stable", "0.1.2"):
+                    self.assertLess(notes.index("Retry delivery"), notes.index("## Profile compatibility"))
+                    self.assertIn("**Sources**", notes)
+                    self.assertIn("**Minimum complete sources**", notes)
+                    self.assertIn("**Reported by peer**", notes)
+                    self.assertIn("**Reported file names**", notes)
+                    self.assertIn("**Maximum Kad Buddy slots**", notes)
+                    self.assertIn("a second copy", notes)
+                    self.assertIn("https://github.com/emulebb/emulebb-rust/issues/231", notes)
+                    self.assertIn("https://github.com/emulebb/emulebb-rust/issues/720", notes)
+                    self.assertIn("source replies", notes)
+                    self.assertIn("Global server searches stream results", notes)
+                    self.assertIn("limit optional file verification hints", notes)
+                    self.assertIn("without advertising unconfirmed parts", notes)
+                    self.assertIn("public IP change", notes)
+                    self.assertIn("retries the scan", notes)
+                    self.assertIn("pasted links or files from a peer", notes)
+                    self.assertIn("retrying unresolved items", notes)
+                    self.assertIn("another eligible copy", notes)
+                    self.assertIn("New upload requests recheck", notes)
+                    self.assertIn("Hidden WebUI tabs pause routine reads", notes)
+                    self.assertIn("expired source request history", notes)
+                    self.assertIn("package index on the release page", notes)
+                    self.assertNotIn("package index below", notes)
+                    self.assertIn("On Android, automatic list downloads are off by default.", notes)
+                    self.assertIn("Fetch initial discovery lists automatically", notes)
+                    for marker in ("LowID recovery", "VPN port", "check-backup", "Kad", "support report"):
+                        self.assertIn(marker, notes)
+                else:
+                    self.assertNotIn("What changed in 0.1.2", notes)
+
     def test_preflight_notes_defer_platform_claims_until_inventory_is_verified(self) -> None:
         for channel in ("nightly", "candidate", "beta"):
             version = "0.1.0-beta.2" + (".nightly.20261003.g9e43ea5e" if channel == "nightly" else "")
@@ -520,7 +582,9 @@ class TestNightlyGatesAndRetention(unittest.TestCase):
 
     def test_stable_desktop_always_uses_the_numbered_profile_baseline(self) -> None:
         pins = NIGHTLY.stable_profile_baseline()
-        for version in ("0.1.1", "0.1.2"):
+        candidate = NIGHTLY.workspace_version().split("-", 1)[0]
+        series, patch = candidate.rsplit(".", 1)
+        for version in (candidate, f"{series}.{int(patch) + 1}"):
             stable = NIGHTLY.desktop_baseline_outputs("stable", version)
             self.assertEqual(stable["desktop_baseline"], "stable")
             self.assertEqual(stable["desktop_baseline_version"], pins["version"])
@@ -530,7 +594,7 @@ class TestNightlyGatesAndRetention(unittest.TestCase):
             self.assertEqual(stable["desktop_baseline_linux_sha256"], pins["desktop"]["linux-amd64-musl"])
         with self.assertRaisesRegex(RuntimeError, "precede"):
             NIGHTLY.desktop_baseline_outputs("stable", pins["version"])
-        self.assertEqual(NIGHTLY.desktop_baseline_outputs("nightly", "0.1.1")["desktop_baseline"], "nightly")
+        self.assertEqual(NIGHTLY.desktop_baseline_outputs("nightly", candidate)["desktop_baseline"], "nightly")
 
     def test_stable_profile_baseline_must_be_previous_published_stable(self) -> None:
         def release(tag, **overrides):
@@ -539,6 +603,9 @@ class TestNightlyGatesAndRetention(unittest.TestCase):
         rows = [release("0.1.10"), release("0.1.2"), release("0.1.1"), release("0.1.0"),
                 release("0.1.9", draft=True), release("0.1.8", prerelease=True)]
         with mock.patch.dict(sys.modules, {"release_publish": mock.Mock(gh_rows=mock.Mock(return_value=rows))}):
+            NIGHTLY.verify_preceding_stable("0.1.1", "0.1.2")
+            with self.assertRaisesRegex(RuntimeError, "preceding published"):
+                NIGHTLY.verify_preceding_stable("0.1.0", "0.1.2")
             NIGHTLY.verify_preceding_stable("0.1.2", "0.1.10")
             with self.assertRaisesRegex(RuntimeError, "preceding published"):
                 NIGHTLY.verify_preceding_stable("0.1.0", "0.1.10")
@@ -589,6 +656,56 @@ class TestNightlyGatesAndRetention(unittest.TestCase):
                 output = Path(directory) / "fixture"
                 NIGHTLY.download_profile_upgrade_fixture(output, platform, baseline="stable")
                 self.assertEqual(output.read_bytes(), payload)
+
+    def test_windows_import_matrix_rejects_duplicates_extras_and_wrong_names(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            source = Path(folder)
+            schema = source / NIGHTLY.METADATA_SCHEMA_PATH
+            schema.parent.mkdir(parents=True)
+            schema.write_text("pub const SCHEMA_VERSION: i64 = 155;\n", encoding="utf-8")
+            cases = sorted(NIGHTLY.required_windows_profile_import_cases(155))
+            self.assertEqual(len(cases), 16)
+            NIGHTLY.verify_windows_profile_import_cases(source, cases)
+            for actual, detail in (([*cases, cases[0]], "duplicates"),
+                                   ([*cases, "extra"], "unexpected"),
+                                   ([*cases[:-1], "wrong-name"], "unexpected"),
+                                   ([*cases[:-1], cases[0]], "duplicates")):
+                with self.subTest(actual=actual), self.assertRaisesRegex(RuntimeError, detail + r" \['"):
+                    NIGHTLY.verify_windows_profile_import_cases(source, actual)
+            with self.assertRaisesRegex(RuntimeError, "schema 150 or newer"):
+                NIGHTLY.required_windows_profile_import_cases(149)
+
+    def test_windows_profile_evidence_must_cover_both_flavors_and_every_schema(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            schema = root / NIGHTLY.METADATA_SCHEMA_PATH
+            schema.parent.mkdir(parents=True)
+            schema.write_text("pub const SCHEMA_VERSION: i64 = 151;\n", encoding="utf-8")
+            report = root / "imports.xml"
+            profiles = ("published-nightly", "schema-149", "schema-150", "current")
+            names = [f"test_operator_import_reuses_shareddir_hashes_with_existing_profile[{profile}-{flavor}]"
+                     for profile in profiles for flavor in ("stock", "mfc")]
+            valid = ('<testsuites><testsuite tests="8" skipped="0" failures="0" errors="0">'
+                     + "".join(f'<testcase name="{name}"/>' for name in names)
+                     + '</testsuite></testsuites>')
+            report.write_text(valid, encoding="utf-8")
+            self.assertEqual(NIGHTLY.main(["verify-windows-profile-imports", "--source-root", folder,
+                                           "--report", str(report)]), 0)
+            for fault in (valid.replace('skipped="0"', 'skipped="1"'),
+                          valid.replace('/>', '><skipped/></testcase>', 1),
+                          valid.replace('/>', '><failure/></testcase>', 1),
+                          valid.replace('/>', '><error/></testcase>', 1),
+                          valid.replace('tests="8"', 'tests="9"'),
+                          valid.replace(f'name="{names[1]}"', ""),
+                          valid.replace(names[0], names[1]), valid.replace(names[3], names[2]),
+                          valid.replace(f'<testcase name="{names[-1]}"/>', "")):
+                with self.subTest(fault=fault), self.assertRaises(RuntimeError):
+                    report.write_text(fault, encoding="utf-8")
+                    NIGHTLY.verify_windows_profile_imports(report, root)
+            report.write_text(valid, encoding="utf-8")
+            schema.write_text("pub const SCHEMA_VERSION: i64 = 152;\n", encoding="utf-8")
+            with self.assertRaisesRegex(RuntimeError, "Incomplete Windows import matrix"):
+                NIGHTLY.verify_windows_profile_imports(report, root)
 
     def test_profile_upgrade_fixture_rejects_substituted_bytes(self) -> None:
         def download(command, **kwargs):
@@ -646,13 +763,14 @@ class TestNightlyGatesAndRetention(unittest.TestCase):
                     "android-universal.apk.manifest.json": pins["android"]["manifestSha256"],
                 })
                 legacy_receipt, stable_receipt = {"tag": tag}, {"tag": stable_tag}
+                candidate = NIGHTLY.workspace_version().split("-", 1)[0]
                 with (mock.patch.object(NIGHTLY, "verify_preceding_stable") as previous,
                       mock.patch.object(NIGHTLY, "verify_published_profile_assets",
                                         side_effect=(legacy_receipt, stable_receipt)) as verify_assets):
                     receipt = NIGHTLY.verify_profile_upgrade_fixtures(
-                        builder, builder_sha, desktop_baseline="stable", candidate_version="0.1.1",
+                        builder, builder_sha, desktop_baseline="stable", candidate_version=candidate,
                     )
-                previous.assert_called_once_with(pins["version"], "0.1.1")
+                previous.assert_called_once_with(pins["version"], candidate)
                 self.assertEqual(verify_assets.call_args_list, [
                     mock.call(tag, source, dict(NIGHTLY.PROFILE_UPGRADE_FIXTURES.values()), prerelease=True),
                     mock.call(stable_tag, pins["sourceSha"], stable_expected, prerelease=False),

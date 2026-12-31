@@ -12,6 +12,7 @@ fn current_marker_cannot_hide_missing_indexes_triggers_or_wrong_columns() {
         "DELETE FROM download_job_counts",
         "DELETE FROM discovery_initialization WHERE domain = 'kad'",
         "DELETE FROM kad_routing_revision",
+        "DROP TABLE kad_buddy_candidates",
     ] {
         let conn = rusqlite::Connection::open_in_memory().unwrap();
         conn.execute_batch(crate::SCHEMA_SQL).unwrap();

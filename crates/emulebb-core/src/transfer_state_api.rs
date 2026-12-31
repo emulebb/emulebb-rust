@@ -93,8 +93,7 @@ impl EmulebbCore {
                 .available_part_count(manifest.token, parts_total),
             self.ed2k_transfers.downloaded_session_bytes(manifest.token),
             self.ed2k_transfers
-                .live_download_sources(manifest.token)
-                .len() as u32,
+                .live_download_source_count(manifest.token),
         );
         // Classify "completed download" vs "shared-only file" by directory (eMule
         // semantics, unlike qBittorrent where every complete torrent is also a

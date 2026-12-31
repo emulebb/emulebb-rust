@@ -1,5 +1,9 @@
 use super::*;
 
+mod hostname_sources;
+mod offer_limits;
+mod ownership;
+
 #[tokio::test]
 async fn cancelled_queued_keyword_request_cannot_keep_its_result_stream_open() {
     let (handle, mut inbox) = new_ed2k_server_search_channel(1);
@@ -40,12 +44,14 @@ async fn cancelled_queued_keyword_request_cannot_keep_its_result_stream_open() {
             .is_none()
     );
 }
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use tokio::{net::TcpStream, sync::oneshot, time::Instant as TokioInstant};
 
 use crate::ed2k_server::{
     Ed2kServerSearchInbox, OP_CALLBACK_FAIL, OP_CALLBACKREQUEST, OP_SERVERLIST, ProbeSearchState,
-    background::{BackgroundServerSearchContext, start_background_server_search},
+    background::{
+        BackgroundServerSearchContext, SourceBatchProgress, start_background_server_search,
+    },
     server_entry::TcpServerCandidates,
 };
 
@@ -105,6 +111,273 @@ async fn read_source_request_frame(peer: &mut TcpStream) -> (u8, Vec<u8>) {
     (header[5], payload)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum CallbackOverlap {
+    Same,
+    UnknownHash,
+    ChangedHash,
+    ChangedPort,
+    Returned,
+    ClaimedWhileQueued,
+    Retired,
+    Unidentified,
+}
+
+#[tokio::test]
+async fn late_hello_owns_the_download_before_a_queued_server_write() {
+    check_shared_callback(false, CallbackOverlap::ClaimedWhileQueued).await;
+}
+
+#[tokio::test]
+async fn shared_background_callback_delivers_one_frame_and_both_refusals() {
+    for upload_first in [false, true] {
+        check_shared_callback(upload_first, CallbackOverlap::Same).await;
+    }
+}
+
+#[tokio::test]
+async fn shared_background_callback_needs_two_matching_live_owners() {
+    for case in [
+        CallbackOverlap::UnknownHash,
+        CallbackOverlap::ChangedHash,
+        CallbackOverlap::ChangedPort,
+        CallbackOverlap::Returned,
+        CallbackOverlap::Retired,
+        CallbackOverlap::Unidentified,
+    ] {
+        check_shared_callback(case == CallbackOverlap::Retired, case).await;
+    }
+}
+
+async fn check_shared_callback(upload_first: bool, case: CallbackOverlap) {
+    use crate::ed2k_server::Ed2kBackgroundCallbackTarget;
+    use crate::ed2k_server::{
+        Ed2kBackgroundCallbackDispatchOutcome, request_callback_via_background_session,
+    };
+    use crate::ed2k_transfer::{
+        Ed2kCallbackDownload, Ed2kCallbackReservation, Ed2kCallbackTicketRequest, Ed2kSourceHint,
+        Ed2kTransferRuntime, test_support::admit_download_job,
+    };
+
+    let live_endpoint = SocketAddr::from((Ipv4Addr::new(203, 0, 113, 10), 4661));
+    let generation = 7;
+    let id = 0x0012_3456_u32;
+    let user_hash = [0x58; 16];
+    let (mut session, mut wire) = connected_background_test_session().await;
+    mark_background_session_connected(
+        &mut session,
+        live_endpoint,
+        generation,
+        u32::from_le_bytes([198, 51, 100, 2]),
+    )
+    .await;
+    let server = background_test_server(live_endpoint);
+    let shared_catalog = Arc::new(RwLock::new(IndexedSharedCatalog::default()));
+    let root = crate::paths::unique_test_dir("ed2k-same-server-callback");
+    let transfers = Arc::new(Ed2kTransferRuntime::load_or_create(&root).unwrap());
+    let file_hash = Ed2kHash::from_bytes([0x7a; 16]);
+    let job = admit_download_job(&transfers, file_hash, "callback.bin".into(), 4096);
+    let request = Ed2kCallbackTicketRequest::server(
+        live_endpoint,
+        id,
+        Some(user_hash),
+        4662,
+        Ed2kCallbackDownload {
+            preparation_id: None,
+            job_token: job.token,
+            file_hash,
+            display_name: "callback.bin".into(),
+            file_size: 4096,
+            source: Ed2kSourceHint {
+                ip: "192.0.2.4".into(),
+                tcp_port: 4662,
+                user_hash: Some(hex::encode(user_hash)),
+                connect_options: None,
+                file_comment: String::new(),
+                file_rating: 0,
+            },
+        },
+        Duration::from_secs(30),
+    )
+    .unwrap();
+    let Ed2kCallbackReservation::Dispatch(permit) =
+        transfers.reserve_callback_ticket(request).await.unwrap()
+    else {
+        panic!("missing server dispatch")
+    };
+    let mut download = Some(transfers.begin_callback_ticket_dispatch(permit).unwrap());
+    let upload = CancellationToken::new();
+    let fetch = CancellationToken::new();
+    let (handle, mut inbox) = new_ed2k_server_search_channel(2);
+    let mut receipts = Vec::new();
+    for sending_upload in [upload_first, !upload_first] {
+        let cancel = if sending_upload { &upload } else { &fetch };
+        let target = if case == CallbackOverlap::Unidentified {
+            id.into()
+        } else if sending_upload {
+            let hash = match case {
+                CallbackOverlap::UnknownHash => None,
+                CallbackOverlap::ChangedHash => Some([0x59; 16]),
+                _ => Some(user_hash),
+            };
+            let tcp = if case == CallbackOverlap::ChangedPort {
+                4663
+            } else {
+                4662
+            };
+            Ed2kBackgroundCallbackTarget::upload(id, hash, tcp, cancel)
+        } else {
+            Ed2kBackgroundCallbackTarget::download(
+                id,
+                &transfers,
+                download.as_ref().unwrap().ticket_id(),
+            )
+        };
+        let request = request_callback_via_background_session(
+            &handle,
+            live_endpoint,
+            generation,
+            target,
+            std::time::Instant::now() + Duration::from_secs(10),
+            cancel,
+        );
+        let write = async {
+            let command = inbox.recv(false).await.unwrap();
+            if case == CallbackOverlap::ClaimedWhileQueued {
+                assert!(!sending_upload);
+                let claim = transfers
+                    .lease_callback_tickets(crate::ed2k_transfer::Ed2kCallbackHelloIdentity {
+                        user_hash,
+                        client_id: id,
+                        server_endpoint: Some(live_endpoint),
+                        peer_ip: None,
+                        tcp_port: 4662,
+                    })
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(claim.downloads.len(), 1);
+                assert_eq!(claim.downloads[0].file_hash, file_hash);
+                // Even a short lease released before dispatch is evidence of contact.
+                transfers
+                    .release_callback_claim(&claim.token)
+                    .await
+                    .unwrap();
+            }
+            let pending = start_background_server_search(
+                &mut session,
+                BackgroundServerSearchContext {
+                    server: &server,
+                    pending_deadline: None,
+                    connect_options: 0,
+                    shared_catalog: &shared_catalog,
+                    bind_ip: crate::test_bind_ip(),
+                    tcp_port: 4662,
+                },
+                command,
+            )
+            .await
+            .unwrap();
+            assert!(pending.is_none());
+        };
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(request, write)
+        })
+        .await
+        .unwrap();
+        if case == CallbackOverlap::ClaimedWhileQueued {
+            assert!(matches!(
+                result.unwrap(),
+                Ed2kBackgroundCallbackDispatchOutcome::NotSent { .. }
+            ));
+            assert!(download.take().unwrap().cancel());
+            session
+                .socket_for_test()
+                .shutdown(std::net::Shutdown::Write)
+                .unwrap();
+            let mut frames = Vec::new();
+            tokio::time::timeout(Duration::from_secs(5), wire.read_to_end(&mut frames))
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(frames.is_empty());
+            return;
+        }
+        let Ed2kBackgroundCallbackDispatchOutcome::Sent { refusal } = result.unwrap() else {
+            panic!("missing callback confirmation")
+        };
+        receipts.push(refusal);
+        if !sending_upload {
+            download.take().unwrap().mark_dispatched();
+            if case == CallbackOverlap::Returned {
+                let claimed = transfers
+                    .lease_callback_tickets(crate::ed2k_transfer::Ed2kCallbackHelloIdentity {
+                        user_hash,
+                        client_id: id,
+                        server_endpoint: Some(live_endpoint),
+                        peer_ip: None,
+                        tcp_port: 4662,
+                    })
+                    .await
+                    .unwrap();
+                assert!(claimed.is_some());
+            }
+        } else if case == CallbackOverlap::Retired {
+            upload.cancel();
+        }
+    }
+    assert_eq!(
+        read_source_request_frame(&mut wire).await,
+        (OP_CALLBACKREQUEST, id.to_le_bytes().to_vec())
+    );
+    session
+        .socket_for_test()
+        .shutdown(std::net::Shutdown::Write)
+        .unwrap();
+    let mut following = Vec::new();
+    tokio::time::timeout(Duration::from_secs(5), wire.read_to_end(&mut following))
+        .await
+        .unwrap()
+        .unwrap();
+    if case != CallbackOverlap::Same {
+        // A real second request must keep refusal attribution ambiguous.
+        assert_eq!(following.len(), 10, "{case:?}");
+        assert_eq!(following[5], OP_CALLBACKREQUEST);
+        assert_eq!(&following[6..], &id.to_le_bytes());
+    } else {
+        assert!(
+            following.is_empty(),
+            "one live login sent a second callback to the same identified waiter"
+        );
+    }
+    let context = background_test_context(Arc::clone(&session.state), Duration::from_secs(1));
+    handle_test_server_packet(
+        &mut session,
+        Ed2kPacket {
+            opcode: OP_CALLBACK_FAIL,
+            payload: if upload_first {
+                vec![0x56, 0x34, 0x12, 0, 5]
+            } else {
+                Vec::new()
+            },
+        },
+        &context,
+        false,
+    )
+    .await
+    .unwrap();
+    for mut refusal in receipts {
+        if case == CallbackOverlap::Same {
+            assert_eq!(refusal.try_recv(), Ok(()));
+        } else {
+            assert_eq!(
+                refusal.try_recv(),
+                Err(oneshot::error::TryRecvError::Closed)
+            );
+        }
+    }
+}
+
 #[tokio::test]
 async fn background_callback_writes_only_on_the_expected_server_generation() {
     assert_background_callback_refused(Vec::new()).await;
@@ -131,19 +404,22 @@ async fn assert_background_callback_refused(refusal_payload: Vec<u8>) {
     let shared_catalog = Arc::new(RwLock::new(IndexedSharedCatalog::default()));
     let (response, receive_response) = oneshot::channel();
 
+    let (started, mut dispatch) = oneshot::channel();
     let pending = start_background_server_search(
         &mut session,
         BackgroundServerSearchContext {
             server: &server,
+            pending_deadline: None,
             connect_options: 0,
             shared_catalog: &shared_catalog,
             bind_ip: crate::test_bind_ip(),
             tcp_port: 4662,
         },
         BackgroundServerSearchRequest::Callback {
+            started,
             expected_server_endpoint: live_endpoint,
             expected_session_generation: generation,
-            client_id: target_low_id,
+            target: target_low_id.into(),
             deadline: TokioInstant::now() + Duration::from_secs(1),
             cancel: CancellationToken::new(),
             response,
@@ -153,6 +429,7 @@ async fn assert_background_callback_refused(refusal_payload: Vec<u8>) {
     .unwrap();
 
     assert!(pending.is_none());
+    dispatch.try_recv().unwrap();
     let mut refusal = receive_response.await.unwrap().unwrap();
     let (opcode, payload) = read_source_request_frame(&mut peer).await;
     assert_eq!(opcode, OP_CALLBACKREQUEST);
@@ -206,15 +483,17 @@ async fn background_callback_rejects_a_stale_or_ineligible_route_without_writing
             &mut session,
             BackgroundServerSearchContext {
                 server: &server,
+                pending_deadline: None,
                 connect_options: 0,
                 shared_catalog: &shared_catalog,
                 bind_ip: crate::test_bind_ip(),
                 tcp_port: 4662,
             },
             BackgroundServerSearchRequest::Callback {
+                started: oneshot::channel().0,
                 expected_server_endpoint: expected_endpoint,
                 expected_session_generation: expected_generation,
-                client_id: 0x0012_3456,
+                target: 0x0012_3456u32.into(),
                 deadline: TokioInstant::now() + Duration::from_secs(1),
                 cancel: CancellationToken::new(),
                 response,
@@ -268,15 +547,26 @@ async fn background_source_batch_sends_one_complete_frame_per_target() {
         let (mut session, mut peer) = connected_background_test_session().await;
         session.server_flags = server_flags;
 
-        let (opcode, pending_hashes) =
-            send_source_request_batch(&mut session, &targets, connect_options)
-                .await
-                .unwrap();
+        let (progress, mut writes) = tokio::sync::mpsc::channel(targets.len());
+        let (opcode, pending_hashes) = send_source_request_batch(
+            &mut session,
+            &targets,
+            connect_options,
+            &progress,
+            &super::super::background::source_batch::SourceBatchAdmission::WireFixture,
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
 
         assert_eq!(opcode, expected_opcode);
         assert_eq!(pending_hashes.len(), sent_targets.len());
         for target in sent_targets {
             assert!(pending_hashes.contains(&target.file_hash));
+            assert!(matches!(
+                writes.try_recv().unwrap(),
+                SourceBatchProgress::Writing(hash) if hash == target.file_hash
+            ));
             let (wire_opcode, payload) = read_source_request_frame(&mut peer).await;
             assert_eq!(wire_opcode, expected_opcode);
             assert_eq!(
@@ -507,7 +797,10 @@ async fn background_source_batch_search_channel_round_trips_results_by_hash() {
         let request = inbox.receiver.recv().await.unwrap();
         match request {
             BackgroundServerSearchRequest::SourceBatch {
-                targets, response, ..
+                targets,
+                progress,
+                response,
+                ..
             } => {
                 assert_eq!(
                     targets,
@@ -522,16 +815,24 @@ async fn background_source_batch_search_channel_round_trips_results_by_hash() {
                         },
                     ]
                 );
-                let _ = response.send(Ok(HashMap::from([(
-                    file_hash_b,
-                    Ed2kServerSourceSearchResult {
-                        server_endpoint: SocketAddr::from(([127, 0, 0, 1], 4661)),
-                        trace_id: 7,
-                        transport_mode: "plaintext",
-                        response_opcode: OP_FOUNDSOURCES,
-                        sources: vec![expected_for_task],
-                    },
-                )])));
+                for hash in [file_hash_a, file_hash_b] {
+                    progress
+                        .try_send(SourceBatchProgress::Writing(hash))
+                        .unwrap();
+                }
+                progress
+                    .try_send(SourceBatchProgress::Replied(
+                        file_hash_b,
+                        Ed2kServerSourceSearchResult {
+                            server_endpoint: SocketAddr::from(([127, 0, 0, 1], 4661)),
+                            trace_id: 7,
+                            transport_mode: "plaintext",
+                            response_opcode: OP_FOUNDSOURCES,
+                            sources: vec![expected_for_task],
+                        },
+                    ))
+                    .unwrap();
+                response.send(Ok(())).unwrap();
             }
             other => panic!("unexpected background request: {other:?}"),
         }
@@ -618,140 +919,6 @@ async fn background_source_search_cancel_stops_queued_wait() {
     assert!(results.is_empty());
 }
 
-#[tokio::test]
-async fn background_udp_source_search_preserves_responding_server() {
-    let mut server = test_udp_obfuscated_server();
-    let file_hash = Ed2kHash([0x73; 16]);
-    let source_ip = [10, 20, 30, 40];
-    let (response, receive_response) = tokio::sync::oneshot::channel();
-    let mut pending = Some(PendingBackgroundServerSearch::Source {
-        file_hash,
-        deadline: tokio::time::Instant::now() + Duration::from_secs(1),
-        response,
-    });
-    let state = Arc::new(RwLock::new(Ed2kServerState::default()));
-    let mut payload = Vec::new();
-    payload.extend_from_slice(&file_hash.0);
-    payload.push(1);
-    payload.extend_from_slice(&source_ip);
-    payload.extend_from_slice(&4662u16.to_le_bytes());
-    let response_port = server_udp_endpoint(&server).port();
-
-    handle_background_udp_packet(
-        &mut server,
-        &test_server_udp_packet(
-            OP_GLOBFOUNDSOURCES,
-            payload,
-            SocketAddr::from((Ipv4Addr::LOCALHOST, response_port)),
-        ),
-        &mut pending,
-        &state,
-        &mut None,
-        None,
-        0,
-        None,
-    )
-    .await
-    .unwrap();
-
-    let sources = receive_response.await.unwrap().unwrap();
-    assert_eq!(sources.len(), 1);
-    assert_eq!(sources[0].source_server, Some(server.base_endpoint()));
-}
-
-#[tokio::test]
-async fn background_udp_keyword_search_keeps_pending_after_malformed_reply() {
-    let mut server = test_udp_obfuscated_server();
-    let (response, _receive_response) = tokio::sync::oneshot::channel();
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
-    let mut pending = Some(PendingBackgroundServerSearch::Keyword {
-        query: "linux".to_string(),
-        deadline,
-        results: Vec::new(),
-        page_count: 0,
-        cancel: CancellationToken::new(),
-        result_sink: None,
-        response,
-    });
-    let state = Arc::new(RwLock::new(Ed2kServerState::default()));
-    let response_port = server_udp_endpoint(&server).port();
-
-    handle_background_udp_packet(
-        &mut server,
-        &test_server_udp_packet(
-            OP_GLOBSEARCHRES,
-            vec![1, 0, 0],
-            SocketAddr::from((Ipv4Addr::LOCALHOST, response_port)),
-        ),
-        &mut pending,
-        &state,
-        &mut None,
-        None,
-        0,
-        None,
-    )
-    .await
-    .unwrap();
-
-    match pending {
-        Some(PendingBackgroundServerSearch::Keyword {
-            query,
-            deadline: actual_deadline,
-            page_count,
-            ..
-        }) => {
-            assert_eq!(query, "linux");
-            assert_eq!(actual_deadline, deadline);
-            assert_eq!(page_count, 0);
-        }
-        other => panic!("malformed UDP search reply consumed pending search: {other:?}"),
-    }
-}
-
-#[tokio::test]
-async fn background_udp_source_search_keeps_pending_after_malformed_reply() {
-    let mut server = test_udp_obfuscated_server();
-    let file_hash = Ed2kHash([0x73; 16]);
-    let (response, _receive_response) = tokio::sync::oneshot::channel();
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
-    let mut pending = Some(PendingBackgroundServerSearch::Source {
-        file_hash,
-        deadline,
-        response,
-    });
-    let state = Arc::new(RwLock::new(Ed2kServerState::default()));
-    let response_port = server_udp_endpoint(&server).port();
-
-    handle_background_udp_packet(
-        &mut server,
-        &test_server_udp_packet(
-            OP_GLOBFOUNDSOURCES,
-            vec![1, 0, 0],
-            SocketAddr::from((Ipv4Addr::LOCALHOST, response_port)),
-        ),
-        &mut pending,
-        &state,
-        &mut None,
-        None,
-        0,
-        None,
-    )
-    .await
-    .unwrap();
-
-    match pending {
-        Some(PendingBackgroundServerSearch::Source {
-            file_hash: actual_hash,
-            deadline: actual_deadline,
-            ..
-        }) => {
-            assert_eq!(actual_hash, file_hash);
-            assert_eq!(actual_deadline, deadline);
-        }
-        other => panic!("malformed UDP source reply consumed pending search: {other:?}"),
-    }
-}
-
 fn server_status_payload(
     challenge: u32,
     users: u32,
@@ -789,7 +956,6 @@ async fn server_status_matching_challenge_records_users_files_and_udp_flags() {
     let state = Arc::new(RwLock::new(Ed2kServerState::default()));
     let challenge = 0x55AA_BEEF;
     let mut outstanding = Some(challenge);
-    let mut pending = None;
     let response_port = server.entry.port;
 
     handle_background_udp_packet(
@@ -799,15 +965,12 @@ async fn server_status_matching_challenge_records_users_files_and_udp_flags() {
             server_status_payload(challenge, 4242, 99000, Some(0x0000_0331)),
             SocketAddr::from((Ipv4Addr::LOCALHOST, response_port)),
         ),
-        &mut pending,
-        &state,
+        &mut *state.write().await,
         &mut outstanding,
         Some(u32::from_le_bytes([198, 51, 100, 9])),
         41,
         None,
-    )
-    .await
-    .unwrap();
+    );
 
     let guard = state.read().await;
     assert_eq!(guard.server_users, Some(4242));
@@ -823,7 +986,6 @@ async fn server_status_mismatched_challenge_is_discarded() {
     let mut server = test_udp_obfuscated_server();
     let state = Arc::new(RwLock::new(Ed2kServerState::default()));
     let mut outstanding = Some(0x55AA_0001);
-    let mut pending = None;
     let response_port = server.entry.port;
     let (events, mut event_inbox) = ed2k_server_list_event_channel();
 
@@ -835,15 +997,12 @@ async fn server_status_mismatched_challenge_is_discarded() {
             server_status_payload(0x55AA_0002, 5, 6, None),
             SocketAddr::from((Ipv4Addr::LOCALHOST, response_port)),
         ),
-        &mut pending,
-        &state,
+        &mut *state.write().await,
         &mut outstanding,
         None,
         0,
         Some(&events),
-    )
-    .await
-    .unwrap();
+    );
 
     let guard = state.read().await;
     assert_eq!(guard.server_users, None);
@@ -856,16 +1015,206 @@ async fn server_status_mismatched_challenge_is_discarded() {
     );
 }
 
+#[test]
+fn server_status_tcp_hints_require_tcp_support_across_preferred_sweeps() {
+    use crate::ed2k_server::obfuscation::ServerTcpHistory;
+    use ServerTransportMode::{Obfuscated, Plaintext};
+
+    const BASE: u16 = 4661;
+    const OTHER: u16 = 5565;
+    const KEY: u32 = 0x1122_3344;
+    let challenge = 0x1357_2468;
+    for (tcp_flag, hint, expected_hint) in [
+        (false, OTHER, None),
+        (false, 0, None),
+        (true, OTHER, Some(OTHER)),
+        (true, 0, Some(BASE)),
+    ] {
+        let flags = SERVER_UDP_FLAG_UDPOBFUSCATION
+            | if tcp_flag {
+                SERVER_UDP_FLAG_TCPOBFUSCATION
+            } else {
+                0
+            };
+        let mut payload = extended_server_status_payload(challenge, flags, KEY);
+        payload[34..36].copy_from_slice(&hint.to_le_bytes());
+        for (known, tried) in [
+            (None, false),
+            (None, true),
+            (Some(BASE), true),
+            (Some(4777), true),
+        ] {
+            let mut server = test_server(known.unwrap_or(0), 0);
+            let key = server.entry.base_endpoint_text();
+            let history = ServerTcpHistory::default();
+            if let Some(port) = known {
+                history.record_accepted(&key, port);
+            } else if tried {
+                history.record_dial(&key);
+            }
+            let (events, mut inbox) = ed2k_server_list_event_channel();
+            let mut state = Ed2kServerState {
+                server_obfuscation_port_tcp: known,
+                ..Default::default()
+            };
+            let mut pending = Some(challenge);
+            handle_background_udp_packet(
+                &mut server,
+                &test_server_udp_packet(
+                    OP_GLOBSERVSTATRES,
+                    payload.clone(),
+                    SocketAddr::from((Ipv4Addr::LOCALHOST, BASE)),
+                ),
+                &mut state,
+                &mut pending,
+                Some(u32::from_le_bytes([198, 51, 100, 9])),
+                15,
+                Some(&events),
+            );
+            assert_eq!(pending, None);
+            let Ed2kServerListEvent::StatusUpdated {
+                obfuscation_port_tcp,
+                udp_flags,
+                udp_key,
+                obfuscation_port_udp,
+                ..
+            } = inbox.try_recv().unwrap()
+            else {
+                panic!("matched status event")
+            };
+            assert_eq!(
+                (udp_flags, udp_key, obfuscation_port_udp),
+                (flags, KEY, 4675)
+            );
+            let expected = expected_hint.or(known);
+            assert_eq!(server.entry.obfuscation_port_tcp, expected.unwrap_or(0));
+            assert_eq!(state.server_obfuscation_port_tcp, expected);
+            assert_eq!(obfuscation_port_tcp, expected_hint);
+
+            // Rebuild each sweep from the directory. An unflagged UDP port
+            // cannot undo a failed probe or redirect a proven connection.
+            for sweep in 0..2 {
+                let mut candidate = test_server(obfuscation_port_tcp.unwrap_or(0), flags);
+                history.apply(std::slice::from_mut(&mut candidate.entry));
+                assert_eq!(
+                    candidate.transport_endpoint(true).port(),
+                    expected.unwrap_or(BASE)
+                );
+                let preferred = if expected.is_some() || (!tried && sweep == 0) {
+                    vec![Obfuscated, Plaintext]
+                } else {
+                    vec![Plaintext]
+                };
+                assert_eq!(server_transport_attempts(0x03, &candidate), preferred);
+                assert_eq!(
+                    server_transport_attempts(0x07, &candidate),
+                    vec![Obfuscated]
+                );
+                assert_eq!(server_transport_attempts(0, &candidate), vec![Plaintext]);
+                if preferred[0] == Obfuscated {
+                    history.record_dial(&key);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn matched_short_status_selects_the_stock_tcp_port_only_with_support() {
+    const TCP: u32 = SERVER_UDP_FLAG_TCPOBFUSCATION;
+    const BASE: u16 = 4661;
+    let mut server = test_server(0, 0);
+    let mut state = Ed2kServerState::default();
+    let (events, mut inbox) = ed2k_server_list_event_channel();
+
+    // A 12-byte reply has no flags. Stock eMule uses the base TCP port
+    // when a short reply does contain the support flag but lacks ports.
+    for (challenge, length, flags, hint, update, effective) in [
+        (1, 40, TCP, 5565_u16, Some(5565), 5565),
+        (2, 12, 0, 0, None, 5565),
+        (3, 32, 0, 0, None, 5565),
+        (4, 32, TCP, 0, Some(BASE), BASE),
+        (5, 40, TCP, 5566, Some(5566), 5566),
+        (6, 40, TCP, 0, Some(BASE), BASE),
+    ] {
+        let mut payload = extended_server_status_payload(challenge, flags, 0);
+        payload[34..36].copy_from_slice(&hint.to_le_bytes());
+        payload.truncate(length);
+        let mut pending = Some(challenge);
+        handle_background_udp_packet(
+            &mut server,
+            &test_server_udp_packet(
+                OP_GLOBSERVSTATRES,
+                payload,
+                SocketAddr::from((Ipv4Addr::LOCALHOST, BASE)),
+            ),
+            &mut state,
+            &mut pending,
+            None,
+            15,
+            Some(&events),
+        );
+        assert_eq!(pending, None);
+        let Ed2kServerListEvent::StatusUpdated {
+            obfuscation_port_tcp,
+            ..
+        } = inbox.try_recv().unwrap()
+        else {
+            panic!("matched status event")
+        };
+        assert_eq!(obfuscation_port_tcp, update);
+        assert_eq!(state.server_obfuscation_port_tcp, Some(effective));
+        assert_eq!(server.entry.obfuscation_port_tcp, effective);
+        assert_eq!(server.transport_endpoint(true).port(), effective);
+        assert_eq!(server.transport_endpoint(false).port(), BASE);
+    }
+}
+
+#[test]
+fn server_status_trailer_is_not_public_address_evidence() {
+    for known_ip in [None, Some(u32::from_le_bytes([198, 51, 100, 9]))] {
+        let mut server = test_server(0, 0);
+        let mut state = Ed2kServerState::default();
+        let challenge = 0x55aa_1357;
+        let mut outstanding = Some(challenge);
+        let mut payload =
+            extended_server_status_payload(challenge, SERVER_UDP_FLAG_UDPOBFUSCATION, 42);
+        assert_eq!(payload.len(), 40);
+        // Some servers append their own IPv4 address. No trailer meaning is negotiated.
+        payload.extend_from_slice(&[203, 0, 113, 12]);
+        let response = test_server_udp_packet(
+            OP_GLOBSERVSTATRES,
+            payload,
+            SocketAddr::from((Ipv4Addr::LOCALHOST, server.entry.port)),
+        );
+        handle_background_udp_packet(
+            &mut server,
+            &response,
+            &mut state,
+            &mut outstanding,
+            known_ip,
+            37,
+            None,
+        );
+        assert_eq!(outstanding, None);
+        assert_eq!(state.server_udp_key, Some(42));
+        assert_eq!(state.server_udp_key_ip, known_ip);
+        assert_eq!(server.entry.udp_key_ip, known_ip.unwrap_or_default());
+    }
+}
+
 #[tokio::test]
 async fn server_status_refreshes_key_binding_ports_and_persistence_event() {
     let mut server = test_server(0, 0);
+    // DNS can resolve a named server to the same address as a numeric row.
+    // The UDP peer authenticates the reply, the configured key owns the event.
+    server.entry.host = "pool.example".into();
     let state = Arc::new(RwLock::new(Ed2kServerState::default()));
     let challenge = 0x1357_2468;
     let public_client_id = u32::from_le_bytes([198, 51, 100, 9]);
     let udp_flags = SERVER_UDP_FLAG_UDPOBFUSCATION | SERVER_UDP_FLAG_TCPOBFUSCATION;
     let udp_key = 0xAABB_CCDD;
     let mut outstanding = Some(challenge);
-    let mut pending = None;
     let response_port = server.entry.port;
     let (events, mut event_inbox) = ed2k_server_list_event_channel();
 
@@ -876,15 +1225,12 @@ async fn server_status_refreshes_key_binding_ports_and_persistence_event() {
             extended_server_status_payload(challenge, udp_flags, udp_key),
             SocketAddr::from((Ipv4Addr::LOCALHOST, response_port)),
         ),
-        &mut pending,
-        &state,
+        &mut *state.write().await,
         &mut outstanding,
         Some(public_client_id),
         37,
         Some(&events),
-    )
-    .await
-    .unwrap();
+    );
 
     assert_eq!(server.entry.udp_flags, udp_flags);
     assert_eq!(server.entry.udp_key, udp_key);
@@ -903,7 +1249,7 @@ async fn server_status_refreshes_key_binding_ports_and_persistence_event() {
     assert_eq!(
         event_inbox.try_recv().unwrap(),
         Ed2kServerListEvent::StatusUpdated {
-            endpoint: server.base_endpoint().to_string(),
+            endpoint: format!("pool.example:{response_port}"),
             udp_evidence: Some(Ed2kServerUdpStatusEvidence::new(
                 Ed2kServerUdpEvidence::new(
                     1,
@@ -1005,6 +1351,7 @@ async fn server_obfuscation_handshake_encrypts_login_request() {
             transport: endpoint,
             base: base_endpoint,
             directory_key: directory_key.clone(),
+            tcp_probe: None,
             connect_deadline: deadline,
         },
         Arc::clone(&state),
@@ -1082,6 +1429,7 @@ fn background_test_context(
         nickname: HELLO_NICKNAME.to_string(),
         last_client_id: Arc::new(AtomicU32::new(0)),
         smart_id: Arc::default(),
+        tcp_history: Arc::default(),
         probe_search_term: None,
         shared_catalog: Arc::new(RwLock::new(IndexedSharedCatalog::default())),
         state,
@@ -1089,10 +1437,12 @@ fn background_test_context(
         keepalive_interval: None,
         connect_timeout,
         rotation_interval: None,
+        callback_relogin_after: None,
         shutdown: Arc::new(AtomicBool::new(false)),
         session_cancel: CancellationToken::new(),
         public_ip: reachability_authority.reader(),
         udp_poll_schedule: Arc::default(),
+        poll_sessions: tokio::sync::watch::Sender::new(None),
         udp_status_interval: super::super::session_driver::SERVER_UDP_STATUS_TICK,
         activation: super::super::types::ServerSessionActivation::active(),
         server_list_events: None,
@@ -1206,6 +1556,38 @@ async fn hostname_tcp_failover_does_not_use_unbound_route() {
             .await
             .is_err()
     );
+}
+
+#[tokio::test]
+async fn cancelled_server_candidate_without_tcp_dial_preserves_the_first_probe() {
+    let listener = TcpListener::bind((crate::test_bind_ip(), 0)).await.unwrap();
+    let state = Arc::new(RwLock::new(Ed2kServerState::default()));
+    let mut context = background_test_context(Arc::clone(&state), Duration::from_secs(30));
+    context.session.hello_identity.connect_options = 0x03;
+    let candidates = hostname_tcp_candidates(listener.local_addr().unwrap(), &context);
+    let reachability = active_server_reachability(&context.reachability_authority);
+    let (_, inbox) = new_ed2k_server_search_channel(1);
+    let inbox = Arc::new(Mutex::new(inbox));
+    context.session_cancel.cancel();
+    let result = run_one_server_session(
+        &candidates,
+        &context,
+        &inbox,
+        &reachability.writer,
+        Some(ServerTransportMode::Obfuscated),
+    )
+    .await;
+    assert_eq!(result.unwrap(), ServerSessionExit::ContinueOrder);
+    let mut fresh = candidates.primary.clone();
+    context
+        .tcp_history
+        .apply(std::slice::from_mut(&mut fresh.entry));
+    assert!(!fresh.entry.tried_tcp_obfuscation);
+    assert!(should_use_server_obfuscation(
+        context.hello_identity.connect_options,
+        &fresh
+    ));
+    assert!(state.read().await.endpoint.is_none());
 }
 
 #[tokio::test]
@@ -1552,7 +1934,7 @@ async fn cached_complete_offer_uses_live_partial_fields_after_withdrawal() {
     let job = crate::ed2k_transfer::test_support::admit_download_job(
         &runtime,
         shared.file_hash.parse().unwrap(),
-        "partial-name.bin".into(),
+        "partial-name.m4b".into(),
         payload.len() as u64,
     );
     runtime.ensure_job(&job).await.unwrap();
@@ -1602,10 +1984,17 @@ async fn cached_complete_offer_uses_live_partial_fields_after_withdrawal() {
         u32::from_le_bytes(body[20..24].try_into().unwrap()),
         super::super::OFFER_FILE_INCOMPLETE_SENTINEL_CLIENT_ID
     );
-    assert!(
-        body.windows(b"partial-name.bin".len())
-            .any(|window| window == b"partial-name.bin")
+    // The cached .bin was Pro. The same hash now advertises the live partial's Audio type.
+    assert_eq!(
+        &body[4..20],
+        &shared.file_hash.parse::<Ed2kHash>().unwrap().0
     );
+    assert_eq!(u32::from_le_bytes(body[26..30].try_into().unwrap()), 3);
+    assert!(
+        body.windows(b"partial-name.m4b".len())
+            .any(|window| window == b"partial-name.m4b")
+    );
+    assert!(body.ends_with(b"\x02\x01\x00\x03\x05\x00Audio"));
     assert!(
         !body
             .windows(b"complete-name.bin".len())
@@ -1677,6 +2066,164 @@ async fn background_offer_files_v1_waits_for_server_ident_before_first_batch() {
 }
 
 #[tokio::test]
+async fn malformed_post_login_offer_snapshot_keeps_one_classic_session() {
+    let listener = TcpListener::bind((crate::test_bind_ip(), 0)).await.unwrap();
+    let server = background_test_server(listener.local_addr().unwrap());
+    let state = Arc::new(RwLock::new(Ed2kServerState::default()));
+    let context = background_test_context(Arc::clone(&state), Duration::from_secs(5));
+    context
+        .shared_catalog
+        .write()
+        .await
+        .push(background_offer_file());
+    let cancel = context.session_cancel.clone();
+    let (_handle, inbox) = new_ed2k_server_search_channel(1);
+    let task = tokio::spawn(async move {
+        run_test_server_session(&server, &context, &Arc::new(Mutex::new(inbox))).await
+    });
+    let (mut peer, _) = listener.accept().await.unwrap();
+    read_login_request(&mut peer).await;
+
+    // An otherwise valid advertisement before IDCHANGE is metadata only.
+    let valid = encode_packet(OP_SERVERIDENT, &offer_files_v1_server_ident(), false).unwrap();
+    let mut invalid = offer_files_v1_server_ident();
+    invalid[22..26].copy_from_slice(&6u32.to_le_bytes());
+    invalid.extend_from_slice(&[
+        TAG_SHORT_NAME_MASK | (super::TAGTYPE_STR1 + 3),
+        ST_SERVERNAME,
+    ]);
+    invalid.extend_from_slice(b"test");
+    invalid.push(0);
+    let frames = [
+        valid.clone(),
+        encode_packet(OP_IDCHANGE, &0x070200c0u32.to_le_bytes(), false).unwrap(),
+        encode_packet(OP_SERVERIDENT, &invalid, false).unwrap(),
+        valid,
+        encode_packet(OP_SERVERSTATUS, &[42, 0, 0, 0, 1, 0, 0, 0], false).unwrap(),
+    ]
+    .concat();
+    peer.write_all(&frames).await.unwrap();
+    let (opcode, payload) =
+        tokio::time::timeout(Duration::from_secs(3), read_client_frame(&mut peer))
+            .await
+            .expect("immediate classic fallback");
+    assert_eq!(opcode, OP_OFFERFILES);
+    assert_eq!(u32::from_le_bytes(payload[..4].try_into().unwrap()), 1);
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let snapshot = state.read().await;
+            if snapshot.server_users == Some(42) {
+                assert!(snapshot.connected);
+                assert_eq!(snapshot.server_name.as_deref(), Some("test"));
+                assert_eq!(snapshot.offer_files_mode.as_deref(), Some("legacy"));
+                assert!(
+                    snapshot
+                        .offer_files_fallback_reason
+                        .as_deref()
+                        .unwrap()
+                        .contains("trailing")
+                );
+                break;
+            }
+            drop(snapshot);
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("status after a repeated IDENT on the original connection");
+    cancel.cancel();
+    assert_eq!(
+        task.await.unwrap().unwrap(),
+        ServerSessionExit::ContinueOrder
+    );
+}
+
+#[tokio::test]
+async fn negotiated_offer_batch_obeys_only_correlated_live_limits() {
+    let (listener, status) = bind_status_poll_test_server().await;
+    let server = background_test_server(listener.local_addr().unwrap());
+    let state = Arc::new(RwLock::new(Ed2kServerState::default()));
+    let mut context = background_test_context(Arc::clone(&state), Duration::from_secs(5));
+    context.session.udp_status_interval = Duration::from_millis(100);
+    let shared = Arc::clone(&context.shared_catalog);
+    let cancel = context.session_cancel.clone();
+    let (handle, inbox) = new_ed2k_server_search_channel(1);
+    let task = tokio::spawn(async move {
+        run_test_server_session(&server, &context, &Arc::new(Mutex::new(inbox))).await
+    });
+    let (mut peer, _) = listener.accept().await.unwrap();
+    read_login_request(&mut peer).await;
+    peer.write_all(&encode_packet(OP_IDCHANGE, &0x070200c0u32.to_le_bytes(), false).unwrap())
+        .await
+        .unwrap();
+    peer.write_all(&encode_packet(OP_SERVERIDENT, &offer_files_v1_server_ident(), false).unwrap())
+        .await
+        .unwrap();
+
+    let mut request = [0; 32];
+    let (len, to) = tokio::time::timeout(Duration::from_secs(4), status.recv_from(&mut request))
+        .await
+        .expect("session status request")
+        .unwrap();
+    assert_eq!(len, 6);
+    let challenge = u32::from_le_bytes(request[2..6].try_into().unwrap());
+    let reply = |token, hard: u32| {
+        let mut frame = vec![OP_EDONKEYPROT, OP_GLOBSERVSTATRES];
+        let mut payload = server_status_payload(token, 42, 1, Some(0));
+        payload[16..20].copy_from_slice(&10u32.to_le_bytes());
+        payload[20..24].copy_from_slice(&hard.to_le_bytes());
+        frame.extend_from_slice(&payload);
+        frame
+    };
+    let other = tokio::net::UdpSocket::bind((crate::test_bind_ip(), 0))
+        .await
+        .unwrap();
+    other.send_to(&reply(challenge, 1), to).await.unwrap();
+    status.send_to(&reply(challenge ^ 1, 1), to).await.unwrap();
+    status.send_to(&reply(challenge, 4), to).await.unwrap();
+    status.send_to(&reply(challenge, 1), to).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let snapshot = state.read().await;
+            if snapshot.server_users == Some(42) && snapshot.offer_files_batch_max == Some(3) {
+                assert_eq!(snapshot.offer_files_mode.as_deref(), Some("negotiatedV1"));
+                break;
+            }
+            drop(snapshot);
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("matched UDP limits narrowed v1 on the same server");
+    {
+        let mut catalog = shared.write().await;
+        for i in 1..=10 {
+            let mut entry = background_offer_file();
+            entry.file_hash = format!("{i:032x}");
+            catalog.push(entry);
+        }
+    }
+    super::super::publish_shared_catalog_via_background_session(
+        &handle,
+        Duration::from_secs(5),
+        &cancel,
+    )
+    .await
+    .unwrap();
+    let (opcode, payload) =
+        tokio::time::timeout(Duration::from_secs(4), read_client_frame(&mut peer))
+            .await
+            .expect("restricted batch");
+    assert_eq!(opcode, OP_OFFERFILES);
+    assert_eq!(u32::from_le_bytes(payload[..4].try_into().unwrap()), 3);
+    cancel.cancel();
+    assert_eq!(
+        task.await.unwrap().unwrap(),
+        ServerSessionExit::ContinueOrder
+    );
+}
+
+#[tokio::test]
 async fn background_offer_files_v1_timeout_publishes_legacy_on_same_connection() {
     let listener = TcpListener::bind((crate::test_bind_ip(), 0)).await.unwrap();
     let endpoint = listener.local_addr().unwrap();
@@ -1729,7 +2276,7 @@ async fn background_offer_files_v1_timeout_publishes_legacy_on_same_connection()
         let snapshot = tokio::time::timeout(Duration::from_secs(1), async {
             loop {
                 let snapshot = state.read().await.clone();
-                if snapshot.offer_files_published_entries == 1 {
+                if snapshot.offer_files_progress.published_entries == 1 {
                     break snapshot;
                 }
                 tokio::task::yield_now().await;
@@ -1739,7 +2286,7 @@ async fn background_offer_files_v1_timeout_publishes_legacy_on_same_connection()
         .expect("fallback publication diagnostics should become visible");
         assert_eq!(snapshot.offer_files_mode.as_deref(), Some("legacy"));
         assert_eq!(snapshot.offer_files_batch_max, Some(200));
-        assert_eq!(snapshot.offer_files_pending_entries, 0);
+        assert_eq!(snapshot.offer_files_progress.pending_entries, 0);
         assert_eq!(
             snapshot.offer_files_fallback_reason.as_deref(),
             Some("OP_SERVERIDENT capability timeout")
@@ -1891,6 +2438,7 @@ async fn valid_id_after_zero_accepts_the_still_pending_login() {
         })
         .await
         .expect("a valid ID after zero should accept the pending login");
+        assert_eq!(snapshot.tcp_firewalled(), Some(false));
         shutdown.store(true, std::sync::atomic::Ordering::Relaxed);
         snapshot
     };
@@ -1906,7 +2454,10 @@ async fn valid_id_after_zero_accepts_the_still_pending_login() {
         snapshot.client_id,
         Some(u32::from_le_bytes([0x10, 0x20, 0x30, 0x40]))
     );
-    assert_eq!(snapshot.tcp_firewalled(), Some(false));
+    // The test session has released its runtime lease. A saved identity
+    // still describes that session, but it cannot vouch for the next one.
+    assert_eq!(snapshot.assigned_low_id(), Some(false));
+    assert_eq!(snapshot.tcp_firewalled(), None);
     server_task.abort();
 }
 
@@ -2577,6 +3128,12 @@ async fn probe_keyword_search_sends_only_five_more_requests() {
 
 #[tokio::test]
 async fn connected_keyword_search_keeps_six_pages_and_requests_more_only_five_times() {
+    for more_on_last in [true, false] {
+        verify_connected_page_limit(more_on_last).await;
+    }
+}
+
+async fn verify_connected_page_limit(more_on_last: bool) {
     let listener = TcpListener::bind((crate::test_bind_ip(), 0)).await.unwrap();
     let endpoint = listener.local_addr().unwrap();
     let server_task = tokio::spawn(async move {
@@ -2599,7 +3156,7 @@ async fn connected_keyword_search_keeps_six_pages_and_requests_more_only_five_ti
                 .unwrap();
             let reply = encode_packet(
                 OP_SEARCHRESULT,
-                &search_result_page_fixture(page, true),
+                &search_result_page_fixture(page, page < 6 || more_on_last),
                 false,
             )
             .unwrap();
@@ -2648,8 +3205,10 @@ async fn connected_keyword_search_keeps_six_pages_and_requests_more_only_five_ti
         result
     };
     let (_, result) = tokio::join!(run_test_server_session(&server, &context, &inbox), search);
-    let Ed2kBackgroundKeywordSearchOutcome::Replied(rows) = result.unwrap() else {
-        panic!("expected accumulated result pages");
+    let rows = match (more_on_last, result.unwrap()) {
+        (true, Ed2kBackgroundKeywordSearchOutcome::PageLimitReached(rows))
+        | (false, Ed2kBackgroundKeywordSearchOutcome::Replied(rows)) => rows,
+        other => panic!("unexpected terminal page outcome {other:?}"),
     };
     assert_eq!(
         rows.into_iter()

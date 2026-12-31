@@ -181,17 +181,25 @@ def replay(source_repo: Path) -> None:
         "replayRunId": positive_integer(os.environ["GITHUB_RUN_ID"]),
         "replayAttempt": positive_integer(os.environ["GITHUB_RUN_ATTEMPT"]),
     }, indent=2) + "\n", encoding="utf-8")
+    write_source_inputs(replay_inputs)
+
+
+def write_source_inputs(inputs: dict[str, str]) -> None:
     with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as stream:
-        for key, value in replay_inputs.items():
+        for key, value in inputs.items():
             print(f"{key}={value}", file=stream)
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=("produce", "replay"))
+    parser.add_argument("mode", choices=("produce", "replay", "source-inputs"))
     parser.add_argument("--source-repo", type=Path)
     args = parser.parse_args()
-    if args.mode == "produce":
+    if args.mode == "source-inputs":
+        if args.source_repo is not None:
+            parser.error("source-inputs only reads the checked-out manifest")
+        write_source_inputs(source_inputs(REPO))
+    elif args.mode == "produce":
         produce()
     elif args.source_repo is not None:
         replay(args.source_repo.resolve())

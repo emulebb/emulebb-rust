@@ -11,7 +11,7 @@
 pub mod refresh;
 
 use crate::types::KadSearchTerminalReason;
-use emulebb_kad_net::{RpcManager, RpcWorkClass, SearchResponseRegistration};
+use emulebb_kad_net::{NetError, RpcManager, RpcWorkClass, SearchResponseRegistration};
 use emulebb_kad_proto::{
     Ed2kHash, KadPacket, NodeId, Tag,
     constants::{
@@ -28,9 +28,10 @@ use emulebb_kad_proto::{
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
-use tokio::sync::mpsc;
+use std::time::Duration;
+use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinSet;
+use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, trace, warn};
 
@@ -59,6 +60,27 @@ pub struct TraversalContact {
     pub tcp_port: u16,
     /// Highest Kad version known for this candidate.
     pub version: u8,
+}
+
+// CSearch::Go starts with up to 50 possible destinations. ALPHA still
+// bounds outstanding queries, and phase2_fanout limits the final recipients.
+pub(crate) const SEARCH_SEEDS: usize = 50;
+
+pub(crate) fn routing_seeds(
+    table: &emulebb_kad_routing::RoutingTable,
+    target: &NodeId,
+    n: usize,
+) -> Vec<TraversalContact> {
+    table
+        .lookup_contacts(target, n)
+        .into_iter()
+        .map(|c| TraversalContact {
+            id: c.id,
+            addr: SocketAddr::new(IpAddr::V4(c.ip), c.udp_port),
+            tcp_port: c.tcp_port,
+            version: c.kad_version,
+        })
+        .collect()
 }
 
 /// One traversal candidate plus its current state and XOR distance.
@@ -191,12 +213,39 @@ pub struct TraversalConfig {
     pub res_contact_sink: Option<KadResContactSink>,
 }
 
+/// Pacing evidence for phase 1, independent of any phase-2 sends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LookupPacing {
+    /// No local refusal, or a reply, another error or an unresolved query.
+    Inconclusive,
+    /// All launched requests were refused locally.
+    AllRefused,
+    /// Some requests were refused locally and every other request timed out.
+    RefusedAndTimedOut,
+}
+
+impl LookupPacing {
+    fn classify(launched: usize, refused: usize, timed_out: usize) -> Self {
+        // WHY: Only a complete accounting can distinguish local pacing from
+        // other errors, replies, or tasks lost to cancellation or a deadline.
+        if refused == 0 || refused + timed_out != launched {
+            Self::Inconclusive
+        } else if timed_out == 0 {
+            Self::AllRefused
+        } else {
+            Self::RefusedAndTimedOut
+        }
+    }
+}
+
 /// Final traversal outcome returned to the caller.
 pub struct TraversalResult {
     /// Routing-table contacts supplied to phase 1.
     pub routing_seed_count: usize,
     /// Contacts that answered at least one phase-1 lookup request.
     pub responding_contact_count: usize,
+    /// Local pacing evidence from the lookup phase.
+    pub lookup_pacing: LookupPacing,
     /// Cost and unique-contact yield of stock-shaped FIND_VALUE_MORE reasks.
     pub more_results: MoreResultsStats,
     /// K closest nodes that responded.
@@ -268,6 +317,7 @@ struct SearchPhaseConfig<'a> {
     work_class: RpcWorkClass,
     cancel: &'a CancellationToken,
     result_tx: Option<mpsc::Sender<SearchResultObservation>>,
+    dispatch_finished: Option<oneshot::Sender<Phase2DispatchStats>>,
 }
 
 struct LookupPhaseConfig<'a> {
@@ -281,10 +331,12 @@ struct LookupPhaseConfig<'a> {
     work_class: RpcWorkClass,
     cancel: &'a CancellationToken,
     ip_filter: Option<&'a KadIpFilter>,
+    local_endpoint: Option<SocketAddr>,
     res_contact_sink: Option<&'a KadResContactSink>,
 }
 
 struct LookupPhaseResult {
+    lookup_pacing: LookupPacing,
     responded: Vec<TraversalContact>,
     closest: Vec<TraversalContact>,
     last_lookup_response_at: Option<Instant>,
@@ -304,6 +356,17 @@ pub async fn run_traversal(
     rpc: &RpcManager,
     initial_candidates: Vec<TraversalContact>,
     config: TraversalConfig,
+) -> TraversalResult {
+    run_traversal_with_dispatch(rpc, initial_candidates, config, None).await
+}
+
+/// Source collectors can start their final reply window once the last
+/// scheduled send has settled. The ordinary terminal receipt stays intact.
+pub(crate) async fn run_traversal_with_dispatch(
+    rpc: &RpcManager,
+    initial_candidates: Vec<TraversalContact>,
+    config: TraversalConfig,
+    dispatch_finished: Option<oneshot::Sender<Phase2DispatchStats>>,
 ) -> TraversalResult {
     let routing_seed_count = initial_candidates.len();
     let TraversalConfig {
@@ -335,6 +398,7 @@ pub async fn run_traversal(
     // ── Phase 1: Req/Res traversal to find K closest nodes ──────────────────
 
     let LookupPhaseResult {
+        lookup_pacing,
         responded,
         closest,
         last_lookup_response_at,
@@ -353,6 +417,7 @@ pub async fn run_traversal(
             work_class,
             cancel: &cancel,
             ip_filter: ip_filter.as_ref(),
+            local_endpoint: rpc.bound_endpoint(),
             res_contact_sink: res_contact_sink.as_ref(),
         },
     )
@@ -383,6 +448,7 @@ pub async fn run_traversal(
                     work_class,
                     cancel: &cancel,
                     result_tx,
+                    dispatch_finished,
                 },
             )
             .await
@@ -392,6 +458,7 @@ pub async fn run_traversal(
     TraversalResult {
         routing_seed_count,
         responding_contact_count: responded.len(),
+        lookup_pacing,
         more_results,
         closest,
         search_entries: search_phase.search_entries,
@@ -448,7 +515,8 @@ async fn run_lookup_phase(
     initial_candidates: Vec<TraversalContact>,
     config: LookupPhaseConfig<'_>,
 ) -> LookupPhaseResult {
-    let mut candidates = initial_traversal_candidates(initial_candidates, config.target);
+    let mut candidates =
+        initial_traversal_candidates(initial_candidates, config.target, config.local_endpoint);
     let mut seen: HashSet<NodeId> = candidates.iter().map(|c| c.contact.id).collect();
     let mut join_set = JoinSet::new();
     let mut last_lookup_response_at = None;
@@ -457,18 +525,22 @@ async fn run_lookup_phase(
     let mut more_asked = HashSet::<NodeId>::new();
     let mut more_results = MoreResultsStats::default();
     let more_reask_limit = config.more_results.reask_limit();
+    let mut launched = 0;
+    let mut rate_limited = 0;
+    let mut timed_out = 0;
 
     loop {
         if lookup_deadline_reached(config.cancel, config.deadline) {
             break;
         }
         let remaining = config.deadline - Instant::now();
-        launch_pending_queries(rpc, &mut candidates, &mut join_set, &config, remaining);
+        let in_flight = join_set.len();
         // Stalled value lookup with its two closest tried contacts dead: re-ask
         // the closest responded contact for MORE close nodes (count 11 instead of
         // the value-lookup 2), so a duplicate-of-dead closest set does not hide
         // the truly-closest live node (eMule Search.cpp:288-304).
         if more_asked.is_empty()
+            && join_set.len() < ALPHA
             && let Some(target_id) =
                 select_reask_more_target(&candidates, config.req_count, &more_asked)
             && spawn_lookup_query_by_id(
@@ -484,6 +556,8 @@ async fn run_lookup_phase(
             more_asked.insert(target_id);
             more_results.requested += 1;
         }
+        // A stalled walk's wider REQ shares the same ALPHA budget.
+        launch_pending_queries(rpc, &mut candidates, &mut join_set, &config, remaining);
         // Public value searches have no interactive "more" button, so exhaust
         // the same bounded action automatically once the ordinary lookup has
         // converged. Keep the shared ALPHA ceiling across normal and wider REQs.
@@ -512,6 +586,9 @@ async fn run_lookup_phase(
                 }
             }
         }
+        // WHY: Count every launch before joining. A panic, deadline or aborted
+        // query must never let a partially completed walk look locally deferred.
+        launched += join_set.len() - in_flight;
         if join_set.is_empty() {
             break;
         }
@@ -521,6 +598,11 @@ async fn run_lookup_phase(
         else {
             break;
         };
+        match &query_result {
+            Err(NetError::RateLimited) => rate_limited += 1,
+            Err(NetError::Timeout { .. }) => timed_out += 1,
+            _ => {}
+        }
         if handle_lookup_response(
             &mut candidates,
             &mut seen,
@@ -548,6 +630,7 @@ async fn run_lookup_phase(
         config.closest_limit,
         last_lookup_response_at,
         more_results,
+        LookupPacing::classify(launched, rate_limited, timed_out),
     )
 }
 
@@ -614,9 +697,11 @@ fn select_more_results_targets(
 fn initial_traversal_candidates(
     contacts: Vec<TraversalContact>,
     target: NodeId,
+    local_endpoint: Option<SocketAddr>,
 ) -> Vec<TraversalCandidate> {
     let mut candidates: Vec<TraversalCandidate> = contacts
         .into_iter()
+        .filter(|contact| Some(contact.addr) != local_endpoint)
         .map(|contact| TraversalCandidate {
             distance: target.distance(&contact.id),
             contact,
@@ -639,7 +724,9 @@ fn launch_pending_queries(
     config: &LookupPhaseConfig<'_>,
     remaining: Duration,
 ) {
-    let pending_indexes = candidates
+    // WHY: A larger seed pool must not cause extra RPCs while the closest
+    // candidates are already in flight. A failed slot admits the next ID.
+    let pending_indexes = lookup_frontier(candidates, config.search_kind, config.closest_limit)
         .iter()
         .enumerate()
         .filter(|(_, candidate)| candidate.state == CandidateState::Pending)
@@ -833,6 +920,7 @@ fn insert_response_contacts(
         responder_addr,
         max_contacts,
         config.ip_filter,
+        config.local_endpoint,
     ) else {
         trace!(
             "dropping RES from {} because it exceeds requested contact count",
@@ -899,27 +987,36 @@ fn lookup_phase_done(
         return true;
     }
 
-    let mut eligible = candidates
+    lookup_frontier(candidates, search_kind, closest_limit)
         .iter()
-        .filter(|candidate| !search_kind.excludes_buddy_contact(&candidate.contact))
-        .take(closest_limit);
-    if matches!(
-        search_kind,
-        TraversalKind::FindBuddy { refused_buddy_ips, .. } if !refused_buddy_ips.is_empty()
-    ) && eligible.clone().count() < closest_limit
-    {
-        // Keep looking while cooled routing contacts may still supply referrals.
-        // The lookup loop still stops when every pending query is exhausted.
-        return false;
-    }
-    eligible.all(|candidate| {
-        matches!(
-            candidate.state,
-            CandidateState::Responded | CandidateState::Failed
-        )
-    }) && !candidates
+        .all(|candidate| {
+            matches!(
+                candidate.state,
+                CandidateState::Responded | CandidateState::Failed
+            )
+        })
+        && !candidates
+            .iter()
+            .any(|c| c.state == CandidateState::Inflight)
+}
+
+fn lookup_frontier<'a>(
+    candidates: &'a [TraversalCandidate],
+    kind: &TraversalKind,
+    limit: usize,
+) -> &'a [TraversalCandidate] {
+    // A cooled buddy can still provide referrals, but cannot fill a slot.
+    let Some(last) = limit.checked_sub(1) else {
+        return &[];
+    };
+    candidates
         .iter()
-        .any(|candidate| candidate.state == CandidateState::Inflight)
+        .enumerate()
+        .filter(|(_, c)| {
+            c.state != CandidateState::Failed && !kind.excludes_buddy_contact(&c.contact)
+        })
+        .nth(last)
+        .map_or(candidates, |(index, _)| &candidates[..=index])
 }
 
 fn store_lookup_has_publish_fanout(
@@ -939,6 +1036,7 @@ fn build_lookup_phase_result(
     closest_limit: usize,
     last_lookup_response_at: Option<Instant>,
     more_results: MoreResultsStats,
+    lookup_pacing: LookupPacing,
 ) -> LookupPhaseResult {
     let responded = candidates
         .iter()
@@ -948,6 +1046,7 @@ fn build_lookup_phase_result(
     let closest: Vec<TraversalContact> = responded.iter().take(closest_limit).cloned().collect();
     log_lookup_phase_summary(&candidates, closest.len(), more_results);
     LookupPhaseResult {
+        lookup_pacing,
         responded,
         closest,
         last_lookup_response_at,
@@ -996,6 +1095,7 @@ async fn run_search_phase(rpc: &RpcManager, config: SearchPhaseConfig<'_>) -> Se
         work_class,
         cancel,
         result_tx,
+        mut dispatch_finished,
     } = config;
     if cancel.is_cancelled() {
         return SearchPhaseResult {
@@ -1051,10 +1151,31 @@ async fn run_search_phase(rpc: &RpcManager, config: SearchPhaseConfig<'_>) -> Se
     let mut search_response_registrations = Vec::new();
     let should_collect_search_entries = result_tx.is_none();
     let result_tx = result_tx;
+    // Normal REQ slots already refill immediately up to ALPHA. Only the
+    // value-search jump-start can be idle here. Keep the one-second walk,
+    // MORE selection, response grace, store timing and all deadlines intact.
+    let eligible = matches!(
+        work_class,
+        RpcWorkClass::Interactive | RpcWorkClass::Harvest
+    ) && matches!(
+        kind,
+        TraversalKind::Keyword { .. } | TraversalKind::Source { .. } | TraversalKind::Notes { .. }
+    );
+    let epoch = rpc.udp_probe_epoch();
+    let initial_wait = || {
+        if eligible && epoch == rpc.udp_probe_epoch() {
+            rpc.lookup_progress_wait()
+                .unwrap_or(jumpstart_idle_grace)
+                .min(jumpstart_idle_grace)
+        } else {
+            jumpstart_idle_grace
+        }
+    };
+    let wait = initial_wait();
     let mut next_emit_at = compute_initial_jumpstart_emit_at(
         last_lookup_response_at,
         Instant::now(),
-        jumpstart_idle_grace,
+        wait,
         emit_deadline,
     );
 
@@ -1068,6 +1189,13 @@ async fn run_search_phase(rpc: &RpcManager, config: SearchPhaseConfig<'_>) -> Se
         }
         if now >= emit_deadline {
             pending_contacts.clear();
+        }
+        // Never infer dispatch from removal from the queue. emit_next_search_packet
+        // can still be waiting for the outbound budget or fail at the socket.
+        if pending_contacts.is_empty()
+            && let Some(finished) = dispatch_finished.take()
+        {
+            let _ = finished.send(dispatch);
         }
         let receive_until = if pending_contacts.is_empty() {
             // All closest nodes have been walked (or active sending stopped):
@@ -1090,7 +1218,7 @@ async fn run_search_phase(rpc: &RpcManager, config: SearchPhaseConfig<'_>) -> Se
         .await;
 
         let now = Instant::now();
-        if now >= response_deadline {
+        if cancel.is_cancelled() || now >= response_deadline {
             break;
         }
         if now >= emit_deadline {
@@ -1099,6 +1227,19 @@ async fn run_search_phase(rpc: &RpcManager, config: SearchPhaseConfig<'_>) -> Se
         }
         if pending_contacts.is_empty() || now < next_emit_at {
             continue;
+        }
+        if dispatch.attempted == 0 && wait < jumpstart_idle_grace {
+            // A rebind or stale sample while asleep invalidates the shorter
+            // grace. Never let re-evaluation move the fixed search deadline.
+            next_emit_at = compute_initial_jumpstart_emit_at(
+                last_lookup_response_at,
+                now,
+                initial_wait(),
+                emit_deadline,
+            );
+            if next_emit_at > now {
+                continue;
+            }
         }
 
         if let Some((next, sent)) = emit_next_search_packet(
@@ -1110,6 +1251,7 @@ async fn run_search_phase(rpc: &RpcManager, config: SearchPhaseConfig<'_>) -> Se
             &mut pending_contacts,
             &mut queried_addrs,
             &mut search_response_registrations,
+            &|| !lookup_deadline_reached(cancel, emit_deadline),
         )
         .await
         {
@@ -1153,6 +1295,7 @@ async fn emit_next_search_packet(
     pending_contacts: &mut VecDeque<&TraversalContact>,
     queried_addrs: &mut HashMap<SocketAddr, u8>,
     search_response_registrations: &mut Vec<SearchResponseRegistration>,
+    may_dispatch: &(dyn Fn() -> bool + Send + Sync),
 ) -> Option<(Instant, bool)> {
     let contact = pending_contacts.pop_front()?;
     register_traversal_identity(rpc, contact);
@@ -1168,7 +1311,11 @@ async fn emit_next_search_packet(
         contact.addr,
         pending_contacts.len()
     );
-    let sent = match rpc.send_with_class(contact.addr, &packet, work_class).await {
+    // The outbound budget can delay a ready packet past cancellation.
+    let sent = match rpc
+        .send_with_class_when(contact.addr, &packet, work_class, may_dispatch)
+        .await
+    {
         Ok(()) => true,
         Err(error) => {
             trace!("search phase send failed for {}: {}", contact.id, error);
@@ -1213,7 +1360,12 @@ fn search_phase_packet(kind: &TraversalKind, target: NodeId, contact_version: u8
         // target id + own client hash + own TCP port, sent to each
         // tolerance-passing responded contact as the walk progresses.
         TraversalKind::FindBuddy { request, .. } => KadPacket::FindBuddyReq(request.clone()),
-        TraversalKind::FindSource { request } => KadPacket::CallbackReq(request.clone()),
+        // FINDSOURCE queries multiple candidates. Only the known relay
+        // may see our requester identity.
+        TraversalKind::FindSource { request } => KadPacket::CallbackReq(CallbackReq {
+            crypt: None,
+            ..request.clone()
+        }),
         TraversalKind::FindNode | TraversalKind::Store => unreachable!(),
     }
 }
@@ -1463,7 +1615,7 @@ fn search_phase_receiver_closed(error: tokio::sync::broadcast::error::RecvError)
 ///
 /// Traversal frequently queries freshly discovered contacts before they are persisted in the
 /// routing table, so the traversal itself must seed the RPC obfuscation cache with their Kad IDs.
-fn register_traversal_identity(rpc: &RpcManager, contact: &TraversalContact) {
+pub(crate) fn register_traversal_identity(rpc: &RpcManager, contact: &TraversalContact) {
     if contact.id != NodeId::ZERO {
         rpc.register_peer_identity_if_absent(contact.addr, contact.id);
     }
@@ -1515,6 +1667,7 @@ fn sanitize_res_contacts(
     responder_addr: SocketAddr,
     max_contacts: usize,
     ip_filter: Option<&KadIpFilter>,
+    local_endpoint: Option<SocketAddr>,
 ) -> Option<Vec<ContactEntry>> {
     if contacts.len() > max_contacts {
         return None;
@@ -1531,6 +1684,7 @@ fn sanitize_res_contacts(
     let mut sanitized = Vec::with_capacity(contacts.len());
     for entry in contacts {
         if entry.node_id == NodeId::ZERO
+            || local_endpoint == Some(SocketAddr::from((entry.ip_addr(), entry.udp_port)))
             || !contact_endpoint_allowed(entry.ip_addr(), entry.udp_port, entry.version, ip_filter)
         {
             continue;
@@ -1571,7 +1725,7 @@ pub(crate) fn contact_endpoint_allowed(
         && ip_filter.is_none_or(|filter| !filter(ip))
 }
 
-fn passes_search_tolerance(target: NodeId, contact: &TraversalContact) -> bool {
+pub(crate) fn passes_search_tolerance(target: NodeId, contact: &TraversalContact) -> bool {
     match contact.addr.ip() {
         IpAddr::V4(ip) if is_lan_ip(ip) => true,
         IpAddr::V4(_) => distance_high32(target.distance(&contact.id)) <= SEARCHTOLERANCE,
@@ -1592,6 +1746,13 @@ fn is_lan_ip(ip: Ipv4Addr) -> bool {
 
 fn ipv4_prefix_24(ip: Ipv4Addr) -> u32 {
     u32::from_be_bytes(ip.octets()) & 0xFFFF_FF00
+}
+
+#[test]
+fn incomplete_lookup_cannot_prove_pacing() {
+    // A missing join disqualifies both otherwise conclusive outcomes.
+    assert_eq!(LookupPacing::classify(2, 1, 0), LookupPacing::Inconclusive);
+    assert_eq!(LookupPacing::classify(3, 1, 1), LookupPacing::Inconclusive);
 }
 
 #[cfg(test)]

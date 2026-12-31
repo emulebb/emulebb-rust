@@ -2,53 +2,8 @@ use super::*;
 
 impl EmulebbCore {
     pub async fn server(&self, endpoint: &str) -> Option<ServerInfo> {
-        let (address, port) = parse_server_endpoint(endpoint).ok()?;
+        let mut server = self.server_directory_entry(endpoint).await?;
         let connection = self.ed2k_server_connection_view().await;
-        let mut server = {
-            let state = self.state.lock().await;
-            // Common feedback reads clone one row, never the whole directory.
-            let cached = state.servers.get(endpoint).or_else(|| {
-                state
-                    .servers
-                    .iter()
-                    .find(|(key, _)| key.eq_ignore_ascii_case(endpoint))
-                    .map(|(_, row)| row)
-            });
-            let mut server = if let Some(cached) = cached {
-                cached.clone()
-            } else {
-                let network = self.ed2k_network.as_ref()?;
-                let entry =
-                    network.ed2k.server_entries.iter().find(|entry| {
-                        entry.port == port && entry.host.eq_ignore_ascii_case(&address)
-                    });
-                if let Some(entry) = entry {
-                    let mut server = server_info_from_parts(
-                        &entry.host,
-                        port,
-                        entry.name.as_deref(),
-                        entry.description.as_deref(),
-                        entry.static_server,
-                        None,
-                        None,
-                    );
-                    server.priority = entry.normalized_priority().to_string();
-                    server
-                } else {
-                    let configured = network
-                        .ed2k
-                        .server_endpoints
-                        .iter()
-                        .find(|configured| configured.eq_ignore_ascii_case(endpoint))?;
-                    let (address, port) = parse_server_endpoint(configured).ok()?;
-                    server_info_from_parts(&address, port, None, None, true, None, None)
-                }
-            };
-            server.enabled = !state.disabled_servers.contains(&server.endpoint);
-            let update = state.server_control_overrides.get(&server.endpoint);
-            crate::views::apply_server_update(&mut server, update);
-            server
-        };
         crate::views::apply_server_connection_flags(
             &mut server,
             connection.0.as_deref(),
@@ -58,6 +13,46 @@ impl EmulebbCore {
             crate::views::apply_server_live_details(&mut server, &connection.2);
         }
         self.apply_hostname_to_server(&mut server);
+        Some(server)
+    }
+
+    // Sparse events must merge with the saved row, without projecting a live
+    // connection or a hostname lookup back into the persistent directory.
+    async fn server_directory_entry(&self, endpoint: &str) -> Option<ServerInfo> {
+        let (address, port) = parse_server_endpoint(endpoint).ok()?;
+        let state = self.state.lock().await;
+        // Common feedback reads clone one row, never the whole directory.
+        let cached = state.servers.get(endpoint).or_else(|| {
+            state
+                .servers
+                .iter()
+                .find(|(key, _)| key.eq_ignore_ascii_case(endpoint))
+                .map(|(_, row)| row)
+        });
+        let mut server = if let Some(cached) = cached {
+            cached.clone()
+        } else {
+            let network = self.ed2k_network.as_ref()?;
+            let entry = network
+                .ed2k
+                .server_entries
+                .iter()
+                .find(|entry| entry.port == port && entry.host.eq_ignore_ascii_case(&address));
+            if let Some(entry) = entry {
+                crate::views::configured_server_info(entry)
+            } else {
+                let configured = network
+                    .ed2k
+                    .server_endpoints
+                    .iter()
+                    .find(|configured| configured.eq_ignore_ascii_case(endpoint))?;
+                let (address, port) = parse_server_endpoint(configured).ok()?;
+                server_info_from_parts(&address, port, None, None, true, None, None)
+            }
+        };
+        server.enabled = !state.disabled_servers.contains(&server.endpoint);
+        let update = state.server_control_overrides.get(&server.endpoint);
+        crate::views::apply_server_update(&mut server, update);
         Some(server)
     }
 
@@ -82,7 +77,6 @@ impl EmulebbCore {
         {
             return;
         }
-        let connection = self.ed2k_server_connection_view().await;
         let mut added = 0usize;
         for (ip, port) in servers {
             if port == 0 {
@@ -90,18 +84,11 @@ impl EmulebbCore {
             }
             let endpoint = format!("{ip}:{port}");
             let disabled = self.state.lock().await.disabled_servers.contains(&endpoint);
-            if disabled || self.server(&endpoint).await.is_some() {
+            if disabled || self.server_directory_entry(&endpoint).await.is_some() {
                 continue;
             }
-            let mut server = server_info_from_parts(
-                &ip.to_string(),
-                port,
-                None,
-                None,
-                false,
-                connection.0.as_deref(),
-                connection.1.as_deref(),
-            );
+            let mut server =
+                server_info_from_parts(&ip.to_string(), port, None, None, false, None, None);
             server.priority = "low".to_string();
             if profile_state::persist_server(&self.metadata_store, &server, true).is_err() {
                 continue;
@@ -118,31 +105,19 @@ impl EmulebbCore {
         }
     }
 
-    /// Resolve a feedback-event endpoint (which may be the configured host:port
-    /// or the resolved ip:port) to the matching stored server endpoint key.
-    async fn resolve_server_event_endpoint(&self, endpoint: &str) -> Option<String> {
-        if let Some(server) = self.server(endpoint).await {
-            let state = self.state.lock().await;
-            // WHY: delayed feedback from a removed runtime endpoint must not
-            // recreate a resource from the startup connection configuration.
-            return (!state.disabled_servers.contains(&server.endpoint)
-                || state.servers.contains_key(&server.endpoint))
-            .then_some(server.endpoint);
-        }
-        // Fall back to matching the resolved host:port against each server's
-        // configured address (handles a DNS-named server whose event carries the
-        // resolved IP, or vice versa, when the literal forms differ).
-        let (event_host, event_port) = parse_server_endpoint(endpoint).ok()?;
-        let state = self.state.lock().await;
-        state
-            .servers
-            .values()
-            .filter(|server| {
-                server.port == event_port
-                    && (server.address == event_host || server.ip == event_host)
-            })
-            .min_by(|left, right| left.endpoint.cmp(&right.endpoint))
-            .map(|server| server.endpoint.clone())
+    // TCP and both UDP polling paths identify the configured server. A
+    // resolved socket may belong to several records and cannot pick an owner.
+    async fn server_for_feedback(&self, endpoint: &str) -> Option<ServerInfo> {
+        let server = self.server_directory_entry(endpoint).await?;
+        // A removed startup endpoint must not be recreated by delayed feedback.
+        (server.enabled
+            || self
+                .state
+                .lock()
+                .await
+                .servers
+                .contains_key(&server.endpoint))
+        .then_some(server)
     }
 
     /// Apply classified failure policy before touching durable server health.
@@ -185,7 +160,7 @@ impl EmulebbCore {
         dead_server_retries: u32,
     ) {
         let _server_mutation = self.server_mutation_gate.lock().await;
-        let Some(stored_endpoint) = self.resolve_server_event_endpoint(endpoint).await else {
+        let Some(mut server_info) = self.server_for_feedback(endpoint).await else {
             tracing::debug!(
                 endpoint,
                 action = "unknown_endpoint",
@@ -193,9 +168,7 @@ impl EmulebbCore {
             );
             return;
         };
-        let Some(mut server_info) = self.server(&stored_endpoint).await else {
-            return;
-        };
+        let stored_endpoint = server_info.endpoint.clone();
         let threshold = dead_server_retries.max(1);
         let (fail_count, reached) = {
             let mut state = self.state.lock().await;
@@ -251,9 +224,10 @@ impl EmulebbCore {
         obfuscation_tcp_port: Option<u16>,
     ) {
         let _server_mutation = self.server_mutation_gate.lock().await;
-        let Some(stored_endpoint) = self.resolve_server_event_endpoint(endpoint).await else {
+        let Some(mut server) = self.server_for_feedback(endpoint).await else {
             return;
         };
+        let stored_endpoint = server.endpoint.clone();
         {
             let mut state = self.state.lock().await;
             state.server_fail_counts.remove(&stored_endpoint);
@@ -267,9 +241,25 @@ impl EmulebbCore {
         let Some(port) = obfuscation_tcp_port else {
             return;
         };
-        let Some(mut server) = self.server(&stored_endpoint).await else {
+        server.failed_count = 0;
+        self.persist_server_tcp_listener(server, port).await;
+    }
+
+    /// An IDCHANGE hint fills a missing listener only. Recheck the directory
+    /// under the mutation gate because a verified login may have updated it
+    /// since the plaintext session was started.
+    pub(crate) async fn note_ed2k_server_tcp_listener(&self, endpoint: &str, port: u16) {
+        let _server_mutation = self.server_mutation_gate.lock().await;
+        let Some(server) = self.server_for_feedback(endpoint).await else {
             return;
         };
+        if port != 0 && server.obfuscation_tcp_port.unwrap_or_default() == 0 {
+            self.persist_server_tcp_listener(server, port).await;
+        }
+    }
+
+    async fn persist_server_tcp_listener(&self, mut server: ServerInfo, port: u16) {
+        let stored_endpoint = server.endpoint.clone();
         server.obfuscation_tcp_port = Some(port);
         if let Err(error) =
             profile_state::persist_server(&self.metadata_store, &server, server.enabled)
@@ -297,8 +287,8 @@ impl EmulebbCore {
         auxiliary_ports: Vec<u16>,
     ) -> Option<String> {
         let _server_mutation = self.server_mutation_gate.lock().await;
-        let stored_endpoint = self.resolve_server_event_endpoint(endpoint).await?;
-        let mut server = self.server(&stored_endpoint).await?;
+        let mut server = self.server_for_feedback(endpoint).await?;
+        let stored_endpoint = server.endpoint.clone();
         if let Some(name) = name {
             server.name = name;
         }
@@ -314,14 +304,9 @@ impl EmulebbCore {
         if !auxiliary_ports.is_empty() {
             server.auxiliary_ports = auxiliary_ports;
         }
-        let enabled = !self
-            .state
-            .lock()
-            .await
-            .disabled_servers
-            .contains(&stored_endpoint);
-        server.enabled = enabled;
-        if let Err(error) = profile_state::persist_server(&self.metadata_store, &server, enabled) {
+        if let Err(error) =
+            profile_state::persist_server(&self.metadata_store, &server, server.enabled)
+        {
             tracing::warn!(
                 "failed to persist ED2K server UDP description for {stored_endpoint}: {error}"
             );
@@ -357,8 +342,8 @@ impl EmulebbCore {
         obfuscation_port_udp: u16,
     ) -> Option<String> {
         let _server_mutation = self.server_mutation_gate.lock().await;
-        let stored_endpoint = self.resolve_server_event_endpoint(endpoint).await?;
-        let mut server = self.server(&stored_endpoint).await?;
+        let mut server = self.server_for_feedback(endpoint).await?;
+        let stored_endpoint = server.endpoint.clone();
         server.users = u64::from(users);
         server.files = u64::from(files);
         server.max_users = u64::from(max_users);
@@ -373,14 +358,9 @@ impl EmulebbCore {
             server.obfuscation_tcp_port = (port != 0).then_some(port);
         }
         server.obfuscation_udp_port = (obfuscation_port_udp != 0).then_some(obfuscation_port_udp);
-        let enabled = !self
-            .state
-            .lock()
-            .await
-            .disabled_servers
-            .contains(&stored_endpoint);
-        server.enabled = enabled;
-        if let Err(error) = profile_state::persist_server(&self.metadata_store, &server, enabled) {
+        if let Err(error) =
+            profile_state::persist_server(&self.metadata_store, &server, server.enabled)
+        {
             tracing::warn!(
                 "failed to persist ED2K server UDP status for {stored_endpoint}: {error}"
             );

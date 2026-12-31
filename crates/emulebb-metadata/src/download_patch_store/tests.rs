@@ -24,6 +24,7 @@ fn combined_patch_commits_once_without_allocating_and_equal_values_are_unchanged
         .unwrap();
     let patch = MetadataDownloadPatch {
         name: Some("Renamed.bin".into()),
+        expected_name: None,
         category_id: Some(Some(category.id)),
         size_bytes: Some(32),
     };
@@ -77,6 +78,7 @@ fn invalid_category_or_size_never_commits_the_other_fields() {
         (
             MetadataDownloadPatch {
                 name: Some("Renamed.bin".into()),
+                expected_name: None,
                 category_id: Some(Some(999)),
                 size_bytes: Some(32),
             },
@@ -85,6 +87,7 @@ fn invalid_category_or_size_never_commits_the_other_fields() {
         (
             MetadataDownloadPatch {
                 name: Some("Renamed.bin".into()),
+                expected_name: None,
                 category_id: Some(None),
                 size_bytes: Some(33),
             },
@@ -134,6 +137,14 @@ fn fixed_delivery_attempt_blocks_rename_but_allows_category_metadata_only() {
     let category = store
         .create_category("Media", None, None, "", &std::env::temp_dir())
         .unwrap();
+    let editable = || {
+        store
+            .download_job_detail(job.token.job_id)
+            .unwrap()
+            .unwrap()
+            .name_editable
+    };
+    assert!(editable());
     let (target, staging) = {
         let mut conn = store.connection().unwrap();
         let tx = conn.transaction().unwrap();
@@ -147,6 +158,23 @@ fn fixed_delivery_attempt_blocks_rename_but_allows_category_metadata_only() {
         tx.commit().unwrap();
         (target, staging)
     };
+    assert!(!editable());
+    for name in ["Sample.bin", "Changed.bin"] {
+        let error = store
+            .patch_download_job(
+                job.token,
+                &MetadataDownloadPatch {
+                    name: Some(name.into()),
+                    expected_name: Some(job.display_name.clone()),
+                    ..Default::default()
+                },
+            )
+            .unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<DownloadPatchError>(),
+            Some(&DownloadPatchError::NameFixed)
+        );
+    }
     let error = store
         .patch_download_job(
             job.token,
@@ -223,6 +251,43 @@ fn stale_tokens_and_sql_failure_leave_the_whole_candidate_unchanged() {
             .unwrap()
             .is_none()
     );
+}
+
+#[test]
+fn guarded_rename_compares_the_exact_current_name_even_for_an_equal_proposal() {
+    let store = MetadataStore::in_memory().unwrap();
+    let job = job(&store, Some(32));
+    let rename = |old: &str, new: &str| {
+        store.patch_download_job(
+            job.token,
+            &MetadataDownloadPatch {
+                name: Some(new.into()),
+                expected_name: Some(old.into()),
+                ..Default::default()
+            },
+        )
+    };
+    let accepted = " Renamed.bin ";
+    assert!(rename("Sample.bin", accepted).unwrap().unwrap().changed);
+    let current = store.download_job(job.token.job_id).unwrap().unwrap();
+    assert_eq!(current.display_name, accepted);
+    for (old, new) in [
+        ("Sample.bin", "Stale.bin"),
+        ("Sample.bin", accepted),
+        ("Renamed.bin", "Trimmed.bin"),
+        (" renamed.bin ", "Folded.bin"),
+    ] {
+        let error = rename(old, new).unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<DownloadPatchError>(),
+            Some(&DownloadPatchError::NameChanged)
+        );
+        assert_eq!(
+            store.download_job(job.token.job_id).unwrap().unwrap(),
+            current
+        );
+    }
+    assert!(!rename(accepted, accepted).unwrap().unwrap().changed);
 }
 
 #[test]

@@ -26,15 +26,18 @@ use emulebb_kad_dht::{KadRoutingSummaryCounts, KadSearchCompletion, PublishAttem
 use emulebb_kad_proto::NodeId;
 use serde_json::{Value, json};
 
+use crate::KadSharedPublishKind;
+
 const FAMILY: &str = "kad_event";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum KadBuddyRequestDecision {
     Accepted,
     TcpFirewallCheckCollision,
+    ActivePeer,
     SelfEndpoint,
     SelfFirewalled,
-    AlreadyHaveBuddy,
+    Capacity,
     ResponseSendFailed,
 }
 
@@ -126,6 +129,13 @@ impl KadBuddyRequestDecision {
                 "tcp_firewall_check_collision",
                 "low",
             ),
+            Self::ActivePeer => (
+                "buddy_request_refused",
+                "refuse",
+                "refused",
+                "active_peer",
+                "low",
+            ),
             Self::SelfEndpoint => (
                 "buddy_request_refused",
                 "refuse",
@@ -140,11 +150,11 @@ impl KadBuddyRequestDecision {
                 "self_firewalled",
                 "low",
             ),
-            Self::AlreadyHaveBuddy => (
+            Self::Capacity => (
                 "buddy_request_refused",
                 "refuse",
                 "refused",
-                "already_serving_buddy",
+                "serving_capacity",
                 "low",
             ),
             Self::ResponseSendFailed => (
@@ -158,16 +168,6 @@ impl KadBuddyRequestDecision {
     }
 }
 
-/// Which outbound Kad publish kind a milestone describes. Carried in
-/// `body.publishKind` so a live harness can split keyword vs source vs notes
-/// store rounds; the `event` value stays the coarse milestone bucket.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum KadPublishKind {
-    Keyword,
-    Source,
-    Notes,
-}
-
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct KadLocalStorePacketSummary {
     pub(crate) packet_kind: &'static str,
@@ -177,15 +177,7 @@ pub(crate) struct KadLocalStorePacketSummary {
     pub(crate) max_elapsed_us: u64,
 }
 
-impl KadPublishKind {
-    fn publish_kind(self) -> &'static str {
-        match self {
-            Self::Keyword => "keyword",
-            Self::Source => "source",
-            Self::Notes => "notes",
-        }
-    }
-
+impl KadSharedPublishKind {
     fn event(self) -> &'static str {
         match self {
             Self::Keyword => "kad_keyword_publish",
@@ -227,36 +219,15 @@ impl KadPublishKind {
     }
 }
 
-/// Outbound-publish milestone (uniform-diagnostics-v2 §3.3): we STORE one shared
-/// file's keywords/sources/notes to Kad. Emitted once per file per publish round
-/// on a successful store fanout, mirroring the inbound `indexedKeywords/Sources`
-/// gauges so a live run shows "we published N files' keywords/sources to Kad".
-///
-/// `keys.fileHash` is the published file's eD2k hash. The body carries the store
-/// outcome counts so the harness can see reach (target node count) and ack/fail.
+/// One event per completed outbound batch, including batches with no replies.
+/// A keyword batch can carry several files. `fileHash` identifies the first.
 pub(crate) fn publish(
-    kind: KadPublishKind,
+    kind: KadSharedPublishKind,
     file_hash: &str,
     file_count: usize,
     stats: PublishAttemptStats,
 ) {
-    let outcome = publish_outcome(kind, stats);
-    // `fileCount` mirrors the MFC oracle body key (files carried by this publish:
-    // the keyword's file batch, or 1 for a single source/notes STORE). rust also
-    // emits the richer contact stats as a superset.
-    let body = json!({
-        "milestone": publish_milestone(kind, outcome),
-        "action": "publish",
-        "publishKind": kind.publish_kind(),
-        "fileCount": file_count,
-        "outcome": outcome.label(),
-        "acknowledged": outcome == KadPublishOutcome::Acked,
-        "closestContactsConsidered": stats.closest_contacts_considered,
-        "attemptedContacts": stats.attempted_contacts,
-        "ackedContacts": stats.acked_contacts,
-        "timedOutContacts": stats.timed_out_contacts,
-        "failedContacts": stats.failed_contacts(),
-    });
+    let (outcome, body) = publish_body(kind, file_count, stats);
     emit(
         FAMILY,
         kind.event(),
@@ -264,6 +235,30 @@ pub(crate) fn publish(
         json!({ "fileHash": file_hash }),
         body,
     );
+}
+
+fn publish_body(
+    kind: KadSharedPublishKind,
+    file_count: usize,
+    stats: PublishAttemptStats,
+) -> (KadPublishOutcome, Value) {
+    let acknowledged = kind.acknowledged_contacts(stats);
+    let outcome = publish_outcome(kind, stats);
+    let body = json!({
+        "milestone": publish_milestone(kind, outcome),
+        "action": "publish",
+        "publishKind": kind.label(),
+        "fileCount": file_count,
+        "outcome": outcome.label(),
+        "acknowledged": outcome == KadPublishOutcome::Acked,
+        "closestContactsConsidered": stats.closest_contacts_considered,
+        "attemptedContacts": stats.attempted_contacts,
+        "ackedContacts": acknowledged,
+        "normalizedAnswers": stats.acked_contacts,
+        "timedOutContacts": stats.timed_out_contacts,
+        "failedContacts": stats.attempted_contacts.saturating_sub(acknowledged),
+    });
+    (outcome, body)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -283,12 +278,8 @@ impl KadPublishOutcome {
     }
 }
 
-fn publish_outcome(kind: KadPublishKind, stats: PublishAttemptStats) -> KadPublishOutcome {
-    let acknowledgements = match kind {
-        KadPublishKind::Keyword => stats.fully_acked_keyword_contacts,
-        KadPublishKind::Source | KadPublishKind::Notes => stats.acked_contacts,
-    };
-    if acknowledgements > 0 {
+fn publish_outcome(kind: KadSharedPublishKind, stats: PublishAttemptStats) -> KadPublishOutcome {
+    if kind.acknowledged_contacts(stats) > 0 {
         KadPublishOutcome::Acked
     } else if stats.attempted_contacts > 0 {
         KadPublishOutcome::NoAck
@@ -297,7 +288,7 @@ fn publish_outcome(kind: KadPublishKind, stats: PublishAttemptStats) -> KadPubli
     }
 }
 
-fn publish_milestone(kind: KadPublishKind, outcome: KadPublishOutcome) -> &'static str {
+fn publish_milestone(kind: KadSharedPublishKind, outcome: KadPublishOutcome) -> &'static str {
     match outcome {
         KadPublishOutcome::Acked => kind.milestone(),
         KadPublishOutcome::NoAck => kind.no_ack_milestone(),
@@ -315,7 +306,7 @@ const fn publish_severity(outcome: KadPublishOutcome) -> &'static str {
 /// Outbound-publish failure milestone. This keeps live parity runs explainable
 /// when a store search is admitted but fails before any contact ACKs are counted.
 pub(crate) fn publish_failure(
-    kind: KadPublishKind,
+    kind: KadSharedPublishKind,
     file_hash: &str,
     file_count: usize,
     failure_class: &str,
@@ -329,7 +320,7 @@ pub(crate) fn publish_failure(
     let body = json!({
         "milestone": kind.failure_milestone(),
         "action": "publish",
-        "publishKind": kind.publish_kind(),
+        "publishKind": kind.label(),
         "fileCount": file_count,
         "failureClass": failure_class,
         "elapsedMs": elapsed_ms,
@@ -389,6 +380,7 @@ pub(crate) fn kad_publish_snapshot(diag: &crate::kad_publish_diagnostics::KadPub
         "inFlightBudget": diag.in_flight_budget,
         "availableSearchPermits": diag.available_search_permits,
         "budgetExhausted": diag.budget_exhausted,
+        "coverage": &diag.coverage,
         "sourceDueCount": diag.source_due_count,
         "sourceSkippedByBudget": diag.source_skipped_by_budget,
         "keywordDueCount": diag.keyword_due_count,
@@ -683,6 +675,35 @@ pub(crate) fn routing_summary(
     emit(FAMILY, "routing_summary", "info", json!({}), body);
 }
 
+/// Aggregate counters for inbound service. Keep endpoint and identity data
+/// out of the periodic operator log, even when the registry is busy.
+pub(crate) fn buddy_serving_snapshot(served: &emulebb_ed2k::buddy_socket::BuddyServingStatus) {
+    tracing::debug!(
+        eligible = served.eligible,
+        capacity = served.capacity,
+        limiting_factor = ?served.limiting_factor,
+        active = served.active,
+        pending = served.pending,
+        available = served.available,
+        refused = served.refused,
+        limited = served.limited,
+        dropped = served.dropped,
+        forwarded_bytes = served.forwarded_bytes,
+        "Kad Buddy serving capacity sample"
+    );
+    emit(
+        FAMILY,
+        "buddy",
+        "info",
+        json!({}),
+        json!({
+            "milestone": "buddy_serving_snapshot",
+            "action": "observe",
+            "buddyServing": served,
+        }),
+    );
+}
+
 /// Periodic local-store packet summary (rust superset): aggregates the inbound
 /// Kad packet dispatcher by packet kind so live profiles can distinguish hot
 /// lookup, publish, routing, and firewall lanes without logging every packet.
@@ -826,9 +847,9 @@ mod tests {
             total_load: 0,
             load_responses: 0,
         };
-        publish(KadPublishKind::Keyword, "abc123", 7, stats);
-        publish(KadPublishKind::Source, "abc123", 1, stats);
-        publish(KadPublishKind::Notes, "abc123", 1, stats);
+        publish(KadSharedPublishKind::Keyword, "abc123", 7, stats);
+        publish(KadSharedPublishKind::Source, "abc123", 1, stats);
+        publish(KadSharedPublishKind::Notes, "abc123", 1, stats);
         publish_round(4, 2, 9, 1, 4, 1, 2);
         local_store_summary(
             30,
@@ -946,16 +967,22 @@ mod tests {
                 "tcp_firewall_check_collision",
             ),
             (
+                KadBuddyRequestDecision::ActivePeer,
+                "buddy_request_refused",
+                "refused",
+                "active_peer",
+            ),
+            (
                 KadBuddyRequestDecision::SelfEndpoint,
                 "buddy_request_refused",
                 "refused",
                 "self_endpoint",
             ),
             (
-                KadBuddyRequestDecision::AlreadyHaveBuddy,
+                KadBuddyRequestDecision::Capacity,
                 "buddy_request_refused",
                 "refused",
-                "already_serving_buddy",
+                "serving_capacity",
             ),
             (
                 KadBuddyRequestDecision::ResponseSendFailed,
@@ -976,13 +1003,16 @@ mod tests {
 
     #[test]
     fn publish_kind_event_and_milestone_names_are_stable() {
-        assert_eq!(KadPublishKind::Keyword.event(), "kad_keyword_publish");
-        assert_eq!(KadPublishKind::Source.event(), "kad_source_publish");
-        assert_eq!(KadPublishKind::Notes.event(), "kad_notes_publish");
-        assert_eq!(KadPublishKind::Keyword.publish_kind(), "keyword");
-        assert_eq!(KadPublishKind::Source.publish_kind(), "source");
-        assert_eq!(KadPublishKind::Notes.publish_kind(), "notes");
-        assert_eq!(KadPublishKind::Keyword.milestone(), "keyword_published");
+        assert_eq!(KadSharedPublishKind::Keyword.event(), "kad_keyword_publish");
+        assert_eq!(KadSharedPublishKind::Source.event(), "kad_source_publish");
+        assert_eq!(KadSharedPublishKind::Notes.event(), "kad_notes_publish");
+        assert_eq!(KadSharedPublishKind::Keyword.label(), "keyword");
+        assert_eq!(KadSharedPublishKind::Source.label(), "source");
+        assert_eq!(KadSharedPublishKind::Notes.label(), "notes");
+        assert_eq!(
+            KadSharedPublishKind::Keyword.milestone(),
+            "keyword_published"
+        );
     }
 
     #[test]
@@ -1001,7 +1031,7 @@ mod tests {
         };
         let no_contacts = PublishAttemptStats::default();
 
-        let keyword = KadPublishKind::Keyword;
+        let keyword = KadSharedPublishKind::Keyword;
         assert_eq!(publish_outcome(keyword, acked), KadPublishOutcome::Acked);
         assert_eq!(
             publish_milestone(keyword, publish_outcome(keyword, acked)),
@@ -1016,7 +1046,7 @@ mod tests {
         );
         assert_eq!(publish_severity(publish_outcome(keyword, no_ack)), "low");
 
-        let source = KadPublishKind::Source;
+        let source = KadSharedPublishKind::Source;
         assert_eq!(
             publish_outcome(source, no_contacts),
             KadPublishOutcome::NoContacts
@@ -1034,10 +1064,12 @@ mod tests {
             fully_acked_keyword_contacts: 0,
             ..acked
         };
-        assert_eq!(
-            publish_outcome(keyword, partial_keyword),
-            KadPublishOutcome::NoAck
-        );
+        let (outcome, body) = publish_body(keyword, 150, partial_keyword);
+        assert_eq!(outcome, KadPublishOutcome::NoAck);
+        assert_eq!(body["acknowledged"], false);
+        assert_eq!(body["ackedContacts"], 0);
+        assert_eq!(body["failedContacts"], 8);
+        assert_eq!(body["normalizedAnswers"], 1);
         assert_eq!(
             publish_outcome(source, partial_keyword),
             KadPublishOutcome::Acked

@@ -39,6 +39,84 @@ impl LocalMutationRegistry {
         Ok(receipt)
     }
 
+    /// The job lock, withdrawal and publication belong to one tracked unit.
+    /// Dropping the receiver must not strand a cached offer after SQL commits.
+    pub(in crate::ed2k_transfer) fn submit_alias_withdrawal(
+        &self,
+        runtime: &transfer::Ed2kTransferRuntime,
+        guard: transfer::store::ScopedLockGuard<JobId>,
+        mut scan: emulebb_metadata::DeliveryReservationScan,
+    ) -> Result<oneshot::Receiver<Result<emulebb_metadata::DeliveryReservationScan>>> {
+        use std::sync::atomic::Ordering;
+
+        let mut state = self.state.lock().map_err(|_| LocalMutationError::Unknown)?;
+        Self::reap(&mut state);
+        let lease = Self::reserve_long_fs(&mut state, 512 * 1024)?;
+        let metadata = runtime.metadata.clone();
+        let eligibility = Arc::clone(&runtime.share_eligibility);
+        let failed = Arc::clone(&runtime.share_publication_failed);
+        let locks = Arc::clone(&runtime.content_locks);
+        let publication = super::publication::ContentPublication::new(runtime);
+        let (sender, receipt) = oneshot::channel();
+        Self::spawn_unit_reply(&mut state, lease, sender, move |lease| {
+            let _guard = guard;
+            let mut committed = false;
+            // Keep all affected stripes fenced until publication or until
+            // admission has been switched to authoritative revalidation.
+            let mut fences = Vec::new();
+            let mut committing = false;
+            let result =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<()> {
+                    let hashes = scan.withdraw_next(&metadata, |hashes| {
+                        lease.try_enter_publication(PUBLICATION_WORKSPACE + 512 * 1024)?;
+                        for text in hashes {
+                            let hash: emulebb_kad_proto::Ed2kHash = text.parse()?;
+                            fences.push(eligibility.begin_mutation(&[hash.0])?);
+                        }
+                        committing = true;
+                        Ok(())
+                    })?;
+                    if hashes.is_empty() {
+                        return Ok(());
+                    }
+                    committed = true;
+                    for text in hashes {
+                        let hash: emulebb_kad_proto::Ed2kHash = text.parse()?;
+                        if lease.is_filesystem() {
+                            lease.try_enter_publication(PUBLICATION_WORKSPACE + 512 * 1024)?;
+                        }
+                        let content =
+                            transfer::store::scoped_lock(&locks, text).blocking_lock_owned();
+                        let stripe = eligibility.begin_mutation(&[hash.0])?;
+                        publication.publish(
+                            hash,
+                            lease,
+                            super::publication::PublicationGuards {
+                                content,
+                                stripe,
+                                job: None,
+                            },
+                        )?;
+                    }
+                    Ok(())
+                }));
+            match result {
+                Ok(Ok(())) => (Ok(scan), 0),
+                Ok(Err(error)) if !committing => (Err(error), 0),
+                Ok(Err(error)) if committed => {
+                    failed.store(true, Ordering::Release);
+                    tracing::error!(%error, "delivery aliases withdrawn but publication failed");
+                    (Err(LocalMutationError::Committed.into()), 1)
+                }
+                _ => {
+                    failed.store(true, Ordering::Release);
+                    (Err(LocalMutationError::Unknown.into()), 2)
+                }
+            }
+        });
+        Ok(receipt)
+    }
+
     /// The caller already verified bytes and holds this exact job guard. The
     /// registry owns the SQL/cache boundary even if its receipt is abandoned.
     #[expect(

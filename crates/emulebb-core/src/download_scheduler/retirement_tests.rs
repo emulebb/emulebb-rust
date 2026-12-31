@@ -4,7 +4,7 @@ use emulebb_index::FileIndex;
 use emulebb_metadata::{DownloadIntent, JobToken};
 use std::{net::Ipv4Addr, sync::atomic::Ordering};
 
-async fn prepared() -> (EmulebbCore, DownloadAttemptGuard, JobToken) {
+async fn admitted() -> (EmulebbCore, DownloadAttemptGuard, JobToken) {
     let core =
         EmulebbCore::new_in_memory("test", emulebb_index::FileIndex::in_memory().unwrap()).unwrap();
     let (_, created) = core
@@ -23,12 +23,78 @@ async fn prepared() -> (EmulebbCore, DownloadAttemptGuard, JobToken) {
     let id = created.id;
     drop(created);
     let job = core.ed2k_transfers.download_job(id).await.unwrap().unwrap();
-    let mut guard = core
+    let guard = core
         .download_attempts
         .try_enter(job.token, job.file_hash.parse().unwrap())
         .unwrap();
     let token = job.token;
     drop(job);
+    (core, guard, token)
+}
+
+#[tokio::test(start_paused = true)]
+async fn late_file_offer_releases_stalled_storage_without_marking_a_disk_wait() {
+    use crate::download_attempts::HandoffRequest;
+    use tokio::{sync::oneshot, time::Instant};
+
+    for abandon in [false, true] {
+        let (core, guard, token) = admitted().await;
+        let hash = guard.hash();
+        let held = core.download_attempts.storage_admission.lock().await;
+        let (admitted, receipt) = oneshot::channel();
+        let (_claim, claimed) = oneshot::channel();
+        let (_ticks, clock) = watch::channel(());
+        let started = Instant::now();
+        let budget = Duration::from_millis(200);
+        let request = HandoffRequest {
+            token,
+            hash,
+            remaining: 16,
+            deadline: started + budget,
+            admitted,
+            claimed,
+        };
+        let selected = core.run_selected_download(
+            guard,
+            DownloadPreparation::Handoff(Box::new(request)),
+            clock,
+            CancellationToken::new(),
+        );
+        let cancel_after = Duration::from_millis(20);
+        let observer = async {
+            if abandon {
+                tokio::time::sleep(cancel_after).await;
+                assert_eq!(core.download_attempts.resource_stats().active, 1);
+                drop(receipt);
+            } else {
+                assert!(receipt.await.is_err(), "no loan without a storage owner");
+            }
+        };
+        tokio::join!(selected, observer);
+        assert_eq!(
+            started.elapsed(),
+            if abandon { cancel_after } else { budget }
+        );
+        drop(held);
+        assert_eq!(core.download_attempts.resource_stats().active, 0);
+        assert!(core.download_attempts.storage_reservations().is_empty());
+        let job = core
+            .ed2k_transfers
+            .download_job(token.job_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(job.token, token);
+        assert_eq!(job.intent, DownloadIntent::Started);
+        assert!(job.storage.is_none() && job.storage_failure.is_none());
+        drop(job);
+        let next = core.download_attempts.try_prepare(token, hash).unwrap();
+        assert!(!next.was_waiting_for_storage());
+    }
+}
+
+async fn prepared() -> (EmulebbCore, DownloadAttemptGuard, JobToken) {
+    let (core, mut guard, token) = admitted().await;
     let started = core
         .ed2k_transfers
         .begin_download_job_execution(token, Some(&core.transfer_root))
@@ -46,6 +112,261 @@ async fn prepared() -> (EmulebbCore, DownloadAttemptGuard, JobToken) {
     drop(started);
     drop(core.ed2k_transfers.ensure_job(&selected).await.unwrap());
     (core, guard, token)
+}
+
+#[tokio::test]
+async fn idle_retirement_releases_peers_but_preserves_only_the_continuing_jobs_nnp_delay() {
+    let (core, guard, token) = prepared().await;
+    let hash = guard.hash();
+    let held = crate::tests::direct_test_source(hash, Ipv4Addr::LOCALHOST, 41001);
+    let busy = crate::tests::direct_test_source(hash, Ipv4Addr::LOCALHOST, 41002);
+    core.register_download_source_candidates(hash, &[held.clone(), busy.clone()])
+        .await;
+    let (sources, _, _) = core
+        .acquire_direct_download_source_leases(token, hash, std::slice::from_ref(&busy))
+        .await;
+    assert_eq!(sources.len(), 1);
+    let now = std::time::Instant::now();
+    {
+        let mut state = core.state.lock().await;
+        let registry = &mut state.download_source_registry;
+        assert!(registry.mark_no_needed_parts(now, &held, hash, token.job_id));
+        assert!(registry.try_nnp_purge(now, token.job_id));
+    }
+    let (_ticks, mut clock) = watch::channel(());
+    let next = core
+        .retire_download_selection(&guard, &mut clock, &CancellationToken::new())
+        .await
+        .unwrap();
+    drop(guard);
+    assert_eq!(next.job_id, token.job_id);
+    assert_ne!(next.generation, token.generation);
+    core.register_download_source_candidates(hash, std::slice::from_ref(&held))
+        .await;
+    let mut state = core.state.lock().await;
+    assert!(state.active_download_peer_endpoints.is_empty());
+    let registry = &mut state.download_source_registry;
+    assert_eq!(registry.leased_peer_count(), 0);
+    assert!(!registry.try_nnp_purge(now + Duration::from_secs(39), next.job_id));
+    let cooldown = Duration::from_secs(20 * 60);
+    for minutes in [20, 57] {
+        let at = now + Duration::from_secs(minutes * 60);
+        registry.prune_stale_candidates(at);
+        assert_eq!(
+            registry.endpoint_retry_delay(at, cooldown, &held, hash, next.job_id),
+            Some(Duration::from_secs((58 - minutes) * 60))
+        );
+        assert!(
+            registry
+                .lease_best_for_file(at, cooldown, &held, hash, next.job_id)
+                .is_none()
+        );
+    }
+    let deadline = now + Duration::from_secs(58 * 60);
+    registry.prune_stale_candidates(deadline);
+    assert_eq!(registry.nnp_source_count(deadline), 0);
+    assert!(
+        registry
+            .lease_best_for_file(deadline, cooldown, &held, hash, next.job_id)
+            .is_some()
+    );
+}
+
+#[tokio::test]
+async fn removing_an_idle_job_drops_its_nnp_history_before_readding_the_same_hash() {
+    let (core, guard, token) = prepared().await;
+    let hash = guard.hash();
+    let source = crate::tests::direct_test_source(hash, Ipv4Addr::LOCALHOST, 41003);
+    core.register_download_source_candidates(hash, std::slice::from_ref(&source))
+        .await;
+    assert_eq!(
+        core.hold_no_needed_parts_sources(token, hash, std::slice::from_ref(&source))
+            .await,
+        1
+    );
+    let (_ticks, mut clock) = watch::channel(());
+    core.retire_download_selection(&guard, &mut clock, &CancellationToken::new())
+        .await
+        .unwrap();
+    drop(guard);
+    assert_eq!(
+        core.state
+            .lock()
+            .await
+            .download_source_registry
+            .nnp_source_count(std::time::Instant::now()),
+        1
+    );
+    core.remove_download(token.job_id, false).await.unwrap();
+    assert_eq!(
+        core.state
+            .lock()
+            .await
+            .download_source_registry
+            .nnp_source_count(std::time::Instant::now()),
+        0
+    );
+    let (_, created) = core
+        .create_download(DownloadCreate {
+            source: DownloadCreateSource::Content {
+                hash: hash.to_string(),
+                name: "Sample.bin".into(),
+                size_bytes: Some(16),
+            },
+            category: None,
+            intent: DownloadIntent::Started,
+            redownload: true,
+        })
+        .await
+        .unwrap();
+    assert_ne!(created.id, token.job_id);
+    core.register_download_source_candidates(hash, std::slice::from_ref(&source))
+        .await;
+    let mut state = core.state.lock().await;
+    assert!(
+        state
+            .download_source_registry
+            .lease_best_for_file(
+                std::time::Instant::now(),
+                Duration::ZERO,
+                &source,
+                hash,
+                created.id
+            )
+            .is_some()
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn missing_allocation_waits_for_original_storage_without_overriding_stop() {
+    for stop in [false, true] {
+        let (core, guard, token) = prepared().await;
+        let hash = guard.hash();
+        let (_ticks, mut clock) = watch::channel(());
+        let shutdown = CancellationToken::new();
+        let mut next = core
+            .retire_download_selection(&guard, &mut clock, &shutdown)
+            .await
+            .unwrap();
+        drop(guard);
+        let allocation = core
+            .ed2k_transfers
+            .download_job(token.job_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .storage
+            .clone()
+            .unwrap();
+        assert!(allocation.identity.is_some());
+        let parked = allocation.path.with_extension("detached");
+        std::fs::rename(&allocation.path, &parked).unwrap();
+        for foreign in [false, true] {
+            if foreign {
+                // A replacement path, even with copied authority markers,
+                // must not receive writes or acquire the old job.
+                std::fs::create_dir(&allocation.path).unwrap();
+                for entry in std::fs::read_dir(&parked).unwrap() {
+                    let entry = entry.unwrap();
+                    if entry.file_type().unwrap().is_file() {
+                        std::fs::copy(entry.path(), allocation.path.join(entry.file_name()))
+                            .unwrap();
+                    }
+                }
+            }
+            let guard = core.download_attempts.try_prepare(next, hash).unwrap();
+            assert_eq!(guard.was_waiting_for_storage(), foreign);
+            if foreign {
+                // Ordinary partial transfers check readiness before dialing.
+                // An unrelated mount with ample space must not clear the wait.
+                assert_eq!(
+                    core.check_download_storage_space(&guard, &shutdown)
+                        .await
+                        .unwrap(),
+                    DownloadStorageCapacity::Waiting
+                );
+                assert!(guard.was_waiting_for_storage());
+            }
+            core.run_selected_download(
+                guard,
+                DownloadPreparation::Finalization,
+                clock.clone(),
+                shutdown.clone(),
+            )
+            .await;
+            let job = core
+                .ed2k_transfers
+                .download_job(token.job_id)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(job.intent, DownloadIntent::Started);
+            assert!(
+                job.storage_failure.is_none(),
+                "a missing owned volume should remain retryable"
+            );
+            assert_eq!(job.storage.as_ref(), Some(&allocation));
+            if foreign {
+                assert_eq!(
+                    job.token, next,
+                    "a retry on foreign storage should perform no begin or end write"
+                );
+            } else {
+                assert!(job.token.generation > next.generation);
+            }
+            next = job.token;
+            drop(job);
+            assert!(
+                core.download_attempts
+                    .resource_waiting_jobs()
+                    .contains(&next)
+            );
+            assert!(matches!(
+                core.download_attempts.try_prepare(next, hash),
+                Err(AdmissionDenied::Busy)
+            ));
+            assert!(core.download_attempts.snapshot().is_empty());
+            tokio::time::advance(Duration::from_secs(5)).await;
+        }
+        if stop {
+            assert_eq!(
+                core.stop_download(token.job_id).await.unwrap(),
+                crate::DownloadChange::Changed
+            );
+        }
+        std::fs::rename(
+            &allocation.path,
+            allocation.path.with_extension("replacement"),
+        )
+        .unwrap();
+        std::fs::rename(&parked, &allocation.path).unwrap();
+        let selected = core.select_download_execution(token.job_id).await.unwrap();
+        if stop {
+            assert!(selected.is_none());
+        } else {
+            let (guard, _) = selected.unwrap();
+            assert_ne!(guard.token(), next);
+            core.retire_download_selection(&guard, &mut clock, &shutdown)
+                .await
+                .unwrap();
+        }
+        let job = core
+            .ed2k_transfers
+            .download_job(token.job_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(job.storage.as_ref(), Some(&allocation));
+        assert_eq!(
+            job.intent,
+            if stop {
+                DownloadIntent::Stopped
+            } else {
+                DownloadIntent::Started
+            }
+        );
+        assert!(job.storage_failure.is_none());
+    }
 }
 
 #[tokio::test]
@@ -203,7 +524,7 @@ async fn local_hydration_busy_keeps_one_execution_and_lease_until_retry_or_cance
         assert!(
             state
                 .download_source_registry
-                .lease_best_for_file(now, Duration::from_secs(1200), &source, file)
+                .lease_best_for_file(now, Duration::from_secs(1200), &source, file, id)
                 .is_some()
         );
         let lease = state
@@ -320,4 +641,66 @@ async fn local_hydration_busy_keeps_one_execution_and_lease_until_retry_or_cance
                 .contains_key(&endpoint)
         );
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn late_file_offer_does_not_queue_after_the_download_limit_drops() {
+    use tokio::sync::oneshot;
+
+    let (core, target, token) = admitted().await;
+    let hash = target.hash();
+    drop(target);
+    let attempts = &core.download_attempts;
+    attempts.apply_concurrency_limit(Some(2));
+    let donor = attempts
+        .try_enter(
+            JobToken {
+                job_id: JobId::new(42).unwrap(),
+                generation: 1,
+            },
+            Ed2kHash::from_bytes([42; 16]),
+        )
+        .unwrap();
+    assert_eq!(donor.reserve_storage(), Some(false));
+    let (admitted, mut receipt) = oneshot::channel();
+    let (_claim, claimed) = oneshot::channel();
+    let offer = HandoffRequest {
+        token,
+        hash,
+        remaining: 16,
+        deadline: tokio::time::Instant::now() + Duration::from_millis(200),
+        admitted,
+        claimed,
+    };
+    assert!(attempts.request_handoff(donor.token(), offer).await);
+    let mut ready = Vec::new();
+    core.collect_handoff_requests(&mut ready);
+    assert_eq!(ready.len(), 1);
+    assert_eq!(attempts.resource_stats().preparing, 1);
+
+    // The donor still owns the socket. The target has no right to wait
+    // for a slot while the donor is active at the new limit.
+    attempts.apply_concurrency_limit(Some(1));
+    let (_ticks, clock) = watch::channel(());
+    let mut workers = JoinSet::new();
+    let mut last = None;
+    core.admit_ready_downloads(
+        &mut ready,
+        &mut last,
+        &mut workers,
+        &clock,
+        &CancellationToken::new(),
+    )
+    .await;
+    assert!(workers.is_empty());
+    assert_eq!(last, None);
+    assert_eq!(attempts.resource_stats().preparing, 0);
+    assert!(ready.is_empty());
+    assert_eq!(
+        receipt.try_recv(),
+        Err(oneshot::error::TryRecvError::Closed)
+    );
+    assert_eq!(attempts.storage_reservations(), [donor.token()]);
+    let retry = attempts.try_prepare(token, hash).unwrap();
+    assert!(!retry.was_waiting_for_storage());
 }

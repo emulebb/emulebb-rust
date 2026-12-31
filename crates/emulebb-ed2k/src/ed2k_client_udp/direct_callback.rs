@@ -13,7 +13,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::trace;
 
 use crate::ed2k_tcp::{EMULE_CRYPT_REQUIRES, should_obfuscate_client_udp};
-use crate::reachability::{ExternalReachability, ReachabilityRuntimeAuthority};
+use crate::reachability::CallbackEndpoint;
 
 use super::transport::{ClientUdpSendRole, send_client_udp_datagram};
 
@@ -23,8 +23,6 @@ use super::transport::{ClientUdpSendRole, send_client_udp_datagram};
 pub struct DirectCallbackArgs {
     /// The source's Kad UDP endpoint (its eD2k IP + advertised `FT_SOURCEUPORT`).
     pub dest: SocketAddr,
-    /// Our externally-advertised eD2k TCP port the source connects back to.
-    pub our_tcp_port: u16,
     /// Our eD2k user hash (identifies the connect-back to the source).
     pub our_user_hash: [u8; 16],
     /// Our connect options (`GetMyConnectOptions(true, false)`).
@@ -47,7 +45,7 @@ pub enum DirectCallbackDispatchOutcome {
 #[derive(Clone)]
 pub struct DirectCallbackSender {
     dht: DhtNode,
-    reachability: ExternalReachability,
+    endpoint: CallbackEndpoint,
 }
 
 impl DirectCallbackSender {
@@ -65,8 +63,8 @@ impl DirectCallbackSender {
         (!required || obfuscate).then_some(obfuscate)
     }
 
-    pub fn new(dht: DhtNode, reachability: ExternalReachability) -> Self {
-        Self { dht, reachability }
+    pub fn new(dht: DhtNode, endpoint: CallbackEndpoint) -> Self {
+        Self { dht, endpoint }
     }
 
     /// Send one callback request under the callback ticket's absolute deadline.
@@ -92,7 +90,12 @@ impl DirectCallbackSender {
                 reason: "direct callback deadline elapsed before UDP send".to_string(),
             });
         }
-        let public_ip = self.reachability.get();
+        if !self.endpoint.is_current() {
+            return Ok(DirectCallbackDispatchOutcome::NotSent {
+                reason: "direct callback endpoint changed before UDP send".into(),
+            });
+        }
+        let public_ip = self.endpoint.public_ip();
         let Some(obfuscate) = Self::obfuscation_mode(
             args.connect_options,
             args.peer_connect_options,
@@ -107,12 +110,16 @@ impl DirectCallbackSender {
         let send = send_direct_callback_req(
             &self.dht,
             public_ip.map_or([0; 4], |ip| ip.octets()),
+            self.endpoint.tcp_port(),
             args,
             obfuscate,
         );
         tokio::pin!(send);
         tokio::select! {
             biased;
+            () = self.endpoint.changed() => {
+                bail!("direct callback endpoint changed during UDP send; delivery unknown")
+            }
             outcome = &mut send => Ok(outcome),
             () = cancel.cancelled() => {
                 bail!("direct callback cancelled during UDP send; delivery unknown")
@@ -131,6 +138,7 @@ impl DirectCallbackSender {
 async fn send_direct_callback_req(
     dht: &DhtNode,
     our_public_ip: [u8; 4],
+    tcp_port: u16,
     args: DirectCallbackArgs,
     obfuscate: bool,
 ) -> DirectCallbackDispatchOutcome {
@@ -140,7 +148,7 @@ async fn send_direct_callback_req(
         obfuscate,
     };
     let datagram = super::outbound::build_direct_callback_req_datagram(
-        args.our_tcp_port,
+        tcp_port,
         &args.our_user_hash,
         args.connect_options,
         &target,
@@ -171,6 +179,7 @@ async fn send_direct_callback_req(
 
 #[cfg(test)]
 mod tests {
+    use crate::reachability::{ExternalReachability, ReachabilityRuntimeAuthority};
     use std::net::{Ipv4Addr, SocketAddr};
     use std::time::Duration;
 
@@ -183,7 +192,6 @@ mod tests {
     fn args(dest: SocketAddr, peer_options: u8) -> DirectCallbackArgs {
         DirectCallbackArgs {
             dest,
-            our_tcp_port: 4662,
             our_user_hash: [0x11; 16],
             connect_options: 0x03,
             dest_user_hash: Some([0x22; 16]),
@@ -200,7 +208,7 @@ mod tests {
         })
         .await
         .unwrap();
-        DirectCallbackSender::new(dht, reachability)
+        DirectCallbackSender::new(dht, reachability.callback_endpoint(4662))
     }
 
     #[tokio::test]

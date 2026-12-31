@@ -1097,6 +1097,131 @@ async fn out_of_order_requested_blocks_are_persisted_by_bitmap() {
 }
 
 #[tokio::test]
+async fn out_of_order_checkpoint_preserves_storage_commitment_across_restart() {
+    let allocated = checkpoint_last_block(false).await;
+    // Only a positive local NTFS proof enables the Windows sparse fixture.
+    // Other filesystems still exercise the ordinary file and conservative fallback.
+    if cfg!(windows) && allocated {
+        assert!(!checkpoint_last_block(true).await);
+    }
+}
+
+async fn checkpoint_last_block(force_sparse: bool) -> bool {
+    use super::super::StorageSpaceReservation;
+    use crate::disk_space;
+    use std::io::{Read, Seek, SeekFrom};
+
+    const LAST: usize = 23;
+    const SIZE: u64 = (LAST as u64 + 1) * ED2K_EMBLOCK_SIZE;
+    const START: u64 = SIZE - ED2K_EMBLOCK_SIZE;
+    let root = unique_test_dir("ed2k-checkpoint-tail-allocation");
+    let runtime = Ed2kTransferRuntime::load_or_create(&root).unwrap();
+    let mut data = vec![0x41; SIZE as usize];
+    data[START as usize..].fill(0x92);
+    let job = super::super::test_support::admit_download_job(
+        &runtime,
+        Ed2kHash::from_bytes(md4(&data)),
+        "Sample.bin".to_string(),
+        SIZE,
+    );
+    runtime.ensure_job(&job).await.unwrap();
+    runtime
+        .store_md4_hashset(job.token, Vec::new())
+        .await
+        .unwrap();
+    let path = runtime.payload_path(job.token.job_id).unwrap();
+    if force_sparse {
+        drop(super::super::test_support::create_sparse_fixture(&path, 0));
+    }
+
+    let free = || disk_space::volume_space(&root).map(|space| space.available_bytes);
+    let before = free();
+    let (outcome, _) = runtime
+        .append_or_salvage_block_with_manifest(job.token, 0, START, SIZE, &data[START as usize..])
+        .await
+        .unwrap();
+    assert!(!outcome.is_completed());
+    runtime.checkpoint_dirty_download_progress().await.unwrap();
+    let after = free();
+    let checkpoint = runtime
+        .metadata
+        .download_job(job.token.job_id)
+        .unwrap()
+        .unwrap();
+    let storage = checkpoint.storage.as_ref().unwrap();
+    assert!(storage.identity.is_some());
+    assert_eq!(storage.path.join(PAYLOAD_FILE_NAME), path);
+    assert_eq!(
+        fs::File::open(&path).unwrap().metadata().unwrap().len(),
+        SIZE
+    );
+
+    let commitment = |record: &emulebb_metadata::DownloadJobRecord| {
+        assert_eq!(record.token, job.token);
+        assert_eq!(record.storage.as_ref(), Some(storage));
+        assert_eq!(record.selected_temp.as_deref(), storage.path.parent());
+        assert_eq!(record.expected_size_bytes, Some(SIZE));
+        assert_eq!(record.checkpointed_bytes, ED2K_EMBLOCK_SIZE);
+        assert!(!record.payload_verified);
+        let mut claim = StorageSpaceReservation {
+            path: record.selected_temp.clone().unwrap(),
+            bytes: SIZE - record.checkpointed_bytes,
+            floor: 1,
+            required: true,
+            payload: Some((record.storage.clone().unwrap(), SIZE)),
+        };
+        let allocated = claim.fully_allocated_directory().is_some();
+        assert_eq!(allocated, disk_space::fully_allocated_payload(&path, SIZE));
+        claim.payload.as_mut().unwrap().0.marker_id = uuid::Uuid::nil();
+        assert!(claim.fully_allocated_directory().is_none());
+        if allocated { 0 } else { claim.bytes }
+    };
+    let remaining = commitment(&checkpoint);
+    drop(runtime);
+
+    let reopened = Ed2kTransferRuntime::load_or_create(&root).unwrap();
+    let restored = reopened
+        .metadata
+        .download_job(job.token.job_id)
+        .unwrap()
+        .unwrap();
+    // Check the compact record before hydration, as admission does on restart.
+    let after_restart = free();
+    let restarted_remaining = commitment(&restored);
+    eprintln!(
+        "tail checkpoint force_sparse={force_sparse} size_bytes={SIZE} checkpointed_bytes={} \
+         free_before_write_bytes={before:?} free_after_write_bytes={after:?} \
+         free_after_restart_bytes={after_restart:?} remaining_temp_bytes={remaining} \
+         remaining_temp_after_restart_bytes={restarted_remaining}",
+        restored.checkpointed_bytes
+    );
+    assert_eq!(remaining, restarted_remaining);
+    if force_sparse {
+        assert_eq!(remaining, START);
+    }
+    let reopened_storage = reopened
+        .prepare_download_job_storage(job.token)
+        .await
+        .unwrap();
+    assert_eq!(&reopened_storage, storage);
+    let manifest = reopened.manifest(job.token).await.unwrap();
+    let piece = &manifest.pieces[0];
+    assert_eq!(piece.bytes_written, 0);
+    let bitmap = piece.resolve_block_bitmap(SIZE);
+    assert_eq!(bitmap.present_count(), 1);
+    assert!(bitmap.is_present(LAST));
+    let mut saved = vec![0; ED2K_EMBLOCK_SIZE as usize];
+    let mut file = fs::File::open(&path).unwrap();
+    file.seek(SeekFrom::Start(START)).unwrap();
+    file.read_exact(&mut saved).unwrap();
+    assert!(
+        saved.as_slice() == &data[START as usize..],
+        "reopened tail changed"
+    );
+    remaining == 0
+}
+
+#[tokio::test]
 async fn out_of_order_transition_preserves_cached_prefix_blocks() {
     // Live peers can pipeline several blocks after the last durable checkpoint
     // and then deliver a later requested range first. When the part switches to

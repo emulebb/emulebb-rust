@@ -49,6 +49,16 @@ pub(crate) async fn kad_stop(State(state): State<RestState>) -> impl IntoRespons
     }
 }
 
+pub(crate) async fn kad_import_nodes_file(
+    State(state): State<RestState>,
+    body: Bytes,
+) -> impl IntoResponse {
+    match state.core.import_kad_nodes_file(&body).await {
+        Ok(report) => super::discovery_import_response(report),
+        Err(error) => super::persistence::persistence_error(error),
+    }
+}
+
 pub(crate) async fn kad_import_nodes_url(
     State(state): State<RestState>,
     body: Bytes,

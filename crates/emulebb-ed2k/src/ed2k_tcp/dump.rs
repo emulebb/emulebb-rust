@@ -432,10 +432,11 @@ pub(super) fn dump_ed2k_tcp_recv_terminal(
 ) {
     let protocol = clear_frame.first().copied();
     let opcode = clear_frame.get(TCP_PACKET_HEADER_LEN - 1).copied();
-    let canonical_phase = protocol.zip(opcode).map_or_else(
-        || Cow::Borrowed(phase),
-        |(protocol, opcode)| canonical_ed2k_recv_phase(flow, phase, protocol, opcode),
-    );
+    let canonical_phase = protocol
+        .zip(opcode)
+        .map_or(Cow::Borrowed(phase), |(protocol, opcode)| {
+            canonical_ed2k_recv_phase(flow, phase, protocol, opcode)
+        });
     let record = Ed2kTcpDiagnosticRecord {
         event: "packet",
         trace_key: ed2k_tcp_trace_key(flow, remote_addr),

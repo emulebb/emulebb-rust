@@ -7,6 +7,7 @@ use emulebb_metadata::DownloadIntent;
 
 /// Scalar execution authority retained across local hydration capacity waits.
 pub(crate) struct SelectedDownload {
+    reasks: emulebb_ed2k::ed2k_transfer::ReaskSelection,
     job: emulebb_ed2k::ed2k_transfer::Ed2kTransferJob,
     created_at: i64,
 }
@@ -80,6 +81,7 @@ impl EmulebbCore {
         drop(job);
         // Unlike explicit start, selection uses the previously healthy token.
         // A concurrent stop or storage fault changes it and refuses this write.
+        let reasks = self.ed2k_transfers.hold_reasks_for_selection(token);
         let started = self
             .ed2k_transfers
             .begin_download_job_execution(token, Some(&self.transfer_root))
@@ -100,6 +102,7 @@ impl EmulebbCore {
         );
         drop(started);
         Ok(Some(SelectedDownload {
+            reasks,
             job: selected,
             created_at,
         }))
@@ -149,6 +152,17 @@ impl EmulebbCore {
             self.ed2k_transfers
                 .record_network_aich_observations(guard.token(), &observations)
                 .await?;
+        }
+        // Preparation can register a Kad waiter before storage admission.
+        // Move only that exact queued generation, after hydration and before
+        // STARTUPLOADREQ. No storage or category guard crosses this await.
+        if let Some(reask) = &guard.reask {
+            let moved = reask
+                .select_buddy_waiters(hash, selected.reasks.queued(), guard.token())
+                .await;
+            if moved != 0 {
+                tracing::debug!(job_id = %guard.token().job_id, moved, "selected Kad Buddy reasks");
+            }
         }
         Ok(Some(transfer))
     }

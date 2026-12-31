@@ -79,6 +79,7 @@ type StorageInitializer = Box<dyn FnOnce() -> Result<InitialProfileStorage>>;
 pub struct MetadataStore {
     pub(crate) conn: Arc<Mutex<Connection>>,
     download_reader: Option<Arc<Mutex<Connection>>>,
+    pub(crate) saved_page_cache: Arc<crate::peer_browse_store::SavedPageCache>,
     ignore_rules_revision: Arc<AtomicU64>,
     // Close both connections before releasing the process profile lease.
     _profile_lease: Option<Arc<ProfileLeaseGuard>>,
@@ -116,8 +117,12 @@ impl MetadataStore {
         lease: Option<Arc<ProfileLeaseGuard>>,
         initialize: Option<StorageInitializer>,
     ) -> Result<Self> {
-        let mut store =
-            Self::from_connection_with_profile_lease(Connection::open(path)?, lease, initialize)?;
+        let conn = Connection::open(path)?;
+        // Let a large inventory spill through the platform VFS. This pragma
+        // drops existing TEMP objects, so only set it on a fresh connection,
+        // before installing any session-local projections or triggers.
+        conn.pragma_update(None, "temp_store", "FILE")?;
+        let mut store = Self::from_connection_with_profile_lease(conn, lease, initialize)?;
         let reader = {
             let conn = store.connection()?;
             if let Some(filename) = conn.path().filter(|filename| !filename.is_empty())
@@ -160,6 +165,7 @@ impl MetadataStore {
         let mut store = Self {
             conn: Arc::new(Mutex::new(conn)),
             download_reader: None,
+            saved_page_cache: Arc::default(),
             ignore_rules_revision: Arc::default(),
             _profile_lease: profile_lease,
             initialized_new_schema: false,
@@ -1544,6 +1550,38 @@ mod tests {
         drop(conn);
         assert!(store.library_root(ids[0]).is_err());
         assert!(store.library_root_page(0, 100).is_err());
+    }
+
+    #[test]
+    fn root_overlap_probe_releases_connection_and_rechecks_concurrent_roots() {
+        let store = MetadataStore::in_memory().unwrap();
+        let base = std::env::temp_dir().join("emulebb-root-probe");
+        let sibling = base.join("sibling");
+        let parent = base.join("shared");
+        let child = parent.join("nested");
+        store
+            .create_library_root(&sibling, true, true)
+            .unwrap()
+            .unwrap();
+        let mut inserted = false;
+        let result = store
+            .create_library_root_with_overlap(&child, true, true, |path, existing| {
+                assert!(
+                    store.conn.try_lock().is_ok(),
+                    "native filesystem probe holds the metadata connection"
+                );
+                if !inserted {
+                    store
+                        .create_library_root(&parent, true, true)
+                        .unwrap()
+                        .unwrap();
+                    inserted = true;
+                }
+                path.starts_with(existing) || existing.starts_with(path)
+            })
+            .unwrap();
+        assert!(inserted);
+        assert!(result.is_none(), "a new overlapping root must win the race");
     }
 
     #[test]

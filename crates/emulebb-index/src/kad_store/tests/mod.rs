@@ -2,6 +2,7 @@ mod file_cache;
 mod helpers;
 
 use super::{
+    KadFilePublishOutcome::{Inserted, Refreshed, Refused, Replaced},
     KadLocalStore, KadLocalStoreConfig,
     restrictive_search::{DEFAULT_RESTRICTIVE_SEARCH_LIMITS, RestrictiveSearchLimits},
     source_entry_id,
@@ -896,7 +897,7 @@ fn source_global_capacity_rejects_new_publish_without_eviction() {
             &tags,
             ts(1),
         ),
-        Some(1)
+        Inserted(1)
     );
     assert_eq!(
         store.record_source_publish(
@@ -907,7 +908,7 @@ fn source_global_capacity_rejects_new_publish_without_eviction() {
             &tags,
             ts(2),
         ),
-        Some(0)
+        Inserted(0)
     );
     assert_eq!(
         store.record_source_publish(
@@ -918,7 +919,7 @@ fn source_global_capacity_rejects_new_publish_without_eviction() {
             &tags,
             ts(3),
         ),
-        Some(100)
+        Refused
     );
 
     assert_eq!(store.source_entry_count(), 2);
@@ -970,7 +971,7 @@ fn source_publish_without_stock_source_type_is_rejected() {
             &tags,
             ts(1),
         ),
-        None
+        Refused
     );
     assert_eq!(store.source_entry_count(), 0);
 }
@@ -995,7 +996,7 @@ fn source_publish_without_stock_tcp_port_is_rejected() {
             &tags,
             ts(1),
         ),
-        None
+        Refused
     );
     assert_eq!(store.source_entry_count(), 0);
 }
@@ -1020,7 +1021,7 @@ fn source_publish_without_stock_ip_or_udp_port_is_rejected() {
             &tags,
             ts(1),
         ),
-        None
+        Refused
     );
     assert_eq!(
         store.record_source_publish(
@@ -1031,7 +1032,7 @@ fn source_publish_without_stock_ip_or_udp_port_is_rejected() {
             &tags,
             ts(1),
         ),
-        None
+        Refused
     );
     assert_eq!(store.source_entry_count(), 0);
 }
@@ -1059,7 +1060,7 @@ fn source_publish_replaces_same_ip_and_tcp_or_udp_port_like_stock() {
             &tags,
             ts(1),
         ),
-        Some(1)
+        Inserted(1)
     );
     assert_eq!(
         store.record_source_publish(
@@ -1070,7 +1071,7 @@ fn source_publish_replaces_same_ip_and_tcp_or_udp_port_like_stock() {
             &tags,
             ts(2),
         ),
-        Some(0)
+        Refreshed(0)
     );
 
     assert_eq!(store.source_entry_count(), 1);
@@ -1125,7 +1126,7 @@ fn source_search_materializes_stock_source_tag_shape() {
             &tags,
             ts(1),
         ),
-        Some(1)
+        Inserted(1)
     );
     let mut snapshot = store.publish_snapshot(ts(1));
     assert!(!short_tag_names(&snapshot.source_publishes[0].tags).contains(&tag_name::SOURCEIP));
@@ -1596,7 +1597,7 @@ fn source_publish_load_matches_stock_source_count_percentage() {
                 &source_publish_tags(source_tcp_port),
                 ts(index as i64),
             ),
-            Some(expected_load),
+            Inserted(expected_load),
             "unexpected stock source load at index {index}"
         );
     }
@@ -1611,7 +1612,7 @@ fn source_publish_load_matches_stock_source_count_percentage() {
             &source_publish_tags(4000 + full_index as u16),
             ts(full_index as i64),
         ),
-        Some(100)
+        Inserted(100)
     );
     assert_eq!(
         store.source_entry_count(),
@@ -1628,7 +1629,7 @@ fn source_publish_load_matches_stock_source_count_percentage() {
             &source_publish_tags(4000 + overflow_index as u16),
             ts(overflow_index as i64),
         ),
-        Some(100)
+        Replaced
     );
     assert_eq!(
         store.source_entry_count(),
@@ -1694,7 +1695,7 @@ fn per_file_and_global_source_caps_are_independent() {
             &source_publish_tags(4102),
             ts(102),
         ),
-        Some(100)
+        Refused
     );
     assert_eq!(
         store.source_entry_count(),
@@ -1816,7 +1817,7 @@ fn notes_store_filters_by_size_when_available() {
             &tags,
             ts(1),
         ),
-        Some(1)
+        Inserted(1)
     );
 
     let response = store
@@ -1959,11 +1960,11 @@ fn notes_publish_rejects_empty_stock_identity_or_tags() {
             &[Tag::filesize(900)],
             ts(1),
         ),
-        None
+        Refused
     );
     assert_eq!(
         store.record_notes_publish(target, publisher_id, Ipv4Addr::new(1, 1, 1, 1), &[], ts(1),),
-        None
+        Refused
     );
     assert_eq!(store.notes_entry_count(), 0);
 }
@@ -1993,7 +1994,7 @@ fn notes_publish_replaces_same_ip_or_publisher_like_stock() {
             &first_tags,
             ts(1),
         ),
-        Some(1)
+        Inserted(1)
     );
     assert_eq!(
         store.record_notes_publish(
@@ -2003,7 +2004,7 @@ fn notes_publish_replaces_same_ip_or_publisher_like_stock() {
             &replacement_tags,
             ts(2),
         ),
-        Some(0)
+        Refreshed(0)
     );
 
     assert_eq!(store.notes_entry_count(), 1);
@@ -2051,7 +2052,7 @@ fn notes_global_capacity_rejects_new_publish_without_eviction() {
                 &tags,
                 ts(index as i64 + 1),
             ),
-            Some(1)
+            Inserted(1)
         );
     }
     assert_eq!(
@@ -2062,7 +2063,7 @@ fn notes_global_capacity_rejects_new_publish_without_eviction() {
             &tags,
             ts(3),
         ),
-        Some(100)
+        Refused
     );
     assert_eq!(store.notes_entry_count(), 2);
     assert!(
@@ -2128,7 +2129,7 @@ fn notes_search_materializes_stock_tag_shape() {
             &tags,
             ts(1),
         ),
-        Some(1)
+        Inserted(1)
     );
     let response = store
         .notes_search_response(

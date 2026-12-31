@@ -202,6 +202,23 @@ pub struct PortMappingEntry {
     pub lease_duration_secs: Option<u32>,
 }
 
+/// The gateway explicitly rejects port lookup as unsupported or unauthorized.
+#[derive(Debug)]
+pub struct MappingLookupRefusal(i32);
+
+impl std::fmt::Display for MappingLookupRefusal {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "UPNP_GetSpecificPortMappingEntry failed: IGD result code {} ({})",
+            self.0,
+            upnp_error_string(self.0)
+        )
+    }
+}
+
+impl std::error::Error for MappingLookupRefusal {}
+
 /// Error returned by [`Gateway::add_port_mapping`]. When the IGD rejects the
 /// mapping, `code` holds the raw miniupnpc/SOAP result code (e.g. `718`, `725`,
 /// `606`) and `description` its decoded text, so the real refusal reason is
@@ -442,6 +459,9 @@ impl Gateway {
             return Ok(None);
         }
 
+        if matches!(status, 401 | 606) {
+            return Err(MappingLookupRefusal(status).into());
+        }
         bail!(
             "UPNP_GetSpecificPortMappingEntry failed: {}",
             upnp_error_string(status)

@@ -25,7 +25,9 @@ pub use persistence::{
     RoutingKeyProjection, RoutingProjection, RoutingProjectionToken, RoutingRestoreOutcome,
     RoutingSnapshotContact,
 };
-pub use routing::{HelloRoutingMutation, HelloRoutingOutcome, HelloRoutingUnchangedReason};
+pub use routing::{
+    HelloRoutingMutation, HelloRoutingOutcome, HelloRoutingUnchangedReason, RoutingProbeHealth,
+};
 
 use crate::error::DhtError;
 use emulebb_kad_net::{
@@ -61,6 +63,7 @@ struct DhtInner {
     search_concurrency: SearchConcurrency,
     bootstrapped: std::sync::atomic::AtomicBool,
     bootstrap_sweep: StdMutex<bootstrap::BootstrapSweep>,
+    probe_watch: StdMutex<routing::watch::ProbeWatch>,
     /// Pending pre-v8 contact-verification challenges (oracle
     /// `CPacketTracking::listChallengeRequests`).
     legacy_challenges: Mutex<LegacyChallengeTracker>,
@@ -219,6 +222,7 @@ impl DhtNode {
                 search_concurrency,
                 bootstrapped: std::sync::atomic::AtomicBool::new(false),
                 bootstrap_sweep: StdMutex::new(bootstrap::BootstrapSweep::default()),
+                probe_watch: StdMutex::default(),
                 legacy_challenges: Mutex::new(LegacyChallengeTracker::default()),
                 res_contact_tx,
                 res_contact_drain,
@@ -437,6 +441,13 @@ impl DhtNode {
     /// Subscribe to unsolicited incoming Kad packets.
     pub fn subscribe_packets(&self) -> broadcast::Receiver<ReceivedKadPacket> {
         self.inner.rpc.subscribe()
+    }
+
+    /// Set the active publication rate and return its applied packets/s.
+    /// Configured finite ceilings remain hard limits. A request of zero
+    /// uses one packet/s. An unlimited configuration is left unchanged.
+    pub fn set_publish_rate(&self, pps: u32) -> u32 {
+        self.inner.rpc.set_publish_rate(pps)
     }
 
     /// Snapshot Kad RPC tracker behavior for operator-facing observability.

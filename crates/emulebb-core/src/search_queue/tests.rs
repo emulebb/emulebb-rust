@@ -1,5 +1,7 @@
 use super::*;
 
+mod size_bounds;
+
 fn request(query: &str) -> SearchCreate {
     SearchCreate {
         parent_search_id: None,

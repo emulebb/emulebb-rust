@@ -3,6 +3,10 @@ use emulebb_ed2k::networking::{EgressBinding, EgressRoute};
 use super::*;
 
 fn loopback_core(root: &Path) -> EmulebbCore {
+    loopback_core_with_servers(root, vec!["127.0.0.1:1".into()])
+}
+
+fn loopback_core_with_servers(root: &Path, endpoints: Vec<String>) -> EmulebbCore {
     let local = Ipv4Addr::LOCALHOST;
     let profile = profile_with_ed2k_network(root.to_path_buf(), Some(local));
     let metadata = metadata_store(&profile);
@@ -17,7 +21,7 @@ fn loopback_core(root: &Path) -> EmulebbCore {
     network.kad_bind_addr = SocketAddr::from((local, 0));
     network.listen_port = 0;
     network.nat_config.enabled = false;
-    network.ed2k.server_endpoints = vec!["127.0.0.1:1".into()];
+    network.ed2k.server_endpoints = endpoints;
     EmulebbCore::new_with_network(
         "test",
         FileIndex::from_metadata_store(metadata),
@@ -36,6 +40,41 @@ fn readmit_loopback(core: &EmulebbCore) {
         None,
         false,
     );
+}
+
+#[tokio::test]
+async fn automatic_startup_discovery_retry_preserves_initial_kad_intent_and_later_stop() {
+    for stop_kad in [false, true] {
+        let temporary = tempfile::tempdir().unwrap();
+        let core = loopback_core_with_servers(temporary.path(), Vec::new());
+        let generation = core.initial_p2p_generation();
+        let error = core.auto_connect_ed2k(generation).await.unwrap_err();
+        assert!(
+            error.to_string().contains("at least one configured server"),
+            "{error:#}"
+        );
+        if stop_kad {
+            core.stop_kad().await.unwrap();
+        }
+        core.create_server_resource(&emulebb_metadata::MetadataServerCreate {
+            address: "127.0.0.1".into(),
+            port: 1,
+            priority: "normal".into(),
+            static_server: false,
+            enabled: true,
+        })
+        .await
+        .unwrap();
+        assert!(
+            core.retry_auto_connect_ed2k(generation)
+                .await
+                .unwrap()
+                .running
+        );
+        assert_eq!(core.status().await.kad.running, !stop_kad);
+        core.disconnect_ed2k().await.unwrap();
+        core.drain_persistence().await.unwrap();
+    }
 }
 
 #[tokio::test]
@@ -96,7 +135,7 @@ async fn automatic_startup_retries_after_repeated_route_loss_and_preserves_kad_s
         assert!(!core.status().await.ed2k.running);
     }
     readmit_loopback(&core);
-    let status = tokio::time::timeout(Duration::from_secs(5), retry)
+    let status = tokio::time::timeout(vpn_guard_monitor::BINDING_INTERVAL, retry)
         .await
         .unwrap()
         .unwrap()
@@ -105,6 +144,47 @@ async fn automatic_startup_retries_after_repeated_route_loss_and_preserves_kad_s
     assert_eq!(attempts.get(), 3);
     assert!(!core.status().await.kad.running);
     core.disconnect_ed2k().await.unwrap();
+}
+
+#[tokio::test]
+async fn shutdown_waits_for_in_flight_automatic_retry_retirement() {
+    let temporary = tempfile::tempdir().unwrap();
+    let core = loopback_core(temporary.path());
+    let generation = core.initial_p2p_generation();
+    let (sender, mut stop) = watch::channel(false);
+    let (entered, started) = oneshot::channel();
+    let (resume, held) = oneshot::channel();
+    let mut workers = tokio::task::JoinSet::new();
+    workers.spawn(async move {
+        let mut signals = Some((entered, held));
+        let result = retry_automatic_after_route_loss(&core, generation, &mut stop, || {
+            let (entered, held) = signals.take().expect("no further retries after shutdown");
+            async move {
+                entered.send(()).unwrap();
+                held.await.unwrap();
+                Err(AutomaticStartupRouteInterrupted.into())
+            }
+        })
+        .await;
+        assert!(result.is_none());
+    });
+    tokio::time::timeout(Duration::from_secs(5), started)
+        .await
+        .unwrap()
+        .unwrap();
+    sender.send_replace(true);
+    let drain = shutdown::join_workers(workers);
+    tokio::pin!(drain);
+    std::future::poll_fn(|cx| {
+        assert!(drain.as_mut().poll(cx).is_pending());
+        std::task::Poll::Ready(())
+    })
+    .await;
+    resume.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), drain)
+        .await
+        .unwrap()
+        .unwrap();
 }
 
 #[tokio::test]

@@ -68,6 +68,85 @@ const KAD_AICH_CACHE_HEADROOM: usize = 64 * 1024;
 const KAD_AICH_CACHE_ENTRIES: usize = 512;
 type AichVoteKey = (String, String);
 
+/// Optional evidence for one running keyword search. Keep whole responder
+/// groups under the same entry ceiling as the completed-search cache.
+#[derive(Default)]
+pub(crate) struct KadAichSearchEvidence {
+    groups: BTreeMap<String, KadAichSearchVotes>,
+    bytes: usize,
+    excluded_from: Option<String>,
+}
+
+impl KadAichSearchEvidence {
+    // The owner charges four copies. Leave half its envelope for the terminal
+    // header, resident Kad projection and unrelated persistence work.
+    pub(crate) const MAX_BYTES: usize = KAD_AICH_CACHE_BYTES / 4;
+
+    fn group_bytes(hash: &String, votes: &KadAichSearchVotes) -> usize {
+        // Conservative allowance for the ordered map node, links and hash key.
+        256 + hash.capacity() + votes.payload_bytes()
+    }
+
+    pub(crate) fn record(&mut self, hash: String, responder_ip: Ipv4Addr, root: [u8; 20]) {
+        if self
+            .excluded_from
+            .as_ref()
+            .is_some_and(|limit| &hash >= limit)
+        {
+            return;
+        }
+        let votes = self.groups.entry(hash).or_insert_with_key(|hash| {
+            let empty = KadAichSearchVotes::default();
+            self.bytes += Self::group_bytes(hash, &empty);
+            empty
+        });
+        self.bytes -= votes.payload_bytes();
+        votes.record(responder_ip, root);
+        self.bytes += votes.payload_bytes();
+
+        // WHY: sample by content hash, independent of which responder was
+        // fastest. Evict whole groups so losing a dissenting vote cannot
+        // manufacture agreement. The cutoff only moves down, preventing a
+        // later packet from restarting an evicted group with partial history.
+        while self.bytes > Self::MAX_BYTES || self.groups.len() > KAD_AICH_CACHE_ENTRIES {
+            let (hash, votes) = self
+                .groups
+                .pop_last()
+                .expect("over-budget search has evidence");
+            self.bytes -= Self::group_bytes(&hash, &votes);
+            self.excluded_from = Some(hash);
+        }
+    }
+
+    pub(crate) fn into_groups(self) -> BTreeMap<String, KadAichSearchVotes> {
+        if self.excluded_from.is_some() {
+            tracing::debug!(
+                retained_hashes = self.groups.len(),
+                retained_bytes = self.bytes,
+                "limited optional Kad search votes"
+            );
+        }
+        self.groups
+    }
+
+    /// Recheck the actual payload before admission, including callers that
+    /// bypass live collection. Only optional evidence may be shed.
+    pub(crate) fn bound_for_transition(groups: &mut BTreeMap<String, KadAichSearchVotes>) -> usize {
+        let mut bytes = 0;
+        let mut retained = 0;
+        groups.retain(|hash, votes| {
+            let cost = Self::group_bytes(hash, votes);
+            if retained == KAD_AICH_CACHE_ENTRIES || cost > Self::MAX_BYTES - bytes {
+                return false;
+            }
+            bytes += cost;
+            retained += 1;
+            true
+        });
+        bytes
+    }
+}
+
 #[derive(Debug)]
 struct CachedAichVotes {
     votes: KadAichSearchVotes,
@@ -201,6 +280,7 @@ pub(crate) struct MonitoredSharedFile {
 pub(crate) struct CoreState {
     /// Execution metadata only. Retained sessions and results live in SQLite.
     pub(crate) searches: HashMap<String, Search>,
+    pub(crate) settled_search_progress: crate::search_state::SettledProgress,
     /// Cancellation handles for queued or running network searches, keyed by
     /// public search id. Terminal settlement and deletion remove the handle.
     pub(crate) search_cancels: HashMap<String, CancellationToken>,
@@ -222,7 +302,7 @@ pub(crate) struct CoreState {
     pub(crate) ed2k_dead_sources: DeadSourceList,
     pub(crate) ed2k_server_source_last_queried: HashMap<String, Instant>,
     pub(crate) ed2k_server_source_last_frame_at: Option<Instant>,
-    pub(crate) ed2k_kad_source_last_queried: HashMap<String, (Instant, u8)>,
+    pub(crate) kad_source_history: crate::ed2k_source_batch::KadSourceHistory,
     /// Last settled outbound Kad callback per firewalled peer/route. One inbound
     /// callback session can negotiate all A4AF files, while direct-buddy and
     /// FINDSOURCE routes remain distinct. Enforces the oracle
@@ -233,13 +313,7 @@ pub(crate) struct CoreState {
     /// peer, keyed by (server endpoint, client id). The peer-scoped gate covers
     /// every A4AF file joined to that callback session and mirrors eMule's
     /// per-client `MIN2MS(20)` retry gate.
-    pub(crate) ed2k_server_callback_last_sent:
-        HashMap<crate::ed2k_sources::Ed2kServerCallbackKey, Instant>,
-    /// Last settled `OP_DIRECTCALLBACKREQ` dispatch per direct route/peer,
-    /// keyed by (source UDP endpoint, user hash). One connect-back session can
-    /// negotiate every A4AF file, so file identity is deliberately absent.
-    pub(crate) ed2k_direct_callback_last_sent:
-        HashMap<crate::ed2k_sources::Ed2kDirectCallbackKey, Instant>,
+    pub(crate) ed2k_server_callback_last_sent: crate::ed2k_sources::Ed2kServerCallbackCooldowns,
     pub(crate) shared_directories: Vec<emulebb_metadata::MetadataSharedDirectoryRoot>,
     pub(crate) monitor_shared_hashes: HashMap<PathBuf, MonitoredSharedFile>,
     /// Operator or startup intent, retained while the bound peer transport recovers.
@@ -253,6 +327,56 @@ pub(crate) struct CoreState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn kad_search_evidence_keeps_complete_groups_independent_of_arrival_order() {
+        let collect = |files: usize, peers: u8, reverse: bool| {
+            let mut evidence = KadAichSearchEvidence::default();
+            for peer in 1..=peers {
+                let ip = Ipv4Addr::new(192, 0, 2, peer);
+                for index in 0..files {
+                    let id = if reverse { files - index - 1 } else { index };
+                    let hash = format!("{id:032x}");
+                    evidence.record(hash.clone(), ip, [peer; 20]);
+                    evidence.record(hash, ip, [0xff; 20]);
+                    assert!(evidence.bytes <= KadAichSearchEvidence::MAX_BYTES);
+                    assert!(evidence.groups.len() <= KAD_AICH_CACHE_ENTRIES);
+                }
+            }
+            let bytes = evidence.bytes;
+            let mut groups = evidence.into_groups();
+            assert_eq!(
+                KadAichSearchEvidence::bound_for_transition(&mut groups),
+                bytes
+            );
+            assert!(groups.values().all(|votes| {
+                votes.len() == usize::from(peers)
+                    && votes
+                        .votes
+                        .iter()
+                        .all(|(ip, root)| *root == [ip.octets()[3]; 20])
+            }));
+            groups
+        };
+        // Preserve all ten-way corroboration for a full ordinary cache.
+        let groups = collect(KAD_AICH_CACHE_ENTRIES, 10, false);
+        assert_eq!(groups.len(), KAD_AICH_CACHE_ENTRIES);
+        // Dense replies hit the byte limit before the entry limit. Late
+        // observations cannot resurrect evicted hashes with fewer voters.
+        let dense = collect(1024, 50, false);
+        assert!(!dense.is_empty() && dense.len() < KAD_AICH_CACHE_ENTRIES);
+        assert_eq!(dense, collect(1024, 50, true));
+
+        // A caller bypassing collection can exceed the byte cap even
+        // without exceeding the cache's entry count.
+        let votes = dense.first_key_value().unwrap().1;
+        let mut raw = (0..KAD_AICH_CACHE_ENTRIES)
+            .map(|id| (format!("{id:032x}"), votes.clone()))
+            .collect();
+        let bytes = KadAichSearchEvidence::bound_for_transition(&mut raw);
+        assert!(bytes <= KadAichSearchEvidence::MAX_BYTES);
+        assert_eq!(raw, dense);
+    }
 
     #[test]
     fn kad_aich_votes_keep_first_root_per_responder_and_cap_state() {

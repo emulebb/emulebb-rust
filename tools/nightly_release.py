@@ -12,6 +12,8 @@ import sys
 import tempfile
 import time
 import tomllib
+import xml.etree.ElementTree as ET
+from collections import Counter
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -164,10 +166,29 @@ def minimum_upgrade_schema_at_ref(ref: str, *, root: Path) -> int | None:
     if not git_output("ls-tree", "--name-only", ref, "--", PROFILE_MIGRATION_PATH, root=root):
         return None
     text = git_output("show", f"{ref}:{PROFILE_MIGRATION_PATH}", root=root)
+    return minimum_upgrade_schema(text)
+
+
+def minimum_upgrade_schema(text: str) -> int:
+    """Read the same migration floor from release sources and the current tree."""
     matches = UPGRADE_FLOOR_RE.findall(text)
     if len(matches) != 1 or int(matches[0]) < 1:
         raise RuntimeError("profile migration registry must declare exactly one supported schema floor")
     return int(matches[0])
+
+
+def verify_profile_guidance(root: Path) -> None:
+    """Keep the user-visible upgrade instructions aligned with the actual migrator."""
+    target = metadata_schema_version((root / METADATA_SCHEMA_PATH).read_text(encoding="utf-8"))
+    floor = minimum_upgrade_schema((root / PROFILE_MIGRATION_PATH).read_text(encoding="utf-8"))
+    readme = " ".join((root / "README.md").read_text(encoding="utf-8").split())
+    direct = re.findall(r"\bSchema (\d+) opens directly\b", readme)
+    upgrades = re.findall(r"\bschemas (\d+)[–-](\d+)\b", readme)
+    expected = [(str(floor), str(target - 1))] if floor < target else []
+    if direct != [str(target)] or upgrades != expected:
+        raise RuntimeError(
+            f"README.md upgrade guidance is stale. Direct schema {target}, supported upgrade floor {floor}."
+        )
 
 
 def matching_nightly_tags(base_version: str, tags: Sequence[str]) -> list[str]:
@@ -486,9 +507,78 @@ def render_notes(
         f"- {baseline_label}: `{previous_ref}`",
         *([f"- Baseline commit: `{previous_sha}`"] if previous_sha is not None else []),
         "",
-        "## Profile compatibility",
-        "",
     ]
+    if channel == "stable" and version == "0.1.2":
+        lines.extend((
+            "## What changed in 0.1.2",
+            "",
+            "- **Search.** Automatic search uses only eD2K servers when you set "
+            "**Minimum complete sources**. Clear it to include Kad. To compare conflicting names, hover over a result "
+            "name or press Tab to focus it. **Reported file names** shows up to six names. Press Escape to "
+            "dismiss the preview or open **Details** for more. Global server searches stream results as they "
+            "arrive. Large Kad searches limit optional file verification hints to keep space for saving "
+            "the final results.",
+            "- **Discovery lists.** Import a local `server.met` or `nodes.dat` and choose whether to fetch "
+            "missing lists at startup. On Android, automatic list downloads are off by default. To opt in, "
+            "enable **Fetch initial discovery lists automatically** in Settings and restart.",
+            "- **Public IP checks.** **Use public STUN servers** is a separate setting, off by default on "
+            "Android and on elsewhere. Restart to apply. STUN providers see your IP address and UDP port. "
+            "VPN Guard in Block mode with allowed public IP networks still uses STUN and HTTPS.",
+            "- **Adding downloads.** Set a destination for pasted links or files from a peer. Start them "
+            "immediately or leave them stopped. Review each outcome. If the category disappears, choose a "
+            "new destination before retrying unresolved items. Retries skip files already queued.",
+            "- **Transfer progress.** Check **Sources** and the wait reason for a job. The client can try known "
+            "peers while discovery continues, negotiate another eligible download on an existing connection and "
+            "keep unrelated source replies and uploads active. When the availability of a partial file is "
+            "uncertain, the daemon can renew a peer's queue rank without advertising unconfirmed parts. "
+            "New upload requests recheck which parts are available. The daemon caches a block only "
+            "after it finishes reading and checking it.",
+            "- **Delivery.** Edit an unfinished name before delivery. After a storage failure, restore space or "
+            "access and check whether delivery retries automatically. Use **Retry delivery** when offered to "
+            "reuse the verified file. The daemon rechecks ownership when storage returns. Lost parts need "
+            "verification before peers can see them again.",
+            "- **Disk space.** Keep the temporary file until delivery finishes. Allow room for a full copy "
+            "at the destination. If the staged file cannot be renamed into place, delivery may need a second "
+            "copy there. When space runs low, the daemon checks for an already allocated temporary file "
+            "on supported local NTFS and ext4 volumes. On OpenBSD, NetBSD and DragonFly BSD, temporary data "
+            "can remain after completion or removal. Check the [cleanup limits]"
+            "(https://github.com/emulebb/emulebb-rust/issues/231) before planning disk capacity.",
+            "- **Sharing and browsing.** Change sharing for selected files and check individual outcomes. "
+            "**Reported by peer** separates remote ratings and media details from your own metadata. The daemon "
+            "retries the scan when part of a shared folder becomes unreadable. When a rename replaces a "
+            "shared file, the old offer moves to another eligible copy or disappears.",
+            "- **Kad.** Publication prioritizes overdue work, makes room for new files and responds to resource "
+            "pressure. Check attempted and acknowledged files separately in Diagnostics. A multipart keyword "
+            "batch counts only when one contact acknowledges every part. An acknowledgement "
+            "does not guarantee that another client can find a file. See the [controlled schedules and network "
+            "measurements](https://github.com/emulebb/emulebb-rust/issues/720).",
+            "- **Buddy service.** Upload capacity and available connections limit the number of peers served. "
+            "Set **Maximum Kad Buddy slots** to zero to stop serving other peers. You can still use a Buddy "
+            "for your own connection.",
+            "- **LowID recovery.** The daemon rechecks saved Buddy candidates, retries locally rejected "
+            "registrations and temporarily protects contacts during widespread UDP silence. When your "
+            "Buddy changes ports, the daemon can refresh a recent Kad index within the usual packet limits. "
+            "Compatible IPv4 peers can use a Buddy to coordinate a direct connection. Restrictive NAT can "
+            "still block it.",
+            "- **Network changes.** After a public IP change the daemon rechecks reachability. Follow an "
+            "externally assigned VPN port or use one local number for TCP and UDP. See the [networking "
+            "guide](https://emulebb.org/emulebb-tooling/products/emulebb-rust/reference/GUIDE-NETWORKING/) "
+            "before changing bindings.",
+            "- **Background work.** Hidden WebUI tabs pause routine reads and refresh when visible again. "
+            "The daemon clears expired source request history in small batches independently of file "
+            "delivery. Active downloads keep their retry delays.",
+            "- **Operations.** Inspect storage delays, download a limited support report or verify an upgrade "
+            "backup offline with `check-backup`. Full diagnostic bundles contain credentials. Review and "
+            "revoke individual peer or IP bans on the Uploads page. Use the [API "
+            "guide](https://emulebb.org/emulebb-tooling/products/emulebb-rust/api/GUIDE-API-CONSUMERS/) for the "
+            "updated settings, per-item outcomes and recovery counters.",
+            "- **Packages.** Check the package index on the release page for the exact systems, architectures, "
+            "containers and checksums. The [platform "
+            "guide](https://emulebb.org/emulebb-tooling/products/emulebb-rust/reference/GUIDE-DOWNLOADS-PLATFORMS/) "
+            "explains which checks ran on each kind of build.",
+            "",
+        ))
+    lines.extend(("## Profile compatibility", ""))
     if minimum_upgrade_schema is not None and not 1 <= minimum_upgrade_schema <= schema_version:
         raise ValueError("invalid profile upgrade schema floor")
     if channel == "stable":
@@ -973,6 +1063,48 @@ def download_profile_upgrade_fixture(output: Path, platform: str = "windows-x64"
         download.replace(output)
 
 
+def required_windows_profile_import_cases(target: int) -> set[str]:
+    """Return the exact pytest names for the selected Rust metadata schema."""
+    # The published Nightly supplies schema 147. Reconstructed profile imports
+    # start at 149. Rust migration tests exercise the intermediate 148 format.
+    if target < 150:
+        raise RuntimeError(f"Windows profile imports require schema 150 or newer, got {target}")
+    profiles = ["current", "published-nightly", *(f"schema-{n}" for n in range(149, target))]
+    test = "test_operator_import_reuses_shareddir_hashes_with_existing_profile"
+    return {f"{test}[{profile}-{flavor}]" for profile in profiles for flavor in ("stock", "mfc")}
+
+
+def verify_windows_profile_import_cases(source_root: Path, names: Sequence[str]) -> None:
+    """Apply the same case requirements to early collection and the final Windows report."""
+    target = metadata_schema_version((source_root / METADATA_SCHEMA_PATH).read_text(encoding="utf-8"))
+    required = required_windows_profile_import_cases(target)
+    observed = Counter(names)
+    if observed != Counter(required):
+        missing = sorted(required - observed.keys())
+        unexpected = sorted(observed.keys() - required)
+        duplicates = sorted(name for name, count in observed.items() if count > 1)
+        raise RuntimeError(
+            f"Incomplete Windows import matrix for schema {target}. Expected {len(required)} cases, got {len(names)}. "
+            f"Missing {missing}, unexpected {unexpected}, duplicates {duplicates}. "
+            "Check the pinned Harness profile fixtures against the selected Rust source."
+        )
+
+
+def verify_windows_profile_imports(report: Path, source_root: Path) -> None:
+    """Require a passing stock and MFC import for every supported fixture."""
+    document = ET.parse(report).getroot()
+    suites = document.findall("testsuite")
+    if document.tag != "testsuites" or len(suites) != 1:
+        raise RuntimeError("Expected a single Windows profile import test suite")
+    suite = suites[0]
+    cases = suite.findall("testcase")
+    if (any(suite.get(field) != "0" for field in ("skipped", "errors", "failures"))
+            or suite.get("tests") != str(len(cases))
+            or any(node.tag in {"skipped", "failure", "error"} for case in cases for node in case)):
+        raise RuntimeError("Stable profile import and upgrade tests must pass without skips")
+    verify_windows_profile_import_cases(source_root, [case.get("name", "") for case in cases])
+
+
 def verify_profile_upgrade_fixtures(builder: Path, builder_sha: str, *, desktop_baseline: str = "nightly",
                                     candidate_version: str | None = None) -> dict[str, object]:
     """Check the published upgrade fixture inventory without transferring package bytes."""
@@ -1123,6 +1255,9 @@ def build_parser() -> argparse.ArgumentParser:
     fixture_parser.add_argument("--output", type=Path, required=True)
     fixture_parser.add_argument("--platform", choices=PROFILE_UPGRADE_FIXTURES, default="windows-x64")
     fixture_parser.add_argument("--desktop-baseline", choices=DESKTOP_BASELINES, default="nightly")
+    imports = subparsers.add_parser("verify-windows-profile-imports", help="Verify the Stable Windows import matrix.")
+    imports.add_argument("--report", type=Path, required=True)
+    imports.add_argument("--source-root", type=Path, required=True)
     fixture_check = subparsers.add_parser("verify-profile-upgrade-fixtures",
                                          help="Check the exact published Stable upgrade fixtures without downloading them.")
     fixture_check.add_argument("--builder-repo", type=Path, required=True)
@@ -1191,6 +1326,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0
     if args.command == "verify-pr-nightly-dispatch":
         print(json.dumps(verify_pr_nightly_dispatch(args.pr, args.sha), indent=2))
+        return 0
+    if args.command == "verify-windows-profile-imports":
+        verify_windows_profile_imports(args.report, args.source_root)
         return 0
     if args.command == "profile-upgrade-fixture":
         download_profile_upgrade_fixture(args.output, args.platform, baseline=args.desktop_baseline)

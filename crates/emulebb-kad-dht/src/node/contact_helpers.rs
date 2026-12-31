@@ -19,6 +19,7 @@ pub(super) fn add_referred_contact(
     // existing route or teach us a replacement endpoint for its identity.
     if contact.id == NodeId::ZERO
         || contact.id == *table.own_id()
+        || rpc.bound_endpoint() == Some(addr_from_contact(&contact))
         || table.get(&contact.id).is_some()
     {
         return false;

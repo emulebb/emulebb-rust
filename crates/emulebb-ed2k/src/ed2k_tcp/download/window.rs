@@ -4,11 +4,14 @@ use anyhow::{Context, Result};
 use emulebb_kad_proto::Ed2kHash;
 
 use crate::ed2k_transfer::{
-    DownloadPiecePreference, ED2K_PART_SIZE, Ed2kDownloadBlockLease, Ed2kRarePartOpportunity,
-    Ed2kResumeManifest, Ed2kTransferRuntime, expected_piece_length,
+    DownloadBlockSelection, DownloadPiecePreference, ED2K_PART_SIZE, Ed2kDownloadBlockLease,
+    Ed2kRarePartOpportunity, Ed2kResumeManifest, Ed2kTransferRuntime, expected_piece_length,
 };
 
-use super::super::{Ed2kTransport, dump_ed2k_tcp_download_meta, encode_request_parts_batch};
+use super::super::{
+    Ed2kTransport, OP_CANCELTRANSFER, OP_EDONKEYPROT, codec::request_parts_require_i64,
+    dump_ed2k_tcp_download_meta, encode_packet, encode_request_parts_batch,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::ed2k_tcp) struct ActiveDownloadPiece {
@@ -109,6 +112,7 @@ pub(in crate::ed2k_tcp) struct DownloadRequestWindowState<'a> {
     /// learned. Gates part picking so we only claim parts the peer holds.
     pub(in crate::ed2k_tcp) peer_part_bitmap: Option<&'a [bool]>,
     pub(in crate::ed2k_tcp) peer_user_hash: Option<[u8; 16]>,
+    pub(in crate::ed2k_tcp) peer_supports_large_files: bool,
     pub(in crate::ed2k_tcp) rare_opportunity: &'a mut Option<Ed2kRarePartOpportunity>,
     pub(in crate::ed2k_tcp) upload_accepted_at: tokio::time::Instant,
     pub(in crate::ed2k_tcp) completed_block_count: usize,
@@ -120,6 +124,7 @@ pub(in crate::ed2k_tcp) struct DownloadRequestWindowState<'a> {
 pub(in crate::ed2k_tcp) enum DownloadRequestWindowOutcome {
     Yielded,
     RequestSent(tokio::time::Instant),
+    Contended,
     NoClaimablePart,
     Idle,
 }
@@ -139,6 +144,7 @@ pub(in crate::ed2k_tcp) async fn pump_download_request_window(
         pending_part_requests,
         peer_part_bitmap,
         peer_user_hash,
+        peer_supports_large_files,
         rare_opportunity,
         upload_accepted_at,
         completed_block_count,
@@ -154,11 +160,12 @@ pub(in crate::ed2k_tcp) async fn pump_download_request_window(
         session_payload_down,
         upload_accepted_at,
     );
+    let mut empty = DownloadRequestWindowOutcome::NoClaimablePart;
     if pending_part_requests.len() < window.min_pending_blocks {
         while pending_part_requests.len() < window.max_pending_blocks {
             let elapsed = upload_accepted_at.elapsed().as_secs_f64().max(0.001);
             let peer_rate = (session_payload_down as f64 / elapsed).min(f64::from(u32::MAX)) as u32;
-            let Some(lease) = transfer_runtime
+            let selection = transfer_runtime
                 .lease_next_download_block(
                     manifest.token,
                     peer_addr,
@@ -175,10 +182,16 @@ pub(in crate::ed2k_tcp) async fn pump_download_request_window(
                     peer_rate,
                     redundant_peer,
                 )
-                .await?
-            else {
-                *active_piece_request = None;
-                break;
+                .await?;
+            let lease = match selection {
+                DownloadBlockSelection::Leased(lease) => lease,
+                DownloadBlockSelection::Contended | DownloadBlockSelection::Unavailable => {
+                    if matches!(selection, DownloadBlockSelection::Contended) {
+                        empty = DownloadRequestWindowOutcome::Contended;
+                    }
+                    *active_piece_request = None;
+                    break;
+                }
             };
             *active_piece_request = Some(ActiveDownloadPiece {
                 piece_index: lease.piece_index(),
@@ -204,11 +217,29 @@ pub(in crate::ed2k_tcp) async fn pump_download_request_window(
     }
     if requested_ranges.is_empty() {
         if pending_part_requests.is_empty() && active_piece_request.is_none() {
-            return Ok(DownloadRequestWindowOutcome::NoClaimablePart);
+            return Ok(empty);
         }
         return Ok(DownloadRequestWindowOutcome::Idle);
     }
 
+    if !peer_supports_large_files && request_parts_require_i64(&requested_ranges) {
+        // WHY: stock cancels the whole slot (DS_ERROR), even for a mixed batch.
+        // Drop this session's leases before waiting on the cancel write so other
+        // sources can immediately claim its gaps, including unsent reserves.
+        pending_part_requests.clear();
+        *active_piece_request = None;
+        let cancel = encode_packet(OP_EDONKEYPROT, OP_CANCELTRANSFER, &[]);
+        transport
+            .write_all_diagnostic(
+                "native_download",
+                peer_addr,
+                "cancel_unsupported_large_offsets",
+                &cancel,
+            )
+            .await
+            .with_context(|| format!("failed to send OP_CANCELTRANSFER to {peer_addr}"))?;
+        anyhow::bail!("peer {peer_addr} did not negotiate OP_REQUESTPARTS_I64 for {file_hash_hex}");
+    }
     let request_parts = encode_request_parts_batch(file_hash, &requested_ranges)?;
     transport
         .write_all_diagnostic(

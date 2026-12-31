@@ -65,6 +65,7 @@ pub(super) fn fields() -> crate::MetadataSearchResultFields {
 pub(super) fn name_vote(name: &str) -> crate::MetadataSearchNameVote {
     crate::MetadataSearchNameVote {
         normalized_name: name.into(),
+        inferred_file_type: None,
         reporter_endpoint: Some("192.0.2.4:4672".parse().unwrap()),
         origin: MetadataObservationOrigin::Kad,
         quality: crate::MetadataSearchNameQuality {
@@ -106,6 +107,42 @@ pub(super) fn project(store: &MetadataStore, id: i64, size: Option<u64>, name: &
         .unwrap()
         .unwrap()
         .claim_id
+}
+
+#[test]
+fn reconciliation_requires_exact_completion_and_never_rewrites_a_stopped_row() {
+    let store = MetadataStore::in_memory().unwrap();
+    let id = store.create_search(&sample_search()).unwrap();
+    let mut change = lifecycle(&sample_search());
+    change.status = MetadataSearchStatus::Completed;
+    change.updated_at_s = 40;
+    assert!(
+        store
+            .reconcile_search_transition(id, &change, &[])
+            .unwrap()
+            .is_none()
+    );
+    store.transition_search(id, &change, &[]).unwrap();
+    assert!(
+        store
+            .reconcile_search_transition(id, &change, &[])
+            .unwrap()
+            .is_some()
+    );
+    change.updated_at_s += 1;
+    assert!(store.reconcile_search_transition(id, &change, &[]).is_err());
+    let stopped = store.create_search(&sample_search()).unwrap();
+    store.stop_search(stopped, 100).unwrap();
+    assert!(
+        store
+            .reconcile_search_transition(stopped, &change, &[])
+            .is_err()
+    );
+    assert!(store.transition_search(stopped, &change, &[]).is_err());
+    assert_eq!(
+        store.search_header(stopped).unwrap().unwrap().data.status,
+        "stopped"
+    );
 }
 
 #[test]

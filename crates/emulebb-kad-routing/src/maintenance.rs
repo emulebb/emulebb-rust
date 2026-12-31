@@ -68,13 +68,16 @@ pub struct SmallTimerOutcome {
 pub(crate) fn small_timer_for_bin(
     bin: &mut crate::bin::RoutingBin,
     now: SystemTime,
+    retain: &impl Fn(&Contact) -> bool,
 ) -> (Vec<NodeId>, Option<ProbeCandidate>, bool) {
     // Pass 1: seed missing expiry windows and collect dead+expired removals.
     let mut to_remove = Vec::new();
     let mut snapshot_changed = false;
     for contact in bin.iter_mut() {
         if contact.is_dead() && contact.is_expired_at(now) {
-            to_remove.push(contact.id);
+            if !retain(contact) {
+                to_remove.push(contact.id);
+            }
             continue;
         }
         if contact.expires_at.is_none() {

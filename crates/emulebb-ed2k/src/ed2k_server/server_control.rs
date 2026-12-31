@@ -82,7 +82,7 @@ impl Ed2kServerControlHandle {
     pub async fn disable_and_wait(&self) -> Result<()> {
         let previous = self
             .requested_retirement
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |revision| {
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |revision| {
                 revision.checked_add(1)
             })
             .expect("ED2K server retirement revision exhausted");

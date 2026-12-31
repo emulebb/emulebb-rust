@@ -42,6 +42,10 @@ pub enum Ed2kOfferFilePublishPhase {
 pub struct Ed2kOfferFilePublishStatus {
     pub phase: Ed2kOfferFilePublishPhase,
     pub last_success_at_ms: Option<i64>,
+    // Successful writes before the first IDENT have no server ACK. Keep
+    // two counts per existing hash instead of retaining a packet history.
+    smallest_batch: u16,
+    last_batch: u16,
 }
 
 impl Ed2kOfferFilesPublication {
@@ -62,38 +66,24 @@ impl Ed2kOfferFilesPublication {
     }
 
     pub fn mark_queued(&self, file_hash: Ed2kHash) {
-        let mut entries = self
-            .entries
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let previous_success = entries
-            .get(&file_hash)
-            .and_then(|status| status.last_success_at_ms);
-        entries.insert(
-            file_hash,
-            Ed2kOfferFilePublishStatus {
-                phase: Ed2kOfferFilePublishPhase::Queued,
-                last_success_at_ms: previous_success,
-            },
-        );
+        self.set_phase(&[file_hash], Ed2kOfferFilePublishPhase::Queued);
     }
 
     pub(super) fn mark_publishing(&self, file_hashes: &[Ed2kHash]) {
+        self.set_phase(file_hashes, Ed2kOfferFilePublishPhase::Publishing);
+    }
+
+    pub(super) fn mark_failed(&self, file_hashes: &[Ed2kHash]) {
+        self.set_phase(file_hashes, Ed2kOfferFilePublishPhase::Failed);
+    }
+
+    fn set_phase(&self, hashes: &[Ed2kHash], phase: Ed2kOfferFilePublishPhase) {
         let mut entries = self
             .entries
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        for file_hash in file_hashes {
-            let previous_success = entries
-                .get(file_hash)
-                .and_then(|status| status.last_success_at_ms);
-            entries.insert(
-                *file_hash,
-                Ed2kOfferFilePublishStatus {
-                    phase: Ed2kOfferFilePublishPhase::Publishing,
-                    last_success_at_ms: previous_success,
-                },
-            );
+        for &hash in hashes {
+            entries.entry(hash).or_default().phase = phase;
         }
     }
 
@@ -102,67 +92,38 @@ impl Ed2kOfferFilesPublication {
             .entries
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        for file_hash in file_hashes {
-            entries.insert(
-                *file_hash,
-                Ed2kOfferFilePublishStatus {
-                    phase: Ed2kOfferFilePublishPhase::Published,
-                    last_success_at_ms: Some(published_at_ms),
-                },
-            );
+        let count = u16::try_from(file_hashes.len()).expect("stock offer packet is bounded to 200");
+        for &hash in file_hashes {
+            let entry = entries.entry(hash).or_default();
+            entry.phase = Ed2kOfferFilePublishPhase::Published;
+            entry.last_success_at_ms = Some(published_at_ms);
+            entry.last_batch = count;
+            if entry.smallest_batch == 0 || count < entry.smallest_batch {
+                entry.smallest_batch = count;
+            }
         }
     }
 
-    pub(super) fn mark_failed(&self, file_hashes: &[Ed2kHash]) {
+    /// A first late IDENT can invalidate a successful socket write. A previous
+    /// smaller offer of the same hash may still occupy a distinct-file slot.
+    pub(super) fn requeue_oversized(
+        &self,
+        limit: usize,
+        mut requeue: impl FnMut(Ed2kHash, bool),
+    ) -> usize {
         let mut entries = self
             .entries
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        for file_hash in file_hashes {
-            let previous_success = entries
-                .get(file_hash)
-                .and_then(|status| status.last_success_at_ms);
-            entries.insert(
-                *file_hash,
-                Ed2kOfferFilePublishStatus {
-                    phase: Ed2kOfferFilePublishPhase::Failed,
-                    last_success_at_ms: previous_success,
-                },
-            );
+        let mut rejected = 0;
+        for (&hash, status) in entries.iter_mut() {
+            if usize::from(status.last_batch) > limit {
+                requeue(hash, usize::from(status.smallest_batch) > limit);
+                *status = Ed2kOfferFilePublishStatus::default();
+                rejected += 1;
+            }
         }
-    }
-}
-
-#[cfg(test)]
-mod offer_files_publication_tests {
-    use emulebb_kad_proto::Ed2kHash;
-
-    use super::{Ed2kOfferFilePublishPhase, Ed2kOfferFilesPublication};
-
-    #[test]
-    fn failed_retry_preserves_last_success_until_session_reset() {
-        let publication = Ed2kOfferFilesPublication::default();
-        let hash = Ed2kHash([0x11; 16]);
-
-        publication.mark_publishing(&[hash]);
-        assert_eq!(
-            publication.status(&hash).expect("status").phase,
-            Ed2kOfferFilePublishPhase::Publishing
-        );
-
-        publication.mark_published(&[hash], 42);
-        publication.mark_queued(hash);
-        let queued = publication.status(&hash).expect("status");
-        assert_eq!(queued.phase, Ed2kOfferFilePublishPhase::Queued);
-        assert_eq!(queued.last_success_at_ms, Some(42));
-        publication.mark_publishing(&[hash]);
-        publication.mark_failed(&[hash]);
-        let failed = publication.status(&hash).expect("status");
-        assert_eq!(failed.phase, Ed2kOfferFilePublishPhase::Failed);
-        assert_eq!(failed.last_success_at_ms, Some(42));
-
-        publication.reset();
-        assert!(publication.status(&hash).is_none());
+        rejected
     }
 }
 
@@ -232,8 +193,12 @@ impl ServerSessionActivator {
 pub struct Ed2kServerState {
     /// Currently connected server endpoint, if any.
     pub endpoint: Option<SocketAddr>,
+    /// Configured directory identity, independent of DNS and the transport port.
+    pub directory_key: Option<Arc<str>>,
     /// Server-assigned client ID from `OP_IDCHANGE`.
     pub client_id: Option<u32>,
+    /// The TCP assignment carried by the winning OP_LOGINREQUEST.
+    pub login_callback: Option<crate::reachability::CallbackEndpoint>,
     /// Last reported TCP capability flags from the server.
     pub server_flags: Option<u32>,
     /// Last reported server user count.
@@ -256,8 +221,8 @@ pub struct Ed2kServerState {
     pub offer_files_batch_max: Option<u32>,
     pub offer_files_min_interval_ms: Option<u32>,
     pub offer_files_fallback_reason: Option<String>,
-    pub offer_files_published_entries: usize,
-    pub offer_files_pending_entries: usize,
+    /// Last tick on this connection, including autonomous paced sends.
+    pub offer_files_progress: super::OfferFilesPublishStats,
     /// Per-file status for the current accepted server session only.
     pub offer_files_publication: Ed2kOfferFilesPublication,
     /// Server UDP obfuscation metadata learned from a challenge-validated
@@ -287,10 +252,32 @@ pub struct Ed2kServerState {
 }
 
 impl Ed2kServerState {
-    /// Returns whether the oracle-style HighID/LowID result says TCP is firewalled.
+    /// Reset the live view under the same lock that selects the next server.
+    /// Invalidate copies held by publication readers. A retired handle must
+    /// never refer to the new session's files.
+    pub(super) fn retire_session(&mut self) {
+        self.offer_files_publication.reset();
+        *self = Self {
+            session_generation: self.session_generation,
+            ..Self::default()
+        };
+    }
+
+    /// The ID assigned by the connected server remains valid for identity
+    /// and status reporting during the bounded listener refresh delay.
+    #[must_use]
+    pub fn assigned_low_id(&self) -> Option<bool> {
+        self.client_id.map(is_low_id)
+    }
+
+    /// A previous login cannot establish reachability of a new TCP grant.
     #[must_use]
     pub fn tcp_firewalled(&self) -> Option<bool> {
-        self.client_id.map(is_low_id)
+        self.assigned_low_id().filter(|_| {
+            self.login_callback
+                .as_ref()
+                .is_none_or(|login| login.tcp_assignment_current())
+        })
     }
 }
 
@@ -320,7 +307,7 @@ impl SmartServerId {
 
     pub(super) fn defer_low_id(&self) -> bool {
         self.0
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
                 left.checked_sub(1)
             })
             .is_ok()
@@ -338,6 +325,7 @@ pub(super) struct ServerSessionContext {
     /// process-wide value in subsequent OP_LOGINREQUEST packets.
     pub(super) last_client_id: Arc<AtomicU32>,
     pub(super) smart_id: Arc<SmartServerId>,
+    pub(super) tcp_history: Arc<super::obfuscation::ServerTcpHistory>,
     pub(super) probe_search_term: Option<String>,
     pub(super) shared_catalog: Ed2kSharedCatalog,
     pub(super) state: Arc<RwLock<Ed2kServerState>>,
@@ -348,6 +336,9 @@ pub(super) struct ServerSessionContext {
     pub(super) keepalive_interval: Option<Duration>,
     pub(super) connect_timeout: Duration,
     pub(super) rotation_interval: Option<Duration>,
+    /// Armed only by a mapping-triggered reconnect. The selected replacement
+    /// records its deadline, which subsequent sessions share.
+    pub(super) callback_relogin_after: Option<Arc<std::sync::OnceLock<tokio::time::Instant>>>,
     pub(super) shutdown: Arc<AtomicBool>,
     /// Cancels only this connection attempt/session when its live plan is
     /// superseded; distinct from whole-runtime shutdown.
@@ -356,6 +347,7 @@ pub(super) struct ServerSessionContext {
     /// `OP_IDCHANGE` client_id, cleared on disconnect/LowID.
     pub(super) public_ip: crate::reachability::ExternalReachability,
     pub(super) udp_poll_schedule: Arc<super::server_status::ServerUdpPollSchedule>,
+    pub(super) poll_sessions: watch::Sender<Option<super::server_description_poll::PollSession>>,
     pub(super) udp_status_interval: Duration,
     /// Serial sessions are active immediately. Parallel attempts remain private
     /// until the loop selects exactly one winner and opens this gate.
@@ -667,6 +659,19 @@ impl Ed2kFoundSource {
     pub fn merge_discovery_metadata_from(&mut self, incoming: &Self) {
         let key = self.identity_key();
         debug_assert_eq!(key, incoming.identity_key());
+        if matches!(key, Ed2kFoundSourceKey::HashedLowId { .. }) {
+            // An entry hash identifies a peer, not a route. IP, UDP port,
+            // crypt flags and relay must all come from one advertisement.
+            // A complete offer for the same Buddy can replace FINDSOURCE.
+            if self.file_hash == incoming.file_hash
+                && self.buddy_endpoint.is_none()
+                && self.buddy_id == incoming.buddy_id
+                && incoming.has_kad_buddy_reask_target()
+            {
+                self.clone_from(incoming);
+            }
+            return;
+        }
         // An anonymous endpoint can represent several peers. Keep the first
         // whole offer, including any buddy tuple and its flags.
         if matches!(
@@ -767,14 +772,33 @@ impl Ed2kServerConnectMode {
 /// Safe Server Connect, reconnect policy, static-only policy, and selection mode.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Ed2kServerConnectPlan {
-    config: Ed2kRuntimeConfig,
-    mode: Ed2kServerConnectMode,
+    config: Arc<Ed2kRuntimeConfig>,
+    request: Arc<Ed2kServerConnectMode>,
 }
 
 impl Ed2kServerConnectPlan {
+    /// Starts a new selection request, even when the mode is unchanged.
     #[must_use]
     pub fn new(config: Ed2kRuntimeConfig, mode: Ed2kServerConnectMode) -> Self {
-        Self { config, mode }
+        Self {
+            config: Arc::new(config),
+            request: Arc::new(mode),
+        }
+    }
+
+    /// Refreshes directory and policy data without asking for a new session.
+    #[must_use]
+    pub fn with_updated_config(&self, config: Ed2kRuntimeConfig) -> Self {
+        Self {
+            config: Arc::new(config),
+            request: Arc::clone(&self.request),
+        }
+    }
+
+    // Watch can coalesce a retry and a later directory refresh. Retain the
+    // request identity through refreshes while keeping plan equality by value.
+    pub(super) fn same_request(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.request, &other.request)
     }
 
     #[must_use]
@@ -784,7 +808,7 @@ impl Ed2kServerConnectPlan {
 
     #[must_use]
     pub fn mode(&self) -> &Ed2kServerConnectMode {
-        &self.mode
+        &self.request
     }
 }
 
@@ -815,4 +839,69 @@ pub struct Ed2kServerLoopOptions {
     pub server_list_events: Option<Ed2kServerListEventSender>,
     /// Nonblocking dispatcher for peer sessions requested by the server.
     pub callback_sessions: crate::ed2k_tcp::Ed2kCallbackSessionHandle,
+}
+
+#[cfg(test)]
+mod offer_files_publication_tests {
+    use emulebb_kad_proto::Ed2kHash;
+
+    use super::{Ed2kOfferFilePublishPhase, Ed2kOfferFilesPublication};
+
+    #[test]
+    fn a_rejected_refresh_keeps_an_earlier_distinct_slot() {
+        let publication = Ed2kOfferFilesPublication::default();
+        let first = Ed2kHash([1; 16]);
+        let second = Ed2kHash([2; 16]);
+        let third = Ed2kHash([3; 16]);
+        publication.mark_published(&[first], 1);
+        publication.mark_published(&[first, second, third], 2);
+        publication.mark_published(&[third], 3);
+        publication.mark_queued(second);
+        let mut retries = Vec::new();
+        assert_eq!(
+            publication.requeue_oversized(1, |hash, release| retries.push((hash, release))),
+            2
+        );
+        assert!(retries.contains(&(first, false)));
+        assert!(retries.contains(&(second, true)));
+        assert_eq!(publication.status(&first).unwrap().last_success_at_ms, None);
+        assert_eq!(
+            publication.status(&second).unwrap().phase,
+            Ed2kOfferFilePublishPhase::Queued
+        );
+        assert_eq!(
+            publication.status(&third).unwrap().last_success_at_ms,
+            Some(3)
+        );
+        assert_eq!(
+            publication.requeue_oversized(1, |_, _| panic!("duplicate")),
+            0
+        );
+    }
+
+    #[test]
+    fn failed_retry_preserves_last_success_until_session_reset() {
+        let publication = Ed2kOfferFilesPublication::default();
+        let hash = Ed2kHash([0x11; 16]);
+
+        publication.mark_publishing(&[hash]);
+        assert_eq!(
+            publication.status(&hash).expect("status").phase,
+            Ed2kOfferFilePublishPhase::Publishing
+        );
+
+        publication.mark_published(&[hash], 42);
+        publication.mark_queued(hash);
+        let queued = publication.status(&hash).expect("status");
+        assert_eq!(queued.phase, Ed2kOfferFilePublishPhase::Queued);
+        assert_eq!(queued.last_success_at_ms, Some(42));
+        publication.mark_publishing(&[hash]);
+        publication.mark_failed(&[hash]);
+        let failed = publication.status(&hash).expect("status");
+        assert_eq!(failed.phase, Ed2kOfferFilePublishPhase::Failed);
+        assert_eq!(failed.last_success_at_ms, Some(42));
+
+        publication.reset();
+        assert!(publication.status(&hash).is_none());
+    }
 }

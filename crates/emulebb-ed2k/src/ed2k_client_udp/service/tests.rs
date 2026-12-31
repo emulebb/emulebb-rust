@@ -48,10 +48,16 @@ fn service() -> (ReaskService, ReachabilityRuntimeLease) {
 }
 
 fn admitted_job() -> (emulebb_metadata::MetadataStore, emulebb_metadata::JobToken) {
+    admitted_for_file(file_hash())
+}
+
+fn admitted_for_file(
+    hash: Ed2kHash,
+) -> (emulebb_metadata::MetadataStore, emulebb_metadata::JobToken) {
     let store = emulebb_metadata::MetadataStore::in_memory().unwrap();
     let token = store
         .admit_download_job(&emulebb_metadata::DownloadJobRequest {
-            file_hash: file_hash().to_string(),
+            file_hash: hash.to_string(),
             display_name: "reask.bin".to_owned(),
             expected_size_bytes: Some(16),
             category_id: None,
@@ -165,6 +171,8 @@ fn tick_routes_the_ack_only_after_the_send_is_confirmed() {
             file_hash: file_hash(),
             endpoint: peer_v4(),
             lease_endpoint: peer_lease_v4(),
+            lease_id: None,
+            low_id: false,
             source_user_hash: Some(PEER_HASH),
             ack_part_status: Some(ReaskAckPartStatus::CompleteSource),
             request_part_status: Some(vec![true, false]),
@@ -371,40 +379,20 @@ fn v4_ack_rejects_a_nonzero_part_count_mismatch_without_consuming_pending() {
 }
 
 #[test]
-fn tick_paced_suppresses_sends_when_the_udp_cap_denies_a_file() {
+fn denied_slot_suppresses_new_udp_sends_only() {
     let now = Instant::now();
     let (mut svc, _reachability) = service();
     let (_job_store, _job_token) = register(&mut svc, now);
-    let deny = |_h: &Ed2kHash, _n: usize| false;
-    let out = svc.tick_paced(
-        now,
-        Duration::from_secs(20),
-        |_| TransferReaskInfo {
-            file_size: None,
-            part_status: Some(vec![true, false]),
-            complete_source_count: 1,
-        },
-        &ReaskTickPacing {
-            rotate_offset: 0,
-            admit: Some(&deny),
-        },
-    );
+    let out = svc.tick_paced(now, Duration::from_secs(20), |_| None);
     assert!(out.send.is_empty());
 
-    let allow = |_h: &Ed2kHash, _n: usize| true;
-    let out = svc.tick_paced(
-        now,
-        Duration::from_secs(20),
-        |_| TransferReaskInfo {
+    let out = svc.tick_paced(now, Duration::from_secs(20), |_| {
+        Some(TransferReaskInfo {
             file_size: None,
             part_status: Some(vec![true, false]),
             complete_source_count: 1,
-        },
-        &ReaskTickPacing {
-            rotate_offset: 0,
-            admit: Some(&allow),
-        },
-    );
+        })
+    });
     assert_eq!(out.send.len(), 1);
 }
 
@@ -482,17 +470,16 @@ fn port_change_routes_all_three_reply_variants_to_the_original_source() {
             } if job_token == job && routed_hash == file_hash() && endpoint == peer_v4()
                 && lease_endpoint == peer_lease_v4() && action == expected
         ));
-        let set = &svc.per_file[&file_hash()];
-        assert!(set.pending_reask(peer_v4().0, peer_v4().1).is_none());
-        assert_eq!(
-            set.get(peer_v4().0, peer_v4().1)
-                .map(|source| source.remote_queue_full),
-            match expected {
-                ReaskAction::DropSource => None,
-                ReaskAction::QueueFull => Some(true),
-                _ => Some(false),
-            }
-        );
+        if expected == ReaskAction::DropSource {
+            assert!(!svc.per_file.contains_key(&file_hash()));
+            assert!(!svc.endpoint_index.contains_key(&peer_v4()));
+            assert!(svc.source(peer_v4()).is_none());
+        } else {
+            let set = &svc.per_file[&file_hash()];
+            assert!(set.pending_reask(peer_v4().0, peer_v4().1).is_none());
+            let source = set.get(peer_v4().0, peer_v4().1).unwrap();
+            assert_eq!(source.remote_queue_full, expected == ReaskAction::QueueFull);
+        }
         assert!(
             svc.per_file[&unrelated_hash]
                 .pending_reask(unrelated.0, unrelated.1)
@@ -507,59 +494,246 @@ fn port_change_routes_all_three_reply_variants_to_the_original_source() {
 
 #[test]
 fn exact_endpoint_outranks_port_fallback_even_when_only_the_other_peer_is_pending() {
-    use super::super::codec::OP_QUEUEFULL;
+    use super::super::codec::{OP_FILENOTFOUND, OP_QUEUEFULL, OP_REASKACK};
     use crate::ed2k_wire::OP_EMULEPROT;
 
     let now = Instant::now();
-    let (mut svc, _reachability) = service();
-    let (_store, _first_job) = register(&mut svc, now);
-    let (_store, second_job) = admitted_job();
     let second = (peer_v4().0, 5701);
     let second_hash = Ed2kHash([0xBC; 16]);
-    svc.register_source(
-        second_hash,
-        ReaskSource::new(second_job, second, second_hash, 4, now),
-    );
-    assert!(svc.mark_reask_sent(peer_v4(), None, now));
-    let queue_full = [OP_EMULEPROT, OP_QUEUEFULL];
     let changed = SocketAddr::from((peer_v4().0, 5702));
-    assert_eq!(
-        svc.handle_inbound(&queue_full, changed, now),
-        ReaskInboundOutcome::Ignored(ReaskIgnoredReason::AmbiguousSourceIp)
+    let unrelated = (Ipv4Addr::new(198, 51, 100, 9), 5702);
+    let unrelated_hash = Ed2kHash([0xBD; 16]);
+    let (_store, second_job) = admitted_job();
+    let (_other_store, unrelated_job) = admitted_job();
+    // Both peers use v4. A zero part count precedes the rank in an ACK.
+    for (packet, expected) in [
+        (
+            &[OP_EMULEPROT, OP_REASKACK, 0, 0, 29, 0][..],
+            ReaskAction::UpdatedRank(29),
+        ),
+        (&[OP_EMULEPROT, OP_QUEUEFULL][..], ReaskAction::QueueFull),
+        (
+            &[OP_EMULEPROT, OP_FILENOTFOUND][..],
+            ReaskAction::DropSource,
+        ),
+    ] {
+        let (mut svc, _reachability) = service();
+        let (_first_store, first_job) = register(&mut svc, now);
+        svc.register_source(
+            second_hash,
+            ReaskSource::new(second_job, second, second_hash, 4, now),
+        );
+        svc.register_source(
+            unrelated_hash,
+            ReaskSource::new(unrelated_job, unrelated, unrelated_hash, 4, now),
+        );
+        assert!(svc.mark_reask_sent(peer_v4(), None, now));
+        assert!(svc.mark_reask_sent(unrelated, None, now));
+
+        let unchanged = |svc: &ReaskService, endpoint, pending| {
+            let source = svc.source(endpoint).expect("registered source");
+            let set = &svc.per_file[&source.file_hash];
+            assert_eq!(set.pending_reask(endpoint.0, endpoint.1).is_some(), pending);
+            assert!(!source.remote_queue_full);
+            assert!(source.last_rank.is_none());
+        };
+        // Stock chooses among all registered peers before testing whether a
+        // request is pending. Even the sole pending peer cannot claim this.
+        assert_eq!(
+            svc.handle_inbound(packet, changed, now),
+            ReaskInboundOutcome::Ignored(ReaskIgnoredReason::AmbiguousSourceIp)
+        );
+        assert_eq!(
+            svc.handle_inbound(packet, SocketAddr::from(second), now),
+            ReaskInboundOutcome::Ignored(ReaskIgnoredReason::UnsolicitedReply)
+        );
+        unchanged(&svc, peer_v4(), true);
+        unchanged(&svc, second, false);
+        unchanged(&svc, unrelated, true);
+        assert!(svc.mark_reask_sent(second, None, now));
+        assert_eq!(
+            svc.handle_inbound(packet, changed, now),
+            ReaskInboundOutcome::Ignored(ReaskIgnoredReason::AmbiguousSourceIp)
+        );
+        unchanged(&svc, peer_v4(), true);
+        unchanged(&svc, second, true);
+        assert!(matches!(
+            svc.handle_inbound(packet, peer_addr(), now),
+            ReaskInboundOutcome::RoutedReply { job_token, endpoint, lease_endpoint, action, .. }
+                if endpoint == peer_v4() && lease_endpoint == peer_lease_v4()
+                    && job_token == first_job && action == expected
+        ));
+        unchanged(&svc, second, true);
+        unchanged(&svc, unrelated, true);
+    }
+}
+
+#[test]
+fn retired_reask_cannot_settle_a_different_peer_behind_the_same_ip() {
+    use super::super::codec::{OP_FILENOTFOUND, OP_QUEUEFULL, OP_REASKACK};
+    use crate::ed2k_wire::OP_EMULEPROT;
+
+    let retired = (peer_v4().0, 5701);
+    let changed = (peer_v4().0, 5702);
+    let earlier = Instant::now();
+    let now = earlier + Duration::from_secs(1);
+    let file = Ed2kHash([0xbc; 16]);
+    let (store, old) = admitted_job();
+    let (_other_store, other) = admitted_for_file(file);
+    let next = store
+        .begin_download_job_execution(old, None)
+        .unwrap()
+        .unwrap()
+        .token;
+    let gone = [OP_EMULEPROT, OP_FILENOTFOUND];
+    let full = [OP_EMULEPROT, OP_QUEUEFULL];
+    let rank = [OP_EMULEPROT, OP_REASKACK, 0, 0, 29, 0];
+    for end_job in [false, true] {
+        let (mut svc, _reachability) = service();
+        let (retired_file, previous) = if end_job {
+            (file_hash(), old)
+        } else {
+            (file, other)
+        };
+        svc.register_source(
+            retired_file,
+            ReaskSource::new(previous, retired, retired_file, 4, earlier),
+        );
+        svc.register_source(
+            file_hash(),
+            ReaskSource::new(next, peer_v4(), file_hash(), 4, now)
+                .with_lease_endpoint(peer_lease_v4()),
+        );
+        assert!(svc.mark_reask_sent(retired, None, earlier));
+        assert!(svc.mark_reask_sent(peer_v4(), None, now));
+        if end_job {
+            svc.retire_execution(old, |source| assert_eq!(source.endpoint, retired));
+        } else {
+            assert!(svc.remove_source(retired.0, retired.1).is_some());
+        }
+        assert_eq!(svc.source_count(), 1);
+        assert!(svc.source(retired).is_none());
+        for from in [retired, changed] {
+            for packet in [&gone[..], &full, &rank] {
+                assert_eq!(
+                    svc.handle_inbound(
+                        packet,
+                        SocketAddr::from(from),
+                        earlier + REASK_REPLY_TIMEOUT
+                    ),
+                    ReaskInboundOutcome::Ignored(ReaskIgnoredReason::AmbiguousSourceIp),
+                    "late reply settled the surviving request"
+                );
+            }
+        }
+        let survivor = svc.source(peer_v4()).unwrap();
+        assert_eq!(survivor.job_token, next);
+        assert_eq!(survivor.last_rank, None);
+        assert!(!survivor.remote_queue_full);
+        let (from, received) = if end_job {
+            // A port change is safe again as soon as the earlier window ends.
+            (
+                SocketAddr::from(changed),
+                earlier + REASK_REPLY_TIMEOUT + Duration::from_millis(1),
+            )
+        } else {
+            (peer_addr(), earlier + REASK_REPLY_TIMEOUT)
+        };
+        assert!(matches!(
+            svc.handle_inbound(&rank, from, received),
+            ReaskInboundOutcome::RoutedReply { job_token, endpoint, lease_endpoint,
+                action: ReaskAction::UpdatedRank(29), .. }
+                if endpoint == peer_v4() && lease_endpoint == peer_lease_v4() && job_token == next
+        ));
+    }
+}
+
+#[test]
+fn retired_reask_keeps_only_the_original_reply_window_across_endpoint_reuse() {
+    use super::super::codec::OP_FILENOTFOUND;
+    use crate::ed2k_wire::OP_EMULEPROT;
+
+    let now = Instant::now();
+    let deadline = now + REASK_REPLY_TIMEOUT;
+    let (mut svc, _reachability) = service();
+    let (_store, _) = register(&mut svc, now);
+    assert!(svc.mark_reask_sent(peer_v4(), None, now));
+    let gone = [OP_EMULEPROT, OP_FILENOTFOUND];
+    assert!(matches!(
+        svc.handle_inbound(&gone, peer_addr(), now),
+        ReaskInboundOutcome::RoutedReply {
+            action: ReaskAction::DropSource,
+            ..
+        }
+    ));
+    let next = Ed2kHash([0xee; 16]);
+    let (_next_store, token) = admitted_for_file(next);
+    svc.register_source(next, ReaskSource::new(token, peer_v4(), next, 4, now));
+    let info = |_: &Ed2kHash| TransferReaskInfo {
+        file_size: None,
+        part_status: None,
+        complete_source_count: 0,
+    };
+    assert!(svc.due_file_hashes(deadline).is_empty());
+    assert!(
+        svc.tick(deadline, REASK_REPLY_TIMEOUT, info)
+            .send
+            .is_empty()
     );
     assert_eq!(
-        svc.handle_inbound(&queue_full, SocketAddr::from(second), now),
+        svc.handle_inbound(&gone, peer_addr(), deadline),
         ReaskInboundOutcome::Ignored(ReaskIgnoredReason::UnsolicitedReply)
     );
-    assert!(
-        svc.per_file[&file_hash()]
-            .pending_reask(peer_v4().0, peer_v4().1)
-            .is_some()
-    );
-    assert!(
-        !svc.per_file[&file_hash()]
-            .get(peer_v4().0, peer_v4().1)
-            .unwrap()
-            .remote_queue_full
-    );
-    assert!(
-        !svc.per_file[&second_hash]
-            .get(second.0, second.1)
-            .unwrap()
-            .remote_queue_full
-    );
+    let later = deadline + Duration::from_millis(1);
+    assert_eq!(svc.due_file_hashes(later), vec![next]);
+    let out = svc.tick(later, REASK_REPLY_TIMEOUT, info);
+    assert!(out.timed_out.is_empty());
+    assert_eq!(out.send.len(), 1);
+    assert_eq!(out.send[0].source_endpoint, peer_v4());
+    assert_eq!(svc.source(peer_v4()).unwrap().udp_failed, 0);
+}
 
-    assert!(svc.mark_reask_sent(second, None, now));
-    assert!(matches!(
-        svc.handle_inbound(&queue_full, peer_addr(), now),
-        ReaskInboundOutcome::RoutedReply { endpoint, action: ReaskAction::QueueFull, .. }
-            if endpoint == peer_v4()
-    ));
-    assert!(
-        svc.per_file[&second_hash]
-            .pending_reask(second.0, second.1)
-            .is_some()
+#[test]
+fn retired_reask_pressure_defers_only_unsent_work_without_charging_a_timeout() {
+    let now = Instant::now();
+    let (mut svc, _reachability) = service();
+    let (_store, token) = admitted_job();
+    let info = |_: &Ed2kHash| TransferReaskInfo {
+        file_size: None,
+        part_status: None,
+        complete_source_count: 0,
+    };
+    for i in 0..=MAX_REPLY_WINDOWS {
+        let endpoint = (peer_v4().0, 6000 + u16::try_from(i).unwrap());
+        svc.register_source(
+            file_hash(),
+            ReaskSource::new(token, endpoint, file_hash(), 3, now),
+        );
+    }
+    let out = svc.tick(now, REASK_REPLY_TIMEOUT, info);
+    assert_eq!(out.send.len(), MAX_REPLY_WINDOWS);
+    for send in out.send {
+        let (ip, port) = send.source_endpoint;
+        assert!(svc.mark_reask_sent((ip, port), None, now));
+        assert!(svc.remove_source(ip, port).is_some());
+    }
+    assert_eq!(svc.source_count(), 1);
+    assert!(svc.due_file_hashes(now).is_empty());
+    let deferred = svc.tick_paced(now, REASK_REPLY_TIMEOUT, |_| panic!("no global slot"));
+    assert!(deferred.send.is_empty());
+    assert!(svc.tick(now, REASK_REPLY_TIMEOUT, info).send.is_empty());
+    let out = svc.tick(
+        now + REASK_REPLY_TIMEOUT + Duration::from_millis(1),
+        REASK_REPLY_TIMEOUT,
+        info,
     );
+    assert!(out.timed_out.is_empty());
+    assert_eq!(out.send.len(), 1);
+    assert_eq!(
+        svc.source(out.send[0].source_endpoint).unwrap().udp_failed,
+        0
+    );
+    assert!(svc.reply_windows.is_empty());
 }
 
 #[test]
@@ -628,6 +802,16 @@ fn file_not_found_drops_source_and_clears_routing() {
         now
     ));
     let fnf = vec![0xC5u8, 0x92];
+    // A legacy response to the companion reaches this UDP socket first.
+    // It must leave the real reask and source intact for the next reply.
+    let ignored = svc.handle_inbound_with_control(&fnf, peer_addr(), now, |ip| {
+        assert_eq!(std::net::IpAddr::V4(ip), peer_addr().ip());
+        true
+    });
+    assert_eq!(
+        ignored,
+        ReaskInboundOutcome::Ignored(ReaskIgnoredReason::CallbackControlReply)
+    );
     let outcome = svc.handle_inbound(&fnf, peer_addr(), now);
     assert_eq!(
         outcome,
@@ -636,6 +820,8 @@ fn file_not_found_drops_source_and_clears_routing() {
             file_hash: file_hash(),
             endpoint: peer_v4(),
             lease_endpoint: peer_lease_v4(),
+            lease_id: None,
+            low_id: false,
             source_user_hash: Some(PEER_HASH),
             ack_part_status: None,
             request_part_status: None,

@@ -9,7 +9,7 @@
 
 use std::{future::Future, time::Instant};
 
-use emulebb_ed2k::ed2k_server::Ed2kBackgroundSearchInterrupted;
+use emulebb_ed2k::ed2k_server::{Ed2kBackgroundSearchInterrupted, Ed2kUdpKeywordSearchReport};
 use time::OffsetDateTime;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -38,6 +38,8 @@ pub(crate) enum SearchLiveUpdate {
         result: Box<SearchResult>,
         observations: Vec<emulebb_metadata::MetadataContentObservationEvent>,
     },
+    /// Kad entries excluded before any result reaches the publication filter.
+    LocallyFiltered(u64),
     Progress(SearchProgress),
 }
 
@@ -53,9 +55,36 @@ pub(crate) enum Ed2kServerSearchOutcome {
     NotConnected,
     /// The global UDP phase lost its guard approval or its bound route.
     GlobalUdpBlocked(&'static str),
-    /// The search ran on a live session. `status_reason` preserves a missing
-    /// connected-server reply without changing the MFC-compatible completed status.
-    Completed { status_reason: Option<&'static str> },
+    /// A completed search can have incomplete TCP pages, UDP coverage or both.
+    Completed { status_reason: Option<String> },
+}
+
+/// Preserve the existing TCP reason and append independent UDP evidence in a
+/// stable order. Silence after a successful send is a normal empty result.
+pub(crate) fn global_status_reason(
+    tcp: Option<&str>,
+    udp: &anyhow::Result<Ed2kUdpKeywordSearchReport>,
+) -> Option<String> {
+    let dispatch = match udp {
+        Err(_) => Some("global-udp-dispatch-failed"),
+        Ok(report) => match (report.sent, report.failed) {
+            (0, 0) => Some("global-udp-no-destinations"),
+            (0, _) => Some("global-udp-dispatch-failed"),
+            (_, 0) => None,
+            _ => Some("global-udp-partial-dispatch"),
+        },
+    };
+    let receive = udp
+        .as_ref()
+        .is_ok_and(|report| report.receive_interrupted)
+        .then_some("global-udp-receive-interrupted");
+    let mut parts = [tcp, dispatch, receive].into_iter().flatten();
+    let mut reason = parts.next()?.to_owned();
+    for part in parts {
+        reason.push('+');
+        reason.push_str(part);
+    }
+    Some(reason)
 }
 
 impl EmulebbCore {
@@ -193,6 +222,7 @@ impl EmulebbCore {
             SearchProgress::new("connected-server", 0, Some(1), "servers"),
         )
         .await;
+        self.bind_search_callback_login(&entry.search_id).await;
         let (incremental_tx, incremental_rx) = mpsc::channel(16);
         let outcome = self
             .await_with_incremental_results(
@@ -215,7 +245,7 @@ impl EmulebbCore {
                     &entry.search_id,
                     &entry.request,
                     method_token,
-                    status_reason,
+                    status_reason.as_deref(),
                     None,
                 )
                 .await;
@@ -403,6 +433,14 @@ impl EmulebbCore {
                     .observe_content(&observations, Some(&publication))
                     .await?;
             }
+            SearchLiveUpdate::LocallyFiltered(count) => {
+                let mut state = self.state.lock().await;
+                if let Some(search) = state.searches.get_mut(search_id)
+                    && matches!(search.status.as_str(), "queued" | "running")
+                {
+                    search.progress.observe(count, true);
+                }
+            }
             SearchLiveUpdate::Progress(progress) => {
                 self.update_search_progress(search_id, progress).await;
             }
@@ -418,7 +456,7 @@ impl EmulebbCore {
         if !matches!(search.status.as_str(), "queued" | "running") {
             return;
         }
-        search.progress = progress;
+        search.progress.change_phase(progress);
         search.updated_at = OffsetDateTime::now_utc();
     }
 
@@ -516,7 +554,7 @@ impl EmulebbCore {
         _request: &SearchCreate,
         method_token: &'static str,
         status_reason: Option<&str>,
-        kad_aich_votes: Option<std::collections::HashMap<String, crate::KadAichSearchVotes>>,
+        kad_aich_votes: Option<std::collections::BTreeMap<String, crate::KadAichSearchVotes>>,
     ) {
         use crate::persistence_owner::search_transition::{Phase, Transition};
         self.persist_search_transition(Transition {

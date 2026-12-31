@@ -19,6 +19,7 @@ pub enum DownloadChange {
 #[derive(Debug, Clone, Copy)]
 pub enum DownloadAction {
     Start,
+    RetryDelivery { generation: u64 },
     Stop,
     Verify,
     Remove { delete_data: bool },
@@ -54,9 +55,41 @@ impl std::fmt::Display for DownloadControlError {
 }
 impl std::error::Error for DownloadControlError {}
 
+/// The evidence from one explicit check, independent of whether its control
+/// changed the job. Missing or damaged delivered outputs retain typed errors.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum DownloadVerification {
+    Full,
+    Partial,
+    PartialDamaged,
+    Damaged,
+    Conflict,
+    NoVerifiedParts,
+    NoStorage,
+    AlreadyRunning,
+    Superseded,
+}
+
+impl From<emulebb_ed2k::ed2k_transfer::PayloadRecheck> for DownloadVerification {
+    fn from(result: emulebb_ed2k::ed2k_transfer::PayloadRecheck) -> Self {
+        use emulebb_ed2k::ed2k_transfer::PayloadRecheck;
+        match result {
+            PayloadRecheck::Full => Self::Full,
+            PayloadRecheck::Partial => Self::Partial,
+            PayloadRecheck::PartialDamaged => Self::PartialDamaged,
+            PayloadRecheck::Damaged => Self::Damaged,
+            PayloadRecheck::Conflict => Self::Conflict,
+            PayloadRecheck::NoVerifiedParts => Self::NoVerifiedParts,
+            PayloadRecheck::Superseded { .. } => Self::Superseded,
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct DownloadControlResult {
     pub id: JobId,
+    pub verification: Option<DownloadVerification>,
     pub outcome: std::result::Result<DownloadChange, DownloadControlError>,
 }
 
@@ -90,6 +123,7 @@ impl DownloadControlBatch {
 pub(crate) struct DownloadControlContext {
     pub runtime: Arc<Ed2kTransferRuntime>,
     pub attempts: Arc<DownloadAttemptControl>,
+    state: std::sync::Weak<Mutex<crate::CoreState>>,
     pub category_gate: Arc<Mutex<()>>,
     pub transfer_root: PathBuf,
     pub events: Arc<crate::download_events::DownloadEvents>,
@@ -135,6 +169,10 @@ impl EmulebbCore {
             "expected 1 to 100 download IDs"
         );
         ensure!(
+            !matches!(action, DownloadAction::RetryDelivery { .. }) || ids.len() == 1,
+            "delivery retry requires one exact generation"
+        );
+        ensure!(
             ids.iter()
                 .enumerate()
                 .all(|(index, id)| !ids[..index].contains(id)),
@@ -149,6 +187,7 @@ impl EmulebbCore {
                 DownloadControlContext {
                     runtime: Arc::clone(&self.ed2k_transfers),
                     attempts: Arc::clone(&self.download_attempts),
+                    state: Arc::downgrade(&self.state),
                     category_gate: Arc::clone(&self.category_mutation_gate),
                     transfer_root: self.transfer_root.clone(),
                     events: Arc::clone(&self.download_events),
@@ -160,10 +199,24 @@ impl EmulebbCore {
 
 impl DownloadControlContext {
     pub(crate) async fn apply(&self, action: DownloadAction, id: JobId) -> DownloadControlResult {
+        let mut verification = None;
         let result = match action {
             DownloadAction::Start => self.start(id).await,
+            DownloadAction::RetryDelivery { generation } => {
+                self.retry_delivery(id, generation).await
+            }
             DownloadAction::Stop => self.stop(id).await,
-            DownloadAction::Verify => self.verify(id).await,
+            DownloadAction::Verify => self.verify(id).await.map(|evidence| {
+                verification = evidence;
+                // Preserve existing per-item control status for older clients.
+                match evidence {
+                    None => DownloadChange::NotFound,
+                    Some(
+                        DownloadVerification::AlreadyRunning | DownloadVerification::NoStorage,
+                    ) => DownloadChange::Unchanged,
+                    Some(_) => DownloadChange::Changed,
+                }
+            }),
             DownloadAction::Remove { delete_data } => self.remove(id, delete_data).await,
         };
         let outcome = result.map_err(|error| {
@@ -182,7 +235,36 @@ impl DownloadControlContext {
             tracing::warn!(job_id = %id, error = %format_args!("{error:#}"), "download control item failed");
             kind
         });
-        DownloadControlResult { id, outcome }
+        DownloadControlResult {
+            id,
+            verification,
+            outcome,
+        }
+    }
+
+    async fn retry_delivery(&self, id: JobId, generation: u64) -> Result<DownloadChange> {
+        let _category_guard = self.category_gate.lock().await;
+        let Some(job) = self.runtime.download_job(id).await? else {
+            return Ok(DownloadChange::NotFound);
+        };
+        if job.removed_at_s.is_some() {
+            return Ok(DownloadChange::NotFound);
+        }
+        let token = job.token;
+        drop(job);
+        if token.generation != generation {
+            return Ok(DownloadChange::Unchanged);
+        }
+        let events = Arc::clone(&self.events);
+        let applied = self
+            .runtime
+            .retry_failed_delivery(token, Some(Arc::new(move |id| events.changed(id))))
+            .await?;
+        Ok(if applied {
+            DownloadChange::Changed
+        } else {
+            DownloadChange::Unchanged
+        })
     }
 
     async fn start(&self, id: JobId) -> Result<DownloadChange> {
@@ -221,7 +303,7 @@ impl DownloadControlContext {
         })
     }
 
-    async fn verify(&self, id: JobId) -> Result<DownloadChange> {
+    async fn verify(&self, id: JobId) -> Result<Option<DownloadVerification>> {
         use crate::download_attempts::AdmissionDenied;
         use emulebb_ed2k::ed2k_transfer::DeliveredOutputVerification;
         use emulebb_metadata::MetadataTransferDeliveryState;
@@ -234,14 +316,16 @@ impl DownloadControlContext {
             .await
             .context("read download before verification admission")?
         else {
-            return Ok(DownloadChange::NotFound);
+            return Ok(None);
         };
         if job.removed_at_s.is_some() {
-            return Ok(DownloadChange::NotFound);
+            return Ok(None);
         }
         let guard = match self.attempts.try_verify(job.token, job.file_hash.parse()?) {
             Ok(guard) => guard,
-            Err(AdmissionDenied::Duplicate) => return Ok(DownloadChange::Unchanged),
+            Err(AdmissionDenied::Duplicate) => {
+                return Ok(Some(DownloadVerification::AlreadyRunning));
+            }
             Err(AdmissionDenied::Busy) => {
                 return Err(anyhow::Error::new(DownloadControlError::Unavailable)
                     .context("reserve download verification attempt"));
@@ -260,10 +344,10 @@ impl DownloadControlContext {
             .await
             .context("refresh download after draining its execution")?
         else {
-            return Ok(DownloadChange::NotFound);
+            return Ok(None);
         };
         if job.removed_at_s.is_some() {
-            return Ok(DownloadChange::NotFound);
+            return Ok(None);
         }
         guard.rebind(job.token);
         let token = job.token;
@@ -275,8 +359,8 @@ impl DownloadControlContext {
                 .await
                 .context("verify delivered download output")?
             {
-                None => Ok(DownloadChange::NotFound),
-                Some(DeliveredOutputVerification::Verified) => Ok(DownloadChange::Changed),
+                None => Ok(None),
+                Some(DeliveredOutputVerification::Verified) => Ok(Some(DownloadVerification::Full)),
                 Some(DeliveredOutputVerification::Missing) => {
                     Err(DownloadControlError::OutputMissing.into())
                 }
@@ -289,7 +373,7 @@ impl DownloadControlContext {
             || job.internal_storage_retired
             || job.expected_size_bytes.is_none()
         {
-            return Ok(DownloadChange::Unchanged);
+            return Ok(Some(DownloadVerification::NoStorage));
         }
         drop(job);
         self.events.changed(id);
@@ -299,7 +383,7 @@ impl DownloadControlContext {
                 .await
                 .context("reopen established download storage for verification")?;
             self.runtime
-                .recheck_transfer(token)
+                .recheck_transfer_with_evidence(token)
                 .await
                 .context("rehash internal download payload")
         }
@@ -324,15 +408,13 @@ impl DownloadControlContext {
         self.events.changed(id);
         match released {
             // Preserve the durable outcome of retirement even if the scan failed.
-            Err(error) if persistence_fault(&error) => {
-                return Err(error);
-            }
+            Err(error) if persistence_fault(&error) => Err(error),
             result => {
-                checked?;
+                let evidence = checked?;
                 result?;
+                Ok(Some(evidence.into()))
             }
         }
-        Ok(DownloadChange::Changed)
     }
 
     async fn stop(&self, id: JobId) -> Result<DownloadChange> {
@@ -388,6 +470,9 @@ impl DownloadControlContext {
                 })),
             )
             .await?;
+        if changed && let Some(state) = self.state.upgrade() {
+            state.lock().await.download_source_registry.forget_job(id);
+        }
         Ok(if changed {
             DownloadChange::Changed
         } else {

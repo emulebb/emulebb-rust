@@ -25,6 +25,25 @@ use super::{
     manifest::{rebuild_verified_ranges, trusted_aich_master, trusted_aich_part_hash},
 };
 
+/// Evidence from this invocation. A pre-existing completion flag can inform
+/// the scheduler but never proves that an explicit recheck succeeded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PayloadRecheck {
+    Full,
+    Partial,
+    PartialDamaged,
+    NoVerifiedParts,
+    Damaged,
+    Conflict,
+    Superseded { completed: bool },
+}
+
+impl PayloadRecheck {
+    pub(super) fn completed(self) -> bool {
+        matches!(self, Self::Full | Self::Superseded { completed: true })
+    }
+}
+
 #[derive(Debug)]
 struct FinalRehashComputation {
     recovery: Option<emulebb_metadata::MetadataAichRecoverySet>,
@@ -68,16 +87,18 @@ impl Ed2kTransferRuntime {
         &self,
         token: emulebb_metadata::JobToken,
     ) -> Result<bool> {
-        self.final_rehash(token, false).await
+        self.final_rehash(token, false)
+            .await
+            .map(PayloadRecheck::completed)
     }
 
     /// Operator-triggered recheck. Complete or fully present payloads use the
     /// final completion authority path; incomplete downloads revalidate every
     /// persisted verified piece without promoting unverified data.
-    pub(super) async fn final_recheck_transfer(
+    pub async fn recheck_transfer_with_evidence(
         &self,
         token: emulebb_metadata::JobToken,
-    ) -> Result<bool> {
+    ) -> Result<PayloadRecheck> {
         let manifest = self.manifest(token).await?;
         if manifest.completed || manifest.durable_present_bytes() == manifest.file_size {
             self.final_rehash(token, true).await
@@ -89,13 +110,13 @@ impl Ed2kTransferRuntime {
     async fn recheck_verified_partial_pieces(
         &self,
         snapshot: super::ResidentManifest,
-    ) -> Result<bool> {
+    ) -> Result<PayloadRecheck> {
         if !snapshot
             .pieces
             .iter()
             .any(|piece| piece.state == Ed2kTransferState::Verified)
         {
-            return Ok(false);
+            return Ok(PayloadRecheck::NoVerifiedParts);
         }
         let file_hash = snapshot.file_hash.clone();
         let token = snapshot.token;
@@ -113,17 +134,23 @@ impl Ed2kTransferRuntime {
         let computation = if payload_missing {
             BTreeMap::new()
         } else {
+            let worker = self.verification_workers.partial().await?;
             let work = snapshot.clone();
-            tokio::task::spawn_blocking(move || {
-                let verified = work
-                    .pieces
-                    .iter()
-                    .filter(|piece| piece.state == Ed2kTransferState::Verified)
-                    .map(|piece| piece.piece_index);
-                compute_partial_rehash(&payload_path, work.file_size, verified, File::read_exact)
-            })
-            .await
-            .context("ED2K partial recheck task failed")??
+            worker
+                .run(move || {
+                    let verified = work
+                        .pieces
+                        .iter()
+                        .filter(|piece| piece.state == Ed2kTransferState::Verified)
+                        .map(|piece| piece.piece_index);
+                    compute_partial_rehash(
+                        &payload_path,
+                        work.file_size,
+                        verified,
+                        File::read_exact,
+                    )
+                })
+                .await?
         };
         let _guard = self.lock_manifest(token).await;
         let mut manifest = self.load_aich_manifest_unlocked(token).await?.edit()?;
@@ -167,7 +194,7 @@ impl Ed2kTransferRuntime {
         }
         rebuild_verified_ranges(&mut manifest);
         if damaged_parts.is_empty() && manifest.verified_ranges == previous_ranges {
-            return Ok(false);
+            return Ok(PayloadRecheck::Partial);
         }
         self.store_payload_verified_manifest(&manifest, _guard.clone())
             .await?;
@@ -178,10 +205,18 @@ impl Ed2kTransferRuntime {
             damaged_parts = ?damaged_parts,
             "ED2K partial recheck refreshed verified piece authority"
         );
-        Ok(false)
+        Ok(if damaged_parts.is_empty() {
+            PayloadRecheck::Partial
+        } else {
+            PayloadRecheck::PartialDamaged
+        })
     }
 
-    async fn final_rehash(&self, token: emulebb_metadata::JobToken, force: bool) -> Result<bool> {
+    async fn final_rehash(
+        &self,
+        token: emulebb_metadata::JobToken,
+        force: bool,
+    ) -> Result<PayloadRecheck> {
         let _lifecycle_guard = self.lock_lifecycle(token.job_id).await;
         let transfer_dir = self.transfer_dir(token.job_id)?;
         let file_hash = self.manifest(token).await?.file_hash.clone();
@@ -192,15 +227,17 @@ impl Ed2kTransferRuntime {
                 // The output needs its own verification. A forced internal
                 // rehash can race materialization after selecting Pending.
                 anyhow::ensure!(!force, super::LocalMutationError::Busy);
-                return Ok(true);
+                return Ok(PayloadRecheck::Superseded { completed: true });
             }
             if !force && !manifest.final_rehash_pending {
-                return Ok(manifest.completed);
+                return Ok(PayloadRecheck::Superseded {
+                    completed: manifest.completed,
+                });
             }
             if force
                 && !(manifest.completed || manifest.durable_present_bytes() == manifest.file_size)
             {
-                return Ok(false);
+                return Ok(PayloadRecheck::Superseded { completed: false });
             }
 
             manifest.completed = false;
@@ -241,7 +278,9 @@ impl Ed2kTransferRuntime {
         let _guard = self.lock_manifest(token).await;
         let mut manifest = self.load_aich_manifest_unlocked(token).await?.edit()?;
         if !manifest.final_rehash_pending {
-            return Ok(manifest.completed);
+            return Ok(PayloadRecheck::Superseded {
+                completed: manifest.completed,
+            });
         }
 
         let expected_file_hash = Ed2kHash::from_str(&manifest.file_hash)
@@ -317,7 +356,7 @@ impl Ed2kTransferRuntime {
                 bytes = manifest.file_size,
                 "ED2K final completion rehash succeeded"
             );
-            return Ok(true);
+            return Ok(PayloadRecheck::Full);
         }
 
         if md4_matches
@@ -340,7 +379,7 @@ impl Ed2kTransferRuntime {
                 file_hash,
                 "ED2K and trusted AICH identifiers disagree; payload preserved for recheck"
             );
-            return Ok(false);
+            return Ok(PayloadRecheck::Conflict);
         }
 
         let mut payload_reset = computation.actual_len == 0 && manifest.file_size > 0;
@@ -388,7 +427,7 @@ impl Ed2kTransferRuntime {
             damaged_parts = ?damaged_parts,
             "ED2K final completion rehash failed; damaged parts were requeued"
         );
-        Ok(false)
+        Ok(PayloadRecheck::Damaged)
     }
 }
 

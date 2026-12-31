@@ -1,6 +1,10 @@
 use std::{
     net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4},
-    sync::{Mutex as StdMutex, mpsc},
+    sync::{
+        Arc, Mutex as StdMutex,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
     thread,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -8,15 +12,17 @@ use std::{
 use anyhow::{Context, Result, anyhow, bail};
 use async_trait::async_trait;
 use emulebb_pcpnatpmp::{
-    Client, MappingInfo, MappingRequest, ServerSelection, TransportProtocol as PcpTransportProtocol,
+    Client, ConfigureSocket, MappingInfo, MappingRequest, ServerSelection,
+    TransportProtocol as PcpTransportProtocol,
 };
 use tokio::{sync::RwLock, task, time::Instant};
 use tracing::{info, warn};
 
 use super::{
-    MappedEndpoint, MappingExposure, MappingLease, MappingSpec, NatBackend, NatConfig, NatStatus,
-    PortMappingProvider, SelectedGateway, TransportProtocol,
+    MappedEndpoint, MappingDeadline, MappingExposure, MappingLease, MappingSpec, NatBackend,
+    NatConfig, NatStatus, PortMappingProvider, SelectedGateway, TransportProtocol,
 };
+use crate::networking::EgressBinding;
 
 const PCP_PORT: u16 = 5351;
 
@@ -24,7 +30,7 @@ enum WorkerCommand {
     Reconcile {
         config: NatConfig,
         mappings: Vec<MappingSpec>,
-        response: mpsc::SyncSender<std::result::Result<ReconcileOutcome, String>>,
+        response: mpsc::SyncSender<Result<ReconcileOutcome>>,
     },
     Release {
         timeout: Duration,
@@ -40,6 +46,8 @@ struct ReconcileOutcome {
     mappings: Vec<MappedEndpoint>,
     protocol: String,
     preferred_error: Option<String>,
+    refused_mappings: Vec<MappingSpec>,
+    invalidated_mappings: Vec<MappingSpec>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -49,27 +57,135 @@ struct MappingFingerprint {
     mappings: Vec<MappingSpec>,
 }
 
+#[derive(Debug)]
+pub(super) struct RetainedRenewal;
+
+impl std::fmt::Display for RetainedRenewal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("renewal of retained PCP/NAT-PMP lease failed")
+    }
+}
+
+struct OwnedMapping {
+    spec: MappingSpec,
+    client: Client,
+    terminal: bool,
+}
+
 #[derive(Default)]
 struct WorkerState {
-    client: Option<Client>,
-    fingerprint: Option<MappingFingerprint>,
-    active_mappings: Vec<MappingSpec>,
+    binding: Option<EgressBinding>,
+    route_lost: Arc<AtomicBool>,
+    route: Option<(Ipv4Addr, ServerSelection)>,
+    active: Vec<OwnedMapping>,
+}
+
+impl WorkerState {
+    fn check_route(&self, source: Ipv4Addr) -> Result<Option<u32>> {
+        if self.route_lost.load(Ordering::Acquire) {
+            bail!("PCP/NAT-PMP route retired");
+        }
+        let Some(binding) = &self.binding else {
+            return Ok(None);
+        };
+        if binding.address != source {
+            bail!("PCP/NAT-PMP source differs from the admitted P2P interface");
+        }
+        binding.interface_index("PCP/NAT-PMP control")
+    }
+
+    fn release_all(&mut self, timeout: Duration) {
+        if let Some((source, _)) = self.route
+            && self.check_route(source).is_err()
+        {
+            // The old gateway address may now identify a different router.
+            self.route_lost.store(true, Ordering::Release);
+        }
+        for mut mapping in self.active.drain(..).rev() {
+            mapping.client.release_all(timeout);
+        }
+        self.route = None;
+    }
+
+    fn map_or_renew(
+        &mut self,
+        request: &MappingFingerprint,
+        spec: &MappingSpec,
+        lifetime: u32,
+        timeout: Duration,
+    ) -> Result<MappingInfo> {
+        let index = self.check_route(request.source_ip)?;
+        let mut prior = self.active.iter_mut().find(|entry| entry.spec == *spec);
+        if let Some(entry) = prior.as_deref_mut()
+            && !entry.terminal
+        {
+            let result = entry.client.renew(0, lifetime, timeout);
+            // Changing the lifetime cannot revive a failed native flow.
+            // Retry policy independently gates when the next request may run.
+            entry.terminal = result.as_ref().is_err_and(|error| {
+                error.is::<emulebb_pcpnatpmp::MappingRefusal>()
+                    || error.is::<emulebb_pcpnatpmp::TerminalMappingFailure>()
+            });
+            return result.context(RetainedRenewal);
+        }
+
+        // WHY: pcp_wait drives every timer in its context, including grants
+        // omitted from a retry. Give TCP and UDP independent contexts on the
+        // same worker so neither can renew or consume the other's response.
+        let configure = index.map(|index| {
+            let pin: ConfigureSocket = Arc::new(move |sock| {
+                emulebb_kad_dht::socket_opts::pin_egress_to_interface(
+                    socket2::SockRef::from(&sock),
+                    Some(index),
+                )
+            });
+            pin
+        });
+        let mut client = Client::new_with_socket_config(
+            request.source_ip,
+            request.selection,
+            Arc::clone(&self.route_lost),
+            configure,
+        )?;
+        let info = map_spec(&mut client, lifetime, request.source_ip, timeout, spec)?;
+        let entry = OwnedMapping {
+            spec: spec.clone(),
+            client,
+            terminal: false,
+        };
+        if let Some(prior) = prior {
+            std::mem::replace(prior, entry).client.retire_replaced();
+        } else {
+            self.active.push(entry);
+        }
+        Ok(info)
+    }
 }
 
 /// PCP v2 / PCP v1 / NAT-PMP v0 provider backed by the shared native fork.
 pub struct PcpNatPmpPortMappingProvider {
+    route_lost: Arc<AtomicBool>,
     sender: mpsc::Sender<WorkerCommand>,
     worker: StdMutex<Option<thread::JoinHandle<()>>>,
 }
 
 impl Default for PcpNatPmpPortMappingProvider {
     fn default() -> Self {
+        Self::for_binding(None)
+    }
+}
+
+impl PcpNatPmpPortMappingProvider {
+    pub(super) fn for_binding(binding: Option<EgressBinding>) -> Self {
         let (sender, receiver) = mpsc::channel();
+        let route_lost = Arc::default();
+        let worker_route = Arc::clone(&route_lost);
         let worker = thread::Builder::new()
             .name("emulebb-pcpnatpmp".to_string())
-            .spawn(move || worker_loop(receiver))
+            .spawn(move || worker_loop(receiver, worker_route, binding))
             .expect("failed to start libpcpnatpmp worker");
         Self {
+            route_lost,
             sender,
             worker: StdMutex::new(Some(worker)),
         }
@@ -91,6 +207,10 @@ impl Drop for PcpNatPmpPortMappingProvider {
 impl PortMappingProvider for PcpNatPmpPortMappingProvider {
     fn backend(&self) -> NatBackend {
         NatBackend::PcpNatpmp
+    }
+
+    fn request_route_loss(&self) {
+        self.route_lost.store(true, Ordering::Release);
     }
 
     async fn reconcile(
@@ -118,7 +238,6 @@ impl PortMappingProvider for PcpNatPmpPortMappingProvider {
             response_rx
                 .recv()
                 .map_err(|_| anyhow!("libpcpnatpmp worker dropped its response"))?
-                .map_err(anyhow::Error::msg)
         })
         .await
         .context("libpcpnatpmp reconcile task failed")??;
@@ -143,6 +262,8 @@ impl PortMappingProvider for PcpNatPmpPortMappingProvider {
         guard.mappings = outcome.mappings;
         guard.last_refresh_unix_secs = Some(now);
         guard.last_error = outcome.preferred_error;
+        guard.refused_mappings = outcome.refused_mappings;
+        guard.invalidated_mappings = outcome.invalidated_mappings;
         Ok(())
     }
 
@@ -167,8 +288,16 @@ impl PortMappingProvider for PcpNatPmpPortMappingProvider {
     }
 }
 
-fn worker_loop(receiver: mpsc::Receiver<WorkerCommand>) {
-    let mut state = WorkerState::default();
+fn worker_loop(
+    receiver: mpsc::Receiver<WorkerCommand>,
+    route_lost: Arc<AtomicBool>,
+    binding: Option<EgressBinding>,
+) {
+    let mut state = WorkerState {
+        binding,
+        route_lost,
+        ..WorkerState::default()
+    };
     while let Ok(command) = receiver.recv() {
         match command {
             WorkerCommand::Reconcile {
@@ -176,17 +305,11 @@ fn worker_loop(receiver: mpsc::Receiver<WorkerCommand>) {
                 mappings,
                 response,
             } => {
-                let result = reconcile_blocking(&mut state, &config, &mappings)
-                    .map_err(|error| format!("{error:#}"));
+                let result = reconcile_blocking(&mut state, &config, &mappings);
                 let _ = response.send(result);
             }
             WorkerCommand::Release { timeout, response } => {
-                if let Some(client) = state.client.as_mut() {
-                    client.release_all(timeout);
-                }
-                state.client = None;
-                state.fingerprint = None;
-                state.active_mappings.clear();
+                state.release_all(timeout);
                 let _ = response.send(());
             }
             WorkerCommand::Shutdown => break,
@@ -223,50 +346,58 @@ fn reconcile_selected(
     fingerprint: MappingFingerprint,
 ) -> Result<ReconcileOutcome> {
     let timeout = Duration::from_secs(config.discovery_timeout_secs.max(1));
-    let mappings = &fingerprint.mappings;
-    let source_ip = fingerprint.source_ip;
-
-    if state.fingerprint.as_ref() == Some(&fingerprint)
-        && let Some(client) = state.client.as_mut()
-    {
-        return refresh_mappings(
-            config,
-            mappings,
-            source_ip,
-            timeout,
-            client,
-            &mut state.active_mappings,
-        );
+    state.check_route(fingerprint.source_ip)?;
+    let route = (fingerprint.source_ip, fingerprint.selection);
+    if state.route.is_some_and(|previous| previous != route) {
+        state.release_all(timeout);
     }
-
-    if let Some(client) = state.client.as_mut() {
-        client.release_all(timeout);
+    state.route = Some(route);
+    let initial = state.active.is_empty();
+    let result = refresh_mappings(state, config, &fingerprint, timeout);
+    state.check_route(fingerprint.source_ip)?;
+    if initial && result.is_err() {
+        state.release_all(Duration::from_millis(250));
     }
-    let mut client = Client::new(source_ip, fingerprint.selection)?;
-    let mut infos = Vec::with_capacity(mappings.len());
-    let mut successful_specs = Vec::with_capacity(mappings.len());
+    result
+}
+
+fn refresh_mappings(
+    state: &mut WorkerState,
+    config: &NatConfig,
+    request: &MappingFingerprint,
+    timeout: Duration,
+) -> Result<ReconcileOutcome> {
+    let mut infos = Vec::with_capacity(request.mappings.len());
+    let mut successful_specs = Vec::with_capacity(request.mappings.len());
     let mut preferred_errors = Vec::new();
-
+    let mut refused_mappings = Vec::new();
     for exposure in [MappingExposure::Required, MappingExposure::Preferred] {
-        for spec in mappings.iter().filter(|spec| spec.exposure == exposure) {
-            match map_spec(
-                &mut client,
-                config.lease_duration_secs,
-                source_ip,
-                timeout,
-                spec,
-            ) {
+        for spec in request
+            .mappings
+            .iter()
+            .filter(|spec| spec.exposure == exposure)
+        {
+            let result = state.map_or_renew(request, spec, config.lease_duration_secs, timeout);
+            match result {
                 Ok(info) => {
                     infos.push(info);
                     successful_specs.push(spec.clone());
                 }
                 Err(error) if exposure == MappingExposure::Preferred => {
+                    // Keep the native refusal classification on a UDP-only retry.
+                    if request.mappings.len() == 1 {
+                        return Err(error).with_context(|| {
+                            format!("preferred PCP/NAT-PMP mapping {} failed", spec.name)
+                        });
+                    }
+                    if error.is::<emulebb_pcpnatpmp::MappingRefusal>() {
+                        refused_mappings.push(spec.clone());
+                    }
                     let message = format!("preferred mapping {} failed: {error:#}", spec.name);
                     warn!("PCP/NAT-PMP {message}");
                     preferred_errors.push(message);
                 }
                 Err(error) => {
-                    client.release_all(Duration::from_millis(250));
                     return Err(error).with_context(|| {
                         format!("required PCP/NAT-PMP mapping {} failed", spec.name)
                     });
@@ -277,82 +408,19 @@ fn reconcile_selected(
     if infos.is_empty() {
         bail!("PCP/NAT-PMP did not establish any mappings");
     }
-
-    let preferred_error = (!preferred_errors.is_empty()).then(|| preferred_errors.join("; "));
-    let outcome = match outcome_from_infos(config, &successful_specs, infos, preferred_error) {
-        Ok(outcome) => outcome,
-        Err(error) => {
-            client.release_all(Duration::from_millis(250));
-            return Err(error);
+    let outcome = outcome_from_infos(
+        config,
+        &successful_specs,
+        &infos,
+        preferred_errors,
+        refused_mappings,
+    )?;
+    for spec in &outcome.invalidated_mappings {
+        if let Some(index) = state.active.iter().position(|entry| entry.spec == *spec) {
+            state.active.swap_remove(index).client.release_all(timeout);
         }
-    };
-    state.client = Some(client);
-    state.fingerprint = Some(fingerprint);
-    state.active_mappings = successful_specs;
+    }
     Ok(outcome)
-}
-
-fn refresh_mappings(
-    config: &NatConfig,
-    requested: &[MappingSpec],
-    source_ip: Ipv4Addr,
-    timeout: Duration,
-    client: &mut Client,
-    active_mappings: &mut Vec<MappingSpec>,
-) -> Result<ReconcileOutcome> {
-    let renewed = client.renew_all(config.lease_duration_secs, timeout);
-    if renewed.len() != active_mappings.len() {
-        bail!(
-            "libpcpnatpmp returned {} renewal results for {} retained mappings",
-            renewed.len(),
-            active_mappings.len()
-        );
-    }
-
-    let mut confirmed_specs = Vec::with_capacity(requested.len());
-    let mut infos = Vec::with_capacity(requested.len());
-    let mut preferred_errors = Vec::new();
-    for (spec, result) in active_mappings.iter().zip(renewed) {
-        match result {
-            Ok(info) => {
-                confirmed_specs.push(spec.clone());
-                infos.push(info);
-            }
-            Err(error) if spec.exposure == MappingExposure::Preferred => {
-                preferred_errors.push(format!(
-                    "preferred mapping {} renewal failed: {error:#}",
-                    spec.name
-                ));
-            }
-            Err(error) => {
-                return Err(error).with_context(|| {
-                    format!("required PCP/NAT-PMP mapping {} renewal failed", spec.name)
-                });
-            }
-        }
-    }
-
-    for spec in requested
-        .iter()
-        .filter(|spec| spec.exposure == MappingExposure::Preferred)
-    {
-        if active_mappings.contains(spec) {
-            continue;
-        }
-        match map_spec(client, config.lease_duration_secs, source_ip, timeout, spec) {
-            Ok(info) => {
-                active_mappings.push(spec.clone());
-                confirmed_specs.push(spec.clone());
-                infos.push(info);
-            }
-            Err(error) => {
-                preferred_errors.push(format!("preferred mapping {} failed: {error:#}", spec.name))
-            }
-        }
-    }
-
-    let preferred_error = (!preferred_errors.is_empty()).then(|| preferred_errors.join("; "));
-    outcome_from_infos(config, &confirmed_specs, infos, preferred_error)
 }
 
 fn map_spec(
@@ -384,8 +452,9 @@ fn map_spec(
 fn outcome_from_infos(
     config: &NatConfig,
     mappings: &[MappingSpec],
-    infos: Vec<MappingInfo>,
-    preferred_error: Option<String>,
+    infos: &[MappingInfo],
+    mut preferred_errors: Vec<String>,
+    refused_mappings: Vec<MappingSpec>,
 ) -> Result<ReconcileOutcome> {
     if mappings.len() != infos.len() {
         bail!(
@@ -398,43 +467,50 @@ fn outcome_from_infos(
         .first()
         .ok_or_else(|| anyhow!("libpcpnatpmp returned no mapping information"))?;
     let protocol = first.protocol_version.as_str().to_string();
-    if infos
-        .iter()
-        .any(|info| info.protocol_version.as_str() != protocol)
-    {
-        bail!("PCP/NAT-PMP gateway negotiated inconsistent protocol versions");
-    }
+    let mut invalidated_mappings = Vec::new();
     let mut external_addresses = Vec::new();
-    let mapped = mappings
-        .iter()
-        .zip(&infos)
-        .map(|(spec, info)| {
-            let external_ip = config
-                .external_ip_override
-                .as_deref()
-                .map(str::parse)
-                .transpose()
-                .with_context(|| "invalid nat.externalIpOverride")?
-                .unwrap_or_else(|| *info.external_addr.ip());
-            let external_ip_text = external_ip.to_string();
-            if !external_addresses.contains(&external_ip_text) {
-                external_addresses.push(external_ip_text);
+    let mut mapped = Vec::with_capacity(infos.len());
+    for (spec, info) in mappings.iter().zip(infos) {
+        if info.server_ip != first.server_ip || info.protocol_version != first.protocol_version {
+            if spec.exposure == MappingExposure::Required {
+                bail!("required PCP/NAT-PMP mappings selected inconsistent servers or protocols");
             }
-            Ok(MappedEndpoint {
-                name: spec.name.clone(),
-                protocol: spec.protocol,
-                local_addr: spec.local_addr,
-                external_addr: SocketAddr::V4(SocketAddrV4::new(
-                    external_ip,
-                    info.external_addr.port(),
-                )),
-                lease: MappingLease::Finite {
-                    expires_at: Instant::from_std(info.expires_at),
-                },
-                backend: NatBackend::PcpNatpmp,
-            })
-        })
-        .collect::<Result<Vec<_>>>()?;
+            // Never attribute an independently negotiated UDP grant to the TCP gateway.
+            invalidated_mappings.push(spec.clone());
+            preferred_errors.push(format!(
+                "preferred mapping {} used a different gateway or protocol",
+                spec.name
+            ));
+            continue;
+        }
+        let external_ip = config
+            .external_ip_override
+            .as_deref()
+            .map(str::parse)
+            .transpose()
+            .with_context(|| "invalid nat.externalIpOverride")?
+            .unwrap_or_else(|| *info.external_addr.ip());
+        let external_ip_text = external_ip.to_string();
+        if !external_addresses.contains(&external_ip_text) {
+            external_addresses.push(external_ip_text);
+        }
+        mapped.push(MappedEndpoint {
+            name: spec.name.clone(),
+            protocol: spec.protocol,
+            local_addr: spec.local_addr,
+            external_addr: SocketAddr::V4(SocketAddrV4::new(
+                external_ip,
+                info.external_addr.port(),
+            )),
+            lease: MappingLease::Finite(MappingDeadline::from_confirmation(
+                Instant::from_std(info.expires_at),
+                info.observed_wall,
+                info.expires_wall,
+            )),
+            backend: NatBackend::PcpNatpmp,
+        });
+    }
+    let preferred_error = (!preferred_errors.is_empty()).then(|| preferred_errors.join("; "));
     let server_ip = first.server_ip;
     info!(
         "PCP/NAT-PMP reconcile succeeded via {protocol} server {server_ip}: mappings={}",
@@ -452,6 +528,8 @@ fn outcome_from_infos(
         mappings: mapped,
         protocol,
         preferred_error,
+        refused_mappings,
+        invalidated_mappings,
     })
 }
 
@@ -473,144 +551,5 @@ fn source_ip(config: &NatConfig, mappings: &[MappingSpec]) -> Result<Ipv4Addr> {
 }
 
 #[cfg(test)]
-mod tests {
-    use std::{collections::BTreeSet, io::ErrorKind, net::UdpSocket};
-
-    use super::*;
-
-    #[test]
-    fn translated_nat_pmp_grants_recover_and_cleanup_preserves_unrelated_mappings() {
-        let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-        socket
-            .set_read_timeout(Some(Duration::from_millis(100)))
-            .unwrap();
-        let SocketAddr::V4(endpoint) = socket.local_addr().unwrap() else {
-            unreachable!();
-        };
-        let (stop, stopped) = mpsc::channel();
-        let router = thread::spawn(move || {
-            let mut buffer = [0; 128];
-            let mut tcp_attempts = 0;
-            let mut udp_attempts = 0;
-            let mut deletes = Vec::new();
-            let unrelated = [(1, 42001), (2, 42000)];
-            let mut active = BTreeSet::from(unrelated);
-            loop {
-                if !matches!(stopped.try_recv(), Err(mpsc::TryRecvError::Empty)) {
-                    return (tcp_attempts, udp_attempts, deletes, active, unrelated);
-                }
-                let (length, sender) = match socket.recv_from(&mut buffer) {
-                    Ok(received) => received,
-                    Err(error)
-                        if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) =>
-                    {
-                        continue;
-                    }
-                    Err(error) => panic!("fake NAT-PMP router receive failed: {error}"),
-                };
-                let request = &buffer[..length];
-                if request == [0, 0] {
-                    socket
-                        .send_to(&[0, 128, 0, 0, 0, 0, 0, 1, 203, 0, 113, 9], sender)
-                        .unwrap();
-                    continue;
-                }
-                if length != 12 || request[0] != 0 || !matches!(request[1], 1 | 2) {
-                    continue;
-                }
-                let opcode = request[1];
-                let internal_port = u16::from_be_bytes([request[4], request[5]]);
-                let mut response = [0; 16];
-                response[1] = opcode | 0x80;
-                response[7] = 1;
-                response[8..10].copy_from_slice(&internal_port.to_be_bytes());
-                if request[8..12] == [0; 4] {
-                    deletes.push((opcode, internal_port, tcp_attempts, udp_attempts));
-                    // NAT-PMP port zero removes every mapping of this transport.
-                    active.retain(|(transport, port)| {
-                        *transport != opcode || (internal_port != 0 && *port != internal_port)
-                    });
-                } else {
-                    let lease_seconds: u32 = if opcode == 1 {
-                        udp_attempts += 1;
-                        if matches!(udp_attempts, 1 | 3) {
-                            response[3] = 4; // Out of Resources.
-                        }
-                        5
-                    } else {
-                        tcp_attempts += 1;
-                        7 + tcp_attempts
-                    };
-                    if response[3] == 0 {
-                        active.insert((opcode, internal_port));
-                        response[10..12].copy_from_slice(&(internal_port + 1000).to_be_bytes());
-                        response[12..16].copy_from_slice(&lease_seconds.to_be_bytes());
-                    }
-                }
-                socket.send_to(&response, sender).unwrap();
-            }
-        });
-
-        let config = NatConfig {
-            discovery_timeout_secs: 1,
-            ..NatConfig::default()
-        };
-        let fingerprint = MappingFingerprint {
-            source_ip: Ipv4Addr::LOCALHOST,
-            selection: ServerSelection::Explicit(endpoint),
-            mappings: vec![
-                MappingSpec {
-                    name: "ed2k_tcp".into(),
-                    protocol: TransportProtocol::Tcp,
-                    local_addr: SocketAddr::from((Ipv4Addr::LOCALHOST, 41000)),
-                    exposure: MappingExposure::Required,
-                    preferred_external_port: None,
-                },
-                MappingSpec {
-                    name: "kad_udp".into(),
-                    protocol: TransportProtocol::Udp,
-                    local_addr: SocketAddr::from((Ipv4Addr::LOCALHOST, 41001)),
-                    exposure: MappingExposure::Preferred,
-                    preferred_external_port: None,
-                },
-            ],
-        };
-        let mut state = WorkerState::default();
-        for (expected_tcp_lease, expected_udp) in [(8, false), (9, true), (10, false), (11, true)] {
-            let started = Instant::now();
-            let outcome = reconcile_selected(&mut state, &config, fingerprint.clone()).unwrap();
-            assert_eq!(outcome.mappings[0].protocol, TransportProtocol::Tcp);
-            assert_eq!(outcome.mappings.len(), if expected_udp { 2 } else { 1 });
-            assert_eq!(outcome.preferred_error.is_none(), expected_udp);
-            if expected_udp {
-                assert_eq!(outcome.mappings[1].protocol, TransportProtocol::Udp);
-            }
-            for mapping in outcome.mappings {
-                let local_port = mapping.local_addr.port();
-                assert_eq!(mapping.external_addr.port(), local_port + 1000);
-                let seconds = if mapping.protocol == TransportProtocol::Tcp {
-                    expected_tcp_lease
-                } else {
-                    5
-                };
-                let MappingLease::Finite { expires_at } = mapping.lease else {
-                    panic!("expected a finite NAT-PMP grant");
-                };
-                let granted = Duration::from_secs(seconds);
-                assert!((started + granted..=Instant::now() + granted).contains(&expires_at));
-            }
-        }
-
-        state
-            .client
-            .as_mut()
-            .unwrap()
-            .release_all(Duration::from_secs(1));
-        stop.send(()).unwrap();
-        let (tcp_attempts, udp_attempts, mut deletes, active, unrelated) = router.join().unwrap();
-        assert_eq!((tcp_attempts, udp_attempts), (4, 4));
-        deletes.sort_unstable();
-        assert_eq!(deletes, [(1, 41001, 4, 4), (2, 41000, 4, 4)]);
-        assert_eq!(active, BTreeSet::from(unrelated));
-    }
-}
+#[path = "pcpnatpmp/tests.rs"]
+mod tests;

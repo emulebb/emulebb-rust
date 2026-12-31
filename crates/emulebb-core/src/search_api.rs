@@ -207,15 +207,16 @@ impl EmulebbCore {
             .owner(&self.metadata_store, &self.state)?;
         Ok(owner.search_results_page(query).await?)
     }
-    /// Ephemeral active-search telemetry; settled/restarted sessions need no cache.
+    /// Current or recently settled progress. Missing evidence is not a zero count.
     pub async fn search_progress(&self, id: &str) -> Option<SearchProgress> {
-        self.state
-            .lock()
-            .await
+        let state = self.state.lock().await;
+        state
             .searches
             .get(id)
             .filter(|search| matches!(search.status.as_str(), "queued" | "running"))
-            .map(|search| search.progress.clone())
+            .map(|search| &search.progress)
+            .or_else(|| state.settled_search_progress.get(id))
+            .cloned()
     }
     /// Stop collection durably before releasing queued or running execution.
     pub async fn stop_search(&self, search_id: &str) -> Result<bool> {
@@ -265,18 +266,27 @@ fn automatic_search_queue_lane(
     match SearchQueueLane::for_method(&request.method) {
         Some(SearchQueueLane::Server) => Ok(SearchQueueLane::Server),
         Some(SearchQueueLane::Kad) => {
-            crate::kad_public_search::kad_public_search_keyword(&request.query)?;
+            crate::kad_public_search::eligible_keyword(request)?;
             Ok(SearchQueueLane::Kad)
+        }
+        // The queue only sees compatible lanes, even when the server is busy
+        // or comes online after Kad. Keep the original Automatic specification.
+        Some(SearchQueueLane::Auto) if request.min_complete_sources.is_some_and(|min| min > 0) => {
+            ensure!(
+                ed2k_enabled,
+                "minCompleteSources requires eD2K search to be enabled"
+            );
+            Ok(SearchQueueLane::Server)
         }
         Some(SearchQueueLane::Auto) => match (ed2k_enabled, kad_enabled) {
             (false, false) => bail!("search networks are disabled in settings.core"),
             (true, false) => Ok(SearchQueueLane::Server),
             (false, true) => {
-                crate::kad_public_search::kad_public_search_keyword(&request.query)?;
+                crate::kad_public_search::eligible_keyword(request)?;
                 Ok(SearchQueueLane::Kad)
             }
             (true, true) => Ok(
-                if crate::kad_public_search::kad_public_search_keyword(&request.query).is_ok() {
+                if crate::kad_public_search::eligible_keyword(request).is_ok() {
                     SearchQueueLane::Auto
                 } else {
                     SearchQueueLane::Server
