@@ -64,6 +64,110 @@ async fn admit_window(
 }
 
 #[tokio::test]
+async fn low_id_publication_preserves_due_work_until_same_binding_udp_renewal() {
+    let mut runtime = publish_loop_fixture("kad-udp-renewal").await;
+    runtime.server_state.write().await.client_id = Some(1);
+    runtime.dht.set_running(true);
+    let driver = runtime.dht.start();
+    let peer = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    join_private_index(&runtime.dht, &peer).await;
+
+    let authority = ReachabilityRuntimeAuthority::new();
+    let lease = authority.begin_runtime();
+    runtime.reachability = authority.reader();
+    let public = Ipv4Addr::new(192, 0, 2, 1);
+    lease.writer().set_fallback_public_ip(public);
+    runtime.dht.set_public_ip_for_udp_keys(Some(public)).await;
+    let binding = runtime.dht.udp_probe_binding();
+    let port = runtime.dht.bind_addr().unwrap().port();
+    let verify = |state: &mut KadFirewallState, helper: IpAddr, at: OffsetDateTime| {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        assert!(state.begin_udp_check_for_binding([helper], [port], at, binding, deadline));
+        assert!(matches!(
+            state.record_firewall_udp_packet(helper, 0, port, at),
+            FirewallUdpPacketOutcome::Open(_)
+        ));
+        assert_eq!(state.current_udp_verdict(binding, at), Some(true));
+    };
+
+    // Prime the same deadline index the publisher sampled before losing its route.
+    let mut schedule = kad_publish_schedule::KadPublishSchedule::new();
+    let entries = vec![ranked_publication_fixture(1), ranked_publication_fixture(2)];
+    let overdue = entries[0].file_hash.clone();
+    let first = entries[1].file_hash.clone();
+    let now = OffsetDateTime::now_utc();
+    schedule.hydrate_published(
+        MetadataKadOutboundPublish {
+            file_hash: overdue.clone(),
+            key: MetadataKadOutboundPublishKey::Source,
+            published_at_s: (now - time::SignedDuration::hours(6)).unix_timestamp(),
+            source_route: None,
+        },
+        now.unix_timestamp(),
+        Instant::now(),
+    );
+    let shared = runtime.transfer_runtime.shared_catalog();
+    shared.write().await.replace_with(entries);
+    kad_publishable_shared_files_at(
+        &runtime.transfer_runtime,
+        &mut schedule,
+        &runtime.file_publication,
+        None,
+        unix_time_millis(),
+    )
+    .await
+    .unwrap();
+
+    // Freshness must gate admission even before the requester clears its old verdict.
+    {
+        let mut state = runtime.kad_firewall.lock().await;
+        let expired = now - time::SignedDuration::hours(3);
+        verify(&mut state, "192.0.2.2".parse().unwrap(), expired);
+        assert_eq!(state.current_udp_verdict(binding, now), None);
+    }
+    let mut tasks = JoinSet::new();
+    let mut active = KadSharedPublishActiveCounts::default();
+    publish_kad_due_shared_files(&runtime, &mut schedule, &mut tasks, &mut active)
+        .await
+        .unwrap();
+    let blocked = kad_publish_diagnostics::snapshot(&runtime.diagnostics);
+    assert!(blocked.bootstrapped && !blocked.gate_allowed);
+    assert_eq!(blocked.phase, "blocked");
+    assert_eq!(blocked.gate_block_reason, "firewalledWithoutBuddyOrUdp");
+    assert_eq!(blocked.inspected_count, 0);
+    assert!(tasks.is_empty());
+    assert_eq!(blocked.coverage.first_source_due, 1);
+    assert_eq!(blocked.coverage.overdue_sources, 1);
+    assert_eq!(blocked.coverage.first_keyword_due, 2);
+    assert!(!blocked.coverage.capacity_limited);
+
+    {
+        let mut state = runtime.kad_firewall.lock().await;
+        assert!(state.udp_verified && state.udp_open);
+        assert!(state.expire_udp_verification_if_stale(now));
+        verify(&mut state, "192.0.2.3".parse().unwrap(), now);
+    }
+    publish_kad_due_shared_files(&runtime, &mut schedule, &mut tasks, &mut active)
+        .await
+        .unwrap();
+    let resumed = kad_publish_diagnostics::snapshot(&runtime.diagnostics);
+    assert!(resumed.gate_allowed && resumed.gate_block_reason.is_empty());
+    assert_eq!(resumed.phase, "publishing");
+    assert_eq!(resumed.source_attempted, 1);
+    assert_eq!(resumed.keyword_attempted, 1);
+    assert_eq!(
+        schedule.source_snapshot().unwrap().reachability,
+        SourcePublishReachability::DirectUdpCallback
+    );
+    assert!(!schedule.source_due(&overdue, Instant::now(), None));
+    assert!(schedule.source_due(&first, Instant::now(), None));
+    tasks.shutdown().await;
+    runtime.dht.close_transport();
+    driver.abort();
+    let _ = driver.await;
+}
+
+#[tokio::test]
 async fn same_ip_buddy_rotation_at_100k_preserves_other_work_and_pacing() {
     let runtime = publish_loop_fixture("kad-refresh-100k").await;
     let old: SocketAddrV4 = "192.0.2.8:4601".parse().unwrap();
