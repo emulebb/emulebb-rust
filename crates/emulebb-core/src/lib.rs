@@ -42,7 +42,7 @@ use emulebb_ed2k::{
         SearchCriteria, ServerUdpPollSchedule, ed2k_server_control_channel,
         ed2k_server_list_event_channel, new_ed2k_server_search_channel,
         publish_shared_catalog_via_background_session, request_callback_via_background_session,
-        request_callback_via_udp_server, run_ed2k_server_loop, search_keyword_udp_servers,
+        request_callback_via_udp_server, run_ed2k_server_loop,
         search_keyword_via_background_session,
     },
     ed2k_tcp::{
@@ -1235,7 +1235,7 @@ impl EmulebbCore {
             let dead_server_endpoints = self
                 .ed2k_dead_server_endpoints(config.dead_server_retries)
                 .await;
-            let operation = search_keyword_udp_servers(Ed2kUdpKeywordSearchOptions {
+            let operation = Ed2kUdpKeywordSearchOptions {
                 bind_ip: network.bind_ip,
                 config: &config,
                 excluded_endpoint: connected_server_endpoint,
@@ -1247,7 +1247,8 @@ impl EmulebbCore {
                     .is_some()
                     .then_some(&global_progress_sink),
                 cancel,
-            });
+            }
+            .stream();
             let Some(result) = search_queue_runtime::until_vpn_guard_revokes(
                 &egress,
                 search_observations::forward_ed2k(
