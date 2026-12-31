@@ -82,7 +82,7 @@ import {
   RestError,
   encodeSegment
 } from "./api";
-import { Action, CursorControls, EmptyRow, JsonPanel, Metric, PhoneRowActionButton, PhoneRowActions, phoneLayoutQuery, StatusPill, TableScroll, UpdateWarning } from "./components";
+import { Action, CursorControls, DownloadDestination, EmptyRow, missingDestination, JsonPanel, Metric, PhoneRowActionButton, PhoneRowActions, phoneLayoutQuery, StatusPill, TableScroll, UpdateWarning } from "./components";
 import {
   boolField,
   errorMessage,
@@ -119,7 +119,7 @@ type LinkOutcome = {
 
 /** Only confirmed per-link failures are independent. A lost reply, overloaded
  * listener or expired session stops this submission before the next write. */
-async function submitLinks(client: RestClient, links: string[], stopped: boolean, signal: AbortSignal) {
+async function submitLinks(client: RestClient, links: string[], stopped: boolean, category: string, signal: AbortSignal) {
   const rows: LinkOutcome[] = [];
   const retry: string[] = [];
   let stop = false;
@@ -137,7 +137,7 @@ async function submitLinks(client: RestClient, links: string[], stopped: boolean
           if (signal.aborted) throw new OperationCancelledError();
           try {
             return await client.postWithStatus<DownloadSummary>("downloads", {
-              source: { type: "ed2k-link", link }, intent: stopped ? "stopped" : "started", redownload,
+              source: { type: "ed2k-link", link }, intent: stopped ? "stopped" : "started", category: category || null, redownload,
             }, signal);
           } catch (caught) {
             if (signal.aborted) throw new OperationCancelledError();
@@ -471,6 +471,8 @@ export function useDownloads(props: DownloadsViewProps, options?: {
   const [handoff, setHandoff] = useState(() => readEd2kHandoff(window.location.hash));
   const [ed2kLinks, setEd2kLinks] = useState(handoff?.link ?? "");
   const [stoppedCreate, setStoppedCreate] = useState(false);
+  const [linkCategory, setLinkCategory] = useState("");
+  const linkCategoryMissing = missingDestination(props.categories, linkCategory);
   const [linkResults, setLinkResults] = useState<LinkOutcome[]>([]);
   const [submittingLinks, setSubmittingLinks] = useState(false);
   const linkController = useRef<AbortController | null>(null);
@@ -546,14 +548,14 @@ export function useDownloads(props: DownloadsViewProps, options?: {
     const links = transferLinksFromText(ed2kLinks);
     if (!links.length) throw new Error("At least one eD2K link is required");
     if (linksError) throw new Error(linksError);
-    if (linkController.current) throw new OperationCancelledError();
+    if (linkController.current || linkCategoryMissing) throw new OperationCancelledError();
     const controller = new AbortController();
     linkController.current = controller;
     setSubmittingLinks(true);
     setLinkResults([]);
     consumeHandoff();
     try {
-      const { rows, retry } = await submitLinks(props.client, links, stoppedCreate, controller.signal);
+      const { rows, retry } = await submitLinks(props.client, links, stoppedCreate, linkCategory, controller.signal);
       if (controller.signal.aborted) throw new OperationCancelledError();
       setLinkResults(rows);
       setEd2kLinks(retry.join("\n"));
@@ -578,6 +580,7 @@ export function useDownloads(props: DownloadsViewProps, options?: {
     view, setView, category, setCategory, cursor, page, loading, listError,
     handoff, ed2kLinks, setEd2kLinks, stoppedCreate, setStoppedCreate, selectedId,
     details, detailError, selectDownload, linksError, submittingLinks, linkResults, consumeHandoff, changePage, createDownloads, remove,
+    linkCategory, setLinkCategory, linkCategoryMissing,
     refreshName: () => setNameRevision((value) => value + 1)
   };
 }
@@ -624,7 +627,7 @@ export function DownloadsView(props: DownloadsViewProps) {
     view, setView, category, setCategory, cursor, page, loading, listError,
     handoff, ed2kLinks, setEd2kLinks, stoppedCreate, setStoppedCreate, selectedId,
     details, detailError, selectDownload, linksError, submittingLinks, linkResults, consumeHandoff, changePage, createDownloads, remove,
-    refreshName
+    linkCategory, setLinkCategory, linkCategoryMissing, refreshName
   } = useDownloads(props, { initialView: "all", onSelectionChange: () => setBrowse(null) });
   const detailSection = detailSelection?.id === selectedId ? detailSelection.section : "info";
   const showsDetailSection = (section: DownloadDetailSection) => !phoneLayout || detailSection === section;
@@ -698,8 +701,10 @@ export function DownloadsView(props: DownloadsViewProps) {
         <form class="form-row" onSubmit={(event) => { event.preventDefault(); void props.run(createDownloads, "Link results updated"); }}>
           <textarea class="form-control" aria-label="eD2K links" value={ed2kLinks} disabled={submittingLinks}
             placeholder="One eD2K link per line" aria-invalid={linksError ? "true" : "false"} onInput={(event) => setEd2kLinks(event.currentTarget.value)} />
+          <DownloadDestination label="Link destination" categories={props.categories} value={linkCategory}
+            onChange={setLinkCategory} disabled={submittingLinks} />
           <label class="check"><input class="form-check-input" type="checkbox" disabled={submittingLinks} checked={stoppedCreate} onInput={(event) => setStoppedCreate(event.currentTarget.checked)} />Stopped</label>
-          <button class="btn" type="submit" disabled={submittingLinks || Boolean(linksError) || !ed2kLinks.trim()}><Download size={16} />Add links</button>
+          <button class="btn" type="submit" disabled={submittingLinks || linkCategoryMissing || Boolean(linksError) || !ed2kLinks.trim()}><Download size={16} />Add links</button>
           {handoff && <button class="btn" type="button" onClick={() => { consumeHandoff(); setEd2kLinks(""); }}>Cancel links</button>}
         </form>
         {linksError && <p class="field-error">{linksError}</p>}
@@ -911,6 +916,14 @@ function SourceBrowsePanel(props: { path: string; peer: string; client: RestClie
   const [directory, setDirectory] = useState("");
   const [selection, setSelection] = useState<Map<string, BrowseSelection>>(new Map());
   const downloads = useContext(PeerDownloadQueue);
+  const setBrowsing = downloads?.setBrowsing;
+  useLayoutEffect(() => {
+    setBrowsing?.(true);
+    return () => setBrowsing?.(false);
+  }, [setBrowsing]);
+  const [destination, setDestination] = useState("");
+  const categories = downloads?.categories ?? [];
+  const destinationMissing = missingDestination(categories, destination);
   const [stopped, setStopped] = useState(false);
   const [review, setReview] = useState(false);
   const listing = useRef("");
@@ -1007,9 +1020,9 @@ function SourceBrowsePanel(props: { path: string; peer: string; client: RestClie
     return next;
   });
   const queue = () => {
-    if (page?.status !== "complete") return;
+    if (destinationMissing || page?.status !== "complete") return;
     const source = savedAt === null ? { peer: props.peer, browseId } : { peer: props.peer, savedAt };
-    if (downloads?.submit(source, stopped ? "stopped" : "started", [...selection.values()])) {
+    if (downloads?.submit(source, { intent: stopped ? "stopped" : "started", category: destination }, [...selection.values()])) {
       setSelection(new Map());
     }
   };
@@ -1033,9 +1046,10 @@ function SourceBrowsePanel(props: { path: string; peer: string; client: RestClie
         onInput={(event) => {setOffset(0); setFilter(event.currentTarget.value);}} />
       <button type="button" class="btn" disabled={!directory} onClick={() => {setOffset(0); setDirectory("");}}>All folders</button>
       {directory && <span>{directory}</span>}
+      <DownloadDestination label="Peer download destination" categories={categories} value={destination} onChange={setDestination} />
       <label class="check"><input class="form-check-input" type="checkbox" checked={stopped}
         onInput={event => setStopped(event.currentTarget.checked)} />Add stopped</label>
-      <button type="button" class="btn" disabled={!downloads?.ready || !selection.size || page?.status !== "complete"} onClick={queue}>
+      <button type="button" class="btn" disabled={!downloads?.ready || destinationMissing || !selection.size || page?.status !== "complete"} onClick={queue}>
         Queue selected ({selection.size})
       </button>
       <button type="button" class="btn" disabled={!selection.size} onClick={() => setSelection(new Map())}>Clear selection</button>
@@ -1186,7 +1200,7 @@ export function SearchView(props: SearchViewProps) {
   const [album, setAlbum] = useState("");
   const [artist, setArtist] = useState("");
   const [category, setCategory] = useState("");
-  const categoryRemoved = category !== "" && !props.categories.includes(category);
+  const categoryRemoved = missingDestination(props.categories, category);
   const [paused, setPaused] = useState(false);
   const [observationSelection, setObservationSelection] = useState<{ session: string; claim: string } | null>(null);
   const queryInput = useRef<HTMLInputElement>(null);
@@ -1557,14 +1571,7 @@ export function SearchView(props: SearchViewProps) {
             <option value="bitrateKbps:desc">Bitrate, highest first</option>
             <option value="codec:asc">Codec, A–Z</option>
           </select>
-              <select class="form-select" aria-label="Download destination" value={category} onInput={(event) => setCategory(event.currentTarget.value)}>
-                <option value="">Download uncategorized</option>
-                {categoryRemoved && <option value={category} disabled>{category} (unavailable)</option>}
-                {props.categories.map((name) => (
-                  <option key={name} value={name}>Download to {name}</option>
-                ))}
-              </select>
-              {categoryRemoved && <span role="alert">Choose a new download destination. The selected category is unavailable.</span>}
+          <DownloadDestination label="Download destination" categories={props.categories} value={category} onChange={setCategory} />
               <label class="check">
                 <input class="form-check-input" type="checkbox" checked={paused} onInput={(event) => setPaused(event.currentTarget.checked)} />
                 Queue paused
@@ -3586,8 +3593,21 @@ function WelcomePeers(props: { client: RestClient; hash?: string; onBrowse: (pee
   </section>;
 }
 
-export function FriendsView(props: { friends: Friend[]; client: RestClient; run: RunFunction }) {
+export function FriendsView(props: { refreshGeneration: number; client: RestClient; run: RunFunction }) {
   const [view, setView] = useState<"known" | "friends">("known");
+  const [friends, setFriends] = useState<Friend[]>([]);
+  const [friendsError, setFriendsError] = useState("");
+  const readFriends = useCallback(async (signal: AbortSignal) => {
+    try {
+      const page = await props.client.get<Page<Friend>>("friends", signal);
+      if (signal.aborted) return;
+      setFriends(page.items ?? []);
+      setFriendsError("");
+    } catch (caught) {
+      if (!signal.aborted) setFriendsError(errorMessage(caught));
+    }
+  }, [props.client]);
+  useRefreshRead(view === "friends" ? readFriends : null, props.refreshGeneration);
   const [friendHash, setFriendHash] = useState("");
   const [browsePeer, setBrowsePeer] = useState<KnownPeer | null>(null);
   const [userHash, setUserHash] = useState("");
@@ -3625,8 +3645,9 @@ export function FriendsView(props: { friends: Friend[]; client: RestClient; run:
     <section class="panel card">
       <div class="section-title">
         <h2>Friends</h2>
-        <span>{props.friends.length} peers</span>
+        <span>{friends.length} peers</span>
       </div>
+      {friendsError && <p class="notice" role="alert">{friendsError}</p>}
       <form class="form-row" onSubmit={(event) => {
         event.preventDefault();
         void props.run(create, "Friend added");
@@ -3651,7 +3672,7 @@ export function FriendsView(props: { friends: Friend[]; client: RestClient; run:
             </tr>
           </thead>
           <tbody>
-            {props.friends.map((friend) => {
+            {friends.map((friend) => {
               const hash = friend.userHash ?? "";
               return (
                 <tr key={hash}>
@@ -3664,7 +3685,7 @@ export function FriendsView(props: { friends: Friend[]; client: RestClient; run:
                 </tr>
               );
             })}
-            {props.friends.length === 0 && <EmptyRow colSpan={5} text="No friends." />}
+            {!friendsError && friends.length === 0 && <EmptyRow colSpan={5} text="No friends." />}
           </tbody>
         </table>
       </TableScroll>

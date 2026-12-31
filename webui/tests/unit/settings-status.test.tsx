@@ -20,7 +20,7 @@ function mount(options: { nat?: Promise<NatStatus>; editorError?: Error; vpnErro
   const values: Record<string, unknown> = {
     app: { version: "test" },
     capabilities: {},
-    "snapshot?limit=500": {},
+    "snapshot?limit=1": {},
     "logs?limit=300": [],
     "settings/surface": settingsSurfaceFixture,
     network: { binding: { activeInterfaceName: "fixture0" } },

@@ -54,6 +54,10 @@ for (const width of [320, 390]) {
     await page.getByRole("button", { name: "Connect", exact: true }).click();
     const input = page.getByRole("textbox", { name: "eD2K links" });
     await expect(input).toHaveValue(link);
+    await expect(page.getByRole("combobox", { name: "Link destination" })).toHaveValue("");
+    const stopped = page.getByRole("checkbox", { name: "Stopped", exact: true });
+    expect(await stopped.evaluate(box => box.clientWidth === box.clientHeight)).toBe(true);
+    await expectNoOverflow(page);
     expect(requests.some((request) => request.method === "POST" && request.path === "downloads")).toBe(false);
     await page.getByRole("button", { name: "Add links", exact: true }).click();
     await expect.poll(() => requests.find((request) => request.method === "POST" && request.path === "downloads")?.body).toContain(link);
