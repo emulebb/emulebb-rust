@@ -778,7 +778,7 @@ fn test_select_phase2_contacts_respects_fanout_ceiling() {
 /// not just for one per-node `query_timeout` window. Here a SEARCH_RES arrives
 /// well after `query_timeout` has elapsed but comfortably before `deadline`;
 /// the previous code capped the phase at `query_timeout` and dropped it.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn test_run_search_phase_collects_results_after_query_timeout_until_deadline() {
     let transport = Arc::new(MockTransport::new("127.0.0.1:0".parse().unwrap()));
     let injector = transport.injector();
@@ -963,7 +963,7 @@ async fn test_run_search_phase_cancellation_unregisters_search_response() {
     );
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn test_run_search_phase_collects_multiple_search_res_packets() {
     use emulebb_kad_proto::{TagValue, tag_name};
 
@@ -1100,7 +1100,7 @@ async fn test_run_search_phase_collects_multiple_search_res_packets() {
     }
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn test_run_search_phase_replays_plain_keyword_request_shape() {
     let transport = Arc::new(MockTransport::new("127.0.0.1:0".parse().unwrap()));
     let rpc = RpcManager::new(
@@ -1157,7 +1157,7 @@ async fn test_run_search_phase_replays_plain_keyword_request_shape() {
     assert!(request.restrictive_payload.is_empty());
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn test_run_search_phase_replays_restrictive_keyword_payload() {
     let transport = Arc::new(MockTransport::new("127.0.0.1:0".parse().unwrap()));
     let rpc = RpcManager::new(
@@ -1213,7 +1213,7 @@ async fn test_run_search_phase_replays_restrictive_keyword_payload() {
     assert_eq!(request, restrictive_request);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn test_run_search_phase_replays_source_request_wire_shape() {
     let transport = Arc::new(MockTransport::new("127.0.0.1:0".parse().unwrap()));
     let rpc = RpcManager::new(
@@ -1468,7 +1468,7 @@ async fn admitted_source_walk_without_lookup_replies_does_not_dispatch() {
     driver.abort();
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn test_run_search_phase_walks_one_contact_per_jumpstart_tick() {
     let transport = Arc::new(MockTransport::new("127.0.0.1:0".parse().unwrap()));
     let rpc = RpcManager::new(
@@ -1513,12 +1513,8 @@ async fn test_run_search_phase_walks_one_contact_per_jumpstart_tick() {
                         },
                     },
                     target,
-                    // This is a wall-clock test (the worker schedules on
-                    // the runtime clock), so the windows are sized generously to
-                    // tolerate scheduler jitter when the suite runs under parallel
-                    // load: first emit ~60ms (idle grace), second ~260ms (one
-                    // jumpstart tick later). The two drains below sample at 150ms
-                    // and 350ms, leaving ~90ms of slack on each side.
+                    // The first send follows the 60 ms idle grace. Sample
+                    // between sends and again after the next 200 ms tick.
                     query_timeout: Duration::from_millis(640),
                     emit_deadline: Instant::now() + Duration::from_millis(900),
                     response_deadline: Instant::now() + Duration::from_millis(900),
@@ -1548,7 +1544,7 @@ async fn test_run_search_phase_walks_one_contact_per_jumpstart_tick() {
     run.await.unwrap();
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn test_run_traversal_obfuscates_phase1_queries_for_fresh_contacts() {
     let transport = Arc::new(MockTransport::new("127.0.0.1:0".parse().unwrap()));
     let injector = transport.injector();
@@ -2069,7 +2065,7 @@ async fn test_value_lookup_phase_still_fans_out_alpha_initial_reqs() {
     );
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn maximize_more_results_reasks_four_distinct_responders_on_wire() {
     let transport = Arc::new(MockTransport::new("127.0.0.1:0".parse().unwrap()));
     let injector = transport.injector();
@@ -2446,7 +2442,7 @@ fn find_buddy_req_count_is_the_store_contact_count() {
 
 /// Every KADEMLIA2_REQ of the buddy walk must carry the STORE contact count
 /// byte on the wire (previously the walk was a FindNode lookup asking 0x0B).
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn test_find_buddy_walk_req_carries_store_contact_count() {
     let transport = Arc::new(MockTransport::new("127.0.0.1:0".parse().unwrap()));
     let rpc = RpcManager::new(
@@ -2504,7 +2500,7 @@ async fn test_find_buddy_walk_req_carries_store_contact_count() {
 /// target id + own client hash + own TCP port) goes to EACH responded contact
 /// that passes SEARCHTOLERANCE (Search.cpp:536); a too-distant responder is
 /// never asked.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn test_find_buddy_action_walk_targets_each_tolerated_responder() {
     let transport = Arc::new(MockTransport::new("127.0.0.1:0".parse().unwrap()));
     let rpc = RpcManager::new(
@@ -2595,16 +2591,8 @@ async fn test_find_buddy_action_walk_targets_each_tolerated_responder() {
 /// counts as one answer (Search.cpp:892) and the manager stops the search at
 /// SEARCHFINDBUDDY_TOTAL (SearchManager.cpp:324), so at most 10 responders are
 /// ever asked per search round.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn test_find_buddy_walk_replaces_refused_ips_within_the_oracle_answer_target() {
-    let transport = Arc::new(MockTransport::new("127.0.0.1:0".parse().unwrap()));
-    let rpc = RpcManager::new(
-        Arc::clone(&transport),
-        ObfuscationLayer::new(NodeId::ZERO, 0, false),
-        RpcConfig::default(),
-    );
-    let _handle = rpc.start();
-
     let target = NodeId::from_bytes([0x55; 16]);
     let responded: Vec<TraversalContact> = (1u8..=12)
         .map(|n| {
@@ -2612,7 +2600,7 @@ async fn test_find_buddy_walk_replaces_refused_ips_within_the_oracle_answer_targ
             id[15] ^= n;
             TraversalContact {
                 id: NodeId::from_bytes(id),
-                addr: format!("192.168.1.{n}:4672").parse().unwrap(),
+                addr: SocketAddr::from(([192, 168, 1, n], 4672)),
                 tcp_port: 0,
                 version: 9,
             }
@@ -2641,19 +2629,48 @@ async fn test_find_buddy_walk_replaces_refused_ips_within_the_oracle_answer_targ
     candidates[10].state = CandidateState::Responded;
     assert!(lookup_phase_done(&candidates, &kind, 10));
 
-    let _ = run_search_phase(
+    // Four initial credits plus six refills at 4 packets/s fit in two
+    // seconds. At 1.4 s the final send must recheck its deadline after
+    // waiting for credit. A paused clock isolates both cases from OS load.
+    assert_buddy_dispatch(&responded, kind.clone(), target, Duration::from_secs(2), 10).await;
+    assert_buddy_dispatch(&responded, kind, target, Duration::from_millis(1400), 9).await;
+}
+
+async fn assert_buddy_dispatch(
+    responded: &[TraversalContact],
+    kind: TraversalKind,
+    target: NodeId,
+    budget: Duration,
+    expected_sent: usize,
+) {
+    use emulebb_kad_proto::constants::SEARCHFINDBUDDY_TOTAL;
+
+    let transport = Arc::new(MockTransport::new("127.0.0.1:0".parse().unwrap()));
+    let rpc = RpcManager::new(
+        Arc::clone(&transport),
+        ObfuscationLayer::new(NodeId::ZERO, 0, false),
+        RpcConfig {
+            class_budgets: emulebb_kad_net::RpcClassBudgetConfig {
+                interactive_max_outbound_pps: 4,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    );
+    let driver = rpc.start();
+
+    let deadline = Instant::now() + budget;
+    let phase = run_search_phase(
         &rpc,
         SearchPhaseConfig {
             dispatch_finished: None,
-            responded: &responded,
+            responded,
             kind,
             target,
             query_timeout: Duration::from_millis(30),
-            // Generous budget: OS timer granularity paces each jump-start emit
-            // well above the nominal 1 ms tick; only the send count matters.
-            emit_deadline: Instant::now() + Duration::from_secs(2),
-            response_deadline: Instant::now() + Duration::from_secs(2),
-            phase2_fanout: emulebb_kad_proto::constants::SEARCHFINDBUDDY_TOTAL,
+            emit_deadline: deadline,
+            response_deadline: deadline,
+            phase2_fanout: SEARCHFINDBUDDY_TOTAL,
             last_lookup_response_at: None,
             jumpstart_idle_grace: Duration::ZERO,
             jumpstart_tick: Duration::from_millis(1),
@@ -2663,14 +2680,17 @@ async fn test_find_buddy_walk_replaces_refused_ips_within_the_oracle_answer_targ
         },
     )
     .await;
+    driver.abort();
 
-    let outgoing = transport.drain_outgoing();
     assert_eq!(
-        outgoing.len(),
-        emulebb_kad_proto::constants::SEARCHFINDBUDDY_TOTAL,
-        "the walk must ask exactly SEARCHFINDBUDDY_TOTAL responders"
+        phase.dispatch,
+        Phase2DispatchStats {
+            attempted: SEARCHFINDBUDDY_TOTAL,
+            sent: expected_sent,
+        }
     );
-    let asked: HashSet<_> = outgoing
+    let asked: Vec<_> = transport
+        .drain_outgoing()
         .into_iter()
         .map(|(addr, bytes)| {
             let KadPacket::FindBuddyReq(sent) = KadPacket::decode(&bytes).unwrap() else {
@@ -2680,7 +2700,11 @@ async fn test_find_buddy_walk_replaces_refused_ips_within_the_oracle_answer_targ
             addr
         })
         .collect();
-    assert!(!asked.contains(&responded[0].addr));
-    assert!(asked.contains(&responded[10].addr));
-    assert!(!asked.contains(&responded[11].addr));
+    // Skip the refused first IP and walk the nearest remaining contacts
+    // in order, with neither duplicates nor a request to the spare.
+    let expected: Vec<_> = responded[1..=expected_sent]
+        .iter()
+        .map(|contact| contact.addr)
+        .collect();
+    assert_eq!(asked, expected);
 }
