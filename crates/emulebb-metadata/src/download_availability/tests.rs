@@ -102,6 +102,7 @@ fn delivered_fact_survives_terminal_internal_retirement() {
         .unwrap();
     assert_eq!(step.key, job.token.job_id.get());
     assert!(step.candidate.is_some());
+    assert!(!store.has_unfinished_download(&[0x51; 16]).unwrap());
     assert!(
         store
             .active_download_job(&request().file_hash)
@@ -279,6 +280,62 @@ fn admission_refuses_external_writer_and_restores_normal_busy_policy() {
     drop(writer);
     drop(store);
     std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn unfinished_download_reads_fresh_wal_commits_while_the_writer_is_held() {
+    let root = tempfile::tempdir().unwrap();
+    let store = MetadataStore::open(root.path().join("availability.sqlite")).unwrap();
+    let hash = [0x51; 16];
+    assert!(!store.has_unfinished_download(&hash).unwrap());
+    let job = store.admit_download_job(&request()).unwrap().job;
+    std::thread::scope(|scope| {
+        let mut writer = store.connection().unwrap();
+        let tx = writer.transaction().unwrap();
+        assert!(crate::transfer_store::request_job_removal(&tx, job.token.job_id, false).unwrap());
+        let (send, receive) = std::sync::mpsc::channel();
+        let reader = store.clone();
+        scope.spawn(move || {
+            let _ = send.send(reader.has_unfinished_download(&hash));
+        });
+        // A reader using the writer mutex would stall here. Keep the wait
+        // bounded so the writer is released even if the assertion fails.
+        assert!(
+            receive
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap()
+                .unwrap()
+        );
+        tx.commit().unwrap();
+    });
+    assert!(!store.has_unfinished_download(&hash).unwrap());
+    let mut stopped = request();
+    stopped.intent = DownloadIntent::Stopped;
+    assert!(store.admit_download_job(&stopped).unwrap().created);
+    assert!(store.has_unfinished_download(&hash).unwrap());
+}
+
+#[test]
+fn unfinished_download_seeks_the_active_index_without_scanning_history() {
+    let store = MetadataStore::in_memory().unwrap();
+    let conn = store.download_read_connection().unwrap();
+    let plan = conn
+        .prepare(&format!("EXPLAIN QUERY PLAN {UNFINISHED_DOWNLOAD_SQL}"))
+        .unwrap()
+        .query_map([&[0x51u8; 16][..]], |row| row.get::<_, String>(3))
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap();
+    // SELECT EXISTS also emits a SCAN CONSTANT ROW step.
+    assert!(
+        plan.iter().any(|step| step.contains("SEARCH k ")),
+        "{plan:?}"
+    );
+    assert!(
+        plan.iter().any(|step| step.contains("SEARCH j ")
+            && step.contains("download_jobs_unremoved_unfinished_content_idx")),
+        "{plan:?}"
+    );
 }
 
 #[test]
