@@ -36,7 +36,60 @@
 //! connection switches, so it remains an explicit map rather than one aggregate.
 
 use std::collections::VecDeque;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
+
+use emulebb_metadata::JobToken;
+use parking_lot::Mutex;
+
+/// A promoted download can change the durable token before it has a
+/// resident partfile. Keep its reask slot dormant through hydration.
+/// Dropping the plan on cancellation or error removes the hold as well.
+#[must_use]
+pub struct ReaskSelection {
+    coordinator: Arc<Mutex<Ed2kDownloadCoordinator>>,
+    queued: JobToken,
+}
+
+impl ReaskSelection {
+    pub fn queued(&self) -> JobToken {
+        self.queued
+    }
+}
+
+impl Drop for ReaskSelection {
+    fn drop(&mut self) {
+        let mut coordinator = self.coordinator.lock();
+        let holds = &mut coordinator.selecting;
+        if let Some(index) = holds.iter().position(|token| *token == self.queued) {
+            holds.swap_remove(index);
+        }
+    }
+}
+
+impl super::Ed2kTransferRuntime {
+    /// Called once per promoted slot, before advancing the stored generation.
+    pub fn hold_reasks_for_selection(&self, queued: JobToken) -> ReaskSelection {
+        let coordinator = Arc::clone(&self.download_coordinator);
+        coordinator.lock().selecting.push(queued);
+        ReaskSelection {
+            coordinator,
+            queued,
+        }
+    }
+
+    pub(crate) fn selecting_reasks(&self, current: JobToken) -> bool {
+        self.download_coordinator
+            .lock()
+            .selecting
+            .iter()
+            .any(|queued| {
+                queued.job_id == current.job_id
+                    && (queued.generation == current.generation
+                        || queued.generation.checked_add(1) == Some(current.generation))
+            })
+    }
+}
 
 /// Master `CPreferences::GetRecommendedMaxConnections()` default ceiling (the
 /// value used when the real Windows TCP cap is unlimited / large): 500.
@@ -163,6 +216,8 @@ pub struct Ed2kDownloadCoordinator {
     /// Round-robin cursor into the file list for fair reask selection
     /// (master `m_lastfile` / `m_udcounter` rotation).
     reask_cursor: usize,
+    /// One scalar token per promoted slot, independent of retained job count.
+    selecting: Vec<JobToken>,
     /// Instant the last global reask slot was granted, for pacing.
     last_reask_at: Option<Instant>,
 }
@@ -178,6 +233,7 @@ impl Ed2kDownloadCoordinator {
             connection_average_samples: 0,
             last_connection_average_sample_at: None,
             reask_cursor: 0,
+            selecting: Vec::new(),
             last_reask_at: None,
         }
     }

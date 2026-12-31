@@ -1,23 +1,9 @@
 use super::super::service::TransferReaskInfo;
 use super::*;
+use crate::ed2k_transfer::test_support::admit_protocol_job as admitted_job;
 use crate::reachability::{ReachabilityRuntimeAuthority, ReachabilityRuntimeLease};
 
-fn admitted_job(hash: Ed2kHash) -> (emulebb_metadata::MetadataStore, emulebb_metadata::JobToken) {
-    let store = emulebb_metadata::MetadataStore::in_memory().unwrap();
-    let token = store
-        .admit_download_job(&emulebb_metadata::DownloadJobRequest {
-            file_hash: hash.to_string(),
-            display_name: "reask.bin".to_owned(),
-            expected_size_bytes: Some(16),
-            category_id: None,
-            intent: emulebb_metadata::DownloadIntent::Started,
-            piece_size: crate::ed2k_transfer::ED2K_PART_SIZE,
-        })
-        .unwrap()
-        .job
-        .token;
-    (store, token)
-}
+mod buddy_waiter;
 
 fn service() -> (ReaskService, ReachabilityRuntimeLease) {
     let authority = ReachabilityRuntimeAuthority::new();
@@ -729,40 +715,6 @@ fn remove_command_for_unknown_endpoint_releases_no_lease() {
 }
 
 #[test]
-fn near_front_buddy_rank_wakes_the_job_without_releasing_a_direct_lease() {
-    let file_hash = Ed2kHash::from_bytes([0x33; 16]);
-    let lease_endpoint = (Ipv4Addr::new(198, 51, 100, 9), 4662);
-    let (_job_store, job_token) = admitted_job(file_hash);
-    let events = routed_reply_events(
-        job_token,
-        ReaskAction::UpdatedRank(UNLEASED_REENGAGE_RANK),
-        file_hash,
-        lease_endpoint,
-        None,
-        None,
-    );
-    assert!(matches!(events.as_slice(), [ReaskEvent::SourceReleased {
-        job_token: token, endpoint, lease_id: None, retry_tcp: Some(ready),
-                    preferred_swap: None,
-    }] if *token == job_token && *endpoint == lease_endpoint && *ready == file_hash));
-}
-
-#[test]
-fn deep_buddy_rank_keeps_its_reask() {
-    let file_hash = Ed2kHash::from_bytes([0x44; 16]);
-    let (_job_store, job_token) = admitted_job(file_hash);
-    let events = routed_reply_events(
-        job_token,
-        ReaskAction::UpdatedRank(UNLEASED_REENGAGE_RANK + 1),
-        file_hash,
-        (Ipv4Addr::new(198, 51, 100, 10), 4662),
-        None,
-        None,
-    );
-    assert!(events.is_empty(), "deep rank must keep reasking");
-}
-
-#[test]
 fn dropped_source_is_dead_listed_then_releases_its_lease() {
     // UDP FNF (oracle UDPReaskFNF, DownloadClient.cpp:1774-1795): the source is
     // dead-listed BEFORE its lease is released, so the 45-minute block gates
@@ -775,6 +727,7 @@ fn dropped_source_is_dead_listed_then_releases_its_lease() {
     let events = routed_reply_events(
         job_token,
         ReaskAction::DropSource,
+        false,
         hash,
         lease_endpoint,
         Some(71),
@@ -958,10 +911,38 @@ async fn queued_tcp_preference_is_direct_and_rechecks_alternate_file_and_peer_cl
 }
 
 fn reask_info(_: &Ed2kHash) -> TransferReaskInfo {
-    TransferReaskInfo {
-        file_size: None,
-        part_status: None,
-        complete_source_count: 0,
+    TransferReaskInfo::default()
+}
+
+#[test]
+fn changed_local_ipv4_skips_direct_reask_without_penalty_until_the_tcp_deadline() {
+    use crate::ed2k_client_udp::FILE_REASK_TIME;
+    let hash = Ed2kHash([0x88; 16]);
+    let (_store, token) = admitted_job(hash);
+    for last in [9, 10] {
+        let (mut svc, lease) = service();
+        let (events, _rx) = reask_event_channel();
+        let start = reask_now();
+        let request = direct_waiter(token, hash, start);
+        let endpoint = request.endpoint;
+        apply_reask_command(&mut svc, &events, ReaskCommand::Register(request));
+        lease
+            .writer()
+            .set_fallback_public_ip(Ipv4Addr::new(203, 0, 113, last));
+        let deadline = start + FILE_REASK_TIME;
+        let due = deadline - Duration::from_secs(90);
+        let refresh = svc.tick(due, REASK_REPLY_TIMEOUT, reask_info);
+        assert_eq!(refresh.send.len(), usize::from(last == 9));
+        assert!(refresh.retry_tcp.is_empty());
+        assert!(svc.due_file_hashes(due).is_empty());
+        let source = svc.source(endpoint).unwrap();
+        assert_eq!(source.tcp_eligible_at, Some(deadline));
+        assert_eq!((source.udp_total, source.udp_failed), (0, 0));
+        let retry = svc.tick(deadline, REASK_REPLY_TIMEOUT, reask_info);
+        assert!(retry.send.is_empty() && retry.timed_out.is_empty());
+        assert_eq!(retry.retry_tcp.len(), 1);
+        assert_eq!(retry.retry_tcp[0].lease_id, Some(73));
+        assert_eq!(svc.source_count(), 0);
     }
 }
 
@@ -1095,77 +1076,6 @@ async fn four_udp_losses_survive_tcp_handoffs_then_a_quiet_route_recovers() {
             .unwrap()
             .udp_failed,
         0
-    );
-}
-
-#[tokio::test]
-async fn buddy_reask_ack_never_advertises_a_direct_source() {
-    use crate::ed2k_client_udp::registry::ReaskPartStatusSnapshot;
-    use crate::ed2k_transfer::{DownloadRouteSource, test_support::admit_download_job};
-    let dht = reask_test_node().await;
-    let dir = tempfile::tempdir().unwrap();
-    let runtime = Ed2kTransferRuntime::load_or_create(dir.path()).unwrap();
-    let file = Ed2kHash([0x73; 16]);
-    let job = admit_download_job(&runtime, file, "reask.bin".into(), 16);
-    drop(runtime.ensure_job(&job).await.unwrap());
-    let (mut svc, _reachability) = service();
-    let (events, mut rx) = reask_event_channel();
-    let user = [0x42; 16];
-    let mut advertised = Vec::new();
-    for (last, low_id, hash) in [
-        (10, true, Some(user)),
-        (11, true, None),
-        (12, false, Some([0x43; 16])),
-    ] {
-        let now = reask_now();
-        let mut args = direct_waiter(job.token, file, now);
-        args.endpoint.0 = Ipv4Addr::new(198, 51, 100, last);
-        let udp = args.endpoint;
-        args.initial_reask_delay = Duration::ZERO;
-        args.user_hash = hash;
-        if low_id {
-            args.low_id = true;
-            args.lease_id = None;
-            args.last_tcp_file_request = None;
-            args.buddy_endpoint = Some((Ipv4Addr::new(192, 0, 2, last), 4672));
-            args.buddy_id = Some([last; 16]);
-        }
-        apply_reask_command(&mut svc, &events, ReaskCommand::Register(args));
-        let snapshot = ReaskPartStatusSnapshot::new(Some(16), &[false]);
-        assert!(svc.mark_reask_sent(udp, Some(snapshot), reask_now()));
-        deliver_rank_ack(&mut svc, &dht, &runtime, &events, [0x10; 16], udp, 27).await;
-        assert_eq!(svc.source(udp).unwrap().last_rank, Some(27));
-        assert!(rx.try_recv().is_err());
-        advertised.clear();
-        runtime.visit_live_source_protocol(job.token, |ep, _, _, _| {
-            advertised.push(ep);
-            true
-        });
-        if low_id {
-            assert!(
-                advertised.is_empty(),
-                "Buddy ACK exposed {advertised:?} as directly reachable"
-            );
-        } else {
-            assert_eq!(advertised, [SocketAddr::from((udp.0, 4662))]);
-        }
-    }
-    assert_eq!(runtime.live_download_source_count(job.token), 2);
-    runtime.with_live_download_source_stats(
-        job.token,
-        DownloadRouteSource::KadLowId(user),
-        |stats| {
-            let stats = stats.unwrap();
-            assert_eq!(stats.queue_rank, Some(27));
-            assert_eq!(stats.available_parts, 1);
-        },
-    );
-    let sources = runtime.live_download_sources(job.token);
-    assert!(
-        sources
-            .iter()
-            .any(|source| source.owner == DownloadRouteSource::KadLowId(user)
-                && source.user_hash == Some(user))
     );
 }
 

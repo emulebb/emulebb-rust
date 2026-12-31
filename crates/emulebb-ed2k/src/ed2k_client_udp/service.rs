@@ -148,7 +148,7 @@ pub(crate) struct ReaskTickOutput {
 }
 
 /// Transfer-level inputs the tick needs for one file's reask pings.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub(crate) struct TransferReaskInfo {
     /// Known file geometry for the version-4 part count.
     pub file_size: Option<u64>,
@@ -273,7 +273,10 @@ impl ReaskService {
 
     /// Register a queued source in detached reask state for `file_hash` (the
     /// §4.1 transition; caller has already checked UDP-eligibility).
-    pub(crate) fn register_source(&mut self, file_hash: Ed2kHash, source: ReaskSource) {
+    pub(crate) fn register_source(&mut self, file_hash: Ed2kHash, mut source: ReaskSource) {
+        if !source.low_id && source.tcp_eligible_at.is_some() {
+            source.detached_public_ip = self.public_ip.get();
+        }
         self.endpoint_index.insert(source.endpoint, file_hash);
         self.per_file.entry(file_hash).or_default().insert(source);
     }
@@ -344,6 +347,17 @@ impl ReaskService {
         endpoint: (Ipv4Addr, u16),
     ) -> Option<emulebb_metadata::JobToken> {
         self.source(endpoint).map(|source| source.job_token)
+    }
+
+    pub(crate) fn select_buddy_waiters(
+        &mut self,
+        hash: Ed2kHash,
+        queued: emulebb_metadata::JobToken,
+        selected: emulebb_metadata::JobToken,
+    ) -> usize {
+        self.per_file
+            .get_mut(&hash)
+            .map_or(0, |set| set.select_buddy_waiters(queued, selected))
     }
 
     /// Retire sources, pending replies and routing entries for exactly one
@@ -703,6 +717,23 @@ impl ReaskService {
         files
     }
 
+    /// A discovery can outlive its preparation. Forget obsolete Buddy
+    /// owners before spending this file's slot, preserving late-reply windows.
+    pub(crate) fn prune_buddy_waiters(
+        &mut self,
+        hash: Ed2kHash,
+        current: Option<emulebb_metadata::JobToken>,
+    ) {
+        if let Some(set) = self.per_file.get_mut(&hash) {
+            set.prune_buddy_waiters(current, |endpoint| {
+                self.endpoint_index.remove(&endpoint);
+            });
+            if set.is_empty() {
+                self.per_file.remove(&hash);
+            }
+        }
+    }
+
     /// A missing slot suppresses new sends only. Ordinary deadlines and
     /// reply bookkeeping must make progress even with no outbound capacity.
     pub(crate) fn tick_paced(
@@ -733,20 +764,22 @@ impl ReaskService {
             let Some(info) = admitted_info(file_hash) else {
                 return true;
             };
+            let address = self.public_ip.get();
             for send in set.due_datagrams(
                 info.file_size,
                 now,
                 info.part_status.as_deref(),
                 info.complete_source_count,
-                self.public_ip.octets(),
+                address.map_or([0; 4], |ip| ip.octets()),
             ) {
                 if out.send.len() >= available
                     || self.reply_windows.contains_key(&send.source_endpoint)
                 {
                     continue;
                 }
-                set.consume_direct_window(send.source_endpoint);
-                out.send.push(send);
+                if set.admit_refresh(send.source_endpoint, address) {
+                    out.send.push(send);
+                }
             }
             true
         });

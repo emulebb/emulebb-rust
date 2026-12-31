@@ -114,6 +114,7 @@ pub(super) struct UdpReaskReplyStateDiagnostic {
     pub udp_failed_after: u32,
     pub next_reask_scheduled: bool,
     pub source_retained_after: bool,
+    pub buddy_rank_after: Option<u16>,
 }
 
 fn part_status_bits(parts: &[bool]) -> String {
@@ -272,7 +273,11 @@ fn udp_reask_reply_applied_parts(
                 .and_then(|status| status.no_needed_parts_after)
         ),
     );
-    if matches!(action, ReaskAction::QueueFull) {
+    if let Some(rank) = state.buddy_rank_after {
+        // Live activity is a separate projection, unavailable during preparation.
+        body.insert("buddyRankAfter".to_string(), json!(rank));
+    }
+    if matches!(action, ReaskAction::QueueFull) || state.buddy_rank_after.is_some() {
         body.insert("udpTotalAfter".to_string(), json!(state.udp_total_after));
         body.insert("udpFailedAfter".to_string(), json!(state.udp_failed_after));
         body.insert(
@@ -408,6 +413,29 @@ mod tests {
     }
 
     #[test]
+    fn buddy_waiter_rank_is_distinct_from_live_download_activity() {
+        let (_, body) = udp_reask_reply_applied_parts(
+            file_hash(),
+            identity(),
+            ReaskAction::UpdatedRank(4),
+            UdpReaskReplyStateDiagnostic {
+                request_pending_after: false,
+                remote_queue_full_after: false,
+                udp_total_after: 1,
+                udp_failed_after: 0,
+                next_reask_scheduled: true,
+                source_retained_after: true,
+                buddy_rank_after: Some(4),
+            },
+            None,
+        );
+        assert_eq!(body["buddyRankAfter"], 4);
+        assert_eq!(body["queueRankApplied"], false);
+        assert_eq!(body["nextReaskScheduled"], true);
+        assert_eq!(body["sourceRetainedAfter"], true);
+    }
+
+    #[test]
     fn ack_application_matches_the_converged_contract() {
         let (keys, body) = udp_reask_reply_applied_parts(
             file_hash(),
@@ -420,6 +448,7 @@ mod tests {
                 udp_failed_after: 0,
                 next_reask_scheduled: true,
                 source_retained_after: true,
+                buddy_rank_after: None,
             },
             Some(UdpReaskReplyApplicationDiagnostic {
                 queue_rank_applied: true,
@@ -467,6 +496,7 @@ mod tests {
                 udp_failed_after: 0,
                 next_reask_scheduled: true,
                 source_retained_after: true,
+                buddy_rank_after: None,
             },
             None,
         );

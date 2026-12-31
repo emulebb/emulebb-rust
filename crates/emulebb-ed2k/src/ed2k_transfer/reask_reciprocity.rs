@@ -356,16 +356,26 @@ impl Ed2kTransferRuntime {
     /// to advertise in an outbound `OP_REASKFILEPING` (verified pieces, only for
     /// an incomplete partfile) and our complete-source count. Mirrors the
     /// partstatus eMule sends with a reask when `GetUDPVersion() > 3`.
-    pub(crate) async fn reask_transfer_info(&self, file_hash: &Ed2kHash) -> TransferReaskInfo {
-        let hex = file_hash.to_string();
-        let Ok(Some(token)) = self.resolve_protocol_job(&hex).await else {
-            return TransferReaskInfo {
-                file_size: None,
-                part_status: None,
-                complete_source_count: 0,
-            };
+    pub(crate) async fn reask_transfer_info(
+        &self,
+        file_hash: &Ed2kHash,
+    ) -> anyhow::Result<Option<(emulebb_metadata::JobToken, TransferReaskInfo)>> {
+        // Resolve ownership in the existing single read per admitted file.
+        // Read pressure defers a send without evicting its waiter.
+        let Some(job) = self.protocol_download(*file_hash).await?.filter(|job| {
+            job.intent == emulebb_metadata::DownloadIntent::Started
+                && job.storage_failure.is_none()
+                && !job.payload_verified
+        }) else {
+            return Ok(None);
         };
-        match self.manifest(token).await {
+        let token = job.token;
+        let allocated = job.storage.is_some();
+        drop(job);
+        if !allocated {
+            return Ok(Some((token, TransferReaskInfo::default())));
+        }
+        let info = match self.manifest(token).await {
             // Incomplete partfile: advertise which pieces we already hold.
             Ok(manifest) if !manifest.completed && !manifest.pieces.is_empty() => {
                 let total_parts = manifest.pieces.len();
@@ -383,13 +393,10 @@ impl Ed2kTransferRuntime {
                     complete_source_count,
                 }
             }
-            // Complete / unknown file: no partfile bitmap.
-            _ => TransferReaskInfo {
-                file_size: None,
-                part_status: None,
-                complete_source_count: 0,
-            },
-        }
+            // A waiting job may have storage but no resident partfile.
+            _ => TransferReaskInfo::default(),
+        };
+        Ok(Some((token, info)))
     }
 }
 
