@@ -8,6 +8,9 @@ use emulebb_metadata::MetadataKadOutboundKeyword;
 use std::collections::VecDeque;
 
 const CATALOG_SIZES: [usize; 4] = [128, 20_000, 50_000, 100_000];
+// Stock Search.cpp and the DHT encoder split each batch per contact.
+// Keep this wire expectation independent of the scheduler's 150-file limit.
+const FILES_PER_KEYWORD_REQUEST: usize = 50;
 const STEP_S: usize = 2;
 const PERIOD: usize = KAD_SOURCE_REPUBLISH_INTERVAL.as_secs() as usize / STEP_S;
 const CYCLES: usize = 3;
@@ -227,7 +230,7 @@ fn mixed_refresh(
                     word,
                     KAD_KEYWORD_PUBLISH_FILE_LIMIT,
                 );
-                assert!((1..=group.min(50)).contains(&packet.len()));
+                assert!((1..=group.min(FILES_PER_KEYWORD_REQUEST)).contains(&packet.len()));
                 assert_eq!(&packet[0].file_hash, hash);
                 assert_eq!(word, &term(index + 1));
                 let hashes: Vec<_> = packet.into_iter().map(|row| row.file_hash).collect();
@@ -617,7 +620,7 @@ fn fixed_one_start_per_tick_leaves_a_measurable_100k_shortfall() {
 }
 
 #[test]
-#[ignore = "controlled 24h keyword rollover and bounded packet selection, no network"]
+#[ignore = "controlled 24h keyword rollover and bounded batch selection, no network"]
 fn complete_keyword_cohort_at_24h_without_restarting_held_files() {
     for files in CATALOG_SIZES {
         drive_keyword_renewal(files);
@@ -648,7 +651,10 @@ fn drive_keyword_renewal(files: usize) {
 
     let mut seen = vec![false; files];
     let mut sent = 0;
-    let mut packets = 0;
+    let mut batches = 0;
+    let mut requests_per_contact = 0;
+    let mut batches_by_request_count =
+        [0; KAD_KEYWORD_PUBLISH_FILE_LIMIT.div_ceil(FILES_PER_KEYWORD_REQUEST)];
     let mut ranked = 0;
     let mut peak = 0;
     let mut max_late = Duration::ZERO;
@@ -657,7 +663,7 @@ fn drive_keyword_renewal(files: usize) {
     let cadence = elapsed(1) + emulebb_kad_dht::DESTINATION_WINDOW;
     let target = crate::keyword_target(WORD);
     while sent < files {
-        let offset = cadence * packets;
+        let offset = cadence * batches;
         assert!(
             offset + elapsed(1) <= KAD_KEYWORD_REPUBLISH_INTERVAL,
             "keyword cohort missed its deadline at {sent} files"
@@ -681,7 +687,7 @@ fn drive_keyword_renewal(files: usize) {
             .expect("due keyword");
         assert_eq!(trigger.keyword_terms.as_ref().unwrap(), &[WORD]);
         let hash = &trigger.entry.file_hash;
-        let packet = schedule.keyword_files(
+        let batch = schedule.keyword_files(
             &catalog,
             at,
             wall_s * 1000,
@@ -689,9 +695,14 @@ fn drive_keyword_renewal(files: usize) {
             WORD,
             KAD_KEYWORD_PUBLISH_FILE_LIMIT,
         );
-        assert_eq!(&packet[0].file_hash, hash);
-        assert!(packet.len() <= KAD_KEYWORD_PUBLISH_FILE_LIMIT);
-        let hashes: Vec<_> = packet.into_iter().map(|row| row.file_hash).collect();
+        assert!((1..=KAD_KEYWORD_PUBLISH_FILE_LIMIT).contains(&batch.len()));
+        assert_eq!(&batch[0].file_hash, hash);
+        // Model one complete STORE train without retries or withdrawals.
+        // All chunks share the same synthetic service and target hold.
+        let requests = batch.len().div_ceil(FILES_PER_KEYWORD_REQUEST);
+        batches_by_request_count[requests - 1] += 1;
+        requests_per_contact += requests;
+        let hashes: Vec<_> = batch.into_iter().map(|row| row.file_hash).collect();
         for hash in &hashes {
             let index = usize::from_str_radix(hash, 16).unwrap() - 1;
             assert!(
@@ -710,15 +721,18 @@ fn drive_keyword_renewal(files: usize) {
         assert!(!schedule.keyword_due("unpublished", WORD, at + cadence - Duration::from_nanos(1)));
         assert!(schedule.keyword_due("unpublished", WORD, at + cadence));
         sent += hashes.len();
-        packets += 1;
+        batches += 1;
     }
-    let elapsed_to_completion = cadence * (packets - 1) + elapsed(1);
+    let [single, double, triple] = batches_by_request_count;
+    assert_eq!(single + double + triple, batches);
+    assert!(requests_per_contact >= files.div_ceil(FILES_PER_KEYWORD_REQUEST));
+    let elapsed_to_completion = cadence * (batches - 1) + elapsed(1);
     let final_demand = schedule.demand(due + elapsed_to_completion);
     assert!(final_demand.complete);
     assert_eq!(final_demand.keyword_overdue, 0);
     assert!(seen.into_iter().all(|present| present));
     eprintln!(
-        "kad_deadline_model kind=keyword phase=renewal eligible={files} interval_h=24 distinct_completed={sent} packets={packets} synthetic_service_s={} max_late_s={} ranked={ranked} peak_ranked={peak} elapsed={:?}",
+        "kad_deadline_model kind=keyword phase=renewal eligible={files} interval_h=24 distinct_completed={sent} batches={batches} single={single} double={double} triple={triple} modeled_store_requests_per_contact={requests_per_contact} synthetic_service_s={} max_late_s={} ranked={ranked} peak_ranked={peak} elapsed={:?}",
         elapsed_to_completion.as_secs(),
         max_late.as_secs(),
         started.elapsed()
