@@ -429,7 +429,7 @@ pub struct Ed2kTransferRuntime {
     /// Short content publication serialization, independent of job I/O/lifecycle.
     content_locks: Arc<StdMutex<HashMap<String, std::sync::Weak<Mutex<()>>>>>,
     /// Only selected executions are resident; historical cleanup owns its snapshot.
-    job_storage: Arc<StdMutex<HashMap<JobId, store::JobStorageSession>>>,
+    job_storage: Arc<StdMutex<store::JobStorageSessions>>,
     /// Serializes category selection against compound category deletion. The
     /// delete path takes this gate before locking every affected manifest, so
     /// no assignment can be resolved against one category snapshot and commit
@@ -1052,7 +1052,7 @@ impl Ed2kTransferRuntime {
             callback_preparations: Arc::new(callback_preparation::CallbackPreparations::default()),
             manifest_locks: Arc::new(StdMutex::new(HashMap::new())),
             content_locks: Arc::new(StdMutex::new(HashMap::new())),
-            job_storage: Arc::new(StdMutex::new(HashMap::new())),
+            job_storage: Arc::default(),
             category_assignment_gate: Arc::new(RwLock::new(())),
             category_root_selection: Arc::new(RwLock::new(())),
             category_root_epoch,
