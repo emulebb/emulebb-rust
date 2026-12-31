@@ -42,7 +42,7 @@ use emulebb_ed2k::{
         SearchCriteria, ServerUdpPollSchedule, ed2k_server_control_channel,
         ed2k_server_list_event_channel, new_ed2k_server_search_channel,
         publish_shared_catalog_via_background_session, request_callback_via_background_session,
-        request_callback_via_udp_server, run_ed2k_server_loop, search_keyword_udp_servers,
+        request_callback_via_udp_server, run_ed2k_server_loop,
         search_keyword_via_background_session,
     },
     ed2k_tcp::{
@@ -1235,7 +1235,7 @@ impl EmulebbCore {
             let dead_server_endpoints = self
                 .ed2k_dead_server_endpoints(config.dead_server_retries)
                 .await;
-            let operation = search_keyword_udp_servers(Ed2kUdpKeywordSearchOptions {
+            let operation = Ed2kUdpKeywordSearchOptions {
                 bind_ip: network.bind_ip,
                 config: &config,
                 excluded_endpoint: connected_server_endpoint,
@@ -1247,7 +1247,8 @@ impl EmulebbCore {
                     .is_some()
                     .then_some(&global_progress_sink),
                 cancel,
-            });
+            }
+            .stream();
             let Some(result) = search_queue_runtime::until_vpn_guard_revokes(
                 &egress,
                 search_observations::forward_ed2k(
@@ -3814,6 +3815,15 @@ enum KadSharedPublishKind {
 }
 
 impl KadSharedPublishKind {
+    /// Count contacts with a complete batch. Normalized keyword answers can
+    /// combine replies from different contacts that each missed a chunk.
+    fn acknowledged_contacts(self, stats: PublishAttemptStats) -> u32 {
+        match self {
+            Self::Keyword => stats.fully_acked_keyword_contacts,
+            Self::Source | Self::Notes => stats.acked_contacts,
+        }
+    }
+
     fn label(self) -> &'static str {
         match self {
             Self::Keyword => "keyword",
@@ -3876,6 +3886,7 @@ enum KadPublishRollback {
 #[derive(Debug, Default)]
 struct KadSharedPublishActiveCounts {
     capacity: kad_publish_capacity::Capacity,
+    buddy_indexes: emulebb_kad_dht::publish::BuddySourceIndexes,
     keyword: usize,
     source: usize,
     notes: usize,
@@ -3934,14 +3945,6 @@ fn kad_shared_publish_kind_cap(kind: KadSharedPublishKind) -> usize {
         KadSharedPublishKind::Keyword => KAD_KEYWORD_PUBLISH_IN_FLIGHT_CAP,
         KadSharedPublishKind::Source => KAD_SOURCE_PUBLISH_IN_FLIGHT_CAP,
         KadSharedPublishKind::Notes => KAD_NOTES_PUBLISH_IN_FLIGHT_CAP,
-    }
-}
-
-fn diag_publish_kind(kind: KadSharedPublishKind) -> diag_kad_event::KadPublishKind {
-    match kind {
-        KadSharedPublishKind::Keyword => diag_kad_event::KadPublishKind::Keyword,
-        KadSharedPublishKind::Source => diag_kad_event::KadPublishKind::Source,
-        KadSharedPublishKind::Notes => diag_kad_event::KadPublishKind::Notes,
     }
 }
 
@@ -4669,7 +4672,7 @@ async fn publish_kad_due_shared_files(
             diagnostics.keyword_skipped_by_budget = 0;
             diagnostics.source_skipped_by_budget = 0;
             diagnostics.notes_skipped_by_budget = 0;
-            diagnostics.keyword_acked_contacts = keyword_totals.acked_contacts;
+            diagnostics.keyword_acked_contacts = keyword_totals.fully_acked_keyword_contacts;
             diagnostics.source_acked_contacts = source_totals.acked_contacts;
             diagnostics.notes_acked_contacts = notes_totals.acked_contacts;
             diagnostics.tick_secs = KAD_SHARED_FILE_PUBLISH_TICK_SECS;
@@ -4827,6 +4830,10 @@ async fn publish_kad_due_shared_files(
                 let guard = emulebb_kad_dht::publish::SourcePublishGuard::new(move || {
                     advertisement.is_current() && route.is_current()
                 });
+                let guard = match source_publish_buddy_endpoint {
+                    Some(relay) => guard.with_buddy_indexes(&active_counts.buddy_indexes, relay),
+                    None => guard,
+                };
                 let explicit_udp_port =
                     kad_hello::explicit_source_udp_port(verified_open, internal_udp_port);
                 publish_tasks.spawn(async move {
@@ -5131,7 +5138,7 @@ async fn publish_kad_due_shared_files(
         diagnostics.keyword_published = keyword_published;
         diagnostics.source_published = source_published;
         diagnostics.notes_published = notes_published;
-        diagnostics.keyword_acked_contacts = keyword_totals.acked_contacts;
+        diagnostics.keyword_acked_contacts = keyword_totals.fully_acked_keyword_contacts;
         diagnostics.source_acked_contacts = source_totals.acked_contacts;
         diagnostics.notes_acked_contacts = notes_totals.acked_contacts;
         diagnostics.tick_secs = KAD_SHARED_FILE_PUBLISH_TICK_SECS;
@@ -5144,7 +5151,7 @@ async fn publish_kad_due_shared_files(
             inspected,
             attempted_files,
             keyword_published,
-            keyword_totals.acked_contacts,
+            keyword_totals.fully_acked_keyword_contacts,
             source_published,
             source_totals.acked_contacts,
             notes_published,
@@ -5156,7 +5163,7 @@ async fn publish_kad_due_shared_files(
         diag_kad_event::publish_round(
             item_count,
             keyword_published,
-            keyword_totals.acked_contacts,
+            keyword_totals.fully_acked_keyword_contacts,
             source_published,
             source_totals.acked_contacts,
             notes_published,
@@ -5257,10 +5264,9 @@ async fn drain_completed_kad_publish_tasks(
         } else {
             outcome.result
         };
-        let acknowledged = result.as_ref().is_ok_and(|stats| match outcome.kind {
-            KadSharedPublishKind::Keyword => stats.fully_acked_keyword_contacts > 0,
-            _ => stats.acked_contacts > 0,
-        });
+        let acknowledged = result
+            .as_ref()
+            .is_ok_and(|stats| outcome.kind.acknowledged_contacts(*stats) > 0);
         active_counts.capacity.completed(
             outcome.kind,
             &outcome.file_hashes,
@@ -5268,85 +5274,63 @@ async fn drain_completed_kad_publish_tasks(
             acknowledged,
         );
         match result {
-            Ok(stats) => match outcome.kind {
-                KadSharedPublishKind::Keyword => {
-                    let batch_acknowledged = stats.fully_acked_keyword_contacts > 0;
-                    let published_count = if batch_acknowledged {
-                        outcome.file_hashes.len()
-                    } else {
-                        0
-                    };
-                    if let Some(keyword) = keyword {
-                        runtime.file_publication.keyword_finished(
-                            &outcome.file_hashes,
-                            keyword,
-                            batch_acknowledged.then(|| OffsetDateTime::now_utc().unix_timestamp()),
-                        );
-                    }
-                    record_kad_publish_completion(runtime, outcome.kind, published_count, stats);
-                    // Oracle load feedback (Search.cpp:166-167): a hot keyword
-                    // (average answering-node load > 20) is deferred up to 7
-                    // days instead of republishing on the base interval.
-                    if let Some((term, target)) = &outcome.keyword {
-                        // Measure from completion so slow lookups cannot spend
-                        // the next batch's destination permits before the STOREs.
-                        schedule.pace_keyword(*target, Instant::now());
-                        match apply_kad_keyword_load_feedback(
-                            &runtime.metadata_store,
-                            schedule,
-                            *target,
-                            stats,
-                            Instant::now(),
-                            OffsetDateTime::now_utc().unix_timestamp(),
-                        ) {
-                            Ok(true) => tracing::debug!(
-                                keyword = term.as_str(),
-                                node_load = stats.node_load(),
-                                "Kad keyword republish load-deferred (oracle AddLoad)"
-                            ),
-                            Ok(false) => {}
-                            Err(error) => tracing::warn!(
-                                "failed to persist Kad keyword load deferral: {error:#}"
-                            ),
+            Ok(stats) => {
+                let file_count = outcome.file_hashes.len();
+                let published_count =
+                    record_kad_publish_completion(runtime, outcome.kind, file_count, stats);
+                diag_kad_event::publish(outcome.kind, &primary_file_hash, file_count, stats);
+                match outcome.kind {
+                    KadSharedPublishKind::Keyword => {
+                        if let Some(keyword) = keyword {
+                            runtime.file_publication.keyword_finished(
+                                &outcome.file_hashes,
+                                keyword,
+                                acknowledged.then(|| OffsetDateTime::now_utc().unix_timestamp()),
+                            );
                         }
+                        // Oracle load feedback (Search.cpp:166-167): a hot keyword
+                        // (average answering-node load > 20) is deferred up to 7
+                        // days instead of republishing on the base interval.
+                        if let Some((term, target)) = &outcome.keyword {
+                            // Measure from completion so slow lookups cannot spend
+                            // the next batch's destination permits before the STOREs.
+                            schedule.pace_keyword(*target, Instant::now());
+                            match apply_kad_keyword_load_feedback(
+                                &runtime.metadata_store,
+                                schedule,
+                                *target,
+                                stats,
+                                Instant::now(),
+                                OffsetDateTime::now_utc().unix_timestamp(),
+                            ) {
+                                Ok(true) => tracing::debug!(
+                                    keyword = term.as_str(),
+                                    node_load = stats.node_load(),
+                                    "Kad keyword republish load-deferred (oracle AddLoad)"
+                                ),
+                                Ok(false) => {}
+                                Err(error) => tracing::warn!(
+                                    "failed to persist Kad keyword load deferral: {error:#}"
+                                ),
+                            }
+                        }
+                        accumulate_publish_stats(keyword_totals, stats);
+                        *keyword_published += published_count;
                     }
-                    accumulate_publish_stats(keyword_totals, stats);
-                    diag_kad_event::publish(
-                        diag_kad_event::KadPublishKind::Keyword,
-                        &primary_file_hash,
-                        outcome.file_hashes.len(),
-                        stats,
-                    );
-                    *keyword_published += published_count;
+                    KadSharedPublishKind::Source => {
+                        runtime.file_publication.source_finished(
+                            &primary_file_hash,
+                            acknowledged.then(|| OffsetDateTime::now_utc().unix_timestamp()),
+                        );
+                        accumulate_publish_stats(source_totals, stats);
+                        *source_published += published_count;
+                    }
+                    KadSharedPublishKind::Notes => {
+                        accumulate_publish_stats(notes_totals, stats);
+                        *notes_published += published_count;
+                    }
                 }
-                KadSharedPublishKind::Source => {
-                    runtime.file_publication.source_finished(
-                        &primary_file_hash,
-                        (stats.acked_contacts > 0)
-                            .then(|| OffsetDateTime::now_utc().unix_timestamp()),
-                    );
-                    record_kad_publish_completion(runtime, outcome.kind, 1, stats);
-                    accumulate_publish_stats(source_totals, stats);
-                    diag_kad_event::publish(
-                        diag_kad_event::KadPublishKind::Source,
-                        &primary_file_hash,
-                        1,
-                        stats,
-                    );
-                    *source_published += 1;
-                }
-                KadSharedPublishKind::Notes => {
-                    record_kad_publish_completion(runtime, outcome.kind, 1, stats);
-                    accumulate_publish_stats(notes_totals, stats);
-                    diag_kad_event::publish(
-                        diag_kad_event::KadPublishKind::Notes,
-                        &primary_file_hash,
-                        1,
-                        stats,
-                    );
-                    *notes_published += 1;
-                }
-            },
+            }
             Err(
                 failure
                 @ (KadSharedPublishError::Busy | KadSharedPublishError::DestinationDeferred),
@@ -5388,7 +5372,7 @@ async fn drain_completed_kad_publish_tasks(
                     },
                 );
                 diag_kad_event::publish_failure(
-                    diag_publish_kind(outcome.kind),
+                    outcome.kind,
                     &primary_file_hash,
                     outcome.file_hashes.len(),
                     reason,
@@ -5413,7 +5397,7 @@ async fn drain_completed_kad_publish_tasks(
                 );
                 record_kad_publish_failure(runtime, outcome.kind, KadPublishFailureClass::TimedOut);
                 diag_kad_event::publish_failure(
-                    diag_publish_kind(outcome.kind),
+                    outcome.kind,
                     &primary_file_hash,
                     outcome.file_hashes.len(),
                     "timedOut",
@@ -5455,7 +5439,7 @@ async fn drain_completed_kad_publish_tasks(
                 );
                 record_kad_publish_failure(runtime, outcome.kind, KadPublishFailureClass::Other);
                 diag_kad_event::publish_failure(
-                    diag_publish_kind(outcome.kind),
+                    outcome.kind,
                     &primary_file_hash,
                     outcome.file_hashes.len(),
                     if retry { "lookupRetry" } else { "failed" },
@@ -5508,9 +5492,11 @@ enum KadPublishFailureClass {
 fn record_kad_publish_completion(
     runtime: &KadPublishLoopRuntime,
     kind: KadSharedPublishKind,
-    published_count: usize,
+    file_count: usize,
     stats: PublishAttemptStats,
-) {
+) -> usize {
+    let acknowledged = kind.acknowledged_contacts(stats);
+    let published_count = if acknowledged > 0 { file_count } else { 0 };
     kad_publish_diagnostics::record(&runtime.diagnostics, |diagnostics| {
         diagnostics.completed_count = diagnostics.completed_count.saturating_add(1);
         match kind {
@@ -5526,7 +5512,7 @@ fn record_kad_publish_completion(
                     .saturating_add(stats.attempted_contacts);
                 diagnostics.keyword_acked_contacts_total = diagnostics
                     .keyword_acked_contacts_total
-                    .saturating_add(stats.acked_contacts);
+                    .saturating_add(acknowledged);
                 diagnostics.keyword_contact_timeouts_total = diagnostics
                     .keyword_contact_timeouts_total
                     .saturating_add(stats.timed_out_contacts);
@@ -5543,7 +5529,7 @@ fn record_kad_publish_completion(
                     .saturating_add(stats.attempted_contacts);
                 diagnostics.source_acked_contacts_total = diagnostics
                     .source_acked_contacts_total
-                    .saturating_add(stats.acked_contacts);
+                    .saturating_add(acknowledged);
                 diagnostics.source_contact_timeouts_total = diagnostics
                     .source_contact_timeouts_total
                     .saturating_add(stats.timed_out_contacts);
@@ -5560,13 +5546,14 @@ fn record_kad_publish_completion(
                     .saturating_add(stats.attempted_contacts);
                 diagnostics.notes_acked_contacts_total = diagnostics
                     .notes_acked_contacts_total
-                    .saturating_add(stats.acked_contacts);
+                    .saturating_add(acknowledged);
                 diagnostics.notes_contact_timeouts_total = diagnostics
                     .notes_contact_timeouts_total
                     .saturating_add(stats.timed_out_contacts);
             }
         }
     });
+    published_count
 }
 
 fn record_kad_publish_failure(

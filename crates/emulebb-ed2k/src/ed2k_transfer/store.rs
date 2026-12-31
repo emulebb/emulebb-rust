@@ -1,6 +1,6 @@
 //! Manifest store, cache, and checkpoint helpers for the ED2K transfer runtime.
 
-use std::{path::PathBuf, sync::Arc, time::Duration};
+use std::{collections::HashMap, path::PathBuf, sync::Arc, time::Duration};
 
 use anyhow::{Context, Result};
 use emulebb_kad_proto::Ed2kHash;
@@ -791,8 +791,7 @@ impl Ed2kTransferRuntime {
     pub(super) fn active_job_session(
         &self,
         token: JobToken,
-    ) -> Option<std::sync::MutexGuard<'_, std::collections::HashMap<JobId, JobStorageSession>>>
-    {
+    ) -> Option<std::sync::MutexGuard<'_, JobStorageSessions>> {
         let sessions = self.job_storage.lock().ok()?;
         if sessions
             .get(&token.job_id)
@@ -814,6 +813,88 @@ impl Ed2kTransferRuntime {
     }
 }
 
+/// Both indexes share the existing storage lock. Only resident jobs own
+/// entries. Inbound UDP lookups never scan active sessions or access SQL.
+#[derive(Debug, Default)]
+pub(super) struct JobStorageSessions {
+    by_id: HashMap<JobId, JobStorageSession>,
+    by_hash: HashMap<Ed2kHash, JobToken>,
+}
+
+impl JobStorageSessions {
+    pub(super) fn get(&self, id: &JobId) -> Option<&JobStorageSession> {
+        self.by_id.get(id)
+    }
+
+    pub(super) fn get_mut(&mut self, id: &JobId) -> Option<&mut JobStorageSession> {
+        self.by_id.get_mut(id)
+    }
+
+    pub(super) fn for_hash(&self, hash: &Ed2kHash) -> Option<&JobStorageSession> {
+        let token = self.by_hash.get(hash)?;
+        self.get(&token.job_id)
+            .filter(|session| session.token == *token && session.file_hash == *hash)
+    }
+
+    pub(super) fn insert(&mut self, mut session: JobStorageSession) {
+        if self
+            .get(&session.token.job_id)
+            .is_some_and(|old| old.file_hash != session.file_hash)
+        {
+            self.remove(&session.token.job_id);
+        }
+        session.readable_payload = None;
+        self.by_hash.insert(session.file_hash, session.token);
+        self.by_id.insert(session.token.job_id, session);
+    }
+
+    pub(super) fn remove_if_current(&mut self, token: JobToken) {
+        if self
+            .get(&token.job_id)
+            .is_some_and(|job| job.token == token)
+        {
+            self.remove(&token.job_id);
+        }
+    }
+
+    pub(super) fn remove(&mut self, id: &JobId) -> Option<JobStorageSession> {
+        let session = self.by_id.remove(id)?;
+        // WHY: a redownload may already own this hash while retirement of
+        // the older allocation is still settling.
+        if self.by_hash.get(&session.file_hash) == Some(&session.token) {
+            self.by_hash.remove(&session.file_hash);
+        }
+        if self.by_id.is_empty() {
+            self.by_id.shrink_to_fit();
+            self.by_hash.shrink_to_fit();
+        }
+        Some(session)
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_empty(&self) -> bool {
+        self.by_id.is_empty() && self.by_hash.is_empty()
+    }
+
+    #[cfg(test)]
+    pub(super) fn len(&self) -> usize {
+        self.by_id.len()
+    }
+
+    #[cfg(test)]
+    pub(super) fn contains_key(&self, id: &JobId) -> bool {
+        self.by_id.contains_key(id)
+    }
+}
+
+impl std::ops::Index<&JobId> for JobStorageSessions {
+    type Output = JobStorageSession;
+
+    fn index(&self, id: &JobId) -> &Self::Output {
+        &self.by_id[id]
+    }
+}
+
 /// Current resident execution for one selected physical allocation. Logical
 /// removal/stop retires this cache entry before old I/O may return its handle.
 #[derive(Debug, Clone)]
@@ -822,6 +903,10 @@ pub(super) struct JobStorageSession {
     pub(super) storage: emulebb_metadata::DownloadJobStorage,
     pub(super) storage_unavailable: bool,
     pub(super) payload_checked_at: Option<tokio::time::Instant>,
+    pub(super) file_hash: Ed2kHash,
+    /// Last checked extent for a UDP reply. A writer's directory check alone
+    /// cannot prove the length of pieces.bin.
+    pub(super) readable_payload: Option<(tokio::time::Instant, u64)>,
     pub(super) scheduling_yield: tokio_util::sync::CancellationToken,
     pub(super) direct_completion: tokio::sync::watch::Sender<bool>,
     pub(super) new_useful_parts: Arc<tokio::sync::Notify>,

@@ -71,6 +71,8 @@ fn main() {
         build.file(src_dir.join(file));
     }
 
+    build.file("src/layout.c");
+    println!("cargo:rerun-if-changed=src/layout.c");
     println!("cargo:rerun-if-env-changed=MINIUPNP_ROOT");
     println!("cargo:rerun-if-changed={}", miniupnpc_root.display());
 

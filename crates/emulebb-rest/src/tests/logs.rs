@@ -120,6 +120,43 @@ async fn snapshot_includes_bounded_recent_logs() {
 }
 
 #[tokio::test]
+async fn dashboard_snapshot_limits_only_the_embedded_log_tail() {
+    let _guard = log_buffer::test_log_guard().await;
+    log_buffer::clear_logs();
+    let line = "x".repeat(1024);
+    for index in 0..500 {
+        record_log("info", format!("{index:03} {line}"), false);
+    }
+    let app = test_router();
+    let read = async |limit: usize| {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/v1/snapshot?limit={limit}"))
+                    .header("X-API-Key", "secret")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let value: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(value["data"]["logs"].as_array().unwrap().len(), limit);
+        (value, body.len())
+    };
+    let (full, full_bytes) = read(500).await;
+    let (dashboard, dashboard_bytes) = read(1).await;
+    log_buffer::clear_logs();
+    assert_eq!(dashboard["data"]["logs"][0], full["data"]["logs"][0]);
+    assert!(full["data"]["downloads"].is_object());
+    assert_eq!(dashboard["data"]["downloads"], full["data"]["downloads"]);
+    assert!(full_bytes > dashboard_bytes + 499 * line.len());
+    eprintln!("snapshot_bytes logs_500={full_bytes} logs_1={dashboard_bytes}");
+}
+
+#[tokio::test]
 async fn snapshot_limits_escape_heavy_logs_to_whole_rows_under_wire_budget() {
     let _guard = log_buffer::test_log_guard().await;
     log_buffer::clear_logs();

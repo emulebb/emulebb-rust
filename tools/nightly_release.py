@@ -515,16 +515,24 @@ def render_notes(
             "- **Search.** Automatic search uses only eD2K servers when you set "
             "**Minimum complete sources**. Clear it to include Kad. To compare conflicting names, hover over a result "
             "name or press Tab to focus it. **Reported file names** shows up to six names. Press Escape to "
-            "dismiss the preview or open **Details** for more.",
+            "dismiss the preview or open **Details** for more. Global server searches stream results as they "
+            "arrive. Large Kad searches limit optional file verification hints to keep space for saving "
+            "the final results.",
             "- **Discovery lists.** Import a local `server.met` or `nodes.dat` and choose whether to fetch "
             "missing lists at startup. On Android, automatic list downloads are off by default. To opt in, "
             "enable **Fetch initial discovery lists automatically** in Settings and restart.",
             "- **Public IP checks.** **Use public STUN servers** is a separate setting, off by default on "
             "Android and on elsewhere. Restart to apply. STUN providers see your IP address and UDP port. "
             "VPN Guard in Block mode with allowed public IP networks still uses STUN and HTTPS.",
+            "- **Adding downloads.** Set a destination for pasted links or files from a peer. Start them "
+            "immediately or leave them stopped. Review each outcome. If the category disappears, choose a "
+            "new destination before retrying unresolved items. Retries skip files already queued.",
             "- **Transfer progress.** Check **Sources** and the wait reason for a job. The client can try known "
             "peers while discovery continues, negotiate another eligible download on an existing connection and "
-            "keep unrelated source replies and uploads active.",
+            "keep unrelated source replies and uploads active. When the availability of a partial file is "
+            "uncertain, the daemon can renew a peer's queue rank without advertising unconfirmed parts. "
+            "New upload requests recheck which parts are available. The daemon caches a block only "
+            "after it finishes reading and checking it.",
             "- **Delivery.** Edit an unfinished name before delivery. After a storage failure, restore space or "
             "access and check whether delivery retries automatically. Use **Retry delivery** when offered to "
             "reuse the verified file. The daemon rechecks ownership when storage returns. Lost parts need "
@@ -532,30 +540,39 @@ def render_notes(
             "- **Disk space.** Keep the temporary file until delivery finishes. Allow room for a full copy "
             "at the destination. If the staged file cannot be renamed into place, delivery may need a second "
             "copy there. When space runs low, the daemon checks for an already allocated temporary file "
-            "on supported local NTFS and ext4 volumes.",
+            "on supported local NTFS and ext4 volumes. On OpenBSD, NetBSD and DragonFly BSD, temporary data "
+            "can remain after completion or removal. Check the [cleanup limits]"
+            "(https://github.com/emulebb/emulebb-rust/issues/231) before planning disk capacity.",
             "- **Sharing and browsing.** Change sharing for selected files and check individual outcomes. "
             "**Reported by peer** separates remote ratings and media details from your own metadata. The daemon "
-            "retries the scan when part of a shared folder becomes unreadable.",
+            "retries the scan when part of a shared folder becomes unreadable. When a rename replaces a "
+            "shared file, the old offer moves to another eligible copy or disappears.",
             "- **Kad.** Publication prioritizes overdue work, makes room for new files and responds to resource "
-            "pressure. Check attempted and acknowledged files separately in Diagnostics. An acknowledgement "
+            "pressure. Check attempted and acknowledged files separately in Diagnostics. A multipart keyword "
+            "batch counts only when one contact acknowledges every part. An acknowledgement "
             "does not guarantee that another client can find a file. See the [controlled schedules and network "
             "measurements](https://github.com/emulebb/emulebb-rust/issues/720).",
             "- **Buddy service.** Upload capacity and available connections limit the number of peers served. "
             "Set **Maximum Kad Buddy slots** to zero to stop serving other peers. You can still use a Buddy "
             "for your own connection.",
             "- **LowID recovery.** The daemon rechecks saved Buddy candidates, retries locally rejected "
-            "registrations and temporarily protects contacts during widespread UDP silence. Compatible IPv4 "
-            "peers can use a Buddy to coordinate a direct connection. Restrictive NAT can still block it.",
+            "registrations and temporarily protects contacts during widespread UDP silence. When your "
+            "Buddy changes ports, the daemon can refresh a recent Kad index within the usual packet limits. "
+            "Compatible IPv4 peers can use a Buddy to coordinate a direct connection. Restrictive NAT can "
+            "still block it.",
             "- **Network changes.** After a public IP change the daemon rechecks reachability. Follow an "
             "externally assigned VPN port or use one local number for TCP and UDP. See the [networking "
             "guide](https://emulebb.org/emulebb-tooling/products/emulebb-rust/reference/GUIDE-NETWORKING/) "
             "before changing bindings.",
+            "- **Background work.** Hidden WebUI tabs pause routine reads and refresh when visible again. "
+            "The daemon clears expired source request history in small batches independently of file "
+            "delivery. Active downloads keep their retry delays.",
             "- **Operations.** Inspect storage delays, download a limited support report or verify an upgrade "
             "backup offline with `check-backup`. Full diagnostic bundles contain credentials. Review and "
             "revoke individual peer or IP bans on the Uploads page. Use the [API "
             "guide](https://emulebb.org/emulebb-tooling/products/emulebb-rust/api/GUIDE-API-CONSUMERS/) for the "
             "updated settings, per-item outcomes and recovery counters.",
-            "- **Packages.** Check the package index below for this release's exact systems, architectures, "
+            "- **Packages.** Check the package index on the release page for the exact systems, architectures, "
             "containers and checksums. The [platform "
             "guide](https://emulebb.org/emulebb-tooling/products/emulebb-rust/reference/GUIDE-DOWNLOADS-PLATFORMS/) "
             "explains which checks ran on each kind of build.",

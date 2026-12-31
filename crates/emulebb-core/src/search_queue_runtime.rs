@@ -554,7 +554,7 @@ impl EmulebbCore {
         _request: &SearchCreate,
         method_token: &'static str,
         status_reason: Option<&str>,
-        kad_aich_votes: Option<std::collections::HashMap<String, crate::KadAichSearchVotes>>,
+        kad_aich_votes: Option<std::collections::BTreeMap<String, crate::KadAichSearchVotes>>,
     ) {
         use crate::persistence_owner::search_transition::{Phase, Transition};
         self.persist_search_transition(Transition {

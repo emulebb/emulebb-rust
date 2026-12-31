@@ -151,6 +151,8 @@ pub(crate) struct Ed2kVerifiedRangeReader {
     disk_read_bytes: u64,
     #[cfg(test)]
     disk_read_count: usize,
+    #[cfg(test)]
+    pub(super) peak_part_buffer_bytes: usize,
 }
 
 impl Ed2kVerifiedRangeReader {
@@ -158,9 +160,24 @@ impl Ed2kVerifiedRangeReader {
         if view.completed {
             self.incomplete_authority.is_none()
         } else {
-            self.incomplete_authority
-                .as_ref()
-                .is_some_and(|authority| Some(authority.token) == view.job_token)
+            // The same job can lose or verify parts between requests.
+            self.verified_ranges == view.verified_ranges
+                && self
+                    .incomplete_authority
+                    .as_ref()
+                    .is_some_and(|authority| Some(authority.token) == view.job_token)
+        }
+    }
+
+    /// Remove the previous snapshot before any I/O. Reuse its allocation
+    /// when possible, keeping one full part per reader across part switches.
+    /// An error or cancellation drops the unpublished bytes.
+    fn take_read_buffer(&mut self, len: usize) -> Vec<u8> {
+        if self.cache.len() == len {
+            std::mem::take(&mut self.cache)
+        } else {
+            self.cache = Vec::new();
+            vec![0; len]
         }
     }
 
@@ -199,13 +216,15 @@ impl Ed2kVerifiedRangeReader {
         };
         let read_end = start.saturating_add(read_len).min(verified_range.end);
         self.file.seek(std::io::SeekFrom::Start(start)).await?;
+        // Publish only a fully read, revalidated buffer. Cancellation or EOF
+        // must not leave a partially filled range available to the next request.
+        let len = usize::try_from(read_end.saturating_sub(start))
+            .context("ED2K read-ahead exceeds the platform buffer size")?;
+        let mut buffer = self.take_read_buffer(len);
+        self.file.read_exact(&mut buffer).await?;
+        self.ensure_payload_identity_unchanged().await?;
         self.cache_start = start;
-        self.cache = vec![0u8; usize::try_from(read_end.saturating_sub(start)).unwrap_or(0)];
-        self.file.read_exact(&mut self.cache).await?;
-        if let Err(error) = self.ensure_payload_identity_unchanged().await {
-            self.cache.clear();
-            return Err(error);
-        }
+        self.cache = buffer;
         self.cache_miss_count = self.cache_miss_count.saturating_add(1);
         self.disk_read_bytes = self
             .disk_read_bytes
@@ -256,7 +275,16 @@ impl Ed2kVerifiedRangeReader {
             let piece_len = expected_piece_length(file_size, piece_size, u64::from(piece_index));
             anyhow::ensure!(piece_len != 0, "invalid empty ED2K part {piece_index}");
             let piece_end = piece_start.saturating_add(piece_len);
-            let mut piece_bytes = vec![0u8; usize::try_from(piece_len).unwrap_or(0)];
+            let len = usize::try_from(piece_len)
+                .context("ED2K upload part exceeds the platform buffer size")?;
+            let mut piece_bytes = self.take_read_buffer(len);
+            #[cfg(test)]
+            {
+                // Excludes the response and any buffering inside the filesystem.
+                self.peak_part_buffer_bytes = self
+                    .peak_part_buffer_bytes
+                    .max(self.cache.capacity() + piece_bytes.capacity());
+            }
             self.file
                 .seek(std::io::SeekFrom::Start(piece_start))
                 .await
@@ -294,7 +322,6 @@ impl Ed2kVerifiedRangeReader {
             .await
             .context("ED2K verified upload part hash task panicked")?;
             if digest != expected_hash {
-                self.cache.clear();
                 let file_hash = self
                     .incomplete_authority
                     .as_ref()
@@ -365,6 +392,16 @@ impl Ed2kVerifiedRangeReader {
     #[cfg(test)]
     pub(crate) const fn disk_read_count(&self) -> usize {
         self.disk_read_count
+    }
+
+    #[cfg(test)]
+    pub(crate) const fn cached_len(&self) -> usize {
+        self.cache.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) const fn cached_capacity(&self) -> usize {
+        self.cache.capacity()
     }
 
     pub(crate) const fn cache_hit_count(&self) -> usize {
@@ -485,6 +522,7 @@ impl Ed2kTransferRuntime {
     /// deleted: on Windows a pending handle leaves the file delete-pending and
     /// the transfer directory undeletable.
     pub(super) fn invalidate_payload_handle(&self, token: emulebb_metadata::JobToken) {
+        self.note_readable_payload(token, 0);
         self.payload_handles.lock().unwrap().remove(&token);
     }
 
@@ -1286,6 +1324,8 @@ impl Ed2kTransferRuntime {
             disk_read_bytes: 0,
             #[cfg(test)]
             disk_read_count: 0,
+            #[cfg(test)]
+            peak_part_buffer_bytes: 0,
         }))
     }
 
@@ -1521,4 +1561,37 @@ pub(super) fn log_append_piece_block(event: AppendPieceBlockLog<'_>) {
         completed = event.manifest.completed,
         "ED2K append_piece_block applied"
     );
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn upload_reader_retries_a_short_read_without_serving_the_unfilled_buffer() {
+    let path = crate::paths::unique_test_dir("upload-short-read").join("part.bin");
+    tokio::fs::write(&path, b"abc").await.unwrap();
+    let mut reader = Ed2kVerifiedRangeReader {
+        file: tokio::fs::File::open(path).await.unwrap(),
+        expected_fingerprint: None,
+        incomplete_authority: None,
+        verified_ranges: vec![Ed2kSharedRange { start: 0, end: 6 }],
+        cache_start: 0,
+        cache: Vec::new(),
+        cache_hit_count: 0,
+        cache_miss_count: 0,
+        disk_read_bytes: 0,
+        disk_read_count: 0,
+        peak_part_buffer_bytes: 0,
+    };
+    assert_eq!(reader.read_range(0, 2).await.unwrap().unwrap(), b"ab");
+    // A read past EOF can leave some bytes in the destination. Neither the
+    // prefix nor the rest of that buffer forms an admitted cache entry.
+    for _ in 0..2 {
+        let error = reader.read_range(1, 6).await.unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<std::io::Error>().unwrap().kind(),
+            ErrorKind::UnexpectedEof
+        );
+    }
+    assert_eq!(reader.cache_hit_count(), 0);
+    assert_eq!(reader.read_range(1, 3).await.unwrap().unwrap(), b"bc");
+    assert_eq!(reader.disk_read_bytes(), 4);
 }

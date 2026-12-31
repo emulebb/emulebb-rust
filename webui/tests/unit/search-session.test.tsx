@@ -48,7 +48,7 @@ function mount() {
   const remove = vi.spyOn(RestClient.prototype, "delete").mockImplementation(async <T,>() => await receipt as T);
   vi.spyOn(RestClient.prototype, "get").mockImplementation(async <T,>(path: string) => {
     if (path === "app") return { version: "test" } as T;
-    if (path === "capabilities" || path === "snapshot?limit=500") return {} as T;
+    if (path === "capabilities" || path === "snapshot?limit=1") return {} as T;
     const id = /^searches\/(\d+)$/.exec(path)?.[1];
     if (id) {
       const error = headerErrors.get(id);

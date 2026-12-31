@@ -182,6 +182,16 @@ pub(in crate::ed2k_tcp) async fn drive_connected_download_files(
                     file_hash: file.file_hash,
                     outcome,
                 });
+                if file_index == 0 && selector.is_some() {
+                    tracing::trace!(
+                        job_id = %file.job_token.job_id,
+                        boundary = ?stop.as_ref().and_then(|owner| owner.boundary),
+                        stalled,
+                        upload_active = upload_facet.upload_queue.has_active_grant(),
+                        identified = connection_state.observed_peer_hash().is_some(),
+                        "checking peer file boundary"
+                    );
+                }
                 if file_index == 0
                     && !stalled
                     && !upload_facet.upload_queue.has_active_grant()
@@ -199,6 +209,13 @@ pub(in crate::ed2k_tcp) async fn drive_connected_download_files(
                         selector.select(peer_addr, hash, boundary),
                     )
                     .await
+                    .inspect_err(|_| {
+                        tracing::debug!(
+                            job_id = %file.job_token.job_id,
+                            ?boundary,
+                            "peer file selection exceeded its deadline"
+                        );
+                    })
                     && choice.file.file_hash != file.file_hash
                     && choice.file.job_token.job_id != file.job_token.job_id
                     && !owner.requested()
@@ -210,19 +227,22 @@ pub(in crate::ed2k_tcp) async fn drive_connected_download_files(
                     if boundary == Ed2kPeerFileBoundary::Completed {
                         use crate::ed2k_tcp::{OP_CANCELTRANSFER, OP_EDONKEYPROT, encode_packet};
                         let packet = encode_packet(OP_EDONKEYPROT, OP_CANCELTRANSFER, &[]);
-                        if !matches!(
-                            tokio::time::timeout(
-                                Duration::from_millis(250),
-                                transport.write_all_diagnostic(
-                                    "native_download",
-                                    peer_addr,
-                                    "cancel_completed_handoff",
-                                    &packet
-                                )
-                            )
-                            .await,
-                            Ok(Ok(_))
-                        ) {
+                        let release = tokio::time::timeout(
+                            Duration::from_millis(250),
+                            transport.write_all_diagnostic(
+                                "native_download",
+                                peer_addr,
+                                "cancel_completed_handoff",
+                                &packet,
+                            ),
+                        )
+                        .await;
+                        if !matches!(release, Ok(Ok(_))) {
+                            tracing::debug!(
+                                job_id = %file.job_token.job_id,
+                                timed_out = release.is_err(),
+                                "could not release completed peer grant"
+                            );
                             stalled = true;
                             break;
                         }
@@ -232,7 +252,8 @@ pub(in crate::ed2k_tcp) async fn drive_connected_download_files(
                             .permit
                             .admits(choice.file.file_hash, choice.file.file_size)
                         || transfer_runtime.download_yield_requested(file.job_token)
-                        || transfer_runtime.download_yield_requested(choice.file.job_token)
+                        || !transfer_runtime
+                            .can_borrow_download_peer(choice.file.job_token, choice.file.file_hash)
                     {
                         break;
                     }

@@ -1044,7 +1044,7 @@ td {
   white-space: nowrap;
 }
 
-.search-result-options .check input {
+.form-row .check input {
   flex: none;
   width: 1.25rem;
   height: 1.25rem;
