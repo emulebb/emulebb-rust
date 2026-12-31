@@ -27,6 +27,7 @@ sys.dont_write_bytecode = True
 ROOT = Path(__file__).resolve().parents[1]
 TOOLCHAIN = json.loads((ROOT / "tools/ci-toolchain.json").read_text(encoding="utf-8"))
 VERSION_PROBE_DIAGNOSTIC_BYTES = 4096
+NATIVE_ROOTS = {"emulebb-miniupnp": "MINIUPNP_ROOT", "emulebb-libpcpnatpmp": "PCPNATPMP_ROOT"}
 
 
 def check_kad_peers() -> None:
@@ -214,7 +215,7 @@ def input_state(path: Path, expected: str) -> dict:
 
 def native_source_root(name: str, env: dict[str, str]) -> Path:
     """Match native build-script discovery for canonical and managed checkouts."""
-    variable = {"emulebb-miniupnp": "MINIUPNP_ROOT", "emulebb-libpcpnatpmp": "PCPNATPMP_ROOT"}[name]
+    variable = NATIVE_ROOTS[name]
     if variable in env:
         return Path(env[variable])
     if "EMULEBB_WORKSPACE_ROOT" in env:
@@ -238,7 +239,7 @@ def report_inputs(env: dict[str, str], names=None) -> dict:
     for name, ref in TOOLCHAIN["inputs"].items():
         if names is not None and name not in names:
             continue
-        variable = {"emulebb-miniupnp": "MINIUPNP_ROOT", "emulebb-libpcpnatpmp": "PCPNATPMP_ROOT"}.get(name)
+        variable = NATIVE_ROOTS.get(name)
         if variable:
             path = native_source_root(name, env)
         else:
@@ -254,6 +255,24 @@ def report_inputs(env: dict[str, str], names=None) -> dict:
             "status": "matching" if observed == expected else "different" if observed else "missing",
         }
     return inputs
+
+
+def native_inputs_match(inputs: dict) -> bool:
+    """Both release inputs must be present and clean at their declared revisions."""
+    return all(inputs.get(name, {}).get("status") == "matching" for name in NATIVE_ROOTS)
+
+
+def check_native_pins(env: dict[str, str]) -> int:
+    """Compare the two local library trees before a potentially expensive build."""
+    inputs = report_inputs(env, NATIVE_ROOTS)
+    print(json.dumps(inputs, indent=2))
+    if native_inputs_match(inputs):
+        return 0
+    for name, variable in NATIVE_ROOTS.items():
+        if inputs.get(name, {}).get("status") != "matching":
+            print(f"Check {variable} for {name}. Use a clean checkout at the pinned revision.",
+                  file=sys.stderr)
+    return 1
 
 
 def rust_cache_workspaces(workspace: str, cargo_target: str, *, paths=os.path) -> str:
@@ -312,8 +331,9 @@ def environment_report(env: dict[str, str], *, scope: str = "full", require_nati
         report["source"] = input_state(ROOT, expected_source)
         # WHY: ordinary inventories may diagnose local differences. Preflight
         # releases platform fanout, so its actual native inputs/source must match.
-        report["preflightInputsMatch"] = all(report["inputs"].get(name, {}).get("status") == "matching"
-            for name in ("emulebb-miniupnp", "emulebb-libpcpnatpmp")) and report["source"]["status"] == "matching"
+        report["preflightInputsMatch"] = (
+            native_inputs_match(report["inputs"]) and report["source"]["status"] == "matching"
+        )
     report_dir = Path(env["EMULEBB_WORKSPACE_OUTPUT_ROOT"]) / "reports" / "ci-environment"
     report_dir.mkdir(parents=True, exist_ok=True)
     (report_dir / "latest.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
@@ -327,6 +347,8 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--scope", choices=("full", "quality"), default="full")
     mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--check-native-pins", action="store_true",
+                      help="Check local native inputs against the release pins without provisioning tools.")
     mode.add_argument("--require-native-inputs", action="store_true",
                       help="Admit CI fanout only for the exact hosted source and clean pinned native inputs.")
     mode.add_argument("--rust-cache-workspaces", action="store_true",
@@ -334,6 +356,8 @@ if __name__ == "__main__":
     mode.add_argument("--check-kad-peers", action="store_true",
                       help="Test Kad loopback binds without changing the runner network configuration.")
     args = parser.parse_args()
+    if args.check_native_pins:
+        raise SystemExit(check_native_pins(dict(os.environ)))
     if args.check_kad_peers:
         check_kad_peers()
         raise SystemExit(0)
