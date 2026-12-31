@@ -1006,6 +1006,14 @@ async fn run_inner(
                         tracing::warn!(%error, "initial shared-directory scan failed; continuing");
                     }
                 });
+            // A backlog of expired Kad clocks must not accelerate disk cleanup
+            // or wait behind a long delivery pass.
+            let history_core = Arc::clone(&core);
+            let history_stop = shutdown_rx.clone();
+            background.spawn(async move {
+                history_core.run_kad_source_history_maintenance(history_stop).await;
+            });
+
             // Resume hidden destructive-deletion cleanup and deliver
             // completed-but-undelivered transfers in the background. A persisted
             // sharing profile can carry tens of thousands of manifests, so the first
