@@ -118,16 +118,22 @@ async fn exercise(core: &EmulebbCore, listener: &TcpListener) -> Result<()> {
 
         first.negotiate(&mut peer).await;
         let b = second.enqueue(core, endpoint).await?;
+        let queued = core.ed2k_transfers.download_job(b).await?.unwrap().token;
         // Hold A's requested block until the scheduler has observed B's only
         // source. Creating a durable job alone does not finish that scan.
         let observed = async {
             loop {
                 let state = core.state.lock().await;
                 assert_eq!(state.active_download_peer_endpoints[&key].job_id, a);
-                if state
-                    .download_source_registry
-                    .sole_candidate_source_by_endpoint(key, Some(PEER), second.hash)
-                    .is_some()
+                let registry = &state.download_source_registry;
+                let waiting = registry
+                    .sole_candidate_source_by_endpoint(key, Some(PEER), first.hash)
+                    .and_then(|source| registry.source_lease_id(&source, first.hash))
+                    .and_then(|lease| registry.waiting_job(key, lease));
+                if waiting == Some((queued, second.hash))
+                    && registry
+                        .sole_candidate_source_by_endpoint(key, Some(PEER), second.hash)
+                        .is_some()
                 {
                     break;
                 }
