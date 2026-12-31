@@ -17,17 +17,22 @@ struct Rejected {
 }
 
 fn dispatch(core: &EmulebbCore, session: &Search, now: Instant) {
+    let lane = match session.spec.method.as_str() {
+        "server" => ConcreteSearchLane::Server,
+        "kad" => ConcreteSearchLane::Kad,
+        other => panic!("unexpected test search method {other}"),
+    };
     let tick = core.search_queue.lock().tick(
         now,
         SearchBackendReadiness {
-            server: true,
-            kad: false,
+            server: lane == ConcreteSearchLane::Server,
+            kad: lane == ConcreteSearchLane::Kad,
         },
     );
     let [dispatch] = tick.dispatches.as_slice() else {
-        panic!("expected one server dispatch")
+        panic!("expected one search dispatch")
     };
-    assert_eq!(dispatch.lane, ConcreteSearchLane::Server);
+    assert_eq!(dispatch.lane, lane);
     assert_eq!(dispatch.entry.search_id, session.id);
     assert_eq!(dispatch.entry.send_attempts, 1);
 }
@@ -200,6 +205,121 @@ impl Rejected {
 }
 
 #[tokio::test]
+async fn oversized_kad_votes_finish_once_and_release_the_lane_and_owner() {
+    use emulebb_kad_proto::{Ed2kHash, Tag};
+    use std::net::Ipv4Addr;
+
+    let root = crate::unique_runtime_dir("oversized-kad-votes");
+    let network =
+        crate::tests::test_network_config_with_store(&root, Default::default(), Default::default());
+    let core = EmulebbCore::new_with_network(
+        "test",
+        crate::FileIndex::open(root.join("metadata.sqlite")).unwrap(),
+        root.join("transfers"),
+        Some(network),
+    )
+    .unwrap();
+    assert!(core.search_queue.lock().claim_drain_task());
+    let session = core
+        .create_search(SearchCreate {
+            query: "Sample".into(),
+            method: "kad".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let now = Instant::now();
+    dispatch(&core, &session, now);
+    core.update_search_status(&session.id, "running", None, Some("kad"))
+        .await;
+    let owner = core
+        .persistence_owner
+        .owner(&core.metadata_store, &core.state)
+        .unwrap();
+    let hash = |id: u128| Ed2kHash::from_bytes(id.to_be_bytes());
+    // Only two claims survived the final filter. One will fall outside
+    // the vote budget, but both must remain in the persisted results.
+    for id in [1, 2048] {
+        let mut raw = emulebb_kad_dht::SearchResult::from_tags(
+            hash(id),
+            vec![Tag::filename("Sample.bin"), Tag::filesize(4096)],
+        );
+        raw.reporter_endpoint = Some("192.0.2.1:4672".parse().unwrap());
+        let result =
+            crate::search_query::search_result_from_kad(&session.id, &session.spec, raw.clone());
+        core.apply_search_live_update(
+            &session.id,
+            &session.spec,
+            crate::search_observations::kad(result, &raw),
+        )
+        .await
+        .unwrap();
+    }
+
+    // Exercise the admission boundary directly, bypassing the streaming cap.
+    // Votes alone filled the old envelope before keys or header overhead.
+    let mut votes = KadAichSearchVotes::default();
+    for peer in 1..=8 {
+        votes.record(Ipv4Addr::new(192, 0, 2, peer), [0x12; 20]);
+    }
+    assert!(4 * 2048 * votes.payload_bytes() >= MAX_BYTES);
+    let groups = (1..=2048)
+        .map(|id| (hash(id).to_string(), votes.clone()))
+        .collect();
+    core.search_queue.lock().finish(ConcreteSearchLane::Kad);
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        core.complete_search_with_results(&session.id, &session.spec, "kad", None, Some(groups)),
+    )
+    .await
+    .unwrap();
+
+    let id = session.id.parse().unwrap();
+    {
+        let header = core.search_header(id).await.unwrap();
+        let header = header.value().as_ref().unwrap();
+        assert_eq!(header.data.status, "completed");
+        assert_eq!(header.data.resolved_method.as_deref(), Some("kad"));
+        assert_eq!(header.result_count, 2);
+        let page = core.search_result_headers_page(id, 0, 4).await.unwrap();
+        let rows = &page.value().as_ref().unwrap().items;
+        assert_eq!(rows.len(), 2);
+        for row in rows {
+            let page = core
+                .search_result_observations_page(id, row.claim_id, 0, 2, Default::default())
+                .await
+                .unwrap();
+            let observations = &page.value().as_ref().unwrap().items;
+            assert_eq!(observations.len(), 1);
+            assert_eq!(observations[0].observation_count, 1);
+        }
+        let state = core.state.lock().await;
+        assert!(state.searches.is_empty() && state.search_cancels.is_empty());
+        assert_eq!(state.kad_aich_search_votes.len(), 1);
+        assert_eq!(
+            state
+                .kad_aich_search_votes
+                .observations_for_hash(&hash(1).to_string())
+                .len(),
+            8
+        );
+    }
+    assert_eq!(usage(&owner), (0, 0));
+    let next = core.create_search(session.spec).await.unwrap();
+    dispatch(&core, &next, now + SEARCH_QUEUE_DRAIN_SLOT);
+    core.search_queue.lock().finish(ConcreteSearchLane::Kad);
+    assert!(core.stop_search(&next.id).await.unwrap());
+    assert!(core.search_queue.lock().release_drain_task_if_idle());
+    tokio::time::timeout(Duration::from_secs(5), core.drain_persistence())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(usage(&owner), (0, 0));
+    drop((core, owner));
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
 async fn rejected_completion_and_network_failure_recover_without_replaying_the_search() {
     for failed in [false, true] {
         let mut run = Rejected::first_write(failed).await;
@@ -355,7 +475,7 @@ async fn lost_terminal_receipt_recovers_only_accepted_votes_or_faults_without_re
                 reason: Some("partial".into()),
                 method: Some("server".into()),
                 method_token: "server",
-                votes: Some(HashMap::from([
+                votes: Some(BTreeMap::from([
                     (publication.result.hash.clone(), votes.clone()),
                     ("ff".repeat(16), votes),
                 ])),
