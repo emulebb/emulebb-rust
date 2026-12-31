@@ -33,6 +33,145 @@ fn fixture() -> (RpcManager, Arc<MockTransport>) {
     (rpc, transport)
 }
 
+async fn fill_lookup_window(rpc: &RpcManager, transport: &MockTransport, index: &TraversalContact) {
+    // Saturate the shared IP budget with other file hashes. A detached
+    // request for this same target would own its reply on the real RPC clock.
+    for other in 10..15 {
+        let request = KadPacket::Req(emulebb_kad_proto::packet::Req {
+            count: 2,
+            target: NodeId::from_bytes([other; 16]),
+            recipient_id: index.id,
+        });
+        rpc.send_with_class(index.addr, &request, Publish)
+            .await
+            .unwrap();
+    }
+    assert_eq!(transport.drain_outgoing().len(), 5);
+}
+
+#[tokio::test(start_paused = true)]
+async fn buddy_port_change_refreshes_an_acknowledged_index_skipped_by_lookup_pacing() {
+    let (rpc, transport) = fixture();
+    let receiver = rpc.start();
+    let publisher = NodeId::from_bytes([7; 16]);
+    let file = Ed2kHash::from_bytes([9; 16]);
+    let target = NodeId::from_be_bytes(file.0);
+    let contacts = [close_publish_contact(1, 1), close_publish_contact(2, 2)];
+    let [first, second] = &contacts;
+    let mut table = RoutingTable::new(publisher);
+    for peer in &contacts {
+        let IpAddr::V4(ip) = peer.addr.ip() else {
+            unreachable!()
+        };
+        let mut contact = Contact::new(peer.id, ip, peer.addr.port(), 4662, peer.version);
+        contact.verified = true;
+        contact.mark_alive();
+        table.add_contact(contact).unwrap();
+    }
+    let table = tokio::sync::Mutex::new(table);
+    let relay = Ipv4Addr::new(127, 0, 0, 9);
+    let indexes = super::super::BuddySourceIndexes::default();
+    let current_port = Arc::new(AtomicUsize::new(4700));
+    let guard_for = |port: u16| {
+        let current_port = current_port.clone();
+        SourcePublishGuard::new(move || current_port.load(Ordering::Relaxed) == usize::from(port))
+            .with_buddy_indexes(&indexes, std::net::SocketAddrV4::new(relay, port))
+    };
+    let tags = |port: u16| {
+        let mut tags = vec![
+            Tag::new_short(tag_name::SOURCETYPE, TagValue::U8(3)),
+            Tag::new_short(
+                tag_name::SERVERIP,
+                TagValue::UInt(u64::from(u32::from_le_bytes(relay.octets()))),
+            ),
+            Tag::new_short(tag_name::SERVERPORT, TagValue::UInt(u64::from(port))),
+            Tag::new_short(tag_name::BUDDYHASH, TagValue::String("F8".repeat(16))),
+        ];
+        tags.extend(full_source_publish_tags().into_iter().skip(1));
+        tags
+    };
+    let assert_stores = |port| {
+        let expected = build_source_publish_packet(target, publisher, &tags(port), first.version)
+            .encode()
+            .unwrap();
+        let mut sent = transport.drain_outgoing();
+        sent.sort_by_key(|(addr, _)| *addr);
+        assert_eq!(sent.len(), 2, "source recipients for relay port {port}");
+        assert_eq!(
+            sent,
+            [(first.addr, expected.clone()), (second.addr, expected)]
+        );
+    };
+    let guard = guard_for(4700);
+    let old = execute_publish_fanout_for_contacts(
+        &rpc,
+        &contacts,
+        Publish,
+        Some(guard.clone()),
+        |peer| build_source_publish_packet(target, publisher, &tags(4700), peer.version),
+    );
+    let rotate = async {
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert_stores(4700);
+        transport
+            .inject(publish_res(91).encode().unwrap(), first.addr)
+            .await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(rpc.matched_response_count(), 1);
+        current_port.store(4701, Ordering::Relaxed);
+    };
+    let (result, ()) = tokio::join!(while_current(Some(guard), async { Ok(old.await) }), rotate);
+    assert!(matches!(result, Err(DhtError::SearchBusy)));
+
+    // The second STORE was cancelled. Let its response quarantine expire,
+    // then exhaust only the first index's lookup budget.
+    tokio::time::advance(super::super::PUBLISH_RESPONSE_TIMEOUT).await;
+    fill_lookup_window(&rpc, &transport, first).await;
+    let replacement = publish_source(
+        &rpc,
+        &table,
+        publisher,
+        file,
+        tags(4701),
+        2,
+        Publish,
+        None,
+        None,
+        Some(guard_for(4701)),
+    );
+    let answer = async {
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let sent = transport.drain_outgoing();
+        let [(addr, bytes)] = sent.as_slice() else {
+            panic!("expected only the second index's lookup")
+        };
+        assert_eq!(*addr, second.addr);
+        assert!(matches!(
+            KadPacket::decode(bytes).unwrap(),
+            KadPacket::Req(req) if req.target == target && req.recipient_id == second.id
+        ));
+        let reply = KadPacket::Res(Res {
+            target,
+            contacts: Vec::new(),
+        });
+        transport.inject(reply.encode().unwrap(), second.addr).await;
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        assert_stores(4701);
+        transport
+            .inject(publish_res(7).encode().unwrap(), second.addr)
+            .await;
+    };
+    let (result, ()) = tokio::join!(replacement, answer);
+    let stats = result.unwrap();
+    assert_eq!(stats.closest_contacts_considered, 1);
+    assert_eq!(stats.attempted_contacts, 2);
+    assert_eq!(stats.acked_contacts, 1);
+    assert_eq!(stats.timed_out_contacts, 1);
+    assert_eq!(stats.load_responses, 1);
+    assert_eq!(stats.total_load, 7);
+    receiver.abort();
+}
+
 #[tokio::test(start_paused = true)]
 async fn store_lookup_distinguishes_local_refusals_from_remote_timeouts() {
     let (rpc, transport) = fixture();
@@ -58,19 +197,7 @@ async fn store_lookup_distinguishes_local_refusals_from_remote_timeouts() {
     ));
 
     let index = close_publish_contact(1, 1);
-    // Saturate the shared IP budget with other file hashes. A detached
-    // request for this same target would own its reply on the real RPC clock.
-    for other in 10..15 {
-        let request = KadPacket::Req(emulebb_kad_proto::packet::Req {
-            count: 2,
-            target: NodeId::from_bytes([other; 16]),
-            recipient_id: index.id,
-        });
-        rpc.send_with_class(index.addr, &request, Publish)
-            .await
-            .unwrap();
-    }
-    assert_eq!(transport.drain_outgoing().len(), 5);
+    fill_lookup_window(&rpc, &transport, &index).await;
 
     let add_peer = |table: &mut RoutingTable, host| {
         let peer = close_publish_contact(host, host);

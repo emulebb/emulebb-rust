@@ -3886,6 +3886,7 @@ enum KadPublishRollback {
 #[derive(Debug, Default)]
 struct KadSharedPublishActiveCounts {
     capacity: kad_publish_capacity::Capacity,
+    buddy_indexes: emulebb_kad_dht::publish::BuddySourceIndexes,
     keyword: usize,
     source: usize,
     notes: usize,
@@ -4829,6 +4830,10 @@ async fn publish_kad_due_shared_files(
                 let guard = emulebb_kad_dht::publish::SourcePublishGuard::new(move || {
                     advertisement.is_current() && route.is_current()
                 });
+                let guard = match source_publish_buddy_endpoint {
+                    Some(relay) => guard.with_buddy_indexes(&active_counts.buddy_indexes, relay),
+                    None => guard,
+                };
                 let explicit_udp_port =
                     kad_hello::explicit_source_udp_port(verified_open, internal_udp_port);
                 publish_tasks.spawn(async move {

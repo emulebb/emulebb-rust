@@ -556,8 +556,10 @@ def render_notes(
             "Set **Maximum Kad Buddy slots** to zero to stop serving other peers. You can still use a Buddy "
             "for your own connection.",
             "- **LowID recovery.** The daemon rechecks saved Buddy candidates, retries locally rejected "
-            "registrations and temporarily protects contacts during widespread UDP silence. Compatible IPv4 "
-            "peers can use a Buddy to coordinate a direct connection. Restrictive NAT can still block it.",
+            "registrations and temporarily protects contacts during widespread UDP silence. When your "
+            "Buddy changes ports, the daemon can refresh a recent Kad index within the usual packet limits. "
+            "Compatible IPv4 peers can use a Buddy to coordinate a direct connection. Restrictive NAT can "
+            "still block it.",
             "- **Network changes.** After a public IP change the daemon rechecks reachability. Follow an "
             "externally assigned VPN port or use one local number for TCP and UDP. See the [networking "
             "guide](https://emulebb.org/emulebb-tooling/products/emulebb-rust/reference/GUIDE-NETWORKING/) "
