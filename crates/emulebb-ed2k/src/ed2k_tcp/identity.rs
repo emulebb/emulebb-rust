@@ -228,6 +228,10 @@ pub(super) enum PeerSecureIdentVerificationOutcome {
 }
 
 impl PeerSecureIdentVerificationOutcome {
+    pub(super) fn admitted(self) -> bool {
+        matches!(self, Self::Verified | Self::Unverified | Self::KeyConflict)
+    }
+
     pub(super) fn verified(self) -> bool {
         matches!(
             self,
@@ -417,7 +421,74 @@ async fn secure_ident_receiver_ipv4(
 }
 
 impl Ed2kPeerSecureIdentState {
-    pub(super) async fn signature_receiver_ipv4(
+    /// Both directions share one decision about an admitted signature. The key
+    /// can be pinned by another connection between the lookup and the bind.
+    pub(super) async fn verify_and_bind(
+        &mut self,
+        secure_ident: &Ed2kSecureIdent,
+        runtime: &Ed2kTransferRuntime,
+        user_hash: Option<[u8; 16]>,
+        signature: &SecureIdentSignature,
+        peer_addr: SocketAddr,
+        local_addr: Option<SocketAddr>,
+    ) -> PeerSecureIdentVerificationOutcome {
+        use PeerSecureIdentVerificationOutcome::{Ignored, KeyConflict, Unverified, Verified};
+
+        if self.challenge_for.is_none_or(|challenge| challenge == 0)
+            || self.peer_public_key.is_none()
+        {
+            return Ignored;
+        }
+        // A signature on an anonymous connection cannot bind the placeholder hash.
+        let user_hash = user_hash.filter(|hash| *hash != [0; 16]);
+        if let Some(hash) = user_hash {
+            match runtime.pinned_secure_ident_public_key(hash) {
+                Ok(key) => self.pinned_public_key = key,
+                Err(error) => {
+                    tracing::debug!("failed to hydrate pinned secure-ident pubkey: {error:#}");
+                    return Ignored;
+                }
+            }
+        }
+
+        let receiver_ip = self.signature_receiver_ipv4(signature, local_addr).await;
+        let outcome = verify_peer_secure_ident_signature(
+            secure_ident,
+            self,
+            signature,
+            peer_addr,
+            receiver_ip,
+        );
+        if outcome == KeyConflict {
+            tracing::debug!("peer key conflicts with pinned identity, upload score is zero");
+        }
+        if !outcome.newly_verified() {
+            return outcome;
+        }
+        let (Some(hash), Some(key)) = (user_hash, self.peer_public_key.as_deref()) else {
+            return Verified;
+        };
+        match runtime.bind_verified_secure_ident(hash, key) {
+            Ok(binding) => {
+                self.pinned_public_key = Some(binding.pinned_public_key().to_vec());
+                if binding.accepted() {
+                    self.verified_user_hash = Some(hash);
+                    Verified
+                } else {
+                    self.peer_ident_verified = false;
+                    tracing::debug!("rejected mismatched secure-ident pubkey for pinned identity");
+                    KeyConflict
+                }
+            }
+            Err(error) => {
+                self.peer_ident_verified = false;
+                tracing::debug!("failed to bind verified secure-ident pubkey: {error:#}");
+                Unverified
+            }
+        }
+    }
+
+    async fn signature_receiver_ipv4(
         &self,
         signature: &SecureIdentSignature,
         local_addr: Option<SocketAddr>,

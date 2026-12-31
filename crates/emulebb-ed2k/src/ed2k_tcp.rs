@@ -158,7 +158,7 @@ use identity::encode_secident_state;
 pub(in crate::ed2k_tcp) use identity::{
     Ed2kPeerSecureIdentState, begin_persisted_secure_ident_probe, begin_secure_ident_probe,
     credit_accrual_allowed, decode_public_key_payload, decode_secident_state,
-    decode_signature_payload, try_send_secure_ident_signature, verify_peer_secure_ident_signature,
+    decode_signature_payload, try_send_secure_ident_signature,
 };
 pub use listener::{
     Ed2kCallbackDispatchError, Ed2kCallbackSessionHandle, Ed2kCallbackSessionInbox,

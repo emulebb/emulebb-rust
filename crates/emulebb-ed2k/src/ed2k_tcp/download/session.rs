@@ -1300,7 +1300,7 @@ async fn run_download_session(
                     .await?;
                 }
                 (OP_EMULEPROT, OP_SIGNATURE) => {
-                    secure_ident::handle_signature(
+                    let verdict = secure_ident::handle_signature(
                         transport,
                         peer_addr,
                         secure_ident,
@@ -1309,10 +1309,11 @@ async fn run_download_session(
                         &packet.payload,
                     ).await;
                     upload_facet
-                        .complete_pending_tcp_ask(
+                        .apply_secure_ident_verdict(
                             transfer_runtime,
                             upload_context,
                             &session_state.peer_secure_ident,
+                            verdict,
                         )
                         .await;
                 }

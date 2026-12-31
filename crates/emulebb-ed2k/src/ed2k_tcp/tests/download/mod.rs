@@ -22,5 +22,6 @@ mod sparse_completion;
 mod stale_packets;
 mod startup_metadata;
 mod startup_secure_ident;
+mod upload_compression;
 mod upload_pacing;
 mod window_policy;

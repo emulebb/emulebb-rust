@@ -184,10 +184,8 @@ pub(crate) struct Ed2kUploadPeerIdentity {
     /// `IS_IDENTIFIED`); only a verified peer's credit ratio benefits its score
     /// (`GetScoreRatio` neutral 1.0 otherwise). Excluded from identity eq/hash.
     pub ident_verified: bool,
-    /// Whether the peer presented a secure-ident public key + signature that
-    /// FAILED RSA verification (eMule `IS_IDBADGUY`): its upload score is zeroed
-    /// (`GetScoreBreakdown` early return). Distinct from `!ident_verified`, which
-    /// merely denies the credit benefit; a bad-guy is actively penalised.
+    /// A conflict with the pinned key zeroes the score (`IS_IDBADGUY`).
+    /// An admitted verification failure alone leaves the credit ratio neutral.
     /// Excluded from identity eq/hash.
     pub ident_bad_guy: bool,
     /// Whether the peer's advertised mod-version matches the known GPL-breaker

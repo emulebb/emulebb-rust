@@ -65,6 +65,14 @@ impl Ed2kTransferRuntime {
             .unwrap();
     }
 
+    /// Observe the same waiter's score at a fixed elapsed time without sleeping.
+    pub(crate) async fn upload_queue_snapshot_at(
+        &self,
+        now: std::time::Instant,
+    ) -> Vec<super::Ed2kUploadQueueSnapshotEntry> {
+        self.upload_queue.lock().await.snapshot(now)
+    }
+
     pub(crate) fn recovery_payload_reads(&self) -> usize {
         self.raw_part_read_attempts
             .load(std::sync::atomic::Ordering::Relaxed)

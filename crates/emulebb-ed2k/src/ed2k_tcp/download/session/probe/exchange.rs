@@ -248,7 +248,7 @@ pub(super) async fn exchange_probe(
                 .await?
             }
             (OP_EMULEPROT, OP_SIGNATURE) => {
-                secure_ident::handle_signature(
+                let verdict = secure_ident::handle_signature(
                     &*transport,
                     peer_addr,
                     options.secure_ident,
@@ -259,7 +259,12 @@ pub(super) async fn exchange_probe(
                 .await;
                 if let Some((upload, context)) = options.upload.as_mut() {
                     upload
-                        .complete_pending_tcp_ask(runtime, Some(*context), &state.peer_secure_ident)
+                        .apply_secure_ident_verdict(
+                            runtime,
+                            Some(*context),
+                            &state.peer_secure_ident,
+                            verdict,
+                        )
                         .await;
                 }
             }

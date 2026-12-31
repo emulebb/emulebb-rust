@@ -21,7 +21,7 @@ use super::{
     dump::dump_ed2k_tcp_listener_meta,
     established_peer::EstablishedPeerIdentity,
     hello::{DecodedEmuleInfoProfile, DecodedHelloProfile, ExtendedRequestNegotiation},
-    identity::Ed2kPeerSecureIdentState,
+    identity::{Ed2kPeerSecureIdentState, PeerSecureIdentVerificationOutcome},
     listener::session::{
         PeerHelloStateRefs, apply_peer_hello_profile,
         shared_file::{
@@ -273,20 +273,28 @@ impl PeerUploadFacet {
             .await
     }
 
-    pub(in crate::ed2k_tcp) async fn complete_pending_tcp_ask(
+    pub(in crate::ed2k_tcp) async fn apply_secure_ident_verdict(
         &mut self,
         transfer_runtime: &Ed2kTransferRuntime,
         upload_context: Option<&Ed2kPeerUploadContext>,
         peer_secure_ident: &Ed2kPeerSecureIdentState,
+        verdict: PeerSecureIdentVerificationOutcome,
     ) {
+        // A duplicate or incomplete exchange cannot replace the first queue verdict.
+        if !verdict.admitted() {
+            return;
+        }
         let verified_peer = peer_secure_ident.verified_browse_key();
         let verified = verified_peer
             .is_some_and(|(hash, _)| self.peer_upload_identity.user_hash == Some(hash));
-        let changed = self.peer_upload_identity.ident_verified != verified;
+        let conflict = verdict == PeerSecureIdentVerificationOutcome::KeyConflict;
+        let changed = self.peer_upload_identity.ident_verified != verified
+            || self.peer_upload_identity.ident_bad_guy != conflict;
         if !changed && verified_peer.is_none() {
             return;
         }
         self.peer_upload_identity.ident_verified = verified;
+        self.peer_upload_identity.ident_bad_guy = conflict;
         let peer_identity = self.peer_identity_for_admission(upload_context).await;
         let completed = self
             .upload_queue
