@@ -238,6 +238,7 @@ test("mobile Safari smoke: downloads a limited support report without requesting
     await route.fulfill({ json: { data: supportReportFixture, meta: { apiVersion: "v1" } } });
   });
   await page.goto("/diagnostics");
+  await expect(page.getByText(/slow delivery timings and\s+deferred cleanup counts/)).toBeVisible();
   await expect(page.getByText(/Review the file before sharing/)).toBeVisible();
   await expect(page.getByText(/For private troubleshooting only/)).toBeVisible();
   await noPageOverflow(page);
