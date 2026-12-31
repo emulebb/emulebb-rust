@@ -27,25 +27,44 @@ use std::time::Duration;
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
+mod buddy;
 mod guard;
 
+pub use buddy::BuddySourceIndexes;
 pub use guard::KeywordPublishGuard;
 pub(crate) use guard::while_current;
 
 /// A single-file store can lose its share or callback route while waiting
 /// for a lookup or send budget. Check again at each actual UDP dispatch.
 #[derive(Clone)]
-pub struct SourcePublishGuard(std::sync::Arc<dyn Fn() -> bool + Send + Sync>);
+pub struct SourcePublishGuard {
+    check: std::sync::Arc<dyn Fn() -> bool + Send + Sync>,
+    buddy: Option<buddy::BuddyRoute>,
+}
 
 impl SourcePublishGuard {
     #[must_use]
     pub fn new(check: impl Fn() -> bool + Send + Sync + 'static) -> Self {
-        Self(std::sync::Arc::new(check))
+        Self {
+            check: std::sync::Arc::new(check),
+            buddy: None,
+        }
+    }
+
+    /// Carry recent STORE destinations only for a verified Buddy route.
+    #[must_use]
+    pub fn with_buddy_indexes(
+        mut self,
+        indexes: &BuddySourceIndexes,
+        relay: std::net::SocketAddrV4,
+    ) -> Self {
+        self.buddy = Some(buddy::BuddyRoute::new(indexes, relay));
+        self
     }
 
     #[must_use]
     pub fn is_current(&self) -> bool {
-        (self.0)()
+        (self.check)()
     }
 }
 
@@ -76,7 +95,9 @@ const KEYWORD_PUBLISH_MAX_ENTRIES_PER_PACKET: usize = 50;
 /// Summarizes the outcome of a Kad publish fanout over the closest contacts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct PublishAttemptStats {
+    /// Number returned by the fresh traversal, before tolerance checks.
     pub closest_contacts_considered: u32,
+    /// STORE destinations, including any previous Buddy index being refreshed.
     pub attempted_contacts: u32,
     pub acked_contacts: u32,
     /// Contacts that acknowledged every request in one keyword batch.
@@ -165,6 +186,14 @@ async fn execute_publish_fanout_for_contacts(
                     &|| guard.as_ref().is_none_or(SourcePublishGuard::is_current),
                 )
                 .await;
+            // The rest of this fanout may be cancelled by a Buddy change.
+            // Only the destination survives. Success belongs to this attempt.
+            if let (Some(guard), Ok(reply)) = (&guard, &result)
+                && let Some(relay) = &guard.buddy
+                && guard.is_current()
+            {
+                relay.remember(&attempt.contact, &packet, reply.from, &reply.packet);
+            }
             (
                 attempt,
                 acknowledge_publish_response(&rpc, work_class, result).await,
@@ -829,19 +858,42 @@ pub async fn publish_source(
     guard: Option<SourcePublishGuard>,
 ) -> Result<PublishAttemptStats, DhtError> {
     let target = NodeId::from_be_bytes(file_hash.0);
-    let (publish_contacts, mut stats) = resolve_publish_contacts(
+    let (mut publish_contacts, mut stats) = resolve_publish_contacts(
         rpc,
         routing_table,
         target,
         publish_contact_fanout,
         PUBLISH_SOURCE_LOOKUP_TIMEOUT,
         work_class,
-        ip_filter,
+        ip_filter.clone(),
         res_contact_sink,
     )
     .await?;
     if guard.as_ref().is_some_and(|guard| !guard.is_current()) {
         return Err(DhtError::SearchBusy);
+    }
+
+    // A paced lookup can omit the index that still advertises the retired
+    // relay. Fill one vacant slot without displacing any fresh contact.
+    if publish_contacts.len() < publish_contact_fanout.max(1)
+        && let Some(relay) = guard.as_ref().and_then(|g| g.buddy.as_ref())
+        && let Some(contact) = relay
+            .previous_index(
+                target,
+                publisher_id,
+                &publish_contacts,
+                routing_table,
+                ip_filter.as_ref(),
+            )
+            .await
+    {
+        tracing::debug!(
+            fresh = publish_contacts.len(),
+            "refreshing one recent Kad index after a Buddy endpoint change"
+        );
+        register_publish_contact(rpc, &contact);
+        publish_contacts.push(contact);
+        stats.attempted_contacts += 1;
     }
 
     for (index, contact) in publish_contacts.iter().enumerate() {
