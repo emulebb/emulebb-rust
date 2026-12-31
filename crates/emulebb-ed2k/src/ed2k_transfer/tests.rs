@@ -73,6 +73,7 @@ mod ich_salvage;
 mod inbound_admission;
 mod local_admission;
 mod local_ingest;
+mod partial_reader;
 mod progressive_catalog;
 mod reask_reciprocity;
 mod salvage;
@@ -1311,21 +1312,32 @@ async fn partial_payload_fixture(
     runtime: &Ed2kTransferRuntime,
 ) -> (Ed2kHash, super::Ed2kTransferJob, Vec<u8>) {
     let bytes = vec![0x5a; ED2K_PART_SIZE as usize];
-    let part: [u8; 16] = Md4::digest(&bytes).into();
-    let tail: [u8; 16] = Md4::digest(b"tail").into();
-    let hashes = vec![part, part, tail];
+    let (hash, job) = partial_payload_pair(runtime, &bytes, &bytes).await;
+    (hash, job, bytes)
+}
+
+async fn partial_payload_pair(
+    runtime: &Ed2kTransferRuntime,
+    first: &[u8],
+    second: &[u8],
+) -> (Ed2kHash, super::Ed2kTransferJob) {
+    let hashes: Vec<[u8; 16]> = vec![
+        Md4::digest(first).into(),
+        Md4::digest(second).into(),
+        Md4::digest(b"tail").into(),
+    ];
     let hash = Ed2kHash::from_bytes(Md4::digest(hashes.concat()).into());
     let job = admit_download_job(runtime, hash, "partial.bin".into(), 2 * ED2K_PART_SIZE + 4);
     drop(runtime.ensure_job(&job).await.unwrap());
     drop(runtime.store_md4_hashset(job.token, hashes).await.unwrap());
-    for index in [0, 1] {
+    for (index, bytes) in [(0, first), (1, second)] {
         runtime
-            .store_piece_data(job.token, index, &bytes)
+            .store_piece_data(job.token, index, bytes)
             .await
             .unwrap();
     }
     runtime.invalidate_payload_handle(job.token);
-    (hash, job, bytes)
+    (hash, job)
 }
 
 #[tokio::test]
