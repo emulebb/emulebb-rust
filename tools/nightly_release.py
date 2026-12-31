@@ -524,10 +524,15 @@ def render_notes(
             "- **Public IP checks.** **Use public STUN servers** is a separate setting, off by default on "
             "Android and on elsewhere. Restart to apply. STUN providers see your IP address and UDP port. "
             "VPN Guard in Block mode with allowed public IP networks still uses STUN and HTTPS.",
+            "- **Adding downloads.** Set a destination for pasted links or files from a peer. Start them "
+            "immediately or leave them stopped. Review each outcome. If the category disappears, choose a "
+            "new destination before retrying unresolved items. Retries skip files already queued.",
             "- **Transfer progress.** Check **Sources** and the wait reason for a job. The client can try known "
             "peers while discovery continues, negotiate another eligible download on an existing connection and "
             "keep unrelated source replies and uploads active. When the availability of a partial file is "
-            "uncertain, the daemon can renew a peer's queue rank without advertising unconfirmed parts.",
+            "uncertain, the daemon can renew a peer's queue rank without advertising unconfirmed parts. "
+            "New upload requests recheck which parts are available. The daemon caches a block only "
+            "after it finishes reading and checking it.",
             "- **Delivery.** Edit an unfinished name before delivery. After a storage failure, restore space or "
             "access and check whether delivery retries automatically. Use **Retry delivery** when offered to "
             "reuse the verified file. The daemon rechecks ownership when storage returns. Lost parts need "
@@ -540,7 +545,8 @@ def render_notes(
             "(https://github.com/emulebb/emulebb-rust/issues/231) before planning disk capacity.",
             "- **Sharing and browsing.** Change sharing for selected files and check individual outcomes. "
             "**Reported by peer** separates remote ratings and media details from your own metadata. The daemon "
-            "retries the scan when part of a shared folder becomes unreadable.",
+            "retries the scan when part of a shared folder becomes unreadable. When a rename replaces a "
+            "shared file, the old offer moves to another eligible copy or disappears.",
             "- **Kad.** Publication prioritizes overdue work, makes room for new files and responds to resource "
             "pressure. Check attempted and acknowledged files separately in Diagnostics. A multipart keyword "
             "batch counts only when one contact acknowledges every part. An acknowledgement "
@@ -556,12 +562,15 @@ def render_notes(
             "externally assigned VPN port or use one local number for TCP and UDP. See the [networking "
             "guide](https://emulebb.org/emulebb-tooling/products/emulebb-rust/reference/GUIDE-NETWORKING/) "
             "before changing bindings.",
+            "- **Background work.** Hidden WebUI tabs pause routine reads and refresh when visible again. "
+            "The daemon clears expired source request history in small batches independently of file "
+            "delivery. Active downloads keep their retry delays.",
             "- **Operations.** Inspect storage delays, download a limited support report or verify an upgrade "
             "backup offline with `check-backup`. Full diagnostic bundles contain credentials. Review and "
             "revoke individual peer or IP bans on the Uploads page. Use the [API "
             "guide](https://emulebb.org/emulebb-tooling/products/emulebb-rust/api/GUIDE-API-CONSUMERS/) for the "
             "updated settings, per-item outcomes and recovery counters.",
-            "- **Packages.** Check the package index below for this release's exact systems, architectures, "
+            "- **Packages.** Check the package index on the release page for the exact systems, architectures, "
             "containers and checksums. The [platform "
             "guide](https://emulebb.org/emulebb-tooling/products/emulebb-rust/reference/GUIDE-DOWNLOADS-PLATFORMS/) "
             "explains which checks ran on each kind of build.",
