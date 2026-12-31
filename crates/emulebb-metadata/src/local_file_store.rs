@@ -119,6 +119,24 @@ pub struct MetadataLocalReloadEntry {
     pub source_fingerprint: NativeFileFingerprint,
 }
 
+const ALIAS_PAGE_ROWS: u16 = 64;
+type LocalAliasPage = (Vec<(PathBuf, String)>, Option<i64>);
+
+// path_id is the rowid suffix of both indexes. Drive the native path lookups
+// from the matching range so advancing a page never sorts or walks the library.
+const IDENTITY_ALIAS_PAGE_SQL: &str =
+    "SELECT i.path_id,p.platform,p.native_path,lower(hex(k.ed2k_hash)),i.verified_fingerprint
+     FROM local_file_instances i INDEXED BY local_file_instances_identity_idx
+     CROSS JOIN local_paths p ON p.id=i.path_id
+     CROSS JOIN known_files k ON k.id=i.known_file_id
+     WHERE i.native_identity=?1 AND i.size_bytes=?2 AND i.path_id>?3
+     ORDER BY i.path_id LIMIT ?4";
+const CONTENT_ALIAS_PAGE_SQL: &str = "SELECT i.path_id,p.platform,p.native_path,lower(hex(?1))
+     FROM local_file_instances i INDEXED BY local_file_instances_content_idx
+     CROSS JOIN local_paths p ON p.id=i.path_id
+     WHERE i.known_file_id=(SELECT id FROM known_files WHERE ed2k_hash=?1)
+       AND i.path_id>?2 ORDER BY i.path_id LIMIT ?3";
+
 pub(crate) const LOCAL_RELOAD_ENTRY_SQL: &str =
     "SELECT i.path_id,k.ed2k_hash,i.verified_fingerprint
     FROM local_paths p JOIN local_file_instances i ON i.path_id=p.id
@@ -826,6 +844,74 @@ impl MetadataStore {
         }))
     }
 
+    /// Look up cached paths for an exact native fingerprint. A page with no
+    /// matches may still have a continuation. Cached paths do not grant sharing.
+    pub fn local_identity_alias_page(
+        &self,
+        current: &NativeFileFingerprint,
+        after: i64,
+    ) -> Result<LocalAliasPage> {
+        self.local_alias_page(
+            IDENTITY_ALIAS_PAGE_SQL,
+            params![
+                current.identity.storage_bytes(),
+                i64::try_from(current.size_bytes)
+                    .context("local file exceeds SQLite size range")?,
+                after,
+                ALIAS_PAGE_ROWS
+            ],
+            Some(current),
+        )
+    }
+
+    /// Return one path-ID page of remembered copies, including withdrawn paths.
+    /// The watcher must still check its current tracking and the filesystem.
+    pub fn local_content_alias_page(&self, hash: &str, after: i64) -> Result<LocalAliasPage> {
+        let hash = decode_fixed_hex(hash, 16, "ED2K hash")?;
+        self.local_alias_page(
+            CONTENT_ALIAS_PAGE_SQL,
+            params![hash, after, ALIAS_PAGE_ROWS],
+            None,
+        )
+    }
+
+    fn local_alias_page(
+        &self,
+        sql: &str,
+        bindings: impl rusqlite::Params,
+        current: Option<&NativeFileFingerprint>,
+    ) -> Result<LocalAliasPage> {
+        let conn = self.connection()?;
+        let mut statement = conn.prepare_cached(sql)?;
+        let mut rows = statement.query(bindings)?;
+        let mut paths = Vec::new();
+        let mut next = None;
+        for position in 1..=ALIAS_PAGE_ROWS {
+            let Some(row) = rows.next()? else { break };
+            // WHY: Even a full page of stale fingerprints must advance without
+            // retaining the connection while another page is inspected.
+            if position == ALIAS_PAGE_ROWS {
+                next = Some(row.get(0)?);
+            }
+            if row.get_ref(1)?.as_str()? != NativePath::platform() {
+                continue;
+            }
+            if let Some(current) = current {
+                let stored = NativeFileFingerprint::from_storage_bytes(row.get_ref(4)?.as_blob()?)
+                    .context("invalid persisted native fingerprint")?;
+                if !stored.safely_matches(current) {
+                    continue;
+                }
+            }
+            ensure!(
+                row.get_ref(2)?.as_blob()?.len() <= NativePath::STORAGE_BYTE_LIMIT,
+                "shared alias exceeds native path budget"
+            );
+            paths.push((path_from_row(row, 1, 2)?, row.get(3)?));
+        }
+        Ok((paths, next))
+    }
+
     /// Find a verified prior path after a rename or hard link. A matching
     /// native identity alone is insufficient: the full safe fingerprint must
     /// match, and conflicting remembered content identities force a rehash.
@@ -1080,6 +1166,96 @@ mod tests {
             size_bytes: 32,
             modified: NativeFileTimestamp::new(1_700_000_000, 123_456_789).unwrap(),
             changed: Some(NativeFileTimestamp::new(1_700_000_001, 234_567_890).unwrap()),
+        }
+    }
+
+    #[test]
+    fn alias_pages_seek_past_stale_fingerprints_without_visiting_other_content() {
+        let store = MetadataStore::in_memory().unwrap();
+        let hash = "00112233445566778899aabbccddeeff";
+        let other = "ffeeddccbbaa99887766554433221100";
+        for value in [hash, other] {
+            store
+                .connection()
+                .unwrap()
+                .execute(
+                    "INSERT INTO known_files(ed2k_hash,size_bytes,display_name,
+                 first_seen_at_s,last_seen_at_s,updated_at_s) VALUES (?1,32,'Sample.bin',1,1,1)",
+                    params![decode_fixed_hex(value, 16, "ED2K hash").unwrap()],
+                )
+                .unwrap();
+        }
+        let root = std::env::temp_dir();
+        let remember = |name: &str, hash: &str, file: &NativeFileFingerprint| {
+            store
+                .upsert_local_file_instance(
+                    &root.join(name),
+                    hash,
+                    file,
+                    crate::NativeFileIdentityEvidence::new(file.identity, None).unwrap(),
+                )
+                .unwrap();
+        };
+        let current = fingerprint(1);
+        let mut stale = current.clone();
+        stale.changed = None;
+        for i in 0..ALIAS_PAGE_ROWS {
+            remember(&format!("old-{i}.bin"), hash, &stale);
+            remember(&format!("other-{i}.bin"), other, &fingerprint(2));
+        }
+        remember("current.bin", hash, &current);
+        let (identities, next) = store.local_identity_alias_page(&current, i64::MIN).unwrap();
+        assert!(identities.is_empty());
+        let after = next.unwrap();
+        let (copies, cursor) = store.local_content_alias_page(hash, i64::MIN).unwrap();
+        assert_eq!(copies.len(), usize::from(ALIAS_PAGE_ROWS));
+        assert!(copies.iter().all(|(_, value)| value == hash));
+        assert_eq!(cursor, next);
+        let last = (vec![(root.join("current.bin"), hash.to_owned())], None);
+        assert_eq!(
+            store.local_identity_alias_page(&current, after).unwrap(),
+            last
+        );
+        assert_eq!(store.local_content_alias_page(hash, after).unwrap(), last);
+
+        let identity = current.identity.storage_bytes();
+        let raw = decode_fixed_hex(hash, 16, "ED2K hash").unwrap();
+        let conn = store.connection().unwrap();
+        for (sql, args, index) in [
+            (
+                IDENTITY_ALIAS_PAGE_SQL,
+                params![
+                    identity,
+                    i64::try_from(current.size_bytes).unwrap(),
+                    after,
+                    ALIAS_PAGE_ROWS
+                ],
+                "local_file_instances_identity_idx",
+            ),
+            (
+                CONTENT_ALIAS_PAGE_SQL,
+                params![raw, after, ALIAS_PAGE_ROWS],
+                "local_file_instances_content_idx",
+            ),
+        ] {
+            let plan = conn
+                .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+                .unwrap()
+                .query_map(args, |row| row.get::<_, String>(3))
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap();
+            assert!(
+                plan.iter()
+                    .any(|step| step.contains(index) && step.contains("rowid>?")),
+                "{plan:?}"
+            );
+            assert!(
+                !plan
+                    .iter()
+                    .any(|step| step.starts_with("SCAN ") || step.contains("TEMP B-TREE")),
+                "{plan:?}"
+            );
         }
     }
 
