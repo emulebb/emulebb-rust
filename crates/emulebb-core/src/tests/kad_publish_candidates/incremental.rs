@@ -266,6 +266,187 @@ fn renamed_partial_and_notes_reconcile_under_one_slot_journal() {
     assert!(!schedule.owns_notes_attempt(&hash, now));
 }
 
+// Count separately owned buffers and their capacities while the selection
+// is live. Transient ranking storage, index maintenance and allocator overhead
+// are excluded. No global instrumentation runs on other test threads.
+fn returned_storage(window: &KadPublishCandidateSets) -> (usize, usize) {
+    let (mut buffers, mut bytes) = (0, 0);
+    let mut record = |capacity: usize| {
+        buffers += usize::from(capacity != 0);
+        bytes += capacity;
+    };
+    record(window.source_scan.capacity() * std::mem::size_of::<KadSourcePublishCandidate>());
+    record(window.best_notes_hash.as_ref().map_or(0, String::capacity));
+    for row in &window.source_scan {
+        let entry = &row.entry;
+        record(entry.file_hash.capacity());
+        record(entry.display_name.capacity());
+        record(entry.aich_root.as_ref().map_or(0, String::capacity));
+        record(entry.upload_priority.capacity());
+        record(entry.comment.capacity());
+        if let Some(terms) = &row.keyword_terms {
+            record(terms.capacity() * std::mem::size_of::<String>());
+            for term in terms {
+                record(term.capacity());
+            }
+        }
+    }
+    (buffers, bytes)
+}
+
+type LockedCatalog = tokio::sync::RwLock<IndexedSharedCatalog>;
+
+#[derive(Default)]
+struct SparseTicks {
+    ticks: u32,
+    elapsed: Duration,
+    longest: Duration,
+    peak_work: (usize, usize, usize),
+    peak_buffers: usize,
+    peak_bytes: usize,
+    max_overdue: Duration,
+}
+
+impl SparseTicks {
+    fn sample(
+        &mut self,
+        schedule: &mut KadPublishSchedule,
+        catalog: &LockedCatalog,
+        publication: &SharedKadFilePublication,
+        now: Instant,
+    ) -> KadPublishCandidateSets {
+        // Mirror kad_publishable_shared_files_at. Time the work under the
+        // read guard, excluding acquisition, contention and accounting.
+        let guard = catalog.try_read().unwrap();
+        let start = Instant::now();
+        let window = select(schedule, &guard, publication, now);
+        let elapsed = start.elapsed();
+        drop(guard);
+        self.ticks += 1;
+        self.elapsed += elapsed;
+        self.longest = self.longest.max(elapsed);
+        let (buffers, bytes) = returned_storage(&window);
+        self.peak_buffers = self.peak_buffers.max(buffers);
+        self.peak_bytes = self.peak_bytes.max(bytes);
+        let (visited, tokenized, ranked) = schedule.candidate_work();
+        self.peak_work.0 = self.peak_work.0.max(visited);
+        self.peak_work.1 = self.peak_work.1.max(tokenized);
+        self.peak_work.2 = self.peak_work.2.max(ranked);
+        let demand = schedule.demand(now);
+        assert!(demand.complete);
+        let catalog = catalog.try_read().unwrap();
+        assert_eq!(demand.eligible, catalog.len());
+        assert_eq!(demand.keyword_eligible, catalog.completed_verified_len());
+        self.max_overdue = self
+            .max_overdue
+            .max(demand.max_source_overdue)
+            .max(demand.max_keyword_overdue);
+        window
+    }
+
+    fn report(&self, case: &str) {
+        let (visited, tokenized, ranked) = self.peak_work;
+        eprintln!(
+            "kad_sparse base=100000 case={case} ticks={} peak_visited={visited} peak_retokenized={tokenized} peak_ranked={ranked} read_guard_mean_ns={} read_guard_max_ns={} peak_returned_buffers={} peak_returned_capacity_bytes={} max_overdue_s={}",
+            self.ticks,
+            (self.elapsed / self.ticks).as_nanos(),
+            self.longest.as_nanos(),
+            self.peak_buffers,
+            self.peak_bytes,
+            self.max_overdue.as_secs()
+        );
+    }
+}
+
+fn check_sparse_mutations(
+    schedule: &mut KadPublishSchedule,
+    catalog: &mut LockedCatalog,
+    publication: &SharedKadFilePublication,
+    now: Instant,
+) {
+    // Measure warm-index ticks only. The initial catalog reconciliation and
+    // bounded scan are covered by the existing build measurement below.
+    let base = catalog.get_mut().len();
+    let mut check = |samples: &mut SparseTicks, catalog: &LockedCatalog| {
+        let actual = samples.sample(schedule, catalog, publication, now);
+        let (visited, tokenized, ranked) = schedule.candidate_work();
+        assert!(visited <= 1 && tokenized <= 1 && ranked <= 5);
+
+        // The prefix stays fresh at frozen time. Only the appended suffix
+        // has never published. Distinct priorities keep its reference order
+        // independent of the sequence offset used for rank jitter.
+        let catalog = catalog.try_read().unwrap();
+        let expected = compute_kad_publish_candidates(
+            &catalog[base..],
+            schedule,
+            now,
+            1_700_000_000_000,
+            WIDTH,
+        );
+        assert_eq!(actual.source_item_count, catalog.len());
+        assert_eq!(actual.source_scan, expected.source_scan);
+        assert_eq!(actual.best_notes_hash, expected.best_notes_hash);
+    };
+
+    let mut unchanged = SparseTicks::default();
+    for _ in 0..WIDTH {
+        check(&mut unchanged, catalog);
+    }
+    assert_eq!(unchanged.peak_work, (0, 0, 0));
+    assert_eq!(unchanged.max_overdue, Duration::ZERO);
+    assert_eq!(unchanged.peak_buffers, 0);
+    assert_eq!(unchanged.peak_bytes, 0);
+    unchanged.report("unchanged");
+
+    let mut inserts = SparseTicks::default();
+    let mut removals = SparseTicks::default();
+    catalog.get_mut().push(entry(base + 1));
+    check(&mut inserts, catalog);
+    assert_eq!(inserts.peak_work, (1, 1, 2));
+
+    // Debug upsert verifies the entire hash index after every removal.
+    // Exercise both orders there and sustain churn for a full width in release.
+    let rounds = if cfg!(debug_assertions) { 4 } else { WIDTH };
+    for i in 0..rounds {
+        let mut next = entry(base + 2 + i);
+        if i.is_multiple_of(2) {
+            next.upload_priority = "release".into();
+            next.rating = 4;
+        }
+        let previous = catalog.get_mut()[base].parsed_hash().unwrap();
+        catalog.get_mut().push(next);
+        check(&mut inserts, catalog);
+        catalog.get_mut().upsert_verified(previous, None);
+        check(&mut removals, catalog);
+    }
+    inserts.report("insert");
+    removals.report("swap_remove");
+
+    let id = catalog.get_mut()[base].parsed_hash().unwrap();
+    let mut rename = SparseTicks::default();
+    assert!(
+        catalog
+            .get_mut()
+            .update_by_hash(&id, |row| row.display_name = "renamed.iso".into())
+    );
+    check(&mut rename, catalog);
+    rename.report("rename");
+
+    let mut partial = SparseTicks::default();
+    assert!(catalog.get_mut().update_by_hash(&id, |row| {
+        row.verified_complete = false;
+        row.complete_parts.push(true);
+    }));
+    check(&mut partial, catalog);
+    partial.report("partial");
+
+    catalog.get_mut().upsert_verified(id, None);
+    let mut removed = SparseTicks::default();
+    check(&mut removed, catalog);
+    removed.report("remove_tail");
+    assert_eq!(catalog.get_mut().len(), base);
+}
+
 #[test]
 fn bounded_index_reaches_a_restored_tail_clock_under_churn_then_tracks_rollover() {
     const TOTAL: usize = 100_000;
@@ -325,29 +506,30 @@ fn bounded_index_reaches_a_restored_tail_clock_under_churn_then_tracks_rollover(
     assert!(due.complete);
     assert_eq!(due.source_overdue, 1);
     assert_eq!(due.max_source_overdue, Duration::from_secs(73));
+    let mut catalog = LockedCatalog::new(catalog);
+    let mut single = SparseTicks::default();
+    let hit = single.sample(&mut schedule, &catalog, &publication, now);
+    assert_eq!(hit.source_scan.len(), 1);
+    assert_eq!(hit.source_scan[0].entry.file_hash, tail);
+    assert!(hit.source_scan[0].source_selected && hit.source_scan[0].keyword_terms.is_none());
+    assert_eq!(single.peak_work, (0, 0, 1));
+    assert_eq!(single.max_overdue, due.max_source_overdue);
+    assert!(single.peak_buffers > 0);
+    single.report("restored_tail");
+
     schedule.mark_source_published(&tail, now, None);
     let start = Instant::now();
     for _ in 0..1_000 {
         assert!(
-            select(&mut schedule, &catalog, &publication, now)
+            select(&mut schedule, catalog.get_mut(), &publication, now)
                 .source_scan
                 .is_empty()
         );
         assert_eq!(schedule.candidate_work(), (0, 0, 0));
     }
     let quiet = start.elapsed();
-    let late = entry(TOTAL + 1);
-    let hash = late.file_hash.clone();
-    catalog.push(late);
-    let insertion = select(&mut schedule, &catalog, &publication, now);
-    assert_eq!(insertion.source_scan[0].entry.file_hash, hash);
-    assert_eq!(schedule.candidate_work(), (1, 1, 2));
-    catalog.upsert_verified(hash.parse().unwrap(), None);
-    assert!(
-        select(&mut schedule, &catalog, &publication, now)
-            .source_scan
-            .is_empty()
-    );
+    check_sparse_mutations(&mut schedule, &mut catalog, &publication, now);
+    let catalog = catalog.into_inner();
     let source = now + KAD_SOURCE_REPUBLISH_INTERVAL;
     assert_eq!(
         schedule
