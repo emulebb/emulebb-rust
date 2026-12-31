@@ -33,7 +33,7 @@
     "emulebb-miniupnp": "4e7a10948004ca2085ac8103e14fc77edb898b4c",
     "emulebb-libpcpnatpmp": "6dc6ed2b8458015483fcc48b5828752447aa7245",
     "emulebb-build-tests": "7d4bff4dd51f21b67524993d778f61893d1ccd4e",
-    "emulebb-tooling": "4ef8c21fa147370eceb3a95de46cd59386116c35"
+    "emulebb-tooling": "01d4de0c0a7b68dc9c33bad6e891427186ae11d8"
   },
   "node": "26.15.0",
   "npm": "12.2.3",
