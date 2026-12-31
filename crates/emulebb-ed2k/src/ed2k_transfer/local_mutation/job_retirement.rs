@@ -193,13 +193,20 @@ fn cleanup_owned_storage(intent: &MetadataDownloadRetirement) -> Result<()> {
             marker_id: authority.marker_id,
             identity: Some(authority.identity),
         })?;
-        ensure!(
-            matches!(
-                transfer::fs_durability::move_path_no_replace_retained(source, target)?,
-                transfer::fs_durability::NoReplaceMoveOutcome::Moved
-            ),
-            "internal retirement target collision"
-        );
+        match transfer::fs_durability::move_path_no_replace_retained(source, target) {
+            Ok(transfer::fs_durability::NoReplaceMoveOutcome::Moved) => {}
+            Ok(transfer::fs_durability::NoReplaceMoveOutcome::AlreadyExists) => {
+                anyhow::bail!("internal retirement target collision")
+            }
+            Err(error) if error.is::<transfer::fs_durability::AtomicMoveUnsupported>() => {
+                // WHY: retry cannot reclaim the owned directory until the platform
+                // and filesystem support an atomic move without replacement.
+                return Err(error.context(
+                    "temporary download directory retained. Cleanup needs atomic no-replace rename support. Leave the directory intact for retry",
+                ));
+            }
+            Err(error) => return Err(error),
+        }
     } else {
         transfer::fs_durability::sync_parent_directory_retained(source)?;
     }
@@ -504,7 +511,11 @@ mod tests {
             .unwrap()
             .unwrap();
         transfer::fs_durability::force_unsupported_move(intent.target_path.as_ref().unwrap());
-        assert!(runtime.retire_download_storage(old.job_id).await.is_err());
+        let error = runtime
+            .retire_download_storage(old.job_id)
+            .await
+            .unwrap_err();
+        assert!(error.is::<transfer::fs_durability::AtomicMoveUnsupported>());
         assert_eq!(
             metadata.download_job_retirement(old.job_id).unwrap(),
             Some(intent.clone())
@@ -520,7 +531,26 @@ mod tests {
             b"new payload",
         )
         .unwrap();
-        assert!(runtime.retire_download_storage(old.job_id).await.unwrap());
+        let retired = match runtime.retire_download_storage(old.job_id).await {
+            #[cfg(not(any(
+                windows,
+                target_os = "linux",
+                target_os = "android",
+                target_os = "macos",
+                target_os = "freebsd"
+            )))]
+            Err(error) if error.is::<transfer::fs_durability::AtomicMoveUnsupported>() => {
+                // Test fixture only: simulate a completed move before recovery on
+                // targets where the real syscall remains unavailable.
+                let target = intent.target_path.as_ref().unwrap();
+                assert!(!present(target).unwrap());
+                std::fs::rename(&old_storage.path, target).unwrap();
+                runtime.retire_download_storage(old.job_id).await.unwrap()
+            }
+            result => result.unwrap(),
+        };
+        assert!(retired);
+        assert!(!present(intent.target_path.as_ref().unwrap()).unwrap());
         assert!(!old_storage.path.exists());
         assert!(
             metadata
@@ -541,6 +571,108 @@ mod tests {
         drop(metadata);
         std::fs::remove_dir_all(root).unwrap();
     }
+
+    #[tokio::test]
+    async fn unsupported_retirement_preserves_removed_job_across_restart_and_requeue() {
+        let root = crate::paths::unique_test_dir("job-retirement-unsupported-restart");
+        let runtime = transfer::Ed2kTransferRuntime::load_or_create(&root).unwrap();
+        let hash = "33".repeat(16);
+        let (old, storage) = allocated(&runtime, &hash, &root).await;
+        let id = old.job_id;
+        let payload = storage.path.join(transfer::PAYLOAD_FILE_NAME);
+        std::fs::write(&payload, b"old payload").unwrap();
+        assert!(runtime.remove_download_job(id, true, None).await.unwrap());
+        let intent = runtime
+            .metadata
+            .download_job_retirement(id)
+            .unwrap()
+            .unwrap();
+        let target = intent.target_path.as_ref().unwrap();
+        assert_eq!(intent.source_path.as_ref(), Some(&storage.path));
+        let authority = intent.authority.unwrap();
+        assert_eq!(authority.marker_id, storage.marker_id);
+        assert_eq!(Some(authority.identity), storage.identity);
+
+        transfer::fs_durability::force_unsupported_move(target);
+        let (cursor, removed) = runtime
+            .recover_removed_download_jobs_page(None, 4)
+            .await
+            .unwrap();
+        assert_eq!(cursor, Some(id));
+        assert_eq!(
+            (removed.recovered, removed.deferred_due_to_capacity),
+            (0, 0)
+        );
+        assert_eq!(removed.failures.len(), 1);
+        assert!(removed.failures[0].contains("temporary download directory retained"));
+        assert!(removed.failures[0].contains("forced unsupported rename"));
+        assert!(!present(target).unwrap());
+        assert_eq!(std::fs::read(&payload).unwrap(), b"old payload");
+        runtime.local_mutations.seal_and_drain().await.unwrap();
+        drop(runtime);
+
+        let reopened = transfer::Ed2kTransferRuntime::load_or_create(&root).unwrap();
+        let metadata = &reopened.metadata;
+        assert_eq!(
+            metadata.download_job_retirement(id).unwrap().as_ref(),
+            Some(&intent)
+        );
+        let (new, new_storage) = allocated(&reopened, &hash, &root).await;
+        assert_ne!(new.job_id, id);
+        assert_ne!(new_storage.path, storage.path);
+        let new_payload = new_storage.path.join(transfer::PAYLOAD_FILE_NAME);
+        std::fs::write(&new_payload, b"new payload").unwrap();
+        transfer::fs_durability::force_unsupported_move(target);
+        let (cursor, retired) = reopened
+            .recover_download_retirements_page(None, 4)
+            .await
+            .unwrap();
+        assert_eq!(cursor, Some(id));
+        assert_eq!(
+            (retired.recovered, retired.deferred_due_to_capacity),
+            (0, 0)
+        );
+        assert_eq!(retired.failures, removed.failures);
+        assert!(!present(target).unwrap());
+
+        std::fs::create_dir(target).unwrap();
+        let foreign = target.join("foreign.bin");
+        std::fs::write(&foreign, b"preserve").unwrap();
+        let (cursor, collision) = reopened
+            .recover_removed_download_jobs_page(None, 4)
+            .await
+            .unwrap();
+        assert_eq!(cursor, Some(id));
+        assert_eq!(collision.recovered, 0);
+        assert_eq!(collision.failures.len(), 1);
+        assert!(collision.failures[0].contains("internal retirement target already exists"));
+        assert_eq!(std::fs::read(foreign).unwrap(), b"preserve");
+        assert_eq!(std::fs::read(payload).unwrap(), b"old payload");
+        assert_eq!(std::fs::read(new_payload).unwrap(), b"new payload");
+        assert_eq!(metadata.download_job_retirement(id).unwrap(), Some(intent));
+        assert!(
+            metadata
+                .removed_download_cleanup_snapshot(id)
+                .unwrap()
+                .unwrap()
+                .delete_output
+        );
+        assert!(
+            !metadata
+                .download_job(id)
+                .unwrap()
+                .unwrap()
+                .internal_storage_retired
+        );
+        assert_eq!(
+            metadata.latest_download_job(&hash).unwrap().unwrap().token,
+            new
+        );
+        reopened.local_mutations.seal_and_drain().await.unwrap();
+        drop(reopened);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[tokio::test]
     async fn retirement_collision_preserves_both_objects_and_durable_authority() {
         let root = crate::paths::unique_test_dir("job-retirement-collision");
