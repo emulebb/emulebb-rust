@@ -34,15 +34,18 @@ impl SharedKadFilePublication {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         for file_hash in file_hashes {
-            let previous_success = files
-                .get(file_hash)
-                .and_then(|state| state.keywords.get(keyword))
-                .and_then(|attempt| attempt.last_success_at_s);
+            if let Some(attempt) = files
+                .get_mut(file_hash)
+                .and_then(|state| state.keywords.get_mut(keyword))
+            {
+                attempt.phase = TrackedPublishPhase::Publishing;
+                continue;
+            }
             files.entry(file_hash.clone()).or_default().keywords.insert(
-                keyword.to_string(),
+                keyword.to_owned(),
                 TrackedPublishAttempt {
                     phase: TrackedPublishPhase::Publishing,
-                    last_success_at_s: previous_success,
+                    last_success_at_s: None,
                 },
             );
         }
@@ -72,28 +75,20 @@ impl SharedKadFilePublication {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         for file_hash in file_hashes {
-            // Withdrawal may have retired the batch while its ACK was pending.
-            let Some(state) = files.get_mut(file_hash) else {
+            // A rename or withdrawal can retire just one entry while its ACK
+            // is pending. Update the surviving entry without allocating a key.
+            let Some(attempt) = files
+                .get_mut(file_hash)
+                .and_then(|state| state.keywords.get_mut(keyword))
+            else {
                 continue;
             };
-            if !state.keywords.contains_key(keyword) {
-                continue;
+            if let Some(success) = succeeded_at_s {
+                attempt.phase = TrackedPublishPhase::Published;
+                attempt.last_success_at_s = Some(success);
+            } else {
+                attempt.phase = TrackedPublishPhase::Failed;
             }
-            let previous_success = state
-                .keywords
-                .get(keyword)
-                .and_then(|attempt| attempt.last_success_at_s);
-            state.keywords.insert(
-                keyword.to_string(),
-                TrackedPublishAttempt {
-                    phase: if succeeded_at_s.is_some() {
-                        TrackedPublishPhase::Published
-                    } else {
-                        TrackedPublishPhase::Failed
-                    },
-                    last_success_at_s: succeeded_at_s.or(previous_success),
-                },
-            );
         }
     }
 
@@ -122,18 +117,16 @@ impl SharedKadFilePublication {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         for file_hash in file_hashes {
-            if let Some(state) = files.get_mut(file_hash) {
-                let has_previous_success = state
-                    .keywords
-                    .get(keyword)
-                    .is_some_and(|attempt| attempt.last_success_at_s.is_some());
-                if has_previous_success {
-                    if let Some(attempt) = state.keywords.get_mut(keyword) {
-                        attempt.phase = TrackedPublishPhase::Published;
-                    }
-                } else {
-                    state.keywords.remove(keyword);
-                }
+            let Some(state) = files.get_mut(file_hash) else {
+                continue;
+            };
+            let Some(attempt) = state.keywords.get_mut(keyword) else {
+                continue;
+            };
+            if attempt.last_success_at_s.is_some() {
+                attempt.phase = TrackedPublishPhase::Published;
+            } else {
+                state.keywords.remove(keyword);
             }
         }
     }
@@ -144,14 +137,10 @@ impl SharedKadFilePublication {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .get_mut(file_hash)
+            && let Some(attempt) = state.source.as_mut()
         {
-            if state
-                .source
-                .is_some_and(|attempt| attempt.last_success_at_s.is_some())
-            {
-                if let Some(attempt) = state.source.as_mut() {
-                    attempt.phase = TrackedPublishPhase::Published;
-                }
+            if attempt.last_success_at_s.is_some() {
+                attempt.phase = TrackedPublishPhase::Published;
             } else {
                 state.source = None;
             }
@@ -202,6 +191,10 @@ mod tests {
         let hashes = vec!["00112233445566778899AABBCCDDEEFF".to_string()];
 
         publication.keyword_started(&hashes, "shared");
+        publication.keyword_busy(&hashes, "shared");
+        assert!(publication.snapshot(&hashes[0]).keywords.is_empty());
+
+        publication.keyword_started(&hashes, "shared");
         publication.keyword_finished(&hashes, "shared", Some(42));
         publication.keyword_started(&hashes, "shared");
         publication.keyword_finished(&hashes, "shared", None);
@@ -224,6 +217,10 @@ mod tests {
     fn source_failure_preserves_last_success_and_busy_returns_to_due() {
         let publication = SharedKadFilePublication::default();
         let hash = "00112233445566778899AABBCCDDEEFF";
+
+        publication.source_started(hash);
+        publication.source_busy(hash);
+        assert!(publication.snapshot(hash).source.is_none());
 
         publication.source_started(hash);
         publication.source_finished(hash, Some(84));
