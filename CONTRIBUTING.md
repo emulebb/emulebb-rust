@@ -54,6 +54,34 @@ one worker per checkout, reserves shared files and allocates the single heavy
 local owner. Parallel editing does not authorize a competing native/Docker/live
 run. Resolve failing checks and qualify each proposed source revision.
 
+## Updating Gateway Libraries
+
+Before local gateway or package qualification, run
+`python -B tools/ci_environment.py --check-native-pins` from the Rust checkout.
+The shared workspace may select a different library revision for other clients.
+If either source differs, use Builder's pinned inputs or a clean, isolated
+checkout at the reported revision. Preserve shared branches. This check reads
+the two local Git trees without downloading tools or changing the workspace.
+
+When changing a MiniUPnPc or libpcpnatpmp pin, compare the selected C headers
+and build defines with the bindings. Both sys crates compile layout checks
+with the library's target compiler. They require no host copy of the library
+or generated bindings.
+
+- For MiniUPnPc, keep the C and Rust checks for structure sizes, alignment
+  and field offsets together. The variable tail of a discovery node belongs
+  to C. Rust reads only the fixed prefix.
+- For PCP and NAT-PMP, construct socket addresses and read native flow
+  arrays in [the IPv4 adapter](crates/emulebb-pcpnatpmp-sys/src/ipv4.c).
+  If the result changes, update its checks and the
+  [Rust record](crates/emulebb-pcpnatpmp-sys/src/lib.rs) together.
+  Keep platform time and socket types inside the adapter.
+
+Run Builder's `test rust-unit` with `--package emulebb-miniupnpc` and
+`--package emulebb-pcpnatpmp`. Recheck the mapping lifecycle, route
+rejection and affected package builds. A cross-build checks the headers
+and layouts. It cannot demonstrate gateway discovery on that network.
+
 ## Nightly Release Notes
 
 Automated Nightly builds use commit subjects as their changelog source.

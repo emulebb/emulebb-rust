@@ -3,7 +3,6 @@
 use std::{
     io,
     net::{Ipv4Addr, SocketAddrV4, UdpSocket},
-    os::raw::c_void,
     ptr,
     sync::{
         Arc,
@@ -28,7 +27,6 @@ pub type ControlSocket<'a> = std::os::windows::io::BorrowedSocket<'a>;
 /// The admitted route owner applies the same pin as the peer listeners.
 pub type ConfigureSocket = Arc<dyn Fn(ControlSocket<'_>) -> io::Result<()> + Send + Sync>;
 
-const AF_INET: u16 = 2;
 const IPPROTO_TCP: u8 = 6;
 const IPPROTO_UDP: u8 = 17;
 
@@ -190,21 +188,13 @@ impl Client {
             bail!("PCP route retired");
         }
         winsock_startup()?;
-        let mut source = sockaddr(SocketAddrV4::new(source_ip, 0));
         let autodiscovery = match selection {
             ServerSelection::Automatic => sys::ENABLE_AUTODISCOVERY,
             ServerSelection::Explicit(_) => sys::DISABLE_AUTODISCOVERY,
         };
-        // SAFETY: `source` is a live sockaddr_in for the duration of the call,
-        // the default socket vtable is selected with null, and ownership of the
-        // returned context is transferred to this Client.
-        let raw = unsafe {
-            sys::pcp_init_for_source(
-                autodiscovery,
-                ptr::null_mut(),
-                (&mut source as *mut sys::sockaddr_in).cast::<c_void>(),
-            )
-        };
+        // SAFETY: The adapter builds the platform sockaddr from host-order
+        // values. Ownership of the new context is transferred to this Client.
+        let raw = unsafe { sys::emulebb_pcp_init(autodiscovery, source_ip.to_bits()) };
         if raw.is_null() {
             bail!("libpcpnatpmp failed to initialize a client context");
         }
@@ -249,14 +239,13 @@ impl Client {
             superseded: false,
         };
         if let ServerSelection::Explicit(endpoint) = selection {
-            let mut server = sockaddr(endpoint);
-            // SAFETY: context and sockaddr pointers are valid for this call.
+            // SAFETY: This Client owns the live context. All addresses are values.
             let result = unsafe {
-                sys::pcp_add_server_for_source(
+                sys::emulebb_pcp_add_server(
                     client.raw,
-                    (&mut server as *mut sys::sockaddr_in).cast::<c_void>(),
-                    sys::PCP_MAX_SUPPORTED_VERSION,
-                    (&mut source as *mut sys::sockaddr_in).cast::<c_void>(),
+                    endpoint.ip().to_bits(),
+                    endpoint.port(),
+                    source_ip.to_bits(),
                 )
             };
             if result < 0 {
@@ -279,22 +268,16 @@ impl Client {
         if let Some(fallback) = self.nat_pmp_fallback.as_mut() {
             return fallback.map_and_retain(request, timeout);
         }
-        let mut source = sockaddr(request.internal_addr);
-        let mut suggested_external = sockaddr(SocketAddrV4::new(
-            Ipv4Addr::UNSPECIFIED,
-            request.preferred_external_port,
-        ));
-        // SAFETY: context and sockaddr pointers stay live for the call. The
-        // returned flow is owned by this Client until deletion or termination.
+        // SAFETY: The context is live. The adapter constructs the native
+        // addresses, and this Client owns the returned flow until deletion.
         let flow = unsafe {
-            sys::pcp_new_flow(
+            sys::emulebb_pcp_map(
                 self.raw,
-                (&mut source as *mut sys::sockaddr_in).cast::<c_void>(),
-                ptr::null_mut(),
-                (&mut suggested_external as *mut sys::sockaddr_in).cast::<c_void>(),
+                request.internal_addr.ip().to_bits(),
+                request.internal_addr.port(),
+                request.preferred_external_port,
                 request.protocol.number(),
                 request.lifetime_secs,
-                ptr::null_mut(),
             )
         };
         if flow.is_null() {
@@ -645,11 +628,11 @@ fn wait_for_mapping(
 ) -> Result<MappingInfo> {
     let timeout_ms = i32::try_from(timeout.as_millis()).unwrap_or(i32::MAX);
     // SAFETY: the flow is owned by the caller's live Client context.
-    let state = unsafe { sys::pcp_wait(flow, timeout_ms, 1) };
+    let state = unsafe { sys::emulebb_pcp_wait(flow, timeout_ms) };
     let infos = flow_info(flow)?;
     if let Some(info) = infos
         .iter()
-        .find(|info| info.result == sys::PCP_STATE_SUCCEEDED)
+        .find(|info| i32::from(info.result) == sys::PCP_STATE_SUCCEEDED)
     {
         return mapping_info(info, protocol);
     }
@@ -690,23 +673,34 @@ fn wait_for_mapping(
     Err(anyhow!(message))
 }
 
-fn flow_info(flow: *mut sys::pcp_flow_t) -> Result<Vec<sys::pcp_flow_info_t>> {
-    let mut count = 0_usize;
-    // SAFETY: the flow is live and `count` is writable. The returned array is
-    // copied before being released with the matching fork API.
-    let raw = unsafe { sys::pcp_flow_get_info(flow, &mut count) };
-    if raw.is_null() {
-        bail!("libpcpnatpmp did not return flow diagnostics");
+fn flow_info(flow: *mut sys::pcp_flow_t) -> Result<Vec<sys::Mapping>> {
+    struct NativeResults(ptr::NonNull<sys::pcp_flow_info_t>);
+
+    impl Drop for NativeResults {
+        fn drop(&mut self) {
+            // SAFETY: This is the unique owner of the library allocation.
+            unsafe { sys::pcp_free_flow_info(self.0.as_ptr()) };
+        }
     }
-    // SAFETY: libpcpnatpmp returned `count` initialized contiguous elements.
-    let infos = unsafe { std::slice::from_raw_parts(raw, count) }.to_vec();
-    // SAFETY: `raw` is the allocation returned by pcp_flow_get_info and has not
-    // previously been released.
-    unsafe { sys::pcp_free_flow_info(raw) };
+
+    let mut count = 0_usize;
+    // SAFETY: The flow is live and count is a writable output parameter.
+    let raw = unsafe { sys::pcp_flow_get_info(flow, &mut count) };
+    let results = NativeResults(
+        ptr::NonNull::new(raw).context("libpcpnatpmp did not return flow diagnostics")?,
+    );
+    let mut infos = Vec::new();
+    infos
+        .try_reserve_exact(count)
+        .context("allocate PCP mapping results")?;
+    infos.resize(count, sys::Mapping::default());
+    // SAFETY: The native allocation holds count rows and stays alive during
+    // conversion. Only C indexes it. The output has exactly count writable rows.
+    unsafe { sys::emulebb_pcp_copy_info(results.0.as_ptr(), count, infos.as_mut_ptr()) };
     Ok(infos)
 }
 
-fn mapping_info(info: &sys::pcp_flow_info_t, protocol: TransportProtocol) -> Result<MappingInfo> {
+fn mapping_info(info: &sys::Mapping, protocol: TransportProtocol) -> Result<MappingInfo> {
     let protocol_version = match info.pcp_version {
         2 => ProtocolVersion::PcpV2,
         1 => ProtocolVersion::PcpV1,
@@ -729,8 +723,8 @@ fn mapping_info(info: &sys::pcp_flow_info_t, protocol: TransportProtocol) -> Res
 
     Ok(MappingInfo {
         server_ip,
-        internal_addr: SocketAddrV4::new(internal_ip, u16::from_be(info.int_port)),
-        external_addr: SocketAddrV4::new(external_ip, u16::from_be(info.ext_port)),
+        internal_addr: SocketAddrV4::new(internal_ip, info.int_port),
+        external_addr: SocketAddrV4::new(external_ip, info.ext_port),
         protocol,
         expires_at,
         observed_wall: now,
@@ -746,27 +740,13 @@ fn cleanup_flow(flow: *mut sys::pcp_flow_t, timeout: Duration, route_lost: &Atom
         if !route_lost.load(Ordering::Acquire) {
             sys::pcp_close_flow(flow);
             let timeout_ms = i32::try_from(timeout.as_millis()).unwrap_or(i32::MAX);
-            let _ = sys::pcp_wait(flow, timeout_ms, 1);
+            let _ = sys::emulebb_pcp_wait(flow, timeout_ms);
         }
         sys::pcp_delete_flow(flow);
     }
 }
 
-fn sockaddr(endpoint: SocketAddrV4) -> sys::sockaddr_in {
-    sys::sockaddr_in {
-        #[cfg(target_vendor = "apple")]
-        sin_len: std::mem::size_of::<sys::sockaddr_in>() as u8,
-        sin_family: AF_INET as _,
-        sin_port: endpoint.port().to_be(),
-        sin_addr: sys::in_addr {
-            s_addr: u32::from_ne_bytes(endpoint.ip().octets()),
-        },
-        sin_zero: [0; 8],
-    }
-}
-
-fn ipv4_from_in6(address: sys::in6_addr) -> Option<Ipv4Addr> {
-    let bytes = address.bytes;
+fn ipv4_from_in6(bytes: [u8; 16]) -> Option<Ipv4Addr> {
     if bytes[..10] == [0; 10] && bytes[10..12] == [0xff, 0xff] {
         return Some(Ipv4Addr::new(bytes[12], bytes[13], bytes[14], bytes[15]));
     }
@@ -802,9 +782,7 @@ fn winsock_startup() -> Result<()> {
 mod tests {
     use super::{
         Client, MappingRequest, ProtocolVersion, ServerSelection, TransportProtocol, ipv4_from_in6,
-        sockaddr,
     };
-    use emulebb_pcpnatpmp_sys::in6_addr;
     use std::{
         net::{Ipv4Addr, SocketAddrV4, UdpSocket},
         sync::{
@@ -855,16 +833,36 @@ mod tests {
     }
 
     #[test]
-    fn sockaddr_preserves_ipv4_network_bytes_and_port() {
-        let address = sockaddr(SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 7), 5351));
-        #[cfg(target_vendor = "apple")]
-        assert_eq!(address.sin_len as usize, std::mem::size_of_val(&address));
-        #[cfg(target_vendor = "apple")]
-        assert_eq!(address.sin_family, 2_u8);
-        #[cfg(not(target_vendor = "apple"))]
-        assert_eq!(address.sin_family, 2_u16);
-        assert_eq!(address.sin_addr.s_addr.to_ne_bytes(), [192, 0, 2, 7]);
-        assert_eq!(u16::from_be(address.sin_port), 5351);
+    fn native_ipv4_result_keeps_distinct_ports_addresses_and_expiry() {
+        let request = MappingRequest {
+            internal_addr: SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0x1234),
+            preferred_external_port: 0x5678,
+            ..mapping_request()
+        };
+        with_mock_server(MockProtocol::PcpV2, |endpoint, _| {
+            let mut client =
+                Client::new(Ipv4Addr::LOCALHOST, ServerSelection::Explicit(endpoint)).unwrap();
+            let start = std::time::SystemTime::now();
+            let grant = client.map(request, Duration::from_secs(2)).unwrap();
+            assert!(client.nat_pmp_fallback.is_none());
+            assert_eq!(grant.protocol_version, ProtocolVersion::PcpV2);
+            assert_eq!(grant.result_code, 0);
+            assert_eq!(grant.server_ip, *endpoint.ip());
+            assert_eq!(grant.internal_addr, request.internal_addr);
+            assert_eq!(
+                grant.external_addr,
+                SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 9), 0x5678)
+            );
+            // The C library records the receive time in whole Unix seconds.
+            // Compare against the actual request window, without a speed cutoff.
+            let seconds = |t: std::time::SystemTime| {
+                t.duration_since(std::time::UNIX_EPOCH).unwrap().as_secs()
+            };
+            let lifetime = u64::from(request.lifetime_secs);
+            let valid = (seconds(start) + lifetime)..=(seconds(grant.observed_wall) + lifetime);
+            assert!(valid.contains(&seconds(grant.expires_wall)), "{grant:?}");
+            client.release_all(Duration::from_millis(250));
+        });
     }
 
     #[test]
@@ -872,10 +870,7 @@ mod tests {
         let mut bytes = [0_u8; 16];
         bytes[10..12].copy_from_slice(&[0xff, 0xff]);
         bytes[12..].copy_from_slice(&[198, 51, 100, 9]);
-        assert_eq!(
-            ipv4_from_in6(in6_addr { bytes }),
-            Some(Ipv4Addr::new(198, 51, 100, 9))
-        );
+        assert_eq!(ipv4_from_in6(bytes), Some(Ipv4Addr::new(198, 51, 100, 9)));
     }
 
     #[test]

@@ -676,6 +676,33 @@ mod tests {
     }
 
     #[test]
+    fn packed_ratings_match_on_tcp_and_udp_with_classic_and_compact_tags() {
+        use super::super::tag_codec::push_u32_tag;
+
+        // ed2k-server #81 (7968016e). The high byte measures participation.
+        // Only the low byte contributes to the displayed whole-star rating.
+        for (packed, stars) in [(0x42E5, 4), (0x64FF, 5), (0x1933, 1)] {
+            for compact in [false, true] {
+                let mut entry = vec![0x11; 16];
+                entry.extend_from_slice(&[0; 6]);
+                entry.extend_from_slice(&1u32.to_le_bytes());
+                if compact {
+                    push_short_int_tag(&mut entry, FT_FILERATING, u64::from(packed));
+                } else {
+                    push_u32_tag(&mut entry, FT_FILERATING, packed);
+                }
+                let mut tcp = 1u32.to_le_bytes().to_vec();
+                tcp.extend_from_slice(&entry);
+                let page = decode_search_result_page(&tcp).unwrap();
+                let udp = decode_udp_search_result_pages(&entry).unwrap();
+                assert_eq!(page.files[0].rating, Some(stars));
+                assert_eq!(udp.len(), 1);
+                assert_eq!(page.files, udp[0].files);
+            }
+        }
+    }
+
+    #[test]
     fn udp_search_result_decodes_single_entry_without_count_prefix() {
         let mut payload = Vec::new();
         payload.extend_from_slice(&[0x11; 16]); // file hash
