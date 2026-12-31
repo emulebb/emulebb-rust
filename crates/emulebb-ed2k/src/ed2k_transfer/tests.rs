@@ -1307,16 +1307,15 @@ async fn stale_missing_payload_failure_preserves_restored_verified_parts() {
     assert_eq!(runtime.shared_catalog_count().await, 1);
 }
 
-#[tokio::test]
-async fn partial_payload_loss_clips_status_before_any_read_and_preserves_owned_progress() {
-    let root = unique_test_dir("partial-payload-status");
-    let runtime = Ed2kTransferRuntime::load_or_create(&root).unwrap();
+async fn partial_payload_fixture(
+    runtime: &Ed2kTransferRuntime,
+) -> (Ed2kHash, super::Ed2kTransferJob, Vec<u8>) {
     let bytes = vec![0x5a; ED2K_PART_SIZE as usize];
     let part: [u8; 16] = Md4::digest(&bytes).into();
     let tail: [u8; 16] = Md4::digest(b"tail").into();
     let hashes = vec![part, part, tail];
     let hash = Ed2kHash::from_bytes(Md4::digest(hashes.concat()).into());
-    let job = admit_download_job(&runtime, hash, "partial.bin".into(), 2 * ED2K_PART_SIZE + 4);
+    let job = admit_download_job(runtime, hash, "partial.bin".into(), 2 * ED2K_PART_SIZE + 4);
     drop(runtime.ensure_job(&job).await.unwrap());
     drop(runtime.store_md4_hashset(job.token, hashes).await.unwrap());
     for index in [0, 1] {
@@ -1326,6 +1325,14 @@ async fn partial_payload_loss_clips_status_before_any_read_and_preserves_owned_p
             .unwrap();
     }
     runtime.invalidate_payload_handle(job.token);
+    (hash, job, bytes)
+}
+
+#[tokio::test]
+async fn partial_payload_loss_clips_status_before_any_read_and_preserves_owned_progress() {
+    let root = unique_test_dir("partial-payload-status");
+    let runtime = Ed2kTransferRuntime::load_or_create(&root).unwrap();
+    let (hash, job, bytes) = partial_payload_fixture(&runtime).await;
     let path = runtime.payload_path(job.token.job_id).unwrap();
     let saved = path.with_extension("saved");
     let expected = runtime.metadata.download_job(job.token.job_id).unwrap();
