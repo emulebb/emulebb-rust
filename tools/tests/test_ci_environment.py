@@ -202,6 +202,34 @@ class CiEnvironmentTests(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, "contain this checkout"):
                     ENV.native_source_root("emulebb-miniupnp", {"EMULEBB_WORKSPACE_ROOT": str(elsewhere)})
 
+    def test_native_pin_check_reports_only_mismatched_local_libraries(self):
+        expected = {"emulebb-miniupnp": "MINIUPNP_ROOT", "emulebb-libpcpnatpmp": "PCPNATPMP_ROOT"}
+        self.assertEqual(ENV.NATIVE_ROOTS, expected)
+        clean = {name: {"status": "matching"} for name in expected}
+        env = {"GITHUB_ACTIONS": "false"}
+        for name, variable in expected.items():
+            for problem in (None, "missing", "different"):
+                with self.subTest(library=name, problem=problem), \
+                        patch("sys.stderr", new_callable=io.StringIO) as err, \
+                        patch("sys.stdout", new_callable=io.StringIO) as out, \
+                        patch.object(ENV, "report_inputs") as inspect:
+                    inputs = dict(clean)
+                    if problem is None:
+                        del inputs[name]
+                    else:
+                        inputs[name] = {"status": problem}
+                    inspect.return_value = inputs
+                    self.assertEqual(ENV.check_native_pins(env), 1)
+                    inspect.assert_called_once_with(env, expected)
+                    self.assertEqual(json.loads(out.getvalue()), inputs)
+                    self.assertEqual(err.getvalue().splitlines(),
+                                     [f"Check {variable} for {name}. Use a clean checkout at the pinned revision."])
+        with patch.object(ENV, "report_inputs", return_value=clean), \
+                patch("sys.stdout", new_callable=io.StringIO), \
+                patch("sys.stderr", new_callable=io.StringIO) as err:
+            self.assertEqual(ENV.check_native_pins(env), 0)
+            self.assertFalse(err.getvalue())
+
     def test_native_provenance_reports_the_sources_selected_by_workspace_discovery(self):
         with tempfile.TemporaryDirectory() as directory:
             workspace = Path(directory)
