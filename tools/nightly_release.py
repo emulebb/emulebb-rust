@@ -515,7 +515,9 @@ def render_notes(
             "- **Search.** Automatic search uses only eD2K servers when you set "
             "**Minimum complete sources**. Clear it to include Kad. To compare conflicting names, hover over a result "
             "name or press Tab to focus it. **Reported file names** shows up to six names. Press Escape to "
-            "dismiss the preview or open **Details** for more.",
+            "dismiss the preview or open **Details** for more. Global server searches stream results as they "
+            "arrive. Large Kad searches limit optional file verification hints to keep space for saving "
+            "the final results.",
             "- **Discovery lists.** Import a local `server.met` or `nodes.dat` and choose whether to fetch "
             "missing lists at startup. On Android, automatic list downloads are off by default. To opt in, "
             "enable **Fetch initial discovery lists automatically** in Settings and restart.",
@@ -524,7 +526,8 @@ def render_notes(
             "VPN Guard in Block mode with allowed public IP networks still uses STUN and HTTPS.",
             "- **Transfer progress.** Check **Sources** and the wait reason for a job. The client can try known "
             "peers while discovery continues, negotiate another eligible download on an existing connection and "
-            "keep unrelated source replies and uploads active.",
+            "keep unrelated source replies and uploads active. When the availability of a partial file is "
+            "uncertain, the daemon can renew a peer's queue rank without advertising unconfirmed parts.",
             "- **Delivery.** Edit an unfinished name before delivery. After a storage failure, restore space or "
             "access and check whether delivery retries automatically. Use **Retry delivery** when offered to "
             "reuse the verified file. The daemon rechecks ownership when storage returns. Lost parts need "
@@ -532,12 +535,15 @@ def render_notes(
             "- **Disk space.** Keep the temporary file until delivery finishes. Allow room for a full copy "
             "at the destination. If the staged file cannot be renamed into place, delivery may need a second "
             "copy there. When space runs low, the daemon checks for an already allocated temporary file "
-            "on supported local NTFS and ext4 volumes.",
+            "on supported local NTFS and ext4 volumes. On OpenBSD, NetBSD and DragonFly BSD, temporary data "
+            "can remain after completion or removal. Check the [cleanup limits]"
+            "(https://github.com/emulebb/emulebb-rust/issues/231) before planning disk capacity.",
             "- **Sharing and browsing.** Change sharing for selected files and check individual outcomes. "
             "**Reported by peer** separates remote ratings and media details from your own metadata. The daemon "
             "retries the scan when part of a shared folder becomes unreadable.",
             "- **Kad.** Publication prioritizes overdue work, makes room for new files and responds to resource "
-            "pressure. Check attempted and acknowledged files separately in Diagnostics. An acknowledgement "
+            "pressure. Check attempted and acknowledged files separately in Diagnostics. A multipart keyword "
+            "batch counts only when one contact acknowledges every part. An acknowledgement "
             "does not guarantee that another client can find a file. See the [controlled schedules and network "
             "measurements](https://github.com/emulebb/emulebb-rust/issues/720).",
             "- **Buddy service.** Upload capacity and available connections limit the number of peers served. "
