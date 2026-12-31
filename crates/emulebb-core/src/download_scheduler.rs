@@ -2,7 +2,7 @@
 use crate::{
     EmulebbCore, LocalMutationError, Transfer,
     disk_guard::{DownloadStorageCapacity, DownloadStoragePaths},
-    download_attempts::{AdmissionDenied, DownloadAttemptGuard},
+    download_attempts::{AdmissionDenied, DownloadAttemptGuard, HandoffRequest},
     download_preparation::DownloadPreparation,
 };
 use anyhow::Result;
@@ -141,8 +141,16 @@ struct ReadyDownload {
     useful_sources: u8,
 }
 impl ReadyDownload {
+    fn expired(&self) -> bool {
+        match &self.source {
+            DownloadPreparation::Handoff(request) => !request.live(),
+            _ => self
+                .deadline()
+                .is_some_and(|deadline| tokio::time::Instant::now() >= deadline),
+        }
+    }
+
     fn deadline(&self) -> Option<tokio::time::Instant> {
-        use crate::download_preparation::DownloadPreparation;
         match &self.source {
             DownloadPreparation::Direct(source) => Some(source.admission_deadline),
             DownloadPreparation::Callback(source) => Some(source.admission_deadline),
@@ -254,10 +262,7 @@ impl EmulebbCore {
 
     fn collect_handoff_requests(&self, ready: &mut Vec<ReadyDownload>) {
         for request in self.download_attempts.take_handoff_requests() {
-            if request.admitted.is_closed()
-                || tokio::time::Instant::now() >= request.deadline
-                || self.download_attempts.available().0 == 0
-            {
+            if !request.live() || self.download_attempts.available().0 == 0 {
                 continue;
             }
             let Ok(guard) = self
@@ -312,9 +317,7 @@ impl EmulebbCore {
         while index < ready.len() {
             if shutdown.is_cancelled()
                 || ready[index].guard.cancellation().is_cancelled()
-                || ready[index]
-                    .deadline()
-                    .is_some_and(|deadline| tokio::time::Instant::now() >= deadline)
+                || ready[index].expired()
             {
                 let entry = ready.swap_remove(index);
                 self.discard_download_preparation(&entry.guard, entry.source)
@@ -379,6 +382,14 @@ impl EmulebbCore {
                     .await
             {
                 ready[index].rare = false;
+                continue;
+            }
+            // Both ranking and the rarity recheck can yield. A retired
+            // socket must not consume the next active slot or displace work.
+            if ready[index].expired() {
+                let entry = ready.swap_remove(index);
+                self.discard_download_preparation(&entry.guard, entry.source)
+                    .await;
                 continue;
             }
             if !ready[index].guard.promote_ready(ready[index].rare) {
@@ -695,7 +706,7 @@ impl EmulebbCore {
     pub(crate) async fn run_selected_download(
         &self,
         mut guard: DownloadAttemptGuard,
-        source: DownloadPreparation,
+        mut source: DownloadPreparation,
         mut clock: watch::Receiver<()>,
         shutdown: CancellationToken,
     ) {
@@ -721,8 +732,12 @@ impl EmulebbCore {
                 | DownloadPreparation::Handoff(_)
         );
         let mut first_storage = if uses_payload {
+            let offer = match &mut source {
+                DownloadPreparation::Handoff(request) => Some(request.as_mut()),
+                _ => None,
+            };
             match self
-                .selected_download_storage(&guard, &shutdown, None)
+                .selected_download_storage(&guard, &shutdown, None, offer)
                 .await
             {
                 DownloadStorageCapacity::Ready(paths) => Some(paths),
@@ -816,7 +831,12 @@ impl EmulebbCore {
             if uses_payload && !final_rehash_pending {
                 let previous = first_storage.take();
                 let capacity = self
-                    .selected_download_storage(&guard, &shutdown, previous.as_ref())
+                    .selected_download_storage(
+                        &guard,
+                        &shutdown,
+                        previous.as_ref(),
+                        handoff.as_deref_mut(),
+                    )
                     .await;
                 if !matches!(capacity, DownloadStorageCapacity::Ready(_)) {
                     storage_deferred = capacity == DownloadStorageCapacity::Waiting;
@@ -963,11 +983,11 @@ impl EmulebbCore {
     async fn wait_for_file_handoff(
         &self,
         guard: &DownloadAttemptGuard,
-        request: crate::download_attempts::HandoffRequest,
+        request: HandoffRequest,
         shutdown: &CancellationToken,
     ) -> Result<Option<&'static str>> {
         let cancel = guard.cancellation();
-        if request.admitted.send(guard.token()).is_err() {
+        if !request.live() || request.admitted.send(guard.token()).is_err() {
             return Ok(None);
         }
         tokio::select! {
@@ -1007,13 +1027,31 @@ impl EmulebbCore {
         guard: &DownloadAttemptGuard,
         shutdown: &CancellationToken,
         previous: Option<&DownloadStoragePaths>,
+        handoff: Option<&mut HandoffRequest>,
     ) -> DownloadStorageCapacity {
-        let result = match previous {
-            Some(paths) => {
-                self.revalidate_download_storage_space(guard, shutdown, paths)
-                    .await
+        let probe = async {
+            match previous {
+                Some(paths) => {
+                    self.revalidate_download_storage_space(guard, shutdown, paths)
+                        .await
+                }
+                None => self.check_download_storage_space(guard, shutdown).await,
             }
-            None => self.check_download_storage_space(guard, shutdown).await,
+        };
+        // An expired socket offer is not evidence of a full disk. Only the
+        // probe is cancellable. A started allocation still runs to settlement.
+        let result = if let Some(request) = handoff {
+            if !request.live() {
+                return DownloadStorageCapacity::Ineligible;
+            }
+            tokio::select! {
+                biased;
+                () = request.admitted.closed() => return DownloadStorageCapacity::Ineligible,
+                () = tokio::time::sleep_until(request.deadline) => return DownloadStorageCapacity::Ineligible,
+                value = probe => value,
+            }
+        } else {
+            probe.await
         };
         match result {
             Ok(capacity) => capacity,
