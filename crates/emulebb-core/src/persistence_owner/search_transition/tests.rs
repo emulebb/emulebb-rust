@@ -25,7 +25,7 @@ async fn transition_after_disconnect(phase: Phase) {
         let mut votes = KadAichSearchVotes::default();
         votes.record("192.0.2.4".parse().unwrap(), [0x12; 20]);
         let votes = matches!(phase, Phase::Completed).then(|| {
-            HashMap::from([
+            BTreeMap::from([
                 (publication.result.hash.clone(), votes.clone()),
                 ("ff".repeat(16), votes),
             ])

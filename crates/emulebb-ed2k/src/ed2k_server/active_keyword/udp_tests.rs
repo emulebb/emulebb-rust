@@ -4,7 +4,8 @@ use tokio::time::Instant as TokioInstant;
 use tokio_util::sync::CancellationToken;
 
 use super::{
-    Ed2kRuntimeConfig, Ed2kUdpKeywordSearchOptions, SearchCriteria, search_keyword_udp_servers,
+    Ed2kRuntimeConfig, Ed2kUdpKeywordSearchOptions, KeywordDelivery, SearchCriteria,
+    search_keyword_udp_servers,
 };
 
 fn options<'a>(
@@ -289,6 +290,7 @@ async fn udp_keyword_search_counts_real_sends_and_resolution_failures() {
         let start = TokioInstant::now();
         let report = super::search_keyword_udp_servers_with(
             request,
+            KeywordDelivery::Collect,
             async |entry: &super::ConfiguredServerEntry, ip: Ipv4Addr, _: &Ed2kRuntimeConfig| {
                 anyhow::ensure!(
                     entry.host != "unresolvable.invalid",
@@ -339,6 +341,7 @@ async fn udp_keyword_search_keeps_replies_when_another_dispatch_fails() {
     request.result_sink = Some(tx);
     let search = super::search_keyword_udp_servers_with(
         request,
+        KeywordDelivery::Collect,
         async |entry: &super::ConfiguredServerEntry, ip: Ipv4Addr, _: &Ed2kRuntimeConfig| {
             anyhow::ensure!(entry.port != failed_port, "controlled DNS failure");
             Ok(super::ResolvedServerEntry {
@@ -367,6 +370,80 @@ async fn udp_keyword_search_keeps_replies_when_another_dispatch_fails() {
     );
 }
 
+#[tokio::test]
+async fn udp_keyword_search_stream_requires_a_result_sink() {
+    let (config, sockets) = udp_keyword_destinations(&[0]);
+    let criteria = SearchCriteria::default();
+    let cancel = CancellationToken::new();
+    let error = options(&config, &criteria, &cancel)
+        .stream()
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("requires a result sink"));
+    assert_eq!(
+        sockets[0].recv(&mut [0; 64]).unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+}
+
+#[tokio::test]
+async fn udp_keyword_search_streams_bursts_without_retaining_rows() {
+    check_keyword_stream(false).await;
+}
+
+#[tokio::test]
+async fn udp_keyword_search_stream_reports_a_closed_consumer() {
+    check_keyword_stream(true).await;
+}
+
+async fn check_keyword_stream(close_after_first: bool) {
+    let (config, sockets) = udp_keyword_destinations(&[0]);
+    let [server]: [_; 1] = sockets.try_into().unwrap();
+    let server = tokio::net::UdpSocket::from_std(server).unwrap();
+    let criteria = SearchCriteria::default();
+    let cancel = CancellationToken::new();
+    let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+    let mut request = options(&config, &criteria, &cancel);
+    request.result_sink = Some(tx);
+    let peer = async move {
+        let (_, from) = server.recv_from(&mut [0; 64]).await.unwrap();
+        let mut endpoint = server.local_addr().unwrap();
+        endpoint.set_port(endpoint.port() - 4);
+        // Acknowledge each burst before sending the next datagram. The one-row
+        // channel must drain in order even within a chained reply.
+        'bursts: for start in [1_u8, 33, 65] {
+            let mut packet = Vec::new();
+            for marker in start..start + 32 {
+                let mut row = keyword_reply();
+                row[2..18].fill(marker);
+                packet.extend(row);
+            }
+            server.send_to(&packet, from).await.unwrap();
+            for marker in start..start + 32 {
+                let observation = rx.recv().await.unwrap();
+                assert_eq!(observation.server_endpoint, endpoint);
+                assert_eq!(observation.file.file_hash.0, [marker; 16]);
+                if close_after_first {
+                    rx.close();
+                    break 'bursts;
+                }
+            }
+        }
+        // All real socket traffic has arrived. Advance only the quiet window.
+        tokio::time::pause();
+        assert!(rx.recv().await.is_none());
+    };
+    let (report, ()) = tokio::time::timeout(Duration::from_secs(15), async {
+        tokio::join!(request.stream(), peer)
+    })
+    .await
+    .expect("streaming search stalled on the bounded result sink");
+    let report = report.unwrap();
+    assert_eq!((report.sent, report.failed), (1, 0));
+    assert_eq!(report.receive_interrupted, close_after_first);
+    assert_eq!(report.results.capacity(), 0);
+}
+
 #[tokio::test(start_paused = true)]
 async fn keyword_walk_keeps_its_tick_and_tail_through_a_reset() {
     use crate::ed2k_server::udp_runtime::search_tests::{Notifications, servers};
@@ -382,7 +459,7 @@ async fn keyword_walk_keeps_its_tick_and_tail_through_a_reset() {
             deadline,
             grace,
             None,
-            &mut results,
+            Some(&mut results),
             &CancellationToken::new(),
         )
         .await;
@@ -420,7 +497,7 @@ async fn keyword_reset_backoff_respects_deadline_and_cancellation() {
             start + window,
             Some(super::UDP_KEYWORD_RESPONSE_GRACE),
             None,
-            &mut results,
+            Some(&mut results),
             &cancel,
         );
         let (error, ()) = tokio::join!(drain, async {
@@ -451,7 +528,7 @@ async fn keyword_cancel_releases_a_full_result_sink_without_retracting_the_prefi
         TokioInstant::now() + Duration::from_secs(5),
         None,
         Some(&tx),
-        &mut results,
+        Some(&mut results),
         &cancel,
     );
     let (error, ()) = tokio::time::timeout(Duration::from_secs(1), async {
@@ -487,8 +564,11 @@ async fn keyword_cancel_releases_dns_before_the_next_search_and_never_sends_late
                 udp_obfuscation_enabled: false,
             })
         };
-    let search =
-        super::search_keyword_udp_servers_with(options(&config, &criteria, &cancel), &resolve);
+    let search = super::search_keyword_udp_servers_with(
+        options(&config, &criteria, &cancel),
+        KeywordDelivery::Collect,
+        &resolve,
+    );
     tokio::pin!(search);
     tokio::select! {
         () = started.notified() => {}
@@ -521,7 +601,11 @@ async fn keyword_cancel_releases_dns_before_the_next_search_and_never_sends_late
     // An uncancelled walk can consume the now-ready answer and reach the same port.
     tokio::time::timeout(
         Duration::from_secs(10),
-        super::search_keyword_udp_servers_with(options(&config, &criteria, &live), &resolve),
+        super::search_keyword_udp_servers_with(
+            options(&config, &criteria, &live),
+            KeywordDelivery::Collect,
+            &resolve,
+        ),
     )
     .await
     .unwrap()
@@ -536,6 +620,7 @@ async fn keyword_cancel_wins_when_resolution_and_dispatch_are_both_ready() {
     let cancel = CancellationToken::new();
     let result = super::search_keyword_udp_servers_with(
         options(&config, &criteria, &cancel),
+        KeywordDelivery::Collect,
         async |entry: &super::ConfiguredServerEntry, ip: Ipv4Addr, _: &Ed2kRuntimeConfig| {
             cancel.cancel();
             Ok(super::ResolvedServerEntry {
