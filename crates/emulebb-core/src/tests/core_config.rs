@@ -1953,6 +1953,13 @@ async fn automatic_startup_retry_keeps_an_operator_runtime() {
 #[tokio::test]
 async fn automatic_route_replacement_retires_io_and_keeps_operator_intent() {
     use emulebb_ed2k::networking::{EgressBinding, EgressRoute};
+    const CYCLES: usize = 100;
+    // This test has its own Tokio runtime. Count live tasks separately from the
+    // old generation's handles, which must all be finished before readmission.
+    let metrics = tokio::runtime::Handle::current().metrics();
+    let initial_tasks = metrics.num_alive_tasks();
+    let mut peak_after_rebind = 0;
+    let mut retired_tasks = 0;
     let root = unique_runtime_dir("direct-route-recovery");
     let mut network = test_network_config_with_store(
         &root,
@@ -2031,7 +2038,7 @@ async fn automatic_route_replacement_retires_io_and_keeps_operator_intent() {
         )
         .unwrap()
     };
-    for cycle in 0..100 {
+    for cycle in 0..CYCLES {
         let (old, permit) = core.standalone_p2p_egress("test").unwrap();
         let Ed2kCallbackReservation::Dispatch(callback_permit) = core
             .ed2k_transfers
@@ -2052,6 +2059,15 @@ async fn automatic_route_replacement_retires_io_and_keeps_operator_intent() {
         );
         let runtime = core.ed2k_runtime.lock().await;
         let active = runtime.as_ref().unwrap();
+        let previous_tasks: Vec<_> = active
+            .tasks
+            .iter()
+            .chain([
+                &active.server_task,
+                &active.listener_task.as_ref().unwrap().1,
+            ])
+            .map(tokio::task::JoinHandle::abort_handle)
+            .collect();
         let writer = active.reachability.lock().writer();
         let nat = Arc::clone(&active.nat);
         let dht = active.dht.clone();
@@ -2106,6 +2122,14 @@ async fn automatic_route_replacement_retires_io_and_keeps_operator_intent() {
         })
         .await
         .expect("replacement peer runtime");
+        assert!(
+            previous_tasks
+                .iter()
+                .all(tokio::task::AbortHandle::is_finished),
+            "old network task survived route cycle {cycle}"
+        );
+        retired_tasks += previous_tasks.len();
+        peak_after_rebind = peak_after_rebind.max(metrics.num_alive_tasks());
         assert_eq!(
             dispatch.mark_dispatched(),
             Ed2kCallbackDispatchOutcome::Settled,
@@ -2132,6 +2156,13 @@ async fn automatic_route_replacement_retires_io_and_keeps_operator_intent() {
     monitor.await.unwrap();
     core.disconnect_ed2k().await.unwrap();
     core.drain_persistence().await.unwrap();
+    drop(core);
+    tokio::task::yield_now().await;
+    let remaining = metrics.num_alive_tasks();
+    eprintln!(
+        "route replacements={CYCLES} retired_tasks={retired_tasks} initial_tasks={initial_tasks} \
+         peak_after_rebind={peak_after_rebind} tasks_after_drain={remaining}"
+    );
 }
 
 #[tokio::test]
