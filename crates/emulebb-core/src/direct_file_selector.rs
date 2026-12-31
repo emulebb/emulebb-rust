@@ -167,10 +167,6 @@ impl DirectFileSelector {
         use tokio::time::{Instant, timeout_at};
 
         let attempts = &self.core.download_attempts;
-        let (active, preparing) = attempts.available();
-        if active == 0 || preparing == 0 {
-            return None;
-        }
         // Leave room for the final lease checks inside the TCP selector's
         // existing 250 ms budget. No admission can extend that outer bound.
         let deadline = Instant::now() + std::time::Duration::from_millis(200);
@@ -204,10 +200,17 @@ impl DirectFileSelector {
             admitted,
             claimed,
         };
-        if !attempts.request_handoff(self.primary, request) {
+        if !attempts.request_handoff(self.primary, request).await {
+            tracing::debug!(job_id = %token.job_id, "declined peer reuse before scheduler admission");
             return None;
         }
-        let borrower = timeout_at(deadline, ready).await.ok()?.ok()?;
+        let borrower = match timeout_at(deadline, ready).await {
+            Ok(Ok(borrower)) => borrower,
+            result => {
+                tracing::debug!(job_id = %token.job_id, timed_out = result.is_err(), "peer reuse admission ended without an owner");
+                return None;
+            }
+        };
         Some((borrower, claim))
     }
 
