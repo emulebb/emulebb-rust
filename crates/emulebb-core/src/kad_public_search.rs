@@ -1,6 +1,6 @@
 //! Public `/api/v1/searches` Kad keyword search helpers.
 
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 
 use anyhow::{Context, Result, ensure};
 use emulebb_ed2k::ed2k_server::{encode_kad_search_expression, select_kad_search_keyword};
@@ -15,13 +15,14 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
     KadAichSearchVotes, SearchCreate,
+    core_state::KadAichSearchEvidence,
     ed2k_sources::{INV_KAD_KEYWORD_CHARS, kad_keyword_lowercase, kad_keyword_words},
     search_query::{search_criteria_from_request, search_result_from_kad},
     search_queue_runtime::SearchLiveUpdate,
 };
 
 pub(crate) struct KadKeywordSearchOutcome {
-    pub(crate) aich_votes: HashMap<String, KadAichSearchVotes>,
+    pub(crate) aich_votes: BTreeMap<String, KadAichSearchVotes>,
 }
 
 pub(crate) enum KadKeywordSearchDispatchOutcome {
@@ -80,7 +81,7 @@ pub(crate) async fn search_kad_keywords(
         crate::diag_kad_event::KAD_SEARCH_KIND_KEYWORD,
         Some(&target_hex),
     );
-    let mut aich_votes = HashMap::<String, KadAichSearchVotes>::new();
+    let mut aich_votes = KadAichSearchEvidence::default();
 
     let mut filters = KeywordFilters {
         primary: &primary_keyword,
@@ -90,12 +91,12 @@ pub(crate) async fn search_kad_keywords(
         sink: incremental_results,
     };
     while let Some(result) = filters.next_match(&mut stream).await {
-        let hash = result.hash.to_string();
         if let Some(candidate) = result.aich_candidate {
-            aich_votes
-                .entry(hash.clone())
-                .or_default()
-                .record(candidate.responder_ip, candidate.root);
+            aich_votes.record(
+                result.hash.to_string(),
+                candidate.responder_ip,
+                candidate.root,
+            );
         }
         let mapped = search_result_from_kad(search_id, request, result.clone());
         if let Some(incremental_results) = incremental_results {
@@ -123,7 +124,9 @@ pub(crate) async fn search_kad_keywords(
         });
     }
     Ok(KadKeywordSearchDispatchOutcome::Completed(
-        KadKeywordSearchOutcome { aich_votes },
+        KadKeywordSearchOutcome {
+            aich_votes: aich_votes.into_groups(),
+        },
     ))
 }
 
