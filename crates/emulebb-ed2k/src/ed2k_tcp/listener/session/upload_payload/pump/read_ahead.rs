@@ -300,5 +300,8 @@ async fn compare_verified_upload_read_ahead() -> Result<()> {
     source.fill(0x55);
     fs::write(&path, source)?;
     assert!(runtime.admit_upload_reader(&hash, cached).await?.is_none());
-    runtime.drain_local_mutations().await
+    runtime.drain_local_mutations().await?;
+    drop(runtime);
+    fs::remove_dir_all(root)?;
+    Ok(())
 }
