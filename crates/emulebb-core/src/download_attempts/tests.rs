@@ -9,50 +9,139 @@ fn hash(byte: u8) -> Ed2kHash {
     Ed2kHash::from_bytes([byte; 16])
 }
 
-#[test]
-fn handoff_requests_require_live_storage_and_spare_capacity() {
-    use tokio::sync::oneshot;
+fn handoff_offer(
+    token: JobToken,
+    hash: Ed2kHash,
+) -> (HandoffRequest, tokio::sync::oneshot::Receiver<JobToken>) {
+    let (admitted, response) = tokio::sync::oneshot::channel();
+    let (_, claimed) = tokio::sync::oneshot::channel();
+    (
+        HandoffRequest {
+            token,
+            hash,
+            remaining: 16,
+            deadline: tokio::time::Instant::now() + Duration::from_millis(200),
+            admitted,
+            claimed,
+        },
+        response,
+    )
+}
 
+#[tokio::test(start_paused = true)]
+async fn handoff_waits_for_the_exact_preparation_then_excludes_a_rescan() {
     let control = Arc::new(DownloadAttemptControl::with_limit(Some(2)));
     let donor = control.try_enter(token(1, 1), hash(1)).unwrap();
-    let request = |from| {
-        let (admitted, response) = oneshot::channel();
-        let (_claim, claimed) = oneshot::channel();
-        let queued = control.request_handoff(
-            from,
-            HandoffRequest {
-                token: token(2, 1),
-                hash: hash(2),
-                remaining: 16,
-                deadline: tokio::time::Instant::now() + Duration::from_secs(1),
-                admitted,
-                claimed,
-            },
-        );
+    assert_eq!(donor.reserve_storage(), Some(false));
+    let job = token(2, 1);
+    let preparing = control.try_prepare(job, hash(2)).unwrap();
+    let (request, mut response) = handoff_offer(job, hash(2));
+    let offer = control.request_handoff(donor.token(), request);
+    tokio::pin!(offer);
+    tokio::select! {
+        biased;
+        result = &mut offer => panic!("resolved before preparation retired: {result}"),
+        () = std::future::ready(()) => {}
+    }
+    assert!(control.take_handoff_requests().is_empty());
+    assert_eq!(control.resource_stats().preparing, 1);
+    drop(preparing);
+    assert!(offer.await);
+    assert!(matches!(
+        control.try_prepare(job, hash(2)),
+        Err(AdmissionDenied::Busy)
+    ));
+    let mut requests = control.take_handoff_requests();
+    assert_eq!(requests.len(), 1);
+    let accepted = requests.pop().unwrap();
+    let guard = control.try_prepare(accepted.token, accepted.hash).unwrap();
+    assert_eq!(guard.token(), job);
+    assert!(control.take_handoff_requests().is_empty());
+    assert!(response.try_recv().is_err());
+}
+
+#[tokio::test(start_paused = true)]
+async fn handoff_requests_require_live_storage_and_spare_capacity() {
+    let control = Arc::new(DownloadAttemptControl::with_limit(Some(2)));
+    let donor = control.try_enter(token(1, 1), hash(1)).unwrap();
+    let request = async |from| {
+        let (offer, response) = handoff_offer(token(2, 1), hash(2));
+        let queued = control.request_handoff(from, offer).await;
         (queued, response)
     };
-    assert!(!request(donor.token()).0);
+    assert!(!request(donor.token()).await.0);
     assert_eq!(donor.reserve_storage(), Some(false));
-    assert!(!request(token(1, 2)).0);
+    assert!(!request(token(1, 2)).await.0);
     control.apply_concurrency_limit(Some(1));
-    assert!(!request(donor.token()).0);
+    assert!(!request(donor.token()).await.0);
     control.apply_concurrency_limit(Some(2));
     let preparing = control.try_prepare(token(2, 1), hash(2)).unwrap();
-    assert!(!request(donor.token()).0);
+    let start = tokio::time::Instant::now();
+    assert!(!request(donor.token()).await.0);
+    assert_eq!(start.elapsed(), Duration::from_millis(200));
     drop(preparing);
-    let (queued, response) = request(donor.token());
+    let (queued, response) = request(donor.token()).await;
     assert!(queued);
-    assert!(!request(donor.token()).0);
+    assert!(!request(donor.token()).await.0);
     drop(response);
     assert!(control.take_handoff_requests().is_empty());
-    let (queued, _response) = request(donor.token());
+    let (queued, _response) = request(donor.token()).await;
     assert!(queued);
     assert_eq!(control.take_handoff_requests().len(), 1);
-    let (queued, _response) = request(donor.token());
+    let (queued, _response) = request(donor.token()).await;
     assert!(queued);
     donor.cancellation().cancel();
     assert!(control.take_handoff_requests().is_empty());
-    assert!(!request(donor.token()).0);
+    assert!(!request(donor.token()).await.0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn handoff_rejects_wrong_owner_and_cancellation_during_preparation() {
+    let control = Arc::new(DownloadAttemptControl::with_limit(Some(2)));
+    let donor = control.try_enter(token(1, 1), hash(1)).unwrap();
+    assert_eq!(donor.reserve_storage(), Some(false));
+    let target = token(2, 1);
+    let start = tokio::time::Instant::now();
+    let preparing = control.try_prepare(target, hash(2)).unwrap();
+    for (job, file) in [(token(2, 2), hash(2)), (target, hash(3))] {
+        let (request, _reply) = handoff_offer(job, file);
+        assert!(!control.request_handoff(donor.token(), request).await);
+    }
+    let (request, _reply) = handoff_offer(target, hash(2));
+    let offered = control.request_handoff(donor.token(), request);
+    tokio::pin!(offered);
+    tokio::select! {
+        biased;
+        result = &mut offered => panic!("expected pending handoff, got {result}"),
+        () = std::future::ready(()) => {}
+    }
+    preparing.cancellation().cancel();
+    drop(preparing);
+    assert!(!offered.await);
+    let ready = control.try_prepare(target, hash(2)).unwrap();
+    ready.mark_ready(None);
+    let (request, _reply) = handoff_offer(target, hash(2));
+    assert!(!control.request_handoff(donor.token(), request).await);
+    assert_eq!(start.elapsed(), Duration::ZERO);
+    assert!(control.take_handoff_requests().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn expired_or_abandoned_handoff_never_blocks_an_ordinary_scan() {
+    let control = Arc::new(DownloadAttemptControl::with_limit(Some(2)));
+    let donor = control.try_enter(token(1, 1), hash(1)).unwrap();
+    assert_eq!(donor.reserve_storage(), Some(false));
+    for abandon in [false, true] {
+        let (request, reply) = handoff_offer(token(2, 1), hash(2));
+        assert!(control.request_handoff(donor.token(), request).await);
+        if abandon {
+            drop(reply);
+        } else {
+            tokio::time::advance(Duration::from_millis(200)).await;
+        }
+        let _next = control.try_prepare(token(2, 1), hash(2)).unwrap();
+        assert!(control.take_handoff_requests().is_empty());
+    }
 }
 
 #[test]
