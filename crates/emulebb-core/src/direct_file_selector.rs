@@ -52,7 +52,13 @@ impl Ed2kPeerFileSelector for DirectFileSelector {
         boundary: Ed2kPeerFileBoundary,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<Ed2kPeerFileChoice>> + Send + '_>>
     {
-        Box::pin(self.choose(peer, identity, boundary))
+        Box::pin(async move {
+            let choice = self.choose(peer, identity, boundary).await;
+            if choice.is_none() {
+                tracing::trace!(job_id = %self.primary.job_id, ?boundary, "no eligible peer handoff");
+            }
+            choice
+        })
     }
 }
 
@@ -139,7 +145,9 @@ impl DirectFileSelector {
                 targets.waiting = Some((token, hash));
                 continue;
             };
-            if !self.core.download_attempts.owns(token) || runtime.download_yield_requested(token) {
+            if !self.core.download_attempts.owns(token)
+                || !runtime.can_borrow_download_peer(token, hash)
+            {
                 continue;
             }
             targets.active.push(Candidate {
@@ -167,10 +175,6 @@ impl DirectFileSelector {
         use tokio::time::{Instant, timeout_at};
 
         let attempts = &self.core.download_attempts;
-        let (active, preparing) = attempts.available();
-        if active == 0 || preparing == 0 {
-            return None;
-        }
         // Leave room for the final lease checks inside the TCP selector's
         // existing 250 ms budget. No admission can extend that outer bound.
         let deadline = Instant::now() + std::time::Duration::from_millis(200);
@@ -180,6 +184,9 @@ impl DirectFileSelector {
                 self.core.ed2k_transfers.download_job(token.job_id),
             )
             .await
+            .inspect_err(|_| {
+                tracing::debug!(job_id = %token.job_id, "peer reuse timed out reading the queued job");
+            })
             .ok()?
             .ok()??;
             if job.token != token
@@ -204,10 +211,17 @@ impl DirectFileSelector {
             admitted,
             claimed,
         };
-        if !attempts.request_handoff(self.primary, request) {
+        if !attempts.request_handoff(self.primary, request).await {
+            tracing::debug!(job_id = %token.job_id, "declined peer reuse before scheduler admission");
             return None;
         }
-        let borrower = timeout_at(deadline, ready).await.ok()?.ok()?;
+        let borrower = match timeout_at(deadline, ready).await {
+            Ok(Ok(borrower)) => borrower,
+            result => {
+                tracing::debug!(job_id = %token.job_id, timed_out = result.is_err(), "peer reuse admission ended without an owner");
+                return None;
+            }
+        };
         Some((borrower, claim))
     }
 
@@ -229,6 +243,7 @@ impl DirectFileSelector {
         let mut claim = None;
         if candidates.active.is_empty() {
             let (token, hash) = candidates.waiting?;
+            tracing::debug!(job_id = %token.job_id, "requesting peer reuse for a queued download");
             let (borrower, sender) = self.request_borrower(token, hash).await?;
             let state = self.core.state.lock().await;
             candidates = self.candidates(&state, endpoint, identity, boundary, Instant::now())?;
@@ -261,14 +276,9 @@ impl DirectFileSelector {
             {
                 continue;
             }
-            if runtime
-                .download_scheduling_state(token)
-                .await
-                .ok()??
-                .yielding
-            {
-                continue;
-            }
+            // Only the donor can lose a useful slot. Ranking the borrower's
+            // piece frequencies here could reject a valid switch on a busy
+            // manifest lock. Both candidate checks fence its live session.
             let Some(permit) = runtime
                 .download_source_permit(token, hash, size)
                 .await

@@ -1,6 +1,7 @@
 //! Current-execution classification and fenced runtime yield requests.
 use super::{Ed2kTransferRuntime, LocalMutationError, block_lease, store};
 use anyhow::Result;
+use emulebb_kad_proto::Ed2kHash;
 use emulebb_metadata::JobToken;
 use std::time::Instant;
 
@@ -123,6 +124,18 @@ impl Ed2kTransferRuntime {
         self.active_job_session(token)?
             .get(&token.job_id)
             .map(|session| session.scheduling_yield.clone())
+    }
+
+    /// Recheck the exact resident borrower, without ranking its pieces.
+    /// File and route admission still require the scheduler and source permit.
+    pub fn can_borrow_download_peer(&self, token: JobToken, hash: Ed2kHash) -> bool {
+        self.active_job_session(token).is_some_and(|sessions| {
+            sessions.for_hash(&hash).is_some_and(|session| {
+                session.token == token
+                    && !session.storage_unavailable
+                    && !session.scheduling_yield.is_cancelled()
+            })
+        })
     }
 
     /// A runtime-only request leaves logical intent and resumable storage intact.
