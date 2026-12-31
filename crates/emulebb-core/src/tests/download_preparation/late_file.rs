@@ -79,6 +79,15 @@ impl Sample {
 
 #[tokio::test]
 async fn scheduler_reuses_one_greeting_for_a_late_explicit_link() {
+    // This current-thread runtime includes the scheduler and the dispatcher.
+    // Capture only their decision points in libtest's failure output.
+    let subscriber = tracing_subscriber::fmt()
+        .with_env_filter("emulebb_core::direct_file_selector=trace,emulebb_ed2k::ed2k_tcp::download::startup::connected=trace")
+        .with_test_writer()
+        .without_time()
+        .with_ansi(false)
+        .finish();
+    let _trace = tracing::subscriber::set_default(subscriber);
     let root = unique_runtime_dir("late-link");
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     let (core, _) = local_preparation_core(&root, REQUESTER, Some(2));
@@ -119,8 +128,9 @@ async fn exercise(core: &EmulebbCore, listener: &TcpListener) -> Result<()> {
         first.negotiate(&mut peer).await;
         let b = second.enqueue(core, endpoint).await?;
         let queued = core.ed2k_transfers.download_job(b).await?.unwrap().token;
-        // Hold A's requested block until the scheduler has observed B's only
-        // source. Creating a durable job alone does not finish that scan.
+        // Hold A's block until the only other job has finished its source
+        // scan. The registry hint precedes the end of preparation. The
+        // paused-clock attempt tests force the overlapping case separately.
         let observed = async {
             loop {
                 let state = core.state.lock().await;
@@ -131,6 +141,7 @@ async fn exercise(core: &EmulebbCore, listener: &TcpListener) -> Result<()> {
                     .and_then(|source| registry.source_lease_id(&source, first.hash))
                     .and_then(|lease| registry.waiting_job(key, lease));
                 if waiting == Some((queued, second.hash))
+                    && core.download_attempts.resource_stats().preparing == 0
                     && registry
                         .sole_candidate_source_by_endpoint(key, Some(PEER), second.hash)
                         .is_some()
@@ -145,11 +156,18 @@ async fn exercise(core: &EmulebbCore, listener: &TcpListener) -> Result<()> {
             .await
             .context("scheduler did not observe B on A's busy endpoint")?;
 
+        let started = std::time::Instant::now();
         first.send_part(&mut peer).await;
-        anyhow::ensure!(
-            peer.peek(&mut [0]).await? != 0,
-            "scheduler closed the socket before requesting the second file"
-        );
+        if peer.peek(&mut [0]).await? == 0 {
+            let stats = core.download_attempts.resource_stats();
+            anyhow::bail!(
+                "scheduler closed the socket before requesting file B after {:?} (active={}, preparing={}, target={})",
+                started.elapsed(),
+                stats.active,
+                stats.preparing,
+                stats.target
+            );
+        }
         assert!(expect(&mut peer, 0x56).await.is_empty()); // OP_CANCELTRANSFER
         second.negotiate(&mut peer).await;
         second.send_part(&mut peer).await;

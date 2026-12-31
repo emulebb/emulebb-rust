@@ -46,6 +46,14 @@ async fn handoff_waits_for_the_exact_preparation_then_excludes_a_rescan() {
     assert!(control.take_handoff_requests().is_empty());
     assert_eq!(control.resource_stats().preparing, 1);
     drop(preparing);
+    // Retirement wakes the selector but the scheduler can scan the same
+    // page before that wake is polled. The lease must span both turns.
+    assert!(matches!(
+        control.try_prepare(job, hash(2)),
+        Err(AdmissionDenied::Busy)
+    ));
+    let (competing, _reply) = handoff_offer(token(3, 1), hash(3));
+    assert!(!control.request_handoff(donor.token(), competing).await);
     assert!(offer.await);
     assert!(matches!(
         control.try_prepare(job, hash(2)),
@@ -58,6 +66,63 @@ async fn handoff_waits_for_the_exact_preparation_then_excludes_a_rescan() {
     assert_eq!(guard.token(), job);
     assert!(control.take_handoff_requests().is_empty());
     assert!(response.try_recv().is_err());
+}
+
+#[tokio::test(start_paused = true)]
+async fn handoff_waiter_releases_the_scan_on_drop_or_expiry() {
+    let control = Arc::new(DownloadAttemptControl::with_limit(Some(2)));
+    let donor = control.try_enter(token(1, 1), hash(1)).unwrap();
+    assert_eq!(donor.reserve_storage(), Some(false));
+    let job = token(2, 1);
+    for expire in [false, true] {
+        let preparing = control.try_prepare(job, hash(2)).unwrap();
+        let (request, _response) = handoff_offer(job, hash(2));
+        let mut offer = Box::pin(control.request_handoff(donor.token(), request));
+        tokio::select! {
+            biased;
+            result = &mut offer => panic!("unexpected offer result: {result}"),
+            () = std::future::ready(()) => {}
+        }
+        drop(preparing);
+        if expire {
+            // The deadline itself releases the scan, even before repolling.
+            tokio::time::advance(Duration::from_millis(200)).await;
+            let _retry = control.try_prepare(job, hash(2)).unwrap();
+            assert!(!offer.await);
+        } else {
+            drop(offer);
+            let _retry = control.try_prepare(job, hash(2)).unwrap();
+        }
+        assert!(control.take_handoff_requests().is_empty());
+    }
+    let (fresh, _response) = handoff_offer(job, hash(2));
+    assert!(control.request_handoff(donor.token(), fresh).await);
+    assert_eq!(control.take_handoff_requests().len(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn handoff_waiter_cannot_use_a_replacement_donor_with_the_same_token() {
+    let control = Arc::new(DownloadAttemptControl::with_limit(Some(2)));
+    let from = token(1, 1);
+    let donor = control.try_enter(from, hash(1)).unwrap();
+    assert_eq!(donor.reserve_storage(), Some(false));
+    let job = token(2, 1);
+    let preparing = control.try_prepare(job, hash(2)).unwrap();
+    let (request, _response) = handoff_offer(job, hash(2));
+    let offer = control.request_handoff(from, request);
+    tokio::pin!(offer);
+    tokio::select! {
+        biased;
+        result = &mut offer => panic!("unexpected offer result: {result}"),
+        () = std::future::ready(()) => {}
+    }
+    drop(donor);
+    let replacement = control.try_enter(from, hash(1)).unwrap();
+    assert_eq!(replacement.reserve_storage(), Some(false));
+    drop(preparing);
+    assert!(!offer.await);
+    assert!(control.take_handoff_requests().is_empty());
+    let _ordinary = control.try_prepare(job, hash(2)).unwrap();
 }
 
 #[tokio::test(start_paused = true)]
@@ -80,14 +145,24 @@ async fn handoff_requests_require_live_storage_and_spare_capacity() {
     assert!(!request(donor.token()).await.0);
     assert_eq!(start.elapsed(), Duration::from_millis(200));
     drop(preparing);
-    let (queued, response) = request(donor.token()).await;
-    assert!(queued);
-    assert!(!request(donor.token()).await.0);
-    drop(response);
-    assert!(control.take_handoff_requests().is_empty());
-    let (queued, _response) = request(donor.token()).await;
-    assert!(queued);
-    assert_eq!(control.take_handoff_requests().len(), 1);
+    for abandon in [true, false] {
+        let (queued, response) = request(donor.token()).await;
+        assert!(queued);
+        assert!(!request(donor.token()).await.0);
+        if abandon {
+            drop(response);
+        } else {
+            tokio::time::advance(Duration::from_millis(200)).await;
+        }
+        // Another socket can reach a boundary before the scheduler collects
+        // the abandoned offer. Deliver only the fresh request.
+        let next = token(3, 1);
+        let (fresh, _reply) = handoff_offer(next, hash(3));
+        assert!(control.request_handoff(donor.token(), fresh).await);
+        let selected = control.take_handoff_requests();
+        assert_eq!(selected.len(), 1);
+        assert_eq!(selected[0].token, next);
+    }
     let (queued, _response) = request(donor.token()).await;
     assert!(queued);
     donor.cancellation().cancel();

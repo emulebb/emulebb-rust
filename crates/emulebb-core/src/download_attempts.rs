@@ -111,7 +111,7 @@ struct Entry {
     // Keep at most one negotiated switch per selection in either direction.
     // If the dispatcher exits before switching, a later peer can try again.
     handoff: Option<PeerHandoff>,
-    request: Option<Box<HandoffRequest>>,
+    request: Option<handoff::Offer>,
 }
 
 /// One short admission opportunity at a clean boundary. The scheduler
