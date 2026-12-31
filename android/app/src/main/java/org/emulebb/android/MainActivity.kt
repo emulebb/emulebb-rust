@@ -263,7 +263,7 @@ class MainActivity : Activity() {
                 catch (_: android.content.ActivityNotFoundException) { error.text = "Install a browser to open the WebUI" }
             }
         }
-        label("Share version, service and Android details with recent app and daemon logs. The ZIP includes only share-safe log fields.")
+        label("The ZIP includes the app version, service state, Android version, device make and model, and supported processor types. Recent app and daemon events can include slow delivery timings and deferred cleanup counts. Choose who receives it.")
         shareDiagnostics = button("Share diagnostics", R.id.share_diagnostics) { shareDiagnosticReport() }
         label(if (television) "Enter the API key when the WebUI asks you to sign in."
             else "Client settings, sharing, transfers and diagnostics are available in the WebUI. Copy the API key into its sign-in screen.")
