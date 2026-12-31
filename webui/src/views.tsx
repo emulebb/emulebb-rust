@@ -3972,9 +3972,10 @@ export function DiagnosticsView(props: {
           <h2>Diagnostics</h2>
         </div>
         <p class="hint">
-          For support, the limited report includes build details and recent event times, severity,
-          components and error categories. It excludes credentials, settings, paths, content and
-          peer identifiers, and raw log messages. Review the file before sharing. Nothing is sent automatically.
+          The limited support report includes build details, log counts, event times, severity,
+          components, categories and OS error summaries. It can include slow delivery timings and
+          deferred cleanup counts. It excludes credentials, settings, paths, content and peer
+          identifiers, and raw log messages. Review the file before sharing. Nothing is sent automatically.
         </p>
         <div class="row-actions">
           <button class="btn" type="button" onClick={() => void props.run(downloadSupport, "Support report downloaded")}>

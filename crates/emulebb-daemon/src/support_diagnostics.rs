@@ -166,7 +166,7 @@ fn capture_as(profile: &Path, format: ReportFormat) -> Result<Value> {
     Ok(json!({
         "schema": schema, "capturedAt": format.timestamp(OffsetDateTime::now_utc()).ok_or_else(||anyhow::anyhow!("invalid report time"))?,
         "build": {"version": crate::BUILD_VERSION, "channel": crate::BUILD_CHANNEL, "sourceRevision": crate::BUILD_SOURCE_REVISION},
-        "included": "Bounded timestamp, severity, component, safe event category and OS error summaries only",
+        "included": "Build and capture details, log limits and counts, event times, severity, components, categories and OS error summaries. Slow delivery timings and deferred cleanup counts may appear.",
         "excluded": ["credentials", "configuration", "paths", "peer identifiers", "content identifiers", "free-form messages"],
         "limits": {"maxReadBytes": MAX_BYTES, "maxSegments": MAX_SEGMENTS, "maxRecords": MAX_RECORDS},
         "snapshot": {"bytesRead": bytes_read, "segmentsRead": segments_read, "truncated": truncated, "malformedRecordsOmitted": malformed_records, "readIssues": read_issues},
@@ -333,10 +333,14 @@ mod tests {
         let record = json!({"timestamp":"2026-11-13T12:00:00Z","level":"WARN",
             "target":format!("emulebb_core::{secret}"),
             "fields":{"message":"delivery filesystem operation was slow",
-                "dispatch_ms":4,"elapsed_ms":80,"error":secret,"key":secret}});
+                "dispatch_ms":4,"elapsed_ms":80,"deferred":9,"error":secret,"key":secret}});
+        let cleanup = json!({"timestamp":"2026-11-13T12:00:01Z","level":"DEBUG",
+            "target":format!("emulebb_core::{secret}"),
+            "fields":{"message":"download cleanup deferred by local capacity",
+                "deferred":3,"dispatch_ms":4,"elapsed_ms":80,"job_id":secret}});
         fs::write(
             logs.join("emulebb-rust.2026-11-13.jsonl"),
-            format!("{secret}\n{record}\n"),
+            format!("{secret}\n{record}\n{cleanup}\n"),
         )
         .unwrap();
         fs::write(
@@ -352,11 +356,19 @@ mod tests {
         assert_eq!(report["snapshot"]["readIssues"], 1);
         assert_eq!(report["snapshot"]["malformedRecordsOmitted"], 1);
         assert_eq!(report["snapshot"]["segmentsRead"], 1);
-        assert_eq!(report["recentLogs"].as_array().unwrap().len(), 1);
+        assert_eq!(report["recentLogs"].as_array().unwrap().len(), 2);
+        let disclosure = report["included"].as_str().unwrap();
+        assert!(disclosure.contains("delivery timings"));
+        assert!(disclosure.contains("deferred cleanup counts"));
         let log = &report["recentLogs"][0];
         assert_eq!(log["timing"], json!({"dispatchMs":4,"elapsedMs":80}));
         assert_eq!(log["component"], "core");
         assert_eq!(log["errorPresent"], true);
+        assert!(log.get("deferredJobs").is_none());
+        let deferred = &report["recentLogs"][1];
+        assert_eq!(deferred["eventCode"], "download_cleanup_capacity_deferred");
+        assert_eq!(deferred["deferredJobs"], 3);
+        assert!(deferred.get("timing").is_none());
         assert!(!report.to_string().contains(secret));
     }
 
