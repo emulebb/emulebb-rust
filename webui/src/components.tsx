@@ -56,6 +56,27 @@ export function UpdateWarning({ message }: { message?: string }) {
 }
 
 /** Navigate one bounded cursor page without accumulating earlier rows. */
+export function missingDestination(categories: readonly string[], category: string) {
+  return category !== "" && !categories.includes(category);
+}
+
+/** Keep a deleted choice visible until the operator explicitly replaces it. */
+export function DownloadDestination(props: {
+  categories: readonly string[]; value: string; onChange: (category: string) => void;
+  label: string; disabled?: boolean;
+}) {
+  const removed = missingDestination(props.categories, props.value);
+  return <>
+    <select class="form-select" aria-label={props.label} value={props.value} disabled={props.disabled}
+      onInput={(event) => props.onChange(event.currentTarget.value)}>
+      <option value="">Download uncategorized</option>
+      {removed && <option value={props.value} disabled>{props.value} (unavailable)</option>}
+      {props.categories.map((name) => <option key={name} value={name}>Download to {name}</option>)}
+    </select>
+    {removed && <span role="alert">Choose a new download destination. The selected category is unavailable.</span>}
+  </>;
+}
+
 export function CursorControls(props: { cursor: string | null; nextCursor: string | null; loading: boolean; change: (cursor: string | null) => void }) {
   return <div class="row-actions">
     <button class="btn" type="button" disabled={props.loading || props.cursor === null} onClick={() => props.change(null)}>First page</button>

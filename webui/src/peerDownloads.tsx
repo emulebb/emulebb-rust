@@ -3,18 +3,22 @@ import { useLayoutEffect, useMemo, useRef, useState } from "preact/hooks";
 import { type DownloadSummary, type PeerBrowsePage, RestClient, RestError } from "./api";
 import { createDownloadWithChoice, OperationCancelledError } from "./downloadChoice";
 import { errorMessage, formatBytes } from "./format";
+import { DownloadDestination, missingDestination } from "./components";
 
 export const PEER_SELECTION_LIMIT = 200;
 export type BrowseSelection = Readonly<Pick<PeerBrowsePage["files"][number], "fileHash" | "displayName" | "sizeBytes">>;
 type Intent = DownloadSummary["intent"];
 type Outcome = "Queued" | "Already in downloads" | "Skipped" | "Failed" | "Not attempted" | "Saved" | "Check downloads";
-type Row = { file: BrowseSelection; status: Outcome; message?: string };
+type Row = { file: BrowseSelection; status: Outcome; message?: string; queuedIn?: string };
 type Listing = { peer: string } & ({ browseId: string; savedAt?: never } | { savedAt: number; browseId?: never });
-type Batch = Listing & { intent: Intent; rows: Row[]; cursor?: string };
+type Choices = { intent: Intent; category: string };
+type Batch = Listing & Choices & { rows: Row[]; cursor?: string };
 
 type Queue = {
   ready: boolean;
-  submit: (listing: Listing, intent: Intent, files: readonly BrowseSelection[]) => boolean;
+  categories: readonly string[];
+  setBrowsing: (open: boolean) => void;
+  submit: (listing: Listing, choices: Choices, files: readonly BrowseSelection[]) => boolean;
 };
 
 export const PeerDownloadQueue = createContext<Queue | null>(null);
@@ -57,12 +61,13 @@ async function submit(client: RestClient, batch: Batch, signal: AbortSignal, sto
     try {
       const reply = await createDownloadWithChoice((redownload) => client.postWithStatus<DownloadSummary>("downloads", {
         source: sourceFor(batch, file),
-        intent: batch.intent, redownload,
+        intent: batch.intent, category: batch.category || null, redownload,
       }, signal), signal, `${origin(batch)}\n${file.displayName} (${formatBytes(file.sizeBytes)})`);
       if (![200, 201].includes(reply.status) || !matches(reply.data, file)) {
         throw new Error("Download reply did not match the selected file.");
       }
-      rows[index] = { file, status: reply.status === 201 ? "Queued" : "Already in downloads" };
+      rows[index] = reply.status === 201 ? { file, status: "Queued", queuedIn: batch.category }
+        : { file, status: "Already in downloads" };
     } catch (caught) {
       if (signal.aborted) break;
       if (caught instanceof OperationCancelledError) {
@@ -112,7 +117,11 @@ export function PeerDownloadFile({ file }: { file: BrowseSelection }) {
 
 /** One in-memory batch per authenticated session, independent of the active
  * peer, listing, page, or tab. Never store results or peer claims on disk. */
-export function PeerDownloads(props: { client: RestClient; session: AbortSignal; children: ComponentChildren }) {
+export function PeerDownloads(props: {
+  client: RestClient; session: AbortSignal; children: ComponentChildren;
+  categories: readonly string[]; onCategoryDemand?: (needed: boolean) => void;
+}) {
+  const [browsing, setBrowsing] = useState(false);
   const [batch, setBatch] = useState<Batch | null>(null);
   const [running, setRunning] = useState<"" | "Queueing files" | "Checking downloads" | "Stopping after the current file">("");
   const busy = useRef(false);
@@ -137,6 +146,14 @@ export function PeerDownloads(props: { client: RestClient; session: AbortSignal;
   const uncertain = batch?.rows.some(row => row.status === "Check downloads");
   const retry = batch?.rows.filter(retryable).length ?? 0;
   const ready = !running && !uncertain && !retry && !signal.aborted;
+  const canRetry = !running && !uncertain && retry > 0;
+  const categoryDemand = browsing || canRetry;
+  const { onCategoryDemand } = props;
+  useLayoutEffect(() => {
+    if (!categoryDemand) return;
+    onCategoryDemand?.(true);
+    return () => onCategoryDemand?.(false);
+  }, [categoryDemand, onCategoryDemand]);
   const run = (request: Batch, checking = false) => {
     if (busy.current || signal.aborted) return false;
     busy.current = true;
@@ -155,17 +172,20 @@ export function PeerDownloads(props: { client: RestClient; session: AbortSignal;
   };
 
   return <PeerDownloadQueue.Provider value={{
-    ready,
-    submit: (listing, intent, files) => ready && files.length > 0 && files.length <= PEER_SELECTION_LIMIT
-      && run({ ...listing, intent, rows: files.map(file => ({ file, status: "Not attempted" })) }),
+    ready, categories: props.categories, setBrowsing,
+    submit: (listing, choices, files) => ready && files.length > 0 && files.length <= PEER_SELECTION_LIMIT
+      && !missingDestination(props.categories, choices.category)
+      && run({ ...listing, ...choices, rows: files.map(file => ({ file, status: "Not attempted" })) }),
   }}>
     {batch && <section class="panel card peer-downloads" aria-label="Peer download results">
       <h2>Peer downloads</h2>
       <p><bdi>{origin(batch)}</bdi> · {batch.intent === "stopped" ? "Stopped" : "Started"}</p>
       <p role="status">{running || summary(batch.rows)}</p>
       {!running && <ol class="peer-download-files" aria-label="File outcomes" tabIndex={0}>
-        {batch.rows.map(({ file, status, message }) => <li key={`${file.fileHash}:${file.sizeBytes}`}>
-          <PeerDownloadFile file={file} /> · <strong>{status}</strong>{message && <> · <bdi>{message}</bdi></>}
+        {batch.rows.map(({ file, status, message, queuedIn }) => <li key={`${file.fileHash}:${file.sizeBytes}`}>
+          <PeerDownloadFile file={file} /> · <strong>{status}</strong>
+            {queuedIn !== undefined && <> · <bdi>{queuedIn || "Uncategorized"}</bdi></>}
+            {message && <> · <bdi>{message}</bdi></>}
         </li>)}
       </ol>}
       <div class="row-actions">
@@ -176,9 +196,12 @@ export function PeerDownloads(props: { client: RestClient; session: AbortSignal;
         {!running && uncertain && <button class="btn" type="button" onClick={() => run(batch, true)}>
           {batch.cursor ? "Check more downloads" : "Check downloads"}
         </button>}
-        {!running && !uncertain && retry > 0 && <button class="btn" type="button" onClick={() => run(batch)}>
-          Retry unresolved ({retry})
-        </button>}
+        {canRetry && <>
+          <DownloadDestination label="Retry destination" categories={props.categories} value={batch.category}
+            onChange={category => setBatch({ ...batch, category })} />
+          <button class="btn" type="button" disabled={missingDestination(props.categories, batch.category)}
+            onClick={() => run(batch)}>Retry unresolved ({retry})</button>
+        </>}
         {!running && <button class="btn" type="button" onClick={() => setBatch(null)}>Dismiss results</button>}
       </div>
     </section>}

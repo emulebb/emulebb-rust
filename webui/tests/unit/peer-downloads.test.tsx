@@ -1,4 +1,4 @@
-import { act, fireEvent, render, screen, within } from "@testing-library/preact";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/preact";
 import { afterEach, expect, it, vi } from "vitest";
 import { RestClient, RestError } from "../../src/api";
 import { PeerDownloads, PEER_SELECTION_LIMIT } from "../../src/peerDownloads";
@@ -31,8 +31,8 @@ async function browse(total: number) {
       : { browseId: "7", status: "complete", files, total: count, offset };
   });
   const send = vi.spyOn(client, "postWithStatus");
-  const view = (show: boolean) => <PeerDownloads client={client} session={session.signal}>
-    {show ? <FriendsView client={client} friends={[]} run={async operation => { await operation(); }} /> : <div>Another tab</div>}
+  const view = (show: boolean, categories = ["Media"]) => <PeerDownloads client={client} session={session.signal} categories={categories}>
+    {show ? <FriendsView client={client} refreshGeneration={0} run={async operation => { await operation(); }} /> : <div>Another tab</div>}
   </PeerDownloads>;
   const { rerender } = render(view(true));
   fireEvent.click(await screen.findByRole("button", { name: "View saved files" }));
@@ -41,7 +41,8 @@ async function browse(total: number) {
   const select = (id: number) => panel.findByRole("checkbox", { name: `Select ${file(id).displayName}` });
   const click = (name: string) => fireEvent.click(panel.getByRole("button", { name }));
   await select(0);
-  return { get, pages, start, send, panel, select, click, session, navigate: () => rerender(view(false)) };
+  return { get, pages, start, send, panel, select, click, session,
+    categories: (names: string[]) => rerender(view(true, names)), navigate: () => rerender(view(false)) };
 }
 
 it("drops overlapping selections across live and saved listings, including a newer snapshot", async () => {
@@ -66,6 +67,41 @@ it("drops overlapping selections across live and saved listings, including a new
   expect(send).not.toHaveBeenCalled();
 });
 
+it("keeps the stopped destination when a duplicate races with removal and retries only the rejected file", async () => {
+  const { panel, select, click, send, categories } = await browse(3);
+  let release!: () => void;
+  send.mockResolvedValueOnce(reply(0))
+    .mockImplementationOnce(() => new Promise(resolve => { release = () => resolve(reply(1, 200)); }))
+    .mockRejectedValueOnce(new RestError("Unknown category", 400, "INVALID_ARGUMENT"))
+    .mockResolvedValueOnce(reply(2));
+  for (let i = 0; i < 3; i++) fireEvent.click(await select(i));
+  const destination = panel.getByRole("combobox", { name: "Peer download destination" });
+  fireEvent.input(destination, { target: { value: "Media" } });
+  fireEvent.click(panel.getByRole("checkbox", { name: "Add stopped" }));
+  click("Queue selected (3)");
+  await waitFor(() => expect(send).toHaveBeenCalledTimes(2));
+  categories(["Other"]);
+  release();
+  const retry = await screen.findByRole("button", { name: "Retry unresolved (1)" });
+  expect(retry).toBeDisabled();
+  const outcomes = screen.getByRole("list", { name: "File outcomes" });
+  expect(outcomes.children[0]).toHaveTextContent("Queued · Media");
+  expect(outcomes.children[1]).toHaveTextContent("Already in downloads");
+  expect(outcomes.children[2]).toHaveTextContent("Failed");
+  const choose = screen.getByRole("combobox", { name: "Retry destination" });
+  expect(choose).toHaveValue("Media");
+  fireEvent.input(choose, { target: { value: "Other" } });
+  fireEvent.click(retry);
+  expect(await screen.findByText(/2 newly queued/)).toBeVisible();
+  expect(send.mock.calls).toEqual([0, 1, 2, 2].map((id, i) => ["downloads", {
+    source: { type: "content", hash: file(id).fileHash, name: file(id).displayName, sizeBytes: file(id).sizeBytes },
+    intent: "stopped", category: i === 3 ? "Other" : "Media", redownload: false,
+  }, expect.any(AbortSignal)]));
+  const finalRows = screen.getByRole("list", { name: "File outcomes" }).children;
+  expect(finalRows[0]).toHaveTextContent("Queued · Media");
+  expect(finalRows[2]).toHaveTextContent("Queued · Other");
+});
+
 it("keeps exact stopped requests and outcomes across navigation, checks a lost reply and retries only unresolved work", async () => {
   const { click, select, panel, send, pages, navigate } = await browse(6);
   const confirm = vi.spyOn(window, "confirm").mockReturnValue(false);
@@ -82,6 +118,7 @@ it("keeps exact stopped requests and outcomes across navigation, checks a lost r
   expect(panel.getByRole("list", { name: "Selected peer files" }).children).toHaveLength(6);
   const stopped = panel.getByRole("checkbox", { name: "Add stopped" });
   fireEvent.click(stopped);
+  fireEvent.input(panel.getByRole("combobox", { name: "Peer download destination" }), { target: { value: "Media" } });
   click("Queue selected (6)");
   fireEvent.click(stopped);
   expect(send).toHaveBeenCalledOnce();
@@ -113,7 +150,7 @@ it("keeps exact stopped requests and outcomes across navigation, checks a lost r
   expect(await screen.findByText(/3 newly queued/)).toBeVisible();
   expect(send.mock.calls).toEqual([0, 1, 2, 3, 4, 3, 5].map(id => ["downloads", {
     source: { type: "content", hash: file(id).fileHash, name: file(id).displayName, sizeBytes: file(id).sizeBytes },
-    intent: "stopped", redownload: false,
+    intent: "stopped", category: "Media", redownload: false,
   }, expect.any(AbortSignal)]));
 });
 
@@ -134,7 +171,7 @@ it("checks an absent job before retrying, then requires a fresh redownload decis
   expect(confirm).toHaveBeenCalledOnce();
   expect(send.mock.calls).toEqual([false, false, true].map(redownload => ["downloads", {
     source: { type: "content", hash: file(0).fileHash, name: file(0).displayName, sizeBytes: 1 },
-    intent: "started", redownload,
+    intent: "started", category: null, redownload,
   }, expect.any(AbortSignal)]));
 });
 
@@ -194,5 +231,5 @@ it("holds the live identifier through a switch to saved files without assigning 
     { type: "peer-browse", browseId: "7", ...content(0) },
     { type: "peer-browse", browseId: "7", ...content(1) },
     { type: "content", ...content(0) },
-  ].map(source => ["downloads", { source, intent: "started", redownload: false }, expect.any(AbortSignal)]));
+  ].map(source => ["downloads", { source, intent: "started", category: null, redownload: false }, expect.any(AbortSignal)]));
 });
