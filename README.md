@@ -1,7 +1,3 @@
-<p align="center">
-  <img src="resources/icons/donkey-256.png" width="104" height="104" alt="" />
-</p>
-
 <h1 align="center">eMuleBB Rust</h1>
 
 <p align="center">
@@ -30,22 +26,13 @@
 
 <p align="center">
   <a href="#downloads-and-platforms">Platforms</a> ·
+  <a href="docs/README.md#webui-screenshots">Screenshots</a> ·
   <a href="#built-to-run-unattended">Engineering</a> ·
   <a href="#measured-workloads">Scalability</a> ·
   <a href="#use-the-api">REST API</a> ·
   <a href="#develop-and-contribute">Contribute</a> ·
   <a href="#help-and-security">Help</a>
 </p>
-
-## WebUI on desktop and phone
-
-<p align="center">
-  <a href="resources/readme/desktop-downloads.png"><img src="resources/readme/desktop-downloads.png" width="670" alt="Desktop Downloads table with categories, rates, progress and available sources" /></a>
-  <a href="resources/readme/phone-downloads.png"><img src="resources/readme/phone-downloads.png" width="215" alt="The same download queue with compact navigation and per-file controls on a phone" /></a>
-</p>
-
-These views use the 0.1.2 WebUI with example data. Close the browser and
-transfers continue while the daemon runs. [Take the tour](https://emulebb.org/emulebb-tooling/products/emulebb-rust/reference/GUIDE-GETTING-STARTED/).
 
 ## What you can do
 
@@ -91,7 +78,7 @@ depend on file sizes, peers and storage. [Workloads, versions and limits](https:
 - **Downloads** distinguishes automatic delivery retries from a manual **Retry delivery** action. Fix the folder or free space first. If a peer offers a second eligible file, the client can negotiate it on the same connection.
 - **Servers** and **Kad** accept local `server.met` and `nodes.dat` files up to 8 KiB. **Android** starts without automatic list downloads. Other builds fetch missing lists by default. Change **Fetch initial discovery lists automatically** in **Settings** and restart. List providers see your IP address.
 - **Settings** lets you adjust **Kad publishing packets per second** (2–128) and **Maximum Kad Buddy slots** (0–8) live. Zero slots stops hosting other peers. You can still use a Buddy yourself. Turn off **Remember Kad Buddies across restarts** to clear saved candidates.
-- **Diagnostics** shows overdue Kad work, connection limits and storage waits. An acknowledgement means a peer accepted a publication. Check discovery independently.
+- **Diagnostics** shows overdue Kad work, connection limits and storage waits. A Kad acknowledgement records a reply from an index. Check discovery independently.
 
 [Release notes](https://github.com/emulebb/emulebb-rust/releases) · [Operating guide](https://emulebb.org/emulebb-tooling/products/emulebb-rust/reference/GUIDE-GETTING-STARTED/)
 
