@@ -157,13 +157,13 @@ env:
   # WHY: the prepared image attestation binds this Builder source to this digest.
   EMULEBB_BUILD_REF: d7a5936f054682bd90c7c0d605f4e9472cdb0ac2
   EMULEBB_LINUX_PREPARED_IMAGE: ghcr.io/emulebb/emulebb-build-ci/ubuntu-rust@sha256:f7d05b76471a7bbf38ddf05388539037f2299c30899d114e4be832f0e8ac77a0
-  EMULEBB_BUILD_TESTS_REF: b41404e2e68741bba542100c5a1582d612fc2ee1
+  EMULEBB_BUILD_TESTS_REF: 15dfd850e4217805bd66bed91133caaac6f142c7
   EMULEBB_TOOLING_REF: e6942b54340e4d15324046e2114b3fe61ef36630
   # OCI evidence assembly checks that its Builder also produced the native package inputs.
   EMULEBB_OCI_BUILD_REF: d7a5936f054682bd90c7c0d605f4e9472cdb0ac2
   EMULEBB_RELEASE_VALIDATOR_REF: d7a5936f054682bd90c7c0d605f4e9472cdb0ac2
   EMULEBB_APK_BUILD_REF: d7a5936f054682bd90c7c0d605f4e9472cdb0ac2
-  EMULEBB_APK_BUILD_TESTS_REF: b41404e2e68741bba542100c5a1582d612fc2ee1
+  EMULEBB_APK_BUILD_TESTS_REF: 15dfd850e4217805bd66bed91133caaac6f142c7
   EMULEBB_ANDROID_SIGNER_SHA256: 9edc742d7230a714a0149c20eb2afb235b8ad5237166090f10e7ac69e2bb359f
   MINIUPNP_REF: 4e7a10948004ca2085ac8103e14fc77edb898b4c
   PCPNATPMP_REF: 6dc6ed2b8458015483fcc48b5828752447aa7245
@@ -2375,7 +2375,7 @@ jobs:
       release_channel: ${{ needs.prepare.outputs.channel }}
       exclusive: false
       builder_sha: d7a5936f054682bd90c7c0d605f4e9472cdb0ac2
-      harness_sha: b41404e2e68741bba542100c5a1582d612fc2ee1
+      harness_sha: 15dfd850e4217805bd66bed91133caaac6f142c7
 
   # WHY: a reusable matrix exposes only one set of outputs. Keep every port's exact artifact IDs.
   gnu-armv7-guest:
@@ -2396,7 +2396,7 @@ jobs:
       exclusive: false
       target: armv7-unknown-linux-gnueabihf
       builder_sha: d7a5936f054682bd90c7c0d605f4e9472cdb0ac2
-      harness_sha: b41404e2e68741bba542100c5a1582d612fc2ee1
+      harness_sha: 15dfd850e4217805bd66bed91133caaac6f142c7
 
   gnu-riscv64-guest:
     name: Build and independently qualify the GNU/Linux RISC-V64 archive
@@ -2416,7 +2416,7 @@ jobs:
       exclusive: false
       target: riscv64gc-unknown-linux-gnu
       builder_sha: d7a5936f054682bd90c7c0d605f4e9472cdb0ac2
-      harness_sha: b41404e2e68741bba542100c5a1582d612fc2ee1
+      harness_sha: 15dfd850e4217805bd66bed91133caaac6f142c7
 
   gnu-ppc64le-guest:
     name: Build and independently qualify the GNU/Linux PPC64LE archive
@@ -2436,7 +2436,7 @@ jobs:
       exclusive: false
       target: powerpc64le-unknown-linux-gnu
       builder_sha: d7a5936f054682bd90c7c0d605f4e9472cdb0ac2
-      harness_sha: b41404e2e68741bba542100c5a1582d612fc2ee1
+      harness_sha: 15dfd850e4217805bd66bed91133caaac6f142c7
 
   gnu-i686-guest:
     name: Build and independently qualify the GNU/Linux i686 archive
@@ -2456,7 +2456,7 @@ jobs:
       exclusive: false
       target: i686-unknown-linux-gnu
       builder_sha: d7a5936f054682bd90c7c0d605f4e9472cdb0ac2
-      harness_sha: b41404e2e68741bba542100c5a1582d612fc2ee1
+      harness_sha: 15dfd850e4217805bd66bed91133caaac6f142c7
 
   loongarch-guest:
     name: Build and independently qualify the LoongArch64 archive
@@ -2475,7 +2475,7 @@ jobs:
       release_channel: ${{ needs.prepare.outputs.channel }}
       exclusive: false
       builder_sha: d7a5936f054682bd90c7c0d605f4e9472cdb0ac2
-      harness_sha: b41404e2e68741bba542100c5a1582d612fc2ee1
+      harness_sha: 15dfd850e4217805bd66bed91133caaac6f142c7
       iso_sha256: ${{ needs.prepare.outputs.loongarch_iso_sha256 }}
       checksums_sha256: ${{ needs.prepare.outputs.loongarch_checksums_sha256 }}
       media_run_id: ${{ needs.prepare.outputs.loongarch_media_run_id }}
@@ -2496,7 +2496,7 @@ jobs:
       source_sha: ${{ needs.prepare.outputs.source_sha }}
       release_version: ${{ needs.prepare.outputs.release_version }}
       builder_sha: d7a5936f054682bd90c7c0d605f4e9472cdb0ac2
-      harness_sha: b41404e2e68741bba542100c5a1582d612fc2ee1
+      harness_sha: 15dfd850e4217805bd66bed91133caaac6f142c7
 
   seal-distributions:
     name: Seal base candidate and qualified optional packages
