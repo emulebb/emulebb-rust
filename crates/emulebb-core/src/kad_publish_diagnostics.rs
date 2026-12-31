@@ -90,6 +90,7 @@ pub struct KadPublishDiagnostics {
     pub failed_count: usize,
     pub timed_out_count: usize,
     pub busy_count: usize,
+    /// Files in acknowledged batches, including repeated publications.
     pub keyword_published_total: usize,
     pub source_published_total: usize,
     pub notes_published_total: usize,
@@ -102,6 +103,7 @@ pub struct KadPublishDiagnostics {
     pub keyword_attempted_contacts_total: u32,
     pub source_attempted_contacts_total: u32,
     pub notes_attempted_contacts_total: u32,
+    /// Contact batches acknowledged in full. A keyword can need several STOREs.
     pub keyword_acked_contacts_total: u32,
     pub source_acked_contacts_total: u32,
     pub notes_acked_contacts_total: u32,
