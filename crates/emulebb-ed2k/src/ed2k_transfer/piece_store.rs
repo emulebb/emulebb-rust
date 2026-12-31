@@ -485,6 +485,7 @@ impl Ed2kTransferRuntime {
     /// deleted: on Windows a pending handle leaves the file delete-pending and
     /// the transfer directory undeletable.
     pub(super) fn invalidate_payload_handle(&self, token: emulebb_metadata::JobToken) {
+        self.note_readable_payload(token, 0);
         self.payload_handles.lock().unwrap().remove(&token);
     }
 

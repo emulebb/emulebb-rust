@@ -364,15 +364,25 @@ impl transfer::Ed2kTransferRuntime {
         io: &transfer::store::ScopedLockGuard<JobId>,
     ) -> Result<u64> {
         ensure!(*io.key() == token.job_id, "partial offer changed jobs");
-        match self.partial_backing(token, check).await? {
-            PartialBacking::Readable(len) => Ok(len),
+        let readable = match self.partial_backing(token, check).await? {
+            PartialBacking::Readable(len) => len,
             PartialBacking::LostAfter(len) => {
                 // Never turn newly allocated sparse space into a verified part.
                 // Keep the I/O lock through the existing transaction and cache update.
                 self.invalidate_payload_handle(token);
-                self.retire_lost_partial_ranges(token, len, io).await
+                self.retire_lost_partial_ranges(token, len, io).await?
             }
-            _ => Ok(0),
+            _ => 0,
+        };
+        self.note_readable_payload(token, readable);
+        Ok(readable)
+    }
+
+    pub(in crate::ed2k_transfer) fn note_readable_payload(&self, token: JobToken, bytes: u64) {
+        if let Some(mut sessions) = self.active_job_session(token)
+            && let Some(session) = sessions.get_mut(&token.job_id)
+        {
+            session.readable_payload = (bytes != 0).then(|| (tokio::time::Instant::now(), bytes));
         }
     }
 
