@@ -6,8 +6,8 @@ import { DownloadsView, FriendsView } from "../../src/views";
 import { PeerDownloads } from "../../src/peerDownloads";
 
 function renderPeers(client: RestClient) {
-  render(<PeerDownloads client={client} session={new AbortController().signal}>
-    <FriendsView client={client} friends={[]} run={async (operation) => { await operation(); }} />
+  render(<PeerDownloads client={client} session={new AbortController().signal} categories={[]}>
+    <FriendsView client={client} refreshGeneration={0} run={async (operation) => { await operation(); }} />
   </PeerDownloads>);
 }
 
@@ -72,7 +72,7 @@ it("reads and filters an offline peer's stored browse before queueing a file", a
   fireEvent.click(screen.getByRole("button", { name: "Queue selected (1)" }));
   await waitFor(() => expect(post).toHaveBeenCalledWith("downloads", {
     source: { type: "content", hash, name: "Canary.bin", sizeBytes: 12 },
-    intent: "started", redownload: false,
+    intent: "started", category: null, redownload: false,
   }, expect.any(AbortSignal)));
 });
 
@@ -119,7 +119,7 @@ it("queues selected files from two live pages with their browse ID and no peer m
   await waitFor(() => expect(send.mock.calls).toEqual([
     ...[rated, sparse].map(file => ["downloads", {
       source: { type: "peer-browse", browseId: "7", hash: file.fileHash, name: file.displayName, sizeBytes: file.sizeBytes },
-      intent: "started", redownload: false,
+      intent: "started", category: null, redownload: false,
     }, expect.any(AbortSignal)]),
   ]));
   expect(await screen.findByText("Already in downloads")).toBeVisible();
@@ -496,7 +496,7 @@ describe("DownloadsView", () => {
     expect(post).not.toHaveBeenCalled();
     fireEvent.click(screen.getByRole("button", { name: "Add links" }));
     await waitFor(() => expect(post).toHaveBeenCalledOnce());
-    expect(post).toHaveBeenCalledWith("downloads", { source: { type: "ed2k-link", link }, intent: "started", redownload: false }, expect.any(AbortSignal));
+    expect(post).toHaveBeenCalledWith("downloads", { source: { type: "ed2k-link", link }, intent: "started", category: null, redownload: false }, expect.any(AbortSignal));
     expect(window.location.hash).toBe("");
     await waitFor(() => expect(screen.getByRole("textbox", { name: "eD2K links" })).toHaveValue(""));
   });
@@ -517,6 +517,52 @@ describe("DownloadsView", () => {
     expect(window.location.hash).toBe("");
     expect(screen.getByRole("textbox", { name: "eD2K links" })).toHaveValue("");
     expect(post).not.toHaveBeenCalled();
+  });
+
+  it("freezes a stopped paste destination independently of the filter and requires explicit recovery after deletion", async () => {
+    const client = new RestClient();
+    vi.spyOn(client, "getPage").mockResolvedValue({ data: [], meta: { apiVersion: "v1", nextCursor: null, hasMore: false } });
+    const links = [1, 2, 3].map(i => `ed2k://|file|File${i}.bin|1|${String(i).repeat(32)}|/`);
+    const existing = { id: "2", category: "Other", intent: "started" };
+    let removed!: () => void;
+    const send = vi.spyOn(client, "postWithStatus")
+      .mockResolvedValueOnce({ status: 201, data: { id: "1", intent: "stopped", category: "Media" } })
+      .mockImplementationOnce(() => new Promise(resolve => { removed = () => resolve({ status: 200, data: existing }); }))
+      .mockRejectedValueOnce(new RestError("Unknown category", 400, "INVALID_ARGUMENT"))
+      .mockResolvedValueOnce({ status: 201, data: { id: "3" } });
+    const view = (categories: string[]) => <DownloadsView refreshGeneration={0} categories={categories} client={client}
+      run={async operation => { await operation(); }} />;
+    const { rerender } = render(view(["Other", "Media"]));
+    fireEvent.input(screen.getByRole("combobox", { name: "Download category" }), { target: { value: "Other" } });
+    fireEvent.click(screen.getByRole("button", { name: "Add eD2K links" }));
+    const input = screen.getByRole("textbox", { name: "eD2K links" });
+    const destination = screen.getByRole("combobox", { name: "Link destination" });
+    const add = screen.getByRole("button", { name: "Add links" });
+    expect(destination).toHaveValue("");
+    fireEvent.input(destination, { target: { value: "Media" } });
+    fireEvent.input(input, { target: { value: links.join("\n") } });
+    fireEvent.click(screen.getByRole("checkbox", { name: "Stopped" }));
+    fireEvent.click(add);
+    await waitFor(() => expect(send).toHaveBeenCalledTimes(2));
+    expect(destination).toBeDisabled();
+    rerender(view(["Other"]));
+    removed();
+    const results = await screen.findByRole("list", { name: "Link results" });
+    expect(Array.from(results.querySelectorAll("strong"), item => item.textContent)).toEqual(["Queued", "Already present", "Failed"]);
+    expect(send.mock.calls).toEqual(links.map(link => ["downloads", {
+      source: { type: "ed2k-link", link }, intent: "stopped", category: "Media", redownload: false,
+    }, expect.any(AbortSignal)]));
+    expect(existing).toEqual({ id: "2", category: "Other", intent: "started" });
+    expect(input).toHaveValue(links[2]);
+    expect(destination).toHaveValue("Media");
+    expect(add).toBeDisabled();
+    fireEvent.input(destination, { target: { value: "" } });
+    fireEvent.click(add);
+    await waitFor(() => expect(input).toHaveValue(""));
+    expect(send).toHaveBeenCalledTimes(4);
+    expect(send).toHaveBeenLastCalledWith("downloads", {
+      source: { type: "ed2k-link", link: links[2] }, intent: "stopped", category: null, redownload: false,
+    }, expect.any(AbortSignal));
   });
 
   it("keeps a bounded link batch ordered, retains correctable inputs and stops at expired authentication", async () => {
@@ -544,7 +590,7 @@ describe("DownloadsView", () => {
     ]);
     expect(send).toHaveBeenCalledTimes(6);
     [0, 1, 3, 4, 5, 6].forEach((index, i) => expect(send).toHaveBeenNthCalledWith(i + 1, "downloads",
-      { source: { type: "ed2k-link", link: links[index] }, intent: "stopped", redownload: false }, expect.any(AbortSignal)));
+      { source: { type: "ed2k-link", link: links[index] }, intent: "stopped", category: null, redownload: false }, expect.any(AbortSignal)));
     expect(input).toHaveValue([2, 3, 4, 6, 7].map((i) => links[i]).join("\n"));
     expect(confirm).toHaveBeenCalledOnce();
     confirm.mockRestore();
@@ -600,8 +646,8 @@ describe("DownloadsView", () => {
     fireEvent.click(screen.getByRole("button", { name: "Add links" }));
 
     await waitFor(() => expect(post).toHaveBeenCalledTimes(2));
-    expect(post).toHaveBeenNthCalledWith(1, "downloads", { source: { type: "ed2k-link", link }, intent: "started", redownload: false }, expect.any(AbortSignal));
-    expect(post).toHaveBeenNthCalledWith(2, "downloads", { source: { type: "ed2k-link", link }, intent: "started", redownload: true }, expect.any(AbortSignal));
+    expect(post).toHaveBeenNthCalledWith(1, "downloads", { source: { type: "ed2k-link", link }, intent: "started", category: null, redownload: false }, expect.any(AbortSignal));
+    expect(post).toHaveBeenNthCalledWith(2, "downloads", { source: { type: "ed2k-link", link }, intent: "started", category: null, redownload: true }, expect.any(AbortSignal));
     expect(confirm).toHaveBeenCalledTimes(1);
     confirm.mockRestore();
   });

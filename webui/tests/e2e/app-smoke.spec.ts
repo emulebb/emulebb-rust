@@ -244,6 +244,7 @@ test("hidden views stop routine reads and refresh once on return without remount
   await expect.poll(() => reads("downloads/1")).toBe(2);
   await expect.poll(() => reads("events")).toBe(2);
   await page.clock.fastForward(2_000);
+  expect(requests.filter(r => r.path === "snapshot").map(r => new URLSearchParams(r.query).get("limit"))).toEqual(["1", "1"]);
   for (const path of ["downloads", "downloads/1", "snapshot", "categories", "events"]) {
     expect(reads(path), path).toBe(2);
   }
@@ -306,7 +307,8 @@ test("download invalidations coalesce and resume from opaque cursors without ref
   await expect.poll(() => downloads).toBe(4);
 });
 
-test("Search refresh keeps results visible and reads once per cadence despite event bursts", async ({ page }) => {
+test("Search refresh keeps results visible without subscribing to download events", async ({ page }) => {
+  let subscriptions = 0;
   const search = { id: "1", query: "Sample", status: "running", resultCount: 2 };
   const results = [
     { id: "11", hash: "11".repeat(16), displayName: "First sample", sizeBytes: "1", rating: null, reportedSourceCounts: null, local: emptySearchLocalEvidence },
@@ -320,6 +322,7 @@ test("Search refresh keeps results visible and reads once per cadence despite ev
     const path = new URL(route.request().url()).pathname.slice("/api/v1/".length);
     if (path === "capabilities") return route.fulfill({ json: { data: { capabilities: ["downloads.sse"] } } });
     if (path === "events") {
+      subscriptions++;
       return route.fulfill({ contentType: "text/event-stream", body: [1, 2, 3].map((id) =>
         `id: ${id}\ndata: {"id":${id},"epoch":"test-epoch","type":"download.changed","downloadId":"1"}\n\n`).join("") });
     }
@@ -338,14 +341,12 @@ test("Search refresh keeps results visible and reads once per cadence despite ev
   });
   await page.setViewportSize({ width: 1280, height: 560 });
   await page.clock.install();
-  const eventResponse = page.waitForResponse((response) => new URL(response.url()).pathname === "/api/v1/events");
   await page.goto("/searches/1");
   const rows = page.getByRole("table", { name: "Search results", exact: true }).locator("tbody tr");
   await expect(rows.first()).toContainText("First sample");
   await rows.first().scrollIntoViewIfNeeded();
   const scrollY = await page.evaluate(() => window.scrollY);
   const rowTop = await rows.first().evaluate((row) => row.getBoundingClientRect().top);
-  await (await eventResponse).finished();
   await page.clock.fastForward(6_000);
   expect(resultReads).toBe(1);
   await page.clock.fastForward(4_000);
@@ -363,6 +364,7 @@ test("Search refresh keeps results visible and reads once per cadence despite ev
   finishRead();
   await expect(rows.first()).toContainText("Second sample");
   await expect(page.locator(".update-warning").filter({ hasText: "Temporary results failure" })).toHaveCount(0);
+  expect(subscriptions).toBe(0);
 });
 
 test("a background Downloads read failure preserves the selected details and viewport", async ({ page }) => {
@@ -1373,6 +1375,8 @@ test("transfer add form validates eD2K link batches", async ({ page }) => {
   expect(requests.filter((request) => request.method === "POST" && request.path === "downloads").length).toBe(initialTransferPosts);
 
   await linkInput.fill(validLink);
+  const stopped = transfersPanel.getByRole("checkbox", { name: "Stopped", exact: true });
+  expect(await stopped.evaluate(box => box.clientWidth === box.clientHeight)).toBe(true);
   await expect(transfersPanel.getByText(invalidLinkError)).toHaveCount(0);
   await expect(transfersPanel.getByText("Add links accepts at most 100 eD2K links.")).toHaveCount(0);
   await addLinks.click();
@@ -1382,6 +1386,7 @@ test("transfer add form validates eD2K link batches", async ({ page }) => {
   expect(JSON.parse(transferPost?.body ?? "{}")).toEqual({
     source: { type: "ed2k-link", link: validLink },
     intent: "started",
+    category: null,
     redownload: false
   });
 });
@@ -1596,22 +1601,83 @@ test("Kad node dates display calendar seconds including epoch zero", async ({ pa
   await expect(page.locator(".detail-split")).toHaveCount(0);
 });
 
-test("friends display nullable calendar seconds including epoch zero", async ({ page }) => {
-  await page.route("**/api/v1/**", installMockApi([]));
+test("Peers reads destinations only for an open browser and keeps stopped controls square", async ({ page }) => {
+  const requests: RecordedApiRequest[] = [];
+  const mock = installMockApi(requests);
+  const peer = { id: "3", userHash: "aa".repeat(16), endpoint: "192.0.2.20:4662", friendName: null,
+    connected: true, browseAvailable: true, lastSeenAt: 100, lastAttemptAt: 120,
+    lastAttemptStatus: "complete", lastSuccessfulAt: 120 };
+  const file = { fileHash: "ab".repeat(16), displayName: "Peer sample.bin", sizeBytes: 12, directory: null };
+  await page.route("**/api/v1/**", async route => {
+    const path = new URL(route.request().url()).pathname;
+    const meta = { apiVersion: "v1", nextCursor: null, hasMore: false };
+    if (path === "/api/v1/peers") return route.fulfill({ json: { data: [peer], meta } });
+    if (path === "/api/v1/peers/3/browse-snapshot") {
+      return route.fulfill({ json: { data: { savedAt: 120, files: [file], total: 1, offset: 0 }, meta } });
+    }
+    return mock(route);
+  });
+  await page.clock.install();
+  await page.goto("/friends");
+  const browse = page.getByRole("button", { name: "View saved files" });
+  await expect(browse).toBeVisible();
+  const reads = () => requests.filter(r => r.path === "categories").length;
+  expect(reads()).toBe(0);
+  await browse.click();
+  const destination = page.getByRole("combobox", { name: "Peer download destination" });
+  await expect(destination.getByRole("option", { name: "Download to Sample-Category" })).toHaveCount(1);
+  expect(reads()).toBe(1);
+  for (const width of [1280, 390, 320]) {
+    await page.setViewportSize({ width, height: 800 });
+    const stopped = page.getByRole("checkbox", { name: "Add stopped" });
+    await expect(stopped).toBeVisible();
+    expect(await stopped.evaluate(box => box.clientWidth === box.clientHeight)).toBe(true);
+    expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+  }
+  await page.getByRole("button", { name: "Close", exact: true }).click();
+  await expect(destination).toHaveCount(0);
+  await page.clock.fastForward(10_000);
+  expect(reads()).toBe(1);
+});
+
+test("Known Clients skips Friends and category reads until needed and Friends shows epoch zero", async ({ page }) => {
+  const requests: RecordedApiRequest[] = [];
+  let reads = 0;
+  await page.route("**/api/v1/**", installMockApi(requests));
   await page.route("**/api/v1/friends", async route => {
+    reads++;
     await route.fulfill({ json: { data: { items: [
       { userHash: "00112233445566778899aabbccddeeff", name: "Epoch Peer", lastSeen: 0 },
       { userHash: "112233445566778899aabbccddeeff00", name: "Unknown Peer", lastSeen: null },
       { userHash: "2233445566778899aabbccddeeff0011", name: "Recent Peer", lastSeen: 1_800_000_000 },
     ] }, meta: { apiVersion: "v1" } } });
   });
+  await page.clock.install();
   await page.goto("/");
   await page.getByRole("link", { name: "Peers" }).click();
+  await expect(page.getByRole("heading", { name: "Known Clients" })).toBeVisible();
+  await page.clock.fastForward(10_000);
+  await page.clock.fastForward(10_000);
+  expect(reads).toBe(0);
+  expect(requests.filter(r => r.path === "categories")).toHaveLength(0);
   await page.getByRole("button", { name: "Friends", exact: true }).click();
+  await expect.poll(() => reads).toBe(1);
   for (const [name, seconds] of [["Epoch Peer", 0], ["Unknown Peer", null], ["Recent Peer", 1_800_000_000]] as const) {
     const expected = await page.evaluate(time => time == null ? "" : new Date(time * 1000).toLocaleString(), seconds);
     await expect(page.getByRole("row").filter({ hasText: name }).getByRole("cell").nth(3)).toHaveText(expected);
   }
+  const visibility = async (hidden: boolean) => page.evaluate(value => {
+    Object.defineProperty(document, "hidden", { configurable: true, value });
+    document.dispatchEvent(new Event("visibilitychange"));
+  }, hidden);
+  await visibility(true);
+  await page.clock.fastForward(30_000);
+  expect(reads).toBe(1);
+  await visibility(false);
+  await expect.poll(() => reads).toBe(2);
+  await page.getByRole("button", { name: "Known Clients" }).click();
+  await page.clock.fastForward(10_000);
+  expect(reads).toBe(2);
 });
 
 test("friend create form validates hash and name", async ({ page }) => {
