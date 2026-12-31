@@ -311,6 +311,7 @@ struct SourceReplies {
     collected: SourceBatch,
     stream: Option<ReplyStream>,
     received: bool,
+    receive_error: Option<std::io::ErrorKind>,
 }
 
 impl SourceReplies {
@@ -325,6 +326,20 @@ impl SourceReplies {
         }
         self.received = true;
         Ok(())
+    }
+
+    fn finish(self, last_error: Option<anyhow::Error>) -> Result<SourceBatch> {
+        if self.received {
+            // WHY: a successful batch hides later receive failures from Core.
+            // Report one interruption per walk without identifying a peer on
+            // the shared socket or discarding already delivered replies.
+            if let Some(kind) = self.receive_error {
+                warn!("interrupted ED2K UDP source batch-search response window: {kind}");
+            }
+        } else if let Some(error) = last_error {
+            return Err(error);
+        }
+        Ok(self.collected)
     }
 }
 
@@ -409,7 +424,14 @@ async fn drain_source_udp_responses(
                 }
             }
             Ok(Ok(None)) => continue,
-            Ok(Err(error)) => return Some(error),
+            Ok(Err(error)) => {
+                replies.receive_error = Some(
+                    error
+                        .downcast_ref::<std::io::Error>()
+                        .map_or(std::io::ErrorKind::Other, std::io::Error::kind),
+                );
+                return Some(error);
+            }
             Err(_) => return None,
         }
     }
@@ -675,13 +697,7 @@ async fn search_source_batches(
         last_error = Some(error);
     }
 
-    if replies.received {
-        return Ok(replies.collected);
-    }
-    if let Some(error) = last_error {
-        return Err(error);
-    }
-    Ok(HashMap::new())
+    replies.finish(last_error)
 }
 
 fn udp_source_targets_for_server(
@@ -706,6 +722,9 @@ fn resolved_server_matches_endpoint(
 ) -> bool {
     endpoint.is_some_and(|endpoint| server.base_endpoint() == endpoint)
 }
+
+#[cfg(test)]
+mod response_tests;
 
 #[cfg(test)]
 mod tests {
