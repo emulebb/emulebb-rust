@@ -78,18 +78,17 @@ async fn revalidate_surviving_link(
     hash: &str,
     previous: &NativeFileFingerprint,
 ) -> anyhow::Result<()> {
-    // The catalog may already exclude the link because its fingerprint
-    // changed. Use the durable membership to find one candidate to recheck.
+    // A separate copy may be first in the catalog even when this particular
+    // inode still has a name. Look up the native identity before checking it.
     let hash = hash.to_owned();
     let metadata = core.metadata_store.clone();
+    let previous = previous.clone();
     let Some(survivor) =
-        tokio::task::spawn_blocking(move || metadata.active_local_file_by_hash(&hash)).await??
+        tokio::task::spawn_blocking(move || metadata.active_local_link_by_hash(&hash, &previous))
+            .await??
     else {
         return Ok(());
     };
-    if survivor.verified_fingerprint.identity != previous.identity {
-        return Ok(());
-    }
     let current = monitored_file_fingerprint(core, &survivor.path)
         .await
         .context("could not inspect surviving shared link")?;

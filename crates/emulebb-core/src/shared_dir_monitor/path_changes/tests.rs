@@ -499,6 +499,103 @@ async fn check_occupied_rename(keep_alias: bool, hard_link: bool, reuse: bool) {
 }
 
 #[tokio::test]
+async fn monitored_rename_copy_cannot_hide_a_changed_surviving_link() {
+    use emulebb_kad_proto::Ed2kHash;
+    use emulebb_metadata::NativeFileIdentityEvidence;
+
+    let root = crate::unique_runtime_dir("monitor-copy-before-link");
+    let copy = monitor_shared_key(&root.join("A.bin"));
+    let replaced = monitor_shared_key(&root.join("B.bin"));
+    let survivor = monitor_shared_key(&root.join("C.bin"));
+    let incoming = monitor_shared_key(&root.join("D.bin"));
+    std::fs::write(&copy, b"original").unwrap();
+    std::fs::copy(&copy, &replaced).unwrap();
+    std::fs::hard_link(&replaced, &survivor).unwrap();
+    std::fs::write(&incoming, b"incoming").unwrap();
+    let core =
+        EmulebbCore::new_in_memory("test", emulebb_index::FileIndex::in_memory().unwrap()).unwrap();
+    configure_test_shared_root(&core, &root).await;
+    for path in [&copy, &replaced, &survivor, &incoming] {
+        assert!(!auto_share_monitored_path(&core, path).await);
+    }
+    let store = &core.metadata_store;
+    let link = store.local_file_instance(&survivor).unwrap().unwrap();
+    let hash = link.file_hash.parse::<Ed2kHash>().unwrap();
+    let selected = store
+        .active_local_file_by_hash(&link.file_hash)
+        .unwrap()
+        .unwrap();
+    assert_eq!(selected.path, copy);
+    assert_ne!(
+        selected.verified_fingerprint.identity,
+        link.verified_fingerprint.identity
+    );
+    assert_eq!(
+        store
+            .local_file_instance(&replaced)
+            .unwrap()
+            .unwrap()
+            .verified_fingerprint,
+        link.verified_fingerprint
+    );
+
+    std::fs::rename(&incoming, &replaced).unwrap();
+    let now = monitored_file_fingerprint(&core, &survivor).await.unwrap();
+    if link.verified_fingerprint.safely_matches(&now) {
+        // Filesystems can omit or coarsen ctime. Model the same transition
+        // without sleeping or relying on the host's timestamp precision.
+        let mut before = now.clone();
+        before.changed = now.changed.is_none().then_some(now.modified);
+        let evidence =
+            NativeFileIdentityEvidence::new(before.identity, link.secondary_identity).unwrap();
+        store
+            .upsert_local_file_instance(&survivor, &link.file_hash, &before, evidence)
+            .unwrap();
+        core.state
+            .lock()
+            .await
+            .monitor_shared_hashes
+            .get_mut(&survivor)
+            .unwrap()
+            .source_fingerprint = Some(before);
+    }
+    assert!(
+        !store
+            .local_file_instance(&survivor)
+            .unwrap()
+            .unwrap()
+            .verified_fingerprint
+            .safely_matches(&now)
+    );
+    assert!(!auto_relocate_monitored_path(&core, &incoming, &replaced).await);
+    std::fs::remove_file(&copy).unwrap();
+    assert!(!auto_unshare_monitored_path(&core, &copy).await);
+
+    let live = core.ed2k_transfers.shared_catalog();
+    assert_eq!(
+        live.read()
+            .await
+            .entry_by_hash(&hash)
+            .map(|entry| entry.display_name.as_str()),
+        Some("C.bin")
+    );
+    let remaining = store
+        .active_local_file_by_hash(&link.file_hash)
+        .unwrap()
+        .unwrap();
+    assert_eq!(remaining.path, survivor);
+    assert_eq!(remaining.verified_fingerprint, now);
+    assert!(
+        core.ed2k_transfers
+            .has_present_shared_source(&link.file_hash)
+            .await
+            .unwrap()
+    );
+    core.drain_persistence().await.unwrap();
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
 async fn monitored_rename_without_watch_entry_retires_the_durable_source() {
     for paired in [false, true] {
         let root = crate::unique_runtime_dir("monitor-durable-removal");

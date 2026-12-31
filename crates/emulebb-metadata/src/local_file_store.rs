@@ -137,6 +137,45 @@ const CONTENT_ALIAS_PAGE_SQL: &str = "SELECT i.path_id,p.platform,p.native_path,
      WHERE i.known_file_id=(SELECT id FROM known_files WHERE ed2k_hash=?1)
        AND i.path_id>?2 ORDER BY i.path_id LIMIT ?3";
 
+// Resolve only a surviving name of the displaced file. An earlier independent
+// copy can have the same hash but a different change time. This selects one
+// active member in index order without sorting all copies of the content.
+const ACTIVE_LOCAL_LINK_SQL: &str = concat!(
+    "SELECT p.platform,p.native_path,lower(hex(?3)),i.size_bytes,
+            i.verified_fingerprint,i.secondary_identity
+     FROM local_file_instances i INDEXED BY local_file_instances_identity_idx
+     CROSS JOIN local_paths p ON p.id=i.path_id
+     WHERE i.native_identity=?1 AND i.size_bytes=?2
+       AND i.known_file_id=(SELECT id FROM known_files WHERE ed2k_hash=?3)
+       AND p.platform=?4 AND ",
+    crate::local_catalog::unexcluded_identity_sql!("i"),
+    " AND EXISTS(
+         SELECT 1 FROM shared_file_memberships m
+         JOIN shared_directory_roots r ON r.id=m.root_id
+         WHERE m.path_id=i.path_id AND m.removed_at_s IS NULL
+           AND r.enabled=1 AND r.deleted_at_s IS NULL AND r.accessible=1 AND r.shareable=1)
+     ORDER BY i.path_id LIMIT 1"
+);
+
+fn local_instance_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<MetadataLocalFileInstance> {
+    let bytes = row.get_ref(4)?.as_blob()?;
+    let verified_fingerprint =
+        NativeFileFingerprint::from_storage_bytes(bytes).ok_or_else(|| {
+            rusqlite::Error::InvalidColumnType(
+                4,
+                "verified_fingerprint".to_owned(),
+                rusqlite::types::Type::Blob,
+            )
+        })?;
+    Ok(MetadataLocalFileInstance {
+        path: path_from_row(row, 0, 1)?,
+        file_hash: row.get(2)?,
+        file_size: crate::sql_value::unsigned::<u64>(row, 3)?,
+        verified_fingerprint,
+        secondary_identity: crate::native_file::optional_identity_from_row(row, 5)?,
+    })
+}
+
 pub(crate) const LOCAL_RELOAD_ENTRY_SQL: &str =
     "SELECT i.path_id,k.ed2k_hash,i.verified_fingerprint
     FROM local_paths p JOIN local_file_instances i ON i.path_id=p.id
@@ -775,24 +814,7 @@ impl MetadataStore {
                  JOIN known_files ON known_files.id = local_file_instances.known_file_id
                  WHERE local_paths.platform = ?1 AND local_paths.native_path = ?2",
                 params![NativePath::platform(), native.storage_bytes()],
-                |row| {
-                    let bytes: Vec<u8> = row.get(4)?;
-                    let fingerprint = NativeFileFingerprint::from_storage_bytes(&bytes)
-                        .ok_or_else(|| {
-                            rusqlite::Error::InvalidColumnType(
-                                4,
-                                "verified_fingerprint".to_string(),
-                                rusqlite::types::Type::Blob,
-                            )
-                        })?;
-                    Ok(MetadataLocalFileInstance {
-                        path: path_from_row(row, 0, 1)?,
-                        file_hash: row.get(2)?,
-                        file_size: crate::sql_value::unsigned::<u64>(row, 3)?,
-                        verified_fingerprint: fingerprint,
-                        secondary_identity:crate::native_file::optional_identity_from_row(row,5)?,
-                    })
-                },
+                local_instance_from_row,
             )
             .optional()
             .map_err(Into::into)
@@ -933,24 +955,10 @@ impl MetadataStore {
                AND local_file_instances.size_bytes = ?2
              ORDER BY local_paths.platform, local_paths.native_path",
         )?;
-        let rows = statement.query_map(params![current.identity.storage_bytes(), size], |row| {
-            let bytes: Vec<u8> = row.get(4)?;
-            let fingerprint =
-                NativeFileFingerprint::from_storage_bytes(&bytes).ok_or_else(|| {
-                    rusqlite::Error::InvalidColumnType(
-                        4,
-                        "verified_fingerprint".to_string(),
-                        rusqlite::types::Type::Blob,
-                    )
-                })?;
-            Ok(MetadataLocalFileInstance {
-                path: path_from_row(row, 0, 1)?,
-                file_hash: row.get(2)?,
-                file_size: crate::sql_value::unsigned::<u64>(row, 3)?,
-                verified_fingerprint: fingerprint,
-                secondary_identity: crate::native_file::optional_identity_from_row(row, 5)?,
-            })
-        })?;
+        let rows = statement.query_map(
+            params![current.identity.storage_bytes(), size],
+            local_instance_from_row,
+        )?;
         let mut chosen: Option<MetadataLocalFileInstance> = None;
         for row in rows {
             let candidate = row?;
@@ -989,26 +997,38 @@ impl MetadataStore {
             crate::local_catalog::CatalogProjection::Instance,
         );
         let mut statement = conn.prepare(&sql)?;
-        let rows = statement.query_map(params![limit, after_hash.unwrap_or_default()], |row| {
-            let bytes: Vec<u8> = row.get(4)?;
-            let fingerprint =
-                NativeFileFingerprint::from_storage_bytes(&bytes).ok_or_else(|| {
-                    rusqlite::Error::InvalidColumnType(
-                        4,
-                        "verified_fingerprint".to_string(),
-                        rusqlite::types::Type::Blob,
-                    )
-                })?;
-            Ok(MetadataLocalFileInstance {
-                path: path_from_row(row, 0, 1)?,
-                file_hash: row.get(2)?,
-                file_size: crate::sql_value::unsigned::<u64>(row, 3)?,
-                verified_fingerprint: fingerprint,
-                secondary_identity: crate::native_file::optional_identity_from_row(row, 5)?,
-            })
-        })?;
+        let rows = statement.query_map(
+            params![limit, after_hash.unwrap_or_default()],
+            local_instance_from_row,
+        )?;
         rows.collect::<std::result::Result<Vec<_>, _>>()
             .map_err(Into::into)
+    }
+
+    /// Select a remaining name after a monitored link disappears. A hard-link
+    /// count change can invalidate the previous fingerprint. This is a recheck
+    /// candidate only, never permission to read or advertise a changed file.
+    pub fn active_local_link_by_hash(
+        &self,
+        file_hash: &str,
+        previous: &NativeFileFingerprint,
+    ) -> Result<Option<MetadataLocalFileInstance>> {
+        let hash = decode_fixed_hex(file_hash, 16, "ED2K hash")?;
+        let size =
+            i64::try_from(previous.size_bytes).context("local file exceeds SQLite size range")?;
+        let conn = self.connection()?;
+        let mut stmt = conn.prepare_cached(ACTIVE_LOCAL_LINK_SQL)?;
+        stmt.query_row(
+            params![
+                previous.identity.storage_bytes(),
+                size,
+                hash,
+                NativePath::platform()
+            ],
+            local_instance_from_row,
+        )
+        .optional()
+        .map_err(Into::into)
     }
 
     /// Resolve one currently eligible complete-file path for upload. The
@@ -1036,20 +1056,7 @@ impl MetadataStore {
                    AND shared_directory_roots.shareable = 1
                  ORDER BY local_paths.platform, local_paths.native_path LIMIT 1"),
                 params![hash],
-                |row| {
-                    let bytes: Vec<u8> = row.get(4)?;
-                    let fingerprint = NativeFileFingerprint::from_storage_bytes(&bytes)
-                        .ok_or_else(|| rusqlite::Error::InvalidColumnType(
-                            4, "verified_fingerprint".to_string(), rusqlite::types::Type::Blob,
-                        ))?;
-                    Ok(MetadataLocalFileInstance {
-                        path: path_from_row(row, 0, 1)?,
-                        file_hash: row.get(2)?,
-                        file_size: crate::sql_value::unsigned::<u64>(row, 3)?,
-                        verified_fingerprint: fingerprint,
-                        secondary_identity:crate::native_file::optional_identity_from_row(row,5)?,
-                    })
-                },
+                local_instance_from_row,
             )
             .optional()
             .map_err(Into::into)
@@ -1221,7 +1228,13 @@ mod tests {
         let identity = current.identity.storage_bytes();
         let raw = decode_fixed_hex(hash, 16, "ED2K hash").unwrap();
         let conn = store.connection().unwrap();
-        for (sql, args, index) in [
+        for (sql, args, index, seek) in [
+            (
+                ACTIVE_LOCAL_LINK_SQL,
+                params![identity, 32, raw, NativePath::platform()],
+                "local_file_instances_identity_idx",
+                "native_identity=? AND size_bytes=?",
+            ),
             (
                 IDENTITY_ALIAS_PAGE_SQL,
                 params![
@@ -1231,11 +1244,13 @@ mod tests {
                     ALIAS_PAGE_ROWS
                 ],
                 "local_file_instances_identity_idx",
+                "rowid>?",
             ),
             (
                 CONTENT_ALIAS_PAGE_SQL,
                 params![raw, after, ALIAS_PAGE_ROWS],
                 "local_file_instances_content_idx",
+                "rowid>?",
             ),
         ] {
             let plan = conn
@@ -1247,7 +1262,7 @@ mod tests {
                 .unwrap();
             assert!(
                 plan.iter()
-                    .any(|step| step.contains(index) && step.contains("rowid>?")),
+                    .any(|step| step.contains(index) && step.contains(seek)),
                 "{plan:?}"
             );
             assert!(
