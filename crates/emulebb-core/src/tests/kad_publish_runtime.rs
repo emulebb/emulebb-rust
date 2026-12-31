@@ -657,8 +657,34 @@ async fn keyword_batch_completion_preserves_last_success_until_one_contact_acks_
         assert_eq!(published_count, fully_acked as usize * files.len());
         let diagnostics = kad_publish_diagnostics::snapshot(&runtime.diagnostics);
         assert_eq!(diagnostics.keyword_published_total, published_count);
+        assert_eq!(diagnostics.keyword_acked_contacts_total, fully_acked);
     }
+    // Three partial contacts can contribute one normalized answer to the
+    // protocol without storing a complete keyword batch on any contact.
     assert_eq!(totals.acked_contacts, 2);
+    assert_eq!(totals.fully_acked_keyword_contacts, 1);
+}
+
+#[tokio::test]
+async fn only_acknowledged_source_and_notes_count_as_published() {
+    let runtime = publish_loop_fixture("kad-single-store-settlement").await;
+    for acked_contacts in [0, 2] {
+        let stats = PublishAttemptStats {
+            attempted_contacts: 2,
+            acked_contacts,
+            ..Default::default()
+        };
+        for kind in [KadSharedPublishKind::Source, KadSharedPublishKind::Notes] {
+            record_kad_publish_completion(&runtime, kind, 1, stats);
+        }
+        let diagnostics = kad_publish_diagnostics::snapshot(&runtime.diagnostics);
+        let published = usize::from(acked_contacts > 0);
+        assert_eq!(diagnostics.completed_count, 2 * (1 + published));
+        assert_eq!(diagnostics.source_published_total, published);
+        assert_eq!(diagnostics.notes_published_total, published);
+        assert_eq!(diagnostics.source_acked_contacts_total, acked_contacts);
+        assert_eq!(diagnostics.notes_acked_contacts_total, acked_contacts);
+    }
 }
 
 #[tokio::test]
