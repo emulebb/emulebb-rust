@@ -296,7 +296,9 @@ impl EmulebbCore {
             crate::download_preparation::DownloadPreparation::Callback(source) => {
                 source.cancel_and_settle().await
             }
-            source => drop(source),
+            // A pending handoff has no lease of its own to retire.
+            DownloadPreparation::Handoff(_) => return,
+            DownloadPreparation::Finalization | DownloadPreparation::Waiting => {}
         }
         self.release_download_source_file(guard.token(), guard.hash())
             .await;
@@ -409,6 +411,10 @@ impl EmulebbCore {
                     .await;
             });
         }
+        // An offer is valid for one pass. If capacity shrank or another
+        // job won the slot, disconnect the waiter now. Before promotion
+        // the donor still owns the peer and no source needs settling.
+        ready.retain(|entry| !matches!(entry.source, DownloadPreparation::Handoff(_)));
     }
 
     async fn useful_source_counts(&self, tokens: impl Iterator<Item = JobToken>) -> Vec<u8> {

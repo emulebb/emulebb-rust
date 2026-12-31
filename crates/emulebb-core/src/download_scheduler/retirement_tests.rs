@@ -642,3 +642,65 @@ async fn local_hydration_busy_keeps_one_execution_and_lease_until_retry_or_cance
         );
     }
 }
+
+#[tokio::test(start_paused = true)]
+async fn late_file_offer_does_not_queue_after_the_download_limit_drops() {
+    use tokio::sync::oneshot;
+
+    let (core, target, token) = admitted().await;
+    let hash = target.hash();
+    drop(target);
+    let attempts = &core.download_attempts;
+    attempts.apply_concurrency_limit(Some(2));
+    let donor = attempts
+        .try_enter(
+            JobToken {
+                job_id: JobId::new(42).unwrap(),
+                generation: 1,
+            },
+            Ed2kHash::from_bytes([42; 16]),
+        )
+        .unwrap();
+    assert_eq!(donor.reserve_storage(), Some(false));
+    let (admitted, mut receipt) = oneshot::channel();
+    let (_claim, claimed) = oneshot::channel();
+    let offer = HandoffRequest {
+        token,
+        hash,
+        remaining: 16,
+        deadline: tokio::time::Instant::now() + Duration::from_millis(200),
+        admitted,
+        claimed,
+    };
+    assert!(attempts.request_handoff(donor.token(), offer).await);
+    let mut ready = Vec::new();
+    core.collect_handoff_requests(&mut ready);
+    assert_eq!(ready.len(), 1);
+    assert_eq!(attempts.resource_stats().preparing, 1);
+
+    // The donor still owns the socket. The target has no right to wait
+    // for a slot while the donor is active at the new limit.
+    attempts.apply_concurrency_limit(Some(1));
+    let (_ticks, clock) = watch::channel(());
+    let mut workers = JoinSet::new();
+    let mut last = None;
+    core.admit_ready_downloads(
+        &mut ready,
+        &mut last,
+        &mut workers,
+        &clock,
+        &CancellationToken::new(),
+    )
+    .await;
+    assert!(workers.is_empty());
+    assert_eq!(last, None);
+    assert_eq!(attempts.resource_stats().preparing, 0);
+    assert!(ready.is_empty());
+    assert_eq!(
+        receipt.try_recv(),
+        Err(oneshot::error::TryRecvError::Closed)
+    );
+    assert_eq!(attempts.storage_reservations(), [donor.token()]);
+    let retry = attempts.try_prepare(token, hash).unwrap();
+    assert!(!retry.was_waiting_for_storage());
+}
