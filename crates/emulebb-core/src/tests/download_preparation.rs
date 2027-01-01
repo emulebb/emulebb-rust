@@ -56,6 +56,22 @@ pub(crate) fn local_preparation_core_with_port(
     (core, network)
 }
 
+// A seed may spend seconds indexing files before startup. Let the real listener
+// reserve its own port and use that endpoint for the lifetime of the seed.
+pub(crate) async fn connect_seed(seed: &EmulebbCore) -> u16 {
+    seed.connect_ed2k().await.unwrap();
+    let runtime = seed.ed2k_runtime.lock().await;
+    let endpoint = runtime
+        .as_ref()
+        .unwrap()
+        .local_endpoints
+        .unwrap()
+        .ed2k_peer_tcp;
+    assert_eq!(endpoint.ip(), Ipv4Addr::LOCALHOST);
+    assert_ne!(endpoint.port(), 0);
+    endpoint.port()
+}
+
 #[tokio::test]
 async fn stopped_download_browses_a_disconnected_hashless_link_source() {
     use emulebb_ed2k::ed2k_tcp::PeerBrowseStatus;
@@ -69,7 +85,7 @@ async fn stopped_download_browses_a_disconnected_hashless_link_source() {
     std::fs::write(library.join("Second.bin"), second).unwrap();
     std::fs::write(library.join("Ordinary.bin"), [0x63; 2048]).unwrap();
     std::fs::write(library.join("Blocked.bin"), [0x64; 2048]).unwrap();
-    let (seed, network) = local_preparation_core(&root.join("seed"), [0x61; 16], None);
+    let (seed, network) = local_preparation_core_with_port(&root.join("seed"), [0x61; 16], None, 0);
     seed.create_library_root(&library.to_string_lossy(), false)
         .await
         .unwrap()
@@ -82,10 +98,11 @@ async fn stopped_download_browses_a_disconnected_hashless_link_source() {
         .hash
         .clone();
     drop(shares);
-    seed.connect_ed2k().await.unwrap();
+    let seed_port = connect_seed(&seed).await;
 
-    let endpoint = format!("127.0.0.1:{}", network.listen_port);
-    let (requester, _) = local_preparation_core(&root.join("requester"), [0x62; 16], None);
+    let endpoint = format!("127.0.0.1:{seed_port}");
+    let (requester, _) =
+        local_preparation_core_with_port(&root.join("requester"), [0x62; 16], None, 0);
     let (_, admitted) = requester
         .create_download(DownloadCreate {
             source: DownloadCreateSource::Ed2kLink {
@@ -707,7 +724,7 @@ async fn prepared_source_pair(
 ) -> (
     EmulebbCore,
     EmulebbCore,
-    Ed2kNetworkConfig,
+    u16,
     String,
     Vec<u8>,
     emulebb_metadata::JobToken,
@@ -716,7 +733,7 @@ async fn prepared_source_pair(
     std::fs::create_dir_all(&library).unwrap();
     let payload = vec![0x61; 2048];
     std::fs::write(library.join("Sample.bin"), &payload).unwrap();
-    let (seed, network) = local_preparation_core(&root.join("seed"), [0x61; 16], None);
+    let (seed, network) = local_preparation_core_with_port(&root.join("seed"), [0x61; 16], None, 0);
     seed.create_library_root(&library.to_string_lossy(), false)
         .await
         .unwrap()
@@ -729,7 +746,7 @@ async fn prepared_source_pair(
         .hash
         .clone();
     drop(shares);
-    seed.connect_ed2k().await.unwrap();
+    let seed_port = connect_seed(&seed).await;
     let (download, _) = local_preparation_core(&root.join("download"), [0x62; 16], None);
     let (_, created) = download
         .create_download(DownloadCreate {
@@ -760,7 +777,7 @@ async fn prepared_source_pair(
             original,
             Ed2kSourceHint {
                 ip: Ipv4Addr::LOCALHOST.to_string(),
-                tcp_port: network.listen_port,
+                tcp_port: seed_port,
                 user_hash: Some(hex::encode(network.user_hash)),
                 connect_options: None,
                 file_comment: String::new(),
@@ -769,13 +786,14 @@ async fn prepared_source_pair(
         )
         .await
         .unwrap();
-    (seed, download, network, hash_hex, payload, original)
+    (seed, download, seed_port, hash_hex, payload, original)
 }
 
 #[tokio::test]
 async fn prepared_connection_survives_local_hydration_busy_and_delivers_without_reask() {
     let root = unique_runtime_dir("core-prepared-hydration-recovery");
-    let (seed, download, network, hash_hex, payload, original) = prepared_source_pair(&root).await;
+    let (seed, download, seed_port, hash_hex, payload, original) =
+        prepared_source_pair(&root).await;
     let id = original.job_id;
     let baseline = download
         .ed2k_transfers
@@ -846,7 +864,7 @@ async fn prepared_connection_survives_local_hydration_busy_and_delivers_without_
         1,
         "the prepared socket must remain owned during the local wait"
     );
-    let source = direct_test_source(hash, Ipv4Addr::LOCALHOST, network.listen_port);
+    let source = direct_test_source(hash, Ipv4Addr::LOCALHOST, seed_port);
     let cooldown = crate::ed2k_download_retry::ED2K_DIRECT_SOURCE_RETRY_COOLDOWN;
     assert!(
         download
@@ -936,7 +954,7 @@ async fn prepared_connection_survives_local_hydration_busy_and_delivers_without_
 async fn expired_prepared_sources_settle_before_and_after_begin_handoff() {
     for stage in 0..3 {
         let root = unique_runtime_dir("core-prepared-expiry-handoff");
-        let (seed, download, network, hash_hex, _, original) = prepared_source_pair(&root).await;
+        let (seed, download, seed_port, hash_hex, _, original) = prepared_source_pair(&root).await;
         let hash = hash_hex.parse().unwrap();
         let mut guard = download
             .download_attempts
@@ -983,7 +1001,7 @@ async fn expired_prepared_sources_settle_before_and_after_begin_handoff() {
                 CancellationToken::new(),
             )
             .await;
-        let source = direct_test_source(hash, Ipv4Addr::LOCALHOST, network.listen_port);
+        let source = direct_test_source(hash, Ipv4Addr::LOCALHOST, seed_port);
         let state = download.state.lock().await;
         assert!(state.active_download_peer_endpoints.is_empty());
         assert!(
@@ -1101,10 +1119,11 @@ async fn assert_ready_admission_order(prefer_rare: bool) {
         let library = root.join(format!("library-{index}"));
         std::fs::create_dir_all(&library).unwrap();
         std::fs::write(library.join("Sample.bin"), vec![0x64 + index; size]).unwrap();
-        let (seed, network) = local_preparation_core(
+        let (seed, network) = local_preparation_core_with_port(
             &root.join(format!("seed-{index}")),
             [0x64 + index; 16],
             None,
+            0,
         );
         seed.create_library_root(&library.to_string_lossy(), false)
             .await
@@ -1118,11 +1137,12 @@ async fn assert_ready_admission_order(prefer_rare: bool) {
             .hash
             .clone();
         drop(shares);
-        seed.connect_ed2k().await.unwrap();
-        files.push((hash, size as u64, network.listen_port, network.user_hash));
+        let seed_port = connect_seed(&seed).await;
+        files.push((hash, size as u64, seed_port, network.user_hash));
         seeds.push(seed);
     }
-    let (download, _) = local_preparation_core(&root.join("download"), [0x66; 16], Some(1));
+    let (download, _) =
+        local_preparation_core_with_port(&root.join("download"), [0x66; 16], Some(1), 0);
     // Occupy the full 1 + ceil(1/4) ceiling before preparing the ready cohort.
     // Lowering a limit retains existing owners, as it does during real drains.
     download.download_attempts.apply_concurrency_limit(Some(2));

@@ -376,10 +376,11 @@ async fn run_final_block(winner: Role, geometry: Geometry, extra: bool) {
     let mut seeds = Vec::new();
     let mut backends = Vec::new();
     for id in 0..(2u8 + u8::from(extra)) {
-        let (seed, network) = super::download_preparation::local_preparation_core(
+        let (seed, network) = super::download_preparation::local_preparation_core_with_port(
             &root.join(format!("seed-{id}")),
             [0x91 + id; 16],
             None,
+            0,
         );
         if served < size {
             // Real stopped partial sources advertise only their verified first part.
@@ -416,7 +417,9 @@ async fn run_final_block(winner: Role, geometry: Geometry, extra: bool) {
             assert!(shares.iter().any(|entry| entry.hash == hash.to_string()));
             drop(shares);
         }
-        seed.connect_ed2k().await.unwrap();
+        let seed_port = super::download_preparation::connect_seed(&seed).await;
+        let backend = SocketAddr::from((Ipv4Addr::LOCALHOST, seed_port));
+        assert!(!backends.contains(&backend));
         // Isolate endgame ownership from the independent upload rotation policy:
         // the nonterminal fixture's resumable prefix exceeds the normal 90% cap.
         let mut upload_policy = network.ed2k.upload_queue.clone();
@@ -424,7 +427,7 @@ async fn run_final_block(winner: Role, geometry: Geometry, extra: bool) {
         seed.ed2k_transfers
             .apply_upload_queue_policy(&upload_policy)
             .await;
-        backends.push(SocketAddr::from((Ipv4Addr::LOCALHOST, network.listen_port)));
+        backends.push(backend);
         seeds.push(seed);
     }
     eprintln!("endgame seeds ready");
