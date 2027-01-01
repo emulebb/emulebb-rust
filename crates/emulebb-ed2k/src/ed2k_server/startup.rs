@@ -821,12 +821,19 @@ pub(super) async fn send_offer_files_advertisement(
         });
         checked = Some(batch);
     }
-    let encoded = encode_offered_files_catalog(
-        offered_files,
-        session.assigned_client_id,
-        tcp_port,
-        session.server_flags,
-    );
+    // The timer and explicit publication commands share this admission
+    // point. A new mapping is not the port tested by the previous HighID.
+    let (client_id, tcp_port) = match &session.firewall_recheck {
+        Some(check) => (
+            session
+                .assigned_client_id
+                .filter(|_| check.assigned().tcp_assignment_current()),
+            check.assigned().tcp_port(),
+        ),
+        None => (session.assigned_client_id, tcp_port),
+    };
+    let encoded =
+        encode_offered_files_catalog(offered_files, client_id, tcp_port, session.server_flags);
     // Admit this bounded owned packet under the same short lock as root
     // mutation. Once admitted, it may finish socket IO after a later mutation.
     if let Some(epoch) = epoch {

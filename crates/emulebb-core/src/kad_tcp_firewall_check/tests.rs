@@ -70,10 +70,12 @@ async fn tcp_recheck_requires_enough_keyed_sends_after_address_replacement() {
     );
     let shutdown = AtomicBool::new(false);
     let endpoint = reachability.callback_endpoint(listener.local_addr().unwrap().port());
+    let writer = runtime.writer();
     let check = || {
         run_kad_tcp_firewall_check_round(
             &dht,
             &endpoint,
+            &writer,
             &firewall,
             &network,
             dht.udp_probe_binding(),
@@ -296,6 +298,7 @@ async fn modern_kad_firewall_responder_requires_receiver_proof_and_honors_mapped
             run_kad_tcp_firewall_check_round(
                 &requester,
                 &core.ed2k_reachability.callback_endpoint(tcp_addr.port()),
+                &reachability_lease.writer(),
                 &firewall,
                 &network,
                 requester.udp_probe_binding(),
@@ -464,6 +467,7 @@ async fn tcp_driver_retires_only_the_replaced_endpoint_and_reprobes_after_settli
             network,
             kad_firewall: Arc::clone(&firewall),
             reachability: authority.reader(),
+            reachability_writer: writer.clone(),
             shutdown: Arc::clone(&shutdown),
             recheck_signal: rx,
         },

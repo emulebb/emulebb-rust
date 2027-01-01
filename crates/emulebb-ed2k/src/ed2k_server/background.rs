@@ -149,6 +149,11 @@ pub struct Ed2kServerSearchInbox {
 }
 
 impl Ed2kServerSearchInbox {
+    pub(super) fn idle_for_relogin(&self) -> bool {
+        self.receiver.capacity() == self.receiver.max_capacity()
+            && self.callbacks.capacity() == self.callbacks.max_capacity()
+    }
+
     /// WHY: the supervisor outlives every physical login. A search waiting
     /// behind another command is already in flight in core, outside its
     /// queue timeout. Close both lanes before waiting for a reconnect so
@@ -390,6 +395,14 @@ impl PendingCallbackRefusal {
 }
 
 impl BackgroundCallbackRequests {
+    pub(super) fn idle_for_relogin(&self, now: TokioInstant) -> bool {
+        self.saturated_until.is_none_or(|until| until <= now)
+            && self
+                .untagged_ambiguous_until
+                .is_none_or(|until| until <= now)
+            && self.pending.iter().all(|request| request.deadline <= now)
+    }
+
     fn expire(&mut self, now: TokioInstant) {
         self.pending.retain(|entry| entry.deadline > now);
         if self
@@ -1239,7 +1252,7 @@ pub(super) async fn start_background_server_search(
             };
             let live_route = {
                 let state = session.state.read().await;
-                state.connected.then_some((
+                (state.connected && state.tcp_firewalled() == Some(false)).then_some((
                     state.endpoint,
                     state.session_generation,
                     state.client_id,

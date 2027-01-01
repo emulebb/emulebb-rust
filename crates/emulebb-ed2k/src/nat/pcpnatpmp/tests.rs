@@ -29,106 +29,121 @@ fn fingerprint(endpoint: SocketAddrV4) -> MappingFingerprint {
 fn failed_native_flow_uses_a_fresh_request_after_the_recovery_deadline() {
     for error_code in [11, 12] {
         // CANNOT_PROVIDE_EXTERNAL, ADDRESS_MISMATCH
-        let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-        socket
-            .set_read_timeout(Some(Duration::from_millis(100)))
-            .unwrap();
-        let SocketAddr::V4(endpoint) = socket.local_addr().unwrap() else {
-            unreachable!()
-        };
-        let phase = Arc::new(std::sync::atomic::AtomicU8::new(0));
-        let router_phase = Arc::clone(&phase);
-        let (stop, stopped) = mpsc::channel::<()>();
-        let router = thread::spawn(move || {
-            let mut events = Vec::new();
-            let mut buf = [0_u8; 1100];
-            while matches!(stopped.try_recv(), Err(mpsc::TryRecvError::Empty)) {
-                let (size, addr) = match socket.recv_from(&mut buf) {
-                    Ok(received) => received,
-                    Err(err)
-                        if matches!(
-                            err.kind(),
-                            ErrorKind::WouldBlock
-                                | ErrorKind::TimedOut
-                                | ErrorKind::ConnectionReset
-                        ) =>
-                    {
-                        continue;
-                    }
-                    Err(err) => panic!("local PCP socket: {err}"),
-                };
-                if size < 60 || buf[..2] != [2, 1] {
+        exercise_failed_renewal(error_code, false);
+    }
+}
+
+#[test]
+fn matched_gateway_restart_retires_udp_even_on_a_denied_tcp_renewal() {
+    exercise_failed_renewal(2, true);
+}
+
+fn exercise_failed_renewal(error_code: u8, restart: bool) {
+    let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    socket
+        .set_read_timeout(Some(Duration::from_millis(100)))
+        .unwrap();
+    let SocketAddr::V4(endpoint) = socket.local_addr().unwrap() else {
+        unreachable!()
+    };
+    let phase = Arc::new(std::sync::atomic::AtomicU8::new(0));
+    let router_phase = Arc::clone(&phase);
+    let (stop, stopped) = mpsc::channel::<()>();
+    let router = thread::spawn(move || {
+        let mut events = Vec::new();
+        let mut buf = [0_u8; 1100];
+        while matches!(stopped.try_recv(), Err(mpsc::TryRecvError::Empty)) {
+            let (size, addr) = match socket.recv_from(&mut buf) {
+                Ok(received) => received,
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::ConnectionReset
+                    ) =>
+                {
                     continue;
                 }
-                let phase = router_phase.load(Ordering::SeqCst);
-                let protocol = buf[36];
-                let deleting = buf[4..8] == [0; 4];
-                let nonce: [u8; 12] = buf[24..36].try_into().unwrap();
-                events.push((phase, protocol, deleting, nonce));
-                buf[1] |= 128;
-                buf[3] = if phase == 1 && protocol == 6 && !deleting {
-                    error_code
-                } else {
-                    0
-                };
-                buf[8..24].fill(0);
-                buf[11] = 1;
-                let external: u16 = if phase >= 2 && protocol == 6 {
-                    45001
-                } else {
-                    45000
-                };
-                buf[42..44].copy_from_slice(&external.to_be_bytes());
-                buf[44..54].fill(0);
-                buf[54..60].copy_from_slice(&[255, 255, 203, 0, 113, 9]);
-                socket.send_to(&buf[..size], addr).unwrap();
+                Err(err) => panic!("local PCP socket: {err}"),
+            };
+            if size < 60 || buf[..2] != [2, 1] {
+                continue;
             }
-            events
-        });
-        let mut request = fingerprint(endpoint);
-        request.mappings[1].local_addr.set_port(41000);
-        let config = NatConfig {
-            discovery_timeout_secs: 1,
-            ..NatConfig::default()
-        };
-        let mut owner = WorkerState::default();
-        let first = reconcile_selected(&mut owner, &config, request.clone()).unwrap();
-        assert_eq!(first.mappings[0].external_addr.port(), 45000);
-        phase.store(1, Ordering::SeqCst);
-        let failure = reconcile_selected(&mut owner, &config, request.clone()).unwrap_err();
+            let phase = router_phase.load(Ordering::SeqCst);
+            let protocol = buf[36];
+            let deleting = buf[4..8] == [0; 4];
+            let nonce: [u8; 12] = buf[24..36].try_into().unwrap();
+            events.push((phase, protocol, deleting, nonce));
+            buf[1] |= 128;
+            buf[3] = if phase == 1 && protocol == 6 && !deleting {
+                error_code
+            } else {
+                0
+            };
+            buf[8..24].fill(0);
+            buf[11] = if restart && phase == 0 { 90 } else { 1 };
+            let external: u16 = if phase >= 2 && protocol == 6 {
+                45001
+            } else {
+                45000
+            };
+            buf[42..44].copy_from_slice(&external.to_be_bytes());
+            buf[44..54].fill(0);
+            buf[54..60].copy_from_slice(&[255, 255, 203, 0, 113, 9]);
+            socket.send_to(&buf[..size], addr).unwrap();
+        }
+        events
+    });
+    let mut request = fingerprint(endpoint);
+    request.mappings[1].local_addr.set_port(41000);
+    let config = NatConfig {
+        discovery_timeout_secs: 1,
+        external_ip_override: Some("192.0.2.1".into()),
+        ..NatConfig::default()
+    };
+    let mut owner = WorkerState::default();
+    let first = reconcile_selected(&mut owner, &config, request.clone()).unwrap();
+    assert_eq!(
+        first.mappings[0].external_addr,
+        "203.0.113.9:45000".parse().unwrap()
+    );
+    assert_eq!(first.gateway.external_ip.as_deref(), Some("203.0.113.9"));
+    phase.store(1, Ordering::SeqCst);
+    let failure = reconcile_selected(&mut owner, &config, request.clone()).unwrap_err();
+    assert_eq!(
+        failure.is::<emulebb_pcpnatpmp::MappingRefusal>(),
+        restart,
+        "{failure:#}"
+    );
+    assert_eq!(owner.generation, u64::from(restart));
+    assert_eq!(owner.active.is_empty(), restart);
+    // The scheduler owns the delay. Simulate its next permitted attempt.
+    phase.store(2, Ordering::SeqCst);
+    let recovered = reconcile_selected(&mut owner, &config, request).unwrap();
+    assert_eq!(recovered.mappings[0].external_addr.port(), 45001);
+    assert_eq!(recovered.mappings[1].external_addr.port(), 45000);
+    phase.store(3, Ordering::SeqCst);
+    owner.release_all(Duration::from_secs(1));
+    stop.send(()).unwrap();
+    let events = router.join().unwrap();
+    let nonce = |round, transport| {
+        events
+            .iter()
+            .find(|e| (e.0, e.1, e.2) == (round, transport, false))
+            .unwrap()
+            .3
+    };
+    assert_ne!(nonce(0, 6), nonce(2, 6));
+    assert_eq!(nonce(0, 17) != nonce(2, 17), restart);
+    assert!(
+        events.iter().all(|e| !e.2 || e.0 == 3),
+        "late delete: {events:?}"
+    );
+    for proto in [6, 17] {
         assert!(
-            !failure.is::<emulebb_pcpnatpmp::MappingRefusal>(),
-            "{failure:#}"
-        );
-        // The scheduler owns the delay. Simulate its next permitted attempt.
-        phase.store(2, Ordering::SeqCst);
-        let recovered = reconcile_selected(&mut owner, &config, request).unwrap();
-        assert_eq!(recovered.mappings[0].external_addr.port(), 45001);
-        assert_eq!(recovered.mappings[1].external_addr.port(), 45000);
-        phase.store(3, Ordering::SeqCst);
-        owner.release_all(Duration::from_secs(1));
-        stop.send(()).unwrap();
-        let events = router.join().unwrap();
-        let nonce = |round, transport| {
             events
                 .iter()
-                .find(|e| (e.0, e.1, e.2) == (round, transport, false))
-                .unwrap()
-                .3
-        };
-        assert_ne!(nonce(0, 6), nonce(2, 6));
-        assert_eq!(nonce(0, 17), nonce(2, 17));
-        assert!(
-            events.iter().all(|e| !e.2 || e.0 == 3),
-            "late delete: {events:?}"
+                .any(|e| e.2 && e.1 == proto && e.3 == nonce(2, proto))
         );
-        for proto in [6, 17] {
-            assert!(
-                events
-                    .iter()
-                    .any(|e| e.2 && e.1 == proto && e.3 == nonce(2, proto))
-            );
-        }
     }
 }
 
@@ -150,14 +165,7 @@ fn delayed_nat_pmp_publication_preserves_the_original_wall_deadline() {
         protocol_version: emulebb_pcpnatpmp::ProtocolVersion::NatPmpV0,
         result_code: 0,
     };
-    let outcome = outcome_from_infos(
-        &NatConfig::default(),
-        &request.mappings[..1],
-        &[mapping],
-        vec![],
-        vec![],
-    )
-    .unwrap();
+    let outcome = outcome_from_infos(&request.mappings[..1], &[mapping], vec![], vec![]).unwrap();
     let status = NatStatus {
         mappings: outcome.mappings,
         ..NatStatus::default()
@@ -200,14 +208,7 @@ fn mismatched_preferred_gateway_or_version_cannot_displace_tcp_or_keep_old_udp()
             ..udp
         },
     ] {
-        let outcome = outcome_from_infos(
-            &NatConfig::default(),
-            &request.mappings,
-            &[tcp, other],
-            vec![],
-            vec![],
-        )
-        .unwrap();
+        let outcome = outcome_from_infos(&request.mappings, &[tcp, other], vec![], vec![]).unwrap();
         assert_eq!(outcome.mappings.len(), 1);
         assert_eq!(outcome.mappings[0].protocol, TransportProtocol::Tcp);
         assert_eq!(outcome.invalidated_mappings, request.mappings[1..]);
@@ -232,38 +233,29 @@ fn same_peer_number_keeps_native_and_direct_nat_pmp_leases_separate() {
     }
 }
 
-// time(NULL) stamps receipt in whole seconds. A coarse clock can still
-// report the previous second just after a precise wall-clock tick.
-fn native_expiry_window(
-    start: SystemTime,
-    observed: SystemTime,
-    grant: u64,
-) -> std::ops::RangeInclusive<u64> {
-    let seconds = |t: SystemTime| t.duration_since(UNIX_EPOCH).unwrap().as_secs();
-    (seconds(start).saturating_sub(1) + grant)..=(seconds(observed) + grant)
-}
-
 #[test]
-fn native_expiry_survives_clock_boundaries_but_rejects_stale_grants() {
-    let start = UNIX_EPOCH + Duration::from_millis(100_999);
-    // The native reply arrives in second 100. A deschedule between
-    // sampling Instant and SystemTime takes the latter into second 101.
-    let observed = start + Duration::from_millis(3);
-    let expiry = UNIX_EPOCH + Duration::from_secs(108);
-    let remaining = expiry.duration_since(observed).unwrap();
-    assert!(remaining < Duration::from_secs(7));
-    let window = native_expiry_window(start, observed, 8);
-    assert!(window.contains(&108));
-    assert!(!window.contains(&104));
-    assert!(!window.contains(&112));
-
-    let coarse = native_expiry_window(observed, observed, 8);
-    assert!(coarse.contains(&108));
-    assert!(!coarse.contains(&107));
+fn exact_request_deadline_expires_even_if_one_clock_lags() {
+    let observed = UNIX_EPOCH + Duration::from_millis(100_999);
+    let start = Instant::now();
+    let grant = Duration::from_secs(8);
+    let deadline = MappingDeadline::from_confirmation(start + grant, observed, observed + grant);
+    assert_eq!(deadline.remaining_at(start, observed), grant);
+    assert_eq!(
+        deadline.remaining_at(start, observed + grant),
+        Duration::ZERO
+    );
+    assert_eq!(
+        deadline.remaining_at(start + grant, observed),
+        Duration::ZERO
+    );
+    assert_eq!(
+        deadline.remaining_at(start, observed - Duration::from_millis(1)),
+        Duration::ZERO
+    );
 }
 
 fn exercise_translated_grants(native: bool, udp_port: u16) {
-    // Distinct grants keep a stale TCP reply outside the native clock window.
+    // Distinct lifetimes expose a stale reply from the previous TCP round.
     const TCP_GRANTS: [u64; 4] = [8, 12, 16, 20];
     let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     socket
@@ -401,16 +393,7 @@ fn exercise_translated_grants(native: bool, udp_port: u16) {
                 "{observed_during:?}, got {mapping:?}"
             );
             let remaining = expires.duration_since(observed).unwrap();
-            if native {
-                let window = native_expiry_window(wall_start, observed, seconds);
-                let expiry = expires.duration_since(UNIX_EPOCH).unwrap();
-                assert!(
-                    expiry.subsec_nanos() == 0 && window.contains(&expiry.as_secs()),
-                    "round {round}, grant {seconds}s, expected {window:?}, got {mapping:?}"
-                );
-            } else {
-                assert_eq!(remaining, Duration::from_secs(seconds), "{mapping:?}");
-            }
+            assert_eq!(remaining, Duration::from_secs(seconds), "{mapping:?}");
             // The timer projects only the remaining wall lifetime. Bracket
             // the monotonic sample without assuming the clocks advance in step.
             let valid = (started + remaining)..=(finished + remaining);

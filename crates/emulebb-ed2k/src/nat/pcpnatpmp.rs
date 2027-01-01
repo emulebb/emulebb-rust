@@ -12,10 +12,12 @@ use std::{
 use anyhow::{Context, Result, anyhow, bail};
 use async_trait::async_trait;
 use emulebb_pcpnatpmp::{
-    Client, ConfigureSocket, MappingInfo, MappingRequest, ServerSelection,
+    Client, ConfigureSocket, GatewayEpochs, MappingInfo, MappingRequest, ServerSelection,
     TransportProtocol as PcpTransportProtocol,
 };
-use tokio::{sync::RwLock, task, time::Instant};
+#[cfg(test)]
+use tokio::time::Instant;
+use tokio::{sync::RwLock, task};
 use tracing::{info, warn};
 
 use super::{
@@ -30,7 +32,7 @@ enum WorkerCommand {
     Reconcile {
         config: NatConfig,
         mappings: Vec<MappingSpec>,
-        response: mpsc::SyncSender<Result<ReconcileOutcome>>,
+        response: mpsc::SyncSender<(u64, Result<ReconcileOutcome>)>,
     },
     Release {
         timeout: Duration,
@@ -69,6 +71,8 @@ impl std::fmt::Display for RetainedRenewal {
 struct OwnedMapping {
     spec: MappingSpec,
     client: Client,
+    server: Ipv4Addr,
+    generation: u64,
     terminal: bool,
 }
 
@@ -78,6 +82,8 @@ struct WorkerState {
     route_lost: Arc<AtomicBool>,
     route: Option<(Ipv4Addr, ServerSelection)>,
     active: Vec<OwnedMapping>,
+    epochs: GatewayEpochs,
+    generation: u64,
 }
 
 impl WorkerState {
@@ -105,9 +111,49 @@ impl WorkerState {
             mapping.client.release_all(timeout);
         }
         self.route = None;
+        self.epochs = GatewayEpochs::default();
     }
 
     fn map_or_renew(
+        &mut self,
+        request: &MappingFingerprint,
+        spec: &MappingSpec,
+        lifetime: u32,
+        timeout: Duration,
+    ) -> Result<MappingInfo> {
+        let prior = self
+            .active
+            .iter()
+            .find(|entry| entry.spec == *spec)
+            .map(|entry| (entry.server, entry.generation));
+        let result = self.request_mapping(request, spec, lifetime, timeout);
+        // An error can contain the only evidence of a gateway restart. Retire
+        // every grant from the old epoch, even an idle sibling transport.
+        // Never delete old tuples on a restarted gateway.
+        let epochs = &self.epochs;
+        let stale = |(ip, generation)| epochs.generation(ip) != generation;
+        let mut restarted = prior.is_some_and(stale);
+        for entry in self.active.extract_if(.., |entry| {
+            stale((entry.server, entry.generation)) && (result.is_err() || entry.spec != *spec)
+        }) {
+            restarted = true;
+            entry.client.retire_replaced();
+        }
+        if let Ok(info) = &result
+            && let Some(entry) = self.active.iter_mut().find(|entry| entry.spec == *spec)
+        {
+            entry.server = info.server_ip;
+            entry.generation = epochs.generation(entry.server);
+        }
+        if restarted {
+            self.generation = self.generation.wrapping_add(1);
+            warn!(gateway_generation = self.generation, transport = ?spec.protocol,
+                "gateway epoch changed, retired earlier mappings");
+        }
+        result
+    }
+
+    fn request_mapping(
         &mut self,
         request: &MappingFingerprint,
         spec: &MappingSpec,
@@ -119,7 +165,9 @@ impl WorkerState {
         if let Some(entry) = prior.as_deref_mut()
             && !entry.terminal
         {
-            let result = entry.client.renew(0, lifetime, timeout);
+            let result = entry
+                .client
+                .renew_tracked(0, lifetime, timeout, &mut self.epochs);
             // Changing the lifetime cannot revive a failed native flow.
             // Retry policy independently gates when the next request may run.
             entry.terminal = result.as_ref().is_err_and(|error| {
@@ -147,10 +195,19 @@ impl WorkerState {
             Arc::clone(&self.route_lost),
             configure,
         )?;
-        let info = map_spec(&mut client, lifetime, request.source_ip, timeout, spec)?;
+        let info = map_spec(
+            &mut client,
+            lifetime,
+            request.source_ip,
+            timeout,
+            spec,
+            &mut self.epochs,
+        )?;
         let entry = OwnedMapping {
             spec: spec.clone(),
             client,
+            server: info.server_ip,
+            generation: self.epochs.generation(info.server_ip),
             terminal: false,
         };
         if let Some(prior) = prior {
@@ -226,7 +283,7 @@ impl PortMappingProvider for PcpNatPmpPortMappingProvider {
         let config = config.clone();
         let status_config = config.clone();
         let mappings = mappings.to_vec();
-        let outcome = task::spawn_blocking(move || {
+        let (generation, result) = task::spawn_blocking(move || {
             let (response_tx, response_rx) = mpsc::sync_channel(1);
             sender
                 .send(WorkerCommand::Reconcile {
@@ -237,7 +294,7 @@ impl PortMappingProvider for PcpNatPmpPortMappingProvider {
                 .map_err(|_| anyhow!("libpcpnatpmp worker stopped"))?;
             response_rx
                 .recv()
-                .map_err(|_| anyhow!("libpcpnatpmp worker dropped its response"))?
+                .map_err(|_| anyhow!("libpcpnatpmp worker dropped its response"))
         })
         .await
         .context("libpcpnatpmp reconcile task failed")??;
@@ -247,9 +304,12 @@ impl PortMappingProvider for PcpNatPmpPortMappingProvider {
             .unwrap_or_default()
             .as_secs();
         let mut guard = status.write().await;
+        // Keep a matched reset visible even on a denied or timed-out MAP.
+        guard.backend = Some(NatBackend::PcpNatpmp);
+        guard.gateway_generation = generation;
+        let outcome = result?;
         guard.enabled = true;
         guard.gateway_discovered = true;
-        guard.backend = Some(NatBackend::PcpNatpmp);
         guard.protocol = Some(outcome.protocol);
         guard.bind_ip = status_config.bind_ip;
         guard.pcp_server_ip = status_config.pcp_server_ip;
@@ -306,7 +366,7 @@ fn worker_loop(
                 response,
             } => {
                 let result = reconcile_blocking(&mut state, &config, &mappings);
-                let _ = response.send(result);
+                let _ = response.send((state.generation, result));
             }
             WorkerCommand::Release { timeout, response } => {
                 state.release_all(timeout);
@@ -371,13 +431,21 @@ fn refresh_mappings(
     let mut successful_specs = Vec::with_capacity(request.mappings.len());
     let mut preferred_errors = Vec::new();
     let mut refused_mappings = Vec::new();
-    for exposure in [MappingExposure::Required, MappingExposure::Preferred] {
+    let generation = state.generation;
+    'batch: for exposure in [MappingExposure::Required, MappingExposure::Preferred] {
         for spec in request
             .mappings
             .iter()
             .filter(|spec| spec.exposure == exposure)
         {
             let result = state.map_or_renew(request, spec, config.lease_duration_secs, timeout);
+            let restarted = generation != state.generation;
+            if restarted {
+                // A later UDP response can invalidate a TCP success in the
+                // same batch. Expose only the post-reset evidence.
+                infos.clear();
+                successful_specs.clear();
+            }
             match result {
                 Ok(info) => {
                     infos.push(info);
@@ -403,13 +471,15 @@ fn refresh_mappings(
                     });
                 }
             }
+            if restarted {
+                break 'batch;
+            }
         }
     }
     if infos.is_empty() {
         bail!("PCP/NAT-PMP did not establish any mappings");
     }
     let outcome = outcome_from_infos(
-        config,
         &successful_specs,
         &infos,
         preferred_errors,
@@ -429,6 +499,7 @@ fn map_spec(
     source_ip: Ipv4Addr,
     timeout: Duration,
     spec: &MappingSpec,
+    epochs: &mut GatewayEpochs,
 ) -> Result<MappingInfo> {
     let internal_ip = match spec.local_addr.ip() {
         IpAddr::V4(ip) if !ip.is_unspecified() => ip,
@@ -446,11 +517,10 @@ fn map_spec(
             .unwrap_or(spec.local_addr.port()),
         lifetime_secs,
     };
-    client.map(request, timeout)
+    client.map_tracked(request, timeout, epochs)
 }
 
 fn outcome_from_infos(
-    config: &NatConfig,
     mappings: &[MappingSpec],
     infos: &[MappingInfo],
     mut preferred_errors: Vec<String>,
@@ -483,14 +553,9 @@ fn outcome_from_infos(
             ));
             continue;
         }
-        let external_ip = config
-            .external_ip_override
-            .as_deref()
-            .map(str::parse)
-            .transpose()
-            .with_context(|| "invalid nat.externalIpOverride")?
-            .unwrap_or_else(|| *info.external_addr.ip());
-        let external_ip_text = external_ip.to_string();
+        // An operator hint is not a gateway observation. Keep each reported
+        // address and port together, including private upstream addresses.
+        let external_ip_text = info.external_addr.ip().to_string();
         if !external_addresses.contains(&external_ip_text) {
             external_addresses.push(external_ip_text);
         }
@@ -498,15 +563,8 @@ fn outcome_from_infos(
             name: spec.name.clone(),
             protocol: spec.protocol,
             local_addr: spec.local_addr,
-            external_addr: SocketAddr::V4(SocketAddrV4::new(
-                external_ip,
-                info.external_addr.port(),
-            )),
-            lease: MappingLease::Finite(MappingDeadline::from_confirmation(
-                Instant::from_std(info.expires_at),
-                info.observed_wall,
-                info.expires_wall,
-            )),
+            external_addr: SocketAddr::V4(info.external_addr),
+            lease: MappingLease::Finite(MappingDeadline::native_grant(info)),
             backend: NatBackend::PcpNatpmp,
         });
     }

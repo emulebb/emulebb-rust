@@ -101,6 +101,9 @@ mod types {
         monotonic: Instant,
         observed: SystemTime,
         expires: SystemTime,
+        // Chosen once per successful PCP/NAT-PMP reply. A sibling's timer
+        // must never move the next renewal of this transport.
+        renewal_at: Option<Instant>,
     }
 
     impl MappingDeadline {
@@ -113,7 +116,56 @@ mod types {
                 monotonic,
                 observed,
                 expires,
+                renewal_at: None,
             }
+        }
+
+        pub(super) fn native_grant(info: &emulebb_pcpnatpmp::MappingInfo) -> Self {
+            use emulebb_pcpnatpmp::ProtocolVersion;
+            use rand::RngExt;
+
+            let mut deadline = Self::from_confirmation(
+                Instant::from_std(info.expires_at),
+                info.observed_wall,
+                info.expires_wall,
+            );
+            let lifetime = info
+                .expires_wall
+                .duration_since(info.observed_wall)
+                .unwrap_or_default();
+            // RFC 6886 §3.3 and RFC 6887 §11.2. The request timestamp,
+            // not the completion of the entire TCP/UDP batch, starts the lease.
+            let after = match info.protocol_version {
+                ProtocolVersion::NatPmpV0 => lifetime / 2,
+                ProtocolVersion::PcpV1 | ProtocolVersion::PcpV2 => rand::rng()
+                    .random_range(lifetime / 2..=lifetime / 2 + lifetime / 8)
+                    .max(Duration::from_secs(4)),
+            };
+            deadline.renewal_at = deadline
+                .monotonic
+                .checked_sub(lifetime)
+                .map(|start| start + after);
+            deadline
+        }
+
+        pub(super) fn renewal_delay(self, now: Instant, wall: SystemTime) -> Option<Duration> {
+            let at = self.renewal_at?;
+            let advance = self.monotonic.saturating_duration_since(at);
+            let wall_delay = self.remaining_at(now, wall).saturating_sub(advance);
+            let lifetime = self
+                .expires
+                .duration_since(self.observed)
+                .unwrap_or_default();
+            let earliest = self
+                .monotonic
+                .checked_sub(lifetime)
+                .map(|start| {
+                    (start + Duration::from_secs(4))
+                        .min(at)
+                        .saturating_duration_since(now)
+                })
+                .unwrap_or_default();
+            Some(wall_delay.max(earliest))
         }
 
         pub(crate) fn after(now: Instant, lifetime: Duration) -> Self {
@@ -278,6 +330,8 @@ mod types {
         pub external_ip_override: Option<String>,
         pub gateway: Option<SelectedGateway>,
         pub mappings: Vec<MappedEndpoint>,
+        /// Route-local gateway epoch, shared across independently renewed transports.
+        pub gateway_generation: u64,
         /// Explicitly denied optional grants for the current attempt. Manager-local.
         pub refused_mappings: Vec<MappingSpec>,
         /// Optional mappings the gateway showed absent or reassigned. Manager-local.
@@ -444,6 +498,11 @@ impl NatPortPublisher {
 #[async_trait]
 impl ReachabilityStrategy for NatPortPublisher {
     async fn on_nat_status_changed(&self, status: NatStatus) {
+        let gateway = status
+            .gateway
+            .as_ref()
+            .and_then(|g| g.gateway_ip.as_deref())
+            .and_then(|ip| ip.parse().ok());
         let grant = |protocol, internal| {
             status
                 .mappings
@@ -452,12 +511,13 @@ impl ReachabilityStrategy for NatPortPublisher {
                     mapping.protocol == protocol && mapping.local_addr.port() == internal
                 })
                 .find_map(|mapping| {
-                    NatPortGrant::from_lease(mapping.external_addr.port(), mapping.lease)
+                    NatPortGrant::from_mapping(mapping, gateway, status.gateway_generation)
                 })
         };
-        self.writer.set_nat_mapped_ports(
+        self.writer.publish_gateway_grants(
             grant(TransportProtocol::Tcp, self.tcp_port),
             grant(TransportProtocol::Udp, self.udp_port),
+            status.gateway_generation,
         );
     }
 }
@@ -789,7 +849,10 @@ async fn run_manager_loop(
         );
         // A failed renewal can carry authoritative evidence of a removed
         // mapping. Compare against the grants we actually advertised.
-        let previous = status.read().await.mappings.clone();
+        let (previous, previous_generation) = {
+            let old = status.read().await;
+            (old.mappings.clone(), old.gateway_generation)
+        };
         let (result, next_attempt) = reconcile_once(
             &config,
             &mappings,
@@ -840,7 +903,9 @@ async fn run_manager_loop(
                 guard.external_ip_override = config.external_ip_override.clone();
                 guard.last_error = Some(error.to_string());
                 guard.last_refresh_unix_secs = Some(now);
-                let changed = (guard.mappings != previous).then(|| guard.clone());
+                let changed = (guard.mappings != previous
+                    || guard.gateway_generation != previous_generation)
+                    .then(|| guard.clone());
                 drop(guard);
                 if let Some(current) = changed
                     && !retirement.is_requested()

@@ -201,6 +201,8 @@ pub(super) struct ServerSession {
     pub(super) probe_search_state: ProbeSearchState,
     next_keyword_at: TokioInstant,
     pub(super) callback_requests: BackgroundCallbackRequests,
+    /// Present only after this background transport wins login selection.
+    pub(super) firewall_recheck: Option<super::firewall_recheck::FirewallRecheck>,
     pub(super) offer_files_sent: bool,
     pub(super) offer_files_sent_at: Option<Instant>,
     pub(super) offer_files_catalog_fingerprint: Option<u64>,
@@ -587,6 +589,7 @@ impl ServerSession {
             probe_search_state: ProbeSearchState::NotStarted,
             next_keyword_at: TokioInstant::now(),
             callback_requests: BackgroundCallbackRequests::default(),
+            firewall_recheck: None,
             offer_files_sent: false,
             offer_files_sent_at: None,
             offer_files_catalog_fingerprint: None,
@@ -641,6 +644,7 @@ impl ServerSession {
             probe_search_state: ProbeSearchState::NotStarted,
             next_keyword_at: TokioInstant::now(),
             callback_requests: BackgroundCallbackRequests::default(),
+            firewall_recheck: None,
             offer_files_sent: false,
             offer_files_sent_at: None,
             offer_files_catalog_fingerprint: None,
@@ -983,6 +987,17 @@ impl ServerSession {
             self.schedule_offer_files_after_pacing_resolution();
             self.publish_offer_files_pacing_state().await;
         }
+    }
+
+    /// Only classic literal offers encode the old ID or TCP port. Keep the
+    /// public ledger, distinct-file allowance, cursor and wire clock intact.
+    pub(super) fn refresh_listener_offers(&mut self) {
+        if self.server_supports_compression() || self.offer_files_published_hashes.is_empty() {
+            return;
+        }
+        self.offer_files_published_hashes.clear();
+        self.offer_files_suppression_start = None;
+        self.request_offer_files_publish();
     }
 
     pub(super) fn request_offer_files_publish(&mut self) {

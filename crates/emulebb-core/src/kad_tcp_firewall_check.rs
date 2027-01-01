@@ -35,7 +35,9 @@ use tokio::{
 
 use emulebb_ed2k::ed2k_tcp::emule_connect_options;
 use emulebb_ed2k::kad_firewall::KadFirewallState;
-use emulebb_ed2k::reachability::{CallbackEndpoint, ExternalReachability};
+use emulebb_ed2k::reachability::{
+    CallbackEndpoint, ExternalReachability, RuntimeReachabilityWriter,
+};
 use emulebb_kad_dht::DhtNode;
 use emulebb_kad_proto::{Ed2kHash, Firewalled2Req, KadPacket};
 
@@ -61,6 +63,7 @@ pub(crate) struct KadTcpFirewallCheckOptions {
     pub(crate) ed2k_listener: Arc<TcpListener>,
     pub(crate) kad_firewall: Arc<Mutex<KadFirewallState>>,
     pub(crate) reachability: ExternalReachability,
+    pub(crate) reachability_writer: RuntimeReachabilityWriter,
     pub(crate) network: Ed2kNetworkConfig,
     pub(crate) shutdown: Arc<AtomicBool>,
     pub(crate) recheck_signal: watch::Receiver<u64>,
@@ -78,6 +81,7 @@ pub(crate) async fn run_kad_tcp_firewall_check_loop(options: KadTcpFirewallCheck
         ed2k_listener,
         kad_firewall,
         reachability,
+        reachability_writer,
         network,
         shutdown,
         recheck_signal,
@@ -112,6 +116,7 @@ pub(crate) async fn run_kad_tcp_firewall_check_loop(options: KadTcpFirewallCheck
         let outcome = run_kad_tcp_firewall_check_round(
             &dht,
             &endpoint,
+            &reachability_writer,
             &kad_firewall,
             &network,
             binding,
@@ -128,6 +133,7 @@ pub(crate) async fn run_kad_tcp_firewall_check_loop(options: KadTcpFirewallCheck
 async fn run_kad_tcp_firewall_check_round(
     dht: &DhtNode,
     endpoint: &CallbackEndpoint,
+    writer: &RuntimeReachabilityWriter,
     kad_firewall: &Arc<Mutex<KadFirewallState>>,
     network: &Ed2kNetworkConfig,
     binding: ProbeBinding,
@@ -229,7 +235,13 @@ async fn run_kad_tcp_firewall_check_round(
             return Round::AwaitingContact;
         }
         firewall.finish_tcp_recheck(OffsetDateTime::now_utc());
-        firewall.tcp_firewalled()
+        let verdict = firewall.tcp_firewalled();
+        // Only a settled helper round can corroborate the server's listener.
+        // The writer checks the original assignment again under its own lock.
+        if let Some(firewalled) = verdict {
+            writer.record_tcp_verification(endpoint, !firewalled);
+        }
+        verdict
     };
     match verdict {
         Some(false) => tracing::info!("Kad TCP firewall recheck: open (helper connect-backs ok)"),

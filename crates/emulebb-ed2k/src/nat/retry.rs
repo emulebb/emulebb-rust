@@ -300,7 +300,10 @@ pub(super) fn next_mapping_refresh(
     for mapping in &status.mappings {
         if let Some(deadline) = mapping.lease.deadline() {
             let remaining = deadline.remaining_at(now, wall);
-            delay = delay.min(remaining - renew_margin.min(remaining / 2));
+            let refresh = deadline
+                .renewal_delay(now, wall)
+                .unwrap_or_else(|| remaining - renew_margin.min(remaining / 2));
+            delay = delay.min(refresh);
         }
     }
     now + delay.max(MIN_REFRESH)
@@ -320,16 +323,138 @@ fn has_current_mapping(spec: &MappingSpec, status: &NatStatus, now: Instant) -> 
     })
 }
 
+fn same_gateway(previous: &NatStatus, current: &NatStatus) -> bool {
+    previous.backend == current.backend
+        && previous.protocol == current.protocol
+        && previous.gateway_generation == current.gateway_generation
+        && previous.gateway == current.gateway
+}
+
+// In a live native session a shorter lease or a failed sibling must not
+// pulse every retained flow. Keep the original deadlines for skipped grants.
+fn defer_current(
+    requested: &mut Vec<MappingSpec>,
+    status: &NatStatus,
+    now: Instant,
+) -> Vec<MappingSpec> {
+    let wall = SystemTime::now();
+    requested
+        .extract_if(.., |spec| {
+            status.mappings.iter().any(|grant| {
+                matches_spec(grant, spec)
+                    && grant
+                        .lease
+                        .deadline()
+                        .and_then(|d| d.renewal_delay(now, wall))
+                        .is_some_and(|delay| !delay.is_zero())
+            })
+        })
+        .collect()
+}
+
+fn merge_deferred(
+    requested: &[MappingSpec],
+    deferred: &[MappingSpec],
+    live: &NatStatus,
+    snapshot: &mut NatStatus,
+    result: Result<()>,
+    now: Instant,
+) -> Result<()> {
+    if deferred.is_empty() {
+        return result;
+    }
+    let required_deferred = deferred
+        .iter()
+        .any(|spec| spec.exposure == MappingExposure::Required);
+    if let Err(error) = result {
+        if !required_deferred {
+            return Err(error);
+        }
+        // A UDP-only renewal failed. Keep the healthy TCP owner and its timer,
+        // without crediting the failed or deferred UDP lease as a success.
+        *snapshot = live.clone();
+        snapshot.mappings.clear();
+        snapshot.refused_mappings.clear();
+        snapshot.invalidated_mappings.clear();
+        snapshot.last_error = Some(format!("preferred mapping failed: {error:#}"));
+        if permanent_refusal(&error) {
+            snapshot.refused_mappings = requested.to_vec();
+        }
+    }
+    retain_timed_grants(deferred, live, snapshot, now);
+    snapshot
+        .mappings
+        .sort_by_key(|grant| grant.protocol != super::TransportProtocol::Tcp);
+    if required_deferred
+        && deferred.iter().any(|spec| {
+            spec.exposure == MappingExposure::Required && !has_current_mapping(spec, snapshot, now)
+        })
+    {
+        bail!("required mapping expired or changed during independent renewal");
+    }
+    Ok(())
+}
+
+// Recreate only the missing transports. RFC 6886 §3.7 spreads recreation
+// across five seconds. Keep PCP requests at least four seconds apart.
+// Permanent ACL refusals stay latched until an operator or route change.
+fn recover_gateway(
+    history: &mut BackendHistory,
+    config: &NatConfig,
+    mappings: &[MappingSpec],
+    status: &NatStatus,
+    refused: bool,
+    now: Instant,
+) -> (Result<()>, RefreshSchedule) {
+    use rand::RngExt;
+    let minimum = if status.protocol.as_deref() == Some("nat_pmp_v0") {
+        MIN_REFRESH
+    } else {
+        Duration::from_secs(4)
+    };
+    let resume = now + rand::rng().random_range(minimum..=Duration::from_secs(5));
+    let recover = |retry: &mut Retry, present: bool, denied: bool| {
+        if present {
+            retry.success();
+        } else if denied {
+            retry.failed(now, true);
+        } else if retry.worked && !matches!(retry.wait, Wait::Manual) {
+            retry.wait = Wait::Until(resume);
+        }
+    };
+    let required = mappings
+        .iter()
+        .filter(|s| s.exposure == MappingExposure::Required)
+        .all(|s| has_current_mapping(s, status, now));
+    recover(&mut history.required, required, refused);
+    for (spec, retry) in &mut history.preferred {
+        recover(
+            retry,
+            has_current_mapping(spec, status, now),
+            status.refused_mappings.contains(spec),
+        );
+    }
+    let mut next = history.record_preferred(config, &[], status, now);
+    if required {
+        history.partial = RefreshSchedule::default();
+        (Ok(()), next)
+    } else {
+        history.partial = next;
+        next.include_retry(history.required.deadline());
+        (
+            Err(anyhow!("gateway restarted, awaiting required TCP mapping")),
+            next,
+        )
+    }
+}
+
 fn retain_timed_grants(
     specs: &[MappingSpec],
     previous: &NatStatus,
     current: &mut NatStatus,
     now: Instant,
 ) {
-    if previous.backend != current.backend
-        || previous.protocol != current.protocol
-        || previous.gateway != current.gateway
-    {
+    if !same_gateway(previous, current) {
         return;
     }
     for spec in specs {
@@ -416,6 +541,19 @@ pub(super) async fn reconcile_once(
         if preferred_only {
             requested.retain(|spec| spec.exposure == MappingExposure::Preferred);
         }
+        let mut deferred = Vec::new();
+        if !manual && !preferred_only && backend == NatBackend::PcpNatpmp && owner == Some(backend)
+        {
+            let live = status.read().await;
+            deferred = defer_current(&mut requested, &live, now);
+            if requested.is_empty() && !deferred.is_empty() {
+                let mut healthy = live.clone();
+                healthy
+                    .mappings
+                    .retain(|grant| deferred.iter().any(|spec| matches_spec(grant, spec)));
+                return (Ok(()), history.record_preferred(config, &[], &healthy, now));
+            }
+        }
         if requested.is_empty() {
             let next = history
                 .preferred
@@ -491,6 +629,35 @@ pub(super) async fn reconcile_once(
             }
             false
         });
+        if backend == NatBackend::PcpNatpmp
+            && live.backend == Some(backend)
+            && snapshot.backend == Some(backend)
+            && snapshot.gateway_generation != live.gateway_generation
+        {
+            let denied = result.as_ref().is_err_and(permanent_refusal);
+            let denied_required = denied
+                && requested
+                    .iter()
+                    .any(|s| s.exposure == MappingExposure::Required);
+            if denied && !denied_required {
+                snapshot.refused_mappings.clone_from(&requested);
+            }
+            // An epoch reset retires every pre-restart grant, even on error.
+            // No fallback provider may race the selected owner's recreation.
+            if snapshot.gateway.is_none() {
+                live.mappings.clear();
+                live.gateway_generation = snapshot.gateway_generation;
+                live.observed_external_addresses.clear();
+                if let Some(gateway) = &mut live.gateway {
+                    gateway.external_ip = None;
+                }
+                live.refused_mappings = snapshot.refused_mappings;
+            } else {
+                *live = snapshot;
+            }
+            return recover_gateway(history, config, mappings, &live, denied_required, now);
+        }
+        let result = merge_deferred(&requested, &deferred, &live, &mut snapshot, result, now);
         if preferred_only {
             if let Err(error) = result {
                 if permanent_refusal(&error) {

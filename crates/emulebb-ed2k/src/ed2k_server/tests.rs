@@ -342,6 +342,7 @@ async fn connected_id_change_fixture() -> (
         connect_timeout: Duration::from_secs(25),
         rotation_interval: None,
         callback_relogin_after: None,
+        reconnect_plan: None,
         shutdown: Arc::new(AtomicBool::new(false)),
         session_cancel: CancellationToken::new(),
         public_ip: reachability_authority.reader(),

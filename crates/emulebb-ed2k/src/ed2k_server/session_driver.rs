@@ -9,6 +9,7 @@ use tokio::{
 use tracing::{debug, info, warn};
 
 use super::background::SourceBatchProgress;
+use super::firewall_recheck::{FirewallRecheck, RELOGIN_INTERVAL, RecheckAction, wait_for_recheck};
 use super::server_description_poll::PollSessionLease;
 use super::server_entry::TcpServerCandidates;
 use super::session::{OfferFilesWaitReason, ProbeSearchState, ServerSessionTarget};
@@ -36,7 +37,6 @@ use crate::reachability::CallbackEndpoint;
 /// Check UDP status eligibility independently of the operator's idle TCP timeout.
 pub(super) const SERVER_UDP_STATUS_TICK: std::time::Duration = std::time::Duration::from_secs(60);
 const SERVER_CRYPT_PING_FALLBACK_DELAY: std::time::Duration = std::time::Duration::from_secs(20);
-const CALLBACK_RELOGIN_INTERVAL: std::time::Duration = std::time::Duration::from_secs(300);
 // Only a competing keyword request starts this grace period. Expiry retires
 // the stream, never assumes that a delayed page is safe to attribute.
 const KEYWORD_REPLY_DRAIN: std::time::Duration = std::time::Duration::from_secs(1);
@@ -397,22 +397,9 @@ pub(super) async fn run_one_server_session(
     let mut drain_deadline = None;
     let mut status_probe: Option<ServerStatusProbe> = None;
     let mut poll_lease = None;
-    // The winning transport owns its actual OP_LOGINREQUEST port. Do not
-    // sample a new baseline after the handshake or miss an intervening grant.
-    // Classic HighID offers must advertise that same port until relogin.
+    // The selected listener can subsequently change through the recheck
+    // owner. The publisher reads that assignment at packet admission.
     let publication_port = login_endpoint.tcp_port();
-    let callback_change = async {
-        // The session loop first polls this after login and winner selection.
-        // Start the cooldown on acceptance of the replacement, once across
-        // all later attempts. A long dial cannot shorten the five minutes.
-        let after = context.callback_relogin_after.as_ref().map(|deadline| {
-            *deadline.get_or_init(|| TokioInstant::now() + CALLBACK_RELOGIN_INTERVAL)
-        });
-        reachability_writer
-            .wait_for_callback_port_change(&login_endpoint, after)
-            .await
-    };
-    tokio::pin!(callback_change);
     // Anchor the timer once so a stream of TCP packets and background
     // commands cannot postpone status indefinitely.
     let mut status_tick = tokio::time::interval_at(
@@ -469,6 +456,10 @@ pub(super) async fn run_one_server_session(
             .and_then(BackgroundServerSearchRequest::keyword_cancel)
             .and_then(|_| session.keyword_wait_until());
         let offer_files_wakeup = session.offer_files_wakeup_at();
+        let recheck_wakeup = session
+            .firewall_recheck
+            .as_ref()
+            .map(FirewallRecheck::wakeup);
         let pending_login_deadline = session.pending_login_deadline;
         let keepalive_deadline = context
             .keepalive_interval
@@ -480,20 +471,68 @@ pub(super) async fn run_one_server_session(
                     () = wait_for_resolver_retirement(candidates), if pending_login_deadline.is_some() => {}
                 }
             } => continue,
-            // Login acceptance includes selection of the winner and any
-            // route revocation observed during the handshake.
-            changed = &mut callback_change, if poll_lease.is_some() => {
-                let failure = BackgroundSearchFailure::interrupted(
-                    "ED2K callback port or route changed during the server session",
-                );
-                fail_background_search_request(&mut queued_background_search, &failure);
-                fail_pending_background_search(&mut pending_background_search, &failure);
-                clear_server_connection_state(&context.state).await;
-                let Some(port) = changed else {
+            () = wait_for_recheck(recheck_wakeup, reachability_writer), if poll_lease.is_some() => {
+                if superseded(false) || !context.activation.is_active() || context.shutdown.load(std::sync::atomic::Ordering::Acquire) {
+                    continue;
+                }
+                let Some(observed) = reachability_writer.tcp_recheck_observation(login_endpoint.bound_port()) else {
+                    let failure = BackgroundSearchFailure::interrupted("ED2K selected listener owner retired");
+                    fail_background_search_request(&mut queued_background_search, &failure);
+                    fail_pending_background_search(&mut pending_background_search, &failure);
+                    clear_server_connection_state(&context.state).await;
                     return Ok(ServerSessionExit::IntentionalShutdown);
                 };
-                info!(login_port = login_endpoint.tcp_port(), port, "ED2K callback assignment changed during the selected session");
-                return Ok(ServerSessionExit::CallbackPortChanged);
+                let Some(check) = &mut session.firewall_recheck else { continue };
+                let now = TokioInstant::now();
+                let legacy_allowed = context.reconnect_plan.as_ref().is_none_or(|plans| {
+                    let plan = plans.borrow();
+                    plan.config().reconnect_enabled && plan.mode().directed_endpoint().is_none_or(|key| key.eq_ignore_ascii_case(&session.directory_key))
+                });
+                let idle = queued_background_search.is_none() && pending_background_search.is_none()
+                    && pending_more.is_none() && drain_deadline.is_none()
+                    && !matches!(session.probe_search_state, ProbeSearchState::Active { .. })
+                    && session.callback_requests.idle_for_relogin(now)
+                    && search_inbox.try_lock().is_ok_and(|inbox| inbox.idle_for_relogin());
+                let low = session.assigned_client_id.is_some_and(super::is_low_id);
+                match check.advance(observed, low, legacy_allowed, idle, now) {
+                    RecheckAction::Wait => {}
+                    RecheckAction::Request(port) => {
+                        info!(
+                            generation = session.trace_id,
+                            listener_generation = check.observed().endpoint.tcp_revision(),
+                            independently_verified = check.observed().confirmed,
+                            recheck_count = check.requests(),
+                            low_id = low,
+                            "ED2K requesting selected server TCP recheck"
+                        );
+                        session.send_packet(super::OP_RECHECKFIREWALL, &port.to_le_bytes()).await?;
+                    }
+                    RecheckAction::Confirmed => {
+                        let endpoint = check.observed().endpoint.clone();
+                        let mut state = session.state.write().await;
+                        if state.session_generation == session.trace_id && endpoint.is_current()
+                            && reachability_writer.tcp_recheck_observation(endpoint.bound_port())
+                                .is_some_and(|proof| proof.confirmed && proof.endpoint == endpoint) {
+                            check.confirm_observed();
+                            state.login_callback = Some(endpoint);
+                            drop(state);
+                            session.refresh_listener_offers();
+                        }
+                    }
+                    RecheckAction::Relogin => {
+                        info!(generation = session.trace_id, "ED2K refreshing the selected legacy server login");
+                        clear_server_connection_state(&context.state).await;
+                        return Ok(ServerSessionExit::CallbackPortChanged);
+                    }
+                    RecheckAction::AddressChanged => {
+                        // The server can only dial its existing login address.
+                        let failure = BackgroundSearchFailure::interrupted("ED2K public IPv4 route changed");
+                        fail_background_search_request(&mut queued_background_search, &failure);
+                        fail_pending_background_search(&mut pending_background_search, &failure);
+                        clear_server_connection_state(&context.state).await;
+                        return Ok(ServerSessionExit::ContinueOrder);
+                    }
+                }
             }
             _ = tokio::time::sleep(PENDING_LOGIN_SHUTDOWN_POLL_INTERVAL), if !session.login_accepted => {
                 // The shutdown flag is atomic rather than a Notify. Poll only
@@ -1183,6 +1222,19 @@ pub(super) async fn run_one_server_session(
                 // A login may have waited for selection or been revoked by VPN Guard.
                 // Drop the matching lease on every exit, including task cancellation.
                 if session.login_accepted && poll_lease.is_none() {
+                    let Some(observed) = reachability_writer.tcp_recheck_observation(login_endpoint.bound_port()) else {
+                        clear_server_connection_state(&context.state).await;
+                        return Ok(ServerSessionExit::IntentionalShutdown);
+                    };
+                    let now = TokioInstant::now();
+                    let after = context.callback_relogin_after.as_ref().map(|deadline| {
+                        *deadline.get_or_init(|| now + RELOGIN_INTERVAL)
+                    });
+                    if session.endpoint.is_ipv4() {
+                        session.firewall_recheck = Some(FirewallRecheck::selected(
+                            login_endpoint.clone(), observed, session.server_flags, after, now,
+                        ));
+                    }
                     poll_lease = Some(PollSessionLease::admit(
                         &context.poll_sessions, session.trace_id, server.base_endpoint(), server.entry.base_endpoint_text(),
                     ));

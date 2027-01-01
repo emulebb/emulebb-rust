@@ -197,7 +197,8 @@ pub struct Ed2kServerState {
     pub directory_key: Option<Arc<str>>,
     /// Server-assigned client ID from `OP_IDCHANGE`.
     pub client_id: Option<u32>,
-    /// The TCP assignment carried by the winning OP_LOGINREQUEST.
+    /// The TCP assignment of the winning OP_LOGINREQUEST or its latest
+    /// attributable, verified in-session update.
     pub login_callback: Option<crate::reachability::CallbackEndpoint>,
     /// Last reported TCP capability flags from the server.
     pub server_flags: Option<u32>,
@@ -339,6 +340,8 @@ pub(super) struct ServerSessionContext {
     /// Armed only by a mapping-triggered reconnect. The selected replacement
     /// records its deadline, which subsequent sessions share.
     pub(super) callback_relogin_after: Option<Arc<std::sync::OnceLock<tokio::time::Instant>>>,
+    /// Directory refreshes can disable automatic reconnect on a live session.
+    pub(super) reconnect_plan: Option<watch::Receiver<Ed2kServerConnectPlan>>,
     pub(super) shutdown: Arc<AtomicBool>,
     /// Cancels only this connection attempt/session when its live plan is
     /// superseded; distinct from whole-runtime shutdown.

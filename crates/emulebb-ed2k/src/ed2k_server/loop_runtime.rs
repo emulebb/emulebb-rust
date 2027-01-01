@@ -127,6 +127,7 @@ async fn run_server_loop(options: Ed2kServerLoopOptions, udp_status_interval: Du
         rotation_interval: (initial_config.session_rotation_secs > 0)
             .then(|| Duration::from_secs(initial_config.session_rotation_secs)),
         callback_relogin_after: None,
+        reconnect_plan: Some(server_connect_plan.changes.clone()),
         shutdown: Arc::clone(&shutdown),
         session_cancel: CancellationToken::new(),
         public_ip,
@@ -153,6 +154,7 @@ async fn run_server_loop(options: Ed2kServerLoopOptions, udp_status_interval: Du
         description_cancel.clone(),
     )));
 
+    let mut retry_listener: Option<(Ed2kServerConnectPlan, String)> = None;
     'server_loop: while !shutdown.load(Ordering::Relaxed) {
         if !server_enabled.load(Ordering::SeqCst) {
             clear_server_connection_state(&state).await;
@@ -194,7 +196,17 @@ async fn run_server_loop(options: Ed2kServerLoopOptions, udp_status_interval: Du
         };
         session_context.tcp_history.apply(&mut configured_servers);
         let mut attempted_any = false;
-        let target_endpoint = plan.mode().directed_endpoint();
+        // A legacy refresh gets one same-directory attempt. Resolve it afresh
+        // under the live plan, including its binding and transport policy.
+        let retry = retry_listener.take().filter(|(owner, key)| {
+            owner.same_request(&plan)
+                && plan.config().reconnect_enabled
+                && plan_allows_endpoint(&plan, &configured_servers, key)
+        });
+        let target_endpoint = plan
+            .mode()
+            .directed_endpoint()
+            .or_else(|| retry.as_ref().map(|(_, key)| key.as_str()));
         let selected_servers = selected_configured_servers(
             &configured_servers,
             target_endpoint,
@@ -226,15 +238,16 @@ async fn run_server_loop(options: Ed2kServerLoopOptions, udp_status_interval: Du
             )
             .await;
             search_inbox.lock().await.retire().await;
-            let reconnect = match outcome {
+            let reconnect = match &outcome {
                 ParallelServerCycleOutcome::Shutdown => break,
                 ParallelServerCycleOutcome::PlanChanged => continue,
                 ParallelServerCycleOutcome::Exhausted
                 | ParallelServerCycleOutcome::SessionEnded => false,
                 ParallelServerCycleOutcome::ReconnectRequested => true,
-                ParallelServerCycleOutcome::CallbackPortChanged => {
+                ParallelServerCycleOutcome::CallbackPortChanged(key) => {
                     session_context_base.callback_relogin_after = Some(Arc::default());
-                    true
+                    retry_listener = Some((plan.clone(), key.clone()));
+                    false
                 }
             };
             let reconnect_enabled = server_connect_plan.current.config().reconnect_enabled;
@@ -250,7 +263,11 @@ async fn run_server_loop(options: Ed2kServerLoopOptions, udp_status_interval: Du
                 )
                 .await
             } else if !reconnect_enabled
-                || matches!(outcome, ParallelServerCycleOutcome::SessionEnded)
+                || matches!(
+                    outcome,
+                    ParallelServerCycleOutcome::SessionEnded
+                        | ParallelServerCycleOutcome::CallbackPortChanged(_)
+                )
             {
                 wait_for_reconnect(&mut server_connect_plan, &reconnect_signal, &shutdown).await
             } else {
@@ -264,6 +281,9 @@ async fn run_server_loop(options: Ed2kServerLoopOptions, udp_status_interval: Du
             };
             if control == ServerLoopControl::Shutdown {
                 break;
+            }
+            if control != ServerLoopControl::DelayElapsed {
+                retry_listener = None;
             }
             continue;
         }
@@ -308,14 +328,32 @@ async fn run_server_loop(options: Ed2kServerLoopOptions, udp_status_interval: Du
                             result: Ok(ServerSessionExit::ContinueOrder),
                             was_connected,
                         } => was_connected,
-                        ControlledServerSessionOutcome::ReconnectRequested
-                        | ControlledServerSessionOutcome::Finished {
+                        ControlledServerSessionOutcome::Finished {
                             result: Ok(ServerSessionExit::CallbackPortChanged),
                             ..
                         } => {
-                            if matches!(outcome, ControlledServerSessionOutcome::Finished { .. }) {
-                                session_context_base.callback_relogin_after = Some(Arc::default());
+                            session_context_base.callback_relogin_after = Some(Arc::default());
+                            clear_server_connection_state(&state).await;
+                            match wait_for_reconnect(
+                                &mut server_connect_plan,
+                                &reconnect_signal,
+                                &shutdown,
+                            )
+                            .await
+                            {
+                                ServerLoopControl::DelayElapsed => {
+                                    retry_listener = Some((
+                                        plan.clone(),
+                                        configured_server.base_endpoint_text(),
+                                    ));
+                                }
+                                ServerLoopControl::Shutdown => break 'server_loop,
+                                ServerLoopControl::PlanChanged
+                                | ServerLoopControl::ReconnectRequested => {}
                             }
+                            continue 'server_loop;
+                        }
+                        ControlledServerSessionOutcome::ReconnectRequested => {
                             clear_server_connection_state(&state).await;
                             if !server_enabled.load(Ordering::SeqCst) {
                                 continue 'server_loop;
@@ -707,12 +745,12 @@ async fn run_controlled_server_session(
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum ParallelServerCycleOutcome {
     Exhausted,
     SessionEnded,
     PlanChanged,
-    CallbackPortChanged,
+    CallbackPortChanged(String),
     ReconnectRequested,
     Shutdown,
 }
@@ -1083,7 +1121,9 @@ async fn mirror_winning_server_session(
                     ParallelServerCycleOutcome::Shutdown
                 }
                 Ok(Ok(ServerSessionExit::CallbackPortChanged)) => {
-                    ParallelServerCycleOutcome::CallbackPortChanged
+                    ParallelServerCycleOutcome::CallbackPortChanged(
+                        winner.configured.base_endpoint_text(),
+                    )
                 }
                 Ok(Ok(ServerSessionExit::ContinueOrder)) => {
                     ParallelServerCycleOutcome::SessionEnded
@@ -1523,6 +1563,45 @@ mod tests {
         verify_callback_port_refresh(true).await;
     }
 
+    #[tokio::test]
+    async fn firewall_recheck_disabled_legacy_reconnect_keeps_the_established_socket() {
+        let listener = TcpListener::bind((crate::test_bind_ip(), 0)).await.unwrap();
+        let endpoint = listener.local_addr().unwrap();
+        let mut config = test_config(vec![endpoint.to_string()], true);
+        config.reconnect_enabled = true;
+        let runtime = spawn_test_server_loop(Ed2kServerConnectPlan::new(
+            config.clone(),
+            Ed2kServerConnectMode::Directed(endpoint.to_string()),
+        ));
+        let mut stream = accept_login_on(&listener).await;
+        establish_login_with_id(&mut stream, 47).await;
+        wait_for_connected_endpoint(&runtime.state, endpoint).await;
+        let generation = runtime.state.read().await.session_generation;
+        config.reconnect_enabled = false;
+        let disabled = runtime.plan.borrow().with_updated_config(config);
+        runtime.plan.send_replace(disabled);
+        send_server_status(&mut stream, 21, 42).await;
+        wait_for_server_status(&runtime, 21, 42).await;
+        runtime
+            .reachability_lease
+            .writer()
+            .set_nat_mapped_ports(crate::reachability::NatPortGrant::new(41002, None), None);
+        assert!(
+            timeout(Duration::from_millis(120), stream.read_u8())
+                .await
+                .is_err()
+        );
+        send_server_status(&mut stream, 23, 46).await;
+        wait_for_server_status(&runtime, 23, 46).await;
+        assert_eq!(runtime.state.read().await.session_generation, generation);
+        assert!(
+            timeout(Duration::from_millis(120), listener.accept())
+                .await
+                .is_err()
+        );
+        stop_test_server_loop(runtime).await;
+    }
+
     // Each path needs its own runtime. The virtual advances of one case
     // must not reduce the next case's real-clock connect budget.
     async fn verify_callback_port_refresh(parallel: bool) {
@@ -1531,10 +1610,10 @@ mod tests {
         let listener = TcpListener::bind((crate::test_bind_ip(), 0)).await.unwrap();
         let endpoint = listener.local_addr().unwrap();
         let mut config = test_config(vec![endpoint.to_string()], !parallel);
-        config.reconnect_enabled = false;
+        config.reconnect_enabled = true;
         // Dial deadlines use the real monotonic clock. Keep that separate
         // budget above the virtual time advanced for the grant timer.
-        config.server_connect_timeout_secs = 600;
+        config.server_connect_timeout_secs = 900;
         let mode = if parallel {
             // Trigger the parallel admission path without a second network peer.
             config.obfuscation_enabled = true;
@@ -1592,7 +1671,7 @@ mod tests {
         writer.set_nat_mapped_ports(NatPortGrant::new(41001, None), None);
         check_listener(&*runtime.state.read().await, None);
         writer.set_nat_mapped_ports(NatPortGrant::new(41002, None), None);
-        tokio::time::advance(Duration::from_secs(285)).await;
+        tokio::time::advance(Duration::from_secs(585)).await;
         tokio::task::yield_now().await;
         tokio::time::resume();
         assert!(
@@ -2628,6 +2707,7 @@ mod tests {
             connect_timeout: Duration::from_secs(2),
             rotation_interval: None,
             callback_relogin_after: None,
+            reconnect_plan: None,
             shutdown: Arc::new(AtomicBool::new(false)),
             session_cancel: CancellationToken::new(),
             public_ip: authority.reader(),

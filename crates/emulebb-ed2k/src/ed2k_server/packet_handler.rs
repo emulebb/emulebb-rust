@@ -173,14 +173,16 @@ pub(super) async fn handle_server_packet(
                 return Ok(());
             }
             let server_flags = session.accepted_server_flags(id_change.server_flags);
+            let first_login = !session.login_accepted;
+            let previous = session.assigned_client_id;
+            let selected = session.firewall_recheck.is_some();
+            let mut listener_updated = false;
             let crypt_port = session
                 .receive_cipher
                 .is_some()
                 .then_some(session.endpoint.port());
             {
                 let mut guard = session.state.write().await;
-                guard.connecting = false;
-                guard.connected = true;
                 if !session.login_accepted {
                     // `trace_id` is allocated from the process-global server
                     // session counter. Do not increment the attempt-local state:
@@ -188,22 +190,54 @@ pub(super) async fn handle_server_packet(
                     // snapshots and could otherwise reuse generation 1.
                     guard.session_generation = session.trace_id;
                     guard.offer_files_publication.reset();
+                } else if let (Some(check), Some(previous)) =
+                    (&mut session.firewall_recheck, previous)
+                {
+                    // Assignment and callback admission share the same writer
+                    // lock. A stale listener cannot inherit a new server ID.
+                    let Some(observed) =
+                        reachability_writer.tcp_recheck_observation(check.assigned().bound_port())
+                    else {
+                        bail!("ED2K server route retired during ID update");
+                    };
+                    if guard.session_generation != session.trace_id
+                        || !context.activation.is_active()
+                        || context.session_cancel.is_cancelled()
+                    {
+                        bail!("ED2K server session superseded during ID update");
+                    }
+                    listener_updated = check.assignment(
+                        previous,
+                        id_change.client_id,
+                        &observed,
+                        tokio::time::Instant::now(),
+                    );
+                    if listener_updated {
+                        guard.login_callback = Some(check.assigned().clone());
+                    }
+                    tracing::debug!(
+                        generation = session.trace_id,
+                        listener_generation = observed.endpoint.tcp_revision(),
+                        independently_verified = observed.confirmed,
+                        recheck_count = check.requests(),
+                        was_low_id = is_low_id(previous),
+                        low_id = is_low_id(id_change.client_id),
+                        listener_updated,
+                        "ED2K selected server assignment"
+                    );
                 }
+                guard.connecting = false;
+                guard.connected = true;
                 guard.client_id = Some(id_change.client_id);
                 guard.server_flags = server_flags;
                 if crypt_port.is_some() {
                     guard.server_obfuscation_port_tcp = crypt_port;
                 }
             }
-            // Stock eMule runs the connected-server startup exactly once per
-            // assigned client ID (ServerSocket.cpp OP_IDCHANGE). A server that
-            // echoes IDCHANGE, or re-sends it after the callback test, must only
-            // refresh flags/public-IP state. Only a real client-ID reassignment
-            // (for example LowID-to-HighID) re-emits ConnectSucceeded and
-            // republishes the offer-file catalog.
-            let first_login = !session.login_accepted;
+            // A selected background socket stays connected across ID changes.
+            // Keep the one-shot path independent of the background publisher.
             let connected_transition =
-                first_login || session.assigned_client_id != Some(id_change.client_id);
+                first_login || (!selected && previous != Some(id_change.client_id));
             info!(
                 "ED2K server assigned client_id={} high_id={} server_flags={} reported_client_ip={}",
                 id_change.client_id,
@@ -234,16 +268,16 @@ pub(super) async fn handle_server_packet(
             // firewalled, but the server may still report our real external IP
             // (ServerSocket.cpp: `if IsLowID(clientid) && reportedIP != 0
             // SetPublicIP(reportedIP)`), used only when it is itself non-LowID.
-            let update = if is_low_id(id_change.client_id) {
-                match id_change
+            let reported = if is_low_id(id_change.client_id) {
+                id_change
                     .reported_client_ip
                     .filter(|ip| !is_low_id(u32::from_le_bytes(ip.octets())))
-                {
-                    Some(reported_ip) => reachability_writer.set_server_public_ip(reported_ip),
-                    None => reachability_writer.clear_server_public_ip(),
-                }
             } else {
-                reachability_writer.set_server_public_ip(ipv4_from_client_id(id_change.client_id))
+                Some(ipv4_from_client_id(id_change.client_id))
+            };
+            let update = match reported {
+                Some(ip) => reachability_writer.set_server_public_ip(ip),
+                None => reachability_writer.clear_server_public_ip(),
             };
             // WHY: Reporting our exit can synchronously revoke VPN Guard.
             // Task abort takes effect only after yielding, so stop this poll
@@ -254,6 +288,9 @@ pub(super) async fn handle_server_packet(
                 || context.session_cancel.is_cancelled()
             {
                 bail!("ED2K server route retired during login");
+            }
+            if let (Some(check), Some(ip)) = (&mut session.firewall_recheck, reported) {
+                check.accepted_server_address(ip);
             }
             let learned_port = advertised.and_then(|(port, mut state)| {
                 if state.server_obfuscation_port_tcp.is_some()
@@ -268,6 +305,18 @@ pub(super) async fn handle_server_packet(
             });
             if first_login {
                 session.enable_dead_peer_detection();
+            }
+            let was_low = previous.is_some_and(is_low_id);
+            let now_low = is_low_id(id_change.client_id);
+            if selected
+                && (was_low != now_low
+                    || (!now_low && (listener_updated || previous != Some(id_change.client_id))))
+                && session
+                    .firewall_recheck
+                    .as_ref()
+                    .is_some_and(|check| check.assigned().tcp_assignment_current())
+            {
+                session.refresh_listener_offers();
             }
             context
                 .last_client_id
@@ -318,7 +367,7 @@ pub(super) async fn handle_server_packet(
                 )
                 .await?;
             }
-            if allow_probe_search {
+            if allow_probe_search && !selected {
                 maybe_send_probe_search(session, context).await?;
             }
         }

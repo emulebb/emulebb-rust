@@ -1,8 +1,12 @@
 use super::*;
+
+#[path = "retry_tests/renewal.rs"]
+mod renewal;
 use std::sync::atomic::AtomicBool;
 
 struct Gateway {
     fake: FakeProvider,
+    restarted: AtomicBool,
     slow: AtomicBool,
     denied: AtomicBool,
     optional_attempts: AtomicUsize,
@@ -27,6 +31,7 @@ impl Gateway {
                 reconcile_calls: AtomicUsize::new(0),
                 release_calls: AtomicUsize::new(0),
             },
+            restarted: AtomicBool::new(false),
             slow: AtomicBool::new(false),
             denied: AtomicBool::new(false),
             optional_attempts: AtomicUsize::new(0),
@@ -69,6 +74,11 @@ impl PortMappingProvider for Gateway {
         mappings: &[MappingSpec],
         status: Arc<RwLock<NatStatus>>,
     ) -> Result<()> {
+        if self.restarted.load(Ordering::SeqCst) {
+            let mut attempt = status.write().await;
+            attempt.backend = Some(self.backend());
+            attempt.gateway_generation = 1;
+        }
         if self.slow.load(Ordering::SeqCst) {
             tokio::time::sleep(Duration::from_secs(21)).await;
         }
@@ -87,6 +97,19 @@ impl PortMappingProvider for Gateway {
         self.fake
             .reconcile(config, mappings, Arc::clone(&status))
             .await?;
+        if self.backend() == NatBackend::PcpNatpmp {
+            // Only a successful MAP supplies a gateway and a fresh WAN tuple.
+            // A failed renewal above can report an epoch without either.
+            let mut attempt = status.write().await;
+            let grant = &attempt.mappings[0];
+            attempt.gateway = Some(SelectedGateway {
+                backend: self.backend(),
+                control_url: "pcp://192.0.2.1:5351".into(),
+                local_ip: Some(grant.local_addr.ip().to_string()),
+                gateway_ip: Some("192.0.2.1".into()),
+                external_ip: Some(grant.external_addr.ip().to_string()),
+            });
+        }
         if self.lost_tcp.load(Ordering::SeqCst)
             && let Some(tcp) = mappings
                 .iter()

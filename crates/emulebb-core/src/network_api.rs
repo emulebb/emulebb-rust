@@ -1636,6 +1636,7 @@ impl EmulebbCore {
                         ed2k_listener: Arc::clone(&ed2k_listener),
                         kad_firewall: Arc::clone(&kad_firewall),
                         reachability: self.ed2k_reachability.clone(),
+                        reachability_writer: reachability_writer.clone(),
                         network: network.clone(),
                         recheck_signal: recheck_signal.subscribe(),
                         shutdown: Arc::clone(&shutdown),

@@ -19,8 +19,8 @@ use crate::ed2k_wire::{
     },
     client_udp_search::SRVCAP_UDP_NEWTAGS_LARGEFILES,
     server_tcp::{
-        SERVER_TCP_FLAG_COMPRESSION, SERVER_TCP_FLAG_LARGEFILES, SERVER_TCP_FLAG_NEWTAGS,
-        SERVER_TCP_FLAG_RELATEDSEARCH, SERVER_TCP_FLAG_TCPOBFUSCATION,
+        SERVER_TCP_FLAG_COMPRESSION, SERVER_TCP_FLAG_FIREWALL_RECHECK, SERVER_TCP_FLAG_LARGEFILES,
+        SERVER_TCP_FLAG_NEWTAGS, SERVER_TCP_FLAG_RELATEDSEARCH, SERVER_TCP_FLAG_TCPOBFUSCATION,
         SERVER_TCP_FLAG_TYPETAGINTEGER, SERVER_TCP_FLAG_UNICODE,
     },
     server_udp::{
@@ -36,6 +36,7 @@ mod active_source;
 mod active_source_udp;
 mod background;
 mod diagnostics;
+mod firewall_recheck;
 mod flags;
 mod legacy_udp;
 mod loop_runtime;
@@ -224,6 +225,7 @@ const OP_GETSOURCES: u8 = 0x19;
 const OP_CALLBACKREQUEST: u8 = 0x1C;
 const OP_GETSOURCES_OBFU: u8 = 0x23;
 const OP_QUERY_MORE_RESULT: u8 = 0x21;
+const OP_RECHECKFIREWALL: u8 = 0x27;
 const OP_GLOBSEARCHREQ3: u8 = 0x90;
 const OP_GLOBSEARCHREQ2: u8 = 0x92;
 const OP_GLOBGETSOURCES2: u8 = 0x94;

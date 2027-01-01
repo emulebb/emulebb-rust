@@ -1,5 +1,6 @@
 use super::*;
 
+mod firewall_recheck;
 mod hostname_sources;
 mod offer_limits;
 mod ownership;
@@ -1448,6 +1449,7 @@ fn background_test_context(
         connect_timeout,
         rotation_interval: None,
         callback_relogin_after: None,
+        reconnect_plan: None,
         shutdown: Arc::new(AtomicBool::new(false)),
         session_cancel: CancellationToken::new(),
         public_ip: reachability_authority.reader(),
@@ -2069,6 +2071,10 @@ async fn classic_high_id_offers_follow_the_login_port_across_grant_changes() {
             assert_eq!(u16::from_le_bytes(offer[24..26].try_into().unwrap()), port);
 
             writer.set_nat_mapped_ports(next, None);
+            if next.is_none() {
+                // A lost lease alone says nothing about the new bound port.
+                writer.record_tcp_verification(&context.public_ip.callback_endpoint(bound), true);
+            }
             // Keep the socket open so only the grant change can trigger relogin.
             stream
         };

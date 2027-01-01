@@ -5,6 +5,22 @@
 # name its negotiation/fallback contract and durable backlog disposition.
 
 [[extensions]]
+id = "ipv4-firewall-recheck"
+area = "ed2k-server"
+tracking_item = "RUST-FEAT-730"
+evidence_item = "RUST-CI-031"
+wire_surface = "Selected IPv4 login OP_IDCHANGE TCP capability 0x00800000 and OP_RECHECKFIREWALL 0x27 with a two-byte little-endian TCP port."
+purpose = "Ask the connected server to verify a listener after a new TCP mapping or independent inbound confirmation without disrupting searches or transfers."
+default_policy = "Enabled only for the selected session with the negotiated capability. Coalesce current assignments and back off after unchanged LowID or silence."
+advertisement_policy = "No new login tag. Only the current listener can be requested. The server chooses the peer address."
+stock_fallback = "No request for an absent or unsupported TCP capability. Respect disabled reconnect. Defer a bounded relogin until the session is idle."
+compatibility = "Follow eNode-go e7a553f6. Keep the assigned ID separate from verification of a changed port. A UDP capability, stale reply or unchanged HighID cannot confirm the new TCP listener."
+client_gate = "Cover negotiated and legacy sessions, late or missing replies, invalidated ownership, unchanged ID, port replacement, transfer continuity and a verified file block."
+owner = "operator"
+introduced = "2027-01-01"
+reviewed = "2027-01-01"
+
+[[extensions]]
 id = "offerfiles-v1"
 area = "ed2k-server"
 tracking_item = "RUST-REF-015"

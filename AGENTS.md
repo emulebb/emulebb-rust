@@ -20,9 +20,9 @@ For wire changes, read `PROTOCOL-POLICY.md` beside the base. Start from
 stock eMule v0.72a and the frozen community baseline. Follow official aMule
 for interoperability and shared extensions. Check the upstream Rust
 `ed2k-server` for the server side of eD2K exchanges. Keep reference sources
-unmodified. Consult njMule, Ember P2P and eMule Qt for implementation
-ideas without adding interoperability requirements. Review current commits
-and issues across all five maintained projects when starting or resuming
-protocol work. Record relevant revisions, decisions and proof. Review
+unmodified. Consult njMule, Ember P2P, eMule Qt, eNode-go and libtorrent
+for implementation ideas without adding interoperability requirements.
+Review current commits and issues across the maintained projects when starting
+or resuming protocol work. Record relevant revisions, decisions and proof. Review
 `policy/rust-client.toml` and its omission and extension registries before
 changing observable behavior.

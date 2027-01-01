@@ -48,13 +48,20 @@ describe("NAT status", () => {
     expect(screen.getByText("Upstream NAT").parentElement).toHaveTextContent(expected);
   });
 
-  it("counts a translated port as granted with unverified reachability", () => {
+  it.each([
+    ["198.51.100.2", "198.51.100.2", "Possible double NAT or different exit"],
+    ["203.0.113.8", "198.51.100.2", "TCP and UDP exits differ"],
+    ["203.0.113.8", "203.0.113.8", "Unknown"],
+  ])("separates a translated grant from server %s and STUN %s proof", (server, stun, expected) => {
     mount(settingsFixture(), { enabled: true, gatewayDiscovered: true,
-      mappings: [{
+      gateway: { externalIp: "203.0.113.8" }, mappings: [{
         name: "ed2k_tcp", protocol: "tcp", localAddr: "192.168.0.8:4662", externalAddr: "203.0.113.8:14662",
         backend: "upnp", leaseKind: "finite", leaseExpiresInSecs: 60
       }] }, null, { diagnostics: {
-        readiness: "ready", egress: { ed2kServer: null, stun: null }, ed2kServerVerdict: "high_id",
+        readiness: "ready", egress: {
+          ed2kServer: { source: "ed2k_server", publicIp: server, observedAtUnixSecs: null },
+          stun: { source: "stun", publicIp: stun, observedAtUnixSecs: null },
+        }, ed2kServerVerdict: "high_id",
         ed2kCallbackRefreshPending: true, kadTcpVerdict: "firewalled", kadUdpVerdict: "open",
         kadRecovery: { probeGradingPaused: true, heldContacts: 4, agingPauses: 1, probesWhilePaused: 7,
           buddyCandidates: 5, unansweredBuddyCandidates: 1, buddyReasksAccepted: 32, buddyReasksFull: 2, buddyReasksClosed: 0 },
@@ -88,7 +95,7 @@ describe("NAT status", () => {
     expect(screen.getByText("Kad UDP").parentElement).toHaveTextContent("Open");
     expect(screen.getByText(/server ID applies to the previous assignment/)).toBeInTheDocument();
     expect(screen.getByText("eD2K server ID").parentElement).toHaveTextContent("High ID");
-    expect(screen.getByText("Upstream NAT").parentElement).toHaveTextContent("Unknown");
+    expect(screen.getByText("Upstream NAT").parentElement).toHaveTextContent(expected);
   });
 
   it("distinguishes a blocked external assignment from a bound or verified endpoint", () => {
@@ -138,13 +145,18 @@ describe("NAT status", () => {
     expect(screen.getByText(/New Buddy offers are paused/)).toHaveAttribute("role", "status");
   });
 
-  it.each<NatStatus>([
-    { observedExternalAddresses: ["100.64.0.1", "203.0.113.9"] },
-    { externalIpOverride: "100.64.0.1" },
-  ])("keeps upstream NAT unknown for ambiguous gateway evidence (%o)", (observations) => {
-    const gateway = { enabled: true, gatewayDiscovered: true, gateway: { externalIp: "100.64.0.1" } };
-    mount(settingsFixture(), { ...gateway, ...observations });
-    expect(screen.getByText("Upstream NAT").parentElement).toHaveTextContent("Unknown");
+  it("distinguishes conflicting gateway observations from the configured hint", () => {
+    mount(settingsFixture(), { enabled: true, gatewayDiscovered: true, gateway: { externalIp: "100.64.0.1" },
+      externalIpOverride: "192.0.2.7", observedExternalAddresses: ["100.64.0.1", "203.0.113.9"] });
+    expect(screen.getByText("Upstream NAT").parentElement).toHaveTextContent("Gateway addresses differ");
+    expect(screen.getByText("Gateway WAN IPv4").parentElement).toHaveTextContent("100.64.0.1");
+    expect(screen.getByText("Configured external IPv4").parentElement).toHaveTextContent("192.0.2.7");
+  });
+
+  it("keeps the router's actual WAN address visible with a manual hint", () => {
+    mount(settingsFixture(), { enabled: true, gatewayDiscovered: true,
+      gateway: { externalIp: "100.64.0.1" }, externalIpOverride: "192.0.2.7" });
+    expect(screen.getByText("Upstream NAT").parentElement).toHaveTextContent("Likely carrier NAT");
   });
 
   it("keeps a separate VPN egress address out of the gateway verdict", () => {

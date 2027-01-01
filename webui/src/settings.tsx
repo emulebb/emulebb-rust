@@ -293,7 +293,9 @@ export function SettingsView(props: {
         <Metric label="Gateway" value={props.natStatus?.gatewayDiscovered === undefined ? "Unknown"
           : props.natStatus.gatewayDiscovered ? "Discovered" : "Not discovered"} />
         <Metric label="Granted mappings" value={mappings?.toString() ?? "Unknown"} />
-        <Metric label="Upstream NAT" value={upstreamNatStatus(props.natStatus)} />
+        <Metric label="Upstream NAT" value={upstreamNatStatus(props.natStatus, diagnostics?.egress)} />
+        {props.natStatus?.gateway?.externalIp && <Metric label="Gateway WAN IPv4" value={props.natStatus.gateway.externalIp} />}
+        {props.natStatus?.externalIpOverride && <Metric label="Configured external IPv4" value={props.natStatus.externalIpOverride} />}
       </div>
       {props.natStatus?.mappings?.map((grant) => <div class="view-grid compact-grid" key={grant.protocol + ":" + grant.localAddr}>
         <Metric label={grant.protocol.toUpperCase() + " mapping"} value={grant.localAddr + " → " + grant.externalAddr} />
@@ -403,21 +405,26 @@ const networkReadinessLabel: Record<NetworkReadiness, string> = {
   ready: "Ready",
 };
 
-function upstreamNatStatus(status: NatStatus | null): string {
+function upstreamNatStatus(status: NatStatus | null, egress: NetworkStatus["diagnostics"]["egress"] | undefined): string {
   const wanAddress = status?.gateway?.externalIp;
-  if (!status?.enabled || !status.gatewayDiscovered || !wanAddress || status.externalIpOverride) return "Unknown";
+  if (!status?.enabled || !status.gatewayDiscovered || !wanAddress || wanAddress === "0.0.0.0") return "Unknown";
 
   // Gateway observations and VPN egress probes do not prove the same inbound path.
-  if (status.observedExternalAddresses?.some((address) => address !== wanAddress)) return "Unknown";
+  if (status.observedExternalAddresses?.some((address) => address !== wanAddress)) return "Gateway addresses differ";
   if (!/^(?:0|[1-9]\d{0,2})(?:\.(?:0|[1-9]\d{0,2})){3}$/.test(wanAddress)) return "Unknown";
   const octets = wanAddress.split(".").map(Number);
   if (octets.some((octet) => octet > 255)) return "Unknown";
+
+  const server = egress?.ed2kServer?.publicIp;
+  const stun = egress?.stun?.publicIp;
+  if (server && stun && server !== stun) return "TCP and UDP exits differ";
 
   const [first, second] = octets;
   if (first === 100 && second >= 64 && second <= 127) return "Likely carrier NAT";
   if (first === 10 || (first === 172 && second >= 16 && second <= 31) || (first === 192 && second === 168)) {
     return "Possible upstream NAT";
   }
+  if ((server ?? stun) && (server ?? stun) !== wanAddress) return "Possible double NAT or different exit";
   return "Unknown";
 }
 
