@@ -341,6 +341,44 @@ fn offer_files_publishes_nonzero_rating() {
 }
 
 #[test]
+fn same_file_reoffers_replace_then_omit_rating_in_both_tag_formats() {
+    for flags in [0, SERVER_TCP_FLAG_NEWTAGS] {
+        let mut entry = one_entry();
+        entry.display_name = "Sample".into();
+        let hash = entry.parsed_hash().unwrap().0;
+        let mut previous = Vec::new();
+        let mut published = HashSet::new();
+        for (rating, count) in [(4, 3u32), (5, 3), (0, 2)] {
+            entry.rating = rating;
+            let ranked = ranked_offer_files(std::slice::from_ref(&entry), false);
+            reconcile_offer_files_published_hashes(&previous, &ranked, &mut published);
+            let batch = ranked_offer_files_at_cursor_skipping_published(&ranked, 0, &published, 1);
+            let payload = encode_offered_files_catalog(batch, None, 4662, Some(flags)).payload;
+            assert_eq!(&payload[..4], &1u32.to_le_bytes());
+            assert_eq!(&payload[4..20], &hash);
+            assert_eq!(&payload[26..30], &count.to_le_bytes());
+
+            let mut tags = &payload[30..];
+            for expected in [FT_FILENAME, FT_FILESIZE] {
+                let (name, _, rest) = decode_tag_value(tags, Ed2kStringEncoding::Utf8).unwrap();
+                assert_eq!(name, Some(expected));
+                tags = rest;
+            }
+            // ed2k-server #89: only omission retracts a vote. A zero tag preserves it.
+            if rating == 0 {
+                assert!(tags.is_empty());
+            } else if flags == SERVER_TCP_FLAG_NEWTAGS {
+                assert_eq!(tags, &[0x89, FT_FILERATING, rating]);
+            } else {
+                assert_eq!(tags, &[0x03, 1, 0, FT_FILERATING, rating, 0, 0, 0]);
+            }
+            published.insert(hash);
+            previous = ranked;
+        }
+    }
+}
+
+#[test]
 fn offer_files_publish_stock_media_subset() {
     let mut entry = one_entry();
     entry.media = crate::ed2k_transfer::Ed2kMediaMetadata {

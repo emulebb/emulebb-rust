@@ -148,6 +148,7 @@ async fn test_late_page(cancel_first: bool, continuation: bool, late: Option<Lat
                         .is_err()
                 );
                 let paged = matches!(page, LatePage::Empty);
+                let answered_at = TokioInstant::now();
                 match page {
                     LatePage::Row { more } => send_page(&mut stream, 2, more).await,
                     LatePage::Empty => {
@@ -159,6 +160,10 @@ async fn test_late_page(cancel_first: bool, continuation: bool, late: Option<Lat
                     }
                 }
                 assert_eq!(next_command(&mut stream).await.0, OP_SEARCHREQUEST);
+                assert!(
+                    answered_at.elapsed() >= Duration::from_secs(1),
+                    "the drained reply must also pace the next search"
+                );
                 send_page(&mut stream, 3, paged).await;
                 if paged {
                     assert_eq!(
@@ -251,12 +256,96 @@ async fn silent_search_rotates_only_when_another_query_needs_the_socket() {
     test_late_page(false, false, None).await;
 }
 
-async fn callback_during_search(
+#[tokio::test]
+async fn final_reply_paces_sinkless_searches_without_blocking_callbacks_or_cancellation() {
+    let listener = TcpListener::bind((crate::test_bind_ip(), 0)).await.unwrap();
+    let server = background_test_server(listener.local_addr().unwrap());
+    let context = background_test_context(Arc::default(), BUDGET);
+    let (handle, inbox) = new_ed2k_server_search_channel(1);
+    let inbox = Arc::new(Mutex::new(inbox));
+    let client = async {
+        let mut stream = login(&listener).await;
+        let cancel = CancellationToken::new();
+        let active = CancellationToken::new();
+        let search = |query, token| {
+            search_keyword_via_background_session(
+                &handle,
+                query,
+                Default::default(),
+                BUDGET,
+                token,
+                None,
+            )
+        };
+        let reply = async {
+            assert_eq!(next_command(&mut stream).await.0, OP_SEARCHREQUEST);
+            let answered_at = TokioInstant::now();
+            send_page(&mut stream, 1, false).await;
+            answered_at
+        };
+        let (first, answered_at) = tokio::join!(search("sample alpha", &active), reply);
+        assert!(matches!(
+            first.unwrap(),
+            Ed2kBackgroundKeywordSearchOutcome::Replied(rows) if rows.len() == 1
+        ));
+
+        // Freeze only the command exchange. Resume before awaiting real socket reads.
+        tokio::time::pause();
+        let stop = async {
+            tokio::task::yield_now().await;
+            let deadline = std::time::Instant::now() + BUDGET;
+            let id = tokio::time::timeout(
+                Duration::from_millis(500),
+                send_callback(&handle, &context, &stream, deadline),
+            )
+            .await
+            .expect("a held search blocked a callback");
+            cancel.cancel();
+            id
+        };
+        let (stopped, id) = tokio::join!(biased; search("cancelled", &cancel), stop);
+        tokio::time::resume();
+        assert_eq!(
+            stopped.unwrap(),
+            Ed2kBackgroundKeywordSearchOutcome::Replied(Vec::new())
+        );
+        assert_eq!(
+            next_command(&mut stream).await,
+            (OP_CALLBACKREQUEST, id.to_le_bytes().to_vec())
+        );
+
+        let query = "sample beta";
+        let reply = async {
+            assert_eq!(
+                next_command(&mut stream).await,
+                (OP_SEARCHREQUEST, encode_search_request(query).unwrap())
+            );
+            assert!(answered_at.elapsed() >= Duration::from_secs(1));
+            send_page(&mut stream, 2, false).await;
+        };
+        let (result, ()) = tokio::join!(search(query, &active), reply);
+        let Ed2kBackgroundKeywordSearchOutcome::Replied(rows) = result.unwrap() else {
+            panic!("fresh query did not receive its own reply");
+        };
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].file_hash, Ed2kHash([2; 16]));
+        context.session_cancel.cancel();
+        stream
+    };
+    let (exit, _stream) = tokio::time::timeout(BUDGET, async {
+        tokio::join!(run_test_server_session(&server, &context, &inbox), client)
+    })
+    .await
+    .unwrap();
+    assert_eq!(exit.unwrap(), ServerSessionExit::ContinueOrder);
+}
+
+async fn send_callback(
     handle: &Ed2kServerSearchHandle,
     context: &BackgroundTestContext,
-    stream: &mut TcpStream,
-) {
-    let deadline = std::time::Instant::now() + Duration::from_millis(400);
+    stream: &TcpStream,
+    deadline: std::time::Instant,
+) -> u32 {
     let generation = context.state.read().await.session_generation;
     let client_id = 0x1234;
     let result = request_callback_via_background_session(
@@ -273,6 +362,16 @@ async fn callback_during_search(
         result,
         Ed2kBackgroundCallbackDispatchOutcome::Sent { .. }
     ));
+    client_id
+}
+
+async fn callback_during_search(
+    handle: &Ed2kServerSearchHandle,
+    context: &BackgroundTestContext,
+    stream: &mut TcpStream,
+) {
+    let deadline = std::time::Instant::now() + Duration::from_millis(400);
+    let client_id = send_callback(handle, context, stream, deadline).await;
     assert_eq!(
         next_command(stream).await,
         (OP_CALLBACKREQUEST, client_id.to_le_bytes().to_vec())

@@ -571,6 +571,36 @@ mod tests {
         );
     }
 
+    #[test]
+    fn tcp_and_udp_preserve_exactly_four_gib_with_high_word_first() {
+        use super::super::tag_codec::{push_string_tag, push_u32_tag};
+
+        // aMule #3103: a zero low word is present and must not erase the high word.
+        for compact in [false, true] {
+            let mut entry = vec![0x11; 16];
+            entry.extend_from_slice(&[0; 6]);
+            entry.extend_from_slice(&3u32.to_le_bytes());
+            let encoding = Ed2kStringEncoding::Utf8;
+            if compact {
+                push_short_string_tag(&mut entry, FT_FILENAME, "Sample.iso", encoding);
+                push_short_int_tag(&mut entry, FT_FILESIZE_HI, 1);
+                push_short_int_tag(&mut entry, FT_FILESIZE, 0);
+            } else {
+                push_string_tag(&mut entry, FT_FILENAME, "Sample.iso", encoding);
+                push_u32_tag(&mut entry, FT_FILESIZE_HI, 1);
+                push_u32_tag(&mut entry, FT_FILESIZE, 0);
+            }
+            let mut tcp = 1u32.to_le_bytes().to_vec();
+            tcp.extend_from_slice(&entry);
+            let page = decode_search_result_page(&tcp).unwrap();
+            let udp = decode_udp_search_result_pages(&entry).unwrap();
+            assert_eq!(page.files.len(), 1);
+            assert_eq!(page.files[0].file_size, Some(1u64 << 32));
+            assert_eq!(udp.len(), 1);
+            assert_eq!(page.files, udp[0].files);
+        }
+    }
+
     fn udp_found_source_set(hash_byte: u8, client_id: u32, tcp_port: u16) -> Vec<u8> {
         let mut payload = vec![hash_byte; 16];
         payload.push(1);

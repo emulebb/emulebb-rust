@@ -385,7 +385,9 @@ async fn background_callback_writes_only_on_the_expected_server_generation() {
 
 #[tokio::test]
 async fn background_callback_honors_named_refusal() {
-    assert_background_callback_refused(vec![0x56, 0x34, 0x12, 0x00, 5]).await;
+    for reason in [5, 7, 8] {
+        assert_background_callback_refused(vec![0x56, 0x34, 0x12, 0x00, reason]).await;
+    }
 }
 
 async fn assert_background_callback_refused(refusal_payload: Vec<u8>) {
@@ -435,7 +437,15 @@ async fn assert_background_callback_refused(refusal_payload: Vec<u8>) {
     assert_eq!(opcode, OP_CALLBACKREQUEST);
     assert_eq!(payload, target_low_id.to_le_bytes());
     let context = background_test_context(Arc::clone(&session.state), Duration::from_secs(1));
-    for payload in [vec![1], vec![0x57, 0x34, 0x12, 0x00, 5]] {
+    // A well-formed refusal for another target or an unknown reason for
+    // this target must leave the matching callback waiter available.
+    for payload in [
+        vec![1],
+        vec![0x57, 0x34, 0x12, 0x00, 5],
+        vec![0x57, 0x34, 0x12, 0x00, 7],
+        vec![0x57, 0x34, 0x12, 0x00, 8],
+        vec![0x56, 0x34, 0x12, 0x00, 6],
+    ] {
         handle_test_server_packet(
             &mut session,
             Ed2kPacket {
@@ -1462,7 +1472,15 @@ async fn run_test_server_session(
     inbox: &Arc<Mutex<Ed2kServerSearchInbox>>,
 ) -> anyhow::Result<ServerSessionExit> {
     let reachability = active_server_reachability(&context.reachability_authority);
-    let candidates = TcpServerCandidates {
+    let candidates = background_tcp_candidates(server, context);
+    run_one_server_session(&candidates, context, inbox, &reachability.writer, None).await
+}
+
+fn background_tcp_candidates(
+    server: &ResolvedServerEntry,
+    context: &BackgroundTestContext,
+) -> TcpServerCandidates {
+    TcpServerCandidates {
         primary: server.clone(),
         alternate_ips: Vec::new(),
         binding: crate::networking::EgressBinding::new(
@@ -1470,8 +1488,7 @@ async fn run_test_server_session(
             context.egress_route.clone(),
         ),
         dns_cancel: None,
-    };
-    run_one_server_session(&candidates, context, inbox, &reachability.writer, None).await
+    }
 }
 
 fn hostname_tcp_candidates(
@@ -2000,6 +2017,68 @@ async fn cached_complete_offer_uses_live_partial_fields_after_withdrawal() {
             .windows(b"complete-name.bin".len())
             .any(|window| window == b"complete-name.bin")
     );
+}
+
+#[tokio::test]
+async fn classic_high_id_offers_follow_the_login_port_across_grant_changes() {
+    use crate::reachability::NatPortGrant;
+
+    let listener = TcpListener::bind((crate::test_bind_ip(), 0)).await.unwrap();
+    let server = background_test_server(listener.local_addr().unwrap());
+    let mut context = background_test_context(Arc::default(), Duration::from_secs(5));
+    context.session.offer_files_capability_enabled = false;
+    context
+        .shared_catalog
+        .write()
+        .await
+        .push(background_offer_file());
+    let candidates = background_tcp_candidates(&server, &context);
+    let (_handle, inbox) = new_ed2k_server_search_channel(1);
+    let inbox = Arc::new(Mutex::new(inbox));
+    let runtime = context.reachability_authority.begin_runtime();
+    let writer = runtime.writer();
+    let bound = context.hello_identity.tcp_port;
+    let mapped = NatPortGrant::new(42001, None);
+    writer.set_nat_mapped_ports(mapped, None);
+
+    for (expected, next) in [
+        (42001, NatPortGrant::new(42002, None)),
+        (42002, None),
+        (bound, mapped),
+    ] {
+        let mut lease = writer.begin_server_session().unwrap();
+        lease.activate();
+        let route = lease.writer();
+        let session = run_one_server_session(&candidates, &context, &inbox, &route, None);
+        let peer = async {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let login = read_login_request_payload(&mut stream).await;
+            let port = u16::from_le_bytes(login[20..22].try_into().unwrap());
+            assert_eq!(port, expected);
+
+            // Without compression support a HighID offer carries the actual endpoint.
+            let high_id = [192, 0, 2, 1];
+            stream
+                .write_all(&encode_packet(OP_IDCHANGE, &high_id, false).unwrap())
+                .await
+                .unwrap();
+            let (opcode, offer) = read_client_frame(&mut stream).await;
+            assert_eq!(opcode, OP_OFFERFILES);
+            assert_eq!(u32::from_le_bytes(offer[..4].try_into().unwrap()), 1);
+            assert_eq!(offer[20..24], high_id);
+            assert_eq!(u16::from_le_bytes(offer[24..26].try_into().unwrap()), port);
+
+            writer.set_nat_mapped_ports(next, None);
+            // Keep the socket open so only the grant change can trigger relogin.
+            stream
+        };
+        let (result, _stream) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(session, peer)
+        })
+        .await
+        .expect("classic offer and callback port change");
+        assert_eq!(result.unwrap(), ServerSessionExit::CallbackPortChanged);
+    }
 }
 
 #[tokio::test]

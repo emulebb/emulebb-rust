@@ -343,6 +343,7 @@ pub(super) async fn handle_server_packet(
                     return Ok(());
                 }
             };
+            session.note_keyword_page();
             log_search_result_page(session.endpoint, &page.files);
             let received_pages = received_pages + 1;
             if page.should_request_more(received_pages) {
@@ -700,7 +701,10 @@ async fn maybe_send_probe_search(
     session: &mut ServerSession,
     context: &ServerSessionContext,
 ) -> Result<()> {
-    if !session.login_accepted || session.probe_search_state != ProbeSearchState::NotStarted {
+    if !session.login_accepted
+        || session.probe_search_state != ProbeSearchState::NotStarted
+        || session.keyword_wait_until().is_some()
+    {
         return Ok(());
     }
     let Some(term) = context.probe_search_term.as_deref() else {

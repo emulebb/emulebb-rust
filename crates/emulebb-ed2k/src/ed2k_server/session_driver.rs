@@ -386,7 +386,7 @@ pub(super) async fn run_one_server_session(
     let rotation_deadline = context
         .rotation_interval
         .map(|interval| TokioInstant::now() + interval);
-    let mut queued_background_search = None;
+    let mut queued_background_search: Option<BackgroundServerSearchRequest> = None;
     let mut pending_background_search = None;
     // While this drain is pending the current reply has been consumed and
     // no More request is on the wire. A cancellation owes no stale page.
@@ -399,6 +399,8 @@ pub(super) async fn run_one_server_session(
     let mut poll_lease = None;
     // The winning transport owns its actual OP_LOGINREQUEST port. Do not
     // sample a new baseline after the handshake or miss an intervening grant.
+    // Classic HighID offers must advertise that same port until relogin.
+    let publication_port = login_endpoint.tcp_port();
     let callback_change = async {
         // The session loop first polls this after login and winner selection.
         // Start the cooldown on acceptance of the replacement, once across
@@ -462,6 +464,10 @@ pub(super) async fn run_one_server_session(
             return Ok(ServerSessionExit::ContinueOrder);
         }
 
+        let queued_keyword_at = queued_background_search
+            .as_ref()
+            .and_then(BackgroundServerSearchRequest::keyword_cancel)
+            .and_then(|_| session.keyword_wait_until());
         let offer_files_wakeup = session.offer_files_wakeup_at();
         let pending_login_deadline = session.pending_login_deadline;
         let keepalive_deadline = context
@@ -615,7 +621,7 @@ pub(super) async fn run_one_server_session(
                     &mut session,
                     &context.shared_catalog,
                     context.bind_ip,
-                    context.hello_identity.tcp_port,
+                    publication_port,
                 ).await? {
                     debug!(
                         "ED2K session offer-files pump endpoint={} wake_reason={} entries={} published={} pending={} mode={:?}",
@@ -633,6 +639,32 @@ pub(super) async fn run_one_server_session(
                         wake_reason.label(),
                     );
                 }
+            }
+            // Wait only for a fresh keyword request. Keep packet reads, control
+            // commands, publication and cancellation live while it is queued.
+            () = async {
+                if let Some(deadline) = queued_keyword_at {
+                    tokio::time::sleep_until(deadline).await;
+                }
+            }, if session.login_accepted
+                && drain_deadline.is_none()
+                && pending_background_search.is_none()
+                && queued_background_search.is_some() => {
+                let Some(request) = queued_background_search.take() else {
+                    continue;
+                };
+                pending_background_search = start_background_server_search(
+                    &mut session,
+                    BackgroundServerSearchContext {
+                        server: &live_server,
+                        pending_deadline: None,
+                        connect_options: context.hello_identity.connect_options,
+                        shared_catalog: &context.shared_catalog,
+                        bind_ip: context.bind_ip,
+                        tcp_port: publication_port,
+                    },
+                    request,
+                ).await?;
             }
             request = async {
                 search_inbox.lock().await.recv(
@@ -654,6 +686,16 @@ pub(super) async fn run_one_server_session(
                             drain_deadline = Some(TokioInstant::now() + KEYWORD_REPLY_DRAIN);
                             continue;
                         }
+                        if let Some(deadline) = session.keyword_wait_until() {
+                            debug!(
+                                endpoint = %session.endpoint,
+                                trace_id = %session.trace_id,
+                                wait_ms = deadline.saturating_duration_since(TokioInstant::now()).as_millis(),
+                                "spacing ED2K keyword requests on the same stream"
+                            );
+                            queued_background_search = Some(request);
+                            continue;
+                        }
                     }
                     if session.login_accepted {
                         let pending_deadline = drain_deadline.or_else(|| {
@@ -672,7 +714,7 @@ pub(super) async fn run_one_server_session(
                                 connect_options: context.hello_identity.connect_options,
                                 shared_catalog: &context.shared_catalog,
                                 bind_ip: context.bind_ip,
-                                tcp_port: context.hello_identity.tcp_port,
+                                tcp_port: publication_port,
                             },
                             request,
                         ).await? {
@@ -819,6 +861,7 @@ pub(super) async fn run_one_server_session(
                     if decode_search_result_page(&packet.payload).is_err() {
                         continue;
                     }
+                    session.note_keyword_page();
                     abandoned_page = false;
                     drain_deadline = None;
                 }
@@ -853,6 +896,7 @@ pub(super) async fn run_one_server_session(
                                     continue;
                                 }
                             };
+                            session.note_keyword_page();
                             // A ready packet and cancellation can win the same
                             // select. Consume this page without asking for another.
                             if cancel.is_cancelled() || response.is_closed() {
@@ -1142,24 +1186,6 @@ pub(super) async fn run_one_server_session(
                     poll_lease = Some(PollSessionLease::admit(
                         &context.poll_sessions, session.trace_id, server.base_endpoint(), server.entry.base_endpoint_text(),
                     ));
-                }
-                if session.login_accepted
-                    && drain_deadline.is_none()
-                    && pending_background_search.is_none()
-                    && let Some(request) = queued_background_search.take()
-                {
-                    pending_background_search = start_background_server_search(
-                        &mut session,
-                        BackgroundServerSearchContext {
-                            server: &live_server,
-                            pending_deadline: None,
-                            connect_options: context.hello_identity.connect_options,
-                            shared_catalog: &context.shared_catalog,
-                            bind_ip: context.bind_ip,
-                            tcp_port: context.hello_identity.tcp_port,
-                        },
-                        request,
-                    ).await?;
                 }
             }
             udp_packet = async {

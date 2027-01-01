@@ -63,11 +63,15 @@ impl Publisher {
     }
 
     async fn ident(&mut self, batch: u32, soft: u32) {
+        self.ident_with_interval(batch, soft, 500).await;
+    }
+
+    async fn ident_with_interval(&mut self, batch: u32, soft: u32, interval_ms: u32) {
         let mut payload = vec![0u8; 22];
         payload.extend_from_slice(&5u32.to_le_bytes());
         push_server_ident_named_u32(&mut payload, "offerfiles_v", 1);
         push_server_ident_named_u32(&mut payload, "offerfiles_batch_max", batch);
-        push_server_ident_named_u32(&mut payload, "offerfiles_min_interval_ms", 500);
+        push_server_ident_named_u32(&mut payload, "offerfiles_min_interval_ms", interval_ms);
         push_server_ident_numeric_u32(&mut payload, ST_SOFTFILES, soft);
         push_server_ident_numeric_u32(&mut payload, ST_HARDFILES, 5000);
         self.receive(OP_SERVERIDENT, &payload).await;
@@ -245,6 +249,59 @@ async fn timely_absent_and_late_compatible_limits_keep_their_original_pacing() {
             test.session.state.read().await.offer_files_mode.as_deref(),
             Some(mode)
         );
+    }
+}
+
+#[tokio::test]
+async fn late_ident_extends_a_pending_deadline_from_the_actual_send() {
+    let mut test = Publisher::login(401).await;
+    test.timeout().await;
+    test.tick(200).await;
+    let sent = test.session.offer_files_sent_at.unwrap();
+    assert_eq!(
+        test.session.offer_files_wakeup_at(),
+        Some(sent + Duration::from_secs(60))
+    );
+
+    // The first packet fit. Nothing is requeued to recalculate the deadline.
+    test.ident_with_interval(200, 1000, 120_000).await;
+    let due = sent + Duration::from_secs(120);
+    assert_eq!(test.session.offer_files_wakeup_at(), Some(due));
+    test.ident(50, 1000).await;
+    test.session.request_offer_files_publish();
+    assert_eq!(test.session.offer_files_wakeup_at(), Some(due));
+    assert!(!test.session.offer_files_publish_due());
+    test.check_index().await;
+    let state = test.session.state.read().await;
+    assert_eq!(state.offer_files_mode.as_deref(), Some("legacy"));
+    assert_eq!(state.offer_files_min_interval_ms, Some(120_000));
+    assert_eq!(state.offer_files_batch_max, Some(200));
+}
+
+#[tokio::test]
+async fn late_ident_does_not_start_idle_work_or_relax_a_stricter_wait() {
+    for (opt_in, batch, seconds) in [(true, 200, 120), (true, 0, 60), (false, 200, 60)] {
+        let mut test = Publisher::login(1).await;
+        if opt_in {
+            test.timeout().await;
+        } else {
+            test.session.configure_offer_files_capability(false);
+            test.session.begin_offer_files_publishing().await;
+        }
+        test.tick(200).await;
+        assert!(test.session.offer_files_wakeup_at().is_none());
+        let sent = test.session.offer_files_sent_at.unwrap();
+        test.ident_with_interval(batch, 1000, 120_000).await;
+        assert!(test.session.offer_files_wakeup_at().is_none());
+        test.session.request_offer_files_publish();
+        assert_eq!(
+            test.session.offer_files_wakeup_at(),
+            Some(sent + Duration::from_secs(seconds))
+        );
+        let later = sent + Duration::from_secs(150);
+        test.session.offer_files_next_publish_at = Some(later);
+        test.session.request_offer_files_publish();
+        assert_eq!(test.session.offer_files_wakeup_at(), Some(later));
     }
 }
 

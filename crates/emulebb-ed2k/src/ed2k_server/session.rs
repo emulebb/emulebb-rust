@@ -199,6 +199,7 @@ pub(super) struct ServerSession {
     pub(super) login_accepted: bool,
     pub(super) pending_metadata: PendingServerMetadata,
     pub(super) probe_search_state: ProbeSearchState,
+    next_keyword_at: TokioInstant,
     pub(super) callback_requests: BackgroundCallbackRequests,
     pub(super) offer_files_sent: bool,
     pub(super) offer_files_sent_at: Option<Instant>,
@@ -293,6 +294,17 @@ impl Drop for ServerSession {
 }
 
 impl ServerSession {
+    /// Some classic servers answer a second search in the same clock second
+    /// with an empty page. Queue admission can precede the actual write by
+    /// seconds, so use a validated answer on this stream as the time anchor.
+    pub(super) fn note_keyword_page(&mut self) {
+        self.next_keyword_at = TokioInstant::now() + Duration::from_secs(1);
+    }
+
+    pub(super) fn keyword_wait_until(&self) -> Option<TokioInstant> {
+        (self.next_keyword_at > TokioInstant::now()).then_some(self.next_keyword_at)
+    }
+
     /// Detect a lost TCP path even when the server has no application
     /// traffic. Independent of the optional empty OP_OFFERFILES timer.
     pub(super) fn enable_dead_peer_detection(&self) {
@@ -573,6 +585,7 @@ impl ServerSession {
             login_accepted: false,
             pending_metadata: PendingServerMetadata::default(),
             probe_search_state: ProbeSearchState::NotStarted,
+            next_keyword_at: TokioInstant::now(),
             callback_requests: BackgroundCallbackRequests::default(),
             offer_files_sent: false,
             offer_files_sent_at: None,
@@ -626,6 +639,7 @@ impl ServerSession {
             login_accepted: false,
             pending_metadata: PendingServerMetadata::default(),
             probe_search_state: ProbeSearchState::NotStarted,
+            next_keyword_at: TokioInstant::now(),
             callback_requests: BackgroundCallbackRequests::default(),
             offer_files_sent: false,
             offer_files_sent_at: None,
@@ -756,8 +770,8 @@ impl ServerSession {
         }
         let advertisement = &ident.offer_files_capability;
         self.offer_files_capability_snapshot = Some(advertisement.clone());
-        let late_limit = self.late_offer_packet_limit();
-        if late_limit.is_some() {
+        let late_policy = self.late_offer_policy();
+        if late_policy.is_some() {
             // A timing fallback is final. A late valid limit cannot enlarge
             // an already known classic budget.
             self.live_offer_limits
@@ -777,8 +791,14 @@ impl ServerSession {
             {
                 self.schedule_offer_files_after_pacing_resolution();
             }
-        } else if let Some(limit) = late_limit {
-            self.reconcile_early_offers(catalog, limit).await;
+        } else if let Some(policy) = late_policy {
+            // Even an accepted first packet may have scheduled the next one
+            // before the server's minimum. Leave an idle pump asleep.
+            if self.offer_files_publish_requested {
+                self.extend_offer_files_deadline();
+            }
+            self.reconcile_early_offers(catalog, policy.packet_max())
+                .await;
         } else if self.login_accepted {
             debug!(
                 "ignoring late ED2K offer-files capability from {} after pacing mode was locked",
@@ -788,9 +808,9 @@ impl ServerSession {
         self.publish_offer_files_pacing_state().await;
     }
 
-    /// A late first snapshot may narrow packet size. It can never activate
-    /// v1, reset the wire clock or modify a one-shot session.
-    fn late_offer_packet_limit(&self) -> Option<usize> {
+    /// A late first snapshot may shrink packets or increase the minimum
+    /// interval. It cannot accelerate legacy mode or affect one-shot sessions.
+    fn late_offer_policy(&self) -> Option<OfferFilesPolicy> {
         if self.trace_role == "background"
             && self.login_accepted
             && self.offer_files_capability_enabled
@@ -798,7 +818,7 @@ impl ServerSession {
             && let Some(OfferFilesCapabilityAdvertisement::Supported(policy)) =
                 &self.offer_files_capability_snapshot
         {
-            return Some(policy.packet_max());
+            return Some(*policy);
         }
         None
     }
@@ -902,10 +922,17 @@ impl ServerSession {
         )
     }
 
+    fn legacy_offer_interval(&self) -> Duration {
+        let floor = OFFER_FILES_LEGACY_MIN_INTERVAL;
+        self.late_offer_policy().map_or(floor, |policy| {
+            floor.max(Duration::from_millis(u64::from(policy.min_interval_ms)))
+        })
+    }
+
     fn offer_files_pacing_delay(&self, entries: usize) -> Duration {
         match self.offer_files_pacing {
             OfferFilesPacingMode::Negotiated(policy) => policy.next_batch_delay(entries.max(1)),
-            OfferFilesPacingMode::Legacy { .. } => OFFER_FILES_LEGACY_MIN_INTERVAL,
+            OfferFilesPacingMode::Legacy { .. } => self.legacy_offer_interval(),
             OfferFilesPacingMode::AwaitingCapability => Duration::ZERO,
         }
     }
@@ -964,6 +991,10 @@ impl ServerSession {
         if !self.offer_files_pacing_allows_publication() {
             return;
         }
+        self.extend_offer_files_deadline();
+    }
+
+    fn extend_offer_files_deadline(&mut self) {
         let due = self
             .offer_files_next_deadline(self.offer_files_last_batch_entries.max(1), Instant::now());
         self.offer_files_next_publish_at = Some(
@@ -1040,8 +1071,8 @@ impl ServerSession {
                 let classic = super::server_entry::server_offer_file_packet_limit(
                     self.live_offer_limits.hard(self.server_hard_files),
                 );
-                self.late_offer_packet_limit()
-                    .map_or(classic, |limit| classic.min(limit))
+                self.late_offer_policy()
+                    .map_or(classic, |policy| classic.min(policy.packet_max()))
             }
             OfferFilesPacingMode::AwaitingCapability => 0,
         }
@@ -1131,7 +1162,7 @@ impl ServerSession {
             OfferFilesPacingMode::Legacy { reason } => (
                 "legacy",
                 Some(self.offer_files_batch_limit() as u32),
-                Some(OFFER_FILES_LEGACY_MIN_INTERVAL.as_millis() as u32),
+                Some(self.legacy_offer_interval().as_millis() as u32),
                 Some(reason.clone()),
             ),
             OfferFilesPacingMode::Negotiated(policy) => (
