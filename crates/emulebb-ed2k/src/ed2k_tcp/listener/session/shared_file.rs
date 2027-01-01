@@ -1,5 +1,5 @@
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashSet,
     net::{IpAddr, Ipv4Addr, SocketAddr},
     time::{Duration, Instant},
 };
@@ -31,6 +31,9 @@ use super::super::super::codec::{
     encode_hashset_answer, encode_hashset_answer2, encode_multipacket_answer,
     encode_multipacket_ext2_answer, encode_request_filename_answer,
 };
+
+mod partial_sources;
+use partial_sources::source_exchange_peers_excluding;
 
 const SOURCE_EXCHANGE_RARE_FILE_MAX_SOURCES: usize = 50;
 const SOURCE_EXCHANGE_RARE_REASK_INTERVAL: Duration = Duration::from_secs(40 * 60);
@@ -939,114 +942,6 @@ fn source_is_useful_to_requester(
             .any(|(source_has, requester_has)| *source_has && !*requester_has)
 }
 
-async fn source_exchange_peers_excluding(
-    transfer_runtime: &Ed2kTransferRuntime,
-    requested: &Ed2kHash,
-    version: u8,
-    requester: Option<SourceExchangeRequester>,
-    requester_part_status: Option<&[bool]>,
-) -> Result<Vec<SourceExchangePeer>> {
-    let requested_hex = requested.to_string();
-    let Some(token) = transfer_runtime
-        .resolve_protocol_job(&requested_hex)
-        .await?
-    else {
-        return Ok(Vec::new());
-    };
-    let mut peers = Vec::with_capacity(MAX_SOURCE_EXCHANGE_ENTRIES);
-    let mut live = HashMap::new();
-    transfer_runtime.visit_live_source_protocol(token, |endpoint, user_hash, options, bitmap| {
-        let IpAddr::V4(ip) = endpoint.ip() else {
-            return true;
-        };
-        if !source_exchange_eligible(ip, endpoint.port()) {
-            return true;
-        }
-        live.insert(
-            (ip, endpoint.port()),
-            source_is_useful_to_requester(requester_part_status, bitmap)
-                .then_some((user_hash, options)),
-        );
-        true
-    });
-    let mut after = 0;
-    while peers.len() < MAX_SOURCE_EXCHANGE_ENTRIES {
-        let page = transfer_runtime
-            .download_source_endpoints_after(token, after, 256)
-            .await?;
-        if page.is_empty() {
-            break;
-        }
-        for entry in &page {
-            after = entry.id;
-            let server = match entry.route {
-                Some(MetadataDownloadSourceRoute::DirectWithServer(server)) => Some(server),
-                Some(MetadataDownloadSourceRoute::ServerLowId { .. }) => continue,
-                None => None,
-            };
-            if !source_exchange_eligible(entry.ip, entry.tcp_port) {
-                continue;
-            }
-            let (user_hash, connect_options) = match live.remove(&(entry.ip, entry.tcp_port)) {
-                Some(Some((hash, options))) => {
-                    (hash.or(entry.user_hash), options.or(entry.connect_options))
-                }
-                Some(None) => continue,
-                None => (entry.user_hash, entry.connect_options),
-            };
-            if transfer_runtime.is_client_banned(Some(entry.ip), user_hash.as_ref())
-                || requester.is_some_and(|requester| {
-                    requester.excludes((entry.ip, entry.tcp_port), user_hash)
-                })
-            {
-                continue;
-            }
-            let peer = SourceExchangePeer {
-                ip: entry.ip.octets(),
-                low_client_id: None,
-                tcp_port: entry.tcp_port,
-                server_ip: server.map_or(0, |addr| u32::from_le_bytes(addr.ip().octets())),
-                server_port: server.map_or(0, |addr| addr.port()),
-                user_hash,
-                connect_options,
-            };
-            // WHY: a persisted endpoint may lack the identity required by
-            // this SX version. Only encodable entries consume reply capacity.
-            if !peer.can_advertise(version) {
-                continue;
-            }
-            peers.push(peer);
-            if peers.len() == MAX_SOURCE_EXCHANGE_ENTRIES {
-                break;
-            }
-        }
-    }
-    peers.extend(
-        live.into_iter()
-            .filter_map(|((ip, tcp_port), status)| {
-                let (user_hash, connect_options) = status?;
-                if transfer_runtime.is_client_banned(Some(ip), user_hash.as_ref())
-                    || requester
-                        .is_some_and(|requester| requester.excludes((ip, tcp_port), user_hash))
-                {
-                    return None;
-                }
-                Some(SourceExchangePeer {
-                    ip: ip.octets(),
-                    low_client_id: None,
-                    tcp_port,
-                    server_ip: 0,
-                    server_port: 0,
-                    user_hash,
-                    connect_options,
-                })
-            })
-            .filter(|peer| peer.can_advertise(version))
-            .take(MAX_SOURCE_EXCHANGE_ENTRIES.saturating_sub(peers.len())),
-    );
-    Ok(peers)
-}
-
 pub(in crate::ed2k_tcp) async fn handle_aich_file_hash_request(
     transfer_runtime: &Ed2kTransferRuntime,
     transport: &mut Ed2kTransport,
@@ -1121,6 +1016,9 @@ async fn send_nofile(
         .await
         .with_context(|| format!("failed to send OP_FILEREQANSNOFIL to {peer_addr}"))
 }
+
+#[cfg(test)]
+mod partial_sources_tests;
 
 #[cfg(test)]
 mod tests {
