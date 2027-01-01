@@ -569,6 +569,37 @@ impl DhtNode {
         cancel: CancellationToken,
         work_class: RpcWorkClass,
     ) -> Result<KeywordSearchStream, KadSearchStartError> {
+        self.start_keyword_search(request, None, phase2_fanout, cancel, work_class)
+            .await
+    }
+
+    /// Interactive searches know their primary filename word. Keep it off the
+    /// wire and check it before allocating a result slot. A replay knows only
+    /// the target hash and must not invent a primary word.
+    pub async fn search_keyword_request_with_primary(
+        &self,
+        request: SearchKeyReq,
+        primary: String,
+        cancel: CancellationToken,
+    ) -> Result<KeywordSearchStream, KadSearchStartError> {
+        self.start_keyword_search(
+            request,
+            Some(primary),
+            self.inner.config.search_phase2_fanout,
+            cancel,
+            RpcWorkClass::Interactive,
+        )
+        .await
+    }
+
+    async fn start_keyword_search(
+        &self,
+        request: SearchKeyReq,
+        primary: Option<String>,
+        phase2_fanout: usize,
+        cancel: CancellationToken,
+        work_class: RpcWorkClass,
+    ) -> Result<KeywordSearchStream, KadSearchStartError> {
         let target = request.target;
         let (initial, permit) = self
             .prepare_search_start(target, phase2_fanout, &cancel)
@@ -577,6 +608,7 @@ impl DhtNode {
             self.inner.rpc.clone(),
             initial,
             request,
+            primary,
             self.inner.config.keyword_search_timeout,
             self.inner.config.keyword_result_cap,
             phase2_fanout,

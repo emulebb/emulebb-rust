@@ -5,9 +5,9 @@ use std::collections::BTreeMap;
 use anyhow::{Context, Result, ensure};
 use emulebb_ed2k::ed2k_server::{encode_kad_search_expression, select_kad_search_keyword};
 use emulebb_kad_dht::{
-    DhtNode, RpcWorkClass, SearchResult as KadSearchResult, types::MAX_KAD_KEYWORD_AVAILABILITY,
+    DhtNode, SearchResult as KadSearchResult, types::MAX_KAD_KEYWORD_AVAILABILITY,
 };
-use emulebb_kad_proto::{NodeId, SearchKeyReq, matches_restrictive_keyword_payload};
+use emulebb_kad_proto::{KAD_KEYWORD_SEPARATORS, NodeId, SearchKeyReq};
 use md4::{Digest, Md4};
 use tokio::sync::{mpsc, watch};
 use tokio_stream::{Stream, StreamExt};
@@ -16,7 +16,7 @@ use tokio_util::sync::CancellationToken;
 use crate::{
     KadAichSearchVotes, SearchCreate,
     core_state::KadAichSearchEvidence,
-    ed2k_sources::{INV_KAD_KEYWORD_CHARS, kad_keyword_lowercase, kad_keyword_words},
+    ed2k_sources::kad_keyword_lowercase,
     search_query::{search_criteria_from_request, search_result_from_kad},
     search_queue_runtime::SearchLiveUpdate,
 };
@@ -55,13 +55,8 @@ pub(crate) async fn search_kad_keywords(
 
     let (search_request, primary_keyword) = kad_public_search_request(request)?;
     let target_hex = search_request.target.to_string();
-    let restrictive_payload = search_request.restrictive_payload.clone();
     let mut stream = match dht
-        .search_keyword_request_with_cancel_and_class(
-            search_request,
-            cancel.clone(),
-            RpcWorkClass::Interactive,
-        )
+        .search_keyword_request_with_primary(search_request, primary_keyword, cancel.clone())
         .await
     {
         Ok(stream) => stream,
@@ -83,14 +78,12 @@ pub(crate) async fn search_kad_keywords(
     );
     let mut aich_votes = KadAichSearchEvidence::default();
 
-    let mut filters = KeywordFilters {
-        primary: &primary_keyword,
-        restrictive_payload: &restrictive_payload,
+    let mut progress = KeywordProgress {
         rejections: stream.take_keyword_rejections(),
         reported: 0,
         sink: incremental_results,
     };
-    while let Some(result) = filters.next_match(&mut stream).await {
+    while let Some(result) = progress.next_match(&mut stream).await {
         if let Some(candidate) = result.aich_candidate {
             aich_votes.record(
                 result.hash.to_string(),
@@ -98,8 +91,8 @@ pub(crate) async fn search_kad_keywords(
                 candidate.root,
             );
         }
-        let mapped = search_result_from_kad(search_id, request, result.clone());
         if let Some(incremental_results) = incremental_results {
+            let mapped = search_result_from_kad(search_id, request, result.clone());
             let _ = incremental_results
                 .send(crate::search_observations::kad(mapped, &result))
                 .await;
@@ -130,49 +123,41 @@ pub(crate) async fn search_kad_keywords(
     ))
 }
 
-struct KeywordFilters<'a> {
-    primary: &'a str,
-    restrictive_payload: &'a [u8],
+// Admission checks every alias before it counts a hash. Only the cumulative
+// rejection count crosses the stream alongside the admitted results.
+struct KeywordProgress<'a> {
     rejections: Option<watch::Receiver<u64>>,
     reported: u64,
     sink: Option<&'a mpsc::Sender<SearchLiveUpdate>>,
 }
 
-impl KeywordFilters<'_> {
+impl KeywordProgress<'_> {
     async fn next_match(
         &mut self,
         stream: &mut (impl Stream<Item = KadSearchResult> + Unpin),
     ) -> Option<KadSearchResult> {
         loop {
-            let result = tokio::select! {
-                result = stream.next() => result,
-                Some(()) = async { self.rejections.as_mut()?.changed().await.ok() } => {
-                    self.report_rejections(0).await;
-                    continue;
+            tokio::select! {
+                result = stream.next() => {
+                    if result.is_none() {
+                        // The result stream can close before the last notification.
+                        self.report_rejections().await;
+                    }
+                    return result;
                 }
-            };
-            let Some(mut result) = result else {
-                // The result stream can close before we poll the last notification.
-                self.report_rejections(0).await;
-                return None;
-            };
-            retain_matching_keyword_names(&mut result, self.primary, self.restrictive_payload);
-            if result.names.is_empty() {
-                self.report_rejections(1).await;
-            } else {
-                return Some(result);
+                Some(()) = async { self.rejections.as_mut()?.changed().await.ok() } => {
+                    self.report_rejections().await;
+                }
             }
         }
     }
 
-    async fn report_rejections(&mut self, additional: u64) {
+    async fn report_rejections(&mut self) {
         let total = self
             .rejections
             .as_mut()
             .map_or(0, |rx| *rx.borrow_and_update());
-        let count = total
-            .saturating_sub(self.reported)
-            .saturating_add(additional);
+        let count = total.saturating_sub(self.reported);
         self.reported = total;
         if count != 0
             && let Some(sink) = self.sink
@@ -180,22 +165,6 @@ impl KeywordFilters<'_> {
             let _ = sink.send(SearchLiveUpdate::LocallyFiltered(count)).await;
         }
     }
-}
-
-fn retain_matching_keyword_names(
-    result: &mut KadSearchResult,
-    primary_keyword: &str,
-    restrictive_payload: &[u8],
-) {
-    result.names.retain(|name| {
-        // Stock checks the lookup keyword as a whole filename token before
-        // applying the independent restrictive expression.
-        kad_keyword_words(name)
-            .iter()
-            .any(|word| word == primary_keyword)
-            && (restrictive_payload.is_empty()
-                || matches_restrictive_keyword_payload(name, &result.tags, restrictive_payload))
-    });
 }
 
 /// Validate against the same constraints that a Kad reply must pass. Automatic
@@ -252,7 +221,7 @@ fn kad_public_search_keyword(query: &str) -> Result<String> {
         }
     }
     let keyword = select_kad_search_keyword(expression, first, |word| {
-        word.len() >= 3 && !word.chars().any(|ch| INV_KAD_KEYWORD_CHARS.contains(ch))
+        word.len() >= 3 && !word.chars().any(|ch| KAD_KEYWORD_SEPARATORS.contains(ch))
     })?;
     // Match kad_keyword_words: measure UTF-8 bytes before the frozen table
     // folds the chosen key, after any stock-compatible AND rearrangement.
@@ -270,7 +239,7 @@ fn kad_public_search_keyword(query: &str) -> Result<String> {
         !keyword.is_empty()
             && !keyword
                 .chars()
-                .any(|char| INV_KAD_KEYWORD_CHARS.contains(char)),
+                .any(|char| KAD_KEYWORD_SEPARATORS.contains(char)),
         "invalid Kad search keyword"
     );
     Ok(keyword)
@@ -286,10 +255,20 @@ fn keyword_hash_target(first_word: &str) -> NodeId {
 #[cfg(test)]
 mod tests {
     mod keyword_phrases;
+    mod primary_budget;
     mod result_projection;
 
     use super::*;
-    use emulebb_kad_proto::{Ed2kHash, Tag};
+    use emulebb_kad_dht::search::KeywordResultFilter;
+    use emulebb_kad_proto::{Ed2kHash, Tag, matches_restrictive_keyword_payload};
+
+    fn retain_matching_keyword_names(result: &mut KadSearchResult, primary: &str, payload: &[u8]) {
+        KeywordResultFilter::new(
+            Some(primary.to_owned()),
+            (!payload.is_empty()).then_some(payload),
+        )
+        .retain_matching_names(result);
+    }
 
     fn request(query: &str) -> SearchCreate {
         SearchCreate {
@@ -329,6 +308,10 @@ mod tests {
             ("ab Sample", "sample"),
             (r#""AND" HD"#, "and"),
             ("Sample OR ab", "sample"),
+            (r#"alpha OR "red pine""#, "alpha"),
+            (r#"alpha OR beta AND "HD red pine""#, "red"),
+            (r#"alpha OR beta AND "HD TV""#, "alpha"),
+            (r#"alpha OR beta NOT "red pine""#, "alpha"),
             ("Sample NOT ab", "sample"),
             ("linux AND (ubuntu OR debian)", "linux"),
             ("linux OR ubuntu AND HD", "linux"),
@@ -350,6 +333,7 @@ mod tests {
             "ab OR Sample",
             "ab NOT Sample",
             "HD NOT (ubuntu AND debian)",
+            r#"HD NOT "red pine""#,
             "(linux OR ubuntu) NOT debian",
             "(linux OR ubuntu AND debian",
             r#""ab Sample""#,
@@ -405,6 +389,90 @@ mod tests {
             retain_matching_keyword_names(&mut result, &primary, &wire.restrictive_payload);
             assert_eq!(result.names, ["linux.debian.bin", "ubuntu.debian.bin"]);
         }
+    }
+
+    #[test]
+    fn mixed_search_uses_the_required_phrase_and_keeps_both_alternatives() {
+        for query in [
+            r#"alpha OR beta AND "red pine""#,
+            r#"(alpha OR beta) AND "red pine""#,
+        ] {
+            let (wire, primary) = kad_public_search_request(&request(query)).unwrap();
+            assert_eq!(primary, "red", "{query}");
+            assert_eq!(wire.target, keyword_hash_target("red"));
+            assert_eq!(wire.start_position, 0x8000);
+            assert_eq!(
+                wire.restrictive_payload,
+                b"\x00\x00\x00\x01\x01\x05\x00alpha\x01\x04\x00beta\x01\x0a\x00\"red pine\""
+            );
+            let mut result = KadSearchResult::from_tags(
+                Ed2kHash::from_bytes([1; 16]),
+                vec![
+                    Tag::filename("alpha red pine.bin"),
+                    Tag::filename("beta red pine.bin"),
+                    Tag::filename("beta red other pine.bin"),
+                    Tag::filename("alpha red.pine.bin"),
+                    Tag::filename("red pine.bin"),
+                    Tag::filesize(4096),
+                ],
+            );
+            retain_matching_keyword_names(&mut result, &primary, &wire.restrictive_payload);
+            assert_eq!(result.names, ["alpha red pine.bin", "beta red pine.bin"]);
+        }
+    }
+
+    #[test]
+    fn mixed_phrase_routing_uses_published_words_and_ignores_exclusions() {
+        for (phrase, expected) in [
+            ("red-pine", "red"),
+            ("ab.Orange", "orange"),
+            ("ab_竹", "竹"),
+        ] {
+            let query = format!(r#"(alpha OR beta) AND "{phrase}" NOT "gray wolf""#);
+            let (wire, primary) = kad_public_search_request(&request(&query)).unwrap();
+            assert_eq!(primary, expected, "{query}");
+            assert_eq!(wire.target, keyword_hash_target(expected));
+            let mut result = KadSearchResult::from_tags(
+                Ed2kHash::from_bytes([1; 16]),
+                vec![
+                    Tag::filename(format!("alpha {phrase}.bin")),
+                    Tag::filename(format!("beta {phrase}.bin")),
+                    Tag::filename(format!("beta {phrase} gray wolf.bin")),
+                    Tag::filename(format!("beta {expected}.bin")),
+                    Tag::filesize(4096),
+                ],
+            );
+            retain_matching_keyword_names(&mut result, &primary, &wire.restrictive_payload);
+            assert_eq!(
+                result.names,
+                [format!("alpha {phrase}.bin"), format!("beta {phrase}.bin")]
+            );
+        }
+        // A quoted suffix is a literal filename condition. The extension
+        // need not survive in the list of published Kad words.
+        for query in [
+            r#"(alpha OR beta) AND ".mp3" AND concert"#,
+            r#"".mp3" AND (alpha OR beta) AND concert"#,
+            r#"concert AND (alpha OR beta) AND ".mp3""#,
+        ] {
+            let (wire, primary) = kad_public_search_request(&request(query)).unwrap();
+            assert_eq!(primary, "concert", "{query}");
+            assert_eq!(wire.target, keyword_hash_target("concert"));
+            let mut result = KadSearchResult::from_tags(
+                Ed2kHash::from_bytes([1; 16]),
+                vec![
+                    Tag::filename("alpha concert.mp3"),
+                    Tag::filename("beta concert.mp3"),
+                    Tag::filename("alpha concert.flac"),
+                    Tag::filename("other concert.mp3"),
+                    Tag::filesize(4096),
+                ],
+            );
+            retain_matching_keyword_names(&mut result, &primary, &wire.restrictive_payload);
+            assert_eq!(result.names, ["alpha concert.mp3", "beta concert.mp3"]);
+        }
+        assert!(kad_public_search_keyword(r#"ab NOT "gray wolf""#).is_err());
+        assert!(kad_public_search_keyword("Alpha-Beta NOT gray").is_err());
     }
 
     #[test]
@@ -540,6 +608,57 @@ mod tests {
             result.names,
             ["Rain Thunderstorm.mp3", "Train_THUNDERSTORM.MP3"]
         );
+    }
+
+    #[test]
+    #[ignore = "controlled comparison of per-name and prepared Kad search filtering"]
+    fn measure_prepared_keyword_filter() {
+        use std::time::Instant;
+
+        let query = request(r#"rain AND "red pine" NOT remix"#);
+        let (wire, primary) = kad_public_search_request(&query).unwrap();
+        assert_eq!(primary, "rain");
+        let payload = &wire.restrictive_payload;
+        let original = KadSearchResult::from_tags(
+            Ed2kHash::from_bytes([2; 16]),
+            vec![
+                Tag::filename("Rain red pine.bin"),
+                Tag::filename("Train red pine.bin"),
+                Tag::filename("Rain red.pine.bin"),
+                Tag::filename("Rain red pine remix.bin"),
+                Tag::filesize(4096),
+            ],
+        );
+        assert_eq!(original.names.len(), 4);
+        // Compare identical alias sets. Exclude batch construction and result
+        // assertions from both timers. No throughput bound on a busy host.
+        for round in 0..6 {
+            for prepared in [round % 2 == 0, round % 2 != 0] {
+                let mut rows = vec![original.clone(); 5_000];
+                let start = Instant::now();
+                if prepared {
+                    let filter = KeywordResultFilter::new(Some(primary.clone()), Some(payload));
+                    for row in &mut rows {
+                        filter.retain_matching_names(row);
+                    }
+                } else {
+                    for row in &mut rows {
+                        row.names.retain(|name| {
+                            emulebb_kad_proto::kad_keyword_words(name).contains(&primary)
+                                && matches_restrictive_keyword_payload(name, &row.tags, payload)
+                        });
+                    }
+                }
+                let elapsed = start.elapsed();
+                assert!(rows.iter().all(|row| row.names == ["Rain red pine.bin"]));
+                println!(
+                    "keyword_filter round={round} prepared={prepared} entries={} aliases={} elapsed_us={}",
+                    rows.len(),
+                    rows.len() * original.names.len(),
+                    elapsed.as_micros()
+                );
+            }
+        }
     }
 
     #[test]

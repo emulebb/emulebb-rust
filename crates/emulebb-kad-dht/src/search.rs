@@ -7,7 +7,7 @@ use crate::types::{KadSearchTerminalReason, NoteResult, SearchResult, SourceResu
 use emulebb_kad_net::{RpcManager, RpcWorkClass};
 use emulebb_kad_proto::constants::SEARCH_RESULT_GRACE_SECS;
 use emulebb_kad_proto::{
-    Ed2kHash, NodeId, SearchKeyReq, SearchSourceReq, matches_restrictive_keyword_payload,
+    Ed2kHash, NodeId, RestrictiveKeywordFilter, SearchKeyReq, SearchSourceReq, contains_kad_keyword,
 };
 use std::collections::HashSet;
 use std::net::SocketAddr;
@@ -148,6 +148,7 @@ pub(crate) fn search_keywords_by_request(
     rpc: RpcManager,
     initial: Vec<TraversalContact>,
     request: SearchKeyReq,
+    primary: Option<String>,
     search_timeout: Duration,
     result_cap: usize,
     phase2_fanout: usize,
@@ -163,8 +164,10 @@ pub(crate) fn search_keywords_by_request(
     let (filtered_tx, filtered_rx) = watch::channel(0_u64);
     let (completion_tx, completion_rx) = oneshot::channel();
     let request_target = request.target;
-    let restrictive_payload =
-        ((request.start_position & 0x8000) != 0).then(|| request.restrictive_payload.clone());
+    let filter = KeywordResultFilter::new(
+        primary,
+        (request.start_position & 0x8000 != 0).then_some(request.restrictive_payload.as_slice()),
+    );
     tokio::spawn(async move {
         // The public start boundary acquired this before returning the stream.
         // Hold it for the lifetime of the traversal task.
@@ -216,9 +219,7 @@ pub(crate) fn search_keywords_by_request(
                 reporter_endpoint,
                 observation.responder_version,
             );
-            if let Err(rejection) =
-                admit_keyword_result(&mut result, restrictive_payload.as_deref())
-            {
+            if let Err(rejection) = filter.admit(&mut result) {
                 rejected.record(&rejection);
                 if sample_rejection.is_none() {
                     sample_rejection = Some(format!(
@@ -230,7 +231,7 @@ pub(crate) fn search_keywords_by_request(
                 }
                 continue;
             }
-            if !seen_hashes.contains(&result.hash) && seen_hashes.len() >= result_cap {
+            if seen_hashes.len() >= result_cap && !seen_hashes.contains(&result.hash) {
                 continue;
             }
             if !seen_hashes.insert(result.hash) {
@@ -510,33 +511,55 @@ impl KeywordRejections {
     }
 }
 
-fn admit_keyword_result(
-    result: &mut SearchResult,
-    restrictive_payload: Option<&[u8]>,
-) -> Result<(), KeywordResultRejection> {
-    // WHY: Stock keyword results require a usable name and a positive exact
-    // size. Reject incomplete network claims before they use the hash budget.
-    result.names.retain(|name| !name.trim().is_empty());
-    if result.names.is_empty() {
-        return Err(KeywordResultRejection::MissingName);
-    }
-    if result.size.unwrap_or_default() == 0 {
-        return Err(KeywordResultRejection::InvalidSize);
+/// Reuse a single decoded predicate for every name in a keyword stream.
+pub struct KeywordResultFilter {
+    primary: Option<String>,
+    restrictive: Option<RestrictiveKeywordFilter>,
+}
+
+impl KeywordResultFilter {
+    /// Pass no primary for a hash-only lookup. A present but malformed
+    /// restrictive expression rejects every name, including an empty payload.
+    pub fn new(primary: Option<String>, payload: Option<&[u8]>) -> Self {
+        Self {
+            primary,
+            restrictive: payload.map(RestrictiveKeywordFilter::new),
+        }
     }
 
-    // Unrestricted harvest/replay requests deliberately retain every usable
-    // result. Interactive restrictive requests must filter before the unique
-    // hash cap, otherwise unrelated or poisoned entries can consume the whole
-    // result budget before a matching publication arrives.
-    if let Some(payload) = restrictive_payload {
-        result
-            .names
-            .retain(|name| matches_restrictive_keyword_payload(name, &result.tags, payload));
+    /// Both conditions must hold for the same filename. Retain alternate
+    /// names only when they can independently satisfy the request.
+    pub fn retain_matching_names(&self, result: &mut SearchResult) {
+        if self.primary.is_none() && self.restrictive.is_none() {
+            return;
+        }
+        result.names.retain(|name| {
+            self.primary
+                .as_ref()
+                .is_none_or(|key| contains_kad_keyword(name, key))
+                && self
+                    .restrictive
+                    .as_ref()
+                    .is_none_or(|filter| filter.matches(name, &result.tags))
+        });
+    }
+
+    fn admit(&self, result: &mut SearchResult) -> Result<(), KeywordResultRejection> {
+        result.names.retain(|name| !name.trim().is_empty());
+        if result.names.is_empty() {
+            return Err(KeywordResultRejection::MissingName);
+        }
+        if result.size.unwrap_or_default() == 0 {
+            return Err(KeywordResultRejection::InvalidSize);
+        }
+        // A substring like "train" can pass the restrictive expression for
+        // "rain". It must not displace a later whole-word hit at the hash cap.
+        self.retain_matching_names(result);
         if result.names.is_empty() {
             return Err(KeywordResultRejection::RestrictiveMismatch);
         }
+        Ok(())
     }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -544,6 +567,43 @@ mod tests {
     use super::*;
     use emulebb_kad_proto::{Tag, TagValue, tag_name};
     use tokio_stream::StreamExt;
+
+    fn admit_keyword_result(
+        result: &mut SearchResult,
+        payload: Option<&[u8]>,
+    ) -> Result<(), KeywordResultRejection> {
+        KeywordResultFilter::new(None, payload).admit(result)
+    }
+
+    #[test]
+    fn primary_and_restriction_must_match_the_same_alias_before_budgeting() {
+        let payload = restrictive_string_payload("rain live");
+        let interactive = KeywordResultFilter::new(Some("rain".into()), Some(&payload));
+        let replay = KeywordResultFilter::new(None, Some(&payload));
+        let mut result = SearchResult::from_tags(
+            Ed2kHash::from_bytes([4; 16]),
+            vec![
+                Tag::filename("Rain studio.bin"),
+                Tag::filename("Train Live.bin"),
+                Tag::filesize(4096),
+            ],
+        );
+        let mut replayed = result.clone();
+        assert_eq!(
+            interactive.admit(&mut result),
+            Err(KeywordResultRejection::RestrictiveMismatch)
+        );
+        assert!(result.names.is_empty());
+        assert_eq!(replay.admit(&mut replayed), Ok(()));
+        assert_eq!(replayed.names, ["Train Live.bin"]);
+        result.names = vec!["Train Live.bin".into(), "Rain-Live.bin".into()];
+        assert_eq!(interactive.admit(&mut result), Ok(()));
+        assert_eq!(result.names, ["Rain-Live.bin"]);
+        assert_eq!(
+            KeywordResultFilter::new(None, Some(&[])).admit(&mut result),
+            Err(KeywordResultRejection::RestrictiveMismatch)
+        );
+    }
 
     #[tokio::test]
     async fn search_stream_preserves_completion_after_results_close() {

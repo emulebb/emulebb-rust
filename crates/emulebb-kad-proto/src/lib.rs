@@ -9,6 +9,7 @@ pub mod constants;
 pub mod error;
 pub mod hash;
 mod kad_text;
+mod keyword;
 pub mod node_id;
 pub mod packet;
 mod search_expr;
@@ -24,6 +25,7 @@ pub use constants::{
 pub use error::ProtoError;
 pub use hash::{Ed2kHash, KadUdpKey};
 pub use kad_text::kad_lowercase;
+pub use keyword::{contains_kad_keyword, contains_publish_keyword, kad_keyword_words};
 pub use node_id::NodeId;
 pub use packet::{
     BootstrapRes, CallbackCrypt, CallbackReq, ContactEntry, FindBuddyReq, FindBuddyRes,
@@ -33,5 +35,8 @@ pub use packet::{
     PublishRes, PublishResAck, PublishSourceReq, Req, Res, SearchKeyReq, SearchNotesReq, SearchRes,
     SearchResultEntry, SearchSourceReq, pack_kad_packet,
 };
-pub use search_expr::matches_restrictive_keyword_payload;
+pub use search_expr::{
+    KAD_KEYWORD_SEPARATORS, RestrictiveKeywordFilter, matches_restrictive_keyword_payload,
+    tokenize_opt_quoted_search_term,
+};
 pub use tag::{Tag, TagName, TagValue};

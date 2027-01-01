@@ -21,8 +21,10 @@ use emulebb_ed2k::{
     ed2k_transfer::{Ed2kResumeManifest, Ed2kServerCallbackReceipt},
 };
 use emulebb_kad_dht::{DhtNode, RpcWorkClass, SearchResult as KadSearchResult, SourceResult};
-pub(crate) use emulebb_kad_proto::kad_lowercase as kad_keyword_lowercase;
-use emulebb_kad_proto::{Ed2kHash, NodeId};
+use emulebb_kad_proto::{Ed2kHash, KAD_KEYWORD_SEPARATORS, NodeId, kad_keyword_words};
+pub(crate) use emulebb_kad_proto::{
+    contains_publish_keyword, kad_lowercase as kad_keyword_lowercase,
+};
 use emulebb_metadata::has_usable_peer_user_hash;
 use md4::{Digest, Md4};
 use tokio_stream::StreamExt;
@@ -261,14 +263,6 @@ pub(crate) fn select_kad_download_size(
         .filter(|size| (1..=emulebb_metadata::ED2K_MAX_FILE_SIZE).contains(size))
 }
 
-/// Kad keyword separators, mirroring eMuleBB-MFC's `INV_KAD_KEYWORD_CHARS`
-/// (`kademlia/kademlia/SearchManager.h:35`): space, round/square/curly
-/// brackets, angle brackets, comma, dot, underscore, hyphen, bang, question
-/// mark, colon, semicolon, backslash, slash and double-quote. Every other
-/// character (letters, digits and symbols such as `'`, `&`, `#`, `@`, `+`, `=`,
-/// `~`) is kept inside a keyword, exactly as `CSearchManager::GetWords`.
-pub(crate) const INV_KAD_KEYWORD_CHARS: &str = " ()[]{}<>,._-!?:;\\/\"";
-
 pub(crate) fn significant_keyword_words(query: &str) -> Vec<String> {
     let words = kad_keyword_words(query);
     if words.is_empty() {
@@ -278,49 +272,6 @@ pub(crate) fn significant_keyword_words(query: &str) -> Vec<String> {
     }
 }
 
-/// Return the stock Kad keyword list, without a fallback for empty input.
-pub(crate) fn kad_keyword_words(query: &str) -> Vec<String> {
-    // Mirror `CSearchManager::GetWords` (SearchManager.cpp:260-287): split on the
-    // `INV_KAD_KEYWORD_CHARS` separators only, keep tokens whose UTF-8 byte
-    // length is >= 3 (the oracle's `KadGetKeywordBytes(sWord).GetLength() >= 3`
-    // gate, measured before lower-casing), then lower-case them with the oracle's
-    // frozen table (`KadTagStrMakeLower`, via `kad_keyword_lowercase`). All other
-    // characters stay inside the word.
-    //
-    // De-duplicate keeping the LAST occurrence: for every surviving token the
-    // oracle does `rlistWords.remove(sWord); rlistWords.push_back(sWord);`, so a
-    // repeated word is moved to the end of the list (and the first word of the
-    // list — the primary keyword hashed by `keyword_target`/GetWords `front()` —
-    // becomes the first word that is not later repeated).
-    let mut words: Vec<String> = Vec::new();
-    for word in query
-        .split(|character: char| INV_KAD_KEYWORD_CHARS.contains(character))
-        .filter(|word| word.len() >= 3)
-        .map(kad_keyword_lowercase)
-    {
-        words.retain(|existing| existing != &word);
-        words.push(word);
-    }
-    // Trailing extension drop (SearchManager.cpp:284-286): when more than one
-    // word survived and the query's final token is exactly 3 chars and 3 bytes
-    // (a single-byte 3-char run, "in almost all cases a file's extension"), pop
-    // it. The oracle keys the drop off `uChars`/`uBytes` of the last raw token
-    // in the string, so a trailing separator (empty last token) never triggers
-    // it. It runs AFTER the remove+push_back de-duplication, so the popped word
-    // is the last word of the already-de-duplicated list (which is that surviving
-    // final token).
-    if words.len() > 1
-        && let Some(last_token) = query
-            .split(|character: char| INV_KAD_KEYWORD_CHARS.contains(character))
-            .next_back()
-        && last_token.len() == 3
-        && last_token.chars().count() == 3
-    {
-        words.pop();
-    }
-    words
-}
-
 pub(crate) fn significant_keyword_words_unique(query: &str) -> Vec<String> {
     // `significant_keyword_words` already de-duplicates keeping the last
     // occurrence (the oracle's remove+push_back), so its result is the oracle's
@@ -328,42 +279,13 @@ pub(crate) fn significant_keyword_words_unique(query: &str) -> Vec<String> {
     // callers that consume it as the set of keyword terms.
     significant_keyword_words(query)
 }
-/// Membership in the exact publication token list. Ordinary ASCII names
-/// need no allocated words, even for a keyword shared by the whole library.
-pub(crate) fn contains_publish_keyword(name: &str, keyword: &str) -> bool {
-    if !name.is_ascii()
-        || !keyword.is_ascii()
-        || keyword.bytes().any(|byte| byte.is_ascii_uppercase())
-    {
-        return significant_keyword_words_unique(name)
-            .iter()
-            .any(|word| word == keyword);
-    }
-    let fields = name.split(|character: char| INV_KAD_KEYWORD_CHARS.contains(character));
-    let last = fields.clone().next_back().unwrap_or_default();
-    let mut matched = false;
-    let mut other = false;
-    for word in fields.filter(|word| word.len() >= 3) {
-        if word.eq_ignore_ascii_case(keyword) {
-            matched = true;
-        } else {
-            other = true;
-        }
-    }
-    if !matched && !other {
-        return name.eq_ignore_ascii_case(keyword);
-    }
-    // Repeated words keep their last occurrence. Dropping a three-byte
-    // extension removes every occurrence of that term only if another survives.
-    matched && !(other && last.len() == 3 && last.eq_ignore_ascii_case(keyword))
-}
 
 /// Tokenize media text for Kad's filename-redundancy check. Unlike keyword
 /// extraction, the oracle keeps one- and two-byte words and does not strip a
 /// trailing extension (`Search.cpp::GetMetaDataWords`).
 pub(crate) fn kad_metadata_words(value: &str) -> Vec<String> {
     value
-        .split(|character: char| INV_KAD_KEYWORD_CHARS.contains(character))
+        .split(|character: char| KAD_KEYWORD_SEPARATORS.contains(character))
         .filter(|word| !word.is_empty())
         .map(kad_keyword_lowercase)
         .collect()

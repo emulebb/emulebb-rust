@@ -115,8 +115,8 @@ pub fn encode_kad_search_expression(term: &str, criteria: &SearchCriteria) -> Re
 
 /// Pick one lookup term without changing the restrictive expression.
 /// A pure conjunction uses stock longest-term rearrangement. A mixed
-/// expression prefers the first eligible operand required by every match.
-/// Keep the original first word if there is no such operand.
+/// expression prefers a required bare word, then a required phrase's
+/// first usable word. Fall back to the original first word.
 pub fn select_kad_search_keyword(
     query: &str,
     initial: &str,
@@ -131,9 +131,9 @@ pub fn select_kad_search_keyword(
     let mut pending = [&root; MAX_SEARCH_OPERATORS];
     let mut depth = 0;
     let mut node = &root;
-    let mut leading = true;
     let mut mixed = false;
     let mut required = None;
+    let mut phrase_word = None;
     let mut longest = initial;
     loop {
         match node {
@@ -153,11 +153,21 @@ pub fn select_kad_search_keyword(
             }
             SearchExprNode::Or(_, _) => mixed = true,
             SearchExprNode::Term(word) => {
-                // The original first word can also begin a quoted phrase.
-                if leading && usable(initial) {
-                    required = Some(initial);
-                }
-                if usable(word) {
+                // A phrase can match a substring or a dropped extension.
+                // Use it only when no required bare word can route the query.
+                // Keep the complete phrase in the restrictive expression.
+                if let Some(phrase) = word
+                    .strip_prefix('"')
+                    .and_then(|value| value.strip_suffix('"'))
+                {
+                    if required.is_none() && phrase_word.is_none() {
+                        phrase_word = phrase
+                            .split(|ch: char| {
+                                emulebb_kad_proto::KAD_KEYWORD_SEPARATORS.contains(ch)
+                            })
+                            .find(|part| usable(part));
+                    }
+                } else if usable(word) {
                     required.get_or_insert(word.as_str());
                     if word.len() > longest.len() {
                         longest = word;
@@ -168,12 +178,11 @@ pub fn select_kad_search_keyword(
         if depth == 0 {
             break;
         }
-        leading = false;
         depth -= 1;
         node = pending[depth];
     }
     let selected = if mixed {
-        required.unwrap_or(initial)
+        required.or(phrase_word).unwrap_or(initial)
     } else {
         longest
     };

@@ -69,10 +69,20 @@ fn requests() -> [(SearchCreate, &'static str, &'static str); 4] {
 
 #[tokio::test]
 async fn automatic_mixed_search_dispatches_once_when_only_kad_is_ready() {
+    assert_single_automatic_kad_dispatch("(linux OR ubuntu) AND debian").await;
+}
+
+#[tokio::test]
+async fn automatic_search_with_a_required_phrase_dispatches_once_when_only_kad_is_ready() {
+    assert_single_automatic_kad_dispatch(r#"(alpha OR beta) AND "red pine""#).await;
+    assert_single_automatic_kad_dispatch(r#"alpha OR beta AND "red pine""#).await;
+}
+
+async fn assert_single_automatic_kad_dispatch(query: &str) {
     let core = fixture(true);
     let search = core
         .create_search(SearchCreate {
-            query: "(linux OR ubuntu) AND debian".into(),
+            query: query.into(),
             method: "automatic".into(),
             ..Default::default()
         })
@@ -84,10 +94,11 @@ async fn automatic_mixed_search_dispatches_once_when_only_kad_is_ready() {
         let ready = |server| SearchBackendReadiness { server, kad: true };
         let tick = queue.tick(now, ready(false));
         let [dispatch] = tick.dispatches.as_slice() else {
-            panic!("one Kad dispatch expected");
+            panic!("one Kad dispatch expected for {query}");
         };
         assert_eq!(dispatch.lane, ConcreteSearchLane::Kad);
         assert_eq!(dispatch.entry.search_id, search.id);
+        assert_eq!(dispatch.entry.request.query, query);
         assert_eq!(dispatch.entry.request, search.spec);
         assert_eq!(dispatch.entry.send_attempts, 1);
         queue.finish(dispatch.lane);

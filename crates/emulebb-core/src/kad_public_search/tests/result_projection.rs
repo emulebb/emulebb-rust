@@ -204,9 +204,7 @@ async fn kad_filter_evidence_counts_entries_across_coalesced_notifications_and_a
     let id = &session.id;
     let (tx, rx) = watch::channel(0);
     let (sink, mut updates) = mpsc::channel(8);
-    let mut filters = KeywordFilters {
-        primary: "sample",
-        restrictive_payload: &[],
+    let mut progress = KeywordProgress {
         rejections: Some(rx),
         reported: 0,
         sink: Some(&sink),
@@ -217,19 +215,23 @@ async fn kad_filter_evidence_counts_entries_across_coalesced_notifications_and_a
         raw.reporter_endpoint = Some("192.0.2.6:4672".parse().unwrap());
         raw
     };
-    let mut stream = tokio_stream::iter([
-        candidate(&["Unrelated.7z", "Samples.iso"]),
-        candidate(&["Sample.7z", "Sample.iso"]),
-    ]);
+    let filter = KeywordResultFilter::new(Some("sample".into()), None);
+    let mut rejected = candidate(&["Unrelated.7z", "Samples.iso"]);
+    filter.retain_matching_names(&mut rejected);
+    assert!(rejected.names.is_empty());
+    // The DHT now counts this exclusion before the distinct-hash limit.
     tx.send_replace(1);
-    tx.send_replace(3);
-    let raw = filters.next_match(&mut stream).await.unwrap();
+    tx.send_replace(4);
+    let mut accepted = candidate(&["Sample.7z", "Sample.iso"]);
+    filter.retain_matching_names(&mut accepted);
+    let mut stream = tokio_stream::iter([accepted]);
+    let raw = progress.next_match(&mut stream).await.unwrap();
     assert_eq!(raw.names.len(), 2);
     // A final notification may race the end of the stream. Count every
     // upstream exclusion once, including those coalesced into a newer total.
-    tx.send_replace(5);
+    tx.send_replace(6);
     drop(tx);
-    assert!(filters.next_match(&mut stream).await.is_none());
+    assert!(progress.next_match(&mut stream).await.is_none());
     while let Ok(update) = updates.try_recv() {
         core.apply_search_live_update(id, &spec, update)
             .await

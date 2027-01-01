@@ -5,7 +5,9 @@ use std::io::{Cursor, Read};
 use crate::{Tag, TagName, TagValue, kad_lowercase, tag_name};
 
 const MAX_SEARCH_EXPR_DEPTH: u8 = 24;
-const INVALID_KAD_KEYWORD_CHARS: &str = " ()[]{}<>,._-!?:;\\/\"";
+
+/// Characters that separate unquoted Kad keywords.
+pub const KAD_KEYWORD_SEPARATORS: &str = " ()[]{}<>,._-!?:;\\/\"";
 
 #[derive(Debug, Clone, PartialEq)]
 enum SearchTerm {
@@ -34,12 +36,31 @@ enum NumericOp {
     NotEqual,
 }
 
+/// A restrictive Kad expression parsed once for a stream of keyword results.
+pub struct RestrictiveKeywordFilter {
+    term: Option<SearchTerm>,
+}
+
+impl RestrictiveKeywordFilter {
+    /// Read the first expression, ignoring trailing bytes. Empty or malformed
+    /// expressions reject every candidate.
+    pub fn new(payload: &[u8]) -> Self {
+        Self {
+            term: parse_search_term(&mut Cursor::new(payload), 0).ok(),
+        }
+    }
+
+    /// Test one candidate name against its result tags.
+    pub fn matches(&self, filename: &str, tags: &[Tag]) -> bool {
+        self.term
+            .as_ref()
+            .is_some_and(|term| term.matches(filename, tags))
+    }
+}
+
+/// Match one candidate. Use [`RestrictiveKeywordFilter`] to reuse a parsed expression.
 pub fn matches_restrictive_keyword_payload(filename: &str, tags: &[Tag], payload: &[u8]) -> bool {
-    let mut cursor = Cursor::new(payload);
-    let Ok(term) = parse_search_term(&mut cursor, 0) else {
-        return false;
-    };
-    term.matches(filename, tags)
+    RestrictiveKeywordFilter::new(payload).matches(filename, tags)
 }
 
 impl SearchTerm {
@@ -240,7 +261,9 @@ fn file_size_tag_value(tags: &[Tag]) -> Option<u64> {
     })
 }
 
-fn tokenize_opt_quoted_search_term(value: &str) -> Vec<String> {
+/// Split an expression string without changing case. Paired quotes preserve
+/// literal text, while an unmatched quote acts as a separator.
+pub fn tokenize_opt_quoted_search_term(value: &str) -> Vec<String> {
     let mut terms = Vec::new();
     let chars = value.chars().collect::<Vec<_>>();
     let mut index = 0;
@@ -266,7 +289,7 @@ fn tokenize_opt_quoted_search_term(value: &str) -> Vec<String> {
         }
 
         let start = index;
-        while index < chars.len() && !INVALID_KAD_KEYWORD_CHARS.contains(chars[index]) {
+        while index < chars.len() && !KAD_KEYWORD_SEPARATORS.contains(chars[index]) {
             index += 1;
         }
         if index > start {
@@ -325,8 +348,47 @@ fn read_u64(cursor: &mut Cursor<&[u8]>) -> Result<u64, ()> {
 
 #[cfg(test)]
 mod tests {
-    use super::matches_restrictive_keyword_payload;
+    use super::{
+        RestrictiveKeywordFilter, matches_restrictive_keyword_payload,
+        tokenize_opt_quoted_search_term,
+    };
     use crate::{Tag, TagValue, tag_name};
+
+    #[test]
+    fn filter_reuses_first_expression_across_names_and_tags() {
+        let mut payload = bool_term(
+            0x00,
+            string_term("alpha"),
+            numeric_u64_term(tag_name::FILESIZE, 0x03, 100),
+        );
+        payload.push(0xff);
+        let filter = RestrictiveKeywordFilter::new(&payload);
+        assert!(filter.matches("Alpha.bin", &[Tag::filesize(100)]));
+        assert!(!filter.matches("Beta.bin", &[Tag::filesize(100)]));
+        assert!(!filter.matches("Alpha.bin", &[Tag::filesize(99)]));
+        assert!(filter.matches("Alpha Two.bin", &[Tag::filesize(101)]));
+    }
+
+    #[test]
+    fn empty_and_truncated_restrictive_payloads_reject_every_candidate() {
+        for payload in [vec![], string_term(""), vec![0x01, 2, 0, b'a']] {
+            let filter = RestrictiveKeywordFilter::new(&payload);
+            assert!(!filter.matches("Alpha.bin", &[]));
+            assert!(!filter.matches("Beta.bin", &[]));
+        }
+    }
+
+    #[test]
+    fn only_paired_quotes_preserve_keyword_separators() {
+        assert_eq!(
+            tokenize_opt_quoted_search_term(r#"Alpha.Beta"one-two / three"four"#),
+            ["Alpha", "Beta", "one-two / three", "four"]
+        );
+        assert_eq!(
+            tokenize_opt_quoted_search_term(r#"Alpha_""Beta"Six:Seven"#),
+            ["Alpha", "Beta", "Six", "Seven"]
+        );
+    }
 
     #[test]
     fn string_terms_match_common_filename_like_stock() {
