@@ -1,5 +1,6 @@
 import { expect, test } from "@playwright/test";
 
+import ipFilterStatus from "../fixtures/ip-filter.json" with { type: "json" };
 import { installMockApi, mockDownloadFixture, mockSnapshotFixture, uploadFixture, type RecordedApiRequest } from "../fixtures/mockApi";
 import { emptySearchLocalEvidence } from "../fixtures/searchLocalEvidence";
 
@@ -2054,9 +2055,31 @@ test("settings preserve modes, exact revisions and application status", async ({
   expect(JSON.parse(reset.body ?? "{}")).toEqual({ expectedRevision: "9007199254740994", reset: ["storage.incomingDirectory"] });
   await expect(settingsPanel.getByText("Saved changes require a daemon restart.")).toHaveCount(0);
   const metricValue = (label: string) => page.locator(".metric").filter({ has: page.getByText(label, { exact: true }) }).locator("strong");
-  await settingsPanel.getByRole("button", { name: "Reload IP filter" }).click();
+  const filter = settingsPanel.locator('[data-settings-section="ipFilter"]');
+  await expect(filter.getByText(ipFilterStatus.path, { exact: true })).toBeVisible();
+  await expect(filter.getByText(ipFilterStatus.loadedSha256)).toBeVisible();
+  await expect(metricValue("Ranges")).toHaveText(String(ipFilterStatus.rangeCount));
+  await expect(metricValue("Level")).toHaveText(String(ipFilterStatus.level));
+  await settingsPanel.getByLabel("Use default for IP filter · File path").uncheck();
+  await settingsPanel.getByLabel("Not set for IP filter · File path").uncheck();
+  const nextPath = "C:\\Sample\\next-ipfilter.dat";
+  const filePath = settingsPanel.getByLabel("IP filter · File path", { exact: true });
+  await filePath.fill(nextPath);
+  await save.click();
+  await expect(filter.getByText(/Restart the daemon to apply saved IP filter changes/)).toBeVisible();
+  await filter.getByRole("button", { name: "Reload IP filter" }).click();
   await expect(page.getByText("IP filter reloaded")).toBeVisible();
-  expect(requests.some((request) => request.method === "POST" && request.path === "ip-filter/operations/reload")).toBe(true);
+  await expect(metricValue("Ranges")).toHaveText("42");
+  await expect(filter.getByText("ab".repeat(32))).toBeVisible();
+  await expect(filter.getByText(ipFilterStatus.path, { exact: true })).toBeVisible();
+  await expect(filePath).toHaveValue(nextPath);
+  expect(requests.filter((request) => request.path.startsWith("ip-filter")).map(({ method, path }) => [method, path])).toEqual([
+    ["GET", "ip-filter"], ["POST", "ip-filter/operations/reload"]
+  ]);
+  const viewport = page.viewportSize();
+  await page.setViewportSize({ width: 320, height: 720 });
+  await expect.poll(() => filter.evaluate((element) => element.scrollWidth <= element.clientWidth + 1)).toBe(true);
+  if (viewport) await page.setViewportSize(viewport);
   await settingsPanel.getByRole("button", { name: "Refresh NAT" }).click();
   await expect(page.getByText("NAT refresh completed")).toBeVisible();
   expect(requests.some((request) => request.method === "POST" && request.path === "nat/operations/refresh")).toBe(true);

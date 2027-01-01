@@ -163,8 +163,8 @@ async fn settings_update_reconfigures_live_upload_queue() {
     assert_eq!(policy.waiting_capacity, 4_000);
 }
 
-#[test]
-fn ip_filter_reload_status_reflects_live_reparsed_ranges() {
+#[tokio::test]
+async fn ip_filter_reload_status_reflects_live_reparsed_ranges() {
     let runtime_dir = unique_runtime_dir("emulebb-core-ip-filter-reload");
     let ip_filter_path = runtime_dir.join("ipfilter.dat");
     std::fs::write(
@@ -197,7 +197,7 @@ fn ip_filter_reload_status_reflects_live_reparsed_ranges() {
     )
     .unwrap();
 
-    let status = core.reload_ip_filter_status().unwrap();
+    let status = Arc::new(core).reload_ip_filter_status().await.unwrap();
     let expected_path = ip_filter_path.display().to_string();
 
     assert!(status.configured);

@@ -11,6 +11,11 @@ import {
 
 export type SettingsStatusCard = "network" | "nat" | "vpnGuard" | "ipFilter";
 
+/** Both status reads and reload replies describe the running daemon, including a no-op reload. */
+export function canReloadIpFilter(status: IpFilterStatus | null) {
+  return status?.configured === true && status.reloadable === true;
+}
+
 export function focusSettingsSection(name: string) {
   const element = Array.from(document.querySelectorAll<HTMLElement>("[data-settings-section]"))
     .find((item) => item.dataset.settingsSection === name);
@@ -30,6 +35,7 @@ export function SettingsView(props: {
   refreshNat: () => void;
   probeVpnGuard: () => void;
   reloadIpFilter: () => void;
+  ipFilterReloading?: boolean;
   focusedSection: string | null;
   client: RestClient;
   sessionSignal: AbortSignal;
@@ -82,6 +88,9 @@ export function SettingsView(props: {
   }, [props.focusedSection, editorLoaded]);
 
   const mappings = props.natStatus?.mappings?.length;
+  const filter = props.ipFilterStatus;
+  const digest = filter?.loadedSha256;
+  const filterRestartPending = snapshot?.data.application.pendingRestart.some((key) => key.startsWith("security.ipFilter."));
   const diagnostics = props.networkStatus?.diagnostics;
   const assignment = diagnostics?.forwardedPort;
   const serving = diagnostics?.buddyServing;
@@ -303,11 +312,22 @@ export function SettingsView(props: {
     </div>
     <div class="settings-control-section" data-settings-section="ipFilter" tabIndex={-1}><h3>IP Filter</h3>
       {props.statusReadErrors.ipFilter && <p role="alert" class="field-error">{props.statusReadErrors.ipFilter}</p>}
-      <div class="view-grid compact-grid"><Metric label="Configured" value={props.ipFilterStatus?.configured === undefined ? "Unknown" : props.ipFilterStatus.configured ? "Yes" : "No"} />
-        <Metric label="Reloadable" value={props.ipFilterStatus?.reloadable === undefined ? "Unknown" : props.ipFilterStatus.reloadable ? "Yes" : "No"} />
-        <Metric label="Ranges" value={String(props.ipFilterStatus?.rangeCount ?? "Unknown")} />
-        <Metric label="Level" value={String(props.ipFilterStatus?.level ?? "Unknown")} /></div>
-      <button class="btn" type="button" onClick={props.reloadIpFilter}>Reload IP filter</button>
+      <div class="view-grid compact-grid"><Metric label="Configured" value={filter?.configured === undefined ? "Unknown" : filter.configured ? "Yes" : "No"} />
+        <Metric label="Reloadable" value={filter?.reloadable === undefined ? "Unknown" : filter.reloadable ? "Yes" : "No"} />
+        <Metric label="Ranges" value={String(filter?.rangeCount ?? "Unknown")} />
+        <Metric label="Level" value={String(filter?.level ?? "Unknown")} /></div>
+      <dl class="workflow-facts">
+        <div><dt>Active file</dt><dd>{filter?.configured === false ? "None" : filter?.path || "Unknown"}</dd></div>
+        <div><dt>Loaded SHA-256</dt><dd class="font-monospace">
+          {typeof digest === "string" && /^[0-9a-f]{64}$/.test(digest) ? digest : "Unavailable"}
+        </dd></div>
+      </dl>
+      {filter?.configured === false && <p class="hint">No IP filter file is configured for the running daemon.</p>}
+      {filterRestartPending && <p role="status">Restart the daemon to apply saved IP filter changes. Reload uses the active file and level.</p>}
+      <button class="btn" type="button" disabled={!canReloadIpFilter(filter) || props.ipFilterReloading}
+        aria-busy={props.ipFilterReloading} onClick={props.reloadIpFilter}>
+        {props.ipFilterReloading ? "Reloading IP filter…" : "Reload IP filter"}
+      </button>
     </div>
     {surface && <div class="settings-control-section"><h3>Bootstrap REST</h3><div class="settings-resource-list">
       {surface.bootstrap.map((item) => <div class="settings-resource-row" key={item.path}><div><strong>{item.path}</strong><span>{item.description}</span><code>{item.route}</code></div><span class="setting-badge">Restart</span></div>)}

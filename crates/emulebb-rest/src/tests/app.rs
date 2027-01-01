@@ -11,7 +11,7 @@ use futures_util::StreamExt;
 use serde_json::Value;
 use tower::ServiceExt;
 
-use crate::rest_test_support::unique_test_dir;
+use crate::rest_test_support::{request, request_response, test_network_config, unique_test_dir};
 use crate::{RestServerSettings, router};
 
 fn test_router() -> axum::Router {
@@ -1101,46 +1101,144 @@ async fn nat_refresh_returns_runtime_mapping_status() {
     );
 }
 
+const IP_FILTER: &str = "/api/v1/ip-filter";
+const RELOAD_FILTER: &str = "/api/v1/ip-filter/operations/reload";
+const INITIAL_FILTER: &str = "192.0.2.0 - 192.0.2.255 , 100\n";
+const NEW_FILTER: &str = "# replacement\r\n\
+    198.51.100.0 - 198.51.100.255 , 100\r\n\
+    203.0.113.0 - 203.0.113.255 , 127\r\n";
+
 #[tokio::test]
 async fn ip_filter_reports_default_status_and_reload_shape() {
-    let router = test_router();
+    let app = test_router();
+    for (method, route) in [("GET", IP_FILTER), ("POST", RELOAD_FILTER)] {
+        let (status, value) = request(&app, method, route, None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(value["data"]["configured"], false);
+        assert_eq!(value["data"]["reloadable"], false);
+        assert_eq!(value["data"]["level"], 127);
+        assert_eq!(value["data"]["rangeCount"], 0);
+        assert!(value["data"].get("path").is_none());
+        assert!(value["data"].get("loadedSha256").is_none());
+    }
+}
 
-    let response = router
-        .clone()
-        .oneshot(
-            Request::builder()
-                .uri("/api/v1/ip-filter")
-                .header("X-API-Key", "secret")
-                .body(Body::empty())
-                .unwrap(),
+fn configured_ip_filter() -> (
+    axum::Router,
+    std::path::PathBuf,
+    emulebb_ed2k::ipfilter::IpFilter,
+) {
+    let root = unique_test_dir("ip-filter");
+    let path = root.join("ipfilter.dat");
+    let mut network = test_network_config(&root);
+    network.ip_filter_path = Some(path.clone());
+    network
+        .ip_filter
+        .reload_from(INITIAL_FILTER, network.ip_filter_level);
+    let live = network.ip_filter.clone();
+    std::fs::write(&path, NEW_FILTER).unwrap();
+    let core = EmulebbCore::new_with_network(
+        "test",
+        FileIndex::in_memory().unwrap(),
+        root.join("transfers"),
+        Some(network),
+    )
+    .unwrap();
+    let app = router(
+        Arc::new(core),
+        RestServerSettings {
+            api_key: "secret".into(),
+            web_root_dir: None,
+        },
+    );
+    (app, path, live)
+}
+
+#[tokio::test]
+async fn ip_filter_reports_loaded_bytes_and_retains_them_on_reload_failure() {
+    use sha2::{Digest, Sha256};
+
+    let (app, path, live) = configured_ip_filter();
+    let expected = |body: &str, count: usize| {
+        serde_json::json!({
+            "configured": true, "reloadable": true, "path": path, "level": 127,
+            "rangeCount": count, "loadedSha256": hex::encode(Sha256::digest(body.as_bytes())),
+        })
+    };
+    for (method, route, body, count) in [
+        ("GET", IP_FILTER, INITIAL_FILTER, 1),
+        ("POST", RELOAD_FILTER, NEW_FILTER, 2),
+        ("GET", IP_FILTER, NEW_FILTER, 2),
+    ] {
+        let (status, value) = request(&app, method, route, None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(value["data"], expected(body, count));
+    }
+    std::fs::write(&path, [0xff]).unwrap();
+    let (status, failure) = request(&app, "POST", RELOAD_FILTER, None).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(failure["error"]["code"], "INVALID_ARGUMENT");
+    let (status, value) = request(&app, "GET", IP_FILTER, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(value["data"], expected(NEW_FILTER, 2));
+    assert!(live.is_filtered([198, 51, 100, 1].into()));
+    assert!(!live.is_filtered([203, 0, 113, 1].into()));
+    assert!(!live.is_filtered([192, 0, 2, 1].into()));
+}
+
+#[test]
+fn ip_filter_keeps_cancelled_reload_charged_until_worker_finishes() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let (app, _, live) = configured_ip_filter();
+        // Hold the only blocking worker so the admitted reload stays queued
+        // after its request is dropped, regardless of file size or disk speed.
+        let (ready, started) = tokio::sync::oneshot::channel();
+        let (release, gate) = tokio::sync::oneshot::channel::<()>();
+        let worker = tokio::task::spawn_blocking(move || {
+            ready.send(()).unwrap();
+            gate.blocking_recv()
+        });
+        started.await.unwrap();
+        {
+            let mut first = std::pin::pin!(request(&app, "POST", RELOAD_FILTER, None));
+            assert!(futures_util::poll!(&mut first).is_pending());
+        }
+        let busy = tokio::time::timeout(
+            Duration::from_secs(5),
+            request_response(&app, "POST", RELOAD_FILTER, None),
         )
         .await
         .unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
-    let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
-    let value: Value = serde_json::from_slice(&body).unwrap();
-    assert_eq!(value["data"]["configured"], false);
-    assert_eq!(value["data"]["reloadable"], false);
-    assert_eq!(value["data"]["level"], 127);
-    assert_eq!(value["data"]["rangeCount"], 0);
-    assert!(value["data"].get("path").is_none());
-    assert!(value["data"].get("loadedSha256").is_none());
-
-    let response = router
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/api/v1/ip-filter/operations/reload")
-                .header("X-API-Key", "secret")
-                .body(Body::empty())
-                .unwrap(),
-        )
+        assert_eq!(busy.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(busy.headers()["retry-after"], "1");
+        let bytes = to_bytes(busy.into_body(), 4096).await.unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&bytes).unwrap()["error"]["code"],
+            "SERVICE_BUSY"
+        );
+        let (status, previous) = request(&app, "GET", IP_FILTER, None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(previous["data"]["rangeCount"], 1);
+        release.send(()).unwrap();
+        worker.await.unwrap().unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if live.len() == 2 {
+                    let (status, _) = request(&app, "POST", RELOAD_FILTER, None).await;
+                    if status == StatusCode::OK {
+                        break;
+                    }
+                    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+                }
+                tokio::task::yield_now().await;
+            }
+        })
         .await
         .unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
-    let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
-    let value: Value = serde_json::from_slice(&body).unwrap();
-    assert_eq!(value["data"]["configured"], false);
-    assert_eq!(value["data"]["reloadable"], false);
-    assert_eq!(value["data"]["rangeCount"], 0);
+    });
 }

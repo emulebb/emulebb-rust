@@ -514,6 +514,7 @@ pub struct EmulebbCore {
     lifecycle: Arc<std::sync::atomic::AtomicU8>,
     server_mutation_gate: Arc<Mutex<()>>,
     ed2k_network: Option<Arc<Ed2kNetworkConfig>>,
+    ip_filter_reload: Arc<Mutex<()>>,
     /// Both enable flags take effect at startup. Network status must not wait on
     /// unrelated persistence holding the mutable core state.
     p2p_enabled_at_startup: bool,
@@ -912,6 +913,7 @@ impl EmulebbCore {
             lifecycle: Arc::new(std::sync::atomic::AtomicU8::new(0)),
             server_mutation_gate: Arc::new(Mutex::new(())),
             ed2k_network: ed2k_network.map(Arc::new),
+            ip_filter_reload: Arc::default(),
             p2p_enabled_at_startup,
             kad_local_store,
             kad_publish_cache_writer: Arc::default(),
@@ -1020,13 +1022,14 @@ impl EmulebbCore {
                     .ip_filter_path
                     .as_ref()
                     .map(|path| path.display().to_string());
+                let (range_count, loaded_sha256) = network.ip_filter.loaded_snapshot();
                 IpFilterStatus {
                     configured: path.is_some(),
                     reloadable: path.is_some(),
                     path,
                     level: network.ip_filter_level,
-                    range_count: network.ip_filter.len(),
-                    loaded_sha256: network.ip_filter.source_sha256(),
+                    range_count,
+                    loaded_sha256,
                 }
             }
             None => IpFilterStatus {
@@ -1040,9 +1043,25 @@ impl EmulebbCore {
         }
     }
 
-    pub fn reload_ip_filter_status(&self) -> Result<IpFilterStatus> {
-        let _ = self.reload_ip_filter()?;
-        Ok(self.ip_filter_status())
+    /// Admit one file reload per daemon and report the installed snapshot.
+    pub async fn reload_ip_filter_status(self: &Arc<Self>) -> Result<IpFilterStatus> {
+        if self
+            .ed2k_network
+            .as_ref()
+            .is_none_or(|network| network.ip_filter_path.is_none())
+        {
+            return Ok(self.ip_filter_status());
+        }
+        // WHY: cancelling a request cannot stop blocking work. Reserve before
+        // enqueueing and let the worker hold the slot through publication.
+        let permit = Arc::clone(&self.ip_filter_reload).try_lock_owned()?;
+        let core = Arc::clone(self);
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            core.reload_ip_filter_file()?;
+            Ok(core.ip_filter_status())
+        })
+        .await?
     }
 
     /// Current externally observed IPv4 for the running peer network.

@@ -358,6 +358,26 @@ class ReleasePreflightTests(unittest.TestCase):
                 fixture.write_text(json.dumps({"firewallState": "open"}), encoding="utf-8")
                 PREFLIGHT.check_kad_fixture(source, schemas)
 
+    def test_filter_fixture_rejects_missing_digest_and_schema_omission(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            fixture = root / "webui/tests/fixtures/ip-filter.json"
+            fixture.parent.mkdir(parents=True)
+            sample = {"configured": True, "reloadable": True, "rangeCount": 2, "loadedSha256": "a" * 64}
+            fixture.write_text(json.dumps(sample), encoding="utf-8")
+            fields = dict.fromkeys(sample, {})
+            schemas = {"IpFilterStatus": {"type": "object", "additionalProperties": False, "properties": fields}}
+            PREFLIGHT.check_ip_filter_fixture(root, schemas)
+            del fields["loadedSha256"]
+            with self.assertRaisesRegex(RuntimeError, "IpFilterStatus WebUI fixture differs"):
+                PREFLIGHT.check_ip_filter_fixture(root, schemas)
+            fields["loadedSha256"] = {}
+            for change in ({"rangeCount": 0}, {"reloadable": False}, {"loadedSha256": None},
+                           {"loadedSha256": "B" * 64}, {"loadedSha256": "a" * 63}):
+                with self.subTest(change=change), self.assertRaisesRegex(RuntimeError, "loaded file"):
+                    fixture.write_text(json.dumps(sample | change), encoding="utf-8")
+                    PREFLIGHT.check_ip_filter_fixture(root, schemas)
+
     def test_openapi_routes_use_selected_sources_and_exclude_github_credentials(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve()
@@ -369,12 +389,15 @@ class ReleasePreflightTests(unittest.TestCase):
             contract.write_text(
                 "components:\n  schemas:\n    App:\n      properties:\n        channel:\n"
                 "          type: string\n          enum: [stable, nightly, development, beta, candidate]\n"
-                "    Kad: {type: object}\n",
+                "    Kad: {type: object}\n    IpFilterStatus: {type: object}\n",
                 encoding="utf-8",
             )
             fixture = source / "webui/tests/fixtures/kad.json"
             fixture.parent.mkdir(parents=True)
             fixture.write_text('{"indexedKeywords": 2, "indexedSources": 4}', encoding="utf-8")
+            fixture.with_name("ip-filter.json").write_text(json.dumps({
+                "configured": True, "reloadable": True, "rangeCount": 2, "loadedSha256": "a" * 64,
+            }), encoding="utf-8")
             with patch.dict(os.environ, {"GH_TOKEN": "fixture-token", "GITHUB_TOKEN": "fixture-token"}), \
                     patch.object(PREFLIGHT.subprocess, "run") as process:
                 PREFLIGHT.check_openapi_routes(source, harness, contract)

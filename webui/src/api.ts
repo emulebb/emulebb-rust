@@ -978,12 +978,12 @@ export type NatStatus = {
 };
 
 export type IpFilterStatus = {
-  configured?: boolean;
-  reloadable?: boolean;
+  configured: boolean;
+  reloadable: boolean;
   path?: string;
-  level?: number;
-  rangeCount?: number;
-  [key: string]: unknown;
+  level: number;
+  rangeCount: number;
+  loadedSha256?: string;
 };
 
 export type Snapshot = {

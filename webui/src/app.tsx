@@ -82,7 +82,7 @@ import { UpdateWarning } from "./components";
 import { PeerDownloads } from "./peerDownloads";
 import "@tabler/core/dist/css/tabler.min.css";
 import "./styles.css";
-import { SettingsView, focusSettingsSection, type SettingsStatusCard } from "./settings";
+import { SettingsView, canReloadIpFilter, focusSettingsSection, type SettingsStatusCard } from "./settings";
 import { useBrowserRoute } from "./useBrowserRoute";
 import { PageVisible, useDownloadInvalidation, usePageVisible, useRefreshRead } from "./useRefreshRead";
 
@@ -213,6 +213,8 @@ export function App({ appearance }: { appearance: Appearance }) {
   const [networkStatus, setNetworkStatus] = useState<NetworkStatus | null>(null);
   const [natStatus, setNatStatus] = useState<NatStatus | null>(null);
   const [ipFilterStatus, setIpFilterStatus] = useState<IpFilterStatus | null>(null);
+  const ipFilterReload = useRef<AbortSignal | null>(null);
+  const [ipFilterReloading, setIpFilterReloading] = useState(false);
   const [vpnGuardStatus, setVpnGuardStatus] = useState<VpnGuardStatus | null>(null);
   const [settingsStatusErrors, setSettingsStatusErrors] = useState<Partial<Record<SettingsStatusCard, string>>>({});
   const settingsStatusRevision = useRef({ network: 0, nat: 0, vpnGuard: 0, ipFilter: 0 });
@@ -265,6 +267,8 @@ export function App({ appearance }: { appearance: Appearance }) {
     setNetworkStatus(null);
     setNatStatus(null);
     setIpFilterStatus(null);
+    ipFilterReload.current = null;
+    setIpFilterReloading(false);
     setVpnGuardStatus(null);
     setSettingsStatusErrors({});
     setSettings(null);
@@ -722,12 +726,12 @@ export function App({ appearance }: { appearance: Appearance }) {
   };
 
   const runStatusAction = <T,>(
-    card: SettingsStatusCard, path: string, publish: (value: T) => void, success: string
+    card: SettingsStatusCard, path: string, publish: (value: T) => void, success: string | ((status: T) => ActionNotice)
   ) => {
     if (sessionSignal.aborted) return;
     const revision = ++settingsStatusRevision.current[card];
     const isCurrent = () => !sessionSignal.aborted && settingsStatusRevision.current[card] === revision;
-    void run(async () => {
+    return run(async () => {
       let status: T;
       try {
         status = await client.post<T>(path, undefined, sessionSignal);
@@ -740,7 +744,26 @@ export function App({ appearance }: { appearance: Appearance }) {
       ++settingsStatusRevision.current[card];
       publish(status);
       setSettingsStatusErrors((current) => ({ ...current, [card]: "" }));
+      return status;
     }, success, { refresh: false });
+  };
+
+  const reloadIpFilter = async () => {
+    // WHY: A second click can arrive before the button disables or after Settings remounts.
+    if (sessionSignal.aborted || ipFilterReload.current === sessionSignal || !canReloadIpFilter(ipFilterStatus)) return;
+    ipFilterReload.current = sessionSignal;
+    setIpFilterReloading(true);
+    try {
+      await runStatusAction<IpFilterStatus>("ipFilter", "ip-filter/operations/reload", setIpFilterStatus, (status) =>
+        canReloadIpFilter(status)
+          ? { text: "IP filter reloaded" }
+          : { text: "IP filter reload skipped. No active file is available.", tone: "warning" });
+    } finally {
+      if (ipFilterReload.current === sessionSignal) {
+        ipFilterReload.current = null;
+        setIpFilterReloading(false);
+      }
+    }
   };
 
   const stats: Partial<Stats> = snapshot?.status?.stats ?? {};
@@ -1056,7 +1079,8 @@ export function App({ appearance }: { appearance: Appearance }) {
                 statusReadErrors={settingsStatusErrors}
                 refreshNat={() => runStatusAction<NatStatus>("nat", "nat/operations/refresh", setNatStatus, "NAT refresh completed")}
                 probeVpnGuard={() => runStatusAction<VpnGuardStatus>("vpnGuard", "vpn-guard/operations/probe", setVpnGuardStatus, "VPN Guard probe completed")}
-                reloadIpFilter={() => runStatusAction<IpFilterStatus>("ipFilter", "ip-filter/operations/reload", setIpFilterStatus, "IP filter reloaded")}
+                reloadIpFilter={reloadIpFilter}
+                ipFilterReloading={ipFilterReloading}
                 focusedSection={settingsSectionTarget}
                 registerDraft={registerSettingsDraft}
                 client={client}
