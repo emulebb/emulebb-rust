@@ -127,6 +127,86 @@ fn default_source_ttl_matches_master_kademliarepublishtimes() {
 }
 
 #[test]
+fn full_keyword_store_preserves_other_targets_and_journals_only_exact_refreshes() {
+    use emulebb_metadata::MetadataKadPublishChange::UpsertKeyword;
+
+    let mut store = KadLocalStore::new(config());
+    let target = numbered_node_id(1);
+    let other = numbered_node_id(2);
+    let row = keyword_entries_with_names(&["A.bin", "B.bin", "C.bin"]);
+    let publish = |store: &mut KadLocalStore, target, entries: &[PublishEntry], at| {
+        store.record_keyword_publish_batch(target, entries, publisher_ip(), ts(at))
+    };
+    assert_eq!(publish(&mut store, target, &row[..1], 1), 1);
+    assert_eq!(publish(&mut store, other, &row[1..2], 2), 1);
+    let original = store.publish_snapshot(ts(2));
+    assert_eq!(store.take_publish_cache_delta().unwrap().len(), 2);
+
+    let resized = PublishEntry {
+        hash: row[0].hash,
+        tags: vec![Tag::filename("A.bin"), Tag::filesize(124)],
+    };
+    assert_eq!(publish(&mut store, target, &[resized], 3), 100);
+    assert_eq!(publish(&mut store, numbered_node_id(3), &row[2..], 4), 100);
+    assert_eq!(store.publish_snapshot(ts(4)), original);
+    assert!(store.take_publish_cache_delta().is_none());
+    assert!(!store.take_publish_cache_reconciliation_request());
+
+    for (at, batch) in [
+        (5, [row[2].clone(), row[0].clone()]),
+        (6, [row[0].clone(), row[2].clone()]),
+    ] {
+        assert_eq!(publish(&mut store, target, &batch, at), 100);
+        let changes = store.take_publish_cache_delta().unwrap();
+        let [UpsertKeyword(change)] = changes.as_ref() else {
+            panic!("only the refresh can change storage");
+        };
+        assert_eq!(change.file_hash, row[0].hash.to_string());
+        assert_eq!((change.size_bytes, change.observed_at_s), (123, at));
+        assert_eq!(store.keyword_entry_count(), 2);
+    }
+
+    // A delayed packet from the same publisher must not age the row
+    // ahead of its vote or replace the newer tags.
+    let delayed = PublishEntry {
+        hash: row[0].hash,
+        tags: vec![Tag::filename("Old.bin"), Tag::filesize(123)],
+    };
+    publish(&mut store, target, &[delayed], 5);
+
+    // Only B expires. A was refreshed at 6 and must retain its slot.
+    assert_eq!(publish(&mut store, other, &row[2..], 62), 1);
+    let snapshot = store.publish_snapshot(ts(62));
+    assert_eq!(snapshot.keyword_publishes.len(), 2);
+    assert_eq!(snapshot.keyword_publishes[0].file_hash, row[0].hash);
+    assert_eq!(snapshot.keyword_publishes[1].file_hash, row[2].hash);
+
+    // The delayed clock would expire at 65. The original publisher
+    // must survive a second peer refreshing A while B is refused.
+    let peer = Ipv4Addr::new(192, 0, 2, 9);
+    assert_eq!(
+        store.record_keyword_publish_batch(target, &row[..2], peer, ts(65)),
+        100
+    );
+    let after = store.publish_snapshot(ts(65));
+    let votes = &after
+        .keyword_publishes
+        .iter()
+        .find(|entry| entry.file_hash == row[0].hash)
+        .unwrap()
+        .publisher_observations;
+    assert_eq!(votes.len(), 2);
+    assert!(
+        votes
+            .iter()
+            .any(|v| v.publisher == publisher_ip() && v.last_seen == ts(6))
+    );
+    let retained = &snapshot.keyword_publishes[0];
+    assert_eq!(retained.observed_at, ts(6));
+    assert_eq!(super::stock_first_filename(&retained.tags), Some("A.bin"));
+}
+
+#[test]
 fn keyword_store_dedupes_and_expires_entries() {
     let mut store = KadLocalStore::new(config());
     let target = NodeId::from_bytes([1; 16]);
@@ -620,7 +700,7 @@ fn keyword_aich_publisher_and_result_bounds_are_deterministic() {
     let mut store = KadLocalStore::new(config());
     let target = NodeId::from_bytes([1; 16]);
     let file_hash = Ed2kHash::from_bytes([2; 16]);
-    for index in 0..101u8 {
+    let mut publish = |index, at| {
         store.record_keyword_publish_batch(
             target,
             &[PublishEntry {
@@ -632,9 +712,14 @@ fn keyword_aich_publisher_and_result_bounds_are_deterministic() {
                 ],
             }],
             Ipv4Addr::new(10, 0, index, 1),
-            ts(1),
+            ts(at),
         );
+    };
+    for index in 0..101u8 {
+        publish(index, 1);
     }
+    // The evicted publisher cannot reclaim a slot with an older vote.
+    publish(0, 0);
 
     let response = store
         .keyword_search_response(
@@ -933,10 +1018,33 @@ fn snapshot_restore_preserves_refresh_and_recycle_but_rejects_global_overflow() 
     let note_target = NodeId::from_bytes([0xD4; 16]);
     let note_unrelated = NodeId::from_bytes([0xE5; 16]);
     let note_rejected = NodeId::from_bytes([0xF6; 16]);
+    let keyword_target = numbered_node_id(7);
+    let keyword = |id: u8, millis| {
+        let at = ts(5) + Duration::from_millis(millis);
+        KadKeywordPublishSnapshot {
+            observed_at: at,
+            target: keyword_target,
+            file_hash: Ed2kHash::from_bytes([id; 16]),
+            tags: vec![Tag::filename("Sample.bin"), Tag::filesize(123)],
+            load: None,
+            publisher_observations: vec![KadKeywordPublisherObservation {
+                first_seen: at,
+                last_seen: at,
+                ..unnamed_keyword_vote(5)
+            }],
+        }
+    };
 
     store.merge_publish_snapshot(
         KadPublishCacheSnapshot {
-            keyword_publishes: Vec::new(),
+            // SQLite orders ties by row ID. A refresh can leave an older
+            // vote at a later position within the same second.
+            keyword_publishes: vec![
+                keyword(1, 750),
+                keyword(2, 625),
+                keyword(3, 875),
+                keyword(4, 125),
+            ],
             source_publishes: vec![
                 source_snapshot(1, source_target, 1, 1),
                 source_snapshot(2, source_target, 2, 2),
@@ -958,6 +1066,15 @@ fn snapshot_restore_preserves_refresh_and_recycle_but_rejects_global_overflow() 
     );
 
     let restored = store.publish_snapshot(ts(10));
+    assert_eq!(
+        restored.keyword_publishes,
+        [keyword(1, 750), keyword(3, 875)]
+    );
+    for id in [2, 4] {
+        let key = (keyword_target, Ed2kHash::from_bytes([id; 16]), 123);
+        assert!(store.keyword_tracker.snapshot_observations(key).is_empty());
+    }
+    assert!(store.take_publish_cache_reconciliation_request());
     assert_eq!(
         restored
             .source_publishes

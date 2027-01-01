@@ -16,7 +16,6 @@ use crate::kad_publish_snapshot::{
     MAX_KEYWORD_PUBLISHERS,
 };
 
-use super::keyword_entries::KeywordEntries;
 use super::size_tags::{
     stock_first_filename, stock_first_keyword_source_file_size, stock_stored_publish_tags,
 };
@@ -224,6 +223,9 @@ impl KeywordPublishTracker {
                         KeywordPublisherExpiry::new(key, ip, publisher.last_seen)
                     })
             {
+                if observation.last_seen < evicted.last_seen {
+                    return;
+                }
                 diversity.publishers.remove(&evicted.ip);
                 self.by_age.remove(&evicted);
                 decrement_subnet_count(&mut self.global_subnet_counts, evicted.ip);
@@ -533,32 +535,21 @@ pub(super) fn has_stock_keyword_filename(tags: &[Tag]) -> bool {
     })
 }
 
-pub(super) fn stock_keyword_publish_decision(
-    entries: &KeywordEntries,
-    target: NodeId,
+/// The target load counts distinct hashes. The global capacity counts
+/// individual (target, hash, size) entries, including size conflicts.
+pub(super) fn stock_keyword_publish_load(
+    hashes: &HashSet<Ed2kHash>,
     file_hash: Ed2kHash,
-) -> (u8, bool) {
-    if entries.len() > STOCK_MAX_KEYWORD_ENTRIES {
-        return (100, false);
+) -> Option<u8> {
+    let count = hashes.len();
+    if count == 0 {
+        return Some(1);
     }
-
-    let source_hashes = entries
-        .target(target)
-        .map(|entry| entry.file_hash)
-        .collect::<HashSet<_>>();
-    let source_count = source_hashes.len();
-    if source_count == 0 {
-        return (1, true);
-    }
-    if source_count > STOCK_MAX_KEYWORD_INDEX {
-        return (100, false);
-    }
-    if source_hashes.contains(&file_hash)
-        && source_count > STOCK_MAX_KEYWORD_INDEX - STOCK_HOT_KEYWORD_REPUBLISH_MARGIN
+    if count >= STOCK_MAX_KEYWORD_INDEX
+        || (count > STOCK_MAX_KEYWORD_INDEX - STOCK_HOT_KEYWORD_REPUBLISH_MARGIN
+            && hashes.contains(&file_hash))
     {
-        return (100, false);
+        return None;
     }
-
-    let load = (source_count * 100 / STOCK_MAX_KEYWORD_INDEX) as u8;
-    (load, true)
+    Some((count * 100 / STOCK_MAX_KEYWORD_INDEX) as u8)
 }

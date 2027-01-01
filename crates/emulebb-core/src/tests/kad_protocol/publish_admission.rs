@@ -165,6 +165,84 @@ async fn file_publish_replies_match_what_a_reader_can_retrieve_at_capacity() {
 }
 
 #[tokio::test]
+async fn full_keyword_store_reports_refusal_and_keeps_the_readers_files_until_expiry() {
+    use emulebb_kad_proto::SearchKeyReq;
+    let config = KadLocalStoreConfig {
+        enabled: true,
+        keyword_capacity: 2,
+        keyword_ttl: Duration::from_secs(60),
+        ..Default::default()
+    };
+    with_store(config, async |runtime| {
+        let node = runtime.dht.bind_addr().unwrap();
+        let publisher = peer(1).await;
+        let reader = peer(2).await;
+        let target = runtime.dht.own_id();
+        let mut neighbor = target.to_be_bytes();
+        neighbor[15] ^= 1;
+        let other = NodeId::from_be_bytes(neighbor);
+        let hash = |id| Ed2kHash::from_bytes([id; 16]);
+        let publish = async |target, ids: &[u8], load| {
+            let entries = ids
+                .iter()
+                .map(|&id| PublishEntry {
+                    hash: hash(id),
+                    tags: vec![Tag::filename("Sample Title"), Tag::filesize(456)],
+                })
+                .collect();
+            dispatch(
+                &runtime.dht,
+                &publisher,
+                KadPacket::PublishKeyReq(PublishKeyReq { target, entries }),
+            )
+            .await;
+            expect_ack(&publisher, node, target, load).await;
+        };
+        let read = async |target, ids: &[u8]| {
+            let request = KadPacket::SearchKeyReq(SearchKeyReq {
+                target,
+                start_position: 0,
+                restrictive_payload: Vec::new(),
+            });
+            dispatch(&runtime.dht, &reader, request).await;
+            if ids.is_empty() {
+                expect_no_reply(&reader, node).await;
+                return;
+            }
+            let KadPacket::SearchRes(reply) = receive_kad_response(&reader, node).await else {
+                panic!("expected a keyword result");
+            };
+            assert_eq!(reply.sender_id, runtime.dht.own_id());
+            assert_eq!(reply.target, target);
+            assert!(
+                reply
+                    .results
+                    .iter()
+                    .map(|row| row.entry_id)
+                    .eq(ids.iter().copied().map(hash))
+            );
+        };
+
+        publish(target, &[1], 1).await;
+        publish(target, &[2], 0).await;
+        publish(other, &[3], 100).await;
+        read(other, &[]).await;
+        publish(target, &[3, 1], 100).await;
+        publish(target, &[2], 0).await;
+        read(target, &[1, 2]).await;
+        runtime
+            .local_store
+            .lock()
+            .await
+            .expire_publish_cache_at(time::OffsetDateTime::now_utc() + config.keyword_ttl);
+        read(target, &[]).await;
+        publish(other, &[3], 1).await;
+        read(other, &[3]).await;
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn saturated_keyword_still_reports_load_100_without_inserting() {
     let config = KadLocalStoreConfig {
         enabled: true,
@@ -174,11 +252,11 @@ async fn saturated_keyword_still_reports_load_100_without_inserting() {
         let node = runtime.dht.bind_addr().unwrap();
         let publisher = peer(1).await;
         let target = runtime.dht.own_id();
-        // Hydrate one entry past stock KADEMLIAMAXINDEX to avoid publishing
+        // Hydrate exactly stock KADEMLIAMAXINDEX to avoid publishing
         // the whole bucket one packet at a time.
         let now = time::OffsetDateTime::now_utc();
         let snapshot = KadPublishCacheSnapshot {
-            keyword_publishes: (0..=50_000_u128)
+            keyword_publishes: (0..50_000_u128)
                 .map(|index| KadKeywordPublishSnapshot {
                     observed_at: now,
                     target,
@@ -198,7 +276,7 @@ async fn saturated_keyword_still_reports_load_100_without_inserting() {
         };
         let mut store = runtime.local_store.lock().await;
         store.merge_publish_snapshot(snapshot, now);
-        assert_eq!(store.keyword_entry_count(), 50_001);
+        assert_eq!(store.keyword_entry_count(), 50_000);
         drop(store);
         let request = KadPacket::PublishKeyReq(PublishKeyReq {
             target,
@@ -210,7 +288,7 @@ async fn saturated_keyword_still_reports_load_100_without_inserting() {
         dispatch(&runtime.dht, &publisher, request).await;
         expect_ack(&publisher, node, target, 100).await;
         let mut store = runtime.local_store.lock().await;
-        assert_eq!(store.keyword_entry_count(), 50_001);
+        assert_eq!(store.keyword_entry_count(), 50_000);
         assert!(store.take_publish_cache_delta().is_none());
     })
     .await;
