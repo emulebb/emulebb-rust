@@ -622,16 +622,21 @@ impl KadLocalStore {
         );
         let mut removed_keys = Vec::new();
         for entry in snapshot.keyword_publishes {
-            if entry.observed_at + self.config.keyword_ttl <= now {
+            if keyword::ttl_expired(entry.observed_at, self.config.keyword_ttl, now) {
                 continue;
             }
             let Some(size) = stock_keyword_file_size(&entry.tags) else {
                 continue;
             };
-            if entry
-                .publisher_observations
-                .iter()
-                .any(|publisher| publisher.last_seen + self.config.keyword_ttl <= now)
+            let original_timestamp = entry.observed_at;
+            let original_count = entry.publisher_observations.len();
+            let Some(entry) = keyword::with_live_publishers(entry, self.config.keyword_ttl, now)
+            else {
+                self.publish_journal.request_reconciliation();
+                continue;
+            };
+            if entry.observed_at != original_timestamp
+                || entry.publisher_observations.len() != original_count
             {
                 self.publish_journal.request_reconciliation();
             }
@@ -648,8 +653,6 @@ impl KadLocalStore {
             self.keyword_tracker.restore(
                 (entry.target, entry.file_hash, size),
                 entry.publisher_observations,
-                self.config.keyword_ttl,
-                now,
             );
         }
         self.remove_evicted_keyword_tracking(removed_keys);

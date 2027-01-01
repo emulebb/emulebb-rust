@@ -15,8 +15,8 @@ use std::{net::Ipv4Addr, time::Duration};
 use time::OffsetDateTime;
 
 use crate::{
-    KadKeywordPublishSnapshot, KadNotePublishSnapshot, KadPublishCacheSnapshot,
-    KadSourcePublishSnapshot,
+    KadKeywordPublishSnapshot, KadKeywordPublisherObservation, KadNotePublishSnapshot,
+    KadPublishCacheSnapshot, KadSourcePublishSnapshot,
 };
 
 use helpers::*;
@@ -43,6 +43,16 @@ fn ts(seconds: i64) -> OffsetDateTime {
 
 fn publisher_ip() -> Ipv4Addr {
     Ipv4Addr::new(198, 51, 100, 7)
+}
+
+fn unnamed_keyword_vote(at: i64) -> KadKeywordPublisherObservation {
+    KadKeywordPublisherObservation {
+        publisher: publisher_ip(),
+        name: None,
+        first_seen: ts(at),
+        last_seen: ts(at),
+        aich_root: None,
+    }
 }
 
 fn source_snapshot(
@@ -786,6 +796,126 @@ fn keyword_aich_observations_survive_sqlite_restore_and_expire_per_publisher() {
     assert_eq!(roots(&mut restored, 62), vec![(1, [0xBB; 20])]);
     publish(&mut restored, second, [0xCC; 20], 63);
     assert_eq!(roots(&mut restored, 64), vec![(1, [0xCC; 20])]);
+}
+
+#[test]
+fn keyword_search_skips_untracked_rows_before_spending_page_slots() {
+    let target = numbered_node_id(1);
+    let entries = keyword_entries_with_names(&["Sample First.bin", "Sample Second.bin"]);
+    let mut store = KadLocalStore::new(config());
+    store.record_keyword_publish_batch(target, &entries, publisher_ip(), ts(1));
+    // Exercise the result guard independently of the checks on cache hydration.
+    store.keyword_tracker.remove((target, entries[0].hash, 123));
+    let request = SearchKeyReq {
+        target,
+        start_position: 0,
+        restrictive_payload: Vec::new(),
+    };
+    let page = store
+        .keyword_search_response(numbered_node_id(9), &request, 1, ts(2))
+        .unwrap();
+    assert_eq!(page.results[0].entry_id, entries[1].hash);
+    let bounds = store.publish_reconciliation_bounds(ts(2));
+    let changes = store
+        .publish_reconciliation_page(super::KadPublishReconcileCursor::Keyword(None), bounds)
+        .unwrap()
+        .changes;
+    assert_eq!(changes.len(), 1);
+}
+
+#[test]
+fn keyword_restart_clamps_search_and_reconciliation_to_the_last_publisher() {
+    use super::KadPublishReconcileCursor::Keyword;
+    use emulebb_metadata::MetadataKadPublishChange::UpsertKeyword;
+
+    let sender = numbered_node_id(9);
+    let target = numbered_node_id(1);
+    let hash = Ed2kHash::from_bytes([2; 16]);
+    let live = KadKeywordPublisherObservation {
+        aich_root: Some([0xbb; 20]),
+        ..unnamed_keyword_vote(5)
+    };
+    let row = KadKeywordPublishSnapshot {
+        observed_at: ts(10),
+        target,
+        file_hash: hash,
+        tags: vec![Tag::filename("Sample.bin"), Tag::filesize(123)],
+        load: None,
+        publisher_observations: vec![
+            KadKeywordPublisherObservation {
+                publisher: Ipv4Addr::new(192, 0, 2, 1),
+                name: Some("Earlier.bin".into()),
+                aich_root: Some([0xaa; 20]),
+                ..unnamed_keyword_vote(1)
+            },
+            live.clone(),
+        ],
+    };
+    // Restore before and exactly at the first expiry. A timestamp correction
+    // alone must schedule the repair, even when no votes have expired yet.
+    for restored_at in [11, 61] {
+        let mut restored = KadLocalStore::new(config());
+        restored.merge_publish_snapshot(
+            KadPublishCacheSnapshot {
+                keyword_publishes: vec![row.clone()],
+                ..Default::default()
+            },
+            ts(restored_at),
+        );
+        assert!(restored.take_publish_cache_reconciliation_request());
+        let checkpoint = |at| {
+            let bounds = restored.publish_reconciliation_bounds(ts(at));
+            restored
+                .publish_reconciliation_page(Keyword(None), bounds)
+                .unwrap()
+                .changes
+        };
+        let expected = KadKeywordPublishSnapshot {
+            observed_at: ts(5),
+            publisher_observations: vec![live.clone()],
+            ..row.clone()
+        };
+        let change = UpsertKeyword(super::metadata_keyword_publish(&expected).unwrap());
+        assert_eq!(checkpoint(61).as_ref(), [change]);
+        assert!(checkpoint(65).is_empty());
+
+        for (start_position, restrictive_payload) in [
+            (0, Vec::new()),
+            (0x8000, restrictive_string_payload("sample")),
+        ] {
+            let mut store = restored.clone();
+            let request = SearchKeyReq {
+                target,
+                start_position,
+                restrictive_payload,
+            };
+            let result = store
+                .keyword_search_response(sender, &request, 1, ts(64))
+                .unwrap();
+            let tags = &result.results[0].tags;
+            assert_eq!(super::stock_first_filename(tags), Some("Sample.bin"));
+            assert_eq!(aich_result_roots(tags), [(1, [0xbb; 20])]);
+            assert!(
+                tags.iter()
+                    .any(|tag| tag.name == TagName::Short(tag_name::PUBLISHINFO)
+                        && matches!(tag.value, TagValue::U32(bits) if bits >> 16 == 0x0101))
+            );
+            assert_eq!(
+                store.take_publish_cache_delta().is_some(),
+                restored_at == 11
+            );
+            assert!(
+                store
+                    .keyword_search_response(sender, &request, 1, ts(65))
+                    .is_none()
+            );
+            assert_eq!(store.keyword_entry_count(), 0);
+            assert_eq!(
+                store.take_publish_cache_delta().unwrap().as_ref(),
+                [super::keyword_deletion((target, hash, 123))]
+            );
+        }
+    }
 }
 
 #[test]
@@ -2624,7 +2754,7 @@ fn restrictive_keyword_search_caps_large_same_key_bucket_at_default_budget() {
                         Tag::filesize(123),
                     ],
                     load: None,
-                    publisher_observations: Vec::new(),
+                    publisher_observations: vec![unnamed_keyword_vote(1)],
                 })
                 .collect(),
             ..KadPublishCacheSnapshot::default()

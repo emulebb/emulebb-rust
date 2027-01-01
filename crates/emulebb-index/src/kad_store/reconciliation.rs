@@ -7,7 +7,7 @@ use emulebb_metadata::MetadataKadPublishChange;
 use time::OffsetDateTime;
 
 use super::{
-    KadLocalStore, keyword_snapshot, metadata_keyword_publish, metadata_note_publish,
+    KadLocalStore, keyword, keyword_snapshot, metadata_keyword_publish, metadata_note_publish,
     metadata_source_publish,
     publish_journal::{MAX_BATCH_BYTES, MAX_BATCH_ROWS},
 };
@@ -55,12 +55,13 @@ impl KadLocalStore {
                 self.keyword_entries
                     .after(after, bounds.keyword_position)
                     .map(|(key, entry)| {
-                        let change =
-                            (entry.observed_at + self.config.keyword_ttl > cutoff).then(|| {
-                                let mut snapshot = keyword_snapshot(entry, &self.keyword_tracker);
-                                snapshot.publisher_observations.retain(|publisher| {
-                                    publisher.last_seen + self.config.keyword_ttl > cutoff
-                                });
+                        let ttl = self.config.keyword_ttl;
+                        let change = (!keyword::ttl_expired(entry.observed_at, ttl, cutoff))
+                            .then(|| keyword_snapshot(entry, &self.keyword_tracker))
+                            .and_then(|snapshot| {
+                                keyword::with_live_publishers(snapshot, ttl, cutoff)
+                            })
+                            .map(|snapshot| {
                                 metadata_keyword_publish(&snapshot)
                                     .map(MetadataKadPublishChange::UpsertKeyword)
                             });

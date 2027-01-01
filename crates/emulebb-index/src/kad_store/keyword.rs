@@ -12,7 +12,8 @@ use emulebb_kad_proto::{Ed2kHash, NodeId, Tag, TagName, TagValue, tag_name};
 use time::OffsetDateTime;
 
 use crate::kad_publish_snapshot::{
-    KadKeywordPublisherObservation, MAX_KEYWORD_FILENAME_BYTES, MAX_KEYWORD_PUBLISHERS,
+    KadKeywordPublishSnapshot, KadKeywordPublisherObservation, MAX_KEYWORD_FILENAME_BYTES,
+    MAX_KEYWORD_PUBLISHERS,
 };
 
 use super::keyword_entries::KeywordEntries;
@@ -112,8 +113,29 @@ impl KeywordDiversity {
     }
 }
 
-/// Bounded publisher evidence for each indexed target, hash and size. Filename
-/// votes survive a cache restart. AICH roots still require a live observation.
+/// Bound a restored or checkpointed row to its surviving publisher evidence.
+pub(super) fn with_live_publishers(
+    mut row: KadKeywordPublishSnapshot,
+    ttl: Duration,
+    cutoff: OffsetDateTime,
+) -> Option<KadKeywordPublishSnapshot> {
+    row.publisher_observations.truncate(MAX_KEYWORD_PUBLISHERS);
+    let mut latest = None;
+    row.publisher_observations.retain(|vote| {
+        if vote.first_seen > vote.last_seen || ttl_expired(vote.last_seen, ttl, cutoff) {
+            return false;
+        }
+        latest = latest.max(Some(vote.last_seen));
+        true
+    });
+    // WHY: A cached row can outlive its last publisher. Expire it with that
+    // vote so neither a restart nor a checkpoint can revive unsupported trust.
+    row.observed_at = row.observed_at.min(latest?);
+    Some(row)
+}
+
+/// Bounded publisher evidence for each indexed target, hash and size. Both
+/// filename votes and optional AICH roots survive a cache restart.
 #[derive(Debug, Clone, Default)]
 pub(super) struct KeywordPublishTracker {
     entries: HashMap<KeywordPublishKey, KeywordDiversity>,
@@ -149,13 +171,8 @@ impl KeywordPublishTracker {
         &mut self,
         key: KeywordPublishKey,
         votes: Vec<KadKeywordPublisherObservation>,
-        ttl: Duration,
-        now: OffsetDateTime,
     ) {
-        for vote in votes.into_iter().take(MAX_KEYWORD_PUBLISHERS) {
-            if vote.first_seen > vote.last_seen || ttl_expired(vote.last_seen, ttl, now) {
-                continue;
-            }
+        for vote in votes {
             let filename = vote
                 .name
                 .as_deref()
@@ -298,24 +315,23 @@ impl KeywordPublishTracker {
         }
     }
 
-    /// Compute the `FT_PUBLISHINFO` payload `(names, publishers, trust*100)` for
-    /// one entry (oracle `CKeyEntry::WriteTagList`): `names`/`publishers` are the
-    /// distinct filename / publisher-IP counts (`% 256`), and `trust` is the sum
-    /// over publisher IPs of `10 / (global /24 publish count)` (anti-spam:
-    /// entries from busy — spammy — /24s score low). An entry with no live
-    /// tracking (e.g. restored from cache, not yet republished) falls back to
-    /// the single-trusted-publisher floor `(1, 1, 1000)`.
-    fn publish_info(&self, key: KeywordPublishKey) -> (u32, u32, u32) {
-        let Some(diversity) = self.entries.get(&key) else {
-            return (1, 1, 1000);
-        };
-        if diversity.publishers.is_empty() {
-            return (1, 1, 1000);
-        }
+    fn live_diversity(&self, key: KeywordPublishKey) -> Option<&KeywordDiversity> {
+        self.entries
+            .get(&key)
+            .filter(|entry| !entry.publishers.is_empty())
+    }
+
+    /// Pack the stock name count, publisher count and trust score only for
+    /// entries backed by a publisher (CKeyEntry::WriteTagListWithPublishInfo).
+    fn publish_info_tag(&self, key: KeywordPublishKey) -> Option<Tag> {
+        let diversity = self.live_diversity(key)?;
         let names = diversity.distinct_names.max(1);
-        let publishers = (diversity.publishers.len() % 256) as u32;
+        let publishers = diversity.publishers.len() as u32;
         let trust_times_100 = (self.trust(diversity) * 100.0) as u32;
-        (names, publishers, trust_times_100)
+        let value = ((names & 0xFF) << 24)
+            | ((publishers & 0xFF) << 16)
+            | (trust_times_100.min(0xFFFF) & 0xFFFF);
+        Some(Tag::new_short(tag_name::PUBLISHINFO, TagValue::U32(value)))
     }
 
     fn trust(&self, diversity: &KeywordDiversity) -> f32 {
@@ -328,12 +344,6 @@ impl KeywordPublishTracker {
                 .max(1);
             trust + PUBLISH_POINTS_PER_SUBNET / global as f32
         })
-    }
-
-    fn is_trusted(&self, entry: &StoredKeywordPublish) -> bool {
-        self.entries
-            .get(&entry.key())
-            .is_none_or(|diversity| diversity.publishers.is_empty() || self.trust(diversity) >= 1.0)
     }
 
     fn aich_roots(&self, key: KeywordPublishKey) -> Vec<([u8; 20], u8)> {
@@ -426,7 +436,10 @@ impl<'a> KeywordResultPage<'a> {
         entry: &'a StoredKeywordPublish,
         tracker: &KeywordPublishTracker,
     ) -> bool {
-        if tracker.is_trusted(entry) {
+        let Some(diversity) = tracker.live_diversity(entry.key()) else {
+            return false;
+        };
+        if tracker.trust(diversity) >= 1.0 {
             if self.offset == 0 {
                 self.trusted.push(entry);
             } else {
@@ -469,23 +482,12 @@ pub(super) fn keyword_result_tags(
         }
     }
 
-    tags.push(keyword_publish_info_tag(entry, tracker));
+    tags.extend(tracker.publish_info_tag(entry.key()));
     let roots = tracker.aich_roots(entry.key());
     if !roots.is_empty() {
         tags.push(keyword_aich_result_tag(&roots));
     }
     tags
-}
-
-fn keyword_publish_info_tag(entry: &StoredKeywordPublish, tracker: &KeywordPublishTracker) -> Tag {
-    // 32-bit tag: <namecount u8><publishers u8><trust*100 u16> (oracle
-    // CKeyEntry::WriteTagList). Computed from tracked publish diversity, not a
-    // fabricated constant.
-    let (names, publishers, trust_times_100) = tracker.publish_info(entry.key());
-    let value = ((names & 0xFF) << 24)
-        | ((publishers & 0xFF) << 16)
-        | (trust_times_100.min(0xFFFF) & 0xFFFF);
-    Tag::new_short(tag_name::PUBLISHINFO, TagValue::U32(value))
 }
 
 pub(super) fn stock_aich_publish_hash(tags: &[Tag]) -> Option<[u8; 20]> {

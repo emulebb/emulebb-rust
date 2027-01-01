@@ -1,7 +1,9 @@
 //! Exercise the production UDP store loop with separate publishers and reader.
 
 use super::*;
-use emulebb_index::{KadKeywordPublishSnapshot, KadPublishCacheSnapshot};
+use emulebb_index::{
+    KadKeywordPublishSnapshot, KadKeywordPublisherObservation, KadPublishCacheSnapshot,
+};
 
 async fn with_store(config: KadLocalStoreConfig, check: impl AsyncFnOnce(&KadLocalStoreRuntime)) {
     let root = unique_runtime_dir("kad-publish-admission");
@@ -183,7 +185,13 @@ async fn saturated_keyword_still_reports_load_100_without_inserting() {
                     file_hash: Ed2kHash::from_bytes(index.to_be_bytes()),
                     tags: vec![Tag::filesize(456)],
                     load: None,
-                    publisher_observations: Vec::new(),
+                    publisher_observations: vec![KadKeywordPublisherObservation {
+                        publisher: Ipv4Addr::new(192, 0, 2, 1),
+                        name: None,
+                        first_seen: now,
+                        last_seen: now,
+                        aich_root: None,
+                    }],
                 })
                 .collect(),
             ..Default::default()
