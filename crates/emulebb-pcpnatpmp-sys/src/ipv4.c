@@ -3,7 +3,10 @@
 #include <stddef.h>
 #include <string.h>
 #include <time.h>
+#include "default_config.h"
 #include <pcpnatpmp.h>
+#include "pcp_client_db.h"
+#include "pcp_socket.h"
 #ifndef WIN32
 #include <arpa/inet.h>
 #endif
@@ -68,6 +71,85 @@ pcp_flow_t *emulebb_pcp_map(pcp_ctx_t *ctx, uint32_t ip, uint16_t port,
 
 int emulebb_pcp_wait(pcp_flow_t *flow, int timeout_ms) {
     return (int)pcp_wait(flow, timeout_ms, 1);
+}
+
+/* pcp_flow_info_t exposes neither the response epoch nor its granted
+ * duration. Inspect the parser's current message synchronously in the
+ * library's flow-change callback, compiled against the very same headers.
+ * A timeout can also change state, so never sample ctx->msg after wait. */
+typedef void (*emulebb_reply_fn)(void *, uint32_t, uint32_t, uint32_t,
+                                uint8_t, uint8_t, uint8_t);
+
+struct emulebb_observer {
+    pcp_flow_t *requested;
+    emulebb_reply_fn report;
+    void *data;
+};
+
+static void matched_reply(pcp_flow_t *f, struct sockaddr *src,
+                          struct sockaddr *ext, pcp_fstate_e state, void *data) {
+    struct emulebb_observer *observer = (struct emulebb_observer *)data;
+    pcp_recv_msg_t *msg = &f->ctx->msg;
+    pcp_server_t *server = get_pcp_server(f->ctx, f->pcp_server_indx);
+    pcp_flow_t *child;
+    uint16_t port = 0;
+    uint32_t ip, value = 0;
+    int map = f->kd.operation == PCP_OPCODE_MAP;
+    (void)src;
+    (void)ext;
+    (void)state;
+
+    /* The native flow key includes the PCP nonce, protocol, internal
+     * endpoint and server address. Check the UDP source port as well. */
+    if (!server || !msg->pcp_msg_len || msg->recv_version != server->pcp_version ||
+        msg->pcp_server_indx != f->pcp_server_indx ||
+        memcmp(&msg->kd, &f->kd, sizeof(f->kd)) != 0 ||
+        msg->recv_result != f->recv_result || msg->recv_result > UINT8_MAX)
+        return;
+    pcp_fill_in6_addr(NULL, &port, NULL, (struct sockaddr *)&msg->rcvd_from_addr);
+    if (port != server->pcp_port || !IN6_IS_ADDR_V4MAPPED(&f->kd.pcp_server_ip))
+        return;
+    for (child = observer->requested; child; child = child->next_child) {
+        if (child->pcp_server_indx == f->pcp_server_indx)
+            break;
+    }
+    if (!child)
+        return;
+    if (map) {
+        if (child != f)
+            return;
+        if (msg->recv_result == PCP_RES_SUCCESS) {
+            if (f->state != pfs_wait_for_lifetime_renew ||
+                msg->assigned_ext_port != f->map_peer.ext_port ||
+                memcmp(&msg->assigned_ext_ip, &f->map_peer.ext_ip,
+                       sizeof(msg->assigned_ext_ip)) != 0)
+                return;
+            /* Preserve the vendor's upper bound on 32-bit long targets. */
+            if (f->recv_lifetime > msg->received_time)
+                value = (uint32_t)(f->recv_lifetime - msg->received_time);
+        }
+    } else if (msg->recv_version != 0 || f != server->ping_flow_msg ||
+               f->kd.operation != NATPMP_OPCODE_ANNOUNCE ||
+               msg->pcp_msg_len != sizeof(nat_pmp_announce_resp_t)) {
+        return;
+    } else {
+        memcpy(&value, &msg->assigned_ext_ip.s6_addr[12], sizeof(value));
+        value = ntohl(value);
+    }
+    memcpy(&ip, &f->kd.pcp_server_ip.s6_addr[12], sizeof(ip));
+    observer->report(observer->data, ntohl(ip), msg->recv_epoch, value,
+                     (uint8_t)msg->recv_version, (uint8_t)msg->recv_result,
+                     (uint8_t)map);
+}
+
+int emulebb_pcp_wait_observed(pcp_flow_t *flow, int timeout_ms,
+                             emulebb_reply_fn report, void *data) {
+    struct emulebb_observer observer = {flow, report, data};
+    int state;
+    pcp_set_flow_change_cb(flow->ctx, matched_reply, &observer);
+    state = emulebb_pcp_wait(flow, timeout_ms);
+    pcp_set_flow_change_cb(flow->ctx, NULL, NULL);
+    return state;
 }
 
 /* Do not expose time_t, enum width, in6_addr alignment or native array stride.

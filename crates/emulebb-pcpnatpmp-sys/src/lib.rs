@@ -2,6 +2,10 @@
 
 use std::os::raw::c_int;
 
+/// Called synchronously during a wait with host-order server IPv4, epoch,
+/// granted seconds or announced IPv4, version, result and MAP (1) or address (0).
+pub type ReplyObserver = unsafe extern "C" fn(*mut std::ffi::c_void, u32, u32, u32, u8, u8, u8);
+
 pub const ENABLE_AUTODISCOVERY: u8 = 1;
 pub const DISABLE_AUTODISCOVERY: u8 = 0;
 pub const PCP_ERR_ROUTE_MISMATCH: c_int = -15;
@@ -81,6 +85,12 @@ unsafe extern "C" {
     ) -> *mut pcp_flow_t;
     pub fn pcp_flow_set_lifetime(flow: *mut pcp_flow_t, lifetime: u32);
     pub fn emulebb_pcp_wait(flow: *mut pcp_flow_t, timeout_ms: c_int) -> c_int;
+    pub fn emulebb_pcp_wait_observed(
+        flow: *mut pcp_flow_t,
+        timeout_ms: c_int,
+        observer: ReplyObserver,
+        data: *mut std::ffi::c_void,
+    ) -> c_int;
     pub fn emulebb_pcp_copy_info(input: *const pcp_flow_info_t, count: usize, output: *mut Mapping);
     pub fn pcp_flow_get_info(flow: *mut pcp_flow_t, info_count: *mut usize)
     -> *mut pcp_flow_info_t;
