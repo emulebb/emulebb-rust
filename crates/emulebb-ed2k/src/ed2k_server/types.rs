@@ -680,6 +680,13 @@ impl Ed2kFoundSource {
         ) {
             return;
         }
+        // A direct address or a server's LowID can be reused by a different
+        // peer. Never attach that peer's crypt options or route to this offer.
+        if let (Some(known), Some(reported)) = (self.user_hash, incoming.user_hash)
+            && known != reported
+        {
+            return;
+        }
         self.obfuscated |= incoming.obfuscated;
         self.obfuscation_options = self.obfuscation_options.or(incoming.obfuscation_options);
         self.user_hash = self.user_hash.or(incoming.user_hash);
@@ -713,7 +720,11 @@ impl Ed2kFoundSource {
     /// types 3/5).
     #[must_use]
     pub fn has_kad_buddy_reask_target(&self) -> bool {
-        self.low_id && self.buddy_id.is_some() && self.buddy_endpoint.is_some()
+        self.low_id
+            && self.buddy_id.is_some_and(|id| id != [0; 16])
+            && self
+                .buddy_endpoint
+                .is_some_and(|(ip, port)| !ip.is_unspecified() && port != 0)
     }
 
     /// Endpoint from which a buddy reask reply is expected.
@@ -731,7 +742,8 @@ impl Ed2kFoundSource {
     pub fn is_direct_callback_source(&self) -> bool {
         self.low_id
             && self.buddy_id.is_none()
-            && self.source_udp_port.is_some()
+            && self.buddy_endpoint.is_none()
+            && self.source_udp_port.is_some_and(|port| port != 0)
             && self
                 .obfuscation_options
                 .is_some_and(|options| options & 0x08 != 0)

@@ -814,9 +814,16 @@ pub(crate) struct OwnSourceIdentity {
 }
 
 impl OwnSourceIdentity {
-    /// `true` when `source` is us (same user-hash, or same `(ip, tcp_port)`),
-    /// mirroring eMule's self-source rejection in `CheckAndAddSource`.
+    /// A shared public TCP address cannot identify a firewalled Kad peer.
+    /// Keep the advertised pair for callback correlation, never as a dial target.
     pub(crate) fn matches(&self, source: &Ed2kFoundSource) -> bool {
+        if let Ed2kFoundSourceKey::HashedLowId { user_hash } = source.identity_key()
+            && has_usable_peer_user_hash(&user_hash)
+            && !source.ip.is_unspecified()
+            && (source.has_kad_buddy_reask_target() || source.is_direct_callback_source())
+        {
+            return user_hash == self.user_hash;
+        }
         self.matches_endpoint(source.ip, source.tcp_port, source.user_hash.as_ref())
     }
 
@@ -830,9 +837,7 @@ impl OwnSourceIdentity {
     }
 }
 
-/// Drop sources that are our own client (self-source) — eMule never adds a source
-/// whose user-hash or `(ip, port)` is ours. A user-hash-less source whose port is
-/// zero is left untouched here (it is not a meaningful endpoint match).
+/// Drop our identity on every route and suppress direct dials to our endpoints.
 pub(crate) fn drop_self_sources(
     sources: &mut Vec<Ed2kFoundSource>,
     identity: &OwnSourceIdentity,

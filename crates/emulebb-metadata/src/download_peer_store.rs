@@ -549,15 +549,20 @@ fn upsert_source(
         }
         None => (None, None),
     };
+    // A different known hash starts a new route at this address. SQL NULL
+    // keeps partial rediscovery eligible to enrich the existing observation.
     Ok(conn.prepare_cached("INSERT INTO download_job_sources(job_id,ip,tcp_port,user_hash,connect_options,file_comment,file_rating,first_seen_at_s,last_seen_at_s,
             low_client_id,server_ip,server_port,discovery_source)
         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?8,?9,?10,?11,?12)
         ON CONFLICT DO UPDATE SET
             tcp_port=excluded.tcp_port,
-            server_ip=coalesce(excluded.server_ip,download_job_sources.server_ip),
-            server_port=coalesce(excluded.server_port,download_job_sources.server_port),
+            server_ip=CASE WHEN excluded.user_hash<>download_job_sources.user_hash
+                THEN excluded.server_ip ELSE coalesce(excluded.server_ip,download_job_sources.server_ip) END,
+            server_port=CASE WHEN excluded.user_hash<>download_job_sources.user_hash
+                THEN excluded.server_port ELSE coalesce(excluded.server_port,download_job_sources.server_port) END,
             user_hash=coalesce(excluded.user_hash,download_job_sources.user_hash),
-            connect_options=coalesce(excluded.connect_options,download_job_sources.connect_options),
+            connect_options=CASE WHEN excluded.user_hash<>download_job_sources.user_hash
+                THEN excluded.connect_options ELSE coalesce(excluded.connect_options,download_job_sources.connect_options) END,
             discovery_source=coalesce(download_job_sources.discovery_source,excluded.discovery_source),
             file_comment=CASE WHEN excluded.file_comment<>'' OR excluded.file_rating<>0
                 OR excluded.user_hash<>download_job_sources.user_hash

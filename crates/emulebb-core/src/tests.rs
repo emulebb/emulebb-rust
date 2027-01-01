@@ -248,6 +248,19 @@ fn ed2k_link_parser_enriches_duplicate_source_metadata() {
 }
 
 #[test]
+fn ed2k_link_parser_keeps_one_complete_offer_at_a_shared_tcp_endpoint() {
+    let prefix = "ed2k://|file|Reuse.bin|123|00112233445566778899aabbccddeeff|/|sources";
+    let first = "192.0.2.10:4662:128:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+    let second = "192.0.2.10:4662:135:BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB";
+    for (a, b, hash, flags) in [(first, second, 0xaa, 128), (second, first, 0xbb, 135)] {
+        let parsed = parse_ed2k_link(&format!("{prefix},{a},{b}|/")).unwrap();
+        assert_eq!(parsed.sources.len(), 1);
+        assert_eq!(parsed.sources[0].user_hash, Some([hash; 16]));
+        assert_eq!(parsed.sources[0].connect_options, Some(flags));
+    }
+}
+
+#[test]
 fn ed2k_link_parser_keeps_placeholder_sources_anonymous_until_a_usable_hash_arrives() {
     let prefix = "ed2k://|file|Identity.bin|123|00112233445566778899aabbccddeeff|/|sources";
     for placeholder in [

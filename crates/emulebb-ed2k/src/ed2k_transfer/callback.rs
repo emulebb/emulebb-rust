@@ -2219,6 +2219,56 @@ mod tests {
     }
 
     #[test]
+    fn kad_callback_at_a_shared_tcp_endpoint_requires_a_live_ticket_and_matching_hash() {
+        let metadata = emulebb_metadata::MetadataStore::in_memory().unwrap();
+        let now = Instant::now();
+        let [direct, buddy] = alternate_kad_requests(&metadata);
+        for (request, route) in [
+            (direct, DownloadConnectionRoute::DirectUdpCallback),
+            (buddy, DownloadConnectionRoute::KadBuddyCallback),
+        ] {
+            let hash = request.peer.expected_user_hash.unwrap();
+            let observed = Ed2kCallbackHelloIdentity {
+                peer_ip: request.peer.source_ip,
+                tcp_port: request.peer.source_tcp_port,
+                ..hello(None, request.peer.client_id, hash)
+            };
+            let mut store = CallbackTicketStore::default();
+            let arm = |store: &mut CallbackTicketStore| {
+                let permit = dispatch_permit(store.reserve(request.clone(), now).unwrap());
+                assert_eq!(
+                    store.mark_dispatched(permit, now),
+                    Ed2kCallbackDispatchOutcome::Armed
+                );
+            };
+            arm(&mut store);
+            for user_hash in [[0x45; 16], [0; 16]] {
+                let wrong = Ed2kCallbackHelloIdentity {
+                    user_hash,
+                    ..observed
+                };
+                assert!(store.claim_session(wrong, now).unwrap().is_none());
+            }
+            let owner = store.claim_session(observed, now).unwrap().unwrap();
+            assert_eq!(owner.route, route);
+            let expected = (
+                request.download.clone(),
+                DownloadRouteSource::KadLowId(hash),
+            );
+            assert_eq!(store.session_current(&owner, now).unwrap(), Some(expected));
+            store
+                .acknowledge_session_download(&owner, &request.download, now)
+                .unwrap();
+            store.finish_session(&owner, now).unwrap();
+            assert!(store.claim_session(observed, now).unwrap().is_none());
+
+            arm(&mut store);
+            let deadline = now + request.valid_for;
+            assert!(store.claim_session(observed, deadline).unwrap().is_none());
+        }
+    }
+
+    #[test]
     fn alternate_kad_routes_preserve_one_live_claim_and_its_original_deadline() {
         let metadata = emulebb_metadata::MetadataStore::in_memory().unwrap();
         let now = Instant::now();

@@ -247,6 +247,162 @@ fn anonymous_kad_buddy_source(udp_port: u16) -> SourceResult {
 }
 
 #[tokio::test]
+async fn shared_tcp_endpoint_keeps_distinct_kad_routes_without_a_direct_dial() {
+    let mut direct = kad_source(4672);
+    let own = super::OwnSourceIdentity {
+        user_hash: [0x41; 16],
+        endpoints: vec![(direct.ip, direct.tcp_port)],
+    };
+    let tcp = kad_source_result_to_ed2k_found_source(direct.clone()).unwrap();
+    direct.source_type = 6;
+    direct.obfuscation_options = Some(0x0b);
+    let udp = kad_source_result_to_ed2k_found_source(direct.clone()).unwrap();
+    let mut buddy = anonymous_kad_buddy_source(4682);
+    buddy.source_id = direct.source_id;
+    for kind in [3, 5] {
+        buddy.source_type = kind;
+        let relay = kad_source_result_to_ed2k_found_source(buddy.clone()).unwrap();
+        let mut neighbour = relay.clone();
+        neighbour.user_hash = Some([0x43; 16]);
+        neighbour.buddy_id = Some([0x45; 16]);
+        for (first, second) in [(&udp, &relay), (&relay, &udp)] {
+            let mut sources = Vec::new();
+            for source in [first, &tcp, &neighbour, second, first, second] {
+                merge_download_sources(&mut sources, vec![source.clone()]);
+            }
+            assert_eq!(super::drop_self_sources(&mut sources, &own), 1);
+            assert_eq!(sources, [first.clone(), neighbour.clone(), second.clone()]);
+            assert!(direct_download_candidate_sources(&sources, &Default::default()).is_empty());
+            let routes = crate::download_preparation::kad_callback_routes(&sources);
+            assert_eq!(routes, [(&udp, Some(&relay)), (&neighbour, None)]);
+        }
+    }
+}
+
+#[test]
+fn shared_tcp_endpoint_never_exempts_own_or_incomplete_routes() {
+    let mut result = anonymous_kad_buddy_source(4672);
+    result.source_id = Ed2kHash::from_bytes([0x32; 16]);
+    let own = super::OwnSourceIdentity {
+        user_hash: [0x41; 16],
+        endpoints: vec![(result.ip, result.tcp_port)],
+    };
+    let relay = kad_source_result_to_ed2k_found_source(result).unwrap();
+    let mut udp = relay.clone();
+    udp.buddy_id = None;
+    udp.buddy_endpoint = None;
+    udp.obfuscation_options = Some(0x08);
+    for source in [&relay, &udp] {
+        for hash in [None, Some([0; 16]), Some(own.user_hash)] {
+            let mut untrusted = source.clone();
+            untrusted.user_hash = hash;
+            assert!(own.matches(&untrusted));
+        }
+        let mut moved = source.clone();
+        moved.tcp_port += 1;
+        assert!(!own.matches(&moved));
+        moved.user_hash = Some(own.user_hash);
+        assert!(own.matches(&moved));
+        let mut server = source.clone();
+        server.source_server = Some("192.0.2.1:4661".parse().unwrap());
+        assert!(own.matches(&server));
+        assert!(own.matches_endpoint(source.ip, source.tcp_port, source.user_hash.as_ref()));
+    }
+    let mut incomplete = relay.clone();
+    incomplete.buddy_id = Some([0; 16]);
+    assert!(own.matches(&incomplete));
+    for endpoint in [
+        None,
+        Some((Ipv4Addr::UNSPECIFIED, 4673)),
+        Some((relay.ip, 0)),
+    ] {
+        incomplete = relay.clone();
+        incomplete.buddy_endpoint = endpoint;
+        assert!(own.matches(&incomplete));
+    }
+    for port in [None, Some(0)] {
+        udp.source_udp_port = port;
+        assert!(own.matches(&udp));
+    }
+}
+
+#[tokio::test]
+async fn shared_tcp_endpoint_stream_rechecks_mapping_identity_and_bans() {
+    use crate::{EmulebbCore, FileIndex};
+    use emulebb_ed2k::reachability::NatPortGrant;
+    use tokio_util::sync::CancellationToken;
+
+    let core = EmulebbCore::new_in_memory("test", FileIndex::in_memory().unwrap()).unwrap();
+    let network = crate::tests::test_network_config_with_store(
+        &crate::unique_runtime_dir("shared-tcp-endpoint"),
+        Default::default(),
+        Default::default(),
+    );
+    let lease = core.ed2k_reachability_authority.begin_runtime();
+    let writer = lease.writer();
+    let mut result = kad_source(4672);
+    result.ip = Ipv4Addr::new(203, 0, 113, 7);
+    writer.set_fallback_public_ip(result.ip);
+    let hash = result.file_hash;
+    let token = emulebb_metadata::JobToken {
+        job_id: emulebb_metadata::JobId::new(1).unwrap(),
+        generation: 1,
+    };
+    let _guard = core.download_attempts.try_prepare(token, hash).unwrap();
+    let cancel = CancellationToken::new();
+    let accept =
+        |source| core.register_kad_source_observation(&network, &cancel, token, hash, source);
+    for port in [network.listen_port, 5678] {
+        if port != network.listen_port {
+            writer.set_nat_mapped_ports(NatPortGrant::new(port, None), None);
+        }
+        result.tcp_port = port;
+        result.source_type = 1;
+        let tcp = kad_source_result_to_ed2k_found_source(result.clone()).unwrap();
+        assert!(!accept(tcp).await);
+        result.source_type = 6;
+        result.obfuscation_options = Some(0x0b);
+        let udp = kad_source_result_to_ed2k_found_source(result.clone()).unwrap();
+        assert!(accept(udp.clone()).await);
+        assert!(accept(udp).await);
+        assert_eq!(
+            core.state
+                .lock()
+                .await
+                .download_source_registry
+                .candidate_count_for_file(Instant::now(), hash),
+            1
+        );
+    }
+    let udp = kad_source_result_to_ed2k_found_source(result.clone()).unwrap();
+    core.ed2k_transfers.ban_store().ban(Some(result.ip), None);
+    assert!(!accept(udp).await);
+}
+
+#[test]
+fn shared_tcp_endpoint_does_not_merge_conflicting_known_identities() {
+    let hash = Ed2kHash::from_bytes([0x33; 16]);
+    let direct = direct_source(hash, Ipv4Addr::new(198, 51, 100, 10), 4662);
+    for mut first in [direct, low_id_source(hash, 17, "192.0.2.1:4661")] {
+        first.user_hash = Some([0x21; 16]);
+        let mut other = first.clone();
+        other.user_hash = Some([0x22; 16]);
+        other.obfuscated = true;
+        other.obfuscation_options = Some(0x07);
+        other.source_udp_port = Some(4672);
+        if !other.low_id {
+            other.source_server = Some("192.0.2.2:4661".parse().unwrap());
+        }
+        let mut merged = vec![first.clone()];
+        merge_download_sources(&mut merged, vec![other.clone()]);
+        assert_eq!(merged, [first.clone()]);
+        other.user_hash = first.user_hash;
+        merge_download_sources(&mut merged, vec![other.clone()]);
+        assert_eq!(merged, [other]);
+    }
+}
+
+#[tokio::test]
 async fn alternate_kad_routes_keep_both_complete_offers_in_either_order() {
     let mut direct = kad_source(4672);
     direct.source_type = 6;

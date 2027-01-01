@@ -231,6 +231,60 @@ fn discovery_source_is_job_scoped_and_survives_later_route_information() {
 }
 
 #[test]
+fn shared_tcp_endpoint_reuse_does_not_transfer_crypt_options_or_server_provenance() {
+    let store = MetadataStore::in_memory().unwrap();
+    let token = job(&store).token;
+    let server = "203.0.113.8:4242".parse().unwrap();
+    let direct = MetadataDownloadSourceRoute::DirectWithServer(server);
+    let callback = MetadataDownloadSourceRoute::ServerLowId {
+        client_id: 0x0002_00C0,
+        server,
+    };
+    let report = |user: u8, connect_options, route| MetadataDiscoveredSource {
+        source: MetadataTransferSource {
+            user_hash: Some(hex::encode([user; 16])),
+            connect_options,
+            ..source(0, String::new())
+        },
+        route,
+        discovery_source: Some(DownloadDiscoverySource::SourceExchange),
+    };
+    let apply = |sources| {
+        let delta = MetadataDownloadPeerDelta::DiscoveryBatch {
+            file_hash: [0x45; 16],
+            sources,
+        };
+        assert!(
+            store
+                .apply_download_peer_delta(token, &delta)
+                .unwrap()
+                .changed
+        );
+        store
+            .download_job_source_endpoints_after(token, 0, 3)
+            .unwrap()
+            .into_iter()
+            .map(|row| (row.user_hash, row.connect_options, row.route))
+            .collect::<Vec<_>>()
+    };
+
+    // The server's LowID has the same stored address as the direct peer.
+    let low_id = (Some([1; 16]), Some(0x01), Some(callback));
+    assert_eq!(
+        apply(vec![
+            report(1, Some(0x07), Some(direct)),
+            report(1, Some(0x01), Some(callback)),
+            report(1, None, None),
+        ]),
+        [(Some([1; 16]), Some(0x07), Some(direct)), low_id]
+    );
+    assert_eq!(
+        apply(vec![report(2, None, None)]),
+        [(Some([2; 16]), None, None), low_id]
+    );
+}
+
+#[test]
 fn server_low_id_rows_are_scoped_by_server_and_keep_the_latest_port() {
     let store = MetadataStore::in_memory().unwrap();
     let current = job(&store);
