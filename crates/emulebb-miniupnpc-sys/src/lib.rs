@@ -181,6 +181,19 @@ unsafe extern "C" {
         leaseDuration: *const c_char,
     ) -> c_int;
 
+    pub fn UPNP_AddAnyPortMapping(
+        controlURL: *const c_char,
+        servicetype: *const c_char,
+        extPort: *const c_char,
+        inPort: *const c_char,
+        inClient: *const c_char,
+        desc: *const c_char,
+        proto: *const c_char,
+        remoteHost: *const c_char,
+        leaseDuration: *const c_char,
+        reservedPort: *mut c_char,
+    ) -> c_int;
+
     pub fn UPNP_DeletePortMapping(
         controlURL: *const c_char,
         servicetype: *const c_char,

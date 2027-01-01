@@ -7,9 +7,12 @@ use std::{
 };
 
 use super::{
-    GatewayIdentity, MappingCheck, MappingReceipt, NatConfig, OwnedGateway, TransportProtocol,
-    ensure_mapping, gateway_from_url, release_gateway,
+    GatewayIdentity, GatewayMappings, MappingCheck, MappingReceipt, NatConfig, OwnedGateway,
+    TransportProtocol, gateway_from_url, release_gateway,
 };
+
+#[path = "miniupnpc/conflict_tests.rs"]
+mod conflicts;
 
 const SERVICE: &str = "urn:schemas-upnp-org:service:WANIPConnection:1";
 const OWNED_PORT: u16 = 41000;
@@ -46,10 +49,32 @@ fn with_gateway<T>(operation: impl FnOnce(&str) -> T) -> (T, Vec<SoapRequest>) {
     with_gateway_entry(None, operation)
 }
 
+type Responder = Box<dyn FnMut(&str, &str, u16, TransportProtocol) -> Result<String, u16> + Send>;
+
+struct Igd {
+    service: &'static str,
+    external_ip: &'static str,
+    respond: Option<Responder>,
+}
+
 fn with_gateway_entry<T>(
-    mut entry: Option<GatewayEntry>,
+    entry: Option<GatewayEntry>,
     operation: impl FnOnce(&str) -> T,
 ) -> (T, Vec<SoapRequest>) {
+    let respond = entry.map::<Responder, _>(|mut entry| {
+        Box::new(move |action, body, port, protocol| entry.reply(action, body, port, protocol))
+    });
+    with_igd(
+        Igd {
+            service: SERVICE,
+            external_ip: "198.51.100.10",
+            respond,
+        },
+        operation,
+    )
+}
+
+fn with_igd<T>(mut igd: Igd, operation: impl FnOnce(&str) -> T) -> (T, Vec<SoapRequest>) {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     listener.set_nonblocking(true).unwrap();
     let origin = format!("http://{}", listener.local_addr().unwrap());
@@ -60,7 +85,7 @@ fn with_gateway_entry<T>(
         while stopped.try_recv() == Err(mpsc::TryRecvError::Empty) {
             assert!(Instant::now() < deadline, "UPnP fixture did not stop");
             match listener.accept() {
-                Ok((stream, _)) => serve_request(stream, &mut requests, entry.as_mut()),
+                Ok((stream, _)) => serve_request(stream, &mut requests, &mut igd),
                 Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                     thread::sleep(Duration::from_millis(5));
                 }
@@ -219,15 +244,15 @@ fn denied_upnp_renewal_with_readable_owned_entry_stays_denied() {
             receipt,
             invalidated: false,
         };
-        let error = ensure_mapping(
-            &gateway,
-            &NatConfig::default(),
-            &mut check,
-            MARKER,
-            &mut vec![receipt],
-            &mut Vec::new(),
-            &super::CancellationToken::new(),
-        )
+        let error = GatewayMappings {
+            gateway: &gateway,
+            marker: MARKER,
+            route_lost: &super::CancellationToken::new(),
+            lease_secs: NatConfig::default().lease_duration_secs,
+            owned: &mut vec![receipt],
+            added: Vec::new(),
+        }
+        .ensure(&mut check, false)
         .unwrap_err();
         assert!(!check.invalidated);
         error
@@ -251,11 +276,7 @@ fn denied_upnp_renewal_with_readable_owned_entry_stays_denied() {
     );
 }
 
-fn serve_request(
-    mut stream: TcpStream,
-    requests: &mut Vec<SoapRequest>,
-    mut entry: Option<&mut GatewayEntry>,
-) {
+fn serve_request(mut stream: TcpStream, requests: &mut Vec<SoapRequest>, igd: &mut Igd) {
     stream.set_nonblocking(false).unwrap();
     stream
         .set_read_timeout(Some(Duration::from_secs(2)))
@@ -292,10 +313,11 @@ fn serve_request(
     assert!(content_length <= 4096);
     let mut body = vec![0; content_length];
     reader.read_exact(&mut body).unwrap();
+    let service = igd.service;
     let mut fault: Option<u16> = None;
     let response = if request.starts_with("GET /root.xml ") {
         format!(
-            "<root><device><serviceList><service><serviceType>{SERVICE}</serviceType><controlURL>/control</controlURL></service></serviceList></device></root>"
+            "<root><device><serviceList><service><serviceType>{service}</serviceType><controlURL>/control</controlURL></service></serviceList></device></root>"
         )
     } else {
         assert!(request.starts_with("POST /control "), "{request}");
@@ -303,9 +325,15 @@ fn serve_request(
         let fields = match action.as_str() {
             "GetStatusInfo" => "<NewConnectionStatus>Connected</NewConnectionStatus>".into(),
             "GetExternalIPAddress" => {
-                "<NewExternalIPAddress>198.51.100.10</NewExternalIPAddress>".into()
+                format!(
+                    "<NewExternalIPAddress>{}</NewExternalIPAddress>",
+                    igd.external_ip
+                )
             }
-            "GetSpecificPortMappingEntry" | "DeletePortMapping" | "AddPortMapping" => {
+            "GetSpecificPortMappingEntry"
+            | "DeletePortMapping"
+            | "AddPortMapping"
+            | "AddAnyPortMapping" => {
                 let port = body
                     .split_once("<NewExternalPort>")
                     .unwrap()
@@ -322,13 +350,11 @@ fn serve_request(
                     TransportProtocol::Udp
                 };
                 requests.push((action.clone(), port, protocol));
-                if let Some(control) = entry.take() {
-                    control
-                        .reply(&action, &body, port, protocol)
-                        .unwrap_or_else(|code| {
-                            fault = Some(code);
-                            String::new()
-                        })
+                if let Some(control) = &mut igd.respond {
+                    control(&action, &body, port, protocol).unwrap_or_else(|code| {
+                        fault = Some(code);
+                        String::new()
+                    })
                 } else if action != "GetSpecificPortMappingEntry" {
                     if action == "AddPortMapping" {
                         fault = Some(606);
@@ -360,7 +386,7 @@ fn serve_request(
                 r#"<s:Fault><detail><UPnPError xmlns="urn:schemas-upnp-org:control-1-0"><errorCode>{code}</errorCode><errorDescription>Gateway error</errorDescription></UPnPError></detail></s:Fault>"#
             )
         } else {
-            format!("<u:{action}Response xmlns:u=\"{SERVICE}\">{fields}</u:{action}Response>")
+            format!("<u:{action}Response xmlns:u=\"{service}\">{fields}</u:{action}Response>")
         };
         format!(
             "<s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\"><s:Body>{payload}</s:Body></s:Envelope>"

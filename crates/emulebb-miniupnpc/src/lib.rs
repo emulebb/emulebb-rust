@@ -219,7 +219,7 @@ impl std::fmt::Display for MappingLookupRefusal {
 
 impl std::error::Error for MappingLookupRefusal {}
 
-/// Error returned by [`Gateway::add_port_mapping`]. When the IGD rejects the
+/// Error returned by the fixed and IGDv2 automatic mapping actions. When the IGD rejects the
 /// mapping, `code` holds the raw miniupnpc/SOAP result code (e.g. `718`, `725`,
 /// `606`) and `description` its decoded text, so the real refusal reason is
 /// logged instead of a generic "failed to add" message.
@@ -264,10 +264,10 @@ impl std::fmt::Display for AddPortMappingError {
         match self.code {
             Some(code) => write!(
                 f,
-                "UPNP_AddPortMapping failed: IGD result code {code} ({})",
+                "UPnP port mapping failed: IGD result code {code} ({})",
                 self.description
             ),
-            None => write!(f, "UPNP_AddPortMapping failed: {}", self.description),
+            None => write!(f, "UPnP port mapping failed: {}", self.description),
         }
     }
 }
@@ -336,12 +336,63 @@ impl Gateway {
         protocol: &str,
         lease_duration_secs: Option<u32>,
     ) -> Result<(), AddPortMappingError> {
+        self.add_mapping(
+            Some(external_port),
+            internal_port,
+            internal_ip,
+            description,
+            protocol,
+            lease_duration_secs,
+        )
+        .map(|_| ())
+    }
+
+    /// IGDv2 defines AddAnyPortMapping only for the WANIPConnection:2 service.
+    #[must_use]
+    pub fn supports_add_any_port_mapping(&self) -> bool {
+        self.service_type() == DeviceSearchTarget::WanIpConnectionV2.as_str()
+    }
+
+    /// Ask the gateway to allocate a free external port without naming the occupied one.
+    /// A reserved port still needs a GetSpecificPortMappingEntry ownership check.
+    pub fn add_any_port_mapping(
+        &self,
+        internal_port: u16,
+        internal_ip: &str,
+        description: &str,
+        protocol: &str,
+        lease_duration_secs: u32,
+    ) -> Result<u16, AddPortMappingError> {
+        if !self.supports_add_any_port_mapping() {
+            return Err(AddPortMappingError::setup(anyhow!(
+                "AddAnyPortMapping requires WANIPConnection:2"
+            )));
+        }
+        self.add_mapping(
+            None,
+            internal_port,
+            internal_ip,
+            description,
+            protocol,
+            Some(lease_duration_secs),
+        )
+    }
+
+    fn add_mapping(
+        &self,
+        external_port: Option<u16>,
+        internal_port: u16,
+        internal_ip: &str,
+        description: &str,
+        protocol: &str,
+        lease_duration_secs: Option<u32>,
+    ) -> Result<u16, AddPortMappingError> {
         let _winsock = WinsockGuard::init().map_err(AddPortMappingError::setup)?;
         let control_url = c_string(&self.summary.control_url, "control_url")
             .map_err(AddPortMappingError::setup)?;
         let service_type = c_string(&self.summary.service_type, "service_type")
             .map_err(AddPortMappingError::setup)?;
-        let external_port = CString::new(external_port.to_string()).unwrap();
+        let requested = CString::new(external_port.unwrap_or_default().to_string()).unwrap();
         let internal_port = CString::new(internal_port.to_string()).unwrap();
         let internal_ip =
             c_string(internal_ip, "internal_ip").map_err(AddPortMappingError::setup)?;
@@ -353,27 +404,52 @@ impl Gateway {
         let lease_duration =
             lease_duration_secs.map(|secs| CString::new(secs.to_string()).unwrap());
 
-        // SAFETY: every non-null argument is a live NUL-terminated CString for
-        // the duration of the call; optional arguments use the documented null.
+        let lease = lease_duration
+            .as_ref()
+            .map_or(ptr::null(), |value| value.as_ptr());
+        let mut reserved = [0 as c_char; MAPPING_PORT_CAPACITY];
+        // SAFETY: all input CStrings live through the synchronous call. Both
+        // actions allow null remote host and lease. AddAny writes at most the
+        // six bytes provided by reserved, including the terminating NUL.
         let status = unsafe {
-            sys::UPNP_AddPortMapping(
-                control_url.as_ptr(),
-                service_type.as_ptr(),
-                external_port.as_ptr(),
-                internal_port.as_ptr(),
-                internal_ip.as_ptr(),
-                description.as_ptr(),
-                protocol.as_ptr(),
-                ptr::null(),
-                lease_duration
-                    .as_ref()
-                    .map_or(ptr::null(), |value| value.as_ptr()),
-            )
+            if external_port.is_some() {
+                sys::UPNP_AddPortMapping(
+                    control_url.as_ptr(),
+                    service_type.as_ptr(),
+                    requested.as_ptr(),
+                    internal_port.as_ptr(),
+                    internal_ip.as_ptr(),
+                    description.as_ptr(),
+                    protocol.as_ptr(),
+                    ptr::null(),
+                    lease,
+                )
+            } else {
+                sys::UPNP_AddAnyPortMapping(
+                    control_url.as_ptr(),
+                    service_type.as_ptr(),
+                    requested.as_ptr(),
+                    internal_port.as_ptr(),
+                    internal_ip.as_ptr(),
+                    description.as_ptr(),
+                    protocol.as_ptr(),
+                    ptr::null(),
+                    lease,
+                    reserved.as_mut_ptr(),
+                )
+            }
         };
-        if status == sys::UPNPCOMMAND_SUCCESS {
-            return Ok(());
+        if status != sys::UPNPCOMMAND_SUCCESS {
+            return Err(AddPortMappingError::igd(status));
         }
-        Err(AddPortMappingError::igd(status))
+        if let Some(port) = external_port {
+            return Ok(port);
+        }
+        buffer_to_string(&reserved)
+            .filter(|value| value.bytes().all(|byte| byte.is_ascii_digit()))
+            .and_then(|value| value.parse::<u16>().ok())
+            .filter(|port| *port != 0)
+            .ok_or_else(|| AddPortMappingError::igd(sys::UPNPCOMMAND_INVALID_RESPONSE))
     }
 
     pub fn delete_port_mapping(&self, external_port: u16, protocol: &str) -> Result<()> {

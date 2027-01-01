@@ -542,6 +542,29 @@ fn ed2k_nat_mappings_follow_configured_listener_addresses() {
     );
     assert_eq!(mappings[1].protocol, TransportProtocol::Udp);
     assert_eq!(mappings[1].exposure, MappingExposure::Preferred);
+    assert!(
+        mappings
+            .iter()
+            .all(|spec| spec.preferred_external_port.is_none())
+    );
+
+    let strict = |config: &Ed2kNetworkConfig| {
+        for spec in ed2k_nat_mappings(config) {
+            assert_eq!(spec.preferred_external_port, Some(spec.local_addr.port()));
+        }
+    };
+    let mut guarded = network.clone();
+    guarded.vpn_guard.mode = emulebb_settings::product::VpnMode::Block;
+    strict(&guarded);
+    let mut tunnel = network.clone();
+    tunnel.vpn_interface_bound = true;
+    strict(&tunnel);
+    let mut manual = network.clone();
+    manual.nat_config.external_ip_override = Some("192.0.2.1".into());
+    strict(&manual);
+    let mut shared = network;
+    shared.kad_bind_addr.set_port(shared.listen_port);
+    strict(&shared);
 }
 
 #[test]

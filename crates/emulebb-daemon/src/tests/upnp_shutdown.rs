@@ -12,6 +12,7 @@ use std::{
 };
 
 mod gateway;
+mod translated;
 
 const KEY: &str = "upnp-process-shutdown-fixture-123456789";
 const LOCAL: Ipv4Addr = Ipv4Addr::LOCALHOST;
@@ -21,7 +22,7 @@ const EXIT_BUDGET: Duration = Duration::from_secs(6);
 const POLL: Duration = Duration::from_millis(10);
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "isolated child selected by upnp_process_exit_and_immediate_profile_restart"]
+#[ignore = "isolated child selected by run_gateway_children"]
 async fn gateway_child() {
     let root = PathBuf::from(env::var_os("UPNP_EXIT_ROOT").unwrap());
     let mode = env::var("UPNP_EXIT_MODE").unwrap();
@@ -36,6 +37,14 @@ async fn gateway_child() {
         edit_settings(
             &store,
             serde_json::json!({"network":{"ed2kEnabled":true,"kadEnabled":false}}),
+        );
+    } else if mode == "translated" {
+        edit_settings(
+            &store,
+            serde_json::json!({"network":{
+                "ed2kEnabled":true, "kadEnabled":false, "publicStun":false,
+                "autoSeedDiscovery":false, "autoConnect":false
+            }}),
         );
     }
     if mode == "restart" {
@@ -95,6 +104,9 @@ async fn gateway_child() {
     ));
     let ready = observed.await.unwrap();
     let core = ready.core.upgrade().unwrap();
+    if mode == "translated" {
+        translated::share(&core, &root).await;
+    }
     assert!(core.connect_ed2k().await.unwrap().running);
     if mode == "held" {
         core.create_server_resource(&emulebb_metadata::MetadataServerCreate {
@@ -151,6 +163,15 @@ fn request_stop(addr: SocketAddr) -> (Instant, TcpStream) {
 
 #[test]
 fn upnp_process_exit_and_immediate_profile_restart() {
+    run_gateway_children(&["disabled", "held", "restart"]);
+}
+
+#[test]
+fn upnp_igd2_translated_peer_receives_verified_block_and_foreign_grant_survives_shutdown() {
+    run_gateway_children(&["translated"]);
+}
+
+fn run_gateway_children(modes: &[&str]) {
     let scratch = env::var_os("EMULEBB_RUST_TEST_SCRATCH")
         .map(PathBuf::from)
         .unwrap_or_else(|| {
@@ -169,18 +190,22 @@ fn upnp_process_exit_and_immediate_profile_restart() {
     let mut gateway = gateway::Gateway::open();
     let server = TcpListener::bind((LOCAL, 0)).unwrap();
     server.set_nonblocking(true).unwrap();
-    let tcp = TcpListener::bind((LOCAL, 0))
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
-    let udp = UdpSocket::bind((LOCAL, 0))
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
+    let local = TcpListener::bind((LOCAL, 0)).unwrap();
+    let tcp = local.local_addr().unwrap().port();
+    let mut datagram = UdpSocket::bind((LOCAL, 0)).unwrap();
+    if datagram.local_addr().unwrap().port() == tcp {
+        // A shared TCP/UDP number explicitly forbids independent translation.
+        datagram = UdpSocket::bind((LOCAL, 0)).unwrap();
+    }
+    let udp = datagram.local_addr().unwrap().port();
+    let foreign = modes.contains(&"translated").then(|| {
+        let listener = TcpListener::bind((LOCAL, 0)).unwrap();
+        gateway.occupy(tcp, listener.local_addr().unwrap().port());
+        listener
+    });
+    drop((local, datagram));
     let mut old_marker: Option<String> = None;
-    for mode in ["disabled", "held", "restart"] {
+    for &mode in modes {
         let log = root.join(format!("{mode}.log"));
         let output = fs::File::create(&log).unwrap();
         gateway.entered = None;
@@ -225,14 +250,21 @@ fn upnp_process_exit_and_immediate_profile_restart() {
         };
         if mode == "disabled" {
             assert!(gateway.grants.is_empty());
+        } else if mode == "translated" {
+            gateway.verify_transfer(tcp, udp);
         } else {
             assert_eq!(gateway.grants.len(), 2);
-            assert_eq!(gateway.grants["TCP"].0, tcp);
-            assert_eq!(gateway.grants["UDP"].0, udp);
-            assert_eq!(gateway.grants["TCP"].1, gateway.grants["UDP"].1);
+            let tcp_grant = &gateway.grants[&("TCP".into(), tcp)];
+            let udp_grant = &gateway.grants[&("UDP".into(), udp)];
+            assert_eq!(tcp_grant.0, tcp);
+            assert_eq!(udp_grant.0, udp);
+            assert_eq!(tcp_grant.1, udp_grant.1);
             if mode == "restart" {
                 gateway.verify_old_socket_closed();
-                assert_ne!(old_marker.as_ref().unwrap(), &gateway.grants["TCP"].1);
+                assert_ne!(
+                    old_marker.as_ref().unwrap(),
+                    &gateway.grants[&("TCP".into(), tcp)].1
+                );
                 assert_eq!(gateway.deletes, 0);
             }
         }
@@ -285,13 +317,17 @@ fn upnp_process_exit_and_immediate_profile_restart() {
         if let Some(warning) = pending {
             assert!(trace.find(warning) < trace.find(network));
             assert!(elapsed >= Duration::from_secs(2));
-            old_marker = Some(gateway.grants["TCP"].1.clone());
+            old_marker = Some(gateway.grants[&("TCP".into(), tcp)].1.clone());
             // The old grants expire. Reissue exactly the same port pair on
             // immediate restart while retaining the old withheld HTTP socket.
             gateway.grants.clear();
         }
     }
     assert_eq!(gateway.deletes, 2);
+    if let Some(listener) = foreign {
+        gateway.verify_only_foreign(tcp, listener.local_addr().unwrap().port());
+        return;
+    }
     assert!(gateway.grants.is_empty());
     let reopened = DaemonProfile::load(Some(root.join("profile"))).unwrap();
     let servers = reopened
