@@ -27,21 +27,25 @@ fn raw_evidence_retains_absence_and_decodes_the_wire_aich_representation() {
     let raw = raw_file();
     let request = SearchCreate::default();
     let reporter = "192.0.2.4:4661".parse().unwrap();
-    let projected = crate::search_query::search_result_from_ed2k(
+    let SearchLiveUpdate::Result {
+        result,
+        observations,
+    } = ed2k(
         "1",
         &request,
-        "server",
-        Some(reporter),
-        raw.clone(),
-    );
-    let SearchLiveUpdate::Result { observations, .. } = ed2k(
-        projected,
         MetadataObservationOrigin::Server,
         Some(reporter),
-        &raw,
-    ) else {
+        raw,
+    )
+    else {
         panic!("expected result");
     };
+    assert_eq!(result.sources, 0);
+    assert_eq!(result.observations[0].origin, "server");
+    assert_eq!(
+        result.observations[0].reporter_endpoint,
+        Some(reporter.to_string())
+    );
     let event = &observations[0];
     assert_eq!(event.claim.size_bytes, None);
     assert_eq!(event.metadata.source_count, None);
@@ -53,6 +57,39 @@ fn raw_evidence_retains_absence_and_decodes_the_wire_aich_representation() {
         event.reporter_endpoint.unwrap().to_string(),
         reporter.to_string()
     );
+}
+
+#[test]
+fn kad_events_preserve_reported_spelling_before_combining_aliases() {
+    use emulebb_kad_proto::{Ed2kHash, Tag};
+
+    let request = SearchCreate::default();
+    let hash = Ed2kHash::from_bytes([0x42; 16]);
+    for (names, expected) in [
+        (vec![], vec![None]),
+        (vec!["Sample.bin"], vec![Some("Sample.bin")]),
+        (
+            vec!["Sample.bin", "Sample.bin", "SAMPLE.bin"],
+            vec![Some("Sample.bin"), Some("SAMPLE.bin")],
+        ),
+    ] {
+        let tags = names.into_iter().map(Tag::filename).collect();
+        let raw = KadSearchResult::from_tags(hash, tags);
+        let SearchLiveUpdate::Result {
+            result,
+            observations,
+        } = kad("1", &request, raw)
+        else {
+            panic!("expected a Kad result");
+        };
+        let reported: Vec<_> = observations
+            .iter()
+            .map(|event| event.metadata.name.as_deref())
+            .collect();
+        assert_eq!(reported, expected);
+        assert_eq!(result.observations.len(), 1);
+        assert_eq!(result.hash, hash.to_string());
+    }
 }
 
 #[tokio::test]

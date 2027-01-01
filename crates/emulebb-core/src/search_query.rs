@@ -143,10 +143,7 @@ pub(crate) fn search_result_from_ed2k(
     reporter_endpoint: Option<SocketAddr>,
     file: Ed2kSearchFile,
 ) -> SearchResult {
-    let name = file
-        .file_name
-        .clone()
-        .unwrap_or_else(|| file.file_hash.to_string());
+    let name = file.file_name.unwrap_or_else(|| file.file_hash.to_string());
     let file_type = refined_result_file_type(file.file_type.as_deref().unwrap_or_default(), &name);
     let source_client_id = (file.client_id != 0).then_some(file.client_id);
     let source_client_port = (file.client_port != 0).then_some(file.client_port);
@@ -159,7 +156,7 @@ pub(crate) fn search_result_from_ed2k(
         complete_sources: file.complete_source_count.unwrap_or_default(),
         source_client_id,
         source_client_port,
-        file_type: file_type.clone(),
+        file_type,
         media: SearchResultMedia {
             artist: file.media_artist.unwrap_or_default(),
             album: file.media_album.unwrap_or_default(),

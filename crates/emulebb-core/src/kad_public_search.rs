@@ -14,10 +14,8 @@ use tokio_stream::{Stream, StreamExt};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    KadAichSearchVotes, SearchCreate,
-    core_state::KadAichSearchEvidence,
-    ed2k_sources::kad_keyword_lowercase,
-    search_query::{search_criteria_from_request, search_result_from_kad},
+    KadAichSearchVotes, SearchCreate, core_state::KadAichSearchEvidence,
+    ed2k_sources::kad_keyword_lowercase, search_query::search_criteria_from_request,
     search_queue_runtime::SearchLiveUpdate,
 };
 
@@ -92,10 +90,8 @@ pub(crate) async fn search_kad_keywords(
             );
         }
         if let Some(incremental_results) = incremental_results {
-            let mapped = search_result_from_kad(search_id, request, result.clone());
-            let _ = incremental_results
-                .send(crate::search_observations::kad(mapped, &result))
-                .await;
+            let update = crate::search_observations::kad(search_id, request, result);
+            let _ = incremental_results.send(update).await;
         }
     }
     let completion = stream

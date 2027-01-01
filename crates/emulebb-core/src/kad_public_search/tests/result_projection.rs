@@ -70,8 +70,7 @@ async fn collect(
         retain_matching_keyword_names(&mut raw, &primary, &wire.restrictive_payload);
         if !raw.names.is_empty() {
             accepted += 1;
-            let result = search_result_from_kad(&session.id, &session.spec, raw.clone());
-            let update = crate::search_observations::kad(result, &raw);
+            let update = crate::search_observations::kad(&session.id, &session.spec, raw);
             core.apply_search_live_update(&session.id, &session.spec, update)
                 .await
                 .unwrap();
@@ -246,8 +245,7 @@ async fn kad_filter_evidence_counts_entries_across_coalesced_notifications_and_a
         (6, 6)
     );
     assert!(saved_result(&core, id.parse().unwrap()).await.is_none());
-    let result = search_result_from_kad(id, &spec, raw.clone());
-    core.apply_search_live_update(id, &spec, crate::search_observations::kad(result, &raw))
+    core.apply_search_live_update(id, &spec, crate::search_observations::kad(id, &spec, raw))
         .await
         .unwrap();
     core.complete_search_with_results(id, &spec, "kad", None, None)

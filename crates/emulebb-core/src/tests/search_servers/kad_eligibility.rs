@@ -2,7 +2,6 @@
 use super::*;
 use crate::{
     search_observations,
-    search_query::search_result_from_ed2k,
     search_queue::{ConcreteSearchLane, SEARCH_QUEUE_DRAIN_SLOT, SearchBackendReadiness},
 };
 use emulebb_metadata::MetadataObservationOrigin;
@@ -168,11 +167,10 @@ async fn kad_only_rejects_impossible_searches_before_allocation_but_accepts_the_
     assert_eq!(raw.source_count, Some(65_500));
     core.update_search_status(&search.id, "running", None, Some("kad"))
         .await;
-    let result = crate::search_query::search_result_from_kad(&search.id, &search.spec, raw.clone());
     core.apply_search_live_update(
         &search.id,
         &search.spec,
-        search_observations::kad(result, &raw),
+        search_observations::kad(&search.id, &search.spec, raw),
     )
     .await
     .unwrap();
@@ -194,10 +192,13 @@ async fn deliver(core: &EmulebbCore, session: &Search, name: &str, sources: u32,
     raw.file_size = Some(4096);
     raw.source_count = Some(sources);
     let server = Some("192.0.2.1:4661".parse().unwrap());
-    let projected =
-        search_result_from_ed2k(&session.id, &session.spec, "server", server, raw.clone());
-    let live =
-        search_observations::ed2k(projected, MetadataObservationOrigin::Server, server, &raw);
+    let live = search_observations::ed2k(
+        &session.id,
+        &session.spec,
+        MetadataObservationOrigin::Server,
+        server,
+        raw,
+    );
     core.apply_search_live_update(&session.id, &session.spec, live)
         .await
         .unwrap();

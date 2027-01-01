@@ -161,18 +161,12 @@ async fn live_search_collects_network_results_independently_of_passive_index_set
         raw.file_name = Some("Network.Indexed.File.iso".into());
         raw.file_size = Some(8192);
         let reporter = "192.0.2.4:4661".parse().unwrap();
-        let projected = crate::search_query::search_result_from_ed2k(
+        let update = crate::search_observations::ed2k(
             &search.id,
             &request,
-            "server",
-            Some(reporter),
-            raw.clone(),
-        );
-        let update = crate::search_observations::ed2k(
-            projected,
             emulebb_metadata::MetadataObservationOrigin::Server,
             Some(reporter),
-            &raw,
+            raw,
         );
         core.apply_search_live_update(&search.id, &request, update)
             .await
@@ -890,18 +884,12 @@ async fn deleting_searches_cancels_pending_network_work() {
     raw.file_size = Some(4096);
     raw.source_count = Some(7);
     let reporter = "192.0.2.4:4661".parse().unwrap();
-    let projected = crate::search_query::search_result_from_ed2k(
+    let update = crate::search_observations::ed2k(
         &first.id,
         &first_request,
-        "server",
-        Some(reporter),
-        raw.clone(),
-    );
-    let update = crate::search_observations::ed2k(
-        projected,
         emulebb_metadata::MetadataObservationOrigin::Server,
         Some(reporter),
-        &raw,
+        raw,
     );
     core.apply_search_live_update(&first.id, &first_request, update)
         .await
@@ -2424,18 +2412,12 @@ async fn search_filter_evidence_survives_retry_qualification_and_stop() {
         raw.file_size = Some(4096);
         raw.complete_source_count = complete;
         let reporter = Some("192.0.2.4:4661".parse().unwrap());
-        let mapped = crate::search_query::search_result_from_ed2k(
+        crate::search_observations::ed2k(
             id,
             &spec,
-            "global",
-            reporter,
-            raw.clone(),
-        );
-        crate::search_observations::ed2k(
-            mapped,
             emulebb_metadata::MetadataObservationOrigin::Global,
             reporter,
-            &raw,
+            raw,
         )
     };
     assert_eq!(search.progress.observed_candidates, 0);
@@ -2555,18 +2537,12 @@ async fn raw_search_evidence_counts_once_survives_filters_and_freezes_terminal_m
     let mut raw = crate::search_observations::tests::raw_file();
     raw.file_size = Some(2048);
     let update = |raw: &emulebb_ed2k::ed2k_server::Ed2kSearchFile| {
-        let mapped = crate::search_query::search_result_from_ed2k(
+        crate::search_observations::ed2k(
             &search.id,
             &request,
-            "server",
-            Some(reporter),
-            raw.clone(),
-        );
-        crate::search_observations::ed2k(
-            mapped,
             emulebb_metadata::MetadataObservationOrigin::Server,
             Some(reporter),
-            raw,
+            raw.clone(),
         )
     };
     core.apply_search_live_update(&search.id, &request, update(&raw))

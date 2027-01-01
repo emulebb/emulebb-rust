@@ -41,18 +41,12 @@ async fn observe(core: &EmulebbCore, session: &Search) {
     let mut raw = crate::search_observations::tests::raw_file();
     raw.file_size = Some(4096);
     let reporter = Some("192.0.2.9:4661".parse().unwrap());
-    let result = crate::search_query::search_result_from_ed2k(
+    let update = crate::search_observations::ed2k(
         &session.id,
         &session.spec,
-        "server",
-        reporter,
-        raw.clone(),
-    );
-    let update = crate::search_observations::ed2k(
-        result,
         emulebb_metadata::MetadataObservationOrigin::Server,
         reporter,
-        &raw,
+        raw,
     );
     core.apply_search_live_update(&session.id, &session.spec, update)
         .await
@@ -245,12 +239,10 @@ async fn oversized_kad_votes_finish_once_and_release_the_lane_and_owner() {
             vec![Tag::filename("Sample.bin"), Tag::filesize(4096)],
         );
         raw.reporter_endpoint = Some("192.0.2.1:4672".parse().unwrap());
-        let result =
-            crate::search_query::search_result_from_kad(&session.id, &session.spec, raw.clone());
         core.apply_search_live_update(
             &session.id,
             &session.spec,
-            crate::search_observations::kad(result, &raw),
+            crate::search_observations::kad(&session.id, &session.spec, raw),
         )
         .await
         .unwrap();

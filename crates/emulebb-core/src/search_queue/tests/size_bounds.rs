@@ -1,6 +1,6 @@
 //! Queue identity must preserve the exact size evidence used by the final filter.
 use super::*;
-use crate::{EmulebbCore, FileIndex, search_observations, search_query, unique_runtime_dir};
+use crate::{EmulebbCore, FileIndex, search_observations, unique_runtime_dir};
 
 async fn deliver_sizes(core: &EmulebbCore, session: &crate::Search) {
     core.update_search_status(&session.id, "running", None, Some("server"))
@@ -9,18 +9,12 @@ async fn deliver_sizes(core: &EmulebbCore, session: &crate::Search) {
         let mut raw = search_observations::tests::raw_file();
         raw.file_hash.0[0] = id;
         raw.file_size = size;
-        let projected = search_query::search_result_from_ed2k(
+        let update = search_observations::ed2k(
             &session.id,
             &session.spec,
-            "server",
-            None,
-            raw.clone(),
-        );
-        let update = search_observations::ed2k(
-            projected,
             emulebb_metadata::MetadataObservationOrigin::Server,
             None,
-            &raw,
+            raw,
         );
         core.apply_search_live_update(&session.id, &session.spec, update)
             .await

@@ -2447,18 +2447,12 @@ async fn publish_server_search_result(
     raw.file_size = size;
     raw.aich_hash = aich.map(|root| data_encoding::BASE32.encode(&root));
     let reporter = "192.0.2.4:4661".parse().unwrap();
-    let projected = crate::search_query::search_result_from_ed2k(
+    let update = crate::search_observations::ed2k(
         &search.id,
         &search.spec,
-        "server",
-        Some(reporter),
-        raw.clone(),
-    );
-    let update = crate::search_observations::ed2k(
-        projected,
         emulebb_metadata::MetadataObservationOrigin::Server,
         Some(reporter),
-        &raw,
+        raw,
     );
     core.apply_search_live_update(&search.id, &search.spec, update)
         .await

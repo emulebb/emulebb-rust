@@ -805,18 +805,12 @@ async fn global_search_retains_tcp_rows_and_both_incomplete_reasons_after_restar
     let search = core.create_search(request.clone()).await.unwrap();
     let raw = crate::search_observations::tests::raw_file();
     let reporter = "192.0.2.4:4661".parse().unwrap();
-    let mapped = crate::search_query::search_result_from_ed2k(
+    let update = crate::search_observations::ed2k(
         &search.id,
         &request,
-        "server",
-        Some(reporter),
-        raw.clone(),
-    );
-    let update = crate::search_observations::ed2k(
-        mapped,
         emulebb_metadata::MetadataObservationOrigin::Server,
         Some(reporter),
-        &raw,
+        raw,
     );
     core.apply_search_live_update(&search.id, &request, update)
         .await
