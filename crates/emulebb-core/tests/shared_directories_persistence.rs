@@ -48,6 +48,71 @@ async fn shared_directory_roots_survive_core_restart() {
 }
 
 #[tokio::test]
+async fn deleting_an_offline_root_keeps_its_tree_unshared_after_restart_and_reattachment() {
+    let dir = unique_test_dir("removed-offline-root");
+    let transfer_root = dir.join("transfers");
+    let metadata = dir.join("metadata.sqlite");
+    let removable = dir.join("removable");
+    let detached = dir.join("detached");
+    let keep = dir.join("keep");
+    fs::create_dir_all(removable.join("nested")).unwrap();
+    fs::create_dir(&keep).unwrap();
+    fs::write(removable.join("top.bin"), b"top-level file").unwrap();
+    fs::write(removable.join("nested/private.bin"), b"removable file").unwrap();
+    fs::write(keep.join("public.bin"), b"available file").unwrap();
+
+    let open =
+        || EmulebbCore::new("test", FileIndex::open(&metadata).unwrap(), &transfer_root).unwrap();
+    let (removed_id, private_hash, public_hash) = {
+        let core = open();
+        let id = core
+            .create_library_root(&removable.display().to_string(), true)
+            .await
+            .unwrap()
+            .unwrap()
+            .value()
+            .id;
+        core.create_library_root(&keep.display().to_string(), false)
+            .await
+            .unwrap()
+            .unwrap();
+        let shared = core.reload_shared_directories().await.unwrap();
+        require_share_by_name(&shared, "top.bin");
+        let private = require_share_by_name(&shared, "private.bin").hash;
+        let public = require_share_by_name(&shared, "public.bin").hash;
+
+        fs::rename(&removable, &detached).unwrap();
+        let available = core.reload_shared_directories().await.unwrap();
+        assert_eq!(shared_file_names(available), ["public.bin"]);
+        assert!(matches!(
+            core.delete_library_root(id).await.unwrap(),
+            emulebb_metadata::MetadataLibraryRootDelete::Deleted(_)
+        ));
+        (id, private, public)
+    };
+
+    let reloaded = open();
+    assert!(
+        reloaded
+            .library_root(removed_id)
+            .await
+            .unwrap()
+            .value()
+            .is_none()
+    );
+    assert!(reloaded.share(&private_hash).await.is_none());
+    fs::rename(&detached, &removable).unwrap();
+    let shares = reloaded.reload_shared_directories().await.unwrap();
+    assert_eq!(shared_file_names(shares), ["public.bin"]);
+    assert!(reloaded.share(&private_hash).await.is_none());
+    assert!(reloaded.share(&public_hash).await.is_some());
+    let roots = reloaded.shared_directories().await.roots;
+    assert_eq!(roots.len(), 1);
+    let expected = keep.canonicalize().unwrap().display().to_string();
+    assert_eq!(roots[0].path, normal_path_display(&expected));
+}
+
+#[tokio::test]
 async fn shared_directory_reload_always_shares_folder_tree() {
     let runtime_dir = unique_test_dir("shared-directory-tree");
     let transfer_root = runtime_dir.join("transfers");
