@@ -318,13 +318,19 @@ impl KadPublishSchedule {
             && self.keyword_target_available(keyword, now)
     }
 
-    fn keyword_file_due(&self, file_hash: &str, keyword: &str, now: Instant) -> bool {
-        let last_publish = self
-            .files
+    fn last_keyword(&self, file_hash: &str, keyword: &str) -> Option<i64> {
+        self.files
             .get(file_hash)
             .and_then(|state| state.keywords.get(keyword))
-            .copied();
-        last_publish.is_none_or(|last| {
+            .copied()
+    }
+
+    pub(super) fn has_keyword_clock(&self, file_hash: &str, keyword: &str) -> bool {
+        self.last_keyword(file_hash, keyword).is_some()
+    }
+
+    fn keyword_file_due(&self, file_hash: &str, keyword: &str, now: Instant) -> bool {
+        self.last_keyword(file_hash, keyword).is_none_or(|last| {
             elapsed_since_publish(self.monotonic_nanos(now), last) >= KAD_KEYWORD_REPUBLISH_INTERVAL
         })
     }
@@ -573,11 +579,7 @@ impl KadPublishSchedule {
         keyword: &str,
         started_at: Instant,
     ) -> bool {
-        self.files
-            .get(file_hash)
-            .and_then(|state| state.keywords.get(keyword))
-            .copied()
-            == Some(self.monotonic_nanos(started_at))
+        self.last_keyword(file_hash, keyword) == Some(self.monotonic_nanos(started_at))
     }
 
     pub(crate) fn owns_notes_attempt(&self, file_hash: &str, started_at: Instant) -> bool {
@@ -620,14 +622,24 @@ impl KadPublishSchedule {
         attempt
     }
 
+    fn last_source(&self, file_hash: &str) -> Option<SourcePublication> {
+        self.files
+            .get(file_hash)
+            .and_then(|state| state.last_source.started())
+    }
+
+    // A retired route can make a refresh due early. Its prior clock still
+    // distinguishes the file from one without a source publication.
+    pub(super) fn has_source_clock(&self, file_hash: &str) -> bool {
+        self.last_source(file_hash).is_some()
+    }
+
     pub(crate) fn owns_source_attempt(
         &self,
         file_hash: &str,
         attempt: SourcePublishAttempt,
     ) -> bool {
-        self.files
-            .get(file_hash)
-            .and_then(|state| state.last_source.started())
+        self.last_source(file_hash)
             .filter(|source| self.current_source(source, None))
             .and_then(SourcePublication::attempt)
             == Some(attempt)
@@ -639,9 +651,7 @@ impl KadPublishSchedule {
         file_hash: &str,
         attempt: SourcePublishAttempt,
     ) -> bool {
-        self.files
-            .get(file_hash)
-            .and_then(|state| state.last_source.started())
+        self.last_source(file_hash)
             .and_then(SourcePublication::attempt)
             == Some(attempt)
     }
@@ -736,9 +746,7 @@ impl KadPublishSchedule {
         now_instant: Instant,
         now_unix_ms: i64,
     ) -> i64 {
-        self.files
-            .get(file_hash)
-            .and_then(|state| state.last_source.started())
+        self.last_source(file_hash)
             .filter(|source| self.current_source(source, None))
             .map(|source| self.publish_wall_ms(source.at_nanos, now_instant, now_unix_ms))
             .unwrap_or(0)

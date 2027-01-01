@@ -4826,7 +4826,14 @@ async fn publish_kad_due_shared_files(
                 let dht = runtime.dht.clone();
                 let file_hash_text = entry.file_hash.clone();
                 let fanout = network.kad_publish_contact_fanout;
-                let started_at = now;
+                // Candidate selection can await I/O across a reporting boundary.
+                let started_at = Instant::now();
+                active_counts.capacity.admitted(
+                    KadSharedPublishKind::Source,
+                    file_hash,
+                    started_at,
+                    schedule.has_source_clock(&file_hash_text),
+                );
                 let attempt = mark_kad_source_publish_started(
                     &runtime.metadata_store,
                     schedule,
@@ -4837,9 +4844,6 @@ async fn publish_kad_due_shared_files(
                 );
                 runtime.file_publication.source_started(&file_hash_text);
                 available_publish_starts = available_publish_starts.saturating_sub(1);
-                active_counts
-                    .capacity
-                    .admitted(KadSharedPublishKind::Source, file_hash);
                 active_counts.started(KadSharedPublishKind::Source);
                 let buddy_lease = match &proof {
                     SourceRouteProof::Buddy(lease) => Some(lease.clone()),
@@ -4923,21 +4927,21 @@ async fn publish_kad_due_shared_files(
                 } else {
                     keyword_attempted += 1;
                     attempted_this_file = true;
-                    let keyword_file_hashes: Vec<String> = keyword_entries
-                        .iter()
-                        .map(|(file_hash, _, _)| file_hash.clone())
-                        .collect();
-                    let (keyword_entries, pending): (Vec<_>, HashMap<_, _>) = keyword_entries
-                        .into_iter()
-                        .map(|(_, entry, ticket)| {
-                            let hash = entry.file_hash.0;
-                            (entry, (hash, ticket))
-                        })
-                        .unzip();
-                    for hash in pending.keys() {
-                        active_counts
-                            .capacity
-                            .admitted(KadSharedPublishKind::Keyword, Ed2kHash(*hash));
+                    let started_at = Instant::now();
+                    let count = keyword_entries.len();
+                    let mut keyword_file_hashes = Vec::with_capacity(count);
+                    let mut packet = Vec::with_capacity(count);
+                    let mut pending = HashMap::with_capacity(count);
+                    for (hash, entry, ticket) in keyword_entries {
+                        active_counts.capacity.admitted(
+                            KadSharedPublishKind::Keyword,
+                            entry.file_hash,
+                            started_at,
+                            schedule.has_keyword_clock(&hash, &keyword),
+                        );
+                        pending.insert(entry.file_hash.0, ticket);
+                        packet.push(entry);
+                        keyword_file_hashes.push(hash);
                     }
                     let advertisements = Arc::new(pending);
                     let guard = {
@@ -4948,7 +4952,6 @@ async fn publish_kad_due_shared_files(
                     };
                     let dht = runtime.dht.clone();
                     let fanout = network.kad_publish_contact_fanout;
-                    let started_at = now;
                     mark_kad_keyword_publish_started(
                         &runtime.metadata_store,
                         schedule,
@@ -4966,7 +4969,7 @@ async fn publish_kad_due_shared_files(
                         let result = dht
                             .publish_keyword_entries_while_current(
                                 keyword_hash,
-                                keyword_entries,
+                                packet,
                                 RpcWorkClass::Publish,
                                 fanout,
                                 guard,
@@ -5222,7 +5225,10 @@ async fn drain_completed_kad_publish_tasks(
                 continue;
             }
         };
-        let elapsed_ms = outcome.started_at.elapsed().as_millis() as u64;
+        let finished_at = Instant::now();
+        let elapsed_ms = finished_at
+            .saturating_duration_since(outcome.started_at)
+            .as_millis() as u64;
         active_counts.finished(outcome.kind);
         let keyword = outcome.keyword.as_ref().map(|(term, _)| term.as_str());
         // Reconcile per file. An old batch can still own some of its rows.
@@ -5290,6 +5296,7 @@ async fn drain_completed_kad_publish_tasks(
             outcome.kind,
             &outcome.file_hashes,
             outcome.started_at,
+            finished_at,
             acknowledged,
         );
         match result {

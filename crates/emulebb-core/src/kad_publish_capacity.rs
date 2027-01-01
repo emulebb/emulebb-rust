@@ -9,10 +9,10 @@ use super::{
 };
 use emulebb_kad_dht::{RpcObservabilitySnapshot, RpcWorkClass};
 use emulebb_kad_proto::Ed2kHash;
-use std::{
-    collections::HashMap,
-    time::{Duration, Instant},
-};
+use std::time::{Duration, Instant};
+
+mod window;
+use window::Window;
 
 /// Charge work to the current tick. Keep the monotonic cadence through
 /// ordinary scheduler jitter, but never replay missed publication bursts.
@@ -147,49 +147,6 @@ pub(super) struct Network {
     pub traffic: Traffic,
 }
 
-#[derive(Debug)]
-struct Window {
-    start: Instant,
-    files: HashMap<[u8; 16], u8>,
-    attempted: [usize; 2],
-    accepted: [usize; 2],
-    truncated: bool,
-}
-
-impl Window {
-    fn new(start: Instant) -> Self {
-        Self {
-            start,
-            files: HashMap::new(),
-            attempted: [0; 2],
-            accepted: [0; 2],
-            truncated: false,
-        }
-    }
-
-    fn observe(&mut self, kind: Kind, hash: Ed2kHash, ack: bool) {
-        let i = match kind {
-            Kind::Source => 0,
-            Kind::Keyword => 1,
-            Kind::Notes => return,
-        };
-        if self.files.len() >= MAX_IDENTITIES && !self.files.contains_key(&hash.0) {
-            self.truncated = true;
-            return;
-        }
-        let state = self.files.entry(hash.0).or_default();
-        let mask = 1 << (i * 2 + usize::from(ack));
-        if *state & mask == 0 {
-            if ack {
-                self.accepted[i] += 1
-            } else {
-                self.attempted[i] += 1
-            }
-            *state |= mask;
-        }
-    }
-}
-
 #[derive(Debug, Clone, Copy)]
 struct Service {
     elapsed_ms: usize,
@@ -277,8 +234,21 @@ impl Capacity {
         }
     }
 
-    pub(super) fn admitted(&mut self, kind: Kind, hash: Ed2kHash) {
-        self.window.observe(kind, hash, false);
+    fn advance_window(&mut self, now: Instant) {
+        if now < self.window.start {
+            return;
+        }
+        if let Some(closed) = self.window.advance(now) {
+            closed.log();
+        }
+        self.coverage.window_seconds = now.saturating_duration_since(self.window.start).as_secs();
+    }
+
+    pub(super) fn admitted(&mut self, kind: Kind, hash: Ed2kHash, started: Instant, refresh: bool) {
+        self.advance_window(started);
+        if started >= self.window.start {
+            self.window.admit(kind, hash, refresh);
+        }
     }
 
     pub(super) fn completed(
@@ -286,17 +256,22 @@ impl Capacity {
         kind: Kind,
         hashes: &[String],
         started: Instant,
+        finished: Instant,
         success: bool,
     ) {
+        let elapsed = finished.saturating_duration_since(started);
         match kind {
-            Kind::Source => self.source.observe(started.elapsed(), success),
-            Kind::Keyword => self.keyword.observe(started.elapsed(), success),
+            Kind::Source => self.source.observe(elapsed, success),
+            Kind::Keyword => self.keyword.observe(elapsed, success),
             Kind::Notes => return,
         }
+        // An ACK belongs to this interval only if we admitted and observed
+        // it here. A completion can be reaped before the next scheduler tick.
+        self.advance_window(finished);
         if success && started >= self.window.start {
             for hash in hashes {
                 if let Ok(id) = hash.parse() {
-                    self.window.observe(kind, id, true);
+                    self.window.acknowledge(kind, id);
                 }
             }
         }
@@ -450,9 +425,7 @@ impl Capacity {
     }
 
     fn sample_demand(&mut self, now: Instant, demand: PublishDemand) {
-        if now.saturating_duration_since(self.window.start).as_secs() >= SOURCE_SECONDS as u64 {
-            self.window = Window::new(now);
-        }
+        self.advance_window(now);
         let coverage = &mut self.coverage;
         coverage.eligible_files = demand.eligible;
         coverage.first_source_due = demand.source_first;
@@ -462,7 +435,6 @@ impl Capacity {
         coverage.max_source_overdue_millis = millis(demand.max_source_overdue);
         coverage.max_keyword_overdue_millis = millis(demand.max_keyword_overdue);
         coverage.index_complete = demand.complete;
-        coverage.window_seconds = now.saturating_duration_since(self.window.start).as_secs();
     }
 
     /// An idle publisher keeps historical ACK counts until the end of the
@@ -538,12 +510,13 @@ impl Capacity {
     }
 
     pub(super) fn snapshot(&self) -> KadPublishCoverage {
+        let counts = self.window.counts;
         KadPublishCoverage {
-            attempted_files: self.window.attempted[0],
-            acknowledged_files: self.window.accepted[0],
-            attempted_keyword_files: self.window.attempted[1],
-            acknowledged_keyword_files: self.window.accepted[1],
-            counts_truncated: self.window.truncated,
+            attempted_files: counts.source.attempted,
+            acknowledged_files: counts.source.acknowledged,
+            attempted_keyword_files: counts.keyword.attempted,
+            acknowledged_keyword_files: counts.keyword.acknowledged,
+            counts_truncated: counts.truncated,
             ..self.coverage.clone()
         }
     }

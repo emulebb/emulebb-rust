@@ -604,6 +604,12 @@ async fn keyword_batch_completion_preserves_last_success_until_one_contact_acks_
     for fully_acked in [0, 1] {
         let started_at = Instant::now();
         for file in &files {
+            active.capacity.admitted(
+                KadSharedPublishKind::Keyword,
+                file.parse().unwrap(),
+                started_at,
+                schedule.has_keyword_clock(file, keyword),
+            );
             schedule.mark_keyword_published(file, keyword, started_at);
         }
         active.started(KadSharedPublishKind::Keyword);
@@ -655,6 +661,9 @@ async fn keyword_batch_completion_preserves_last_success_until_one_contact_acks_
             }
         }
         assert_eq!(published_count, fully_acked as usize * files.len());
+        let coverage = active.capacity.snapshot();
+        assert_eq!(coverage.attempted_keyword_files, files.len());
+        assert_eq!(coverage.acknowledged_keyword_files, published_count);
         let diagnostics = kad_publish_diagnostics::snapshot(&runtime.diagnostics);
         assert_eq!(diagnostics.keyword_published_total, published_count);
         assert_eq!(diagnostics.keyword_acked_contacts_total, fully_acked);
@@ -687,6 +696,119 @@ async fn only_acknowledged_source_and_notes_count_as_published() {
     }
 }
 
+async fn settle_keywords(
+    runtime: &KadPublishLoopRuntime,
+    schedule: &mut kad_publish_schedule::KadPublishSchedule,
+    tasks: &mut JoinSet<KadSharedPublishOutcome>,
+    active: &mut KadSharedPublishActiveCounts,
+) -> usize {
+    let mut published_count = 0;
+    while !tasks.is_empty() {
+        drain_completed_kad_publish_tasks(
+            runtime,
+            schedule,
+            tasks,
+            &mut PublishAttemptStats::default(),
+            &mut PublishAttemptStats::default(),
+            &mut PublishAttemptStats::default(),
+            &mut published_count,
+            &mut 0,
+            &mut 0,
+            active,
+        )
+        .await;
+    }
+    published_count
+}
+
+#[tokio::test]
+async fn a_pruned_keyword_cannot_regain_its_siblings_ack_after_mutation() {
+    use super::kad_publish_candidates::ranked_publication_fixture;
+
+    let runtime = publish_loop_fixture("kad-keyword-mutation").await;
+    let catalog = runtime.transfer_runtime.shared_catalog();
+    let entries = [ranked_publication_fixture(1), ranked_publication_fixture(2)];
+    let files = entries.each_ref().map(|entry| entry.file_hash.clone());
+    let ids = files
+        .each_ref()
+        .map(|file| file.parse::<Ed2kHash>().unwrap());
+    catalog.write().await.replace_with(Vec::from(entries));
+    let tickets = {
+        let view = catalog.read().await;
+        ids.map(|id| {
+            view.watch_advertisement(id, AdvertisementKind::Keyword)
+                .unwrap()
+        })
+    };
+
+    let mut active = KadSharedPublishActiveCounts::default();
+    let mut schedule = kad_publish_schedule::KadPublishSchedule::new();
+    let kind = KadSharedPublishKind::Keyword;
+    let term = "alpha";
+    let started_at = Instant::now();
+    for id in ids {
+        active.capacity.admitted(kind, id, started_at, false);
+    }
+    active.started(kind);
+    mark_kad_keyword_publish_started(
+        &runtime.metadata_store,
+        &mut schedule,
+        &files,
+        term,
+        started_at,
+        unix_time_millis(),
+    );
+    runtime.file_publication.keyword_started(&files, term);
+
+    // Pruning sees an active writer. By the time the sibling is
+    // acknowledged, its neighbor is eligible for a new search again.
+    let writer = runtime
+        .transfer_runtime
+        .begin_shared_file_mutation(&[ids[0].0])
+        .unwrap();
+    let dispatch = tickets[0].clone();
+    assert!(!dispatch.is_current());
+    assert!(tickets[1].is_current());
+    drop(writer);
+    let fresh = catalog
+        .read()
+        .await
+        .watch_advertisement(ids[0], AdvertisementKind::Keyword)
+        .unwrap();
+    assert!(fresh.is_current());
+
+    let mut tasks = JoinSet::new();
+    let outcome = KadSharedPublishOutcome {
+        advertisements: Arc::new(ids.into_iter().map(|id| id.0).zip(tickets).collect()),
+        kind,
+        file_hashes: files.to_vec(),
+        keyword: Some((term.to_owned(), keyword_target(term))),
+        source: None,
+        started_at,
+        result: Ok(PublishAttemptStats {
+            attempted_contacts: 1,
+            acked_contacts: 1,
+            fully_acked_keyword_contacts: 1,
+            ..Default::default()
+        }),
+    };
+    tasks.spawn(async move { outcome });
+    let count = settle_keywords(&runtime, &mut schedule, &mut tasks, &mut active).await;
+    assert_eq!(count, 1);
+    assert!(!dispatch.is_current());
+    assert!(fresh.is_current());
+    assert_eq!(active.capacity.snapshot().acknowledged_keyword_files, 1);
+    assert!(!schedule.owns_keyword_attempt(&files[0], term, started_at));
+    assert!(schedule.owns_keyword_attempt(&files[1], term, started_at));
+    let rows = runtime
+        .metadata_store
+        .load_kad_outbound_publish_schedule()
+        .unwrap()
+        .publishes;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].file_hash, files[1]);
+}
+
 #[tokio::test]
 async fn stale_keyword_ack_and_busy_outcomes_settle_only_the_original_rows() {
     let runtime = publish_loop_fixture("kad-publication-replacement").await;
@@ -695,12 +817,17 @@ async fn stale_keyword_ack_and_busy_outcomes_settle_only_the_original_rows() {
     let target = keyword_target(keyword);
     let retired = "retired";
     let mut schedule = kad_publish_schedule::KadPublishSchedule::new();
+    let mut active = KadSharedPublishActiveCounts::default();
     let started_at = Instant::now();
     let replacement = started_at + Duration::from_secs(2);
-    let mut active = KadSharedPublishActiveCounts::default();
     let mut tasks = JoinSet::new();
-    let mut published_count = 0;
     for hash in &files {
+        active.capacity.admitted(
+            KadSharedPublishKind::Keyword,
+            hash.parse().unwrap(),
+            started_at,
+            false,
+        );
         schedule.mark_keyword_published(hash, keyword, started_at);
     }
     schedule.mark_notes_published(&files[0], started_at);
@@ -769,22 +896,11 @@ async fn stale_keyword_ack_and_busy_outcomes_settle_only_the_original_rows() {
         active.started(outcome.kind);
         tasks.spawn(async move { outcome });
     }
-    while !tasks.is_empty() {
-        drain_completed_kad_publish_tasks(
-            &runtime,
-            &mut schedule,
-            &mut tasks,
-            &mut PublishAttemptStats::default(),
-            &mut PublishAttemptStats::default(),
-            &mut PublishAttemptStats::default(),
-            &mut published_count,
-            &mut 0,
-            &mut 0,
-            &mut active,
-        )
-        .await;
-    }
+    let published_count = settle_keywords(&runtime, &mut schedule, &mut tasks, &mut active).await;
     assert_eq!(published_count, 1);
+    let coverage = active.capacity.snapshot();
+    assert_eq!(coverage.attempted_keyword_files, 2);
+    assert_eq!(coverage.acknowledged_keyword_files, 1);
     assert!(schedule.owns_keyword_attempt(&files[0], keyword, replacement));
     assert!(schedule.owns_notes_attempt(&files[0], replacement));
     // A live sibling still reports load for the whole word. A fully

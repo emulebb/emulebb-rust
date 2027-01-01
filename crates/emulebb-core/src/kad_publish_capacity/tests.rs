@@ -353,10 +353,10 @@ fn attempts_are_distinct_per_lane_and_late_acks_do_not_credit_the_next_window() 
     let hash = Ed2kHash([23; 16]);
     let mut capacity = Capacity::new(now);
     for _ in 0..5 {
-        capacity.admitted(Kind::Source, hash);
-        capacity.admitted(Kind::Keyword, hash);
-        capacity.completed(Kind::Source, &[hash.to_string()], now, true);
-        capacity.completed(Kind::Keyword, &[hash.to_string()], now, false);
+        capacity.admitted(Kind::Source, hash, now, false);
+        capacity.admitted(Kind::Keyword, hash, now, false);
+        capacity.completed(Kind::Source, &[hash.to_string()], now, now, true);
+        capacity.completed(Kind::Keyword, &[hash.to_string()], now, now, false);
     }
     let sample = capacity.snapshot();
     assert_eq!((sample.attempted_files, sample.acknowledged_files), (1, 1));
@@ -373,7 +373,212 @@ fn attempts_are_distinct_per_lane_and_late_acks_do_not_credit_the_next_window() 
         network(),
         false,
     );
-    capacity.completed(Kind::Source, &[hash.to_string()], now, true);
+    capacity.completed(
+        Kind::Source,
+        &[hash.to_string()],
+        now,
+        now + Duration::from_secs(SOURCE_SECONDS as u64),
+        true,
+    );
     assert_eq!(capacity.snapshot().acknowledged_files, 0);
     assert_eq!(capacity.snapshot().attempted_files, 0);
+}
+
+#[test]
+fn an_ack_needs_an_admission_in_the_same_lane_and_window() {
+    let start = Instant::now();
+    let mut capacity = Capacity::new(start);
+    let hash = Ed2kHash([33; 16]);
+    capacity.admitted(Kind::Source, hash, start, false);
+    capacity.completed(Kind::Keyword, &[hash.to_string()], start, start, true);
+    capacity.completed(
+        Kind::Source,
+        &[Ed2kHash([34; 16]).to_string()],
+        start,
+        start,
+        true,
+    );
+    let observed = capacity.snapshot();
+    assert_eq!(observed.acknowledged_keyword_files, 0);
+    assert_eq!(observed.acknowledged_files, 0);
+}
+
+#[test]
+fn publication_periods_keep_the_original_boundary_after_an_idle_gap() {
+    let start = Instant::now();
+    let mut capacity = Capacity::new(start);
+    let period = Duration::from_secs(SOURCE_SECONDS as u64);
+    capacity.pause(
+        start + period * 3 + Duration::from_secs(7),
+        BASE_PPS,
+        lot(1),
+    );
+    assert_eq!(capacity.snapshot().window_seconds, 7);
+    capacity.adjust(start + period * 4, lot(1), network(), false);
+    assert_eq!(capacity.snapshot().window_seconds, 0);
+}
+
+#[test]
+fn a_keyword_hash_stays_with_its_first_term_cohort_through_retries() {
+    use crate::kad_publish_schedule::KadPublishSchedule;
+    use emulebb_metadata::{
+        MetadataKadOutboundKeyword, MetadataKadOutboundPublish, MetadataKadOutboundPublishKey,
+    };
+
+    let start = Instant::now();
+    let mut schedule = KadPublishSchedule::new();
+    let hash = Ed2kHash([11; 16]);
+    let second = Ed2kHash([12; 16]);
+    let file = hash.to_string();
+    let wall = 1_700_000_000;
+    for key in [
+        MetadataKadOutboundPublishKey::Source,
+        MetadataKadOutboundPublishKey::Keyword(MetadataKadOutboundKeyword::new("archive").unwrap()),
+    ] {
+        schedule.hydrate_published(
+            MetadataKadOutboundPublish {
+                file_hash: file.clone(),
+                key,
+                published_at_s: wall - 90_000,
+                source_route: None,
+            },
+            wall,
+            start,
+        );
+    }
+    assert!(schedule.has_source_clock(&file));
+    assert!(schedule.has_keyword_clock(&file, "archive"));
+    assert!(!schedule.has_keyword_clock(&file, "garden"));
+    let mut window = Window::new(start);
+    window.admit(Kind::Source, hash, schedule.has_source_clock(&file));
+    window.admit(
+        Kind::Keyword,
+        hash,
+        schedule.has_keyword_clock(&file, "garden"),
+    );
+    window.admit(
+        Kind::Keyword,
+        hash,
+        schedule.has_keyword_clock(&file, "archive"),
+    );
+    window.admit(Kind::Keyword, second, true);
+    window.admit(Kind::Keyword, second, false);
+    for _ in 0..2 {
+        window.acknowledge(Kind::Keyword, second);
+        window.acknowledge(Kind::Keyword, hash);
+        window.acknowledge(Kind::Source, hash);
+    }
+    let closed = window
+        .advance(start + Duration::from_secs(SOURCE_SECONDS as u64))
+        .unwrap();
+    assert_eq!(closed.counts.source.refresh_acknowledged, 1);
+    let k = closed.counts.keyword;
+    assert_eq!((k.attempted, k.acknowledged), (2, 2));
+    assert_eq!((k.refresh_attempted, k.refresh_acknowledged), (1, 1));
+    assert_eq!(window.counts.source.attempted, 0);
+    assert_eq!(window.counts.keyword.acknowledged, 0);
+}
+
+#[test]
+fn a_full_window_keeps_both_lanes_for_tracked_files_and_resets_truncation() {
+    let start = Instant::now();
+    let mut window = Window::new(start);
+    for id in 0..MAX_IDENTITIES {
+        window.admit(Kind::Source, Ed2kHash((id as u128).to_be_bytes()), false);
+    }
+    assert!(!window.counts.truncated);
+    let overflow = Ed2kHash([0xff; 16]);
+    window.admit(Kind::Keyword, overflow, false);
+    window.acknowledge(Kind::Keyword, overflow);
+    let known = Ed2kHash([0; 16]);
+    window.admit(Kind::Keyword, known, true);
+    window.acknowledge(Kind::Keyword, known);
+    window.acknowledge(Kind::Source, known);
+    let totals = window
+        .advance(start + Duration::from_secs(SOURCE_SECONDS as u64))
+        .unwrap()
+        .counts;
+    assert!(totals.truncated);
+    assert_eq!(totals.source.attempted, MAX_IDENTITIES);
+    assert_eq!(totals.source.acknowledged, 1);
+    assert_eq!(totals.keyword.attempted, 1);
+    assert_eq!(totals.keyword.refresh_acknowledged, 1);
+    assert!(!window.counts.truncated);
+    window.admit(Kind::Source, overflow, true);
+    assert_eq!(window.counts.source.refresh_attempted, 1);
+}
+
+#[test]
+fn a_completion_reaped_after_the_boundary_cannot_reopen_its_window() {
+    let period = Duration::from_secs(SOURCE_SECONDS as u64);
+    let prior = Instant::now();
+    let now = prior + period;
+    let mut capacity = Capacity::new(prior);
+    let hash = Ed2kHash([7; 16]);
+    capacity.admitted(Kind::Source, hash, prior, false);
+    // No demand sample between dispatch and completion.
+    capacity.completed(Kind::Source, &[hash.to_string()], prior, now, true);
+    assert_eq!(capacity.window.start, prior + period);
+    assert_eq!(capacity.snapshot().attempted_files, 0);
+    assert_eq!(capacity.snapshot().acknowledged_files, 0);
+    capacity.admitted(Kind::Source, hash, now, true);
+    capacity.completed(Kind::Source, &[hash.to_string()], prior, now, true);
+    assert_eq!(capacity.snapshot().acknowledged_files, 0);
+}
+
+#[test]
+fn a_delayed_tick_logs_one_path_free_publication_record_with_exact_counts() {
+    use std::{
+        io::Write,
+        sync::{Arc, Mutex},
+    };
+
+    #[derive(Default, Clone)]
+    struct Sink(Arc<Mutex<Vec<u8>>>);
+    impl Write for Sink {
+        fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(data);
+            Ok(data.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let out = Sink::default();
+    let handle = out.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .json()
+        .without_time()
+        .with_writer(move || handle.clone())
+        .finish();
+    let start = Instant::now();
+    let mut capacity = Capacity::new(start);
+    let period = Duration::from_secs(SOURCE_SECONDS as u64);
+    let first = Ed2kHash([1; 16]);
+    let other = Ed2kHash([2; 16]);
+    capacity.admitted(Kind::Keyword, first, start, false);
+    capacity.admitted(Kind::Source, first, start, true);
+    capacity.completed(Kind::Source, &[first.to_string()], start, start, true);
+    tracing::subscriber::with_default(subscriber, || {
+        capacity.pause(start + period - Duration::from_nanos(1), BASE_PPS, lot(0));
+        capacity.admitted(Kind::Source, other, start + period * 3, true);
+        capacity.pause(start + period * 3, BASE_PPS, lot(0));
+    });
+    let event: serde_json::Value = serde_json::from_slice(&out.0.lock().unwrap()).unwrap();
+    assert_eq!(event["target"], "emulebb_core::kad_publish_capacity");
+    assert_eq!(event["level"], "INFO");
+    assert_eq!(
+        event["fields"],
+        serde_json::json!({
+            "message":"Kad publication window completed",
+            "window_seconds":18000, "window_index":1, "skipped_windows":2, "counts_truncated":false,
+            "source_attempted":1, "source_acknowledged":1,
+            "source_refresh_attempted":1, "source_refresh_acknowledged":1,
+            "keyword_attempted":1, "keyword_acknowledged":0,
+            "keyword_refresh_attempted":0, "keyword_refresh_acknowledged":0
+        })
+    );
+    let next = capacity.window.advance(start + period * 4).unwrap();
+    assert_eq!((next.index, next.skipped), (4, 0));
+    assert_eq!(next.counts.source.attempted, 1);
 }

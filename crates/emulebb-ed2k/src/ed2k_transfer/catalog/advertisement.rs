@@ -102,6 +102,7 @@ impl Advertisement {
             // No socket or catalog lock is held. A write in progress has
             // yet to establish whether another eligible copy will survive.
             let Ok(state) = authority.stripes.lock() else {
+                ticket.current.store(false, Ordering::Release);
                 return false;
             };
             let stripe = state.stripes[usize::from(ShareStripes::index(&ticket.hash))];
@@ -113,6 +114,10 @@ impl Advertisement {
                 || state.faulted
                 || stripe.active != 0
             {
+                // WHY: A sender can already have pruned this file from a
+                // keyword packet. A temporary refusal must outlive the write,
+                // or a sibling's reply can credit a file that was never sent.
+                ticket.current.store(false, Ordering::Release);
                 return false;
             }
         }
