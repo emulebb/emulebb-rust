@@ -778,12 +778,9 @@ fn global_search_reasons_distinguish_silence_ineligibility_and_local_failure() {
     }
 }
 
-#[tokio::test]
-async fn global_search_retains_tcp_rows_and_both_incomplete_reasons_after_restart() {
-    use crate::search_queue_runtime::global_status_reason;
-    use emulebb_ed2k::ed2k_server::Ed2kUdpKeywordSearchReport;
-    let root = unique_runtime_dir("global-search-partial-coverage");
-    let open = || {
+fn server_search_profile(label: &str) -> impl Fn() -> EmulebbCore {
+    let root = unique_runtime_dir(label);
+    move || {
         EmulebbCore::new_with_network(
             "test",
             FileIndex::open(root.join("metadata.sqlite")).unwrap(),
@@ -795,7 +792,104 @@ async fn global_search_retains_tcp_rows_and_both_incomplete_reasons_after_restar
             )),
         )
         .unwrap()
+    }
+}
+
+#[tokio::test]
+async fn server_filename_matches_keep_text_tags_unreported_after_restart() {
+    use emulebb_metadata::{
+        MetadataObservationOrigin::{Global, Server},
+        MetadataSearchResultSort, MetadataSearchResultsQuery, MetadataSearchSortOrder,
+        MetadataSortedSearchResults,
     };
+
+    let open = server_search_profile("server-media-filename");
+    let core = open();
+    assert!(core.search_queue.lock().claim_drain_task());
+    let request = SearchCreate {
+        query: "Sample".into(),
+        method: "global".into(),
+        artist: "Example".into(),
+        ..Default::default()
+    };
+    let search = core.create_search(request.clone()).await.unwrap();
+    let id = &search.id;
+    core.update_search_status(id, "running", None, Some("global"))
+        .await;
+    let name = "Example Artist - Sample.flac";
+    for (index, origin, filename, artist) in [
+        (1, Server, name, None),
+        (2, Global, name, Some("Example Artist")),
+        (3, Server, "Sample.flac", Some("Example")),
+        (4, Global, name, Some("Someone else")),
+        (5, Server, "Counterexample - Sample.flac", None),
+    ] {
+        let mut raw = crate::search_observations::tests::raw_file();
+        raw.file_hash.0[0] = index;
+        raw.file_name = Some(filename.into());
+        raw.file_size = Some(4096);
+        raw.media_artist = artist.map(String::from);
+        let reporter = Some("192.0.2.4:4661".parse().unwrap());
+        let update = crate::search_observations::ed2k(id, &request, origin, reporter, raw);
+        core.apply_search_live_update(id, &request, update)
+            .await
+            .unwrap();
+    }
+    core.complete_search_with_results(id, &request, "global", None, None)
+        .await;
+    let progress = core.search_progress(id).await.unwrap();
+    assert_eq!(
+        (
+            progress.observed_candidates,
+            progress.locally_filtered_candidates
+        ),
+        (5, 2)
+    );
+    core.drain_persistence().await.unwrap();
+    drop(core);
+
+    let core = open();
+    let session_id = id.parse().unwrap();
+    let page = core
+        .search_results_page(MetadataSearchResultsQuery {
+            session_id,
+            after_claim_id: None,
+            sort: MetadataSearchResultSort::FileType,
+            order: MetadataSearchSortOrder::Asc,
+            limit: 5,
+        })
+        .await
+        .unwrap();
+    let MetadataSortedSearchResults::Page(page) = page.value() else {
+        panic!("expected the saved search");
+    };
+    assert_eq!(page.items.len(), 3);
+    for row in &page.items {
+        let expected = match row.file_hash.get(..2) {
+            Some("01") => None,
+            Some("02") => Some("Example Artist"),
+            Some("03") => Some("Example"),
+            _ => panic!("unexpected result {}", row.file_hash),
+        };
+        assert_eq!(row.summary.media_artist, expected.unwrap_or_default());
+        let raw = core
+            .search_result_observations_page(session_id, row.claim_id, 0, 4, Default::default())
+            .await
+            .unwrap();
+        let saved = &raw.value().as_ref().unwrap().items;
+        assert_eq!(saved.len(), 1);
+        assert_eq!(
+            saved[0].observation.event.metadata.media_artist.as_deref(),
+            expected
+        );
+    }
+}
+
+#[tokio::test]
+async fn global_search_retains_tcp_rows_and_both_incomplete_reasons_after_restart() {
+    use crate::search_queue_runtime::global_status_reason;
+    use emulebb_ed2k::ed2k_server::Ed2kUdpKeywordSearchReport;
+    let open = server_search_profile("global-search-partial-coverage");
     let core = open();
     let request = SearchCreate {
         query: "sample query".into(),

@@ -88,10 +88,12 @@ struct PreparedProjection {
 
 async fn prepare_projection(
     publication: &SearchPublication,
+    events: &[MetadataContentObservationEvent],
     permit: &mut Permit,
 ) -> Result<Option<PreparedProjection>, PersistenceError> {
-    let mut accepted = vec![publication.result.clone()];
-    crate::search_query::apply_search_filters(&mut accepted, &publication.request);
+    let result = &publication.result;
+    let accepted =
+        crate::search_query::matches_search_filters(result, &publication.request, events);
     let mut state = publication.state.lock().await;
     let Some(search) = state.searches.get_mut(&publication.search_id) else {
         return Ok(None);
@@ -101,11 +103,11 @@ async fn prepare_projection(
     }
     // Count the candidate once, before merging or expanding its aliases.
     // Late observations can feed the corpus but cannot change a settled search.
-    search.progress.observe(1, accepted.is_empty());
+    search.progress.observe(1, !accepted);
     drop(state);
-    let Some(result) = accepted.pop() else {
+    if !accepted {
         return Ok(None);
-    };
+    }
     let vote_bytes = result
         .observations
         .iter()
@@ -114,11 +116,11 @@ async fn prepare_projection(
         })
         .ok_or(PersistenceError::TooLarge)?;
     permit.extend(vote_bytes)?;
-    let name_votes = crate::search_state::projection_name_votes(&result)
-        .map_err(|_| PersistenceError::Worker)?;
+    let name_votes =
+        crate::search_state::projection_name_votes(result).map_err(|_| PersistenceError::Worker)?;
     // Reserve the bounded SQL summary receipt before admitting its allocation.
     permit.extend(512 * 1024)?;
-    let fields = crate::search_state::result_fields(&result);
+    let fields = crate::search_state::result_fields(result);
     Ok(Some(PreparedProjection { name_votes, fields }))
 }
 
@@ -232,15 +234,17 @@ pub(super) async fn process(
         publication,
     } = *command;
     let mut candidate = match publication.as_ref() {
-        Some(publication) => match prepare_projection(publication, &mut request.permit).await {
-            // This command was admitted but has not reached SQL. Report its
-            // capacity refusal once; retrying here would wake on its own permit
-            // release and spin while another reader retained the needed bytes.
-            Err(PersistenceError::Busy) => {
-                return Ok(Response::ContentObserved(Err(PersistenceError::Busy)));
+        Some(publication) => {
+            match prepare_projection(publication, &events, &mut request.permit).await {
+                // This command was admitted but has not reached SQL. Report its
+                // capacity refusal once; retrying here would wake on its own permit
+                // release and spin while another reader retained the needed bytes.
+                Err(PersistenceError::Busy) => {
+                    return Ok(Response::ContentObserved(Err(PersistenceError::Busy)));
+                }
+                other => other?,
             }
-            other => other?,
-        },
+        }
         None => None,
     };
     let projection = publication

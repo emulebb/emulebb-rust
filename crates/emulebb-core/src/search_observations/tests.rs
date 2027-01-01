@@ -60,6 +60,74 @@ fn raw_evidence_retains_absence_and_decodes_the_wire_aich_representation() {
 }
 
 #[test]
+fn media_terms_use_raw_fields_per_server_reply_and_never_infer_kad_metadata() {
+    use MetadataObservationOrigin::{Global, Server};
+    use emulebb_kad_proto::Tag;
+
+    let matches = |request: &SearchCreate, update| {
+        let SearchLiveUpdate::Result {
+            result,
+            observations,
+        } = update
+        else {
+            panic!("expected a result");
+        };
+        crate::search_query::matches_search_filters(&result, request, &observations)
+    };
+    let request = SearchCreate {
+        method: "automatic".into(),
+        artist: " EXAMPLE ".into(),
+        album: "été  Live".into(),
+        title: "Sample".into(),
+        codec: "flac".into(),
+        min_bitrate_kbps: Some(256),
+        ..Default::default()
+    };
+    let mut file = raw_file();
+    file.file_name = Some("Example_Artist-Live (Été) Sample.flac".into());
+    file.media_bitrate_kbps = Some(256);
+    file.media_codec = Some("FLAC".into());
+    for origin in [Server, Global] {
+        let accepts = |file| matches(&request, ed2k("1", &request, origin, None, file));
+        assert!(accepts(file.clone()));
+        let mut tagged = file.clone();
+        tagged.file_name = Some("Sample.flac".into());
+        tagged.media_artist = Some("Example Artist".into());
+        tagged.media_album = Some("Live à Paris • Été".into());
+        assert!(accepts(tagged));
+        for field in [
+            "album", "title", "artist", "codec", "bitrate", "term", "name",
+        ] {
+            let mut invalid = file.clone();
+            match field {
+                "album" => invalid.media_album = Some("Live".into()),
+                "title" => invalid.media_title = Some("Samples".into()),
+                "artist" => invalid.media_artist = Some("Unrelated".into()),
+                "codec" => invalid.media_codec = Some("FLAC 24".into()),
+                "bitrate" => invalid.media_bitrate_kbps = Some(255),
+                "term" => invalid.file_name = Some("Example Live Sample.flac".into()),
+                "name" => invalid.file_name = None,
+                _ => unreachable!(),
+            }
+            assert!(!accepts(invalid), "{origin:?} {field}");
+        }
+    }
+
+    let request = SearchCreate {
+        method: "automatic".into(),
+        artist: file.file_hash.to_string(),
+        ..Default::default()
+    };
+    file.file_name = None;
+    assert!(!matches(
+        &request,
+        ed2k("1", &request, Server, None, file.clone())
+    ));
+    let raw = KadSearchResult::from_tags(file.file_hash, vec![Tag::filename(&request.artist)]);
+    assert!(!matches(&request, kad("1", &request, raw)));
+}
+
+#[test]
 fn kad_events_preserve_reported_spelling_before_combining_aliases() {
     use emulebb_kad_proto::{Ed2kHash, Tag};
 

@@ -3,6 +3,9 @@
 use emulebb_ed2k::ed2k_file_matches_extension;
 use emulebb_ed2k::ed2k_server::{Ed2kSearchFile, SearchCriteria};
 use emulebb_kad_dht::SearchResult as KadSearchResult;
+use emulebb_metadata::{
+    MetadataContentMetadata, MetadataContentObservationEvent, MetadataObservationOrigin,
+};
 use std::net::SocketAddr;
 use time::OffsetDateTime;
 
@@ -14,7 +17,7 @@ use crate::{
 /// Build the server-side eD2k metatag search criteria from a `/api/v1/searches`
 /// request, so the constraints (type/size/extension/availability) are folded
 /// into the OP_SEARCHREQUEST tree (eMule `GetSearchPacket`) instead of only
-/// post-filtered. Empty/unset fields are omitted. `apply_search_filters` still
+/// post-filtered. Empty/unset fields are omitted. `matches_search_filters` still
 /// runs as a defensive client-side pass.
 pub(crate) fn search_criteria_from_request(request: &SearchCreate) -> SearchCriteria {
     let non_empty = |value: &str| {
@@ -51,72 +54,132 @@ pub(crate) enum SearchNetworkMethod {
     Ed2kGlobal,
 }
 
-/// Apply the optional `SearchCreateRequest` filters for which every result has
-/// local evidence (file family, extension, size bounds, and source counts).
-/// This defensive pass rejects replies that do not honor the constraints
-/// encoded on the wire.
-pub(crate) fn apply_search_filters(results: &mut Vec<SearchResult>, request: &SearchCreate) {
+/// Check one decoded reply before its aliases enter an aggregate. The raw
+/// events distinguish absent tags and file names from presentation defaults.
+pub(crate) fn matches_search_filters(
+    result: &SearchResult,
+    request: &SearchCreate,
+    events: &[MetadataContentObservationEvent],
+) -> bool {
     let file_type = Ed2kFileType::from_public_token(&request.r#type);
     let extension = request.extension.trim().trim_start_matches('.');
-    results.retain(|result| {
-        if let Some(file_type) = file_type
-            && result_file_type(result) != Some(file_type)
-        {
-            return false;
+    if let Some(file_type) = file_type
+        && result_file_type(result) != Some(file_type)
+    {
+        return false;
+    }
+    if !extension.is_empty() && !ed2k_file_matches_extension(&result.name, extension) {
+        return false;
+    }
+    if let Some(min) = request.min_size_bytes
+        && result.size_bytes.is_none_or(|size| size < min)
+    {
+        return false;
+    }
+    if let Some(max) = request.max_size_bytes
+        && result.size_bytes.is_none_or(|size| size > max)
+    {
+        return false;
+    }
+    if let Some(min_availability) = request.min_availability
+        && result.sources < min_availability
+    {
+        return false;
+    }
+    if let Some(min_complete_sources) = request.min_complete_sources
+        && result.complete_sources < min_complete_sources
+    {
+        return false;
+    }
+    if let Some(min_bitrate_kbps) = request.min_bitrate_kbps
+        && result.media.bitrate_kbps < min_bitrate_kbps
+    {
+        return false;
+    }
+    if let Some(min_length_seconds) = request.min_length_seconds
+        && result.media.length_seconds < min_length_seconds
+    {
+        return false;
+    }
+    // Each publication contains one reply and its aliases. Automatic
+    // preserves the requested method, so use the actual reply origin.
+    let lowercase: fn(&str) -> String = if result
+        .observations
+        .first()
+        .is_some_and(|reply| reply.origin == "kad")
+    {
+        emulebb_kad_proto::kad_lowercase
+    } else {
+        str::to_lowercase
+    };
+    let matches = |actual: &str, requested: &str| {
+        let requested = requested.trim();
+        requested.is_empty() || lowercase(actual.trim()) == lowercase(requested)
+    };
+    if !matches(&result.media.codec, &request.codec) {
+        return false;
+    }
+    if let ([reply], [event]) = (result.observations.as_slice(), events)
+        && matches!(
+            event.origin,
+            MetadataObservationOrigin::Server | MetadataObservationOrigin::Global
+        )
+        && reply.origin == event.origin.as_str()
+    {
+        return server_text_matches(&event.metadata, request);
+    }
+    matches(&result.media.title, &request.title)
+        && matches(&result.media.album, &request.album)
+        && matches(&result.media.artist, &request.artist)
+}
+
+// WHY: a server may index artist, album and title as filename terms without
+// returning those tags. A reported value takes precedence for its own field.
+// Never write a filename match back as reported metadata.
+fn server_text_matches(metadata: &MetadataContentMetadata, request: &SearchCreate) -> bool {
+    let mut folded_name = None;
+    [
+        (&metadata.media_artist, &request.artist),
+        (&metadata.media_album, &request.album),
+        (&metadata.media_title, &request.title),
+    ]
+    .into_iter()
+    .all(|(reported, requested)| {
+        let requested = requested.trim();
+        if requested.is_empty() {
+            return true;
         }
-        if !extension.is_empty() && !ed2k_file_matches_extension(&result.name, extension) {
-            return false;
+        let query = requested.to_lowercase();
+        if let Some(value) = reported {
+            return contains_server_terms(&value.trim().to_lowercase(), &query);
         }
-        if let Some(min) = request.min_size_bytes
-            && result.size_bytes.is_none_or(|size| size < min)
-        {
-            return false;
-        }
-        if let Some(max) = request.max_size_bytes
-            && result.size_bytes.is_none_or(|size| size > max)
-        {
-            return false;
-        }
-        if let Some(min_availability) = request.min_availability
-            && result.sources < min_availability
-        {
-            return false;
-        }
-        if let Some(min_complete_sources) = request.min_complete_sources
-            && result.complete_sources < min_complete_sources
-        {
-            return false;
-        }
-        if let Some(min_bitrate_kbps) = request.min_bitrate_kbps
-            && result.media.bitrate_kbps < min_bitrate_kbps
-        {
-            return false;
-        }
-        if let Some(min_length_seconds) = request.min_length_seconds
-            && result.media.length_seconds < min_length_seconds
-        {
-            return false;
-        }
-        // Each publication contains one reply and its aliases. Automatic
-        // preserves the requested method, so use the actual reply origin.
-        let lowercase: fn(&str) -> String = if result
-            .observations
-            .first()
-            .is_some_and(|reply| reply.origin == "kad")
-        {
-            emulebb_kad_proto::kad_lowercase
-        } else {
-            str::to_lowercase
-        };
-        let matches = |actual: &str, requested: &str| {
-            let requested = requested.trim();
-            requested.is_empty() || lowercase(actual.trim()) == lowercase(requested)
-        };
-        matches(&result.media.codec, &request.codec)
-            && matches(&result.media.title, &request.title)
-            && matches(&result.media.album, &request.album)
-            && matches(&result.media.artist, &request.artist)
-    });
+        metadata.name.as_ref().is_some_and(|name| {
+            let name = folded_name.get_or_insert_with(|| name.trim().to_lowercase());
+            contains_server_terms(name, &query)
+        })
+    })
+}
+
+fn contains_server_terms(value: &str, query: &str) -> bool {
+    value == query
+        || query.split_whitespace().all(|term| {
+            term.chars().any(char::is_alphanumeric)
+                && value.match_indices(term).any(|(at, _)| {
+                    !value[..at]
+                        .chars()
+                        .next_back()
+                        .is_some_and(char::is_alphanumeric)
+                        && !value[at + term.len()..]
+                            .chars()
+                            .next()
+                            .is_some_and(char::is_alphanumeric)
+                })
+        })
+}
+
+#[cfg(test)]
+pub(crate) fn apply_search_filters(results: &mut Vec<SearchResult>, request: &SearchCreate) {
+    results.retain(|result| matches_search_filters(result, request, &[]));
 }
 
 fn result_file_type(result: &SearchResult) -> Option<Ed2kFileType> {
