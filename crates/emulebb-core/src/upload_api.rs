@@ -213,6 +213,11 @@ impl EmulebbCore {
     /// restart. Returns the number of ranges loaded, or `None` when no eD2k
     /// network / ipfilter path is configured.
     pub fn reload_ip_filter(&self) -> Result<Option<usize>> {
+        let _permit = self.ip_filter_reload.try_lock()?;
+        self.reload_ip_filter_file()
+    }
+
+    pub(super) fn reload_ip_filter_file(&self) -> Result<Option<usize>> {
         let Some(network) = self.ed2k_network.as_ref() else {
             return Ok(None);
         };

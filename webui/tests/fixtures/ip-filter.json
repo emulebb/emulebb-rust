@@ -1,0 +1,8 @@
+{
+  "configured": true,
+  "reloadable": true,
+  "path": "C:\\Sample\\ipfilter.dat",
+  "level": 120,
+  "rangeCount": 7,
+  "loadedSha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+}

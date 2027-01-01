@@ -61,7 +61,10 @@ impl IpFilter {
     /// backing, so every clone observes the new ranges (`CIPFilter::Reload`).
     pub fn reload_from(&self, body: &str, filter_level: u32) {
         let inner = parse_inner(body, filter_level);
-        *self.inner.write() = inner;
+        // WHY: packet admission shares this lock. Retire the old index only
+        // after releasing the writer so readers never wait for deallocation.
+        let previous = std::mem::replace(&mut *self.inner.write(), inner);
+        drop(previous);
     }
 
     /// Number of loaded ranges.
@@ -79,6 +82,13 @@ impl IpFilter {
     #[must_use]
     pub fn source_sha256(&self) -> Option<String> {
         self.inner.read().source_sha256.clone()
+    }
+
+    /// Range count and source digest from the same generation, even during reload.
+    #[must_use]
+    pub fn loaded_snapshot(&self) -> (usize, Option<String>) {
+        let inner = self.inner.read();
+        (inner.loaded_range_count, inner.source_sha256.clone())
     }
 
     /// Whether `ip` is filtered: it is contained in a range whose level is below

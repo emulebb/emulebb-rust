@@ -81,28 +81,48 @@ def checked_api_schemas(contract: Path) -> dict:
     raise RuntimeError(f"OpenAPI App.channel must list exactly {sorted(expected)}")
 
 
-def check_kad_fixture(source: Path, schemas: dict) -> None:
+def checked_webui_fixture(source: Path, schemas: dict, name: str, filename: str) -> dict:
     """Exercise the browser's actual sample against the pinned daemon response."""
     from jsonschema import Draft202012Validator
 
-    path = source / "webui/tests/fixtures/kad.json"
+    path = source / "webui/tests/fixtures" / filename
     if path.is_symlink() or not path.is_file() or not path.resolve().is_relative_to(source.resolve()):
-        raise RuntimeError("Kad WebUI fixture must belong to the checked Rust source")
+        raise RuntimeError(f"{name} WebUI fixture must belong to the checked Rust source")
     sample = json.loads(path.read_bytes())
     # Keep local component references, including the UDP firewall verdict.
-    schema = {"components": {"schemas": schemas}, "$ref": "#/components/schemas/Kad"}
-    if not isinstance(schemas.get("Kad"), dict):
-        raise RuntimeError("Missing OpenAPI Kad schema")
+    schema = {"components": {"schemas": schemas}, "$ref": f"#/components/schemas/{name}"}
+    if not isinstance(schemas.get(name), dict):
+        raise RuntimeError(f"Missing OpenAPI {name} schema")
     error = next(Draft202012Validator(schema).iter_errors(sample), None)
     if error:
-        raise RuntimeError(f"Kad WebUI fixture differs from OpenAPI at {error.json_path}: {error.message}")
+        raise RuntimeError(f"{name} WebUI fixture differs from OpenAPI at {error.json_path}: {error.message}")
+    if not isinstance(sample, dict):
+        raise RuntimeError(f"{name} WebUI fixture must contain a response object")
+    return sample
+
+
+def check_ip_filter_fixture(source: Path, schemas: dict) -> None:
+    """Cover the active file digest, which an unconfigured test daemon omits."""
+    sample = checked_webui_fixture(source, schemas, "IpFilterStatus", "ip-filter.json")
+    digest = sample.get("loadedSha256")
+    if (sample.get("configured") is not True or sample.get("reloadable") is not True
+            or type(sample.get("rangeCount")) is not int or sample["rangeCount"] < 1
+            or not isinstance(digest, str) or not SHA256_RE.fullmatch(digest)):
+        raise RuntimeError("IpFilterStatus WebUI fixture must exercise a loaded file and its SHA-256")
+
+
+def check_kad_fixture(source: Path, schemas: dict) -> None:
+    """Keep positive counters in the Kad scenario."""
+    sample = checked_webui_fixture(source, schemas, "Kad", "kad.json")
     if not all(type(sample.get(key)) is int and sample[key] > 0 for key in ("indexedKeywords", "indexedSources")):
         raise RuntimeError("Kad WebUI fixture must exercise positive keyword and source counts")
 
 
 def check_openapi_routes(source: Path, harness: Path, contract: Path) -> None:
     """Run the exact Harness metadata check without booting the daemon."""
-    check_kad_fixture(source, checked_api_schemas(contract))
+    schemas = checked_api_schemas(contract)
+    check_kad_fixture(source, schemas)
+    check_ip_filter_fixture(source, schemas)
     checker = harness / "scripts/check-rust-openapi-routes.py"
     if checker.is_symlink() or not checker.is_file() or not checker.resolve().is_relative_to(harness):
         raise RuntimeError("OpenAPI route checker must belong to the exact Harness checkout")

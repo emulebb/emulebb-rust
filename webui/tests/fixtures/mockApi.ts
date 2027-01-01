@@ -1,4 +1,5 @@
 import type { Category, Upload, LibraryFileDetail, SearchItem } from "../../src/api";
+import ipFilterStatus from "./ip-filter.json" with { type: "json" };
 import kadSnapshot from "./kad.json" with { type: "json" };
 import { settingsFixture, settingsSurfaceFixture, applySettingsFixture } from "./settings";
 import type { Route } from "@playwright/test";
@@ -331,6 +332,9 @@ export function installMockApi(requests: RecordedApiRequest[]) {
 const eventStream = Symbol("eventStream");
 
 function dataFor(method: string, path: string): unknown {
+  if (method === "POST" && path === "ip-filter/operations/reload") {
+    return { ...ipFilterStatus, rangeCount: 42, loadedSha256: "ab".repeat(32) };
+  }
   if (method !== "GET") {
     return {};
   }
@@ -450,13 +454,7 @@ function dataFor(method: string, path: string): unknown {
     case "friends":
       return { items: [] };
     case "ip-filter":
-      return {
-        configured: true,
-        reloadable: true,
-        path: "C:\\Sample\\ipfilter.dat",
-        level: 127,
-        rangeCount: 3
-      };
+      return ipFilterStatus;
     case "network":
       return {
         diagnostics: {
